@@ -284,13 +284,9 @@ def _dq_launch(query, key, value, dout, peak, total, initial_term, maximum, key_
                sums, spans, score_params, *, score_mod, score_kinds: tuple[Kind, ...], scale: float,
                prescale: float, grad_scale: float, how: algebra.Recompute, block_q: int, block_k: int,
                split: bool, accurate: bool, drop=None):
-    """The Triton mainloop's dQ launch (`attention_triton._dq_launch`), a query block and head at a time:
-    each query's denominator and `D - c` from the forward's split `sums` (`gradient.split_delta`), or without
-    `split` from a first pass at the forward's maximum and its rows' shift (`gradient.off_anchor_delta`) but
-    for the rows whose split sums are normalized (shift -1, `algebra.normalized_rows`), which the first pass
-    cannot recompute without the forward's denominator; under dropout (`drop`) from its own centred first pass
-    (`gradient.dropout_centre`); then dQ and the dQ program's hook gradients under it, `D` refined once from
-    its own sums (`gradient.refinement`)."""
+    """The Triton mainloop's dQ launch (`attention_triton._dq_launch`), a query block and head at a time,
+    each running the dQ program (`attention_program.dq_program`) from the forward's split `sums`, without
+    `split` from its own first pass, and under dropout (`drop`) from its centred one."""
     batch, queries, heads, _ = query.shape
     keys = key.shape[1]
     factor, group, bounds = _launched(query, key, spans, scale, how, block_q, block_k)
@@ -374,16 +370,10 @@ def _query_tile(i, *, block_q: int, row, head, columns: jax.Array, k_tile: jax.A
     params = _tile_params(score_params, score_kinds, row, head, rows, columns)
     logits, slopes = gradient.tile_logits(score_mod, interpreted_dot(by_power(q, prescale), k_tile.T), seen,
                                           rows[:, None], columns[None, :], params, scale=factor, slopes=True)
-    peak, total, anchor, delta = statistics
-    tiles = {"logits": logits, "q": q, "dout": do, "peak": peak[row, head, rows],
-             "total": total[row, head, rows], "anchor": anchor[row, head, rows],
-             "delta": delta[row, head, rows], "seen": seen,
-             "at_anchor": columns[None, :] == key_index[row, head, rows][:, None]}
-    if slopes is not None:
-        tiles["slope"] = slopes[0]
-    if draw is not None:
-        tiles["keep"] = draw(rows[:, None], columns[None, :])
-    return tiles, slopes, seen
+    return attention_program.query_tiles(
+        logits, slopes, seen, q, do, tuple(part[row, head, rows] for part in statistics),
+        columns[None, :] == key_index[row, head, rows][:, None],
+        None if draw is None else draw(rows[:, None], columns[None, :]))
 
 
 def _dkv_launch(query, key, value, dout, peak, total, anchor, delta, key_index, spans, score_params, *,

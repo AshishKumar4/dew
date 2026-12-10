@@ -227,8 +227,8 @@ def dq_program(rows: DqRows, lo, hi, formed: Callable, *, score_mod, score_kinds
     own centred first pass (`gradient.dropout_centre`); then dQ and its hook gradients by the derived forms
     (`dq_sums`), `D` refined once from its own sums (`gradient.dq_finish`). `formed(index, slopes=)` is a key
     tile's positions `[1, bk]`, mask, keys, values, logits as the forward formed them (at a scale of 1 for
-    raw products, `how`), and their hook's slopes where asked; `row_products` D's and the anchor's products with
-    dO, summed as `dot` sums dP."""
+    raw products, `how`), and their hook's slopes where asked; `row_products` D's and the anchor's products
+    with dO, summed as `dot` sums dP. A dropping call reads its forward's denominator from its split sums."""
     before, state_total = gradient.off_anchor_start(rows.peak0, rows.total0, rows.maximum, value_width,
                                                     rows.shift)
     maximum, chosen = rows.maximum, rows.chosen
@@ -238,6 +238,7 @@ def dq_program(rows: DqRows, lo, hi, formed: Callable, *, score_mod, score_kinds
         return k_pos, logits, values
 
     if draw is not None:
+        assert rows.sums is not None, "a dropping call takes its forward's split sums"
         # Dropout's D: each dropped product centred about its query's heaviest key before any reduction,
         # which split_delta's D from the forward's split sums cannot replace: those sums round before the
         # subtraction, leaving identical keys' dQ nonzero and degrading a tiny kept anchor's product.
@@ -312,6 +313,21 @@ def fused_sums(formed: Callable, k_tile: jax.Array, v_tile: jax.Array, lo, hi, d
     sums, dq = algebra.tiles_walked(lo, hi, step, (forms.init(shapes), dq), most)
     dk, dv = forms.finish(sums, shapes=shapes)[1:3]
     return dk, dv, dq
+
+
+def query_tiles(logits: jax.Array, slopes, seen: jax.Array, q: jax.Array, do: jax.Array, rows: tuple,
+                at_anchor: jax.Array, keep: jax.Array | None = None) -> tuple[dict, tuple | None, jax.Array]:
+    """A query tile's operands as a dK/dV walk's derived forms read them (`dkv_sums`'s `formed`), from its
+    logits as the forward formed them and their hook's `slopes`, its mask, queries, cotangents, its rows'
+    `(peak, total, anchor, delta)`, its anchor test and dropout's multipliers where it drops."""
+    peak, total, anchor, delta = rows
+    tiles = {"logits": logits, "q": q, "dout": do, "peak": peak, "total": total, "anchor": anchor,
+             "delta": delta, "seen": seen, "at_anchor": at_anchor}
+    if slopes is not None:
+        tiles["slope"] = slopes[0]
+    if keep is not None:
+        tiles["keep"] = keep
+    return tiles, slopes, seen
 
 
 def dkv_sums(formed: Callable, k_tile: jax.Array, v_tile: jax.Array, lo, hi, pulled: Callable, hooks, *,

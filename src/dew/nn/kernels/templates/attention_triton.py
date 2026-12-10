@@ -853,12 +853,9 @@ def _dkv_kernel(ranges_ref, start_ref, end_ref, *refs, ids: bool, score_kinds: t
         products = kernel_dot(by_power(query, prescale), key.T, interpret)
         logits, slopes = gradient.tile_logits(score_mod, products, seen, q_pos, k_pos, params,
                                              scale=scale if how.factor is None else 1.0, slopes=True)
-        tiles = {"logits": logits, "q": query, "dout": dout, "peak": peak_ref[rows], "total": total_ref[rows],
-                 "anchor": anchor_ref[rows], "delta": delta_ref[rows], "seen": seen,
-                 "at_anchor": k_pos == index_ref[rows][:, None]}
-        if slopes is not None:
-            tiles["slope"] = slopes[0]
-        return tiles, slopes, seen
+        return program.query_tiles(logits, slopes, seen, query, dout,
+                                   (peak_ref[rows], total_ref[rows], anchor_ref[rows], delta_ref[rows]),
+                                   k_pos == index_ref[rows][:, None])
 
     def pulled(index, grads, pieces):
         # A query tile's hook pieces (`gradient.pulled`): a tile parameter's entries written at its rows,
@@ -1112,12 +1109,8 @@ def _dq_launch(query, key, value, dout, peak, total, initial_term, maximum, key_
                how: algebra.Recompute, block_q: int, block_k: int, warps: int, stages: int, accurate: bool,
                interpret: bool) -> tuple[jax.Array, ...]:
     """The backward's dQ launch over padded operands (`backward` pads them): a program per query block
-    and query head takes each query's D about 0 or about the anchor key `key_index`'s `anchor_value · dO`,
-    whichever is nearer, from the forward's split sums (`sums`, `gradient.split_delta`), or where None from
-    a first walk of the key blocks the block map gives it, weighed at the forward's `maximum` from the
-    initial state's maximum, denominator and its values' mean's term (`peak`, `total`, `initial_term`;
-    `gradient.off_anchor_start`, `gradient.off_anchor_delta`); then walks them for dQ under the weights
-    `exp(s - m)`, normalized at the end by their own sum `T`, refining `D - c` from its own sums. Returns dQ
+    and query head runs the dQ program (`attention_program.dq_program`) over the key blocks the block map
+    gives it, from the forward's split `sums` or, where None, its own first pass. Returns dQ
     `[B, Qp, H, Dp]` fp32, `D - c`, `c`, `m`, `T`, the keys' mass and what `D - c`'s rounding lost
     (`gradient.dq_finish`) `[B, H, Qp]`, the anchor key it took
     (-1 where about 0) `[B, H, Qp]` int32, and the gradients of the score hook's head (`[nQb, B, H, 1]`
