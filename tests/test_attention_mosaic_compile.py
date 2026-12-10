@@ -69,6 +69,12 @@ runs on (its launches scope no product scratch: `runs_backward`), a B200's and c
 mma.sync rings their consumers feed, the one launch's alone."""
 
 
+ULTRA = ("sm103",)
+"""Blackwell Ultra: a B200's family (tcgen05) assembled for its own ptxas target, whose launches spill where a
+B200's do not (row 16013), and which no receipt declares, so its every call takes the template: the gates'
+cells compile for it beside `GATED`'s and `BACKWARD_GATED`'s, one of each family."""
+
+
 FP32_GATED = gate_generations(scoped=True, tpu=True, needs=lambda family, architecture: (
     attention_mosaic_program.qualified(family) and attention_mosaic_program.loads_parts(family)))
 """The GPUs whose fp32 forwards the gate compiles: one of each architecture whose bundle the mainloop runs on
@@ -120,6 +126,11 @@ BACKWARD_GATE += [(generation_name, 128, accurate, hooks) for generation_name in
 
 
 BACKWARD_GATE += [("sm90", 256, False, "softcap")]
+
+
+BACKWARD_GATE += [(*ULTRA, width, False, "none") for width in (64, 128, 256)]
+BACKWARD_GATE += [(*ULTRA, 128, accurate, hooks)
+                  for accurate, hooks in ((True, "none"), (False, "row-indexed"), (True, "row-indexed"))]
 
 
 BACKWARD_GATE = [case for case in BACKWARD_GATE if _takes(case[0], case[2], case[3])]
@@ -227,6 +238,11 @@ FORWARD_GATE += [(generation_name, 256, template.Kept.NONE, "softcap") for gener
 
 
 FORWARD_GATE = [(*case, jnp.bfloat16) for case in FORWARD_GATE]
+
+
+FORWARD_GATE += [(*ULTRA, width, training, "none", jnp.bfloat16) for width in (64, 128, 256)
+                 for training in (template.Kept.NONE, template.Kept.OUTPUT, template.Kept.SPLIT)]
+FORWARD_GATE += [(*ULTRA, 128, template.Kept.SPLIT, hooks, jnp.bfloat16) for hooks in REPRESENTATIVE_HOOKS]
 
 
 FORWARD_GATE += [(generation_name, width, template.Kept.SPLIT, "none", jnp.float16)
@@ -558,7 +574,7 @@ def _forward_gate_batches() -> list[tuple[str, str, tuple]]:
     """Group `FORWARD_GATE` into balanced per-generation batches (at most 7 cases each) so same-generation
     cells share compile-only setup, cold algebra derivation, and hookless `forward_price_work`."""
     batches: list[tuple[str, str, tuple]] = []
-    for gen in GATED:
+    for gen in (*GATED, *ULTRA):
         own = [c for c in FORWARD_GATE if c[0] == gen]
         bf16_plain = tuple(c for c in own if c[4] == jnp.bfloat16 and c[3] == "none")
         fp16_all = tuple(c for c in own if c[4] == jnp.float16)
@@ -754,7 +770,7 @@ def _check_backward_batch(generation_name: str, cells: Sequence[tuple[str, int, 
 def _backward_gate_batches() -> list[tuple[str, str, tuple]]:
     """Group `BACKWARD_GATE` into balanced per-generation batches (at most 6 cases each)."""
     batches: list[tuple[str, str, tuple]] = []
-    for gen in BACKWARD_GATED:
+    for gen in (*BACKWARD_GATED, *ULTRA):
         own = [c for c in BACKWARD_GATE if c[0] == gen]
         if len(own) <= 6:
             batches.append((gen, f"{gen}-all", tuple(own)))

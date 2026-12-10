@@ -236,6 +236,8 @@ class Timing(NamedTuple):
     formed: bool = False
     epilogued: bool = False
     reference: Reference | None = None
+    ratio: float | None = None
+    """The template's median over XLA's dot it timed, None where its receipt states none."""
 
 
 class Scoreboard(NamedTuple):
@@ -293,8 +295,9 @@ class Scoreboard(NamedTuple):
         return tuple(Timing(self.generation, made, PROJECTIONS[name],
                             Timed(frozenset({PROJECTIONS[name]}), self.rows, self.rows, stored=STORED[made]),
                             TEMPLATE if self.at_parity(made, name) else REFERENCE, self.why(made, name),
-                            reference=self.reference)
-                     for made, projections in self.times.items() for name in projections)
+                            reference=self.reference, ratio=template[1] / reference[1])
+                     for made, projections in self.times.items()
+                     for name, (template, reference, _) in projections.items())
 
 
 A100_SCOREBOARD = Scoreboard('sm80', 8192, "an A100-SXM4-40GB, XLA compiled and autotuned on the GPU", {
@@ -568,13 +571,14 @@ def timings() -> tuple[Timing, ...]:
     return (*(Timing(generation, made, matrix, FOUR_B_TIMED._replace(stored=STORED[made]), winner, evidence)
               for (generation, made, matrix), (winner, evidence) in FOUR_B_CELLS.items()),
             *(Timing('sm90', made, matrix, Timed(frozenset({matrix}), rows, rows, stored=STORED[made]),
-                     TEMPLATE if (made, matrix, rows) in GH200_TEMPLATE_WON else REFERENCE, GH200_EVIDENCE,
-                     reference=GH200_BUILD)
+                     TEMPLATE if ratio <= generation.PARITY else REFERENCE,
+                     f"{GH200_EVIDENCE}: the template {ratio:.3f}x XLA's dot", reference=GH200_BUILD,
+                     ratio=ratio)
               for made, matrices in GH200_DENSE.items() for matrix, timed in matrices.items()
-              for rows in timed),
+              for rows, ratio in timed.items()),
             *(Timing('v5e', made, matrix, Timed(frozenset(ratios), 8192, 8192, stored=STORED[made]),
                      TEMPLATE if ratio <= 1 else REFERENCE,
-                     f"{V5E_TIMED_BY}: the template {ratio:.3f}x XLA's dot")
+                     f"{V5E_TIMED_BY}: the template {ratio:.3f}x XLA's dot", ratio=ratio)
               for made, ratios in V5E_TIMED.items() for matrix, ratio in ratios.items()),
             *(Timing(generation, made, matrix, timed, TEMPLATE, evidence, formed=True)
               for timed, evidence, generations in NORMED for generation in generations
@@ -588,13 +592,39 @@ def timings() -> tuple[Timing, ...]:
             *(Timing('sm90', Made.FORWARD, matrix,
                      Timed(frozenset({matrix}), rows, rows, stored='bfloat16', epilogue=epilogue),
                      TEMPLATE if ratio <= 1 else REFERENCE,
-                     f"{AL_EPILOGUED}: the template {ratio:.3f}x XLA's", epilogued=True)
+                     f"{AL_EPILOGUED}: the template {ratio:.3f}x XLA's", epilogued=True, ratio=ratio)
               for rows, epilogue, matrix, ratio in EPILOGUED_GH200),
             *(Timing('sm90', Made.FORWARD, matrix,
                      Timed(frozenset({matrix}), rows, rows, stored='bfloat16', epilogue=epilogue), TEMPLATE,
                      FORMS_EVIDENCE, epilogued=True)
               for rows, epilogue, matrix in EPILOGUED_FORMS_GH200),
             *(timing for board in SCOREBOARDS for timing in board.timings()))
+
+
+def timed_ratio(generation_name: str, made: Made, matrix: tuple[int, int], rows: int, *, dtype: str,
+                stored: str) -> tuple[int, float] | None:
+    """The rows a receipt timed `matrix` making `made` at on `generation_name`, nearest `rows` (the fewer of
+    two as near), and the template's median over XLA's dot it states there: a bare product's (no prologue
+    forming its rows, no epilogue writing its output) of `dtype` operands stored in `stored`, as the
+    selector's cells key them (`Timed.dtype`, `Timed.stored`). What a region's price estimates of the
+    template's product beside XLA's where XLA's holds its cell (`dew.algebra.fusion`), none of its own cell's
+    measurement; None where no receipt states one."""
+    timed = _ratios().get((generation_name, made, matrix, dtype, stored))
+    if not timed:
+        return None
+    return min(timed, key=lambda each: (abs(each[0] - rows), each[0]))
+
+
+@functools.cache
+def _ratios() -> dict[tuple[str, Made, tuple[int, int], str, str | None], tuple[tuple[int, float], ...]]:
+    """Each bare product's stated ratios (`Timing.ratio`) by generation, what it makes, its matrix and the
+    dtypes it was timed at: each timed rows' ratio (`timed_ratio`'s table, read once)."""
+    found: dict[tuple[str, Made, tuple[int, int], str, str | None], list[tuple[int, float]]] = {}
+    for timing in timings():
+        if timing.ratio is not None and not (timing.formed or timing.epilogued):
+            key = (timing.generation, timing.made, timing.matrix, timing.timed.dtype, timing.timed.stored)
+            found.setdefault(key, []).append((timing.timed.fewest, timing.ratio))
+    return {key: tuple(sorted(each)) for key, each in found.items()}
 
 
 def _measured() -> dict[Cell, tuple[Timed, ...]]:
@@ -682,51 +712,49 @@ GH200_NORMED = (Timed(frozenset(NORMED_08B), 12288, 12288, prologues=NORM_APPLIE
 (an older build gave the template these cells): the norm in the template's prologue ran behind the norm then
 XLA's dot at every one, each a formed product's forward and kernel gradient XLA's, the norm apart, until the
 template's walk wins them back (row 15790)."""
-GH200_DENSE: dict[Made, dict[tuple[int, int], tuple[int, ...]]] = {
+GH200_DENSE: dict[Made, dict[tuple[int, int], dict[int, float]]] = {
     Made.FORWARD: {
-        (2560, 9216): (4096, 8192, 12288, 24576), (9216, 2560): (8192, 12288), (2560, 8192): (12288,),
-        (2560, 4096): (12288,), (4096, 2560): (12288,), (2560, 10240): (12288,), (2560, 1024): (8192,),
-        (4096, 6144): (8192,), (4096, 4096): (8192,), (4096, 28672): (8192,), (14336, 4096): (8192,),
-        (4096, 24576): (8192,), (12288, 4096): (8192,), (5120, 10240): (8192,), (5120, 51200): (8192,),
-        (25600, 5120): (8192,), (28672, 8192): (8192,),
+        (2560, 9216): {4096: 1.034, 8192: 1.057, 12288: 1.024, 24576: 1.076},
+        (9216, 2560): {8192: 1.011, 12288: 1.105}, (2560, 8192): {12288: 1.053},
+        (2560, 4096): {12288: 1.047}, (4096, 2560): {12288: 1.084}, (2560, 10240): {12288: 1.064},
+        (2560, 1024): {8192: 0.997}, (4096, 6144): {8192: 1.034}, (4096, 4096): {8192: 1.019},
+        (4096, 28672): {8192: 1.099}, (14336, 4096): {8192: 1.001}, (4096, 24576): {8192: 1.027},
+        (12288, 4096): {8192: 1.010}, (5120, 10240): {8192: 1.048}, (5120, 51200): {8192: 1.000},
+        (25600, 5120): {8192: 0.998}, (28672, 8192): {8192: 1.015},
     },
     Made.INPUT_GRADIENT: {
-        (2560, 9216): (4096, 8192, 12288, 24576), (9216, 2560): (4096, 8192, 12288, 24576),
-        (2560, 8192): (4096, 12288, 24576), (2560, 4096): (4096, 12288, 24576),
-        (4096, 2560): (4096, 12288, 24576), (2560, 10240): (12288,), (2560, 1024): (8192, 12288),
-        (4096, 6144): (8192,), (4096, 4096): (8192,), (4096, 28672): (8192,), (14336, 4096): (8192,),
-        (4096, 24576): (8192,), (12288, 4096): (8192,), (5120, 10240): (8192,), (5120, 51200): (8192,),
-        (25600, 5120): (8192,), (28672, 8192): (8192,),
+        (2560, 9216): {4096: 1.166, 8192: 1.014, 12288: 1.026, 24576: 1.014},
+        (9216, 2560): {4096: 1.067, 8192: 1.049, 12288: 1.043, 24576: 1.071},
+        (2560, 8192): {4096: 1.163, 12288: 1.047, 24576: 1.021},
+        (2560, 4096): {4096: 1.208, 12288: 1.070, 24576: 1.033},
+        (4096, 2560): {4096: 1.042, 12288: 1.047, 24576: 1.048}, (2560, 10240): {12288: 1.079},
+        (2560, 1024): {8192: 1.122, 12288: 1.048}, (4096, 6144): {8192: 1.008}, (4096, 4096): {8192: 1.024},
+        (4096, 28672): {8192: 1.048}, (14336, 4096): {8192: 1.052}, (4096, 24576): {8192: 1.006},
+        (12288, 4096): {8192: 1.056}, (5120, 10240): {8192: 1.012}, (5120, 51200): {8192: 1.012},
+        (25600, 5120): {8192: 1.031}, (28672, 8192): {8192: 1.007},
     },
     Made.KERNEL_GRADIENT: {
-        (2560, 9216): (4096, 8192, 12288, 24576), (9216, 2560): (4096, 8192, 12288, 24576),
-        (2560, 8192): (12288,), (2560, 4096): (12288,), (4096, 2560): (12288,), (2560, 10240): (12288,),
-        (2560, 1024): (8192, 12288), (4096, 6144): (8192,), (4096, 4096): (8192,), (4096, 28672): (8192,),
-        (14336, 4096): (8192,), (4096, 24576): (8192,), (12288, 4096): (8192,), (5120, 10240): (8192,),
-        (5120, 51200): (8192,), (25600, 5120): (8192,), (28672, 8192): (8192,),
+        (2560, 9216): {4096: 1.127, 8192: 1.045, 12288: 1.091, 24576: 1.090},
+        (9216, 2560): {4096: 1.124, 8192: 1.102, 12288: 1.159, 24576: 1.116}, (2560, 8192): {12288: 1.020},
+        (2560, 4096): {12288: 1.063}, (4096, 2560): {12288: 1.084}, (2560, 10240): {12288: 1.163},
+        (2560, 1024): {8192: 1.333, 12288: 1.230}, (4096, 6144): {8192: 1.003}, (4096, 4096): {8192: 1.016},
+        (4096, 28672): {8192: 1.089}, (14336, 4096): {8192: 1.050}, (4096, 24576): {8192: 1.053},
+        (12288, 4096): {8192: 1.046}, (5120, 10240): {8192: 1.045}, (5120, 51200): {8192: 0.989},
+        (25600, 5120): {8192: 1.057}, (28672, 8192): {8192: 1.007},
     },
 }
 """The GH200's dense products re-timed at `GH200_BUILD` (`GH200_EVIDENCE`): by what the product makes and its
-matrix `[in, out]`, the rows timed, each a cell of those rows: the template's where it is no slower than
-XLA's dot or at parity with it (within `generation.PARITY`), XLA's dot elsewhere, so XLA's at every one but
-`GH200_TEMPLATE_WON`. Where two receipts timed one product, the template takes it only if both hold it at
-parity. The template's walk ran behind cuBLAS's (row 15790), these cells XLA's until it wins them back
-(kernel-templates.md §7). Its kinds' routes are `GH200_KINDS`'."""
-GH200_TEMPLATE_WON = frozenset({
-    (Made.FORWARD, (2560, 1024), 8192), (Made.FORWARD, (14336, 4096), 8192),
-    (Made.FORWARD, (25600, 5120), 8192), (Made.KERNEL_GRADIENT, (4096, 6144), 8192),
-    (Made.KERNEL_GRADIENT, (5120, 51200), 8192), (Made.INPUT_GRADIENT, (2560, 9216), 12288),
-    (Made.INPUT_GRADIENT, (2560, 8192), 12288)})
-"""The `GH200_DENSE` products the template was no slower at than XLA's dot, or at parity with it (within
-`generation.PARITY`), each at its rows: Qwen3.5-4B's up and qkv input gradients at 12,288 rows at parity
-once their derivation took 256 x 160, in a pinned and a derived timing both."""
+matrix `[in, out]`, each timed rows' template median over XLA's dot (its newest receipt of the derived route),
+each a cell of those rows: the template's where at parity (within `generation.PARITY`: kernel-templates.md §1,
+a template replacing its reference at parity), XLA's dot past it, its walk behind cuBLAS's there (row 15790)
+until it wins them back (§7). Its kinds' routes are `GH200_KINDS`'."""
 
 GH200_KINDS: dict[Made, str] = dict.fromkeys(
     (Made.FORWARD, Made.INPUT_GRADIENT, Made.KERNEL_GRADIENT),
-    f"{GH200_EVIDENCE}: the template behind XLA's dot at every re-timed product but its few wins")
+    f"{GH200_EVIDENCE}: the template behind XLA's dot past parity at some re-timed product of each kind")
 """The GH200's dense kinds XLA's dot takes whole, each with why (`grouped_matmul._declared`): its
-forwards, input and kernel gradients (an exact kernel gradient's sums keyed apart), the template behind at
-the products `GH200_DENSE` re-timed, its products it won its own cells. A projection
+forwards, input and kernel gradients (an exact kernel gradient's sums keyed apart), the template behind past
+parity at some product `GH200_DENSE` re-timed of each, its products at parity their own cells. A projection
 none of whose products launches the template takes the binder's launch arm (`derivatives.bind`'s),
 whose reverse holds only the parameters back until its cotangent arrives (row 15799), so a step of them
 holds no more than gemm's own reverse."""

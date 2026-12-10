@@ -22,7 +22,7 @@ import threading
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
-from dew import _environment, _pool, _xla_flags
+from dew import _environment, _xla_flags
 from dew._builds import (
     CUDA_BUILDS,
     LEAST_CUBLAS_BESIDE_TENSOR_MEMORY,
@@ -313,47 +313,6 @@ def dispatch_asynchronously() -> None:
     sets it before the backend opens, as `unpartition_gpu_pool`."""
     if not backend_open():
         os.environ.setdefault(ASYNC_DISPATCH, "1")
-
-
-MULTI_GPU_GRAPHED = "--xla_gpu_enable_command_buffer=FUSION,CUBLAS,CUBLASLT,CUDNN"
-"""XLA's commands a process of more than one GPU graphs (`graph_multi_gpu`): those each executable records
-as it first initializes, before its GPUs' rendezvous (XLA's `RendezvousAfterInitialization`), none that
-asks a run of its own first (`requires_warmup`: a custom call's, a collective's, a convolution's), whose
-graph is recorded and instantiated at a later run, under no rendezvous."""
-
-
-def graph_multi_gpu() -> None:
-    """Graph only the commands an executable records before its GPUs' rendezvous (`MULTI_GPU_GRAPHED`) in a
-    process that drives more than one GPU, unless the run named which commands XLA graphs
-    (`--xla_gpu_enable_command_buffer`); a process of one GPU keeps XLA's.
-
-    In one process driving two H100s a sharded model's first validation never ended: as its scores' program
-    first ran, both GPUs' host threads were in `cuGraphInstantiateWithFlags`, one spinning with its GPU busy,
-    the other waiting on the CUDA driver's lock (row 12714). XLA records a command buffer as its executable
-    first initializes and then joins its GPUs' rendezvous, so no GPU instantiates a graph while another runs
-    NCCL kernels, except a buffer holding a command that asks a run of its own first (a custom call, a
-    collective, a convolution), which runs as thunks, then records and instantiates at a later run with no
-    rendezvous: each configuration that hung graphed custom calls. `import dew` sets it before the backend
-    opens, as `unpartition_gpu_pool`."""
-    if backend_open() or not cuda_plugin():
-        return
-    if multi_gpu_graphs_held(os.environ, _pool.local_gpus):
-        _gpu_default("xla_gpu_enable_command_buffer", MULTI_GPU_GRAPHED)
-
-
-def multi_gpu_graphs_held(env: Mapping[str, str],
-                          opens: Callable[[str, Mapping[str, str]], tuple[int, ...] | None]) -> bool:
-    """Whether a CUDA process of environment `env` graphs only `MULTI_GPU_GRAPHED` (`graph_multi_gpu`): its
-    XLA_FLAGS name no commands to graph, and it may open more than one GPU, those `opens` counts as its
-    restriction already stands (`dew._pool.local_gpus`: its CUDA_VISIBLE_DEVICES, else every GPU its driver
-    counts; None uncounted). A place a pool would pin it to (`dew launch`'s JAX_LOCAL_DEVICE_IDS, a Slurm
-    task's local rank) narrows nothing: the process takes it only where it joins its pool, which a one-task
-    Slurm step and a run stating `multi_host=False` do not, and a process that opens two GPUs alone hung (row
-    12761's review)."""
-    if _flag(env.get("XLA_FLAGS", ""), "xla_gpu_enable_command_buffer") is not None:
-        return False
-    gpus = opens(_pool.ALL_GPUS, env)
-    return gpus is not None and len(gpus) > 1
 
 
 def backend_option(name: str) -> str | None:

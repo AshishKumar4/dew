@@ -164,7 +164,7 @@ def _launched(hooks: recurrence.Hooks, operands: recurrence.Step, *, dtype, fami
         if name in given:
             given[name] = given[name].reshape(state.shape[0], -1)
     rows, value_heads, key_width, value_width = state.shape
-    key_heads = (recurrence._pieces(hooks, value_heads, key_width, value_width, given['token'].shape[-1])
+    key_heads = (recurrence._pieces(value_heads, key_width, value_width, given['token'].shape[-1])
                  if hooks.conv is not None else given['query'].shape[1])
     if 'weight' in given:
         # The norm's weight a row, as a program's block reads its columns.

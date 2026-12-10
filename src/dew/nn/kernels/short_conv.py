@@ -18,8 +18,7 @@ conv (tests/test_short_conv.py).
 """
 
 import dataclasses
-import functools
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 
 import jax
 import jax.numpy as jnp
@@ -27,7 +26,7 @@ import numpy as np
 
 from dew.nn.activations import silu
 from dew.nn.derivatives import Realization, Statement, bind, with_gradients_formed
-from dew.nn.precision import at_least_fp32, broadcast_summed, compensated_sum, l2_normed
+from dew.nn.precision import at_least_fp32, broadcast_summed, compensated_spread, l2_normed
 
 from . import generation
 from .generation import INHERENT, Choice
@@ -116,31 +115,12 @@ def spread_taps(taps: jax.Array, leading: tuple[int, ...]) -> list[jax.Array]:
 
 
 def conv_bias(bias: jax.Array, leading: tuple[int, ...]) -> jax.Array:
-    """A conv's bias `[C]` added at every row and token of `leading` `[B, S]` (`_spread_bias`): its gradient
-    the wide pre-activation cotangent summed over them in one compensated reduction, rounded once, the one
-    rule of a conv's bias, XLA's conv's (`xla_conv1d`), a decode step's (`recurrence`) and
-    the kernels' (their partials, the split conv's shards)."""
-    return _spread_bias((*leading, bias.shape[0]))(bias)
-
-
-# Bounded: a server's calls vary their rows, each shape a wrapper of its own.
-@functools.lru_cache(maxsize=256)
-def _spread_bias(shape: tuple[int, ...]) -> Callable:
-    """A conv's bias spread over the rows and tokens of `shape` `[B, S, C]`, bound by its meaning, the
-    broadcast (`derivatives.bind`), its first-order reverse its own: its tokens' cotangents summed in one
-    compensated reduction rounded once (`compensated_sum`); forward mode and every higher order the
-    broadcast's, not XLA's float32 sum over the tokens, which loses the bias gradient the precision a split
-    conv's shards (`linear._shards_summed`) and the kernels' partials keep (row 1710)."""
-    def spread(values: jax.Array) -> jax.Array:
-        return jnp.broadcast_to(values, shape)
-
-    def pulled(saved, operands, cotangent, live):
-        # The bias, the one operand, live wherever a reverse pass reaches it.
-        del saved, operands, live
-        return (compensated_sum(cotangent, tuple(range(len(shape) - 1))),)
-
-    return bind(Statement("test_a_convs_bias_holds_every_order", meaning=spread),
-                Realization(spread, pulled=pulled))
+    """A conv's bias `[C]` added at every row and token of `leading` `[B, S]`, a spread whose gradient is the
+    wide pre-activation cotangent summed over them in one compensated reduction, rounded once
+    (`precision.compensated_spread`): the one rule of a conv's bias, XLA's conv's (`xla_conv1d`), a decode
+    step's (`recurrence`) and the kernels' (their partials, the split conv's shards), where XLA's float32 sum
+    over the tokens loses the precision a split conv's shards (`linear._shards_summed`) keep."""
+    return compensated_spread(bias, (*leading, bias.shape[0]), (len(leading),))
 
 
 def _launched(interpret: bool):

@@ -310,8 +310,8 @@ def trained_form(delta: bool, rounded: bool, dtype, *, per_key: bool, wide: bool
     and the output the norm read for the norm's gradient, two arrays a layer under a remat rung keeping the
     recurrence's output, where the norm's gradient takes no other (the gate scales the normalized output
     after the norm: at a gate of zero the output is zero and the gate's gradient is not); apart, the rung
-    keeps the norm's input and forms the norm again in XLA. Qwen3.5-4B's two-device step held 3.42 GiB more
-    a GPU (row 14433), the fusion sparing one norm pass a layer, about 0.1% of the step."""
+    keeps the norm's input and forms the norm again in XLA: the fused form held more a GPU (row 14433) for
+    one norm pass a layer spared."""
     return normed is None and mainloop_backward.fast_backward_form(delta, rounded, dtype, per_key=per_key,
                                                                    wide=wide)
 
@@ -508,13 +508,26 @@ def _running(states: mainloop.Launch, target: targets.GpuTarget) -> int:
     return _spread(states.resident, states.programs, target)
 
 
-def _output_hides(launches: tuple[mainloop.Launch, ...], target: targets.GpuTarget) -> bool:
+def _waves(states: mainloop.Launch, target: targets.GpuTarget) -> int:
+    """The waves a states launch `states` runs in on `target`, a part wave counted whole: its programs over
+    those the device's multiprocessors hold of it at once (`Launch.resident`); one where no fact states its
+    multiprocessors. A walk's wave runs its chains' time whatever its fill, so a launch whose programs reach
+    a part wave past two (2.04 of them) runs three waves' time where one a multiprocessor more holds it in
+    two."""
+    if target.multiprocessors is None:
+        return 1
+    return -(-states.programs // (target.multiprocessors * max(states.resident, 1)))
+
+
+def _output_hides(launches: tuple[mainloop.Launch, ...], target: targets.GpuTarget, steps: int) -> bool:
     """Whether the output launch of one product's forward `launches` (`Mosaic._product_launches`) hides any
-    latency on `target`: more than one program a multiprocessor running at once (`_spread`) or a ring more
-    than one deep: one program one deep leaves the widest legal block latency-bound, where a narrower block
-    at two programs, or one program two deep, hides it."""
+    latency on `target`, its program walking `steps` value blocks: more than one program a multiprocessor
+    running at once (`_spread`), or a ring more than one deep that a later step fills while an earlier one
+    runs. One program one deep leaves the widest legal block latency-bound, where a narrower block at two
+    programs, or one program two deep over two steps, hides it; a ring over one step holds that step alone,
+    and an SSD's whole-width output so derived ran slower than its narrower blocks."""
     [output] = [launch for launch in launches if launch.name.split("__")[0].endswith("output")]
-    return _spread(output.resident, output.programs, target) > 1 or output.stages > 1
+    return _spread(output.resident, output.programs, target) > 1 or (output.stages > 1 and steps > 1)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -690,8 +703,8 @@ class Mosaic(base.Template[mainloop.Tiles]):
         _, _, refusals, _ = key
 
         def made() -> frozenset[tuple[str, frozenset[tuple[bool, mainloop.Launch]]]]:
-            # A spent launch's plans are its base tiles' (`_base`), where tiles planning it alike start the
-            # same ladder.
+            # A spent launch's plans are its base tiles' (`_base`), as the derivation asks tiles before any
+            # rung or start: tiles planning it alike start the same ladder.
             return frozenset(
                 (name, plan) for config, kernels in refusals
                 if isinstance(config, mainloop.Tiles)
@@ -706,16 +719,17 @@ class Mosaic(base.Template[mainloop.Tiles]):
                target: targets.GpuTarget) -> frozenset[str]:
         """The kernels of `kernels`, spilled at `config`, whose ladders a compile spent there: each stepping
         no further from `config` alone (`_stepped`: its producer at its foot and one program a
-        multiprocessor), `config` on the walk its base takes (`rungs` from `_base(config)`), and each refused
-        at every rung of it up to `config`. Another launch at its foot stops the walk short of this one's; a
-        config pinned or inherited part way down a ladder (`neighbours`) leaves its base and upper rungs
-        unasked; a rung that held this kernel and refused another is no evidence against it."""
+        multiprocessor), `config` on the walk `_settled` takes to it (`_ladder` from its base, `_base`, its
+        walks' producers started, `_started`), and each refused at every rung of it up to `config`. Another
+        launch at its foot stops the walk short of this one's; a config pinned or inherited part way down a
+        ladder (`neighbours`) leaves its base and upper rungs unasked; a rung that held this kernel and
+        refused another is no evidence against it."""
         terminal = [kernel for kernel in kernels
                     if self._stepped(ba, config, frozenset({kernel}), target) is None]
         if not terminal:
             return frozenset()
-        base = _base(config)
-        walk = [base, *self.rungs(ba, base)]
+        base = self._started(ba, _base(config), target)
+        walk = [base, *self._ladder(ba, base, target)]
         if config not in walk:
             return frozenset()
         refused = [report.refused_at(self, ba, rung, target) for rung in walk[:walk.index(config) + 1]]
@@ -756,10 +770,11 @@ class Mosaic(base.Template[mainloop.Tiles]):
           dividing the padded values: the widest legal (`legal`: every launch's shared memory within a block
           of the device and its registers within a thread's, `registers`), then the widest at which the
           call's fast backward holds where it holds at any narrower (`_backward_holds`: its launches take the
-          states launch's block, an H100's reverse launch 328 registers 64 wide), then the narrowest whose
-          states launch, a program a value block, sequence and value head walking its sequence's chunks in
-          turn, still runs in one wave of the programs the device's multiprocessors hold at once
-          (`states_held`), else that widest one with walk roles (`_walked`): a wave's time is its walk's,
+          states launch's block, an H100's reverse launch past a thread's registers 64 wide), then the
+          narrowest whose states launch, a program a value block, sequence and value head walking its
+          sequence's chunks in turn, still runs in one wave of the programs the device's multiprocessors
+          hold at once (`states_held`), else that widest one with walk roles (`_walked`): a wave's time is
+          its walk's,
           whose steps wait on their loads, about as long a program narrow as wide, so one wave of the most
           programs (as fla's chunk_fwd_h fills a device), and past one wave the fewest programs; the widest
           where the device's multiprocessors are unknown. Narrower in one wave only while the states ring
@@ -853,8 +868,38 @@ class Mosaic(base.Template[mainloop.Tiles]):
         their derivation refuses (`_chunked`). The statement's share first, not the top down, takes the fewest
         certifications (row 6743). Past its ladder's foot, a launch takes a program fewer a
         multiprocessor, its producer at the least and its ladder run again there (`_stepped`). The walk
-        `rungs` takes a compile at a time (`_ladder`), here whole."""
+        `rungs` takes a compile at a time (`_ladder`), here whole. A walk of its own roles on a family whose
+        products accumulate apart from its registers starts its ladder at its statement's share
+        (`_started`)."""
+        tiles = self._started(ba, tiles, target)
         return [tiles, *self._ladder(ba, tiles, target)][-1]
+
+    def _started(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles, target: targets.GpuTarget
+                 ) -> mainloop.Tiles:
+        """`tiles` with the producers of their launches that walk their own roles (`Launch.walks_roles`: the
+        states and reverse walks) and move registers at their consumers' statement's share
+        (`resources.stated_producer`), where the family's products accumulate apart from the walk's registers
+        (`Issuer.product_control`: tcgen05's in tensor memory) and `tiles` state none for them. A walk's
+        producer holds more than setmaxnreg's least there, so its first compile is its last, as a GEMM's
+        gathering producer starts (`gemm.producers.started`): Mamba-2's two-walker states on tcgen05 spilled
+        with its producer at the least and held at its statement's share (row 16015), as a B200's reverse walk
+        did (`resources.stated_producer`). Every other launch starts at the least: a statement short of what
+        the assembler holds spills its consumers at its share where the least holds."""
+        family = bundle(target, _dtype(ba))
+        if family is None or not family.product_control:
+            return tiles
+        launches = (*self.launches(ba, tiles, target, backward=True),
+                    *self.launches(ba, tiles.forward or tiles, target, backward=False))
+        # A launch no multiprocessor holds (`Launch.resident` zero) its tiles' legality refuses.
+        walking = [launch for launch in launches if launch.walks_roles and launch.resident
+                   and tiles.producers.of(launch.name) is None
+                   and resources.moves_registers(launch.registers, (launch.family or family).warpgroups(
+                       launch.consumers), launch.consumers, launch.resident)]
+        caps = _stated_caps(walking, family)
+        if not caps:
+            return tiles
+        return _limited(tiles, producers=tiles.producers.held(caps), residents=tiles.residents,
+                        keys=tiles.keys)
 
     def _ladder(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles, target: targets.GpuTarget
                 ) -> Iterator[mainloop.Tiles]:
@@ -874,7 +919,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
         tiles' and its forward's apart, each a level a launch reads), so a producer's raise leaves every other
         kernel of the launch the module it was, which a rung's certification then reads from the lowering
         cache and Mosaic's compile (`rungs`): a rung re-lowered and recompiled every kernel of the 4B's
-        training launch, 7 and 5 s of each 12."""
+        training launch, most of its time."""
         if not self._typed(config):
             return config
         # The tiles its launch is given (`Tiles.at`), its cap and residents by its name, which the launch
@@ -1168,11 +1213,12 @@ class Mosaic(base.Template[mainloop.Tiles]):
         `_output_hides`; `wide` where given), at the ring of the states launch's steps,
         within the GPU's block (`targets.shared_budget`) over a step's bytes, whose plan hides the most
         latency, its programs a multiprocessor running at once (`_running`) and its depth one choice
-        (`resources.hidden`), past the tiles a compile `refused` (`_chunked`'s); None where no output block is
-        legal beside it."""
+        (`resources.hidden`), of those running in the fewest waves where every ring runs past one (`_waves`),
+        past the tiles a compile `refused` (`_chunked`'s); None where no output block is legal beside it."""
         family = bundle(target, _dtype(ba))
         assert family is not None
         widths = self._blocks(ba, family, training=training) if wide is None else [wide]
+        _, columns, _ = _widths(ba, family, training=training)
 
         # Widest first: the first legal width whose output launch hides latency, else the first legal, each
         # width's launches planned once, for its fit, its output's latency and its rings alike.
@@ -1193,7 +1239,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
                 if not self._product_holds(ba, tiles, target, training=training, launches=launches):
                     continue
                 widest = widest or (tiles, launches)
-                if _output_hides(launches, target):
+                if _output_hides(launches, target, columns // width):
                     shallowest = (tiles, launches)
                     break
             if widest is not None:
@@ -1219,7 +1265,13 @@ class Mosaic(base.Template[mainloop.Tiles]):
             deep, deepened = ring
             return order(_running(_states_launch(deepened), target), deep.stages)
 
-        return max(rings, key=hidden)[0]
+        # Where every ring runs past one wave, the fewest waves first (`_waves`), then the most latency
+        # hidden: there a part wave runs a whole wave's time, so a ring whose depth costs a program a
+        # multiprocessor can cost a wave more. Where a ring runs in one wave, the most latency hidden alone,
+        # as an H100's and a B200's one-wave states launches measured fastest (`resources.hidden`).
+        waves = {ring[0]: _waves(_states_launch(ring[1]), target) for ring in rings}
+        past = min(waves.values()) > 1
+        return max(rings, key=lambda ring: ((-waves[ring[0]] if past else 0), *hidden(ring)))[0]
 
     def neighbours(self, ba: tokamax.BoundArguments, config: mainloop.Tiles) -> list[mainloop.Tiles]:
         """The tiles the opt-in tuner times beside the derived `config` (`variants`; the gate holds at each):

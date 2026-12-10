@@ -463,7 +463,7 @@ class Step(Gated):
     active: jax.Array | None = dataclasses.field(default=None, metadata=ROW)
 
 
-def _pieces(hooks: Hooks, value_heads: int, key_width: int, value_width: int, channels: int):
+def _pieces(value_heads: int, key_width: int, value_width: int, channels: int):
     """The key heads a conv token holds, from its channels: queries and keys `Hk Dk` each, values
     `Hv Dv`."""
     key_heads = (channels - value_heads * value_width) // (2 * key_width)
@@ -540,7 +540,7 @@ def _prologue(hooks: Hooks, given: dict, work):
     history = None
     if hooks.conv is not None:
         token, held = given['token'], given['held']
-        key_heads = _pieces(hooks, value_heads, key_width, value_width, token.shape[-1])
+        key_heads = _pieces(value_heads, key_width, value_width, token.shape[-1])
         window = jnp.concatenate([held.astype(token.dtype), token[:, None]], axis=1).astype(work)
         taps, width = given['taps'].astype(work), window.shape[1]
         # Each tap's inputs a slice of the window and its weights a column of the taps, the conv's one
@@ -804,7 +804,7 @@ def _one_tap(hooks: Hooks, conv: Conv, operands: Step, given: dict, dtype):
     returned as it came."""
     token = given['token']
     value_heads, key_width, value_width = given['state'].shape[1:]
-    key_heads = _pieces(hooks, value_heads, key_width, value_width, token.shape[-1])
+    key_heads = _pieces(value_heads, key_width, value_width, token.shape[-1])
     work = at_least_fp32(token.dtype)
     pre = token.astype(work) * given['taps'][:, 0].astype(work)
     if conv.bias:

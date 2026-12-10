@@ -355,22 +355,9 @@ def tensor_memory_allocated(columns: int) -> int:
 
 def halved_blocks(width: int, unit: int) -> list[int]:
     """The blocks of `width` columns a launch may walk apart, narrowest last: `width` halved while a block
-    divides it and stays whole `unit`s (a forward's value columns, `Tiles.columns`; a tcgen05 backward's dK
-    and dV columns, `widest_columns`)."""
+    divides it and stays whole `unit`s (a forward's value columns, `Tiles.columns`)."""
     return [width >> halved for halved in range(1, width.bit_length())
             if width % (1 << halved) == 0 and (width >> halved) % unit == 0]
-
-
-def widest_columns(width: int, unit: int, scoped: Callable[[int], Sequence["MemoryRef"]],
-                   target) -> int | None:
-    """The widest block of `width` columns a launch walks at once, `width` itself or one of its halvings
-    (`halved_blocks`), whose tensor memory fits `target`'s (`tensor_memory_columns` of `scoped(block)`, the
-    allocations a launch at that block holds at once: a tcgen05 attention backward's dK and dV columns beside
-    its scores and their gradients, row 4839); None where none does, or `target` holds no tensor memory."""
-    if target.tmem_columns is None:
-        return None
-    return next((block for block in (width, *halved_blocks(width, unit))
-                 if tensor_memory_columns(scoped(block)) <= target.tmem_columns), None)
 
 
 def shared_programs(most: int, shared: int, block: int) -> int:

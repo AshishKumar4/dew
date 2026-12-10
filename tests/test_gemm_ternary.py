@@ -20,6 +20,7 @@ from kernel_compile import compile_mosaic_kernels
 from low_precision_support import StageRef, decoded_weight_dot
 from reference_error import assert_as_exact
 
+from dew.algebra import ratios, windows
 from dew.nn import precision
 from dew.nn.kernels import formats, gemm, generation, grouped_matmul
 from dew.nn.kernels.templates.gemm import factored, packed
@@ -216,6 +217,11 @@ def test_a_scalings_tangent_rounds_once_at_the_least_normal(direction, scale):
     got = np.asarray(jax.jit(tangent)(jnp.float32(1), jnp.float32(scale), jnp.float32(direction)))
     want = np.float32(np.float64(direction) * np.float64(scale))
     np.testing.assert_array_equal(got.view(np.uint32), np.asarray(want).view(np.uint32))
+    # Owed past a host float's powers (`factored.OWED_REACH`): zero's value and tangent zero, one's infinite.
+    for raised, product, expected in ((1024, 0.0, 0.0), (1 << 16, 1.0, float("inf"))):
+        value, along = jax.jvp(lambda f, p=product, r=raised: factored.owed_exactly(jnp.float32(p), f, r),
+                               (jnp.float32(1),), (jnp.float32(1),))
+        assert float(value) == float(along) == expected, (raised, product)
 
 
 def test_a_scalings_tangent_keeps_its_derivative_in_the_scale():
@@ -248,10 +254,14 @@ def test_a_scalings_tangent_sums_a_device_local_scale_in_a_checked_map():
 
 
 @pytest.mark.mesh(devices=2)
-def test_a_scalings_tangent_places_a_replicated_products_gradient_on_an_explicit_mesh():
-    """Reverse mode through `factored.scaled_exactly`'s tangent rule on an Explicit two-device mesh, a
-    replicated product and a scale split over the devices (2 and 3): the product's gradient is the scales,
-    placed replicated as the product is (row 13703: its pullback handed back the scale's split)."""
+@pytest.mark.parametrize("scaled", [factored.scaled_exactly, lambda p, s: ratios.ratio([p, s], ratios.Ratio(
+    ((1.0, (("v", 0), ("v", 1))),), (), 0, reduced=False, units=windows.Units(), ieee_products=True))],
+    ids=["a scaling's tangent rule", "a ratio's first derivative"])
+def test_a_scalings_tangent_places_a_replicated_products_gradient_on_an_explicit_mesh(scaled):
+    """Reverse mode through `factored.scaled_exactly`'s tangent rule, or a ratio's plain first derivative
+    (`ratios._split_apart`, `ratios._typed_as`), on an Explicit two-device mesh, a replicated product and a
+    scale split over the devices (2 and 3): the product's gradient is the scales, placed replicated as the
+    product is (row 13703: its pullback handed back the scale's split)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
@@ -259,7 +269,7 @@ def test_a_scalings_tangent_places_a_replicated_products_gradient_on_an_explicit
         product = jax.device_put(jnp.ones((2,), jnp.float32), NamedSharding(mesh, PartitionSpec(None)))
         scale = jax.device_put(jnp.asarray([2.0, 3.0], jnp.float32),
                                NamedSharding(mesh, PartitionSpec("data")))
-        got = jax.jit(jax.grad(lambda p, s: jnp.sum(factored.scaled_exactly(p, s))))(product, scale)
+        got = jax.jit(jax.grad(lambda p, s: jnp.sum(scaled(p, s))))(product, scale)
     assert got.sharding.spec == PartitionSpec(None), got.sharding
     np.testing.assert_array_equal(np.asarray(got), np.asarray([2.0, 3.0], np.float32))
 

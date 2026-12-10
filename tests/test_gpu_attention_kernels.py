@@ -133,9 +133,9 @@ def _kernels(part: int) -> None:
                    stability.frozen_triton_unsplit_is_finite,
                    family), at_run=FINITE_AT_RUN)
           for family in sorted(stability.GPU_ONLY["frozen rows"])),
-        *(Cell(f"decode is finite and as exact as the reference at fp32's edges: {family} {form}",
-               functools.partial(stability.decode_is_as_exact, family, form))
-          for family, form in sorted(stability.GPU_ONLY["decode"])),
+        *(Cell(f"decode is finite and as exact as the reference at fp32's edges: {family}",
+               functools.partial(stability.decode_is_as_exact, family))
+          for family in sorted(stability.GPU_ONLY["decode"])),
         *(Cell(f"the Mosaic mainloop's default is finite at fp32's edges: {family}",
                functools.partial(stability.default_is_finite, family, "mosaic"), "sm90", at_run=FINITE_AT_RUN)
           for family in stability.mosaic_families()),

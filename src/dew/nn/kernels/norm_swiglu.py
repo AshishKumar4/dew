@@ -100,7 +100,7 @@ from ..sharding import (
 from . import generation, tuning
 from .generation import INHERENT, Choice, device_generation
 from .selection import Kernel, Op, Requirement, select
-from .templates import layout, outputs as kernel_outputs
+from .templates import layout, outputs as kernel_outputs, report
 
 IMPLEMENTATIONS = ('auto', 'xla', 'pallas')
 DTYPES = (jnp.dtype(jnp.float32), jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
@@ -1050,7 +1050,35 @@ def _launched(*operands, kernel, name: str, outputs, grid: tuple[int, ...], warp
 
 
 @dataclasses.dataclass(frozen=True)
-class RmsForward(tuning.KernelOp):
+class _Relieved(tuning.KernelOp):
+    """A norm launch whose derivation reads its refusals (`report.refused`: a compile found its kernel
+    spilling): its heuristic, else the first config `_relieving` steps it to that no compile refused, else
+    the last of them again, kept (`keeps`), so no program is relowered for a refusal it cannot take."""
+
+    def remaining(self, ba) -> RowsConfig | ReverseConfig:
+        walk = _relieving(self._get_heuristics_config(ba))
+        target = generation.gpu_target()
+        return next((config for config in walk if not report.refused(self, ba, config, target)), walk[-1])
+
+    def keeps(self, ba, config: Hashable) -> bool:
+        # Its walk derived from its operands' shapes and refusals alone, read after their trace as during it.
+        return self.offered_again(ba, config)
+
+
+def _relieving[C: (RowsConfig, ReverseConfig)](config: C) -> tuple[C, ...]:
+    """`config`, then each config a spill steps it to in turn: its rows at twice its warps up to `WARPS`'
+    most, each thread a smaller share of a row, the weight gradient's sums in the order `config`'s takes; then
+    half its rows a step down to one. Not its variants (`variants`), which only a tuning run times."""
+    found = [config]
+    while found[-1].warps < WARPS[1]:
+        found.append(dataclasses.replace(found[-1], warps=2 * found[-1].warps))
+    while found[-1].rows > 1:
+        found.append(dataclasses.replace(found[-1], rows=found[-1].rows // 2))
+    return tuple(found)
+
+
+@dataclasses.dataclass(frozen=True)
+class RmsForward(_Relieved):
     """The norm's forward launch over `[rows, width]` (`_rms_forward`): the
     normed rows, the stream `x + branch` where a branch joins, and each
     row's mean square with epsilon, whose inverse root the norm multiplies by."""
@@ -1092,7 +1120,7 @@ class RmsForward(tuning.KernelOp):
 
 
 @dataclasses.dataclass(frozen=True)
-class RmsBackward(tuning.KernelOp):
+class RmsBackward(_Relieved):
     """The norm's reverse launch (`_rms_backward`): the input's gradient with
     the stream's own cotangent `ds` added, the gate's, and each program's
     compensated partial sums of the weight's."""

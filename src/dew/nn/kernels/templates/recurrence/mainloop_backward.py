@@ -949,6 +949,7 @@ def _reverse_launched(program, call: Call, tiles: Tiles, batch: int, sequences: 
                          # Two deep where the block holds both, else one: fp32's two parts and 256-wide keys
                          # overflow an H100's block.
                          grid_names=("sequences", "heads", "blocks"), blocks=blocks, stages=(1, 2),
+                         walks_roles=True,
                          steps=steps, model=2 * (1 + call.walks_values + call.delta) * chunk * width
                          * walked_width * steps,
                          held=table_held(_reverse_held(call, bv), call, table, bv),

@@ -433,6 +433,7 @@ HOOKED_STEP_BATCHES = [
     ("sm80", ("single", "split")),
     ("sm90", ("single", "split", "single-head", "single-query")),
     ("sm100", ("single", "split")),
+    ("sm103", ("single", "split")),
     ("sm120", ("single", "split")),
 ]
 """The hooked decode steps' compile batches, grouped per generation so shared compile-only setup and decode
@@ -504,9 +505,10 @@ def _softcap_or_windowed(case: str) -> tuple:
 SOFTCAP_OR_WINDOWED = [
     (name, tuple(case for case in ("softcap-d64-decode", "windowed-d128-decode", "softcap-d256-prefill")
                  if not (case == "softcap-d256-prefill" and name in ("sm90", "sm100"))))
-    for name in ("sm80", "sm90", "sm100", "sm120")]
+    for name in ("sm80", "sm90", "sm100", "sm103", "sm120")]
 """Its compile batches by generation; `sm90` and `sm100` `softcap-d256-prefill` are compiled in
-`test_attention_mosaic_compile.FORWARD_GATE`."""
+`test_attention_mosaic_compile.FORWARD_GATE`, a B300 (`sm103`) taking its own: no receipt routes its calls
+off the template."""
 
 
 def _zero_glue_trace_evidence(traced):
@@ -582,16 +584,25 @@ def _decode_variant_cases(generation_name: str):
 
 
 @COMPILES_ON_CPU
-@pytest.mark.parametrize("generation_name", ["sm80", "sm90", "sm100", "sm120"])
+@pytest.mark.parametrize("generation_name", ["sm80", "sm90", "sm100", "sm103", "sm120"])
 def test_decode_and_inference_variants_compile_spill_free(generation_name):
     """Per-generation compile gate combining inference decide/fallback (row 5274), output-hooked decode
     (row 5385), base-2 softcap/windowed decode (row 4045), and zero-glue unpadded decode (no bf16 query
-    `pad`, no 5D fp32 stats `transpose`) in one shared `compile_mosaic_kernels` call per generation."""
+    `pad`, no 5D fp32 stats `transpose`) in one shared `compile_mosaic_kernels` call per generation, and a
+    long one-row step's split plan (`attention_decode.plan`)."""
     from kernel_compile import compile_mosaic_kernels, mosaic_failures, runs
 
     cases, hooked_specs = _decode_variant_cases(generation_name)
     with generation.assumed(generation_name):
         found = compile_mosaic_kernels(cases, generation_name)
+        rows, row_spans, _ = attention_decode.packed(jnp.zeros((1, 1, 32, 64), jnp.bfloat16),
+                                                     template.spans(1, 4096, 1), 4)
+        cache = jax.ShapeDtypeStruct((1, 4096, 4, 64), jnp.bfloat16)
+        planned = attention_decode.plan(rows, cache, cache, row_spans, template.Hooks(), scale=None,
+                                        target=generation.gpu_target())
+    # A long one-row step's slices reach down to its ring's stages of key tiles, not twice them.
+    halved = math.ceil(4096 / planned.config.block_k) // (2 * min(planned.config.stages, 2))
+    assert generation_name not in ("sm80", "sm120") or planned.slices > halved, (planned, halved)
     assert len(found) == len(cases) and not (failed := mosaic_failures(found)), "\n".join(failed)
     by_name = {record["name"]: record for record in found}
     for step, _, _, merged_mod in hooked_specs:
@@ -631,3 +642,4 @@ def test_decode_skips_query_pad_and_stats_transpose_interpreted():
     assert_as_exact(jax.jit(ours_interp), jax.jit(lambda q, k, v: template.reference(q, k, v, spans)),
                     functools.partial(_normals, (b, 1, h, d), (b, keys, kv, d), jnp.bfloat16),
                     "unpadded short-query decode", seeds=SEEDS)
+

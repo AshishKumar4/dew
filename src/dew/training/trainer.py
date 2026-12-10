@@ -78,7 +78,6 @@ from dew.nn.numerics import Numerics
 from dew.nn.sharding import Link, Schedule, boxed, tracing
 from dew.objectives.base import (
     Aux,
-    Held,
     Initializer,
     Metric,
     Objective,
@@ -87,7 +86,7 @@ from dew.objectives.base import (
     TrainingScalar,
     taken_record,
 )
-from dew.objectives.drawn import OwnedDraws, drawn_once, traced_draw
+from dew.objectives.drawn import Held, OwnedDraws, drawn_once, traced_draw
 from dew.optim import OptimConfig, OptimizerSpec, declaring, layerwise, with_bounds
 from dew.optim_schedules import (
     ScheduleBase,
@@ -1780,7 +1779,7 @@ class Trainer(Generic[Loss, Effects]):
                     # a compile refuses it, before the state it would check is traced from that batch.
                     agreed_same("training batch layout", lambda: batch_layout(split_fields(placed_first)[0]))
                     with run.startup.phase("check", "checking the state fits"):
-                        # A plan made over it validated the state (M-UB-4: checking again cost 1.2 s).
+                        # A plan made over it validated the state, which it does not check again.
                         if (held := self._compiler.unplaced_validation(planned_over(
                                 handed(placed_first, self._shape.examples), self._shape))) is not None:
                             self.validation = held

@@ -125,30 +125,28 @@ def test_a_scoreboards_products_run_the_template_where_at_parity_and_its_kind_el
 
 
 def test_a_gh200s_dense_products_run_the_route_that_won_them_at_todays_cublas():
-    """Each GH200 dense product re-timed at today's cuBLAS (`grouped_cells.GH200_DENSE`) is its receipt's
-    own cell, its matrix over its rows, and runs the route its receipts hold: XLA's dot where the template ran
-    behind past parity, the template where it was at parity or faster (`GH200_TEMPLATE_WON`,
-    `generation.PARITY`). At rows no receipt timed, its forwards, input gradients (since row 15799) and kernel
-    gradients are XLA's (`GH200_KINDS`); a cell no re-timing replaced keeps its route (a 2560 -> 1024 input
-    gradient timed apart at other rows, the template's), flagged by `stale` rather than dropped."""
+    """Each GH200 dense product re-timed at today's cuBLAS (`grouped_cells.GH200_DENSE`) is its receipt's own
+    cell, its matrix over its rows, and runs the route its receipts hold: XLA's dot where the template ran
+    behind past parity, the template where it was at parity or faster (its ratio within `generation.PARITY`),
+    the ratio it states its own (`grouped_cells.timed_ratio`). At rows no receipt timed, its forwards, input
+    gradients (since row 15799) and kernel gradients are XLA's (`GH200_KINDS`); a cell no re-timing replaced
+    keeps its route (a 2560 -> 1024 input gradient timed apart at other rows, the template's), flagged by
+    `stale` rather than dropped."""
     for made, matrices in grouped_cells.GH200_DENSE.items():
         for matrix, timed in matrices.items():
-            for rows in timed:
+            for rows, ratio in timed.items():
                 case = _dense_case("sm90", made, matrix, rows)
-                won = (made, matrix, rows) in grouped_cells.GH200_TEMPLATE_WON
                 assert (case.kind.matrix, case.kind.span) == (matrix, (rows, rows)), (made, matrix, rows)
+                won = ratio <= generation.PARITY
                 assert _route(case) == ("mosaic" if won else "xla"), (made, matrix, rows)
+                stated = grouped_cells.timed_ratio("sm90", made, matrix, rows, dtype="bfloat16",
+                                                   stored=grouped_cells.STORED[made])
+                assert stated == (rows, ratio), (made, matrix, rows)
             untimed = _dense_case("sm90", made, matrix, 6144)
             kind = "xla" if made in grouped_cells.GH200_KINDS else "mosaic"
             assert untimed.kind.matrix is None and _route(untimed) == kind, (made, matrix)
     kept = _dense_case("sm90", grouped_cells.Made.INPUT_GRADIENT, (2560, 1024), 24576)
     assert kept.kind.span == (24576, 24576) and _route(kept) == "mosaic"
-    # Qwen3.5-4B's up and qkv input gradients at 12,288 rows, at parity at their 256 x 160 tile (row 15790).
-    for matrix in ((2560, 9216), (2560, 8192)):
-        case = _dense_case("sm90", grouped_cells.Made.INPUT_GRADIENT, matrix, 12288)
-        assert _route(case) == "mosaic", matrix
-    untimed = _dense_case("sm90", grouped_cells.Made.INPUT_GRADIENT, (2560, 9216), 6144)
-    assert untimed.kind.matrix is None and _route(untimed) == "xla"
 
 
 def test_a_gh200s_normed_projections_run_the_norm_apart_at_todays_cublas():
@@ -210,16 +208,6 @@ def test_a_fused_products_prologue_states_a_norms_apply_only_where_its_producer_
     forms = {each.form for each in given if isinstance(each, StatedPrologue)}
     applies = {each.form for each in grouped_cells.NORM_APPLIES}
     assert forms and all((form in applies) == normed for form in forms), forms
-
-
-def test_a_gh200s_template_cells_an_older_cublas_won_follow_their_retimed_receipts():
-    """The GH200 cells receipts at an older cuBLAS gave the template at their rows (a 2560 -> 9216 forward,
-    a 9216 -> 2560 input and kernel gradient) run XLA's dot where today's cuBLAS beat the template there
-    (`GH200_DENSE`)."""
-    for made, matrix in ((grouped_cells.Made.FORWARD, (2560, 9216)),
-                         (grouped_cells.Made.INPUT_GRADIENT, (9216, 2560)),
-                         (grouped_cells.Made.KERNEL_GRADIENT, (9216, 2560))):
-        assert _route(_dense_case("sm90", made, matrix, 24576)) == "xla", (made, matrix)
 
 
 def test_a_cell_timed_against_another_build_than_the_running_one_is_flagged():
@@ -323,12 +311,10 @@ def test_an_epilogued_product_runs_its_receipts_winner_or_else_its_bare_products
         case = _dense_case("sm90", forward, matrix, rows, epilogue=epilogue)
         winner = "mosaic" if ratio <= 1 else "xla"
         assert (case.kind.epilogued, _route(case)) == (True, winner), (rows, matrix)
-    # The 4B's MLP up with GELU's tanh form before its convert (row 15741): the template's at each count
-    # timed, its bare product XLA's.
+    # The 4B's MLP up with GELU's tanh form before its convert (row 15741): the template's where timed.
     for rows, epilogue, matrix in grouped_cells.EPILOGUED_FORMS_GH200:
         case = _dense_case("sm90", forward, matrix, rows, epilogue=epilogue)
         assert (case.kind.epilogued, _route(case)) == (True, "mosaic"), (rows, matrix)
-        assert _route(_dense_case("sm90", forward, matrix, rows)) == "xla", (rows, matrix)
     for generation_name, matrix, rows, route in (("sm90", (2560, 1024), 24576, "mosaic"),
                                                 ("sm90", (4096, 2560), 12288, "xla"),
                                                 ("sm100", (2560, 64), 24576, "xla")):
@@ -368,7 +354,7 @@ def test_a_fused_ups_entrywise_epilogue_runs_the_template_where_its_receipt_time
     its product (`fused_gemm.fused`): where the epilogue the fused call states is one a receipt declared
     (`grouped_cells.GELU_TANH`, `RELU_SQUARED`, `LOGISTIC`, row 15741), whether the caller wrote it or Dew's
     activations compute it, the launch its dispatcher weighs is the template's; any other, another exponent
-    or a function that ran behind, runs its bare product's route, XLA's."""
+    or a function that ran behind, runs its bare product's route."""
     from dew.nn.kernels import fused_gemm
     from dew.nn.kernels.templates.gemm.hooks import StatedEpilogue, given_hook
 
@@ -388,7 +374,8 @@ def test_a_fused_ups_entrywise_epilogue_runs_the_template_where_its_receipt_time
     routes = {launch for call, launch in weighed
               if any(isinstance(given_hook(bound.arguments["hooks"].epilogue), StatedEpilogue)
                      for _, bound in call.bound.values())}
-    assert routes == ({grouped_matmul.MosaicGmm.name} if fused else {"xla"}), (routes, stated)
+    bare = _route(_dense_case("sm90", grouped_cells.Made.FORWARD, (width_in, width_out), rows))
+    assert routes == ({grouped_matmul.MosaicGmm.name} if fused else {bare}), (routes, stated)
 
 
 def test_a_receipts_hook_states_its_own_form_whatever_scope_first_asks():

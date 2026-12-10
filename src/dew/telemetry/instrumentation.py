@@ -106,74 +106,6 @@ def _first_dims(shape) -> tuple[int, ...]:
     return tuple(shape.dimensions)
 
 
-def _groups(proto) -> tuple[tuple[int, ...], ...]:
-    """A collective's device groups, each the positions in the module's device assignment that take part
-    together, as XLA's schema states them: listed (`collective_device_list`, or the older
-    `replica_groups`), as an iota (`iota_collective_device_list`: the positions laid out, transposed and
-    cut into groups), over a mesh's named axes (`mesh_axes_replica_group_list`), or a
-    collective-permute's `source_target_pairs`, a pair a group. Empty where every device takes part
-    together."""
-    if proto.source_target_pairs:
-        return tuple((pair.source, pair.target) for pair in proto.source_target_pairs)
-    form = proto.WhichOneof('replica_group_list')
-    if form == 'iota_collective_device_list':
-        iota = proto.iota_collective_device_list
-        count = iota.num_replica_groups * iota.num_devices_per_group
-        positions = np.arange(count).reshape(list(iota.iota_reshape_dims) or [count])
-        if iota.iota_transpose_perm:
-            positions = positions.transpose(list(iota.iota_transpose_perm))
-        return tuple(map(tuple, positions.reshape(iota.num_replica_groups,
-                                                  iota.num_devices_per_group).tolist()))
-    if form == 'mesh_axes_replica_group_list':
-        return _mesh_groups(proto.mesh_axes_replica_group_list)
-    listed = (proto.collective_device_list.replica_groups if form == 'collective_device_list'
-              else proto.replica_groups)
-    return tuple(tuple(group.replica_ids) for group in listed)
-
-
-def _mesh_groups(groups) -> tuple[tuple[int, ...], ...]:
-    """The device groups of a collective over a mesh's axes (`xla.MeshAxesReplicaGroupListProto`): the
-    mesh's positions (its device ids, its iota or its order), each axis cut where a sub-axis it takes
-    part over splits it (a sub-axis `(m)k` of an axis of size `n` the middle of its factors `m`, `k`,
-    `n/(mk)`), and the positions that differ over the axes it takes part over alone grouped together."""
-    mesh = groups.mesh
-    sizes = [axis.size for axis in mesh.axes]
-    count = math.prod(sizes)
-    if mesh.device_ids:
-        positions = np.asarray(mesh.device_ids)
-    elif mesh.HasField('iota_transform'):
-        transform = mesh.iota_transform
-        positions = np.arange(count).reshape(list(transform.reshape_dims))
-        positions = positions.transpose(list(transform.transpose_perm)).ravel()
-    else:
-        positions = np.arange(count)
-    factors: list[int] = []
-    taken: list[bool] = []
-    for index, size in enumerate(sizes):
-        refs = [ref for ref in groups.axes if ref.mesh_axis_index == index]
-        cuts = sorted((ref.sub_axis_info.pre_size, ref.sub_axis_info.size) for ref in refs
-                      if ref.HasField('sub_axis_info'))
-        if not cuts:
-            factors.append(size)
-            taken.append(bool(refs))
-            continue
-        reached = 1
-        for before, cut in cuts:
-            if before > reached:
-                factors.append(before // reached)
-                taken.append(False)
-            factors.append(cut)
-            taken.append(True)
-            reached = before * cut
-        if size > reached:
-            factors.append(size // reached)
-            taken.append(False)
-    moved = [index for index, take in enumerate(taken) if take]
-    kept = [index for index, take in enumerate(taken) if not take]
-    laid = positions.reshape(factors).transpose(kept + moved)
-    return tuple(map(tuple, laid.reshape(-1, math.prod(factors[index] for index in moved)).tolist()))
-
-
 class Attention(Protocol):
     """What a fused attention's call states of its operands, as a FlashAttention wheel's targets state it
     (`dew_flash_attn.TARGETS`): where its query sits among them (a backward's first is the output's
@@ -353,7 +285,7 @@ class _Instruction:
     """A collective's or a custom call's result, each array's dimensions, as `buffers` sizes them; empty
     for any other op."""
     groups: tuple[tuple[int, ...], ...] = ()
-    """A collective's device groups (`_groups`); empty for any other op."""
+    """A collective's device groups (`hlo.collective_groups`); empty for any other op."""
     arrays: tuple[str, ...] = ()
     """A collective's or a custom call's result, each array's element type, as `shapes` holds its
     dimensions: a cuBLAS call's `s8` workspace beside its product; empty for any other op."""
@@ -424,6 +356,7 @@ def _read(source: str | Iterable[str] | bytes | jax.stages.Compiled, *, describe
     entry = None
     if module is None:
         return computations, entry
+    moving: set[tuple[str, str]] = set()
     for read in hlo.instructions(module):
         proto = read.proto
         computation = computations.setdefault(read.computation, _Computation())
@@ -459,13 +392,18 @@ def _read(source: str | Iterable[str] | bytes | jax.stages.Compiled, *, describe
              or 'rematted_computation' in metadata.op_name), traced,
             tuple(size for _, _, size in arrays) if sized else (),
             tuple(each for _, each, _ in arrays) if sized else (),
-            _groups(proto) if moved else (), tuple(each for each, _, _ in arrays) if sized else ())
+            (), tuple(each for each, _, _ in arrays) if sized else ())
+        if moved:
+            moving.add((read.computation, read.name))
         if read.root:
             computation.root = read.name
         if read.opcode == 'constant' and not dims:
             value = _integer(proto.literal, element)
             if value is not None:
                 computation.constants[read.name] = value
+    for (name, instruction), groups in hlo.collective_groups(module, moving).items():
+        held = computations[name].instructions
+        held[instruction] = replace(held[instruction], groups=groups)
     return computations, entry
 
 

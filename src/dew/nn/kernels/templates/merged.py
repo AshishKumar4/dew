@@ -623,7 +623,7 @@ def launch_work(units: algebra.Forward | windows.Units, padded: jax.ShapeDtypeSt
                           massless=massless)[1]
 
 
-MOSAIC_SLOWER = frozenset({"sm80", "sm90"})
+MOSAIC_SLOWER = frozenset({"sm80", "sm90", "sm120"})
 """The generations whose Mosaic GPU merge measured slower than its Pallas Triton launch, which serves them
 by default (kernel-templates.md §7), hooked or unhooked, unless `generation.chosen(merge=...)` overrides
 (`_uses_mosaic`)."""

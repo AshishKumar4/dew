@@ -18,6 +18,7 @@ from jax.sharding import Mesh
 from reference_error import assert_as_exact, with_gradients
 from tuned import each_config
 
+from dew.nn import programs
 from dew.nn.kernels import fused_gemm, gemm, generation, grouped_launch, grouped_matmul, tuning
 from dew.nn.kernels.templates import cost, mosaic_sm90, product, resources, tail
 from dew.nn.kernels.templates.gemm import mosaic_tgmm, pricing, tiling
@@ -367,9 +368,8 @@ def test_a_decode_steps_dense_product_runs_swapped_and_holds_check_1(generation_
 @pytest.mark.parametrize("transpose_rhs", [False, True])
 def test_a_swapped_dense_product_lowers_for_cuda(generation_name, transpose_rhs):
     """A one-row dense product's tile (an M=1 decode dot over a 2048 x 2048 matrix, row 483) lowers for CUDA
-    on the CPU on each family, the matrix stored either way: the derived tile, the swapped tile with its
-    depth split in two wherever the family takes one, and the plain tile, whose dependent launch on a
-    Hopper prefetches its matrix's first stages before its wait (`mosaic_gpu._prefetched`, row 3601)."""
+    on the CPU on each family, the matrix stored either way: derived, swapped and split (row 4491), and plain,
+    whose Hopper launch prefetches its matrix before its wait (row 3601), freeing the next as loads issue."""
     rows, depth, width = 1, 2048, 2048
     launch = grouped_matmul.MosaicGmm()
     matrix = (1, width, depth) if transpose_rhs else (1, depth, width)
@@ -380,14 +380,14 @@ def test_a_swapped_dense_product_lowers_for_cuda(generation_name, transpose_rhs)
     with generation.assumed(generation_name), jax.sharding.use_abstract_mesh(mesh):
         bound, target = launch.bind(*args, **options), generation.gpu_target()
         tile = launch.derived(bound, target)
-        assert tile is not None
-        # The derived tile, and the swapped one split in two where the family takes it, whichever the
-        # derivation picks (row 4491).
         pinned = dataclasses.replace(tile, swapped=True, splits=2)
         plain = dataclasses.replace(tile, swapped=False, splits=1)
         for config in {tile, *(each for each in (pinned, plain) if launch.legal(bound, each, target))}:
-            jax.jit(functools.partial(launch.replace(config=config), **options)).trace(*args).lower(
-                lowering_platforms=("cuda",))
+            traced = jax.jit(functools.partial(launch.replace(config=config), **options)).trace(*args)
+            traced.lower(lowering_platforms=("cuda",))
+            walked = [each.primitive for each in programs.equations(traced.jaxpr.jaxpr)]
+            kernels = sum(each in programs.NATIVE_KERNELS for each in walked) * (generation_name == "sm90")
+            assert [each.name for each in walked].count("griddepcontrol_launch_dependents") == 2 * kernels
 
 
 def test_a_named_kernels_derivative_pulled_after_its_block_holds_check_1():

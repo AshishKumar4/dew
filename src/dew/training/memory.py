@@ -255,11 +255,10 @@ def refused_for_memory(code: str, message: str) -> bool:
     RESOURCE_EXHAUSTED but a message too large to serialize (`UNSERIALIZED`), or on a GPU its GEMM autotuner
     finding no config it could profile (NOT_FOUND) where each of the failures it lists (`AUTOTUNED_FAILURES`)
     is a config's execution out of device memory. One that failed to compile, failed its redzone check or gave
-    wrong results, or a backend excluded beside them, is no memory refusal, and the error is raised. An A100
-    with 0.30 of its memory to a decoder's step refused it so at the whole head's f32[65536,32000] GEMM, each
-    of its eight configs 7.83 GiB short (node receipt TL-a100-offload-1338-d): the step at a rung that holds
-    less compiles. What a compile's audits raise once XLA has compiled the program (`report.compiled`'s) is
-    theirs, never a refusal (row 16010)."""
+    wrong results, or a backend excluded beside them, is no memory refusal, and the error is raised. A GPU
+    left a fraction of its memory for a decoder's step refuses it so at the whole head's GEMM, every config
+    short of room: the step at a rung that holds less compiles. What a compile's audits raise once XLA has
+    compiled the program (`report.compiled`'s) is theirs, never a refusal (row 16010)."""
     if code == 'RESOURCE_EXHAUSTED':
         return UNSERIALIZED not in message
     failures = AUTOTUNED_FAILURES.search(message)
@@ -467,8 +466,8 @@ def _admitted(devices: Sequence, memory: Sequence[Mapping[str, int]], beside: in
     a step's copies and window where no search built them, `Building.fits`), so the temporaries need
     one free block that large once those are placed wherever they may land (`placeable_beside`); with the
     temporaries they need the free bytes in all (`available`). A search that builds what its step builds
-    before it runs reads where those landed (M-MC-24c: an H100's 7.27 GB of copies took the one 21.64 GB
-    block its 20.76 GB of temporaries were admitted to by a reading made before them). Where the state is
+    before it runs reads where those landed (copies built after a reading took the one block the
+    temporaries were admitted to by it). Where the state is
     not `placed` yet, placing it reshapes the blocks, so the free bytes in all judge the temporaries too."""
     if not stated(memory):
         return None
@@ -1192,6 +1191,35 @@ def forward_made(op_name: str) -> bool:
 def backward_made(op_name: str) -> bool:
     """Whether the op `op_name` names was made by a step's backward: its first scope a `transpose(`."""
     return _first_scope(op_name).startswith("transpose(")
+
+
+def extent(shape: Sequence[int]) -> tuple[int, ...]:
+    """`shape`'s sizes past its unit axes, by size: a parameter's and its buffers' however laid out."""
+    return tuple(sorted(size for size in shape if size != 1))
+
+
+def gathered_rise(profile: LiveProfile, span: tuple[int, int], copied: int, summed: int,
+                  gathered: frozenset[tuple[int, ...]] = frozenset()) -> int:
+    """What a sharded compile's peak (`profile`, XLA's buffer assignment) rises by where its looped block of
+    layers `span` is read gathered once: its copy (`copied`) held from the block's first forward buffer to
+    its last backward one and its partial sum (`summed`) over its backward, at the most held anywhere (a peak
+    may move into the loop). Where `gathered` names parameters' extents (`extent`), the block's buffers of
+    one (each pass's gathered weights and unreduced gradient, which the copy and sum alias) are dropped: a
+    bound below, for an ask its own compile measures. Whole where no buffer states the block, the partial
+    sum whole where none of its backward does."""
+    layers = {f"layers_{index}" for index in range(*span)}
+    block = [buffer for buffer in profile.held if layers & set(buffer.op_name.split("/"))]
+    forward = [buffer.start for buffer in block if forward_made(buffer.op_name)]
+    if not forward:
+        return copied + summed
+    end = max(buffer.end for buffer in block)
+    backward = [buffer.start for buffer in block if backward_made(buffer.op_name)]
+    spans = [(copied, min(forward))] + [(summed, min(backward))] * bool(backward)
+    added = [Held(held, "", (), scaled=False, residual=False, trace=0, start=first, end=end, buffer=~index,
+                  storage=~index) for index, (held, first) in enumerate(spans)]
+    apart = {id(buffer) for buffer in block if extent(buffer.shape) in gathered}
+    rise = max(profile.peak(lambda buffer: id(buffer) not in apart, added=added) - profile.most, 0)
+    return rise + (0 if backward else summed)
 
 
 def fits_everywhere(read: Callable[[], int | None]) -> tuple[bool, int | None]:

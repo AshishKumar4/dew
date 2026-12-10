@@ -240,8 +240,8 @@ def test_ttts_prefix_keeps_cancelling_large_and_small_steps_finite():
 
 
 def test_a_prefixs_pullback_keeps_a_small_cotangent_between_cancelling_large_ones():
-    """`recurrence_inner._prefix_added`'s reverse prefix (its stated transpose, `_prefix_added_rev`, row
-    14200) of the cotangents `[2^126, 2^-30, -2^126]`: the first step's `2^-30` exactly, and the entering
+    """`recurrence_inner._prefix_added`'s reverse prefix (the linear map's adjoint, row 14200) of the
+    cotangents `[2^126, 2^-30, -2^126]`: the first step's `2^-30` exactly, and the entering
     value's, where a reverse running sum in fp32 cancels the large pair after absorbing the small one, 0: the
     witness its rule stands on, which its plain formula's derivative fails."""
     steps = jnp.zeros((3,), jnp.float32)

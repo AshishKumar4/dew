@@ -19,10 +19,11 @@ from dew.data.compile import compile
 from dew.data.dataset import Checkpointable, DataPartition
 from dew.data.sources import TokenFiles
 from dew.nn.backbones.decoder_stack import Loop
+from dew.nn.backbones.looping import refined_point as point
 from dew.nn.pass_rules import ResidualReads, TimeReads
 from dew.objectives.base import Aux, Ratio, Step, Weighted
 from dew.objectives.lm.objective import LMObjective
-from dew.objectives.refinement import Ends, RefinementLoss, document_terms, point, refinement_terms
+from dew.objectives.refinement import Ends, RefinementLoss, document_terms, refinement_terms
 
 LOOP = Loop(2, step_norm=False, rule=ResidualReads(1, TimeReads(3)))
 """A walk by time of two passes: its first pass's offsets X and its last estimate's Y."""
@@ -221,14 +222,50 @@ def test_two_microbatches_of_unequal_mass_pool_to_the_whole_update():
     np.testing.assert_array_equal(swapped.total, reported(part(refined, [2, 3])[1]).total)
 
 
+@pytest.mark.mesh(devices=2)
 def test_the_term_costs_one_query_of_the_field():
     """A refinement term's training work is one query of the loop's field, its forward and both backward
-    products (`refined_flops` thrice), beside the objective's own: no rollout is replayed."""
+    products (`refined_flops` thrice), beside the objective's own: no rollout is replayed. A loop that reads
+    its block gathered once (`Loop.gathered`) answers the query in its own forward, under the copy its passes
+    read (`loop_refining`): its step moves the decoder's matrices in no more collectives than without the
+    term, where a second call of the model asking it gathered and reduced each of them again."""
     rows = ids(2, 13, seed=7)
     batch = {TEXT_KEY: np.asarray(rows)}
     refined, plain = lm(RefinementLoss(1.0)), lm()
     query = 3 * plain.model.refined_flops(plain.real_lengths(batch))
     assert refined.training_flops(None, batch) == plain.training_flops(None, batch) + query
+
+    from flax import linen as nn
+
+    from dew.batch import unboxed
+    from dew.distributed.placement import Layout
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.sharding import placing
+    from dew.telemetry.instrumentation import hlo_instructions
+    from dew.training import MeshSpec
+
+    mesh, layout = MeshSpec(fsdp=2).build(jax.devices()[:2]), Layout(min_shard=1)
+    at = step(2)
+
+    def moved(refinement: RefinementLoss | None) -> int:
+        looped = decoder(Loop(2, step_norm=False, rule=ResidualReads(1, TimeReads(3)), gathered=True))
+        objective = LMObjective(looped, 12, pad_id=0, refinement=refinement, token_accuracy=False)
+        variables = unboxed(objective.init(jax.random.key(0)))
+        with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), placing(layout):
+            def placed(path, leaf):
+                keys = (jax.tree_util.DictKey("params"), *path)
+                return jax.device_put(leaf, layout.leaf_spec(mesh, keys, leaf))
+            params = jax.tree_util.tree_map_with_path(placed, variables["params"])
+
+            def loss(params):
+                return objective.reduce_loss(objective.loss({**variables, "params": params}, batch, at)[0])[0]
+            compiled = jax.jit(jax.grad(loss)).lower(params).compile()
+        matrices = {tuple(leaf.shape) for leaf in jax.tree.leaves(variables["params"]) if leaf.ndim >= 2}
+        return sum(1 for instruction in hlo_instructions(compiled).values()
+                   if {"all-gather", "reduce-scatter", "all-reduce"} & {instruction.op, *instruction.fused}
+                   and matrices & {tuple(shape) for shape in instruction.shapes})
+
+    assert moved(RefinementLoss(0.5)) == moved(None)
 
 
 def test_a_packed_batch_that_names_no_documents_is_refused():

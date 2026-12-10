@@ -11,6 +11,7 @@ import jax.numpy as jnp
 import numpy as np
 from flax import struct
 from jax import lax
+from jax.typing import ArrayLike
 from typing_extensions import TypeVar
 
 from dew.diffusion.process import Process
@@ -95,6 +96,16 @@ class RowSolver(Solver[StateT], Protocol[StateT]):
         ...
 
 
+def holds(test: Callable[..., ArrayLike], *arrays: jax.Array | np.ndarray) -> bool:
+    """Whether `test(xp, *arrays)` holds, `xp` the array module it reads them in: NumPy on the host where
+    this process holds each whole (compared with jax.numpy, each comparison compiled a program of its own);
+    jax.numpy where one is laid across processes, its truth reduced on the devices, which every process
+    holding a part computes in step, and no process enters any agreement for a grid it holds alone."""
+    if any(isinstance(array, jax.Array) and not array.is_fully_addressable for array in arrays):
+        return bool(test(jnp, *arrays))
+    return bool(test(np, *(np.asarray(array) for array in arrays)))
+
+
 def _check_endpoint_domain(process: Process, times: jax.Array, *,
                            source: bool = False, target: bool = False, reason: str) -> None:
     """Reject undefined endpoint integrals while the sampling grid is concrete.
@@ -106,10 +117,10 @@ def _check_endpoint_domain(process: Process, times: jax.Array, *,
         return
     with on_host():
         alpha, sigma = process.sampler_schedule.rates(times)
-        if source and bool(jnp.any(alpha[:-1] == 0)):
-            raise ValueError("alpha=0 source has no finite update: " + reason)
-        if target and bool(jnp.any(sigma[1:] == 0)):
-            raise ValueError("sigma=0 target has no finite update: " + reason)
+    if source and holds(lambda xp, alpha: (alpha[:-1] == 0).any(), alpha):
+        raise ValueError("alpha=0 source has no finite update: " + reason)
+    if target and holds(lambda xp, sigma: (sigma[1:] == 0).any(), sigma):
+        raise ValueError("sigma=0 target has no finite update: " + reason)
 
 
 def _grid_levels(process: Process, times: jax.Array) -> tuple[np.ndarray, np.ndarray]:

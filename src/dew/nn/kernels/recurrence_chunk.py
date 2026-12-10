@@ -998,7 +998,7 @@ def _chunked(named: dict, starts, chunk_size: int, work) -> dict:
     return operands
 
 
-def xla_mainloop(config: Tiles, query, key, value, g, beta, state=None, starts=None, firsts=None, *,
+def xla_mainloop(config: Tiles, query, key, value, g, beta, state=None, starts=None, *,
                  scale: float, delta: bool, dtype=None, bound: float | None = None,
                  forked: Forked | None = None, reads: Reads = 'after', own=None, group: int = 1,
                  correction=None, erase_left=None, across=None, values_read: bool = False, coupled=None,
@@ -1459,11 +1459,11 @@ def _portable(hooks: recurrence.Hooks, tiles: Tiles, query, key, value, g, beta,
             entry_key = jnp.repeat(entry_key.astype(work), value.shape[2] // entry_key.shape[3], axis=3)
             forked = dataclasses.replace(forked, entry=(entry_value, entry_key, weight))
         out, final = xla_mainloop(tiles, query, value, key, g, beta,
-                                  None if state is None else jnp.swapaxes(state, -1, -2), starts, firsts,
+                                  None if state is None else jnp.swapaxes(state, -1, -2), starts,
                                   scale=scale, delta=True, dtype=dtype, forked=forked, values_read=True,
                                   readout_stride=readout_stride)
         return out, jnp.swapaxes(final, -1, -2)
-    return xla_mainloop(tiles, query, key, value, g, beta, state, starts, firsts, scale=scale,
+    return xla_mainloop(tiles, query, key, value, g, beta, state, starts, scale=scale,
                         delta=hooks.delta, dtype=dtype, bound=hooks.inverse_bound, forked=forked,
                         reads=hooks.reads, own=own, group=group, correction=correction, erase_left=erase_left,
                         across=across, readout_stride=readout_stride)
@@ -2045,8 +2045,8 @@ def _rated_scan(hooks: recurrence.Hooks, query, key, value, g, beta, given: dict
             return out, jnp.swapaxes(final[..., :head_dim, :state_size], -1, -2)
         # The values widened once for the mainloop and the skip, their gradients summed before they round.
         wide = value.astype(work)
-        out, final = xla_mainloop(Tiles(chunk_size), query, key, wide, g, beta, state, starts, firsts,
-                                  scale=1.0, delta=False, dtype=work, forked=forked)
+        out, final = xla_mainloop(Tiles(chunk_size), query, key, wide, g, beta, state, starts, scale=1.0,
+                                  delta=False, dtype=work, forked=forked)
         return recurrence.skipped(hooks, out, wide, {'skip': skip}, work), final
 
     # The rate and the skip's `D` (operands 5 and 6) the call's parameters; a norm as `_on_kernels` takes it.

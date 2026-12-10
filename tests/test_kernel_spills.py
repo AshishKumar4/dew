@@ -1182,6 +1182,27 @@ def test_two_kernels_of_one_launch_are_two_names_each_certified_on_its_own():
     [certified] = [each for each in report.certifications() if each.op == type(op).__name__]
     assert len(set(names)) == len(names) == len(certified.kernels) == 2, (names, certified.kernels)
     assert set(alone) == set(names), alone
+    # Launches whose kernels pad to one tile take one held trace (`report.renamed` once), its calls their own;
+    # on a B200 apart.
+    def two(x, narrow, wide):
+        sizes = jnp.full((1,), ROWS, jnp.int32)
+        return [grouped_matmul.MosaicGmm()(x, matrix, sizes, out_dtype="bfloat16", trans_rhs=False,
+                                           hooks=Hooks(), interpret=False) for matrix in (narrow, wide)]
+
+    calls = {}
+    for target in ("sm90", "sm100"):
+        mesh = jax.sharding.Mesh(np.array(compile_only_gpus(target)), ("data",))
+        placed = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+        operands = [jax.ShapeDtypeStruct(shape, jnp.bfloat16, sharding=placed)
+                    for shape in ((ROWS, 32), (1, 32, 16), (1, 32, 32))]
+        abstract = generation.gpu_mesh(mesh, target)
+        with generation.assumed(target), jax.sharding.use_abstract_mesh(abstract), report.naming() as rebound:
+            lowered_two = jax.jit(two).trace(*operands).lower()
+        assert len(rebound) == 1, (target, rebound)
+        calls[target] = [call for call in kernel_calls(lowered_two, unrun=True) if call.kind == "mosaic_gpu"]
+        named = {(call.name, call.launch) for call in calls[target]}
+        assert len(named) == 1 < len({report.called(call).identity for call in calls[target]}), calls
+    assert {call.launch for call in calls["sm90"]}.isdisjoint(call.launch for call in calls["sm100"]), calls
 
 
 @CERTIFIES_AT_RUN
