@@ -1260,9 +1260,9 @@ def _classed(tile: _Tile, admitted: tuple[rules.Rules, ...], classes: collection
     them: never by the canonical sizes alone, whose trace may read what a shape does not), through
     `_cache.holding`, with the facts its canonical trace read checked where it is taken; a size of a known
     class traces nothing more, an unknown one derives its class (`_class_record`). A size other than the
-    canonical ones is held by the oracle to a derivation afresh there (`_checked`). None where the class has no canonical sizes or
-    record; where a set the source does not register is admitted (a set registered at run time states no
-    class's contract, `rules.sourced`)."""
+    canonical ones is held by the oracle to a derivation afresh there (`_checked`). None where the class has
+    no canonical sizes or record; where a set the source does not register is admitted (a set registered at
+    run time states no class's contract, `rules.sourced`)."""
     if not rules.sourced(admitted):
         return None
     parts = (tile.context, tuple(sets.name for sets in admitted))

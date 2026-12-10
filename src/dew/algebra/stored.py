@@ -57,7 +57,7 @@ import os
 import re
 import sys
 import textwrap
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Mapping, Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
 import jax
@@ -230,7 +230,7 @@ def _inventory(region: terms.Region) -> list | None:
     return None if written is None else written[0]
 
 
-def _indexed_inventory(region: terms.Region) -> tuple[list, Mapping[object, int]] | None:
+def _indexed_inventory(region: terms.Region) -> tuple[list, Mapping[Hashable, int]] | None:
     """`_inventory`'s, beside each written term's index in its table by the term's key (`terms.key`): where a
     reader names a term (`dew.algebra.derive._shape_of`'s facts of terms), by its index, never its text."""
     writer = _Writer()
@@ -468,7 +468,7 @@ class _Writer:
 
     def __init__(self):
         self.table: list[list] = []
-        self.at: dict[object, int] = {}
+        self.at: dict[Hashable, int] = {}
 
     def term(self, term: Term) -> int:
         """`term`'s index in the table, it and each of its terms written where they are not yet."""
