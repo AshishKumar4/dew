@@ -175,7 +175,8 @@ def opened_launches(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | No
 def _opened_where_fused(jaxpr: jcore.Jaxpr, base: tuple[Hashable, Hashable]) -> jcore.Jaxpr:
     """`jaxpr` with each launch of XLA's arithmetic its meaning states (`_launched_arithmetic`: a norm's
     portable path, bound for its weight gradient's schedule) opened in place where a product region the
-    pass takes and its splice writes (`_traced`, the trace the splice then takes) replays any of it, and as
+    pass takes and its splice writes (`_writes`, of the trace the splice then takes, reporting nothing:
+    the splice reports what it writes) replays any of it, and as
     written elsewhere: its elementwise part then a product's prologue and its row statistic outside it, as
     a plain norm's (`_prologue`), its derivatives JAX's of the meaning it ran, which the launch's were; a
     launch no written region takes keeps its own rule, its recomputation and its weight gradient's order."""
@@ -190,7 +191,8 @@ def _opened_where_fused(jaxpr: jcore.Jaxpr, base: tuple[Hashable, Hashable]) -> 
     held = {place for region in _front(index, base) for place in region.places}
     fused = {place for found in _outside(index, held)
              if (selected := taken(index, found, _base=base)) is not None
-             and _traced(_written_product(trial, index, selected, base), _base=base) is not None
+             and _writes(written := _written_product(trial, index, selected, base),
+                         _held_trace(written, base))
              for place in selected.replayed}
     kept = {place: meanings[place] for place, laid in made.items() if fused.intersection(laid)}
     return _opened(jaxpr, kept)[0] if kept else jaxpr
@@ -1387,27 +1389,37 @@ _traces: collections.OrderedDict[Hashable, Held[_Trace]] = collections.OrderedDi
 
 
 def _traced(region: Written, *, _base: tuple[Hashable, Hashable] | None = None) -> _Trace | None:
+    """`region`'s written trace (`_held_trace`) where its splice writes it (`_writes`), its routes and
+    launches reported where it is written, as its trace reported them (`generation.reported`,
+    `tuning.noted`), so a report around the program that writes it holds them as one around its trace did
+    (row 6708); None where it is not written, its routes reported refused (`_unwritten`)."""
+    held = _held_trace(region, _base)
+    if not _writes(region, held):
+        _unwritten(region, held)
+        return None
+    held.record.replay()
+    return held
+
+
+def _held_trace(region: Written, _base: tuple[Hashable, Hashable] | None) -> _Trace:
     """`region`'s call traced as one nested program over its inputs' types (`nested`), once a process for
     its identity (`Written.key`) in the context a kernel is chosen in (`choice_context`), held with the
     facts its trace read while each answers alike, those read again wherever it is taken
-    (`_cache.holding`); its routes and launches reported where it is written, as its trace reported
-    them (`generation.reported`, `tuning.noted`), so a report around the program that writes it holds them
-    as one around its trace did (row 6708)."""
+    (`_cache.holding`); nothing reported (`_traced` reports where it writes it)."""
     def traced_once() -> _Trace:
         traced, record = recorded(lambda: jax.make_jaxpr(nested(region.call))(*_shapes(region.inputs)))
         (equation,) = traced.jaxpr.eqns
         return _Trace(equation, tuple(traced.jaxpr.invars), record)
 
-    held = _cache.holding(_traces, (region.key, choice_context(_base)), traced_once, DECISIONS_HELD)
-    # Its outputs the very types the region made (`jax_core.typematch`: shape, dtype, sharding, the manual
-    # axes they vary over), else it is not written, a value of another type in its place a program JAX
-    # refuses, and its routes reported refused (`_unwritten`).
-    if not all(jax_core.typematch(out.aval, made.aval)
-               for out, made in zip(region.outputs, held.equation.outvars, strict=True)):
-        _unwritten(region, held)
-        return None
-    held.record.replay()
-    return held
+    return _cache.holding(_traces, (region.key, choice_context(_base)), traced_once, DECISIONS_HELD)
+
+
+def _writes(region: Written, trace: _Trace) -> bool:
+    """Whether `trace`'s outputs are the very types `region` made (`jax_core.typematch`: shape, dtype,
+    sharding, the manual axes they vary over), where its splice writes it: a value of another type in its
+    place is a program JAX refuses."""
+    return all(jax_core.typematch(out.aval, made.aval)
+               for out, made in zip(region.outputs, trace.equation.outvars, strict=True))
 
 
 UNWRITTEN = "unwritten"
