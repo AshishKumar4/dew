@@ -824,35 +824,51 @@ def persist_compilations() -> None:
     one. XLA reads the autotuner's flags (`enable_compilation_cache`) as the backend opens, so a
     process whose backend is open keeps its executables here and measures its picks again.
     """
-    if not jax.config.jax_enable_compilation_cache:
+    enabled, named = jax.config.jax_enable_compilation_cache, jax.config.jax_compilation_cache_dir
+    directory = default_compilation_cache_dir()
+    # Asked of every process of a pool before any of them leaves (row 15372): one process skipping the
+    # pool's round where its own setting differs, a cache it was named or turned off, left every later
+    # agreement of the run a round out of step, each process reading another's word for its own.
+    refused = _implicit_refused(directory, enabled, named or None)
+    if not enabled:
         return
-    if jax.config.jax_compilation_cache_dir:
+    if named:
         # A directory the user or a launcher named (JAX_COMPILATION_CACHE_DIR) is theirs, and the
         # kernels' lowerings follow it (`_sidecars`): left off, every program and process lowered every
         # Mosaic kernel again, 35 to 50 s a program on a 4B decoder's step (FS-TRACE-REAL).
-        if (local := _sidecars(jax.config.jax_compilation_cache_dir)) is not None:
+        if (local := _sidecars(named)) is not None:
             keep_lowerings(local)
         return
-    directory = default_compilation_cache_dir()
-    if not _implicit_refused(directory):
+    if not refused:
         enable_compilation_cache(directory, implicit=True)
 
 
 @functools.cache
-def _implicit_refused(directory: str) -> bool:
+def _implicit_refused(directory: str, enabled: bool, named: str | None) -> bool:
     """Whether the pool keeps no executables in the cache it was named none (`directory`,
     `persist_compilations`), asked once a process, agreed by the pool and said once where it keeps none: a
     process that cannot keep a file where the cache keeps them (a read-only home, row 15388: its error stopped
-    a run's load and a task's; `_unwritable`), each probing apart before any of JAX's settings move, or
-    processes reading it as directories of their own (`seen_by_every_process`). A directory a run or a caller
-    names is theirs, and its error stops them (`enable_compilation_cache`)."""
+    a run's load and a task's; `_unwritable`), each probing apart before any of JAX's settings move,
+    processes reading it as directories of their own (`seen_by_every_process`), or processes whose own
+    settings differ (one `named` a directory, or its cache not `enabled`), whose caches would hold a step on
+    some and not others. Every process of a pool takes its rounds whatever its own settings, each deciding
+    from what all stated. A directory a run or a caller names is theirs, and its error stops them
+    (`enable_compilation_cache`)."""
     from dew._coordination import from_every_process, pool_size, seen_by_every_process
 
     # A process alone probes for itself, its backend unopened: XLA reads the flags `enable_compilation_cache`
     # sets as the backend opens, which a pool's round (`jax.process_count`) would open first.
     alone = pool_size() == 1
-    reasons = [_unwritable(directory)] if alone else from_every_process(_unwritable(directory))
-    failed = next(((rank, reason) for rank, reason in enumerate(reasons) if reason is not None), None)
+    stated = (enabled, named, None if named or not enabled else _unwritable(directory))
+    statements = [stated] if alone else [tuple(each) for each in from_every_process(list(stated))]
+    if any(each[:2] != (True, None) for each in statements):
+        if any(each[:2] == (True, None) for each in statements) and stated[:2] == (True, None):
+            _log.warning("compiling with no persistent cache, so a restart compiles again: the processes' "
+                         "caches differ (%s), which would hold a step on some and compile it on others; "
+                         "name one directory every process writes (JAX_COMPILATION_CACHE_DIR, "
+                         "--trainer.compilation-cache-dir)", [each[:2] for each in statements])
+        return True
+    failed = next(((rank, each[2]) for rank, each in enumerate(statements) if each[2] is not None), None)
     if failed is not None:
         rank, reason = failed
         refused = f"is not writable{'' if alone else f' on process {rank}'} ({reason})"
