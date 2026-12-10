@@ -262,10 +262,24 @@ def _halves(x: jax.Array, axis: int):
     count = x.shape[axis]
     half = count // 2
     if count % 2 == 0:
-        low, high = jax.lax.split(x, (half, half), axis=axis)
+        low, high = jax.lax.split(_whole_along(x, axis), (half, half), axis=axis)
         return low, high, None
     return (jax.lax.slice_in_dim(x, 0, half, axis=axis), jax.lax.slice_in_dim(x, half, 2 * half, axis=axis),
             jax.lax.slice_in_dim(x, 2 * half, count, axis=axis))
+
+
+def _whole_along(x: jax.Array, axis: int) -> jax.Array:
+    """`x`, left whole along `axis` where an Explicit mesh axis splits it there (`sharding.explicit_spec`):
+    a reduction over a split axis gathers it, as XLA's own does, where JAX splits no sharded axis into
+    halves its mesh does not divide."""
+    from dew.nn.sharding import explicit_spec
+
+    placed = explicit_spec(x)
+    if placed is None or placed.spec[axis] is None:
+        return x
+    spec = list(placed.spec)
+    spec[axis] = None
+    return jax.sharding.reshard(x, jax.sharding.NamedSharding(placed.mesh, PartitionSpec(*spec)))
 
 
 def _halved_compensated(x: jax.Array, axes: tuple[int, ...]):
