@@ -15,6 +15,7 @@ import numpy as np
 import pytest
 from check1_wire import DRAWS, RECORDS
 from contract_support import (
+    BOUND_ORDERS,
     EDGES,
     FORWARD_ORDERS,
     INTERPRETED_REMAT,
@@ -947,7 +948,8 @@ def test_a_mini_batched_memorys_prefixes_and_norm_hold_every_order(seam, edge):
     """`recurrence_inner`'s scaled double-float prefix (`_prefix_added`), lower-triangular momentum walk
     (`_lower_tri_walk` via `momentum_walk`) and scaled LayerNorm quotient (`_scaled_ratio` directly and via
     `layer_normed`): every derivative order finite wherever float64 is a normal float32 and the plain formula
-    is (row 14200)."""
+    is (row 14200), the scaled ratio, bound through the binder to its meaning and saving nothing of its own,
+    at its bound orders (`BOUND_ORDERS`)."""
     scale = SCALES[edge]
     if seam == "prefix":
         entering, steps = normal_draw(14200, (2, 3), (2, 4, 3), scale=scale)
@@ -1001,7 +1003,8 @@ def test_a_mini_batched_memorys_prefixes_and_norm_hold_every_order(seam, edge):
         assert_contract(
             lambda r, x, w: recurrence_inner._scaled_ratio(1, r, x, w),
             (root, centered, weight), (d_root, d_centered, d_weight), r_ct,
-            f"mini-batched scaled ratio {edge}", truth_fn=plain_ratio, plain_fn=plain_ratio)
+            f"mini-batched scaled ratio {edge}", truth_fn=plain_ratio, plain_fn=plain_ratio,
+            taking=BOUND_ORDERS)
         return
     x_in, b_in = normal_draw(14213, (2, 3, 4), (3, 4), scale=scale)
     dx_in, db_in = normal_draw(14214, (2, 3, 4), (3, 4), scale=scale)
@@ -1046,24 +1049,23 @@ def test_a_run_updating_in_its_backward_moves_as_its_step_would(edge):
 
 @pytest.mark.parametrize("edge", sorted(EDGES))
 def test_scaled_exp_holds_every_order(edge):
-    """`scan.scaled_exp`, a value decayed by `exp` of an exponent at most 0 through split factors, its
-    derivatives declared (`_scaled_exp_tangent`): every order finite wherever float64 is a normal float32 and
-    the plain `value * exp(exponent)` is, at values scaled to the edge and decays from 0 to past fp32's
-    least normal."""
+    """`scan.scaled_exp`, a value decayed by `exp` of an exponent at most 0 through split factors, bound to
+    its meaning (saving nothing of its own): its bound orders (`BOUND_ORDERS`) finite wherever float64 is a
+    normal float32 and the plain `value * exp(exponent)` is, at decays from 0 to past fp32's least normal."""
     value, direction, cotangent = normal_draw(1707, (6,), (6,), (6,), scale=SCALES[edge])
     exponent = -jnp.asarray([0.0, 0.5, 3.0, 40.0, 90.0, 150.0], jnp.float32)
     (rate,) = normal_draw(1708, (6,))
     assert_contract(scan.scaled_exp, (value, exponent), (direction, rate), cotangent, f"scaled exp {edge}",
-                    plain_fn=lambda value, exponent: value * jnp.exp(exponent))
+                    plain_fn=lambda value, exponent: value * jnp.exp(exponent), taking=BOUND_ORDERS)
 
 
 @pytest.mark.parametrize("edge", sorted(EDGES))
 def test_a_decayed_sum_of_products_holds_every_order(edge):
     """`scan._decayed_terms`, a sum of products times `exp` of an exponent at most 0, each product with the
     decay a scaled value's and the terms summed as such, landed once (`_times_decayed`'s derivatives,
-    `scaled_exp`'s second ones, every one another such sum): every order finite wherever float64 is a
-    normal float32 and the plain `(a * b + c) * exp(exponent)` is, at operands scaled to the edge and
-    decays from 0 to past fp32's least normal."""
+    `scaled_exp`'s second ones, every one another such sum), bound to its meaning: its bound orders
+    (`BOUND_ORDERS`) finite wherever float64 is a normal float32 and the plain `(a * b + c) * exp(exponent)`
+    is, at decays from 0 to past fp32's least normal."""
     left, right, third, cotangent, along_left, along_right, along_third = normal_draw(
         1709, *[(6,)] * 7, scale=SCALES[edge])
     exponent = -jnp.asarray([0.0, 0.5, 3.0, 40.0, 90.0, 150.0], jnp.float32)
@@ -1071,23 +1073,23 @@ def test_a_decayed_sum_of_products_holds_every_order(edge):
     assert_contract(functools.partial(scan._decayed_terms, ((0, 1), (2,))), (exponent, left, right, third),
                     (rate, along_left, along_right, along_third), cotangent,
                     f"a decayed sum of products {edge}",
-                    plain_fn=lambda exponent, a, b, c: (a * b + c) * jnp.exp(exponent))
+                    plain_fn=lambda exponent, a, b, c: (a * b + c) * jnp.exp(exponent), taking=BOUND_ORDERS)
 
 
 @pytest.mark.parametrize("edge", sorted(EDGES))
 def test_a_decayed_value_times_factors_holds_every_order(edge):
     """`scan._times_decayed`, a value decayed by `exp` of an exponent at most 0 and then times two factors in
-    turn (`scaled_exp`'s exponent derivative's form), its derivatives declared (each the form again, the
-    decay applied before two directions meet): every order finite wherever float64 is a normal float32 and
-    the plain `value * exp(exponent) * a * b` is, at values and factors scaled to the edge and decays from 0
-    to past fp32's least normal."""
+    turn (`scaled_exp`'s exponent derivative's form), bound to its meaning (each derivative the form again,
+    the decay applied before two directions meet): its bound orders (`BOUND_ORDERS`) finite wherever float64
+    is a normal float32 and the plain `value * exp(exponent) * a * b` is, at decays from 0 to past fp32's
+    least normal."""
     value, left, right, cotangent, along, along_left, along_right = normal_draw(
         1709, *[(6,)] * 7, scale=SCALES[edge])
     exponent = -jnp.asarray([0.0, 0.5, 3.0, 40.0, 90.0, 150.0], jnp.float32)
     (rate,) = normal_draw(1710, (6,))
     assert_contract(scan._times_decayed, (exponent, value, left, right),
                     (rate, along, along_left, along_right), cotangent,
-                    f"a decayed value times factors {edge}",
+                    f"a decayed value times factors {edge}", taking=BOUND_ORDERS,
                     plain_fn=lambda exponent, value, a, b: value * jnp.exp(exponent) * a * b)
 
 
