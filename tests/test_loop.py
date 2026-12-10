@@ -847,7 +847,8 @@ def test_a_looped_fsdp_step_reduces_each_layers_gradients_once_where_its_passes_
     its own per shard, `sharding.tied_at_layer`): a norm's scale, of rank one, read by each pass apart, is
     reduced each pass either way, and an activation's cotangent is of rank three. A loop of residual reads
     gathers alike, its reads' parameters held replicated (`looping.summed_reads`): a product of them and a
-    pass's weights alone, which a reduced copy failed to type, each pass reducing its rank-one gradient."""
+    pass's weights alone, which a reduced copy failed to type, each pass reducing its rank-one gradient. The
+    gathered matrices' sums are reduce-scattered to their shards, no more all-reduced than the decoder's."""
     import optax
     from token_support import repeated_token_batch
 
@@ -855,7 +856,7 @@ def test_a_looped_fsdp_step_reduces_each_layers_gradients_once_where_its_passes_
     from dew.telemetry.instrumentation import hlo_instructions
     from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
 
-    def reductions(loop: Loop | None) -> int:
+    def reductions(loop: Loop | None) -> dict[str, int]:
         mesh = MeshSpec(fsdp=4)
         advanced = TrainerAdvanced(layout=Layout(min_shard=1))
         trainer = Trainer(LMObjective(tiny(num_layers=4, loop=loop), 16), optax.adam(1e-3),
@@ -864,15 +865,19 @@ def test_a_looped_fsdp_step_reduces_each_layers_gradients_once_where_its_passes_
         state, _, _ = trainer.place()
         trainer.compile(state, shard_batch(trainer.device_mesh, next(repeated_token_batch(VOCAB, 8, 17))))
         assert trainer.executable is not None
-        return sum(sum(len(shape) == 2 for shape in instruction.shapes)
-                   for instruction in hlo_instructions(trainer.executable).values()
-                   if {"all-reduce", "reduce-scatter"} & {instruction.op, *instruction.fused}
-                   and not (instruction.groups and all(len(group) == 1 for group in instruction.groups)))
+        found = {"all-reduce": 0, "reduce-scatter": 0}
+        for instruction in hlo_instructions(trainer.executable).values():
+            if not (instruction.groups and all(len(group) == 1 for group in instruction.groups)):
+                for kind in found.keys() & {instruction.op, *instruction.fused}:
+                    found[kind] += sum(len(shape) == 2 for shape in instruction.shapes)
+        return found
 
     stated = {} if rule is None else {"step_norm": False, "rule": rule}
     loop = functools.partial(Loop, 3, layers=(1, 3), **stated)
     once, gathered, sharded = reductions(None), reductions(loop(gathered=True)), reductions(loop())
-    assert gathered <= once < sharded, (gathered, once, sharded)
+    # Reduce-scattered back to their shards, no matrix all-reduced whole (`sharding.gathered_over`).
+    assert sum(gathered.values()) <= sum(once.values()) < sum(sharded.values()), (gathered, once, sharded)
+    assert gathered["all-reduce"] <= once["all-reduce"], (gathered, once)
 
 
 UNROLLED_SEEDS = 8
