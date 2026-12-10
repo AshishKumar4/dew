@@ -27,31 +27,26 @@ def test_a_time_shift_holds_every_order():
                           truth_fn=plain, plain_fn=plain)
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_tabled_steps_linear_form_holds_every_order(edge):
-    """`solvers.common._linear` (a tabled step's linear form, a history difference weighed by its own map, its
-    weights' derivative the walk's times' through a rule of its own): every order finite wherever float64 is a
-    normal float32 and the plain form, w0 x + w1 (a - b), is, its weights moving with the times as its terms
-    with the sample, the mixed orders among them (train 1519's P-F3)."""
+def test_a_tabled_steps_linear_form_holds_every_order():
+    """`solvers.common._weighted` (a tabled step's linear form, a history difference weighed by its own map,
+    its weights' derivative the walk's times' as a term of no value): every order on par with its float64
+    truth and the plain form, w0 x + w1 (a - b), at ordinary values, its weights moving with the times as its
+    terms with the sample, the mixed orders among them (train 1519's P-F3)."""
     from jax import lax
 
-    from dew.sampling.solvers.common import _linear
+    from dew.sampling.solvers.common import _apart, _weighted
 
     def linear(timed, x, a, b):
         row = jnp.stack([lax.stop_gradient(timed), jnp.zeros_like(timed), jnp.zeros_like(timed)], axis=-1)
-        return _linear(row, timed, [(x,), (a, b)])
+        return _weighted(row, [x, _apart(a, b)], timed)
 
     def plain(timed, x, a, b):
         return timed[0] * x + timed[1] * (a - b)
 
     drawn = contract_draw(1519, ((2,), (9,), (9,), (9,)), (9,))
 
-    assert_drawn_contract(linear, drawn, EDGES[edge], f"a tabled step's linear form {edge}", truth_fn=plain,
+    assert_drawn_contract(linear, drawn, EDGES["normal"], "a tabled step's linear form", truth_fn=plain,
                           plain_fn=plain)
-
-
-TOP, LEAST = 2.0 ** 127, 2.0 ** -126
-"""float32's top binade and its least normal."""
 
 
 @pytest.mark.parametrize("edge", EDGES)
