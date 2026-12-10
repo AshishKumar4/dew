@@ -2201,8 +2201,7 @@ def _draws_roundings(truth_fn, arguments, counted: dict) -> int:
     count = len(jax.tree.leaves(arguments)[0]) if isinstance(truth_fn, _Windowed) else 0
     each = ([jax.tree.map(lambda leaf, at=at: leaf[at], arguments) for at in range(count)]
             if count else [traced])
-    with jax.enable_x64(new_val=True):
-        return max(map(summed, each))
+    return max(map(summed, each))
 
 
 def certifier(site: str, truth_fn, shapes: Mapping[str, np.ndarray], recorded_sketch):
@@ -2215,8 +2214,8 @@ def certifier(site: str, truth_fn, shapes: Mapping[str, np.ndarray], recorded_sk
     live, counted = _truth_program(truth_fn), {}
 
     def certified(index: int, *arguments):
-        computed = live(*arguments)
-        count = _draws_roundings(truth_fn, arguments, counted)
+        with jax.enable_x64(new_val=True):  # a float64 truth: its inputs and values truncated without
+            computed, count = live(*arguments), _draws_roundings(truth_fn, arguments, counted)
         eps = float(np.finfo(np.float64).eps)
         if set(computed) != set(shapes):
             raise AssertionError(f"{site}: `truth_fn` gives the leaves {sorted(computed)}, the recording "
