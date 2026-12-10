@@ -13,7 +13,7 @@ import jax.numpy as jnp
 from jax import lax
 from jax._src import core as jax_core
 from jax._src.pallas import primitives as pallas
-from jax._src.pallas.mosaic_gpu import core as gpu_core
+from jax._src.pallas.mosaic_gpu import core as gpu_core, primitives as gpu
 from jax.experimental.mosaic.gpu import fragmented_array as fragments
 
 from dew.nn import programs
@@ -130,7 +130,10 @@ def passed(equation) -> list[tuple[jax_core.Var, jax_core.Var]]:
     operands it takes, beside that operand: the operand's own registers, as a call's result that is its
     program's own parameter is its operand's buffer (row 14187: a fused backward's dV accumulator returned
     through its scores' scope, read as a second accumulator, an sm90 d128 dK/dV 278 registers a thread
-    against ptxas's 240)."""
+    against ptxas's 240); a warpgroup accumulator's store's, the accumulator's own."""
+    if equation.primitive is gpu.wgmma_accumulator_store_p:
+        return [(variable, equation.invars[0]) for variable in equation.outvars
+                if not isinstance(variable, jax_core.DropVar)]
     if equation.primitive is pallas.run_scoped_p:
         body = equation.params["jaxpr"]
         inputs = body.constvars if captured_as_constants(equation) else body.invars[:len(equation.invars)]
@@ -148,3 +151,25 @@ def captured_as_constants(equation) -> bool:
     """Whether a scope's (`run_scoped`'s) operands are its body's constants, else its leading inputs
     (`emission._Counting.scoped`, `passed`)."""
     return bool(equation.invars) and len(equation.params["jaxpr"].constvars) == len(equation.invars)
+
+
+def read(equation) -> list:
+    """`equation`'s operands whose registers it reads: not a warpgroup accumulator its store writes over (a
+    value read out of it, `wgmma_accumulator_deref`, holds its registers, its last read)."""
+    return equation.invars[1:] if equation.primitive is gpu.wgmma_accumulator_store_p else equation.invars
+
+
+def first_stored(equations, own: set) -> dict[int, list]:
+    """The warpgroup accumulators among `own` (a scope's allocations) each of `equations` writes first, by its
+    place, where a store does (`wgmma_accumulator_store`): its scope allocates it unwritten, so it holds no
+    registers before then, and its store's value's after (an attention forward's initial accumulator and its
+    scope's both counted from the scope's entry, 271 registers a thread where ptxas holds 168)."""
+    first: dict[int, list] = collections.defaultdict(list)
+    seen: set = set()
+    for at, equation in enumerate(equations):
+        for atom in equation.invars:
+            if isinstance(atom, jax_core.Var) and atom in own and atom not in seen:
+                seen.add(atom)
+                if equation.primitive is gpu.wgmma_accumulator_store_p and atom is equation.invars[0]:
+                    first[at].append(atom)
+    return first
