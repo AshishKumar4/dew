@@ -719,7 +719,7 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
             why.append("its check-1 site's judge ran over map tasks not drawn whole")
         ran = {**ran, "depends": judged}
         if ran["depends"] is not None and file in unkeyed:
-            why.append("the durations record names its file's groups not wholly (unkeyed)")
+            why.append("its dry prepare collected otherwise than the durations record (unkeyed)")
         if row_["exitCode"] == 0 and file not in executed:
             continue
         green = row_["exitCode"] == 0 and ran["depends"] is not None
@@ -728,8 +728,8 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
         # the revocation (review: a red's open of an unreadable file raising here left the green standing).
         split = parsed_row(row_["name"])[2]
         parts = key_parts(name, split, ran["depends"]) if green else None
-        # A group of a file the durations record does not wholly name (`unkeyed`, split.py) keeps no key: the
-        # plan, which cuts by the record alone, may cut the file otherwise (`session.cut`).
+        # A dry prepare's group of a file whose collection is not its record's (`unkeyed`, split.py) keeps no key:
+        # the plan, which cuts by the record alone, cuts the file otherwise (`prepares.prepared_cut`).
         key = hashed(common, parts) if green and file not in unkeyed and parts is not None else None
         # A red run begins the row's next epoch first, so every green run recorded before it stands no
         # more (`epoch`); a green one keeps the epoch it ran in, begun where the row has none, or none where

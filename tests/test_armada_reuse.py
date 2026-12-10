@@ -195,10 +195,8 @@ def test_a_plan_without_build_output_or_fetched_payloads_finds_what_a_task_recor
 def test_a_kept_task_runs_a_stale_row_only_within_its_deadline_and_says_the_rest_stale_not_run(
         ci, tmp_path, monkeypatch, cache_worker):
     """A kept task whose kept groups' green runs it cannot read runs each only where its recorded seconds fit
-    what is left of its deadline: every other is said stale, not run (ci.py's `STALE`), its own outcome the
-    queue runs again, never a deadline red, and none runs past the deadline (row 4468: a kept task's 163 of
-    165 stale rows ran out its 1680 s one after another, each a deadline red); groups that fit run and
-    pass."""
+    what is left of its deadline: every other is said stale, not run (ci.py's `STALE`), never a deadline red;
+    groups that fit run and pass."""
     verdict, _ = planned_checkout(ci, tmp_path, monkeypatch, cache_worker, "GenuineIntel-6-143")
     _, _, seen = cache_worker
     names = "cde"
@@ -224,6 +222,13 @@ def test_a_kept_task_runs_a_stale_row_only_within_its_deadline_and_says_the_rest
     assert any("tests/test_c.py/1-of-3" in path for path in seen)
     assert kept_task(0.5, 600) == [(f"3.12:tests/test_c.py#{index}/3", 0, None) for index in (1, 2, 3)]
     assert all((tmp_path / f"runs-{name}").exists() for name in names)
+    # A test the record lacks keys with its group: failing it runs red; passing, it runs once then is kept.
+    source = (test_c := tmp_path / "tests/test_c.py").read_text()
+    test_c.write_text(source + "def test_f():\n    assert False\n")
+    assert sorted(code for _, code, _ in kept_task(0.5, 600)) == [0, 0, 1]
+    test_c.write_text(source + "def test_f():\n    Path('runs-f').open('a').write('x')\n")
+    assert [code for _ in range(2) for _, code, _ in kept_task(0.5, 600)] == [0] * 6
+    assert (tmp_path / "runs-f").read_text() == "x"
 
 
 def test_a_missing_kept_dry_prepare_yields_its_exact_stale_row(ci, tmp_path, monkeypatch, cache_worker):

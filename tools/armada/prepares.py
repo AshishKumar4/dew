@@ -204,6 +204,10 @@ def partition(
         return []
     ordered = sorted(nodes)
     costs = seconds or {}
+    # A node not timed yet weighs as its process's timed nodes do (their median), else `PREPARE_SECONDS`: a few new
+    # tests in a timed file never each weigh a whole prepare and cut it into a process per test.
+    known = sorted(costs[node] for node in ordered if node in costs)
+    untimed = known[len(known) // 2] if known else PREPARE_SECONDS
     stamp = hashlib.sha256(json.dumps(ordered, separators=(",", ":")).encode()).hexdigest()
     cuts: list[tuple[int, int, float]] = []
     begin: int | None = None
@@ -214,7 +218,7 @@ def partition(
                 cuts.append((begin, i, weight))
                 begin, weight = None, 0.0
             continue
-        cost = float(costs.get(node, PREPARE_SECONDS))
+        cost = float(costs.get(node, untimed))
         if begin is None:
             begin, weight = i, cost
         elif bound is not None and weight + cost > bound:

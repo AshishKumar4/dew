@@ -8,6 +8,7 @@ library alone: the plan imports it where pytest is not installed."""
 
 import ast
 import functools
+import hashlib
 import importlib.util
 import json
 import os
@@ -446,29 +447,29 @@ def cut_record() -> Path:
     return Path(weights) if weights else DURATIONS
 
 
-def kept(nodes: list[str], planned: list[list[str]], mean: float) -> list[list[str]]:
+def kept(nodes: list[str], planned: list[list[str]]) -> list[list[str]]:
     """`nodes`, a task's collected tests of one split file in node-id order, as the plan's groups `planned`
     (the file's recorded tests cut, `cut`): each test the record names in its planned group, so no group runs
     a recorded test its plan did not weigh (2026-11-11: two new parameters moved test_recurrence's 963 s test
     into a group planned at 77 s); a test the record lacks that shares a setup with a recorded one (`units`)
-    in that one's group; and the rest, `mean` seconds each, cut into as many runs of consecutive tests as
-    there are groups (`groups`), the kth run joining the kth group, so a new parametrization spreads across
-    the groups from its first run, never into one group past its deadline (2026-11-03: test_attention_mosaic's
-    ~190 new ids, weighed nothing, packed into one). A group of a file whose record misses a test it collects
-    is run, never reused (ci.py's `record`), so a new parametrization is never packed into one group (train
-    793's review)."""
+    in that one's group; and the rest each in the group its node id hashes to (`placed`), so a new
+    parametrization spreads across the groups from its first run, never into one group past its deadline
+    (2026-11-03: test_attention_mosaic's ~190 new ids, weighed nothing, packed into one), and each group's
+    members are a function of the file and the record alone, never of timing or of the other new tests: a
+    group holding a test the record lacks keeps its key, which its file's code covers (2026-12-09: with main
+    moving by direct lands, every group holding a test added since the record's last fold ran on every train)."""
     group_of = {node: index for index, members in enumerate(planned) for node in members}
     held: list[list[str]] = [[] for _ in planned]
-    new: list[list[str]] = []
     for unit in units(nodes):
-        placed = next((group_of[nodes[index]] for index in unit if nodes[index] in group_of), None)
-        if placed is None:
-            new.append([nodes[index] for index in unit])
-            continue
-        held[placed].extend(nodes[index] for index in unit)
-    for index, run in enumerate(groups([mean * len(unit) for unit in new], len(planned))):
-        held[index].extend(node for unit in new[run.start:run.stop] for node in unit)
+        members = [nodes[index] for index in unit]
+        found = next((group_of[node] for node in members if node in group_of), None)
+        held[placed(members[0], len(planned)) if found is None else found].extend(members)
     return [sorted(members) for members in held]
+
+
+def placed(node: str, count: int) -> int:
+    """The group of `count` a test the record lacks joins: its node id's stable hash."""
+    return int.from_bytes(hashlib.sha256(node.encode()).digest()[:8], "big") % count
 
 
 def starts(weights: list[int], capacity: int) -> list[int]:
