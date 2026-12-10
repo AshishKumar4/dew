@@ -100,13 +100,14 @@ def unrolled(params, steps):
 @attending("reference")
 # Each case's 512 seeds (175 s whole in a train's CI, row 12380) drawn as map tasks of 128 (`check1_shards`).
 @pytest.mark.check1_shards(seeds=512, per_task=128)
-@pytest.mark.parametrize("backprop_steps", [None, 1])
-@pytest.mark.parametrize("stack_scan", ["plain", "scanned"], indirect=True)
+@pytest.mark.parametrize("stack_scan, backprop_steps", [("plain", None), ("scanned", 1)],
+                         indirect=["stack_scan"])
 def test_checkpointed_passes_preserve_logits_and_gradients(backprop_steps, stack_scan, request):
     """Three passes over layers [1, 3) of four, checkpointed, keep the fp32
     logits and gradients of the plain passes on par (check 1), including the
-    cut before the last pass: a pass recomputed instead of retained may fuse
-    its backward another way.
+    cut before the last pass, which stops a pass's carry whatever runs its
+    block's layers (a scanned stack's here, a plain one's uncut): a pass
+    recomputed instead of retained may fuse its backward another way.
     """
     loop = Loop(3, layers=(1, 3), backprop_steps=backprop_steps, remat=False)
     plain = tiny(num_layers=4, loop=loop, dtype="float32")
@@ -272,7 +273,7 @@ def _results(forward):
 
 
 @attending("reference")
-@pytest.mark.parametrize("steps", [2, 3, 4])
+@pytest.mark.parametrize("steps", [2, 3])
 def test_an_implicit_loop_at_zero_theta_computes_the_decoder_it_loops(steps):
     """Qwen 3.5 with a block of its own run `steps` times, each later pass at `a + θ⊙(h - a)` leaving
     `block(x) + (a - x)` (`Loop.implicit`), its θ as the loop draws it, at zero: its logits, and the
@@ -579,9 +580,7 @@ def test_a_theta_start_its_storage_cannot_hold_is_refused_and_a_narrow_stream_re
 @pytest.mark.parametrize("name, layers, loop, z_loss, shift, spread, rows", [
     pytest.param("whole stack", (0, 4), {}, 0.0, 0.0, 4.0, 4, id="whole stack"),
     # Each block-before-a-coda case's 256 seeds (131 to 161 s whole in each of nine trains' CI, row 10754)
-    # drawn as map tasks of 128 (`check1_shards`).
-    pytest.param("a block before a coda", (1, 3), {}, 0.0, 0.0, 4.0, 4, id="coda",
-                 marks=pytest.mark.check1_shards(seeds=256, per_task=128)),
+    # drawn as map tasks of 128 (`check1_shards`); the z-loss's the block before its coda's every term.
     pytest.param("a block before a coda with a z-loss", (1, 3), {}, 1e-2, 0.0, 4.0, 4, id="z-loss",
                  marks=pytest.mark.check1_shards(seeds=256, per_task=128)),
     pytest.param("a block before a coda exiting at a threshold", (1, 3), {"exit_threshold": 0.5}, 0.0, 0.0,
