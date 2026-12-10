@@ -774,27 +774,22 @@ def _clip_towers(directory: Path, names: tuple[str, ...], compute, *, param_dtyp
                  weights: bool = True):
     """Build the published CLIP text towers, their tokenizers, their parameters, the layouts those
     parameters came from and the tokenizers' files, each pinned as it is loaded."""
-    from dew.data.text import pin_tokenizer
     from dew.interop.text_encoders import translate_config
 
     towers, tokenizers, pins, layouts = [], [], [], ()
     bound = {} if params is None else params
     for name in names:
-        config = _component_config(directory, name)
-        model = translate_config(config).value.clone(dtype=compute)
-        tensors = None if params is not None else _unread_component(directory, name, stored, weights=weights)
-        tower, tree, recorded, _ = bind_component(
-            directory / name, name, config, model, lambda name, rank: _text_head_path(name),
-            lambda bound, model=model: model, prefix=("encoders", "conditioning", name),
-            params=params, param_dtype=param_dtype, lazy=lazy, shapes=_shapes(stored, name),
-            tensors=tensors)
+        (tower, pinned), tree, recorded, _ = _conditioning_tower(
+            directory, name, translate_config, _text_head_path, compute,
+            lambda tower, pinned, _: (tower, pinned), params=params, param_dtype=param_dtype, lazy=lazy,
+            stored=stored, weights=weights)
         towers.append(tower)
         if params is None:
             bound = {**bound, name: tree}
         layouts += recorded
-        pins.append(pin_tokenizer(str(directory / ("tokenizer" + name.removeprefix("text_encoder")))))
+        pins.append(pinned)
         # The slow CLIP tokenizer the pipeline's own loads (`CLIPTokenizer`), through the one loader.
-        tokenizers.append(pins[-1].transformers(cls="CLIPTokenizer"))
+        tokenizers.append(pinned.transformers(cls="CLIPTokenizer"))
     return tuple(towers), tuple(tokenizers), bound, layouts, tuple(pins)
 
 
@@ -808,19 +803,13 @@ def _t5_tower(directory: Path, compute, component: str, tokens: int, *, param_dt
     encoder, a Flux directory's second one; `tokens` is the sequence budget
     the pipeline pads to.
     """
-    from dew.data.text import pin_tokenizer
     from dew.interop.text_encoders import _t5_path, t5_embedding, translate_t5_config
 
-    config = _component_config(directory, component)
-    tower = translate_t5_config(config).value.clone(dtype=compute)
-    pinned = pin_tokenizer(str(directory / ("tokenizer" + component.removeprefix("text_encoder"))))
-    tensors = None if params is not None else _unread_component(directory, component, stored, weights=weights)
-    return bind_component(
-        directory / component, component, config, tower, lambda name, rank: _t5_path(name),
-        lambda bound: T5Segment(tower, pinned.transformers(), component, tokens, files=pinned),
-        prefix=("encoders", "conditioning", component), params=params,
-        param_dtype=param_dtype, lazy=lazy, validate=t5_embedding, shapes=_shapes(stored, component),
-        tensors=tensors)
+    return _conditioning_tower(
+        directory, component, translate_t5_config, _t5_path, compute,
+        lambda tower, pinned, _: T5Segment(tower, pinned.transformers(), component, tokens, files=pinned),
+        params=params, param_dtype=param_dtype, lazy=lazy, stored=stored, weights=weights,
+        validate=t5_embedding)
 
 
 def _wan_conditioning(directory: Path, compute, *, tokens: int,
@@ -831,27 +820,39 @@ def _wan_conditioning(directory: Path, compute, *, tokens: int,
     """Build Wan's conditioner (`_EncoderText`): the UMT5 encoder, its tokenizer, the parameters and their
     layouts; it embeds no guidance, and retains no tensor."""
     del guidance
-    from dew.data.text import pin_tokenizer
     from dew.interop.text_encoders import _t5_path, t5_embedding, translate_t5_config
 
-    config = _component_config(directory, "text_encoder")
-    if config.get("model_type") != "umt5":
-        raise ValueError(f"Wan's text encoder is a umt5 model, not {config.get('model_type')!r}")
-    tower = translate_t5_config(config).value.clone(dtype=compute)
-    pinned = pin_tokenizer(str(directory / "tokenizer"))
-    tensors = (
-        None if params is not None else _unread_component(directory, "text_encoder", stored, weights=weights)
-    )
-    encoder, _, layouts, _ = bind_component(
-        directory / "text_encoder", "text_encoder", config, tower, lambda name, rank: _t5_path(name),
-        lambda bound: WanConditioner(tower, pinned.transformers(),
-                                     bound if params is not None else {"text_encoder": bound},
-                                     str(directory), tokens=tokens, param_dtype=param_dtype,
-                                     tokenizer_files=pinned),
-        prefix=("encoders", "conditioning", "text_encoder"), params=params,
-        param_dtype=param_dtype, lazy=lazy, validate=t5_embedding, shapes=_shapes(stored, "text_encoder"),
-        tensors=tensors)
+    def umt5(config):
+        if config.get("model_type") != "umt5":
+            raise ValueError(f"Wan's text encoder is a umt5 model, not {config.get('model_type')!r}")
+        return translate_t5_config(config)
+
+    def conditioner(tower, pinned, bound):
+        held = bound if params is not None else {"text_encoder": bound}
+        return WanConditioner(tower, pinned.transformers(), held, str(directory), tokens=tokens,
+                              param_dtype=param_dtype, tokenizer_files=pinned)
+    encoder, _, layouts, config = _conditioning_tower(
+        directory, "text_encoder", umt5, _t5_path, compute, conditioner, params=params,
+        param_dtype=param_dtype, lazy=lazy, stored=stored, weights=weights, validate=t5_embedding)
     return encoder, layouts, {}, {"text_encoder": config}
+
+
+def _conditioning_tower(directory: Path, component: str, translate, path_of, compute, wrap, *,
+                        params: Variables | None, param_dtype: str, lazy: bool, stored: StoredWeights | None,
+                        weights: bool, validate=None):
+    """`component`'s published text tower, translated at `compute`, its tokenizer pinned beside it, bound
+    (`bind_component`) into `wrap(tower, pinned, bound)`: that, the parameters, their layouts, the config."""
+    from dew.data.text import pin_tokenizer
+
+    config = _component_config(directory, component)
+    tower = translate(config).value.clone(dtype=compute)
+    pinned = pin_tokenizer(str(directory / ("tokenizer" + component.removeprefix("text_encoder"))))
+    tensors = None if params is not None else _unread_component(directory, component, stored, weights=weights)
+    return bind_component(
+        directory / component, component, config, tower, lambda name, rank: path_of(name),
+        lambda bound: wrap(tower, pinned, bound), prefix=("encoders", "conditioning", component),
+        params=params, param_dtype=param_dtype, lazy=lazy, validate=validate,
+        shapes=_shapes(stored, component), tensors=tensors)
 
 def _qwen_vl_text_config(config: Mapping[str, object]) -> dict:
     """The Qwen3-VL encoder's text_config as the Qwen3 decoder it computes for a prompt.
