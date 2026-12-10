@@ -160,15 +160,12 @@ def test_a_plan_of_add_and_taken_alone_warms_and_runs_its_passes_as_their_rows_s
 @dataclass(frozen=True)
 class Threaded(Named):
     """`Named` whose passes compile one program a pass, each warm-up recorded with the thread it ran on and
-    the rows of each pass it was handed; `failing` raises from a warm-up off the caller's thread."""
+    the rows of each pass it was handed."""
 
     warmed: list = field(default_factory=list, compare=False)
-    failing: bool = False
 
     def compile_passes(self, variables, passes):
         on_caller = threading.current_thread() is threading.main_thread()
-        if self.failing and not on_caller:
-            raise RuntimeError("a compile behind failed")
         self.warmed.append((on_caller, [list(each) for each in passes]))
         return ["".join(each) for each in passes]
 
@@ -191,26 +188,6 @@ def test_a_warm_up_behind_compiles_the_first_pass_at_once_and_the_rest_behind_th
     assert [answer.result() for answer in answers] == [("a", "a", text, 1.0) for text in ("xy", "zw", "uv")]
 
 
-def test_a_warm_up_behind_that_fails_raises_from_run_and_a_failed_step_leaves_it_settled():
-    """A warm-up behind whose compile fails raises that failure from `run`, once its steps are done, a lazy
-    server's own compiles behind its first answer (`from_task`) following it, never in its place; a step
-    that raises first is the failure `run` raises, the compiles behind settled (row 16020)."""
-    failing = ScoringServer.from_task(Threaded("a", width=1, failing=True), weights(1.0))
-    answers = [failing.submit(text) for text in ("x", "y")]
-    failing.compile_waiting(behind=True)
-    with pytest.raises(RuntimeError):
-        failing.run()
-    assert [answer.result() for answer in answers] == [("a", "a", "x", 1.0), ("a", "a", "y", 1.0)]
-    stepped = ScoringServer(Threaded("b", width=1, short=1), weights(1.0))
-    stepped.submit("x")
-    stepped.submit("y")
-    stepped.compile_waiting(behind=True)
-    # A pass an output short fails its step (`zip(..., strict=True)`).
-    with pytest.raises(ValueError):
-        stepped.run()
-    assert not any(thread.name == "scoring-compiles-behind" for thread in threading.enumerate())
-
-
 @dataclass(frozen=True)
 class Lowered(Named):
     """`Named` whose passes each compile a Dew program (`options.program`) under one block: a pass holding
@@ -227,18 +204,28 @@ class Lowered(Named):
         return [("fails" if "!" in each else "runs", len(each)) for each in passes]
 
 
-def test_a_warm_up_behind_holds_its_first_passs_program_alone_and_run_raises_a_failed_compile():
+def test_a_warm_up_behind_that_fails_raises_from_run_and_a_failed_step_leaves_it_settled():
     """A warm-up behind (`compile_waiting(behind=True)`) holds among `programs` the first pass's program,
-    compiled before it returns, and none of those it compiles behind: a pass whose real compile fails after
-    it lowered (a call of a target XLA implements none of) is never held, and `run` raises the failure once
-    its steps answer (row 16022)."""
-    server = ScoringServer(Lowered("a", width=2), weights(1.0))
-    answers = [server.submit(text) for text in ("ab", "c!")]
-    server.compile_waiting(behind=True)
+    compiled before it returns, and none it compiles behind: a pass whose real compile fails after it lowered
+    (a call of a target XLA implements none of) is never held, and `run` raises the failure once its steps
+    answer, a lazy server's own compiles behind its first answer (`from_task`) following it, never in its
+    place (rows 16020, 16022); a step that raises first is the failure `run` raises, the compiles behind
+    settled."""
+    failing = ScoringServer.from_task(Lowered("a", width=2), weights(1.0))
+    answers = [failing.submit(text) for text in ("ab", "c!")]
+    failing.compile_waiting(behind=True)
     with pytest.raises(jax.errors.JaxRuntimeError):
-        server.run()
-    assert server.programs == (("runs", 2),)
+        failing.run()
+    assert failing.programs == (("runs", 2),)
     assert [answer.result() for answer in answers] == [("a", "a", "ab", 1.0), ("a", "a", "c!", 1.0)]
+    stepped = ScoringServer(Threaded("b", width=1, short=1), weights(1.0))
+    stepped.submit("x")
+    stepped.submit("y")
+    stepped.compile_waiting(behind=True)
+    # A pass an output short fails its step (`zip(..., strict=True)`).
+    with pytest.raises(ValueError):
+        stepped.run()
+    assert not any(thread.name == "scoring-compiles-behind" for thread in threading.enumerate())
 
 
 def test_a_warm_up_within_a_block_compiling_at_once_is_refused():

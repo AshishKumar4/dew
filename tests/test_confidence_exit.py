@@ -89,8 +89,7 @@ head pooling each question's span from that pass, which a server answers
 
 def _objective(arm: str, dtype) -> DecisionObjective:
     """The arm's decision over a backbone looping its first two layers `STEPS` times before its third, in
-    `dtype`: the labels' loop gated under no threshold, as a saved run's gated decoder is, its gate weighing
-    no inference's pass."""
+    `dtype`, the labels' loop gated under no threshold, as a saved gated decoder is."""
     layout, kind, head = ARMS[arm]
     looped = kind(vocab_size=256, **{**TINY_DECODER, "num_layers": 3, "max_seq_len": layout.max_len},
                   dtype=dtype, loop=Loop(STEPS, layers=(0, 2), exit_gate=arm == "labels"))
@@ -242,26 +241,21 @@ def test_a_confidence_exits_unsure_rows_move_whole_into_the_fewest_windows_the_l
                      if sum(least < threshold) <= len(rows) // 2), key=holding)
     unsure = [rows[index] for _, standing in windows for index in standing if least[index] < threshold]
     needed = max(PassPlan.holding(looped, unsure).placing[planned.shape.length].windows) + 1
-
-    def halving(count):
-        width = plan.count
-        while width > 1 and width // 2 >= count:
-            width //= 2
-        return width
+    halvings = [plan.count >> shift for shift in range(plan.count.bit_length())]
     counted = PassTokens()
     stopped = looped._pass(planned, counted=counted, confidence_exit=ConfidenceExit(threshold))
     for held, sure in zip(stopped, least >= threshold, strict=True):
         np.testing.assert_array_equal(held.exit_passes, np.full(len(held.logits), 1 if sure else STEPS))
-    assert list(counted.widths.values()) == [collections.Counter({halving(needed): STEPS - 1})]
-    assert halving(needed) < halving(holding(threshold)), (needed, holding(threshold), plan.count)
+    width = min(size for size in halvings if size >= needed)
+    assert list(counted.widths.values()) == [collections.Counter({width: STEPS - 1})]
+    assert width < min(size for size in halvings if size >= holding(threshold)), (needed, holding(threshold))
 
 
 @attending("xla")
 def test_a_confidence_exits_stopped_pass_traces_once_at_any_threshold():
     """The stopped pass reads its threshold as an operand (`sure_rows`' bound): scoring rows already scored
-    under one threshold traces no program again under another. Its gate under an exit threshold of its own,
-    a call is stopped by one rule and refused the confidence exit (the gate's answers silently stood for the
-    exit's)."""
+    under one threshold traces no program again under another; a gate's own exit threshold, a call's one
+    stopping rule, refuses it."""
     looped, _ = _tasks("labels", _variables("labels", 0))
     rows = [row for laid in looped.rows(_requests()) for row in laid]
     looped._pass(looped._planned(rows), confidence_exit=ConfidenceExit(0.61))
@@ -290,8 +284,7 @@ def test_a_served_confidence_exit_reads_each_request_at_one_pass_and_the_unsure_
     one pass gives it is at least the threshold sure (a choice's and a score's likeliest option, a yes or
     no's likelier side, as the responses state them) and at its last pass where not, each answer reporting
     that pass; its metrics count the windows each later pass of every pass it ran. Warmed on its waiting
-    requests (`compile_waiting`), every executable before released, serving its unsure ones compiles
-    nothing: a warm-up lowers every continuation of a pass's walk, the stop's read and the later passes."""
+    requests (`compile_waiting`), every executable released before, serving its unsure ones compiles none."""
     from dew.nn.kernels.options import release
     from dew.telemetry.compiles import Compiles
 
@@ -532,9 +525,8 @@ def test_a_multimodal_backbones_rows_stop_through_its_language_model(tmp_path):
                                          ("the site is down", {"team": TEAM, "urgent": URGENT})])
             for row in laid]
     _, windows, _, plan = decide._forwarded(decide._planned(rows))
-    looping = plan.count
-    while looping > 1 and looping // 2 >= len(windows):
-        looping //= 2
+    looping = min(size for size in (plan.count >> shift for shift in range(plan.count.bit_length()))
+                  if size >= len(windows))
     for threshold, passes, width in ((1e-6, 1, 0), (1.0, STEPS, looping)):
         counted = PassTokens()
         stopped = decide._pass(decide._planned(rows), counted=counted,
