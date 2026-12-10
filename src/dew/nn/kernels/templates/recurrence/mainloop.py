@@ -916,14 +916,12 @@ def solve_persistent(call: Call) -> bool:
 def summing_staging(call: Call) -> tuple:
     """`algebra.summed_pairs`' staging: the fp32 operand's three bf16 parts its 'summed' product takes,
     staged, none where the family's products read their left operands from registers
-    (`Family.operands_in_registers`, `summed_issuer`: `Issuer`'s register operand) but for a looped walk's
-    (`Call.loops_pairs`: in registers beside a 128-token chunk's loop, a scores' backward spilled on an
-    A100), the triangle's one part (`product.Exact`), and the scratch its columns' sums across warps take
-    (`column_sums`): staged there, the parts overflow an A100's block at keys 256 wide. A block of the
-    chunk's pairs at a time (`Call.pair`)."""
+    (`Family.operands_in_registers`, `summed_issuer`: `Issuer`'s register operand), the triangle's one part
+    (`product.Exact`), and the scratch its columns' sums across warps take (`column_sums`): staged there, the
+    parts overflow an A100's block at keys 256 wide. A block of the chunk's pairs at a time (`Call.pair`)."""
     chunk = call.pair
     exact_parts = product.bf16_part_count(jnp.float32, accurate=True)
-    staged = (() if _summed_in_registers(call)
+    staged = (() if call.family.operands_in_registers
               else staging_tiles(call.family, Operand(chunk, exact_parts, jnp.dtype(jnp.float32)),
                                  (chunk, chunk)))
     return (*staged, (call.family.staged_memory((chunk, chunk), jnp.bfloat16),), column_sums_scratch(call))
@@ -946,14 +944,9 @@ def summed_issuer(staging: tuple, call: Call) -> tuple:
     """`algebra.summed_pairs`' issuer and column sums on `summing_staging`'s staging: its fp32 operand's parts
     staged, or held in registers where the family's products read them there."""
     *staged, exact, scratch = staging
-    parts = product.bf16_part_count(jnp.float32, accurate=True) if _summed_in_registers(call) else staged[0]
+    parts = (product.bf16_part_count(jnp.float32, accurate=True)
+             if call.family.operands_in_registers else staged[0])
     return Issuer(call, {"summed": parts, "summed.exact": exact}), column_sums(call, scratch)
-
-
-def _summed_in_registers(call: Call) -> bool:
-    """Whether `algebra.summed_pairs`' fp32 operand's parts stay in registers for its product
-    (`summing_staging`): where the family's products read them there and its walk takes one block of pairs."""
-    return call.family.operands_in_registers and not call.loops_pairs
 
 
 def chunk_liveness(index: int):
