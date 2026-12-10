@@ -2461,7 +2461,7 @@ def parse_args(argv=None):
     return parser.parse_args(argv)
 
 def main(argv=None) -> None:
-    serve_mode(MODES, parse_args(argv))
+    serve_mode(MODES, parse_args(argv), parse_args)
 
 
 if __name__ == "__main__":

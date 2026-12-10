@@ -8,6 +8,7 @@ import io
 import json
 import os
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -17,7 +18,7 @@ import threading
 import time
 import warnings
 import weakref
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Mapping, Sequence
 from pathlib import Path
 from types import TracebackType
 from typing import IO, NamedTuple
@@ -140,7 +141,7 @@ def worker_parser(modes: Mapping[str, Callable], doc: str | None) -> argparse.Ar
     """A worker's command line: the `modes` it runs, the file its JSON result goes to, and its place in
     the pool (`prepare_worker`). A worker adds its modes' own options."""
     parser = argparse.ArgumentParser(description=doc)
-    parser.add_argument("mode", choices=sorted(modes))
+    parser.add_argument("mode", choices=sorted({*modes, SERVE}))
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--coordinator", help="host:port of the jax.distributed service")
     parser.add_argument("--processes", type=int, default=1)
@@ -149,11 +150,51 @@ def worker_parser(modes: Mapping[str, Callable], doc: str | None) -> argparse.Ar
     return parser
 
 
-def serve_mode(modes: Mapping[str, Callable], args) -> None:
-    """In a worker: join the pool and write the mode's result as JSON to `args.out`."""
+def serve_mode(modes: Mapping[str, Callable], args,
+               parse: Callable[[list[str]], argparse.Namespace] | None = None) -> None:
+    """In a worker: join the pool and write the mode's result as JSON to `args.out`; or, a shared pool's
+    (`SERVE`), each run asked of it in turn, read by `parse` (`serve_runs`)."""
     prepare_worker(args)
+    if args.mode == SERVE:
+        assert parse is not None, "a shared pool's worker reads each run's command line"
+        serve_runs(modes, args, parse)
+        return
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(modes[args.mode](args)))
+
+
+SERVE = "serve"
+"""The mode of a shared pool's worker (`SharedPool`), which runs the modes asked of it (`serve_runs`)."""
+
+
+def serve_runs(modes: Mapping[str, Callable], args, parse: Callable[[list[str]], argparse.Namespace]) -> None:
+    """In a shared pool's worker, joined to its pool (`SharedPool`): each run asked of it, in turn, its
+    request `<n>.json` in its channel (`args.out`, a directory) read as a command line `parse` reads, its
+    place in the pool this worker's, under the Dew settings its test runs under (`DEW_` variables, read
+    where they are used, as a forked worker's are, `reapplied`), its result written where the run says and
+    `<n>.done` beside the request once it is. A run that raises ends the worker, its traceback its output."""
+    place = ["--processes", str(args.processes), "--process-id", str(args.process_id),
+             *([] if args.coordinator is None else ["--coordinator", args.coordinator])]
+    applied: set[str] = set()
+    number = 0
+    while True:
+        request = args.out / f"{number}.json"
+        if not request.exists():
+            time.sleep(POLL_SECONDS)
+            continue
+        asked = json.loads(request.read_text())
+        for name in applied - asked["settings"].keys():
+            os.environ.pop(name, None)
+        os.environ.update(asked["settings"])
+        applied = set(asked["settings"])
+        run = parse([*asked["argv"], *place])
+        print(f"--- run {number}: {run.mode}", flush=True)
+        run.out.parent.mkdir(parents=True, exist_ok=True)
+        run.out.write_text(json.dumps(modes[run.mode](run)))
+        written = args.out / f"{number}.done.part"
+        written.write_text("")
+        written.rename(args.out / f"{number}.done")
+        number += 1
 
 
 @contextlib.contextmanager
@@ -662,17 +703,24 @@ def spawn(mode: str, out: Path, processes: int = 1, process_id: int = 0,
                "--processes", str(processes), "--process-id", str(process_id)]
     if coordinator is not None:
         command += ["--coordinator", coordinator]
+    command += flag_arguments(flags)
+    devices = MESH_DEVICES // processes if devices is None else devices
+    if process_id == 0 and processes > 1:
+        # A server for each rank, importing at once (`warm`).
+        warm({**worker_env(devices), **(environment or {})}, processes)
+    return start_process(command, devices, environment=environment)
+
+
+def flag_arguments(flags: Mapping[str, object]) -> list[str]:
+    """`flags` as a worker's command line reads them: each its option, a true one alone, a None one none."""
+    command: list[str] = []
     for name, value in flags.items():
         flag = "--" + name.replace("_", "-")
         if value is True:
             command.append(flag)
         elif value is not None:
             command += [flag, str(value)]
-    devices = MESH_DEVICES // processes if devices is None else devices
-    if process_id == 0 and processes > 1:
-        # A server for each rank, importing at once (`warm`).
-        warm({**worker_env(devices), **(environment or {})}, processes)
-    return start_process(command, devices, environment=environment)
+    return command
 
 
 def terminate(processes: Sequence[Worker]) -> None:
@@ -744,6 +792,10 @@ def report_of(process: Worker, out: Path, timeout: float = 600,
 
 
 def run_worker(mode: str, out: Path, **flags) -> dict:
+    """`mode`'s report from one worker on every device (`spawn`'s), a shared one's where it may run there
+    (`shared_runs`)."""
+    if shares(flags):
+        return shared_runs([(mode, [out], 1, flags)], 600)[0][0]
     with ProcessGroup() as pool:
         pool.running.append(spawn(mode, out, **flags))
         return report_of(pool.running[0], out)
@@ -759,7 +811,11 @@ def run_pools(*pools: tuple[str | Path, Path, int, Mapping], timeout: float = 60
               start: Callable[..., Worker] = spawn) -> list[list[dict]]:
     """Each pool `(mode, directory, processes, flags)` launched at once, each its own coordinator, and
     each one's reports in rank order (`run_pool`): runs that read nothing of one another's, as a resumed
-    run and the run nobody stopped that it is compared with, take the longer one's time, not the sum."""
+    run and the run nobody stopped that it is compared with, take the longer one's time, not the sum.
+    Pools of `spawn`'s workers run on shared pools (`shared_runs`), each its own where they run at once."""
+    if start is spawn and all(shares(flags) for *_, flags in pools):
+        return shared_runs([(mode, [directory / f"process{index}.json" for index in range(processes)],
+                             processes, flags) for mode, directory, processes, flags in pools], timeout)
     with ProcessGroup() as group:
         launched = []
         for mode, directory, processes, flags in pools:
@@ -792,6 +848,135 @@ def pool_reports(pool: Sequence[Worker], outs: Sequence[Path], timeout: float) -
             running = ", ".join(out.name for out, code in zip(outs, exits, strict=True) if code is None)
             raise stuck(pool, f"let {running} finish within {timeout}s")
         time.sleep(POLL_SECONDS)
+
+
+SHARED_AT_MOST = 3
+"""The shared pools (`SharedPool`) kept at most, those past it that run nothing ended, the least recently
+used first: each rank holds what it traced and compiled."""
+
+
+class SharedPool:
+    """`processes` workers of `WORKER` on `devices` CPU devices each, in one pool (one coordinator, where
+    there are several), started once and kept, each serving the runs asked of it in turn (`serve_runs`):
+    a test's run on a pool of its shape and environment (`shared_pool`) takes what a run the pool ran before
+    traced and compiled, in memory, as one process's runs do, and starts no interpreter and joins no pool
+    (a fit's resumed run and the run it resumes, a pool's run and one process's, a test's cases and a task's
+    tests). A run that fails, or does not end in time, ends its pool, every worker's output the failure's;
+    the next run starts another."""
+
+    def __init__(self, key: Hashable, processes: int, devices: int):
+        self.key, self.processes = key, processes
+        self.directory = Path(tempfile.mkdtemp(prefix="dew-pool-"))
+        for index in range(processes):
+            (self.directory / f"rank{index}").mkdir()
+        coordinator = None if processes == 1 else f"127.0.0.1:{coordinator_port()}"
+        self.workers = [spawn(SERVE, self.directory / f"rank{index}", processes, index, coordinator, devices)
+                        for index in range(processes)]
+        self.asked = 0
+        self.busy = False
+        self.used = time.monotonic()
+
+    def ask(self, mode: str | Path, outs: Sequence[Path], flags: Mapping[str, object]) -> int:
+        """Ask each worker to run `mode` under `flags`, writing its report to its place in `outs`, under this
+        process's Dew settings (`serve_runs`); the run's number."""
+        number, self.asked = self.asked, self.asked + 1
+        settings = {name: value for name, value in os.environ.items()
+                    if name.startswith("DEW_") and reapplied(name)}
+        for index, out in enumerate(outs):
+            request = {"argv": [str(mode), "--out", str(out), *flag_arguments(flags)], "settings": settings}
+            written = self.directory / f"rank{index}" / f"{number}.json.part"
+            written.write_text(json.dumps(request))
+            written.rename(written.with_name(f"{number}.json"))
+        return number
+
+    def done(self, number: int) -> bool:
+        """Whether every worker has run run `number`."""
+        return all((self.directory / f"rank{index}" / f"{number}.done").exists()
+                   for index in range(self.processes))
+
+    def close(self) -> None:
+        """End its workers and its channels."""
+        terminate(self.workers)
+        shutil.rmtree(self.directory, ignore_errors=True)
+
+
+_SHARED: list[SharedPool] = []
+"""The shared pools this process keeps (`shared_pool`)."""
+
+
+def shares(flags: Mapping[str, object]) -> bool:
+    """Whether a run under `flags` may run on a shared pool (`SharedPool`): one of `WORKER`'s, in the
+    environment its pool's workers start in (none of its own)."""
+    script = flags.get("script", WORKER)
+    return isinstance(script, str | Path) and Path(script) == WORKER and flags.get("environment") is None
+
+
+def shared_pool(processes: int, devices: int) -> SharedPool:
+    """An idle shared pool of `processes` workers on `devices` devices each, started in this environment
+    (`served_environment`), a new one where none is, those past `SHARED_AT_MOST` that run nothing ended."""
+    key = (processes, devices, frozenset(served_environment(worker_env(devices)).items()))
+    pool = next((each for each in _SHARED if each.key == key and not each.busy), None)
+    if pool is None:
+        pool = SharedPool(key, processes, devices)
+        _SHARED.append(pool)
+        idle = sorted((each for each in _SHARED if not each.busy and each is not pool),
+                      key=lambda each: each.used)
+        for ended in idle[:max(len(_SHARED) - SHARED_AT_MOST, 0)]:
+            _SHARED.remove(ended)
+            ended.close()
+    pool.busy, pool.used = True, time.monotonic()
+    return pool
+
+
+def shared_runs(runs: Sequence[tuple[str | Path, Sequence[Path], int, Mapping[str, object]]],
+                timeout: float) -> list[list[dict]]:
+    """Each run `(mode, outs, processes, flags)` on a shared pool of its own (`shared_pool`), asked at once,
+    and each one's reports in rank order, once all have run within one deadline, `timeout` seconds from
+    now: a worker that exits fails its run at once, with its output, and a pool still running at the
+    deadline is aborted for its stacks (`stuck`); either pool is let go, the rest kept."""
+    asked: list[tuple[SharedPool, int, Sequence[Path]]] = []
+    try:
+        for mode, outs, processes, flags in runs:
+            devices = flags.get("devices")
+            pool = shared_pool(processes, MESH_DEVICES // processes if devices is None else int(str(devices)))
+            for out in outs:
+                out.parent.mkdir(parents=True, exist_ok=True)
+            given = {name: value for name, value in flags.items() if name not in ("devices", "script")}
+            asked.append((pool, pool.ask(mode, outs, given), outs))
+        deadline = time.monotonic() + timeout
+        while not all(pool.done(number) for pool, number, _ in asked):
+            for pool, number, outs in asked:
+                exits = [worker.poll() for worker in pool.workers]
+                failed = next((index for index, code in enumerate(exits) if code is not None), None)
+                if failed is not None and not pool.done(number):
+                    _let_go(pool)
+                    terminate(pool.workers)
+                    raise AssertionError(f"{outs[failed].name} exited {exits[failed]}\n"
+                                         f"{output(pool.workers[failed], 60)}")
+            if time.monotonic() >= deadline:
+                running = [pool for pool, number, _ in asked if not pool.done(number)]
+                for pool in running:
+                    _let_go(pool)
+                raise stuck([worker for pool in running for worker in pool.workers],
+                            f"run within {timeout}s on its shared pool")
+            time.sleep(POLL_SECONDS)
+        return [[json.loads(out.read_text()) for out in outs] for _, _, outs in asked]
+    finally:
+        for pool, _, _ in asked:
+            pool.busy = False
+
+
+def _let_go(pool: SharedPool) -> None:
+    """`pool` asked nothing again (a run on it failed)."""
+    if pool in _SHARED:
+        _SHARED.remove(pool)
+
+
+@atexit.register
+def _shared_ended() -> None:
+    """Every shared pool ended with this process."""
+    for pool in _SHARED:
+        pool.close()
 
 
 def assert_exits_cleanly(program: str) -> None:
