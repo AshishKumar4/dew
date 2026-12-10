@@ -26,9 +26,9 @@ from generation_support import interprets
 from reference_error import Followed, Rounded, as_given, assert_as_exact, widened
 
 from dew.nn import precision
-from dew.nn.derivatives import linear_tangent
 from dew.nn.blocks import table_rows
 from dew.nn.dense import Dense
+from dew.nn.derivatives import linear_tangent
 from dew.nn.kernels import formats, gemm, generation, low_rank, projections, router
 from dew.nn.kernels.symmetric import symmetric_gram, symmetric_polynomial
 from dew.nn.sharding import automatic_axes
@@ -1729,7 +1729,6 @@ def test_a_launchs_second_order_pulls_an_output_no_pass_reached_back_as_zeros(wi
     `2 dx`, the unreached output's cotangent zeros of its type, the structural None none, whether its higher
     order's pullback sums its routes wide (`wide_orders`) or is JAX's own (row 15871)."""
     from dew.nn.derivative_kinds import KernelGlue
-    from dew.nn.kernels import generation
 
     def portable(x):
         return x * x, None, x + 1.0
