@@ -572,6 +572,29 @@ of them, as the persistent cache's key reads none."""
 
 
 @contextlib.contextmanager
+def facts_apart() -> Iterator[None]:
+    """A block in which the kernel choices (`KERNEL_CHOICES`), which a trace reads only through a traced fact
+    (`dew.nn.kernels.generation.kernel_named`), stand at their default, so the key of a trace held with the
+    facts it read (`dew.nn.kernels.options.trace_context`'s `facts_apart`) states none, and the trace holds
+    under every choice it did not read."""
+    with KERNEL_CHOICES(()):
+        yield
+
+
+READ_AS_FACTS: set[contextvars.ContextVar] = set()
+"""The context variables of Dew's a trace reads only through a traced fact (`read_as_fact`), which the key of
+a trace held with the facts it read leaves out (`dew.nn.kernels.options.trace_context`'s `facts_apart`)."""
+
+
+def read_as_fact[Variable: contextvars.ContextVar](variable: Variable) -> Variable:
+    """`variable`, a context variable a trace reads only through a traced fact (the certifying device,
+    `dew.nn.kernels.templates.report.certifying_kind`): registered so the key of a trace held with the facts
+    it read leaves it out (`READ_AS_FACTS`)."""
+    READ_AS_FACTS.add(variable)
+    return variable
+
+
+@contextlib.contextmanager
 def unrecorded() -> Iterator[None]:
     """A block whose traces record into none of a trace's collections (`RECORDING`): a nested trace whose
     launches and routes are its caller's to record (a portable walk under its dispatch's receipt) keys alike
