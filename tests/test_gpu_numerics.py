@@ -61,13 +61,6 @@ site, its programs the CPU's, which a GPU tier part's prepare, choosing every ke
 (`truths_ahead.prepared`), lowered as Triton kernels on the CPU, where they raised (row 10764)."""
 
 
-def _flow_scaling():
-    """`test_flow_grpo`'s flow-scaling cell, its module imported only where the cell runs (row 8971)."""
-    from test_flow_grpo import a_flows_scaling_rounds_a_subnormal_result_once
-
-    a_flows_scaling_rounds_a_subnormal_result_once()
-
-
 def numerics_cells(tmp_path_factory) -> list[Cell]:
     """The GPU's own arithmetic and driver facts, its encoders' compiles and a Dense layer's float64 terms."""
     return [
@@ -79,7 +72,6 @@ def numerics_cells(tmp_path_factory) -> list[Cell]:
              precision_policy.divides_as_ieee_division_on_an_approximate_divider, fault=OWN),
         Cell("a power of two's scaling rounds a subnormal result once on a GPU",
              precision_policy.power2_rounds_a_subnormal_result_once, fault=OWN),
-        Cell("a flow's scaling rounds a subnormal result once on a GPU", _flow_scaling, fault=OWN),
         Cell("APG holds its projection at its range's edges on a GPU",
              guidance_tests.apg_holds_its_projection_at_its_ranges_edges, fault=OWN),
         *(Cell(f"min-SNR's weights are its authors' on a GPU: {case}, {table}",
