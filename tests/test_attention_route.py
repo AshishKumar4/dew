@@ -23,7 +23,7 @@ from attention_oracle import attention_terms, kept, traced_attention_terms
 from flax import linen as nn
 from generation_support import COMPILES_ON_CPU, here
 from jax.sharding import Mesh, PartitionSpec
-from reference_error import FEWEST_SEEDS, assert_as_exact, with_gradients
+from reference_error import FEWEST_SEEDS, assert_as_exact, equations, with_gradients
 from sharded import MOVES, assert_runs_per_shard
 from test_attention_template import (
     DTYPES,
@@ -374,15 +374,6 @@ def test_a_call_named_onto_the_template_lowers_for_a_gpu(generation_name, names)
                     lowered = lowered_for(trained if differentiated else attend, operands, generation_name)
                     assert any(call.kind in PALLAS for call in kernel_calls(lowered)), (
                         name, form, differentiated)
-
-
-def _documents(rows: int, queries: int) -> jax.Array:
-    """`[rows, queries]` documents: two a row, of 40 and the rest, ids 2^24 and 2^24 + 1, which float32 does
-    not tell apart, beside padding (id 0) at queries 3 and 7, which under causality see no key, every other
-    query a key of its own document's before it."""
-    ids = np.where(np.arange(queries) < 40, 2 ** 24, 2 ** 24 + 1)
-    ids[[3, 7]] = 0
-    return jnp.asarray(np.broadcast_to(ids, (rows, queries)))
 
 
 SIDE_OF_ONE_SEEDS = 16
@@ -825,7 +816,6 @@ def _launches(fn, *operands) -> set[str]:
     the template's Pallas launches ('template', `report.named`'s `attention_` kernels), and any other native
     launch by its name."""
     from jax._src.cudnn import fused_attention_stablehlo as cudnn_attention
-    from reference_error import equations
 
     from dew.nn import programs
 
@@ -1036,7 +1026,6 @@ def test_a_differentiated_calls_residuals_are_what_a_policy_saving_their_name_ke
     the gradients under it are the plain call's bit for bit."""
     from jax._src.ad_checkpoint import saved_residuals
     from jax.core import ShapedArray
-    from reference_error import equations
 
     from dew.nn.residuals import Residual
 
@@ -1071,9 +1060,42 @@ def test_a_differentiated_calls_residuals_are_what_a_policy_saving_their_name_ke
         np.testing.assert_array_equal(np.asarray(kept_grad), np.asarray(plain_grad))
 
 
+def _decoder_rungs_keep_compact_residuals(rows, tokens, heads, width, expected):
+    """A decoder's public recompute-only rungs run `DecoderBlock._forward` without nn.remat and keep compact
+    `OutputResiduals` even when naming GATED_PRODUCT or ATTENTION_KEPT."""
+    from jax._src.ad_checkpoint import saved_residuals
+    from jax.core import ShapedArray
+
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.backbones.decoder_block import RematPolicy
+    from dew.nn.residuals import Residual
+
+    given = ("from the argument", "from a constant")
+    token_spec = jax.ShapeDtypeStruct((rows, tokens), jnp.int32)
+
+    def built(remat):
+        model = CausalTransformer(
+            vocab_size=64, emb_features=heads * width, num_layers=1, num_heads=heads,
+            num_kv_heads=heads, head_dim=width, mlp_features=heads * width * 2,
+            max_seq_len=tokens, dtype="bfloat16", remat=remat)
+        return model, jax.eval_shape(model.init, jax.random.key(0), token_spec)
+
+    for recompute_names in ((Residual.GATED_PRODUCT,), (Residual.ATTENTION_KEPT,)):
+        model, variables = built(RematPolicy(recompute=recompute_names))
+        checked = jax.checkpoint(
+            lambda params, ids, m=model: m.apply(params, ids, train=True),
+            policy=jax.checkpoint_policies.save_only_these_names(Residual.ATTENTION_KEPT))
+        held = sorted(
+            (aval.shape, aval.dtype)
+            for aval, source in saved_residuals(checked, variables, token_spec)
+            if isinstance(aval, ShapedArray) and not source.startswith(given))
+        assert held == expected, (recompute_names, held)
+
+
 def test_an_output_residual_mosaic_call_keeps_only_batch_led_output_and_row_stats():
     """An ungated bf16 Mosaic call (`Kept.OUTPUT`) names only its `(out, peak, total)` under
-    `Residual.ATTENTION_KEPT` (no wide fp32 split copy or constant sentinel broadcasts), replays no forward
+    `Residual.ATTENTION_KEPT` (no wide fp32 split copy or constant sentinel broadcasts), an output-hooked one
+    its fp32 output and rows alike, replays no forward
     launch in its backward, forms its backward's D from the output without expanding it, and declares query
     axis 0 as axis 0 of every Mosaic forward output (`OUTPUT_DIMS`, both `Kept.OUTPUT` and `Kept.SPLIT`)."""
     import json
@@ -1081,7 +1103,6 @@ def test_an_output_residual_mosaic_call_keeps_only_batch_led_output_and_row_stat
     from jax._src.ad_checkpoint import saved_residuals
     from jax._src.pallas.mpmd import mpmd_map_p
     from jax.core import ShapedArray
-    from reference_error import equations
 
     from dew.nn.kernels import generation
     from dew.nn.kernels.templates.outputs import OUTPUT_DIMS
@@ -1135,27 +1156,13 @@ def test_an_output_residual_mosaic_call_keeps_only_batch_led_output_and_row_stat
         # Re-enter ATTENTION_KEPT-retained replay after non-retained replay on the same cached callable:
         assert saved_under((Residual.GATED_PRODUCT,), (Residual.Q_PROJ, Residual.ATTENTION_KEPT),
                            rematted=True) == expected
+        hooked = saved_residuals(jax.checkpoint(gated, policy=jax.checkpoint_policies.save_only_these_names(
+            Residual.ATTENTION_KEPT)), spec, spec, spec)
+        wide = [(shape, jnp.dtype(jnp.float32)) for shape, _ in expected]
+        assert sorted((aval.shape, aval.dtype) for aval, source in hooked
+                      if isinstance(aval, ShapedArray) and not source.startswith(given)) == wide, hooked
 
-        # Public recompute-only policies run DecoderBlock._forward without nn.remat and must keep compact
-        # OutputResiduals even when naming GATED_PRODUCT or ATTENTION_KEPT.
-        from dew.nn.backbones.causal_transformer import CausalTransformer
-        from dew.nn.backbones.decoder_block import RematPolicy
-
-        token_spec = jax.ShapeDtypeStruct((rows, tokens), jnp.int32)
-        for recompute_names in ((Residual.GATED_PRODUCT,), (Residual.ATTENTION_KEPT,)):
-            model = CausalTransformer(
-                vocab_size=64, emb_features=heads * width, num_layers=1, num_heads=heads,
-                num_kv_heads=heads, head_dim=width, mlp_features=heads * width * 2,
-                max_seq_len=tokens, dtype="bfloat16", remat=RematPolicy(recompute=recompute_names))
-            variables = jax.eval_shape(model.init, jax.random.key(0), token_spec)
-            checked = jax.checkpoint(
-                lambda params, ids, m=model: m.apply(params, ids, train=True),
-                policy=jax.checkpoint_policies.save_only_these_names(Residual.ATTENTION_KEPT))
-            held = sorted(
-                (aval.shape, aval.dtype)
-                for aval, source in saved_residuals(checked, variables, token_spec)
-                if isinstance(aval, ShapedArray) and not source.startswith(given))
-            assert held == expected, (recompute_names, held)
+        _decoder_rungs_keep_compact_residuals(rows, tokens, heads, width, expected)
 
         def backward_of(form):
             return list(equations(jax.make_jaxpr(

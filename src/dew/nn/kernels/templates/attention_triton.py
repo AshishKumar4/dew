@@ -72,7 +72,6 @@ from dew.nn.kernels.templates.attention import (
 from dew.nn.kernels.templates.attention_launch import AttentionLaunch
 from dew.nn.kernels.templates.base import Template
 from dew.nn.kernels.templates.hooks import TRACED_TILE
-from dew.nn.precision import power2
 
 
 @dataclasses.dataclass(frozen=True, order=True)
@@ -777,71 +776,34 @@ def _dq_kernel(bounds_ref, start_ref, end_ref, *refs, ids: bool, score_kinds: tu
     q_pos = pl.program_id(0) * block_q + jnp.arange(block_q)[:, None]
     # The logits from the query taken by its power, as the forward took them (`prescale`).
     query, dout = by_power(query_ref[...], prescale), dout_ref[...]
-    peak, total = peak_ref[...], total_ref[...]
-    product = functools.partial(_issued, interpret=interpret)
-    # D's and the anchor's products with dO, summed as `product` sums dP (`gradient.off_anchor_delta`).
-    row_products = functools.partial(kernel_rows, interpret=interpret)
     intervals = _intervals(start_ref, end_ref)
     query_ids = [ref[...] for ref in id_refs[:1]]
 
-    def tile(index):
+    def formed(index, *, slopes: bool = False):
+        # A key tile's positions, mask, keys and values, and its logits as the forward formed them, with
+        # their hook's slopes where asked (`attention_program.dq_program`).
         keys = pl.ds(index * block_k, block_k)
         k_pos = index * block_k + jnp.arange(block_k)[None, :]
         seen = _seen(k_pos, intervals, (query_ids[0][:, None], id_refs[1][keys][None, :]) if ids else None)
         params = _tile_params(score_refs, score_kinds, head, keys)
-        return keys, k_pos, seen, params
-
-    maximum = maximum_ref[...]
-
-    def formed(index):
-        # Every weight against the forward's maximum m, so no running maximum rescales a sum
-        # (`gradient.OffAnchor`); the weights are this launch's own, exp(s - m) over its logits, so they
-        # sum to one over them whatever logits the forward took.
-        keys, k_pos, seen, params = tile(index)
-        logits, _ = gradient.tile_logits(score_mod, kernel_dot(query, key_ref[keys, :].T, interpret), seen,
-                                        q_pos, k_pos, params, scale=scale if how.factor is None else 1.0)
-        return k_pos, logits, value_ref[keys, :]
-
-    # From the softmax's initial state (`gradients`): its maximum, denominator and share of D's numerator.
-    key_index = index_ref[...]
-    peak0, shares = peak, (total, initial_ref[...])
-    shift = shift_ref[...]
-    before, state_total = gradient.off_anchor_start(peak, total, maximum, value_ref.shape[-1], shift)
-    if split:
-        # The forward took the first pass (`algebra.training_step`).
-        others_ref, own_ref, others_total_ref, forward_total_ref = split_refs
-        prior = forward_total_ref[...]
-        anchor, delta, key_index = gradient.split_delta(
-            others_ref[...], own_ref[...], others_total_ref[...], prior, state_total, anchor_value_ref[...],
-            dout, key_index, shift, rows=row_products)
-    else:
-        state = program.off_anchor_pass(bounds_ref[0], bounds_ref[1], formed, before, maximum, key_index,
-                                        shift, how, product)
-        prior = power2(state.total, shift)
-        anchor, delta, key_index = gradient.off_anchor_delta(state, anchor_value_ref[...], dout, state_total,
-                                                            shares[1], key_index, shift,
-                                                            rows=row_products)
-    peak = maximum
-    index_out_ref[...] = key_index
-    summed = tuple(kind in DQ_GRADS for kind in score_kinds)
-
-    def weighed(index):
-        # A key tile's operands as the derived dQ walk reads them (`attention_program.dq_sums`).
-        keys, k_pos, seen, params = tile(index)
         key = key_ref[keys, :]
-        logits, slopes = gradient.tile_logits(score_mod, kernel_dot(query, key.T, interpret), seen, q_pos,
-                                             k_pos, params, scale=scale if how.factor is None else 1.0,
-                                             slopes=True)
-        return k_pos, seen, key, value_ref[keys, :], logits, slopes
+        logits, slope = gradient.tile_logits(score_mod, kernel_dot(query, key.T, interpret), seen, q_pos,
+                                            k_pos, params, scale=scale if how.factor is None else 1.0,
+                                            slopes=slopes)
+        return k_pos, seen, key, value_ref[keys, :], logits, slope
 
-    # Each cotangent over the prior denominator, taken to the pass's own at the end (`gradient.dq_finish`),
-    # at the call's whole scale, its logits at the scale its query's power left (`prescale`).
-    sums = program.dq_sums(weighed, query, dout, peak, anchor, delta, prior, bounds_ref[0], bounds_ref[1],
-                           key_index, None, hooked=score_mod is not None, score_kinds=score_kinds,
-                           summed=summed, prescale=prescale, grad_scale=grad_scale, how=how,
-                           accurate=accurate, dot=product)
-    dq, delta, lost, total, mass, grads = gradient.dq_finish(sums, prior, state_total, peak0, shares, peak,
-                                                            anchor, delta, accurate=accurate)
+    # The forward's split sums and denominator, where it gives them (`gradient.split_delta`).
+    sums = tuple(ref[...] for ref in split_refs) if split else None
+    found = program.dq_program(
+        program.DqRows(query, dout, peak_ref[...], total_ref[...], initial_ref[...], maximum_ref[...],
+                       index_ref[...], shift_ref[...], anchor_value_ref[...], sums),
+        bounds_ref[0], bounds_ref[1], formed, score_mod=score_mod, score_kinds=score_kinds,
+        prescale=prescale, grad_scale=grad_scale, how=how, accurate=accurate,
+        dot=functools.partial(_issued, interpret=interpret),
+        row_products=functools.partial(kernel_rows, interpret=interpret), keys=key_ref.shape[0],
+        value_width=value_ref.shape[-1])
+    dq, delta, anchor, peak, total, mass, lost, key_index, grads = found
+    index_out_ref[...] = key_index
     dq_ref[...] = dq
     delta_ref[...] = delta
     lost_ref[...] = lost
@@ -891,12 +853,9 @@ def _dkv_kernel(ranges_ref, start_ref, end_ref, *refs, ids: bool, score_kinds: t
         products = kernel_dot(by_power(query, prescale), key.T, interpret)
         logits, slopes = gradient.tile_logits(score_mod, products, seen, q_pos, k_pos, params,
                                              scale=scale if how.factor is None else 1.0, slopes=True)
-        tiles = {"logits": logits, "q": query, "dout": dout, "peak": peak_ref[rows], "total": total_ref[rows],
-                 "anchor": anchor_ref[rows], "delta": delta_ref[rows], "seen": seen,
-                 "at_anchor": k_pos == index_ref[rows][:, None]}
-        if slopes is not None:
-            tiles["slope"] = slopes[0]
-        return tiles, slopes, seen
+        return program.query_tiles(logits, slopes, seen, query, dout,
+                                   (peak_ref[rows], total_ref[rows], anchor_ref[rows], delta_ref[rows]),
+                                   k_pos == index_ref[rows][:, None])
 
     def pulled(index, grads, pieces):
         # A query tile's hook pieces (`gradient.pulled`): a tile parameter's entries written at its rows,
@@ -1010,9 +969,16 @@ class TritonBackward(AttentionLaunch, Template[BackwardTiles]):
         shared["blocks"] = block_map(KeySpans(start, end, query_ids, key_ids, key.shape[1]), config.block_q,
                                      config.block_k)
         sums = (others, own, others_total, forward_total) if self.split else None
-        dq_out = _dq_launch(query, key, value, dout, peak, total, initial_term, maximum, key_index,
+        # The accurate form's dQ launch at its cotangents' unit scale (`gradient.unit_exponents`, row 6639),
+        # its dO-linear outputs taken back; the dK/dV launch the call's own dO's.
+        unit = gradient.unit_exponents(dout, value, self.scale * self.prescale, accurate=self.accurate,
+                                       keys=key.dtype, per_head=Kind.HEAD in self.score_kinds)
+        queried = dout if unit is None else gradient.unit_scaled(dout, unit)
+        dq_out = _dq_launch(query, key, value, queried, peak, total, initial_term, maximum, key_index,
                             anchor_value, shift, sums, *spans, warps=config.dq_warps,
                             stages=config.dq_stages, **shared)
+        if unit is not None:
+            dq_out = _unit_restored(dq_out, unit, self.score_kinds)
         delta, anchor, peak, total = dq_out[1:5]
         # Each query's anchor key as the dQ launch chose it, -1 where it took D about 0.
         dkv_out = _dkv_launch(query, key, value, dout, peak, total, anchor, delta, dq_out[7], *spans,
@@ -1144,18 +1110,27 @@ def _geometry(query, key, value):
     return batch, queries, heads, width, keys, value_width, heads // kv_heads
 
 
+def _unit_restored(dq_out: tuple, unit: jax.Array, score_kinds: tuple[Kind, ...]) -> tuple:
+    """A dQ launch's outputs (`_dq_launch`) at its call's dO from its unit scale (`gradient.unit_exponents`'s
+    `unit`, `[B, Qp, H]`): dQ, `D - c`, `c`, what the refinement's rounding lost and the hooks' gradients a
+    query's power each, a head's partials its head's (`per_head`); the softmax's rows and anchors as they
+    are."""
+    rows = jnp.swapaxes(unit, 1, 2)
+    dq, refined, anchor, peak, total, mass, lost, chosen, *grads = dq_out
+    back = functools.partial(gradient.unit_scaled, sign=1)
+    grads = gradient.unit_restored_grads(grads, [kind for kind in score_kinds if kind in DQ_GRADS], rows)
+    return (back(dq, unit), back(refined, rows), back(anchor, rows), peak, total, mass, back(lost, rows),
+            chosen, *grads)
+
+
 def _dq_launch(query, key, value, dout, peak, total, initial_term, maximum, key_index, anchor_value, shift,
                sums, start, end, query_ids, key_ids, score_params, *, blocks, score_mod,
                score_kinds: tuple[Kind, ...], scale: float, prescale: float, grad_scale: float,
                how: algebra.Recompute, block_q: int, block_k: int, warps: int, stages: int, accurate: bool,
                interpret: bool) -> tuple[jax.Array, ...]:
     """The backward's dQ launch over padded operands (`backward` pads them): a program per query block
-    and query head takes each query's D about 0 or about the anchor key `key_index`'s `anchor_value · dO`,
-    whichever is nearer, from the forward's split sums (`sums`, `gradient.split_delta`), or where None from
-    a first walk of the key blocks the block map gives it, weighed at the forward's `maximum` from the
-    initial state's maximum, denominator and its values' mean's term (`peak`, `total`, `initial_term`;
-    `gradient.off_anchor_start`, `gradient.off_anchor_delta`); then walks them for dQ under the weights
-    `exp(s - m)`, normalized at the end by their own sum `T`, refining `D - c` from its own sums. Returns dQ
+    and query head runs the dQ program (`attention_program.dq_program`) over the key blocks the block map
+    gives it, from the forward's split `sums` or, where None, its own first pass. Returns dQ
     `[B, Qp, H, Dp]` fp32, `D - c`, `c`, `m`, `T`, the keys' mass and what `D - c`'s rounding lost
     (`gradient.dq_finish`) `[B, H, Qp]`, the anchor key it took
     (-1 where about 0) `[B, H, Qp]` int32, and the gradients of the score hook's head (`[nQb, B, H, 1]`

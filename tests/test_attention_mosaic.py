@@ -689,7 +689,8 @@ def test_fast_fused_backward_prescales_ordinary_queries_before_launch():
     bf16 multiplies inside the traced Mosaic GPU kernel body while keeping tiny custom scales on the
     in-kernel path, deriving the Hopper dedicated TMA producer (`wgmma`) on shared-keys d256, staying on par
     with the float64 reference across separate- and shared-key fused launches (including runtime-masked
-    documents), and preserving extreme subnormal-borderline query dK under `accurate=True`."""
+    documents), and preserving extreme subnormal-borderline query dK and a query's cotangents' bits below
+    bf16's least subnormal under `accurate=True`."""
     from reference_error import equations
 
     spans = template.spans(4096, 4096, 1, causal=True)
@@ -761,6 +762,21 @@ def test_fast_fused_backward_prescales_ordinary_queries_before_launch():
             accurate=True, interpret=True)
     expected_dk = jnp.where(jnp.arange(64) % 2 == 0, 2.0 ** -124, -(2.0 ** -124)).astype(jnp.float32)
     assert jnp.allclose(edge_grads.key[0, :, 0, 0].astype(jnp.float32), expected_dk, rtol=0.0, atol=0.0)
+    # Row 6639's case: a query over four keys alike, its score cotangents (2^-112 + 2^-135, 2^-112, -2^-111 -
+    # 2^-135, 0), whose three bf16 parts at their own scale cut at bf16's least subnormal, over keys (2^30,
+    # -2^30, 0, 0): dQ's first entry 2^-105 as float32's, 0 where the parts cut. Every operand a normal bf16
+    # (the CPU interpreter flushes a subnormal one): the cotangents' tails are sums of dO's products.
+    q, one = jnp.zeros((1, 1, 1, 64), jnp.bfloat16), template.spans(1, 4, 1)
+    k = jnp.zeros((1, 4, 1, 64), jnp.bfloat16).at[0, :2, 0, 0].set(jnp.asarray([2.0**30, -2.0**30]))
+    v = jnp.zeros_like(k).at[0, :3, 0, :2].set(
+        jnp.asarray([[2.0**-110, 2.0**-110], [2.0**-110, 0], [-2.0**-109, -2.0**-110]]))
+    dout = jnp.zeros_like(q).at[0, 0, 0, :2].set(jnp.asarray([1, 2.0**-23]))
+    with generation.assumed(sm90, interpreted=True):
+        kept = attention_mosaic.forward(q, k, v, one, None, scale=1.0, natural=True,
+                                        residuals=template.Kept.SPLIT, interpret=True)[1:]
+        tails = attention_mosaic.backward(q, k, v, one, None, dout, residuals=kept, scale=1.0, natural=True,
+                                          accurate=True, interpret=True)
+    assert float(tails.query[0, 0, 0, 0]) == 2.0**-105
 
 
 @INTERPRETS

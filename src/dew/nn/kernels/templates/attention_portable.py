@@ -49,7 +49,6 @@ from dew.nn.kernels.templates.attention import (
     walked_initial,
     within,
 )
-from dew.nn.precision import power2
 
 
 def _tile_params(params: tuple, kinds: tuple[Kind, ...], row, head, rows: jax.Array,
@@ -285,18 +284,13 @@ def _dq_launch(query, key, value, dout, peak, total, initial_term, maximum, key_
                sums, spans, score_params, *, score_mod, score_kinds: tuple[Kind, ...], scale: float,
                prescale: float, grad_scale: float, how: algebra.Recompute, block_q: int, block_k: int,
                split: bool, accurate: bool, drop=None):
-    """The Triton mainloop's dQ launch (`attention_triton._dq_launch`), a query block and head at a time:
-    each query's denominator and `D - c` from the forward's split `sums` (`gradient.split_delta`), or without
-    `split` from a first pass at the forward's maximum and its rows' shift (`gradient.off_anchor_delta`) but
-    for the rows whose split sums are normalized (shift -1, `algebra.normalized_rows`), which the first pass
-    cannot recompute without the forward's denominator; under dropout (`drop`) from its own centred first pass
-    (`gradient.dropout_centre`); then dQ and the dQ program's hook gradients under it, `D` refined once from
-    its own sums (`gradient.refinement`)."""
+    """The Triton mainloop's dQ launch (`attention_triton._dq_launch`), a query block and head at a time,
+    each running the dQ program (`attention_program.dq_program`) from the forward's split `sums`, without
+    `split` from its own first pass, and under dropout (`drop`) from its centred one."""
     batch, queries, heads, _ = query.shape
     keys = key.shape[1]
     factor, group, bounds = _launched(query, key, spans, scale, how, block_q, block_k)
     blocks = queries // block_q
-    summed = tuple(kind in DQ_GRADS for kind in score_kinds)
 
     def program(index):
         i, rest = index // (batch * heads), index % (batch * heads)
@@ -306,11 +300,6 @@ def _dq_launch(query, key, value, dout, peak, total, initial_term, maximum, key_
         q_pos = rows[:, None]
         kv_head = head // group
         q = jax.lax.dynamic_slice_in_dim(query[row, :, head], i * block_q, block_q)
-        do = jax.lax.dynamic_slice_in_dim(dout[row, :, head], i * block_q, block_q)
-        peak0, total0, mean0 = peak[row, head, rows], total[row, head, rows], initial_term[row, head, rows]
-        maxima, chosen = maximum[row, head, rows], key_index[row, head, rows]
-        shifts = shift[row, head, rows]
-        anchor_rows = jax.lax.dynamic_slice_in_dim(anchor_value[row, :, head], i * block_q, block_q)
         lo, hi, tile_of = bounds.lo[row, i], bounds.hi[row, i], None
         if bounds.ranges is not None:
             # Runs walk their ranges' tiles in turn, as the forward does.
@@ -326,64 +315,25 @@ def _dq_launch(query, key, value, dout, peak, total, initial_term, maximum, key_
             k_tile = jax.lax.dynamic_slice_in_dim(key[row, :, kv_head], j * block_k, block_k)
             v_tile = jax.lax.dynamic_slice_in_dim(value[row, :, kv_head], j * block_k, block_k)
             seen = _seen(spans, row, rows, columns)
-            logits, slope = gradient.tile_logits(score_mod, interpreted_dot(q, k_tile.T), seen, q_pos,
-                                                columns[None, :], params, scale=factor, slopes=slopes)
-            return columns, seen, k_tile, v_tile, logits, slope
+            logits, slope = gradient.tile_logits(score_mod, interpreted_dot(q, k_tile.T), seen,
+                                                q_pos, columns[None, :], params, scale=factor, slopes=slopes)
+            return columns[None, :], seen, k_tile, v_tile, logits, slope
 
-        before, state_total = gradient.off_anchor_start(peak0, total0, maxima, value.shape[-1], shifts)
-        others, own, others_total, prior = (part[row, head, rows] for part in sums)
-        m = maxima
-        if draw is not None:
-            # Dropout's D: each dropped product centred about its query's heaviest key before any
-            # reduction, which split_delta's D from the forward's split sums cannot replace: those sums
-            # round before the subtraction, leaving identical keys' dQ nonzero and degrading a tiny kept
-            # anchor's product.
-            def terms(j):
-                columns, seen, _, v_tile, logits, _ = formed(j)
-                products = gradient.dropped_products(interpreted_dot(do, v_tile.T),
-                                                    draw(q_pos, columns[None, :]))
-                return gradient.below(logits, m, how), products, seen, columns[None, :]
-
-            centre = gradient.dropped_products(interpreted_rows(anchor_rows, do)[:, None],
-                                               draw(q_pos, chosen[:, None]))[:, 0]
-            anchor, delta, chosen = gradient.dropout_centre(lo, hi, terms, keys, centre, chosen, state_total,
-                                                           mean0, most=keys // block_k)
-        else:
-            # The forward took the first pass (`gradient.split_delta`).
-            anchor, delta, chosen = gradient.split_delta(others, own, others_total, prior, state_total,
-                                                        anchor_rows, do, chosen, shifts,
-                                                        rows=interpreted_rows)
-            if not split:
-                # D without the forward's split sums: the dQ launch's own pass over the keys.
-                def logits_of(j):
-                    columns, _, _, v_tile, logits, _ = formed(j)
-                    return columns[None, :], logits, v_tile
-
-                walked = attention_program.off_anchor_pass(lo, hi, logits_of, before, maxima, chosen, shifts,
-                                                           how, interpreted_dot, most=keys // block_k)
-                first = gradient.off_anchor_delta(walked, anchor_rows, do, state_total, mean0,
-                                                 key_index[row, head, rows], shifts, rows=interpreted_rows)
-                kept = shifts < 0
-                prior = jnp.where(kept, prior, power2(walked.total, shifts))
-                anchor, delta, chosen = (jnp.where(kept, ours, theirs)
-                                         for ours, theirs in zip((anchor, delta, chosen), first, strict=True))
-
-        def weighed(j):
-            # A key tile's operands as the derived dQ walk reads them (`attention_program.dq_sums`).
-            columns, seen, k_tile, v_tile, logits, slopes = formed(j, slopes=True)
-            return columns[None, :], seen, k_tile, v_tile, logits, slopes
-
-        found = attention_program.dq_sums(
-            weighed, q, do, m, anchor, delta, prior, lo, hi, chosen,
-            None if draw is None else functools.partial(draw, q_pos), hooked=score_mod is not None,
-            score_kinds=score_kinds, summed=summed, prescale=prescale, grad_scale=grad_scale, how=how,
-            accurate=accurate, dot=interpreted_dot, most=keys // block_k)
-        dq, delta, lost, denominator, mass, grads = gradient.dq_finish(found, prior, state_total, peak0,
-                                                                      (total0, mean0), m, anchor, delta,
-                                                                      accurate=accurate)
+        found_rows = attention_program.DqRows(
+            q, jax.lax.dynamic_slice_in_dim(dout[row, :, head], i * block_q, block_q),
+            peak[row, head, rows], total[row, head, rows], initial_term[row, head, rows],
+            maximum[row, head, rows], key_index[row, head, rows], shift[row, head, rows],
+            jax.lax.dynamic_slice_in_dim(anchor_value[row, :, head], i * block_q, block_q),
+            tuple(part[row, head, rows] for part in sums))
+        found = attention_program.dq_program(
+            found_rows, lo, hi, formed, score_mod=score_mod, score_kinds=score_kinds,
+            prescale=prescale, grad_scale=grad_scale, how=how, accurate=accurate, dot=interpreted_dot,
+            row_products=interpreted_rows, keys=keys, value_width=value.shape[-1], split=split,
+            draw=None if draw is None else functools.partial(draw, q_pos), most=keys // block_k)
         written = tuple(jnp.sum(grad)[None] if kind == Kind.HEAD else grad
-                        for grad, kind in zip(grads, score_kinds, strict=True) if kind in DQ_GRADS)
-        return dq, (delta, anchor, m, denominator, mass, lost), chosen, written
+                        for grad, kind in zip(found.grads, score_kinds, strict=True) if kind in DQ_GRADS)
+        softmax = (found.delta, found.anchor, found.peak, found.total, found.mass, found.lost)
+        return found.dq, softmax, found.chosen, written
 
     dq, rows_out, chosen, written = jax.lax.map(program, jnp.arange(blocks * batch * heads))
     queried = functools.partial(_ungrid, blocks=blocks, batch=batch, heads=heads)
@@ -420,16 +370,10 @@ def _query_tile(i, *, block_q: int, row, head, columns: jax.Array, k_tile: jax.A
     params = _tile_params(score_params, score_kinds, row, head, rows, columns)
     logits, slopes = gradient.tile_logits(score_mod, interpreted_dot(by_power(q, prescale), k_tile.T), seen,
                                           rows[:, None], columns[None, :], params, scale=factor, slopes=True)
-    peak, total, anchor, delta = statistics
-    tiles = {"logits": logits, "q": q, "dout": do, "peak": peak[row, head, rows],
-             "total": total[row, head, rows], "anchor": anchor[row, head, rows],
-             "delta": delta[row, head, rows], "seen": seen,
-             "at_anchor": columns[None, :] == key_index[row, head, rows][:, None]}
-    if slopes is not None:
-        tiles["slope"] = slopes[0]
-    if draw is not None:
-        tiles["keep"] = draw(rows[:, None], columns[None, :])
-    return tiles, slopes, seen
+    return attention_program.query_tiles(
+        logits, slopes, seen, q, do, tuple(part[row, head, rows] for part in statistics),
+        columns[None, :] == key_index[row, head, rows][:, None],
+        None if draw is None else draw(rows[:, None], columns[None, :]))
 
 
 def _dkv_launch(query, key, value, dout, peak, total, anchor, delta, key_index, spans, score_params, *,
@@ -611,10 +555,23 @@ def _launch(query, key, value, dout, peak, total, initial_term, maximum, key_ind
         mass = gradient.split_mass(own, others_total, forward_total, shift)
         # The forward's D, no refinement of it, so nothing a rounding lost (`gradient.dq_finish`).
         return (dq, delta, anchor, maximum, forward_total, mass, jnp.zeros_like(mass), chosen, dk, dv)
-    # The dQ launch reads its queries for their logits alone.
-    dq, softmax, chosen, dq_grads = _dq_launch(by_power(query, prescale), key, value, dout, peak, total,
+    # The dQ launch reads its queries for their logits alone; the accurate form's at its cotangents' unit
+    # scale (`gradient.unit_exponents`, row 6639), its dO-linear outputs taken back.
+    unit = gradient.unit_exponents(dout, value, scale * prescale, accurate=accurate, keys=key.dtype,
+                                   reach=1.0 if drop is None else drop.reach,
+                                   per_head=Kind.HEAD in score_kinds)
+    queried = dout if unit is None else gradient.unit_scaled(dout, unit)
+    dq, softmax, chosen, dq_grads = _dq_launch(by_power(query, prescale), key, value, queried, peak, total,
                                                initial_term, maximum, key_index, anchor_value, shift, sums,
                                                spans, score_params, split=split, **shared)
+    if unit is not None:
+        rows = jnp.swapaxes(unit, 1, 2)
+        delta, anchor, m, denominator, mass, lost = softmax
+        back = functools.partial(gradient.unit_scaled, sign=1)
+        dq, softmax = back(dq, unit), (back(delta, rows), back(anchor, rows), m, denominator, mass,
+                                       back(lost, rows))
+        dq_grads = gradient.unit_restored_grads(dq_grads, [kind for kind in score_kinds if kind in DQ_GRADS],
+                                                rows)
     delta, anchor, m, denominator, _, _ = softmax
     dk, dv, key_grads = _dkv_launch(query, key, value, dout, m, denominator, anchor, delta, chosen, spans,
                                     score_params, **shared)
