@@ -1147,9 +1147,15 @@ def _shape_of(closed, region: terms.Region, parts: Hashable) -> _Shape | None:
     constant is one no host holds (an outer trace's)."""
     if not all(isinstance(const, (np.ndarray, np.generic, bool, int, float)) for const in closed.consts):
         return None
-    inventory = stored._inventory(region)
-    if inventory is None:
+    written = stored._indexed_inventory(region)
+    if written is None:
         return None
+    inventory, at = written
+
+    def named(key) -> tuple[int, int | str]:
+        # A term by its index in the inventory's table, read in no text (a term's text is its whole tree's).
+        return (0, at[key]) if key in at else (1, repr(key))
+
     sizes: dict[int, int] = {}
 
     def symbol(size) -> int | tuple[str, int]:
@@ -1171,10 +1177,10 @@ def _shape_of(closed, region: terms.Region, parts: Hashable) -> _Shape | None:
         sorted(range(len(held)), key=held.__getitem__), region.leaves, region.depth, region.equations,
         [stored.encoded_value(np.asarray(value)) for value in region.literals],
         [stored.encoded_value(np.asarray(value)) for value in region.literal_outputs],
-        sorted((repr(key), np.dtype(dtype).name) for key, dtype in region.dtypes.items()),
-        sorted((repr(key), repr(held_bound)) for key, held_bound in region.magnitudes.items()),
-        sorted((repr(key), repr(apart)) for key, apart in region.floors.items()),
-        sorted(map(repr, region.nonnegative)), sorted(map(repr, region.unplaced_full_fp32)),
+        sorted((named(key), np.dtype(dtype).name) for key, dtype in region.dtypes.items()),
+        sorted((named(key), repr(held_bound)) for key, held_bound in region.magnitudes.items()),
+        sorted((named(key), repr(apart)) for key, apart in region.floors.items()),
+        sorted(map(named, region.nonnegative)), sorted(map(named, region.unplaced_full_fp32)),
         [(terms.key(narrow), terms.key(original)) for narrow, original in region.exact_roundtrips],
         sorted((index, repr(product)) for index, product in region.products.items()),
         sorted(region.stock.items()), len(closed.jaxpr.constvars),

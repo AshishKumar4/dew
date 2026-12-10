@@ -226,6 +226,13 @@ def _inventory(region: terms.Region) -> list | None:
     its extent in the region's order, and the parameter table its terms index, normalized as the region
     interns it (`terms.Region.interned`): an entry's forms and indices then bind alike in every region of
     one key. None where a term is of no stored kind."""
+    written = _indexed_inventory(region)
+    return None if written is None else written[0]
+
+
+def _indexed_inventory(region: terms.Region) -> tuple[list, Mapping[object, int]] | None:
+    """`_inventory`'s, beside each written term's index in its table by the term's key (`terms.key`): where a
+    reader names a term (`dew.algebra.derive._shape_of`'s facts of terms), by its index, never its text."""
     writer = _Writer()
     try:
         outputs = [writer.maybe(term) for term in region.outputs]
@@ -235,7 +242,7 @@ def _inventory(region: terms.Region) -> list | None:
         _log.info("a derivation not keyed: its region holds %s", unstated)
         return None
     return [writer.table, outputs, opaque, shaped,
-            [(primitive.name, params) for primitive, params in region.params]]
+            [(primitive.name, params) for primitive, params in region.params]], writer.at
 
 
 def _one_directory(first: str, second: str) -> bool:
