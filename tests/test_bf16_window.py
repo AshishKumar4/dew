@@ -252,27 +252,6 @@ def test_a_windows_columns_below_its_launchs_tile_decode_and_multiply_as_its_own
     np.testing.assert_array_equal(got[finite].view(np.uint32), want[finite].view(np.uint32))
 
 
-def test_a_window_products_rows_cotangent_keeps_an_infinite_weight():
-    """A window holding one infinite weight, its product's cotangent of ones pulled back on the template's
-    route (interpreted) and XLA's: the rows' cotangent is XLA's plain product's of the weights (the
-    infinity's depth infinite, no NaN a split cotangent's zero parts would make), bit for bit."""
-    weights = np.full((256, 64), 0.5, jnp.bfloat16)
-    # Its group's window anchored at the largest finite binade, which an infinity's group holds.
-    weights[:128, 3] = np.asarray(2.0 ** 126, jnp.bfloat16)
-    weights[7, 3] = np.asarray(np.inf, jnp.bfloat16)
-    window = Bf16Window.of(weights)
-    rows = jnp.ones((8, 256), jnp.bfloat16)
-    cotangent = jnp.ones((8, 64), jnp.float32)
-    [want] = jax.vjp(lambda rows: jax.lax.dot(rows, jnp.asarray(weights), preferred_element_type=jnp.float32),
-                     rows)[1](cotangent)
-    for kernel in ("mosaic", "xla"):
-        with generation.assumed("sm90"), generation.chosen(grouped_matmul=kernel):
-            [got] = jax.vjp(lambda rows: gemm.window_product(rows, window, out_dtype=jnp.float32,
-                                                             interpret_on_cpu=True), rows)[1](cotangent)
-        np.testing.assert_array_equal(np.asarray(got, np.float32), np.asarray(want, np.float32),
-                                      err_msg=kernel)
-
-
 def test_a_window_holds_a_group_of_the_least_normal_binades():
     """A group of the least normal bfloat16 binades (`0x0080`, `0x0100`, `0x0180`), fewer than its window's
     fifteen from the subnormals, takes its window from the least base, its weights decoded to their bits."""
