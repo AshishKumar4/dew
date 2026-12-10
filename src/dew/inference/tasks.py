@@ -1481,11 +1481,15 @@ def resident(model: nn.Module, variables: Variables, *, split: bool = False) -> 
     that holds its runs stacked already (a load's, `projections.staged_owned`; a trainer's), a tree split
     for training (`projections.training_split`) and a store any of whose leaves its layout keeps in host
     memory (`dew.inference.banks`, a layer fetched as it is read) are read where they lie, never copied, and
-    so is a `split` tree: one its caller handed split for training, which a task holds whole (`_Held`); a
-    call that runs the stack unrolled reads a stacked store's runs cut onto their layers
-    (`decoder_stack.off_stages`)."""
+    so is a `split` tree: one its caller handed split for training, which a task holds whole (`_Held`). A
+    split is read at its caller's precision, each call casting what it reads to the storage it decodes
+    from, as a model casts its parameters to its compute dtype (row 14411: cast before, every policy
+    snapshot a task bound held a narrow copy of the trainer's arrays beside them); a call that runs the
+    stack unrolled reads a stacked store's runs cut onto their layers (`decoder_stack.off_stages`)."""
+    if split or training_split(variables):
+        return held(variables)
     stored = decoding_storage(model, variables)
-    if split or training_split(stored) or on_host(stored):
+    if on_host(stored):
         return held(stored)
     scanned = scanned_store(model, stored)
     return held(stored if scanned is stored else packed_owned(model, scanned, banks=True))
