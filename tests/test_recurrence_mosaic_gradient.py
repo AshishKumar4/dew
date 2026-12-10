@@ -577,8 +577,9 @@ def test_one_products_spent_ladder_leaves_the_others_launches(kernel):
                 return template.MOSAIC.launches(bound, tiles, target, backward=True)
             return template.MOSAIC.launches(bound, tiles.forward or tiles, target, backward=False)
 
-        # Spent: past every rung of its ladder (none where its launch moves no registers), no raise answers.
-        assert template.MOSAIC._exhausted(bound, base, target, training=not alone) and stepped is not None, (
+        # Spent: at its ladder's foot (its base where its launch has no rung), no rung answers.
+        foot = rungs[-1] if rungs else base
+        assert template.MOSAIC._exhausted(bound, foot, target, training=not alone) and stepped is not None, (
             rungs, stepped)
         # The spent product off its ladder, the other's launches as they were.
         assert launches(stepped, not alone) != launches(first, not alone), (first, stepped)
