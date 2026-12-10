@@ -191,21 +191,18 @@ def test_a_residual_read_loop_of_one_pass_is_its_decoder_whatever_its_reads():
 
 @pytest.mark.parametrize("moved", [False, True], ids=["reads at zero", "reads moved"])
 def test_a_walks_sown_ends_are_what_its_refined_query_reads(moved):
-    """A decoder's two-pass walk by time sows its ends (`REFINEMENT`): the block's input, and the first pass's
-    and the last estimate's sub-block offsets in float32, and the estimate its last evaluation read, the
-    first pass's (`before`). Its second evaluation, at τ = 0 from the first
-    pass's offsets, is what `refined` evaluates there, bit for bit; with its reads at zero and the last
-    estimate weighted zero, it rewrites the first pass's offsets, every layer's shift taken back exactly.
-    Asked the query at a time (`loop_refining`), the forward sows as `estimate` what the two calls an
-    objective made compute (the walk, then `refined` at the point between its ends, `refined_point`), bit
-    for bit, and so is its gradient."""
+    """A two-pass walk by time sows its ends (`REFINEMENT`): the block's input, the first pass's and the last
+    estimate's sub-block offsets in float32, and the estimate its last evaluation read (`before`, the first
+    pass's). Its second evaluation, at τ = 0 from the first pass's offsets, is `refined`'s there, bit for
+    bit; with its reads at zero, it rewrites the first pass's offsets exactly. Asked the query at a time
+    (`loop_refining`), the forward sows as `estimate` what the walk then `refined` at the point between its
+    ends compute, bit for bit, and so is its gradient."""
     looped = decoder(Loop(2, step_norm=False, rule=ResidualReads(1, TimeReads(3))))
     tokens = ids()
     variables = looped.init(jax.random.key(0), tokens)
     variables = moved_reads(variables, 2) if moved else variables
     _, state = looped.apply(variables, tokens, mutable=[REFINEMENT])
-    anchor, first, last, before = (jnp.asarray(state[REFINEMENT][name][0])
-                                   for name in ("anchor", "first", "last", "before"))
+    anchor, first, last, before = (jnp.asarray(leaf[0]) for leaf in state[REFINEMENT].values())
     assert first.shape == last.shape == (2, *anchor.shape) and first.dtype == jnp.float32
     np.testing.assert_array_equal(before, first)
     np.testing.assert_array_equal(looped.apply(variables, anchor, first, 0.0, tokens, method="refined"), last)
