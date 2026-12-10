@@ -1,7 +1,6 @@
 """Nested-derivative contracts of the samplers' seams: the flow time shift and a guided prediction (ledger
 2641; the harness is tests/contract_support.py)."""
 
-import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
