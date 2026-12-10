@@ -954,18 +954,11 @@ class OpenAIRolloutServer(_RequestServer):
         (choice,) = answer.choices
         matched = matched_stop(choice.to_dict())
         terminated = _finished(completion.finish_reasons[0], matched, tokens, budget, self._sampling)
-        routed = completion.routed_experts[0] if completion.routed_experts else None
-        if self._routing and routed is None:
-            raise ValueError("vLLM returned no routed_experts; start it with --enable-return-routed-experts")
-        if terminated and matched in self._sampling.stop:
-            assert self._decode is not None
-            # A speculative block's ids past the completing one (the class docstring) are dropped, with
-            # their likelihoods and the routing of the ids forwarded after it.
-            kept = through_stop(tokens, self._decode, self._sampling.stop)
-            tokens, probabilities = tokens[:kept], probabilities[:kept]
-            routed = None if routed is None else routed[:len(prompt) + kept - 1]
-        return Draw(prompt, tuple(tokens), tuple(probabilities), "stop" if terminated else "length", version,
-                    routed_experts=routed if self._routing else None).checked(self._sampling)
+        # A speculative block's ids past a string's completing one (the class docstring) are dropped.
+        return _drawn(prompt, tokens, probabilities, terminated, version, self._sampling,
+                      cut=self._decode if terminated and matched in self._sampling.stop else None,
+                      routed=completion.routed_experts[0] if completion.routed_experts else None,
+                      routing=self._routing)
 
     def _strings(self) -> dict[str, JSON]:
         """The request field that ends a draw on the policy's stop strings, which the engine matches on
@@ -1020,14 +1013,10 @@ class OpenAIRolloutServer(_RequestServer):
         if ended is not None:
             tokens, probabilities = tokens[:ended + 1], probabilities[:ended + 1]
         terminated = ended is not None or _finished(reason, matched, tokens, budget, self._sampling)
-        if ended is None and terminated:
-            # SGLang returns a string's ids through the completing one (`_locate_str_stop_finished_len`
-            # at v0.5.20); the cut holds it to the one rule all servers keep.
-            assert self._decode is not None
-            kept = through_stop(tokens, self._decode, self._sampling.stop)
-            tokens, probabilities = tokens[:kept], probabilities[:kept]
-        return Draw(prompt, tuple(tokens), tuple(probabilities), "stop" if terminated else "length",
-                    version).checked(self._sampling)
+        # SGLang returns a string's ids through the completing one (`_locate_str_stop_finished_len` at
+        # v0.5.20); the cut holds it to the one rule all servers keep.
+        return _drawn(prompt, tokens, probabilities, terminated, version, self._sampling,
+                      cut=self._decode if ended is None and terminated else None)
 
 
 def _finished(reason: str | None, matched: str | int | None, tokens: Sequence[int], budget: int,
@@ -1041,6 +1030,22 @@ def _finished(reason: str | None, matched: str | int | None, tokens: Sequence[in
         return True
     raise ValueError(f"finish reason {reason!r}, matching {matched!r}, disagrees with {len(tokens)} drawn "
                      f"ids ending {list(tokens[-1:])} under a budget of {budget}")
+
+
+def _drawn(prompt: tuple[int, ...], tokens: Sequence[int], probabilities: Sequence[float], terminated: bool,
+           version: int, sampling: Sampling, *, cut: Callable[[Sequence[int]], str] | None = None,
+           routed=None, routing: bool = False, support: tuple[tuple[int, ...], ...] | None = None) -> Draw:
+    """The draw an engine's adapter decoded, checked (`Draw.checked`): cut after a stop string's completing
+    id where `cut`, the served tokenizer's decode, is given (`through_stop`), with the ids' likelihoods and
+    routing; its routing kept where `routing` asks, which an engine returning none refuses."""
+    if routing and routed is None:
+        raise ValueError("vLLM returned no routed_experts; start it with --enable-return-routed-experts")
+    if cut is not None:
+        kept = through_stop(tokens, cut, sampling.stop)
+        tokens, probabilities = tokens[:kept], probabilities[:kept]
+        routed = None if routed is None else routed[:len(prompt) + kept - 1]
+    return Draw(prompt, tuple(tokens), tuple(probabilities), "stop" if terminated else "length", version,
+                routed_experts=routed if routing else None, support=support).checked(sampling)
 
 
 def _engine_chunks[Chunk](chunks: Iterable[Chunk], failure: type[Exception]) -> Iterator[Chunk]:
@@ -1107,9 +1112,7 @@ class VLLMGenerateServer(_RequestServer):
         if mask is None:
             raise ValueError("vLLM returned no sampling_mask; start it with --return-sampling-mask")
         routed = choice.get("routed_experts")
-        if self._routing and routed is None:
-            raise ValueError("vLLM returned no routed_experts; start it with --enable-return-routed-experts")
         terminated = _finished(choice["finish_reason"], matched_stop(choice), tokens, budget, sampling)
-        return Draw(prompt, tokens, probabilities, "stop" if terminated else "length", version,
-                    routed_experts=decode_routed_experts(routed) if self._routing else None,
-                    support=tuple(tuple(kept) for kept in mask)).checked(sampling)
+        return _drawn(prompt, tokens, probabilities, terminated, version, sampling,
+                      routed=None if routed is None else decode_routed_experts(routed), routing=self._routing,
+                      support=tuple(tuple(kept) for kept in mask))
