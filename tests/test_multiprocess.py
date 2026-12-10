@@ -410,8 +410,9 @@ processes on one machine read nearly the same second."""
 
 
 def zoned(mode, out, *, process_id: int, **flags):
-    """`spawn`, the rank's wall clock in its own time zone (`ZONES`), the second's cache one it names."""
-    named = {"JAX_COMPILATION_CACHE_DIR": str(out.with_name("named-cache"))} if process_id else {}
+    """`spawn`, the rank's wall clock in its own time zone (`ZONES`), the second's cache one it names, the
+    first's none."""
+    named = {"JAX_COMPILATION_CACHE_DIR": str(out.with_name("named-cache")) if process_id else ""}
     return spawn(mode, out, process_id=process_id, environment={"TZ": ZONES[process_id], **named}, **flags)
 
 
