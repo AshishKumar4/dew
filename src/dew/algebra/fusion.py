@@ -132,7 +132,6 @@ def fused_program(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None
     if not recognize.binds_any(jaxpr, (*PRODUCTS, *recognize.ANCHORS)):
         return jaxpr
     base = choice_context(_base)
-    jaxpr = _opened_where_fused(jaxpr, base)
     index = Index(jaxpr)
     front = _front(index, base)
     held = {place for region in front for place in region.places}
@@ -153,6 +152,15 @@ def fused_program(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None
                         _fusing(jaxpr, region, fused_gemm, _launch_of(index, region, base)),
                         ("product", identities[region])) for region in products]
     return _spliced(jaxpr, written, _base=base)
+
+
+def opened_launches(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None = None) -> jcore.Jaxpr:
+    """`jaxpr` with each launch of XLA's arithmetic a product region the pass takes opened in place
+    (`_opened_where_fused`), before the pass rewrites its bodies (`program._rewritten`), which would leave its
+    span declaring its statement no more; `jaxpr` itself where it holds no product."""
+    if not recognize.binds_any(jaxpr, PRODUCTS):
+        return jaxpr
+    return _opened_where_fused(jaxpr, choice_context(_base))
 
 
 def _opened_where_fused(jaxpr: jcore.Jaxpr, base: tuple[Hashable, Hashable]) -> jcore.Jaxpr:
