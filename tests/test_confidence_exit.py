@@ -298,8 +298,9 @@ def test_a_served_confidence_exit_reads_each_request_at_one_pass_and_the_unsure_
         server.compile_waiting()
         with Compiles(None) as compiles:
             server.run()
-        compiled = [program.name for program in compiles.programs if program.kind == "compiled"]
-        assert not compiled, compiled
+        compiled = collections.Counter(program.name for program in compiles.programs
+                                       if program.kind == "compiled")
+        assert not compiled, " ".join(f"{name}x{count}" for name, count in compiled.items())
         return [future.result() for future in futures], server
     release()
     jax.clear_caches()

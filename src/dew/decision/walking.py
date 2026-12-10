@@ -24,8 +24,7 @@ from dew.decision.model import DecisionModel, ScoringCarry
 from dew.decision.questions import KINDS
 from dew.distributed.placement import explicit_axes
 from dew.mesh import SEQUENCE_AXIS
-from dew.nn.backbones.looping import residual_reads
-from dew.nn.backbones.looping import walks_in_pieces as pieces_walk
+from dew.nn.backbones import looping
 from dew.nn.inputs import ModelInputs, RowPlan, mesh_of, request_axes
 from dew.nn.kernels.options import compiling_together, program
 from dew.nn.protocols import Looped
@@ -114,7 +113,7 @@ def walked(decide: Decide, variables: Variables, inputs: DecisionInputs, media: 
     staging = compiling_together()
     if confidence_exit is None:
         return logits, None, None
-    offsets = residual_reads(backbone.loop) is not None
+    offsets = looping.residual_reads(backbone.loop) is not None
     # The pass's windows where its rows not yet sure move on whole (`_movable`), else None.
     moving = (laid if laid is not None and media is None and after < steps
               and _movable(held, inputs, laid.plan, offsets) else None)
@@ -185,7 +184,7 @@ def walks_in_pieces(model: DecisionModel) -> bool:
     every pass run, of two passes or more (`looping.walks_in_pieces`)."""
     backbone = model.backbone
     loop = backbone.loop if isinstance(backbone, Looped) else None
-    return loop is not None and loop.steps >= 2 and pieces_walk(loop)
+    return loop is not None and loop.steps >= 2 and looping.walks_in_pieces(loop)
 
 
 def striped[T](windows: Sequence[T], plan: RowPlan) -> list[T]:
@@ -232,14 +231,15 @@ def _movable(held: ScoringCarry, inputs: DecisionInputs, plan: RowPlan, reads_of
     (a publication naming tokens by their slots, as MLA's shared top-k does); its windows split over Auto
     axes of a mesh alone (no Explicit one, no sequence axis splitting their tokens)."""
     mesh = plan.mesh
-    if inputs.context is not None or mesh is not None and (
-            mesh.shape.get(SEQUENCE_AXIS, 1) > 1 or set(request_axes(mesh)) & set(explicit_axes(mesh))):
+    if inputs.context is not None or (mesh is not None and (
+            mesh.shape.get(SEQUENCE_AXIS, 1) > 1 or set(request_axes(mesh)) & set(explicit_axes(mesh)))):
         return False
     loop, tokens = held.loop, tuple(inputs.tokens.shape)
 
     def led(tree, axis: int) -> bool:
-        return all(not leaf.shape or tuple(leaf.shape[axis:axis + 2]) == tokens
-                   and not jnp.issubdtype(leaf.dtype, jnp.integer) for leaf in jax.tree.leaves(tree))
+        return all(not leaf.shape or (tuple(leaf.shape[axis:axis + 2]) == tokens
+                                       and not jnp.issubdtype(leaf.dtype, jnp.integer))
+                   for leaf in jax.tree.leaves(tree))
     return (led((loop.x, loop.injected, loop.store, loop.left), 0)
             and led((loop.bank, loop.first), 1 if reads_offsets else 0))
 
@@ -262,7 +262,7 @@ def _documents(laid: LaidWindows, sure: jax.Array) -> tuple[list[list[_Moved]], 
     windows = []
     for own in moving:
         documents = [laid.documents[laid.windows[laid.placed[place]][1][row - 1]] for place, row in own]
-        windows.append([_Moved(fields, tuple(own[index] for index in rows), True)
+        windows.append([_Moved(fields, tuple(own[index] for index in rows), read=True)
                         for fields, rows in (first_fit_windows(documents, pack) if own else ())])
     most = _agreed(plan, max(len(own) if len(own) <= sizes[0] else sizes[0] + 1 for own in windows))
     if most > sizes[0]:
@@ -291,7 +291,7 @@ def _filled(laid: LaidWindows, windows: Sequence[Sequence[_Moved]], size: int) -
 def _whole(laid: LaidWindows, place: int) -> _Moved:
     """The window at `place` of `laid`'s pass whole, as it was laid, its answers read by none."""
     fields, rows = laid.windows[laid.placed[place]]
-    return _Moved(fields, tuple((place, row) for row in range(1, len(rows) + 1)), False)
+    return _Moved(fields, tuple((place, row) for row in range(1, len(rows) + 1)), read=False)
 
 
 def _relaid(laid: LaidWindows, windows: Sequence[Sequence[_Moved]]
