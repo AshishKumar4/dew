@@ -1187,7 +1187,7 @@ def _backward_launched(entry, x, dt, b, c, parameters, entered, resets, dy, dfin
         """The launch's outputs written to `refs`, B's and C's gradients added to theirs from zero, one ref
         of both (a leading axis of them: two refs of equal zeros are one value to XLA, which a fusion
         wrapping the launch may pass once for both, row 3180, `mosaic.checked`): state the run discharges
-        (`pl.run_state`), as a kernel's derivative inside a custom JVP (`generation.linear_tangent`) can
+        (`pl.run_state`), as a kernel's derivative inside a custom JVP (`derivatives.linear_tangent`) can
         create no Ref of its own. A whole-array write of a launch's output XLA folds to the output itself."""
         summed, outputs = refs[:1 + scan.forked], refs[1 + scan.forked:]
         found = launched(x, dt, b, c, parameters, entered, resets, dy, dfinal, *table, *summed)

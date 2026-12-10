@@ -1244,7 +1244,7 @@ derived one replaced is deleted with it, check 1 holding the derived forms to XL
   tile declaration (`softmax_cotangents`) over its own products. Both cover hooks' slopes, dropout, the
   first pass's D and initial states.
 - The recurrence. The plain-JAX path runs `derive_scan`'s chunk forms with their carry split
-  (`recurrence_chunk.xla_mainloop`), differentiated at every order through `generation.linear_tangent` by the
+  (`recurrence_chunk.xla_mainloop`), differentiated at every order through `derivatives.linear_tangent` by the
   token update's replay (reverse mode the forms' `backward`, forward mode and every higher order their
   `replay`, below; never the forms' own derivative), its
   carries typed as every operand varies, its decays' prefix restarting at a token whose decay vanishes in

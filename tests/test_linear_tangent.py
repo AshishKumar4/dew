@@ -1,4 +1,4 @@
-"""Which program each mode of differentiation runs through `generation.linear_tangent`: forward mode the
+"""Which program each mode of differentiation runs through `derivatives.linear_tangent`: forward mode the
 portable arithmetic's tangent, reverse mode the backward kernel, however a jit, a shard_map, a scan, a
 remat or a vmap stages the call."""
 
@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 
 from dew.nn.derivative_kinds import KernelGlue
+from dew.nn.derivatives import linear_tangent
 from dew.nn.kernels import generation
 
 
@@ -16,7 +17,7 @@ def tripled(x, index):
     arithmetic's pullback, so a gradient says by its value which program ran: 4 the backward kernel, 3
     the portable arithmetic's. The forward kernel has no derivative of its own (a stop_gradient), so a
     tangent of 3 is the portable arithmetic's. `index`, an integer operand, takes float0's cotangent."""
-    return generation.linear_tangent(
+    return linear_tangent(
         lambda x, index: (jax.lax.stop_gradient(3 * x), ()),
         lambda saved, operands, cotangent: (4 * cotangent, np.zeros(operands[1].shape, jax.dtypes.float0)),
         lambda x, index: 3 * x, kind=KernelGlue())(x, index)
@@ -29,7 +30,7 @@ def summed(x, index):
 def squared(x):
     """`x` squared through a kernel whose derivative runs its forward held still (`nested` off): its forward
     `x^2` saving `x`, its backward twice the saved `x` times the cotangent, its portable arithmetic `x^2`."""
-    return generation.linear_tangent(
+    return linear_tangent(
         lambda x: (jax.lax.stop_gradient(x * x), jax.lax.stop_gradient(x)),
         lambda saved, operands, cotangent: (2 * saved * cotangent,),
         lambda x: x * x, kind=KernelGlue(), nested=False)(x)
@@ -102,7 +103,7 @@ def test_an_operand_held_still_takes_no_infinite_factor_into_the_curvature():
     side = jnp.zeros((4,), jnp.float32)
 
     def rooted(x):
-        return generation.linear_tangent(
+        return linear_tangent(
             lambda x, side: (jax.lax.stop_gradient(x * x + jnp.sqrt(side)), jax.lax.stop_gradient(x)),
             lambda saved, operands, cotangent: (2 * saved * cotangent, jnp.zeros_like(operands[1])),
             lambda x, side: x * x + jnp.sqrt(side), kind=KernelGlue(), nested=False)(x, side)

@@ -26,6 +26,7 @@ from generation_support import interprets
 from reference_error import Followed, Rounded, as_given, assert_as_exact, widened
 
 from dew.nn import precision
+from dew.nn.derivatives import linear_tangent
 from dew.nn.blocks import table_rows
 from dew.nn.dense import Dense
 from dew.nn.kernels import formats, gemm, generation, low_rank, projections, router
@@ -50,7 +51,7 @@ def test_an_embedding_lookup_holds_every_order(edge):
 @pytest.mark.parametrize("edge", EDGES)
 def test_a_grouped_gemm_holds_every_order(edge):
     """The GEMM template's grouped product (`gemm.gemm`, its custom derivative through
-    `generation.linear_tangent`): every order runs in the rows and the matrices, the group sizes not
+    `derivatives.linear_tangent`): every order runs in the rows and the matrices, the group sizes not
     differentiable, finite wherever float64 is a normal float32 and wherever the plain grouped product is
     (each row's product with its group's matrix, by a mask, its float64 run the truth), at values whose
     products near float32's ends."""
@@ -1139,7 +1140,7 @@ def _chained_plain(activation):
 @pytest.mark.parametrize("edge", EDGES)
 def test_an_nvfp4_products_kernels_hold_every_order(edge, kernel="xla"):
     """`gemm.nvfp4_product` on its selector's `kernel` (`xla` here, the decoded matrix's product; `packed`,
-    the template's mainloop decoding each stage in place through `generation.linear_tangent` as `gemm` is,
+    the template's mainloop decoding each stage in place through `derivatives.linear_tangent` as `gemm` is,
     on an H100 and an A100 in the GPU flow, tests/test_gpu_gemm.py: Mosaic GPU's interpreter runs its kernel
     through ordered callbacks, which no rematerialization differentiates): every order runs in the rows,
     finite wherever float64 is a normal float32 and wherever the plain product (the rows times the decoded
@@ -1692,7 +1693,7 @@ def test_a_launchs_second_order_sums_its_gathered_routes_wide_and_leaves_the_res
     """Forward over reverse through a launch bound by its meaning (`_launch`): the
     tangent of a bf16 token's cotangent along its matrix, the token's row read by two routes whose
     cotangents are 256 and -255.5, sums those routes in float32 and rounds once, 0.5, as the launch's first
-    order does (`generation.linear_tangent`'s `wide_orders`, its pulled rule's tangent through
+    order does (`derivatives.linear_tangent`'s `wide_orders`, its pulled rule's tangent through
     `widening.wide_pullback`, row 13588), where each rounded to bf16 first summed 0. A launch whose routes
     meet nowhere (one row each, no gather) has the second order JAX's own, bit for bit."""
 
@@ -1742,7 +1743,7 @@ def test_a_launchs_second_order_pulls_an_output_no_pass_reached_back_as_zeros(wi
         square, _, shifted = cotangent
         return (2 * x * square if shifted is None else 2 * x * square + shifted,)
 
-    launch = generation.linear_tangent(forward, backward, portable, kind=KernelGlue(), live_cotangents=True,
+    launch = linear_tangent(forward, backward, portable, kind=KernelGlue(), live_cotangents=True,
                                        zero_cotangents=True, wide_orders=wide)
     x, dx = jnp.asarray([1.5, -2.0], jnp.float32), jnp.asarray([0.25, 1.0], jnp.float32)
     _, second = jax.jvp(jax.grad(lambda x: jnp.sum(launch(x)[0])), (x,), (dx,))
