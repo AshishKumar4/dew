@@ -198,7 +198,35 @@ def _launched_arithmetic(equation: jcore.JaxprEqn
         *(forms.typed(atom) for atom in operands))
     if [var.aval for var in traced.jaxpr.outvars] != [var.aval for var in equation.outvars]:
         return None
-    return traced, operands
+    return traced.replace(jaxpr=_unwrapped(traced.jaxpr)), operands
+
+
+_WRAPPING = frozenset({"pjit", "jit", "closed_call", "core_call", "remat2", "checkpoint"})
+"""The calls an opened meaning's program runs as its own equations (`_unwrapped`): a jit's, an evaluated
+jaxpr's, a checkpoint's, whose body's elementwise part a product's prologue then reads; a custom derivative
+and a marked span keep their rules."""
+
+
+def _unwrapped(jaxpr: jcore.Jaxpr) -> jcore.Jaxpr:
+    """`jaxpr` with each call of `_WRAPPING` run in place as its body's equations, at any depth."""
+    if not any(str(equation.primitive) in _WRAPPING for equation in jaxpr.eqns):
+        return jaxpr
+    renamed: dict[int, jcore.Var | jcore.Literal] = {}
+    written: list[jcore.JaxprEqn] = []
+
+    def read(atom):
+        return atom if isinstance(atom, jcore.Literal) else renamed.get(id(atom), atom)
+
+    for equation in jaxpr.eqns:
+        equation = equation.replace(invars=[read(atom) for atom in equation.invars])
+        body = called(equation) if str(equation.primitive) in _WRAPPING else None
+        if body is None or body.constvars:
+            written.append(equation)
+            continue
+        inner, results = inlined(_unwrapped(body), equation.invars)
+        written.extend(inner)
+        renamed.update(zip(map(id, equation.outvars), results, strict=True))
+    return with_equations(jaxpr, written, outvars=[read(atom) for atom in jaxpr.outvars])
 
 
 def _declared_launch(equation: jcore.JaxprEqn
