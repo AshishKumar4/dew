@@ -218,10 +218,10 @@ def _declared() -> dict[tuple[str | None, Kind], tuple[selection.Kernel[GroupedC
     """`DECLARED`, from the receipts that hold its cells (`grouped_cells`): each scoreboard's kinds
     (`SCOREBOARDS`), the template's only where every product a receipt timed of that kind is at parity
     (none lagging, `Timing.winner`, whichever receipt timed it), the GH200's those its board names
-    (`GH200_KINDS`), the A10's and L4's (`BEHIND`), the A100's and A10's grouped forwards (`CUTLASS_FORWARD`),
-    products in one launch timed apart (`TOGETHER`), and every product a receipt timed
-    (`grouped_cells.timings`, the one record its recognition reads too: a TPU v5e's and the A100's grouped
-    forwards among them) where its winner is not its kind's route."""
+    (`GH200_KINDS`), the A10's, L4's and TPU v5e's (`BEHIND`), the A100's and A10's grouped forwards
+    (`CUTLASS_FORWARD`), products in one launch timed apart (`TOGETHER`), and every product a receipt timed
+    (`grouped_cells.timings`, the one record its recognition reads too: the A100's grouped forwards among
+    them) where its winner is not its kind's route."""
     cells: dict[tuple[str | None, Kind], tuple[selection.Kernel[GroupedCase], str]] = {}
     lagging, timed = {}, timings()
     for timing in timed:
