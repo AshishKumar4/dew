@@ -852,9 +852,10 @@ def test_a_looped_fsdp_step_reduces_each_layers_gradients_once_where_its_passes_
     read exchanges tokens all-to-all. A refinement query's times (`RefinementLoss`) enter the gathered region
     through a reshard, which ends a fused product's region (`fusion._one_mesh`). At split 2 a window of two
     microbatches holds the block's copies across them (`narrow.HandedCopies`), its passes' partial sums
-    reduced once, at its commit: each reduction counted as often as it runs, the scan's of every other
-    matrix twice, so fewer than twice split 1's; where a tensor axis splits the block beside FSDP, none is
-    held whole, and the passes gather it a microbatch (`sharding.splits_beside`)."""
+    reduced once, at its commit: each reduction counted as often as it runs a step (the step's program once
+    a microbatch), every other matrix's twice, so fewer than twice split 1's; where a tensor axis splits
+    the block beside FSDP, none is held whole, and the passes gather it a microbatch
+    (`sharding.splits_beside`)."""
     import optax
     from token_support import repeated_token_batch
 
@@ -875,20 +876,21 @@ def test_a_looped_fsdp_step_reduces_each_layers_gradients_once_where_its_passes_
         trainer.compile(state, shard_batch(trainer.device_mesh, next(repeated_token_batch(VOCAB, 8, 17))))
         assert trainer.executable is not None
         commit = trainer._compiled.planned.commit
-        # The matrices reduced, as often as each runs, in the step and its window's commit where apart, and of
-        # the loop's, those reduce-scattered back to their shards and those all-reduced whole: none
-        # (`sharding.gathered_over`), the CPU's wide sums (`dew_float64_sum`) apart; and the reads'
-        # all-to-alls, none, a read's parameters held whole before the tokens meet them.
-        programs = (trainer.executable, *(() if commit is None else (commit.executable,)))
-        moving = [instruction for program in programs for instruction in hlo_instructions(program).values()
+        # The matrices reduced, as often as each runs a step (the step's program once a microbatch, its
+        # window's commit once), and of the loop's, those reduce-scattered back to their shards and those
+        # all-reduced whole: none (`sharding.gathered_over`), the CPU's wide sums (`dew_float64_sum`) apart;
+        # and the reads' all-to-alls, none, a read's parameters held whole before the tokens meet them.
+        programs = ((trainer.executable, split), *(() if commit is None else ((commit.executable, 1),)))
+        moving = [(instruction, calls) for program, calls in programs
+                  for instruction in hlo_instructions(program).values()
                   if not (instruction.groups and all(len(group) == 1 for group in instruction.groups))]
         reduced = [(instruction,
-                    round(instruction.runs) * sum(len(shape) == 2 for shape in instruction.shapes))
-                   for instruction in moving
+                    calls * round(instruction.runs) * sum(len(shape) == 2 for shape in instruction.shapes))
+                   for instruction, calls in moving
                    if {"all-reduce", "reduce-scatter"} & {instruction.op, *instruction.fused}]
         exchanged = sum("all-to-all" in {instruction.op, *instruction.fused} and any(
             "loop_read" in str(at.op_name) or "loop_shift" in str(at.op_name) for at in instruction.traced)
-            for instruction in moving)
+            for instruction, _ in moving)
         return exchanged, sum(count for _, count in reduced), *(sum(
             count for instruction, count in reduced if kind in {instruction.op, *instruction.fused}
             and any("looped" in (name := str(at.op_name)) and "dew_float64_sum" not in name

@@ -23,7 +23,7 @@ from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
 
 from dew import newton_schulz
 from dew.algebra.program import traced_as
-from dew.batch import CLOSES_WINDOW, LOOP_PASSES, Batch, loop_passes_given
+from dew.batch import CLOSES_WINDOW, Batch, loop_passes_given
 from dew.data.dataset import Stage
 from dew.data.pipeline import DeviceStep
 from dew.distributed.batches import PREFETCH_DEPTH, batch_shardings, prefetched_bytes
@@ -68,7 +68,6 @@ from dew.training.narrow import (
 from dew.training.planning import Candidate, splits
 from dew.training.stages import StageLocal
 from dew.training.transaction import COMMIT_FIELDS, outcome, pooled_by_mean
-from dew.training.whole_step import whole_step
 
 if TYPE_CHECKING:
     import optax
@@ -487,8 +486,7 @@ def _committed[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], candidate: 
     """The commit of the window `candidate`'s microbatches pool apart (`Candidate.commit`,
     `commits_apart`), lowered as the step lowers, over its state and the step's last microbatch's loss and
     finiteness, for the same platforms; none where the step commits in its own program."""
-    if (not commits_apart(stepping, candidate.shapes, candidate.shardings, placement, split)
-            or (candidate.scanned and stepping.settings.accumulation == 1)):
+    if not commits_apart(stepping, candidate.shapes, candidate.shardings, placement, split):
         return None
     committing = commit_program(stepping, candidate.shapes, candidate.copies, candidate.shardings,
                                 replicated, split)
@@ -594,8 +592,7 @@ def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Trai
         traced = _Traced(made, tuple(found))
     candidate = Candidate(micro, shapes, copies, shardings, prepared, held, built, lowered, kernels,
                           joined=max(joined, default=0), head_product=products[-1] if products else None,
-                          traced=programs[-1] if programs else None, share=_rows_share(given),
-                          scanned=scans_window(stepping, shapes, shardings, placement, split))
+                          traced=programs[-1] if programs else None, share=_rows_share(given))
     return dataclasses.replace(candidate, sampled=_sampled(stepping, candidate, batch, placement, replicated,
                                                            split, platforms),
                                commit=_committed(stepping, candidate, placement, replicated, split,
@@ -700,19 +697,6 @@ def commits_apart[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], shapes,
             and pooled_by_mean(shapes[0]) and not holds_back(shardings.opt_state))
 
 
-def scans_window[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], shapes,
-                                  shardings: Placement[TrainState], placement, split: int,
-                                  sampled: bool = False) -> bool:
-    """Whether a step reading its batch in `split` microbatches scans them in its one program, the host
-    calling it once a step (row 15740: each microbatch's call paused the device between calls, and a commit
-    chosen by a conditional synced its predicate to the host): a window committed apart where it is read a
-    microbatch a call (`commits_apart`), and no pass count sampled a microbatch, whose work each counts
-    apart. A window its step's alone (no `accumulation` of several steps) commits at the program's end; one
-    of several steps commits apart once a step's call fills it (`WindowCount.filled_by`)."""
-    return (split > 1 and LOOP_PASSES not in placement
-            and commits_apart(stepping, shapes, shardings, placement, split, sampled))
-
-
 def step_program[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], shapes, copies: dict,
                                   shardings: Placement[TrainState], placement, replicated: NamedSharding,
                                   split: int, sampled: bool = False):
@@ -733,44 +717,11 @@ def step_program[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], shapes, c
                               handed=handed)
     body = body if settings.diloco is None else settings.diloco.step(body, settings.device_mesh, split)
     moving, frozen = apart(shardings)
-    scanned = scans_window(stepping, shapes, shardings, placement, split, sampled)
-    # A window its step's alone commits at the scan's end; one of several steps apart (`_committed`).
-    params = shardings.variables["params"]
-    commit = (stepping.commit_body(shapes, copies, split, resting, params, handed=handed)
-              if scanned and settings.accumulation == 1 and stepping.commit_body is not None else None)
 
     def step(current, held, batch, part):
         with (newton_schulz.released(settings.ns_group), keeping_gathered(settings.gathered),
               planned_gathering(settings.loop_gathered)):
-            return window(current, held, batch) if scanned else stepped(current, held, batch, part)
-
-    def window(current, held, batch):
-        # Every microbatch of the step in one loop (its body traced and compiled once), each pooling the
-        # window as a call of its own did, a window its step's alone committed after the last, as the host
-        # committed it apart, and the step's outputs its microbatches' whole (`whole_step`): one call, no
-        # conditional.
-        # The state carried strongly typed, as a scan's carry holds its types across its iterations.
-        held_types = jax.tree.map(lambda leaf: jax.lax.convert_element_type(leaf, leaf.dtype), current)
-
-        def microbatch_step(carry, part):
-            advanced, *output = stepped(carry, held, batch, part)
-            return jax.tree.map(lambda leaf: jax.lax.convert_element_type(leaf, leaf.dtype), advanced), \
-                tuple(output)
-
-        carried, outputs = jax.lax.scan(microbatch_step, held_types, jnp.arange(split, dtype=jnp.int32))
-        parts = [jax.tree.map(lambda leaf, at=at: leaf[at], outputs) for at in range(split)]
-        objective = settings.objective
-        if commit is None:
-            return (carried, *whole_step(parts, reduce=objective.reduce_loss,
-                                         shown=frozenset(objective.shown)))
-        loss, metrics, finite, accepted, last = parts[-1]
-        state = together(carried, held)
-        early = [field for field in settings.layout.host if field not in late]
-        advanced, loss, finite, committed = commit(stepping.fetched(state, shardings, early), loss, finite)
-        parts[-1] = (loss, metrics, finite, accepted, dataclasses.replace(
-            committed, own=last.own, unfinite_layer=last.unfinite_layer))
-        return (apart(advanced)[0], *whole_step(parts, reduce=objective.reduce_loss,
-                                                shown=frozenset(objective.shown)))
+            return stepped(current, held, batch, part)
 
     def stepped(current, held, batch, part):
         # The body sees every field on the device; the out shardings
