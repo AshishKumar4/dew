@@ -866,14 +866,16 @@ def linear_map(apply: Callable, pullback: Callable, residuals, moving, *, out_av
     return primitive(residuals, moving)
 
 
-def bilinear_map(apply: Callable, pull_first: Callable, pull_second: Callable, first, second):
-    """`apply(first, second)`, linear in each operand apart (a product, an exact pair sum's pullback through
-    a matrix's), whose transposes are `pull_first(second, cotangent)` and `pull_second(first, cotangent)`:
-    one linear map in `first` (`linear_map`) whose tangent in `second` is the map in `second` again
-    (`residual_tangent`), and its in `first` this one; each transpose a bilinear map again, of the three
-    contractions' one adjoint relation (`apply`, `pull_first`, `pull_second` each the others' transpose), so
-    every order, forward or reverse, is one of the three of two operands, each a point's or a direction's,
-    never JAX's derivative of their arithmetic (an exact sum's integer limbs, a kernel's)."""
+def bilinear_map(apply: Callable, pull_first: Callable, pull_second: Callable, residuals, first, second):
+    """`apply(residuals, first, second)`, linear in each of `first` and `second` apart (a product, an exact
+    pair sum's pullback through a matrix's), `residuals` read beside them and held still (a kernel's codes,
+    a ragged product's group sizes: arrays of the caller's trace, never closed over), whose transposes are
+    `pull_first(residuals, second, cotangent)` and `pull_second(residuals, first, cotangent)`: one linear map
+    in `first` (`linear_map`) whose tangent in `second` is the map in `second` again (`residual_tangent`),
+    and its in `first` this one; each transpose a bilinear map again, of the three contractions' one adjoint
+    relation (`apply`, `pull_first`, `pull_second` each the others' transpose), so every order, forward or
+    reverse, is one of the three of two operands, each a point's or a direction's, never JAX's derivative of
+    their arithmetic (an exact sum's integer limbs, a kernel's)."""
     import jax
     import jax.numpy as jnp
 
@@ -889,32 +891,37 @@ def bilinear_map(apply: Callable, pull_first: Callable, pull_second: Callable, f
 
     def crossed_by(this, other):
         # The residual tangent of `this` (the map in one operand, the other held): the other's own map
-        # where the held one moves, and this map's where its operand does.
-        def crossed(held_one, moved, operand, _, operand_moved):
-            return summed(other(operand, held(moved, held_one)),
-                          None if operand_moved is None else this(held_one, held(operand_moved, operand)))
+        # where the held one moves, and this map's where its operand does; the held-still residuals' none.
+        def crossed(residual, moved, operand, _, operand_moved):
+            still, held_one = residual
+            moved_one = None if moved is None else moved[1]
+            return summed(other(still, operand, held(moved_one, held_one)), None if operand_moved is None
+                          else this(still, held_one, held(operand_moved, operand)))
 
         return crossed
 
-    def in_first(second, first):
-        def pulled(second, cotangent):
+    def in_first(still, second, first):
+        def pulled(residual, cotangent):
             # The first's cotangent a bilinear map of the second and the cotangent, its transposes the
             # second's pullback and the map itself (one adjoint relation of the three): every order of a
             # reverse pass through it the engine's, never a supplied pullback's own derivative.
-            return bilinear_map(pull_first, lambda cotangent, made: pull_second(made, cotangent),
-                                lambda second, made: apply(made, second), second, cotangent)
+            return bilinear_map(pull_first,
+                                lambda still, cotangent, made: pull_second(still, made, cotangent),
+                                lambda still, second, made: apply(still, made, second), *residual, cotangent)
 
-        return linear_map(lambda second, first: apply(first, second), pulled, second, first,
-                          residual_tangent=crossed_by(in_first, in_second))
+        return linear_map(lambda residual, first: apply(residual[0], first, residual[1]), pulled,
+                          (still, second), first, residual_tangent=crossed_by(in_first, in_second))
 
-    def in_second(first, second):
-        def pulled(first, cotangent):
-            return bilinear_map(pull_second, lambda cotangent, made: pull_first(made, cotangent),
-                                lambda first, made: apply(first, made), first, cotangent)
+    def in_second(still, first, second):
+        def pulled(residual, cotangent):
+            return bilinear_map(pull_second,
+                                lambda still, cotangent, made: pull_first(still, made, cotangent),
+                                lambda still, first, made: apply(still, first, made), *residual, cotangent)
 
-        return linear_map(apply, pulled, first, second, residual_tangent=crossed_by(in_second, in_first))
+        return linear_map(lambda residual, second: apply(*residual, second), pulled, (still, first), second,
+                          residual_tangent=crossed_by(in_second, in_first))
 
-    return in_first(second, first)
+    return in_first(jax.tree.map(jax.lax.stop_gradient, residuals), second, first)
 
 
 def _zero(leaf) -> bool:
