@@ -60,6 +60,7 @@ from dew.nn.kernels.templates import (
     after_walk,
     axes,
     bodies,
+    compiling,
     cost as unit_cost,
     mosaic,
     outputs,
@@ -244,7 +245,7 @@ def gmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array, *, tiles: Tiles,
         stored=None if scatter is None else rows, packed_rows=packed_rows, registers=registers, shared=shared,
         beside=side_by_side, beside_matrices=beside, chained=linked, packed_format=packed_format, forms=forms,
         chained_operands=_chained_walked(chained, tiles, dtype, transpose_lhs, dense, interpret), rows=rows)
-    outs = walk(multiprocessors=launched(fam, multiprocessors, walked, tail),
+    outs = walk(multiprocessors=launched(fam, multiprocessors, walked, tail), settled=bodies.is_settled(rhs),
                 hooks=(prologue, prologue_axes, epilogue, epilogue_axes), tail=tail,
                 sides=(prologue_operands, epilogue_operands), flagged=linked is not None or tiles.splits > 1)
     if linked is not None:
@@ -416,7 +417,7 @@ class _SideAwaits:
 @tuning.lowered_once(('shape', 'tiles', 'transpose_rhs', 'dtypes', 'multiprocessors', 'interpret', 'hooks',
                       'dense', 'tail', 'exact_sums', 'transpose_lhs', 'scale_per', 'stored', 'packed_rows',
                       'registers', 'shared', 'beside', 'chained', 'flagged', 'packed_format', 'forms',
-                      'rows'))
+                      'rows', 'settled'))
 def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs: bool, dtypes: tuple,
                   multiprocessors: int, interpret, hooks: tuple, sides: tuple, dense: bool = False,
                   transpose_lhs: bool = False, paired: jax.Array | None = None,
@@ -425,7 +426,7 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
                   stored: int | None = None, packed_rows: bool = False, registers: int | None = None,
                   mx_scales: tuple | None = None, gather=None, scatter=None, shared: int | None = None,
                   beside: "Beside | None" = None, beside_matrices: tuple = (), when=None, into=None,
-                  chained=None, chained_operands: tuple = (), flagged: bool = False,
+                  chained=None, chained_operands: tuple = (), flagged: bool = False, settled: bool = False,
                   packed_format: str | None = None, forms: tuple = (), rows: int | None = None) -> tuple:
     """Dew: `gmm` on its family's bundle (`family_of`), owning the operands' streams, their staging and the
     stores (`mosaic.Family.persist`): `tiles.warpgroups` consumers, each its rows' share by all the columns,
@@ -442,9 +443,10 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
     (prologue, prologue_axes, epilogue, epilogue_axes), (prologue_operands, epilogue_operands) = hooks, sides
     (m, n, k, g), block_m, block_n = shape, tiles.block_m, tile_columns(tiles, family)
     consumers, pair, part = tiles.warpgroups, tiles.cluster, (tiles.share, block_n)
-    pairs = multiprocessors // pair
-    stepped, read, fixed = stepped_sides(family, prologue_axes, 'depth')
+    pairs, (stepped, read, fixed) = multiprocessors // pair, stepped_sides(family, prologue_axes, 'depth')
     rewritten, bounded = prologue_rewritten(family, prologue), None if when is None else chained
+    plain = (tail, scales if scales is not None else packed_format, mx_scales, gather, chained, when)
+    reads = _ahead(settled, tiles, family, interpret, dense=dense, parts=plain)
     producer, rewriting = producer_registers(tiles, family, rewritten), rewriters(family, rewritten)
     allocations, (matrices, streamed, products) = _gmm_allocated(
         tiles, family, (lhs, rhs, paired, scales, step_scales, mx_scales, gather), hooks, sides, dtypes,
@@ -507,7 +509,7 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
                     partials=None if tail is None else (workspace, ready, pairs), parts=allocations.parts)
                 stored_beside(finished, tile, out, beside)
             walks = (tiles.splits * walk.grid[0] * walk.grid[1],) if tail is None else (tail.segments, pairs)
-            family.persist(streams, walks, schedule, issue, finish, consumers=consumers,
+            family.persist(streams, walks, schedule, issue, finish, consumers=consumers, settled=reads,
                            axis="programs", outputs=allocations.outputs, interpret=bool(interpret),
                            in_flight=family.in_flight, unrolled=_unrolled(prologue, packed_rows, exact_sums),
                            **_summed(family, tiles, exact_sums, allocations.held), producer=producer,
@@ -530,12 +532,11 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
     kernel = family.kernel(body, out_type=out_type, grid=(multiprocessors // pair,), grid_names=("programs",),
                            consumers=consumers + rewriting, producer=producer, resident=tiles.programs,
                            interpret=interpret, approx_math=APPROX_MATH, cluster=pair, registers=registers,
-                           name=GMM if when is None else GUARDED_GMM, scalars=0 if dense else 1,
+                           scalars=0 if dense else 1, **_named(when, reads, called, rhs),
                            model_flops=0 if when is not None else 2 * (rows or m) * n * k * products,
                            cost=_stated(walk, called, out_type, when, table), shared=shared, moves=MOVES,
                            **_prefetched(tiles, walk.grid, k, transpose_rhs, interpret, dense=dense,
-                                         parts=(tail, scales if scales is not None else packed_format,
-                                                mx_scales, gather, chained, when), beside=beside))
+                                         parts=plain, beside=beside))
     return kernel(*called)[1:] if tail is not None else kernel(*called)
 
 
@@ -652,6 +653,35 @@ def _gmm_operands(lhs, rhs, paired, scales, step_scales, mx_scales, gather, scat
     return lhs, rhs, *present
 
 
+def _ahead(settled: bool, tiles: Tiles, family: mosaic.Family, interpret, *, dense: bool,
+           parts: tuple) -> frozenset:
+    """Dew: the streams a `gmm` launch reads ahead of its wait (`ring_family.persist`'s `settled`): its matrix
+    where an engine states it settled (`bodies.is_settled`, `settled`), on a family whose producer reads
+    settled streams (`Family.reads_settled`), the launch a plain one (`_plain`): its schedule a program's
+    index alone, so every early copy's address and predicate are settled too. None otherwise."""
+    held = settled and family.reads_settled and _plain(tiles, interpret, dense=dense, parts=parts)
+    return frozenset({'matrix'}) if held else frozenset()
+
+
+def _named(when, reads: frozenset, called: tuple, rhs) -> dict:
+    """Dew: a `gmm` kernel's name, its guarded walk's (`GUARDED_GMM`) or its own (`GMM`), marked where it
+    reads its matrix ahead of its wait (`reads`) by the matrix's place in its call (`compiling.settled_mark`,
+    which `compiling.settled_reads` checks), its roles then waiting for themselves (`bodies.dependent`)."""
+    name = GMM if when is None else GUARDED_GMM
+    if not reads:
+        return {'name': name}
+    return {'name': name + compiling.settled_mark([at for at, each in enumerate(called) if each is rhs]),
+            'roles': True}
+
+
+def _plain(tiles: Tiles, interpret, *, dense: bool, parts: tuple) -> bool:
+    """Dew: whether a `gmm` launch is a plain dense one whose first tile a program's index states (no tail,
+    scales, gathered rows or flags it is walked by: `parts` all None), of one split and no cluster, its
+    launch dependent on the one before it (`bodies.waits`)."""
+    return (dense and all(part is None for part in parts) and tiles.splits == 1 and tiles.cluster == 1
+            and bodies.waits(interpret))
+
+
 def _prefetched(tiles: Tiles, grid: tuple, depth: int, transpose_rhs: bool, interpret, *, dense: bool,
                 parts: tuple, beside: "Beside | None" = None) -> dict:
     """Dew: a dense `gmm`'s matrix prefetched into L2 before its launch's wait for the one before it
@@ -665,9 +695,7 @@ def _prefetched(tiles: Tiles, grid: tuple, depth: int, transpose_rhs: bool, inte
     reads nothing into the program, so a matrix the launch before it still writes is prefetched early,
     never read stale. Matrices side by side (`beside`, the operands after the first's)
     prefetch the first tile's own matrix's blocks (`BesideRefs.columns`)."""
-    plain = dense and all(part is None for part in parts)
-    if not (plain and tiles.splits == 1 and tiles.cluster == 1
-            and bodies.waits(interpret)):
+    if not _plain(tiles, interpret, dense=dense, parts=parts):
         return {}
     block = (tiles.block_n, tiles.block_k) if transpose_rhs else (tiles.block_k, tiles.block_n)
 

@@ -80,6 +80,7 @@ class ConsumerFed[Accumulator](RingFamily[Accumulator]):
     loads are each program's producer's)."""
 
     takes_pingpong = False  # its first consumer issues every ring's loads, its partner's tiles' too
+    reads_settled = False  # its loads its consumer's, which waits at its start
     cluster = 1
     stages_over_rings = True  # its rings the program's, its consumers their only readers
     # A walk reading no step ahead (`walk`), whatever its issuer issues ahead (`Issuer.issues_ahead`).

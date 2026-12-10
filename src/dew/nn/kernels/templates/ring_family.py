@@ -29,6 +29,7 @@ from dew.nn.kernels.templates.mosaic import (
 )
 from dew.nn.kernels.templates.rings import (
     JOINED,
+    JoinedRing,
     Loop,
     Ring,
     Slots,
@@ -122,6 +123,7 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
     pads_loaded = True
     fixes_up = True
     gathers_rows = True
+    reads_settled = True
     selects_sources = True
     takes_pingpong = True
     walks_once = True
@@ -154,7 +156,7 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
                reducing_warpgroups: int = 0, resident: int = 1, scalars: int = 0,
                prefetched: Callable | None = None, registers: int | None = None, reduces: bool = True,
                producer: int | None = None, shared: int | None = None, tmem: int = 0,
-               moves: bool | None = None, joined: tuple = ()) -> Callable:
+               moves: bool | None = None, joined: tuple = (), roles: bool = False) -> Callable:
         # Its programs read a table from global memory as any operand.
         del scalars
         if cluster > self.cluster:
@@ -164,7 +166,7 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
         return kernel(entry, out_type=out_type, grid=grid, grid_names=grid_names,
                       warpgroups=self.warpgroups(consumers, joined), family=self.name, interpret=interpret,
                       name=name, cluster=cluster, cost=cost, model_flops=model_flops, prefetched=prefetched,
-                      model=(None if registers is None
+                      roles=roles, model=(None if registers is None
                              else resources.register_model(self, consumers, registers, producer=producer,
                                                            programs=resident, shared=shared, tmem=tmem,
                                                            moves=moves, joined=joined,
@@ -264,14 +266,19 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
                 unrolled: bool = False, accumulators: tuple = (), producer: int | None = None,
                 pingpong: bool = False, chunks: tuple[int, int] | None = None,
                 once: dict | None = None, whole: bool = False, exchanged: bool = False,
-                prepared: Callable | None = None) -> None:
+                prepared: Callable | None = None, settled: frozenset = frozenset()) -> None:
         """`mosaic.Family.persist`. With `prepared` (`rewrite_producer`), `prepared(tile, index, slots)`
         rewrites each step's slots in shared memory before the consumers' products read them, run by the
         producer warpgroup behind its loads (`rings.loads_rewritten`), at `producer` registers no fewer
         than the family's `rewrite_producer`: each step's publish barrier, arrived at once its slots are
         rewritten, is what the consumers wait for in the loads' place, releasing the slots as they would;
         their products read the stage as a plain product's (warpgroup MMA's SS form, where a transform in
-        their registers takes its RS form, which measured slower than its plain product on an H100)."""
+        their registers takes its RS form, which measured slower than its plain product on an H100). With
+        `settled` streams (`bodies.settled`'s operands; its launch's roles waiting for themselves,
+        `kernel`'s `roles`), the producer issues their first steps before its wait (`rings.loads`), each a
+        program's own plain ring or joined pair's member (`rings.joined`: its slot's load barrier takes one
+        arrival a member, so a settled member copied ahead and its partner after fill it once both land);
+        a gathered stream's addresses and a multicast slot are another's to ready."""
         del accumulators, whole  # its consumers' walks carry their own; its stores read no window back
         self.pingponged(pingpong)
         if once is not None and pingpong:
@@ -285,7 +292,14 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
         # The producer loads every tile's steps into the rings at a counter running across the tiles, so
         # a tile's first loads go out while the consumers store the last one (`_tiled`); a tile's once
         # streams into their one-deep rings at its turn, before its steps (`rings.loads`).
+        self.settling(settled)
         rings = self.opened(streams)
+        if settled and (once is not None or prepared is not None or not all(
+                type(rings.get(name)) in (Ring, JoinedRing) and rings[name].multicast is None
+                for name in settled)):
+            raise NotImplementedError(f"{self.name} reads settled streams ahead of its wait from plain "
+                                      "rings of its program's own alone, under no once streams or "
+                                      f"rewriting producer: {sorted(settled)} of {sorted(rings)}")
         held = {} if once is None else self.opened(once)
         rewrites = () if prepared is None else tuple(ring.stages for ring in rings.values())
         staging = self.output_staging(outputs, consumers, chunks)
@@ -303,7 +317,9 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
 
         def loading(masked):
             visit = (functools.partial(loads_rewritten, rings, masked, prepared)
-                     if masked and prepared is not None else functools.partial(loads, rings, once=held))
+                     if masked and prepared is not None else
+                     functools.partial(loads, rings, once=held, settled=settled,
+                                       waited=functools.partial(bodies.wait, interpret)))
             loaded, turned = persistent.tiled(tiles, schedule, visit, axis=axis)
             bodies.released(interpret)
             drain(rings.values(), loaded)
@@ -326,7 +342,8 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
             masked = dict(zip(rings, rest[len(turns):], strict=True)) if rewrites else {}
             read = {name: _published(ring, masked[name]) for name, ring in rings.items()} if masked else rings
             consumer = consuming(smems, rest[0] if turns else None, exchanges, read)
-            self.scheduled(consumers, consumer, functools.partial(loading, masked), floor=producer)
+            self.scheduled(consumers, consumer, functools.partial(loading, masked), floor=producer,
+                           producer_waits=bool(settled))
 
         swizzling.run_scoped(scoped, *staging, *barriers, *turns, *rings_published(rewrites),
                              collective_axes="wg")

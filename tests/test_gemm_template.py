@@ -9,6 +9,7 @@ import dataclasses
 import functools
 
 import jax
+import jax.extend.core as jcore
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -20,7 +21,7 @@ from tuned import each_config
 
 from dew.nn import programs
 from dew.nn.kernels import fused_gemm, gemm, generation, grouped_launch, grouped_matmul, tuning
-from dew.nn.kernels.templates import cost, mosaic_sm90, product, resources, tail
+from dew.nn.kernels.templates import bodies, compiling, cost, mosaic_sm90, product, resources, tail
 from dew.nn.kernels.templates.gemm import allocations, mosaic_tgmm, pricing, tiling
 from dew.nn.kernels.templates.hooks import Hook, Side
 
@@ -355,7 +356,10 @@ def test_a_decode_steps_dense_product_runs_swapped_and_holds_check_1(generation_
 def test_a_swapped_dense_product_lowers_for_cuda(generation_name, transpose_rhs):
     """A one-row dense product's tile (an M=1 decode dot over a 2048 x 2048 matrix, row 483) lowers for CUDA
     on the CPU on each family, the matrix stored either way: derived, swapped and split (row 4491), and plain,
-    whose Hopper launch prefetches its matrix before its wait (row 3601), freeing the next as loads issue."""
+    whose Hopper launch prefetches its matrix before its wait (row 3601), freeing the next as loads issue.
+    Its matrix stated settled (`bodies.settled`, an engine's weights), the plain Hopper launch's producer
+    copies its first stages before its own wait (rows 5487, 14190), and its compile is checked for a write
+    of the matrix within the program; unstated, no copy precedes a wait."""
     rows, depth, width = 1, 2048, 2048
     launch = grouped_matmul.MosaicGmm()
     matrix = (1, width, depth) if transpose_rhs else (1, depth, width)
@@ -363,17 +367,56 @@ def test_a_swapped_dense_product_lowers_for_cuda(generation_name, transpose_rhs)
             jax.ShapeDtypeStruct((1,), jnp.int32))
     options = {"out_dtype": "bfloat16", "trans_rhs": transpose_rhs, "interpret": False, "dense": True}
     mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), generation_name)
+
+    def stated(x, matrix, sizes):
+        with bodies.settled(matrix):
+            return launch.replace(config=plain)(x, matrix, sizes, **options)
+
     with generation.assumed(generation_name), jax.sharding.use_abstract_mesh(mesh):
         bound, target = launch.bind(*args, **options), generation.gpu_target()
         tile = launch.derived(bound, target)
         pinned = dataclasses.replace(tile, swapped=True, splits=2)
         plain = dataclasses.replace(tile, swapped=False, splits=1)
+        settles = generation_name == "sm90" and launch.legal(bound, plain, target)
         for config in {tile, *(each for each in (pinned, plain) if launch.legal(bound, each, target))}:
             traced = jax.jit(functools.partial(launch.replace(config=config), **options)).trace(*args)
             traced.lower(lowering_platforms=("cuda",))
             walked = [each.primitive for each in programs.equations(traced.jaxpr.jaxpr)]
             kernels = sum(each in programs.NATIVE_KERNELS for each in walked) * (generation_name == "sm90")
             assert [each.name for each in walked].count("griddepcontrol_launch_dependents") == 2 * kernels
+            assert _copied_ahead(traced.jaxpr.jaxpr) == 0
+        if settles:
+            traced = jax.jit(stated).trace(*args)
+            traced.lower(lowering_platforms=("cuda",))
+            assert _copied_ahead(traced.jaxpr.jaxpr) > 0
+    if settles:
+        # Compiled for a compile-only H100, its matrix an entry parameter the program never writes, a loop's
+        # state carried unchanged too; donated and written over by an output, refused
+        # (`compiling.settled_reads`).
+        on_gpu = jax.sharding.NamedSharding(Mesh(np.array(generation.compile_only_gpus("sm90")), ("data",)),
+                                            jax.sharding.PartitionSpec())
+        placed = [jax.ShapeDtypeStruct(arg.shape, arg.dtype, sharding=on_gpu) for arg in args]
+        looped = jax.jit(lambda x, matrix, sizes: jax.lax.fori_loop(
+            0, sizes[0], lambda _, rows: stated(rows, matrix, sizes), x))
+        with generation.assumed("sm90"):
+            compiling.settled_reads(jax.jit(stated).trace(*placed).lower().compile())
+            compiling.settled_reads(looped.trace(*placed).lower().compile())
+            donated = jax.jit(lambda x, matrix, sizes: (stated(x, matrix, sizes), matrix * 2),
+                              donate_argnums=1)
+            with pytest.raises(compiling.SettledWritten):
+                compiling.settled_reads(donated.trace(*placed).lower().compile())
+
+
+def _copied_ahead(jaxpr) -> int:
+    """The copies into shared memory (`copy_gmem_to_smem`) a program of `jaxpr` (it, or one within it: a
+    branch's, a loop's, a kernel's) issues before its own first `griddepcontrol_wait`, at any depth."""
+    def copied(eqn) -> int:
+        within = (each for body in jcore.jaxprs_in_params(eqn.params) for each in programs.equations(body))
+        return sum(each.primitive.name == "copy_gmem_to_smem" for each in (eqn, *within))
+
+    names = [eqn.primitive.name for eqn in jaxpr.eqns]
+    first = names.index("griddepcontrol_wait") if "griddepcontrol_wait" in names else 0
+    return sum(map(copied, jaxpr.eqns[:first])) + sum(map(_copied_ahead, jcore.subjaxprs(jaxpr)))
 
 
 def test_a_named_kernels_derivative_pulled_after_its_block_holds_check_1():

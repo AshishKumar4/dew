@@ -52,6 +52,7 @@ from dew.nn.kernels.templates import (
     resources,
     swizzling,
 )
+from dew.nn.kernels.templates.bodies import role_waited
 from dew.nn.kernels.templates.cost import Stated
 from dew.nn.kernels.templates.product import Support
 from dew.nn.kernels.templates.rings import CLUSTER, Ref, besides, drain, loaded_once, produced, released_once
@@ -91,17 +92,18 @@ def kernel(entry, *, out_type, grid: tuple, grid_names: tuple, warpgroups: int,
            interpret, family: str, compiled: plgpu.CompilerParams, name: str | None = None,
            scratch: tuple = (), cluster: int = 1, cost: pl.CostEstimate | Stated | None = None,
            model_flops: int | None = None, prefetched: Callable | None = None,
-           model: resources.RegisterModel | None = None) -> Callable:
+           model: resources.RegisterModel | None = None, roles: bool = False) -> Callable:
     """Build a per-shard launch with the same reporting and interpreter semantics for every family, each call
     checked against the mesh it runs in (`launches.kernel`), compiled with `compiled` (its family's,
     `Transport.compiled_with`, its residency `min_blocks_per_sm`), named as the launch tracing it reports
     `name` with its register `model` where given (`report.named`), a launch lowered once for every call of
     its facts (`tuning.lowered_once`), its `cost` the hardware's work and `model_flops` the model's share of
-    it, its L2 `prefetched` views issued before its wait (`dependent`). An interpreted launch's cost is
-    counted by none (`emission.costed`): the interpreter runs its body on the host, which reads no estimate,
-    and every price a derivation reads counts its native launch."""
+    it, its L2 `prefetched` views issued before its wait (`dependent`), each role waiting for itself where
+    `roles` (`dependent`'s: a producer reading settled operands before its wait). An interpreted launch's
+    cost is counted by none (`emission.costed`): the interpreter runs its body on the host, which reads no
+    estimate, and every price a derivation reads counts its native launch."""
     clustered = {'cluster': (cluster,), 'cluster_names': (CLUSTER,)} if cluster > 1 else {}
-    launched = bodies.dependent(entry, interpret, prefetched=prefetched)
+    launched = bodies.dependent(entry, interpret, prefetched=prefetched, roles=roles)
     built = launches.kernel(launched, name=name or family, out_type=outputs.structs(out_type), grid=grid,
                             grid_names=grid_names, num_threads=warpgroups, thread_name="wg",
                             scratch_types=scratch, interpret=bodies.interpreted(interpret),
@@ -1523,6 +1525,10 @@ class Transport[Allocated, Opened](abc.ABC):
     `pingpong`): where a producer of its own loads every tile's steps (`ring_family.RingFamily`'s), so neither
     consumer loads a tile its partner walks."""
 
+    reads_settled: bool = False
+    """Whether its `persist` reads settled streams ahead of its launch's wait (`bodies.settled`,
+    `ring_family.RingFamily.persist`'s `settled`): a producer of its own issuing every ring's loads."""
+
     fixes_up: bool = False
     """Whether a tile's steps may be walked by several programs in turn (`tail.Tail`), each leaving its fp32
     partial in global memory and the last to arrive at the tile's GPU-scope counter merging them
@@ -1749,13 +1755,16 @@ class Transport[Allocated, Opened](abc.ABC):
 
     def scheduled(self, consumers: int, consumer, producer, *, floor: int | None = None,
                   exclusive: bool = False, static_consumers: bool = False, issuer: Callable | None = None,
-                  joined: handoffs.Joined = (), bodies: Mapping[str, Callable] | None = None):
+                  joined: handoffs.Joined = (), bodies: Mapping[str, Callable] | None = None,
+                  producer_waits: bool = False):
         """The family's roles run (`role_schedule`, its producer at `floor`): `consumer(index)`, `producer()`,
         `issuer()` where it issues on a role (`Issuer.places_on_role`), each `joined` role's body by its name
         at its index (`bodies`: a correction warpgroup's, a launch's reducing warps'), `joined` the value its
         launch was sized by (`kernel`), a switch's branches where `exclusive`, a consumer's at a static index
         where `static_consumers`; the consumers' value. A joined role with no body, or a body of no joined
-        role, is refused as it traces (row 9785)."""
+        role, is refused as it traces (row 9785). Where the launch's roles wait for themselves
+        (`bodies.dependent`'s `roles`), each waits first (`bodies.role_waited`), a producer that
+        `producer_waits` after the settled copies it issues ahead (`rings.loads`)."""
         bodies = {} if bodies is None else bodies
         named = {role.name for role, _ in joined}
         if named != set(bodies):
@@ -1767,7 +1776,8 @@ class Transport[Allocated, Opened](abc.ABC):
         bodies = {"consumer": consumer, **bodies,
                   **{name: lambda index, body=body: body() for name, body in units.items()}}
         return schedule.run(exclusive=exclusive, static="consumer" if static_consumers else None,
-                            **{role.name: bodies[role.name] for role in schedule.roles})
+                            **{role.name: bodies[role.name] if role.name == "producer" and producer_waits
+                               else role_waited(bodies[role.name]) for role in schedule.roles})
 
     def lifetimes(self, streams: Allocated, steps: int | None = None) -> tuple[tuple, tuple]:
         """A program's `streams` (`streams`') by lifetime (`resources.Scope`): those the program holds whole,
@@ -1901,7 +1911,8 @@ class Transport[Allocated, Opened](abc.ABC):
                 *, consumers: int, axis: str, outputs: tuple, interpret: bool, in_flight: int = 0,
                 unrolled: bool = False, accumulators: tuple = (), producer: int | None = None,
                 pingpong: bool = False, chunks: tuple[int, int] | None = None,
-                once: Allocated | None = None, whole: bool = False, exchanged: bool = False) -> None:
+                once: Allocated | None = None, whole: bool = False, exchanged: bool = False,
+                settled: frozenset = frozenset()) -> None:
         """A persistent kernel's tiles, the grid `tiles` spread over the launch's programs along `axis`, its
         streams (as `scoped` hands them) running on across them: `schedule(index)` gives a tile's
         `persistent.Scheduled`, whether it streams anything, its step count, each stream's view (`viewed`: a
@@ -1930,7 +1941,8 @@ class Transport[Allocated, Opened](abc.ABC):
         its own share (`gemm.tiling.Tiles.pingpong`). `whole` states, as the launch's tiling decides it, that
         every store `finish` makes is a whole tile from its window's first row (`first` 0, `stored` its rows):
         none shifts its window back from the output's end, so a family that would read such a window back
-        before a store stages each output once (`output_staging`'s `whole`)."""
+        before a store stages each output once (`output_staging`'s `whole`). `settled` names the streams it
+        reads ahead of the launch's wait (`bodies.settled`), on a family that reads any (`settling`)."""
 
     @abc.abstractmethod
     def walk[C](self, streams, segments, start: C, shapes: tuple, interpret: bool, *,
@@ -2061,6 +2073,12 @@ class Transport[Allocated, Opened](abc.ABC):
         del rewrites, exchanged
         self.pingponged(pingpong)
         return ((self.turn_barriers(consumers, named=True),) if pingpong else ()), 0
+
+    def settling(self, settled: frozenset) -> None:
+        """Refuse `settled` streams on a family that reads none ahead of its launch's wait (`reads_settled`):
+        its loads are its consumers' own, or its load warps' its own `persist` walks."""
+        if settled and not self.reads_settled:
+            raise NotImplementedError(f"{self.name} reads no stream ahead of its launch's wait")
 
     def pingponged(self, pingpong: bool) -> None:
         """Refuse `pingpong` on a family that takes none (`takes_pingpong`): a consumer-fed ring's partner

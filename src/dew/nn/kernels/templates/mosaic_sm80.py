@@ -1494,10 +1494,12 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
                 *, consumers: int, axis: str, outputs: tuple, interpret: bool, in_flight: int = 0,
                 unrolled: bool = False, accumulators: tuple = (), producer: int | None = None,
                 pingpong: bool = False, chunks: tuple[int, int] | None = None,
-                once: Pipeline | None = None, whole: bool = False, exchanged: bool = False) -> None:
+                once: Pipeline | None = None, whole: bool = False, exchanged: bool = False,
+                settled: frozenset = frozenset()) -> None:
         # No producer role of its own; its stores read no window back; no TMA moves a partial in bulk.
         del producer, whole, exchanged
         self.pingponged(pingpong)
+        self.settling(settled)
         if once is not None:
             # As its plain walk: a once block folded into its pipeline's stages exceeds its plan's one-deep
             # holding (`walks_once`).

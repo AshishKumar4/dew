@@ -1,17 +1,21 @@
 """A launch's body as every Mosaic GPU family's kernel builds it (`mosaic.kernel`, `Family.kernel`): run in
 Pallas's interpreter or natively (`interpreted`; `launches.interpreting` while its body traces, which every
 family's products read), a dependent launch waiting for the one before it where the GPU has grid dependency
-control (`waits`, `dependent`), with its L2 prefetches issued before that wait (`prefetched`)."""
+control (`waits`, `dependent`), with its L2 prefetches issued before that wait (`prefetched`), and the
+operands an engine states no launch writes (`settled`), which a launch's producer may read before it."""
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 
 import jax
 import jax.numpy as jnp
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
+from dew import _cache
+from dew._records import scoped
 from dew.nn.kernels import generation, launches
 from dew.nn.kernels.templates import rings
 
@@ -30,7 +34,59 @@ def waits(interpret) -> bool:
     return not interpreted(interpret) and generation.gpu_target().architecture.dependent_launch
 
 
-def dependent(entry: Callable, interpret, *, prefetched: Callable | None = None) -> Callable:
+_SETTLED: contextvars.ContextVar[tuple] = _cache.untraced(
+    contextvars.ContextVar("settled", default=()))
+"""The values stated settled (`settled`), by identity; no trace's key reads them (a launch's own static
+does, `is_settled`)."""
+
+
+@contextlib.contextmanager
+def settled(*values) -> Iterator[None]:
+    """Within it, `values` (the arrays an engine's step trace holds) are settled (`is_settled`): no launch of
+    the program they are traced into, nor of the executable before it, writes them, so a dependent launch may
+    read them before its wait (`dependent`'s `roles`). An engine states its own weight allocations alone,
+    unchanged and ready: a reload's upload finished before it states the new ones, none donated, written in
+    place or aliased by an output. A value derived in the program (a cast, a reshape, a dequantization, a
+    shard_map's local view) is another object, never settled. A frozen page is not settled for being an
+    entry operand."""
+    with scoped(_SETTLED, (*_SETTLED.get(), *values)):
+        yield
+
+
+def is_settled(value) -> bool:
+    """Whether `value` is one an enclosing `settled` states, by identity: what a launch reads of its operand
+    as it traces, its own static (a held launch keyed by it, `tuning.lowered_once`)."""
+    return any(value is held for held in _SETTLED.get())
+
+
+_ROLES: contextvars.ContextVar[bool] = _cache.untraced(
+    contextvars.ContextVar("roles_wait", default=False))
+"""Whether the launch body tracing has each of its roles wait for itself (`dependent`'s `roles`)."""
+
+
+def wait(interpret) -> None:
+    """This thread's wait for the launch before it in its stream (`griddepcontrol.wait`, `dependent`): it
+    waits for that whole grid to finish and its writes to land, so every thread that reads an operand a
+    launch before it may write, or writes any output, waits first."""
+    if waits(interpret):
+        plgpu.griddepcontrol_wait()
+
+
+def role_waited(body: Callable) -> Callable:
+    """A role's `body` waiting first (`wait`) where its launch's roles wait for themselves (`dependent`'s
+    `roles`), every role of `mosaic.Family.scheduled` but a producer that waits after its settled reads."""
+    if not _ROLES.get():
+        return body
+
+    def waited(*args):
+        plgpu.griddepcontrol_wait()
+        return body(*args)
+
+    return waited
+
+
+def dependent(entry: Callable, interpret, *, prefetched: Callable | None = None,
+              roles: bool = False) -> Callable:
     """`entry` as a dependent launch (programmatic dependent launch, PTX's `griddepcontrol`): it waits for the
     launch before it in its stream to finish and its writes to land (`wait`) before consuming its data.
     Address arithmetic, launch-private setup and the optional L2 hints need no predecessor value. Once
@@ -47,15 +103,21 @@ def dependent(entry: Callable, interpret, *, prefetched: Callable | None = None)
 
     With `prefetched`, `prefetched(*refs)`'s views of any operands each prefetched into L2 before the wait
     (`rings.prefetch`): a prefetch reads nothing into the program, and L2 is where every write
-    lands, so a view the launch before it still writes is correct to prefetch, at worst early."""
+    lands, so a view the launch before it still writes is correct to prefetch, at worst early.
+
+    With `roles`, the entry waits in its roles, not at its start: each role of `mosaic.Family.scheduled`
+    waits first (`role_waited`), its producer after the copies of settled operands it issues ahead
+    (`rings.loads`' `settled`), and the entry reads and writes nothing outside its roles."""
     if not waits(interpret):
         return entry
 
     def body(*refs):
         for view in () if prefetched is None else prefetched(*refs):
             rings.prefetch(view)
-        plgpu.griddepcontrol_wait()
-        entry(*refs)
+        if not roles:
+            plgpu.griddepcontrol_wait()
+        with scoped(_ROLES, roles):
+            entry(*refs)
         plgpu.griddepcontrol_launch_dependents()
 
     return body
