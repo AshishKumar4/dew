@@ -13,12 +13,12 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from dew.nn import float_bits, precision
+from dew.nn import precision
 from dew.nn.derivatives import Realization, Statement, bind, contracted, surrogate
 from dew.nn.kernels import gemm, grouped_quantized
 from dew.nn.kernels.formats import TernaryWeights, scale_factor
 from dew.nn.kernels.templates.gemm import launched_whole
-from dew.nn.kernels.templates.gemm.factored import factored, int8_epilogue
+from dew.nn.kernels.templates.gemm.factored import factored
 
 TERNARY_WEIGHT_ROW = "ledger 1464"
 
@@ -34,25 +34,14 @@ TERNARY_WEIGHT = gemm.word_packed_op("Mosaic's ternary-decoding stages", "the de
                                       TERNARY_WEIGHT_ROW)
 
 
-def _quantize_activations_peak(x: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Per-token absmax int8 codes of `x` and each row's peak, read from bits (`float_bits.binade_of`,
-    `float_bits.raised_exactly`): a row whose entries a nonzero code reads (down to `peak / 2**8`) reach
-    below fp32's least normal is raised by `2**32` first (`shift`), so a process whose float arithmetic
-    flushes subnormals (XLA's CPU) still codes a `2**-144` row (row 1464). Returns `(x_q_bf16, peak_raised,
-    shift)`, `peak = peak_raised * 2**-shift` (`0` on zero rows)."""
-    if x.shape[-1] == 0:
-        return (x.astype(jnp.bfloat16), jnp.zeros(x.shape[:-1], jnp.float32),
-                jnp.zeros(x.shape[:-1], jnp.int32))
-    x_f32 = float_bits.widened_exactly(x, jnp.float32)
-    row_exp = jnp.max(float_bits.binade_of(x_f32), axis=-1)
-    shift = jnp.where((row_exp > -1024) & (row_exp - 8 < jnp.finfo(jnp.float32).minexp), jnp.int32(32),
-                      jnp.int32(0))
-    raised = float_bits.raised_exactly(x_f32, shift[..., None])
-    peak_raised = jnp.max(jnp.abs(raised), axis=-1)
-    safe_peak = jnp.where(peak_raised > 0, peak_raised, jnp.float32(1.0))
-    normalized = precision.divided(raised, safe_peak[..., None])
+def _quantize_activations_peak(x: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """Per-token absmax int8 codes of `x` and each row's peak: `(x_q_bf16, peak)`, `peak` 0 on zero rows."""
+    x_f32 = x.astype(jnp.float32)
+    peak = jnp.max(jnp.abs(x_f32), axis=-1, initial=0.0)
+    safe_peak = jnp.where(peak > 0, peak, jnp.float32(1.0))
+    normalized = precision.divided(x_f32, safe_peak[..., None])
     quantized = jnp.clip(jnp.round(normalized * jnp.float32(127.0)), jnp.float32(-128.0), jnp.float32(127.0))
-    return quantized.astype(jnp.bfloat16), peak_raised, shift
+    return quantized.astype(jnp.bfloat16), peak
 
 
 def ternary_weight_product(lhs: jax.Array, weights: TernaryWeights, group_sizes: jax.Array | None = None, *,
@@ -72,9 +61,6 @@ def ternary_weight_product(lhs: jax.Array, weights: TernaryWeights, group_sizes:
         TERNARY_WEIGHT, launch, weights, lhs, group_sizes,
         jax.ShapeDtypeStruct((), jnp.float32), lambda words, sizes: launched_whole(lhs, words, sizes),
         name="ternary_weight_product", interpret_on_cpu=interpret_on_cpu)
-    # The codes alone, no scale (the rescue's decoded matrix's, `factored`, and the portable product's): a
-    # derivative rule closes over no differentiated value.
-    codes = (dataclasses.replace(weights, scale=jnp.ones((), jnp.float32)), group_sizes)
     if mosaic:
         # The scale the launch reads is a host constant, one: its rules close over no array a trace makes
         # (a closure's arrays key its bound spans, `derivatives.bind`).
@@ -85,46 +71,34 @@ def ternary_weight_product(lhs: jax.Array, weights: TernaryWeights, group_sizes:
                        Realization(value, launch=True, pulled=pulled))
         operands = (words, sizes)
     else:
-        # The codes decoded in the product, its derivative's too: what it holds is the words (row 14220).
+        # The codes decoded in the product, its derivative's too: what it holds is the words (row 14220);
+        # the codes alone, no scale, so a derivative rule closes over no differentiated value.
         product = functools.partial(gemm.decoded_product, interpret_on_cpu=interpret_on_cpu)
-        operands = (codes[0], group_sizes)
+        operands = (dataclasses.replace(weights, scale=jnp.ones((), jnp.float32)), group_sizes)
     run = functools.partial(gemm._interpreted, product, interpret_on_cpu)
-    wide = gemm.interpreted_wide(interpret_on_cpu)
 
     def factor_of(scale_arr: jax.Array) -> jax.Array:
         return scale_factor(jnp.asarray(scale_arr, jnp.float32), sizes, lhs.shape[0], weights.shape, dense)
 
     scale_f32 = jnp.asarray(weights.scale, jnp.float32)
     if not quantize_activations:
-        scaled = factored(run, operands, factor_of(scale_f32), lhs, wide=wide,
-                          wide_operands=codes, prepared=gemm.decoded_operands)
+        scaled = factored(run, operands, factor_of(scale_f32), lhs)
         return scaled.astype(lhs.dtype if out_dtype is None else out_dtype)
 
     def ste_value(a: jax.Array, s: jax.Array) -> tuple[jax.Array, jax.Array]:
-        x_q, peak_raised, shift = _quantize_activations_peak(a)
+        x_q, peak = _quantize_activations_peak(a)
         prod = precision.divided(run(x_q, *operands), jnp.float32(127.0))
-        # A raised row's output lowered back by its shift, rounded once, past FTZ (`int8_epilogue`).
         factor = jnp.broadcast_to(factor_of(s), prod.shape)
-        return int8_epilogue(prod, peak_raised[:, None], factor, shift[:, None]), prod
+        return precision.twice_scaled(prod, peak[:, None], factor), prod
 
     def ste_derivative(primals, tangents, value):
         a, s = primals
         d_a, d_s = tangents
         _, prod = value
-        _, peak_raised, shift = _quantize_activations_peak(a)
-        peak_col = jax.lax.stop_gradient(peak_raised)[:, None]
-        shift_scale = float_bits.exact_power2(-jax.lax.stop_gradient(shift))[:, None]
-        prod_held = jax.lax.stop_gradient(prod)
-        factor = factor_of(s)
-        d_factor = factor_of(d_s)
-        dy_a = factored(run, operands, factor, d_a, wide=wide, wide_operands=codes,
-                        prepared=gemm.decoded_operands)
-        once = prod_held * peak_col
-        tiny = jnp.finfo(prod_held.dtype).tiny
-        kept = jnp.isfinite(once) & ((jnp.abs(once) >= tiny) | (prod_held == 0))
-        dy_s = jnp.where(kept, (once * d_factor) * shift_scale,
-                         ((prod_held * d_factor) * peak_col) * shift_scale)
-        return dy_a + dy_s, jnp.zeros_like(prod_held)
+        _, peak = _quantize_activations_peak(a)
+        once = jax.lax.stop_gradient(prod) * jax.lax.stop_gradient(peak)[:, None]
+        dy_a = factored(run, operands, factor_of(s), d_a)
+        return dy_a + once * factor_of(d_s), jnp.zeros_like(prod)
 
     ste_scaled = contracted("test_a_ternary_weight_product_holds_every_order")(
         surrogate(ste_value, ste_derivative))

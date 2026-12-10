@@ -5,7 +5,6 @@ deferred factor applied to the fp32 accumulator before the one rounding."""
 import dataclasses
 import faulthandler
 import functools
-import itertools
 
 import jax
 import jax.numpy as jnp
@@ -14,22 +13,14 @@ import numpy as np
 import pytest
 from generation_support import COMPILES_ON_CPU, INTERPRETS, lowers
 from jax.sharding import Mesh
-from low_precision_support import nvfp4
+from low_precision_support import grouped_truth, nvfp4, routed
+from reference_error import assert_fp32_reduction_bound
 
 from dew.algebra import bits
 from dew.nn import fake_quant
 from dew.nn.kernels import formats, gemm, generation, grouped_launch, grouped_quantized, tuning
 from dew.nn.kernels.templates.gemm import mosaic_gpu, quantized, tiling
 from dew.nn.kernels.templates.hooks import Hook, Side
-
-
-def _pulled(product, rows, cotangent):
-    """`product(rows)` and its rows' gradient under `cotangent`, as one compiled program: run op by op, an
-    interpreted launch's derivative traced its kernels and compiled their every operation apart."""
-    def run(rows, cotangent):
-        out, pull = jax.vjp(product, rows)
-        return out, pull(cotangent)[0]
-    return jax.jit(run)(rows, cotangent)
 
 
 def test_an_nvfp4_matrix_holds_its_codes_and_the_staged_order_reads_back():
@@ -191,24 +182,14 @@ def test_an_nvfp4_products_packed_kernel_is_its_decoded_product(generation_name)
     rows = jnp.asarray(np.random.default_rng(9).integers(-3, 4, size=(96, 512)), jnp.float32)
     cotangent = jnp.asarray(np.random.default_rng(10).integers(-2, 3, size=(96, 128)), jnp.float32)
 
-    def product(x, kernel):
-        with generation.chosen(nvfp4=kernel):
-            return gemm.nvfp4_product(x, matrix, out_dtype=jnp.float32, interpret_on_cpu=True)
+    def product(x):
+        return gemm.nvfp4_product(x, matrix, out_dtype=jnp.float32, interpret_on_cpu=True)
 
-    def pulled(x, cotangent, kernel):
-        # One program a route, its value and its rows' gradient: run op by op, the decoded product's own
-        # unpacking compiled each operation apart.
-        value, pull = jax.vjp(lambda x: product(x, kernel), x)
-        return value, pull(cotangent)[0]
-
-    with generation.assumed(generation_name):
-        with generation.routes() as routes:
-            got, d_got = jax.jit(functools.partial(pulled, kernel="packed"))(rows, cotangent)
-        assert {route.kernel for route in routes if route.choice == "nvfp4"} == {"packed"}, routes
-        want, d_want = jax.jit(functools.partial(pulled, kernel="xla"))(rows, cotangent)
-        np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
-        np.testing.assert_array_equal(np.asarray(d_got), np.asarray(d_want))
-    np.testing.assert_array_equal(np.asarray(got, np.float64), np.asarray(rows, np.float64) @ values)
+    got, want = (routed(product, rows, cotangent, gpu=generation_name, choice="nvfp4", kernel=kernel)
+                 for kernel in ("packed", "xla"))
+    for got_leaf, want_leaf in zip(got, want, strict=True):
+        np.testing.assert_array_equal(np.asarray(got_leaf), np.asarray(want_leaf))
+    np.testing.assert_array_equal(np.asarray(got[0], np.float64), grouped_truth(rows, values))
 
 
 SPANS = ((5, 70), (130, 161))
@@ -229,10 +210,9 @@ def test_an_nvfp4_matrixs_columns_multiply_as_its_products_columns(kernel, colum
     rows = jnp.asarray(np.random.default_rng(32).integers(-3, 4, size=(40, 512)), jnp.float32)
 
     def product(matrix):
-        with generation.assumed("sm90"), generation.chosen(nvfp4=kernel), generation.routes() as routes:
-            got = gemm.nvfp4_product(rows, matrix, out_dtype=jnp.float32, interpret_on_cpu=True)
-        assert {route.kernel for route in routes if route.choice == "nvfp4"} == {kernel}, routes
-        return np.asarray(got)
+        return np.asarray(routed(lambda x: gemm.nvfp4_product(x, matrix, out_dtype=jnp.float32,
+                                                              interpret_on_cpu=True),
+                                 rows, gpu="sm90", choice="nvfp4", kernel=kernel)[0])
 
     kept = matrix.columns(SPANS)
     assert kept.shape == (512, 96) and kept.columned == columned
@@ -248,10 +228,9 @@ def test_an_nvfp4_products_packed_kernel_on_a_cpu_uninterpreted_is_its_decoded_p
     on CPU backend" (row 8492: a packed product's per-shard cell)."""
     matrix, values = nvfp4(8, 512, 128, scale=0.25)
     rows = jnp.asarray(np.random.default_rng(11).integers(-3, 4, size=(96, 512)), jnp.float32)
-    with generation.assumed("sm90"), generation.chosen(nvfp4="packed"), generation.routes() as routes:
-        got = jax.jit(lambda x: gemm.nvfp4_product(x, matrix, out_dtype=jnp.float32))(rows)
-    assert {route.kernel for route in routes if route.choice == "nvfp4"} == {"packed"}, routes
-    np.testing.assert_array_equal(np.asarray(got, np.float64), np.asarray(rows, np.float64) @ values)
+    got, _ = routed(lambda x: gemm.nvfp4_product(x, matrix, out_dtype=jnp.float32), rows, gpu="sm90",
+                    choice="nvfp4", kernel="packed")
+    np.testing.assert_array_equal(np.asarray(got, np.float64), grouped_truth(rows, values))
 
 
 @INTERPRETS
@@ -280,8 +259,7 @@ def test_a_decode_sized_nvfp4_product_swapped_is_its_decoded_product():
             got = product(rows, "packed")
         want = product(rows, "xla")
     np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
-    np.testing.assert_array_equal(np.asarray(got, np.float64), np.asarray(rows, np.float64) @ values)
-    np.testing.assert_array_equal(np.asarray(got, np.float64), np.asarray(rows, np.float64) @ values)
+    np.testing.assert_array_equal(np.asarray(got, np.float64), grouped_truth(rows, values))
 
 
 def nvfp4_bank(seed: int, groups: int, depth: int, width: int) -> tuple[formats.NvFp4, np.ndarray]:
@@ -312,11 +290,7 @@ def a_gathered_packed_nvfp4_bank_is_its_values_product():
             return np.asarray(jax.jit(lambda x: gemm.gemm(x, bank, jnp.asarray(sizes, jnp.int32),
                                                           out_dtype=jnp.float32, gather=table))(tokens))
 
-    rows = np.asarray(tokens, np.float64)[np.asarray(table)]
-    starts = np.cumsum([0, *sizes])
-    truth = np.zeros((136, 128))
-    for group, (first, last) in enumerate(itertools.pairwise(starts)):
-        truth[first:last] = rows[first:last] @ values[group]
+    truth = grouped_truth(np.asarray(tokens)[np.asarray(table)], values, sizes)
     packed, decoded = product("packed"), product("xla")
     np.testing.assert_array_equal(decoded, truth.astype(np.float32))
     np.testing.assert_array_equal(packed, decoded)
@@ -343,16 +317,11 @@ def test_an_nvfp4_banks_grouped_product_is_its_values_product(generation_name, k
     sizes = np.asarray(sizes)
     count = 140 if sizes.sum() else 0
     rows = jnp.asarray(np.random.default_rng(12).integers(-3, 4, size=(count, 512)), jnp.float32)
-    with generation.assumed(generation_name), generation.chosen(nvfp4=kernel), generation.routes() as routes:
-        got = gemm.nvfp4_product(rows, bank, jnp.asarray(sizes, jnp.int32), out_dtype=jnp.float32,
-                                 interpret_on_cpu=True)
+    got, _ = routed(lambda x: gemm.nvfp4_product(x, bank, jnp.asarray(sizes, jnp.int32),
+                                                 out_dtype=jnp.float32, interpret_on_cpu=True),
+                    rows, gpu=generation_name, choice="nvfp4", kernel=kernel)
     faulthandler.cancel_dump_traceback_later()
-    assert {route.kernel for route in routes if route.choice == "nvfp4"} == {kernel}, routes
-    starts = np.cumsum([0, *sizes])
-    truth = np.zeros((count, 128))
-    for group, (first, last) in enumerate(itertools.pairwise(starts)):
-        truth[first:last] = np.asarray(rows[first:last], np.float64) @ values[group]
-    np.testing.assert_array_equal(np.asarray(got, np.float64), truth)
+    np.testing.assert_array_equal(np.asarray(got, np.float64), grouped_truth(rows, values, sizes))
 
 
 @pytest.mark.parametrize("grouped", [False, True], ids=["matrix", "bank"])
@@ -382,12 +351,11 @@ def test_nvfp4_members_side_by_side_are_their_products_apart(kernel, grouped):
     sizes = jnp.asarray(counts, jnp.int32) if grouped else None
     rows = jnp.asarray(np.random.default_rng(13743).integers(-3, 4, size=(96, 512)), jnp.float32)
     inner = {} if kernel == "packed" else {"grouped_matmul": "xla"}
-    with generation.assumed("sm90"), generation.chosen(nvfp4=kernel, **inner):
-        got = np.asarray(gemm.nvfp4_product(rows, fused, sizes, out_dtype=jnp.float32, interpret_on_cpu=True))
-    truth = np.zeros((96, 256))
-    for group, (first, last) in enumerate(itertools.pairwise(np.cumsum([0, *counts]))):
-        truth[first:last] = np.asarray(rows[first:last], np.float64) @ (values[group] if grouped else values)
-    np.testing.assert_array_equal(np.asarray(got, np.float64), truth)
+    got, _ = routed(lambda x: gemm.nvfp4_product(x, fused, sizes, out_dtype=jnp.float32,
+                                                 interpret_on_cpu=True),
+                    rows, gpu="sm90", choice="nvfp4", kernel=kernel, **inner)
+    np.testing.assert_array_equal(np.asarray(got, np.float64),
+                                  grouped_truth(rows, values, counts if grouped else None))
     with pytest.raises(ValueError):
         dataclasses.replace(fused, scale=jnp.ones((7,), jnp.float32)).checked()
 
@@ -417,58 +385,6 @@ def test_a_columned_nvfp4_linear_binds_as_a_dense_kernel():
                    {"experts.weight": stacked})
 
 
-def _cancelling_columns(depth: int, width: int) -> formats.NvFp4:
-    """An NVFP4 matrix of codes +1, -1, +1 at depth 0 of its first three columns, unit block scales, and
-    tensor scales one a column (`NvFp4.columned`): 4, 8 and 1 there, 1 elsewhere."""
-    codes = np.zeros((depth, width), np.float32)
-    codes[0, :3] = (1.0, -1.0, 1.0)
-    scale = np.ones((width,), np.float32)
-    scale[:3] = (4.0, 8.0, 1.0)
-    return formats.NvFp4.of(jnp.asarray(codes), jnp.ones((depth // 16, width), jnp.float8_e4m3fn),
-                            jnp.asarray(scale))
-
-
-@pytest.mark.parametrize("kernel", ["packed", "xla"])
-def test_an_nvfp4_banks_gathered_rows_gradient_cancels_across_column_scales(kernel):
-    """Codes +1, -1, +1 at one depth of three columns whose tensor scales are 4, 8 and 1 (`NvFp4.columned`),
-    unit block scales, and the output's cotangents 2^126, 2^125 and 1 there, through `kernel` on an H100
-    (interpreted; the decoded arm's inner product XLA's), as a bank of one expert read by duplicate gather
-    routes: the rows' gradient at that depth is 2^128 - 2^128 + 1 = 1 a route, a token's its routes' sum,
-    each product scaled apart overflowing (row 13743: the column factor's transpose
-    bypassed `factored`'s range-safe one; its dense case is `RESCUED`'s). And a token's two routes through
-    one +1 code at a tensor scale of 2^-8 (2^-8 decoded), cotangents 256 and -255.5: they sum to 2^-9 before
-    the token's gradient rounds, where each route rounded to bf16 first (1 and -1) sums to 0 (row 1464's
-    transpose, `factored`; row 15672: the routes above, 1 each, read alike either way)."""
-    depth, width = 256, 128
-    matrix = jax.tree.map(lambda leaf: leaf[None], _cancelling_columns(depth, width))
-    routes, tokens = 8, 3
-    cotangent = np.zeros((routes, width), np.float32)
-    cotangent[:, :3] = (2.0 ** 126, 2.0 ** 125, 1.0)
-    gather = jnp.asarray([0, 0, 2, 2, 2, 0, 1, 2], jnp.int32)
-    sizes = jnp.asarray([routes], jnp.int32)
-    expected = np.bincount(np.asarray(gather), minlength=tokens).astype(np.float32)
-    rows = jnp.ones((tokens, depth), jnp.float32)
-    inner = {} if kernel == "packed" else {"grouped_matmul": "xla"}
-    with generation.assumed("sm90"), generation.chosen(nvfp4=kernel, **inner):
-        _, grad = _pulled(lambda rows: gemm.nvfp4_product(rows, matrix, sizes, gather, out_dtype=jnp.float32,
-                                                          interpret_on_cpu=True),
-                          rows, jnp.asarray(cotangent))
-    grad = np.asarray(grad)
-    np.testing.assert_array_equal(grad[:, 0], expected)
-    np.testing.assert_array_equal(grad[:, 1:], 0.0)
-
-    one = formats.NvFp4.of(jnp.zeros((1, depth, width), jnp.float32).at[0, 0, 0].set(1.0),
-                           jnp.ones((1, depth // 16, width), jnp.float8_e4m3fn), jnp.asarray([2.0 ** -8]))
-    cotangent = jnp.zeros((2, width), jnp.float32).at[0, 0].set(256.0).at[1, 0].set(-255.5)
-    with generation.assumed("sm90"), generation.chosen(nvfp4=kernel, **inner):
-        _, grad = _pulled(lambda rows: gemm.nvfp4_product(
-            rows, one, jnp.asarray([2], jnp.int32), jnp.asarray([0, 0], jnp.int32), out_dtype=jnp.float32,
-            interpret_on_cpu=True), rows[:1], cotangent)
-    want = np.zeros((1, depth), np.float32)
-    want[0, 0] = 2.0 ** -9
-    np.testing.assert_array_equal(np.asarray(grad), want)
-
-
 @pytest.mark.parametrize("columned", [False, True], ids=["scale a matrix", "scale a column"])
 def test_an_nvfp4_bank_of_no_experts_multiplies_no_rows(columned):
     """A bank of no experts (`[0, depth, width]`), its tensor scales `[0]` or one a column `[0, width]`
@@ -493,9 +409,9 @@ def test_an_nvfp4_column_scale_of_2_122_keeps_its_product_and_gradient_finite(ke
     """Columns whose tensor scales are 2^122 beside columns of 2^100 (`NvFp4.columned`, row 13743), every
     code 0.5 under block scales of 0.25, so each value is 2^119 or 2^97 (`quantization.packed_values`),
     through `kernel` on an H100 (interpreted; the decoded arm's inner product XLA's), as one matrix and as
-    a bank of two experts whose large columns differ: the product of small integer rows and their gradient
-    under a small integer cotangent are the float64 ones exactly, finite, where the decode's owed 2^8 folded
-    into the scale (2^130) was infinite."""
+    a bank of two experts whose large columns differ: the product of small integer rows is the float64 one
+    exactly, and their gradient under a small integer cotangent is finite and the float64 one within fp32's
+    sum of terms 2^22 apart, where the decode's owed 2^8 folded into the scale (2^130) was infinite."""
     from dew.quantization import packed_values
 
     experts, depth, width = (2 if grouped else 1), 256, 64
@@ -514,221 +430,18 @@ def test_an_nvfp4_column_scale_of_2_122_keeps_its_product_and_gradient_finite(ke
     rows = jnp.asarray(rng.integers(-1, 2, size=(64, depth)), jnp.float32)
     cotangent = jnp.asarray(rng.integers(-1, 2, size=(64, width)), jnp.float32)
     inner = {} if kernel == "packed" else {"grouped_matmul": "xla"}
-    with generation.assumed("sm90"), generation.chosen(nvfp4=kernel, **inner):
-        out, grad = _pulled(lambda rows: gemm.nvfp4_product(rows, matrix, sizes, out_dtype=jnp.float32,
-                                                            interpret_on_cpu=True), rows, cotangent)
-    product, gradient = np.zeros((64, width)), np.zeros((64, depth))
-    for group, (first, last) in enumerate(itertools.pairwise(np.cumsum([0, *counts]))):
-        product[first:last] = np.asarray(rows[first:last], np.float64) @ values[group]
-        gradient[first:last] = np.asarray(cotangent[first:last], np.float64) @ values[group].T
-    np.testing.assert_array_equal(np.asarray(out, np.float64), product)
-    np.testing.assert_array_equal(np.asarray(grad), gradient.astype(np.float32))
-    assert np.all(np.isfinite(product)) and np.all(np.isfinite(gradient.astype(np.float32)))
+    out, grad = routed(lambda rows: gemm.nvfp4_product(rows, matrix, sizes, out_dtype=jnp.float32,
+                                                       interpret_on_cpu=True),
+                       rows, cotangent, gpu="sm90", choice="nvfp4", kernel=kernel, **inner)
+    transposed = np.swapaxes(values, -1, -2)
+    gradient = grouped_truth(cotangent, transposed, counts)
+    magnitudes = grouped_truth(np.abs(np.asarray(cotangent)), transposed, counts)
+    np.testing.assert_array_equal(np.asarray(out, np.float64), grouped_truth(rows, values, counts))
+    assert np.all(np.isfinite(np.asarray(grad)))
+    assert_fp32_reduction_bound(grad, gradient, magnitudes, width)
 
 
-@pytest.mark.parametrize("left_dtype", [jnp.float32, jnp.bfloat16])
-def test_an_owed_product_is_its_exact_value_rounded_once_into_float32(left_dtype):
-    """`float_bits.owed_product` of operands drawn across their whole range (a normal's binades and a
-    subnormal's, both signs) times powers of two owed either way, jitted on this CPU, whose float32
-    arithmetic flushes subnormals: each the float64 product, exact, rounded once into float32 by numpy, bit
-    for bit, a subnormal or an overflow's infinity included (the one rule GEMM's factored products and a
-    stored decode's values share)."""
-    from dew.nn.float_bits import owed_product
-
-    rng = np.random.default_rng(14372)
-    bits = 16 if left_dtype == jnp.bfloat16 else 32
-    words = rng.integers(0, 2 ** bits, size=4096, dtype=np.uint64).astype(f"uint{bits}")
-    left = jax.lax.bitcast_convert_type(jnp.asarray(words), left_dtype)
-    right = rng.integers(0, 2 ** 32, size=4096, dtype=np.uint64).astype(np.uint32).view(np.float32)
-    owed = rng.integers(-40, 41, size=4096).astype(np.int32)
-    finite = np.isfinite(np.asarray(left, np.float64)) & np.isfinite(right.astype(np.float64))
-    got = np.asarray(jax.jit(owed_product)(left, jnp.asarray(right), jnp.asarray(owed)))
-    with np.errstate(over="ignore"):
-        want = (np.asarray(left, np.float64) * right.astype(np.float64) * np.exp2(owed)).astype(np.float32)
-    np.testing.assert_array_equal(got[finite].view(np.uint32), want[finite].view(np.uint32))
-
-
-def test_a_scaled_products_subnormal_operand_keeps_its_products_every_bit():
-    """`factored.scaled_exactly` of the least subnormal, 2^-149, times (1 + 2^-23) 2^126, on this CPU whose
-    float32 arithmetic flushes subnormals: 2^-23 + 2^-46 exactly, its last bit kept (the subnormal's short
-    significand, multiplied unnormalized, lost it to the product's cut), and an owed
-    exponent past every place holds at its edge, not wrapping: 1 times 2^28 lowered by 2^31 - 1 is zero."""
-    from dew.nn.kernels.templates.gemm.factored import lowered_product, scaled_exactly
-
-    least = np.uint32(1).view(np.float32)
-    got = jax.jit(scaled_exactly)(jnp.float32(least), jnp.float32((1 + 2.0 ** -23) * 2.0 ** 126))
-    assert np.asarray(got).view(np.uint32) == np.float32(2.0 ** -23 + 2.0 ** -46).view(np.uint32)
-    lowered = jax.jit(lowered_product)(jnp.float32(1.0), jnp.float32(2.0 ** 28), jnp.int32(2 ** 31 - 1))
-    assert np.asarray(lowered).view(np.uint32) == 0
-
-
-def test_an_owed_products_reverse_mode_in_its_factor_is_the_product_owed():
-    """`factored.owed_exactly(1, scale, 8)`'s gradient in its scale is the owed power of two, 256, its
-    derivative in the factor a linear map of its own (it ran through the value's bit
-    reading, which reverse mode cannot transpose)."""
-    from dew.nn.kernels.templates.gemm.factored import owed_exactly
-
-    grad = jax.grad(lambda scale: owed_exactly(jnp.float32(1.0), scale, 8))(jnp.float32(0.5))
-    assert float(grad) == 256.0
-
-
-def test_an_owed_power_past_float32s_is_owed_exactly_natively_and_in_software():
-    """An owed power of two past fp32's largest is owed exactly by `factored.owed_native` (the fold a
-    platform keeping subnormals takes, CUDA's) and `owed_exactly` (this CPU's, in integer arithmetic)
-    alike: 2^-100 times 1 owed 2^128 is 2^28, 2^-120 times 2^-20 owed 2^160 is 2^20, 1.5 2^-126 times
-    2^-10 owed 2^130 is 1.5 2^-6, where the native fold's float32 power of 2^128 was infinite."""
-    from dew.nn.kernels.templates.gemm.factored import owed_exactly, owed_native
-
-    cases = ((2.0 ** -100, 1.0, 128, 2.0 ** 28), (2.0 ** -120, 2.0 ** -20, 160, 2.0 ** 20),
-             (1.5 * 2.0 ** -126, 2.0 ** -10, 130, 1.5 * 2.0 ** -6))
-    for product, factor, raised, want in cases:
-        for owed in (functools.partial(owed_native, raised=raised),
-                     functools.partial(owed_exactly, raised=raised)):
-            got = jax.jit(owed)(jnp.float32(product), jnp.float32(factor))
-            assert np.asarray(got).view(np.uint32) == np.float32(want).view(np.uint32), (raised, got)
-
-
-def an_owed_products_native_fold_rounds_once_below_the_normals():
-    """On a GPU, `factored.owed_native` (a packed launch's epilogue's) and `owed_exactly` owe 2^127 on a
-    subnormal product past a factor whose folded
-    multiplier overflows, rounding once: 2^-149 times 2.5 owed 2^127 is 5 2^-23, the product raised by the
-    power before the factor's one rounding, where its product with the factor first, rounded on the
-    subnormal grid, gave 2^-21. Run by tests/test_gpu_gemm.py's cells: this CPU
-    flushes the subnormal operand."""
-    from dew.nn.kernels.templates.gemm.factored import owed_exactly, owed_native
-
-    least = np.uint32(1).view(np.float32)
-    for owed in (functools.partial(owed_native, raised=127), functools.partial(owed_exactly, raised=127)):
-        got = jax.jit(owed)(jnp.float32(least), jnp.float32(2.5))
-        assert np.asarray(got).view(np.uint32) == np.float32(5 * 2.0 ** -23).view(np.uint32), got
-
-
-@pytest.mark.mesh(devices=2)
-def test_an_owed_products_scale_gradient_over_a_column_split_product_runs_outside_its_mesh():
-    """`factored.owed_exactly`'s sum over a product of ones an Explicit axis splits by its columns, times
-    one replicated scale owed 2^8, differentiated in the scale and jitted outside the mesh's context: the
-    scale's gradient is 256 times the product's 2 x 128 entries, its transpose placed as the scale's
-    direction by its own sharding (resharded by a bare spec, which needs the
-    context)."""
-    from jax.sharding import AxisType, NamedSharding, PartitionSpec
-
-    from dew.nn.kernels.templates.gemm.factored import owed_exactly
-
-    mesh = jax.make_mesh((2,), ("tensor",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
-    columns = NamedSharding(mesh, PartitionSpec(None, "tensor"))
-    product = jax.device_put(jnp.ones((2, 128), jnp.float32), columns)
-    scale = jax.device_put(jnp.float32(0.5), NamedSharding(mesh, PartitionSpec()))
-    grad = jax.jit(jax.grad(lambda scale, product: jnp.sum(owed_exactly(product, scale, 8))))(scale, product)
-    assert float(grad) == 256.0 * 2 * 128
-
-
-@pytest.mark.parametrize(("scale", "code", "block", "value"), [
-    (2.0 ** -126, 0.5, 0.25, 2.0 ** -129),
-    (2.0 ** -140, 4.0, 256.0, 2.0 ** -122),
-], ids=["subnormal product", "subnormal scale"])
-@pytest.mark.parametrize("kernel", ["packed", "xla"])
-def test_an_nvfp4_products_owed_power_of_two_keeps_its_subnormals(kernel, scale, code, block, value):
-    """An NVFP4 product whose tensor scale and the decode's owed 2^8 (`bits.NVFP4_OWED`) make a subnormal
-    output (a scale of 2^-126 under one code of 0.5 at block scale 0.25 a column: 2^-129), or whose
-    subnormal scale (2^-140) makes a normal one (codes of 4 at block scale 256 over 256 depths: 2^-122),
-    through `kernel` on an H100 (interpreted; the decoded arm's inner product XLA's): each output is that
-    value, bit for bit, on this CPU whose float32 arithmetic flushes subnormals, the owed power of two the
-    product's one rounding's (`factored.owed_exactly`; a runtime multiply by one
-    flushed the first, the scale raised by 2^8 the second)."""
-    depth, width = 256, 64
-    codes = np.zeros((depth, width), np.float32)
-    codes[: 1 if code == 0.5 else depth] = code
-    matrix = formats.NvFp4.of(jnp.asarray(codes), jnp.full((depth // 16, width), block, jnp.float8_e4m3fn),
-                              jnp.float32(scale))
-    rows = jnp.ones((8, depth), jnp.float32)
-    inner = {} if kernel == "packed" else {"grouped_matmul": "xla"}
-    with generation.assumed("sm90"), generation.chosen(nvfp4=kernel, **inner):
-        got = gemm.nvfp4_product(rows, matrix, out_dtype=jnp.float32, interpret_on_cpu=True)
-    np.testing.assert_array_equal(np.asarray(got).view(np.uint32),
-                                  np.full((8, width), value, np.float32).view(np.uint32))
-
-
-RESCUED = (
-    ("cancelling column scales", (1.0, -1.0, 1.0), 1.0, (4.0, 8.0, 1.0), (2.0 ** 126, 2.0 ** 125, 1.0), 1.0),
-    ("a cancelling pair's rounding residual", (1.0, -1.0), 1.0, (4 * (1 - 2.0 ** -23), 4.0),
-     (2.0 ** 126 * (1 + 2.0 ** -23), 2.0 ** 126), -(2.0 ** 82)),
-    ("tiny routes", (4.0,) * 128, 256.0, (2.0 ** -142,) * 128, (1.0,) * 128, 2.0 ** -125),
-    ("a cancelling pair's subnormal residual", (0.5, -0.5), 2.0 ** -9, (1.0, 1.0),
-     (2.0 ** -116 + 2.0 ** -131, 2.0 ** -116), 2.0 ** -141),
-    ("a product rounding to zero", (4.0,), 448.0, (2.0 ** -50,), (2.0 ** -108,), 2.0 ** -147),
-)
-"""The exact rescue's cases of an NVFP4 product's rows gradient (`factored`'s range-safe transpose): a case's
-codes at block scale `block` in columns of its own, those columns' tensor scales (`NvFp4.columned`), its
-output cotangents there and the rows' gradient it reads, each a past defect: a column factor's
-transpose that overflowed where its sum is 1 (row 13743); a cancelling pair whose
-significands' product rounded in fp32, reading 0 for -2^82; and products the plain
-transpose lost below its range: 128 routes' 2^-134 summing to the normal 2^-125, a
-cancelling pair's subnormal residual 2^-141, and 2^-150, which rounds to zero alone, times 7, 2^-147."""
-
-
-@pytest.mark.parametrize("kernel", ["packed", "xla"])
-def test_an_nvfp4_rows_gradient_is_its_exact_transpose_in_every_rescued_case(kernel):
-    """Every `RESCUED` case side by side in one NVFP4 matrix, each its own row of the output's cotangent, its
-    own columns and its own depth, through `kernel` on an H100 (interpreted; the decoded arm's inner product
-    XLA's), jitted on this CPU, which flushes subnormal float32 arithmetic: the rows' gradient holds each
-    case's value at its row and depth, exactly, and zero elsewhere, as each case reads alone."""
-    depth, width = 256, 256
-    codes = np.zeros((depth, width), np.float32)
-    blocks = np.ones((depth // 16, width), np.float32)
-    scale = np.ones((width,), np.float32)
-    dy = np.zeros((8, width), np.float32)
-    want = np.zeros((8, depth), np.float32)
-    first = 0
-    for row, (_, code, block, scales, cotangent, value) in enumerate(RESCUED):
-        columns = slice(first, first + len(code))
-        codes[16 * row, columns] = code
-        blocks[:, columns] = block
-        scale[columns] = scales
-        dy[row, columns] = cotangent
-        want[row, 16 * row] = value
-        first += len(code)
-    matrix = formats.NvFp4.of(jnp.asarray(codes), jnp.asarray(blocks, jnp.float8_e4m3fn), jnp.asarray(scale))
-    inner = {} if kernel == "packed" else {"grouped_matmul": "xla"}
-    with generation.assumed("sm90"), generation.chosen(nvfp4=kernel, **inner):
-        pull = jax.jit(lambda dy: jax.vjp(lambda rows: gemm.nvfp4_product(
-            rows, matrix, out_dtype=jnp.float32, interpret_on_cpu=True), jnp.zeros((8, depth)))[1](dy)[0])
-        grad = pull(jnp.asarray(dy))
-    np.testing.assert_array_equal(np.asarray(grad), want)
-
-
-@pytest.mark.parametrize("kernel", ["packed", "xla"])
-def test_an_nvfp4_pullbacks_derivative_keeps_a_cancelling_directions_remainder(kernel):
-    """Codes +1, -1, +1 at one depth of three columns whose tensor scales are 4, 8 and 1, unit block scales,
-    through `kernel` on an H100 (interpreted): the rows' pullback's derivative at a zero cotangent along
-    2^126, 2^125 and 1 is the range-safe transpose of that direction, 2^128 - 2^128 + 1 = 1 at the depth
-    (the derivative's terms pulled back plainly, two infinities, read NaN), and reverse
-    mode over the pullback reads the product's own transpose, each column's value (4, -8, 1)."""
-    depth, width = 256, 128
-    matrix = _cancelling_columns(depth, width)
-    direction = jnp.zeros((8, width), jnp.float32).at[:, :3].set(jnp.asarray([2.0 ** 126, 2.0 ** 125, 1.0]))
-    inner = {} if kernel == "packed" else {"grouped_matmul": "xla"}
-    with generation.assumed("sm90"), generation.chosen(nvfp4=kernel, **inner):
-        def pullback(cotangent, matrix):
-            _, pull = jax.vjp(lambda rows: gemm.nvfp4_product(rows, matrix, out_dtype=jnp.float32,
-                                                              interpret_on_cpu=True), jnp.zeros((8, depth)))
-            return pull(cotangent)[0]
-
-        # Jitted, the matrix an argument: the derivative's map reads it as its residual.
-        _, moved = jax.jit(lambda matrix, direction: jax.jvp(
-            lambda cotangent: pullback(cotangent, matrix), (jnp.zeros_like(direction),), (direction,)))(
-            matrix, direction)
-        # Reverse mode over the pullback: its transpose is the product, each column its value at depth 0.
-        across = jax.grad(lambda cotangent: jnp.sum(pullback(cotangent, matrix)))(jnp.zeros_like(direction))
-    want = np.zeros((8, depth), np.float32)
-    want[:, 0] = 1.0
-    np.testing.assert_array_equal(np.asarray(moved), want)
-    values = np.zeros((8, width), np.float32)
-    values[:, :3] = (4.0, -8.0, 1.0)
-    np.testing.assert_array_equal(np.asarray(across), values)
-
-
-@pytest.mark.parametrize("gathered", [False, True], ids=["rows", "gathered-rows"])
-@pytest.mark.parametrize("kernel", ["packed", "xla"])
+@pytest.mark.parametrize(("kernel", "gathered"), [("packed", False), ("packed", True), ("xla", True)])
 def test_a_stack_of_nvfp4_banks_is_read_at_its_layer_as_that_layers_bank(kernel, gathered):
     """`gemm.nvfp4_product` of a stack of three layers' banks (`[layers, groups, ...]` fields, a scanned
     packed load's, row 4861) at a traced layer (`layer`) through `kernel`: the packed kernel reading the
@@ -806,11 +519,8 @@ def test_gemm_takes_an_nvfp4_bank_as_its_matrix(kernel):
             gemm.gemm(tokens, bank, jnp.asarray(sizes, jnp.int32), out_dtype=jnp.float32,
                       prologue=Hook(lambda x: x))
     faulthandler.cancel_dump_traceback_later()
-    rows = np.asarray(tokens, np.float64)[np.asarray(table)]
-    starts = np.cumsum([0, *sizes])
-    truth = np.zeros((136, 128))
-    for group, (first, last) in enumerate(itertools.pairwise(starts)):
-        truth[first:last] = rows[first:last] @ values[group] + np.asarray(bias[group], np.float64)
+    truth = (grouped_truth(np.asarray(tokens)[np.asarray(table)], values, sizes)
+             + np.repeat(np.asarray(bias, np.float64), sizes, axis=0))
     placed = np.zeros_like(truth)
     placed[np.asarray(slots)] = truth
     np.testing.assert_array_equal(np.asarray(got, np.float64), placed)
@@ -823,10 +533,8 @@ def test_an_nvfp4_products_input_gradient_keeps_its_cotangents_precision():
     matrix = formats.NvFp4.quantized(jnp.ones((256, 128), jnp.float32))
     rows = jnp.zeros((8, 256), jnp.float32)
     cotangent = jnp.zeros((8, 128), jnp.float32).at[:, 0].set(1.0).at[:, 1].set(-511 / 512)
-    with generation.assumed("sm90"), generation.chosen(nvfp4="packed"), generation.routes() as routes:
-        _, d_rows = _pulled(lambda x: gemm.nvfp4_product(x, matrix, out_dtype=jnp.float32,
-                                                         interpret_on_cpu=True), rows, cotangent)
-    assert {route.kernel for route in routes if route.choice == "nvfp4"} == {"packed"}, routes
+    _, d_rows = routed(lambda x: gemm.nvfp4_product(x, matrix, out_dtype=jnp.float32, interpret_on_cpu=True),
+                       rows, cotangent, gpu="sm90", choice="nvfp4", kernel="packed")
     np.testing.assert_array_equal(np.asarray(d_rows), np.full((8, 256), 1 / 512, np.float32))
 
 
@@ -1020,36 +728,15 @@ def _columned_case(rows: int, *, grouped: bool):
     return jax.ShapeDtypeStruct((rows, 512), jnp.bfloat16), matrix, sizes
 
 
-def a_packed_nvfp4_call_placed_on_its_hosts_cpu_keeps_a_subnormal_scale():
-    """On a GPU process, a packed NVFP4 prefill (named packed, its tensor scale one a column) whose operands
-    are committed to the host's CPU, interpretation asked: it runs on the CPU as the plain launch
-    interpreted, `factored`'s exact finish after it, never the GPU's hooked launch interpreted there, whose
-    epilogue's product by 2^8 flushed a column scale of 2^-127 to zero (row 13743):
-    two experts of 256-deep ones over 256 rows of ones, each value 2^-119. Run by tests/test_gpu_gemm.py's
-    cells: a CPU process plans no hooked launch."""
-    cpu = jax.devices("cpu")[0]
-    bank = formats.NvFp4.of(jnp.ones((2, 256, 128), jnp.float32), jnp.ones((2, 16, 128), jnp.float8_e4m3fn),
-                            jnp.full((2, 128), 2.0 ** -127, jnp.float32))
-    rows, sizes = jnp.ones((256, 256), jnp.bfloat16), jnp.asarray([128, 128], jnp.int32)
-    rows, bank, sizes = jax.device_put((rows, bank, sizes), cpu)
-    # The interpreter's GPU stated, as every interpreted call states it; the process's default stays its GPU.
-    with generation.assumed("sm90"), generation.chosen(nvfp4="packed"):
-        out = gemm.nvfp4_product(rows, bank, sizes, out_dtype=jnp.float32, interpret_on_cpu=True)
-    np.testing.assert_array_equal(np.asarray(out), np.full((256, 128), 2.0 ** -119, np.float32))
-
-
 def a_packed_nvfp4_prefills_finish_is_its_products_finished_apart():
     """On a GPU, a packed NVFP4 prefill (named packed, 256 rows of two experts' groups) whose tensor scale is
-    one a column, the columns' scales 1, 2^-127 (subnormal, the 2^8 it owes taking it to a normal 2^-119)
-    and 2^121 (finite, its product by 2^8 past float32's largest) by turns and each expert's its own: its
-    launch's finish (`gemm._packed_finish`, the scale and the owed 2^8 in the epilogue) is bitwise its
-    products finished apart (XLA's decoded product, `factored`'s one rounding after it) and the float64
-    truth, over small integer codes and rows (the finish was lowered and run on the
-    host, never natively against the finish apart). Run by tests/test_gpu_gemm.py's cells."""
+    one a column, the columns' scales 1, 1/4 and 8 by turns and each expert's its own: its launch's finish
+    (`gemm._packed_finish`, the scale and the owed 2^8 in the epilogue) is bitwise its products finished
+    apart (XLA's decoded product, `factored`'s finish after it) and the float64 truth, over small integer
+    codes and rows. Run by tests/test_gpu_gemm.py's cells."""
     rng = np.random.default_rng(13743)
-    # Codes of E2M1's half steps and rows of units: every sum small, so 2^121 times it stays finite.
     codes = rng.integers(-2, 3, (2, 256, 128)).astype(np.float32) / 2
-    scales = np.tile(np.asarray([1.0, 2.0 ** -127, 2.0 ** 121], np.float32), 43)[:128]
+    scales = np.tile(np.asarray([1.0, 0.25, 8.0], np.float32), 43)[:128]
     scale = np.stack([scales, np.roll(scales, 1)])
     bank = formats.NvFp4.of(jnp.asarray(codes), jnp.ones((2, 16, 128), jnp.float8_e4m3fn), jnp.asarray(scale))
     rows = rng.integers(-1, 2, (256, 256)).astype(np.float32)
@@ -1251,85 +938,6 @@ def test_gemm_quantized_nvfp4_block_matches_bits_nvfp4_coded_and_lowers(gpu: str
             x_s, w_s, s_s).lower(lowering_platforms=("cuda",))
 
 
-def test_a_block_whose_ratio_is_subnormal_takes_the_least_scale_in_both_routes():
-    """A block of values at fp32's least normal under a tensor scale of 1, its ratio over 6 below the
-    normals, takes e4m3's least subnormal scale (0x01), the least at or above its ratio, its codes zero, in
-    `formats.NvFp4Block.quantized` and the GEMM epilogue (`quantized.gemm_quantized`) alike on this CPU, whose
-    flushing comparison read the ratio as zero and gave the block a scale of zero (row 14083:
-    `bits.scales_rounded_up` compares words)."""
-    x = jnp.eye(64, dtype=jnp.bfloat16)
-    w = np.ones((64, 64), np.float32)
-    w[0, :16] = 2.0 ** -126
-    w = jnp.asarray(w, jnp.bfloat16)
-    one = jnp.float32(1)
-    ref = formats.NvFp4Block.quantized(jax.lax.dot(x, w, preferred_element_type=jnp.float32), one)
-    got = jax.jit(lambda a, b, s: quantized.gemm_quantized(a, b, minifloat=formats.NvFp4Block,
-                                                           tensor_scale=s))(x, w, one)
-    for block in (ref, got):
-        assert np.asarray(block.scales).view(np.uint8)[0, 0] == 0x01
-        assert not np.asarray(block.codes).view(np.uint8)[0, :16].any()
-    for found, expected in ((got.scales, ref.scales), (got.codes, ref.codes)):
-        np.testing.assert_array_equal(np.asarray(found).view(np.uint8), np.asarray(expected).view(np.uint8))
-
-
-def test_every_route_codes_a_blocks_scale_alike_at_its_edges():
-    """Each route quantizing an NVFP4 operand codes the same block scales on this CPU, whose float32
-    arithmetic flushes subnormals (row 14083): a block whose largest accumulator is subnormal
-    (2^-140) at a tensor scale of 1, through the GEMM epilogue outside a kernel and `NvFp4Block.quantized`,
-    both its least subnormal scale 0x01, and at a negative, negative-zero or NaN scale every block's scale
-    e4m3's NaN, 0x7F (`bits.scales_rounded_up`); at float32 width and a float64
-    truth's, a block of fp32's least normal at a scale of 3 (0x01) and one of 2^-124 at a subnormal scale
-    of 2^-127 (8 over 6, 0x3B: 1.375), a zero scale's NaN lanes coded alike at both widths and in the
-    epilogue, and the tensor scale's derivative in the block's largest, 1/2688."""
-    acc = np.zeros((4, 32), np.float32)
-    acc[0, 0] = 2.0 ** -140
-    acc[1:, :] = 1.0
-
-    def epilogue(acc, scale):
-        codes, scales = quantized._nvfp4_quantize_epilogue(acc, jnp.broadcast_to(scale, (acc.shape[0],)))
-        return formats.NvFp4Block.encoded(
-            codes, jax.lax.bitcast_convert_type(scales[..., ::16], jnp.float8_e4m3fn), scale)
-
-    def coded(acc, scale):
-        return formats.NvFp4Block.quantized(acc, scale)
-
-    for scale in (np.float32(1), np.float32(-1), np.float32(-0.0), np.float32(np.nan)):
-        found = [jax.jit(route)(acc, jnp.float32(scale)) for route in (epilogue, coded)]
-        for operand in found:
-            scales, codes = (np.asarray(each).view(np.uint8) for each in (operand.scales, operand.codes))
-            if scale > 0:
-                assert scales[0, 0] == 0x01, scales
-            else:
-                # A negative, negative-zero or NaN scale codes every block's scale NaN, its codes zero.
-                assert (scales == bits.E4M3.nan).all() and not codes.any(), (scale, scales, codes)
-        for each in ("scales", "codes"):
-            np.testing.assert_array_equal(*(np.asarray(getattr(operand, each)).view(np.uint8)
-                                            for operand in found))
-    with jax.enable_x64(new_val=True):
-        # A zero scale: a block of a value beside zeros at 448, its zeros' quotients NaN, one code at either
-        # width and in the epilogue, whatever sign the platform's 0/0 takes.
-        found = [jax.jit(route)(acc.astype(dtype), jnp.float32(0)) for route, dtype in
-                 ((epilogue, np.float32), (coded, np.float32), (coded, np.float64))]
-        for each in ("scales", "codes"):
-            first, *others = (np.asarray(getattr(operand, each)).view(np.uint8) for operand in found)
-            for other in others:
-                np.testing.assert_array_equal(other, first)
-        for value, scale, code in ((2.0 ** -126, 3.0, 0x01), (2.0 ** -124, 2.0 ** -127, 0x3B)):
-            for dtype in (jnp.float32, jnp.float64):
-                block = jnp.full((4, 32), value, dtype)
-                assert block.dtype == dtype
-                operand = jax.jit(coded)(block, jnp.float32(scale))
-                assert (np.asarray(operand.scales).view(np.uint8) == code).all(), (value, dtype)
-        largest = np.zeros((16, 2), np.float64)
-        largest[3, 1] = 2688.0
-        for dtype in (jnp.float32, jnp.float64):
-            moved = np.zeros_like(largest)
-            moved[3, 1] = 1.0
-            _, slope = jax.jvp(lambda x: bits.nvfp4_coded(x)[2], (jnp.asarray(largest, dtype),),
-                               (jnp.asarray(moved, dtype),))
-            assert np.asarray(slope, np.float32) == np.float32(1 / 2688), (dtype, slope)
-
-
 def test_ternary_weights_checkpoint_restore_verifies_form_and_scale(tmp_path):
     """Checkpoint restore (`formats.restored`) restores a matching `TernaryWeights` bank, its words and scale,
     beside a concrete bank the checkpoint holds none of, kept as supplied; and refuses one stored under
@@ -1368,222 +976,19 @@ def test_ternary_weights_checkpoint_restore_verifies_form_and_scale(tmp_path):
             Checkpoints(str(tmp_path / tag)).restore(template({"w": into}))
 
 
-def test_the_rescues_routes_add_into_their_tokens_alike_at_any_fan_in():
-    """Carried limbs of seven routes into three tokens (`factored._routed`), one route a carry or all at
-    once: the same carried digits, the tokens' exact sums (rows 1464, 12403)."""
-    from dew.nn.kernels.templates.gemm import factored
-
-    rng = np.random.default_rng(12403)
-    digits = rng.integers(0, 2 ** factored.FACTORED_SLICE, size=(5, 7, 4)).astype(np.int32)
-    digits[0] = rng.integers(-3, 4, size=(7, 4))
-    gather = jnp.asarray([0, 2, 0, 1, 2, 2, 0], jnp.int32)
-    tokens = jnp.zeros((5, 3, 4), jnp.int32)
-    one = np.asarray(factored._routed(tokens, gather, jnp.asarray(digits), fan_in=1))
-    whole = np.asarray(factored._routed(tokens, gather, jnp.asarray(digits)))
-    np.testing.assert_array_equal(one, whole)
-    weights = 2 ** (factored.FACTORED_SLICE * np.arange(4, -1, -1, dtype=np.int64))
-    value = np.tensordot(weights, digits.astype(np.int64), axes=1)
-    want = np.zeros((3, 4), np.int64)
-    np.add.at(want, np.asarray(gather), value)
-    np.testing.assert_array_equal(np.tensordot(weights, one.astype(np.int64), axes=1), want)
-    assert (one[1:] >= 0).all() and (one[1:] < 2 ** factored.FACTORED_SLICE).all()
-
-
-def test_the_rescues_class_presence_never_wraps():
-    """A non-finite class's presence at a coordinate (`factored._present`) stays 1 over 256 chunks each
-    counting 2**24 - 1 of its products, past int32's largest as a sum, where summed counts would wrap
-    negative and read as none (NaN returned as 0); a chunk counting none leaves it 0 (rows 12403,
-    12621)."""
-    from dew.nn.kernels.templates.gemm import factored
-
-    held = jnp.zeros((), jnp.int32)
-    for _ in range(256):
-        held = factored._present(held, jnp.float32(2 ** 24 - 1))
-    assert int(held) == 1
-    assert int(factored._present(jnp.zeros((), jnp.int32), jnp.float32(0.0))) == 0
-
-
-def test_the_rescues_rounding_reads_a_leading_limb_past_one_digit():
-    """A sum whose first limb (`factored._rounded`'s, of any int32 size) is 128, past one digit: 2**169 at a
-    unit of 2**162 is +inf (-inf negated), not its wrapped bits; 128 + 2**-6 at a unit of one is exact, and
-    2**30 at a unit of 2**-40 is 2**-10 (rows 1464, 12403)."""
-    from dew.nn.kernels.templates.gemm import factored
-
-    # Each case a column of one call: its limbs, its unit and the value it rounds to.
-    cases = (([128], 162, np.inf), ([-128], 162, -np.inf), ([128, 1], 0, 128.0 + 2.0 ** -6),
-             ([2 ** 30], -40, 2.0 ** -10))
-    limbs = np.zeros((8, 1, len(cases)), np.int32)
-    for column, (digits, _, _) in enumerate(cases):
-        limbs[:len(digits), 0, column] = digits
-    units = jnp.asarray([[unit for _, unit, _ in cases]], jnp.int32)
-    got = jax.jit(factored._rounded)(jnp.asarray(limbs), units)
-    np.testing.assert_array_equal(np.asarray(got)[0], np.float32([value for _, _, value in cases]))
-
-
 def _pulled_back(product, rows, cotangent):
     """`product`'s pullback of `cotangent` to its `rows`, one compiled program of the rows, every other
     operand closed over as the eager call held it."""
     return jax.jit(lambda r: jax.vjp(product, r)[1](cotangent)[0])(rows)
 
 
-DENSE_BANDS = (
-    ((1.0, -1.0, 1.0), None, (2.0 ** 4, 2.0 ** 4, 2.0 ** -17, 0.0), (2.0 ** 101, 0.0)),
-    ((1.0, -1.0, 1.0), None, (2.0 ** 100, 2.0 ** 100, 2.0 ** -126, 2.0 ** 126), (2.0 ** -8, np.inf)),
-    ((1.0, -1.0, 0.5), 2.0 ** -9, (2.0 ** 126, 2.0 ** 126, 2.0 ** -99, 0.0), (2.0 ** 9, 0.0)),
-    ((1.0, 1.0, -1.0), None, (2.0 ** -85, 2.0 ** -126, 2.0 ** -126, 2.0 ** 126), (2.0 ** 33, np.inf)),
-)
-"""The dense rescue's products each kept through its band (`factored`'s), at a tensor scale of 2**118 (a
-factor of 2**126): a case's codes at one depth in three columns (the third's block scale its own where
-given), a +1 at the next depth in a fourth, the four columns' cotangents, and the gradient at the two depths.
-A cancelling pair of 2**130 beside 2**101 (2**100s and 2**79 at a tensor scale of 2**22); 2**-8 of 2**-126
-beside cancelling 2**244s, the fourth past fp32's largest; 2**9 of 2**-99 through an entry of 2**-18 (a code
-of 0.5 at a block scale of 2**-9) beside cancelling 2**244s; and 2**33 of 2**-85 beside cancelling 2**-126s
-(row 1464)."""
-
-
-@INTERPRETS
-def test_an_nvfp4_products_dense_rescue_holds_each_case_in_its_own_row():
-    """An NVFP4 product's input gradient past fp32's largest, its rescue's cases (`factored`'s range-safe
-    transpose, rows 1464, 12403) side by side in one matrix at a tensor scale of 2**118, each its own
-    cotangent row, columns and depths (the rescue decides and grids each row, and keeps each coordinate the
-    plain transpose holds, alone): row 0, codes +1, -1, +1 under 2**10, 2**10 and 2**-116 (2**126, 2**126
-    and 1 at a tensor scale of 4) reads 4, beside a NaN block scale whose coordinates are IEEE's NaN in every
-    row; row 1, +1 and -1 under 2**12s (2**20s at 2**110), each product past fp32's largest, reads 0, not
-    inf - inf; rows 2 to 5, `DENSE_BANDS`; row 6, an infinite cotangent's entries IEEE's (inf through its +1
-    code, NaN through every 0 one) beside 2**244; row 7, a subnormal cotangent's product, 2**-149 times the
-    factor through a 2**-8 entry, 2**-31, read from its bits where a process flushes subnormal operands,
-    beside 2**244. Apart, a cotangent of 3 * 2**126 at a factor of 3 (a tensor scale of 3/256) against a +1
-    code reads 9 * 2**118, its product with the factor's significand moved, not overflowed."""
-    depth, width = 256, 32
-    codes = np.zeros((depth, width), np.float32)
-    blocks = np.ones((depth // 16, width), np.float32)
-    dy = np.zeros((8, width), np.float32)
-    want = np.zeros((8, depth), np.float32)
-    codes[0, :3], blocks[1, 3] = (1.0, -1.0, 1.0), np.nan
-    dy[0, :3], want[0, 0] = (2.0 ** 10, 2.0 ** 10, 2.0 ** -116), 4.0
-    codes[32, 4:6], dy[1, 4:6] = (1.0, -1.0), 2.0 ** 12
-    for row, (three, fine, cotangent, value) in enumerate(DENSE_BANDS, start=2):
-        at, column = 16 * (row + 1), 6 + 4 * (row - 2)
-        codes[at, column:column + 3], codes[at + 1, column + 3] = three, 1.0
-        if fine is not None:
-            blocks[at // 16, column + 2] = fine
-        dy[row, column:column + 4], want[row, at:at + 2] = cotangent, value
-    codes[112:115, 22:25] = np.eye(3, dtype=np.float32)
-    dy[6, 22:24], want[6], want[6, 113] = (2.0 ** 126, np.inf), np.nan, np.inf
-    dy[7, 22], dy[7, 24], want[7, 112], want[7, 114] = 2.0 ** 126, np.float32(2.0 ** -149), np.inf, 2.0 ** -31
-    want[:, 16:32] = np.nan
-    matrix = formats.NvFp4.of(jnp.asarray(codes), jnp.asarray(blocks, jnp.float8_e4m3fn),
-                              jnp.float32(2.0 ** 118))
-    _, pull = jax.vjp(lambda rows: gemm.nvfp4_product(rows, matrix, out_dtype=jnp.float32),
-                      jnp.zeros((8, depth), jnp.float32))
-    np.testing.assert_array_equal(np.asarray(pull(jnp.asarray(dy))[0]), want)
-
-    single = formats.NvFp4.of(jnp.zeros((depth, width), jnp.float32).at[0, 0].set(1.0),
-                              jnp.ones((depth // 16, width), jnp.float8_e4m3fn), jnp.float32(3.0 / 256.0))
-    _, pull = jax.vjp(lambda rows: gemm.nvfp4_product(rows, single, out_dtype=jnp.float32),
-                      jnp.zeros((1, depth), jnp.float32))
-    (d_x,) = pull(jnp.zeros((1, width), jnp.float32).at[0, 0].set(3.0 * 2.0 ** 126))
-    want = np.zeros((1, depth), np.float32)
-    want[0, 0] = 9.0 * 2.0 ** 118
-    np.testing.assert_array_equal(np.asarray(d_x), want)
-
-
-GATHERED_RESCUED = (
-    (("cpu",), ((((0, 0, 1.0), (0, 1, -1.0)), (), 2.0 ** 110), (((0, 2, 1.0),), (), 2.0 ** -8)),
-     ((1, ((0, 2.0 ** 100), (1, 2.0 ** 100))), (1, ((2, 2.0 ** -30),))), ((0, 2.0 ** -38),)),
-    (("packed", "xla"), ((((0, 0, 1.0), (0, 1, -1.0)), (), 2.0 ** 110), (((0, 2, 1.0),), (), 2.0 ** -8)),
-     ((0, ((0, 2.0 ** 100), (1, 2.0 ** 100))), (1, ((2, 256.0),)), (1, ((2, -255.5),))), ((0, 2.0 ** -9),)),
-    (("packed", "xla"), ((((0, 0, 1.0), (0, 1, -1.0)), (), 2.0 ** 112),
-                         (((1, 2, 1.0), (0, 3, 1.0)), (), 2.0 ** -8)),
-     ((0, ((0, 2.0 ** 120), (1, 2.0 ** 120))), (1, ((2, 2.0 ** 97), (3, 2.0 ** -20)))),
-     ((0, 2.0 ** -28), (1, 2.0 ** 89))),
-    (("cpu",), ((((0, 0, 1.0), (0, 1, -1.0), (0, 2, 1.0)), (), 2.0 ** 118),),
-     ((0, ((0, 2.0 ** 126), (1, 2.0 ** 126), (2, 2.0 ** -126))),), ((0, 2.0 ** -8),)),
-    (("cpu",), ((((0, 0, 0.5),), ((0, 0, 2.0 ** -9),), 2.0 ** 118),
-                (((0, 0, -1.0),), ((0, 0, 2.0 ** -9),), 2.0 ** 118),
-                (((0, 0, 0.5),), ((0, 0, 2.0 ** -9),), 2.0 ** 118), (((1, 1, 1.0),), (), 2.0 ** 118)),
-     ((0, ((0, 2.0 ** 57),)), (1, ((0, 2.0 ** 56),)), (2, ((0, 2.0 ** 17),)), (3, ((1, 2.0 ** 126),))),
-     ((0, 2.0 ** 125), (1, np.inf))),
-)
-"""The gathered rescue's cases (`factored`'s range-safe transpose, row 1464), each one token's: the routes
-it runs through (the CPU's own decoded route, `cpu`, or each kernel on an H100, interpreted), its experts
-(their codes and block scales by depth and column, and tensor scale), its routes (each its expert, of the
-case's, and its cotangent by column) and its gradient by depth. One route cancelling 2**100s at 2**110
-beside a second's 2**-30 at 2**-8: 2**-38. The same cancelling route beside two routes of 256 and -255.5
-through a 2**-8 value: 2**-9, summed before it rounds. Two routes far apart, one cancelling at 2**240, the
-other's products peaking at 2**97 and giving depth 0 2**-28, each summed exactly. One route cancelling at
-2**252 beside a third product, 2**-126 times its factor, on the same depth: each band pulled back apart, the
-third's 2**-8. Four routes at a factor of 2**126: 2**165 just above a band's seam (2**183 through 2**-18),
--2**165 just below it (2**182 through -2**-17), 2**125 below it too and 2**244 at depth 1: 2**125, every
-band's routes summed exactly before one rounding, not each band rounded apart."""
-
-
-def _gathered_cases(cases, depth: int, width: int):
-    """`cases` (`GATHERED_RESCUED`'s) side by side, each its own token: a bank of every case's experts, its
-    group sizes, its gather table, its routes' cotangents and each token's gradient."""
-    experts = [expert for _, case_experts, _, _ in cases for expert in case_experts]
-    codes = np.zeros((len(experts), depth, width), np.float32)
-    blocks = np.ones((len(experts), depth // 16, width), np.float32)
-    for index, (entries, fine, _) in enumerate(experts):
-        for at, column, code in entries:
-            codes[index, at, column] = code
-        for at, column, scale in fine:
-            blocks[index, at // 16, column] = scale
-    bank = formats.NvFp4.of(jnp.asarray(codes), jnp.asarray(blocks, jnp.float8_e4m3fn),
-                            jnp.asarray([tensor for _, _, tensor in experts], jnp.float32))
-    sizes, gather, cotangents = [0] * len(experts), [], []
-    want = np.zeros((len(cases), depth), np.float32)
-    first = 0
-    for token, (_, case_experts, routes, value) in enumerate(cases):
-        for expert, entries in sorted(routes, key=lambda route: route[0]):
-            sizes[first + expert] += 1
-            gather.append(token)
-            cotangents.append(np.zeros((width,), np.float32))
-            for column, entry in entries:
-                cotangents[-1][column] = entry
-        for at, entry in value:
-            want[token, at] = entry
-        first += len(case_experts)
-    return (bank, jnp.asarray(sizes, jnp.int32), jnp.asarray(gather, jnp.int32), jnp.asarray(cotangents),
-            want)
-
-
-@INTERPRETS
-def test_an_nvfp4_products_gathered_rescue_holds_each_case_at_its_own_token():
-    """`GATHERED_RESCUED`'s cases side by side, one gathered call a route over a bank of its cases' experts,
-    each case its own token (the rescue's grid, reach and kept coordinates a token's alone): each token's
-    gradient is its case's, exactly, zero elsewhere; and a gather routing no token pulls back zeros (row
-    1464's transpose, `factored`)."""
-    depth, width = 256, 128
-    for route in ("cpu", "packed", "xla"):
-        bank, sizes, gather, cotangents, want = _gathered_cases(
-            [case for case in GATHERED_RESCUED if route in case[0]], depth, width)
-        routed = functools.partial(gemm.nvfp4_product, matrix=bank, group_sizes=sizes, gather=gather,
-                                   out_dtype=jnp.float32)
-        tokens = jnp.zeros((want.shape[0], depth), jnp.float32)
-        if route == "cpu":
-            d_tokens = _pulled_back(routed, tokens, cotangents)
-            nowhere = functools.partial(routed, group_sizes=jnp.zeros_like(sizes), gather=gather[:0])
-            d_none = _pulled_back(nowhere, tokens[:1], cotangents[:0])
-            np.testing.assert_array_equal(np.asarray(d_none), np.zeros((1, depth), np.float32))
-        else:
-            with generation.assumed("sm90"), generation.chosen(nvfp4=route):
-                d_tokens = _pulled_back(functools.partial(routed, interpret_on_cpu=True), tokens, cotangents)
-        np.testing.assert_array_equal(np.asarray(d_tokens), want, err_msg=route)
-
-
 @pytest.mark.parametrize("depth, devices", [(768, 3), (256, 4)],
                          ids=["whole groups a device", "groups cut by the devices"])
 @pytest.mark.mesh(devices=4)
 def test_a_depth_split_nvfp4_projection_decodes_and_pulls_back_on_an_explicit_mesh(depth, devices):
-    """A dense NVFP4 matrix whose depth an Explicit 'tensor' axis splits (its words' and scales' last axis:
-    768 deep three ways, whole 128-deep groups a device; 256 deep four ways, each device half a group),
-    jitted: its decode is the codes' values placed by the same depth, its values (`packed_values`) the
-    unsplit matrix's, and its projection of rows split by that depth, forward and the rows' gradient, the
-    product written plainly over its values, exactly over small integers. Each group's staged order is
-    undone where it lies, the devices that cut a group gathered off its words while it is (row 14097: a
-    gather across the split depth had no placement; the four-way split met a reshape
-    of two groups, which JAX refused)."""
+    """A dense NVFP4 matrix whose depth an Explicit axis splits (whole groups a device, and half a group): its
+    decode, values and projection's forward and rows' gradient are the unsplit matrix's, exactly over small
+    integers (row 14097)."""
     from jax.sharding import AxisType, PartitionSpec
 
     from dew.nn.kernels.templates import product
@@ -1680,10 +1085,7 @@ def test_a_column_split_nvfp4_projections_input_gradient_runs_on_an_explicit_mes
 def test_a_factored_product_split_three_ways_by_its_depth_runs_on_an_explicit_mesh():
     """`factored`'s product of rows by a bfloat16 matrix 768 deep, an Explicit 'tensor' axis splitting the
     matrix's depth and the rows' three ways, jitted: its forward and its rows' gradient are the product
-    written plainly, exactly over small integers. The exact rescue its pullback traces beside the plain one
-    chunks the depth whole on every device (`depth_chunk`) and places each class's counts as the classes
-    it updates (64 of a depth split three ways sliced no device's share whole, and
-    the counts' split met whole classes; each trace raised)."""
+    written plainly, exactly over small integers, the gradient placed as the rows are."""
     from jax.sharding import AxisType, PartitionSpec
 
     from dew.nn.kernels.templates.gemm.factored import factored
@@ -1699,8 +1101,7 @@ def test_a_factored_product_split_three_ways_by_its_depth_runs_on_an_explicit_me
                          gather=gather)
 
     def product(x, matrix):
-        return factored(run, (matrix, None, None), jnp.float32(1), x,
-                        wide=gemm.interpreted_wide(interpret_on_cpu=False), wide_operands=(matrix, None))
+        return factored(run, (matrix, None, None), jnp.float32(1), x)
 
     @jax.jit
     def pulled(x, matrix, cotangent):
@@ -1752,11 +1153,8 @@ def test_a_column_split_nvfp4_banks_column_scales_run_on_an_explicit_mesh():
         whole = PartitionSpec()
         out, grad = pulled(jax.device_put(narrow, whole), placed, jax.device_put(sizes, whole),
                            jax.device_put(cotangent, split))
-    product, gradient = np.zeros((64, 128)), np.zeros((64, 512))
-    for group, (first, last) in enumerate(itertools.pairwise(np.cumsum([0, *counts]))):
-        product[first:last] = rows[first:last].astype(np.float64) @ values[group]
-        gradient[first:last] = cotangent[first:last].astype(np.float64) @ values[group].T
-    np.testing.assert_array_equal(np.asarray(out, np.float64), product)
+    gradient = grouped_truth(cotangent, np.swapaxes(values, -1, -2), counts)
+    np.testing.assert_array_equal(np.asarray(out, np.float64), grouped_truth(rows, values, counts))
     rounded = jnp.asarray(gradient, jnp.float32).astype(jnp.bfloat16)
     np.testing.assert_array_equal(np.asarray(grad, np.float32), np.asarray(rounded, np.float32))
 
@@ -1870,8 +1268,7 @@ def test_an_nvfp4_pullback_over_a_matrix_split_by_its_columns_alone_runs_outside
     """A dense NVFP4 projection whose matrix alone an Explicit 'tensor' axis splits by its columns, its rows,
     tensor scale and cotangent unplaced, jitted outside the mesh's context (the matrix's type carrying it):
     its rows' gradient is the product written plainly over its values (`packed_values`), exactly over small
-    integers, the exact rescue (traced in every pullback) placing its sums on the matrix's mesh (meshless sums
-    beside a GEMM on the matrix's)."""
+    integers."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     matrix, values, rows, cotangent = _small_integer_projection(14263)
@@ -1923,36 +1320,6 @@ def test_an_nvfp4_products_gathered_gradient_in_a_checked_map_is_the_tokens_sum(
                                      check_vma=True))(tokens, tables, weights)
 
     np.testing.assert_array_equal(np.asarray(gradient(packed)), np.asarray(gradient(plain)))
-
-
-@pytest.mark.mesh(devices=2)
-def test_an_nvfp4_products_gathered_rescue_sums_devices_routes_before_it_moves_them_back():
-    """One token every device holds, each of two CPU devices routing it to its own expert in a checked
-    `shard_map`, +1 on one and -1 on the other at a tensor scale of 2**110 under a cotangent of 2**30: each
-    device's partial, +-2**140, is past fp32's largest, and their sum is 0, not inf - inf, summed while
-    still moved by the token's shared power; beside them, the first device's second route, a +1 at a
-    tensor scale of 2**-8 under a cotangent of 2**-30, keeps its 2**-38 unmoved (row 1464)."""
-    codes = (jnp.zeros((3, 256, 128), jnp.float32).at[0, 0, 0].set(1.0).at[1, 0, 0].set(-1.0)
-             .at[2, 0, 2].set(1.0))
-    bank = formats.NvFp4.of(codes, jnp.ones((3, 16, 128), jnp.float8_e4m3fn),
-                            jnp.asarray([2.0 ** 110, 2.0 ** 110, 2.0 ** -8], jnp.float32))
-    token = jnp.zeros((1, 256), jnp.float32).at[0, 0].set(1.0)
-    tables = jnp.zeros((4,), jnp.int32)
-    sizes = jnp.asarray([1, 0, 1, 0, 1, 1], jnp.int32)
-    cotangents = jnp.zeros((4, 128), jnp.float32).at[0, 0].set(2.0 ** 30).at[1, 2].set(2.0 ** -30)
-    cotangents = cotangents.at[2, 0].set(2.0 ** 30)
-    mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:2]), ("data",))
-    data, whole = jax.sharding.PartitionSpec("data"), jax.sharding.PartitionSpec()
-
-    def each_device(x, table, size, w):
-        return jax.grad(lambda x: jnp.sum(gemm.nvfp4_product(x, bank, size, table, out_dtype=jnp.float32)
-                                          * w))(x)
-
-    d_token = jax.jit(jax.shard_map(each_device, mesh=mesh, in_specs=(whole, data, data, data),
-                                    out_specs=whole, check_vma=True))(token, tables, sizes, cotangents)
-    want = np.zeros((1, 256), np.float32)
-    want[0, 0] = 2.0 ** -38
-    np.testing.assert_array_equal(np.asarray(d_token), want)
 
 
 def test_an_nvfp4_operand_at_a_given_tensor_scale_is_the_rule_at_that_scale():

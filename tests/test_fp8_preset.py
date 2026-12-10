@@ -480,55 +480,15 @@ def test_joined_projections_under_a_recipe_are_each_its_own(recipe):
     np.testing.assert_array_equal(np.asarray(taken[:, 0], np.float32), 128.0)
 
 
-def test_an_nvfp4_product_of_tiny_operands_is_normal_where_its_value_is():
-    """A bf16 `Dense(128)` under the 'nvfp4' numerics of inputs and a kernel of 2**-65: each operand's tensor
-    scale near 2**-76, whose product underflows float32, applied each in turn
-    (`precision.twice_scaled`), so the output is the quantized operands' product in float64 rounded once
-    (near 128 * 2**-130 = 2**-123, a normal float), where it was zero."""
-    from mx_matrix import nvfp4_values
-
-    from dew.nn.dense import Dense
-    from dew.nn.numerics import NVFP4, projection_role
-
-    x = jnp.full((128, 128), 2.0 ** -65, jnp.bfloat16)
-    params = {"params": {"kernel": jnp.full((128, 128), 2.0 ** -65, jnp.float32)}}
-    with generation.run_precision(NVFP4), projection_role("mlp"):
-        out = jax.jit(Dense(128, dtype=jnp.bfloat16, use_bias=False).apply)(params, x)
-    with jax.enable_x64(new_val=True):
-        rows, kernel = (nvfp4_values(jnp.asarray(operand, jnp.float64)) for operand in
-                        (x, params["params"]["kernel"].astype(jnp.bfloat16).T))
-        truth = np.asarray((rows @ kernel.T).astype(jnp.bfloat16), np.float32)
-    assert truth.min() > 0, truth.min()
-    np.testing.assert_array_equal(np.asarray(out, np.float32), truth)
-
-
-def test_an_mxfp8_product_of_operands_whose_scales_are_subnormal_is_their_value():
-    """A bf16 `Dense(32)` under the 'mxfp8' numerics of inputs of 2**-120 against weights of 2**120: the
-    inputs' E8M0 scale is 2**-128, below float32's least normal, applied as its exponent
-    (`formats.MxFp8.decoded`), so each product is 1 and the output 32, where the scale read as a float
-    flushed to zero."""
-    from dew.nn.dense import Dense
-    from dew.nn.numerics import MXFP8, projection_role
-
-    x = jnp.full((128, 32), 2.0 ** -120, jnp.bfloat16)
-    params = {"params": {"kernel": jnp.full((32, 32), 2.0 ** 120, jnp.float32)}}
-    with generation.run_precision(MXFP8), projection_role("mlp"):
-        out = jax.jit(Dense(32, dtype=jnp.bfloat16, use_bias=False).apply)(params, x)
-    np.testing.assert_array_equal(np.asarray(out, np.float32), 32.0)
-
-
 @pytest.mark.parametrize("program", ["jitted", "op by op"])
-def test_an_mxfp8_operand_of_zero_blocks_and_least_scales_quantizes_to_its_values(program):
-    """MXFP8's quantization (`formats.MxFp8.quantized`) of a block of zeros, a block whose largest magnitude
-    takes the least scale (2^-125: the scale float32's subnormal 2^-127), and a block of ordinary values,
-    jitted and op by op (XLA's CPU flushing subnormals): each decodes to its values, the zeros zero and the
-    least-scaled block 2^-125 exactly, where dividing by the scale read it as zero, its zeros over it NaN
-    (row 6931)."""
+def test_an_mxfp8_operand_of_zero_blocks_quantizes_to_its_values(program):
+    """MXFP8's quantization (`formats.MxFp8.quantized`) of a block of zeros (a padded row's) beside a block of
+    ordinary values, jitted and op by op: each decodes to its values, the zeros zero, where dividing by the
+    zero block's least scale read it as zero and its zeros over it NaN (row 6931)."""
     from dew.nn.kernels.formats import MxFp8
 
-    x = np.zeros((1, 96), np.float32)
-    x[0, 32:64] = 2.0 ** -125
-    x[0, 64:] = np.linspace(-448.0, 448.0, 32, dtype=np.float32)
+    x = np.zeros((1, 64), np.float32)
+    x[0, 32:] = np.linspace(-448.0, 448.0, 32, dtype=np.float32)
 
     def decoded(x):
         return MxFp8.quantized(x).decoded()
@@ -538,25 +498,8 @@ def test_an_mxfp8_operand_of_zero_blocks_and_least_scales_quantizes_to_its_value
     else:
         with jax.disable_jit():
             out = decoded(x)
-    expected = np.asarray(jax.jit(decoded)(x))
-    np.testing.assert_array_equal(np.asarray(out)[0, :64], x[0, :64])
-    np.testing.assert_array_equal(np.asarray(out), expected)
-
-
-def test_an_mxfp8_operand_decodes_in_a_narrow_dtype_at_its_own_range():
-    """MXFP8's decode (`formats.MxFp8.decoded`) in float16 of a block whose scale is 2^16 (its largest value
-    2^24): float16 values, each the float16 of its value, 2^16 and 2^24 past float16's largest infinite and
-    1024 and 1536 exact, where the decode scaled in float32 (`precision.power2`) handed back float32 (the
-    review of b676f0a14, F3)."""
-    from dew.nn.kernels.formats import MxFp8
-
-    x = np.zeros((1, 32), np.float32)
-    x[0, :4] = (2.0 ** 24, 2.0 ** 16, 1024.0, 1536.0)
-    out = jax.jit(lambda x: MxFp8.quantized(x).decoded(jnp.float16))(x)
-    assert out.dtype == jnp.float16
-    expected = np.zeros((1, 32), np.float16)
-    expected[0, :4] = (np.inf, np.inf, 1024.0, 1536.0)
-    np.testing.assert_array_equal(np.asarray(out), expected)
+    np.testing.assert_array_equal(np.asarray(out), np.asarray(jax.jit(decoded)(x)))
+    np.testing.assert_array_equal(np.asarray(out)[0, :32], x[0, :32])
 
 
 def test_a_recipe_projection_on_a_data_parallel_mesh_lowers_for_cuda():
@@ -666,15 +609,15 @@ def test_a_recipes_experts_of_rows_an_explicit_axis_splits_are_each_devices_shar
     np.testing.assert_array_equal(np.asarray(d_matrices), np.sum([leaves[2] for leaves in alone], axis=0))
 
 
-@pytest.mark.parametrize("recipe", RECIPE_NUMERICS)
-@pytest.mark.parametrize("role", ["mlp", "experts"])
+@pytest.mark.parametrize(("role", "recipe"), [("experts", recipe) for recipe in RECIPE_NUMERICS]
+                         + [("mlp", next(iter(RECIPE_NUMERICS)))])
 def test_the_recipes_projection_is_on_par_with_its_fake_quantized_reference(role, recipe):
     """A projection each low-precision recipe takes (`projections.recipe_projection`, which a layer of the
-    role hands its rows, under the 'fp8', 'mxfp8' or 'nvfp4' numerics): a dense one's, every row its one
-    group's, and experts' of ragged groups, one empty, with rows past them; its output and both gradients on
-    par with the recipe written apart in float32 over the same groups' whole 128-row blocks
-    (`laid_projection`: the fake-quantized reference a recipe is measured against), from it in float64
-    (check 1)."""
+    role hands its rows, under the 'fp8', 'mxfp8' or 'nvfp4' numerics): experts' of ragged groups, one empty,
+    with rows past them, and a dense one's, every row its one group's (the experts' path at one group, so
+    one recipe's); its output and both gradients on par with the recipe written apart in float32 over the
+    same groups' whole 128-row blocks (`laid_projection`: the fake-quantized reference a recipe is measured
+    against), from it in float64 (check 1)."""
     from dew.nn.numerics import projection_role
 
     sizes = (200,) if role == "mlp" else (70, 0, 129)

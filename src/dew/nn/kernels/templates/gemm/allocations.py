@@ -5,12 +5,13 @@ into: one statement its kernels scope (`mosaic_gpu.gmm`, `tgmm`, `linear_ce`, `s
 (`grouped_matmul._Mosaic.staged_bytes`)."""
 
 import dataclasses
+import math
 
 import jax
 from jax import numpy as jnp
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
-from dew.nn.kernels.templates import axes, mosaic, mosaic_sm100, resources
+from dew.nn.kernels.templates import axes, mosaic, mosaic_sm90, mosaic_sm100, resources, swizzling
 from dew.nn.kernels.templates.gemm import packed as packing, quantized, step_scales as scales_of
 from dew.nn.kernels.templates.gemm.pricing import tile_columns
 from dew.nn.kernels.templates.gemm.tiling import Tiles
@@ -22,6 +23,14 @@ matrix's into the one accumulator."""
 
 GATHERED_STREAMS = ('rows',)
 """The streams a gathered product's producer gathers (`gmm`'s `gather`): its rows'."""
+
+TAIL = 'ring_1_tail'
+"""The stream of a kernel gradient's cotangent columns past its block's widest swizzle's whole rows
+(`column_parts`), staged at its own swizzle beside the rest (`ring_1`)."""
+
+MATRIX_TAIL = 'matrix_tail'
+"""The stream of a product's matrix columns past its block's widest swizzle's whole rows (`column_parts`),
+staged at its own swizzle beside the rest (`matrix`), its products into an accumulator of its own."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -70,6 +79,9 @@ class Allocations:
     """Whether its launch's balanced tail moves its partials in bulk (`Family.persist`'s and
     `persist_scratch`'s `exchanged`, `RingFamily.fixed_up`'s exchange): its planner's scope and its kernel's
     persist read it alike, the exchange's barriers in both."""
+    parts: tuple[int, int] | None = None
+    """Its streamed block's columns in parts where it stages them so (`parts_staged`: a forward's matrix, a
+    kernel gradient's cotangent), an accumulator each, stored side by side; None where whole."""
     apart: bool = False
     """Whether a core holding its values in scratch memory holds a step's product beside its accumulators
     (`Issuer.value_scratch`'s `summed`), not added into them in place: a kernel gradient whose stages its
@@ -135,7 +147,7 @@ def gmm_allocations(tiles: "Tiles", family: mosaic.Family, *, dtype, rhs_dtype, 
                     block_scaled: bool = False, interpret: bool = False, gathered: bool = False,
                     packed_rows: bool = False, joined: bool = False,
                     packed_format: str | None = None, forms: tuple = (), products: int | None = None,
-                    whole: bool = False) -> Allocations:
+                    whole: bool = False, parts: tuple[int, int] | None = None) -> Allocations:
     """Dew: `gmm`'s allocations at `tiles` (`Allocations`), for rows of `dtype` and a matrix of `rhs_dtype`
     (two with `paired`), its side operands' axes and dtypes and its outputs' dtypes: a stream for the rows,
     each matrix and each prologue side operand that follows the steps (`stepped_sides`), each epilogue side
@@ -149,7 +161,8 @@ def gmm_allocations(tiles: "Tiles", family: mosaic.Family, *, dtype, rhs_dtype, 
     states each (`quantized.outputs`: a tile, or one value a row each `divisor` columns, row 8547). Its
     accumulators a consumer's share of the tile each, one a matrix it multiplies (a pair's or a joined
     product's two), or one each of `products` where a guarded chained walk sums each apart
-    (`chained.guarded_walk`); `whole`, whether every store is a whole tile (`stores_whole`)."""
+    (`chained.guarded_walk`); `whole`, whether every store is a whole tile (`stores_whole`). `parts`, its
+    matrix's columns in parts (`parts_staged`): a block (`MATRIX_TAIL` the rest's) and an accumulator each."""
     block_m, block_n, block_k = tiles.block_m, tiles.block_n, tiles.block_k
     # A consumer's accumulators: its share of the rows by the tile's columns, a pair's both where its products
     # span it (`tile_columns`); each stream's slot a multiprocessor's block.
@@ -196,14 +209,19 @@ def gmm_allocations(tiles: "Tiles", family: mosaic.Family, *, dtype, rhs_dtype, 
                      plgpu.CtaBarrier(num_arrivals=tiles.warpgroups)]
                if shared else [plgpu.SMEM((tiles.warpgroups, family.in_flight + 1, block_n, block_k), into)])
     count = (2 if paired or joined else 1) if products is None else products
+    accumulators = ((part, jnp.float32),) * count
+    if parts is not None:
+        blocks = {**blocks, 'matrix': ((block_k, parts[0]), rhs_dtype),
+                  MATRIX_TAIL: ((block_k, parts[1]), rhs_dtype)}
+        accumulators = tuple(((part[0], width), jnp.float32) for width in parts)
     return Allocations(blocks, (sides['side_smems'], sides['side_barriers'], held['fixed_smems'],
                                 held['fixed_barriers'], decoded),
-                       quantized.outputs(part, dtypes, forms), ((part, jnp.float32),) * count,
-                       tuple(name for name in ('matrix', 'paired') if name in blocks),
+                       quantized.outputs(part, dtypes, forms), accumulators,
+                       tuple(name for name in ('matrix', MATRIX_TAIL, 'paired') if name in blocks),
                        GATHERED_STREAMS if gathered and not interpret else (),
                        copied=tuple(((block_m, block_k), dtype)
                                     for name in ('rows', JOINED) if name in blocks), whole=whole,
-                       exchanged=True)
+                       exchanged=True, parts=parts)
 
 
 def _scale_tiles(block_m: int, block_n: int, block_k: int, dtype) -> dict:
@@ -215,11 +233,52 @@ def _scale_tiles(block_m: int, block_n: int, block_k: int, dtype) -> dict:
             'b_scales': (mosaic_sm100.scale_tiles(block_n, block_k // per), scale)}
 
 
+def takes_parts(family: mosaic.Family) -> bool:
+    """Dew: whether `family` stages a block wider than its widest swizzle in parts (`column_parts`): WGMMA,
+    which reads it by descriptor at the swizzle its rows take."""
+    return isinstance(family, mosaic_sm90.WgmmaIssuer)
+
+
+def column_parts(family: mosaic.Family, columns: int, dtype) -> tuple[int, int] | None:
+    """Dew: the column parts a block of `columns` its columns minor (a forward's matrix as it lies `[depth,
+    width]`, a kernel gradient's cotangent) stages in on WGMMA, which reads it by descriptor at the swizzle
+    its rows take: where they are wider than the
+    widest swizzle but no whole number of them (160 bf16 columns, 320 bytes, which take a narrower), its
+    widest swizzle's whole rows (128 columns) and the rest (32), each its own stream at its own swizzle
+    (`TAIL`), a step's products one a part. None where its rows take the widest swizzle whole or fit in
+    one, or on any other family (row 15790)."""
+    widest = swizzling.swizzle_columns(dtype, swizzling.SWIZZLE_BYTES)
+    rest = columns % widest
+    if not takes_parts(family) or columns < widest or not rest:
+        return None
+    return columns - rest, rest
+
+
+def parts_staged(family: mosaic.Family, tiles: "Tiles", dtype, *, plain: bool) -> tuple[int, int] | None:
+    """Dew: the column parts a tile stages its streamed block in (`column_parts`: a forward's matrix, a
+    kernel gradient's cotangent), where its walk is `plain` (its stages read as loaded, summed by the tensor
+    cores, stored once each, its outputs its products: a step's products then one a part, each stored as it
+    is) and its output's chunks divide each part (`stores.staged_chunks`' `within` stores a part from its
+    first chunk on; `parts_staging`, the staging that does); None where it stages it whole. The kernels
+    (`mosaic_gpu.gmm`, `mosaic_tgmm.tgmm`) and their planner (`grouped_mosaic._Mosaic._parts`) read it
+    alike."""
+    parts = column_parts(family, tiles.block_n, dtype) if plain else None
+    if parts is None or tiles.staging is None or any(part % tiles.staging[0] for part in parts):
+        return None
+    return parts
+
+
+def parts_staging(parts: tuple[int, int], buffers: int = 2) -> tuple[int, int]:
+    """Dew: an output staging (`Tiles.staging`) whose chunks divide each of a tile's column `parts`
+    (`parts_staged`): their greatest common width a chunk, in `buffers` buffers."""
+    return math.gcd(*parts), buffers
+
+
 def tgmm_allocations(tiles: "Tiles", family: mosaic.Family, *, lhs_dtype, rhs_dtype,
                      prologue_axes: tuple, prologue_dtypes: tuple, out_dtype, k_major: bool = False,
                      step_scaled: bool = False, unstaged: bool = False,
                      gathered: tuple[bool, ...] = (False, False), interpret: bool = False,
-                     whole: bool = False) -> Allocations:
+                     whole: bool = False, parts: tuple[int, int] | None = None) -> Allocations:
     """Dew: `tgmm`'s allocations at `tiles` (`Allocations`): a ring for the rows, the cotangent and each
     prologue side operand with rows that follows the steps (`stepped_sides`), each side operand without rows'
     staging, the consumers' meeting where they prepare their stages (not `unstaged`, `rows_unstaged`), and
@@ -228,7 +287,8 @@ def tgmm_allocations(tiles: "Tiles", family: mosaic.Family, *, lhs_dtype, rhs_dt
     gathers compiled (`gathered`: whether the rows' and the cotangent's are a table's, `gathered_rings`); its
     one fp32 accumulator a consumer's share of the tile, held apart from a step's product where its stages
     are rewritten (`unstaged` false, `Allocations.apart`), and `whole`, whether every store is a whole tile
-    (`stores_whole`)."""
+    (`stores_whole`). `parts`, its cotangent's columns in parts (`column_parts`): a block and an
+    accumulator each."""
     block_m, block_n, block_k = tiles.block_m, tiles.block_n, tiles.block_k
     stepped, _, fixed = stepped_sides(family, prologue_axes, 'rows')
     extent = {'rows': block_k, 'depth': block_m}
@@ -246,11 +306,17 @@ def tgmm_allocations(tiles: "Tiles", family: mosaic.Family, *, lhs_dtype, rhs_dt
     # A consumer's share of the tile's rows by the columns its accumulators hold: a pair's both
     # (`tile_columns`), each stream's slot a multiprocessor's block.
     part = (tiles.share, tile_columns(tiles, family))
+    columns = (part[1],) if parts is None else parts
+    if parts is not None:
+        blocks = {**blocks, 'ring_1': ((block_k, parts[0]), rhs_dtype),
+                  TAIL: ((block_k, parts[1]), rhs_dtype)}
+    shared = () if gathered[1] else ('ring_1',) if parts is None else ('ring_1', TAIL)
     return Allocations(blocks, (held['fixed_smems'], held['fixed_barriers'], *meeting),
-                       ((part, jnp.dtype(out_dtype)),), ((part, jnp.float32),),
-                       () if gathered[1] else ('ring_1',), () if interpret else gathered_rings(gathered),
+                       ((part, jnp.dtype(out_dtype)),),
+                       tuple(((tiles.share, width), jnp.float32) for width in columns),
+                       shared, () if interpret else gathered_rings(gathered),
                        summed=True, copied=(((block_m, block_k), lhs_dtype),), whole=whole,
-                       apart=not unstaged, exchanged=True)
+                       apart=not unstaged, exchanged=True, parts=parts)
 
 
 def stores_whole(rows: int, row_tile: int, *, dense: bool = True, scattered: bool = False) -> bool:
@@ -279,10 +345,10 @@ def stepped_sides(family: mosaic.Family, axes_of: tuple, stepping: str) -> tuple
 def operand_streams(rewritten: bool) -> tuple[str, ...]:
     """Dew: the streams of a product's operands, one barrier pair between them (`Family.streams`' `joined`,
     CUTLASS's PipelineTmaAsync for A and B): `gmm`'s rows and matrices, `tgmm`'s rows (`ring_0`) and cotangent
-    (`ring_1`); a step's loads of them awaited once and their slots given back once, where two pairs a step
-    took the consumers two waits and two arrivals (row 5666); none where a role of the family's own
-    `rewritten` rewrites a slot, its release its own."""
-    return () if rewritten else ('rows', JOINED, 'matrix', 'paired', 'ring_0', 'ring_1')
+    (`ring_1`; each one's tail too where in parts); a step's loads of them awaited once and their slots
+    given back once, where two pairs a step took the consumers two waits and two arrivals (row 5666); none
+    where a role of the family's own `rewritten` rewrites a slot, its release its own."""
+    return () if rewritten else ('rows', JOINED, 'matrix', MATRIX_TAIL, 'paired', 'ring_0', 'ring_1', TAIL)
 
 
 def multicast(tiles: Tiles, family: mosaic.Family, matrices: tuple[str, ...]) -> tuple[str, ...]:

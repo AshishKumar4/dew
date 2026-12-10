@@ -1644,7 +1644,7 @@ def _each_decayed(reads, rows, between):
 
 def _summed_pairs(reads, rows, decays):
     """`sum_j reads_ijk rows_jk decays_ijk` `[R, K]`, each pair's product formed before the sum in the order
-    whose intermediate is a normal float32 (`precision.twice_scaled`): its read times its row, or times its
+    whose intermediate is finite (`precision.twice_scaled`): its read times its row, or times its
     decay first, so a pair's term overflows only where it does. Its rows read and summed first, two reads of
     2^127 under a decay of 1/4 to the reader summed past the largest before it, where each pair's term is
     2^125 (row 9029)."""

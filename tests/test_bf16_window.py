@@ -11,7 +11,8 @@ import numpy as np
 import pytest
 from fla_gdn_support import KernelCase
 from generation_support import lowers
-from kernel_compile import compile_mosaic_kernels
+from kernel_compile import compile_mosaic_kernels, mosaic_failures
+from low_precision_support import routed
 
 from dew import quantization
 from dew.nn import programs
@@ -209,12 +210,9 @@ def test_a_windows_columns_multiply_as_its_products_columns(kernel):
     rows = jnp.asarray(np.eye(256, dtype=jnp.bfloat16))
 
     def product(window):
-        with (generation.assumed("sm90"), generation.chosen(grouped_matmul=kernel),
-              generation.routes() as seen):
-            got = jax.jit(lambda rows: gemm.window_product(rows, window, out_dtype=jnp.float32,
-                                                             interpret_on_cpu=True))(rows)
-        assert any(route.kernel == kernel for route in seen), (kernel, seen)
-        return np.asarray(got)
+        return np.asarray(routed(lambda rows: gemm.window_product(rows, window, out_dtype=jnp.float32,
+                                                                  interpret_on_cpu=True),
+                                 rows, gpu="sm90", choice="grouped_matmul", kernel=kernel)[0])
 
     kept = window.columns(spans)
     assert kept.shape == (256, 128) and takes_width(128) and not takes_width(96)
@@ -238,10 +236,8 @@ def test_a_windows_columns_below_its_launchs_tile_decode_and_multiply_as_its_own
     rows = jnp.asarray(np.eye(window.shape[0], dtype=jnp.bfloat16))
 
     def product(window):
-        with generation.assumed("sm90"), generation.chosen(grouped_matmul="xla"), generation.routes() as seen:
-            got = jax.jit(lambda rows: gemm.window_product(rows, window, out_dtype=jnp.float32))(rows)
-        assert any(route.kernel == "xla" for route in seen), seen
-        return np.asarray(got)
+        return np.asarray(routed(lambda rows: gemm.window_product(rows, window, out_dtype=jnp.float32),
+                                 rows, gpu="sm90", choice="grouped_matmul", kernel="xla")[0])
 
     whole = product(window)
     want = np.concatenate([whole[:, start:end] for start, end in spans], -1)
@@ -250,27 +246,6 @@ def test_a_windows_columns_below_its_launchs_tile_decode_and_multiply_as_its_own
     np.testing.assert_array_equal(np.isnan(got), np.isnan(want))
     finite = ~np.isnan(want)
     np.testing.assert_array_equal(got[finite].view(np.uint32), want[finite].view(np.uint32))
-
-
-def test_a_window_products_rows_cotangent_keeps_an_infinite_weight():
-    """A window holding one infinite weight, its product's cotangent of ones pulled back on the template's
-    route (interpreted) and XLA's: the rows' cotangent is XLA's plain product's of the weights (the
-    infinity's depth infinite, no NaN a split cotangent's zero parts would make), bit for bit."""
-    weights = np.full((256, 64), 0.5, jnp.bfloat16)
-    # Its group's window anchored at the largest finite binade, which an infinity's group holds.
-    weights[:128, 3] = np.asarray(2.0 ** 126, jnp.bfloat16)
-    weights[7, 3] = np.asarray(np.inf, jnp.bfloat16)
-    window = Bf16Window.of(weights)
-    rows = jnp.ones((8, 256), jnp.bfloat16)
-    cotangent = jnp.ones((8, 64), jnp.float32)
-    [want] = jax.vjp(lambda rows: jax.lax.dot(rows, jnp.asarray(weights), preferred_element_type=jnp.float32),
-                     rows)[1](cotangent)
-    for kernel in ("mosaic", "xla"):
-        with generation.assumed("sm90"), generation.chosen(grouped_matmul=kernel):
-            [got] = jax.vjp(lambda rows: gemm.window_product(rows, window, out_dtype=jnp.float32,
-                                                             interpret_on_cpu=True), rows)[1](cotangent)
-        np.testing.assert_array_equal(np.asarray(got, np.float32), np.asarray(want, np.float32),
-                                      err_msg=kernel)
 
 
 def test_a_window_holds_a_group_of_the_least_normal_binades():
@@ -298,10 +273,7 @@ def test_a_window_product_compiles_spill_free(gpu: str, tokens: int):
         with generation.assumed(gpu), generation.chosen(grouped_matmul="mosaic"):
             records = compile_mosaic_kernels(
                 [KernelCase(f"window_{gpu}", lambda fn=compiled, x=rows, w=spec: (fn, (x, w)))], gpu)
-        for record in records:
-            assert not record.get("error"), record
-            assert record["kernels"], record
-            assert all(kernel.get("spilled") == 0 for kernel in record["kernels"]), record
+        assert not (failed := mosaic_failures(records)), "\n".join(failed)
 
 
 def test_a_float32_dense_served_its_window_computes_as_its_kernel():

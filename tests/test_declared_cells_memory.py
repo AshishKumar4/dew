@@ -123,20 +123,10 @@ def _gated_temp(generation_name: str, layers: int, configuration: str) -> int:
 @pytest.mark.parametrize("configuration", list(GATED))
 @pytest.mark.parametrize("generation_name", sorted(FAMILIES.values()))
 def test_a_gated_stacks_backward_holds_no_layers_outputs_past_its_layer(generation_name, configuration):
-    """A rematerialized gated stack (each layer's gate and up products, their SwiGLU product and its down
-    product, the 4B's MLP), forward and reverse under its generation's declared cells, on one device and on
-    two splitting its rows, under a layout and under none: a device's temporaries grow by no more than its
-    rows of each layer's input (the residual its rematerialization keeps) and the layer's weight gradients
-    (the step's own outputs, which a data axis sums: XLA's all-reduce combiner stages every layer's in one
-    buffer up to its threshold, `wrapped_concatenate` and its all-reduce, 2 x 25 MB at two layers on two
-    B200s) a layer, from two layers to four, past one hidden output of slack. At four times the rows XLA put
-    no kernel gradient off on base: its scheduler weighs the cotangents' size, so the rows are a model's
-    shard's few thousand, where the hold the test reads was three cotangents a layer (29 MB a device).
-    Row 6027: the template's input gradient beside XLA's kernel-gradient dot made XLA put that dot off to
-    the step's end, every layer's fused SwiGLU backward pair (`[rows, hidden]` twice) held to it, a
-    four-row 4B step's temporaries 80.50 GB on a compile-only GH200 against the
-    parent's 20.42; on two devices with every product XLA's, three cotangents a layer: each product's
-    reverse mode leaves its rows' cotangent only with its kernel gradient formed (`gemm.in_layer`)."""
+    """A rematerialized gated stack (the 4B's MLP) forward and reverse under its generation's declared cells,
+    on one device and two, with and without a layout: a device's temporaries grow by no more than a layer's
+    input rows and weight gradients a layer from two layers to four (row 6027: XLA put a kernel gradient off
+    to the step's end, holding every layer's SwiGLU backward pair)."""
     devices = GATED[configuration][0]
     residual, hidden = GATED_ROWS // devices * GATED_WIDTH * 2, GATED_ROWS // devices * HIDDEN * 2
     weights = 3 * GATED_WIDTH * HIDDEN * 2

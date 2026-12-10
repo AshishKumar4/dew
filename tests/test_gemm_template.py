@@ -21,7 +21,7 @@ from tuned import each_config
 from dew.nn import programs
 from dew.nn.kernels import fused_gemm, gemm, generation, grouped_launch, grouped_matmul, tuning
 from dew.nn.kernels.templates import cost, mosaic_sm90, product, resources, tail
-from dew.nn.kernels.templates.gemm import mosaic_tgmm, pricing, tiling
+from dew.nn.kernels.templates.gemm import allocations, mosaic_tgmm, pricing, tiling
 from dew.nn.kernels.templates.hooks import Hook, Side
 
 pytestmark = pytest.mark.kernel
@@ -229,22 +229,6 @@ def a_cooperative_tile_holds_check_1_with_its_hooks(case: str, forward: tiling.T
                         seeds=SEEDS, truth_fn=_drop(_plain(spec, truth=True)))
 
 
-@runs("sm90")
-@pytest.mark.parametrize("case", ["plain", "dense plain"])
-def test_a_tile_its_consumers_feed_holds_check_1_with_its_gradients(case):
-    """The Hopper launches pinned to a cooperative tile its first consumer feeds (`FED`), interpreted, its
-    rings reused across a program's tiles, grouped and dense: the value and every gradient through the
-    template's reverse mode, each product (forward, input gradient, kernel gradient) on that tile, as exact
-    as the plain program's from float64 truth. Its hooked
-    forms hold check 1 at `a_cooperative_tile_holds_check_1_with_its_hooks`."""
-    spec = CASES["plain"] if case == "plain" else dataclasses.replace(CASES["plain"], dense=True)
-    pinned = {grouped_matmul.MosaicGmm: FED, grouped_matmul.MosaicTgmm: FED}
-    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"), tuning.pinned(pinned):
-        assert_as_exact(_gradients(_dew(spec, interpret_on_cpu=True)), _gradients(_plain(spec)),
-                        _gradient_draw(spec), f"{case} gradients at {FED}", seeds=SEEDS,
-                        truth_fn=_gradients(_plain(spec, truth=True)))
-
-
 def _gradient_draw(case: Case, base=None):
     """`base`'s draw (`_draw` by default) of a case's inputs with a cotangent for each of its outputs, in the
     output's dtype, so each arm and the float64 truth pull back the same values."""
@@ -260,11 +244,13 @@ def _gradients(run):
     return with_gradients(lambda *operands: tuple(run(*operands)))
 
 
-@pytest.mark.parametrize("generation_name", generations("sm80", "sm90", "v5e", "v6e"))
+@pytest.mark.parametrize("generation_name", generations("sm80", "sm90", "v5e"))
 @pytest.mark.parametrize("case", GRADIENT_CASES)
 def test_the_templates_gradients_hold_check_1(generation_name, case):
     """Every operand's cotangent through the template's own reverse mode, against JAX's derivative of
-    the plain program, from float64 truth, each generation's arm compiled by the gate."""
+    the plain program, from float64 truth, each generation's arm compiled by the gate: an A100's Triton
+    launches, an H100's Mosaic GPU ones and a TPU's (a v5e's, whose Mosaic TPU launches a v6e's are, at
+    other tiles)."""
     spec = CASES[case]
     with generation.assumed(generation_name):
         assert_as_exact(_gradients(_dew(spec, interpret_on_cpu=True)), _gradients(_plain(spec)),
@@ -666,10 +652,11 @@ def rms_norm(x, weight, epsilon=1e-6):
     return (wide * jax.lax.rsqrt(mean_square + epsilon) * weight).astype(x.dtype)
 
 
-NARROW_GRADIENT_CASES = ("norm and bias", "gated prologue", "cast prologue", "broadcast axes",
-                         "dense norm and bias")
-"""The gradient cases whose cotangents are 16-bit, so each product of their reverse mode multiplies
-16-bit operands."""
+NARROW_GRADIENT_CASES = ("gated prologue", "broadcast axes", "dense norm and bias")
+"""Gradient cases whose cotangents are 16-bit, so each product of their reverse mode multiplies 16-bit
+operands: a prologue reading a side of the rows' shape, sides broadcast along the rows and the columns into
+a norm and a bias, and a dense call's norm and bias (a cast's and a norm's depth sides are the broadcast
+case's)."""
 
 
 @runs("v5e")
@@ -837,17 +824,26 @@ def test_a_family_that_takes_no_pingpong_refuses_it():
             family.persist_scratch(2, pingpong=True)
 
 
+PINNED = {"ping-pong": (PINGPONG, None), "ping-pong pair": (PINGPONG_PAIRED, None), "fed": (FED, FED)}
+"""The Hopper tiles a forward and input gradient are pinned to, with their kernel gradient's (None: a dense
+one's ping-pong at 64 x 64, its stages read as loaded, four tiles a multiprocessor and two a pair; a grouped
+one's the cooperative tile, its consumers preparing halves of a step's rows): ping-pong's (two consumers
+taking alternate tiles whole, each finishing its tile while the other issues the next) on one multiprocessor
+and on a multicast pair, and a cooperative tile its first consumer feeds, its rings reused across a
+program's tiles, every product on it."""
+
+
 @runs("sm90")
-@pytest.mark.parametrize("forward", [PINGPONG, PINGPONG_PAIRED], ids=["one multiprocessor", "a pair"])
+@pytest.mark.parametrize("pin", PINNED)
 @pytest.mark.parametrize("case", ["plain", "dense plain"])
-def test_a_pingpong_tile_holds_check_1_with_its_gradients(case, forward):
-    """The Hopper forward and input gradient pinned to ping-pong's tile (`PINGPONG`: two consumers taking
-    alternate tiles whole, each finishing its tile while the other issues the next), interpreted, grouped and
-    dense: as exact as the plain program's from float64 truth; a dense kernel gradient on 64 x 64 ping-pong
-    (its stages read as loaded: four tiles a multiprocessor, two a pair), a grouped one's on the cooperative
-    tile (its consumers preparing halves of a step's rows); on one multiprocessor and on a multicast pair."""
+def test_a_pinned_tile_holds_check_1_with_its_gradients(case, pin):
+    """The Hopper launches pinned to a tile (`PINNED`), interpreted, grouped and dense: the value and every
+    gradient through the template's reverse mode as exact as the plain program's from float64 truth. A fed
+    tile's hooked forms hold check 1 at `a_cooperative_tile_holds_check_1_with_its_hooks`."""
     spec = CASES["plain"] if case == "plain" else dataclasses.replace(CASES["plain"], dense=True)
-    gradient = dataclasses.replace(forward, block_m=64, block_n=64) if spec.dense else COOPERATIVE
+    forward, gradient = PINNED[pin]
+    if gradient is None:
+        gradient = dataclasses.replace(forward, block_m=64, block_n=64) if spec.dense else COOPERATIVE
     pinned = {grouped_matmul.MosaicGmm: forward, grouped_matmul.MosaicTgmm: gradient}
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"), tuning.pinned(pinned):
         assert_as_exact(_gradients(_dew(spec, interpret_on_cpu=True)), _gradients(_plain(spec)),
@@ -857,15 +853,9 @@ def test_a_pingpong_tile_holds_check_1_with_its_gradients(case, forward):
 
 def test_a_step_is_priced_at_the_longer_of_its_products_and_its_shared_traffic():
     """A step's price (`pricing.step_seconds`) is the longer of its products at the tensor rate and its
-    operands' bytes through shared memory (`step_shared_bytes`), read as each issuer reads them
-    (`Issuer.shared_reads`):
-    - warpgroup MMA reads the matrix's block once an m64 instruction, so one consumer of 128 rows passes as
-      many bytes a step as two consumers of 64 rows each (the cooperative tile);
-    - on a B200 one CTA's 128 x 128 x 64 tcgen05 step is shared memory's, so a FLOP of it costs more than a
-      FLOP of a pair's step, each CTA staging half the pair's columns;
-    - on an H100 the cooperative 128 x 256 wgmma step's shared traffic stays within its products' time;
-    - a pair's walk covers the product's output once: its output tiles, each a CTA's rows by the pair's
-      columns, tile the product exactly."""
+    operands' shared-memory bytes as each issuer reads them: wgmma's cooperative tile and one consumer pass
+    alike; a B200's single-CTA tcgen05 step is shared memory's where a pair's is not; a pair's output tiles
+    cover the product once."""
     b200, h100 = generation.gpu_target("sm100"), generation.gpu_target("sm90")
     wgmma = pricing.family_of(COOPERATIVE, jnp.bfloat16)
     alone = dataclasses.replace(COOPERATIVE, warpgroups=1)
@@ -911,7 +901,8 @@ def test_a_hoppers_input_gradient_into_2560_columns_takes_two_64_by_160_accumula
     columns), its matrix lying depth-major, derives 256 x 160 by its walk (row 15790): each consumer two
     64 x 160 accumulators, a width its blocks stage whole though it is no whole swizzle
     (`derivation._derived_columns`'s `staged`), its walk pricing less than 128 x 256's; the forward of the
-    same shape, its matrix's blocks swizzled along their width, derives whole swizzles."""
+    same shape, its matrix's blocks swizzled along their width, derives whole swizzles or a width its blocks
+    stage in column parts (`allocations.column_parts`: 160 as 128 and 32, each its own stream)."""
     target = generation.gpu_target("NVIDIA GH200 480GB")
     spec = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
     launch, groups = grouped_matmul.MosaicGmm(), jax.ShapeDtypeStruct((1,), jnp.int32)
@@ -922,7 +913,8 @@ def test_a_hoppers_input_gradient_into_2560_columns_takes_two_64_by_160_accumula
                               out_dtype="bfloat16", trans_rhs=False, dense=True)
         derived, forwards = launch.derived(gradient, target), launch.derived(forward, target)
     assert (derived.block_m, derived.block_n) == (256, 160), derived
-    assert forwards.block_n % 64 == 0, forwards
+    assert forwards.block_n % 64 == 0 or allocations.column_parts(
+        pricing.family_of(forwards, jnp.bfloat16), forwards.block_n, jnp.bfloat16) is not None, forwards
 
 
 @pytest.mark.parametrize(("compute", "precision", "outputs", "promoted", "refused"), [
