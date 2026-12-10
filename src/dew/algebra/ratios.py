@@ -607,10 +607,12 @@ def _guarded_einsum(plain: Callable, subscripts: str, *parts: jax.Array) -> jax.
     (`Ratio.guarded`, `guarded_product`); more than two operands each finite part's contraction alone."""
     if len(parts) == 2:
         return guarded_product(functools.partial(plain, subscripts), *parts)
-    return plain(subscripts, *(jnp.where(jnp.isfinite(part), part, jnp.zeros((), part.dtype)) for part in parts))
+    return plain(subscripts, *(jnp.where(jnp.isfinite(part), part, jnp.zeros((), part.dtype))
+                               for part in parts))
 
 
-def guarded_product(plain: Callable[[jax.Array, jax.Array], jax.Array], a: jax.Array, b: jax.Array) -> jax.Array:
+def guarded_product(plain: Callable[[jax.Array, jax.Array], jax.Array], a: jax.Array,
+                    b: jax.Array) -> jax.Array:
     """`plain(a, b)`, a product of two operands, each term a zero factor annihilates whatever the other (a
     derivative's: a cotangent's or a direction's zero against an infinite or NaN operand none): the product
     of the finite parts, and where an operand holds a non-finite entry (formed apart, where any does: an

@@ -187,7 +187,7 @@ def _opened_where_fused(jaxpr: jcore.Jaxpr, base: tuple[Hashable, Hashable]) -> 
 
 
 def _launched_arithmetic(equation: jcore.JaxprEqn
-                         ) -> tuple[jax_core.ClosedJaxpr, list[jcore.Var | jcore.Literal]] | None:
+                         ) -> tuple[jcore.Jaxpr, list[jcore.Var | jcore.Literal]] | None:
     """The arithmetic of a bound launch (`derivatives.bind`'s `Realization.launch`: a custom derivative whose
     value is one `KernelGlue` span declared with its statement, `derivatives._launched`) whose body runs
     XLA's arithmetic alone, no kernel or host call at any depth (a norm's portable path,
@@ -207,7 +207,7 @@ def _launched_arithmetic(equation: jcore.JaxprEqn
     if body is None or body.constvars:
         return None
     program = with_equations(body, list(body.eqns), outvars=[body.outvars[index] for index in outputs])
-    return jax_core.ClosedJaxpr(_unwrapped(program), []), operands
+    return _unwrapped(program), operands
 
 
 _WRAPPING = frozenset({"pjit", "jit", "closed_call", "core_call", "remat2", "checkpoint"})
@@ -217,8 +217,9 @@ and a marked span keep their rules."""
 
 
 def _unwrapped(jaxpr: jcore.Jaxpr) -> jcore.Jaxpr:
-    """`jaxpr` with each call of `_WRAPPING` run in place as its body's equations (`_opened`), at any depth."""
-    bodies = {place: (jax_core.ClosedJaxpr(_unwrapped(body), []), list(equation.invars))
+    """`jaxpr` with each call of `_WRAPPING` run in place as its body's equations (`_opened`), at any
+    depth."""
+    bodies = {place: (_unwrapped(body), list(equation.invars))
               for place, equation in enumerate(jaxpr.eqns)
               if str(equation.primitive) in _WRAPPING and (body := called(equation)) is not None
               and not body.constvars}
@@ -256,7 +257,7 @@ def _declared_launch(equation: jcore.JaxprEqn
     return None
 
 
-def _opened(jaxpr: jcore.Jaxpr, meanings: Mapping[int, tuple[jax_core.ClosedJaxpr, list]]
+def _opened(jaxpr: jcore.Jaxpr, meanings: Mapping[int, tuple[jcore.Jaxpr, list]]
             ) -> tuple[jcore.Jaxpr, dict[int, range]]:
     """`jaxpr` with each bound launch at a place of `meanings` run in place as its meaning's own equations
     (`_launched_arithmetic`'s, `programs.inlined`) over the launch's operands, every later reader of its
@@ -276,7 +277,7 @@ def _opened(jaxpr: jcore.Jaxpr, meanings: Mapping[int, tuple[jax_core.ClosedJaxp
             written.append(equation)
             continue
         meaning, operands = found
-        inner, opened = inlined(meaning.jaxpr, [read(atom) for atom in operands], meaning.consts)
+        inner, opened = inlined(meaning, [read(atom) for atom in operands])
         made[place] = range(len(written), len(written) + len(inner))
         written.extend(inner)
         renamed.update(zip(equation.outvars, opened, strict=True))
