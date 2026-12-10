@@ -229,22 +229,6 @@ def a_cooperative_tile_holds_check_1_with_its_hooks(case: str, forward: tiling.T
                         seeds=SEEDS, truth_fn=_drop(_plain(spec, truth=True)))
 
 
-@runs("sm90")
-@pytest.mark.parametrize("case", ["plain", "dense plain"])
-def test_a_tile_its_consumers_feed_holds_check_1_with_its_gradients(case):
-    """The Hopper launches pinned to a cooperative tile its first consumer feeds (`FED`), interpreted, its
-    rings reused across a program's tiles, grouped and dense: the value and every gradient through the
-    template's reverse mode, each product (forward, input gradient, kernel gradient) on that tile, as exact
-    as the plain program's from float64 truth. Its hooked
-    forms hold check 1 at `a_cooperative_tile_holds_check_1_with_its_hooks`."""
-    spec = CASES["plain"] if case == "plain" else dataclasses.replace(CASES["plain"], dense=True)
-    pinned = {grouped_matmul.MosaicGmm: FED, grouped_matmul.MosaicTgmm: FED}
-    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"), tuning.pinned(pinned):
-        assert_as_exact(_gradients(_dew(spec, interpret_on_cpu=True)), _gradients(_plain(spec)),
-                        _gradient_draw(spec), f"{case} gradients at {FED}", seeds=SEEDS,
-                        truth_fn=_gradients(_plain(spec, truth=True)))
-
-
 def _gradient_draw(case: Case, base=None):
     """`base`'s draw (`_draw` by default) of a case's inputs with a cotangent for each of its outputs, in the
     output's dtype, so each arm and the float64 truth pull back the same values."""
@@ -840,17 +824,26 @@ def test_a_family_that_takes_no_pingpong_refuses_it():
             family.persist_scratch(2, pingpong=True)
 
 
+PINNED = {"ping-pong": (PINGPONG, None), "ping-pong pair": (PINGPONG_PAIRED, None), "fed": (FED, FED)}
+"""The Hopper tiles a forward and input gradient are pinned to, with their kernel gradient's (None: a dense
+one's ping-pong at 64 x 64, its stages read as loaded, four tiles a multiprocessor and two a pair; a grouped
+one's the cooperative tile, its consumers preparing halves of a step's rows): ping-pong's (two consumers
+taking alternate tiles whole, each finishing its tile while the other issues the next) on one multiprocessor
+and on a multicast pair, and a cooperative tile its first consumer feeds, its rings reused across a
+program's tiles, every product on it."""
+
+
 @runs("sm90")
-@pytest.mark.parametrize("forward", [PINGPONG, PINGPONG_PAIRED], ids=["one multiprocessor", "a pair"])
+@pytest.mark.parametrize("pin", PINNED)
 @pytest.mark.parametrize("case", ["plain", "dense plain"])
-def test_a_pingpong_tile_holds_check_1_with_its_gradients(case, forward):
-    """The Hopper forward and input gradient pinned to ping-pong's tile (`PINGPONG`: two consumers taking
-    alternate tiles whole, each finishing its tile while the other issues the next), interpreted, grouped and
-    dense: as exact as the plain program's from float64 truth; a dense kernel gradient on 64 x 64 ping-pong
-    (its stages read as loaded: four tiles a multiprocessor, two a pair), a grouped one's on the cooperative
-    tile (its consumers preparing halves of a step's rows); on one multiprocessor and on a multicast pair."""
+def test_a_pinned_tile_holds_check_1_with_its_gradients(case, pin):
+    """The Hopper launches pinned to a tile (`PINNED`), interpreted, grouped and dense: the value and every
+    gradient through the template's reverse mode as exact as the plain program's from float64 truth. A fed
+    tile's hooked forms hold check 1 at `a_cooperative_tile_holds_check_1_with_its_hooks`."""
     spec = CASES["plain"] if case == "plain" else dataclasses.replace(CASES["plain"], dense=True)
-    gradient = dataclasses.replace(forward, block_m=64, block_n=64) if spec.dense else COOPERATIVE
+    forward, gradient = PINNED[pin]
+    if gradient is None:
+        gradient = dataclasses.replace(forward, block_m=64, block_n=64) if spec.dense else COOPERATIVE
     pinned = {grouped_matmul.MosaicGmm: forward, grouped_matmul.MosaicTgmm: gradient}
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"), tuning.pinned(pinned):
         assert_as_exact(_gradients(_dew(spec, interpret_on_cpu=True)), _gradients(_plain(spec)),
