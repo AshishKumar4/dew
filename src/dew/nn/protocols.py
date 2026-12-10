@@ -788,7 +788,8 @@ REFINEMENT = "refinement"
 forward, where a caller opens it: `anchor`, the block's input, and `first` and `last`, the first pass's and
 the last estimate's sub-block offsets (`[blocks, B, S, D]`, at least float32), each cut from the gradient, so
 an objective reads the walk its own forward ran, its model's `refined` query evaluating the field at a point
-between them."""
+between them; and a fixed walk's `before`, the estimate its last evaluation read, where the walk holds it
+(no count given per call, no stop), how far its last step moved it."""
 
 GATHERED_COPY = "gathered_copy"
 """The collection a caller hands a gathered loop's step copies of its block's matrices in
