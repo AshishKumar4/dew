@@ -60,7 +60,7 @@ from dew.mesh import STAGE_AXIS, LayoutRefused
 from dew.nn import programs
 from dew.nn.kernels.options import owned_program, program
 from dew.nn.kernels.templates.layout import entrywise
-from dew.nn.programs import branches, cumulative, reduction, scan_body
+from dew.nn.programs import branches, cumulative, reduction, scan_body, scan_counts
 from dew.nn.sharding import held_by_stage
 
 if TYPE_CHECKING:
@@ -899,7 +899,7 @@ class _Numbering:
 
         params = equation.params
         if equation.primitive is jax.lax.scan_p:
-            consts, carries = _scan_counts(equation)
+            consts, carries = scan_counts(equation)
             length = params["length"]
             scanned, along = operands[consts + carries:], leads[consts + carries:]
             # A stack scanned along its rows' first axis (`lax.map` over layers, `batch_size` rows a step
@@ -965,13 +965,6 @@ class _Numbering:
                 rows = zip(*each, strict=True)
                 chosen.append((tuple(self.number(("branch", index, row)) for row in rows), lead))
         return chosen
-
-
-def _scan_counts(equation) -> tuple[int, int]:
-    """A loop's (`scan`) count of constants and of carried values among its operands, as JAX's own
-    declaration of its operands splits them (`ft_in`)."""
-    consts, carries, _ = equation.params["ft_in"].update(range(len(equation.invars))).unpack()
-    return len(consts), len(carries)
 
 
 UNROLLED = 256

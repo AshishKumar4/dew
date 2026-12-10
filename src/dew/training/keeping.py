@@ -136,13 +136,6 @@ def _fills(equation, filled: Sequence[bool]) -> bool:
                                for var, fill in zip(equation.invars, filled, strict=True))
 
 
-def _scan_counts(params) -> tuple[int, int]:
-    """A scan's constants and carries by count, as the flat tree of its operands states them (`ft_in`: its
-    constants, carries and stacked inputs)."""
-    constants, carries, _ = params["ft_in"].unpack()
-    return len(constants), len(carries)
-
-
 def _rows_out(equation, carried: Sequence[int | None], index: int, filled: Sequence[bool] = ()) -> int | None:
     """How many elements of its leading axis each of the batch's rows holds in `equation`'s result at `index`,
     where the rows are proven to lead it (its leading axis's outermost factor, so its bytes scale with them),
@@ -203,7 +196,7 @@ def _rows_out(equation, carried: Sequence[int | None], index: int, filled: Seque
     if name in KEEPS_LEADING:
         return kept(index if name == "optimization_barrier" else 0)
     if name == "scan":
-        constants, carries = _scan_counts(params)
+        constants, carries = programs.scan_counts(equation)
         return kept(constants + index, keeps=index < carries)
     if name == "reshape":
         # Its operand read in the order its `dimensions` transpose it to first: the rows lead it only where
@@ -346,7 +339,7 @@ class _Provenance:
                 # A scan's arguments are fresh each step, its constants and carries leading with the rows as
                 # their operands do.
                 given = {var: Value() for var in sub.invars}
-                constants, carries = _scan_counts(equation.params)
+                constants, carries = programs.scan_counts(equation)
                 held_over = constants + carries
                 held = zip(sub.invars[:held_over], equation.invars[:held_over], strict=True)
                 for index, (var, operand) in enumerate(held):
@@ -362,7 +355,7 @@ class _Provenance:
             self.walk(sub, given, times * (equation.params["length"] if name == "scan" else 1),
                       local=local or name == "shard_map", pricing=pricing)
             if name == "scan":
-                carries = _scan_counts(equation.params)[1]
+                carries = programs.scan_counts(equation)[1]
                 leaning.update(index for index, out in enumerate(sub.outvars[:carries])
                                if isinstance(out, jcore.Var) and given.get(out) in self.tainted)
             elif len(sub.outvars) == len(equation.outvars):

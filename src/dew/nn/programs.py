@@ -729,6 +729,14 @@ def scan_body(equation: jcore.JaxprEqn) -> jcore.Jaxpr:
     return _of(equation, jax.lax.scan_p)["jaxpr"]
 
 
+def scan_counts(equation: jcore.JaxprEqn) -> tuple[int, int]:
+    """A scan's (`jax.lax.scan_p`) count of constants and of carried values among its operands, as JAX's own
+    declaration of its operands splits them (`ft_in`)."""
+    declared = _of(equation, jax.lax.scan_p)["ft_in"]
+    constants, carries, _ = declared.update(range(len(equation.invars))).unpack()
+    return len(constants), len(carries)
+
+
 def loop_programs(equation: jcore.JaxprEqn) -> tuple[jcore.Jaxpr, jcore.Jaxpr]:
     """A while loop's equation's (`jax.lax.while_p`) predicate and body."""
     params = _of(equation, jax.lax.while_p)
