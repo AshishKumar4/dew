@@ -1451,8 +1451,9 @@ class Decide(SavedRunTask, InItsForm):
         (`_unsure_first`, the windows `repeats` marks sure) run on alone, taken into the fewest of the
         task's windows of this length that hold them (`_taken`), their unsure questions answered at the
         last pass, the sure ones where they stopped (`_merged`); then each question's 1-based pass and the
-        windows each later pass ran, else None of either. Within a block compiling at once
-        (`compiled_together`) each program is lowered once over the pass's shapes, its values unread."""
+        windows each later pass ran, else None of either; a pass of rows holding media runs on every window,
+        its media's rows apart from its windows'. Within a block compiling at once (`compiled_together`)
+        each program is lowered once over the pass's shapes, its values unread."""
         model = self.model
         steps = model.backbone.loop.steps
         after = steps if confidence_exit is None else min(confidence_exit.after, steps)
@@ -1465,14 +1466,18 @@ class Decide(SavedRunTask, InItsForm):
                 held = later(model, variables, held, inputs, jnp.int32(step), media=media)
             return held, answered(model, variables, held, inputs, media=media)
         held, logits = walked(opened(model, variables, inputs, media=media), inputs, 1, after)
-        if confidence_exit is None or after == steps or compiling_together():
+        if confidence_exit is None or compiling_together():
             return logits, None, None
         # The questions' temperatures as a response divides their logits by (`Calibration`).
         table = self.calibration.temperatures.table([kind.kind for kind in KINDS], inputs.options.shape[-1])
         sure, order, going = program(_unsure_first)(logits, inputs, table, repeats,
                                                     confidence_exit.rest_bound)
         widths = [inputs.tokens.shape[0]] * (after - 1)
-        if count := int(going):
+        if after < steps and media is not None and int(going):
+            every = jnp.arange(inputs.tokens.shape[0], dtype=jnp.int32)
+            logits = program(_merged)(logits, walked(held, inputs, after, steps)[1], sure, every)
+            widths += [inputs.tokens.shape[0]] * (steps - after)
+        elif after < steps and (count := int(going)):
             # The windows running on, placed as a pass of that many is, so its programs are that pass's.
             plan = RowPlan.over(mesh_of(variables), self._windows_holding(inputs.tokens.shape[1], count))
             part, offsets = order[:plan.global_rows], residual_reads(model.backbone.loop) is not None
