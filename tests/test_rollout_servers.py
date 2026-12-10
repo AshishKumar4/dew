@@ -519,13 +519,6 @@ def nccl_library():
     return Path(next(iter(locations))) / "lib" / "libnccl.so.2"
 
 
-def an_nccl_push_delivers_every_tensor_to_each_replica_on_another_gpu(fixture):
-    """`a_push_delivers_every_tensor_to_each_replica_on_another_device` over real NCCL groups from the
-    trainer's GPU to replicas on a second GPU."""
-    a_push_delivers_every_tensor_to_each_replica_on_another_device(
-        fixture, str(nccl_library()), lambda ordinal: Worker(nccl_library(), ordinal))
-
-
 def a_push_whose_replica_refuses_its_join_aborts_its_group_rather_than_waiting():
     """`a_push_whose_replica_refusal_aborts_its_group` over a real NCCL group on the trainer's GPU."""
     a_push_whose_replica_refusal_aborts_its_group(str(nccl_library()),

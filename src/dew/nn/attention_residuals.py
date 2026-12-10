@@ -61,6 +61,7 @@ from .derivatives import Realization, Statement, bind
 from .flops import projection_flops
 from .norms import unweighted_rmsnorm
 from .precision import at_least_fp32, computed_einsum
+from .sharding import constrained
 
 
 @dataclasses.dataclass(frozen=True)
@@ -309,8 +310,14 @@ class DepthAttention(nn.Module):
         # quantization may own or a caller watches runs as it is (`watched_or_owned`). An anchored site's
         # sources are a tuple of `[B, S, D]` arrays, exactly as many as it reads, and its rows' weights `at`.
         if self.anchored is not None:
+            # The read's queries and biases, a few vectors a row, held whole before the tokens' weights
+            # contract them: placed as a parameter is (its width split over FSDP), their product with the
+            # weights (split by the batch over the same axes) would be resharded token by token, an
+            # all-to-all every read.
             starts, eps = self.anchored, self.norm_eps
-            operands = (tuple(values), jnp.asarray(at, jnp.float32), (jnp.stack(self.queries), self.bias))
+            whole = jax.sharding.PartitionSpec()
+            operands = (tuple(values), jnp.asarray(at, jnp.float32),
+                        (constrained(jnp.stack(self.queries), whole), constrained(self.bias, whole)))
 
             attended = functools.partial(_anchored, starts=starts, eps=eps)
         else:
