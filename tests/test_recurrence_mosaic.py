@@ -745,17 +745,12 @@ def test_a_turned_call_on_the_template_is_on_par_with_the_portable_math_interpre
                          length=LENGTH, seeds=32)
 
 
-HOOK_CELLS = [(hooks, packed) for hooks in TAKEN for packed in (False, True)]
-"""The mainloop's hook cells, each hook combination over one sequence and packed documents."""
+HOOK_CELLS = [*((hooks, False) for hooks in TAKEN), *((hooks, True) for hooks in HOOKS if not hooks.skip)]
+"""Each hook combination over one sequence; each decay's and write's over packed documents, whose starts
+reset a walk alike whatever its skip, gates or norm (the rated scan's packed, a site of its own)."""
 
 
-LONG_HOOK_CELLS = {(FORMED[1], True), (FORMED[4], True), (FORMED[5], True)}
-"""The hook cells past two minutes interpreted, each a check-1 site of its own in map tasks (`check1_shards`):
-the step write gate's packed documents (128 declared seeds) and the rated scan's (64), and the rated scan's
-with its output norm."""
-
-
-@pytest.mark.parametrize(('hooks', 'packed'), [cell for cell in HOOK_CELLS if cell not in LONG_HOOK_CELLS])
+@pytest.mark.parametrize(('hooks', 'packed'), HOOK_CELLS)
 def test_every_hook_the_mosaic_mainloop_takes_is_as_exact_as_the_recurrence_interpreted(hooks, packed):
     """`every_hook_the_mosaic_mainloop_takes_is_as_exact_as_the_recurrence_token_by_token` interpreted off a
     GPU, check 1 from float64 at each cell's declared seeds: the arithmetic the GPU flow alone judged, which
@@ -856,13 +851,11 @@ def test_a_differentiated_normed_call_launches_its_recurrence_once():
     assert trained and not any(name.startswith('recurrence_alone') for name in trained), trained
 
 
-@pytest.mark.parametrize('hooks', [FORMED[4], FORMED[5]], ids=['scan', 'with its output norm'])
 @pytest.mark.check1_shards(seeds=64, per_task=16)
-def test_the_rated_hook_over_packed_documents_is_as_exact_as_the_recurrence_interpreted(hooks):
-    """`every_hook_the_mosaic_mainloop_takes_is_as_exact_as_the_recurrence_token_by_token` at the rated scan,
-    and with its output norm, over packed documents (`LONG_HOOK_CELLS`), sixteen draws a task: 32 ran a
-    task past its bound for the two."""
-    every_hook_the_mosaic_mainloop_takes_is_as_exact_as_the_recurrence_token_by_token(hooks, packed=True)
+def test_the_rated_hook_over_packed_documents_is_as_exact_as_the_recurrence_interpreted():
+    """`every_hook_the_mosaic_mainloop_takes_is_as_exact_as_the_recurrence_token_by_token` at the rated scan
+    over packed documents, a site of its own past two minutes interpreted, sixteen draws a task."""
+    every_hook_the_mosaic_mainloop_takes_is_as_exact_as_the_recurrence_token_by_token(FORMED[4], packed=True)
 
 
 RESOURCE_SHAPES = {

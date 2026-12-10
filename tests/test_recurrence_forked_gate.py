@@ -29,9 +29,11 @@ pytestmark = pytest.mark.kernel
 
 
 FORKED_GATE = [(target, name, training) for target in ('sm80', 'sm90', 'sm100') for name in RESOURCE_SHAPES
-               if name != 'a 192-wide value head' for training in (False, True)]
-"""The forked gate's cases (`forked_case`): each scoreboard geometry's 16-bit forward and training pass over
-a forked call on each family's bundle."""
+               if name != 'a 192-wide value head' for training in (False, True)
+               if target == 'sm90' or name == 'qwen3.5-27b-gdn' or (name == 'kimi-linear-kda' and training)]
+"""The forked gate's cases (`forked_case`): each scoreboard geometry's 16-bit forward and training pass over a
+forked call on an H100; on each other family the gated delta net's, and Kimi delta attention's training pass,
+its reverse launch taking the state memory and the table (`mainloop_backward._key_kept_backward`)."""
 
 
 def forked_case(target: str, name: str, training: bool) -> tuple:

@@ -138,11 +138,8 @@ def precedent_chunked(query, key, value, g, beta, *, chunk_size: int, starts=Non
 
 SIZED_SEEDS = 8
 """The draws each normal-edge drawn contract here declares for its orders' check 1 on the training mesh
-(`contract_support._on_a_mesh`), the count `seeds_for` sized for every one of its orders under a
-qualification (DEW_CHECK1_QUALIFY, the delta rule ports' two heads), one
-sequence's second jvps of the chunked delta rule twice it, the wkv4 scan's by order set (`WKV4_SEEDS`):
-undeclared, each run sized them again, the pilot draws and their confirming block two thirds of the draws
-its interpreted kernels evaluated."""
+(`contract_support._on_a_mesh`), as `seeds_for` sized them; one sequence's second jvps of the chunked delta
+rule twice it, the wkv4 scan's by order set (`WKV4_SEEDS`)."""
 
 
 CHECK1_SHARDS = {
@@ -159,15 +156,8 @@ CHECK1_SHARDS = {
     "test_the_selective_scan_holds_its_orders_over_normal_draws[jvp-of-grad-scanned]":
         {"seeds": 8, "per_task": 8},
 }
-"""The selective scan's normal-draw sites, an order set each (`ORDER_SETS`), by node id, a literal the CI plan
-reads as it reads a mark's (tools/armada/ci.py): a map task compiles a set's programs once for its draws (an
-interpreted second order's compile outweighs all eight draws, and the five sets in two tasks ran past a
-task's budget), the eight in one task; and the template rule's normal-draw sites, an order
-set each (`TEMPLATE_ORDER_SETS`), sized each run in one cell past a task's budget (row 12405), four draws a
-task; and the derived delta rule's, a form and an order set each (`derived_delta_cases`): Kimi's second
-orders, its per-key derivatives' scaled pairs compiled once a map task, past a task's budget a case over
-their draws in one (row 13309), two draws a task; the gated delta rule's and Kimi's first orders, every draw
-in one."""
+"""The normal-draw sites' shards by node id, a literal the CI plan reads as it reads a mark's
+(tools/armada/ci.py): the selective scan's order sets, eight draws in one map task."""
 
 
 def normal_order_cases(test: str, sets: dict) -> list:
@@ -569,10 +559,8 @@ def test_the_wkv4_scan_holds_its_orders(edge):
 
 
 WKV4_SEEDS = {"jvp of grad": 256, "jvp of grad, nested jit": 256, "jvp of grad, scanned": 256}
-"""The wkv4 scan's normal-draw sites' declared draws by order set where they are not `SIZED_SEEDS`: each
-jvp of its gradient on the mesh sized 256 under a qualification, every other order 8. One cell of every order
-sized each run exceeds a task's budget, its three jvps of the gradient each doubling to 256 with a confirming
-block."""
+"""The wkv4 scan's declared draws by order set where they are not `SIZED_SEEDS`: each jvp of its gradient
+sized 256 on the mesh."""
 
 
 @pytest.mark.parametrize("taken", list(ORDER_SETS))
