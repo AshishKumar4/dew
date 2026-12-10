@@ -26,10 +26,8 @@ import functools
 import jax
 import jax.numpy as jnp
 import optax
-from jax.custom_derivatives import SymbolicZero
 
-from dew.nn.derivative_kinds import Protected
-from dew.nn.derivatives import contracted, declared_tangent, surrogate
+from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.float_bits import exact_power2
 from dew.nn.precision import at_least_fp32
 
@@ -57,13 +55,13 @@ def probabilities(logits: jax.Array, where: jax.Array | None = None) -> jax.Arra
     `p (dz - sum p dz)`, but at the most probable class, which takes the other classes' derivative
     summed, negated, so a row's derivative sums to zero: softmax's own subtracts two near-equal terms
     there once its probability nears one, keeping only their rounding (as a label's `p - 1` does,
-    arXiv:2610.31642, eq. 4), while the others' sum keeps their precision, in either mode."""
+    arXiv:2610.31642, eq. 4), while the others' sum keeps their precision: its reverse mode's first order
+    (`softmax_tangent`), its forward mode and every higher order JAX's of the softmax."""
     return _probabilities(widened(logits, where))
 
 
 def _softmax(logits: jax.Array) -> jax.Array:
-    """The softmax over the last axis, its tangent `probabilities`' (`_probabilities`, a protected span,
-    `dew.nn.derivatives.declared_tangent`: the most probable class's term is summed from the others')."""
+    """The softmax over the last axis, `probabilities`' meaning (`_probabilities`)."""
     return jax.nn.softmax(logits, axis=-1)
 
 
@@ -89,108 +87,28 @@ def softmax_tangent(probability: jax.Array, d_logits: jax.Array) -> jax.Array:
 
 def tangent_at_logits(logits: jax.Array, probability: jax.Array, d_logits: jax.Array) -> jax.Array:
     """A softmax's tangent at its `logits`, whose probabilities are `probability`, along `d_logits`:
-    `softmax_tangent`'s, its value and its pullback that map's bit for bit, differentiated in the logits by
-    the softmax's second derivative (`_second`), never through the probabilities, whose tangent is the
-    logits' (`p (dz - sum p dz)`) and whose cotangent at a second order lies past the range where the logits'
-    does not (row 14098: logits `[0, -1]` under a cotangent `[-3 2^126, 3 2^126]`, reverse over reverse, is
-    `-0.209 A` at the first logit, `A = 3 2^126`, where the probabilities' cotangent `1.46 A` overflowed and
-    the softmax's pullback of it was NaN). The tangent every softmax rule of Dew's states (`probabilities`,
-    `dew.nn.moe.expert_softmax`, `kernels.router.routed`'s); its second order one jvp of the map in its
-    direction and its logits together (`generation.linear_map`'s `traced_tangent`)."""
-    from dew.nn import sharding
-    from dew.nn.kernels.generation import linear_map
-
-    moving = sharding.placed_like(sharding.varying_like(d_logits, probability), probability)
-    return linear_map(_at_logits_apply, _at_logits_apply, (probability, logits), moving, traced_tangent=True)
+    `softmax_tangent`'s value, bit for bit, its derivatives JAX's of the softmax's own tangent in the logits
+    (`derivatives.bind` by its meaning), never through the probabilities, whose cotangent at a second order
+    lies past the range where the logits' does not (row 14098). The tangent a softmax rule of Dew's states
+    (a router's, `kernels.router.routed`'s)."""
+    return _at_logits(logits, probability, d_logits)
 
 
-def _at_logits_apply(residuals, moving):
-    probability, logits = residuals
-    return _at_logits(probability, logits, moving)
+def _at_logits_meaning(logits: jax.Array, probability: jax.Array, d_logits: jax.Array) -> jax.Array:
+    """`tangent_at_logits`' meaning: the softmax's tangent in its logits as JAX takes it."""
+    softmax = functools.partial(jax.nn.softmax, axis=-1)
+    tangent = jax.jvp(softmax, (logits,), (d_logits.astype(logits.dtype),))[1]
+    return tangent.astype(jnp.result_type(probability, d_logits))
 
 
-def _at_logits_value(probability: jax.Array, logits: jax.Array, moving: jax.Array) -> jax.Array:
+def _at_logits_value(logits: jax.Array, probability: jax.Array, d_logits: jax.Array) -> jax.Array:
     """`tangent_at_logits`' value: `softmax_tangent`'s map."""
     del logits
-    return _softmax_moved(probability, moving)
+    return softmax_tangent(probability, d_logits)
 
 
-def _at_logits_derivative(primals, tangents, value):
-    """`tangent_at_logits`' derivative: along its direction the map again, at the logits still
-    (`tangent_at_logits`), along its logits the second derivative (`_second`); the probabilities' own tangent
-    is the logits' through the softmax, which the second derivative takes whole."""
-    probability, logits, moving = primals
-    _, d_logits, d_moving = tangents
-    parts = []
-    if not isinstance(d_moving, SymbolicZero):
-        parts.append(tangent_at_logits(logits, probability, d_moving))
-    if not isinstance(d_logits, SymbolicZero):
-        parts.append(_second(probability, moving, d_logits))
-    if not parts:
-        return jnp.zeros_like(value)
-    return parts[0] if len(parts) == 1 else parts[0] + parts[1]
-
-
-_at_logits = contracted("test_a_softmaxs_pullback_of_a_cotangent_near_the_largest_holds_every_order")(
-    surrogate(_at_logits_value, _at_logits_derivative, symbolic_zeros=True))
-"""`tangent_at_logits`' map, valued as `softmax_tangent`'s and differentiated in its logits as a softmax's
-second derivative (`_second`)."""
-
-
-def _second(probability: jax.Array, moving: jax.Array, along: jax.Array) -> jax.Array:
-    """A softmax's second derivative at `probability` along the logits' directions `moving` and `along`,
-    `p (c_m c_a - sum p c_m c_a / sum p)` of each direction centered on its mean under `p` (`_centered`): the
-    derivative in the logits of the tangent `p c_m` (`softmax_tangent`), linear in `along` and its own
-    transpose (`generation.linear_map`), so reverse mode runs this same expression on a cotangent. Each
-    direction is taken in two parts over their own binades and the binades are set back last
-    (`binades.binade_parts`, `precision.power2`, exact), so neither the centered directions nor their
-    product leaves the range where the result does not (row 14098); a row of a zero, an infinite or a NaN
-    direction at its own scale, its arithmetic IEEE's. Its own derivatives, a third order's, are JAX's of this
-    map in its residuals."""
-    from dew.nn import sharding
-    from dew.nn.kernels.generation import linear_map
-
-    along = sharding.placed_like(sharding.varying_like(along, probability), probability)
-    return linear_map(_second_moved, _second_moved, (probability, moving), along)
-
-
-def _second_moved(residuals, along: jax.Array) -> jax.Array:
-    """`_second`'s map of `along` at its residuals, in at least float32 and returned in `along`'s dtype: each
-    direction's entries at the classes no probability reaches held at zero, which no term reads, and each
-    direction in two parts over their own binades (`binades.binade_parts`), the map bilinear, so a small entry
-    beside a large one keeps its share where the large ones' products cancel or vanish (`[2^-40, 0, 2^127,
-    -2^127]` beside `[1, -1, 0, 0]` at four equal logits is `2^-43` at the first); the four terms each land
-    once before they join (row 15129)."""
-    from dew.nn.binades import binade_parts
-    from dew.nn.precision import power2
-
-    wide = at_least_fp32(jnp.result_type(*residuals, along))
-    probability, moving, widened_along = (value.astype(wide) for value in (*residuals, along))
-    reached = probability != 0
-    moving, widened_along = (jnp.where(reached, value, 0) for value in (moving, widened_along))
-    alongs = [(_centered(probability, part), exponent) for part, exponent in binade_parts(widened_along)]
-    terms = [power2(_softmax_moved(probability, centered * _centered(probability, part)), first + second)
-             for part, first in binade_parts(moving) for centered, second in alongs]
-    return functools.reduce(jnp.add, terms).astype(along.dtype)
-
-
-def _centered(probability: jax.Array, moving: jax.Array) -> jax.Array:
-    """`moving` less its mean under `probability` over the last axis, `m - sum p m / sum p`, for a row in
-    range (`_second`'s, every entry below 2): each entry's difference to the most probable class's (the
-    pivot) exact (`precision.two_sum`), the differences weighed exactly and summed as a double float over the
-    mass (`_weighed`, `_over`), and each entry's limbs less the mean's summed exactly and rounded once
-    (`aligned_sum`), as `_softmax_moved` centers a row in range: a constant row's zero."""
-    from dew.nn import precision
-    from dew.nn.aligned import aligned_sum
-
-    axis = (probability.ndim - 1,)
-    top = jax.nn.one_hot(jnp.argmax(probability, axis=-1), probability.shape[-1], dtype=bool)
-    pivot = jnp.sum(jnp.where(top, moving, 0), axis=-1, keepdims=True)
-    high, low = precision.two_sum(moving, -pivot)
-    mass = _pair_sum(probability, jnp.zeros_like(probability), axis)
-    means = (*_over(_weighed(probability, high, axis), mass), *_over(_weighed(probability, low, axis), mass))
-    limbs = [[high], [low], *([jnp.broadcast_to(-part, high.shape)] for part in means)]
-    return aligned_sum(limbs).astype(moving.dtype)
+_at_logits = bind(Statement("test_a_softmaxs_pullback_of_a_cotangent_near_the_largest_holds_every_order",
+                            meaning=_at_logits_meaning), Realization(_at_logits_value))
 
 
 def _softmax_moved(probability: jax.Array, moving: jax.Array) -> jax.Array:
@@ -340,14 +258,23 @@ def _joined(large: jax.Array, small: jax.Array) -> jax.Array:
     return jnp.where(near, (large + small * 2.0**-4) * 2.0**4, large * 2.0**4 + small)
 
 
-def _probabilities_tangent(primals, tangents):
-    (logits,), (d_logits,) = primals, tangents
-    probability = _probabilities(logits)
-    return probability, tangent_at_logits(logits, probability, d_logits)
+def _softmax_forward(logits: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """`_probabilities`' value and what its reverse reads: the probabilities."""
+    probability = _softmax(logits)
+    return probability, probability
 
 
-_probabilities = contracted("test_the_categorical_losses_hold_every_order")(
-    declared_tangent(Protected(), _softmax, _probabilities_tangent))
+def _softmax_pulled(probability: jax.Array, operands, cotangent: jax.Array, live: tuple[int, ...]) -> tuple:
+    """`_probabilities`' first-order reverse: the softmax's map, its own transpose, on the cotangent
+    (`softmax_tangent`)."""
+    del operands
+    return tuple(softmax_tangent(probability, cotangent) for _ in live)
+
+
+_probabilities = bind(Statement("test_the_categorical_losses_hold_every_order", meaning=_softmax),
+                      Realization(_softmax, forward=_softmax_forward, pulled=_softmax_pulled))
+"""The softmax, its first-order reverse `softmax_tangent`'s (`probabilities`), its forward mode and every
+higher order JAX's of the softmax (`derivatives.bind`'s stated reverse)."""
 
 
 def cross_entropy(logits: jax.Array, labels: jax.Array, where: jax.Array | None = None) -> jax.Array:
@@ -398,26 +325,35 @@ def label_logit(logits: jax.Array, labels: jax.Array) -> jax.Array:
 
 def _label_terms(logits: jax.Array, labels: jax.Array) -> tuple[jax.Array, jax.Array]:
     """Each row's label cross entropy over the last axis and its log partition, of logits taken as they
-    are (`widened` by the callers): the one rule of the family for both, whose derivatives are the
-    label's (`label_derivative`) and the row's probabilities, the probabilities taken once from the
-    row's partition (`partition`), a protected span (`label_terms`, `dew.nn.derivatives.declared_tangent`).
-    `cross_entropy` and the whole-logits head (`dew.objectives.lm.chunked.logits_cross_entropy`) read it.
+    are (`widened` by the callers): the one rule of the family for both, `label_terms`' meaning, whose
+    first-order reverse is the label's derivative (`label_derivative`) and the row's probabilities, taken
+    once from the row's partition (`partition`, `_label_pulled`); its forward mode and higher orders JAX's of
+    this. `cross_entropy` and the whole-logits head (`dew.objectives.lm.chunked.logits_cross_entropy`) read
+    it.
     A label outside the row (`label_logit`) takes the log partition, its derivative the probabilities."""
     peak, mass, _ = partition(logits)
     return target_loss(peak, mass, label_logit(logits, labels)), peak + jnp.log(mass)
 
 
-def _label_terms_tangent(primals, tangents):
-    logits, labels = primals
-    losses, log_partition = label_terms(logits, labels)
-    _, mass, shifted = partition(logits)
-    probability = shifted / mass[..., None]
-    return (losses, log_partition), (jnp.sum(label_derivative(probability, labels) * tangents[0], axis=-1),
-                                     jnp.sum(probability * tangents[0], axis=-1))
+def _label_forward(logits: jax.Array, labels: jax.Array):
+    """`label_terms`' value and what its reverse reads: the row's probabilities, from its partition taken
+    once, and the labels."""
+    peak, mass, shifted = partition(logits)
+    value = target_loss(peak, mass, label_logit(logits, labels)), peak + jnp.log(mass)
+    return value, (shifted / mass[..., None], labels)
 
 
-label_terms = contracted("test_the_label_terms_hold_every_order")(
-    declared_tangent(Protected(), _label_terms, _label_terms_tangent))
+def _label_pulled(saved, operands, cotangent, live: tuple[int, ...]) -> tuple:
+    """`label_terms`' first-order reverse in its logits: the label's derivative (`label_derivative`) and the
+    probabilities, under the losses' and the log partitions' cotangents; the labels are integers."""
+    probability, labels = saved
+    losses, partitions = cotangent
+    pulled = label_derivative(probability, labels) * losses[..., None] + probability * partitions[..., None]
+    return tuple(pulled.astype(operands[0].dtype) for _ in live)
+
+
+label_terms = bind(Statement("test_the_label_terms_hold_every_order", meaning=_label_terms),
+                   Realization(_label_terms, forward=_label_forward, pulled=_label_pulled))
 
 
 def label_entry(share: jax.Array, others: jax.Array) -> jax.Array:
@@ -454,21 +390,13 @@ def soft_cross_entropy(logits: jax.Array, targets: jax.Array, where: jax.Array |
 
 
 def _soft_value(logits: jax.Array, targets: jax.Array) -> jax.Array:
-    """`-sum_k t_k log p_k` over the last axis, a class of no target mass adding nothing; `_soft_loss`
-    declares its derivative in the logits `soft_cross_entropy`'s (a protected span,
-    `dew.nn.derivatives.declared_tangent`)."""
+    """`-sum_k t_k log p_k` over the last axis, a class of no target mass adding nothing: `_soft_loss`'
+    meaning, its first-order reverse in the logits `soft_cross_entropy`'s (`_soft_derivative`)."""
     return -jnp.sum(jnp.where(targets > 0, targets * jax.nn.log_softmax(logits, axis=-1), 0.0), axis=-1)
 
 
-def _soft_loss_tangent(primals, tangents):
-    logits, targets = primals
-    d_logits, d_targets = tangents
-    value = _soft_value(logits, targets)
-    tangent = jnp.zeros_like(value)
-    if not isinstance(d_targets, SymbolicZero):
-        tangent = jax.jvp(lambda targets: _soft_value(logits, targets), (targets,), (d_targets,))[1]
-    if isinstance(d_logits, SymbolicZero):
-        return value, tangent
+def _soft_derivative(logits: jax.Array, targets: jax.Array) -> jax.Array:
+    """`soft_cross_entropy`'s derivative in its logits, `p (T - t) - t (1 - p)`."""
     probability = jax.nn.softmax(logits, axis=-1)
     # Each class's `1 - p`, the label's rule: only a class past a half, the most probable, takes the others'
     # sum, the rest `1 - p` rounded once.
@@ -481,12 +409,23 @@ def _soft_loss_tangent(primals, tangents):
     held = jax.nn.one_hot(jnp.argmax(mass, axis=-1), logits.shape[-1], dtype=bool)
     beside = jnp.where(held, jnp.sum(jnp.where(held, 0.0, mass), axis=-1, keepdims=True),
                        mass.sum(axis=-1, keepdims=True) - mass)
-    derivative = probability * beside - mass * rest
-    return value, tangent + jnp.sum(derivative * d_logits, axis=-1)
+    return probability * beside - mass * rest
 
 
-_soft_loss = contracted("test_the_categorical_losses_hold_every_order")(
-    declared_tangent(Protected(), _soft_value, _soft_loss_tangent, symbolic_zeros=True))
+def _soft_pulled(saved, operands, cotangent: jax.Array, live: tuple[int, ...]) -> tuple:
+    """`_soft_loss`' first-order reverse: the logits' by `_soft_derivative`, the targets' the meaning's."""
+    del saved
+    logits, targets = operands
+
+    def pulled(index):
+        if index == 0:
+            return _soft_derivative(logits, targets) * cotangent[..., None]
+        return jax.vjp(lambda targets: _soft_value(logits, targets), targets)[1](cotangent)[0]
+    return tuple(pulled(index) for index in live)
+
+
+_soft_loss = bind(Statement("test_the_categorical_losses_hold_every_order", meaning=_soft_value),
+                  Realization(_soft_value, pulled=_soft_pulled))
 
 
 def kl_divergence(logits: jax.Array, reference: jax.Array, where: jax.Array | None = None) -> jax.Array:
@@ -503,9 +442,8 @@ def kl_divergence(logits: jax.Array, reference: jax.Array, where: jax.Array | No
 
 
 def _divergence_value(logits: jax.Array, reference: jax.Array, where: jax.Array | None) -> jax.Array:
-    """Optax's `KL(q || p)` over the last axis, the classes `where` excludes adding no term; `_divergence`
-    declares its derivative in the logits `kl_divergence`'s (a protected span,
-    `dew.nn.derivatives.declared_tangent`)."""
+    """Optax's `KL(q || p)` over the last axis, the classes `where` excludes adding no term: `_divergence`'s
+    meaning, its first-order reverse in the logits `kl_divergence`'s (`_divergence_derivative`)."""
     log_p, q = jax.nn.log_softmax(logits, axis=-1), jax.nn.softmax(reference, axis=-1)
     if where is None:
         return optax.kl_divergence(log_p, q)
@@ -514,21 +452,22 @@ def _divergence_value(logits: jax.Array, reference: jax.Array, where: jax.Array 
     return optax.kl_divergence(jnp.where(where, log_p, 0.0), jnp.where(where, q, 1.0), where=where)
 
 
-def _divergence_tangent(primals, tangents):
-    logits, reference, where = primals
-    d_logits, d_reference, _ = tangents
-    value = _divergence_value(logits, reference, where)
-    tangent = jnp.zeros_like(value)
-    if not isinstance(d_reference, SymbolicZero):
-        tangent = jax.jvp(lambda reference: _divergence_value(logits, reference, where), (reference,),
-                          (d_reference,))[1]
-    if isinstance(d_logits, SymbolicZero):
-        return value, tangent
-    return value, tangent + jnp.sum(_divergence_derivative(logits, reference) * d_logits, axis=-1)
+def _divergence_pulled(saved, operands, cotangent: jax.Array, live: tuple[int, ...]) -> tuple:
+    """`_divergence`'s first-order reverse: the logits' by `_divergence_derivative`, the reference's the
+    meaning's; the mask is boolean."""
+    del saved
+    logits, reference, where = operands
+
+    def pulled(index):
+        if index == 0:
+            return _divergence_derivative(logits, reference) * cotangent[..., None]
+        return jax.vjp(lambda reference: _divergence_value(logits, reference, where), reference)[1](
+            cotangent)[0]
+    return tuple(pulled(index) for index in live)
 
 
-_divergence = contracted("test_the_categorical_losses_hold_every_order")(
-    declared_tangent(Protected(), _divergence_value, _divergence_tangent, symbolic_zeros=True))
+_divergence = bind(Statement("test_the_categorical_losses_hold_every_order", meaning=_divergence_value),
+                   Realization(_divergence_value, pulled=_divergence_pulled))
 
 
 def _divergence_derivative(logits: jax.Array, reference: jax.Array) -> jax.Array:
@@ -755,9 +694,11 @@ def _supported_likelihoods(logits: jax.Array, segments: jax.Array, matched: jax.
     return jnp.where(present, (target - peak) - jnp.log1p(excess), 0.0)
 
 
-def _supported_likelihoods_tangent(count, primals, tangents):
-    logits, segments, matched = primals
-    likelihoods = supported_likelihoods(logits, segments, matched, count)
+def _supported_entries(logits: jax.Array, segments: jax.Array, matched: jax.Array, count: int) -> jax.Array:
+    """Each entry's derivative of its segment's supported likelihood (`supported_likelihoods`): each other
+    entry's probability within its segment negated and, at the matched entry, `label_entry`'s negated, the
+    others' share once it holds past a half (row 16005); an absent segment's entries and an entry of none
+    0."""
     logits = widened(logits)
     peak, excess, present = segment_partition(logits, segments, count)
     # Each entry's probability within its segment, the absent segment past them none.
@@ -767,21 +708,36 @@ def _supported_likelihoods_tangent(count, primals, tangents):
     probability = jnp.where(held, jnp.exp(shifted) / scale, 0.0)
     share = jax.ops.segment_sum(jnp.where(matched, probability, 0.0), segments, num_segments=count + 1)
     others = jax.ops.segment_sum(jnp.where(matched, 0.0, probability), segments, num_segments=count + 1)
-    # The matched entry's `-label_entry`: its others' share once it holds past a half (row 16005); an absent
-    # segment's entries none.
-    entry = jnp.where(held, jnp.where(matched, -label_entry(share, others)[segments], -probability), 0.0)
-    return likelihoods, jax.ops.segment_sum(entry * tangents[0], segments, num_segments=count + 1)[:count]
+    return jnp.where(held, jnp.where(matched, -label_entry(share, others)[segments], -probability), 0.0)
 
 
-supported_likelihoods = contracted("test_the_supported_likelihoods_hold_every_order")(declared_tangent(
-    Protected(), _supported_likelihoods, _supported_likelihoods_tangent, nondiff_argnums=(3,)))
-"""Each segment's matched entry's log probability within its segment of a ragged row of logits `[C]`
-(`segments` naming each entry's, `count` for an entry of none; `matched` each segment's target entry),
-`[count]`, as the sampler's own likelihood takes it (`token_log_probs`): its value `(logit - maximum) -
-log1p(excess)` (`segment_partition`), rounding at the likelihood's magnitude; its derivative each other
-entry's probability negated and, at the matched entry, `label_entry`'s negated, the others' share once it
-holds past a half, never `1 - p`, which cancels there (row 16005: a recorded support's rescoring). A segment
-matching none takes its log partition negated, an absent segment's 0."""
+def supported_likelihoods(logits: jax.Array, segments: jax.Array, matched: jax.Array, count: int
+                          ) -> jax.Array:
+    """Each segment's matched entry's log probability within its segment of a ragged row of logits `[C]`
+    (`segments` naming each entry's, `count` for an entry of none; `matched` each segment's target entry),
+    `[count]`, as the sampler's own likelihood takes it (`token_log_probs`): its value `(logit - maximum) -
+    log1p(excess)` (`segment_partition`), rounding at the likelihood's magnitude; its first-order reverse
+    each other entry's probability negated and, at the matched entry, `label_entry`'s negated, the others'
+    share once it holds past a half, never `1 - p`, which cancels there (row 16005: a recorded support's
+    rescoring; `_supported_entries`); its forward mode and higher orders JAX's of the value's formula. A
+    segment matching none takes its log partition negated, an absent segment's 0."""
+    return _supported(count)(logits, segments, matched)
+
+
+@functools.cache
+def _supported(count: int):
+    """`supported_likelihoods` over `count` segments, bound once a count (`derivatives.bind`'s stated
+    reverse)."""
+    def meaning(logits, segments, matched):
+        return _supported_likelihoods(logits, segments, matched, count)
+
+    def pulled(saved, operands, cotangent, live):
+        del saved
+        logits, segments, matched = operands
+        entries = _supported_entries(logits, segments, matched, count) * jnp.append(cotangent, 0.0)[segments]
+        return tuple(entries.astype(logits.dtype) for _ in live)
+    return bind(Statement("test_the_supported_likelihoods_hold_every_order", meaning=meaning),
+                Realization(meaning, pulled=pulled))
 
 
 def segment_log_partition(logits: jax.Array, segments: jax.Array, count: int) -> tuple[jax.Array, jax.Array]:
