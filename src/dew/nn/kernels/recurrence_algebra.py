@@ -727,13 +727,24 @@ def keys_gated_carried(state, keys: Callable[[int, int], Tile], values: Callable
     return [part * decay[i] + written(i, part) for i, part in enumerate(state)]
 
 
-def scalar_write(corrected_values, last, gate, last_lo, gate_lo):
-    """A decay a head's write: the corrected values gated by `exp2(g_last - g)` over both halves."""
-    return corrected_values * range_decay((last, last_lo), (gate, gate_lo))[:, None]
+def plain_decay(later: tuple, earlier: tuple = (0.0, 0.0)):
+    """`exp2(later - earlier)` of a decay's compensated prefix at two positions (broadcasting), its halves'
+    differences summed into one fp32 exponent: a decay no gradient reaches, a head's constant slope's
+    (`mainloop.Call.plain_decays`, fla's `g_gamma`), to fp32's resolution at a chunk's span of it, where
+    `range_decay`'s and `between`'s exact exponents serve a decay gradient near zero alone."""
+    return jnp.exp2((later[0] - earlier[0]) + (later[1] - earlier[1]))
+
+
+def scalar_write(corrected_values, last, gate, last_lo, gate_lo, *, plain: bool = False):
+    """A decay a head's write: the corrected values gated by `exp2(g_last - g)` over both halves
+    (`plain_decay` where `plain`)."""
+    decay = plain_decay if plain else range_decay
+    return corrected_values * decay((last, last_lo), (gate, gate_lo))[:, None]
 
 
 def chunk_scores(queries: Load, keys: Load, columns: int, gate, low, dtype, issue: Issue, *,
-                 laid: tuple | None = None, column_scale=None, apart: int = 0, behind: int = 0):
+                 laid: tuple | None = None, column_scale=None, apart: int = 0, behind: int = 0,
+                 plain: bool = False):
     """A chunk's own pairs' scores `[C, C]` under a decay a head, `tril((q k^T) exp2(g_s - g_t))`, the key
     column blocks `queries(c)` and `keys(c)` summed into fp32 ('scores'), in `dtype` for `chunk_output`'s
     'local', which every value block of the chunk takes. `laid` is the prefix's halves `(gate, low)` as a
@@ -744,9 +755,10 @@ def chunk_scores(queries: Load, keys: Load, columns: int, gate, low, dtype, issu
     `apart` from its token's own writes (`recurrence.Hooks.reads` 'apart', its token's ranks `apart`
     consecutive tokens) keeps the pairs of later tokens alone (`_later_groups`). A block of a chunk's pairs
     (`mainloop.Call.pair`) takes its rows' prefix and its columns' (`laid`), its rows `behind` rows past its
-    columns' first (`scores_of`)."""
+    columns' first (`scores_of`). `plain`, the pairs' decays `plain_decay`'s."""
     laid = (gate, low) if laid is None else laid
-    decay = decayed(gate, low, *laid)
+    decay = (plain_decay((gate[:, None], low[:, None]), (laid[0][None, :], laid[1][None, :])) if plain
+             else decayed(gate, low, *laid))
     scores = jnp.zeros((gate.shape[0], laid[0].shape[0]), jnp.float32)
     for c in range(columns):
         scores += issue("scores", queries(c), keys(c).T)
@@ -763,18 +775,20 @@ def scores_tile(products, decays, scales, apart: int = 0, behind: int = 0) -> ja
 
 
 def chunk_output(queries: Load, entered: Load, columns: int, gate, low, local: Sequence[tuple], scale: float,
-                 issue: Issue, summed: Callable[[list], jax.Array], *, memory_scale=None):
+                 issue: Issue, summed: Callable[[list], jax.Array], *, memory_scale=None,
+                 plain: bool = False):
     """A block of a chunk's rows' output `[P, BV]`, fp32, a decay a head: `scale ((q S) exp2(g) + scores v)`,
     the key column blocks `queries(c)` and `entered(c)` (the memory the chunk entered) summed into fp32
     ('memory'), and its own pairs' scores against the value block, each of `local`'s `(scores, values)` a
     block of the chunk's columns and its rows of the values (`chunk_scores`, registers or a tile in the
     values' dtype; 'local'), several blocks' into one accumulator (`summed`). `memory_scale`, where given,
-    folds a power-of-two load scale into `exp2(g)`."""
+    folds a power-of-two load scale into `exp2(g)`; `plain`, it is `plain_decay`'s."""
     value = local[0][1]
     out = jnp.zeros((gate.shape[0], value.shape[-1]), jnp.float32)
     for c in range(columns):
         out += issue("memory", queries(c), entered(c))
-    decays = raised(gate, low) if memory_scale is None else raised(gate, low) * memory_scale
+    decays = plain_decay((gate, low)) if plain else raised(gate, low)
+    decays = decays if memory_scale is None else decays * memory_scale
     out = out * decays[:, None]
     pairs = (issue("local", *local[0]) if len(local) == 1
              else summed([("local", scores, values) for scores, values in local]))

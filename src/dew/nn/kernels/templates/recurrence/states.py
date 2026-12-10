@@ -121,10 +121,11 @@ def _gated_write(call: Call, corrected, loaded, *, load_scale=None) -> tuple:
         return corrected, decays if load_scale is None else [d * load_scale for d in decays]
     # One block of rows: a call whose chunk is its pairs' (`Call.pair`), its values gated.
     (ending, ending_low), ((gate, low),), _, memory = loaded
-    decays = algebra.raised(*memory)[:, None]
+    decays = (algebra.plain_decay(memory) if call.plain_decays else algebra.raised(*memory))[:, None]
     if load_scale is not None:
         decays = decays * load_scale
-    return algebra.scalar_write(corrected, ending, gate, ending_low, low), [decays] * slices
+    return (algebra.scalar_write(corrected, ending, gate, ending_low, low, plain=call.plain_decays),
+            [decays] * slices)
 
 
 def _last_write(call: Call, keys: Operand, k_ref, row, final_token, key_columns, columns, gated) -> tuple:
@@ -415,7 +416,7 @@ def _states_launched(program, call: Call, tiles: Tiles, delta: bool, keys: Opera
         grid['key_blocks'] = width // walk_call.width
     return launch_kernel(program, call, rows=0, out_type=out_type, grid=tuple(grid.values()),
                          grid_names=tuple(grid), blocks=blocks, stages=tiles.stages,
-                         ringed=True,
+                         ringed=True, walks_roles=True,
                          live=sequence_live(walks),
                          steps=steps, model=(2 if call.unit_write and not stores_corrected else 4) * chunk
                          * walk_call.width * walked_width * steps,

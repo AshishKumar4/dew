@@ -535,6 +535,7 @@ class Call:
     fla's lightning backward (`chunk_bwd_dqkwg` under `g_gamma`) forms none."""
     local_scores: bool = False
     head_slope: bool = False
+    """Whether its decay is a head's, the same at every token (a slope: MiniMax's lightning)."""
     unit_write: bool = False
     grouped_terms: bool = False
     """Its tiles' (`Tiles.grouped_terms`): what its issuers read (`operands.Issuing`)."""
@@ -573,6 +574,14 @@ class Call:
         where the forms written in per-thread code (`plgpu.inline_mgpu`) take their whole-tile forms and no
         barrier orders its threads' shared-memory reads and writes (`mosaic.synced`)."""
         return self.interpret or not self.family.addresses_threads
+
+    @property
+    def plain_decays(self) -> bool:
+        """Whether its forward's decays take one fp32 exponent (`algebra.plain_decay`): a head's slope
+        (`head_slope`) where no gradient reaches it (`decayed`, or a forward alone's), as fla's `g_gamma`
+        forms them, where a decay a gradient reads takes exact exponents (`algebra.range_decay`) at several
+        instructions an exponent more."""
+        return self.head_slope and (self.alone or not self.decayed)
 
     @property
     def gated_keys(self) -> bool:
@@ -1037,6 +1046,9 @@ class Launch:
     """The narrowable block this launch walks (its key block for `_keys_back`, its product value block for
     `_query_key` where products read registers), which `template.Mosaic._narrowed` halves past its residency
     ladder; None where the launch narrows no block of its own."""
+    walks_roles: bool = False
+    """Whether its program runs its own roles (`sequence_walk`: the states and reverse walks), its producer
+    lowered where it walks to its call's cap for it (`Call.producer`)."""
     scope: resources.Scope = dataclasses.field(kw_only=True, compare=False)
     """Its allocations at its depth (`shared_allocation`'s scope, whose bytes `shared` counts): its walked
     and once streams as staged, each at its swizzle."""
@@ -1312,7 +1324,8 @@ def launch_kernel(program, call: Call, *, out_type, grid, grid_names, blocks: di
                   name: str | None = None, issues: bool = True, ringed: bool = False,
                   together: tuple[int, ...] = (), sums: tuple[int, ...] = (), reducing: bool = False,
                   after_walks: tuple = (), read: Mapping[int, "jax.ShapeDtypeStruct | Rows"] | None = None,
-                  block: int | None = None, holds: int = 0, rows: int | None = None):
+                  block: int | None = None, holds: int = 0, rows: int | None = None,
+                  walks_roles: bool = False):
     """`program(at, *refs, streams, staging, landing)` as a kernel over `grid`, `at` a tile's indices by the
     grid's axis names, run where `live(at, refs, entry)` holds (`entry` the family's read of a table's entry,
     `Issuer.entry_of`; a laid call's chunks and sequences are as many as its
@@ -1389,7 +1402,7 @@ def launch_kernel(program, call: Call, *, out_type, grid, grid_names, blocks: di
         laid = scope(stages)
         record = Launch(name, programs, threads, resources.shared_bytes(family, laid), registers, stages,
                         stepped, found.programs if found else 0, consumers, family, producer,
-                        planning if ringed else None, consumers * reducing, block, scope=laid)
+                        planning if ringed else None, consumers * reducing, block, walks_roles, scope=laid)
         return functools.partial(_recorded, collected, record, out_type)
 
     # The products' own memory where the family's issuer keeps each (`Family.scoped`'s `products`): a
