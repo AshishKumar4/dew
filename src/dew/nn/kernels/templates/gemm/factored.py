@@ -45,10 +45,10 @@ def factored(run: Callable, operands: tuple, factor: jax.Array, rows: jax.Array,
     def pullback(residuals, cotangent):
         scale, sizes, ran, anchor = residuals
         factor = jnp.asarray(per_row(scale, sizes, cotangent.shape[0]), jnp.float32)
-        binade = _binade(factor)
-        near = cotangent.astype(jnp.float32) * jnp.ldexp(factor, -binade)
+        binade = _binade(jax.lax.stop_gradient(factor))
+        near = cotangent.astype(jnp.float32) * _times_power(factor, -binade)
         partial, excess = transpose.pulled(near, ran, anchor)
-        return transpose.summed(jnp.ldexp(partial, binade + raised), excess).astype(rows.dtype)
+        return transpose.summed(_times_power(partial, binade + raised), excess).astype(rows.dtype)
 
     # An Explicit placement of the rows kept as a residual of no rows (`rows[:0]`, no memory): an eager
     # pullback's allocations and transfers take its concrete devices (`sharding.placed_zeros`, `_placed`).
@@ -63,6 +63,18 @@ def owed_product(product: jax.Array, factor: jax.Array, owed: float) -> jax.Arra
     product, factor = jnp.broadcast_arrays(product, jnp.asarray(factor, product.dtype))
     scaled = product * factor
     return scaled * np.float32(owed) if owed != 1 else scaled
+
+
+def _times_power(x: jax.Array, exponent: jax.Array) -> jax.Array:
+    """`x * 2**exponent`, exact wherever the result is a normal float32: two multiplies by powers of two each
+    within float32's normals (an exponent past one's, 2**130 the factor's binade and the owed 2**8)."""
+    half = exponent // 2
+    return x * _power(half) * _power(exponent - half)
+
+
+def _power(exponent: jax.Array) -> jax.Array:
+    """`2.0**exponent` in float32 from its bits, `exponent` (int32) within float32's normal binades."""
+    return jax.lax.bitcast_convert_type((exponent.astype(jnp.int32) + 127) << 23, jnp.float32)
 
 
 def _binade(factor: jax.Array) -> jax.Array:

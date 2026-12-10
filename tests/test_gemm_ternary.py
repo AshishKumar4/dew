@@ -8,7 +8,6 @@ import contextlib
 import dataclasses
 import functools
 import itertools
-import types
 
 import jax
 import jax.numpy as jnp
