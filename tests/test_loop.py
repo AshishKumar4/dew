@@ -847,7 +847,8 @@ def test_a_looped_fsdp_step_reduces_each_layers_gradients_once_where_its_passes_
     its own per shard, `sharding.tied_at_layer`): a norm's scale, of rank one, read by each pass apart, is
     reduced each pass either way, and an activation's cotangent is of rank three. A loop of residual reads
     gathers alike, its reads' parameters held replicated (`looping.summed_reads`): a product of them and a
-    pass's weights alone, which a reduced copy failed to type, each pass reducing its rank-one gradient."""
+    pass's weights alone, which a reduced copy failed to type, each pass reducing its rank-one gradient. No
+    step exchanges tokens all-to-all."""
     import optax
     from token_support import repeated_token_batch
 
@@ -865,12 +866,15 @@ def test_a_looped_fsdp_step_reduces_each_layers_gradients_once_where_its_passes_
         trainer.compile(state, shard_batch(trainer.device_mesh, next(repeated_token_batch(VOCAB, 8, 17))))
         assert trainer.executable is not None
         # The matrices reduced, and of the loop's, those reduce-scattered back to their shards and those
-        # all-reduced whole: none (`sharding.gathered_over`), the CPU's wide sums (`dew_float64_sum`) apart.
+        # all-reduced whole: none (`sharding.gathered_over`), the CPU's wide sums (`dew_float64_sum`) apart;
+        # and the all-to-alls, none, a read's parameters held whole before the tokens meet them.
+        moving = [instruction for instruction in hlo_instructions(trainer.executable).values()
+                  if not (instruction.groups and all(len(group) == 1 for group in instruction.groups))]
         reduced = [(instruction, sum(len(shape) == 2 for shape in instruction.shapes))
-                   for instruction in hlo_instructions(trainer.executable).values()
-                   if {"all-reduce", "reduce-scatter"} & {instruction.op, *instruction.fused}
-                   and not (instruction.groups and all(len(group) == 1 for group in instruction.groups))]
-        return sum(count for _, count in reduced), *(sum(
+                   for instruction in moving
+                   if {"all-reduce", "reduce-scatter"} & {instruction.op, *instruction.fused}]
+        exchanged = sum("all-to-all" in {instruction.op, *instruction.fused} for instruction in moving)
+        return exchanged, sum(count for _, count in reduced), *(sum(
             count for instruction, count in reduced if kind in {instruction.op, *instruction.fused}
             and any("looped" in (name := str(at.op_name)) and "dew_float64_sum" not in name
                     for at in instruction.traced))
@@ -878,9 +882,9 @@ def test_a_looped_fsdp_step_reduces_each_layers_gradients_once_where_its_passes_
 
     stated = {} if rule is None else {"step_norm": False, "rule": rule}
     loop = functools.partial(Loop, 3, layers=(1, 3), **stated)
-    (once, *_), (gathered, scattered, whole), (sharded, *_) = map(reductions,
-                                                                  (None, loop(gathered=True), loop()))
-    assert gathered <= once < sharded and scattered and not whole, (gathered, once, sharded, scattered, whole)
+    found = list(map(reductions, (None, loop(gathered=True), loop())))
+    (_, once, *_), (_, gathered, scattered, whole), (_, sharded, *_) = found
+    assert gathered <= once < sharded and scattered and not whole and not any(next(zip(*found))), found
 
 
 UNROLLED_SEEDS = 8
