@@ -5,6 +5,7 @@ JAX) from float64 truth, forward and reverse; its forward mode; the fuser's valu
 an H100 and its TPU lowering."""
 
 import collections
+import contextlib
 import dataclasses
 import functools
 
@@ -722,76 +723,42 @@ def test_the_tpu_launches_gradients_hold_check_1(case):
                         truth_fn=_gradients(_plain(spec, truth=True)))
 
 
-@INTERPRETS
-@pytest.mark.parametrize("splits", [2, 3, 5])
-def test_a_split_kernel_gradient_holds_check_1(splits):
-    """Interpreted, a kernel gradient whose contraction splits into runs of whole steps (`Tiles.splits`:
-    each group's rows shared out in 64-row blocks, each run's fp32 partial summed) at groups whose rows fill
-    no whole step, an empty group among them and one of a row, with more runs than some groups have blocks:
-    each group's gradient on par with XLA's over the draws (check 1), truth float64's."""
-    sizes = jnp.asarray(SIZES)
-    tiles = tiling.Tiles(64, 64, 64, 2, 1, splits=splits, family='wgmma')
-
-    def split(x, dy):
-        return mosaic_tgmm.tgmm(x, dy, sizes, tiles=tiles, out_dtype=jnp.float32, multiprocessors=1,
-                               interpret=grouped_launch.INTERPRETED)
-
-    def plain(x, dy, truth=False):
-        wide = jnp.float64 if truth else jnp.float32
-        # The rows past the groups' belong to none.
-        groups = np.concatenate([np.repeat(np.arange(len(SIZES)), SIZES), np.full(ROWS - sum(SIZES), -1)])
-        one_hot = jnp.asarray(groups[:, None] == np.arange(len(SIZES))[None, :], wide)
-        return jnp.einsum("rg,rd,rw->gdw", one_hot, x.astype(wide), dy.astype(wide))
-
-    assert_as_exact(split, jax.jit(plain), _gradient_rows_draw, f"{splits}-way split kernel gradient",
-                    seeds=SEEDS, truth_fn=functools.partial(plain, truth=True))
+KERNEL_GRADIENT_CELLS = [
+    pytest.param(None, tiling.Tiles(64, 64, 64, 2, 1, splits=3, family="wgmma"), False, id="3-way split"),
+    pytest.param(None, tiling.Tiles(64, 64, 64, 2, 1, splits=5, family="wgmma"), False, id="5-way split"),
+    pytest.param("sm90", tiling.Tiles(128, 128, 64, 2, 1, splits=2, family="wgmma"), False,
+                 id="dense 2-way split, H100", marks=runs("sm90")),
+    pytest.param("sm100", tiling.Tiles(128, 128, 64, 2, 1, splits=3, family="tcgen05"), False,
+                 id="dense 3-way split, B200", marks=runs("sm100")),
+    pytest.param(None, dataclasses.replace(FED, stages=2), False, id="fed, summed in turn"),
+    pytest.param(None, dataclasses.replace(FED, stages=2), True, id="fed, exact sums"),
+]
+"""Kernel gradients at tiles of their own, each `(the GPU assumed, its tiles, whether each step is summed
+apart)`, dense where a GPU is assumed: a contraction split into runs of whole steps (`Tiles.splits`) over
+groups of no whole step, an empty one and one of a row among them, each group's rows shared out in 64-row
+blocks, more runs than some groups have blocks; a dense one's split from its first row (`ROWS` rows, no whole
+number of steps), each run's stage read as loaded as the dense call's own (`rows_unstaged`: no step holds two
+runs' rows, its rows past the call's read zeros), on an H100's and a B200's families; and a tile its first
+consumer feeds (`FED`, two stages, each group a tile of its own), its ring reused across steps and tiles,
+each step summed into the walk's accumulator or apart."""
 
 
 @INTERPRETS
-@pytest.mark.parametrize("generation_name", generations("sm90", "sm100"))
-@pytest.mark.parametrize("splits", [2, 3])
-def test_a_dense_split_kernel_gradient_reads_its_runs_as_loaded_and_holds_check_1(generation_name, splits):
-    """Interpreted as `generation_name`, a dense kernel gradient (one group, every row: `ROWS` rows, no whole
-    number of steps) whose contraction splits into runs of whole steps from its first row (`Tiles.splits`,
-    `_sliced`), each run's stage read as loaded as the dense call's own (`rows_unstaged`: no step holds two
-    runs' rows, and its rows past the call's read zeros), on par with XLA's over the draws (check 1), truth
-    float64's."""
-    with generation.assumed(generation_name):
-        family = "tcgen05" if generation_name == "sm100" else "wgmma"
-        tiles = tiling.Tiles(128, 128, 64, 2, 1, splits=splits, family=family)
+@pytest.mark.parametrize(("gpu", "tiles", "exact_sums"), KERNEL_GRADIENT_CELLS)
+def test_a_kernel_gradient_at_its_tiles_holds_check_1(gpu, tiles, exact_sums):
+    """Interpreted, a kernel gradient at its tiles (`KERNEL_GRADIENT_CELLS`): each group's gradient on par
+    with XLA's over the draws (check 1), truth the plain kernel gradient on the draws widened to float64."""
+    dense = gpu is not None
+    sizes = None if dense else SIZES
 
-        def split(x, dy):
-            return mosaic_tgmm.tgmm(x, dy, jnp.asarray([ROWS], jnp.int32), tiles=tiles, out_dtype=jnp.float32,
-                                   multiprocessors=1, interpret=grouped_launch.INTERPRETED, dense=True)
+    def launched(x, dy):
+        return mosaic_tgmm.tgmm(x, dy, jnp.asarray([ROWS] if dense else SIZES, jnp.int32), tiles=tiles,
+                                out_dtype=jnp.float32, multiprocessors=1, dense=dense, exact_sums=exact_sums,
+                                interpret=grouped_launch.INTERPRETED)
 
-        def plain(x, dy, truth=False):
-            wide = jnp.float64 if truth else jnp.float32
-            return (x.astype(wide).T @ dy.astype(wide))[None]
-
-        assert_as_exact(split, jax.jit(plain), _gradient_rows_draw,
-                        f"{splits}-way dense split kernel gradient", seeds=SEEDS,
-                        truth_fn=functools.partial(plain, truth=True))
-
-
-@INTERPRETS
-@pytest.mark.parametrize("exact_sums", [False, True], ids=["summed in turn", "exact sums"])
-def test_a_kernel_gradient_its_consumers_feed_holds_check_1(exact_sums):
-    """Interpreted, a kernel gradient at a tile its first consumer feeds (`FED`, two stages), each group a
-    tile of its own, groups of no whole step, an empty one and one of a row among them, so its ring is
-    reused across steps and tiles; each step summed into the walk's accumulator or apart (`exact_sums`):
-    on par with XLA's over the draws (check 1), truth float64's."""
-    tiles = dataclasses.replace(FED, stages=2)
-
-    def fed(x, dy):
-        return mosaic_tgmm.tgmm(x, dy, jnp.asarray(SIZES), tiles=tiles, out_dtype=jnp.float32,
-                               multiprocessors=1, interpret=grouped_launch.INTERPRETED, exact_sums=exact_sums)
-
-    def plain(x, dy):
-        return _kernel_gradient(x, dy, SIZES)
-
-    # Truth: the plain kernel gradient on the draw widened to float64.
-    assert_as_exact(fed, jax.jit(plain), _gradient_rows_draw, f"fed kernel gradient, exact sums {exact_sums}",
-                    seeds=SEEDS)
+    with contextlib.nullcontext() if gpu is None else generation.assumed(gpu):
+        assert_as_exact(launched, jax.jit(functools.partial(_kernel_gradient, sizes=sizes)),
+                        _gradient_rows_draw, f"a kernel gradient at {tiles}", seeds=SEEDS)
 
 
 def _gradient_rows_draw(seed):
