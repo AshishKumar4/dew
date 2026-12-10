@@ -19,8 +19,8 @@ import operator
 import numpy as np
 import pytest
 import sympy
-from sympy.matrices.expressions import MatrixSymbol
 from egglog import declarations as decl
+from sympy.matrices.expressions import MatrixSymbol
 
 from dew.algebra import linear_scan
 
