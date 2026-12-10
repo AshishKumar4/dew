@@ -63,7 +63,6 @@ from typing import TYPE_CHECKING
 from dew._devices import (
     connect_at_creation as _connect_at_creation,
     dispatch_asynchronously as _dispatch_asynchronously,
-    graph_multi_gpu as _graph_multi_gpu,
     keep_roundings as _keep_roundings,
     unpartition_gpu_pool as _unpartition_gpu_pool,
 )
@@ -71,7 +70,6 @@ from dew._exports import lookup as _lookup
 
 _keep_roundings()
 _unpartition_gpu_pool()
-_graph_multi_gpu()
 _dispatch_asynchronously()
 _connect_at_creation()
 

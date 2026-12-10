@@ -151,13 +151,13 @@ from dew.objectives.lm.stacking import stacked_scores
 from dew.objectives.passes import PassReports, PassWeighting, PassWeights, exiting, weighed
 from dew.objectives.refinement import (
     RefinementLoss,
-    estimate,
     mass_weighted,
     owned_masses,
     owners,
+    query_at,
     query_flops,
-    query_rngs,
     refinement_terms,
+    times,
     token_documents,
     walks,
     with_term,
@@ -588,6 +588,15 @@ def _phase_filter(model: nn.Module, indexer: IndexerTraining | None,
 _DEFAULT_SAMPLING = Sampling()
 
 
+def _replayed(routes: tuple[jax.Array | Mapping[str, jax.Array], jax.Array | None], finals: int) -> dict:
+    """A rollout engine's expert choices `routes` (`TokenScorer.token_scores`') as the model replays them: the
+    last id is never forwarded, so its row drops with it, from each site's record where the record is keyed by
+    site (`dew.nn.inputs.LayerInputs.experts`), and from the covered ids' marks where given."""
+    routed, covered = routes
+    replay = {"routed_experts": jax.tree.map(lambda record: jnp.asarray(record)[:, :-finals], routed)}
+    return replay if covered is None else {**replay, "routed": jnp.asarray(covered, bool)[:, :-finals]}
+
+
 class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
     """Scores a causal decoder's tokens: the machinery the LM, preference and
     policy losses share, without a loss of its own. Each loss passes `token_scores` the run's progress
@@ -1015,15 +1024,17 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
                      routes: tuple[jax.Array | Mapping[str, jax.Array], jax.Array | None] | None = None,
                      predict: bool | None = None, z_loss: float | None = None, logits: bool = False,
                      progress: Progress = END, rows: jax.Array | None = None, exits: bool = False,
-                     loop_passes: jax.Array | None = None, amax: bool = False, refinement: bool = False):
+                     loop_passes: jax.Array | None = None, amax: bool = False, refinement: bool = False,
+                     refined_at: jax.Array | None = None):
         """Score per-token next-token cross entropy over a `[B, seq_len + 1]` batch.
 
         Returns `Scores`: the losses, the weight of each target, whether each prediction was right, the states
         behind them, and what `routing`, `depths`, `qk_stats`, `indexer`, `layers`, `amax` (the
         delayed-scaling NVFP4 projections' recorded largest magnitudes, `Step.amax`) and `refinement` (the
-        residual-read walk the forward ran, `REFINEMENT`) asked for. `layers` names the model's layers whose
-        output states to keep, `layers_N` in its tree, as a feature distillation reads them. `rows` weighs
-        each row (`Objective.row_weights`), a filled row's targets at nothing.
+        residual-read walk the forward ran, `REFINEMENT`, with the estimate its refined query sowed at each
+        token's time `refined_at`, `[B, seq_len]`, where given) asked for. `layers` names the model's layers
+        whose output states to keep, `layers_N` in its tree, as a feature distillation reads them. `rows`
+        weighs each row (`Objective.row_weights`), a filled row's targets at nothing.
 
         A packed batch carries its rows' `coordinates` (`dew.batch.coordinates`),
         their documents and per-document positions. The last token of a
@@ -1076,14 +1087,7 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
         packing = _inputs(prepared).kwargs()
         finals = _finals(prepared.token_fields)
         params = thaw(params)
-        replay = {}
-        if routes is not None:
-            # The last id is never forwarded, so its row drops with it, from each site's record where the
-            # record is keyed by site (`dew.nn.inputs.LayerInputs.experts`).
-            routed, covered = routes
-            replay["routed_experts"] = jax.tree.map(lambda record: jnp.asarray(record)[:, :-finals], routed)
-            if covered is not None:
-                replay["routed"] = jnp.asarray(covered, bool)[:, :-finals]
+        replay = {} if routes is None else _replayed(routes, finals)
         collections = [name for name, asked in ((ROUTER_COLLECTION, routing), (QK, qk_stats),
                        (INDEXER_COLLECTION, indexer), (INSPECTED, watched), (NVFP4_AMAX, amax),
                        (REFINEMENT, refinement)) if asked]
@@ -1097,7 +1101,8 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
             return self._stacked_scores(params, prepared, inputs, targets, roles, rows, adaptation,
                                         predict=predict, logits=logits, train=train, rngs=rngs)
         with self._watched(prepared, watched):
-            passes = {} if loop_passes is None else {"loop_passes": loop_passes}
+            given = (("loop_passes", loop_passes), ("loop_refining", refined_at))
+            passes = {name: value for name, value in given if value is not None}
             hidden, gathered = self._hidden_states(params, inputs, train, rngs, opened,
                                                    {**packing, **replay, **passes}, layers, progress,
                                                    exiting(self.model) if exits else None)
@@ -1856,6 +1861,7 @@ class LMObjective(TokenScorer):
         rows = (self.row_weights(batch, jnp.shape(prepared.tokens)[0]) if VALID_ROWS in batch else None)
         exits = self._reads_exits(self.model)
         refining = refine and self.refinement is not None
+        drawn, refined_at = self._query_times(prepared, batch, step) if refining else (None, None)
         scores = self.token_scores(
             params, prepared, train=train, rngs=model_rngs(step.key, training=train),
             progress=self.progress(step),
@@ -1865,7 +1871,7 @@ class LMObjective(TokenScorer):
             watched=step.watched is not None,
             z_loss=self.z_loss if summed and not exits else None, logits=logits,
             predict=predict, rows=rows, exits=exits, loop_passes=loop_passes_given(batch), amax=step.amax,
-            refinement=refining)
+            refinement=refining, refined_at=refined_at)
         losses, weights, log_z, correct, _, _, routing, depths, qk, kls, sums, _, _, _, passes, _, _ = scores
         width, length = at_least_fp32(losses.dtype), losses.shape[1]
 
@@ -1918,8 +1924,8 @@ class LMObjective(TokenScorer):
             prediction = Ratio(prediction.total + self.mtp_weight * mtp_total, mass)
         if refining:
             assert scores.refinement is not None
-            prediction, units, reported["refinement"] = self._refined(params, prepared, scores.refinement,
-                                                                      weights, batch, step, prediction, units)
+            prediction, units, reported["refinement"] = self._refined(prepared, scores.refinement, drawn,
+                                                                      weights, step, prediction, units)
         indexed = None
         if self.indexer is not None:
             # The KL per counted query, the paper's quantity, which the loss weighs by its own count: the
@@ -1952,32 +1958,37 @@ class LMObjective(TokenScorer):
         return _Scored(statistics, Aux(reported, qk_stats=qk, effects=effects, inspected=scores.inspected,
                                        amax=scores.amax), scores, units)
 
-    def _refined(self, params, prepared: ModelInputs, walked, weights: jax.Array, batch: Batch, step: Step,
+    def _query_times(self, prepared: ModelInputs, batch: Batch, step: Step) -> tuple[tuple, jax.Array]:
+        """The refinement query's times, drawn once a document (`dew.objectives.refinement.times`), with the
+        documents a batch's token rows hold (`token_documents`, a numbered pack's by its `DOCUMENTS_FIELD`)
+        and each token's segment; and the times the forward asks its query at, under the block's copy its
+        passes read, no second call reading the block again: a row's `[B]`, a packed token's `[B, S]` by its
+        segment (`query_at`)."""
+        inputs = self._rows(prepared)[0]
+        documents, segments = token_documents(batch.get(DOCUMENTS_FIELD),
+                                              field_coordinates(_inputs(prepared).token_fields, inputs.shape))
+        query_times = times(step, inputs.shape[0], documents)[0]
+        at = query_times if documents is None else query_at(query_times, inputs.shape[0], inputs.shape[1:],
+                                                             documents, segments)
+        return (query_times, documents, segments), at
+
+    def _refined(self, prepared: ModelInputs, walked, drawn: tuple | None, weights: jax.Array, step: Step,
                  prediction: Ratio, units: jax.Array) -> tuple[Ratio, jax.Array, Ratio]:
         """`prediction` with the refinement term joined (`dew.objectives.refinement`), its tokens' `units`
         with each document's term weighed at its targets' `weights`, and the term's own report: the
-        documents' target-weighted mean term. A numbered pack's documents are its rows' segments
-        (`DOCUMENTS_FIELD`), each weighed by its own targets; an unpacked row is one document. A packed
-        batch that names no documents is refused: its rows' documents would share a draw."""
+        documents' target-weighted mean term, of the estimate the forward's own refined query sowed
+        (`walked`) at the times `drawn` (the documents' times, the documents and each token's segment, as
+        `_query_times` draws them). A numbered pack's documents are its rows' segments (`DOCUMENTS_FIELD`),
+        each weighed by its own targets; an unpacked row is one document. A packed batch that names no
+        documents is refused: its rows' documents would share a draw."""
         term = self.refinement
         assert term is not None
-        inputs, _ = self._rows(prepared)
-        fields = _inputs(prepared).token_fields
-        packing = _inputs(prepared).kwargs()
-        laid = field_coordinates(fields, weights.shape)
-        documents, segments = token_documents(batch.get(DOCUMENTS_FIELD), laid)
-        # The variables and the run's progress the forward read them at (`token_scores`).
-        variables, progress = thaw(params), progressed(self.model, self.progress(step))
-
-        def query(_site, anchor, at, tau):
-            def asked(module, *point):
-                return module.refined(*point, train=True, **packing, **progress)
-            return estimate(self.model.apply(variables, anchor, at, tau, inputs, rngs=query_rngs(step.key),
-                                             method=asked), at)
-
+        assert drawn is not None, "a refining step's times are drawn before its forward (`_query_times`)"
+        query_times, documents, segments = drawn
         rows = weights.shape[0]
-        terms = refinement_terms(query, walks(walked), step, rows=rows, documents=documents,
-                                 segments=segments, real=real_slots(fields, weights.shape))
+        terms = refinement_terms(None, walks(walked), step, rows=rows, documents=documents, segments=segments,
+                                 real=real_slots(_inputs(prepared).token_fields, weights.shape),
+                                 query_times=query_times)
         owned = owners(rows, documents, weights if segments is None else segments)
         masses = owned_masses(weights, owned, terms.shape[0])
         # Each token's share of its document's term, at its own target's weight (`_Scored.units`).

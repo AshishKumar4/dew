@@ -431,8 +431,14 @@ def test_the_mesh_covers_every_process_in_the_pool(two_processes):
     MeshSpec.build takes jax.devices(), which inside a pool is every device of
     every process, so its axes have to multiply out to the global count and
     its devices have to come from every process. Nothing in a simulated
-    single-process run can tell the two apart.
+    single-process run can tell the two apart. Each process names the run by
+    process 0's clock (`run_timestamp`), and checks a grid laid across the pool
+    whole and one it holds alone with none entering (`solvers.common.holds`).
     """
+    refused = "sigma=0 target has no finite update: the grid ends at sigma 0"
+    first, second = two_processes
+    assert first["own_clock"] != second["own_clock"]
+    assert first["run_timestamp"] == second["run_timestamp"]
     for index, report in enumerate(two_processes):
         assert report["process_index"] == index
         assert report["process_count"] == 2
@@ -442,16 +448,7 @@ def test_the_mesh_covers_every_process_in_the_pool(two_processes):
                                         "tensor": 1, "sequence": 1, "stage": 1}
         assert report["mesh_devices"] == MESH_DEVICES
         assert report["mesh_process_indices"] == [0, 1]
-
-
-@pytest.mark.distributed
-def test_every_process_names_its_run_by_the_first_processs_clock(two_processes):
-    """A run's default name holds its start time, and that name is the checkpoint directory every
-    process writes into, so each process takes process 0's clock (`run_timestamp`): two processes
-    whose own clocks read eleven hours apart, as hosts in other zones read theirs, name one run."""
-    first, second = two_processes
-    assert first["own_clock"] != second["own_clock"]
-    assert first["run_timestamp"] == second["run_timestamp"]
+        assert report["grid_refusals"] == {"alone": refused if index == 0 else None, "laid": refused}
 
 
 @pytest.mark.distributed
@@ -478,16 +475,11 @@ def test_the_global_batch_is_the_union_of_the_process_slices(two_processes):
     for report in two_processes:
         assert report["batch_shape"] == [worker.BATCH, worker.RES, worker.RES, 3]
         assert report["addressable_shards"] == MESH_DEVICES // 2
+        # Its placement owns its buffer, no view of the reader's.
+        assert not report["aliases_reader"] and report["preserved_rows"] == report["local_rows"]
     assert not set(slices[0]) & set(slices[1]), "both processes hold the same rows"
     assert sorted(slices[0] + slices[1]) == list(range(worker.BATCH))
     assert slices[0] == list(range(worker.BATCH // 2)), "process 0 did not get its own rows"
-
-
-@pytest.mark.distributed
-def test_process_placement_owns_its_reader_buffer(two_processes):
-    for report in two_processes:
-        assert not report["aliases_reader"]
-        assert report["preserved_rows"] == report["local_rows"]
 
 
 # --------------------------------------------------------------------------

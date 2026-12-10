@@ -855,6 +855,38 @@ def test_sass_listing_skips_dataflow_with_identical_rules_and_memoizes_cubins():
         assert sass.sass_listing(elf) == fast and next(reversed(sass._LISTINGS)) == live_key
     finally:
         sass._LISTINGS.clear()
+    # Opcode pre-checks and once-per-instruction loop parsing preserve every SASS rule reader.
+    spilled_listing = "\n".join((
+        "/*0000*/ USETMAXREG.DEALLOC 0x28 ;",
+        "/*0010*/ STL [R2], R4 ;",
+        "/*0020*/ USETMAXREG.TRY_ALLOC 0xe8 ;",
+        "/*0030*/ LDL R6, [R2] ;",
+    ))
+    assert sass.spilled_roles(spilled_listing) == (sass.CONSUMERS, sass.PRODUCER)
+    assert sass.reconfigured(spilled_listing) == (40, 232)
+    assert sass.spilled_roles("/*0000*/ USETMAXREG.DEALLOC 0x28 ;\n/*0010*/ MOV R0, R1 ;") == ()
+    assert sass.uses_tmem("/*0000*/ LDTM.16dp256bit.x4 R4, [UR4] ;")
+    assert not sass.uses_tmem("// UTC comment without instruction\n/*0000*/ FFMA R0, R1, R2, R3 ;")
+    faulty_sass = "\n".join((
+        ".L_loop:",
+        "/*0000*/ R2UR UR4, R2 ;",
+        "/*0010*/ BRA.U.ANY `(.L_loop)` ;",
+        ".L_mma:",
+        "/*0020*/ HGMMA.64x64x16.F32.BF16 RZ, R4, desc[UR4] gsb0 ;",
+        "/*0030*/ MOV R5, R0 ;",
+        "/*0040*/ BRA `(.L_mma)` ;",
+    ))
+    findings = sass.sass_findings_of(faulty_sass)
+    assert len(findings) == 3, findings
+    retired_sass = "\n".join((
+        ".L_mma:",
+        "/*0000*/ HGMMA.64x64x16.F32.BF16 R8, R4, desc[UR4] gsb0 ;",
+        "/*0010*/ WARPGROUP.DEPBAR.LE SB0, 0x0 ;",
+        "/*0020*/ MOV R5, R0 ;",
+        "/*0030*/ BRA `(.L_mma)` ;",
+    ))
+    assert sass.sass_findings_of(retired_sass) == ()
+    assert sass.sass_findings_of(".L_loop:\n/*0000*/ FFMA R0, R1, R2, R3 ;\n/*0010*/ BRA `(.L_loop)` ;") == ()
 
 
 @COMPILES_ON_CPU

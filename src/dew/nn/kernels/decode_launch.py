@@ -1,9 +1,8 @@
-"""The decode kernels' launches (`DecodeAttention` over a contiguous cache, `PagedDecodeAttention` over a
-paged one): their Pallas bodies, the slices a launch cuts a row's keys into (`Split`, derived from the GPU's
-multiprocessors and what each holds) and the tuner's ops, which `dew.nn.kernels.decode_attention`'s entries
-launch (`attend`, `attend_paged`). The front door's requirements and constants are read as a model loads
-(the decode selector's, `dew.nn.attention_kernels.DECODE`); these load where a decode step launches, so a
-model that never decodes on a GPU loads no launch machinery."""
+"""The paged decode kernel's launch (`PagedDecodeAttention`): its Pallas body, the slices a launch cuts
+a row's keys into (`Split`, derived from the GPU's multiprocessors and what each holds) and the tuner's op,
+which `dew.nn.kernels.decode_attention.attend_paged` launches. The front door's requirements and constants
+are read as a model loads (`dew.nn.kv_cache.PAGED`); this loads where a decode step launches, so a model
+that never decodes on a GPU loads no launch machinery."""
 
 import dataclasses
 import functools
@@ -27,13 +26,12 @@ if TYPE_CHECKING:
     from .templates import attention_algebra as algebra
 
 
-def _spec(scale: float, power: float, softcap: float | None, natural: bool | None, dtype, sinks: bool,
-          stored) -> "algebra.Forward":
+def _spec(scale: float, power: float, softcap: float | None, dtype, sinks: bool, stored) -> "algebra.Forward":
     """The algebra's facts for a decode launch: each query block's keys its row's span (`spans`), no
-    documents, the cap as its score hook, the logits `natural` or not (`algebra.Forward.base2`; None:
-    natural for fp32 operands, whose edge logit's base-2 conversion rounded before exp2 can shift large-value
-    outputs), and in either form whether a row's sums of `dtype` values are scaled in the walk
-    (`algebra.headroom`, `algebra.SCALED_WALK`) and keep their additions' rounding (`algebra.compensates`),
+    documents, the cap as its score hook, the logits natural for fp32 operands (`algebra.Forward.base2`),
+    whose edge logit's base-2 conversion rounded before exp2 can shift large-value outputs, and in either
+    form whether a row's sums of `dtype` values are scaled in the walk (`algebra.headroom`,
+    `algebra.SCALED_WALK`) and keep their additions' rounding (`algebra.compensates`),
     folded logits a difference of raw products scaled after it is taken (`algebra.Forward.subtracted`: no
     fold divergence past its reach on a memory-bound walk). A decode block's rows are a key head's query
     heads and positions (`grouped_query`), so the hook takes no query positions. Its output stored in
@@ -42,7 +40,7 @@ def _spec(scale: float, power: float, softcap: float | None, natural: bool | Non
 
     return algebra.Forward("spans", 0, ids=False, scale=scale,
                            score_mod=None if softcap is None else Capped(softcap),
-                           natural=jnp.dtype(dtype) == jnp.float32 if natural is None else natural,
+                           natural=jnp.dtype(dtype) == jnp.float32,
                            headroom=algebra.headroom(dtype), initial=sinks,
                            compensated=algebra.compensates(dtype), prescale=power, subtracted=True,
                            largest=dtype, narrowed=algebra.narrowed_of(stored))
@@ -154,78 +152,6 @@ def _whole(rows: int, keys: int) -> jax.Array:
 
 
 @dataclasses.dataclass(frozen=True)
-class DecodeAttention(tuning.KernelOp):
-    """`attend`'s launch over a contiguous cache: programs a row, a head and a slice."""
-
-    config_cls: ClassVar[type[Split]] = Split
-
-    ROWS: ClassVar[tuple[str, ...]] = ('query', 'key', 'value', 'spans')
-
-    def operands(self, specs: list[jax.ShapeDtypeStruct], seed: int) -> list[jax.Array]:
-        """Normal floats, each row's span its whole capacity."""
-        arrays = super().operands(specs, seed)
-        return [*arrays[:3], _whole(specs[3].shape[0], specs[1].shape[1]), *arrays[4:]]
-
-    def _fwd(self, query: jax.Array, key: jax.Array, value: jax.Array, spans: jax.Array,
-             sinks: jax.Array | None = None, *, interpret: bool, softcap: float | None = None,
-             natural: bool | None = None, config: Split, return_residuals: bool = False):
-        from jax.experimental.pallas import triton as plgpu
-
-        batch, _, heads, width = query.shape
-        splits = config.splits
-        # The query taken by its scale's power of two before its products, as the template takes it.
-        query, scale, power = prescaled(query, 1 / math.sqrt(width))
-        keyed = pl.BlockSpec((None, key.shape[1], None, width), lambda row, head, split: (row, 0, head, 0))
-        queried = pl.BlockSpec((None, QUERIES, None, width), lambda row, head, split: (row, 0, head, 0))
-        sunk = [] if sinks is None else [pl.BlockSpec((None, QUERIES), lambda row, head, split: (head, 0))]
-        summed = pl.BlockSpec((None, None, QUERIES, None, width),
-                              lambda row, head, split: (row, split, 0, head, 0))
-        reduced = pl.BlockSpec((None, None, QUERIES, None), lambda row, head, split: (row, split, 0, head))
-        spec = _spec(scale, power, softcap, natural, value.dtype, sinks is not None, query.dtype)
-        out_shape, out_specs = _outputs(query.shape, query.dtype, splits, 1, queried, summed, reduced,
-                                        scaled=spec.headroom)
-
-        def body(spans_ref, query_ref, key_ref, value_ref, *refs):
-            block = step_keys(value_ref.dtype, key_ref.shape[-1], key_ref.shape[0])
-
-            def read(step):
-                keys = pl.ds(step * block, block)
-                return key_ref[keys, :], value_ref[keys, :]
-
-            _run_slice(spans_ref, query_ref, read, block, refs, spec=spec, splits=splits,
-                       interpret=interpret, sinks=sinks is not None)
-
-        out = launches.pallas_call(
-            body,
-            grid=(batch, heads, splits),
-            in_specs=[pl.BlockSpec((None, 2), lambda row, head, split: (row, 0)), queried, keyed, keyed,
-                      *sunk],
-            out_specs=out_specs,
-            out_shape=out_shape,
-            compiler_params=plgpu.CompilerParams(num_warps=WARPS, num_stages=2),
-            interpret=interpret,
-            name="decode_attention",
-        )(spans, query, key, value, *([] if sinks is None else [sinks]))
-        return (out if splits == 1 else _combined(spec, *out, axis=1).astype(query.dtype)), None
-
-    def _get_heuristics_config(self, ba) -> Split:
-        return _heuristic(*self._launch(ba))
-
-    def variants(self, ba) -> tuple[Split, ...]:
-        return _variants(*self._launch(ba))
-
-    @staticmethod
-    def _launch(ba) -> tuple[int, int, int, GpuTarget]:
-        """Its programs a slice at its rows' next power of two, a row's steps of the loop, a step's
-        key-tile bytes, and the GPU target."""
-        query, key, value = ba.arguments['query'], ba.arguments['key'], ba.arguments['value']
-        step = step_keys(value.dtype, key.shape[-1], key.shape[1])
-        step_bytes = step * key.shape[-1] * jnp.dtype(value.dtype).itemsize
-        return (pl.next_power_of_2(query.shape[0]) * query.shape[2], pl.cdiv(key.shape[1], step),
-                step_bytes, gpu_target())
-
-
-@dataclasses.dataclass(frozen=True)
 class PagedDecodeAttention(tuning.KernelOp):
     """`attend_paged`'s launch: programs a row, a key head and a slice."""
 
@@ -243,7 +169,7 @@ class PagedDecodeAttention(tuning.KernelOp):
 
     def _fwd(self, query: jax.Array, key_pages: jax.Array, value_pages: jax.Array, table: jax.Array,
              spans: jax.Array, sinks: jax.Array | None = None, *, interpret: bool,
-             softcap: float | None = None, natural: bool | None = None, config: Split,
+             softcap: float | None = None, config: Split,
              return_residuals: bool = False):
         from jax.experimental.pallas import triton as plgpu
 
@@ -258,7 +184,7 @@ class PagedDecodeAttention(tuning.KernelOp):
         reduced = pl.BlockSpec((None, None, None, QUERIES), lambda row, head, split: (row, head, split, 0))
         sunk = [] if sinks is None else [pl.BlockSpec((None, QUERIES), lambda row, head, split: (head, 0))]
 
-        spec = _spec(scale, power, softcap, natural, value_pages.dtype, sinks is not None, query.dtype)
+        spec = _spec(scale, power, softcap, value_pages.dtype, sinks is not None, query.dtype)
         out_shape, out_specs = _outputs(query.shape, query.dtype, splits, 2, queried, summed, reduced,
                                         scaled=spec.headroom)
 
@@ -304,5 +230,4 @@ class PagedDecodeAttention(tuning.KernelOp):
         return pl.next_power_of_2(query.shape[0]) * query.shape[1], steps, step_bytes, gpu_target()
 
 
-DECODE = DecodeAttention()
 PAGED_DECODE = PagedDecodeAttention()

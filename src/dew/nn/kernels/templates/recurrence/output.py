@@ -438,14 +438,15 @@ def _paired_output(call: Call, slots, loaded: tuple, staged: Sequence, beta_ref,
                     functools.partial(tile, "queries", call.given, r),
                     functools.partial(tile, "keys", call.given, b), columns, gate, low, held.dtype,
                     Issuer(call), laid=columns_of(b), column_scale=gated,
-                    apart=call.apart, behind=(r - b) * pair), staged[triangle(r, b)])
+                    apart=call.apart, behind=(r - b) * pair, plain=call.plain_decays), staged[triangle(r, b)])
 
     issue = Issuer(call)
     for r in range(blocks):
         gate, low = rows_of(r)
         local = [(Parts(staged[triangle(r, b)], held.dtype), tile("values", held, b)) for b in range(r + 1)]
         out = algebra.chunk_output(functools.partial(tile, "queries", call.given, r), entered, columns, gate,
-                                   low, local, scale, issue, issue.summed, memory_scale=memory_scale)
+                                   low, local, scale, issue, issue.summed, memory_scale=memory_scale,
+                                   plain=call.plain_decays)
         if skip is not None:
             out = out + skip * tile("values", held, r).value().astype(jnp.float32)
         store(pl.ds(first + r * pair, pair), out)

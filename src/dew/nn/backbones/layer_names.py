@@ -262,16 +262,13 @@ def scanned_store(model, variables: Variables, *, stack: RowStack = stacked_rows
     default, through the host where the caller gives them up (`dew.nn.projections.packed_owned`)."""
     if not isinstance(model, StagedStacks) or stacked_by_stage(variables):
         return variables
-    sites = tuple(site for site in model.stage_sites(variables, 1) if not _banked(site, variables))
+    # The sites no collection of `variables` holds a run of under the run's name below their namespace
+    # (`layers_3_7`, `dew.inference.banks`), outside `stages`.
+    sites = tuple(site for site in model.stage_sites(variables, 1)
+                  if not any(isinstance(node := _below(tree, site.namespace), Mapping)
+                             and any(len(group_layers(name) or ()) > 1 for name in node)
+                             for tree in _below(variables, site.root).values()))
     return staged_runs(sites, variables, stack=stack) if sites else variables
-
-
-def _banked(site, variables: Variables) -> bool:
-    """Whether a collection of `variables` holds a run of `site`'s stack under the run's name below its
-    namespace (`layers_3_7`, `dew.inference.banks`), outside `stages`."""
-    return any(isinstance(node := _below(tree, site.namespace), Mapping)
-               and any(len(group_layers(name) or ()) > 1 for name in node)
-               for tree in _below(variables, site.root).values())
 
 
 def staged_runs(sites: Sequence, variables: Variables, *, stack: RowStack = stacked_rows) -> Variables:

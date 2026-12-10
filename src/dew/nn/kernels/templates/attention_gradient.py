@@ -325,6 +325,18 @@ def split_delta(others: jax.Array, own: jax.Array, others_total: jax.Array, tota
     return anchor * factor, delta * factor, chosen
 
 
+def output_delta(out: jax.Array, dout: jax.Array, shift: jax.Array, *,
+                 rows: Callable[[jax.Array, jax.Array], jax.Array] = summed_rows) -> jax.Array:
+    """Each query's `D = rowsum(dO ⊙ O)` `[B, H, Q]` directly from `[B, Q, H, Dv]` output and cotangent,
+    taking `out` beneath its head's `shift` `[B, H]` inside one fused reduction without materializing a
+    transposed fp32 `output_split` buffer (`split_delta`)."""
+    o = out.astype(jnp.float32)
+    d = dout.astype(jnp.float32)
+    head_shift = shift[:, None, :, None]
+    o = jnp.where(head_shift == 0, o, power2(o, -head_shift))
+    return jnp.swapaxes(rows(read(o, d), d), 1, 2)
+
+
 def split_mass(own: jax.Array, others_total: jax.Array, total: jax.Array, shift: jax.Array) -> jax.Array:
     """The keys' share of a query's weights from a training forward's split sums (`split_delta`'s), the
     initial state's the rest: 0 exactly where no key weighs anything (`dq_finish`'s mass, for a backward

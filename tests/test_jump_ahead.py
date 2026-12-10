@@ -48,18 +48,11 @@ def decoder(limit: int, remat: str | None = None, tiled: bool = False, looped: b
     return trainer
 
 
-def searched(trainer: Trainer) -> dict:
-    """The plan `trainer`'s step compiled ahead settles (`compile_ahead`)."""
-    from dew.training.ahead import compile_ahead
-
-    return record(compile_ahead(trainer, TEXT).plan, "plan")
-
-
 @functools.cache
 def need(remat: str | None, tiled: bool = False, looped: bool = False) -> int:
     """What the step needs at `remat`, its head tiled where `tiled`, its layers looped where `looped`: a
     room past all less the headroom its first compile left there."""
-    return ROOMY - searched(decoder(ROOMY, remat, tiled, looped))["probes"][0]["headroom"]
+    return ROOMY - planned(decoder(ROOMY, remat, tiled, looped), TEXT)["probes"][0]["headroom"]
 
 
 @pytest.mark.parametrize(("remat", "tiled"), [("minimal", True)], ids=["remat-and-tile"])
@@ -78,7 +71,7 @@ def test_a_tight_start_compiles_second_a_place_that_fits(tmp_path, monkeypatch, 
     assert need(None) > room
     if tiled:
         assert need(remat) > room and need(None, tiled=True) > room, (need(remat), need(None, tiled=True))
-    plan = searched(decoder(room))
+    plan = planned(decoder(room), TEXT)
     probes = plan["probes"]
     assert [probe["fits"] for probe in probes] == [False, True], (probes, plan.get("jump"))
     # The jump's place is the ladder's own: a keep spent from its forecast quote can cost a place its fit
@@ -123,9 +116,8 @@ def reducing(trainer: Trainer, batch: dict) -> tuple[dict, int]:
     reduce-scatters, fused or not) the executable it admits holds: a looped block read gathered reduces its
     gradient once a layer, not once a pass."""
     from dew.telemetry.instrumentation import hlo_instructions
-    from dew.training.ahead import compile_ahead
 
-    plan = record(compile_ahead(trainer, batch).plan, "plan")
+    plan = planned(trainer, batch)
     assert trainer.executable is not None
     return plan, sum(1 for instruction in hlo_instructions(trainer.executable).values()
                      if {"all-reduce", "reduce-scatter"} & {instruction.op, *instruction.fused})
@@ -148,13 +140,6 @@ def test_a_roomy_looped_start_reads_its_block_gathered_within_two_compiles(tmp_p
     assert read(plan) == [(True, False), (True, True)] and plan.get("loop_gathered") is True, plan
 
 
-def block_bytes(trainer: Trainer) -> int:
-    """The bytes of `looped_decoder`'s looped block's parameters (its layers 1 and 2), as initialized."""
-    shapes = jax.eval_shape(trainer.objective.model.init, jax.random.key(0), np.ones((1, SEQ), np.int32))
-    return sum(leaf.size * leaf.dtype.itemsize for name in ("layers_1", "layers_2")
-               for leaf in jax.tree.leaves(shapes["params"][name]))
-
-
 def test_a_plan_reading_its_block_gathered_runs_the_program_a_run_stating_it_runs(tmp_path, monkeypatch):
     """The program a roomy looped start's plan admits, its block read gathered by its search, reduces as a
     run that states its loop gathered reduces, fewer times than the snug start's sharded one, which reduces
@@ -169,7 +154,10 @@ def test_a_plan_reading_its_block_gathered_runs_the_program_a_run_stating_it_run
     trainer, batch = looped_decoder(ROOMY)
     roomy, chosen = reducing(trainer, batch)
     sharded, _ = roomy["probes"]
-    room = ROOMY - sharded["headroom"] + block_bytes(trainer) // 8
+    shapes = jax.eval_shape(trainer.objective.model.init, jax.random.key(0), np.ones((1, SEQ), np.int32))
+    block = sum(leaf.size * leaf.dtype.itemsize for name in ("layers_1", "layers_2")
+                for leaf in jax.tree.leaves(shapes["params"][name]))
+    room = ROOMY - sharded["headroom"] + block // 8
     snug, kept = reducing(*looped_decoder(room))
     _, stated = reducing(*looped_decoder(ROOMY, gathered=True))
     assert read(roomy)[-1] == (True, True) and read(snug) == [(True, False)], (roomy, snug)
@@ -181,13 +169,24 @@ def test_a_tight_looped_start_compiles_its_jump_sharded_where_the_place_holds_no
         tmp_path, monkeypatch):
     """A looped decoder whose block's weights outweigh its step's activations, on H100s holding what its
     step needs recomputing as `minimal` states: its start misses, and its second compile is the place its
-    schedule reads as fitting, read sharded, as before row 15418, what that place clears the start's
-    shortfall by holding no gathered copy of the block; it fits, the jump its plan."""
+    schedule reads as fitting, read sharded, as before row 15418; it fits, the jump its plan. 180 MiB less,
+    the climb's rung asks and takes its block gathered: the copy and partial sum priced where they live in its
+    schedule (`memory.gathered_rise`), not whole on its peak (row 16021: a 9B run never gathered)."""
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path))
     minimal = planned(*looped_decoder(ROOMY, REMAT_POLICIES["minimal"], heavy=True))
     room = ROOMY - minimal["probes"][0]["headroom"]
     plan = planned(*looped_decoder(room, heavy=True))
-    assert read(plan) == [(False, False), (True, False)] and plan["jump"]["jumped"], plan
+    assert read(plan)[:2] == [(False, False), (True, False)] and plan["jump"]["jumped"], plan
+    climbed = planned(*looped_decoder(room - 180 * 2 ** 20, heavy=True))
+    assert read(climbed)[-1] == (True, True) and climbed.get("loop_gathered") is True, read(climbed)
+    # A head's 1000 peak, a loop of 300 a phase: 500 + 200 fit under it, 900 moves it in by 400; none: whole.
+    from dew.training.memory import Held, LiveProfile, gathered_rise
+    phases = ((1000, "jvp(f)/head", 0), (300, "jvp(f)/layers_1", 3), (300, "transpose(jvp(f))/layers_1", 6))
+    profile = LiveProfile(tuple(Held(size, f"jit(f)/{scope}", (), scaled=False, residual=False, trace=0,
+                                     start=start, end=start + 2, buffer=index, storage=index)
+                                for index, (size, scope, start) in enumerate(phases)))
+    assert [gathered_rise(profile, span, copied, 200) for span, copied in (((1, 2), 500), ((1, 2), 900),
+                                                                           ((5, 6), 900))] == [0, 400, 1100]
 
 
 def test_a_looped_adapters_gathered_copy_prices_the_frozen_base_its_passes_gather(tmp_path, monkeypatch):

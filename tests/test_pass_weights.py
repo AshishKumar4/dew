@@ -278,8 +278,8 @@ def test_a_phased_runs_later_phase_is_compiled_off_its_loop(monkeypatch, tmp_pat
     """A run whose loop runs 1 pass in its first phase and 3 in its second plans its second phase's step on
     a thread of its own once its first step is dispatched (`dew.training.ahead.LaterPlans`): the plan at the
     phase's boundary, made there against the devices, takes the executable that thread compiled, compiling
-    none of its own (`Probe.ahead`), where a 4B decision run's GPUs idled 336 s while its second phase
-    compiled at its boundary (M-MC-3q). The thread traces under the states the loop traces under, which
+    none of its own (`Probe.ahead`), where a decision run's GPUs idled while its second phase compiled at
+    its boundary. The thread traces under the states the loop traces under, which
     JAX holds per thread (`dew._cache.carried`): a run with x64 on, its numerics and a kernel choice of its
     own.
     It lands where the run stopped at the end of its first phase and resumed lands, bit for bit, that run's

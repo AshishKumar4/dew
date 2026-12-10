@@ -695,8 +695,7 @@ def _fast_merged_chunked(units: windows.Units, load: Callable[[int | jax.Array],
         sum_hi, sum_lo = (jnp.squeeze(part, axis=0) for part in windows._halved_compensated(terms, (0,)))
         return (jnp.sum(weights, axis=0), sum_hi, sum_lo, jnp.sum(jnp.abs(terms), axis=0),
                 jnp.min(jnp.where(holds_laid, out_safe, pos_inf), axis=0),
-                jnp.max(jnp.where(holds_laid, out_safe, neg_inf), axis=0),
-                jnp.max(jnp.where(holds_laid, abs_out, zero), axis=0), exp_bad, out_bad, under)
+                jnp.max(jnp.where(holds_laid, out_safe, neg_inf), axis=0), exp_bad, out_bad, under)
 
     if chunks == 1:
         out0, m0, t0, v0 = load(0)
@@ -724,16 +723,18 @@ def _fast_merged_chunked(units: windows.Units, load: Callable[[int | jax.Array],
             return val_chunk(out_i, m_i, t_i, v_i, top)
 
         def val_step(c, carry):
-            w_c, sum_c, err_c, abs_c, lo_c, hi_c, omax_c, ebad_c, obad_c, u_c = carry
-            w_i, sum_i, err_i, abs_i, lo_i, hi_i, omax_i, ebad_i, obad_i, u_i = val_at(c)
+            w_c, sum_c, err_c, abs_c, lo_c, hi_c, ebad_c, obad_c, u_c = carry
+            w_i, sum_i, err_i, abs_i, lo_i, hi_i, ebad_i, obad_i, u_i = val_at(c)
             hi_s, lo_s = scaled.compensated_pair(sum_c, err_c, sum_i, err_i)
             return (w_c + w_i, hi_s, lo_s, abs_c + abs_i, jnp.minimum(lo_c, lo_i),
-                    jnp.maximum(hi_c, hi_i), jnp.maximum(omax_c, omax_i), ebad_c | ebad_i,
-                    obad_c | obad_i, u_c | u_i)
+                    jnp.maximum(hi_c, hi_i), ebad_c | ebad_i, obad_c | obad_i, u_c | u_i)
 
         merged = chunk_loop(val_step, val_at(0))
 
-    total_w, sum_hi, sum_lo, abs_sum, least, most, o_max, exp_bad_1d, out_bad_1d, under_1d = merged
+    total_w, sum_hi, sum_lo, abs_sum, least, most, exp_bad_1d, out_bad_1d, under_1d = merged
+    # A row's largest held output magnitude from its extremes, no reduction of its own (a row holding none
+    # reads no `under`).
+    o_max = jnp.maximum(jnp.abs(least), jnp.abs(most))
     weighted_sum = sum_hi + sum_lo
     m_out = jnp.squeeze(top, axis=0)
     stat_bad = slot_bad_1d | exp_bad_1d | (~((total_w >= lo) & (total_w <= w_hi) & finite(m_out)))

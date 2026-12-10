@@ -225,8 +225,8 @@ def layer(geometry) -> GatedDeltaNet:
 
 
 DECODE_SEEDS = 8
-"""The reference layer's cached decode's declared check-1 seeds against its parallel forward at each
-step's width, sized by `seeds_for` on armada."""
+"""The layer's cached decode's declared check-1 seeds against its parallel forward at each step's width,
+an fp32 layer's and a bf16 one's alike, sized by `seeds_for` on armada."""
 DECODED = 32
 """A decode check's drawn positions: a prefill of 5 and 27 steps past it, which the conv tail and the
 recurrent memory cross, the parallel forwards from 25 positions on past a chunk (24 tokens at these
@@ -245,27 +245,25 @@ def decoded_draw(recorded: np.ndarray, positions: int = DECODED):
     return draw
 
 
-def test_the_layer_decodes_as_it_prefills(reference, geometry):
+@pytest.mark.parametrize("householders", [1, 2])
+def test_the_layer_decodes_as_it_prefills(reference, geometry, householders):
     """A prefill against the cache and single-token steps after it, on the reference's own weights over
     drawn inputs of the recording's width and scale (`DECODED` positions), on par with the parallel
     forward at each step's width (`as_stepped`) from the float64 layer's forward (check 1, ledger
-    2739): the conv tail and the recurrent memory both have to cross the step boundary."""
-    module = layer(geometry)
-    variables = layer_params(reference)
+    2739): the conv tail and the recurrent memory both have to cross the step boundary; as fla's gated
+    DeltaProduct too (`householders`, drawn weights, 12 positions), each token's updates on both paths."""
+    module = layer(geometry).clone(householders=householders)
     recorded = reference["layer.hidden"]
+    variables = (layer_params(reference) if householders == 1
+                 else nn.unbox(module.init(jax.random.key(9714), jnp.asarray(recorded[:, :1]))))
 
-    draw = decoded_draw(recorded)
+    draw = decoded_draw(recorded, DECODED if householders == 1 else 12)
 
     wide = float64_twin(module)
     assert_as_exact(lambda hidden: decode_through(module, variables, hidden, prefill=5)[0],
                     lambda hidden: as_stepped(lambda held: module.apply(variables, held), hidden, 5),
                     draw, "gated delta net decode", seeds=DECODE_SEEDS,
                     truth_fn=lambda hidden: wide.apply(widened(variables), hidden))
-
-
-BF16_DECODE_SEEDS = 8
-"""The bf16 layer's cached decode's declared check-1 seeds against its bf16 parallel forward at each
-step's width, sized by `seeds_for` on armada."""
 
 
 def test_a_bf16_layer_decodes_its_state_in_bf16_on_par_with_its_prefill(reference, geometry):
@@ -304,7 +302,7 @@ def test_a_bf16_layer_decodes_its_state_in_bf16_on_par_with_its_prefill(referenc
     assert_as_exact(at_default(lambda hidden: decode_through(narrow, variables, hidden, prefill=5)[0]),
                     at_default(lambda hidden: as_stepped(lambda held: narrow.apply(variables, held), hidden,
                                                          5)),
-                    draw, "bf16 gated delta net decode", seeds=BF16_DECODE_SEEDS,
+                    draw, "bf16 gated delta net decode", seeds=DECODE_SEEDS,
                     truth_fn=lambda hidden: wide.apply(widened(variables), hidden))
 
 

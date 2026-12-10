@@ -9,16 +9,10 @@ parameter, and over drawn seeds each walk's recording for check 1. Each
 resizes its image and its position table, as the published checkpoints do;
 DINOv2's shrinks both, SigLIP's and MAE's enlarge the image.
 
-It also records what the published checkpoints compute in float64 on
-inputs numpy builds (`tests/fixtures/rae_published.npz`), which the
-`network` test holds the port to after downloading the weights.
-
 Arrays are recorded `[B, C, H, W]` with pixels in [0, 1]; the tests move
 channels last and hand the autoencoder pixels in [-1, 1]. The tiny walks are
 held to the source's by check 1 over drawn operands and probes, recorded with
-their float64 truth (`rae_seeds.npz`, the tool's `seeds`); the published
-checkpoints' one draw, to twice the source's own float32 distance from its
-float64 result (`scaled_gap`).
+their float64 truth (`rae_seeds.npz`, the tool's `seeds`).
 """
 
 from pathlib import Path

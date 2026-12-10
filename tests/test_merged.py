@@ -293,13 +293,13 @@ def test_a_padded_merge_compiles_as_one_launch(name):
 @pytest.mark.parametrize("where", [*sorted(merged.MOSAIC_SLOWER), "sm90-mosaic"])
 def test_a_padded_merge_lowers_on_triton_where_mosaic_measured_slower(where):
     """Rows 9795, 12398, 12480: the generations where Mosaic GPU's merge measured slower
-    (`merged.MOSAIC_SLOWER`, an A100's and a GH200's) merge on Pallas Triton's launch, as their compiled
-    executables carry it: a plain merge, a finished one with a resumed state (`Initial`), each unhooked with
-    a held config's pin moving none, and a hooked one (a sigmoid output hook). Mosaic serves there a merge
-    named Mosaic, hooked or not (`generation.chosen(merge=...)`), as its executable carries its kernel;
-    Pallas Triton lowers no Mosaic GPU primitive rule's `platform_index`. A merge named Mosaic as it traces
-    lowers on it past the block that names it. Each generation's Triton compiles, and the Hopper's hooked
-    and named Mosaic ones run as separate cases (`where`)."""
+    (`merged.MOSAIC_SLOWER`, an A100's, a GH200's and an RTX PRO 6000's) merge on Pallas Triton's launch,
+    as their compiled executables carry it: a plain merge, a finished one with a resumed state (`Initial`),
+    each unhooked with a held config's pin moving none, and a hooked one (a sigmoid output hook). Mosaic
+    serves there a merge named Mosaic, hooked or not (`generation.chosen(merge=...)`), as its executable
+    carries its kernel; Pallas Triton lowers no Mosaic GPU primitive rule's `platform_index`. A merge named
+    Mosaic as it traces lowers on it past the block that names it. Each generation's Triton compiles, and
+    the Hopper's hooked and named Mosaic ones run as separate cases (`where`)."""
     from fla_gdn_support import KernelCase
     from jax._src.pallas.mosaic_gpu import core as plgpu_core, lowering as mosaic_lowering
     from jax.extend import core as jcore
@@ -965,8 +965,8 @@ def test_fast_merged_chunked_matches_law_on_ordinary_and_extreme_states():
             lambda c: (out_c[c], jnp.where(t_c[c] >= 0, t_c[c], 0.0), m_c[c], v_c[c]), chunks, units, 0)
         return got, algebra.Partial(ref[0], ref[2], ref[1]), stats_calls
 
-    def plain(out, m, t):
-        holds = t > 0
+    def plain(out, m, t, valid=None):
+        holds = (t > 0) if valid is None else (t > 0) & valid
         top = jnp.max(jnp.where(holds, m, -jnp.inf), axis=0, keepdims=True)
         weights = jnp.where(holds, t * jnp.exp((m - top) * units.scale), 0.0)
         total = jnp.sum(weights, axis=0)
@@ -975,8 +975,9 @@ def test_fast_merged_chunked_matches_law_on_ordinary_and_extreme_states():
         total_laid = total if weighted.ndim == total.ndim else total[:, None]
         return weighted / total_laid, total
 
-    # Ordinary single-chunk (Triton 3D layout `[S, R, C]`) and multi-chunk (Mosaic 2D layout `[S, C]`).
-    for slices, chunks, layout_3d in ((8, 1, True), (16, 2, False)):
+    # Ordinary single-chunk (Triton 3D layout `[S, R, C]`) and multi-chunk (Mosaic 2D layout `[S, C]`), the
+    # last a partial chunk: 11 valid slices over two chunks of 8.
+    for slices, chunks, layout_3d, held in ((8, 1, True, 8), (16, 2, False, 16), (16, 2, False, 11)):
         chunk = slices // chunks
 
         def draw(seed, *, slices=slices, layout_3d=layout_3d):
@@ -990,16 +991,19 @@ def test_fast_merged_chunked_matches_law_on_ordinary_and_extreme_states():
             t = t_row if layout_3d else np.broadcast_to(t_row, (slices, 16)).copy()
             return out, m, t
 
+        def valid(m, *, held=held):
+            rows = (jnp.arange(m.shape[0]) < held).reshape(-1, *(1,) * (m.ndim - 1))
+            return jnp.broadcast_to(rows, m.shape)
+
         def ours(out, m, t, *, chunks=chunks, chunk=chunk):
-            out_c, m_c, t_c = (x.reshape(chunks, chunk, *x.shape[1:]) for x in (out, m, t))
-            v_c = jnp.ones(m_c.shape, bool)
+            out_c, m_c, t_c, v_c = (x.reshape(chunks, chunk, *x.shape[1:]) for x in (out, m, t, valid(m)))
             got = algebra.finished_merged_chunked(
                 units, lambda c: (out_c[c], m_c[c], t_c[c], v_c[c]), chunks,
                 load_stats=lambda c: (m_c[c], t_c[c], v_c[c]))
             return got.acc, got.total
 
-        assert_as_exact(jax.jit(ours), as_given(plain), draw,
-                        f"fast merged chunked ({chunks} chunks)", seeds=MERGE_SEEDS)
+        assert_as_exact(jax.jit(ours), as_given(lambda out, m, t, valid=valid: plain(out, m, t, valid(m))),
+                        draw, f"fast merged chunked ({chunks} chunks, {held} held)", seeds=MERGE_SEEDS)
         out0, m0, t0 = draw(0)
         got, ref, stats_calls = run_chunked(jnp.asarray(out0), jnp.asarray(m0), jnp.asarray(t0),
                                             jnp.ones(m0.shape, bool), chunks=chunks)

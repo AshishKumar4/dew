@@ -2,6 +2,7 @@
 disassembler, a cubin's listing, the roles a spill stands in, the registers its roles reconfigure to, whether
 it issues tensor-memory ops, and what it breaks of the SASS rules."""
 
+import bisect
 import collections
 import functools
 import hashlib
@@ -60,15 +61,21 @@ PRODUCER, CONSUMERS = "producer", "consumers"
 """A warpgroup-specialized kernel's roles, as its SASS places them (`spilled_roles`)."""
 
 
+_SPILL_OPS = ("USETMAXREG", "STL", "LDL")
+_TMEM_OPS = ("LDTM", "STTM", "UTC")
+
+
 def spilled_roles(listing: str) -> tuple[str, ...]:
     """The roles whose code a kernel's spill stands in, from nvdisasm's `listing`: each local-memory store
     and load (STL, LDL) the role of the last setmaxnreg before it, ptxas laying each role's branch out after
     its own, the producer's drop (`USETMAXREG.DEALLOC`) or the consumers' raise (`USETMAXREG.TRY_ALLOC`); one
     before either, a prologue's, neither role's (row 6744: a B200's decayed keys spilled after its producer's
     drop to the least, an H100's output walk between the consumers' raise and the producer's drop)."""
+    if "USETMAXREG" not in listing or ("STL" not in listing and "LDL" not in listing):
+        return ()
     roles, role = set(), None
     for line in listing.splitlines():
-        if not (found := _INSTRUCTION.search(line)):
+        if not any(op in line for op in _SPILL_OPS) or not (found := _INSTRUCTION.search(line)):
             continue
         opcode = _parsed(found.group(2))[0]
         if opcode.startswith("USETMAXREG"):
@@ -83,14 +90,19 @@ _RECONFIGURED = re.compile(r"\bUSETMAXREG\.(DEALLOC|ALLOC|TRY_ALLOC)\S*\s+(?:UP\
 
 def uses_tmem(listing: str) -> bool:
     """Whether nvdisasm's `listing` issues Blackwell tensor-memory ops (`LDTM`, `STTM`, `UTC*`)."""
-    return any(_parsed(found.group(2))[0].split(".")[0].startswith(("LDTM", "STTM", "UTC"))
-               for line in listing.splitlines() if (found := _INSTRUCTION.search(line)))
+    if not any(op in listing for op in _TMEM_OPS):
+        return False
+    return any(_parsed(found.group(2))[0].split(".")[0].startswith(_TMEM_OPS)
+               for line in listing.splitlines()
+               if any(op in line for op in _TMEM_OPS) and (found := _INSTRUCTION.search(line)))
 
 
 def reconfigured(listing: str) -> tuple[int | None, int | None]:
     """The registers a kernel's machine code (nvdisasm's `listing`) lowers its producer to and raises its
     consumers to: its first USETMAXREG deallocation's and allocation's (a try's too) counts, as its PTX's
     `setmaxnreg.dec` and `.inc` state them; None for one it makes none of."""
+    if "USETMAXREG" not in listing:
+        return None, None
     found: dict[str, int] = {}
     for kind, count in _RECONFIGURED.findall(listing):
         found.setdefault("dec" if kind == "DEALLOC" else "inc", int(count, 0))
@@ -154,28 +166,40 @@ def _reused_register_a(instructions: list[str], labels: dict[str, int]) -> int:
     behaviour, the product reading whichever value its warp reached (row 5416: a prologue's next step
     rewrote A under `wait_group 1`, its forward differing run to run on a GH200). A predicated wait
     (`@P0 WARPGROUP.DEPBAR.LE`) retires nothing on the walk, which takes no predicate as known."""
+    # The places of the warpgroup MMAs, so a loop holding none is passed over unparsed.
+    mma_at = [i for i, text in enumerate(instructions) if any(op in text for op in WARPGROUP_MMAS)]
     reused = 0
     for at, text in enumerate(instructions):
+        if "BRA" not in text:
+            continue
         head = labels.get(branch.group(1)) if (branch := _BRANCH.search(text)) else None
         if head is None or head > at:
+            continue
+        pos = bisect.bisect_left(mma_at, head)
+        if pos >= len(mma_at) or mma_at[pos] > at:
             continue
         body = [(*_parsed(instruction), instruction) for instruction in instructions[head:at + 1]]
         if not any(opcode.split(".")[0] in WARPGROUP_MMAS for opcode, _, _ in body):
             continue
         committed: list[set[int]] = []
         issuing: set[int] = set()
+        live: set[int] = set()
         for _ in range(2):
             for opcode, operands, instruction in body:
                 if opcode.split(".")[0] in WARPGROUP_MMAS:
                     if len(operands) > 1 and (left := _REGISTER.fullmatch(operands[1])):
-                        issuing |= set(range(int(left.group(1)), int(left.group(1)) + REGISTER_A))
+                        regs = range(int(left.group(1)), int(left.group(1)) + REGISTER_A)
+                        issuing.update(regs)
+                        live.update(regs)
                     if "gsb0" in instruction:
-                        committed, issuing = [*committed, issuing], set()
+                        committed.append(issuing)
+                        issuing = set()
                 elif opcode == "WARPGROUP.DEPBAR.LE" and not _predicated(instruction):
                     pending = int(operands[-1], 0)
                     committed = committed[len(committed) - pending:] if pending else []
-                else:
-                    reused += bool(_written(opcode, operands) & set().union(issuing, *committed))
+                    live = set().union(issuing, *committed)
+                elif live:
+                    reused += bool(_written(opcode, operands) & live)
     return reused
 
 
@@ -185,6 +209,10 @@ def sass_findings_of(listing: str) -> tuple[str, ...]:
     copy issued lane by lane because ptxas could not prove its operand uniform; a warpgroup MMA writing
     no register (`_dead_mma`), a product ptxas dropped as never read (row 4346); and a loop writing a
     pending warpgroup MMA's register operand A (`_reused_register_a`, row 5416)."""
+    has_waterfall = "BRA.U.ANY" in listing and "R2UR" in listing
+    has_wgmma = any(op in listing for op in WARPGROUP_MMAS)
+    if not has_waterfall and not has_wgmma:
+        return ()
     instructions, labels, pending = [], {}, []
     for line in listing.splitlines():
         if label := _LABEL.match(line):
@@ -194,12 +222,15 @@ def sass_findings_of(listing: str) -> tuple[str, ...]:
             pending = []
             instructions.append(" ".join(found.group(2).split()))
     serialized = 0
-    for at, text in enumerate(instructions):
-        head = labels.get(branch.group(1)) if (branch := _WATERFALL.search(text)) else None
-        if head is not None and head <= at:
-            serialized += any("R2UR" in held for held in instructions[head:at + 1])
-    dead = sum(1 for text in instructions if _dead_mma(text))
-    reused = _reused_register_a(instructions, labels)
+    if has_waterfall:
+        for at, text in enumerate(instructions):
+            if "BRA.U.ANY" not in text:
+                continue
+            head = labels.get(branch.group(1)) if (branch := _WATERFALL.search(text)) else None
+            if head is not None and head <= at:
+                serialized += any("R2UR" in held for held in instructions[head:at + 1])
+    dead = sum(1 for text in instructions if _dead_mma(text)) if has_wgmma else 0
+    reused = _reused_register_a(instructions, labels) if has_wgmma else 0
     found = []
     if serialized:
         found.append(f"{serialized} elect waterfall holding an R2UR, a copy issued lane by lane")

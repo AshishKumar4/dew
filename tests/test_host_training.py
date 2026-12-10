@@ -22,7 +22,6 @@ from steady_state import steady_state
 from dew.batch import FROZEN, freeze, thaw
 from dew.checkpoints import Checkpoints
 from dew.data import Loading, Memory
-from dew.data.pipeline import DeviceStep
 from dew.inference.banks import spread
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.layer_names import group_layers
@@ -559,16 +558,6 @@ def test_a_tree_of_frozen_dicts_is_placed_as_a_tree_of_dicts_is():
     assert held[FROZEN]["layers_1"]["mlp"]["gate_proj"]["kernel"] is bank
 
 
-class _Scaled(DeviceStep):
-    """A device step whose setting its repr leaves out, as a plain class's repr does."""
-
-    def __init__(self, scale: float):
-        self.scale = scale
-
-    def __call__(self, batch):
-        return {**batch, "x": batch["x"] * self.scale}
-
-
 def streaming_model(dtype=None) -> CausalTransformer:
     """The decoder `streaming_decoder` trains: four layers computing in `dtype`, its parameters' where None,
     scanned where its test chooses (`scanned_stacks`, row 4074)."""
@@ -1063,7 +1052,7 @@ def test_a_host_step_under_autopgle_runs_its_programs_guided_by_a_trials_profile
 def test_a_streamed_step_on_gpus_is_priced_over_the_hosts_cpu_companion():
     """The streamed step of a bf16 decoder on GPUs (one compile-only H100) is admitted over this host's CPUs
     as its companion (`streaming.streamed`): the companion read outside the GPUs' mesh, whose trace no CPU
-    program may run in (M-MC-24b: a GH200's fit refused there)."""
+    program may run in (a GPU fit refused there)."""
     from dew.distributed.batches import placed_abstract
     from dew.nn.kernels.generation import compile_only_gpus
     from dew.training import streaming

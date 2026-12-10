@@ -186,8 +186,8 @@ def test_a_fresh_starts_program_for_a_gpu_draws_through_rolled_loops():
     """A fresh run's start program compiled for a GPU (`start_compiled`, as a run compiled ahead and a run
     starting compile it) draws through threefry's rounds as loops (`dew.training.distributed.drawing`), a
     loop for each draw, the start program's contract (docs/design/training.md), where every draw's twenty
-    rounds were unrolled into hash arithmetic, the program's whole compile (row 6740: a 142M DiT's start
-    compiled on a GH200 in 23.8 s, 4.9 s rolled, M-MC-13). Its bits are the default lowering's
+    rounds were unrolled into hash arithmetic, the program's whole compile (row 6740: a DiT's start
+    compiled several times slower unrolled than rolled). Its bits are the default lowering's
     (`test_gpu_compile_ahead`'s fresh state on a GPU)."""
     from test_compile_ahead import fine_tune, gpus
 

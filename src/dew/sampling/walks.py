@@ -17,6 +17,7 @@ from dew.nn.precision import rounding_alone, rounding_as_compiled
 from dew.nn.programs import on_host
 from dew.sampling.guidance import Guidance, Walk, pair_of
 from dew.sampling.solvers import RowKeys, RowSolver, Solver
+from dew.sampling.solvers.common import holds
 
 
 @overload
@@ -128,7 +129,7 @@ def sample[StateT, RecordT](
             if initial is None:
                 raise ValueError("a traced grid needs the solver state its caller built from the "
                                  "concrete grid (initial=)")
-        elif bool(jnp.any(~jnp.isfinite(times))) or bool(jnp.any(jnp.diff(times) > 0)):
+        elif not holds(lambda xp, grid: xp.isfinite(grid).all() & ~(xp.diff(grid) > 0).any(), times):
             raise ValueError("times must be a finite descending grid")
     count = times.shape[0] - 1
     walk = Walk.over(denoise, guidance, count)

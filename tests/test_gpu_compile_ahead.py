@@ -544,7 +544,7 @@ def test_a_certification_compiles_alike_on_this_gpu_and_a_compile_only_one_of_it
     compiles under the same options on this GPU as on a compile-only GPU of its generation, so a run reads a
     deviceless build's certifications from the cache they share: the run's took a CUB sort's choice off
     its key (`xla_gpu_deviceless_cub_mode`) and the build's did not, and a GH200 run of a step built on a
-    compile-only H100 compiled five of its certifications again (row 8372, M-MC-27-3e). Each side certifies
+    compile-only H100 compiled its certifications again (row 8372). Each side certifies
     in a process of its own: in one, the second reads the first's certification, keyed by its generation
     alone, and compiles none (row 9608). Each reads and writes a compilation cache of its own too, beside
     which its verdicts are stored (`tuning.store_verdict`, by generation, `report.verdict_target`): in one

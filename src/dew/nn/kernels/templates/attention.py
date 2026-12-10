@@ -1969,6 +1969,21 @@ class Kept(enum.Enum):
     OUTPUT = enum.auto()
 
 
+class OutputResiduals(NamedTuple):
+    """Compact training residuals when `takes_output_residuals` holds: output `[B, Q, H, Dv]` in the
+    forward's dtype, and per-query natural maxima and denominators `[B, H, Q]` fp32."""
+
+    out: jax.Array
+    peak: jax.Array
+    total: jax.Array
+
+
+def output_residuals_split(residuals: OutputResiduals) -> tuple[jax.Array, jax.Array, jax.Array, Split]:
+    """Expand compact `OutputResiduals` into the 4-tuple `(peak, total, anchors, Split)` form."""
+    return (residuals.peak, residuals.total, jnp.full(residuals.peak.shape, -1, jnp.int32),
+            output_split(residuals.out))
+
+
 def output_split(out: jax.Array) -> Split:
     """The split sums of a forward that keeps its output in place of its anchor's
     (`takes_output_residuals`): its output `[B, Q, H, Dv]` as the normalized sums of every key (shift -1,
@@ -2043,24 +2058,29 @@ def launch_cotangent(dout: jax.Array, dtype: DTypeLike, hooks: Hooks, totals: ja
 
 
 def launch_arguments(query: jax.Array, key: jax.Array, value: jax.Array, call: PaddedCall, hooks: Hooks,
-                     dout: jax.Array, residuals: tuple[jax.Array, jax.Array, jax.Array, Split], *,
-                     scale: float | None) -> tuple[tuple, dict, tuple]:
+                     dout: jax.Array,
+                     residuals: tuple[jax.Array, jax.Array, jax.Array, Split] | OutputResiduals, *,
+                     scale: float | None,
+                     output_shift: jax.Array | None = None) -> tuple[tuple, dict, tuple]:
     """The arrays and parameters `gradients` hands a mainloop's backward launch for this call (padded to
     whole `block`s), `dout` the launch's cotangent (`launch_cotangent`), and what it finishes the gradients
-    from (the initial state's terms and cotangent `[B, H, Q, Dv]` fp32): a launch's own fitting reads
-    them before any launch runs (`attention_triton.backward_unfitted`)."""
+    from (the initial state's terms and cotangent `[B, H, Q, Dv]` fp32 when `hooks.initial` is present): a
+    launch's own fitting reads them before any launch runs (`attention_triton.backward_unfitted`). A call's
+    `OutputResiduals` go to the launch as they are, its output beside its shift (`output_shift`), no split
+    sums and no anchor values formed: the launch forms D from them (`attention_gradient.output_delta`)."""
     batch, queries, heads, width = query.shape
     group, value_width = heads // key.shape[2], value.shape[-1]
     # The logits taken as the forward took them (`prescale`): every launch recomputes them from the query
     # taken by the power, at the scale left, and takes the gradients' cotangents at the call's whole scale
     # against the call's own keys and queries, so no factor of the power is taken back from a product.
     power, scale = prescale(query.dtype, width, scale)
-    cotangent = jnp.swapaxes(dout.astype(jnp.float32), 1, 2)
     state = hooks.initial
     if state is None:
         nothing = jnp.zeros((batch, heads, queries), jnp.float32)
         starts = nothing - jnp.inf, nothing, nothing
+        cotangent = None
     else:
+        cotangent = jnp.swapaxes(dout.astype(jnp.float32), 1, 2)
         # The softmax's initial state: its maximum, denominator and its values' mean's product with the
         # cotangent, in fp32 (`attention_gradient.off_anchor_start`): `acc0 · dO` itself overflows where the
         # state's sums are near fp32's largest; its mean does not.
@@ -2074,20 +2094,28 @@ def launch_arguments(query: jax.Array, key: jax.Array, value: jax.Array, call: P
     rows = (call.start, call.end, call.query_ids, call.key_ids, call.score_params)
     kinds = kinds_of(hooks.score.sides)
     dtypes = tuple(kept_dtype(param.value.dtype) for param in hooks.score.sides)
-    maxima, totals, anchors, split = residuals
-    key_index = call.rows(anchors.astype(jnp.int32))
-    widened = ((0, 0),) * 3 + ((0, call.value.shape[-1] - value_width),)
-    others = jnp.pad(call.rows(split.others.astype(jnp.float32)), widened)
-    own, others_total = call.rows(split.own), call.rows(split.others_total)
-    shift = call.rows(split.shift.astype(jnp.float32))
-    # The anchor key's value row for each query, `[B, Qp, H, Dvp]`, a key head's for its query heads; zero
-    # for a query with no anchor key (-1, `output_split`'s).
-    places = jnp.swapaxes(key_index, 1, 2)[..., None]
-    anchor_value = jnp.take_along_axis(jnp.repeat(call.value, group, axis=2), jnp.maximum(places, 0), axis=1)
-    anchor_value = jnp.where(places >= 0, anchor_value, 0)
-    maximum = call.rows(maxima.astype(jnp.float32))
-    arrays = (*operands, *(call.rows(start) for start in starts), maximum, key_index, anchor_value, shift,
-              others, own, others_total, call.rows(totals.astype(jnp.float32)), *rows)
+    if isinstance(residuals, OutputResiduals):
+        assert output_shift is not None
+        maximum = call.rows(residuals.peak.astype(jnp.float32))
+        forward_total = call.rows(residuals.total.astype(jnp.float32))
+        arrays = (*operands, *(call.rows(start) for start in starts), maximum, None, None, output_shift,
+                  residuals.out, None, None, forward_total, *rows)
+    else:
+        maxima, totals, anchors, split = residuals
+        key_index = call.rows(anchors.astype(jnp.int32))
+        widened = ((0, 0),) * 3 + ((0, call.value.shape[-1] - value_width),)
+        others = jnp.pad(call.rows(split.others.astype(jnp.float32)), widened)
+        own, others_total = call.rows(split.own), call.rows(split.others_total)
+        shift = call.rows(split.shift.astype(jnp.float32))
+        # The anchor key's value row for each query, `[B, Qp, H, Dvp]`, a key head's for its query heads;
+        # zero for a query with no anchor key (-1, `output_split`'s).
+        places = jnp.swapaxes(key_index, 1, 2)[..., None]
+        anchor_value = jnp.take_along_axis(jnp.repeat(call.value, group, axis=2), jnp.maximum(places, 0),
+                                           axis=1)
+        anchor_value = jnp.where(places >= 0, anchor_value, 0)
+        maximum = call.rows(maxima.astype(jnp.float32))
+        arrays = (*operands, *(call.rows(start) for start in starts), maximum, key_index, anchor_value,
+                  shift, others, own, others_total, call.rows(totals.astype(jnp.float32)), *rows)
     params = {"score_mod": hooks.score.fn, "score_kinds": kinds, "score_dtypes": dtypes, "scale": scale,
               "prescale": power}
     return arrays, params, (starts, cotangent)
@@ -2207,19 +2235,22 @@ def hook_gradient(grad: jax.Array, shift: jax.Array, param: Side) -> jax.Array:
     return raised_sum(grad, laid, shared)
 
 
-def beneath_shift(dout: jax.Array, value: jax.Array, residuals: tuple[jax.Array, jax.Array, jax.Array, Split],
+def beneath_shift(dout: jax.Array, value: jax.Array,
+                  residuals: tuple[jax.Array, jax.Array, jax.Array, Split] | OutputResiduals,
                   hooks: Hooks) -> tuple[jax.Array, jax.Array, tuple, Hooks]:
     """The values at an exact power of two beneath them (`value_shift`), each batch row's and key head's,
     with the split sums and the initial state's sums they weigh: a call whose `dO V` stays within fp32
     shifts by 0 and rounds as it did; one past it forms `dP`, D and their difference finite (values at fp32's
     largest: each 2^130, `inf - inf` where its truth is 0). `(shift [B, H], value, residuals, hooks)`, each
-    taken beneath it."""
+    taken beneath it; `OutputResiduals` untouched, their output's shift taken in the launch
+    (`attention_gradient.output_delta`)."""
     shift = value_shift(dout, value, hooks)
     heads = dout.shape[2]
     by_head = jnp.repeat(shift, heads // shift.shape[1], axis=1)
-    maxima, totals, anchors, split = residuals
-    residuals = (maxima, totals, anchors,
-                 split._replace(others=shifted(split.others, -by_head[:, :, None, None])))
+    if not isinstance(residuals, OutputResiduals):
+        maxima, totals, anchors, split = residuals
+        residuals = (maxima, totals, anchors,
+                     split._replace(others=shifted(split.others, -by_head[:, :, None, None])))
     if hooks.initial is not None:
         hooks = dataclasses.replace(hooks, initial=dataclasses.replace(
             hooks.initial, acc=shifted(hooks.initial.acc, -by_head[:, :, None, None])))
@@ -2277,17 +2308,25 @@ def _initial_gradients(state: Initial, starts: tuple[jax.Array, jax.Array, jax.A
         acc=((cotangent * inverse[..., None]) * factor[..., None]).astype(state.acc.dtype))
 
 
-def _launched_gradients(launch, query, key, value, spans, hooks, dout, residuals, *, block, scale, prepare):
+def _launched_gradients(launch, query, key, value, spans, hooks, dout, residuals, *, block, scale, prepare,
+                        compact: bool = False):
     """Prepare backward operands once. Both the query-only and full result restore the same
     per-head powers, query scale, dtype and unpadded boundaries."""
+    hooks = Hooks() if hooks is None else hooks
     walked_initial(hooks.initial)
     if hooks.output.fn is not None:
         raise ValueError("the backward takes the output before the output hook (`backward`'s docstring)")
-    dout = launch_cotangent(dout, query.dtype, hooks, residuals[1])
+    # A launch takes `OutputResiduals` whole where it is `compact` and the call has no initial state or
+    # dropout; elsewhere they go as the split sums they mean.
+    whole = compact and hooks.initial is None and hooks.drop is None
+    if isinstance(residuals, OutputResiduals) and not whole:
+        residuals = output_residuals_split(residuals)
+    totals = residuals.total if isinstance(residuals, OutputResiduals) else residuals[1]
+    dout = launch_cotangent(dout, query.dtype, hooks, totals)
     shift, value, residuals, hooks = beneath_shift(dout, value, residuals, hooks)
     call = prepare(query, key, value, spans, hooks, block)
-    arrays, params, (starts, cotangent) = launch_arguments(query, key, value, call, hooks, dout,
-                                                           residuals, scale=scale)
+    arrays, params, (starts, cotangent) = launch_arguments(query, key, value, call, hooks, dout, residuals,
+                                                           scale=scale, output_shift=shift)
     return launch(*arrays, **params), shift, hooks, call, params["score_kinds"], starts, cotangent
 
 
@@ -2296,9 +2335,10 @@ def _restored_qk(grad, shift):
     return shifted(grad, heads[:, None, :, None])
 
 
-def query_gradient(launch, query, key, value, spans, hooks, dout, residuals, *, block, scale, prepare):
+def query_gradient(launch, query, key, value, spans, hooks, dout, residuals, *, block, scale, prepare,
+                   compact: bool = False):
     out, shift, *_ = _launched_gradients(launch, query, key, value, spans, hooks, dout, residuals,
-                                        block=block, scale=scale, prepare=prepare)
+                                        block=block, scale=scale, prepare=prepare, compact=compact)
     return _restored_qk(out[0], shift)[:, :query.shape[1], :, :query.shape[-1]].astype(query.dtype)
 
 
@@ -2306,7 +2346,7 @@ def query_gradient(launch, query, key, value, spans, hooks, dout, residuals, *, 
 def gradients(launch: Callable, query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
               hooks: Hooks | None, dout: jax.Array, residuals: tuple, *, block: int,
               scale: float | None = None, rounded: bool = True, prepare: Callable = padded_call,
-              certify: Literal[False] = False) -> Gradients:
+              certify: Literal[False] = False, compact: bool = False) -> Gradients:
     ...
 
 
@@ -2314,15 +2354,16 @@ def gradients(launch: Callable, query: jax.Array, key: jax.Array, value: jax.Arr
 def gradients(launch: Callable, query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
               hooks: Hooks | None, dout: jax.Array, residuals: tuple, *, block: int,
               scale: float | None = None, rounded: bool = True,
-              prepare: Callable = padded_call, certify: Literal[True]) -> tuple[Gradients, BackwardRows]:
+              prepare: Callable = padded_call, certify: Literal[True],
+              compact: bool = False) -> tuple[Gradients, BackwardRows]:
     ...
 
 
 def gradients(launch: Callable, query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
               hooks: Hooks | None, dout: jax.Array,
-              residuals: tuple[jax.Array, jax.Array, jax.Array, Split], *, block: int,
+              residuals: tuple[jax.Array, jax.Array, jax.Array, Split] | OutputResiduals, *, block: int,
               scale: float | None = None, rounded: bool = True,
-              prepare: Callable = padded_call, certify: bool = False
+              prepare: Callable = padded_call, certify: bool = False, compact: bool = False
               ) -> Gradients | tuple[Gradients, BackwardRows]:
     """The template's backward of its forward under the output's cotangent `dout` `[B, Q, H, Dv]`, from the
     forward's `residuals` (each query's maximum and denominator `[B, H, Q]`, its anchor key, the first holding
@@ -2347,10 +2388,14 @@ def gradients(launch: Callable, query: jax.Array, key: jax.Array, value: jax.Arr
     (`walked_initial`), as every walk refuses it: its `acc` the output, which the state's gradient would
     divide by its total again. Under `certify` (a certify form's,
     `attention_mosaic.backward_certified`) the launch returns last the D `split_delta` took, and the
-    gradients come with the rows of D the launches took (`BackwardRows`)."""
+    gradients come with the rows of D the launches took (`BackwardRows`). A 16-bit fast-form call keeping its
+    output (`OutputResiduals`, `takes_output_residuals`) hands its output and its rows whole to a launch
+    taking them `compact` (no initial state or dropout), its D formed from them in the launch
+    (`attention_gradient.output_delta`), else as the split sums they mean (`output_residuals_split`)."""
     hooks = Hooks() if hooks is None else hooks
     outputs, shift, hooks, call, kinds, starts, cotangent = _launched_gradients(
-        launch, query, key, value, spans, hooks, dout, residuals, block=block, scale=scale, prepare=prepare)
+        launch, query, key, value, spans, hooks, dout, residuals, block=block, scale=scale, prepare=prepare,
+        compact=compact)
     state = hooks.initial
     batch, queries, heads, width = query.shape
     keys, kv_heads, value_width = key.shape[1], key.shape[2], value.shape[-1]
@@ -2392,9 +2437,13 @@ def gradients(launch: Callable, query: jax.Array, key: jax.Array, value: jax.Arr
             case _:
                 continue
         grads.append(hook_gradient(part, shift, param))
-    initial = None if state is None else _initial_gradients(
-        state, starts, peak, total, mass, delta, low, lost, cotangent,
-        functools.partial(shifted, shift=shift[:, :, None]))
+    if state is None:
+        initial = None
+    else:
+        assert cotangent is not None
+        initial = _initial_gradients(
+            state, starts, peak, total, mass, delta, low, lost, cotangent,
+            functools.partial(shifted, shift=shift[:, :, None]))
     # Unrounded (`rounded` False), dK and dV stay in at least fp32 for a caller that sums them across
     # shards first and rounds once (`attention_route.attend`'s `operand_dtypes`).
     key_dtype, value_dtype = ((key.dtype, value.dtype) if rounded
