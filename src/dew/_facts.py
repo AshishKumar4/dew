@@ -82,25 +82,13 @@ def replay(reads: Facts) -> None:
         recorded.update(reads)
 
 
-def open_recordings() -> tuple[Facts, ...]:
-    """The recordings open here (`recording`), outermost first: those a block setting a fact's answer itself
-    within their making (`dew.nn.kernels.generation.chosen`) leaves the fact's reads out of (`traced_fact`'s
-    `set_within`)."""
-    return _RECORDINGS.get()
-
-
-def traced_fact[**Question, Answer](reader: Callable[Question, Answer], *,
-                                    set_within: Callable[..., tuple[Facts, ...]] | None = None
-                                    ) -> Callable[Question, Answer]:
+def traced_fact[**Question, Answer](reader: Callable[Question, Answer]) -> Callable[Question, Answer]:
     """Declare `reader` a fact a trace reads of the process or its host (the memory a device holds, a wheel's
     presence, a launch config a compile refused), where it is defined: a program compiled under one answer
     is another under the next (a route taken, a kernel refused). Its reader is the fact's one accessor: a
     read records its question and answer into each open `recording`, so a held value holds where each answer
     its making read holds (`still`). A fact read but by its reader is an input no recording holds, a stale
-    value's. `set_within(*question)` names the recordings within whose making a block set the answer read
-    (`open_recordings` as the block began): to those the read is the making's own doing, no input of it, and
-    it records into the others alone, so an answer a making overrides never stands for the one it entered
-    under."""
+    value's."""
     name = f"{reader.__module__}.{reader.__qualname__}"
 
     @functools.wraps(reader)
@@ -108,10 +96,8 @@ def traced_fact[**Question, Answer](reader: Callable[Question, Answer], *,
         answer = reader(*question, **named)
         if recordings := _RECORDINGS.get():
             held = stated((question, named))
-            own = () if set_within is None else set_within(*question, **named)
             for recorded in recordings:
-                if not any(recorded is making for making in own):
-                    recorded[name, held] = (lambda: stated(reader(*question, **named))), stated(answer)
+                recorded[name, held] = (lambda: stated(reader(*question, **named))), stated(answer)
         return answer
 
     return read

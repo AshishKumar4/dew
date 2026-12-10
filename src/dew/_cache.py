@@ -593,16 +593,6 @@ caches on their values' identities so a cached trace records again, and the prog
 of them, as the persistent cache's key reads none."""
 
 
-@contextlib.contextmanager
-def facts_apart() -> Iterator[None]:
-    """A block in which the kernel choices (`KERNEL_CHOICES`), which a trace reads only through a traced fact
-    (`dew.nn.kernels.generation.kernel_named`), stand at their default, so the key of a trace held with the
-    facts it read (`dew.nn.kernels.options.trace_context`'s `facts_apart`) states none, and the trace holds
-    under every choice it did not read."""
-    with KERNEL_CHOICES(()):
-        yield
-
-
 READ_AS_FACTS: set[contextvars.ContextVar] = set()
 """The context variables of Dew's a trace reads only through a traced fact (`read_as_fact`), which the key of
 a trace held with the facts it read leaves out (`dew.nn.kernels.options.trace_context`'s `facts_apart`)."""

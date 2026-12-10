@@ -188,17 +188,21 @@ def typed(atom, *, placed: bool = True, weak: bool = False) -> jax.ShapeDtypeStr
                                 sharding=held.sharding if placed else None)
 
 
-def meshed(atoms) -> contextlib.AbstractContextManager:
-    """The mesh `atoms`' types name, set as the trace's while a program is traced again at them (`typed`): the
-    Explicit mesh a region's values were typed under, where the trace's own context holds another (a pass
-    run under an Auto mesh); no change where they name none."""
+def mesh_named(atoms):
+    """The one mesh of axes `atoms`' types name, None where they name none; refused where they name
+    several."""
     meshes = {mesh for atom in atoms if (mesh := aval(atom).sharding.mesh).axis_names}
-    if not meshes:
-        return contextlib.nullcontext()
     if len(meshes) > 1:
         raise Refused(f"a region's values typed under {len(meshes)} meshes")
-    (mesh,) = meshes
-    return jax.sharding.use_abstract_mesh(mesh)
+    return next(iter(meshes), None)
+
+
+def meshed(atoms) -> contextlib.AbstractContextManager:
+    """The mesh `atoms`' types name (`mesh_named`), set as the trace's while a program is traced again at
+    them (`typed`): the Explicit mesh a region's values were typed under, where the trace's own context
+    holds another (a pass run under an Auto mesh); no change where they name none."""
+    mesh = mesh_named(atoms)
+    return contextlib.nullcontext() if mesh is None else jax.sharding.use_abstract_mesh(mesh)
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)

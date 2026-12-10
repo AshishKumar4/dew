@@ -98,8 +98,8 @@ _FILLED = {BitOp.LOGIC: 3, BitOp.MINMAX: 2, BitOp.CMP: 2}
 def operands(op: BitOp, values: Sequence, immediate) -> list:
     """The operands `op` reads given `values` and its `immediate`: LOP3 three, a min, max or compare two, the
     immediate each one past the values (PTX's `lop3.b32 d, a, imm, imm`); every other its values. The one
-    declaration execution (`_run`), emission (`_written`) and the synthesizer's proof
-    (tools/superoptimize_bits.py) read, whatever their values are (arrays, registers' names, bit-vectors)."""
+    declaration execution (`_run`), emission (`_written`) and a development-time synthesizer's proof read,
+    whatever their values are (arrays, registers' names, bit-vectors)."""
     filled = _FILLED.get(op)
     return list(values) if filled is None else [*values, *[immediate] * (filled - len(values))]
 
@@ -775,7 +775,7 @@ E8M0_SCALE_FORM = BitForm(
     outputs=(7,),
     encoder=(1, 2, 4, 8, 16, 32, 64, 128))
 """Branchless 7-step E8M0 scale decode (price (5, 7): 5 ALU + 2 FMA, zero predicates) matching
-`tools/superoptimize_bits.py`'s `_e8m0` on every byte: `0x00` -> `0x00400000` (`2^-127` subnormal),
+the reference E8M0 decode on every byte: `0x00` -> `0x00400000` (`2^-127` subnormal),
 `0xFF` -> `0x7FC00000` (NaN), and `1..254` -> `e << 23` (`2^(e-127)`), algebra.md §7.3, row 9040."""
 
 
@@ -925,7 +925,7 @@ def encoded[Words: (np.ndarray, jax.Array)](x: Words, minifloat: Minifloat, xp=j
 
 def encode_form(minifloat: Minifloat) -> BitForm:
     """`encoded`'s instruction form for `minifloat`, a word to its code: the reference traced into the
-    vocabulary and superoptimized (`tools/superoptimize_bits.py`: each window of up to three steps replaced
+    vocabulary and superoptimized at development time (each window of up to three steps replaced
     by a cheaper program of one or two that Z3 proves equal on every input), from 41 issues to 37 for each
     of e4m3, e5m2 and e2m1, the same program but for the minifloat's constants (its largest finite value,
     its bias, its mantissa's width, its NaN code and its sign's place). Proven against `encoded` on every
