@@ -111,18 +111,19 @@ def walked(decide: Decide, variables: Variables, inputs: DecisionInputs, media: 
     if confidence_exit is None:
         return logits, None, None
     offsets = residual_reads(backbone.loop) is not None
-    moving = (laid is not None and media is None and after < steps
-              and _movable(held, inputs, laid.plan, offsets))
+    # The pass's windows where its rows not yet sure move on whole (`_movable`), else None.
+    moving = (laid if laid is not None and media is None and after < steps
+              and _movable(held, inputs, laid.plan, offsets) else None)
     moved = program(_moved, static_argnames=("devices", "reads_offsets"))
     if compiling_together():
-        if moving:
-            (per, *sizes), devices = _halvings(laid), _devices(laid.plan)
+        if moving is not None:
+            (per, *sizes), devices = _halvings(moving), _devices(moving.plan)
             for size in sizes:
-                kept = [[_whole(laid, device * per + index) for index in range(size)]
+                kept = [[_whole(moving, device * per + index) for index in range(size)]
                         for device in range(devices)]
-                relaid, source, _, _ = _relaid(laid, kept)
-                ran(moved(held, source, devices=devices * laid.plan.processes, reads_offsets=offsets), relaid,
-                    after, steps)
+                relaid, source, _, _ = _relaid(moving, kept)
+                walk = moved(held, source, devices=devices * moving.plan.processes, reads_offsets=offsets)
+                ran(walk, relaid, after, steps)
         return logits, None, None
     # The questions' temperatures as a response divides their logits by (`Calibration`).
     table = decide.calibration.temperatures.table([kind.kind for kind in KINDS], inputs.options.shape[-1])
@@ -131,15 +132,15 @@ def walked(decide: Decide, variables: Variables, inputs: DecisionInputs, media: 
     width = inputs.tokens.shape[0]
     every = jnp.arange(width, dtype=jnp.int32)
     widths = [width] * (after - 1)
-    documents = _documents(laid, sure) if moving else None
-    if documents is not None:
+    documents = None if moving is None else _documents(moving, sure)
+    if moving is not None and documents is not None:
         windows, size = documents
-        devices = _devices(laid.plan) * laid.plan.processes
-        if size == _halvings(laid)[0]:
+        devices = _devices(moving.plan) * moving.plan.processes
+        if size == _halvings(moving)[0]:
             # A device's rows not yet sure fill its every window: each window runs on as it is.
             logits = program(_merged)(logits, ran(held, inputs, after, steps)[1], sure, every)
         elif size:
-            relaid, source, back, _ = _relaid(laid, _filled(laid, windows, size))
+            relaid, source, back, _ = _relaid(moving, _filled(moving, windows, size))
             gone = ran(moved(held, source, devices=devices, reads_offsets=offsets), relaid, after, steps)[1]
             logits = program(_returned, static_argnames="devices")(logits, gone, back, devices=devices)
         widths += [size * devices] * (steps - after)
