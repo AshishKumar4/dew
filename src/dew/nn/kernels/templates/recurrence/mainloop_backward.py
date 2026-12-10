@@ -980,10 +980,6 @@ def _reverse(q, k, w, do, local, prefix: tuple, dht, sequences, call: Call, tile
     (where the keys' columns met them, no layout held on an sm90). A forked call's `table`
     returns its slots' gradients (`Returning`): the gradient of the memory each chunk takes up, an output
     after the rest (`table_returned`'s first; its stored slots' sums no caller reads)."""
-    if call.limbed and call.rate_boundary != 'both':
-        # The shared state-store machinery writes the leaving gradient in this direction.
-        plane = 'leaving' if call.rate_boundary == 'entered' else 'entered'
-        call = dataclasses.replace(call, rate_boundary=plane)
     chunk, width, value_width, family = call.chunk, call.width, call.value_width, call.family
     grads = _value_grads(call)
     bv, slices, walkers = tiles.block_v, width // call.block, tiles.walkers

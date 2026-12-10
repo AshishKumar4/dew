@@ -201,8 +201,11 @@ class Tiles:
     """The most programs a multiprocessor holds of its launches where a compile found them spilling with
     their producers' ladders run out (`template.Mosaic._fewer`), every other launch's as many as its plan
     holds."""
-    rate_boundary: Literal['both', 'entered', 'leaving'] = dataclasses.field(default='both', kw_only=True)
-    """Which BF16 SSD training boundary keeps a residual limb for dA; both outside measured cells."""
+    rate_boundary: Literal['both', 'keys'] = dataclasses.field(default='both', kw_only=True)
+    """Which of a limbed call's boundary values pass in `LIMBS` limbs (`Call.limbed`): its memories, their
+    gradients and its write's gated keys ('both'), or its gated keys alone ('keys', a bf16 SSD training
+    call's default, `template._rate_schedule`), the memories and their gradients one limb as mamba_ssm's
+    rounded `prev_states`."""
     grouped_read: bool = dataclasses.field(default=False, kw_only=True)
     local_scores: bool = dataclasses.field(default=False, kw_only=True)
     grouped_terms: bool = dataclasses.field(default=False, kw_only=True)
@@ -460,11 +463,12 @@ def paired(gated_keys: bool, per_key: bool, apart: int) -> bool:
 
 
 def limbed(gated_keys: bool, dtype, *, alone: bool) -> bool:
-    """Whether a call's chunk boundaries pass in `LIMBS` bf16 limbs rather than one (`Call.limbed`): each
-    entered memory, its gradient, and its write's gated keys (`algebra.keys_gated_carried`) for a bf16
-    keys-gated training call (not `alone`). Its 64-token chunks cross four times mamba_ssm's 256-token
-    boundaries, which no device's chunk reaches (`template.chunk_of`: at most 128): one limb leaves `dA` past
-    mamba_ssm's float64 error, two on the memories, their gradients and the gated keys hold it (rows 7877,
+    """Whether a call's chunk boundaries pass values in `LIMBS` bf16 limbs rather than one (`Call.limbed`):
+    its write's gated keys (`algebra.keys_gated_carried`), and where its schedule keeps them
+    (`Tiles.rate_boundary` 'both') each entered memory and its gradient, for a bf16 keys-gated training call
+    (not `alone`). Its chunks cross more boundaries than mamba_ssm's 256 tokens, which no device's chunk
+    reaches: at one limb throughout `dA` falls past mamba_ssm's own distance from float64; the gated keys in
+    two hold it within that distance, the memories' second limbs far within it at their cost (rows 7877,
     14301). A forward alone is on par at one limb; no fp16 call without the delta rule trains on the
     template (`mainloop_backward.fast_backward_form`)."""
     return gated_keys and jnp.dtype(dtype) == jnp.bfloat16 and not alone
@@ -527,7 +531,8 @@ class Call:
     """Its tiles' (`Tiles.residents`)."""
     keys: Keys = dataclasses.field(default_factory=Keys)
     """Its tiles' (`Tiles.keys`)."""
-    rate_boundary: Literal['both', 'entered', 'leaving'] = 'both'
+    rate_boundary: Literal['both', 'keys'] = 'both'
+    """Its tiles' (`Tiles.rate_boundary`)."""
     decayed: bool = True
     """Whether a gradient reaches its decay (`mainloop_backward.kept_backward`'s): a layer whose decay is a
     constant (MiniMax's lightning slopes, `dew.nn.mixers.lightning`) takes none, so its backward forms no
@@ -627,15 +632,21 @@ class Call:
 
     @property
     def limbed(self) -> bool:
-        """Whether its chunk boundaries pass in `LIMBS` bf16 limbs (`limbed`): its memories, their gradients
-        and its write's gated keys (`memories`, `write_keys`), a training call's whose write gate takes the
-        keys' side in bf16."""
+        """Whether its chunk boundaries pass values in `LIMBS` bf16 limbs (`limbed`): its write's gated keys
+        (`write_keys`), and its memories and their gradients where its schedule keeps them
+        (`memories_limbed`), a training call's whose write gate takes the keys' side in bf16."""
         return limbed(self.gated_keys, self.held.dtype, alone=self.alone)
 
-    def _crossing(self, rows: int) -> Operand:
-        """A value its chunks' boundaries pass, `rows` of them: in `LIMBS` bf16 limbs where they pass so
-        (`limbed`), else as `held`."""
-        if self.limbed:
+    @property
+    def memories_limbed(self) -> bool:
+        """Whether its memories and their gradients pass in `LIMBS` limbs (`limbed`, `Tiles.rate_boundary`
+        'both'), not its gated keys alone ('keys')."""
+        return self.limbed and self.rate_boundary == 'both'
+
+    def _crossing(self, rows: int, limbed: bool) -> Operand:
+        """A value its chunks' boundaries pass, `rows` of them: in `LIMBS` bf16 limbs where `limbed`, else as
+        `held`."""
+        if limbed:
             return Operand(rows, LIMBS, jnp.dtype(jnp.float32), stacked=self.family.copies_in_pieces)
         return dataclasses.replace(self.held, rows=rows)
 
@@ -643,7 +654,7 @@ class Call:
     def write_keys(self) -> Operand:
         """The form a keys-gated write takes its gated keys in for its product (`algebra.keys_gated_carried`,
         `_keys_gated_write`), its rows the call's."""
-        return self._crossing(self.rows)
+        return self._crossing(self.rows, self.limbed)
 
     @property
     def gates(self) -> Operand:
@@ -678,17 +689,15 @@ class Call:
         key dimension's rounded prefix that no bound holds within `ROUNDED_PREFIX_REACH`."""
         return clamps(self.per_key, self.decay_bound, self.chunk, self.given.dtype)
 
-    def _boundary_memory(self, rate: str) -> Operand:
-        form = self._crossing(self.chunks * self.heads * self.width)
-        return form.leading if self.limbed and self.rate_boundary == rate else form
-
     @property
     def memories(self) -> Operand:
-        return self._boundary_memory('leaving')
+        """The memories each chunk enters as its boundaries pass them (`memories_limbed`)."""
+        return self._crossing(self.chunks * self.heads * self.width, self.memories_limbed)
 
     @property
     def gradient_memories(self) -> Operand:
-        return self._boundary_memory('entered')
+        """The memories' gradients as the boundaries pass them, the memories' form."""
+        return self.memories
 
     @property
     def entered(self) -> Operand:
@@ -698,7 +707,7 @@ class Call:
         alone holds them. Each reads a chunk's memory once: the outputs on par so, the decay's sum a sliver of
         Nemotron-H 4B's rate gradient's error at one limb against the port's (row 7877), where the rate's
         ranges (`algebra.memory_gradients`) read both limbs."""
-        return self.memories.leading if self.limbed else self.memories
+        return self.memories.leading if self.memories_limbed else self.memories
 
 
 class PartViews(list):
