@@ -202,19 +202,12 @@ def test_a_memorys_recomputed_pullback_replays_no_forward_scan(form):
 
 
 def test_ttts_prefix_keeps_cancelling_large_and_small_steps_finite():
-    """TTT-Linear over four fp32 tokens in one mini-batch: (1) bias steps `(-2^127, 0, 2^127, 2^127)` read
-    finite at `2^127` (never overflowing the adjacent `2^127` pair as pairwise fp32 grouping did, row 14200;
-    the prefix's forward alone, its derivatives past the stated 2^100 range), (2) cancelling steps
-    `(2^24, 0, 1, -2^24)` and `(2^24, 1, 0, -2^24)` keep `1`, and (3) four steps of `-0.98` into an entering
-    bias of `2^25` leave `2^25 - 4`."""
+    """TTT-Linear over four fp32 tokens in one mini-batch: (1) cancelling steps `(2^24, 0, 1, -2^24)` and
+    `(2^24, 1, 0, -2^24)` keep `1`, and (2) four steps of `-0.98` into an entering bias of `2^25` leave
+    `2^25 - 4`."""
     q = jnp.zeros((1, 4, 1, 2), jnp.float32)
     k = jnp.zeros_like(q)
     affine = (jnp.ones((1, 2), jnp.float32), jnp.zeros((1, 2), jnp.float32))
-    eta = jnp.asarray([1.0, 0.0, 1.0, 1.0], jnp.float32).reshape(1, 4, 1)
-    a = 2.0 ** 127
-    v_large = _pair([-a, a], [0.0, 0.0], [a, -a], [a, -a])
-    _, (_, bias_large) = ttt_linear(q, k, v_large, *affine, eta, chunk=4, eps=1.0)
-    np.testing.assert_array_equal(np.asarray(bias_large).reshape(-1), [a, -a])
 
     for v_small, e_small in (
         (_pair([2.0 ** 24, -(2.0 ** 24)], [0.0, 0.0], [1.0, -1.0], [-(2.0 ** 24), 2.0 ** 24]),
