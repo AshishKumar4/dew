@@ -168,7 +168,11 @@ def test_a_pullback_reading_its_batchs_size_under_a_name_the_mesh_shares_is_refu
 def test_a_linear_maps_tangent_in_its_residuals_and_operand_keeps_an_output_its_residuals_do_not_reach():
     """`linear_map` of `x` with residual `r`, `(r x, 2 x)`, differentiated in both: its tangent the map of
     `dx` beside its own derivative in `r` (`dr x`), whose second output no residual direction reaches, a
-    symbolic zero dropped beside the map's `2 dx`: `(r dx + dr x, 2 dx)`."""
+    symbolic zero dropped beside the map's `2 dx`: `(r dx + dr x, 2 dx)`. A two-step walk `s1 = m1 s0 + u1`,
+    `s2 = m2 s1 + u2` whose `apply` holds its coefficients still (a kernel's, no derivative of its own in
+    them) takes its tangent in them as the walk driven by `dm1 s0` and `dm2 s1` (`residual_tangent`), its
+    second order in them the map again, `2 dm1 dm2 s0`, where `apply`'s own derivative in them is zero; a
+    bilinear map of such an `apply` (`bilinear_map`) its cross second order, `2 dr dx`, the map again."""
     def mapped(r, x):
         return generation.linear_map(lambda held, x: (held * x, 2.0 * x),
                                      lambda held, cotangent: held * cotangent[0] + 2.0 * cotangent[1], r, x)
@@ -178,3 +182,34 @@ def test_a_linear_maps_tangent_in_its_residuals_and_operand_keeps_an_output_its_
     _, (first, second) = jax.jvp(mapped, (r, x), (dr, dx))
     np.testing.assert_array_equal(np.asarray(first), np.asarray([-2.0, 19.75], np.float32))
     np.testing.assert_array_equal(np.asarray(second), np.asarray(2.0 * dx))
+
+    def walked(m, s0):
+        def apply(m, moving):
+            (m1, m2), (s0, u1, u2) = jax.lax.stop_gradient(m), moving
+            s1 = m1 * s0 + u1
+            return s1, m2 * s1 + u2
+
+        def pullback(m, cotangent):
+            c1 = cotangent[0] + m[1] * cotangent[1]
+            return m[0] * c1, c1, cotangent[1]
+
+        def driven(m, dm, moving, output):
+            return walk(m, tuple(jnp.zeros_like(each) if d is None else d * state for each, d, state in
+                                 zip(moving, (None, *dm), (None, moving[0], output[0]), strict=True)))
+
+        def walk(m, moving):
+            return generation.linear_map(apply, pullback, m, moving, residual_tangent=driven)
+
+        return walk(m, (s0, jnp.zeros_like(s0), jnp.zeros_like(s0)))[1]
+
+    m, d, s0 = (x, r), (dr, dx), jnp.asarray([1.5, -2.0], jnp.float32)
+    curvature = jax.jvp(lambda m: jax.jvp(lambda m: walked(m, s0), (m,), (d,))[1], (m,), (d,))[1]
+    np.testing.assert_array_equal(np.asarray(curvature), np.asarray(2.0 * dr * dx * s0))
+
+    def product(r, x):
+        return generation.bilinear_map(lambda r, x: jax.lax.stop_gradient(r) * jax.lax.stop_gradient(x),
+                                       lambda x, cotangent: x * cotangent, lambda r, cotangent: r * cotangent,
+                                       r, x)
+
+    crossed = jax.jvp(lambda r, x: jax.jvp(product, (r, x), (dr, dx))[1], (r, x), (dr, dx))[1]
+    np.testing.assert_array_equal(np.asarray(crossed), np.asarray(2.0 * dr * dx))
