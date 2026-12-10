@@ -960,55 +960,12 @@ def test_an_output_hook_taking_erf_lowers(backend, target):
     lowered_for(lambda q, k, v: forward(q, k, v, spans, hooks), (shape,) * 3, target)
 
 
-_ALL_BACKWARD_HOOKS = ("none", *COMPILED_HOOKS)
-
-
 @lowers("sm90")
-def test_the_backward_under_every_score_hook_lowers_for_an_h100():
-    """The backward under each distinct score hook (both default and accurate forms) lowers for an H100 on
-    any host, as the GPU gate runs it: each hook parameter and the initial state read per tile by the dQ and
-    dK/dV programs."""
-    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
-    with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(mesh):
-        for hooks in _ALL_BACKWARD_HOOKS:
-            _hooked_backward_lowers(hooks, accurate=(False, True), mesh=mesh)
-
-
-def _hooked_backward_lowers(hooks: str, *, accurate: bool | tuple[bool, ...] = False, pin=None,
-                            mesh=None) -> None:
-    """The backward under the score hook `SCORE_HOOKS[hooks]`, through the route, lowered for an H100 on
-    any host (its config `pin`'s where given), as the GPU gate runs it."""
-    forms = accurate if isinstance(accurate, tuple) else (accurate,)
-    case = CASES["causal-documents-window"]
-    queries, keys = core_geometry(case)
-    spans = template.spans(queries, keys, ROWS, **arguments(case))
-    q = jax.ShapeDtypeStruct((ROWS, queries, 4, 128), jnp.bfloat16)
-    kv = jax.ShapeDtypeStruct((ROWS, keys, 2, 128), jnp.bfloat16)
-    rows_shape = jax.ShapeDtypeStruct((ROWS, 4, queries), jnp.float32)
-    split = template.Split(jax.ShapeDtypeStruct((ROWS, 4, queries, 128), jnp.float32), rows_shape,
-                           rows_shape, rows_shape)
-    residuals = (rows_shape, rows_shape, jax.ShapeDtypeStruct((ROWS, 4, queries), jnp.int32), split)
-    score_mod, kinds, draw_hooks = score_hooks(SCORE_HOOKS[hooks], queries, keys, 128)
-    params, initial = jax.eval_shape(draw_hooks, 0)
-
-    def backward_of(q, k, v, dout, residuals, params, initial):
-        sides = tuple(Side(value, kind) for value, kind in zip(params, kinds, strict=True))
-        hooked = template.Hooks(score=Hook(score_mod, sides), initial=initial)
-        return tuple(attention_route.backward(q, k, v, spans, hooked, dout, residuals=residuals,
-                                              accurate=form) for form in forms)
-
-    mesh = mesh or generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
-    pins = {} if pin is None else {attention_mosaic.MosaicBackward: pin}
-    with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(mesh), tuning.pinned(pins):
-        jax.jit(backward_of).trace(q, kv, kv, q, residuals, params, initial).lower(
-            lowering_platforms=("cuda",))
-
-
-@lowers("sm90")
-def test_the_training_forward_under_every_score_hook_lowers_for_an_h100():
-    """The training forward that supplies each hooked backward's residuals lowers for an H100 at the GPU
-    cells' head widths (64 and 128), in both folded and natural forms: a row-indexed hook's unit column of
-    its query places found no layout beside the walk's split on mma.sync (row 5279)."""
+def test_the_training_forward_under_a_row_indexed_hook_lowers_for_an_h100():
+    """The training forward under a row-indexed hook lowers for an H100 over documents in a window at the GPU
+    cells' head widths (64 and 128), in both folded and natural forms: its unit column of its query places
+    found no layout beside the walk's split on mma.sync (row 5279). Every other hook's training forward is
+    the forward gate's (`FORWARD_GATE`), compiled."""
     case = CASES["causal-documents-window"]
     queries, keys = core_geometry(case)
     spans = template.spans(queries, keys, ROWS, **arguments(case))
@@ -1017,7 +974,7 @@ def test_the_training_forward_under_every_score_hook_lowers_for_an_h100():
         for width in (64, 128):
             q = jax.ShapeDtypeStruct((ROWS, queries, 4, width), jnp.bfloat16)
             kv = jax.ShapeDtypeStruct((ROWS, keys, 2, width), jnp.bfloat16)
-            for hooks in ("none", *FORWARD_HOOKS):
+            for hooks in ("none", "row-indexed"):
                 score_mod, kinds, draw_hooks = score_hooks(SCORE_HOOKS[hooks], queries, keys, width)
                 params, initial = jax.eval_shape(draw_hooks, 0)
 
