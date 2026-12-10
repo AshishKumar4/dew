@@ -588,21 +588,12 @@ def _decode_variant_cases(generation_name: str):
 def test_decode_and_inference_variants_compile_spill_free(generation_name):
     """Per-generation compile gate combining inference decide/fallback (row 5274), output-hooked decode
     (row 5385), base-2 softcap/windowed decode (row 4045), and zero-glue unpadded decode (no bf16 query
-    `pad`, no 5D fp32 stats `transpose`) in one shared `compile_mosaic_kernels` call per generation, and a
-    long one-row step's split plan (`attention_decode.plan`)."""
+    `pad`, no 5D fp32 stats `transpose`) in one shared `compile_mosaic_kernels` call per generation."""
     from kernel_compile import compile_mosaic_kernels, mosaic_failures, runs
 
     cases, hooked_specs = _decode_variant_cases(generation_name)
     with generation.assumed(generation_name):
         found = compile_mosaic_kernels(cases, generation_name)
-        rows, row_spans, _ = attention_decode.packed(jnp.zeros((1, 1, 32, 64), jnp.bfloat16),
-                                                     template.spans(1, 4096, 1), 4)
-        cache = jax.ShapeDtypeStruct((1, 4096, 4, 64), jnp.bfloat16)
-        planned = attention_decode.plan(rows, cache, cache, row_spans, template.Hooks(), scale=None,
-                                        target=generation.gpu_target())
-    # A long one-row step's slices reach down to its ring's stages of key tiles, not twice them.
-    halved = math.ceil(4096 / planned.config.block_k) // (2 * min(planned.config.stages, 2))
-    assert generation_name not in ("sm80", "sm120") or planned.slices > halved, (planned, halved)
     assert len(found) == len(cases) and not (failed := mosaic_failures(found)), "\n".join(failed)
     by_name = {record["name"]: record for record in found}
     for step, _, _, merged_mod in hooked_specs:

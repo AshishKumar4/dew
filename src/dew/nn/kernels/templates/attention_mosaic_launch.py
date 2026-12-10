@@ -11,7 +11,6 @@ import dataclasses
 import functools
 import math
 from collections.abc import Callable
-from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -118,7 +117,6 @@ def _launch(query, key, value, spans: _Spans | None, hooked: _Hooked, *,
             anchors: tuple[jax.Array, jax.Array] | None = None, out_dtype=None, counted: bool = False,
             finishes: bool = False, splits: int = 1,
             table: tuple[jax.Array, int] | None = None, column_width: int | None = None,
-            column_blocks: int = 1,
             walks: fwd._Flags | None = None, sources: jax.Array | None = None, shared_by: int = 1,
             certified: bool = False, into: tuple | None = None,
             keeping: jax.Array | None = None, flags: bool = False, parts: int = 1,
@@ -143,9 +141,7 @@ def _launch(query, key, value, spans: _Spans | None, hooked: _Hooked, *,
     `sources` (`forward`'s) batch row `b`'s keys and values are their row `sources[b]`. With `column_width`,
     it walks `value`'s columns `columns` to `columns + column_width` where they lie, its output that block's,
     the model's `Q K^T` its share among the `shared_by` blocks of an inference call's columns (each block's
-    launch recomputes it whole); with `column_blocks` too, one launch walks that many such blocks, a program
-    each, its rows' status written by the first block's (an in-place rewalk's, `_strided`). With
-    `walks` (a masked launch's, `algebra.walked_launches`': `[B, Qp //
+    launch recomputes it whole). With `walks` (a masked launch's, `algebra.walked_launches`': `[B, Qp //
     block_q]` int32, nonzero at a query block holding a row it walks), a program none of whose query blocks it
     names loads and writes nothing, its outputs there unread. With `certified`, the certify form's
     (`certified_walk`): its plain walk's state after each key tile beside its outputs. With `into` (refs
@@ -177,7 +173,7 @@ def _launch(query, key, value, spans: _Spans | None, hooked: _Hooked, *,
     # A value of the keys' columns names its block statically (`_Program.value_columns`), no index read.
     if column_width is not None and value_columns is None:
         assert (columns or 0) % column_width == 0, (columns, column_width)
-    block = (None if column_width is None or value_columns is not None or column_blocks > 1
+    block = (None if column_width is None or value_columns is not None
              else jnp.full((1,), (columns or 0) // column_width, jnp.int32))
     # An output narrowed to 16 bits settles at its overflow midpoint (`algebra.Forward.narrowed`); an fp32
     # call's parts' (`parts`) stays fp32.
@@ -200,7 +196,7 @@ def _launch(query, key, value, spans: _Spans | None, hooked: _Hooked, *,
                      counted=counted, finishes=finishes,
                      name=name if splits == 1 else f"{name}_split", splits=splits,
                      page=None if table is None else table[1],
-                     column_width=column_width, column_blocks=column_blocks, shared_by=shared_by,
+                     column_width=column_width, shared_by=shared_by,
                      certified=certified, flags=flags,
                      walk_rows=None if walks is None else walks.granule, parts=parts,
                      registers=None if registered is None else registered.at(
@@ -245,96 +241,28 @@ def _query_view(family: mosaic.Family, q, row, rows, head, *, batch: int, parts:
                         for part in range(parts))
 
 
-class _Strided(NamedTuple):
-    """A guarded launch's one wave (`_strided`): `programs` programs, at most one a multiprocessor, stepping
-    over its `batch` x `heads` x `query_tiles` x `column_blocks` tiles, so a launch its guard leaves idle
-    (`active` zero, or no row it walks) exits in one wave instead of one a tile."""
-
-    programs: int
-    batch: int
-    heads: int
-    query_tiles: int
-    column_blocks: int
-
-    @property
-    def tiles(self) -> int:
-        return self.batch * self.heads * self.query_tiles * self.column_blocks
-
-    def place(self, family: mosaic.Family, tile, *, causal: bool) -> tuple:
-        """Tile `tile`'s batch row, head, query tile (a causal call's longest first) and, where the launch
-        walks several, its column block (`_Program.place`)."""
-        tile = family.uniform(tile)
-        column, rest = ((lax.rem(tile, self.column_blocks), lax.div(tile, self.column_blocks))
-                        if self.column_blocks > 1 else (None, tile))
-        query, pair = lax.rem(rest, self.query_tiles), lax.div(rest, self.query_tiles)
-        head, row = lax.rem(pair, self.heads), lax.div(pair, self.heads)
-        query = self.query_tiles - 1 - query if causal else query
-        return (row, head, query) if column is None else (row, head, query, column)
-
-    def run(self, family: mosaic.Family, visit: Callable) -> None:
-        """`visit(tile)` of each tile this program steps over: its own, then each `programs` past it."""
-        first = family.program_index("tiles")
-        trips = -(-self.tiles // self.programs)
-        if trips == 1:
-            visit(first)
-            return
-
-        def step(trip, _):
-            tile = first + trip * self.programs
-            pl.when(tile < self.tiles)(lambda: visit(tile))
-
-        lax.fori_loop(0, trips, step, None)
-
-
-def _strided(read: fwd._Read, family: mosaic.Family, batch: int, heads: int, query_tiles: int, splits: int,
-             column_blocks: int, persistent: bool) -> _Strided | None:
-    """A guarded launch's one wave (`_Strided`): an inference launch a guard runs (`active`, or the rows it
-    walks) on a register family, of one slice, not persistent, whose tiles pass the multiprocessors or that
-    walks several column blocks; None for every other, a program a tile."""
-    if (persistent or not family.budgets_registers or splits != 1
-            or (read.active is None and read.walks is None)):
-        return None
-    multiprocessors = generation.gpu_target().multiprocessors
-    tiles = batch * heads * query_tiles * column_blocks
-    if column_blocks == 1 and (multiprocessors is None or tiles <= multiprocessors):
-        return None
-    programs = tiles if multiprocessors is None else min(tiles, multiprocessors)
-    return _Strided(programs, batch, heads, query_tiles, column_blocks)
-
-
-def _entry(program: _Program, layout: fwd._Layout, body_for: Callable, allocations: tuple, *refs,
-           queries: int, walk_rows: int | None, strided: _Strided | None = None) -> None:
+def _entry(program: _Program, layout: fwd._Layout, body: Callable, allocations: tuple, *refs,
+           queries: int, walk_rows: int | None) -> None:
     """A forward launch's kernel entry (`_launched`'s): its `body` in its scoped allocations and rings, where
     a masked launch walks it alone (`_walked_program`: else its program loads and writes nothing; its
-    `walk_rows` the walks' granule, which a masked launch states); a `strided` launch's each tile its program
-    steps over (`_Strided`)."""
+    `walk_rows` the walks' granule, which a masked launch states)."""
     scoped, rings, after, products = allocations
+
+    def scoped_body():
+        program.family.scoped(functools.partial(body, *refs), *scoped, streams=rings, products=products,
+                              after_walks=tuple(after), over_rings=True)
+
     read = layout.read(refs)
     walks, active = read.walks, read.active
-
-    def run_tile(at: _Program):
-        def scoped_body():
-            at.family.scoped(functools.partial(body_for(at), *refs), *scoped, streams=rings,
-                             products=products, after_walks=tuple(after), over_rings=True)
-
-        if walks is None:
-            scoped_body()
-            return
+    if walks is not None:
         assert walk_rows is not None, "a masked launch states its walks' granule"
-        # Its batch row and head: its tile's where it steps over tiles, else its grid's (a masked launch is
-        # never persistent, `persists`).
-        row, head = (at.place[:2] if at.place is not None else
-                     (at.family.program_index("batch"), at.family.program_index("heads")))
-        pl.when(fwd._walked_program(at, walks, row, head, queries, walk_rows))(scoped_body)
 
-    def run():
-        if strided is None:
-            run_tile(program)
-            return
-        stepped = strided
-        stepped.run(program.family, lambda tile: run_tile(dataclasses.replace(
-            program, place=stepped.place(program.family, tile, causal=program.causal))))
-
+        def run():
+            pl.when(fwd._walked_program(program, walks, program.family.program_index("batch"),
+                                        program.family.program_index("heads"), queries, walk_rows))(
+                scoped_body)
+    else:
+        run = scoped_body
     if active is not None:
         pl.when(program.family.scalar_of(active) != 0)(run)
     else:
@@ -377,7 +305,7 @@ def _launch_body(program: _Program, layout, spec: algebra.Forward, hooks: Hooks,
                  kv_heads: int, group: int, page: int | None, batch: int, queries: int, kinds: tuple,
                  peaks: bool, training: bool, finishes: bool, certified: bool, interpret: bool,
                  value_width: int, turns: bool, joined: tuple = (), segmented: bool = False,
-                 persistent: bool = False, short_query: bool = False, column_blocks: int = 1) -> Callable:
+                 persistent: bool = False, short_query: bool = False) -> Callable:
     """`_launched`'s kernel body: its rings opened, each consumer's walk over its query block and the
     producer's loads, the roles scheduled as its family runs them; a `persistent` launch's tiles each in
     turn on its program's roles (`_persisted`)."""
@@ -435,7 +363,6 @@ def _launch_body(program: _Program, layout, spec: algebra.Forward, hooks: Hooks,
             # formed where it is stored (`afresh`).
             certificate = viewed(block).certify if certified else None
             out_stage = functools.partial(staged_after, after, None if after else refs.out_smem, index)
-            write_rows = True if column_blocks == 1 else (column == 0)
             fwd._consumer(at, spec, index, q_view,
                       lambda: viewed(afresh()), *stages, out_stage, row_smem, streams, views,
                       turn, streamed, block.first, read.spans, read.hooked,
@@ -449,7 +376,7 @@ def _launch_body(program: _Program, layout, spec: algebra.Forward, hooks: Hooks,
                           lax.div(head, group), tiles.block_k, interpret), value_width=value_width,
                       decided=refs.decided,
                       past_walks=walked, segmented=segmented, walking=walking, reach=reach,
-                      column_offset=column_offset, write_rows=write_rows,
+                      column_offset=column_offset,
                       pingpong=(mosaic.Turns(family, refs.schedule, index, named=not interpret)
                                 if paired and program.deferred else None))
 
@@ -478,17 +405,17 @@ def _launch_body(program: _Program, layout, spec: algebra.Forward, hooks: Hooks,
 
 
 @tuning.lowered_once(("hooks", "spec", "tiles", "family", "training", "interpret", "peaks", "out_dtype",
-                      "counted", "finishes", "name", "splits", "page", "column_width", "column_blocks",
-                      "shared_by", "certified", "flags", "walk_rows", "parts", "registers", "value_columns",
-                      "decides", "tmem_columns", "products", "total_value_width", "query_trig"))
+                      "counted", "finishes", "name", "splits", "page", "column_width", "shared_by",
+                      "certified", "flags", "walk_rows", "parts", "registers", "value_columns", "decides",
+                      "tmem_columns", "products", "total_value_width", "query_trig"))
 def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra.Forward, tiles: Tiles,
               family: mosaic.Family, training: bool, interpret: bool,
               peaks: bool, out_dtype, counted: bool, finishes: bool, name: str, splits: int = 1,
-              page: int | None = None, column_width: int | None = None, column_blocks: int = 1,
-              shared_by: int = 1, certified: bool = False, flags: bool = False,
-              walk_rows: int | None = None, parts: int = 1, registers: int | None = None,
-              value_columns: int | None = None, decides: bool = False, tmem_columns: int | None = None,
-              products: tuple | None = None, total_value_width: int | None = None, query_trig: bool = False):
+              page: int | None = None, column_width: int | None = None, shared_by: int = 1,
+              certified: bool = False, flags: bool = False, walk_rows: int | None = None, parts: int = 1,
+              registers: int | None = None, value_columns: int | None = None, decides: bool = False,
+              tmem_columns: int | None = None, products: tuple | None = None,
+              total_value_width: int | None = None, query_trig: bool = False):
     """`_launch`'s kernel lowered once per static facts and operand shapes/dtypes (`tuning.lowered_once`).
     `hooks` carries ShapeDtypeStructs in place of arrays, `name` identifies the kernel in reports, and
     `registers` states its consumer register budget (`Family.kernel`). Target names and prices stay out of
@@ -498,7 +425,8 @@ def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra
         query, key, value, read, page=page, column_width=column_width, parts=parts,
         query_multiple=tiles.query_multiple)
     short_query = query.shape[1] < tiles.block_q
-    group, consumers, block_q, block_k = heads // kv_heads, tiles.consumers, tiles.block_q, tiles.block_k
+    group, consumers = heads // kv_heads, tiles.consumers
+    block_q, block_k = tiles.block_q, tiles.block_k
     # The launch's output hook traced once at the whole tile (`output_program`), which its approximate math
     # and its one plan (`forward_block_plan`, read by its epilogue, `_Program.block_plan`) both read.
     out_dtype = query.dtype if out_dtype is None else jnp.dtype(out_dtype)
@@ -559,24 +487,19 @@ def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra
     turns = (family.takes_pingpong and not program.deferred
              and (not program.ahead if tiles.turns is None else tiles.turns))
     programs = _persistent_programs(program, read, kinds, layout, peaks=peaks, training=training,
-                                    certified=certified, decides=decides, splits=splits,
+                                    certified=certified, decides=decides, flags=flags, splits=splits,
                                     page=page, walk_rows=walk_rows, coded=codes is not None, turns=turns)
-    q_count = queries // pair
-    strided = _strided(read, family, batch, heads, q_count, splits, column_blocks, programs is not None)
-    body_for = functools.partial(
-        _launch_body, layout=layout, spec=spec, hooks=hooks, heads=heads, kv_heads=kv_heads, group=group,
-        page=page, batch=batch, queries=queries, kinds=kinds, peaks=peaks, training=training,
-        finishes=finishes, certified=certified, interpret=interpret, value_width=value_width, turns=turns,
-        joined=joined, segmented=segmented, persistent=programs is not None, short_query=short_query,
-        column_blocks=column_blocks)
-    entry = functools.partial(_entry, program, layout, body_for, (scoped, rings, after, products),
-                              queries=queries, walk_rows=walk_rows, strided=strided)
-    grid, grid_names = launch_grid(family, heads, batch, q_count * splits, "q_tiles",
+    body = _launch_body(program, layout, spec, hooks, heads=heads, kv_heads=kv_heads, group=group, page=page,
+                        batch=batch, queries=queries, kinds=kinds, peaks=peaks, training=training,
+                        finishes=finishes, certified=certified, interpret=interpret, value_width=value_width,
+                        turns=turns, joined=joined, segmented=segmented, persistent=programs is not None,
+                        short_query=short_query)
+    entry = functools.partial(_entry, program, layout, body, (scoped, rings, after, products),
+                              queries=queries, walk_rows=walk_rows)
+    grid, grid_names = launch_grid(family, heads, batch, queries // pair * splits, "q_tiles",
                                    causal=spec.form == "causal" and splits == 1)
     if programs is not None:
         grid, grid_names = (min(math.prod(grid), programs),), ("tiles",)
-    elif strided is not None:
-        grid, grid_names = (strided.programs,), ("tiles",)
     # Whole tiles segment apart from masked ones on plain causal inference; persistent launches state visits.
     cost, model = _launch_flops(spec, family, query, keys_count, value_width, tiles, peaks=peaks,
                                 training=training, counted=counted, shared_by=shared_by, splits=splits,
@@ -600,9 +523,8 @@ def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra
                          reducing_warpgroups=reduced, reduces=reduces, joined=joined)(
                              query_in, key, value, *leaves)
 
-
 def _persistent_programs(program: _Program, read: fwd._Read, kinds: tuple, layout, *, peaks: bool,
-                         training: bool, certified: bool, decides: bool, splits: int,
+                         training: bool, certified: bool, decides: bool, flags: bool, splits: int,
                          page: int | None, walk_rows: int | None, coded: bool, turns: bool) -> int | None:
     """A launch's programs where it runs a program a multiprocessor (`_persisted`): wherever its walk takes it
     (`persists`), unless its pin says not (`Tiles.persistent`); None where its grid is a program a tile."""
@@ -611,7 +533,7 @@ def _persistent_programs(program: _Program, read: fwd._Read, kinds: tuple, layou
     if tiles.persistent is False or multiprocessors is None:
         return None
     return multiprocessors if persists(
-        program, peaks=peaks, training=training, certified=certified, decides=decides,
+        program, peaks=peaks, training=training, certified=certified, decides=decides, flags=flags,
         splits=splits, page=page, into=read.into, walk_rows=walk_rows, spans=read.spans, coded=coded,
         relayed=layout.relays, riding_keys=bool(riding(family, kinds, "keys")), turns=turns) else None
 
@@ -703,20 +625,19 @@ def _persisted(program: _Program, streams, located: Callable, consumer: Callable
                            axis="tiles", outputs=(), interpret=interpret)
 
 
-def persists(program: _Program, *, peaks: bool, training: bool, certified: bool, decides: bool,
+def persists(program: _Program, *, peaks: bool, training: bool, certified: bool, decides: bool, flags: bool,
              splits: int, page: int | None, into, walk_rows: int | None, spans: _Spans | None, coded: bool,
              relayed: bool, riding_keys: bool, turns: bool) -> bool:
     """Whether a launch pinned `Tiles.persistent` runs so (`_persisted`): a ring family's plain inference walk
     (`RingFamily`, whose `persist` takes the walk's products, deferred steps and drain; mma.sync's and a TPU
-    core's take none) of one slice of a dense call's query tiles (including flagged rewalk-status stores,
-    whose per-consumer `row_smem` drains via `wait_smem_to_gmem` before the next tile), its consumers taking
-    no turns and its key views its own, its tiles after the walk none of its rings' slots
-    (`Family.stages_over_rings`: a persistent consumer primes its next tile's loads into slots its partner's
-    stores still read, `after_walk.over_rings_scoped`)."""
+    core's take none) of one slice of a dense call's query tiles, its consumers taking no turns and its key
+    views its own, its tiles after the walk none of its rings' slots (`Family.stages_over_rings`: a
+    persistent consumer primes its next tile's loads into slots its partner's stores still read,
+    `after_walk.over_rings_scoped`)."""
     family = program.family
     if not isinstance(family, RingFamily) or family.stages_over_rings:
         return False
-    return not (peaks or training or certified or decides or splits > 1 or page is not None
+    return not (peaks or training or certified or decides or flags or splits > 1 or page is not None
                 or into is not None or walk_rows is not None or spans is not None or coded or relayed
                 or riding_keys or turns or program.parts > 1 or scopes_products(family)
                 or program.value_columns is not None)
@@ -759,8 +680,7 @@ def _program_views(program: _Program, refs, read: fwd._Read, *, peaks: bool, kv_
     family, tiles = program.family, program.tiles
     row, head = (program.place[:2] if program.place is not None else
                  (family.program_index("batch", fresh=fresh), family.program_index("heads", fresh=fresh)))
-    column = (program.place[3] if program.place is not None and len(program.place) > 3
-              else None if read.block is None else family.scalar_of(read.block))
+    column = None if read.block is None else family.scalar_of(read.block)
     named = ({"keys": refs.k} if peaks or program.value_columns is not None
              else {"keys": refs.k, "values": refs.v})
     kv_head = lax.div(head, group)
