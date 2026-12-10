@@ -729,21 +729,18 @@ def _split(producer, values):
 class ProducerTiles:
     """A fused producer's tiling (`derivatives.Tiling`, `gemm.gemm`'s `prologue_tiling`): its base's and side
     arrays' types and the launch axes each side follows (`_prologue_axes`). A function of whole operands runs
-    as the kernel runs its stage, the algebra pass's rewrite of it (`algebra.rewritten`, as `_split` builds
-    the stage): on whole arrays as given outside a launch's body, else traced at those types with its calls
-    opened (`_inlined`) and each output pulled to the kernel's tile (`_prologue_tile`); so the value and every
-    order's derivative are the rewritten arithmetic's. Doubled, the operands then their tangents, each tangent
-    tiled as its operand is."""
+    on whole arrays as given outside a launch's body, else traced at those types with its calls opened
+    (`_inlined`, its custom derivatives' bodies the producer's) and each output pulled to the kernel's tile
+    (`_prologue_tile`); doubled, the operands then their tangents, each tangent tiled as its operand is."""
 
     types: tuple
     axes: tuple
 
     def evaluate(self, function: Callable, *tiles):
-        rewritten = algebra.rewritten(function)
         if not _on_tiles() and all(tile.shape == aval.shape for tile, aval in zip(tiles, self.types,
                                                                                     strict=True)):
-            return rewritten(*tiles)
-        closed, shapes = jax.make_jaxpr(rewritten, return_shape=True)(*self.types)
+            return function(*tiles)
+        closed, shapes = jax.make_jaxpr(function, return_shape=True)(*self.types)
         made = [_prologue_tile(functools.partial(_output, closed.replace(jaxpr=closed.jaxpr.replace(
             outvars=[out]))), self.types, self.axes, *tiles) for out in closed.jaxpr.outvars]
         return jax.tree.unflatten(jax.tree.structure(shapes), made)
@@ -757,7 +754,7 @@ class ProducerTiles:
         def pushed(*values):
             return jax.jvp(meaning, values[:len(arrays)], values[len(arrays):])[1]
 
-        tangent = functools.partial(_inlined, jax.make_jaxpr(algebra.rewritten(pushed))(*arrays, *arrays))
+        tangent = functools.partial(_inlined, jax.make_jaxpr(pushed)(*arrays, *arrays))
         taken = _prologue_axes(tangent, [*arrays, *arrays], arrays[0].shape)
         if isinstance(taken, Refusal):
             return taken
