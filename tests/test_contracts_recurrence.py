@@ -1224,7 +1224,7 @@ def test_the_chunked_op_holds_every_order_over_normal_draws(request):
 def assert_chunked_op_contract(edge: str, seeds: int) -> None:
     """The chunked op (`recurrence_chunk.chunk`: its kernel a product, `_per_product`, differentiated
     through the portable math, and the skip `D v`, `recurrence.skipped`, each through
-    `generation.linear_tangent`), the gated delta rule with a decay a head, its queries scaled, and the skip,
+    `derivatives.linear_tangent`), the gated delta rule with a decay a head, its queries scaled, and the skip,
     from a zero memory: every order of its output finite wherever float64 is a normal float32 and the rule a
     token at a time with its skip is (`plain_delta_rule`, in float64 the truth), at queries, keys and values
     whose products near float32's ends; near float32's largest wherever fla's own chunked form with the skip
@@ -1344,7 +1344,7 @@ def plain_ssd(x, dt, a, b, c, skip, state):
 
 def assert_decode_contract(edge: str, seeds: int | None = None) -> None:
     """A decode token in one launch (`recurrence.step`, the launch differentiated through its reference by
-    `generation.linear_tangent`; interpreted off a GPU), the gated delta rule with a decay a head and the
+    `derivatives.linear_tangent`; interpreted off a GPU), the gated delta rule with a decay a head and the
     skip: every order of its output and updated memory finite wherever float64 is a normal float32 and the
     token's update as the rule states it is (`plain_delta_rule` over one token), at queries, keys, values
     and memory whose products near float32's ends, at a model's 128 keys and values a head (the launch's

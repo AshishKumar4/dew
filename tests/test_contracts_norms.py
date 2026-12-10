@@ -635,7 +635,7 @@ def test_a_surrogate_holds_every_order(edge):
 def test_the_fused_norms_and_products_hold_every_order(edge):
     """`norm_swiglu`'s fused pre-norm seam, RMS norm, RMS norm with an activation after it (its tangent on
     the tile declared), gated norm, SiLU product and packed SiLU product (each through
-    `generation.linear_tangent`), interpreted on a CPU as the norm tests call them, each launched as its
+    `derivatives.linear_tangent`), interpreted on a CPU as the norm tests call them, each launched as its
     selector's choice launches it, on the logical axes production names (`RESIDUAL` a norm's rows,
     `MLP_HIDDEN` a product's), so a mesh runs it per shard: every order finite wherever float64 is a normal
     float32 and the plain formula, the norm and the product as written, is."""

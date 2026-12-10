@@ -33,6 +33,7 @@ from dew.nn.derivatives import (
     bind,
     contracted,
     declared_tangent,
+    linear_tangent,
     with_tangents_formed_at,
 )
 from dew.nn.kernels.templates.hooks import Hook, Side
@@ -770,7 +771,7 @@ def range_safe(product: Callable[[jax.Array, jax.Array], jax.Array], query: jax.
     it (`-2^-12`, where quartering both rows read 0); an entry whose split sum still overflows, every row
     through the prescaled query, its sums at the common power (`2^127`, where a raw row's `2 · 2^127`
     overflowed before a recovered row's `-2^127` met it); every higher order differentiates that
-    transpose as written (`traced`, `generation.linear_tangent`)."""
+    transpose as written (`traced`, `derivatives.linear_tangent`)."""
     from .kernels.templates import attention as template
 
     width = query.shape[-1]
@@ -828,7 +829,7 @@ def range_safe(product: Callable[[jax.Array, jax.Array], jax.Array], query: jax.
         return tuple(_range_safe_pullback(product, query, key, taken, power))
 
     rule = contracted("test_jax_nns_range_safe_form_holds_every_order")(
-        generation.linear_tangent(forward, backward, portable, kind=Protected(), primal=safe, traced=True))
+        linear_tangent(forward, backward, portable, kind=Protected(), primal=safe, traced=True))
     return rule(query, key)
 
 

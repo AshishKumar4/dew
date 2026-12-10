@@ -54,7 +54,7 @@ def attention_inputs(salt: int, shape: tuple):
                          [("tpu", None), *(("template", taken) for taken in ORDER_SETS)])
 def test_a_fused_attention_kernel_holds_every_order(implementation, taken):
     """The template's route (`attention_route._attend`) and splash (`splash._attention`, interpreted off a
-    TPU), each differentiated at every order (`generation.linear_tangent`, row 2654): every order runs
+    TPU), each differentiated at every order (`derivatives.linear_tangent`, row 2654): every order runs
     (forward mode, reverse mode, higher orders, remat, nested jit, scanned), finite wherever float64 is a
     normal float32 and the plain attention formula is, at queries, keys and values whose products near
     float32's ends; the template's over an order set a case (`ORDER_SETS`: every order in one case held its
@@ -76,7 +76,7 @@ def test_the_paged_decode_kernel_holds_every_order(edge: str | None = None, kern
     `kv_cache.template_paged` (the attention template's decode's, at its pages of 64 keys, on an H100 in the
     GPU flow, tests/test_gpu_attention_kernels.py: Mosaic GPU's interpreter runs its kernel through ordered
     callbacks, which no rematerialization differentiates), the gathered attention's derivatives through
-    `generation.linear_tangent`: every order runs in the query, the key and value pages and the sinks, finite
+    `derivatives.linear_tangent`: every order runs in the query, the key and value pages and the sinks, finite
     wherever float64 is a normal float32 and the plain formula, one query a row over its row's first `lengths`
     keys gathered from its pages with the sinks in the softmax, is. Runs every edge in one call when `edge`
     is None so each order compiles once across edges."""
@@ -170,7 +170,7 @@ _SPARSE_PAIRS = [_SPARSE_ORDERS[i:i + 2] for i in range(0, len(_SPARSE_ORDERS), 
 def test_the_sparse_latent_kernel_holds_every_order(taken_pair):
     """`sparse_selection.templated_context` (the attention template's decode over each query's selected
     latents, its value, interpreted off a GPU), the blocked XLA path's derivatives through
-    `generation.linear_tangent`: every order runs in the absorbed queries, the rope queries, the latents and
+    `derivatives.linear_tangent`: every order runs in the absorbed queries, the rope queries, the latents and
     the rope heads, finite wherever float64 is a normal float32 and the plain formula, each query's softmax
     over its selected latents and rope heads, is; a slot naming no key reads nothing. Paired order sets share
     tracing and plain-reference compiles across edges."""
