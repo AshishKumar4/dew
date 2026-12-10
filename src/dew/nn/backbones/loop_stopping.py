@@ -88,9 +88,10 @@ class Stopped(NamedTuple):
 class Stopping:
     """A call's `RowStop` as its passes run, and the one schedule they run by, a pass at a time (`ran_pass`,
     `read`), traced alone for each pass (`passes`) or once for a scan of them (`looping._Passes.stopping`),
-    which the loop hands only its pass, exit and cache: its tokens stopped so far (`exited`), the pass each stopped at (`chosen`, the last for those
-    none stopped), the state each keeps (`kept`), the gate logits of the exits its rule has read (`logits`,
-    `[steps - 1, B, S, 1]`, `NEVER_EXITS` where unread), and the batch rows each later pass ran (`widths`).
+    which the loop hands only its pass, exit and cache: its tokens stopped so far (`exited`), the pass each
+    stopped at (`chosen`, the last for those none stopped), the state each keeps (`kept`), the gate logits
+    of the exits its rule has read (`logits`, `[steps - 1, B, S, 1]`, `NEVER_EXITS` where unread), and the
+    batch rows each later pass ran (`widths`).
     A token of no real row (`real`, a pass's padding) is never waited for."""
 
     stop: RowStop

@@ -66,8 +66,9 @@ def walked(decide: Decide, variables: Variables, inputs: DecisionInputs, media: 
         # The windows running on, placed as a pass of that many is, so its programs are that pass's.
         plan = RowPlan.over(mesh_of(variables), decide._windows_holding(inputs.tokens.shape[1], count))
         part, offsets = order[:plan.global_rows], residual_reads(backbone.loop) is not None
-        taken = _by_rows(program(_taken, static_argnums=(2,))((held, inputs), part, offsets), offsets,
-                         *_placing(plan))
+        taken = _by_rows(program(_taken, static_argnames="reads_offsets")((held, inputs), part,
+                                                                          reads_offsets=offsets),
+                         *_placing(plan), reads_offsets=offsets)
         logits = program(_merged)(logits, ran(*taken, after, steps)[1], sure, part)
         widths += [plan.global_rows] * (steps - after)
     passes = jnp.where(sure, after, steps).astype(jnp.int32)
@@ -98,7 +99,7 @@ def _unsure_first(logits: jax.Array, inputs: DecisionInputs, temperatures: jax.A
     rows = sure_rows(logits, inputs, temperatures, bound)
     rows = rows if repeats is None else rows | repeats[:, None]
     owned = inputs.question_segments[:, :, None] == inputs.segments[:, None, :]
-    sure = jnp.all(jnp.where(owned, rows[:, None, :], True), axis=-1)
+    sure = jnp.all(~owned | rows[:, None, :], axis=-1)
     going = jnp.any(~rows & (inputs.segments > 0), axis=-1)
     return sure, jnp.argsort(~going, stable=True).astype(jnp.int32), jnp.sum(going)
 

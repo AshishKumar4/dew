@@ -291,7 +291,8 @@ class DecisionModel(HeadedModel):
         so far (`ScoringCarry`), which `scoring_later` runs on and `scoring_answered` reads, so a call of
         any count of passes, or one stopping some rows after a pass (a confidence exit), runs these three
         programs alone."""
-        conditioned = self._context_read(variables, inputs, False, None, END, None)
+        conditioned = self._context_read(variables, inputs, train=False, rngs=None, progress=END,
+                                         loop_passes=None)
         carry, _, _ = self._read(variables, inputs, media=media, train=False, rngs=None, progress=END,
                                  piece=LoopPiece("opened"), conditioned=conditioned)
         assert isinstance(carry, PassCarry), "an opening piece's walk"
