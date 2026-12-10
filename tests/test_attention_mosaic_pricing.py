@@ -778,6 +778,7 @@ def test_liveness_words_caches_layout_word_counts_across_calls():
     forward's 64 x 128 tiles over two consumers fit the registers a consumer holds there by the emitted
     count: its scope's accumulator held once, from its first store, and no integer scalar a register (as
     ptxas fits them in 168 registers, where the count read 399, then 247)."""
+    from dew.nn.kernels.lowered import kernels_live
     from dew.nn.kernels.templates import cost, emission, liveness, resources
 
     query = jax.ShapeDtypeStruct((1, 128, 2, 64), jnp.bfloat16)
@@ -806,11 +807,11 @@ def test_liveness_words_caches_layout_word_counts_across_calls():
         op, args = attention_mosaic._forward_call(wide, wide, wide, causal, None, scale=None,
                                                   natural=attention_mosaic.NATURAL)
         pinned = op.replace(config=attention_mosaic.Tiles(64, 128, 2, 2, family=WGMMA))
-        emission._LAUNCHED.clear()
-        jax.jit(lambda q, k, v: pinned(q, k, v, *args[3:], residuals=template.Kept.SPLIT,
-                                       interpret=False)).trace(*args[:3])
-    consumers = [max(launched.live[:2]) for launched in emission._LAUNCHED.values()]
-    assert consumers and 0 < max(consumers) <= resources.consumer_registers(2), consumers
+        traced = jax.jit(lambda q, k, v: pinned(q, k, v, *args[3:], residuals=template.Kept.SPLIT,
+                                                interpret=False)).trace(*args[:3])
+    # Each kernel the program launches by the name its launch gave it (`lowered.kernels_live`).
+    live = kernels_live(traced.jaxpr)
+    assert live and 0 < max(live.values()) <= resources.consumer_registers(2), live
 
 
 @COMPILES_ON_CPU

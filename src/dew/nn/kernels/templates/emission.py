@@ -2390,11 +2390,10 @@ def _body(kernel) -> jax_core.Jaxpr:
     return kernel.params["jaxprs"][0] if kernel.primitive is mpmd.mpmd_map_p else kernel.params["jaxpr"]
 
 
-def warps_of(kernel) -> float | None:
-    """The warps a kernel equation's programs issue over as its costed launch counted them (`_warps`: a
-    Mosaic GPU program's; 0 for another backend's), None where no costed launch counted it."""
-    launched = _LAUNCHED.get(_body(kernel))
-    return None if launched is None else launched.warps
+def launched_of(kernel) -> Launched | None:
+    """A kernel equation's costed launch (`Launched`: its work, the warps its programs issue over, each
+    warpgroup's most live registers a thread) as its emission counted it, None where none counted it."""
+    return _LAUNCHED.get(_body(kernel))
 
 
 def resident_of(kernel) -> int:

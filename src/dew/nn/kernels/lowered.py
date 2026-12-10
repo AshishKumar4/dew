@@ -14,12 +14,15 @@ from dataclasses import dataclass
 
 import jax
 import jax.experimental.mosaic.gpu as mgpu
+import jax.extend.core as jcore
 from jax._src.lib.mlir.dialects import gpu, nvvm
+from jax._src.pallas import mpmd
 from jax.experimental.mosaic.gpu import utils as mgpu_utils
 from jax.extend.mlir import ir
 from jax.extend.mlir.dialects import stablehlo
 
-from dew.nn.kernels.templates import assembled
+from dew.nn import programs
+from dew.nn.kernels.templates import assembled, emission
 from dew.telemetry.instrumentation import (
     BOUNDED,
     LAUNCH,
@@ -921,3 +924,24 @@ def compiled_alone(lowered: jax.stages.Lowered, options: jax.stages.CompilerOpti
             continue
         compiled[name] = Alone(tuple(assembled.carried(executable)))
     return compiled
+
+
+def kernels_live(jaxpr: jcore.Jaxpr) -> dict[str, int]:
+    """Each native kernel a traced program's `jaxpr` launches, anywhere within it (a branch's and a loop's
+    too), by its name as its launch named it (`report.named`; `assembled.kernel_of`'s kernel, no launch
+    digest), with the most
+    registers a thread of any of its warpgroups holds as its emission counted it (`emission.launched_of`:
+    `Launched.live`), the most of a name's launches where one name launches several (a rewalk's column
+    blocks). A kernel no costed launch counted is absent."""
+    found: dict[str, int] = {}
+    for equation in programs.equations(jaxpr):
+        if equation.primitive not in programs.NATIVE_KERNELS:
+            continue
+        launched = emission.launched_of(equation)
+        if launched is None or not launched.live:
+            continue
+        name = (equation.params["meshes"][0].kernel_name if equation.primitive is mpmd.mpmd_map_p
+                else equation.params["name"])
+        (kernel, _, _) = assembled.kernel_of(name)
+        found[kernel] = max(found.get(kernel, 0), max(launched.live))
+    return found
