@@ -987,7 +987,7 @@ def the_accurate_forms_hold_the_fast_backwards_least_normal_states() -> None:
             return with_gradients(scanned)(*values[:-1], values[-1])
 
     run = jax.jit(trained)
-    # The channel walk's shapes (`the_channel_walks_backward_holds_fp32s_range`), whole blocks of channels.
+    # The channel walk's shapes, whole blocks of channels.
     rows, length, channels, states = 1, 32, 128, 4
     f32 = jnp.float32
     tokens, rates = jnp.zeros((rows, length, channels), f32), jnp.zeros((channels, states), f32)
