@@ -143,9 +143,7 @@ class ObjectiveConfig(Bound):
     bound: functools.partial[Any]
     """The objective's class, an `Objective`, bound to the arguments the run states."""
 
-    @staticmethod
-    def _member(name: str) -> type:
-        return objectives[name]
+    _kind: ClassVar = objectives
 
     def build(self, **derived) -> Objective:
         """Build the objective from its arguments and those the caller
@@ -173,8 +171,8 @@ class MetricConfig(Bound):
     bound: functools.partial[Any]
     """The metric's class bound to the arguments the run states."""
 
-    @staticmethod
-    def _member(name: str) -> type:
+    @classmethod
+    def _member(cls, name: str) -> type:
         return _metric_class(name)
 
     def build(self, **derived) -> Metric:
