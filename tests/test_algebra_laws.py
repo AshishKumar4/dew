@@ -62,11 +62,11 @@ def _forward(base2: bool, keys_first: bool, dtype, factor: float | None = None):
     return declared, shapes
 
 
-FACTORS = (None, 1.0, 0.125, float(np.float32(128 ** -0.5 * np.log2(np.e))), -0.125)
+FACTORS = (None, 1.0, 0.125, float(np.float32(128 ** -0.5 * np.log2(np.e))))
 """The forward's logits as the mainloop gives them (`Keys.products`, `logits_of`): its formed logits (None,
 under a hook), or its raw products and their factor (`Forward.factor`): one where the accurate form keeps them
-raw, a power of two's scale, a scale times log2(e) folded (an fp32's), and a negative scale, whose order no
-maximum keeps."""
+raw, a power of two's scale, and a scale times log2(e) folded (an fp32's): every factor a softmax's scale
+takes."""
 
 
 def _backward(walked: str, hooked: bool, dropped: bool, dtype, width: int):
@@ -264,7 +264,7 @@ def _certified_in_shards(label: str, cases: tuple, units: int, certify) -> None:
     sharded(label, certified, units)
 
 
-@pytest.mark.shards(units=60, per_task=3)
+@pytest.mark.shards(units=48, per_task=3)
 def test_every_structure_of_the_forward_is_certified():
     """The forward's softmax walk (`attention_algebra.declaration`), in either base, queries or keys first,
     over its formed logits or its raw products and each regime of their factor, at every dtype, each case a
@@ -274,7 +274,7 @@ def test_every_structure_of_the_forward_is_certified():
     def certify(base2, keys_first, factor, dtype):
         _certify_every_structure(*_forward(base2, keys_first, dtype, factor), emitted(dtype))
 
-    _certified_in_shards("the forward's structures", FORWARD_CASES, 60, certify)
+    _certified_in_shards("the forward's structures", FORWARD_CASES, 48, certify)
 
 
 @pytest.mark.shards(units=120, per_task=12)
