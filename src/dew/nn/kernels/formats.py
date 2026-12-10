@@ -415,8 +415,9 @@ def _mxfp8_scale_arithmetic(dtype, codes, exponents, invalid):
 
 def _mxfp8_decoded(dtype, codes, exponents, invalid):
     """The codes at their blocks' scales (`_mxfp8_scale_arithmetic`), each NaN OCP MX's: a NaN code's its
-    stored sign, the NaN scale's positive."""
-    landed = _mxfp8_scale_arithmetic(dtype, codes, exponents, invalid)
+    stored sign, the NaN scale's positive; an integer `dtype`'s values the fp32 ones converted."""
+    landing = dtype if jnp.issubdtype(dtype, jnp.inexact) else jnp.dtype(jnp.float32)
+    landed = _mxfp8_scale_arithmetic(landing, codes, exponents, invalid)
     # Read the E4M3 sign from storage; an invalid E8M0 scale instead denotes an unsigned NaN.
     stored = jax.lax.bitcast_convert_type(codes, jnp.uint8)
     special = (stored & np.uint8(0x7F)) == np.uint8(0x7F)
