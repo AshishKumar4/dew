@@ -594,8 +594,13 @@ def _contracted(laid: list, form: Ratio, domain: tuple[int, ...]) -> jax.Array |
                                *[jnp.concatenate([part[..., None] for part in slot], axis=-1)
                                  for slot in slots])
 
+    def exact(coefficient) -> bool:
+        # A site's dot's coefficient met anywhere in range alike (a power of two), so met before the
+        # products, where its range holds: `(s tq) dk` finite where `(tq dk) s` passed float32's largest.
+        return bool(form.einsum) and math.frexp(abs(coefficient))[0] == 0.5
+
     shared = {coefficient for coefficient, _ in terms}
-    if len(terms) > 1 and len(shared) == 1 and shared != {1.0}:
+    if len(terms) > 1 and len(shared) == 1 and shared != {1.0} and not exact(*shared):
         # One coefficient every term shares: the terms summed in one contraction and scaled after (a scaled
         # product's derivative as JAX's of its value, `(dq k + q dk) s`, one sum rounded once).
         (coefficient,) = shared
@@ -604,16 +609,16 @@ def _contracted(laid: list, form: Ratio, domain: tuple[int, ...]) -> jax.Array |
     if len(terms) == 1:
         coefficient, indices = terms[0]
         parts = [squeezed(index) for index in indices]
-        # As JAX's derivatives of a site's scaled dot take its scale: a transpose's on its cotangent (its
-        # last factor) before the products, a coefficient whose rounding it moves (no power of two: one of
-        # a power of two rounds alike wherever it is met in range, met where its range holds); a first
-        # derivative's on its first operand (the plain formula's scaled operand); above it, after the
-        # products (a scale of 2^-80 never met with a direction of 2^-80 alone).
-        rounds = bool(form.einsum) and math.frexp(abs(coefficient))[0] != 0.5
-        after = form.order != 1 and not (form.transposed and rounds)
+        # As JAX's derivatives of a site's scaled dot take its scale where it rounds (no power of two): a
+        # transpose's on its cotangent (its last factor) before the products, a higher order's after them;
+        # a first derivative's on its first operand (the plain formula's scaled operand), as a power of
+        # two's at any order (`exact`); a state's above its first after its products (a scale of 2^-80
+        # never met with a direction of 2^-80 alone).
+        rounds = bool(form.einsum) and not exact(coefficient)
+        after = form.order != 1 and not exact(coefficient) and not (form.transposed and rounds)
         if form.transposed and rounds:
             parts[-1] = weighed(coefficient, parts[-1])
-        elif form.order == 1:
+        elif form.order == 1 or exact(coefficient):
             parts[0] = weighed(coefficient, parts[0])
         subscripts = ",".join(map(labels, axes))
         found = portable_einsum(subscripts + "->" + labels(output), *parts)

@@ -230,11 +230,9 @@ def test_a_scaled_reads_second_order_keeps_a_reduced_states_placement(placed):
 
 
 def test_a_scaled_reads_mixed_second_order_meets_its_scale_with_both_directions():
-    """A scaled read (`contraction.scaled_contract`, `i,ij->j`, its scale 2^-80) of one entry differentiated
-    in its state (a direction of 2^100) and then in its reader (one of 2^-80): its mixed second derivative,
-    the scale times both directions, is the finite 2^-60, the scale never met with the reader's direction
-    alone (2^-160, past float32's least subnormal: every derivative above the first the ratio's exact one,
-    `ratios._realized`)."""
+    """A scaled read's mixed second order (scale 2^-80, directions 2^100 and 2^-80) is the finite 2^-60; a
+    site's dot's orders are the plain product's bit for bit, a power-of-two scale met where its range holds
+    (1/4 of a query's direction 2^127 against a key's -4 is -2^127, `ratios._contracted`)."""
     from dew.algebra import contraction
 
     read = contraction.scaled_contract("i,ij->j", np.float32(2.0 ** -80), np.dtype(np.float32))
@@ -246,9 +244,8 @@ def test_a_scaled_reads_mixed_second_order_meets_its_scale_with_both_directions(
 
     _, mixed = jax.jvp(in_state, (reader,), (jnp.full(1, 2.0 ** -80, jnp.float32),))
     np.testing.assert_array_equal(np.asarray(mixed), np.full(1, 2.0 ** -60, np.float32))
-    # A normal draw's orders the plain product's to the bit, its scale met as JAX's of `einsum * s` meet it.
-    def contracted(q, k):
-        return contraction.contracted_ratio(("bqd", "bkd"), "bqk", (q, k), 32 ** -0.5, jnp.float32,
+    def contracted(q, k, scale=32 ** -0.5):
+        return contraction.contracted_ratio(("bqd", "bkd"), "bqk", (q, k), scale, jnp.float32,
                                             einsum={"precision": None, "preferred_element_type": jnp.float32})
 
     def plain(q, k):
@@ -268,6 +265,10 @@ def test_a_scaled_reads_mixed_second_order_meets_its_scale_with_both_directions(
 
     for mine, theirs in zip(orders(contracted), orders(plain), strict=True):
         np.testing.assert_array_equal(np.asarray(mine), np.asarray(theirs))
+    unit = jnp.zeros((1, 1, 16), jnp.float32).at[..., 0].set(1.0)
+    extreme = jax.jvp(lambda x: jax.jvp(lambda y: contracted(x, y, 0.25), (unit,), (-4 * unit,))[1],
+                      (2.0 ** 125 * unit,), (2.0 ** 127 * unit,))[1]
+    np.testing.assert_array_equal(np.asarray(extreme), np.full((1, 1, 1), -2.0 ** 127, np.float32))
 
 
 def test_a_decayed_values_mixed_second_order_meets_its_decay_with_both_directions():
