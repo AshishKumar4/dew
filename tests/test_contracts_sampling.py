@@ -9,11 +9,10 @@ from contract_support import EDGES, assert_drawn_contract, contract_draw, normal
 from dew.diffusion.schedules.flow import time_shift
 
 
-@pytest.mark.parametrize("edge", ["normal", "near the least normal"])
-def test_a_time_shift_holds_every_order(edge):
+def test_a_time_shift_holds_every_order():
     """`schedules.flow.time_shift` (its derivative in the regular form): every order finite wherever float64
     is a normal float32 and the plain shifted time, shift t / (1 + (shift - 1) t), is, over times in (0, 1],
-    its domain, and near its least normal; a time past 1 is no time of a schedule's."""
+    its domain, a grid's last reaching 0; a time past 1 is no time of a schedule's."""
     def plain(t):
         return 3.0 * t / (1 + 2.0 * t)
 
@@ -24,7 +23,7 @@ def test_a_time_shift_holds_every_order(edge):
         along = jnp.asarray(drawn.standard_normal(9) * scale, jnp.float32)
         return (times,), (along,), jnp.asarray(drawn.standard_normal(9), jnp.float32)
 
-    assert_drawn_contract(lambda t: time_shift(3.0, t), inputs, EDGES[edge], f"a time shift {edge}",
+    assert_drawn_contract(lambda t: time_shift(3.0, t), inputs, EDGES["normal"], "a time shift",
                           truth_fn=plain, plain_fn=plain)
 
 

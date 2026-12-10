@@ -212,18 +212,17 @@ def an_accumulating_step_updates_the_optimizer_in_its_commit_alone():
 
 def _windowed(skip: bool, seed, *, split: int, steps: int, accumulation: int = 1) -> dict:
     """`steps` steps of a one-layer LM over the batches `seed` draws, each read in `split` microbatches,
-    `accumulation` steps a window, from the start `seed` draws (`placement_parity.widened_start`; in float64
+    `accumulation` steps a window, from the start `seed` draws (`placement_parity.widened_start`; float64
     where the process runs in it, a check-1 truth): a run that commits each window apart from its pooling
-    (`scans_window`, `commit_program`, row 15740), or one that skips a step not finite (`skip`), whose
-    program commits it under a conditional. A state its step did not return is handed in at the second
-    step (a copy, as a restore hands one). Its program's form and commits asserted as it runs; returns its
-    weights, each step's loss, and the updates and tokens each step's commit counted."""
+    (`scans_window`, `commit_program`, row 15740), or one that skips a step not finite (`skip`), committing
+    under a conditional; a copy handed in at the second step. Its program's form and commits asserted as it
+    runs; returns its weights, each step's loss, and the updates and tokens each step's commit counted."""
     from dew.nn.backbones.causal_transformer import CausalTransformer
     from dew.objectives.lm import LMObjective
     from dew.telemetry.instrumentation import hlo_instructions
     from dew.training.model_flops import prepare_counts
 
-    def built(wide: bool) -> tuple[Trainer, LMObjective]:
+    def built(wide: bool, split: int = split, accumulation: int = accumulation) -> tuple[Trainer, Objective]:
         model = CausalTransformer(vocab_size=64, emb_features=16, num_layers=1, num_heads=2, mlp_features=32,
                                   max_seq_len=8, dtype=jnp.float64 if wide else jnp.float32)
         objective = LMObjective(model, 8)
@@ -254,6 +253,11 @@ def _windowed(skip: bool, seed, *, split: int, steps: int, accumulation: int = 1
             # Handed in mid-window: a state its step did not return.
             state = jax.tree.map(jnp.copy, state)
         state, loss, _, _, _, committed = step(state, batch)
+        if index == 0 and split == 1 and accumulation == 2 and not skip:
+            # A window a microbatch in, refused by a step scanning two that commits (`WindowCount.scannable`).
+            scanning, doubled = built(wide, 2, 1)[0], {"text": np.tile(batch["text"], (2, 1))}
+            with pytest.raises(ValueError, match="committed inside a call"):
+                scanning.compile(state, doubled)(state, doubled)
         losses.append(np.asarray(loss))
         updates.append(int(committed.count))
         tokens.append(np.asarray(committed.tokens))
@@ -278,13 +282,10 @@ def test_a_split_steps_window_commits_in_a_program_of_its_own():
 
 @pytest.mark.parametrize(("split", "accumulation"), [(1, 2), (2, 2)])
 def test_a_window_spanning_steps_commits_apart_once_it_fills(split, accumulation):
-    """A window of `accumulation` steps, each read in `split` microbatches: each step's program pools its
-    microbatches with no conditional, and the host commits the window in its own program after the
-    microbatch that fills it (`Transaction.apart`, row 15740), counting the window's microbatches itself, read
-    again from a state its step did not return (a copy handed in mid-window, as a restore hands one): the
-    window's tokens at the step that commits it and none between. It trains on par from float64 (check 1,
-    `layouts_agree`) with a run whose program commits under a conditional (one that skips a step not finite,
-    every step finite here), each step's loss on par and its updates and tokens counted alike."""
+    """A window of `accumulation` steps, each read in `split` microbatches with no conditional, committed by
+    the host in its own program after the step that fills it (row 15740), counted again from a state its
+    step did not return; a part-filled one refused by a step that scans and commits. On par from float64
+    (check 1) with a run that commits under a conditional, its losses, updates and tokens alike."""
     run = functools.partial(_windowed, split=split, accumulation=accumulation, steps=2 * accumulation)
     label = f"a window of {accumulation} steps at {split} microbatches committed in a program of its own"
     layouts_agree(run, lambda seed: (np.int32(seed),), label, layout=False, reference=True)

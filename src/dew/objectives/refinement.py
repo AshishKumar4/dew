@@ -64,9 +64,6 @@ class Ends(NamedTuple):
     first: jax.Array
     last: jax.Array
     estimate: jax.Array | None = None
-    before: jax.Array | None = None
-    """The walk's estimate before its last (`[blocks, B, S, D]`, cut from the gradient), where the model sows
-    it (a fixed walk's), its last step's start (`refinement_metrics`' step); None elsewhere."""
 
 
 @runtime_checkable
@@ -115,9 +112,7 @@ def walks(sown: Variables) -> dict[str, Ends]:
             # Flax keeps a sown value in a tuple, one an application.
             found["/".join(path)] = Ends(*(jax.lax.stop_gradient(node[name][0])
                                            for name in ("anchor", "first", "last")),
-                                         estimate=node["estimate"][0] if "estimate" in node else None,
-                                         before=jax.lax.stop_gradient(node["before"][0]) if "before" in node
-                                         else None)
+                                         estimate=node["estimate"][0] if "estimate" in node else None)
             return
         for name, child in node.items():
             if isinstance(child, Mapping):
@@ -215,15 +210,12 @@ def with_term(prediction: Ratio, term: Ratio, weight: float) -> Ratio:
 
 class Sums(NamedTuple):
     """A refinement term's sums over every site's walk (`refinement_sums`): each document's errors ‖G - Y‖²
-    and travel ‖Y - X‖² over its blocks and tokens (`document_sums`), and over the real tokens, the travel
-    (`moved`), the stream the loop leaves, ‖a + Σ_blocks Y‖² (`stream`), and the last step's ‖Y - before‖²
-    (`stepped`, where every site sows its walk's `before`)."""
+    and travel ‖Y - X‖² over its blocks and tokens (`document_sums`), and over the real tokens the stream
+    the loop leaves, ‖a + Σ_blocks Y‖² (`stream`)."""
 
     errors: jax.Array
     travels: jax.Array
-    moved: jax.Array
     stream: jax.Array
-    stepped: jax.Array | None
 
 
 def refinement_terms(query: Query | None, ends: Mapping[str, Ends], step: Step, *, rows: int,
@@ -279,43 +271,31 @@ def refinement_sums(query: Query | None, ends: Mapping[str, Ends], step: Step, *
         else:
             raise ValueError(f"a refinement term reads each site's query, and the forward asked none at "
                              f"{site or 'the model'}: ask it at the documents' times (`query_at`)")
-        held, wide = owned.reshape(rows, -1) >= 0, at_least_fp32(last.dtype)
-
-        def over_real(values: jax.Array, held: jax.Array = held) -> jax.Array:
-            return jnp.sum(jnp.where(held, values, 0))
-
+        wide = at_least_fp32(last.dtype)
         errors, travels = document_sums(estimate.reshape(flat), first, last, owned.reshape(rows, -1), count)
-        moved = over_real(jnp.sum(jnp.square(last.astype(wide) - first.astype(wide)), axis=(0, -1)))
-        stream = over_real(jnp.sum(jnp.square(walk.anchor.reshape(flat[1:]).astype(wide)
-                                              + jnp.sum(last.astype(wide), axis=0)), axis=-1))
-        stepped = None if walk.before is None else over_real(jnp.sum(jnp.square(
-            last.astype(wide) - walk.before.reshape(flat).astype(wide)), axis=(0, -1)))
-        sums.append(Sums(errors, travels, moved, stream, stepped))
+        stream = jnp.sum(jnp.where(owned.reshape(rows, -1) >= 0, jnp.sum(jnp.square(
+            walk.anchor.reshape(flat[1:]).astype(wide) + jnp.sum(last.astype(wide), axis=0)), axis=-1), 0))
+        sums.append(Sums(errors, travels, stream))
     assert sums, "a refinement term reads at least one site's walk"
-    steps = [each.stepped for each in sums if each.stepped is not None]
 
     def summed(field: str) -> jax.Array:
         return functools.reduce(jnp.add, (getattr(each, field) for each in sums))
 
-    return Sums(summed("errors"), summed("travels"), summed("moved"), summed("stream"),
-                functools.reduce(jnp.add, steps) if len(steps) == len(sums) else None)
+    return Sums(summed("errors"), summed("travels"), summed("stream"))
 
 
 def refinement_metrics(sums: Sums, terms: jax.Array, masses: jax.Array, drawn: jax.Array) -> dict[str, Ratio]:
     """What a refinement term reports beside itself, each a `Ratio` its microbatches pool: the term over the
     documents whose drawn time (`drawn`, each document's) falls in the low, middle and high third of [0, 1]
-    (`refinement/low`, `/mid`, `/high`); the travel over the stream the loop leaves (`/travel`); the share of
-    the real documents (a mass its task scores) that travelled nowhere (`/still`); and, where every site
-    sows its walk's `before`, the last step's length over the travel (`/step`)."""
+    (`refinement/low`, `/mid`, `/high`); the documents' travel over the stream the loop leaves (`/travel`);
+    and the share of the real documents (a mass its task scores) that travelled nowhere (`/still`)."""
     real = jax.lax.stop_gradient(masses) > 0
     bands = {"low": drawn < 1 / 3, "mid": (drawn >= 1 / 3) & (drawn < 2 / 3), "high": drawn >= 2 / 3}
     report = {f"refinement/{name}": mass_weighted(terms, jnp.where(within, masses, 0))
               for name, within in bands.items()}
-    report["refinement/travel"] = Ratio(sums.moved, sums.stream)
+    report["refinement/travel"] = Ratio(jnp.sum(sums.travels), sums.stream)
     still = (sums.travels == 0) & real
     report["refinement/still"] = Ratio(jnp.sum(still.astype(jnp.float32)), jnp.sum(real.astype(jnp.float32)))
-    if sums.stepped is not None:
-        report["refinement/step"] = Ratio(sums.stepped, sums.moved)
     return report
 
 

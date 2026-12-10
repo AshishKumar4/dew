@@ -1366,8 +1366,9 @@ class StepCompiler[L, E]:
         every = ([jax.device_put(np.int32(part), NamedSharding(mesh, P())) for part in range(split)]
                  if candidate.scanned else None)
         commit = self._commit_of(planned)
-        # The microbatches its window holds, counted on the host where its commit is apart (row 15740).
-        count = None if commit is None else WindowCount(window)
+        # The microbatches its window holds, counted on the host where its commit is apart or its step scans
+        # them (row 15740): a part-filled window refused before a scanning call (`WindowCount.scannable`).
+        count = None if commit is None and not candidate.scanned else WindowCount(window)
 
         def run(current, batch, sampled: bool = False):
             # A sampled step summarizes what the run inspects (`Planned.sampled`); every other, the plan's.
@@ -1384,6 +1385,8 @@ class StepCompiler[L, E]:
                 current = held_beside(stepping, candidate, current, window, donor)
                 if count is not None:
                     count.read(current.accumulation)
+                    if candidate.scanned and not inspecting:
+                        count.scannable(split, closes=commit is None)
                 outputs = []
                 moving, frozen = apart(current)
                 for part, executable in zip(calls, executables, strict=True):

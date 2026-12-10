@@ -835,12 +835,16 @@ class Trials:
 
             # The window its microbatches pool apart committed as the run commits it, once it fills
             # (`WindowCount`, the runner's).
-            count = None if planned.commit is None else WindowCount(local_count(stepped.window_size))
+            scanned = planned.candidate.scanned
+            count = (None if planned.commit is None and not scanned
+                     else WindowCount(local_count(stepped.window_size)))
 
             def once() -> None:
                 nonlocal current
                 if count is not None:
                     count.read(current.accumulation)
+                    if scanned:
+                        count.scannable(planned.split, closes=planned.commit is None)
                 for part in parts:
                     current, *stepped = planned.executable(current, held, self.batch, part)
                     covered = planned.split if planned.candidate.scanned else 1
