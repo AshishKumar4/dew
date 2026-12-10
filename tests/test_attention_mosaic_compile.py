@@ -1531,7 +1531,8 @@ def test_a_causal_d256_shared_keys_backward_compiles_spill_free_at_64x64_on_an_a
 @pytest.mark.usefixtures("without_deterministic_ops")
 def test_wide_fp32_and_hooked_forwards_derive_whole_width_and_rare_epilogue_spill_free_on_an_h100():
     """256-wide bf16 H100 forwards writing fp32 outputs (`Kept.OUTPUT` direct, differentiated `tanh` and
-    sigmoid-gated `attention_route.attend` selecting `Kept.SPLIT`, and sigmoid-gated inference) chunk their
+    sigmoid-gated `attention_route.attend` keeping their output and rows alike, `Kept.OUTPUT`, and
+    sigmoid-gated inference) chunk their
     epilogue stage (`Family.stores_chunks`) to derive a single whole-width two-consumer launch, take
     `_rarely_settled`'s row-reciprocal multiply on the common path instead of element-wise divisions, and
     compile spill-free across every judged build."""
@@ -1617,7 +1618,7 @@ def test_wide_fp32_and_hooked_forwards_derive_whole_width_and_rare_epilogue_spil
         for out_dtype, cfg in tanh_chosen), tanh_chosen
     for run in runs([found[0]]):
         carried = [binary["kernel"] for binary in run.get("binaries", ())]
-        assert "attention_peaks" in carried and "attention_training" in carried, (run["build"], carried)
+        assert "attention_forward" in carried, (run["build"], carried)
 
     direct_chosen = primary_chosen("direct-fp32")
     assert direct_chosen and all(
@@ -1631,7 +1632,7 @@ def test_wide_fp32_and_hooked_forwards_derive_whole_width_and_rare_epilogue_spil
         cfg.columns is None and cfg.consumers == 2 for _, cfg in gated_chosen), gated_chosen
     for run in runs([found[2]]):
         carried = [binary["kernel"] for binary in run.get("binaries", ())]
-        assert "attention_training" in carried, (run["build"], carried)
+        assert "attention_forward" in carried, (run["build"], carried)
 
 
 @COMPILES_ON_CPU
