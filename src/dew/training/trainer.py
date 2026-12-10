@@ -633,24 +633,35 @@ class Trainer(Generic[Loss, Effects]):
         objective's own (`Objective.trace_key`, its EMA among it) at its current rung, the optimizer's config
         and the updates or examples it was built for, or an Optax transformation given built by the object
         given (`Held`: a trainer handed it again reads the step, PF03), the device steps of the step
-        `compiler` builds (`PhasePasses.device`), and every setting the step reads; its links the candidate's
-        key's (row 6022). None where a value states none of
-        it: an objective that states no trace, a custom step, a device step or a setting compared by identity
-        (`frozen_value`), a loss scale given built, stated links, or a run measuring its kernels' configs."""
+        `compiler` builds (`PhasePasses.device`), and every setting the step reads, its mesh by its value (a
+        `MeshSpec`, or a mesh given built by its devices and axes, which `frozen_value` refused as a context
+        decorator's callable, so a trainer given one traced its step at every fit and every plan's rung
+        again); its links the candidate's key's (row 6022). None where a value states none of it: an
+        objective that states no trace, a custom step, a device step or a setting compared by identity
+        (`frozen_value`), a loss scale given built, stated links, a run measuring its kernels' configs, or a
+        key that hashes by nothing (a module whose field holds a mapping)."""
         from dew.objectives.base import UNKEYED, frozen_value, stated_trace
 
         stated = stated_trace(objective)
         if (stated is None or self.step is not None or self._scaled is None or compiler.stated_links
                 or self.tune_kernels):
             return None
-        settings = frozen_value((self._config, compiler.phase_passes.device, self.mesh, self.layout,
-                                 self.inspection, self.param_dtype, self.diloco))
+        settings = frozen_value((self._config, compiler.phase_passes.device, self.layout, self.inspection,
+                                 self.param_dtype, self.diloco))
         if settings is UNKEYED:
             return None
-        return (type(objective), stated, settings, None if self._given is None else Held(self._given),
-                self._shape.updates, self._shape.examples, self._microbatches, self.accumulation, self.split,
-                self._scaled, self.lower_for, compiler.narrow, self.record, self.skip_nonfinite,
-                self.phase_passes.sampled)
+        given = None if self._given is None else Held(self._given)
+        key = (type(objective), stated, settings, self.mesh, given, self._shape.updates,
+               self._shape.examples, self._microbatches, self.accumulation, self.split, self._scaled,
+               self.lower_for, compiler.narrow, self.record, self.skip_nonfinite, self.phase_passes.sampled)
+        try:
+            hash(key)
+        except TypeError as unhashable:
+            # A module the objective states by itself whose field holds an open value (a mapping a layer
+            # kind names) hashes by none of it: the step states no value it is kept by, and traces again.
+            _log.debug("a step keyed by no value is traced at each compile: %s", unhashable)
+            return None
+        return key
 
     def _stepping(self, objective: Objective[Loss, Effects] | None = None,
                   compiler: StepCompiler | None = None) -> Stepping[Loss, Effects]:
