@@ -1363,6 +1363,8 @@ class StepCompiler[L, E]:
         # A split step's whole from its microbatches' outputs, its loss as an unsplit step logs it.
         whole = self.whole_program()
 
+        every = ([jax.device_put(np.int32(part), NamedSharding(mesh, P())) for part in range(split)]
+                 if candidate.scanned else None)
         commit = self._commit_of(planned)
         # The microbatches its window holds, counted on the host where its commit is apart (row 15740).
         count = None if commit is None else WindowCount(window)
@@ -1372,7 +1374,9 @@ class StepCompiler[L, E]:
             held = (planned.sampled.executable if sampled and planned.sampled is not None
                     else planned.executable)
             inspecting = held is not planned.executable
-            executables = [held] * split
+            # A sampled step reads its microbatches a call each, where the plan's step scans them.
+            calls = every if inspecting and every is not None else parts
+            executables = [held] * len(calls)
             donor = None
             if current.inner is None and current.window_size is not returned[0]:
                 current, donor = laid_out(current, window)
@@ -1382,7 +1386,7 @@ class StepCompiler[L, E]:
                     count.read(current.accumulation)
                 outputs = []
                 moving, frozen = apart(current)
-                for part, executable in zip(parts, executables, strict=True):
+                for part, executable in zip(calls, executables, strict=True):
                     moving, *output = communicators.called(
                         executable, functools.partial(executable, moving, frozen, batch, part))
                     outputs.append(tuple(output))
@@ -1402,8 +1406,9 @@ class StepCompiler[L, E]:
                 returned[0] = stepped.window_size
                 if count is not None:
                     count.returned(stepped.accumulation)
-                # A split step's metrics through its whole, which pools them and reads each as its value.
-                return (stepped, *(whole(outputs) if split > 1 else outputs[0]))
+                # A split step's metrics through its whole, which pools them and reads each as its value; a
+                # step that scans its microbatches returns its whole (`Candidate.scanned`).
+                return (stepped, *(whole(outputs) if len(outputs) > 1 else outputs[0]))
         return run
 
     def _commit_of(self, planned: Planned) -> jax.stages.Compiled | None:

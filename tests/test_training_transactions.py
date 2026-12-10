@@ -246,7 +246,8 @@ def _windowed(skip: bool, seed, *, split: int, steps: int, accumulation: int = 1
     step = train.compile(state, batches[0])
     ops = {instruction.op for instruction in hlo_instructions(train.executable.as_text()).values()}
     assert ("conditional" in ops) is skip, (skip, sorted(ops))
-    assert (train._compiled.planned.commit is None) is skip
+    scans, planned = not skip and split > 1 and accumulation == 1, train._compiled.planned
+    assert planned.candidate.scanned is scans and (planned.commit is None) is (skip or scans)
     losses, updates, tokens = [], [], []
     for index, batch in enumerate(batches):
         if index == 1:
@@ -265,11 +266,10 @@ def _windowed(skip: bool, seed, *, split: int, steps: int, accumulation: int = 1
 
 
 def test_a_split_steps_window_commits_in_a_program_of_its_own():
-    """A step read in two microbatches, its window its step's, pooled by a shared mean: each microbatch's
-    program pools it with no conditional, whose predicate a GPU reads back to the host on every call, and
-    its window commits in a program of its own the host calls once both are pooled (`Transaction.apart`,
-    `commit_program`, row 15740), once a step, its tokens counted there. It trains on par from float64
-    (check 1, `layouts_agree`) with a run whose step's last microbatch commits it under a conditional (one
+    """A step read in two microbatches, its window its step's, pooled by a shared mean: its one program
+    scans both, with no conditional, whose predicate a GPU reads back to the host on every call, and
+    commits the window after them (`scans_window`, row 15740), one call a step. It trains on par from
+    float64 (check 1, `layouts_agree`) with a run whose last microbatch commits it under a conditional (one
     that skips a step not finite, every step finite here), the two programs XLA fuses apart each rounding a
     sum of the same terms its own way, their losses on par and their counts alike."""
     layouts_agree(functools.partial(_windowed, split=2, steps=3), lambda seed: (np.int32(seed),),
