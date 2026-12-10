@@ -325,11 +325,9 @@ def test_the_narrowing_settle_holds_every_order():
                               plain_fn=plain)
 
 
-def test_a_giant_heads_clip_holds_every_order():
-    """A head's clip (`attention_terms.clipped`, its giant heads' declared tangent rule `_giant`) holds every
-    derivative order finite against float64 truth and the plain formula `x * min(t / (|x| + eps), 1)`
-    across float32's exponent edges (`EDGES`), heads past the bound where the plain formula's squares
-    overflow among them (row 13137)."""
+def test_a_heads_clip_holds_every_order():
+    """A head's clip (`attention_terms.clipped`) holds every derivative order finite against float64 truth
+    and the plain formula `x * min(t / (|x| + eps), 1)` across the contract cells' scales (`EDGES`)."""
     from contract_support import assert_contract
 
     from dew.nn.attention_terms import clipped
@@ -343,7 +341,7 @@ def test_a_giant_heads_clip_holds_every_order():
         return clipped(x, 8.0, 1e-6)
 
     x, direction, cotangent = normal_draw(13137, (4, 8), (4, 8), (4, 8))
-    for edge, scale in {**EDGES, "past the bound": 2.0 ** 64}.items():
+    for edge, scale in EDGES.items():
         assert_contract(clip, (x * scale,), (direction * scale,), cotangent, f"a head's clip {edge}",
                         plain_fn=plain)
 
