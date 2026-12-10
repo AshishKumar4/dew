@@ -81,6 +81,20 @@ the accurate products), which a run's numerics name for every template call in t
 
 
 @tuning.one_call
+@overload
+def attend(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None = None,
+           *, scale: float | None = None, natural: bool | None = None, accurate: bool | None = None,
+           operand_dtypes: tuple | None = None, in_key: bool = False,
+           stats: Literal[False] = False) -> jax.Array: ...
+
+
+@overload
+def attend(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None = None,
+           *, scale: float | None = None, natural: bool | None = None, accurate: bool | None = None,
+           operand_dtypes: tuple | None = None, in_key: bool = False,
+           stats: Literal[True]) -> tuple[jax.Array, jax.Array, jax.Array]: ...
+
+
 def attend(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None = None,
            *, scale: float | None = None, natural: bool | None = None, accurate: bool | None = None,
            operand_dtypes: tuple | None = None, in_key: bool = False, stats: bool = False
@@ -123,7 +137,7 @@ def attend(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, 
                      _facts.matmul_precision(), wide,
                      not REMATTED.value or Residual.ATTENTION_KEPT in RETAINED.value, stats)
     out = _attend(config, query, key, value, spans, dataclasses.replace(hooks, output=NO_HOOK))
-    if output.fn is None:
+    if isinstance(out, tuple) or output.fn is None:
         return out
     return output_hooked_rows(out, output.fn, output.sides).astype(query.dtype)
 
