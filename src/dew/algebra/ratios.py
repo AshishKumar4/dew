@@ -15,6 +15,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax._src.lax import lax as lax_internal
+from jax.custom_derivatives import SymbolicZero, zero_from_primal
 from jax.interpreters import ad, batching
 from jax.sharding import PartitionSpec, UnreducedKind
 
@@ -33,7 +34,8 @@ from dew.algebra.windows import (
     _without_axis,
     chunk_width,
 )
-from dew.nn.derivatives import Realization, Statement, bind
+from dew.nn.derivative_kinds import Protected
+from dew.nn.derivatives import contracted, declared_tangent
 from dew.nn.float_bits import raw_fields
 from dew.nn.precision import at_least_fp32
 
@@ -808,33 +810,33 @@ def _plain_aval(operands, form: Ratio):
 
 def _plainly(operands, form: Ratio, *, held: bool = False) -> jax.Array:
     """`form`'s value at `operands` as its plain evaluation's own operations compute it where one holds it
-    (`_realized`; `held` where the caller read so, `_plain_aval`), bound to the form as its meaning
-    (`_plain_rule`): the operations are their equations, each held to its own contract, and every derivative
-    is the form's (`_ratio_jvp`: a ratio, the order above the first). A ratio (`ratio`) where none holds it:
-    a transpose's sum of decayed terms over the axes its operand is broadcast along, the windowed engine's."""
+    (`_realized`; `held` where the caller read so, `_plain_aval`), its every derivative the form's
+    (`_ratio_jvp`: a ratio, the order above the first, and a direction none of its terms reads its symbolic
+    zero): the operations are their equations, each held to its own contract, and no order differentiates
+    them. A ratio (`ratio`) where none holds it: a transpose's sum of decayed terms over the axes its operand
+    is broadcast along, the windowed engine's."""
     if not held and _plain_aval(operands, form) is None:
         return ratio(operands, form)
     operands, form = _compacted(list(operands), form)
-    return _plain_rule(form)(*operands)
 
-
-@functools.cache
-def _plain_rule(form: Ratio) -> Callable:
-    """`form`'s plain evaluation (`_realized`) bound to the form's ratio as its meaning (`bind`): kept as
-    written (the decay applied first), its derivatives the forms' at every order, as the chunked delta rule's
-    contraction and decayed sums hold them (each a site whose first derivative is so), a direction none of
-    its terms reads its symbolic zero."""
     def value(*values) -> jax.Array:
         found = _realized(values, form)
         if found is None:
             raise TypeError("a plain evaluation holds no form it was not read to hold (`_plain_aval`)")
         return found
 
-    def meaning(*values) -> jax.Array:
-        return ratio_p.bind(*values, form=form).astype(values[0].dtype)
+    def tangent(primals, tangents):
+        directions = [ad.Zero(jax.typeof(primal).to_tangent_aval()) if type(each) is SymbolicZero else each
+                      for primal, each in zip(primals, tangents, strict=True)]
+        made = value(*primals)
+        derived = _tangent(primals, directions, form)
+        return made, zero_from_primal(made, symbolic_zeros=True) if derived is None else derived
 
-    return bind(Statement("test_the_chunked_delta_rule_holds_every_order", meaning=meaning),
-                Realization(value))
+    # Kept as written (the decay applied first), its derivatives the forms' at every order, as the chunked
+    # delta rule's contraction and decayed sums hold them (each a site whose first derivative is so).
+    plain = contracted("test_the_chunked_delta_rule_holds_every_order")(
+        declared_tangent(Protected(), value, tangent, symbolic_zeros=True))
+    return plain(*operands)
 
 
 def _plain_tangent(primals, moving, form: Ratio, aval) -> jax.Array:
