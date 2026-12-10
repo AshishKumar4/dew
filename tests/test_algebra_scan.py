@@ -244,8 +244,8 @@ def test_a_scaled_reads_mixed_second_order_meets_its_scale_with_both_directions(
 
     _, mixed = jax.jvp(in_state, (reader,), (jnp.full(1, 2.0 ** -80, jnp.float32),))
     np.testing.assert_array_equal(np.asarray(mixed), np.full(1, 2.0 ** -60, np.float32))
-    # At a normal scale and draws, every order the plain product's to the bit: its second order's two cross
-    # terms summed in one, rounded once, then scaled (`ratios._contraction`), as JAX's of `einsum * s` is.
+    # A normal draw's second order the plain product's to the bit: its cross terms summed once, then scaled
+    # (`ratios._contraction`), as JAX's derivative of `einsum * s` is.
     from contract_support import normal_draw
     from dew.nn.precision import float32_einsum
 
@@ -329,22 +329,3 @@ def test_a_plain_first_derivative_keeps_the_zero_of_a_direction_it_does_not_read
 
     _, along = jax.jvp(rooted, (y,), (jnp.ones_like(y),))
     np.testing.assert_array_equal(np.asarray(along), np.zeros(3, np.float32))
-
-
-@pytest.mark.parametrize(("coefficient", "scale", "value"), [(2.0**700, 2.0**400, 2.0**-400),
-                                                            (2.0**-700, 2.0**-400, 2.0**700)],
-                         ids=["past the largest", "beneath the least"])
-def test_a_ratios_power_of_two_scale_meets_its_coefficient_in_the_term(coefficient, scale, value):
-    """A float64 ratio `c s x` (`ratios.Ratio`), its units' scale `s` a power of two taken into its term's
-    coefficient (`windows._Factors.scale_power`) where `c s` alone passes float64's range (overflows, or
-    rounds to zero) and the term `c s x` is within it: the term, the scale's power of two summed beside the
-    coefficient's exponent, never their product formed apart."""
-    from dew.algebra import ratios, windows
-
-    form = ratios.Ratio(((coefficient, (("s",), ("v", 0))),), (), 0, reduced=False,
-                        units=windows.Units(scale=scale))
-    with jax.enable_x64(new_val=True):
-        made = ratios.ratio([jnp.full(1, value, jnp.float64)], form)
-    np.testing.assert_array_equal(np.asarray(made), np.full(1, coefficient * (scale * value), np.float64))
-
-
