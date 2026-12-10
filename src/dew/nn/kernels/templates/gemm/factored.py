@@ -81,8 +81,8 @@ def _binade(factor: jax.Array) -> jax.Array:
     """The binade of `factor`'s largest magnitude (`jnp.frexp`'s exponent, 0 for none), alike on every device
     of a checked map it varies over: the factor divided by its power of two is at most 1."""
     _, binade = jnp.frexp(jnp.max(jnp.abs(factor), initial=0.0))
-    axes = tuple(sorted(jax.typeof(binade).mat.varying))
-    return jax.lax.pmax(binade, axes) if axes else binade
+    axes = tuple(sorted(jax.typeof(factor).mat.varying))
+    return jax.lax.pmax(varying_like(binade, factor), axes) if axes else binade
 
 
 def per_row(factor: jax.Array, groups: jax.Array | None, rows: int) -> jax.Array:
