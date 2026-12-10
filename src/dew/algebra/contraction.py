@@ -41,7 +41,8 @@ def contracted_ratio(axes: Sequence[str], output: str, operands: tuple, scale, d
     dot's precision and preferred element type). `annihilating`, a guarded product's: a zero factor kills its
     term whatever the others (a zero direction or cotangent meeting an infinite operand gives 0, not NaN), in
     its value, every derivative and every transpose, the windowed engine's products (`Ratio.ieee_products`
-    off), where IEEE products keep `0 inf`."""
+    off) at every order but the first, whose plain contraction annihilates them too (`Ratio.guarded`), where
+    IEEE products keep `0 inf`."""
     reduced = tuple(dict.fromkeys(tag for used in axes for tag in used if tag not in output))
     layout = (*output, *reduced)
     factors = [laid(operand.astype(dtype), used, layout)
@@ -49,7 +50,8 @@ def contracted_ratio(axes: Sequence[str], output: str, operands: tuple, scale, d
     over = tuple(range(len(output), len(layout)))
     terms = ((float(scale), tuple(("v", i) for i in range(len(factors)))),)
     form = ratios.Ratio(terms, (), 0, reduced=False, units=windows.Units(), over=over,
-                        ieee_products=not annihilating, einsum=tuple(sorted((einsum or {}).items())))
+                        ieee_products=not annihilating, guarded=annihilating,
+                        einsum=tuple(sorted((einsum or {}).items())))
     value = ratios.ratio(factors, form)
     return jnp.squeeze(value, axis=over) if over else value
 

@@ -84,6 +84,11 @@ class Ratio:
     """The derivative this form is of its site's ratio (`_ratio_jvp` counts it, a transpose keeps it): its
     first, a training step's forward tangent and its transpose, the one a plain evaluation's operations
     compute where one holds it (`_realized`, `_plain_tangent`)."""
+    guarded: bool = False
+    """Its plain first derivative one contraction whose zero factors annihilate their terms whatever the
+    others (`_guarded_einsum`: the finite parts' contraction, the non-finite terms counted by sign), as the
+    windowed engine's products annihilate them (`ieee_products` off), at one contraction's cost: a guarded
+    product's (`contraction.contracted_ratio`'s `annihilating`)."""
     einsum: tuple = ()
     """Its plain first derivative's contraction's product (`_contracted`), the `(name, value)` keywords of
     `precision.float32_einsum` its site's own dot takes (its precision and preferred element type, sorted),
@@ -482,7 +487,7 @@ def _realized(operands, form: Ratio) -> jax.Array | None:
     summed = _summed(form)
     if form.owed:
         found = _owed(laid, form) if kinds == {"v"} else None
-    elif form.ieee_products and kinds == {"v"}:
+    elif (form.ieee_products or form.guarded) and kinds == {"v"}:
         found = _contracted(laid, form, domain)
     elif not form.ieee_products and "e" in kinds and kinds <= {"v", "e", "s"} and form.units.scale == 1.0:
         found = _decayed(laid, form)
@@ -542,8 +547,12 @@ def _contracted(laid: list, form: Ratio, domain: tuple[int, ...]) -> jax.Array |
     from dew.nn.kernels.recurrence_algebra import STATE_PRECISION
     from dew.nn.precision import float32_einsum
 
-    def portable_einsum(subscripts, *parts):
+    def plain_einsum(subscripts, *parts):
         return float32_einsum(subscripts, *parts, **(dict(form.einsum) or {"precision": STATE_PRECISION}))
+
+    def portable_einsum(subscripts, *parts):
+        return _guarded_einsum(plain_einsum, subscripts, *parts) if form.guarded else plain_einsum(
+            subscripts, *parts)
 
     rank = len(domain)
     letters = "abcdefghijklmnopqrstuvwxyz"
@@ -605,6 +614,47 @@ def _contracted(laid: list, form: Ratio, domain: tuple[int, ...]) -> jax.Array |
     else:
         found = stacked(weigh=True)
     return found.reshape(tuple(domain[place] if place in output else 1 for place in range(rank)))
+
+
+def _guarded_einsum(plain: Callable, subscripts: str, *parts: jax.Array) -> jax.Array:
+    """`plain`'s contraction of two operands whose zero factors annihilate their terms whatever the other
+    (`Ratio.guarded`): the finite parts' contraction, and where an operand holds a non-finite entry (formed
+    apart, where any does) each sum's surviving infinite terms counted by sign from the stored bits, `+inf`
+    where a positive one is, `-inf` where a negative one is, NaN where both are or a NaN meets a nonzero
+    factor; more than two operands each finite part's contraction alone."""
+    finite = plain(subscripts, *(jnp.where(jnp.isfinite(part), part, jnp.zeros((), part.dtype))
+                                 for part in parts))
+    if len(parts) != 2:
+        return finite
+    a, b = parts
+
+    def nonfinite():
+        def counted(*pairs):
+            return functools.reduce(jnp.add, [plain(subscripts, x.astype(a.dtype), y.astype(b.dtype))
+                                              for x, y in pairs])
+
+        (a_pos, a_neg, a_nan), (b_pos, b_neg, b_nan) = _stored_signs(a), _stored_signs(b)
+        a_up, a_down = a_pos & jnp.isinf(a), a_neg & jnp.isinf(a)
+        b_up, b_down = b_pos & jnp.isinf(b), b_neg & jnp.isinf(b)
+        rising = counted((a_up, b_pos), (a_down, b_neg), (a_pos & ~a_up, b_up), (a_neg & ~a_down, b_down))
+        falling = counted((a_up, b_neg), (a_down, b_pos), (a_pos & ~a_up, b_down), (a_neg & ~a_down, b_up))
+        poisoned = counted((a_nan, b_pos | b_neg | b_nan), (a_pos | a_neg, b_nan))
+        signed = jnp.where(rising > 0, np.inf, 0.0) + jnp.where(falling > 0, -np.inf, 0.0)
+        return jnp.where(poisoned > 0, np.nan, signed).astype(finite.dtype)
+
+    unbounded = jnp.any(~jnp.isfinite(a)) | jnp.any(~jnp.isfinite(b))
+    return finite + jax.lax.cond(unbounded, nonfinite, lambda: jnp.zeros_like(finite))
+
+
+def _stored_signs(x: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """`x`'s stored signs, `(positive, negative, NaN)` masks: its sign field and its stored nonzero word (a
+    subnormal a flushing comparison reads as zero is no zero, `float_bits.stored_zero`)."""
+    from dew.nn.float_bits import stored_zero
+
+    _, sign, _, _ = raw_fields(x)
+    nan = jnp.isnan(x)
+    stored = ~stored_zero(x) & ~nan
+    return stored & (sign == 0), stored & (sign != 0), nan
 
 
 def _split_apart(laid: list, kept: dict) -> bool:
