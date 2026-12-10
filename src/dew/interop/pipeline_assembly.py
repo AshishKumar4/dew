@@ -18,7 +18,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, ClassVar, Literal, NamedTuple, Protocol, TypedDict
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple, Protocol, TypedDict
 
 import jax
 import numpy as np
@@ -520,9 +520,9 @@ def _transformer_denoiser(
     name: str, model: nn.Module, fields: Mapping[str, object], config: dict, dtype: str | None,
     weights: Callable[[str, bool, StoredWeights | None, bool], tuple[Variables, tuple[WeightLayout, ...]]],
     plan: Callable[[Mapping[str, tuple[int, ...]]], tuple[WeightLayout, ...]],
-                         text: _TextTowers | _EncoderText, *,
-                         patch: int, latent_input: int, sample_size: tuple[int, int], context_width: int,
-                         pipeline: str, origin: Origin = "scheduler", frames: int | None = None) -> _Denoiser:
+    text: _TextTowers | _EncoderText, *, patch: int, latent_input: int, sample_size: tuple[int, int],
+    context_width: int, pipeline: str, origin: Origin = "scheduler", frames: int | None = None,
+) -> _Denoiser:
     """Build the native record with the pipeline's already resolved conditioning and geometry."""
     built = {"class": name, "fields": {**{key: list(value) if isinstance(value, tuple) else value
                                          for key, value in fields.items()}, "dtype": dtype}}
@@ -558,102 +558,74 @@ def _sd3_denoiser(config: dict, directory: Path, *, dtype: str | None) -> _Denoi
         context_width=model.joint_attention_dim, pipeline="StableDiffusion3Pipeline")
 
 
-def _flux_denoiser(config: dict, directory: Path, *, dtype: str | None) -> _Denoiser:
-    """Build Flux's 2x2-packed latent with pooled CLIP and sequence T5 text.
+@dataclass(frozen=True)
+class _Family:
+    """A published transformer read by its family's fields and tensor routes (`diffusion.<family>_fields`,
+    `<family>_path`), conditioned on `text` of its model and laid out as its pipeline lays its latents:
+    each geometry read from the built model, the sample size from its config."""
 
-    The class declares no sample size. A directory overrides its pipeline's
-    default of 128 latent positions with its geometry; the pipeline supplies
-    the scheduler's starting sigmas.
-    """
-    from dew.interop import diffusion
+    family: str
+    text: Callable[[Any], _TextTowers | _EncoderText]
+    patch: Callable[[Any], int]
+    latent_input: Callable[[Any], int]
+    sample_size: Callable[[dict], tuple[int, int]]
+    context_width: Callable[[Any], int]
+    pipeline: Callable[[Any], str]
+    origin: Origin = "scheduler"
+    frames: int | None = None
 
-    fields = diffusion.flux_fields(config, dtype=dtype)
-    model = fields.value
-    weights, plan = _transformer_source(directory, diffusion.flux_path)
-    return _transformer_denoiser(
-        "flux_transformer", model, fields, config, dtype, weights, plan,
-        _TextTowers("flux", ("text_encoder",), t5_tower="text_encoder_2",
-                    embeds_guidance=model.guidance_embeds),
-        patch=2, latent_input=model.in_channels // 4, sample_size=_square(config, 128),
-        context_width=model.joint_attention_dim, pipeline="FluxPipeline", origin="linspace")
+    def __call__(self, config: dict, directory: Path, *, dtype: str | None) -> _Denoiser:
+        from dew.interop import diffusion
 
-
-def _qwen_image_denoiser(config: dict, directory: Path, *, dtype: str | None) -> _Denoiser:
-    """Build Qwen-Image 2.1's stream over Qwen3-VL text and latent positions.
-
-    Its config declares no sample size. The pipeline's 1024-pixel resolution
-    is 64 positions through its VAE's 16x, with pipeline-supplied sigmas.
-    """
-    from dew.interop import diffusion
-
-    fields = diffusion.qwen_image_fields(config, dtype=dtype)
-    model = fields.value
-    return _transformer_denoiser(
-        "qwen_image_transformer", model, fields, config, dtype,
-        *_transformer_source(directory, diffusion.qwen_image_path),
-        _EncoderText(QwenImageConditioner, _qwen_image_conditioning),
-        patch=1, latent_input=model.in_channels, sample_size=(64, 64),
-        context_width=model.context_in_dim, pipeline="QwenImage21Pipeline", origin="linspace")
+        fields = getattr(diffusion, f"{self.family}_fields")(config, dtype=dtype)
+        model = fields.value
+        return _transformer_denoiser(
+            f"{self.family}_transformer", model, fields, config, dtype,
+            *_transformer_source(directory, getattr(diffusion, f"{self.family}_path")), self.text(model),
+            patch=self.patch(model), latent_input=self.latent_input(model),
+            sample_size=self.sample_size(config), context_width=self.context_width(model),
+            pipeline=self.pipeline(model), origin=self.origin, frames=self.frames)
 
 
-def _flux2_denoiser(config: dict, directory: Path, *, dtype: str | None) -> _Denoiser:
-    """Build FLUX.2's folded latent on stacked text-encoder states.
-
-    Its pipelines' default 128 positions through the VAE's 8x are 64 folded
-    positions. They hand the scheduler `linspace(1, 1/N, N)` with their own
-    empirical mu.
-    """
-    from dew.interop import diffusion
-
-    fields = diffusion.flux2_fields(config, dtype=dtype)
-    model = fields.value
-    guided = model.guidance_embeds
-    weights, plan = _transformer_source(directory, diffusion.flux2_path)
-    return _transformer_denoiser(
-        "flux2_transformer", model, fields, config, dtype, weights, plan,
-        _EncoderText(HiddenStatesConditioner,
-                     functools.partial(_hidden_states_conditioning, pipeline="flux2"),
-                     embeds_guidance=guided),
-        patch=1, latent_input=model.in_channels, sample_size=(64, 64),
-        context_width=model.joint_attention_dim,
-        pipeline="Flux2Pipeline" if guided else "Flux2KleinPipeline", origin="empirical")
-
-
-def _z_image_denoiser(config: dict, directory: Path, *, dtype: str | None) -> _Denoiser:
-    """Build Z-Image's 2x2-patched latent on its encoder's second-to-last layer.
-
-    The default 1024 pixels are 128 positions through the Flux VAE's 8x.
-    The pipeline supplies `linspace(1, 1/N, N)` to its static-shift scheduler.
-    """
-    from dew.interop import diffusion
-
-    fields = diffusion.z_image_fields(config, dtype=dtype)
-    model = fields.value
-    weights, plan = _transformer_source(directory, diffusion.z_image_path)
-    return _transformer_denoiser(
-        "z_image_transformer", model, fields, config, dtype, weights, plan,
-        _EncoderText(HiddenStatesConditioner,
-                     functools.partial(_hidden_states_conditioning, pipeline="z_image")),
-        patch=2, latent_input=model.in_channels, sample_size=(128, 128),
-        context_width=model.cap_feat_dim, pipeline="ZImagePipeline", origin="linspace")
-
-
-def _wan_denoiser(config: dict, directory: Path, *, dtype: str | None) -> _Denoiser:
-    """Build Wan 2.1's video latent on UMT5 text, with 1x2x2 patches.
-
-    Its default 81 frames at 480x832 are 60x104 latent positions through the
-    VAE's 8x, with the scheduler's own starting sigmas.
-    """
-    from dew.interop import diffusion
-
-    fields = diffusion.wan_fields(config, dtype=dtype)
-    model = fields.value
-    weights, plan = _transformer_source(directory, diffusion.wan_path)
-    return _transformer_denoiser(
-        "wan_transformer", model, fields, config, dtype, weights, plan,
-        _EncoderText(WanConditioner, _wan_conditioning), patch=model.patch_size[-1],
-        latent_input=model.in_channels, sample_size=(60, 104),
-        context_width=model.text_dim, pipeline="WanPipeline", frames=81)
+# Flux: a 2x2-packed latent on pooled CLIP and sequence T5 text. The class declares no sample size; a
+# directory overrides its pipeline's 128 latent positions with its geometry, the pipeline supplying the
+# scheduler's starting sigmas.
+_flux_denoiser = _Family(
+    "flux", lambda model: _TextTowers("flux", ("text_encoder",), t5_tower="text_encoder_2",
+                                      embeds_guidance=model.guidance_embeds),
+    patch=lambda _: 2, latent_input=lambda model: model.in_channels // 4,
+    sample_size=lambda config: _square(config, 128), context_width=lambda model: model.joint_attention_dim,
+    pipeline=lambda _: "FluxPipeline", origin="linspace")
+# Qwen-Image 2.1: a stream over Qwen3-VL text and latent positions. Its config declares no sample size; the
+# pipeline's 1024 pixels are 64 positions through its VAE's 16x, with pipeline-supplied sigmas.
+_qwen_image_denoiser = _Family(
+    "qwen_image", lambda _: _EncoderText(QwenImageConditioner, _qwen_image_conditioning),
+    patch=lambda _: 1, latent_input=lambda model: model.in_channels, sample_size=lambda _: (64, 64),
+    context_width=lambda model: model.context_in_dim, pipeline=lambda _: "QwenImage21Pipeline",
+    origin="linspace")
+# FLUX.2: a folded latent on stacked text-encoder states. Its pipelines' 128 positions through the VAE's 8x
+# are 64 folded positions, handing the scheduler `linspace(1, 1/N, N)` with their own empirical mu.
+_flux2_denoiser = _Family(
+    "flux2", lambda model: _EncoderText(HiddenStatesConditioner, functools.partial(
+        _hidden_states_conditioning, pipeline="flux2"), embeds_guidance=model.guidance_embeds),
+    patch=lambda _: 1, latent_input=lambda model: model.in_channels, sample_size=lambda _: (64, 64),
+    context_width=lambda model: model.joint_attention_dim,
+    pipeline=lambda model: "Flux2Pipeline" if model.guidance_embeds else "Flux2KleinPipeline",
+    origin="empirical")
+# Z-Image: a 2x2-patched latent on its encoder's second-to-last layer. The default 1024 pixels are 128
+# positions through the Flux VAE's 8x; the pipeline supplies `linspace(1, 1/N, N)` to its static shift.
+_z_image_denoiser = _Family(
+    "z_image", lambda _: _EncoderText(HiddenStatesConditioner, functools.partial(
+        _hidden_states_conditioning, pipeline="z_image")),
+    patch=lambda _: 2, latent_input=lambda model: model.in_channels, sample_size=lambda _: (128, 128),
+    context_width=lambda model: model.cap_feat_dim, pipeline=lambda _: "ZImagePipeline", origin="linspace")
+# Wan 2.1: a video latent on UMT5 text, with 1x2x2 patches. Its default 81 frames at 480x832 are 60x104
+# latent positions through the VAE's 8x, with the scheduler's own starting sigmas.
+_wan_denoiser = _Family(
+    "wan", lambda _: _EncoderText(WanConditioner, _wan_conditioning),
+    patch=lambda model: model.patch_size[-1], latent_input=lambda model: model.in_channels,
+    sample_size=lambda _: (60, 104),
+    context_width=lambda model: model.text_dim, pipeline=lambda _: "WanPipeline", frames=81)
 
 
 _DENOISERS: Mapping[str, Callable[..., _Denoiser]] = MappingProxyType({
