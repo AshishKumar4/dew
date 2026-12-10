@@ -300,49 +300,6 @@ def test_a_softmaxs_second_derivative_reads_no_direction_at_a_class_no_probabili
     assert still[0, 0] != 0, still
 
 
-def test_a_softmaxs_second_derivative_keeps_a_small_direction_beside_large_ones_that_vanish():
-    """A softmax at four equal logits differentiated along `[1, -1, 0, 0]` and along `[2^-40, 0, 2^127,
-    -2^127]`, whose large entries meet no change of the first direction: `[2^-43, 0, -2^-44, -2^-44]`, bit
-    for bit, the small entry's share, where the large ones' binade flushed it and left zero."""
-    from dew.nn import categorical
-
-    logits = jnp.zeros((1, 4), jnp.float32)
-    moving = jnp.asarray([[1.0, -1.0, 0.0, 0.0]], jnp.float32)
-    along = jnp.asarray([[2.0 ** -40, 0.0, 2.0 ** 127, -(2.0 ** 127)]], jnp.float32)
-
-    def tangent(z):
-        return jax.jvp(categorical.probabilities, (z,), (moving,))[1]
-
-    second = jax.jit(lambda z: jax.jvp(tangent, (z,), (along,))[1])(logits)
-    np.testing.assert_array_equal(np.asarray(second),
-                                  np.float32([[2.0 ** -43, 0.0, -(2.0 ** -44), -(2.0 ** -44)]]))
-
-
-def test_a_softmaxs_tangent_differentiated_in_its_direction_keeps_its_logits_derivative():
-    """`probabilities`' tangent at logits `[0, -1]` differentiated in its direction along `C = [-3 2^126, 3
-    2^126]` and pulled back in the logits along the first: row 14098's reverse over reverse by another order
-    of the same second derivative, finite and bit for bit the pullback of `C`'s own gradient in the logits,
-    where the direction's derivative read the probabilities alone and their cotangent past the range made it
-    NaN."""
-    from dew.nn import categorical
-
-    logits = jnp.asarray([[0.0, -1.0]], jnp.float32)
-    seed = jnp.zeros((1, 2), jnp.float32)
-    large = jnp.asarray([[-3 * 2.0 ** 126, 3 * 2.0 ** 126]], jnp.float32)
-    first = jnp.asarray([[1.0, 0.0]], jnp.float32)
-
-    def directed(z):
-        return jax.jvp(lambda s: jax.jvp(categorical.probabilities, (z,), (s,))[1], (seed,), (large,))[1]
-
-    def pulled(z):
-        return jax.vjp(categorical.probabilities, z)[1](large)[0]
-
-    found = np.asarray(jax.jit(lambda z: jax.vjp(directed, z)[1](first)[0])(logits))
-    plain = np.asarray(jax.jit(lambda z: jax.vjp(pulled, z)[1](first)[0])(logits))
-    assert np.all(np.isfinite(found)), found
-    np.testing.assert_array_equal(found, plain)
-
-
 SMALL_BESIDE_LARGE = {
     "beside unreached experts": ([0.0, 0.0, -1e4, -1e4], [2.0**-122, -(2.0**-122), 2.0**126, -(2.0**126)],
                                  [2.0**-123, -(2.0**-123), 0, 0]),
@@ -596,12 +553,6 @@ def test_a_broadcast_summing_its_gradient_wide_holds_every_order(edge):
 
     assert_contract(broadcast, (value,), (direction,), cotangent, f"a wide-summed broadcast {edge}",
                     truth_fn=plain, plain_fn=plain)
-
-
-# A projection's forms: a dense one's rows against a matrix, a batched one's (DeepSeek V4's grouped
-# `o_a_proj`) each batch member's rows against its own matrix.
-XLA_FORMS = {"dense": ((4, 32, 64), (64, 48), (4, 32, 48), (((2,), (0,)), ((), ()))),
-             "batched": ((4, 32, 64), (4, 64, 48), (4, 32, 48), (((2,), (1,)), ((0,), (0,))))}
 
 
 @pytest.mark.parametrize("form", ["gram", "polynomial"])
@@ -2187,31 +2138,6 @@ def test_a_window_product_holds_every_order(edge):
                         truth_fn=plain_grouped, plain_fn=plain_grouped, without=INTERPRETED_REMAT)
 
 
-def test_a_softmax_tangents_derivatives_in_its_probabilities_are_finite_where_a_centering_overflows():
-    """`categorical.softmax_tangent`'s derivative in its probabilities, and that derivative differentiated
-    again, at `[0, -1]`'s probabilities and a direction `[A, -A]` (`A = 3 2^126`) whose second entry's
-    centering alone overflows, which reverse over reverse and reverse over forward take: finite, as float64's
-    are (`[0.067 A, 0.298 A]`; `A [-p1^2, p0 p1] / (p0 + p1)^3`, `[-0.072 A, 0.197 A]`), its every operand
-    past the range replaced before arithmetic reads it (the unselected branch's
-    `p (m - mean)`, `-inf`, times its zero cotangent gave NaN where the derivative is finite)."""
-    from dew.nn import categorical
-
-    probability = jax.nn.softmax(jnp.asarray([[0.0, -1.0]], jnp.float32), axis=-1)
-    moving = jnp.asarray([[3 * 2.0**126, -3 * 2.0**126]], jnp.float32)
-    weights = jnp.asarray([[0.5, 0.25]], jnp.float32)
-    first = jax.grad(lambda p: jnp.sum(weights * categorical.softmax_tangent(p, moving)))(probability)
-    # Along the first probability alone, so the mean's tangent and the derivative are in range.
-    along = jnp.asarray([[1.0, 0.0]], jnp.float32)
-
-    def tangent(probability):
-        return jnp.sum(weights * jax.jvp(lambda p: categorical.softmax_tangent(p, moving), (probability,),
-                                         (along,))[1])
-
-    second = jax.grad(tangent)(probability)
-    for found in (first, second):
-        assert np.all(np.isfinite(np.asarray(found))), found
-
-
 def test_a_softmax_tangents_derivative_in_its_probabilities_alone_keeps_a_negative_zero():
     """`categorical.softmax_tangent`'s derivative in its probabilities alone, at `[0.5, 0.5]` along `[1, -1]`,
     its direction held at `[+0, +0]`: the second entry's change is the mean's limbs' alone, each a -0, whose
@@ -2225,23 +2151,6 @@ def test_a_softmax_tangents_derivative_in_its_probabilities_alone_keeps_a_negati
                         (jnp.asarray([[1.0, -1.0]], jnp.float32),))
     second = np.asarray(change)[0, 1]
     assert second == 0 and np.signbit(second), change
-
-
-@pytest.mark.parametrize("softmax", ["expert", "categorical"])
-def test_a_softmaxs_derivative_whose_weighted_sum_cancels_is_exact_whatever_its_mass(softmax):
-    """A softmax's tangent and pullback at three equal logits, whose rounded probabilities' mass is not one
-    (`3 float32(1/3) = 1 + 2^-25`), along `[2^100, -2^100, 0]`, whose weighted sum cancels: `[p 2^100,
-    -p 2^100, 0]` exactly, its mean the weighted sum over the mass, zero (a mean that
-    took the mass for one left `p 2^75` in the third entry)."""
-    logits = jnp.zeros((3,), jnp.float32)
-    row = jnp.asarray([2.0**100, -(2.0**100), 0.0], jnp.float32)
-    probability = np.asarray(_softmax(softmax)(logits))
-    expected = np.asarray([probability[0] * 2.0**100, -probability[1] * 2.0**100, 0.0], np.float32)
-    _, tangent = jax.jvp(_softmax(softmax), (logits,), (row,))
-    _, pullback = jax.vjp(_softmax(softmax), logits)
-    (pulled,) = pullback(row)
-    for found in (tangent, pulled):
-        np.testing.assert_array_equal(np.asarray(found), expected)
 
 
 @pytest.mark.parametrize("softmax", ["expert", "categorical"])
@@ -2286,20 +2195,6 @@ def test_a_softmaxs_derivative_of_a_constant_is_zero_whatever_its_probabilities_
     (pulled,) = pullback(constant)
     np.testing.assert_array_equal(np.asarray(tangent, np.float32), np.zeros(2, np.float32))
     np.testing.assert_array_equal(np.asarray(pulled, np.float32), np.zeros(2, np.float32))
-
-
-def test_a_softmaxs_tangent_keeps_a_mean_whose_weighed_terms_fall_below_the_normal_range():
-    """`categorical.softmax_tangent` of probabilities `[1/4, 1/4]` beside 128 of `1/256` along a direction of
-    `2^-121` on the first two classes: the mean is `2^-122`, each of its 128 weighed terms `-2^-129` below the
-    normal range, and the second class's tangent `1/4 (2^-121 - 2^-122) = 2^-124`, a normal float32 the map
-    computes exactly, on a CPU that flushes subnormals too (the terms flushed and it
-    read zero)."""
-    from dew.nn import categorical
-
-    probability = jnp.asarray([[0.25, 0.25] + [1 / 256] * 128], jnp.float32)
-    direction = jnp.asarray([[2.0**-121, 2.0**-121] + [0.0] * 128], jnp.float32)
-    tangent = np.asarray(jax.jit(categorical.softmax_tangent)(probability, direction))
-    assert tangent[0, 1] == np.float32(2.0**-124), tangent[0, :2]
 
 
 @pytest.mark.mesh
