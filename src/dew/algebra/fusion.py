@@ -188,12 +188,12 @@ def _opened_where_fused(jaxpr: jcore.Jaxpr, base: tuple[Hashable, Hashable]) -> 
 
 def _launched_arithmetic(equation: jcore.JaxprEqn
                          ) -> tuple[jcore.ClosedJaxpr, list[jcore.Var | jcore.Literal]] | None:
-    """The meaning of a bound launch (`derivatives.bind`'s `Realization.launch`: a custom derivative whose
+    """The arithmetic of a bound launch (`derivatives.bind`'s `Realization.launch`: a custom derivative whose
     value is one `KernelGlue` span declared with its statement, `derivatives._launched`) whose body runs
     XLA's arithmetic alone, no kernel or host call at any depth (a norm's portable path,
-    `norms.stream_rms_normalized`): its statement's meaning traced over the declared span's operands as the
-    span calls its own (`KernelGlue.layout`), and those operands as the launch reads them, reached through
-    the rule's own calls, each forwarding its operands (`_declared_launch`); None for any other equation."""
+    `norms.stream_rms_normalized`): the declared span's own body, its jits and checkpoints unwrapped
+    (`_unwrapped`), its results the launch's that survive the pass's pruning (`_declared_launch`), and the
+    span's operands as the launch reads them; None for any other equation."""
     if equation.primitive is not jcore.primitives.custom_jvp_call_p:
         return None
     if any(word in str(inner.primitive) for inner in equations(equation.params["call_jaxpr"].jaxpr)
@@ -202,13 +202,12 @@ def _launched_arithmetic(equation: jcore.JaxprEqn
     found = _declared_launch(equation)
     if found is None:
         return None
-    span, operands = found
-    kind = span.params["kind"]
-    traced = jax.make_jaxpr(lambda *arrays: jax.tree.leaves(kind.layout(kind.declared.meaning, *arrays)))(
-        *(forms.typed(atom) for atom in operands))
-    if [var.aval for var in traced.jaxpr.outvars] != [var.aval for var in equation.outvars]:
+    span, operands, outputs = found
+    body = called(span)
+    if body is None or body.constvars:
         return None
-    return traced.replace(jaxpr=_unwrapped(traced.jaxpr)), operands
+    program = with_equations(body, list(body.eqns), outvars=[body.outvars[index] for index in outputs])
+    return jcore.ClosedJaxpr(_unwrapped(program), []), operands
 
 
 _WRAPPING = frozenset({"pjit", "jit", "closed_call", "core_call", "remat2", "checkpoint"})
@@ -240,19 +239,20 @@ def _unwrapped(jaxpr: jcore.Jaxpr) -> jcore.Jaxpr:
 
 
 def _declared_launch(equation: jcore.JaxprEqn
-                     ) -> tuple[jcore.JaxprEqn, list[jcore.Var | jcore.Literal]] | None:
-    """The span declared with a launch's statement (`KernelGlue.declared`, its layout stated) that the
-    launch's custom derivative runs as its value, reached through the rule's own calls (its undeclared glue
-    span, its nested forward's custom derivative), each the one call of its program and reading only that
-    program's operands, its results the program's own; and the launch's operands in its operands' places.
-    None where no such chain reaches one."""
+                     ) -> tuple[jcore.JaxprEqn, list[jcore.Var | jcore.Literal], list[int]] | None:
+    """The span declared with a launch's statement (`KernelGlue.declared`) that the launch's custom
+    derivative runs as its value, reached through the rule's own calls (its undeclared glue span, its
+    nested forward's custom derivative), each the one call of its program and reading only that program's
+    operands; the launch's operands in the span's operands' places; and the place among the span's results
+    of each of the launch's (the pass's pruning keeps some of them, `program._read`). None where no such
+    chain reaches one."""
     operands: list[jcore.Var | jcore.Literal] = list(equation.invars)
+    outputs = list(range(len(equation.outvars)))
     current = equation
     for _ in range(8):
         kind = current.params.get("kind") if current.primitive is derivative_kinds.marked_call_p else None
-        if (isinstance(kind, derivative_kinds.KernelGlue) and kind.declared is not None
-                and kind.declared.meaning is not None and kind.layout is not None):
-            return current, operands
+        if isinstance(kind, derivative_kinds.KernelGlue) and kind.declared is not None:
+            return current, operands, outputs
         body = called(current)
         if body is None or len(body.eqns) != 1 or body.constvars:
             return None
@@ -260,9 +260,10 @@ def _declared_launch(equation: jcore.JaxprEqn
         given = {id(var): atom for var, atom in zip(body.invars, operands, strict=True)}
         if not all(isinstance(atom, jcore.Literal) or id(atom) in given for atom in inner.invars):
             return None
-        made = {id(atom) for atom in inner.outvars}
-        if not all(id(atom) in made for atom in body.outvars):
+        made = {id(atom): place for place, atom in enumerate(inner.outvars)}
+        if not all(id(body.outvars[index]) in made for index in outputs):
             return None
+        outputs = [made[id(body.outvars[index])] for index in outputs]
         operands = [atom if isinstance(atom, jcore.Literal) else given[id(atom)] for atom in inner.invars]
         current = inner
     return None
