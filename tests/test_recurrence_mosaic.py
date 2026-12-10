@@ -1260,6 +1260,12 @@ TWO_ROLES = 'two roles'
 from its derived tiles."""
 
 
+PACKED_GATED = ('qwen3.5-27b-gdn', jnp.bfloat16, True, True, None)
+"""The packed group every family's resource gate compiles: a scalar decay's packed training call takes its
+quiet chunks' resets (`chunk_forward.resets`, `Call.runs`), a predicate in its state and reverse kernels'
+stores that an unpacked call's launches hold none of."""
+
+
 GATE_GROUPS = [(name, dtype, training, packed, variant) for name in RESOURCE_SHAPES
                for dtype in (jnp.bfloat16, jnp.float32) for packed in (False, True)
                for training in (False, True) for variant in (None, TWO_ROLES, *range(NEIGHBOURS))
@@ -1537,8 +1543,9 @@ def _gated(target: str, group: tuple):
 
 @pytest.mark.parametrize('target, group', [_gated(target, group) for target in gate_generations(scoped=True)
                                            for group in GATE_GROUPS
-                                           if (target == 'sm90' or (group[4] is None and not group[3]
-                                                                    and group[1] == jnp.bfloat16))
+                                           if (target == 'sm90' or group == PACKED_GATED
+                                               or (group[4] is None and not group[3]
+                                                   and group[1] == jnp.bfloat16))
                                            and not (group[3] and group[1] == jnp.float32)])
 def test_the_mosaic_mainloop_compiles_within_each_gpus_resources_as_its_model_decides(target, group):
     """The mainloop's launches (`compiled_cases`), compiled by Mosaic for a compile-only A100, A10, H100 and
@@ -1553,7 +1560,7 @@ def test_the_mosaic_mainloop_compiles_within_each_gpus_resources_as_its_model_de
     left a GPU's training cell compiling nothing). A GPU host's ptxas builds for its own GPU and those
     before it, not a newer one's (an A100's refuses sm_90a), so there the newer targets are the CPU suite's
     alone. A test a group of cases (`GATE_GROUPS`): every group on an H100, the production 16-bit unpacked
-    ones on every other family, a packed or fp32 call's launches the same kernels at another grid or width."""
+    ones and a packed scalar decay's training (`PACKED_GATED`) on every other family."""
     if jax.default_backend() == 'gpu':
         local = targets.capability(generation.device_generation())
         if local is not None and local < targets.capability(target):
