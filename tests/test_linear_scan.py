@@ -19,6 +19,7 @@ import operator
 import numpy as np
 import pytest
 import sympy
+from sympy.matrices.expressions import MatrixSymbol
 from egglog import declarations as decl
 
 from dew.algebra import linear_scan
@@ -513,7 +514,7 @@ def _linear(name: str, given, rows, columns):
     total = sympy.ZeroMatrix(rows, columns)
     for term in expanded.args if isinstance(expanded, sympy.MatAdd) else (expanded,):
         factor, rest = term.as_coeff_mmul() if isinstance(term, sympy.MatMul) else (1, term)
-        total = total + factor * sympy.MatrixSymbol(f"{name}[{rest}]", rows, columns)
+        total = total + factor * MatrixSymbol(f"{name}[{rest}]", rows, columns)
     return total
 
 
@@ -581,7 +582,7 @@ _BLOCKWISE = {
 
 def _operand(name: str, block: int, rows, columns):
     """A block's operand, a matrix symbol named by what it is and its block."""
-    return sympy.MatrixSymbol(f"{name}_{block}", rows, columns)
+    return MatrixSymbol(f"{name}_{block}", rows, columns)
 
 
 def _whole(chunk: dict):
@@ -635,7 +636,7 @@ def test_every_chunk_identitys_right_side_composes_over_two_blocks_of_any_sizes(
     assert len(composed) == 1 + corrects
     for rule in composed:
         chunk = _chunked(identities, (1, 2), None, values_read)
-        h0 = sympy.MatrixSymbol("h", chunk["k"], chunk["v"])
+        h0 = MatrixSymbol("h", chunk["k"], chunk["v"])
 
         def evaluated(blocks: tuple[int, ...], h, side=rule.rhs):
             held = _chunked(identities, blocks, h, values_read)
