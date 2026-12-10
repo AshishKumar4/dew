@@ -782,16 +782,23 @@ class LoopPiece:
     step: jax.Array | None = None
 
 
+def walks_in_pieces(loop: Loop) -> bool:
+    """Whether an inference call's passes of `loop` walk in pieces (`LoopPiece`): one block, fixed, its every
+    pass run. No blocks, no shared cache, no sampler but the fixed walk, and no exit threshold, which stops
+    the passes at a gate, a rule a caller's own stop would race; a gate under none weighs no inference's
+    pass, which runs as the loop's last does."""
+    sampled = residual_reads(loop) is not None and loop.sampler != "fixed"
+    return not (loop.blocks is not None or loop.exit_threshold is not None or loop.shared_cache or sampled)
+
+
 def _piece(model, x, piece: LoopPiece, driven: Driven | None, inputs: dict):
     """`run_loop`'s piece `piece` of `model`'s loop over the call's `inputs` (`LoopPiece`): from `x`, the
     stack's input, its first pass's `PassCarry`; else from the piece's carry, a later pass's, or the coda's
     state."""
     loop = model.loop
-    sampled = residual_reads(loop) is not None and loop.sampler != "fixed"
-    if (loop.blocks is not None or loop.exit_threshold is not None or loop.shared_cache or sampled
-            or loop.exit_gate):
+    if not walks_in_pieces(loop):
         raise ValueError("a loop's pieces walk one block, fixed, its every pass run: no blocks, exit "
-                         "threshold, exit gate, shared cache or other sampler")
+                         "threshold, shared cache or other sampler")
     layers = model.num_layers
     first, end = loop.span(layers)
     held = piece.carry

@@ -192,9 +192,10 @@ def test_a_warm_up_behind_compiles_the_first_pass_at_once_and_the_rest_behind_th
 
 
 def test_a_warm_up_behind_that_fails_raises_from_run_and_a_failed_step_leaves_it_settled():
-    """A warm-up behind whose compile fails raises that failure from `run`, once its steps are done; a step
+    """A warm-up behind whose compile fails raises that failure from `run`, once its steps are done, a lazy
+    server's own compiles behind its first answer (`from_task`) following it, never in its place; a step
     that raises first is the failure `run` raises, the compiles behind settled (row 16020)."""
-    failing = ScoringServer(Threaded("a", width=1, failing=True), weights(1.0))
+    failing = ScoringServer.from_task(Threaded("a", width=1, failing=True), weights(1.0))
     answers = [failing.submit(text) for text in ("x", "y")]
     failing.compile_waiting(behind=True)
     with pytest.raises(RuntimeError):

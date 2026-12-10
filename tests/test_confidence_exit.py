@@ -89,10 +89,11 @@ head pooling each question's span from that pass, which a server answers
 
 def _objective(arm: str, dtype) -> DecisionObjective:
     """The arm's decision over a backbone looping its first two layers `STEPS` times before its third, in
-    `dtype`."""
+    `dtype`: the labels' loop gated under no threshold, as a saved run's gated decoder is, its gate weighing
+    no inference's pass."""
     layout, kind, head = ARMS[arm]
     looped = kind(vocab_size=256, **{**TINY_DECODER, "num_layers": 3, "max_seq_len": layout.max_len},
-                  dtype=dtype, loop=Loop(STEPS, layers=(0, 2)))
+                  dtype=dtype, loop=Loop(STEPS, layers=(0, 2), exit_gate=arm == "labels"))
     return DecisionObjective(looped, tokenizer=TOKENIZER, specials=SPECIALS, layout=layout,
                              head=head().clone(dtype=dtype))
 
@@ -128,7 +129,7 @@ def _held_tasks(arm: str, dtype) -> tuple[Decide, Decide]:
 def _tasks(arm: str, variables, dtype=jnp.float32) -> tuple[Decide, Decide]:
     """The arm's task over its looped backbone, and the same weights' task over the loop's first pass."""
     model = _objective(arm, dtype).model
-    first = model.backbone.clone(loop=Loop(1, layers=(0, 2)))
+    first = model.backbone.clone(loop=dataclasses.replace(model.backbone.loop, steps=1))
     return tuple(Decide(held, variables, ARMS[arm][0], TOKENIZER, SPECIALS, calibration=CALIBRATION)
                  for held in (model, dataclasses.replace(model, backbone=first)))
 
@@ -258,10 +259,17 @@ def test_a_confidence_exits_unsure_rows_move_whole_into_the_fewest_windows_the_l
 @attending("xla")
 def test_a_confidence_exits_stopped_pass_traces_once_at_any_threshold():
     """The stopped pass reads its threshold as an operand (`sure_rows`' bound): scoring rows already scored
-    under one threshold traces no program again under another."""
+    under one threshold traces no program again under another. Its gate under an exit threshold of its own,
+    a call is stopped by one rule and refused the confidence exit (the gate's answers silently stood for the
+    exit's)."""
     looped, _ = _tasks("labels", _variables("labels", 0))
     rows = [row for laid in looped.rows(_requests()) for row in laid]
     looped._pass(looped._planned(rows), confidence_exit=ConfidenceExit(0.61))
+    held = looped.model.backbone
+    gated = held.clone(loop=dataclasses.replace(held.loop, exit_threshold=0.5))
+    thresholded = dataclasses.replace(looped, model=dataclasses.replace(looped.model, backbone=gated))
+    with pytest.raises(ValueError):
+        thresholded._pass(thresholded._planned(rows), confidence_exit=ConfidenceExit(0.61))
     traced = []
 
     def heard(event: str, seconds: float, **fields) -> None:
@@ -281,7 +289,12 @@ def test_a_served_confidence_exit_reads_each_request_at_one_pass_and_the_unsure_
     """A server under a confidence exit reads each request at its first pass where every answer a server at
     one pass gives it is at least the threshold sure (a choice's and a score's likeliest option, a yes or
     no's likelier side, as the responses state them) and at its last pass where not, each answer reporting
-    that pass; its metrics count the windows each later pass of every pass it ran."""
+    that pass; its metrics count the windows each later pass of every pass it ran. Warmed on its waiting
+    requests (`compile_waiting`), every executable before released, serving its unsure ones compiles
+    nothing: a warm-up lowers every continuation of a pass's walk, the stop's read and the later passes."""
+    from dew.nn.kernels.options import release
+    from dew.telemetry.compiles import Compiles
+
     looped, once = _tasks("labels", _variables("labels", 0))
     bodies = [{"state": state, "questions": {name: question.wire() for name, question in questions.items()}}
               for state, questions in _requests()]
@@ -289,8 +302,13 @@ def test_a_served_confidence_exit_reads_each_request_at_one_pass_and_the_unsure_
     def served(task: Decide, **options) -> tuple[list[dict], ScoringServer]:
         server = ScoringServer(*task.scoring(**options))
         futures = [server.submit(body) for body in bodies]
-        server.run()
+        server.compile_waiting()
+        with Compiles(None) as compiles:
+            server.run()
+        assert [program.name for program in compiles.programs if program.kind == "compiled"] == []
         return [future.result() for future in futures], server
+    release()
+    jax.clear_caches()
 
     def least_sure(response: dict) -> float:
         return min(max(answer["probabilities"].values()) if "probabilities" in answer

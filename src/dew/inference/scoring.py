@@ -469,10 +469,12 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
                 if self._lazy:
                     # The first pass answered: every other program the task states compiles behind the
                     # steps, which this run waits on as it ends (a step driven elsewhere compiles each pass's
-                    # own as it runs).
+                    # own as it runs), after a warm-up's own compiles behind (`compile_waiting`), which it
+                    # settles first, so their failure is this run's.
                     self._lazy = False
                     task, variables = self._served
-                    self._behind = _behind(self, functools.partial(task.compile, variables))
+                    compiling = functools.partial(task.compile, variables)
+                    self._behind = _behind(self, functools.partial(_after, self._behind, compiling))
         except BaseException:
             self._joined(raising=False)
             raise
@@ -513,6 +515,18 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
 
 def _nothing() -> None:
     """No engine to wake."""
+
+
+def _after(earlier: tuple[threading.Thread, Future[None]] | None, compiling: Callable[[], Iterable]
+           ) -> Iterable:
+    """`compiling()`'s programs once the compiles behind `earlier` (`_behind`'s) settled, raising where they
+    failed."""
+    if earlier is not None:
+        thread, settled_by = earlier
+        thread.join()
+        if (failure := settled_by.exception()) is not None:
+            raise failure
+    return compiling()
 
 
 def _behind(server: ScoringServer, compiling: Callable[[], Iterable]

@@ -1437,17 +1437,20 @@ class Decide(SavedRunTask, InItsForm):
         rows not yet sure again from), else None; and where it does, the windows each later pass ran, else
         None. A looped backbone's passes run by its pieces (`dew.decision.walking`), every reading sharing
         their programs."""
+        from dew.decision.walking import walked, walks_in_pieces
+
         model = self.model
+        if confidence_exit is not None and not walks_in_pieces(model):
+            # One rule stops a call's passes: an exit threshold's gate is a rule of its own.
+            raise ValueError(f"a confidence exit stops a looped backbone's passes by pieces of one block, "
+                             f"every pass run: no exit threshold (its gate's own stop), several blocks, "
+                             f"shared cache or other sampler, which this {type(model.backbone).__name__} "
+                             f"holds (`looping.walks_in_pieces`)")
         if model.reports_exits:
             reported = program(type(model).exit_logits, static_argnums=(0,))
             return *reported(model, variables, inputs, media=media), None
-        from dew.decision.walking import walked, walks_in_pieces
-
         if walks_in_pieces(model):
             return walked(self, variables, inputs, media, confidence_exit, laid)
-        if confidence_exit is not None:
-            raise ValueError(f"a confidence exit stops a looped backbone's passes by pieces of one block, "
-                             f"which this {type(model.backbone).__name__} does not run (`walks_in_pieces`)")
         logits = program(type(model).logits, static_argnums=(0,))(model, variables, inputs, media=media)
         return logits, None, None
 
