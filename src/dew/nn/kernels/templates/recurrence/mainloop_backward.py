@@ -17,7 +17,7 @@ from jax.experimental import pallas as pl
 from dew.nn import float_bits
 from dew.nn.kernels import recurrence_algebra as algebra, tables
 from dew.nn.kernels.chunked_launch import zero_padded
-from dew.nn.kernels.templates import mosaic, product, resources, swizzling
+from dew.nn.kernels.templates import mosaic, operands, product, resources, swizzling
 from dew.nn.kernels.templates.operands import Issuer, Parts
 from dew.nn.kernels.templates.recurrence import key_backward
 from dew.nn.kernels.templates.recurrence.chunk_forward import ForkedTable, _Run, prepared
@@ -479,11 +479,13 @@ def _local_back_held(call: Call, vb: int) -> Held:
 
 
 def _local_back_staged(call: Call, vb: int, *, gates: bool = False) -> tuple:
-    """`_local_back`'s staging tiles and landings at value block `vb`: the scores' narrow form and a value
-    block's gradient's landing, in the form it leaves in (`_local_values`)."""
-    pair = call.pair
-    return (staging_tiles(call.family, call.held, *[(pair, pair)] * call.pair_blocks),
-            {"row": _local_values(call, gates=gates).landing(pair, vb)})
+    """`_local_back`'s staging tiles and landings at value block `vb`: the scores' narrow form, a block of
+    pairs a tile (one tile of them all where its blocks loop, `Call.loops_pairs`, a block's rows at its
+    place), and a value block's gradient's landing, in the form it leaves in (`_local_values`)."""
+    pair, blocks = call.pair, call.pair_blocks
+    staging = (staging_tiles(call.family, call.held, (blocks * pair, pair)) if call.loops_pairs
+               else staging_tiles(call.family, call.held, *[(pair, pair)] * blocks))
+    return staging, {"row": _local_values(call, gates=gates).landing(pair, vb)}
 
 
 def _local_values(call: Call, *, gates: bool) -> Operand:
@@ -575,41 +577,72 @@ def _local_back(q, k, do, hi, lo, taken, call: Call, *, scale: float, dh=None, v
                 return stream_tile(slots, name, given, rows=pl.ds(r * pair, pair),
                                    columns=pl.ds(c * call.block, call.block))
 
+            def stored(c, j, dv):
+                rows, columns = pl.ds(c * pair, pair), pl.ds(j * vb, vb)
+                if whole:
+                    # The memory's part, its keys' product with the gradient the chunk leaves decayed to the
+                    # chunk's end, then the gate (`algebra.reverse_carried`'s, as the walk formed it).
+                    memory = Issuer(call).summed([
+                        ("values_dv", block("keys", c, i),
+                         stream_tile(slots, "leaving", call.entered, rows=pl.ds(i * call.block, call.block),
+                                     columns=columns))
+                        for i in range(width // call.block)])
+                    ending = tuple(jnp.full((pair,), call.family.entry_of(ref.at[h], last))
+                                   for ref in (hi_ref, lo_ref))
+                    dv = memory * algebra.range_decay(ending, rows_of(c))[:, None] + dv
+                    if gates:
+                        out = stream_tile(slots, "out", given, rows=rows, columns=columns)
+                        dv = _gated_values_stored(call, slots, columns, out, dv,
+                                                  (beta_ref, skip_ref, gated_ref), h,
+                                                  pl.ds(first + c * pair, pair), offset // vb + j, rows=rows)
+                grads.store(dv_ref, dv, first + c * pair, pair, h * value_width + offset + j * vb, vb,
+                            family=family, smem=landing["row"])
+
+            def out_grads(j, r):
+                return stream_tile(slots, "out", given, rows=pl.ds(r * pair, pair), columns=pl.ds(j * vb, vb))
+
+            if call.loops_pairs:
+                # A key block at a time in a loop, each block of query rows from its own on staged in its
+                # place, then each value block's products over them in a loop into one accumulator.
+                issue, (stacked,) = Issuer(call), staging
+
+                def placed(r):
+                    return tuple(ref.at[pl.ds(r * pair, pair)] for ref in stacked)
+
+                def key_block(c, carry):
+                    gate, low = rows_of(c)
+
+                    def scored(r, carry):
+                        scores = algebra.local_scores(
+                            functools.partial(block, "keys", c), width // call.block, gate, low,
+                            functools.partial(block, "queries", r), functools.partial(columns_of, r),
+                            (r - c) * pair, scale, call.held.dtype, issue.summed, apart=call.apart)
+                        operands.staged(call, scores, placed(r))
+                        return carry
+
+                    jax.lax.fori_loop(c, blocks, scored, None)
+                    for j in range(slab // vb):
+                        def one(r, acc, j=j):
+                            products = [("local_dv", Parts(placed(r), call.held.dtype), out_grads(j, r))]
+                            return issue.summed(products, into=acc)
+
+                        zero = family.as_tile(family.zeros((pair, vb)))
+                        stored(c, j, jax.lax.fori_loop(c, blocks, one, zero))
+                    return carry
+
+                jax.lax.fori_loop(0, blocks, key_block, None)
+                return carry, accumulators
             # Each key block's gradient in turn: each block of query rows from its own on, its scores staged
             # once for every value block's product with its rows of the output's gradient.
             for c in range(blocks):
-                def stored(j, dv, c=c):
-                    rows, columns = pl.ds(c * pair, pair), pl.ds(j * vb, vb)
-                    if whole:
-                        # The memory's part, its keys' product with the gradient the chunk leaves decayed to
-                        # the chunk's end, then the gate (`algebra.reverse_carried`'s, as the walk formed it).
-                        memory = Issuer(call).summed([
-                            ("values_dv", block("keys", c, i),
-                             stream_tile(slots, "leaving", call.entered,
-                                         rows=pl.ds(i * call.block, call.block), columns=columns))
-                            for i in range(width // call.block)])
-                        ending = tuple(jnp.full((pair,), call.family.entry_of(ref.at[h], last))
-                                       for ref in (hi_ref, lo_ref))
-                        dv = memory * algebra.range_decay(ending, rows_of(c))[:, None] + dv
-                        if gates:
-                            out = stream_tile(slots, "out", given, rows=rows, columns=columns)
-                            dv = _gated_values_stored(call, slots, columns, out, dv,
-                                                      (beta_ref, skip_ref, gated_ref), h,
-                                                      pl.ds(first + c * pair, pair), offset // vb + j,
-                                                      rows=rows)
-                    grads.store(dv_ref, dv, first + c * pair, pair, h * value_width + offset + j * vb, vb,
-                                family=family, smem=landing["row"])
-
                 issue = Issuer(call, {"local_dv": list(staging[:blocks - c])})
                 pairs = [(functools.partial(block, "queries", r), functools.partial(columns_of, r),
                           (r - c) * pair) for r in range(c, blocks)]
                 gate, low = rows_of(c)
                 algebra.local_gradient(
                     functools.partial(block, "keys", c), width // call.block, gate, low, pairs,
-                    lambda j, r, c=c: stream_tile(slots, "out", given, rows=pl.ds((c + r) * pair, pair),
-                                                  columns=pl.ds(j * vb, vb)),
-                    slab // vb, scale, call.held.dtype, issue, issue.summed, emit=stored,
-                    apart=call.apart)
+                    lambda j, r, c=c: out_grads(j, c + r), slab // vb, scale, call.held.dtype, issue,
+                    issue.summed, emit=functools.partial(stored, c), apart=call.apart)
             return carry, accumulators
 
         return mosaic.Walk(views, step, prologue=None if streamed else lambda: read(None))
@@ -1451,7 +1484,7 @@ def _query_key(q, k, corrected, do, dv, h, dh, ds, hi, lo, taken, beta, call: Ca
             ds = stream_tile(slots, "ds", grads) if scores and ds_ref is not None else None
             ending, ending_low = (jnp.full((pair,), family.entry_of(ref.at[h], last))
                                   for ref in (hi_ref, lo_ref))
-            for r in range(pairs):
+            def row_block(r, carry=None):
                 row = start + r * pair
                 rows = None if pairs == 1 else pl.ds(r * pair, pair)
                 span = pl.ds(row, pair)
@@ -1468,26 +1501,25 @@ def _query_key(q, k, corrected, do, dv, h, dh, ds, hi, lo, taken, beta, call: Ca
                     landing=landing)
                 scored = None if pairs == 1 or ds is None else _scored_products(call, slots, r)
                 gate, low = family.rows_of(hi_ref.at[h, span]), family.rows_of(lo_ref.at[h, span])
-                if ds_ref is None:
-                    ds = _fused_score(call, tile, column, blocks, (gate, low),
-                                      (family.vector_of(hi_ref.at[h, span]),
-                                       family.vector_of(lo_ref.at[h, span])),
-                                      scale, grads, issue, staging[0][0])
+                block_ds = ds if ds_ref is not None else _fused_score(
+                    call, tile, column, blocks, (gate, low),
+                    (family.vector_of(hi_ref.at[h, span]), family.vector_of(lo_ref.at[h, span])),
+                    scale, grads, issue, staging[0][0])
                 after, leaving = algebra.memory_gradients(
                     tile("queries", given), tile("keys", given), 1,
                     functools.partial(column, "values", held), functools.partial(column, "out", given),
                     functools.partial(column, "value_grads", held) if call.delta else None,
                     lambda i, j: column("entered", memories, j, None),
                     lambda i, j: column("leaving", call.gradient_memories, j, None),
-                    blocks, ds if splits == 1 else None, gate, low, ending, ending_low, None,
+                    blocks, block_ds if splits == 1 else None, gate, low, ending, ending_low, None,
                     scale, issue.summed, emit=stored,
                     row_scale=family.rows_of(beta_ref.at[h, span]) if call.gated_keys else None,
                     summed_all=issue.summed_together, scored=scored, ranged=call.decayed,
                     memory_scale=load_scale)
-                if splits > 1 and ds is not None:
+                if splits > 1 and block_ds is not None:
                     # The scores' gradient's products the first split's alone, after its memory products.
                     pl.when(split == 0)(functools.partial(
-                        _scores_summed, call, issue, ds, tile("keys", given, None)(0),
+                        _scores_summed, call, issue, block_ds, tile("keys", given, None)(0),
                         tile("queries", given, None)(0), sums=sums, landing=landing, held_sums=block_sums,
                         scored=scored))
                 # A decayed call's range terms, its outputs' refs and values alike None otherwise.
@@ -1497,6 +1529,15 @@ def _query_key(q, k, corrected, do, dv, h, dh, ds, hi, lo, taken, beta, call: Ca
                     call.family.vector_written(leaving_ref.at[split * key_blocks + c, h, span], leaving)
                 if block_sums is not None:
                     _sums_stored(call, block_sums, sums, landing["sums"], index == group - 1)
+                return carry
+
+            if call.loops_pairs:
+                # A block of rows at a time in a loop (`Call.loops_pairs`), its scores' products loops over
+                # the blocks to the diagonal (`_scored_products`).
+                jax.lax.fori_loop(0, pairs, row_block, None)
+            else:
+                for r in range(pairs):
+                    row_block(r)
             if memory_ref is not None:
                 _memory_traced(call, issue, functools.partial(column_tile, call, slots, width=vb), blocks,
                                memory_ref.at[split * key_blocks + c, h, pl.ds(n * call.block, call.block)],
@@ -1770,33 +1811,59 @@ def _scores_back(q, k, corrected, do, hi, lo, taken, beta, call: Call, *, scale:
             issuer = Issuer(call)
             # A call's value products in fp32's parts compensated across the value blocks (rows 15301, 15314).
             value_issue = functools.partial(_compensated_values, issuer) if _compensates(call) else None
+
+            def pair_block(r, c, before, *, carries: bool):
+                # Block `(r, c)`, `c <= r`: its scores' gradient stored and, where a gradient reaches the
+                # decay, its pairs' sums written, its rows' terms with `before` (the earlier column blocks')
+                # returned for the next column block where it `carries`.
+                gate, low = rows_of(r)
+                span = pl.ds(first + c * pair, pair)
+                ds, pairs = algebra.scores_gradient(
+                    functools.partial(tile, "queries", given, r),
+                    functools.partial(tile, "keys", given, c), width // call.block,
+                    functools.partial(tile, "values", held, c, width=call.value_block),
+                    functools.partial(tile, "out", given, r, width=call.value_block), value_blocks, gate,
+                    low, scale, grads.dtype, issuer.summed, laid=columns_of(c),
+                    column_scale=family.columns_of(beta_ref.at[h, span]) if call.gated_keys else None,
+                    value_issue=value_issue, apart=call.apart, behind=(r - c) * pair,
+                    paired=call.decayed)
+                carried = before
+                # A gradient stored in one part, before the pairs' sum, so it is gone through the sum's
+                # products; in parts (an fp32 call's), after it, so its parts form after the pairs are gone.
+                whole = grads.parts == 1
+                if whole:
+                    stored(ds, r, c)
+                if summing is not None and pairs is not None:
+                    # Its rows' terms carried to the next column block taken before the pairs' sum, so the
+                    # pairs are gone with it.
+                    carried = ((jnp.sum(pairs, axis=1) + (0.0 if before is None else before)) if carries
+                               else None)
+                    call.family.vector_written(decay_ref[0].at[r, h, span], algebra.summed_pairs(
+                        pairs, *summing, before=before, diagonal=r == c))
+                if not whole:
+                    stored(ds, r, c)
+                return carried
+
+            def zero(r, c, carry=None):
+                # Zero above the diagonal, as `_grouped_scores` sums every block.
+                stored(jnp.zeros((pair, pair), grads.dtype), r, c)
+                return carry
+
+            if call.loops_pairs:
+                # A row block at a time, its column blocks to its own in a loop carrying its rows' terms.
+                def row_block(r, carry):
+                    jax.lax.fori_loop(0, r + 1, lambda c, before: pair_block(r, c, before, carries=True),
+                                      family.as_row(family.zeros((pair,))))
+                    return jax.lax.fori_loop(r + 1, blocks, functools.partial(zero, r), carry)
+
+                jax.lax.fori_loop(0, blocks, row_block, None)
+                return carry, accumulators
             before: list = [None] * blocks
             for c in range(blocks):
-                span = pl.ds(first + c * pair, pair)
                 for r in range(c):
-                    # Zero above the diagonal, as `_grouped_scores` sums every block.
-                    stored(jnp.zeros((pair, pair), grads.dtype), r, c)
+                    zero(r, c)
                 for r in range(c, blocks):
-                    gate, low = rows_of(r)
-                    ds, pairs = algebra.scores_gradient(
-                        functools.partial(tile, "queries", given, r),
-                        functools.partial(tile, "keys", given, c), width // call.block,
-                        functools.partial(tile, "values", held, c, width=call.value_block),
-                        functools.partial(tile, "out", given, r, width=call.value_block), value_blocks, gate,
-                        low, scale, grads.dtype, issuer.summed, laid=columns_of(c),
-                        column_scale=family.columns_of(beta_ref.at[h, span]) if call.gated_keys else None,
-                        value_issue=value_issue, apart=call.apart, behind=(r - c) * pair,
-                        paired=call.decayed)
-                    if summing is not None and pairs is not None:
-                        # Its rows' terms carried to the next column block taken before the pairs' sum, so
-                        # the pairs are gone with it; the pairs' sum before the scores' gradient's store, so
-                        # an fp32 call's parts form after the pairs are gone.
-                        carried = None if r == c else jnp.sum(pairs, axis=1) + (0.0 if before[r] is None
-                                                                               else before[r])
-                        call.family.vector_written(decay_ref[0].at[r, h, span], algebra.summed_pairs(
-                            pairs, *summing, before=before[r], diagonal=r == c))
-                        before[r] = carried
-                    stored(ds, r, c)
+                    before[r] = pair_block(r, c, before[r], carries=r != c)
             return carry, accumulators
 
         return mosaic.Walk(views, step, steps=1, prologue=None if streamed else lambda: read(None))

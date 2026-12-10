@@ -66,10 +66,12 @@ class Normed:
         return cls(hook.statistic, hook.fn, tuple(side.axes for side in hook.sides), hook.reads, read)
 
 
-def _output_streams(call: Call, bv: int) -> tuple[dict, tuple]:
+def _output_streams(call: Call, bv: int, *, looped: bool = False) -> tuple[dict, tuple]:
     """`output_launch`'s streamed blocks and its staging tiles at value blocks `bv` wide: a value block's
     memory entered (as the output reads it, `Call.entered`) and values; under a decay a head the queries and
-    keys, the scores staged once for every value block's product; under one a key dimension the intra launch's
+    keys, the scores staged once for every value block's product (a block of pairs a tile, or where the
+    output loops over its row blocks, `_looped`, one tile of them all, a block's rows at its place); under
+    one a key dimension the intra launch's
     scores, and each key block's gated queries staged, their queries and prefix read from global memory at the
     first step alone (`_gated_queries`), no stream's slots held for the walk: streamed, the queries' and two
     fp32 prefixes' slots (a compensated prefix's halves) overflow a 99 KB part's block at every value
@@ -87,9 +89,18 @@ def _output_streams(call: Call, bv: int) -> tuple[dict, tuple]:
         # (`Call.pair`, `triangle`).
         given = {"keys": ((chunk, width), call.given)}
         blocks = call.pair_blocks
-        staging = staging_tiles(call.family, held, *[(call.pair, call.pair)] * (blocks * (blocks + 1) // 2))
+        paired = blocks * (blocks + 1) // 2
+        staging = (staging_tiles(call.family, held, (paired * call.pair, call.pair)) if looped
+                   else staging_tiles(call.family, held, *[(call.pair, call.pair)] * paired))
     blocks = stream_blocks(**queries, entered=((width, bv), memories), values=((chunk, bv), held), **given)
     return blocks, staging
+
+
+def _looped(call: Call, normed: "Normed | None") -> bool:
+    """Whether `_paired_output` walks a decay a head's row blocks, and each one's blocks of pairs, in loops
+    (`Call.loops_pairs`): an output stored a block as it is produced (no epilogue, `normed`, which reads the
+    chunk's rows whole or sums each block's apart)."""
+    return not call.per_key and call.loops_pairs and normed is None
 
 
 def _output_once(call: Call, steps: int) -> tuple[str, ...]:
@@ -414,12 +425,14 @@ def _output_types(call: Call, bv: int, out_dtype, normed: Normed | None) -> tupl
 
 
 def _paired_output(call: Call, slots, loaded: tuple, staged: Sequence, beta_ref, entered, store: Callable, *,
-                   skip, h, first, index, scale: float, memory_scale=None) -> None:
+                   skip, h, first, index, scale: float, memory_scale=None, looped: bool = False) -> None:
     """`output_launch`'s step under a decay a head, a block of the chunk's rows at a time (`Call.pair`):
     the chunk's scores a block of pairs `(r, b)`, `b <= r`, staged once, at the first step (`triangle`,
     `algebra.chunk_scores`), then each row block's memory's and pairs' products (`algebra.chunk_output`),
     with `skip`'s `D v` where given, to `store(rows, out)` before the next block's, so registers hold a
-    block's alone; its prefix `loaded` (`mainloop.prefix_reader`'s, read where it is used)."""
+    block's alone; its prefix `loaded` (`mainloop.prefix_reader`'s, read where it is used). `looped`
+    (`_looped`): the row blocks a loop, each one's pairs' products a loop over its blocks into one
+    accumulator, its staged pairs one tile (`_output_streams`) a block of `pair` rows each at its place."""
     pair, blocks, family, held = call.pair, call.pair_blocks, call.family, call.held
     rows_of, columns_of = loaded
     columns = call.width // call.block
@@ -428,29 +441,60 @@ def _paired_output(call: Call, slots, loaded: tuple, staged: Sequence, beta_ref,
         return stream_tile(slots, name, operand, rows=pl.ds(b * pair, pair),
                            columns=None if c is None else pl.ds(c * call.block, call.block))
 
+    def pairs(r, b):
+        # Block `(r, b)`'s staged parts: its own tile, or its rows of the one tile.
+        place = triangle(r, b)
+        return (tuple(ref.at[pl.ds(place * pair, pair)] for ref in staged[0]) if looped
+                else staged[place])
+
+    def scored(r, b, behind: int, carry=None):
+        gate, low = rows_of(r)
+        gated = family.columns_of(beta_ref.at[h, pl.ds(first + b * pair, pair)]) if call.gated_keys else None
+        operands.staged(call, algebra.chunk_scores(
+            functools.partial(tile, "queries", call.given, r),
+            functools.partial(tile, "keys", call.given, b), columns, gate, low, held.dtype,
+            Issuer(call), laid=columns_of(b), column_scale=gated,
+            apart=call.apart, behind=behind, plain=call.plain_decays), pairs(r, b))
+        return carry
+
     @pl.when(index == 0)
     def _():
-        for r in range(blocks):
-            gate, low = rows_of(r)
-            for b in range(r + 1):
-                gated = (family.columns_of(beta_ref.at[h, pl.ds(first + b * pair, pair)]) if call.gated_keys
-                         else None)
-                operands.staged(call, algebra.chunk_scores(
-                    functools.partial(tile, "queries", call.given, r),
-                    functools.partial(tile, "keys", call.given, b), columns, gate, low, held.dtype,
-                    Issuer(call), laid=columns_of(b), column_scale=gated,
-                    apart=call.apart, behind=(r - b) * pair, plain=call.plain_decays), staged[triangle(r, b)])
+        if not looped:
+            for r in range(blocks):
+                for b in range(r + 1):
+                    scored(r, b, (r - b) * pair)
+            return
+        # The blocks of pairs a diagonal at a time, `d` blocks below it, each a loop over its column blocks:
+        # its rows' distance from its columns (`behind`) a constant of the scores' derived forms.
+        for d in range(blocks):
+            jax.lax.fori_loop(0, blocks - d, lambda b, carry, d=d: scored(b + d, b, d * pair, carry), None)
 
     issue = Issuer(call)
-    for r in range(blocks):
+
+    def row_block(r, local) -> None:
         gate, low = rows_of(r)
-        local = [(Parts(staged[triangle(r, b)], held.dtype), tile("values", held, b)) for b in range(r + 1)]
         out = algebra.chunk_output(functools.partial(tile, "queries", call.given, r), entered, columns, gate,
                                    low, local, scale, issue, issue.summed, memory_scale=memory_scale,
                                    plain=call.plain_decays)
         if skip is not None:
             out = out + skip * tile("values", held, r).value().astype(jnp.float32)
         store(pl.ds(first + r * pair, pair), out)
+
+    if not looped:
+        for r in range(blocks):
+            row_block(r, [(Parts(pairs(r, b), held.dtype), tile("values", held, b)) for b in range(r + 1)])
+        return
+    width = tile("values", held, 0).shape[-1]
+
+    def looped_block(r, carry):
+        def one(b, acc):
+            block = ("local", Parts(pairs(r, b), held.dtype), tile("values", held, b))
+            return issue.summed([block], into=acc)
+
+        row_block(r, lambda: jax.lax.fori_loop(0, r + 1, one, family.as_tile(family.zeros((pair, width)))))
+        return carry
+
+    jax.lax.fori_loop(0, blocks, looped_block, None)
 
 
 @building(lambda launch: ("recurrence_output",))
@@ -485,7 +529,9 @@ def output_launch(q, k, h, corrected, prefix: tuple, taken, beta, call: Call, ti
         n, h = at["chunks"], at["heads"]
         first = n * chunk
         span = pl.ds(first, chunk)
-        staged, rows = (staging[0], staging[1:]) if call.per_key else (staging[:paired], staging[paired:])
+        tiles_staged = 1 if looped else paired
+        staged, rows = ((staging[0], staging[1:]) if call.per_key
+                        else (staging[:tiles_staged], staging[tiles_staged:]))
         load_scale = turn_load_scale(family, loads_ref, n)
         if call.per_key:
             given = {"scores": held.views(k_ref, first, chunk, h * chunk, chunk)}
@@ -517,7 +563,7 @@ def output_launch(q, k, h, corrected, prefix: tuple, taken, beta, call: Call, ti
                 assert loaded is not None, "a decay a head's prefix loads in the prologue"
                 _paired_output(call, slots, loaded, staged, beta_ref, entered, store,
                                skip=skip_ref[0][h] if skip_ref else None, h=h, first=first, index=index,
-                               scale=scale, memory_scale=load_scale)
+                               scale=scale, memory_scale=load_scale, looped=looped)
                 return
             local, *gated = staged
 
@@ -537,7 +583,8 @@ def output_launch(q, k, h, corrected, prefix: tuple, taken, beta, call: Call, ti
                             columns=functools.partial(_columns, span, h * value_width, bv), place=(span, h),
                             landing=landing, blocks=call.pair_blocks)
 
-    streamed, staging = _output_streams(call, bv)
+    looped = _looped(call, normed)
+    streamed, staging = _output_streams(call, bv, looped=looped)
     once = _output_once(call, steps)
     walked, held_once = ({name: block for name, block in streamed.items() if (name in once) == loaded}
                          for loaded in (False, True))

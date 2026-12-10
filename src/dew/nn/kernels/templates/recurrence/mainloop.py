@@ -462,11 +462,11 @@ def paired(gated_keys: bool, per_key: bool, apart: int) -> bool:
 def limbed(gated_keys: bool, dtype, *, alone: bool) -> bool:
     """Whether a call's chunk boundaries pass in `LIMBS` bf16 limbs rather than one (`Call.limbed`): each
     entered memory, its gradient, and its write's gated keys (`algebra.keys_gated_carried`) for a bf16
-    keys-gated training call (not `alone`). Its 64-token chunks cross four times mamba_ssm's 256-token
-    boundaries, which no device's chunk reaches (`template.chunk_of`: at most 128): one limb leaves `dA` past
-    mamba_ssm's float64 error, two on the memories, their gradients and the gated keys hold it (rows 7877,
-    14301). A forward alone is on par at one limb; no fp16 call without the delta rule trains on the
-    template (`mainloop_backward.fast_backward_form`)."""
+    keys-gated training call (not `alone`). Its chunks cross more boundaries than mamba_ssm's 256 tokens,
+    which no device's chunk reaches (`template.chunk_of`, as its shared memory holds: at most 128): one limb
+    leaves `dA` past mamba_ssm's float64 error, two on the memories, their gradients and the gated keys hold
+    it (rows 7877, 14301). A forward alone is on par at one limb; no fp16 call without the delta rule trains
+    on the template (`mainloop_backward.fast_backward_form`)."""
     return gated_keys and jnp.dtype(dtype) == jnp.bfloat16 and not alone
 
 
@@ -615,6 +615,14 @@ class Call:
     def pair_blocks(self) -> int:
         """A chunk's blocks of `pair` rows."""
         return self.chunk // self.pair
+
+    @property
+    def loops_pairs(self) -> bool:
+        """Whether its launches walk a chunk's blocks of pairs (`pair_blocks`) in loops, not unrolled: on a
+        family whose products read their operands from registers (mma.sync's, `Family.operands_in_registers`)
+        over several blocks, where unrolled ptxas held every block's fragments and addresses at once (a
+        128-token chunk's scores' backward and output spilled on an A100)."""
+        return self.family.operands_in_registers and self.pair_blocks > 1
 
     @property
     def limbed(self) -> bool:
