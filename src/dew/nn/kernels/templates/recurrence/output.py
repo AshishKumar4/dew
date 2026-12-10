@@ -126,7 +126,8 @@ def _gated_queries(call: Call, refs: tuple, row, h, scale: float, staged, *, mem
                     tuple(read(call.gates, ref, h * width + c * call.block) for ref in prefix_refs))
                    for c in range(len(staged))]
     for (query, decays), tile in zip(read_blocks, staged, strict=True):
-        operands.staged(call, algebra.key_gated(query, decays, scale, memory_scale=memory_scale), tile)
+        operands.staged(call, algebra.key_gated(query, decays, scale, memory_scale=memory_scale,
+                                                plain=call.plain_decays), tile)
 
 
 def _output_swizzle(call: Call, bv: int, staging: tuple, landing: dict, *,

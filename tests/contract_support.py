@@ -177,6 +177,12 @@ every order through a forward derivative, and reverse over reverse, its backward
 (a fused attention kernel's, ledger 2654, which `forward_mode_attention` serves forward)."""
 
 
+BOUND_ORDERS = ("primal", "jvp", "vjp", "jvp of grad")
+"""A seam bound through the binder's orders, saving no residuals of its own (docs/design/testing.md): the
+others, the compositions among them, the binder's, held once a realization by its witness (test_contracts_
+algebra's `test_a_launch_bound_to_its_twin_holds_every_order`)."""
+
+
 INTERPRETED_REMAT = ("jvp of grad, remat", "second jvp, remat") if interprets() else ()
 """The orders a kernel Mosaic GPU's interpreter runs takes on no CPU: JAX's checkpoint takes no ordered
 effect, which the interpreter's callbacks carry (`NotImplementedError: Effects not supported in AD of

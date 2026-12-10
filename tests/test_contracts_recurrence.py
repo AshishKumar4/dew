@@ -717,17 +717,16 @@ def _derived_delta_arms(per_key: bool) -> tuple:
 
 DERIVED_ADJOINT_UNITS = tuple((edge, taken) for taken in ORDER_SETS for edge in EDGES)
 """The derived chunk adjoint's contract cells, an order set (`ORDER_SETS`, every order among them) and an edge
-(`EDGES`) each, a set's three edges in turn: the units of
-`test_the_derived_delta_rules_chunk_adjoint_holds_its_orders`."""
+(`EDGES`) each: the units of `test_the_derived_delta_rules_chunk_adjoint_holds_its_orders`."""
 
 
-@pytest.mark.shards(units=24, per_task=3)
+@pytest.mark.shards(units=8, per_task=1)
 def test_the_derived_delta_rules_chunk_adjoint_holds_its_orders():
-    """`assert_derived_adjoint_contract` at each order set and edge (`DERIVED_ADJOINT_UNITS`), a set's three
-    edges a map task (`map_judge.sharded`), its programs compiled once for them (`_derived_adjoint_arms`):
+    """`assert_derived_adjoint_contract` at each order set and edge (`DERIVED_ADJOINT_UNITS`), a set a map
+    task (`map_judge.sharded`), its programs compiled once for it (`_derived_adjoint_arms`):
     cold, every order's in one task, each program a second order of its three chunks' walks, took past a
     task's deadline. Run whole, every unit in turn."""
-    assert len(DERIVED_ADJOINT_UNITS) == 24, "the shards mark counts each unit"
+    assert len(DERIVED_ADJOINT_UNITS) == 8, "the shards mark counts each unit"
 
     def held(start: int, stop: int) -> int:
         for edge, taken in DERIVED_ADJOINT_UNITS[start:stop]:

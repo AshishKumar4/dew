@@ -9,7 +9,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from contract_support import EDGES, ORDER_SETS, SCALES, assert_contract, normal_draw
+from contract_support import BOUND_ORDERS, EDGES, ORDER_SETS, SCALES, assert_contract, normal_draw
 from reference_error import assert_as_exact, seeds_for
 
 from dew.algebra import _generated, format_cases, means, scan, windows
@@ -115,12 +115,12 @@ def _declared_tangents() -> list[str]:
 
 
 @pytest.mark.parametrize("name", _declared_tangents())
-def test_every_derived_tangent_holds_every_order(name):
+def test_every_derived_tangent_holds_its_bound_orders(name):
     """Each tangent the engine derived (`dew.algebra.tangents.derived`, its generated form), bound to its
     declaration's meaning over a leading axis of its own (a site's batch, which the binder maps the form
-    over) at extents of no case: every order, forward and reverse, finite wherever its float64 run is a
-    normal float32 and the meaning's own JAX derivatives are, at each scale (`SCALES`: the derived tangents'
-    witness of the range the engine derives)."""
+    over) at extents of no case: a bound seam's orders (`BOUND_ORDERS`, its compositions the binder's
+    witness's), finite wherever its float64 run is a normal float32 and the meaning's own JAX derivatives
+    are, at each scale (`SCALES`: the derived tangents' witness of the range the engine derives)."""
     from dew.algebra import generate, tangent_cases, tangents
 
     form = generate.DECLARATIONS[f"{tangent_cases.__name__}.{name}"]
@@ -136,7 +136,7 @@ def test_every_derived_tangent_holds_every_order(name):
     (cotangent,) = normal_draw(6203, jax.eval_shape(meaning, *drawn).shape)
     for edge, scale in SCALES.items():
         assert_contract(bound, tuple(x * scale for x in drawn), tuple(along), cotangent,
-                        f"the derived {name} {edge}", plain_fn=meaning)
+                        f"the derived {name} {edge}", plain_fn=meaning, taking=BOUND_ORDERS)
 
 
 @pytest.mark.parametrize("placed", [False, True], ids=["unplaced", "split over a reduced axis"])
@@ -266,11 +266,12 @@ def test_a_float64_derived_tangent_takes_its_float64_form_by_policy(forms):
     assert (float(slope) > 0) == (forms == "accurate")
 
 
-def _launch():
-    """A launch bound to its eager twin's meaning (`dew.nn.derivatives.bind`, `Realization.launch`): a normed
+def _launch(realized: str = "launch"):
+    """A launch bound to its eager twin's meaning (`dew.nn.derivatives.bind`) in a realization whose rule the
+    binder makes (a plain value's, a launch's, a launch stating its own pullback, the twin's): a normed
     product over its parameters `(gain, weight)`, its value the launch's (here the twin's plus a term of its
-    rows, so a rule taking the twin's value or the launch's derivatives fails); the bound launch, the twin
-    and the launch."""
+    rows, so a rule taking the twin's value or the launch's derivatives fails); the bound seam, the twin and
+    the launch."""
     from dew.nn.derivatives import Realization, Statement, bind
 
     def eager(x, parameters):
@@ -281,28 +282,50 @@ def _launch():
     def launched(x, parameters):
         return eager(x, parameters) + jnp.sum(x * x, axis=-1, keepdims=True)
 
-    bound = bind(Statement("test_a_launch_bound_to_its_twin_holds_every_order", meaning=eager),
-                 Realization(launched, launch=True))
-    return bound, eager, launched
+    def pulled(saved, operands, cotangent, live):
+        del saved
+        pulls = jax.tree.leaves(jax.vjp(eager, *operands)[1](cotangent))
+        return tuple(pulls[index] for index in live)
+
+    made = {"plain": Realization(launched), "launch": Realization(launched, launch=True),
+            "launch stating its pullback": Realization(launched, launch=True, pulled=pulled)}[realized]
+    statement = Statement("test_a_launch_bound_to_its_twin_holds_every_order", meaning=eager)
+    return bind(statement, made), eager, launched
 
 
+@pytest.mark.parametrize("realized", ["plain", "launch", "launch stating its pullback", "tile"])
 @pytest.mark.parametrize("edge", list(EDGES))
-def test_a_launch_bound_to_its_twin_holds_every_order(edge):
-    """A launch bound to its eager twin's meaning (`_launch`): its value the launch's, its tangent the twin's
-    own, and every order finite wherever float64 is."""
-    bound, eager, launched = _launch()
-    x, gain, weight = normal_draw(6501, (4, 8), (8,), (8, 6), scale=SCALES[edge])
-    dx, dgain, dweight = normal_draw(6502, (4, 8), (8,), (8, 6))
-    (cotangent,) = normal_draw(6503, (4, 6))
-    parameters, along = (gain, weight), (dx, (dgain, dweight))
-    np.testing.assert_array_equal(bound(x, parameters), launched(x, parameters))
-    # Its tangent JAX's of the twin, the same program.
-    np.testing.assert_array_equal(jax.jvp(bound, (x, parameters), along)[1],
-                                  jax.jvp(eager, (x, parameters), along)[1])
-    # Its operands flat, as the contract's orders take them.
-    assert_contract(lambda x, gain, weight: bound(x, (gain, weight)), (x, gain, weight),
-                    (dx, dgain, dweight), cotangent, f"a launch bound to its twin {edge}",
-                    plain_fn=lambda x, gain, weight: launched(x, (gain, weight)))
+def test_a_launch_bound_to_its_twin_holds_every_order(edge, realized):
+    """The binder's witness (docs/design/testing.md): a seam bound to its eager twin in each realization the
+    binder makes (`_launch`'s; a tile's of `x tanh(y)`): its value the realization's, its tangent the twin's,
+    every order, the compositions among them, finite wherever float64 is (`contract_support.BOUND_ORDERS`)."""
+    from dew.nn.derivatives import LogicalShape, Realization, Statement, bind
+
+    if realized == "tile":
+        def eager(x, y):
+            return x * jnp.tanh(y)
+
+        launched = eager
+        bound = bind(Statement("test_a_launch_bound_to_its_twin_holds_every_order", meaning=eager),
+                     Realization(eager, tile=LogicalShape((4, 8))))
+        primals = normal_draw(6504, (4, 8), (4, 8), scale=SCALES[edge])
+        along = normal_draw(6505, (4, 8), (4, 8))
+        flat = bound
+    else:
+        bound, eager, launched = _launch(realized)
+        primals = normal_draw(6501, (4, 8), (8,), (8, 6), scale=SCALES[edge])
+        along = normal_draw(6502, (4, 8), (8,), (8, 6))
+        # Its operands flat, as the contract's orders take them.
+        eager, launched, flat = ((lambda x, gain, weight, made=made: made(x, (gain, weight)))
+                                 for made in (eager, launched, bound))
+    (cotangent,) = normal_draw(6503, jax.eval_shape(eager, *primals).shape)
+    np.testing.assert_array_equal(flat(*primals), launched(*primals))
+    if realized != "tile":
+        # Its tangent JAX's of the twin, the same program (a tile's is evaluated on its tiles, fused alike
+        # with no eager run of the twin's).
+        np.testing.assert_array_equal(jax.jvp(flat, primals, along)[1], jax.jvp(eager, primals, along)[1])
+    assert_contract(flat, primals, along, cotangent, f"a {realized} bound to its twin {edge}",
+                    plain_fn=launched)
 
 
 def test_a_launchs_second_order_is_as_exact_as_its_twins():
@@ -403,39 +426,13 @@ def test_a_bound_meanings_output_its_directions_never_reach_keeps_its_symbolic_z
     assert float(tangent) == float(jnp.sum(2 * x * dx))
 
 
-def test_a_bound_meanings_tangent_through_a_ref_keeps_every_output():
-    """A meaning of two outputs bound by `derivatives.bind`, its second through a custom rule that writes
-    its direction into a Ref and reads it back frozen: that output's tangent is the direction, kept
-    (`derivatives._reached` holds every output of a tangent program holding a Ref), never a symbolic zero
-    a walk over the values alone would read it as."""
-    from dew.nn.derivatives import Realization, Statement, bind
-
-    @jax.custom_jvp
-    def carried(x):
-        return x
-
-    @carried.defjvp
-    def _(primals, tangents):
-        (x,), (dx,) = primals, tangents
-        held = jax.new_ref(jnp.zeros_like(dx))
-        held[...] = dx
-        return x, jax.freeze(held)
-
-    def meaning(x):
-        return x * 1.0, carried(x)
-
-    bound = bind(Statement("test_a_bound_meaning_holds_every_order", meaning=meaning), Realization(meaning))
-    x, dx = jnp.asarray([1.5, -2.0], jnp.float32), jnp.asarray([0.25, 1.0], jnp.float32)
-    _, (first, second) = jax.jvp(bound, (x,), (dx,))
-    np.testing.assert_array_equal(np.asarray(first), np.asarray(dx))
-    np.testing.assert_array_equal(np.asarray(second), np.asarray(dx))
-
-
-def test_a_bound_meanings_tangent_through_an_ordered_callback_keeps_every_output():
-    """A meaning of two outputs bound by `derivatives.bind`, its second through a custom rule that saves its
-    direction on the host by one ordered callback and returns it by another, operands and results arrays
-    alone: that output's tangent is the direction, kept (`derivatives._reached` holds every output of a
-    tangent program with an effect), never a symbolic zero a walk over its values would read it as."""
+@pytest.mark.parametrize("effect", ["a Ref", "an ordered callback"])
+def test_a_bound_meanings_tangent_through_an_effect_keeps_every_output(effect):
+    """A meaning of two outputs bound by `derivatives.bind`, its second through a custom rule that carries its
+    direction through an effect, written into a Ref and read back frozen, or saved on the host by one ordered
+    callback and returned by another (operands and results arrays alone): that output's tangent is the
+    direction, kept (`derivatives._reached` holds every output of a tangent program holding a Ref or an
+    effect), never a symbolic zero a walk over the values alone would read it as."""
     from jax.experimental import io_callback
 
     from dew.nn.derivatives import Realization, Statement, bind
@@ -453,6 +450,10 @@ def test_a_bound_meanings_tangent_through_an_ordered_callback_keeps_every_output
     @carried.defjvp
     def _(primals, tangents):
         (x,), (dx,) = primals, tangents
+        if effect == "a Ref":
+            kept = jax.new_ref(jnp.zeros_like(dx))
+            kept[...] = dx
+            return x, jax.freeze(kept)
         io_callback(saved, jax.ShapeDtypeStruct((), jnp.int32), dx, ordered=True)
         return x, io_callback(lambda: held[-1], jax.ShapeDtypeStruct(dx.shape, dx.dtype), ordered=True)
 
