@@ -106,9 +106,14 @@ of the source, whose tree holds none (`.gitignore`)."""
 def directory() -> str:
     """Where the entries a process writes are, read before the read-only ones (`shipped`): `DEW_DERIVED_DIR`
     where it is set (a store many processes and machines share, each entry written whole by its one rename,
-    `written`: two writers of one name write one record, its key every input of its derivation), else Dew's
-    cache's."""
-    return _environment.read("DEW_DERIVED_DIR") or os.path.join(dew_cache_dir(), "algebra", "derived")
+    `written`: two writers of one name write one record, its key every input of its derivation), else beside
+    the compilation cache as every sidecar is (`_cache.kept_beside`, `dew-derived`), so one configured
+    location keeps a node's programs and its derivations alike; Dew's own cache's where that cache is a
+    bucket's, which keeps no sidecar."""
+    from dew._cache import kept_beside
+
+    kept = kept_beside("dew-derived", variable="DEW_DERIVED_DIR")
+    return str(kept) if kept is not None else os.path.join(dew_cache_dir(), "algebra", "derived")
 
 
 def shipped() -> str:

@@ -21,6 +21,7 @@ from contract_support import (
     LEAST,
     ORDER_SETS,
     REVERSE_ONLY,
+    SCALES,
     assert_contract,
     assert_drawn_contract,
     normal_draw,
@@ -333,7 +334,7 @@ def test_a_split_convs_bias_holds_its_orders(edge):
     from dew.training import MeshSpec
 
     valid, segments = (jnp.asarray(np.broadcast_to(field, (2, 32))) for field in SPLIT_ROWS["packed"])
-    mixed, direction, cotangent = normal_draw(2169, (2, 32, 8), (2, 32, 8), (2, 32, 8), scale=EDGES[edge])
+    mixed, direction, cotangent = normal_draw(2169, (2, 32, 8), (2, 32, 8), (2, 32, 8), scale=SCALES[edge])
     taps, bias = normal_draw(2170, (8, 4), (8,))
     mesh = MeshSpec(sequence=4).build(jax.devices()[:4])
 
@@ -382,7 +383,7 @@ def assert_template_contract(edge: str, taken: str, seeds: int | None = None) ->
         return primals, direction, normal_draw(draw_stream(2664, seed, 3, fixture=2665), value.shape)[0]
 
     rule, recurrent = _template_arms()
-    assert_drawn_contract(rule, draw, EDGES[edge], f"the template rule {edge}",
+    assert_drawn_contract(rule, draw, SCALES[edge], f"the template rule {edge}",
                           truth_fn=recurrent, plain_fn=recurrent,
                           taking=order_set(taken, INTERPRETED_REMAT, TEMPLATE_ORDER_SETS),
                           without=INTERPRETED_REMAT, seeds=seeds)
@@ -426,7 +427,7 @@ def assert_selective_contract(edge: str, taken: tuple[str, ...], seeds: int | No
         return primals, (drawn[0] * scale, *drawn[1:]), normal_draw(2979 + 4096 * seed, x.shape)[0]
 
     scanned, plain = _selective_arms()
-    assert_drawn_contract(scanned, draw, EDGES[edge], f"the selective scan {edge}",
+    assert_drawn_contract(scanned, draw, SCALES[edge], f"the selective scan {edge}",
                           truth_fn=plain, plain_fn=plain,
                           taking=taken, without=INTERPRETED_REMAT, seeds=seeds)
 
@@ -491,7 +492,7 @@ def test_the_short_conv_holds_every_order(edge):
         direction = tuple(along * (scale if at != 1 else 1.0) for at, along in enumerate(drawn))
         return primals, direction, normal_draw(2679 + 4096 * seed, x.shape)[0]
 
-    assert_drawn_contract(_short_conv_kernel, draw, EDGES[edge], f"the short conv {edge}",
+    assert_drawn_contract(_short_conv_kernel, draw, SCALES[edge], f"the short conv {edge}",
                           truth_fn=_short_conv_plain, plain_fn=_short_conv_plain, without=INTERPRETED_REMAT,
                           seeds=SIZED_SEEDS)
 
@@ -532,7 +533,7 @@ def test_the_diagonal_scan_holds_its_orders(edge, taken):
         direction = (drawn[0] * scale, drawn[1], drawn[2] * scale)
         return primals, direction, normal_draw(1455 + 4096 * seed, (2, 71, 128))[0]
 
-    assert_drawn_contract(_diagonal_kernel, draw, EDGES[edge], f"the diagonal scan {edge}",
+    assert_drawn_contract(_diagonal_kernel, draw, SCALES[edge], f"the diagonal scan {edge}",
                           truth_fn=_diagonal_plain, plain_fn=_diagonal_plain,
                           taking=order_set(taken, INTERPRETED_REMAT), without=INTERPRETED_REMAT,
                           seeds=SIZED_SEEDS)
@@ -599,7 +600,7 @@ def assert_wkv4_contract(edge: str, taking: tuple[str, ...] | None = None, seeds
         direction = (*drawn[:3], drawn[3] * scale, drawn[4])
         return primals, direction, normal_draw(1457 + 4096 * seed, (2, 12, 128))[0]
 
-    assert_drawn_contract(_wkv4_kernel, draw, EDGES[edge], f"the wkv4 scan {edge}", truth_fn=_wkv4_plain,
+    assert_drawn_contract(_wkv4_kernel, draw, SCALES[edge], f"the wkv4 scan {edge}", truth_fn=_wkv4_plain,
                           plain_fn=_wkv4_plain, taking=taking, without=INTERPRETED_REMAT, seeds=seeds)
 
 
@@ -676,7 +677,7 @@ def assert_derived_delta_contract(per_key: bool, edge: str, taken: str, seeds: i
                           for along, x in zip(tangents, primals, strict=True))
         return primals, direction, jax.random.normal(draws[6], (tokens, values))
     derived, scanned = _derived_delta_arms(per_key)
-    assert_drawn_contract(derived, draw, EDGES[edge], f"the derived delta rule {edge}",
+    assert_drawn_contract(derived, draw, SCALES[edge], f"the derived delta rule {edge}",
                           truth_fn=scanned, plain_fn=scanned, taking=ORDER_SETS[taken], seeds=seeds)
 
 
@@ -743,7 +744,7 @@ def assert_derived_adjoint_contract(edge: str, taken: str) -> None:
     gradient is, at `edge`."""
     tokens, _, keys_, values = DERIVED_ADJOINT_GEOMETRY
     draws = jax.random.split(jax.random.key(3312), 6)
-    scale = EDGES[edge]
+    scale = SCALES[edge]
     q, k, v = (jax.random.normal(d, (tokens, n)) * scale for d, n in zip(draws[:3], (keys_, keys_, values),
                                                                          strict=True))
     g = -jax.nn.softplus(jax.random.normal(draws[3], (tokens,)))
@@ -849,7 +850,7 @@ def test_a_turned_template_call_holds_every_order(edge, taken):
         return ((*operands, turn), direction,
                 normal_draw(draw_stream(7419, seed, 3, fixture=7421), (1, 40, 1, 2), (1, 1, 6, 2)))
     rule, plainly = _turned_arms()
-    assert_drawn_contract(rule, draw, EDGES[edge], f"a turned template call {edge}",
+    assert_drawn_contract(rule, draw, SCALES[edge], f"a turned template call {edge}",
                           truth_fn=plainly, plain_fn=plainly, taking=ORDER_SETS[taken], seeds=SIZED_SEEDS)
 
 
@@ -876,8 +877,8 @@ def test_the_squash_holds_every_order(edge):
     """ATK's squash `r / (1 + |r|)` (`preconditioned._squash`, its tangent `dr / (1 + |r|)^2` divided twice,
     its primal itself): every order finite wherever float64 is a normal float32 and wherever the plain
     quotient is, at values near float32's ends, where it saturates and `1 + |r|` rounds to `|r|`."""
-    primals = normal_draw(1458, (64,), scale=EDGES[edge])
-    direction = normal_draw(1459, (64,), scale=EDGES[edge])
+    primals = normal_draw(1458, (64,), scale=SCALES[edge])
+    direction = normal_draw(1459, (64,), scale=SCALES[edge])
     (cotangent,) = normal_draw(1460, (64,))
 
     def plain(r):
@@ -960,7 +961,7 @@ def test_a_mini_batched_memorys_prefixes_and_norm_hold_every_order(seam, edge):
     (`_lower_tri_walk` via `momentum_walk`) and scaled LayerNorm quotient (`_scaled_ratio` directly and via
     `layer_normed`): every derivative order finite wherever float64 is a normal float32 and the plain formula
     is (row 14200)."""
-    scale = EDGES[edge]
+    scale = SCALES[edge]
     if seam == "prefix":
         entering, steps = normal_draw(14200, (2, 3), (2, 4, 3), scale=scale)
         p_dirs = normal_draw(14201, (2, 3), (2, 4, 3), scale=scale)
@@ -1052,7 +1053,7 @@ def test_a_run_updating_in_its_backward_moves_as_its_step_would(edge):
         direction = normal_draw(4797 + 4096 * seed, (3, 4, 4), (2, 4), scale=scale)
         return primals, direction, normal_draw(4798 + 4096 * seed, (2, 4))[0]
 
-    assert_drawn_contract(run, draw, EDGES[edge], f"a run updating in its backward {edge}",
+    assert_drawn_contract(run, draw, SCALES[edge], f"a run updating in its backward {edge}",
                           without=REVERSE_ONLY, seeds=SIZED_SEEDS)
 
 
@@ -1062,7 +1063,7 @@ def test_scaled_exp_holds_every_order(edge):
     derivatives declared (`_scaled_exp_tangent`): every order finite wherever float64 is a normal float32 and
     the plain `value * exp(exponent)` is, at values scaled to the edge and decays from 0 to past fp32's
     least normal."""
-    value, direction, cotangent = normal_draw(1707, (6,), (6,), (6,), scale=EDGES[edge])
+    value, direction, cotangent = normal_draw(1707, (6,), (6,), (6,), scale=SCALES[edge])
     exponent = -jnp.asarray([0.0, 0.5, 3.0, 40.0, 90.0, 150.0], jnp.float32)
     (rate,) = normal_draw(1708, (6,))
     assert_contract(scan.scaled_exp, (value, exponent), (direction, rate), cotangent, f"scaled exp {edge}",
@@ -1077,7 +1078,7 @@ def test_a_decayed_sum_of_products_holds_every_order(edge):
     normal float32 and the plain `(a * b + c) * exp(exponent)` is, at operands scaled to the edge and
     decays from 0 to past fp32's least normal."""
     left, right, third, cotangent, along_left, along_right, along_third = normal_draw(
-        1709, *[(6,)] * 7, scale=EDGES[edge])
+        1709, *[(6,)] * 7, scale=SCALES[edge])
     exponent = -jnp.asarray([0.0, 0.5, 3.0, 40.0, 90.0, 150.0], jnp.float32)
     (rate,) = normal_draw(1710, (6,))
     assert_contract(functools.partial(scan._decayed_terms, ((0, 1), (2,))), (exponent, left, right, third),
@@ -1094,7 +1095,7 @@ def test_a_decayed_value_times_factors_holds_every_order(edge):
     the plain `value * exp(exponent) * a * b` is, at values and factors scaled to the edge and decays from 0
     to past fp32's least normal."""
     value, left, right, cotangent, along, along_left, along_right = normal_draw(
-        1709, *[(6,)] * 7, scale=EDGES[edge])
+        1709, *[(6,)] * 7, scale=SCALES[edge])
     exponent = -jnp.asarray([0.0, 0.5, 3.0, 40.0, 90.0, 150.0], jnp.float32)
     (rate,) = normal_draw(1710, (6,))
     assert_contract(scan._times_decayed, (exponent, value, left, right),
@@ -1112,7 +1113,7 @@ def test_a_guarded_product_holds_every_order(edge):
     from dew.nn.kernels import log_linear
 
     a, b, seeded, along_a, along_b = normal_draw(1466, (2, 3, 4), (2, 5, 4), (2, 3, 5), (2, 3, 4), (2, 5, 4),
-                                                 scale=EDGES[edge])
+                                                 scale=SCALES[edge])
 
     def product(a, b):
         return log_linear._product('btk,bpk->btp', log_linear.PLAIN, None, a, b)
@@ -1135,7 +1136,7 @@ def test_a_convs_bias_holds_every_order(edge):
                 normal_draw(1711 + 4096 * seed, (8,), scale=scale),
                 normal_draw(1712 + 4096 * seed, (2, 5, 8))[0])
 
-    assert_drawn_contract(lambda bias: conv_bias(bias, (2, 5)), draw, EDGES[edge], f"a conv's bias {edge}",
+    assert_drawn_contract(lambda bias: conv_bias(bias, (2, 5)), draw, SCALES[edge], f"a conv's bias {edge}",
                           plain_fn=lambda bias: jnp.broadcast_to(bias, (2, 5, 8)), seeds=SIZED_SEEDS)
 
 
@@ -1186,7 +1187,7 @@ def assert_delta_rule_port_contract(per_key: bool, edge: str, taken: str, seeds:
         return (query, key, value, g, beta), direction[:5], cotangent
 
     ported, recurrent = _delta_rule_port_arms()
-    assert_drawn_contract(ported, draw, EDGES[edge], f"the {'kda' if per_key else 'gdn'} port {edge}",
+    assert_drawn_contract(ported, draw, SCALES[edge], f"the {'kda' if per_key else 'gdn'} port {edge}",
                           truth_fn=recurrent, plain_fn=recurrent, taking=ORDER_SETS[taken], seeds=seeds)
 
 
@@ -1238,7 +1239,7 @@ def assert_chunked_op_contract(edge: str, seeds: int) -> None:
         return ((query, key, value, g, beta, skip), (*direction[:5], skip_direction),
                 normal_draw(draw_stream(2680, seed, 5, fixture=2669), value.shape)[0])
     plain = _chunked_op_precedent if edge == "near the largest" else _chunked_op_recurrent
-    assert_drawn_contract(_chunked_op, draw, EDGES[edge], f"the chunked op {edge}",
+    assert_drawn_contract(_chunked_op, draw, SCALES[edge], f"the chunked op {edge}",
                           truth_fn=_chunked_op_recurrent, plain_fn=plain, seeds=seeds)
 
 
@@ -1286,7 +1287,7 @@ def test_the_ssd_port_holds_its_orders(edge, taken):
         return ssd_draw(2674 + 4096 * seed, scale, heads=1)
 
     ported, plain = _ssd_port_arms()
-    assert_drawn_contract(ported, draw, EDGES[edge], f"the ssd port {edge}", truth_fn=plain, plain_fn=plain,
+    assert_drawn_contract(ported, draw, SCALES[edge], f"the ssd port {edge}", truth_fn=plain, plain_fn=plain,
                           taking=ORDER_SETS[taken], seeds=SIZED_SEEDS)
 
 
@@ -1327,7 +1328,7 @@ def test_the_tpu_ssd_scan_holds_its_orders(edge):
 
         return manual_map(local, *recurrence_chunk.ssd_specs(x.shape))(x, b, c, a, state, None)
 
-    assert_drawn_contract(tpu, draw, EDGES[edge], f"the TPU ssd scan {edge}", truth_fn=stepwise_scan,
+    assert_drawn_contract(tpu, draw, SCALES[edge], f"the TPU ssd scan {edge}", truth_fn=stepwise_scan,
                           plain_fn=stepwise_scan, without=REVERSE_ONLY, seeds=SIZED_SEEDS)
 
 
@@ -1368,6 +1369,6 @@ def assert_decode_contract(edge: str, seeds: int | None = None) -> None:
         out, final = plain_delta_rule(query, key, value, g, beta, state, 1.0)
         return out[:, 0] + skip[:, None] * value[:, 0], final
 
-    assert_drawn_contract(flattened(stepped), draw, EDGES[edge], f"the decode step {edge}",
+    assert_drawn_contract(flattened(stepped), draw, SCALES[edge], f"the decode step {edge}",
                           truth_fn=flattened(plain), plain_fn=flattened(plain), without=INTERPRETED_REMAT,
                           seeds=seeds)

@@ -9,6 +9,7 @@ import pytest
 from contract_support import (
     EDGES,
     FORWARD_ORDERS,
+    SCALES,
     assert_contract,
     assert_drawn_contract,
     contract_draw,
@@ -52,7 +53,7 @@ def test_the_categorical_losses_hold_every_order(edge):
                                                - jax.nn.log_softmax(x, axis=-1)), axis=-1), (3,)),
     }
     for name, (fn, plain, shape) in sites.items():
-        assert_drawn_contract(fn, contract_draw(2645, ((3, 6),), shape), EDGES[edge], f"{name} {edge}",
+        assert_drawn_contract(fn, contract_draw(2645, ((3, 6),), shape), SCALES[edge], f"{name} {edge}",
                               truth_fn=plain, plain_fn=plain)
 
 
@@ -77,7 +78,7 @@ def test_a_ruled_loss_holds_every_order(edge):
                 normal_draw((2693, seed), (3,), (4, 5), (6,), scale=scale),
                 normal_draw((2694, seed), (3,))[0])
 
-    assert_drawn_contract(ruled, inputs, EDGES[edge], f"a ruled loss {edge}", truth_fn=plain,
+    assert_drawn_contract(ruled, inputs, SCALES[edge], f"a ruled loss {edge}", truth_fn=plain,
                           plain_fn=plain)
 
 
@@ -96,7 +97,7 @@ def test_the_label_terms_hold_every_order(edge):
         return jnp.stack([-jax.nn.log_softmax(logits, axis=-1)[rows, targets],
                           jax.nn.logsumexp(logits, axis=-1)])
 
-    assert_drawn_contract(whole, contract_draw(2701, ((4, 7),), (2, 4)), EDGES[edge],
+    assert_drawn_contract(whole, contract_draw(2701, ((4, 7),), (2, 4)), SCALES[edge],
                           f"whole logits' losses {edge}", truth_fn=plain, plain_fn=plain)
 
 
@@ -123,7 +124,7 @@ def test_the_supported_likelihoods_hold_every_order(edge):
                    for segment, target in targets]
         return jnp.stack([*present, jnp.zeros((), logits.dtype), jnp.zeros((), logits.dtype)])
 
-    assert_drawn_contract(supported, contract_draw(2741, ((12,),), (5,)), EDGES[edge],
+    assert_drawn_contract(supported, contract_draw(2741, ((12,),), (5,)), SCALES[edge],
                           f"supported likelihoods {edge}", truth_fn=plain, plain_fn=plain)
 
 
@@ -181,7 +182,7 @@ def test_the_lm_heads_hold_every_order_of_their_gradient(head, edge, request):
                 normal_draw((2706, seed), shape)[0])
 
     sharded = request.node.get_closest_marker("check1_shards") is not None
-    assert_drawn_contract(heads, inputs, EDGES[edge], f"the {head} LM head {edge}", truth_fn=plain,
+    assert_drawn_contract(heads, inputs, SCALES[edge], f"the {head} LM head {edge}", truth_fn=plain,
                           plain_fn=plain, seeds=marked_seeds(request) if sharded else None)
 
 
@@ -219,8 +220,8 @@ def test_a_node_perturbation_estimate_holds_every_order(edge):
         return parameter_loss(objective, variables, batch, step)(jax.tree.unflatten(structure, params))
 
     shapes = [leaf.shape for leaf in leaves]
-    primals = tuple(leaf * EDGES[edge] for leaf in normal_draw(2708, *shapes))
-    direction = normal_draw(2709, *shapes, scale=EDGES[edge])
+    primals = tuple(leaf * SCALES[edge] for leaf in normal_draw(2708, *shapes))
+    direction = normal_draw(2709, *shapes, scale=SCALES[edge])
     (cotangent,) = normal_draw(2710, ())
     # No seeded draw for the mesh order's check 1: the objective draws its jitter in float32 inside the
     # loss (perturbation.py's NOISE), which check 1 refuses as a narrow truth (NarrowTruth).
@@ -234,7 +235,7 @@ def test_a_probes_tap_holds_its_orders(edge):
     histogram included), fp32 over 4 x 16 entries of which every other is held: the primal and every
     reverse order finite wherever float64's are normal float32s, at activations and cotangents scaled to
     the edge. Forward mode does not run (`FORWARD_ORDERS`, a custom VJP's)."""
-    scale = EDGES[edge]
+    scale = SCALES[edge]
     x, direction, cotangent = normal_draw(3143, (4, 16), (4, 16), (4, 16), scale=scale)
     where = jnp.arange(64).reshape(4, 16) % 2 == 0
     probe = jnp.zeros(len(inspection.COTANGENT_TERMS) + len(inspection.HISTOGRAM_EDGES) + 1, jnp.float32)

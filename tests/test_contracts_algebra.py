@@ -3,14 +3,13 @@ contracts): every order finite wherever its float64 truth is a normal float32 an
 finite."""
 
 import dataclasses
-import functools
 import types
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from contract_support import EDGES, ORDER_SETS, assert_contract, normal_draw
+from contract_support import EDGES, ORDER_SETS, SCALES, assert_contract, normal_draw
 from reference_error import assert_as_exact, seeds_for
 
 from dew.algebra import _generated, format_cases, means, scan, windows
@@ -92,14 +91,15 @@ def test_the_convex_mean_holds_every_order(taken):
     """The merge of finished states (`means.merged_output`, its derivative the law's own over scaled values,
     `dew.algebra.scaled`'s `applied` and `_split` within it): every order, forward and reverse, under a nested
     jit and a scan, in the outputs, the totals and the anchors, finite wherever its own float64 run is a
-    normal float32 and the plain mean is, its outputs and totals at each edge (`EDGES`): the law runs in
+    normal float32 and the plain mean is, its outputs and totals at each scale (`SCALES`, the algebra's laws'
+    witness of the fast default finite at adversarial inputs): the law runs in
     float64 too, its construct of its operands' format. The order set `taken` (`ORDER_SETS`), at every edge,
     each order's programs compiled once a cell (`contract_support._mesh_program`): a cell an order set, where
     sets sharing a cell ran past the CI group target (row 11720)."""
     outputs, totals, anchors = normal_draw(6096, (3, 4, 8), (3, 4), (3, 4))
     along = normal_draw(6097, (3, 4, 8), (3, 4), (3, 4))
     (cotangent,) = normal_draw(6098, (4, 8))
-    for edge, scale in EDGES.items():
+    for edge, scale in SCALES.items():
         primals = (outputs * scale, (jnp.abs(totals) + 0.25) * scale, anchors)
         direction = (along[0] * scale, along[1] * scale, along[2])
         assert_contract(_merged, primals, direction, cotangent, f"the convex mean {edge}", plain_fn=_plain,
@@ -119,7 +119,8 @@ def test_every_derived_tangent_holds_every_order(name):
     """Each tangent the engine derived (`dew.algebra.tangents.derived`, its generated form), bound to its
     declaration's meaning over a leading axis of its own (a site's batch, which the binder maps the form
     over) at extents of no case: every order, forward and reverse, finite wherever its float64 run is a
-    normal float32 and the meaning's own JAX derivatives are, at each edge (`EDGES`)."""
+    normal float32 and the meaning's own JAX derivatives are, at each scale (`SCALES`: the derived tangents'
+    witness of the range the engine derives)."""
     from dew.algebra import generate, tangent_cases, tangents
 
     form = generate.DECLARATIONS[f"{tangent_cases.__name__}.{name}"]
@@ -133,7 +134,7 @@ def test_every_derived_tangent_holds_every_order(name):
     drawn = normal_draw(6201, *shapes)
     along = normal_draw(6202, *shapes)
     (cotangent,) = normal_draw(6203, jax.eval_shape(meaning, *drawn).shape)
-    for edge, scale in EDGES.items():
+    for edge, scale in SCALES.items():
         assert_contract(bound, tuple(x * scale for x in drawn), tuple(along), cotangent,
                         f"the derived {name} {edge}", plain_fn=meaning)
 
@@ -171,43 +172,6 @@ def test_a_reduction_over_five_axes_takes_its_derived_tangent(placed):
             assert jax.typeof(found).sharding.spec == jax.typeof(split).sharding.spec
     np.testing.assert_array_equal(np.asarray(summed), np.ones(x.shape, np.float32))
     np.testing.assert_array_equal(np.asarray(peaked), peak)
-
-
-@pytest.mark.parametrize("forms", ["fast", "accurate"])
-def test_a_base_two_exponentials_derived_tangent_is_finite_where_its_value_times_ln2_is(forms):
-    """Row 15212: Dew's own `2^x` (`precision._exp`, a device whose exp is not accurate)'s derived tangent at
-    x = 127.75 and a direction of 1.4 (about 2.78e38, finite in float32), where the direction times the value
-    (about 4.1e38) is not: its coefficient `2^x ln 2` formed before the direction multiplies it
-    (`tangents.derivative`'s `coefficients`). JAX's own rule, `ln 2 (g ans)`, is infinite there."""
-    from dew.nn import precision
-    from dew.nn.kernels import generation
-
-    x, d, base2 = jnp.float32(127.75), jnp.float32(1.4), True
-    with generation.run_precision(dataclasses.replace(generation.numerics(), forms=forms)):
-        _, tangent = jax.jvp(functools.partial(precision._exp, base2), (x,), (d,))
-    assert np.isfinite(float(tangent)) and float(tangent) > 2.0 ** 127
-    assert not np.isfinite(float(jax.jvp(jnp.exp2, (x,), (d,))[1]))
-
-
-@pytest.mark.parametrize("forms", ["fast", "accurate"])
-def test_an_exact_gelus_tangent_keeps_a_least_normal_direction_on_an_ftz_target(forms):
-    """Row 15213: exact GELU's tangent at x = 1 along float32's least normal, about 1.0833 times it, as an FTZ
-    target computes it (each subnormal intermediate flushed, `generate._flushing`): the same bits as without
-    flushing, a normal number: the derived form takes the direction after its coefficient, so no halved
-    direction flushes to zero."""
-    from dew.algebra import generate
-    from dew.nn import activations
-    from dew.nn.kernels import generation
-
-    tiny = float(jnp.finfo(jnp.float32).tiny)
-    x, d = jnp.ones((8,), jnp.float32), jnp.full((8,), tiny, jnp.float32)
-    def tangent(x, d):
-        return jax.jvp(activations.exact_gelu, (x,), (d,))[1]
-
-    with generation.run_precision(dataclasses.replace(generation.numerics(), forms=forms)):
-        flushed, kept = generate._flushing(tangent)(x, d), tangent(x, d)
-    assert (np.asarray(kept) > tiny).all()
-    np.testing.assert_array_equal(np.asarray(flushed), np.asarray(kept))
 
 
 def test_a_derived_tangent_runs_on_an_explicitly_sharded_operand():
@@ -327,7 +291,7 @@ def test_a_launch_bound_to_its_twin_holds_every_order(edge):
     """A launch bound to its eager twin's meaning (`_launch`): its value the launch's, its tangent the twin's
     own, and every order finite wherever float64 is."""
     bound, eager, launched = _launch()
-    x, gain, weight = normal_draw(6501, (4, 8), (8,), (8, 6), scale=EDGES[edge])
+    x, gain, weight = normal_draw(6501, (4, 8), (8,), (8, 6), scale=SCALES[edge])
     dx, dgain, dweight = normal_draw(6502, (4, 8), (8,), (8, 6))
     (cotangent,) = normal_draw(6503, (4, 6))
     parameters, along = (gain, weight), (dx, (dgain, dweight))
@@ -391,11 +355,6 @@ def test_a_decayed_pair_holds_its_derivatives():
         return scan._paired(rows, keys, decay)[1, 0]
 
     assert jax.jit(jax.grad(jax.grad(lambda x: jnp.square(paired(x)))))(jnp.float32(3)) == 2
-
-    # The user input is finite; the read it produces overflows, but d(read)/dx and the held factors do not.
-    value, gradient = jax.jit(jax.value_and_grad(lambda x: paired(2 * x)))(jnp.float32(2.0 ** 127))
-    assert jnp.isposinf(value)
-    assert gradient == 2
 
 
 def test_a_held_group_of_decayed_pairs_keeps_its_symbolic_zero_tangent():

@@ -184,13 +184,24 @@ def test_a_linear_maps_tangent_in_its_residuals_and_operand_keeps_an_output_its_
     np.testing.assert_array_equal(np.asarray(first), np.asarray([-2.0, 19.75], np.float32))
     np.testing.assert_array_equal(np.asarray(second), np.asarray(2.0 * dx))
 
-    def held(left, right):
-        return jax.lax.stop_gradient(left) * jax.lax.stop_gradient(right)
+    def held(scale, left, right):
+        return scale * jax.lax.stop_gradient(left) * jax.lax.stop_gradient(right)
 
     def product(r, x):
-        return generation.bilinear_map(held, held, held, r, x)
+        return generation.bilinear_map(held, held, held, jnp.ones((), jnp.float32), r, x)
 
     crossed = jax.jvp(lambda r, x: jax.jvp(product, (r, x), (dr, dx))[1], (r, x), (dr, dx))[1]
     np.testing.assert_array_equal(np.asarray(crossed), np.asarray(2.0 * dr * dx))
+    # Residuals of the caller's trace read beside the operands and held still (a scale here), and an operand
+    # whose optional leaf is absent (a bias's None) kept absent through the tangent in both.
+    def optional(scale, r, x):
+        return generation.bilinear_map(lambda scale, r, pair: held(scale, r, pair[0]),
+                                       lambda scale, pair, cotangent: held(scale, pair[0], cotangent),
+                                       lambda scale, r, cotangent: (held(scale, r, cotangent), None),
+                                       scale, r, (x, None))
+
+    both = jax.jit(lambda scale, r, x: jax.jvp(lambda r, x: optional(scale, r, x), (r, x), (dr, dx))[1])(
+        jnp.asarray(2.0, jnp.float32), r, x)
+    np.testing.assert_array_equal(np.asarray(both), np.asarray(2.0 * (dr * x + r * dx)))
     curved = jax.grad(lambda x: jnp.sum(jax.grad(lambda r: jnp.sum(product(r, x)))(r)))(x)
     np.testing.assert_array_equal(np.asarray(curved), np.ones_like(x))
