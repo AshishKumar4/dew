@@ -4,16 +4,28 @@
 from __future__ import annotations
 
 import dataclasses
+import functools
+import math
 from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 from jax.core import Tracer
+from jax.custom_derivatives import SymbolicZero
 
+from dew.nn.derivative_kinds import Protected
+from dew.nn.derivatives import contracted, declared_tangent
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import axes as side_axes
-from dew.nn.sharding import concrete_mesh, explicit_spec, placed_zeros, varying_like
+from dew.nn.sharding import (
+    concrete_mesh,
+    explicit_spec,
+    placed_zeros,
+    summed_to,
+    unbroadcast,
+    varying_like,
+)
 
 
 def factored(run: Callable, operands: tuple, factor: jax.Array, rows: jax.Array, *,
@@ -24,16 +36,19 @@ def factored(run: Callable, operands: tuple, factor: jax.Array, rows: jax.Array,
     matrix's tensor scale): one a row's, one a column's, one an entry's or one for all; with `groups` (the
     group sizes of the output's rows), one a group's (`[groups]`) or one a group's column (`[groups,
     width]`), which each row takes from its group (`per_row`). `owed` is a power of two the product owes
-    besides (an NVFP4 decode's, `bits.NVFP4_OWED`). `finished`, where given, `run` with the factor and the
-    owed power of two applied in its own finish (`finished(rows, *operands, factor, groups)`: a launch's
-    epilogue, `gemm.nvfp4_product`'s), which the product runs in their place. Its transpose is the
-    cotangent times its factor through `run`'s pullback, the factor's largest binade and the owed power of
-    two joined after the contraction (`_binade`), exactly: no product of a cotangent and a scale passes
-    fp32's largest before it (a tensor scale of 2**122 under the owed 2**8), so the rows' gradient is finite
-    wherever the product's is. A checked `shard_map`'s devices sum a cotangent only they vary over before its
-    pullback, and their partials after."""
-    transpose = _Transpose(run, rows.shape, frozenset(jax.typeof(rows).mat.varying), explicit_spec(rows))
-    raised = round(float(np.log2(owed)))
+    besides (an NVFP4 decode's, `bits.NVFP4_OWED`), applied last (`owed_product`). `finished`, where given,
+    `run` with the factor and the owed power of two applied in its own finish (`finished(rows, *operands,
+    factor, groups)`: a launch's epilogue, `gemm.nvfp4_product`'s), which the product runs in their place.
+    Its transpose is the cotangent times its factor through `run`'s pullback, the factors' largest binade and
+    the owed power of two joined after the pullback and its sum across devices (`_Transpose.combined`), so
+    it is finite wherever the rows' gradient is (a tensor scale of 2**122 under the owed 2**8). A checked
+    `shard_map`'s devices sum a cotangent only they vary over before its pullback, and their partials
+    after."""
+    raised = round(math.log2(owed))
+    if owed != 2.0 ** raised or raised < 0:
+        raise ValueError(f"a product's owed factor is a power of two of at least 1, not {owed}")
+    transpose = _Transpose(run, rows.shape, frozenset(jax.typeof(rows).mat.varying), explicit_spec(rows),
+                           raised)
 
     def apply(residuals, moving):
         scale, sizes, ran, _ = residuals
@@ -44,11 +59,8 @@ def factored(run: Callable, operands: tuple, factor: jax.Array, rows: jax.Array,
 
     def pullback(residuals, cotangent):
         scale, sizes, ran, anchor = residuals
-        factor = jnp.asarray(per_row(scale, sizes, cotangent.shape[0]), jnp.float32)
-        binade = _binade(jax.lax.stop_gradient(factor))
-        near = cotangent.astype(jnp.float32) * _times_power(factor, -binade)
-        partial, excess = transpose.pulled(near, ran, anchor)
-        return transpose.summed(_times_power(partial, binade + raised), excess).astype(rows.dtype)
+        scale = per_row(scale, sizes, cotangent.shape[0]).astype(jnp.float32)
+        return transpose.paired(ran, anchor, (cotangent.astype(jnp.float32),), (scale,)).astype(rows.dtype)
 
     # An Explicit placement of the rows kept as a residual of no rows (`rows[:0]`, no memory): an eager
     # pullback's allocations and transfers take its concrete devices (`sharding.placed_zeros`, `_placed`).
@@ -65,26 +77,6 @@ def owed_product(product: jax.Array, factor: jax.Array, owed: float) -> jax.Arra
     return scaled * np.float32(owed) if owed != 1 else scaled
 
 
-def _times_power(x: jax.Array, exponent: jax.Array) -> jax.Array:
-    """`x * 2**exponent`, exact wherever the result is a normal float32: two multiplies by powers of two each
-    within float32's normals (an exponent past one's, 2**130 the factor's binade and the owed 2**8)."""
-    half = exponent // 2
-    return x * _power(half) * _power(exponent - half)
-
-
-def _power(exponent: jax.Array) -> jax.Array:
-    """`2.0**exponent` in float32 from its bits, `exponent` (int32) within float32's normal binades."""
-    return jax.lax.bitcast_convert_type((exponent.astype(jnp.int32) + 127) << 23, jnp.float32)
-
-
-def _binade(factor: jax.Array) -> jax.Array:
-    """The binade of `factor`'s largest magnitude (`jnp.frexp`'s exponent, 0 for none), alike on every device
-    of a checked map it varies over: the factor divided by its power of two is at most 1."""
-    _, binade = jnp.frexp(jnp.max(jnp.abs(factor), initial=0.0))
-    axes = tuple(sorted(jax.typeof(factor).mat.varying))
-    return jax.lax.pmax(varying_like(binade, factor), axes) if axes else binade
-
-
 def per_row(factor: jax.Array, groups: jax.Array | None, rows: int) -> jax.Array:
     """`factor` as `rows` output rows take it: as it is without `groups`; with them, each row its group's
     (`side_axes.at_rows`, the one group-to-row mapping): `[groups]` a row's, `[rows, 1]`; `[groups, width]`
@@ -98,11 +90,24 @@ def per_row(factor: jax.Array, groups: jax.Array | None, rows: int) -> jax.Array
 @dataclasses.dataclass(frozen=True)
 class _Transpose:
     """`factored`'s transpose of `run` at rows of `shape`, typed as the rows are (`held`, their manual axes;
-    `placed`, their explicit placement)."""
+    `placed`, their explicit placement), its products owing `2**raised`."""
     run: Callable
     shape: tuple
     held: frozenset
     placed: jax.sharding.NamedSharding | None
+    raised: int
+
+    @functools.cached_property
+    def paired(self) -> Callable:
+        """`paired(ran, anchor, cotangents, scales)`: the transpose of the sum of the pairs' products
+        (`combined`), its derivative each perturbed operand's term a pair of the same sum
+        (`_paired_tangent`), every order declared (`Protected`)."""
+        return contracted("test_a_ternary_weight_product_holds_every_order")(
+            declared_tangent(Protected(), self._paired_value, self._paired_tangent, nondiff_argnums=(0, 1),
+                             symbolic_zeros=True))
+
+    def _paired_value(self, ran, anchor, cotangents, scales):
+        return self.combined(tuple(zip(cotangents, scales, strict=True)), ran, anchor)
 
     def operand_axes(self, ran) -> frozenset:
         """The manual axes the product's own operands, its rows and its matrix's, vary over."""
@@ -135,6 +140,66 @@ class _Transpose:
     def summed(partial, excess):
         return jax.lax.psum(partial, excess) if excess else partial
 
+    def combined(self, pairs, ran, anchor):
+        """The transpose of the sum of `pairs`' products, each a cotangent times its factor and the owed power
+        of two: the scales' largest binade (`_binade`, one across the devices that sum them) taken out of
+        each before the products are summed and pulled back, and joined with the owed power of two after the
+        pullback and its sum across devices, exactly, so no product of a cotangent and a scale passes fp32's
+        largest before it."""
+        binade = functools.reduce(jnp.maximum, [_binade(scale) for _, scale in pairs])
+        near = functools.reduce(jnp.add, [cotangent * _times_power(scale, -binade)
+                                          for cotangent, scale in pairs])
+        return _times_power(self.summed(*self.pulled(near, ran, anchor)), binade + self.raised)
+
+    def _paired_tangent(self, ran, anchor, primals, tangents):
+        """The pair sum's derivative: bilinear in each pair's cotangent and scale, each perturbed operand's
+        term a pair of the same sum (`paired` again, so every order's derivative is declared), as a linear
+        map of the moving tangents
+        whose residuals carry every array it reads and whose transpose is the product's own (`adjoint`),
+        so reverse mode over it takes no branch of the moving tangents'."""
+        cotangents, scales = primals
+        value = self.paired(ran, anchor, cotangents, scales)
+        # Each live tangent's slot: a pair whose cotangent moves (its scale held), or whose scale does.
+        slots = [(moves_cotangent, index)
+                 for index, pair in enumerate(zip(*tangents, strict=True))
+                 for moves_cotangent, tangent in zip((True, False), pair, strict=True)
+                 if not isinstance(tangent, SymbolicZero)]
+        if not slots:
+            return value, jnp.zeros_like(value)
+        moving = tuple(tangents[0 if cotangent else 1][index] for cotangent, index in slots)
+
+        def apply(residuals, moving):
+            ran, anchor, cotangents, scales = residuals
+            pairs = [(each, scales[index]) if cotangent else (cotangents[index], each)
+                     for (cotangent, index), each in zip(slots, moving, strict=True)]
+            return self.paired(ran, anchor, *map(tuple, zip(*pairs, strict=True)))
+
+        def adjoint(residuals, rows):
+            # The rows' map's transpose: their product (`factored`'s apply) times the held operand of each
+            # slot's pair, summed to the moving one's shape and typed and placed as it is.
+            ran, _, cotangents, scales = residuals
+            product = self.run(rows.astype(jnp.bfloat16), *ran).astype(jnp.float32)
+            terms = []
+            for cotangent, index in slots:
+                held, like = (scales[index], cotangents[index]) if cotangent else (cotangents[index],
+                                                                                    scales[index])
+                terms.append(_placed_like(unbroadcast(owed_product(product, held, 2.0 ** self.raised),
+                                                      jnp.shape(like)), like))
+            return tuple(terms)
+
+        # Its joint derivative in the moving tangents and the residuals the declared pair sum's own
+        # (`traced_tangent`: terms that cancel across them meet in one sum), its type the primal's.
+        return value, generation.linear_map(apply, adjoint, (ran, anchor, cotangents, scales), moving,
+                                            out_aval=jax.typeof(value).to_tangent_aval(), traced_tangent=True)
+
+
+def _placed_like(value: jax.Array, like: jax.Array) -> jax.Array:
+    """`value` typed as `like` is (a cotangent of a broadcast product of it, a chunk of the gradient it is):
+    summed over each manual axis it varies over that `like` does not (`sharding.summed_to`), and placed as
+    `like`'s type places it on an Explicit mesh, a replicated one's too (`sharding.explicit_placement`),
+    by its sharding itself, so no mesh context need hold it."""
+    return _placed(summed_to(value, like), jax.typeof(like).sharding)
+
 
 def _placed(value: jax.Array, sharding: jax.sharding.NamedSharding, anchor=None) -> jax.Array:
     """`value` placed at `sharding` (a type's), resharded under that sharding's own abstract mesh, so its
@@ -156,3 +221,24 @@ def _placed(value: jax.Array, sharding: jax.sharding.NamedSharding, anchor=None)
         with jax.sharding.use_abstract_mesh(held.mesh.abstract_mesh):
             return jax.sharding.reshard(value, jax.sharding.PartitionSpec())
     return value
+
+
+
+def _times_power(x: jax.Array, exponent: jax.Array) -> jax.Array:
+    """`x * 2**exponent`, exact wherever the result is a normal float32: two multiplies by powers of two each
+    within float32's normals (an exponent past one's, 2**130 the factor's binade and the owed 2**8)."""
+    half = exponent // 2
+    return x * _power(half) * _power(exponent - half)
+
+
+def _power(exponent: jax.Array) -> jax.Array:
+    """`2.0**exponent` in float32 from its bits, `exponent` (int32) within float32's normal binades."""
+    return jax.lax.bitcast_convert_type((exponent.astype(jnp.int32) + 127) << 23, jnp.float32)
+
+
+def _binade(factor: jax.Array) -> jax.Array:
+    """The binade of `factor`'s largest magnitude (`jnp.frexp`'s exponent, 0 for none), alike on every device
+    of a checked map it varies over: the factor divided by its power of two is at most 1."""
+    _, binade = jnp.frexp(jnp.max(jnp.abs(factor), initial=0.0))
+    axes = tuple(sorted(jax.typeof(factor).mat.varying))
+    return jax.lax.pmax(varying_like(binade, factor), axes) if axes else binade
