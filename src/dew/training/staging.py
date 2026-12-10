@@ -22,6 +22,7 @@ import jax.extend.core as jcore
 from jax.core import ShapedArray
 
 from dew.distributed.placement import placed_shapes
+from dew.nn import programs
 from dew.nn.programs import computed, inlined, purely_called
 
 CHUNKS = 16
@@ -34,27 +35,20 @@ def flattened(program: jcore.Jaxpr, operands: Sequence, consts: Sequence = ()) -
     """`program`'s equations over `operands`, each call that does nothing but run its program
     (`dew.nn.programs.purely_called`) and places nothing replaced by that program's (`inlined`, fresh values
     for each), and its results: an optax helper's `jit` over a whole tree reads each leaf apart from the rest
-    within it."""
+    within it. Opened as every flattening is (`dew.nn.programs.flattened`), by the calls `_purely_run`
+    opens."""
     equations, returned = inlined(program, operands, consts)
-    expanded: list[jcore.JaxprEqn] = []
-    renamed: dict = {}
+    flat, _, _ = programs.flattened(program.replace(eqns=equations, outvars=returned), _purely_run)
+    return list(flat.eqns), list(flat.outvars)
 
-    def read(value):
-        return renamed.get(value, value) if computed(value) else value
 
-    for equation in equations:
-        reading = [read(value) for value in equation.invars]
-        body = purely_called(equation)
-        placing = [sharding for key in ("in_shardings", "out_shardings")
-                   for sharding in equation.params.get(key, ())
-                   if isinstance(sharding, jax.sharding.Sharding)]
-        if body is not None and not placing:
-            inner, outputs = flattened(body, reading, tuple(body.consts))
-            expanded.extend(inner)
-            renamed.update(zip(equation.outvars, outputs, strict=True))
-        else:
-            expanded.append(equation.replace(invars=reading))
-    return expanded, [read(value) for value in returned]
+def _purely_run(equation: jcore.JaxprEqn) -> tuple | None:
+    """`flattened`'s opening: a call that does nothing but run its program (`purely_called`) and places
+    nothing (no sharding among its `in_shardings` or `out_shardings`), its program's constants its own."""
+    body = purely_called(equation)
+    placing = any(isinstance(sharding, jax.sharding.Sharding) for key in ("in_shardings", "out_shardings")
+                  for sharding in equation.params.get(key, ()))
+    return None if body is None or placing else (body, tuple(body.consts), list(equation.invars), None)
 
 
 def elements(value: jcore.Var) -> int:
@@ -194,10 +188,7 @@ def staged(fn: Callable, resting, shardings, arguments: tuple, after) -> tuple:
 
     def run(number: int) -> None:
         for equation in phases.get(number, []):
-            with equation.ctx.manager:
-                made = equation.primitive.bind(*map(read, equation.invars),
-                                               **equation.primitive.get_bind_params(equation.params))
-            values.update(zip(equation.outvars, made if equation.primitive.multiple_results else [made],
+            values.update(zip(equation.outvars, programs.bound(equation, list(map(read, equation.invars))),
                               strict=True))
 
     kept, others = returned[:len(fields)], returned[len(fields):]
