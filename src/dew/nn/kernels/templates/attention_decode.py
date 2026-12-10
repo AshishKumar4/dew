@@ -190,8 +190,8 @@ def plan(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, ho
     at the plain op's, which a pin would hold it to.
     One where the programs already fill the multiprocessors (a slice's merge would cost and its keys gain
     nothing). Else the count of slices whose step the cost model prices least, walk and merge
-    (`_priced_slices`), each slice at least its ring's stages (capped at two) of key tiles so prologue loads
-    stay hidden by product steps; where it prices none, as many as keep the device's stream in flight
+    (`_priced_slices`), each slice at least twice its ring's stages of key tiles so prologue loads stay hidden
+    by product steps; where it prices none, as many as keep the device's stream in flight
     (`MosaicForward.streamed`, at most those its residency holds). Each slice writes its fp32 state,
     which the step merges with the initial state (`merged.merged_split`), at a config derived for them; its
     merge priced as the step's launch runs it (`merge_launch_for`: a finished step's, `finished` the call's
@@ -244,9 +244,9 @@ def plan(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, ho
             cfg = _certified_stream(run_op, run_ba, target)
             return None if cfg is None else (cfg, run_op, run_ba)
 
-        # Each slice walks at least its ring's stages (capped at two) of key tiles so prologue loads stay
-        # hidden; cap at four programs a multiprocessor so slices do not queue extra waves.
-        longest = math.ceil(spans.keys / config.block_k) // min(config.stages, 2)
+        # Each slice walks at least twice its ring's stages of key tiles so prologue loads stay hidden;
+        # cap at four programs a multiprocessor so slices do not queue extra waves.
+        longest = math.ceil(spans.keys / config.block_k) // (2 * min(config.stages, 2))
         most = min(longest, max(2, 4 * processors // programs))
         # Powers of two plus wave-filling counts at 1..4 programs per multiprocessor.
         counts = sorted({count for count in (

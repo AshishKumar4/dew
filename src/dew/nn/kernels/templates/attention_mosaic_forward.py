@@ -715,11 +715,9 @@ def _plain_launches(walk: _InferenceWalk, q: jax.Array, form: algebra.Forward, a
     split = plan.split
     blocks = _column_blocks(v, hooked, at.columns,
                             output_kinds=kinds_of(hooks.output.sides) if not split and into is None else None)
-    # A scaled launch's keys' magnitudes the call's (`_largest`) but a cache or device-active in-place
-    # walk's, which its value slots give so inactive guarded launches pay zero host reductions over V.
-    needs_magnitudes = (form.headroom and not walk.masked and active is None and paged is None
-                        and sources is None and hooked.scales is None)
-    if needs_magnitudes:
+    # A scaled launch's keys' magnitudes the call's (`_largest`) but a cache walk's, which its value slots
+    # give (a masked or paged walk's, or one over a cache's rows or codes, whose rows its views gather).
+    if form.headroom and not walk.masked and paged is None and sources is None and hooked.scales is None:
         blocks = [(first, values, held._replace(magnitudes=_magnitudes(values, parts)))
                   for first, values, held in blocks]
     # In place, a block of the columns reads them where they lie and writes its own of the whole
@@ -732,31 +730,24 @@ def _plain_launches(walk: _InferenceWalk, q: jax.Array, form: algebra.Forward, a
     # (`derivatives.marked` under `lax.scan`) creates and freezes its ref inside that trace and HloCSE never
     # shares one buffer across launches.
     status_ref = (jax.new_ref(launches.filled(
-        (q.shape[0] // parts, 3 if stated else 1, q.shape[2], padded_q * splits),
+        (q.shape[0] // parts, 3 if stated and len(blocks) == 1 else 1, q.shape[2], padded_q * splits),
         jnp.float32, q, k, v, *(() if active is None else (active,))))
         if into is not None and flags is None and form.reaches else None)
-    unified = (into is not None and len(blocks) > 1 and splits == 1 and hooked.initial is None
-               and not walk.in_key and not split and family.budgets_registers
-               and (flags is not None or active is not None) and not needs_magnitudes)
-    common = dict(spec=form, tiles=at, family=family, training=False, interpret=interpret, parts=parts,
-                  counted=walk.counts and form.natural == spec.natural, finishes=rows, splits=splits,
-                  registered=walk.registered, in_key=walk.in_key, decides=walk.decides,
-                  tmem_columns=walk.tmem_columns, table=paged, sources=sources, out_dtype=plan.out_dtype,
-                  walks=flags, shared_by=len(blocks), flags=stated, status=status_ref, active=active,
-                  total_value_width=v.shape[-1], **in_place)
-    if unified:
-        launched = [mosaic_launch._launch(q, k, v, at_spans, hooked, hooks=hooks, columns=0,
-                                          column_width=blocks[0][1].shape[-1], column_blocks=len(blocks),
-                                          products=planned[0], **common)]
-    else:
-        launched = [mosaic_launch._launch(
-            q, k, v if into is not None and first is not None else values, at_spans,
-            held._replace(output=()) if split else held,
-            hooks=dataclasses.replace(hooks, output=NO_HOOK) if split else hooks,
-            columns=first,
-            column_width=values.shape[-1] if into is not None and first is not None else None,
-            products=block_products, **common)
-            for (first, values, held), block_products in zip(blocks, planned, strict=True)]
+    launched = [mosaic_launch._launch(q, k, v if into is not None and first is not None else values, at_spans,
+                        held._replace(output=()) if split else held,
+                        spec=form, hooks=dataclasses.replace(hooks, output=NO_HOOK) if split else hooks,
+                        tiles=at, family=family, training=False, interpret=interpret, parts=parts,
+                        counted=walk.counts and form.natural == spec.natural, finishes=rows, columns=first,
+                        splits=splits, registered=walk.registered, in_key=walk.in_key,
+                        decides=walk.decides, tmem_columns=walk.tmem_columns,
+                        products=block_products,
+                        table=paged, sources=sources,
+                        out_dtype=plan.out_dtype, walks=flags,
+                        shared_by=len(blocks),
+                        column_width=(values.shape[-1] if into is not None and first is not None
+                                      else None), flags=stated and len(blocks) == 1,
+                        status=status_ref, active=active, total_value_width=v.shape[-1], **in_place)
+                for (first, values, held), block_products in zip(blocks, planned, strict=True)]
     if into is not None:
         if flags is not None:
             return (), None, flags
@@ -764,7 +755,7 @@ def _plain_launches(walk: _InferenceWalk, q: jax.Array, form: algebra.Forward, a
         if status_ref is None:
             return (), None, None
         status = jax.freeze(status_ref)
-        if stated:
+        if stated and len(blocks) == 1:
             return (), None, _Flags.stated(status, at.block_q)
         maxima = status[:, 0]
         return (), maxima.reshape(*maxima.shape[:2], splits, -1) if splits > 1 else maxima, None
@@ -776,7 +767,7 @@ def _plain_launches(walk: _InferenceWalk, q: jax.Array, form: algebra.Forward, a
         if split:
             joined = _output_hooked(joined, hooks, hooked).astype(out_dtype or q.dtype)
         out = head_layout(family, joined)
-    if stated:
+    if stated and len(blocks) == 1:
         # Its rows' rewalk flags as its programs stated them (`algebra.walked_launches`' contract).
         return (out, *finished), None, _Flags.stated(status, at.block_q)
     # Its rows' maxima a slice at a time, `[B, H, S, Qp]`, as `algebra.walked_launches` reads a launch's
@@ -1486,8 +1477,7 @@ def _consumer(program: _Program, spec: algebra.Forward, consumer, q_view, stored
               relay=None, codes: _Codes | None = None, value_width: int,
               first_at: Callable | None = None, decided: after_walk.Decided | None = None,
               past_walks: Callable | None = None, segmented: bool = False, walking=None,
-              reach: tuple | None = None, pingpong: "mosaic.Turns | None" = None, column_offset=None,
-              write_rows=True):
+              reach: tuple | None = None, pingpong: "mosaic.Turns | None" = None, column_offset=None):
     """A consumer's query block walk (`algebra.plain_step` or anchored `training` step) over its streamed key
     tiles, storing outputs/residuals (`out_stage`, `row_smem`), optional certified steps (`certified`),
     in-place masked rows (`kept`), relayed weights (`relay`), quantized codes (`codes`), decided rescaling
@@ -1591,8 +1581,7 @@ def _consumer(program: _Program, spec: algebra.Forward, consumer, q_view, stored
 
     store = functools.partial(_store_consumer, program, hooked, (row, head, first), hooks=hooks,
                               training=training, out_stage=out_stage, rows=(stored, row_smem),
-                              kept=kept, interpret=interpret, column_offset=column_offset,
-                              write_rows=write_rows)
+                              kept=kept, interpret=interpret, column_offset=column_offset)
     _walks_stored(walk, store, spec, consumer, turn, decided=decided, past=past_walks, streamed=streamed,
                   family=family, first=first)
 
@@ -1665,7 +1654,7 @@ def _inference(walk, step, start: algebra.Partial, unit, family: mosaic.Family, 
 
 def _store_consumer(program: _Program, hooked: _Hooked, place: tuple, spec: algebra.Forward,
                     state: algebra.Partial, trained, *, hooks: Hooks, training: bool, out_stage: Callable,
-                    rows: tuple, kept, interpret: bool, column_offset=None, write_rows=True) -> None:
+                    rows: tuple, kept, interpret: bool, column_offset=None) -> None:
     """Store a consumer's finished walk state and optional split sums (`_consumer`'s store callback)."""
     family, (stored, row_smem) = program.family, rows
     if kept is None:
@@ -1689,11 +1678,10 @@ def _store_consumer(program: _Program, hooked: _Hooked, place: tuple, spec: alge
                 family.stored((_kept_rows(family, keep, state.acc, others),), (others,), smem=stage)
 
         out_stage(split_sums)
-    # A column block past a rewalk launch's first leaves its rows' status to the first (`write_rows`).
-    pl.when(write_rows)(lambda: _status_stored(family, spec, state, stored().status, row_smem, place[2]))
+    _status_stored(family, spec, state, stored().status, row_smem, place[2])
     _stored_walk(program, spec, state, trained, hooked, place, hooks=hooks, training=training,
                  out_stage=out_stage, rows=(stored, row_smem), keep=keep, interpret=interpret,
-                 column_offset=column_offset, write_rows=write_rows)
+                 column_offset=column_offset)
 
 
 def _walks_stored(walk: Callable, store: Callable, spec: algebra.Forward, consumer, turn: Callable, *,
@@ -1906,7 +1894,7 @@ def _store_chunked_output(program: _Program, spec: algebra.Forward, state: algeb
 def _stored_walk(program: _Program, spec: algebra.Forward, state: algebra.Partial, trained: tuple | None,
                  hooked: _Hooked, place: tuple, *, hooks: Hooks, training: bool, out_stage: Callable,
                  rows: tuple, keep: jax.Array | None = None, interpret: bool = False,
-                 column_offset=None, write_rows=True) -> None:
+                 column_offset=None) -> None:
     """A consumer's walk's result stored (`_consumer`): its output under the output hook through
     `out_stage`, its finished rows through their stage (`rows`), each view formed where it is written
     (`stored()`, `_written_views`'); a training walk's (`trained`, its anchor's terms) its residual rows and
@@ -1980,10 +1968,9 @@ def _stored_walk(program: _Program, spec: algebra.Forward, state: algebra.Partia
         if finished is not None:
             # Its rows as the backward reads them beside the output (`Output`): the maximum and denominator
             # `finish` leaves.
-            pl.when(write_rows)(lambda: family.stored(
-                tuple(_kept_rows(family, keep, family.as_row(part), view)
-                      for part, view in zip((maximum, denominator), finished, strict=True)),
-                finished, smem=row_smem))
+            family.stored(tuple(_kept_rows(family, keep, family.as_row(part), view)
+                                for part, view in zip((maximum, denominator), finished, strict=True)),
+                          finished, smem=row_smem)
         return
     maximum, denominator = algebra.finished_rows(spec, state, initial=hooked.initial is not None)
     own, others_total, key = trained
