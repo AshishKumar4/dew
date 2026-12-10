@@ -316,12 +316,6 @@ def trained_form(delta: bool, rounded: bool, dtype, *, per_key: bool, wide: bool
                                                                    wide=wide)
 
 
-def _narrowest(*operands) -> jnp.dtype:
-    """The narrowest of `operands`' own dtypes (None among them skipped), which the rule's cotangents
-    return to (`mainloop_backward.gradients`' retry)."""
-    return min((jnp.dtype(x.dtype) for x in operands if x is not None), key=lambda d: float(jnp.finfo(d).max))
-
-
 def _refused_backward(dtype, delta: bool, g) -> NotImplementedError:
     """The refusal of a call's gradient the fast backward does not take (`mosaic_rule`'s)."""
     form = (f"{dtype.name}, {'the delta rule' if delta else 'no delta rule'}, a decay a "
@@ -371,7 +365,6 @@ def mosaic_rule(query, key, value, g, beta, state=None, *, tiles, starts=None,
     dtype = jnp.result_type(query, key, value)
     device, interpret = mainloop.issued(dtype)
     issuing = family or device
-    narrowest = _narrowest(query, key, value, g, beta, reads)
     query, key, value = (x.astype(dtype) for x in (query, key, value))
     reads = None if reads is None else reads.astype(dtype)
     # The delta rule's write gate in the operands' dtype, as fla's layer holds it; without the delta rule the
@@ -437,7 +430,7 @@ def mosaic_rule(query, key, value, g, beta, state=None, *, tiles, starts=None,
             *grads, dh0, dskip, dentries, dreads = mainloop_backward.gradients(
                 query, key, value, g, beta, state, out_grad, final_grad, starts=starts, firsts=firsts,
                 scale=scale, inverse=inverse, kept=kept, skip=skip, forked=table, reads=reads,
-                decayed=decayed, narrowest=narrowest,
+                decayed=decayed,
                 **{name: value for name, value in forms.items() if name != "wide"}, **run)
         # A forked call's given memories' gradient its table's first, its slots' none.
         tabled_grads = None if table is None else dataclasses.replace(table, given=dh0, loads=None, rows=None,

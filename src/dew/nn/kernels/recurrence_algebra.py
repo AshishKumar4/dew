@@ -1464,8 +1464,7 @@ def scores_gradient(queries: TileLoad, keys: TileLoad, columns: int, values: Til
     # Where `value_issue` is given (a call's operands in fp32's bf16 parts), the value blocks' products as it
     # sums them, compensated across the blocks: in one accumulator, a later block's products accumulated onto
     # the earlier ones' sum lose their bits to a tensor core's truncation (row 15301), and a residual of the
-    # blocks' cancelling products stays where float64 has none (row 15314). Where its gradients are not
-    # finite, the backward is taken again with the one accumulator's (`mainloop_backward.gradients`).
+    # blocks' cancelling products stays where float64 has none (row 15314).
     ds = (summed([Blocks("values_ds", out_grads, lambda j: values(j).T, blocks)]) if value_issue is None
           else value_issue("values_ds", [(out_grads(j), values(j).T) for j in range(blocks)]))
     if column_scale is not None:
