@@ -230,8 +230,14 @@ def _expert_probabilities(logits: jax.Array) -> jax.Array:
     return divided(shifted, compensated_sum(shifted, (shifted.ndim - 1,))[..., None])
 
 
+def _probabilities_in_dtype(logits: jax.Array) -> jax.Array:
+    """`categorical.probabilities` of `logits` rounded to their dtype, as `expert_softmax`'s value is: a
+    bfloat16 router's tangent bfloat16 too (`categorical` widens its logits)."""
+    return categorical.probabilities(logits).astype(logits.dtype)
+
+
 _expert_softmax = bind(
-    Statement("test_an_expert_softmax_holds_every_order", meaning=categorical.probabilities),
+    Statement("test_an_expert_softmax_holds_every_order", meaning=_probabilities_in_dtype),
     Realization(_expert_probabilities, kind=Protected()))
 """`expert_softmax`'s value differentiated in its logits as every softmax of Dew's is
 (`categorical.probabilities`), at every order."""

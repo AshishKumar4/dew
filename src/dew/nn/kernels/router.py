@@ -128,11 +128,12 @@ def _differentiated(top_k: int, normalized: bool, counted: bool = False):
         # The kernel's own choices read again: the scores a softmax's at the logits (`categorical`'s, its
         # derivative every softmax's of Dew's), the chosen weights the softmax's of their own logits where
         # they renormalize, else the chosen scores.
-        _, indices, _, *counts = value
+        weights, indices, scores, *counts = value
         scored = categorical.probabilities(logits)
         chosen = (categorical.probabilities(jnp.take_along_axis(logits, indices, axis=-1)) if normalized
                   else jnp.take_along_axis(scored, indices, axis=-1))
-        return (chosen, indices, scored, *counts)
+        # In the kernel's own dtypes: `categorical` widens its logits.
+        return (chosen.astype(weights.dtype), indices, scored.astype(scores.dtype), *counts)
 
     return bind(Statement("test_the_fused_router_holds_every_order", meaning=meaning, reads_value=True),
                 Realization(value, kind=KernelGlue()))
