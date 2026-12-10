@@ -1484,7 +1484,7 @@ def _query_key(q, k, corrected, do, dv, h, dh, ds, hi, lo, taken, beta, call: Ca
             ds = stream_tile(slots, "ds", grads) if scores and ds_ref is not None else None
             ending, ending_low = (jnp.full((pair,), family.entry_of(ref.at[h], last))
                                   for ref in (hi_ref, lo_ref))
-            for r in range(pairs):
+            def row_block(r, carry=None):
                 row = start + r * pair
                 rows = None if pairs == 1 else pl.ds(r * pair, pair)
                 span = pl.ds(row, pair)
@@ -1501,26 +1501,25 @@ def _query_key(q, k, corrected, do, dv, h, dh, ds, hi, lo, taken, beta, call: Ca
                     landing=landing)
                 scored = None if pairs == 1 or ds is None else _scored_products(call, slots, r)
                 gate, low = family.rows_of(hi_ref.at[h, span]), family.rows_of(lo_ref.at[h, span])
-                if ds_ref is None:
-                    ds = _fused_score(call, tile, column, blocks, (gate, low),
-                                      (family.vector_of(hi_ref.at[h, span]),
-                                       family.vector_of(lo_ref.at[h, span])),
-                                      scale, grads, issue, staging[0][0])
+                block_ds = ds if ds_ref is not None else _fused_score(
+                    call, tile, column, blocks, (gate, low),
+                    (family.vector_of(hi_ref.at[h, span]), family.vector_of(lo_ref.at[h, span])),
+                    scale, grads, issue, staging[0][0])
                 after, leaving = algebra.memory_gradients(
                     tile("queries", given), tile("keys", given), 1,
                     functools.partial(column, "values", held), functools.partial(column, "out", given),
                     functools.partial(column, "value_grads", held) if call.delta else None,
                     lambda i, j: column("entered", memories, j, None),
                     lambda i, j: column("leaving", call.gradient_memories, j, None),
-                    blocks, ds if splits == 1 else None, gate, low, ending, ending_low, None,
+                    blocks, block_ds if splits == 1 else None, gate, low, ending, ending_low, None,
                     scale, issue.summed, emit=stored,
                     row_scale=family.rows_of(beta_ref.at[h, span]) if call.gated_keys else None,
                     summed_all=issue.summed_together, scored=scored, ranged=call.decayed,
                     memory_scale=load_scale)
-                if splits > 1 and ds is not None:
+                if splits > 1 and block_ds is not None:
                     # The scores' gradient's products the first split's alone, after its memory products.
                     pl.when(split == 0)(functools.partial(
-                        _scores_summed, call, issue, ds, tile("keys", given, None)(0),
+                        _scores_summed, call, issue, block_ds, tile("keys", given, None)(0),
                         tile("queries", given, None)(0), sums=sums, landing=landing, held_sums=block_sums,
                         scored=scored))
                 # A decayed call's range terms, its outputs' refs and values alike None otherwise.
@@ -1530,6 +1529,15 @@ def _query_key(q, k, corrected, do, dv, h, dh, ds, hi, lo, taken, beta, call: Ca
                     call.family.vector_written(leaving_ref.at[split * key_blocks + c, h, span], leaving)
                 if block_sums is not None:
                     _sums_stored(call, block_sums, sums, landing["sums"], index == group - 1)
+                return carry
+
+            if call.loops_pairs:
+                # A block of rows at a time in a loop (`Call.loops_pairs`), its scores' products loops over
+                # the blocks to the diagonal (`_scored_products`).
+                jax.lax.fori_loop(0, pairs, row_block, None)
+            else:
+                for r in range(pairs):
+                    row_block(r)
             if memory_ref is not None:
                 _memory_traced(call, issue, functools.partial(column_tile, call, slots, width=vb), blocks,
                                memory_ref.at[split * key_blocks + c, h, pl.ds(n * call.block, call.block)],
