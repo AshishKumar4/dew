@@ -259,7 +259,8 @@ def test_a_scaled_reads_mixed_second_order_meets_its_scale_with_both_directions(
     (q, k), (dq, dk), (tq, tk) = (normal_draw([14102, n], (1, 8, 32), (1, 8, 32)) for n in range(3))
 
     def second(function):
-        return jax.jvp(lambda x, y: jax.jvp(function, (x, y), (dq, dk))[1], (q, k), (tq, tk))[1]
+        return jax.jit(lambda *drawn: jax.jvp(lambda x, y: jax.jvp(function, (x, y), drawn[2:4])[1],
+                                              drawn[:2], drawn[4:])[1])(q, k, dq, dk, tq, tk)
 
     np.testing.assert_array_equal(np.asarray(second(contracted)), np.asarray(second(plain)))
 
