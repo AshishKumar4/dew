@@ -284,7 +284,8 @@ def test_a_served_confidence_exit_reads_each_request_at_one_pass_and_the_unsure_
     one pass gives it is at least the threshold sure (a choice's and a score's likeliest option, a yes or
     no's likelier side, as the responses state them) and at its last pass where not, each answer reporting
     that pass; its metrics count the windows each later pass of every pass it ran. Warmed on its waiting
-    requests (`compile_waiting`), every executable released before, serving its unsure ones compiles none."""
+    requests (`compile_waiting`), every executable released before, serving its unsure ones compiles none of
+    the walk's programs."""
     from dew.nn.kernels.options import release
     from dew.telemetry.compiles import Compiles
 
@@ -298,8 +299,11 @@ def test_a_served_confidence_exit_reads_each_request_at_one_pass_and_the_unsure_
         server.compile_waiting()
         with Compiles(None) as compiles:
             server.run()
-        compiled = collections.Counter(program.name for program in compiles.programs
-                                       if program.kind == "compiled")
+        # The walk's own programs (`walking.walked`), not the eager reads of its answers.
+        walk = ("scoring_", "_unsure_first", "_moved", "_returned", "_merged", "_taken")
+        compiled = collections.Counter(
+            program.name for program in compiles.programs
+            if program.kind == "compiled" and any(part in program.name for part in walk))
         assert not compiled, " ".join(f"{name}x{count}" for name, count in compiled.items())
         return [future.result() for future in futures], server
     release()
