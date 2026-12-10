@@ -4,7 +4,7 @@ gained since keeps for runs that predate it (`_earlier_default`)."""
 
 import dataclasses
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING
 
 from dew import _records, registry
@@ -38,12 +38,12 @@ def earlier_run(record: Mapping[str, object]) -> Mapping[str, object]:
     `dynamic_scale` as it trained under it; a Muon run's Newton-Schulz precision as a dot algorithm
     (`earlier_newton_schulz`); a profile window's capture options as its capture's (`earlier_profile`); a
     decision run's option text as its rows wrote it (`earlier_option_text`), and the fewest options its
-    rows drew "none of the above" on as they drew it (`earlier_none_of_the_above`), and its rows' budgets
+    rows drew "none of the above" on as they drew it (`EARLIER_DEFAULTS`), and its rows' budgets
     and context layers as the records that hold them (`earlier_decision_rows`, row 11937); an LM run's
     rollout's reward named by its import path as that path's record (`earlier_reward`); a JEPA run's
     predictor's arguments as the `JepaPredictor` they bind (`earlier_jepa_predictor`, row 12896); a world
     model's tokenizer's and its dynamics model's positions as they learned them
-    (`earlier_tokenizer_positions`, `earlier_dynamics_positions`); a trainer layout recorded at
+    (`EARLIER_DEFAULTS`); a trainer layout recorded at
     `Layout()`'s defaults as unset (`earlier_trainer_layout`); its data plan version as the one it read by
     (`earlier_data_plan`); a chain's store under the fields its class renamed since,
     by today's names (`dew.data.records.earlier_chains`); an encoder or conditioner by the import path it
@@ -66,9 +66,9 @@ def earlier_run(record: Mapping[str, object]) -> Mapping[str, object]:
     moved = earlier_removed(earlier_attention_kernel(earlier_layer_scan(_records.moved_record(
         {key: value for key, value in record.items() if key not in MARKERS}))))
     moved = moved if split else earlier_grouped_pins(moved)
-    earlier = earlier_none_of_the_above(earlier_profile(earlier_trainer(
+    earlier = earlier_defaults(earlier_profile(earlier_trainer(
         moved if unsettable else earlier_trainer_layout(moved))))
-    earlier = earlier_option_text(earlier_dynamics_positions(earlier_tokenizer_positions(earlier)))
+    earlier = earlier_option_text(earlier)
     # A decision run's budgets and context layers by the records they are held in now, and an LM run's
     # reward by the record of what its import path names (row 11937).
     earlier = earlier_jepa_predictor(earlier_reward(earlier_decision_rows(earlier)))
@@ -82,21 +82,31 @@ def earlier_run(record: Mapping[str, object]) -> Mapping[str, object]:
     return records.earlier_chains(earlier_data_plan(earlier), _chains())
 
 
+def _field_edited(record: Mapping[str, object], name: str,
+                  edit: Callable[[Mapping[str, object]], Mapping[str, object] | None], *,
+                  unwrap: bool = True) -> Mapping[str, object]:
+    """`record` with its field `name`'s record, read where it is tagged by its class (`class_record`,
+    where `unwrap`) or bare, as `edit` makes it, rebuilt as it was held; `record` as it is where it holds no
+    such field or `edit` gives None (nothing of it to migrate)."""
+    fields = record.get("fields")
+    held = fields.get(name) if isinstance(fields, Mapping) else None
+    if not isinstance(fields, Mapping) or not isinstance(held, Mapping):
+        return record
+    tagged = _records.class_record(held) if unwrap else None
+    inner = tagged[1] if tagged is not None else held
+    edited = edit(inner) if isinstance(inner, Mapping) else None
+    if edited is None:
+        return record
+    rebuilt = {**held, "fields": edited} if tagged is not None else edited
+    return {**record, "fields": {**fields, name: rebuilt}}
+
+
 def earlier_ahead(record: Mapping[str, object]) -> Mapping[str, object]:
     """A saved run's record with its trainer's step compiled ahead taken off (`TrainerConfig.ahead`), which a
     run saved before row 15386 recorded: a launch hands its run that step, and a resume of the record compiles
     its own unless its launch hands one (`RunConfig.save`)."""
-    fields = record.get("fields")
-    trainer = fields.get("trainer") if isinstance(fields, Mapping) else None
-    if not isinstance(fields, Mapping) or not isinstance(trainer, Mapping):
-        return record
-    tagged = _records.class_record(trainer)
-    held = tagged[1] if tagged is not None else trainer
-    if not isinstance(held, Mapping) or "ahead" not in held:
-        return record
-    kept = {key: value for key, value in held.items() if key != "ahead"}
-    trainer = {**trainer, "fields": kept} if tagged is not None else kept
-    return {**record, "fields": {**fields, "trainer": trainer}}
+    return _field_edited(record, "trainer", lambda held: {key: value for key, value in held.items()
+                                                          if key != "ahead"} if "ahead" in held else None)
 
 
 def earlier_attention_kernel(record: Mapping[str, object]) -> Mapping[str, object]:
@@ -708,12 +718,9 @@ def earlier_packed_experts(record: Mapping[str, object]) -> Mapping[str, object]
     """A saved run's record whose source states `packed_experts`, the field `SourceOptions.packed_weights`
     was while it packed an MXFP4 source's experts alone (row 8550): the same choice under today's name.
     Carried to 1.0 (ledger 1552)."""
-    fields = record.get("fields")
-    source = fields.get("source") if isinstance(fields, Mapping) else None
-    if not isinstance(fields, Mapping) or not isinstance(source, Mapping) or "packed_experts" not in source:
-        return record
-    renamed = {("packed_weights" if key == "packed_experts" else key): value for key, value in source.items()}
-    return {**record, "fields": {**fields, "source": renamed}}
+    return _field_edited(record, "source", lambda held: {
+        ("packed_weights" if key == "packed_experts" else key): value for key, value in held.items()}
+        if "packed_experts" in held else None, unwrap=False)
 
 
 
@@ -725,18 +732,16 @@ def earlier_trainer_layout(record: Mapping[str, object]) -> Mapping[str, object]
     to 1.0 (ledger 1552)."""
     from dew.distributed.placement import Layout
 
-    fields = record.get("fields")
-    trainer = fields.get("trainer") if isinstance(fields, Mapping) else None
-    if not isinstance(fields, Mapping) or not isinstance(trainer, Mapping):
-        return record
-    # A record written while `layout_unsettable` was a trainer field (row 9664, until train 1109's review)
-    # states its `Layout()`: the field taken off.
-    if "layout_unsettable" in trainer:
-        return {**record, "fields": {**fields, "trainer": {key: value for key, value in trainer.items()
-                                                           if key != "layout_unsettable"}}}
-    if not isinstance(trainer.get("layout"), Mapping) or from_record(Layout, trainer["layout"]) != Layout():
-        return record
-    return {**record, "fields": {**fields, "trainer": {**trainer, "layout": None}}}
+    def unset(trainer: Mapping[str, object]) -> Mapping[str, object] | None:
+        # A record written while `layout_unsettable` was a trainer field (row 9664, until train 1109's
+        # review) states its `Layout()`: the field taken off.
+        if "layout_unsettable" in trainer:
+            return {key: value for key, value in trainer.items() if key != "layout_unsettable"}
+        layout = trainer.get("layout")
+        return ({**trainer, "layout": None}
+                if isinstance(layout, Mapping) and from_record(Layout, layout) == Layout() else None)
+
+    return _field_edited(record, "trainer", unset, unwrap=False)
 
 
 def earlier_data_plan(record: Mapping[str, object]) -> Mapping[str, object]:
@@ -789,31 +794,22 @@ def _earlier_default(record: Mapping[str, object], field: str, kinds: registry.A
     return {**record, "fields": {**fields, field: {**held, "defaults": {**defaulted, argument: earlier}}}}
 
 
-def earlier_none_of_the_above(record: Mapping[str, object]) -> Mapping[str, object]:
-    """A saved decision run's record whose objective states the fewest options its rows draw "none of the
-    above" on (`none_of_the_above_options`) neither in its fields nor in the defaults it recorded: saved
-    before the argument, its rows drew it on every choice, a yes or a no among them, so it reads 0, as
-    they drew (`_earlier_default`; row 2938: the default became 3). Carried to 1.0 (ledger 1552)."""
-    return _earlier_default(record, "objective", objectives, "dew.decision.objective:DecisionObjective",
-                            "none_of_the_above_options", 0)
+EARLIER_DEFAULTS = (
+    ("objective", objectives, "dew.decision.objective:DecisionObjective", "none_of_the_above_options", 0),
+    ("model", models, "dew.objectives.world_model:CausalTokenizer", "positions", "learned"),
+    ("model", models, "dew.objectives.world_model:Dynamics", "positions", "learned"),
+)
+"""Each argument a class took after runs were saved without it, `(field, kinds, class, argument, earlier)`,
+read as those runs trained (`_earlier_default`): a decision run's rows drew "none of the above" on every
+choice (row 2938: the default became 3), and a world model's tokenizer and dynamics knew their places by
+learned vectors alone (rows 4669, 4802: rotary became the default). Carried to 1.0 (ledger 1552)."""
 
 
-def earlier_tokenizer_positions(record: Mapping[str, object]) -> Mapping[str, object]:
-    """A saved world-model run's record whose tokenizer (`CausalTokenizer`) states its `positions`
-    nowhere: saved before rotary positions, its tokens knew their places by learned vectors alone, so it
-    reads "learned", as it trained (`_earlier_default`; row 4669: the default became "rotary"). Carried to
-    1.0 (ledger 1552)."""
-    return _earlier_default(record, "model", models, "dew.objectives.world_model:CausalTokenizer",
-                            "positions", "learned")
-
-
-def earlier_dynamics_positions(record: Mapping[str, object]) -> Mapping[str, object]:
-    """A saved world-model run's record whose dynamics model (`Dynamics`) states its `positions` nowhere:
-    saved before rotary positions, its tokens knew their frame and place by learned vectors alone, so it
-    reads "learned", as it trained (`_earlier_default`; row 4802: the default became "rotary"). Carried
-    to 1.0 (ledger 1552)."""
-    return _earlier_default(record, "model", models, "dew.objectives.world_model:Dynamics", "positions",
-                            "learned")
+def earlier_defaults(record: Mapping[str, object]) -> Mapping[str, object]:
+    """A saved run's record with each of `EARLIER_DEFAULTS` read as it trained."""
+    for field, kinds, kind, argument, earlier in EARLIER_DEFAULTS:
+        record = _earlier_default(record, field, kinds, kind, argument, earlier)
+    return record
 
 
 def earlier_trainer(record: Mapping[str, object]) -> Mapping[str, object]:
