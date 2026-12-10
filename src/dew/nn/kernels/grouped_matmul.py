@@ -119,7 +119,7 @@ class GroupedCase:
         name = self.call.target.generation
         if self.kind.matrix is None or (name, self.kind) in DECLARED:
             return name, self.kind
-        return name, self.kind._replace(matrix=None, span=None, formed=False, epilogued=False)
+        return name, self.kind._replace(matrix=None, span=None, formed=False, epilogued=False, groups=None)
 
 
 _Need = selection.Requirement[GroupedCase]
