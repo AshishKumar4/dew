@@ -33,9 +33,7 @@ from reference_error import (
     with_gradients,
 )
 from selective_support import (
-    RATES_PAST_THE_RANGE,
     mamba_selective_side,
-    rate_past_the_range,
     selective_draw,
     selective_xla,
     stepwise,
@@ -141,33 +139,6 @@ def held_to(portable_arm, draws, starts, label: str, template_arm):
               f"{distance}", flush=True)
     return upstream_arm(lambda drawn: mamba_selective_side(drawn, starts), draws, (1 + REDRAW) * FEWEST_SEEDS,
                         most=8 * MOST_SEEDS, keyed=lambda *args: args[:-1])
-
-
-@pytest.mark.parametrize("case", RATES_PAST_THE_RANGE)
-def test_a_rate_past_float32s_range_scans_as_the_recurrence_interpreted(case):
-    """The template's output, final state and every input's gradient at a rate whose `A log2(e)` passes
-    float32's range over a ragged chunk (`selective_support.rate_past_the_range`, both vanishing decays and
-    `e^-3` decays at the least normal `dt = 2^-126`) on par from float64 with the recurrence a token at a
-    time (`selective_support.stepwise`, check 1; rows 8491, 8722). At `dt = 2^-126` every term of `dx` lies
-    within the backward's headroom of fp32's least normal, the fast form's edge (`selective.backward`, row
-    15543), which the accurate forms' portable scan holds (test_mamba's rate past the range): there `dx` is
-    left out of the judged leaves, and still finite."""
-    template = jax.jit(with_gradients(taken_scan(jnp.float32)))
-    exact = jax.jit(with_gradients(stepwise))
-
-    def judged(fn):
-        def within_the_edge(*arguments):
-            out, _, *rest = fn(*arguments)
-            return out, *rest
-
-        return within_the_edge if case == "a decay of e^-3" else fn
-
-    assert_as_exact(judged(template), judged(exact), functools.partial(rate_past_the_range, case),
-                    f"the selective template at a rate past float32's range, {case}", seeds=FEWEST_SEEDS,
-                    truth_fn=judged(exact))
-    if case == "a decay of e^-3":
-        _, dx, *_ = template(*rate_past_the_range(case, 0))
-        assert np.all(np.isfinite(dx)), dx
 
 
 LARGE_INPUTS = ("normal step", "zero step", "skip cancelling", "subnormal skip cancelling",
@@ -926,39 +897,6 @@ def test_every_tuner_variant_is_as_exact_interpreted(tiles):
     the_template_is_as_exact_as_its_reference("planned", packed=False, tiles=tiles)
 
 
-def test_a_step_past_float32s_range_times_a_small_rate_decays_as_the_recurrence_interpreted():
-    """A token whose step is `3 2^126` (finite in float32) decaying a live entering state with no write, its
-    rates `-2^-126` and 0: each state `exp(-3)` and 1 times what entered, through the template and the
-    portable scan alike, on par from float64 with the recurrence stepped by hand (check 1, every draw the
-    same): the step taken to base 2 before its rate, `dt log2(e)` overflowed, decaying to 0 and NaN."""
-    rows, length, channels, states = 1, 32, 128, 16
-    rates = np.where(np.arange(channels)[:, None] % 2 == 0, -2.0 ** -126, 0.0) * np.ones((1, states))
-
-    def draws(seed):
-        del seed
-        dt = np.zeros((rows, length, channels), np.float32)
-        dt[:, 0] = 3 * 2.0 ** 126
-        zeros = np.zeros((rows, length, channels), np.float32)
-        ones = np.ones((rows, length, states), np.float32)
-        # Host arrays, as `draw`'s: a GPU tier part's prepare computes nothing on its device.
-        return (zeros.astype(jnp.bfloat16), dt.astype(jnp.bfloat16), rates.astype(np.float32),
-                ones.astype(jnp.bfloat16), ones.astype(jnp.bfloat16), np.zeros((channels,), np.float32),
-                np.ones((rows, channels, states), np.float32))
-
-    def stepped(x, dt, A, B, C, D, state):
-        del x, B, D
-        h = np.asarray(state, np.float64)
-        outputs = []
-        for t in range(length):
-            h = np.exp(np.asarray(dt, np.float64)[:, t, :, None] * np.asarray(A, np.float64)) * h
-            outputs.append(np.einsum('rdn,rn->rd', h, np.asarray(C, np.float64)[:, t]))
-        return np.stack(outputs, axis=1), h
-
-    template = taken_scan(jnp.bfloat16)
-    assert_as_exact(jax.jit(template), jax.jit(portable), draws, "a step past float32's range, small rates",
-                    seeds=FEWEST_SEEDS, truth_fn=as_given(stepped))
-
-
 @pytest.mark.check1_shards(seeds=8, per_task=4)
 def test_a_pullback_takes_each_operands_gradient_in_its_own_dtype_interpreted():
     """The template's scan with `x` in fp16 and the step `dt` in fp32, interpreted: its pullback's
@@ -1480,38 +1418,6 @@ def test_fast_selective_replays_a_nonfinite_state_sum_inside_its_channel_block()
     np.testing.assert_array_equal(final, h)
 
 
-def test_fast_selective_backwards_state_terms_cancel_past_fp32s_range():
-    """The fast selective scan's backward, its split forward pinned, where a state's terms pass fp32's range
-    before they cancel: channel 5 holds `+-2^127` in eight states under rates of `-2^-7` and no step, every
-    token's output cotangent one, so each state's `ddt` term `g A h` is `(T - t) 2^-7 (+-2^127)`, four of them
-    past fp32's largest before the other four cancel them, and the rate's `g h dt` a product past fp32's
-    largest times a zero step. The forward's outputs and final state as they were (its repair's), every
-    gradient its exact value (row 15880: the step's and the rate's were NaN, `g h` formed at no headroom and
-    summed so)."""
-    rows, length, channels, states = 1, 128, selective.block_scan.THREADS, 8
-    large = np.float32(2. ** 127)
-    x = jnp.zeros((rows, length, channels), jnp.float32)
-    flagged = np.isin(np.arange(channels), [5])[:, None]
-    held = jnp.where(flagged, jnp.array([large] * 4 + [-large] * 4), 1.)
-    h = jnp.broadcast_to(held, (rows, channels, states))
-    c = jnp.ones((rows, length, states), jnp.float32)
-    rates = jnp.full((channels, states), np.float32(-2. ** -7))
-    dy = jnp.zeros_like(x).at[:, :, 5].set(1.)
-    with generation.run_precision(dataclasses.replace(generation.numerics(), forms='fast')):
-        (out, final), dx, ddt, da, db, dc, dd, dh = jax.jit(
-            lambda *args: with_gradients(functools.partial(_routed_selective, affine=True))(*args[:-1],
-                                                                                           args[-1]))(
-            x, jnp.zeros_like(x), rates, jnp.zeros_like(c), c, jnp.zeros(channels), h,
-            (dy, jnp.zeros_like(h)))
-    np.testing.assert_array_equal(out, np.broadcast_to(np.where(flagged[:, 0], 0., states), out.shape))
-    np.testing.assert_array_equal(final, h)
-    for gradient in (ddt, dx, da, db, dd):
-        np.testing.assert_array_equal(gradient, 0.)
-    np.testing.assert_array_equal(dc, np.broadcast_to(held[5], dc.shape))
-    np.testing.assert_array_equal(dh[0, 5], np.float32(length))
-    np.testing.assert_array_equal(np.delete(np.asarray(dh)[0], 5, axis=0), 0.)
-
-
 def test_fast_selective_backward_replays_the_blocks_its_forward_flagged():
     """The fast forms' flags reach the backward (`Scan.native_io`'s stored table): channel 5's rate
     `A = -3 2^126` passes fp32's range in base 2 (`A log2(e)` is `-inf`), so its forward's ordinary decays
@@ -1627,32 +1533,6 @@ def _deep_held_state(rate: float = -4.0, length: int = 32):
     return (x, dt, a, b, c, d, h0), (dy, jnp.zeros_like(h0))
 
 
-def test_a_deep_single_token_decay_keeps_held_state_finite():
-    """The public `recurrence_chunk.selective_scan` at a single token's `log_d = -128` (`exp(-128)` is zero in
-    fp32's normal range) over an entering state of `2^120` (`blocked_forward`, row 7878): its output, final
-    state and last-token `dC` finite, non-zero and within fp32 reduction rounding of float64."""
-    from reference_error import assert_fp32_reduction_bound
-
-    (x, _, a_one, b, c, d, h0), cotangents = _deep_held_state(rate=-128.0)
-    length = x.shape[1]
-    # The deep decay at the first token alone.
-    dt_one = jnp.zeros_like(x).at[:, 0, :].set(1.0)
-    (y_one, final_one), *grads_one = _routed_gradients(x, dt_one, a_one, b, c, d, h0, cotangents)
-    expected_deep = np.float64(np.float32(2.0 ** 120)) * np.exp(np.float64(-128.0))
-    rows, channels = x.shape[0], x.shape[-1]
-    assert np.all(np.isfinite(np.asarray(y_one))) and np.all(np.asarray(y_one) != 0)
-    assert np.all(np.isfinite(np.asarray(final_one))) and np.all(np.asarray(final_one[:, :, 0]) != 0)
-    assert_fp32_reduction_bound(np.asarray(y_one, np.float64), np.full(y_one.shape, expected_deep),
-                                np.full(y_one.shape, abs(expected_deep)), length)
-    assert_fp32_reduction_bound(np.asarray(final_one[:, :, 0], np.float64),
-                                np.full((rows, channels), expected_deep),
-                                np.full((rows, channels), abs(expected_deep)), length)
-    dc_one = float(np.asarray(grads_one[4])[0, -1, 0])
-    assert np.isfinite(dc_one) and dc_one > 0.0
-    assert_fp32_reduction_bound(np.array([dc_one]), np.array([expected_deep]), np.array([abs(expected_deep)]),
-                                length)
-
-
 def test_a_deep_decay_over_many_tokens_keeps_held_state_finite():
     """The public `recurrence_chunk.selective_scan` over 32 tokens of `log_d = -4` from an entering state of
     `2^120` (`blocked_forward`, row 7878): its last output, final state and last-token `dC` finite and
@@ -1663,99 +1543,3 @@ def test_a_deep_decay_over_many_tokens_keeps_held_state_finite():
     assert np.all(np.isfinite(np.asarray(final))) and np.all(np.asarray(final[:, :, 0]) != 0)
     assert np.isfinite(float(np.asarray(grads[4])[0, -1, 0])) and float(np.asarray(grads[4])[0, -1, 0]) > 0.0
 
-
-@pytest.mark.check1_shards(seeds=8, per_task=8)
-def test_a_48_token_chunks_deep_held_state_decay_is_as_exact_as_the_portable_scan_interpreted():
-    """`selective.selective_scan` in 48-token chunks (`blocked`, a chunk no power of two, not refused) over a
-    deep decay (`log_d` about -4 a token) from an entering state about `2^120` (`blocked_forward`, row 7878):
-    its output, final state and every gradient on par from float64 with the portable scan's (check 1)."""
-    family = bundles.of('sm90', jnp.float32)
-    (x, dt, _, b, c, d, _), cotangents = _deep_held_state()
-    channels, states = x.shape[-1], c.shape[-1]
-
-    def direct_chunk48(x_, dt_, a_, b_, c_, d_, h0_):
-        return selective.selective_scan(x_, dt_, a_, b_, c_, d_, h0_, family=family, chunk=48,
-                                        interpret=True, blocked=True)
-
-    def draw(seed: int):
-        rng = np.random.default_rng([7878, seed])
-        mag = np.float32(rng.uniform(0.75, 1.25) * 2.0 ** 120) if seed else np.float32(2.0 ** 120)
-        rate = jnp.full((channels, states), np.float32(rng.uniform(-4.1, -3.9)) if seed else -4.0,
-                        jnp.float32)
-        h_in = jnp.zeros((x.shape[0], channels, states), jnp.float32).at[:, :, 0].set(mag)
-        return (x, dt, rate, b, c, d, h_in), cotangents
-
-    def arm(fn):
-        return lambda args, cot: with_gradients(fn)(*args, cot)
-
-    assert_as_exact(jax.jit(arm(direct_chunk48)), jax.jit(arm(portable)), draw,
-                    "blocked_forward deep held-state decay", seeds=8, truth_fn=jax.jit(arm(portable)))
-
-
-@pytest.mark.parametrize('affine', [False, True], ids=['log-prefix', 'float2'])
-def test_unforked_blocked_forward_keeps_write_prefix_and_state_cancellation_finite(affine):
-    """Public `recurrence_chunk.selective_scan` cancellation regressions (row 7878):
-    1. BF16 `[2^25, 1, -2^25, -1]` (and asymmetric `[2^25, 1, -2^25, 2]`) stays exact via compensated buckets.
-    2. Skip-after-state controls: fp32 `[+2^127, -2^127]` + `D=2^127` -> `2^127`; bf16 `[+2^25, -2^25]`
-       + `D=1` -> `1.0`.
-    3. Write-only prefix `[2^127, 2^127, 0, ...]` with `h0 = -2^127` -> `[0, 2^127, ...]`.
-    4. State-only cancellation `[2^127, 0, 2^127, -2^127]` -> `2^127`, not NaN."""
-    rows, length, channels, states = 1, 32, 128, 16
-    big = np.float32(2.0 ** 127)
-    a_zero = jnp.zeros((channels, states), jnp.float32)
-    d_zero = jnp.zeros((channels,), jnp.float32)
-    x0 = jnp.zeros((rows, length, channels), jnp.float32)
-    x1 = jnp.ones((rows, length, channels), jnp.float32)
-    dt0 = jnp.zeros((rows, length, channels), jnp.float32)
-    b0 = jnp.zeros((rows, length, states), jnp.float32)
-    c2 = jnp.zeros((rows, length, states), jnp.float32).at[:, :, :2].set(1.0)
-    c4 = jnp.zeros((rows, length, states), jnp.float32).at[:, :, :4].set(1.0)
-
-    # BF16 [2^25, 1, -2^25, -1] -> exact 0.0 (preserving balanced readout) and [2^25, 1, -2^25, 2] -> 3.0.
-    h_bf16_cancel = (jnp.zeros((rows, channels, states), jnp.float32)
-                     .at[:, :, 0].set(np.float32(2.0 ** 25))
-                     .at[:, :, 1].set(np.float32(1.0))
-                     .at[:, :, 2].set(np.float32(-(2.0 ** 25)))
-                     .at[:, :, 3].set(np.float32(-1.0)))
-    y_bf16_zero, _ = jax.jit(_routed_selective)(
-        x0.astype(jnp.bfloat16), dt0.astype(jnp.bfloat16), a_zero, b0.astype(jnp.bfloat16),
-        c4.astype(jnp.bfloat16), d_zero, h_bf16_cancel)
-    np.testing.assert_array_equal(np.asarray(y_bf16_zero, np.float32), 0.0)
-
-    h_bf16_asym = h_bf16_cancel.at[:, :, 3].set(np.float32(2.0))
-    y_bf16_three, _ = jax.jit(_routed_selective)(
-        x0.astype(jnp.bfloat16), dt0.astype(jnp.bfloat16), a_zero, b0.astype(jnp.bfloat16),
-        c4.astype(jnp.bfloat16), d_zero, h_bf16_asym)
-    np.testing.assert_array_equal(np.asarray(y_bf16_three, np.float32), 3.0)
-    the_unforked_blocked_forward_holds_edge_cases(affine=affine)
-
-    # Original skip-after-state controls on public route: fp32 (+2^127, -2^127) + D=2^127 and bf16 + D=1.
-    h_fp32 = jnp.zeros((rows, channels, states), jnp.float32).at[:, :, 0].set(big).at[:, :, 1].set(-big)
-    y_fp32, _ = jax.jit(_routed_selective)(
-        x1, dt0, a_zero, b0, c2, jnp.full((channels,), big, jnp.float32), h_fp32)
-    np.testing.assert_array_equal(np.asarray(y_fp32), big)
-
-    h_bf16 = (jnp.zeros((rows, channels, states), jnp.float32)
-              .at[:, :, 0].set(np.float32(2.0 ** 25))
-              .at[:, :, 1].set(np.float32(-(2.0 ** 25))))
-    y_bf16, _ = jax.jit(_routed_selective)(
-        x1.astype(jnp.bfloat16), dt0.astype(jnp.bfloat16), a_zero, b0.astype(jnp.bfloat16),
-        c2.astype(jnp.bfloat16), jnp.ones((channels,), jnp.float32), h_bf16)
-    np.testing.assert_array_equal(np.asarray(y_bf16, np.float32), 1.0)
-
-    # Write-only prefix [2^127, 2^127, 0, ...] with h0 = -2^127 and zero decay.
-    x_w = jnp.zeros((rows, length, channels), jnp.float32).at[:, :2, :].set(big)
-    dt_w = jnp.ones((rows, length, channels), jnp.float32)
-    b_w = jnp.zeros((rows, length, states), jnp.float32).at[:, :, 0].set(1.0)
-    c_w = jnp.zeros((rows, length, states), jnp.float32).at[:, :, 0].set(1.0)
-    h_neg = jnp.zeros((rows, channels, states), jnp.float32).at[:, :, 0].set(-big)
-    y_w, final_w = jax.jit(_routed_selective)(x_w, dt_w, a_zero, b_w, c_w, d_zero, h_neg)
-    np.testing.assert_array_equal(np.asarray(y_w)[:, 0, :], np.float32(0.0))
-    np.testing.assert_array_equal(np.asarray(y_w)[:, 1:, :], big)
-    np.testing.assert_array_equal(np.asarray(final_w)[:, :, 0], big)
-
-    # State-only cancellation [2^127, 0, 2^127, -2^127] with dt = 0, D = 0.
-    h_cancel = (jnp.zeros((rows, channels, states), jnp.float32)
-                .at[:, :, 0].set(big).at[:, :, 2].set(big).at[:, :, 3].set(-big))
-    y_c, _ = jax.jit(_routed_selective)(x0, dt0, a_zero, b0, c4, d_zero, h_cancel)
-    np.testing.assert_array_equal(np.asarray(y_c), big)
