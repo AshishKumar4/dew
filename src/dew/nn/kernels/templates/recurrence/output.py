@@ -98,13 +98,9 @@ def _output_streams(call: Call, bv: int, *, looped: bool = False) -> tuple[dict,
 
 def _looped(call: Call, normed: "Normed | None") -> bool:
     """Whether `_paired_output` walks a decay a head's row blocks, and each one's blocks of pairs, in loops
-    rather than unrolled: on a family whose products read their operands from registers (mma.sync's,
-    `Family.operands_in_registers`) over several blocks of rows (`Call.pair_blocks`), where unrolled ptxas
-    held the blocks' fragments and addresses at once (a 128-token chunk's output spilled on an A100), and an
-    output stored a block as it is produced (no epilogue, `normed`, which reads the chunk's rows whole or
-    sums each block's apart)."""
-    return (not call.per_key and call.family.operands_in_registers and call.pair_blocks > 1
-            and normed is None)
+    (`Call.loops_pairs`): an output stored a block as it is produced (no epilogue, `normed`, which reads the
+    chunk's rows whole or sums each block's apart)."""
+    return not call.per_key and call.loops_pairs and normed is None
 
 
 def _output_once(call: Call, steps: int) -> tuple[str, ...]:

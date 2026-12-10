@@ -1786,11 +1786,12 @@ def summed_pairs(pairs, issue: Issue = portable, columns: Callable[[jax.Array], 
     given). A block of a chunk's rows' terms against a block of its columns (`mainloop.Call.pair`) takes each
     row's terms before the block's first column (`before` `[R]`, the earlier column blocks' row sums; none at
     the first), and keeps its rows at or past each column (`diagonal`) or every row (a block of rows past its
-    columns')."""
+    columns'); a traced `diagonal` (a looped walk's, `mainloop.Call.loops_pairs`) selects between them."""
     lag = _lags(pairs.shape)
     terms = issue("summed", pairs, Exact(jnp.where(lag < 0, 1.0, 0.0)))
     if before is not None:
         terms = terms + before[:, None]
-    if diagonal:
-        terms = jnp.where(lag >= 0, terms, 0.0)
+    if diagonal is not False:
+        kept = (lag >= 0) if diagonal is True else (lag >= 0) | jnp.logical_not(diagonal)
+        terms = jnp.where(kept, terms, 0.0)
     return jnp.sum(terms, axis=0) if columns is None else columns(terms)

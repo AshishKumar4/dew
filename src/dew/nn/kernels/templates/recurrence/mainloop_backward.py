@@ -1770,33 +1770,54 @@ def _scores_back(q, k, corrected, do, hi, lo, taken, beta, call: Call, *, scale:
             issuer = Issuer(call)
             # A call's value products in fp32's parts compensated across the value blocks (rows 15301, 15314).
             value_issue = functools.partial(_compensated_values, issuer) if _compensates(call) else None
+
+            def pair_block(r, c, before, *, carries: bool):
+                # Block `(r, c)`, `c <= r`: its scores' gradient stored and, where a gradient reaches the
+                # decay, its pairs' sums written, its rows' terms with `before` (the earlier column blocks')
+                # returned for the next column block where it `carries`.
+                gate, low = rows_of(r)
+                span = pl.ds(first + c * pair, pair)
+                ds, pairs = algebra.scores_gradient(
+                    functools.partial(tile, "queries", given, r),
+                    functools.partial(tile, "keys", given, c), width // call.block,
+                    functools.partial(tile, "values", held, c, width=call.value_block),
+                    functools.partial(tile, "out", given, r, width=call.value_block), value_blocks, gate,
+                    low, scale, grads.dtype, issuer.summed, laid=columns_of(c),
+                    column_scale=family.columns_of(beta_ref.at[h, span]) if call.gated_keys else None,
+                    value_issue=value_issue, apart=call.apart, behind=(r - c) * pair,
+                    paired=call.decayed)
+                carried = before
+                if summing is not None and pairs is not None:
+                    # Its rows' terms carried to the next column block taken before the pairs' sum, so the
+                    # pairs are gone with it; the pairs' sum before the scores' gradient's store, so an fp32
+                    # call's parts form after the pairs are gone.
+                    carried = ((jnp.sum(pairs, axis=1) + (0.0 if before is None else before)) if carries
+                               else None)
+                    call.family.vector_written(decay_ref[0].at[r, h, span], algebra.summed_pairs(
+                        pairs, *summing, before=before, diagonal=r == c))
+                stored(ds, r, c)
+                return carried
+
+            def zero(r, c, carry=None):
+                # Zero above the diagonal, as `_grouped_scores` sums every block.
+                stored(jnp.zeros((pair, pair), grads.dtype), r, c)
+                return carry
+
+            if call.loops_pairs:
+                # A row block at a time, its column blocks to its own in a loop carrying its rows' terms.
+                def row_block(r, carry):
+                    jax.lax.fori_loop(0, r + 1, lambda c, before: pair_block(r, c, before, carries=True),
+                                      family.as_row(family.zeros((pair,))))
+                    return jax.lax.fori_loop(r + 1, blocks, functools.partial(zero, r), carry)
+
+                jax.lax.fori_loop(0, blocks, row_block, None)
+                return carry, accumulators
             before: list = [None] * blocks
             for c in range(blocks):
-                span = pl.ds(first + c * pair, pair)
                 for r in range(c):
-                    # Zero above the diagonal, as `_grouped_scores` sums every block.
-                    stored(jnp.zeros((pair, pair), grads.dtype), r, c)
+                    zero(r, c)
                 for r in range(c, blocks):
-                    gate, low = rows_of(r)
-                    ds, pairs = algebra.scores_gradient(
-                        functools.partial(tile, "queries", given, r),
-                        functools.partial(tile, "keys", given, c), width // call.block,
-                        functools.partial(tile, "values", held, c, width=call.value_block),
-                        functools.partial(tile, "out", given, r, width=call.value_block), value_blocks, gate,
-                        low, scale, grads.dtype, issuer.summed, laid=columns_of(c),
-                        column_scale=family.columns_of(beta_ref.at[h, span]) if call.gated_keys else None,
-                        value_issue=value_issue, apart=call.apart, behind=(r - c) * pair,
-                        paired=call.decayed)
-                    if summing is not None and pairs is not None:
-                        # Its rows' terms carried to the next column block taken before the pairs' sum, so
-                        # the pairs are gone with it; the pairs' sum before the scores' gradient's store, so
-                        # an fp32 call's parts form after the pairs are gone.
-                        carried = None if r == c else jnp.sum(pairs, axis=1) + (0.0 if before[r] is None
-                                                                               else before[r])
-                        call.family.vector_written(decay_ref[0].at[r, h, span], algebra.summed_pairs(
-                            pairs, *summing, before=before[r], diagonal=r == c))
-                        before[r] = carried
-                    stored(ds, r, c)
+                    before[r] = pair_block(r, c, before[r], carries=r != c)
             return carry, accumulators
 
         return mosaic.Walk(views, step, steps=1, prologue=None if streamed else lambda: read(None))

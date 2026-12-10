@@ -617,6 +617,14 @@ class Call:
         return self.chunk // self.pair
 
     @property
+    def loops_pairs(self) -> bool:
+        """Whether its launches walk a chunk's blocks of pairs (`pair_blocks`) in loops, not unrolled: on a
+        family whose products read their operands from registers (mma.sync's, `Family.operands_in_registers`)
+        over several blocks, where unrolled ptxas held every block's fragments and addresses at once (a
+        128-token chunk's scores' backward and output spilled on an A100)."""
+        return self.family.operands_in_registers and self.pair_blocks > 1
+
+    @property
     def limbed(self) -> bool:
         """Whether its chunk boundaries pass in `LIMBS` bf16 limbs (`limbed`): its memories, their gradients
         and its write's gated keys (`memories`, `write_keys`), a training call's whose write gate takes the
