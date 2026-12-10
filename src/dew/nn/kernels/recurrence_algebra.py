@@ -776,24 +776,25 @@ def scores_tile(products, decays, scales, apart: int = 0, behind: int = 0) -> ja
                                                         "scales": scales})
 
 
-def chunk_output(queries: Load, entered: Load, columns: int, gate, low, local: Sequence[tuple], scale: float,
-                 issue: Issue, summed: Callable[[list], jax.Array], *, memory_scale=None,
-                 plain: bool = False):
+def chunk_output(queries: Load, entered: Load, columns: int, gate, low,
+                 local: Sequence[tuple] | Callable[[], jax.Array], scale: float, issue: Issue,
+                 summed: Callable[[list], jax.Array], *, memory_scale=None, plain: bool = False):
     """A block of a chunk's rows' output `[P, BV]`, fp32, a decay a head: `scale ((q S) exp2(g) + scores v)`,
     the key column blocks `queries(c)` and `entered(c)` (the memory the chunk entered) summed into fp32
     ('memory'), and its own pairs' scores against the value block, each of `local`'s `(scores, values)` a
     block of the chunk's columns and its rows of the values (`chunk_scores`, registers or a tile in the
-    values' dtype; 'local'), several blocks' into one accumulator (`summed`). `memory_scale`, where given,
-    folds a power-of-two load scale into `exp2(g)`; `plain`, it is `plain_decay`'s."""
-    value = local[0][1]
-    out = jnp.zeros((gate.shape[0], value.shape[-1]), jnp.float32)
-    for c in range(columns):
-        out += issue("memory", queries(c), entered(c))
+    values' dtype; 'local'), several blocks' into one accumulator (`summed`), or `local()`'s sum of them
+    where a caller loops over its blocks itself. `memory_scale`, where given, folds a power-of-two load scale
+    into `exp2(g)`; `plain`, it is `plain_decay`'s."""
+    out = functools.reduce(operator.add, (issue("memory", queries(c), entered(c)) for c in range(columns)))
     decays = raised_decay((gate, low), plain=plain)
     decays = decays if memory_scale is None else decays * memory_scale
     out = out * decays[:, None]
-    pairs = (issue("local", *local[0]) if len(local) == 1
-             else summed([("local", scores, values) for scores, values in local]))
+    if callable(local):
+        pairs = local()
+    else:
+        pairs = (issue("local", *local[0]) if len(local) == 1
+                 else summed([("local", scores, values) for scores, values in local]))
     return out * scale + pairs * scale
 
 def _laid_references(at: Callable[[int], tuple], index: jax.Array, chunk: int, sub: int) -> tuple:

@@ -77,7 +77,8 @@ def _local_score_head(ba, training) -> bool:
             and a.get('forked') is None)
 
 
-def chunk_of(ba: tokamax.BoundArguments, family: mosaic.Family, target: targets.GpuTarget) -> int:
+def chunk_of(ba: tokamax.BoundArguments, family: mosaic.Family, target: targets.GpuTarget, *,
+             training: bool = True) -> int:
     """The tokens a chunk (`Mosaic.derived`'s first rule): of the role's rows `R` (`Family.role_rows`) times
     a power of two, the least priced by the work-span model, a token's tensor work at the device's tensor rate
     and its share of the memory's traffic between launches at its memory rate (`cost.rates`); the role's rows
@@ -91,7 +92,9 @@ def chunk_of(ba: tokamax.BoundArguments, family: mosaic.Family, target: targets.
     them (`mainloop.limbed`). Without blocks and limbs the least price is the closed form's optimum,
     `sqrt((traffic / memory rate) / (work / tensor rate))`, rounded in log2. A family whose products read
     their operands from registers (mma.sync's, `Family.operands_in_registers`) walks no paired chunk past
-    its role's rows, where its scores' backward and query/key launch spill past their stated counts."""
+    its role's rows in `training`, where its scores' backward and query/key launch spill past their stated
+    counts; a forward alone, which runs neither, takes the model's chunk (an SSD's at its role's rows walked
+    four times the states and steps of mamba_ssm's 256-token chunks)."""
     rows = family.role_rows
     key_width, value_width, dtype = _widths(ba, family)
     tensor, memory = cost.rates(target, device=True).tensor, target.memory_rate
@@ -104,14 +107,14 @@ def chunk_of(ba: tokamax.BoundArguments, family: mosaic.Family, target: targets.
     held_parts = mainloop._parts(dtype, family, rounded) if delta or rounded else 3
     gated = mainloop.keys_gated(delta, held_parts, arguments.get("values_gated", False))
     blocked = mainloop.paired(gated, arguments["g"].ndim == 4, arguments.get("apart", 0))
-    if blocked and family.operands_in_registers:
+    if blocked and family.operands_in_registers and training:
         return rows
     work = 2 * (3 * key_width + 2 * value_width) + 4 * rows * (math.log2(rows) - 1)
     words = 2 * key_width * value_width * dtype.itemsize
 
     def price(chunk: int) -> float:
         flops = (key_width + value_width) * (chunk + rows) if blocked else chunk * work
-        limbs = mainloop.LIMBS if mainloop.limbed(gated, dtype, alone=False) else 1
+        limbs = mainloop.LIMBS if mainloop.limbed(gated, dtype, alone=not training) else 1
         return flops / tensor + words * limbs / (chunk * memory)
 
     return min((rows * 2 ** k for k in range(CHUNK_DOUBLINGS + 1)), key=price)
@@ -793,22 +796,33 @@ class Mosaic(base.Template[mainloop.Tiles]):
         # Each step down a halving of the derived chunk, for legality alone: where no tiles hold, or the fast
         # backward does not hold at them, down to a role's rows.
         chunk = chunk_of(ba, family, target)
+        # A forward alone's own chunk where the model's differs from the training call's (`chunk_of`), but
+        # a forked call's, whose table lays its documents at the training call's.
+        alone = chunk_of(ba, family, target, training=False) if ba.arguments.get("forked") is None else chunk
         while True:
-            tiles = self._chunked(ba, target, chunk)
+            tiles = self._chunked(ba, target, chunk, max(alone, chunk))
             if chunk == family.role_rows or (tiles is not None and self._backward_holds(ba, tiles, target)):
                 return tiles
             chunk //= 2
 
-    def _chunked(self, ba: tokamax.BoundArguments, target: targets.GpuTarget, chunk: int
+    def _chunked(self, ba: tokamax.BoundArguments, target: targets.GpuTarget, chunk: int, alone_chunk: int
                  ) -> mainloop.Tiles | None:
-        """`derived`'s tiles at `chunk`, past each product's tiles a compile refused, its launches' producers
-        raised where a compile found them spilling (`_raised`)."""
+        """`derived`'s tiles at `chunk`, a forward alone's at `alone_chunk` or the largest of its halvings
+        past `chunk` where tiles there hold (else at `chunk`), past each product's tiles a compile refused,
+        its launches' producers raised where a compile found them spilling (`_raised`)."""
         refused: dict[bool, set[mainloop.Tiles]] = {True: set(), False: set()}
         while True:
             trained = self._derive(ba, target, chunk, training=True, refused=refused[True])
             if trained is None:
                 return None
-            alone = self._derive(ba, target, chunk, training=False, refused=refused[False])
+            halvings = (alone_chunk >> step for step in range(alone_chunk.bit_length())
+                        if alone_chunk >> step > chunk)
+            alone = next((found for size in halvings
+                          if (found := self._derive(ba, target, size, training=False, refused=refused[False]))
+                          is not None), None)
+            # A forward alone at its own chunk where tiles there hold: the training call's serve none.
+            own = alone is not None
+            alone = alone or self._derive(ba, target, chunk, training=False, refused=refused[False])
             family = bundle(target, _dtype(ba))
             # A forward alone may pad its values narrower than a training call does (`_widths`): its own
             # tiles.
@@ -817,7 +831,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
             # The training call's tiles serve a forward alone only where no compile refused them for it.
             serves = (trained not in refused[False]
                       and self._product_holds(ba, trained, target, training=False))
-            if alone is not None and target.multiprocessors is not None and not narrower and (
+            if not own and alone is not None and target.multiprocessors is not None and not narrower and (
                     not self._one_wave(ba, alone, target)
                     or self._one_wave(ba, trained, target, training=True)) and serves:
                 alone = None
