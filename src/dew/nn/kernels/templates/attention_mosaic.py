@@ -1221,10 +1221,9 @@ class MosaicForward(_Mainloop[Tiles]):
         codes = _codes_of(arguments["key"], arguments.get("scales"))
         in_key = self.reads_key_slot(family)
         cached = self.cached(arguments.get("table"), arguments.get("sources"), arguments.get("scales"))
-        in_place = arguments.get("active") is not None
         scaled = self.scales_in_kernel(ba)
         reduced = reducing(family, config.consumers, self.score_reduces or plan.output_hook,
-                           magnitudes=((cached or in_place) and scaled) or deciding)
+                           magnitudes=(cached and scaled) or deciding)
 
         tpu_spec = None
         span_runs = 1

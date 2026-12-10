@@ -161,9 +161,11 @@ GEMMA3_MODEL_TYPE = 'gemma3_text'
 QWEN35 = 'qwen3_5_text'
 
 LINEAR_FIELDS = tuple(field.name for field in dataclasses.fields(GatedDeltaNetMixer)
-                      if get_type_hints(GatedDeltaNetMixer)[field.name] is int)
+                      if field.name.startswith('linear_')
+                      and get_type_hints(GatedDeltaNetMixer)[field.name] is int)
 """The gated delta net's own geometry, the config's names and the mixer kind's: the mixer's integer
-fields, in its order."""
+`linear_*` fields, in its order (a DeltaProduct's `num_householder`, which no Qwen config states, its
+default's)."""
 
 # These fields have no effect on an eval-time forward pass: metadata, token
 # ids, or runtime knobs of the reference implementation (Gemma 3 ships
