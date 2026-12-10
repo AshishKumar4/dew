@@ -992,8 +992,8 @@ def _span_key(kind: Kind, function: Callable, structure, flat: Sequence) -> Hash
     them (`jax.typeof`: shape, dtype, weak type, sharding, the manual axes they vary over), the context a
     trace reads (`options.held_context`: JAX's traced configuration, its compute_on and XLA metadata among
     it, the meshes, Dew's contexts, the logical axis rules, Dew's environment and the compiles' refused
-    launches, the key every held trace of Dew's is kept by, less what it reads as facts, `facts_apart`: the
-    kernel choices and the certifying device, which its holding asks again) and NumPy's error policy,
+    launches, the key every held trace of Dew's is kept by, less what it reads as a fact, `facts_apart`: the
+    certifying device, which its holding asks again) and NumPy's error policy,
     which a host split reads. None for a function no statement holds (a value of the enclosing trace among its
     reads) or within a launch's trace, whose span is traced at every call."""
     from dew._stated import Unestablished, stated

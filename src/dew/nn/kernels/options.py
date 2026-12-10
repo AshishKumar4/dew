@@ -1494,7 +1494,7 @@ def trace_context(*, facts_apart: bool = False) -> TraceContext:
     answered under the asking trace's target, maybe none outside one; a caller whose trace reads one names it
     beside this key. A value it leaves out costs a trace, never a program traced under other state. With
     `facts_apart`, the key of a trace held with the facts it read (`_cache.holding`: a marked span's), the
-    contexts it reads only as facts leave it too (`_cache.facts_apart`, `_cache.READ_AS_FACTS`):
+    contexts it reads only as facts leave it too (`_cache.READ_AS_FACTS`):
     its holding asks each fact again where it is taken."""
     import decimal
     import os
@@ -1507,7 +1507,7 @@ def trace_context(*, facts_apart: bool = False) -> TraceContext:
 
     # Read as no trace records into (`_cache.unrecorded`, the one owner of `RECORDING`'s defaults), so the key
     # holds alike under any enclosing recording.
-    with _cache.unrecorded(), _cache.facts_apart() if facts_apart else contextlib.nullcontext():
+    with _cache.unrecorded():
         traced = jax_config.trace_context()
     apart = _cache.UNTRACED | sharding.STATED | (_cache.READ_AS_FACTS if facts_apart else set())
     variables = sorted(((variable, stated(value)) for variable, value in contextvars.copy_context().items()

@@ -12,7 +12,6 @@ generations.
 from __future__ import annotations
 
 import contextlib
-import contextvars
 import dataclasses
 import enum
 import functools
@@ -210,25 +209,8 @@ def chosen(**kernels: str) -> Iterator[None]:
         if (known := SITE_KERNELS.get(Choice(choice))) is not None and kernel not in known:
             raise ValueError(f"{choice} has no kernel {kernel!r}; its kernels are {', '.join(sorted(known))}")
     named = {str(choice): kernel for choice, kernel in kernels.items()}
-    from dew import _facts
-
-    # The recordings open as the block begins (`_facts.open_recordings`): to their makings these choices are
-    # their own, no input a held value of theirs is taken by (`kernel_named`).
-    within = _cache.untraced(_CHOSEN_WITHIN).set(
-        {**(_CHOSEN_WITHIN.get() or {}), **dict.fromkeys(named, _facts.open_recordings())})
-    try:
-        with _cache.KERNEL_CHOICES(tuple(sorted({**dict(_cache.KERNEL_CHOICES.value), **named}.items()))):
-            yield
-    finally:
-        _CHOSEN_WITHIN.reset(within)
-
-
-_CHOSEN_WITHIN: contextvars.ContextVar[dict[str, tuple] | None] = contextvars.ContextVar("chosen_within",
-                                                                                         default=None)
-"""For each choice a `chosen` block names, the fact recordings open as the block began
-(`_facts.open_recordings`), the makings within which it set the choice (`kernel_named`'s `set_within`); no
-trace reads it (`dew._cache.untraced`, registered where `chosen` sets it: this module loads importing neither
-Dew nor JAX, `_fact`)."""
+    with _cache.KERNEL_CHOICES(tuple(sorted({**dict(_cache.KERNEL_CHOICES.value), **named}.items()))):
+        yield
 
 
 @contextlib.contextmanager
@@ -1153,10 +1135,9 @@ def placed_platform() -> str:
     return 'gpu' if platform in ('cuda', 'rocm') else platform
 
 
-def _fact[**Question, Answer](reader: Callable[Question, Answer], *,
-                               set_within: Callable[..., tuple] | None = None) -> Callable[Question, Answer]:
-    """`reader` declared a fact a trace reads (`dew._facts.traced_fact`, `set_within` its), at its first read:
-    this module loads importing neither Dew nor JAX (`reference_source`)."""
+def _fact[**Question, Answer](reader: Callable[Question, Answer]) -> Callable[Question, Answer]:
+    """`reader` declared a fact a trace reads (`dew._facts.traced_fact`), at its first read: this module
+    loads importing neither Dew nor JAX (`reference_source`)."""
     declared: list[Callable[Question, Answer]] = []
 
     @functools.wraps(reader)
@@ -1164,26 +1145,17 @@ def _fact[**Question, Answer](reader: Callable[Question, Answer], *,
         if not declared:
             from dew import _facts
 
-            declared.append(_facts.traced_fact(reader, set_within=set_within))
+            declared.append(_facts.traced_fact(reader))
         return declared[0](*question, **named)
 
     return read
 
 
-def _chosen_within(choice: Choice) -> tuple:
-    """The recordings within whose making a `chosen` block set `choice` (`_CHOSEN_WITHIN`)."""
-    return (_CHOSEN_WITHIN.get() or {}).get(str(choice), ())
-
-
-
-@functools.partial(_fact, set_within=_chosen_within)
+@_fact
 def kernel_named(choice: Choice) -> str | None:
     """The kernel `chosen` names for `choice` within its block, None outside any: the one reader of the
-    choices (`dew._cache.KERNEL_CHOICES`) a trace takes, a fact, so a trace held by a key that leaves the
-    choices out (a marked span's, `options.trace_context`'s `facts_apart`) holds under every choice it did
-    not read. A choice a block within a making names is that making's own, no fact of its entry: a span
-    tracing one product under its entry's choice and another under a block of its own holds by the first
-    alone (`_chosen_within`)."""
+    choices (`dew._cache.KERNEL_CHOICES`) a trace takes, a fact a held value's making records beside the
+    choices its key holds."""
     from dew import _cache
 
     return dict(_cache.KERNEL_CHOICES.value).get(choice)
