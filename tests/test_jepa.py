@@ -190,7 +190,8 @@ def test_an_adapted_pretrained_encoder_trains_its_factors_over_one_frozen_base(m
     """A pretrained encoder adapted by `LoRA.apply` starts JEPA from its own
     weights: its factors and the predictor train, its base comes back
     bitwise, and the target encoder is the average of the factors over that
-    same frozen base, which evaluation reads."""
+    same frozen base, which evaluation reads. A step that clips by the
+    attention's logit maxima reads both towers' (row 1608's JEPA gap)."""
     from dew.batch import FROZEN
     from dew.inputs import unit_range
     from dew.lora import LoRA
@@ -237,6 +238,11 @@ def test_an_adapted_pretrained_encoder_trains_its_factors_over_one_frozen_base(m
 
     assert_as_exact(evaluated, pooled(), lambda seed: (images(seed),), "adapted features",
                     seeds=SEEDS['adapted features'], truth_fn=pooled(jnp.float64))
+    # A step whose optimizer clips by the attention's logit maxima reads each tower's under the name its
+    # weights lie under (`Step.observed_by`), as it reads their activations and amax histories.
+    clipping = Step(step=jnp.asarray(0), key=jax.random.key(1), ema=state.averaged, qk_stats=True)
+    _, aux = objective.loss(state.variables, {"image": images(0)}, clipping)
+    assert aux.qk_stats is not None and set(aux.qk_stats) == {"context_encoder", "predictor"}, aux.qk_stats
 
 
 # --- probes ----------------------------------------------------------------

@@ -37,8 +37,6 @@ from dew.batch import Variables, dicts, part, thaw, unboxed, under
 from dew.inference.models import ReleasesModel
 from dew.inputs import Field, InputSpec, unit_range
 from dew.nn.backbones.decoder_stack import DecoderBank, nested_sites
-from dew.nn.dense import NVFP4_AMAX
-from dew.nn.inspection import INSPECTED
 from dew.nn.norms import LayerNorm
 from dew.nn.precision import accumulated, at_least_fp32
 from dew.nn.protocols import StagedStacks
@@ -286,14 +284,12 @@ class JepaObjective(ReleasesModel, Objective[Ratio]):
         squared = (predictions.astype(wide) - targets.astype(wide)) ** 2
         loss = self.row_mean(squared, batch)
         pooled = jnp.mean(full, axis=tuple(range(1, full.ndim - 1)))
-        # Each part's under the name its variables take (`part`), which its cotangent probes are cut by.
-        inspected = None if step.watched is None else {CONTEXT_ENCODER: encoder.get(INSPECTED, {}),
-                                                       PREDICTOR: predictor.get(INSPECTED, {})}
-        # Its parts' largest magnitudes under their names, as their histories lie (`part`, row 12721).
-        amax = None if not step.amax else {CONTEXT_ENCODER: encoder.get(NVFP4_AMAX, {}),
-                                           PREDICTOR: predictor.get(NVFP4_AMAX, {})}
+        # Each part's under the name its variables take (`part`): its logit maxima, which a clip reads by
+        # its weights' paths, its watched activations, which its cotangent probes are cut by, and its largest
+        # magnitudes, as their histories lie (row 12721).
+        qk, inspected, amax = step.observed_by({CONTEXT_ENCODER: dict(encoder), PREDICTOR: dict(predictor)})
         health = representation_health(pooled, self.real_rows(batch, batch_size))
-        return loss, Aux(health, inspected=inspected, amax=amax)
+        return loss, Aux(health, qk_stats=qk, inspected=inspected, amax=amax)
 
     def evaluate(self, params, batch, step: Step):
         """Return the pooled embeddings of the target encoder, the EMA copy, with the batch labels."""

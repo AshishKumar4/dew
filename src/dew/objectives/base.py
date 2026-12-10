@@ -512,6 +512,19 @@ class Step:
                 sown.get(INSPECTED, {}) if self.watched is not None else None,
                 sown.get(NVFP4_AMAX, {}) if self.amax else None)
 
+    def observed_by(self, towers: Mapping[str, Variables]
+                    ) -> tuple[Variables | None, Variables | None, Variables | None]:
+        """`observed` of a task that trains through more than one model call (`towers`, each call's sown
+        collections under the name its variables lie under, `part`): each of the step's observations its
+        towers' under their names, as the weights they are read beside lie (a clip's maxima, a probe's cut, an
+        amax history); None where the step asked for none."""
+        seen = {name: self.observed(sown) for name, sown in towers.items()}
+        asked = (self.qk_stats, self.watched is not None, self.amax)
+        first, second, third = (
+            {name: parts[index] for name, parts in seen.items()} if wanted else None
+            for index, wanted in enumerate(asked))
+        return first, second, third
+
     def places(self, rows: int) -> tuple[jax.Array, int]:
         """The places among the update's examples of a batch's `rows` rows (`examples`) and how many
         examples the update pools: what a draw stratified over the update's examples reads, or a role
