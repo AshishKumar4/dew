@@ -213,12 +213,11 @@ def an_accumulating_step_updates_the_optimizer_in_its_commit_alone():
 def _windowed(skip: bool, seed, *, split: int, steps: int, accumulation: int = 1) -> dict:
     """`steps` steps of a one-layer LM over the batches `seed` draws, each read in `split` microbatches,
     `accumulation` steps a window, from the start `seed` draws (`placement_parity.widened_start`; in float64
-    where the process runs in it, a check-1 truth): a run whose host commits each window in a program of its
-    own once its last microbatch is pooled (`Transaction.apart`, `commit_program`, row 15740), or one that
-    skips a step not finite (`skip`), whose program commits it under a conditional. A state its step did not
-    return is handed in at the second step (a copy, as a restore hands one). Its program's form and its
-    commits asserted as it runs; returns its weights, each step's loss, and the updates and tokens each
-    step's commit counted."""
+    where the process runs in it, a check-1 truth): a run that commits each window apart from its pooling
+    (`scans_window`, `commit_program`, row 15740), or one that skips a step not finite (`skip`), whose
+    program commits it under a conditional. A state its step did not return is handed in at the second
+    step (a copy, as a restore hands one). Its program's form and commits asserted as it runs; returns its
+    weights, each step's loss, and the updates and tokens each step's commit counted."""
     from dew.nn.backbones.causal_transformer import CausalTransformer
     from dew.objectives.lm import LMObjective
     from dew.telemetry.instrumentation import hlo_instructions
@@ -244,9 +243,10 @@ def _windowed(skip: bool, seed, *, split: int, steps: int, accumulation: int = 1
     state = widened_start(built(wide=False)[0] if wide else train)
     assert isinstance(state, TrainState)
     step = train.compile(state, batches[0])
-    ops = {instruction.op for instruction in hlo_instructions(train.executable.as_text()).values()}
-    assert ("conditional" in ops) is skip, (skip, sorted(ops))
+    conditionals = [i.op for i in hlo_instructions(train.executable.as_text()).values()].count("conditional")
     scans, planned = not skip and split > 1 and accumulation == 1, train._compiled.planned
+    # A scanned step's one conditional is its commit's, at its end; a step pooling apart holds none.
+    assert conditionals > 0 if skip else conditionals == int(scans), (skip, scans, conditionals)
     assert planned.candidate.scanned is scans and (planned.commit is None) is (skip or scans)
     losses, updates, tokens = [], [], []
     for index, batch in enumerate(batches):
