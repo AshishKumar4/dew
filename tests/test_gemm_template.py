@@ -260,11 +260,13 @@ def _gradients(run):
     return with_gradients(lambda *operands: tuple(run(*operands)))
 
 
-@pytest.mark.parametrize("generation_name", generations("sm80", "sm90", "v5e", "v6e"))
+@pytest.mark.parametrize("generation_name", generations("sm80", "sm90", "v5e"))
 @pytest.mark.parametrize("case", GRADIENT_CASES)
 def test_the_templates_gradients_hold_check_1(generation_name, case):
     """Every operand's cotangent through the template's own reverse mode, against JAX's derivative of
-    the plain program, from float64 truth, each generation's arm compiled by the gate."""
+    the plain program, from float64 truth, each generation's arm compiled by the gate: an A100's Triton
+    launches, an H100's Mosaic GPU ones and a TPU's (a v5e's, whose Mosaic TPU launches a v6e's are, at
+    other tiles)."""
     spec = CASES[case]
     with generation.assumed(generation_name):
         assert_as_exact(_gradients(_dew(spec, interpret_on_cpu=True)), _gradients(_plain(spec)),
@@ -666,10 +668,11 @@ def rms_norm(x, weight, epsilon=1e-6):
     return (wide * jax.lax.rsqrt(mean_square + epsilon) * weight).astype(x.dtype)
 
 
-NARROW_GRADIENT_CASES = ("norm and bias", "gated prologue", "cast prologue", "broadcast axes",
-                         "dense norm and bias")
-"""The gradient cases whose cotangents are 16-bit, so each product of their reverse mode multiplies
-16-bit operands."""
+NARROW_GRADIENT_CASES = ("gated prologue", "broadcast axes", "dense norm and bias")
+"""Gradient cases whose cotangents are 16-bit, so each product of their reverse mode multiplies 16-bit
+operands: a prologue reading a side of the rows' shape, sides broadcast along the rows and the columns into
+a norm and a bias, and a dense call's norm and bias (a cast's and a norm's depth sides are the broadcast
+case's)."""
 
 
 @runs("v5e")

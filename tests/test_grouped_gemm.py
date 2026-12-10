@@ -55,11 +55,11 @@ def rounded(values, dtype) -> np.ndarray:
     return np.asarray(values).astype(dtype).astype(np.float64)
 
 
-def operands(sizes, dtype, seed=0):
-    """Rows (`ROWS`, or the groups' where they are more), per-group matrices and a cotangent, rounded to
-    `dtype`, and the group of each row (-1 past the routed ones)."""
+def operands(sizes, dtype, seed=0, tail=0):
+    """Rows (`ROWS`, or the groups' and `tail` more where they are more), per-group matrices and a cotangent,
+    rounded to `dtype`, and the group of each row (-1 past the routed ones)."""
     rng = np.random.default_rng(seed)
-    rows = max(ROWS, sum(sizes))
+    rows = max(ROWS, sum(sizes) + tail)
     x = rounded(rng.normal(size=(rows, DEPTH)), dtype)
     w = rounded(rng.normal(size=(len(sizes), DEPTH, WIDTH)) / np.sqrt(DEPTH), dtype)
     dy = rounded(rng.normal(size=(rows, WIDTH)), dtype)
@@ -68,20 +68,27 @@ def operands(sizes, dtype, seed=0):
     return x, w, dy, group
 
 
+EVERY_GROUPING = [0, 64, 64, 1, 70, 128, 129, 0, 3]
+"""One grouping holding each a launch meets (`SIZES`' between them): an empty group first and between, two
+groups a 64-row tile each aligned, a group of one row, groups starting inside a 128-row tile and ending past
+one, a short last group, and unrouted rows past them (`HOPPER_CELLS`' tail)."""
+
+HOPPER_CELLS = [("every grouping", jnp.bfloat16, 0), ("every grouping", jnp.float16, 1),
+                ("all-empty", jnp.bfloat16, 1)]
+"""The Hopper sums' cells: every grouping in each dtype, each tile in the other orientation (`turn`), so every
+pair of a dtype, a tile and an orientation meets; and no routed row."""
+
+
 @INTERPRETS
-@pytest.mark.parametrize("sizes", list(SIZES), ids=list(SIZES))
-@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float16])
-def test_the_hopper_grouped_matmuls_sum_each_groups_rows_as_exactly_as_xla(sizes, dtype):
+@pytest.mark.parametrize(("grouping", "dtype", "turn"), HOPPER_CELLS,
+                         ids=[f"{grouping}-{jnp.dtype(dtype).name}" for grouping, dtype, _ in HOPPER_CELLS])
+def test_the_hopper_grouped_matmuls_sum_each_groups_rows_as_exactly_as_xla(grouping, dtype, turn):
     """Both orientations of the forward, and the kernel gradient, interpreted on a CPU, at row blocks
     groups share and blocks of their own: every element a value its exact products admit summed in fp32
     and rounded once (check 2's native GEMM contract, per element, so one draw holds every element),
     unrouted rows and empty groups exactly zero."""
-    # Each tile once a cell, in one orientation, and half the kernel gradient's tiles, by turns over the
-    # dtypes and groupings: every pair of a dtype, a grouping, a tile and an orientation meets in some cell
-    # (a covering of their pairs), half the kernels their product ran.
-    turn = (list(SIZES).index(sizes) + (dtype == jnp.float16)) % 2
-    sizes = SIZES[sizes]
-    x, w, dy, group = operands(sizes, dtype)
+    sizes = EVERY_GROUPING if grouping == "every grouping" else SIZES[grouping]
+    x, w, dy, group = operands(sizes, dtype, tail=21)
     fmt = FORMAT[dtype]
     # Each product set's admitted values once (`ends`), every tile held to them: their exact sums, computed
     # again per tile, were a fifth of the cell's sampled time.
@@ -657,14 +664,15 @@ def test_a_ragged_products_portable_route_places_its_output_on_an_explicit_mesh(
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
 
 
-@pytest.mark.parametrize(("name", "layered"), [("sm90", False), ("sm90", True), ("sm100", True)],
-                         ids=["h100", "h100-stack-layer", "b200-stack-layer"])
-@pytest.mark.parametrize("scattered", [False, True])
+@pytest.mark.parametrize(("name", "layered", "scattered"),
+                         [("sm90", False, True), ("sm90", True, False), ("sm100", True, True)],
+                         ids=["h100-scattered", "h100-stack-layer", "b200-stack-layer-scattered"])
 def test_a_gathered_projections_reverse_pass_reads_its_rows_where_they_lie(scattered, name, layered):
     """`a_gathered_projection_is_its_gathered_rows_projection` through the template, interpreted: on an H100
     the kernel and input gradients read the tokens and cotangent through the tables, none gathered first (row
     1376); `layered`, a stack's layer read in place (row 5391), its pair one launch on an H100 and two on a
-    B200."""
+    B200; `scattered`, its rows written through the permutation, by turns: each launch's reading and its
+    writing meet in some cell."""
     rng = np.random.default_rng(5)
     # 64 deep and wide, one step and one column tile a launch: every path the cell names at a quarter of
     # the interpreter's work at 128 (row 8942: past its group's target).

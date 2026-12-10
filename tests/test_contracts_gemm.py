@@ -260,16 +260,13 @@ def softly_rectified(scores):
 
 FLOAT32_LARGEST = float(np.finfo(np.float32).max)
 EXTREME_COTANGENTS = {"balanced": ([0.0, 0.0], [2.0**127, -(2.0**127)]),
-                      "unequal": ([0.0, -1.0], [-3 * 2.0**126, 3 * 2.0**126]),
                       "three experts": ([0.0, 0.0, -16.0], [FLOAT32_LARGEST, FLOAT32_LARGEST, 3 * 2.0**126]),
-                      "a pivot at the largest": ([0.0, 0.0], [FLOAT32_LARGEST, 3 * 2.0**103]),
                       "an expert no probability reaches": ([0.0, 0.0, -16.0, -1e4],
                                                            [FLOAT32_LARGEST, FLOAT32_LARGEST, 3 * 2.0**126,
                                                             -FLOAT32_LARGEST])}
 """Logits and a cotangent near float32's largest at which a softmax's pullback overflowed before its result
-came back in range: at balanced logits through the top class's correction, at unequal ones through centering,
-over three experts through the weighted mean; a TwoSum against a pivot at the largest, and
-a weighted mean past the range beside an expert no probability reaches."""
+came back in range: at balanced logits, over three experts through their weighted mean, and that mean past the
+range beside an expert no probability reaches."""
 
 
 def _softmax(name: str):

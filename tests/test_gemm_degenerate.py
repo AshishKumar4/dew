@@ -43,11 +43,16 @@ FORMS = ("plain", "beside", "paired", "hooked")
 width, at least one column), a pair into two outputs, and a prologue on the depth with an epilogue on the
 rows and the columns."""
 
-CELLS = [(edge, form, (e + f) % 2 == 0, GPUS[(2 * e + f) % 3])
-         for e, edge in enumerate(EDGES) for f, form in enumerate(FORMS)]
-"""Each edge in each form, dense or grouped and on one GPU's derivation by turns, so that every pair of an
-edge, a form, a layout and a GPU meets in some cell (a covering of their pairs): 44 cells of one GPU each,
-where every edge, form and layout on all three GPUs took 88 cells of three."""
+EMPTY = ("no rows", "no depth", "no width")
+"""The edges of an empty operand, whose outputs each form makes its own way (side by side, a pair, hooked)."""
+
+CELLS = [(edge, form, (e + f + i) % 2 == 0, GPUS[i % len(GPUS)])
+         for i, (e, edge, f, form) in enumerate(
+             (e, edge, f, form) for e, edge in enumerate(EDGES) for f, form in enumerate(FORMS)
+             if edge in EMPTY or f == (e + 2) % len(FORMS))]
+"""Each empty edge in each form, and each other edge in one form by turns (a tail of rows, depth or columns
+the launch masks alike whatever it forms), dense or grouped and on one GPU's derivation by turns: every pair
+of a form, a layout and a GPU meets in some cell, 20 cells of one GPU each."""
 
 
 def _scaled(x, scale):
