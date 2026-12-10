@@ -5,8 +5,8 @@ causal softmax attention,
     u_t = v_t - beta_t sum_{j < t} P_tj u_j,   P = softmax over j < t of q_t . k_j / sqrt(D),
     o_t = sum_{j <= t} A_tj u_j,               A = softmax over j <= t of q_t . k_j / sqrt(D),
 
-so `u = (I + diag(beta) P)^-1 v`, a unit lower-triangular solve (`deltaformer`); packed documents take each
-softmax and the solve within their own tokens."""
+so `u = (I + diag(beta) P)^-1 v`, a unit lower-triangular system (`deltaformer`); packed documents take each
+softmax and the system within their own tokens."""
 
 from __future__ import annotations
 
@@ -15,7 +15,13 @@ import jax.numpy as jnp
 from jax.scipy.linalg import solve_triangular
 
 from dew.nn.documents import with_documents
+from dew.nn.kernels.templates import attention as template
+from dew.nn.kernels.templates import attention_route
 from dew.nn.precision import at_least_fp32
+
+CHUNK = 64
+"""The tokens `deltaformer` corrects a step: each step's earlier tokens one attention call, its own a
+triangular system of `CHUNK` rows."""
 
 
 def masked_softmax(scores, allowed):
@@ -42,22 +48,71 @@ def causal_masks(length: int, starts):
     return with_documents(strict, segments), with_documents(causal, segments)
 
 
-def deltaformer(query, key, value, beta=None, starts=None):
-    """DeltaFormer's attention, `query`, `key` and `value` `[B, T, H, D]`, `beta` `[B, T, H]` (ones where
-    None), `starts` `[B, T]` each packed document's first token: its scores, softmaxes and solve in
-    `at_least_fp32` of the operands' dtype, the output `[B, T, H, D]` in it."""
+def deltaformer(query, key, value, beta=None, starts=None, *, chunk: int = CHUNK):
+    """DeltaFormer's attention on the attention template (`attention_route.attend`), `query`, `key` and
+    `value` `[B, T, H, D]`, `beta` `[B, T, H]` (ones where None), `starts` `[B, T]` each packed document's
+    first token: the corrected values a `chunk` of tokens a step, in at least fp32, each step's earlier
+    tokens one attention call over the values corrected before it (its rows' maximum and denominator beside
+    its output, `stats`) joined with the step's own strictly causal scores into one softmax by their
+    maxima, and the step's unit lower-triangular system solved; then the causal attention over every
+    corrected value. Its output `[B, T, H, D]` in the operands' dtype."""
     dtype = jnp.result_type(query, key, value)
     work = at_least_fp32(dtype)
-    batch, length, _, width = query.shape
-    q, k, v = (jnp.moveaxis(jnp.asarray(t, work), 2, 1) for t in (query, key, value))
-    beta = jnp.ones((batch, length, q.shape[1]), work) if beta is None else jnp.asarray(beta, work)
-    scores = jnp.einsum('bhtd,bhsd->bhts', q, k) * width ** -0.5
-    strict, causal = causal_masks(length, starts)
-    corrections = jnp.moveaxis(beta, 2, 1)[..., None] * masked_softmax(scores, strict)
-    system = jnp.eye(length, dtype=work) + corrections
-    corrected = solve_triangular(system, v, lower=True, unit_diagonal=True)
-    out = jnp.einsum('bhts,bhsd->bhtd', masked_softmax(scores, causal), corrected)
-    return jnp.moveaxis(out, 1, 2).astype(dtype)
+    batch, length, heads, width = query.shape
+    beta = jnp.ones((batch, length, heads), work) if beta is None else jnp.asarray(beta, work)
+    scale = width ** -0.5
+    tokens = jnp.arange(length)
+    starts = jnp.zeros((batch, length), bool) if starts is None else jnp.asarray(starts, bool)
+    # Each token's document's first token, and its document an id from one up.
+    first = jax.lax.cummax(jnp.where(starts, tokens[None, :], 0), axis=1).astype(jnp.int32)
+    segments = jnp.cumsum(starts.astype(jnp.int32), axis=1) + 1
+    padded = -(-length // chunk) * chunk
+
+    def laid(x, fill=0):
+        # The token axis padded to whole chunks: a padded token comes after every real one, which reads
+        # none past itself.
+        return jnp.pad(x, [(0, 0), (0, padded - length)] + [(0, 0)] * (x.ndim - 2), constant_values=fill)
+
+    q, k, v = (laid(jnp.asarray(t, dtype)) for t in (query, key, value))
+    beta, first = laid(beta), laid(first, padded)
+
+    def step(corrected, c):
+        place = c * chunk
+
+        def rows(x):
+            return jax.lax.dynamic_slice_in_dim(x, place, chunk, axis=1)
+
+        q_c, k_c, v_c, beta_c, first_c = (rows(x) for x in (q, k, v, beta, first))
+        # The earlier tokens of each row's document: its first token's to the step's first.
+        earlier = template.KeySpans(first_c, jnp.full_like(first_c, place), None, None, keys=padded)
+        read, peak, total = attention_route.attend(q_c, k, corrected.astype(dtype), earlier, scale=scale,
+                                                   stats=True)
+        own = jnp.einsum('bqhd,bkhd->bhqk', q_c, k_c, preferred_element_type=work) * scale
+        places = place + jnp.arange(chunk)
+        # A step's own pairs: each token's earlier ones of its document.
+        allowed = ((places[None, :] < places[:, None])[None, None]
+                   & (places[None, None, None, :] >= first_c[:, None, :, None]))
+        # One softmax over the earlier tokens and the step's own: each part's weights at their joint maximum,
+        # held (the softmax's own is invariant to it); a row of neither none.
+        mine = jnp.max(jnp.where(allowed, own, -jnp.inf), axis=-1)
+        joint = jax.lax.stop_gradient(jnp.maximum(peak, mine))
+        joint = jnp.where(jnp.isneginf(joint), 0.0, joint)
+        before = jnp.where(total > 0, total * jnp.exp(peak - joint), 0.0)
+        weights = jnp.where(allowed, jnp.exp(own - joint[..., None]), 0.0)
+        normal = before + jnp.sum(weights, axis=-1)
+        # Each row's weights over its denominator, the gate folded in; a row of no earlier token takes none.
+        gates = jnp.where(normal > 0, jnp.moveaxis(beta_c, 1, 2) / jnp.where(normal > 0, normal, 1.0), 0.0)
+        values = jnp.moveaxis(v_c.astype(work), 1, 2) - (gates * before)[..., None] * jnp.moveaxis(read, 1, 2)
+        system = jnp.eye(chunk, dtype=work) + gates[..., None] * weights
+        solved = solve_triangular(system, values, lower=True, unit_diagonal=True)
+        return jax.lax.dynamic_update_slice_in_dim(corrected, jnp.moveaxis(solved, 1, 2), place, axis=1), None
+
+    corrected, _ = jax.lax.scan(step, jnp.zeros((batch, padded, heads, value.shape[-1]), work),
+                                jnp.arange(padded // chunk))
+    causal = template.spans(length, length, batch, causal=True, segment_ids=segments)
+    out = attention_route.attend(jnp.asarray(query, dtype), jnp.asarray(key, dtype),
+                                 corrected[:, :length].astype(dtype), causal, scale=scale)
+    return out.astype(dtype)
 
 
 def recurrent_deltaformer(query, key, value, beta=None, starts=None):
