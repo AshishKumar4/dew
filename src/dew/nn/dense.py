@@ -39,7 +39,7 @@ from flax.typing import Array
 from dew._cache import INTERCEPTED
 
 from .derivative_kinds import KernelGlue
-from .derivatives import contracted, declared_tangent, with_tangents_formed
+from .derivatives import Realization, Statement, bind, with_tangents_formed
 from .kernels import projections
 from .kernels.formats import PACKED_FORMATS, Bf16Window, NvFp4, TernaryWeights
 from .numerics import LowPrecision, refuse_recipe
@@ -319,29 +319,21 @@ def _widened_value(inputs: Array, kernel: Array, dimensions, precision) -> jax.A
                                     preferred_element_type=jnp.float32)
 
 
-def _widened_tangent(dimensions, precision, primals, tangents):
-    """`_widened`'s tangent: each operand's direction's product in the operands' dtype, widened, which reverse
-    mode transposes into the operands' dtype's products of the cotangent rounded to it (exact: the
-    cotangent of a 16-bit output), as the layer's 16-bit products' are."""
-    from jax.custom_derivatives import SymbolicZero
-
-    inputs, kernel = primals
-    d_inputs, d_kernel = tangents
-    # Its reverse mode returns the inputs' cotangent only with the kernel's gradient formed.
-    d_inputs, d_kernel = with_tangents_formed(d_inputs, d_kernel)
-    value = _widened_value(inputs, kernel, dimensions, precision)
-    terms = [jax.lax.dot_general(left, right, dimensions, precision=precision).astype(jnp.float32)
-             for left, right, direction in ((d_inputs, kernel, d_inputs), (inputs, d_kernel, d_kernel))
-             if not isinstance(direction, SymbolicZero)]
-    return value, sum(terms[1:], terms[0]) if terms else jnp.zeros_like(value)
+def _sixteen_bit_widened(inputs: Array, kernel: Array, dimensions, precision) -> jax.Array:
+    """`_widened`'s meaning: the product in the operands' dtype, widened, whose derivative is each operand's
+    direction's product in that dtype, which reverse mode transposes into the operands' dtype's products of
+    the cotangent rounded to it (exact: the cotangent of a 16-bit output), as the layer's 16-bit products'
+    are."""
+    return jax.lax.dot_general(inputs, kernel, dimensions, precision=precision).astype(jnp.float32)
 
 
 # A biased 16-bit layer's product summed in fp32 for its fp32 bias (`_rounds_once`): XLA's program, which
 # fuses the bias's add and the rounding into its GEMM where the bias is a parameter (gemm_fusion.cc's
 # epilogue rule; NSDIAG-BIAS: no fp32 product written), its tangent the layer's 16-bit products'.
-_widened = contracted("test_a_once_rounded_biased_layer_holds_every_order")(
-    declared_tangent(KernelGlue(), _widened_value, _widened_tangent, nondiff_argnums=(2, 3),
-                     symbolic_zeros=True))
+# Its reverse mode returns the inputs' cotangent only with the kernel's gradient formed.
+_widened = bind(Statement("test_a_once_rounded_biased_layer_holds_every_order", meaning=_sixteen_bit_widened,
+                          nondiff_argnums=(2, 3)),
+                Realization(_widened_value, kind=KernelGlue(), schedule=with_tangents_formed))
 
 
 def _reshaped(init, flat_shape):

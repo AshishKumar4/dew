@@ -22,10 +22,9 @@ from dew.mesh import mesh_axes, spec_axes
 from dew.nn.derivative_kinds import KernelGlue, Protected, Surrogate
 from dew.nn.derivatives import (
     Realization,
+    Reverse,
     Statement,
     bind,
-    contracted,
-    declared_derivative,
     marked,
     with_gradients_formed,
 )
@@ -380,9 +379,10 @@ def _projection_backward(out_dtype, interpret, residuals, cotangent):
     return (*with_gradients_formed(d_x, as_given(d_w, w)), None)
 
 # The recipe's gradient (`blockwise_fp8_projection`): a derivative of Dew's choosing (`Surrogate`).
-_blockwise_projection = contracted("test_a_blockwise_fp8_projection_holds_every_reverse_order")(
-    declared_derivative(Surrogate(), _projection_value, _projection_forward, _projection_backward,
-                        nondiff_argnums=(3, 4)))
+_blockwise_projection = bind(
+    Statement("test_a_blockwise_fp8_projection_holds_every_reverse_order",
+              law=Reverse(_projection_forward, _projection_backward), nondiff_argnums=(3, 4)),
+    Realization(_projection_value, kind=Surrogate()))
 
 
 def _chain_value(x, w_ins, w_down, group_blocks, tensor_scales, activation, out_dtype, interpret):
@@ -577,8 +577,10 @@ def _mx_backward(out_dtype, interpret, residuals, cotangent):
     return (*with_gradients_formed(d_x, as_given(d_w, w)), None)
 
 # The MXFP8 recipe's gradient (`mxfp8_projection`): a derivative of Dew's choosing (`Surrogate`).
-_mx_projection = contracted("test_an_mxfp8_projection_holds_every_reverse_order")(
-    declared_derivative(Surrogate(), _mx_value, _mx_forward, _mx_backward, nondiff_argnums=(3, 4)))
+_mx_projection = bind(
+    Statement("test_an_mxfp8_projection_holds_every_reverse_order", law=Reverse(_mx_forward, _mx_backward),
+              nondiff_argnums=(3, 4)),
+    Realization(_mx_value, kind=Surrogate()))
 
 
 def nvfp4_projection(x: jax.Array, w: jax.Array, group_blocks: jax.Array, *, out_dtype,
@@ -679,8 +681,10 @@ def _nvfp4_backward(out_dtype, interpret, residuals, cotangent):
 # The NVFP4 recipe's gradient (`nvfp4_projection`): a derivative of Dew's choosing (`Surrogate`); its tensor
 # scales constants of the step (a delayed recipe's, its history's; a whole matrix's), no gradient through
 # them.
-_nvfp4_projection = contracted("test_an_nvfp4_projection_holds_every_reverse_order")(
-    declared_derivative(Surrogate(), _nvfp4_value, _nvfp4_forward, _nvfp4_backward, nondiff_argnums=(5, 6)))
+_nvfp4_projection = bind(
+    Statement("test_an_nvfp4_projection_holds_every_reverse_order",
+              law=Reverse(_nvfp4_forward, _nvfp4_backward), nondiff_argnums=(5, 6)),
+    Realization(_nvfp4_value, kind=Surrogate()))
 
 
 def _nvfp4_chain_value(x, w_ins, w_down, group_blocks, tensor_scales, activation, out_dtype, interpret):
@@ -729,9 +733,10 @@ take none: an activation's block or tensor scales its own, known only once it is
 
 # A recipe chain's gradient (`blockwise_chain`, `nvfp4_chain`): the recipe's surrogate of each projection
 # (`Surrogate`), its tensor scales constants of the step.
-_recipe_chain = contracted("test_a_recipe_chain_holds_every_reverse_order")(
-    declared_derivative(Surrogate(), _chain, _chain_forward, _chain_backward,
-                        nondiff_argnums=(0, 6, 7, 8, 9, 10)))
+_recipe_chain = bind(
+    Statement("test_a_recipe_chain_holds_every_reverse_order", law=Reverse(_chain_forward, _chain_backward),
+              nondiff_argnums=(0, 6, 7, 8, 9, 10)),
+    Realization(_chain, kind=Surrogate()))
 
 
 def dot_general(xla, path: tuple | None = None, columns: Callable[[jax.Array], jax.Array] | None = None):

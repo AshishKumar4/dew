@@ -51,7 +51,8 @@ from dew.mesh import (
 from dew.nn import categorical
 from dew.nn.dense import Dense, amax_history, noted_amax, packed_matrix
 from dew.nn.derivative_kinds import KernelGlue, Protected
-from dew.nn.derivatives import contracted, declared_tangent, with_tangents_formed_at
+from dew.nn.derivatives import (Realization, Statement, bind, contracted, declared_tangent,
+                                with_tangents_formed_at)
 from dew.nn.kernels.templates.gemm import launched_whole, rows_gathered_wide
 from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.nn.residuals import GATHERED_WEIGHTS, RECOMPUTED, RETAINED, Residual, recomputing
@@ -165,15 +166,17 @@ def _unchanged[Tree](report: Callable[[], None], tree: Tree) -> Tree:
     return tree
 
 
-def _reported(report, primals, tangents):
+def _reported[Tree](report: Callable[[], None], tree: Tree) -> Tree:
+    """`_differentiated`'s meaning: `tree` itself, `report` called as a derivative differentiates it."""
     report()
-    return primals[0], tangents[0]
+    return tree
 
 
-_differentiated = contracted("test_a_routers_differentiation_report_holds_every_order")(
-    declared_tangent(Protected(), _unchanged, _reported, nondiff_argnums=(0,)))
-"""`tree` itself, calling `report` where a trace differentiates it: JAX traces a custom tangent rule only
-for a differentiated input. Its tangent is the input's, the span kept as it is (`Protected`)."""
+_differentiated = bind(Statement("test_a_routers_differentiation_report_holds_every_order", meaning=_reported,
+                                 nondiff_argnums=(0,)),
+                       Realization(_unchanged, kind=Protected()))
+"""`tree` itself, calling `report` where a trace differentiates it: the binder differentiates its meaning
+only for a differentiated input. Its tangent is the input's, the span kept as it is (`Protected`)."""
 
 
 def fixed_router(path: tuple[str, ...], params: jax.Array | Variables) -> None:
@@ -1237,7 +1240,7 @@ def _stored(run, x, indices, parameters, input_weights):
     """`run` over the parameters as stored, and differentiated over them at
     least fp32 (`_widened`), so a gradient summed across devices meets the
     master dtype once, after the sum: a
-    kernel's glue (`_stored_primal`, `dew.nn.derivatives.declared_tangent`),
+    kernel's glue (`_stored_primal`, `dew.nn.derivatives.bind`),
     the whole expert layer, which the algebra pass rewrites as any other math
     around its launches (a protected span would hold every MoE layer out of
     the pass). A forward that nothing differentiates, serving above all, reads
@@ -1267,38 +1270,26 @@ def expert_compute_dtype(x: jax.Array, *parameters: "jax.Array | formats.NvFp4",
     return compute
 
 
-def _stored_primal_jvp(run, primals, tangents):
-    x, indices, parameters, input_weights = primals
-    dx, _, dparameters, dweights = tangents
-    # Only the live tangents are differentiated; a symbolic zero stays a
-    # closed-over primal, since jax 0.11.2 cannot transpose a zero tangent
-    # through `portable_projection`'s barrier.
-    leaves, tree = jax.tree.flatten((x, parameters, input_weights))
-    directions = jax.tree.leaves((dx, dparameters, dweights),
-                                 is_leaf=lambda leaf: isinstance(leaf, SymbolicZero))
-    live = [index for index, direction in enumerate(directions)
-            if not isinstance(direction, SymbolicZero)]
-
-    def forward(*values):
-        current = list(leaves)
-        for index, value in zip(live, values, strict=True):
-            current[index] = value
-        x, parameters, input_weights = jax.tree.unflatten(tree, current)
-        return run(x, indices, _widened(parameters), input_weights)
-
-    if not live:
-        output = forward()
-        return output, jax.tree.map(lambda leaf: SymbolicZero(jax.typeof(leaf)), output)
-    # Through the rule's dual (`with_tangents_formed_at`, `x` the first, the experts' parameters the rest):
-    # reverse mode returns `x`'s cotangent only with the experts' gradients formed.
-    directions = with_tangents_formed_at(tuple(directions), range(1, len(directions)))
-    return jax.jvp(forward, tuple(leaves[index] for index in live),
-                   tuple(directions[index] for index in live))
+def _widened_run(run, x, indices, parameters, input_weights):
+    """`_stored_primal`'s meaning: `run` over the parameters widened (`_widened`), whose derivative sums a
+    gradient across devices in at least fp32 before it meets the master dtype."""
+    return run(x, indices, _widened(parameters), input_weights)
 
 
-_stored_primal = contracted("test_a_stored_expert_primal_holds_every_order")(
-    declared_tangent(KernelGlue(), _stored, _stored_primal_jvp, nondiff_argnums=(0,),
-                     symbolic_zeros=True))
+def _formed(dx, d_indices, dparameters, dweights) -> tuple:
+    """`_stored_primal`'s tangents through the rule's dual (`with_tangents_formed_at`, `x` the first, the
+    experts' parameters and the input weights the rest): reverse mode returns `x`'s cotangent only with the
+    experts' gradients formed."""
+    leaves, tree = jax.tree.flatten((dx, dparameters, dweights),
+                                    is_leaf=lambda leaf: isinstance(leaf, SymbolicZero))
+    dx, dparameters, dweights = jax.tree.unflatten(tree, with_tangents_formed_at(tuple(leaves),
+                                                                                  range(1, len(leaves))))
+    return dx, d_indices, dparameters, dweights
+
+
+_stored_primal = bind(Statement("test_a_stored_expert_primal_holds_every_order", meaning=_widened_run,
+                                nondiff_argnums=(0,)),
+                      Realization(_stored, kind=KernelGlue(), schedule=_formed))
 
 
 def _dispatched[Parameters](
