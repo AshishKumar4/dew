@@ -1189,11 +1189,12 @@ def _product(form: Form, operands: list, precision, out_dtype, fused_gemm, *,
                               out_dtype=out_dtype, interpret_on_cpu=interpret_on_cpu)
 
 
-def _shapes(variables: Sequence[jcore.Var], plan: _Laid | None = None) -> list[jax.ShapeDtypeStruct]:
+def _shapes(variables: Sequence[jcore.Var], plan: _Laid | None = None, *,
+            placed: bool = False) -> list[jax.ShapeDtypeStruct]:
     """Each of `variables` as its type (each a region's value, an array's, `forms.typed`), unplaced outside a
-    manual mesh: the fusion's proof replays its product regions over unplaced operands; laid flat where
-    `plan` lays it (`_Laid.aval`)."""
-    return [forms.typed(plan.aval(var.aval) if plan is not None and var in plan.flat else var, placed=False)
+    manual mesh but `placed`: the fusion's proof replays its product regions over unplaced operands; laid
+    flat where `plan` lays it (`_Laid.aval`)."""
+    return [forms.typed(plan.aval(var.aval) if plan is not None and var in plan.flat else var, placed=placed)
             for var in variables if isinstance(var.aval, ShapedArray)]
 
 
@@ -1421,9 +1422,15 @@ def _held_trace(region: Written, _base: tuple[Hashable, Hashable] | None) -> _Tr
     its identity (`Written.key`) in the context a kernel is chosen in (`choice_context`), held with the
     facts its trace read while each answers alike, those read again wherever it is taken
     (`_cache.holding`); nothing reported (`_traced` reports where it writes it)."""
+    # A family's call (a recognized attention's) places its own values on the mesh they are typed on, its
+    # shard map's specs read from the mesh's rules, so it traces at them as typed: unplaced under that mesh
+    # they read as replicated and its shard map refused them. A product's replay places none (`_shapes`).
+    placed = region.key[0] != "product" and forms.mesh_named(region.inputs) is not None
+
     def traced_once() -> _Trace:
         with forms.meshed(region.inputs):
-            traced, record = recorded(lambda: jax.make_jaxpr(nested(region.call))(*_shapes(region.inputs)))
+            shapes = _shapes(region.inputs, placed=placed)
+            traced, record = recorded(lambda: jax.make_jaxpr(nested(region.call))(*shapes))
         (equation,) = traced.jaxpr.eqns
         return _Trace(equation, tuple(traced.jaxpr.invars), record)
 
