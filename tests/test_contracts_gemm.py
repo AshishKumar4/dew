@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 from arm_arithmetic import ahead_on_the_host
 from contract_support import (
+    BOUND_ORDERS,
     EDGES,
     FORWARD_ORDERS,
     INTERPRETED_REMAT,
@@ -64,7 +65,7 @@ def test_a_grouped_gemm_holds_every_order(edge):
 
     # Module functions, so each order's programs compile once across the edges.
     assert_drawn_contract(_grouped_gemm, inputs, SCALES[edge], f"a grouped GEMM {edge}",
-                          truth_fn=_grouped_plain, plain_fn=_grouped_plain)
+                          truth_fn=_grouped_plain, plain_fn=_grouped_plain, taking=BOUND_ORDERS)
 
 
 def _grouped_gemm(rows, matrices):
@@ -95,7 +96,7 @@ def test_a_paired_products_kernel_gradients_hold_every_order(edge):
                 normal_draw([1959, seed], *shapes, scale=scale), cotangent)
 
     assert_drawn_contract(_grouped_pair, inputs, SCALES[edge], f"a pair's kernel gradients {edge}",
-                          truth_fn=_grouped_plain, plain_fn=_grouped_plain)
+                          truth_fn=_grouped_plain, plain_fn=_grouped_plain, taking=BOUND_ORDERS)
 
 
 def _grouped_pair(rows, first, second):
@@ -155,7 +156,8 @@ def test_an_adapted_product_holds_every_reverse_order(edge):
     (cotangent,) = normal_draw(1306, (8, 12))
 
     assert_contract(_adapted, primals, direction, cotangent, f"an adapted product {edge}",
-                    truth_fn=_adapted_plain, plain_fn=_adapted_plain, without=FORWARD_ORDERS)
+                    truth_fn=_adapted_plain, plain_fn=_adapted_plain, without=FORWARD_ORDERS,
+                    taking=BOUND_ORDERS)
 
 
 def _adapted(rows, kernel, a, b):
@@ -738,7 +740,7 @@ def _check_ternary_weight_product_contract(edge: str) -> None:
 
     with generation.assumed("sm90"):
         assert_contract(product, (x,), (dx,), cotangent, f"ternary weight product {edge}",
-                        truth_fn=plain, plain_fn=plain, without=INTERPRETED_REMAT)
+                        truth_fn=plain, plain_fn=plain, without=INTERPRETED_REMAT, taking=BOUND_ORDERS)
 
 
 @pytest.mark.parametrize("edge", EDGES)
@@ -829,7 +831,7 @@ def test_a_once_rounded_biased_layer_holds_every_order(edge):
         return (product + bias).astype(jnp.bfloat16)
 
     assert_contract(dense, primals, direction, cotangent, f"a once-rounded biased layer {edge}",
-                    plain_fn=plain)
+                    plain_fn=plain, taking=BOUND_ORDERS)
 
 
 @pytest.mark.parametrize("edge", EDGES)
@@ -1022,7 +1024,7 @@ def test_an_nvfp4_products_kernels_hold_every_order(edge, kernel="xla"):
         return rows @ values.astype(rows.dtype)
 
     assert_contract(product, primals, direction, cotangent, f"an NVFP4 product's {kernel} kernel {edge}",
-                    truth_fn=plain, plain_fn=plain)
+                    truth_fn=plain, plain_fn=plain, taking=BOUND_ORDERS)
 
 
 @pytest.mark.parametrize("edge", [edge for edge in EDGES if edge != "near the largest"])
@@ -1040,7 +1042,7 @@ def test_a_portable_grouped_projection_holds_every_order(edge):
         return xla_products.portable_projection(rows, matrices, jnp.asarray(GROUPS), None, None)
 
     assert_contract(projected, primals, direction, cotangent, f"a portable grouped projection {edge}",
-                    truth_fn=masked_grouped_product, plain_fn=masked_grouped_product)
+                    truth_fn=masked_grouped_product, plain_fn=masked_grouped_product, taking=BOUND_ORDERS)
 
 
 def test_a_portable_grouped_projections_tangent_takes_its_primals_promotion():
@@ -1123,7 +1125,7 @@ def test_a_gemm_prologue_holds_every_order(edge, stated):
                 normal_draw([395, seed], (6, 16), (16,), scale=scale), cotangent)
 
     assert_drawn_contract(prologued, inputs, SCALES[edge], f"a GEMM prologue {edge} by its {stated}",
-                          truth_fn=rms_producer, plain_fn=rms_producer)
+                          truth_fn=rms_producer, plain_fn=rms_producer, taking=BOUND_ORDERS)
 
 
 @pytest.mark.parametrize("edge", EDGES)
@@ -1156,7 +1158,7 @@ def test_a_fused_gemm_epilogue_holds_every_order(edge):
                 normal_draw([398, seed], (6, 16), (6, 16), scale=scale), cotangent)
 
     assert_drawn_contract(epilogue, inputs, SCALES[edge], f"a fused GEMM epilogue {edge}", truth_fn=plain,
-                          plain_fn=plain)
+                          plain_fn=plain, taking=BOUND_ORDERS)
 
 
 @pytest.mark.parametrize("edge", EDGES)
@@ -1201,7 +1203,7 @@ def test_a_stored_expert_primal_holds_every_order(edge):
     direction = normal_draw(598, (6, 16), (16, 4), (6,), scale=SCALES[edge])
     (cotangent,) = normal_draw(599, (6, 4))
     assert_contract(stored, primals, direction, cotangent, f"a stored expert primal {edge}", truth_fn=plain,
-                    plain_fn=plain)
+                    plain_fn=plain, taking=BOUND_ORDERS)
 
 
 @pytest.mark.parametrize("edge", EDGES)
@@ -1221,7 +1223,7 @@ def test_a_routers_differentiation_report_holds_every_order(edge):
         return moe._differentiated(functools.partial(reports.append, edge), kernel)
 
     assert_contract(reported, (kernel,), (direction,), cotangent, f"a router's report {edge}",
-                    plain_fn=lambda kernel: kernel)
+                    plain_fn=lambda kernel: kernel, taking=BOUND_ORDERS)
     assert reports
 
 
@@ -1237,7 +1239,7 @@ def test_an_expert_softmax_holds_every_order(edge):
 
     # A seed's router logits over eight experts and their direction at the edge, and a cotangent.
     assert_drawn_contract(moe.expert_softmax, contract_draw(14084, ((3, 8),), (3, 8)), SCALES[edge],
-                          f"an expert softmax {edge}", truth_fn=plain, plain_fn=plain)
+                          f"an expert softmax {edge}", truth_fn=plain, plain_fn=plain, taking=BOUND_ORDERS)
 
 
 @pytest.mark.parametrize("edge", EDGES)
@@ -1270,7 +1272,7 @@ def test_the_fused_router_holds_every_order(edge):
     # the three outputs flattened.
     assert_drawn_contract(fused, contract_draw(14176, ((3, 8),), (3 * (3 + 3 + 8),)), SCALES[edge],
                           f"the fused router {edge}", truth_fn=plain, plain_fn=plain,
-                          without=INTERPRETED_REMAT, placement="local")
+                          without=INTERPRETED_REMAT, placement="local", taking=BOUND_ORDERS)
 
 
 @pytest.mark.parametrize("point", EXTREME_COTANGENTS)
@@ -1350,7 +1352,8 @@ def test_a_bound_launch_holds_every_order(edge):
     def plain(rows, weight):
         return jnp.tanh(rows) * weight + rows * rows
 
-    assert_contract(_launch(plain), primals, direction, cotangent, f"a bound launch {edge}", plain_fn=plain)
+    assert_contract(_launch(plain), primals, direction, cotangent, f"a bound launch {edge}", plain_fn=plain,
+                    taking=BOUND_ORDERS)
 
 
 @pytest.mark.parametrize("edge", EDGES)
@@ -2087,9 +2090,10 @@ def test_a_window_product_holds_every_order(edge):
 
     with generation.assumed("sm90"):
         assert_contract(product, (x,), (dx,), cotangent, f"window product {edge}", truth_fn=plain,
-                        plain_fn=plain, without=INTERPRETED_REMAT)
+                        plain_fn=plain, without=INTERPRETED_REMAT, taking=BOUND_ORDERS)
         assert_contract(grouped, (x,), (dx,), cotangent, f"grouped window product {edge}",
-                        truth_fn=plain_grouped, plain_fn=plain_grouped, without=INTERPRETED_REMAT)
+                        truth_fn=plain_grouped, plain_fn=plain_grouped, without=INTERPRETED_REMAT,
+                        taking=BOUND_ORDERS)
 
 
 @pytest.mark.parametrize("softmax", ["expert", "categorical"])
