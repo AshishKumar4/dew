@@ -1322,7 +1322,8 @@ def test_the_scalar_replay_keeps_a_read_its_state_rescues_from_its_decay():
     its decay is past fp32's subnormals (a query of 2^-100 against a decay of e^-80) and the state rescues it
     (2^100): the output and the log decay's cotangent are normal, exactly sixteen and 128 times fp32's e^-80
     (every product a power of two times it), as a read of the decayed state forms them (a decay moved onto
-    the reader underflowed both to 0)."""
+    the reader underflowed both to 0); the chunked rule's read of a memory through `-100 log 2` (its stated
+    range, no write) finite, nonzero and on par with the recurrence a token at a time."""
     from types import SimpleNamespace
 
     from dew.algebra import scan
@@ -1343,3 +1344,12 @@ def test_the_scalar_replay_keeps_a_read_its_state_rescues_from_its_decay():
     unit = np.asarray(jnp.exp(jnp.float32(-80.)))  # the replay's own exp
     np.testing.assert_array_equal(np.asarray(out), np.full((8,), 16 * unit, np.float32))
     np.testing.assert_array_equal(np.asarray(pull(d_out)[0]), np.float32(128 * unit))
+    rng = np.random.default_rng(1861)
+    query, key, value = (rng.standard_normal((1, 64, 2, 8)).astype(np.float32) for _ in range(3))
+    g, beta = np.full((1, 64, 2, 1), -100 * np.log(2) / 64, np.float32), np.zeros((1, 64, 2), np.float32)
+    memory = rng.standard_normal((1, 2, 8, 8)).astype(np.float32)
+    chunked, tokens = (np.asarray(out[0], np.float64) for out in (recurrence_chunk.xla_mainloop(
+        recurrence_chunk.Tiles(16), query, key, value, g[..., 0], beta, memory, scale=8 ** -0.5, delta=True),
+        recurrence_chunk.recurrent_delta_rule(query, key, value, g, beta, memory)))
+    assert np.isfinite(chunked).all() and (chunked != 0).all(), chunked
+    assert np.max(np.abs(chunked - tokens) / np.abs(tokens)) < 1e-4

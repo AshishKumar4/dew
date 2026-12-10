@@ -141,17 +141,13 @@ CONV_SHAPES = [
     ((2, 19), ((128, 128), (256, None), (128, 128)), 3, True, True, False),
     ((2, 9), ((128, None),), 2, True, False, False),
 ]
-"""The conv's cases: runs and a tile partly past the end, packed documents starting inside a window, rows
-kept apart, normalised pieces around a plain one, the shortest window."""
-
-CONV_DTYPES = [(jnp.bfloat16, jnp.bfloat16), (jnp.bfloat16, jnp.float32), (jnp.float32, jnp.float32)]
-"""The pieces' and their output's dtypes: a model's bf16, bf16 pieces leaving fp32, an fp32 call's."""
-
 CONV_CELLS = [(*dtypes, *shape, route) for route in ROUTES
-              for dtypes in (CONV_DTYPES if route is None else CONV_DTYPES[:1])
+              for dtypes in ([(jnp.bfloat16, jnp.bfloat16), (jnp.bfloat16, jnp.float32), (jnp.float32,
+                                                                                         jnp.float32)]
+                             if route is None else [(jnp.bfloat16, jnp.bfloat16)])
               for shape in (CONV_SHAPES if route is None else (CONV_SHAPES[4], CONV_SHAPES[6]))]
-"""Every case at every dtype on the interpreter's route; on another route (`ROUTES`: its bundle's copies and
-its facts' spans) a model's bf16 over packed documents, one piece long and three normalised."""
+"""Every case and dtype on the interpreter's route; on another (`ROUTES`: its bundle's copies, its facts'
+spans) a model's bf16 over packed documents, one piece long and three normalised."""
 
 
 @pytest.mark.parametrize("dtype, out, shape, parts, taps, bias, valid, packed, route", CONV_CELLS)

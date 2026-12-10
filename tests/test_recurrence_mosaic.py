@@ -746,9 +746,8 @@ def test_a_turned_call_on_the_template_is_on_par_with_the_portable_math_interpre
 
 
 HOOK_CELLS = [*((hooks, False) for hooks in TAKEN), *((hooks, True) for hooks in HOOKS if not hooks.skip)]
-"""The mainloop's hook cells: each hook combination over one sequence, and each decay's and write's over
-packed documents, whose starts reset a walk's memory and decay alike whatever a call's skip, gates or norm
-(the rated scan's its own site, `test_the_rated_hook_over_packed_documents_is_as_exact_as_the_recurrence`)."""
+"""Each hook combination over one sequence; each decay's and write's over packed documents, whose starts
+reset a walk alike whatever its skip, gates or norm (the rated scan's packed, a site of its own)."""
 
 
 @pytest.mark.parametrize(('hooks', 'packed'), HOOK_CELLS)
