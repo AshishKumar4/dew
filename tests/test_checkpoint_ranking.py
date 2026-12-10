@@ -118,36 +118,11 @@ def test_a_checkpoint_between_evaluations_scores_only_the_suites_its_policies_re
     assert (scored[2], scored[4], scored[5]) == (ranked, ranked, {"near", "far"}), scored
 
 
-@pytest.mark.parametrize("ends", ["stream", "pause"])
-def test_a_run_ending_at_a_cadence_checkpoint_ranks_it_by_its_validation_and_restores_it(tmp_path, ends):
-    """A run whose stream runs out, or which pauses, at a step its checkpoint cadence saves, with no
-    evaluation cadence of its own and `restore_best`, ranks that checkpoint by its first suite's loss and
-    restores it (rows 15980, 15994): a stream's end found past the step's recovery save, whose every
-    suite's scores the run's last step publishes on it; a pause's own save scored by the suite its run
-    ranks by."""
-    from dew.training.budget import Pause
-
-    class Finite(Training):
-        def __next__(self):
-            if ends == "stream" and self.index == 2:
-                raise StopIteration
-            return super().__next__()
-
-    run = trainer(tmp_path / "run", keep=3)
-    restored = run.fit(dataset(train=Finite), steps=5, checkpoint_every=2, eval_every=None, log_every=1,
-                       restore_best=True, stop=Pause(0.4) if ends == "pause" else None,
-                       validation=two_suites())
-    assert int(restored.step) == 2
-    (kept,) = [checkpoint for checkpoint in Checkpoints(str(tmp_path / "run")).kept() if checkpoint.step == 2]
-    assert kept.ranked_by == "near/loss"
-    scored = {"near/loss", "far/loss"} if ends == "stream" else {"near/loss"}
-    assert scored <= set(kept.metrics), dict(kept.metrics)
-
-
 def test_a_pause_ranks_its_step_so_a_resume_restoring_the_best_restores_it(tmp_path):
     """A run pausing at a step its checkpoint cadence saves, restoring no best, ranks that checkpoint by the
-    suite its run ranks by (row 15993): fitted again with the same pause and `restore_best`, the run is
-    already there and restores the paused step's model, where an unranked pause left it no best to read."""
+    suite its run ranks by, its first suite's loss (rows 15980, 15993): fitted again with the same pause and
+    `restore_best`, the run is already there and restores the paused step's model, where an unranked pause
+    left it no best to read."""
     from dew.training.budget import Pause
 
     def fitted(restore_best: bool):
@@ -156,36 +131,11 @@ def test_a_pause_ranks_its_step_so_a_resume_restoring_the_best_restores_it(tmp_p
             stop=Pause(0.4), restore_best=restore_best, validation=two_suites())
 
     paused = fitted(restore_best=False)
+    (kept,) = [checkpoint for checkpoint in Checkpoints(str(tmp_path / "run")).kept() if checkpoint.step == 2]
+    assert kept.ranked_by == "near/loss" and "near/loss" in kept.metrics, dict(kept.metrics)
     restored = fitted(restore_best=True)
     assert int(restored.step) == 2
     jax.tree.map(np.testing.assert_array_equal, restored.variables, paused.variables)
-
-
-def test_a_recovery_save_waits_on_no_read_of_the_next_batch(tmp_path):
-    """A checkpoint the run's cadence saves to recover from is written before the run reads its next batch
-    (row 15994): a stream whose next batch waits on that save delivers it, where a read ahead of the save
-    (for the stream's end) held the save behind a read that may never return."""
-    import threading
-
-    saved, waited = threading.Event(), []
-
-    class Watched(Checkpoints):
-        def save(self, step, *args, **kwargs):
-            super().save(step, *args, **kwargs)
-            if step == 2:
-                saved.set()
-
-    class Stalling(Training):
-        def __next__(self):
-            if self.index == 2:
-                waited.append(saved.wait(timeout=30))
-            return super().__next__()
-
-    run = Trainer(Overfit(), optax.sgd(0.1), key=jax.random.key(0),
-                  checkpoints=Watched(str(tmp_path / "run"), keep=3))
-    run.fit(dataset(train=Stalling), steps=5, checkpoint_every=2, eval_every=None, log_every=1,
-            validation=two_suites())
-    assert waited == [True]
 
 
 def counted_suites(read: dict[str, int]) -> dict:
@@ -252,8 +202,9 @@ def test_a_stream_ending_past_a_save_publishes_the_scores_it_lacked_on_it(tmp_pa
 
 def test_a_published_ranking_keeps_its_step_past_the_latest(tmp_path):
     """A step whose ranking was published after its save (its stream ending past it) is kept for that ranking
-    once newer steps pass it (row 15994): resumed to train on, keeping one latest step, the run
-    keeps the earlier step its validation ranks best beside the latest and restores it."""
+    once newer steps pass it (row 15994): resumed to train on, keeping one latest step, the run keeps the
+    earlier step its validation ranks best beside the latest, its published scores in place, as a fresh
+    checkpointer saves on before reading the run's steps, and restores it."""
     class EndsLater(Training):
         def __next__(self):
             if self.index == 7:
@@ -267,17 +218,56 @@ def test_a_published_ranking_keeps_its_step_past_the_latest(tmp_path):
 
     fitted(EndsLater, 7)
     restored = fitted(Training, 1)
-    kept = [checkpoint.step for checkpoint in Checkpoints(str(tmp_path / "run")).kept()]
-    assert (kept, int(restored.step)) == ([7, 10], 7)
+    reader = Checkpoints(str(tmp_path / "run"))
+    assert ([kept.step for kept in reader.kept()], reader.best, int(restored.step)) == ([7, 10], 7, 7)
+    assert (tmp_path / "run" / "scores" / "7.json").exists()
 
 
-def test_a_refused_save_of_a_scored_step_leaves_the_scores_published_for_it(tmp_path):
-    """A save of a step already committed, which Orbax refuses, leaves the scores published for that step's
-    own save as they were (row 15994): reopened, the run's checkpoints rank the step by them and restore it
-    as their best, its stream having ended past its recovery save."""
-    run = trainer(tmp_path / "run", keep=3)
-    restored = run.fit(dataset(train=Ending), steps=5, checkpoint_every=2, eval_every=None, log_every=1,
+def test_a_stream_ending_past_a_recovery_save_ranks_it_by_every_suites_published_scores(tmp_path):
+    """A run with no evaluation cadence of its own and `restore_best` whose stream runs out just past a step
+    its checkpoint cadence saves (rows 15980, 15994):
+    - writes that recovery save before it reads its next batch, where a read ahead of the save (for the
+      stream's end) held the save behind a read that may never return;
+    - publishes on it the scores of every suite its last step scored, ranks it by its first suite's loss and
+      restores it;
+    - a reader that read the step before the scores were published reads them once they are, the step its
+      best, as for a reader opened after;
+    - a save of the step again, which Orbax refuses, leaves its published scores as they were: reopened, the
+      run's checkpoints rank the step by them and restore it as their best;
+    - a reader neither applies nor removes scores published for another save of the step than its committed
+      one: only the process writing the run's checkpoints drops them, so no reader removes what a newer
+      save's publication wrote."""
+    import json
+    import threading
+
+    from etils import epath
+
+    saved, waited, readers = threading.Event(), [], []
+
+    class Watched(Checkpoints):
+        def save(self, step, *args, **kwargs):
+            super().save(step, *args, **kwargs)
+            if step == 2:
+                saved.set()
+                self.wait()
+                readers.append(Checkpoints(str(tmp_path / "run")))
+                readers[0].kept()
+
+    class Stalling(Training):
+        def __next__(self):
+            if self.index == 2:
+                waited.append(saved.wait(timeout=30))
+                raise StopIteration
+            return super().__next__()
+
+    run = Trainer(Overfit(), optax.sgd(0.1), key=jax.random.key(0),
+                  checkpoints=Watched(str(tmp_path / "run"), keep=3))
+    restored = run.fit(dataset(train=Stalling), steps=5, checkpoint_every=2, eval_every=None, log_every=1,
                        restore_best=True, validation=two_suites())
+    assert (waited, int(restored.step), readers[0].best) == ([True], 2, 2)
+    (kept,) = [checkpoint for checkpoint in Checkpoints(str(tmp_path / "run")).kept() if checkpoint.step == 2]
+    assert kept.ranked_by == "near/loss", kept.ranked_by
+    assert {"near/loss", "far/loss"} <= set(kept.metrics), dict(kept.metrics)
     assert run.checkpoints is not None
     with pytest.raises(ValueError):
         run.checkpoints.save(2, restored)
@@ -285,6 +275,9 @@ def test_a_refused_save_of_a_scored_step_leaves_the_scores_published_for_it(tmp_
     assert reopened.best == 2
     jax.tree.map(np.testing.assert_array_equal, reopened.variables(step="best")["params"],
                  restored.variables["params"])
+    path = epath.Path(tmp_path / "run" / "scores" / "2.json")
+    path.write_text(json.dumps({**json.loads(path.read_text()), "save": "another"}))
+    assert (Checkpoints(str(tmp_path / "run")).best, path.exists()) == (None, True)
 
 
 def test_a_step_a_stream_ends_past_is_kept_as_its_published_ranking_keeps_it(tmp_path):
@@ -301,66 +294,6 @@ def test_a_step_a_stream_ends_past_is_kept_as_its_published_ranking_keeps_it(tmp
             validation=two_suites())
     (kept,) = Checkpoints(str(tmp_path / "run")).kept()
     assert (kept.step, kept.kind, kept.ranked_by) == (2, "state", "near/loss")
-
-
-def test_a_reader_open_before_scores_are_published_reads_them(tmp_path):
-    """A reader of a run's checkpoints that read a step before the scores of its save were published reads
-    them once they are (row 15994): their ranking makes the step its best, as for a reader opened after."""
-    readers = []
-
-    class Read(Checkpoints):
-        def save(self, step, *args, **kwargs):
-            super().save(step, *args, **kwargs)
-            if step == 2:
-                self.wait()
-                readers.append(Checkpoints(str(tmp_path / "run")))
-                readers[0].kept()
-
-    run = Trainer(Overfit(), optax.sgd(0.1), key=jax.random.key(0), checkpoints=Read(str(tmp_path / "run")))
-    run.fit(dataset(train=Ending), steps=5, checkpoint_every=2, eval_every=None, log_every=1,
-            restore_best=True, validation=two_suites())
-    assert readers[0].best == 2
-
-
-def test_a_reader_leaves_scores_published_for_another_save_in_place(tmp_path):
-    """A reader of a run's checkpoints neither applies nor removes scores published for another save of a
-    step than its committed one (row 15994): only the process writing the run's checkpoints drops them, so
-    no reader removes what a newer save's publication wrote."""
-    import json
-
-    from etils import epath
-
-    trainer(tmp_path / "run", keep=3).fit(dataset(train=Ending), steps=5, checkpoint_every=2, eval_every=None,
-                                          log_every=1, restore_best=True, validation=two_suites())
-    path = epath.Path(tmp_path / "run" / "scores" / "2.json")
-    path.write_text(json.dumps({**json.loads(path.read_text()), "save": "another"}))
-    reader = Checkpoints(str(tmp_path / "run"))
-    assert (reader.best, path.exists()) == (None, True)
-
-
-def test_a_resumed_run_keeps_the_step_its_published_ranking_ranks_best(tmp_path):
-    """A run resumed past a step whose stream ended just past its cadence save, its every suite's scores
-    published on it, keeps that step as its best beside its latest, its published scores in place, as a
-    fresh checkpointer saves on before reading the run's steps (row 15994)."""
-    from dew.checkpoints import Keep
-
-    class EndsAtThird(Training):
-        def __next__(self):
-            if self.index == 3:
-                raise StopIteration
-            return super().__next__()
-
-    def fitted(train, keep):
-        run = Trainer(Overfit(), optax.sgd(0.1), key=jax.random.key(0),
-                      checkpoints=Checkpoints(str(tmp_path / "run"), keep=keep))
-        return run.fit(dataset(train=train), steps=6, checkpoint_every=3, eval_every=None, log_every=1,
-                       restore_best=True, validation=two_suites())
-
-    fitted(EndsAtThird, Keep())
-    fitted(Training, Keep(latest=1))
-    reader = Checkpoints(str(tmp_path / "run"))
-    assert ([kept.step for kept in reader.kept()], reader.best) == ([3, 6], 3)
-    assert (tmp_path / "run" / "scores" / "3.json").exists()
 
 
 def test_a_reopened_run_keeps_every_winner_its_published_ranking_names(tmp_path):
