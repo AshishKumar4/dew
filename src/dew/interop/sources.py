@@ -57,8 +57,8 @@ def load_shards(directory: Path) -> dict[str, np.ndarray]:
     def read(name: str) -> _records.JSON:
         return json.loads((directory / name).read_text())
 
-    if weight_files(files, "", read):
-        return read_weights(directory)
+    if selected := weight_files(files, "", read):
+        return read_weights(directory, selected)
     pickled = weight_files(files, "", read, stems=pickles.STEMS, suffix=pickles.SUFFIX)
     if not pickled:
         raise FileNotFoundError(missing_weights(str(directory), files))

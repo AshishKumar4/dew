@@ -247,44 +247,38 @@ def folder_weights(folder: Path) -> tuple[str, ...]:
     return weight_files(_listing(folder), "", _json_reader(folder))
 
 
-def read_weights(folder) -> dict[str, np.ndarray]:
-    """Read one checkpoint folder's weights, as `weight_files` selects them.
+def read_weights(folder, selected: Sequence[str] | None = None) -> dict[str, np.ndarray]:
+    """Read one checkpoint folder's weights, its `selected` shards or else as `weight_files` selects them.
 
     A tensor stored in two of the selected shards raises a ValueError naming
     it and both files, where a merge would keep whichever came last.
     Raises FileNotFoundError when the folder holds no safetensors weights.
     """
-    folder = Path(folder)
-    selected = folder_weights(folder)
-    if not selected:
-        raise FileNotFoundError(
-            f"no safetensors weights in {folder}: expected "
-            + " or ".join(f"{stem}.safetensors (or its .index.json)" for stem in WEIGHT_STEMS))
-    tensors: dict[str, np.ndarray] = {}
-    owner: dict[str, str] = {}
-    for shard in selected:
-        values, _ = read_file(folder / shard)
-        own(owner, values, shard, folder)
-        tensors.update(values)
-    return tensors
+    return _merged(Path(folder), lambda path: read_file(path)[0], selected)
 
 
 def read_specs(folder) -> dict[str, jax.ShapeDtypeStruct]:
     """One checkpoint folder's weights' shapes and stored dtypes, as `read_weights` selects and refuses
     them, read from each shard's header alone (`header_specs`): no tensor's bytes are read."""
-    folder = Path(folder)
-    selected = folder_weights(folder)
+    return _merged(Path(folder), header_specs)
+
+
+def _merged[Held](folder: Path, read: Callable[[Path], Mapping[str, Held]],
+                  selected: Sequence[str] | None = None) -> dict[str, Held]:
+    """Each of `folder`'s `selected` shards (`folder_weights`' where None) read by `read`, merged, a tensor
+    two of them hold refused (`own`)."""
+    selected = folder_weights(folder) if selected is None else selected
     if not selected:
         raise FileNotFoundError(
             f"no safetensors weights in {folder}: expected "
             + " or ".join(f"{stem}.safetensors (or its .index.json)" for stem in WEIGHT_STEMS))
-    specs: dict[str, jax.ShapeDtypeStruct] = {}
+    merged: dict[str, Held] = {}
     owner: dict[str, str] = {}
     for shard in selected:
-        held = header_specs(folder / shard)
+        held = read(folder / shard)
         own(owner, held, shard, folder)
-        specs.update(held)
-    return specs
+        merged.update(held)
+    return merged
 
 
 def own(owner: dict[str, str], names: Iterable[str], shard: str, where: Path) -> None:
