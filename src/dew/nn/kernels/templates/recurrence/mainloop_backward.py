@@ -1828,15 +1828,20 @@ def _scores_back(q, k, corrected, do, hi, lo, taken, beta, call: Call, *, scale:
                     value_issue=value_issue, apart=call.apart, behind=(r - c) * pair,
                     paired=call.decayed)
                 carried = before
+                # A gradient stored in one part, before the pairs' sum, so it is gone through the sum's
+                # products; in parts (an fp32 call's), after it, so its parts form after the pairs are gone.
+                whole = grads.parts == 1
+                if whole:
+                    stored(ds, r, c)
                 if summing is not None and pairs is not None:
                     # Its rows' terms carried to the next column block taken before the pairs' sum, so the
-                    # pairs are gone with it; the pairs' sum before the scores' gradient's store, so an fp32
-                    # call's parts form after the pairs are gone.
+                    # pairs are gone with it.
                     carried = ((jnp.sum(pairs, axis=1) + (0.0 if before is None else before)) if carries
                                else None)
                     call.family.vector_written(decay_ref[0].at[r, h, span], algebra.summed_pairs(
                         pairs, *summing, before=before, diagonal=r == c))
-                stored(ds, r, c)
+                if not whole:
+                    stored(ds, r, c)
                 return carried
 
             def zero(r, c, carry=None):
