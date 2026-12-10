@@ -60,79 +60,6 @@ def test_a_dense_kernel_gradient_with_a_prologue_lowers_for_an_a100(rows):
 
 
 @INTERPRETS
-def test_a_hopper_kernel_gradient_wider_than_its_swizzle_stages_its_cotangent_in_parts():
-    """A dense kernel gradient on an H100's bundle at 128 x 160 (a cotangent block's rows 320 bytes, no whole
-    number of the widest swizzle's 128) stages its cotangent's columns in parts
-    (`allocations.column_parts`: 128 at the widest swizzle, 32 at their own), a product and an
-    accumulator a part, each stored at its own columns: interpreted over small integers, its two column
-    tiles bitwise the product of the rows and the cotangent; and lowered for a GH200, its parts' products
-    and stores as its kernel issues them."""
-    draw = np.random.default_rng(15790)
-    x = jnp.asarray(draw.integers(-3, 4, (256, 128)), jnp.bfloat16)
-    dy = jnp.asarray(draw.integers(-3, 4, (256, 320)), jnp.bfloat16)
-    tiles = tiling.Tiles(128, 160, 64, 2, 1, warpgroups=2, family="wgmma", staging=(32, 2))
-    run = functools.partial(mosaic_tgmm.tgmm, group_sizes=jnp.asarray([256], jnp.int32), tiles=tiles,
-                            out_dtype=jnp.float32, multiprocessors=2, dense=True)
-    with generation.assumed("sm90"):
-        family = pricing.family_of(tiles, jnp.bfloat16)
-        assert allocations.column_parts(family, 160, jnp.bfloat16) == (128, 32)
-        dw = run(x, dy, interpret=grouped_launch.INTERPRETED)
-    np.testing.assert_array_equal(np.asarray(dw)[0], np.asarray(x, np.float32).T @ np.asarray(dy, np.float32))
-    bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
-    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
-    with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(mesh):
-        jax.jit(functools.partial(run, interpret=False)).trace(bf16((256, 128)), bf16((256, 320))).lower(
-            lowering_platforms=("cuda",))
-
-
-@INTERPRETS
-def test_a_hopper_dense_kernel_gradient_whose_waves_idle_runs_swapped():
-    """A GH200's Qwen3.5-4B key kernel gradient (12,288 rows, 2560 x 1024: unswapped 128 x 128 walks 160
-    tiles over 132 multiprocessors, its last wave short) derives its swapped tile (`MosaicTgmm._swapped`,
-    `(dy.T x).T`) at a width of its cotangent's parts (`allocations.parts_staged`: nvjet's 128 x 160 over
-    the 1024 x 2560 swapped, one wave), and past that tile refused on the call as bound (a compile's
-    refusal, recorded under it) another; a grouped call swaps none, its swapped pin refused, not raised; and
-    a swapped tile's launch on an H100's bundle, interpreted over small integers, is the plain kernel
-    gradient bitwise, and lowers for a GH200."""
-    from dew.nn.kernels import grouped_matmul
-    from dew.nn.kernels.templates import report
-
-    launch, groups = grouped_matmul.MosaicTgmm(), jax.ShapeDtypeStruct((1,), jnp.int32)
-    bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
-    target = generation.gpu_target("NVIDIA GH200 480GB")
-    with report.refusals(), generation.assumed(target):
-        key = launch.bind(bf16((12288, 2560)), bf16((12288, 1024)), groups, out_dtype="float32",
-                          interpret=False, dense=True)
-        tile = launch.derived(key, target)
-        assert tile is not None and tile.swapped, tile
-        unswapped = dataclasses.replace(tile, swapped=False)
-        family = pricing.family_of(unswapped, jnp.bfloat16, target)
-        assert allocations.parts_staged(family, unswapped, jnp.bfloat16, plain=True) is not None, tile
-        report.refuse_launch(launch, key, tile, {launch.KERNEL})
-        stepped = launch.derived(key, target)
-        assert stepped is not None and stepped != tile, stepped
-        four = jax.ShapeDtypeStruct((4,), jnp.int32)
-        grouped = launch.bind(bf16((12288, 2560)), bf16((12288, 1024)), four, out_dtype="float32",
-                              interpret=False)
-        default_staging = dataclasses.replace(tile, staging=None)
-        assert not launch.pinnable(grouped, launch.completed(grouped, default_staging))
-    draw = np.random.default_rng(15790)
-    x = jnp.asarray(draw.integers(-3, 4, (256, 320)), jnp.bfloat16)
-    dy = jnp.asarray(draw.integers(-3, 4, (256, 256)), jnp.bfloat16)
-    sizes = jnp.asarray([256], jnp.int32)
-    config = tiling.Tiles(128, 160, 64, 2, 1, warpgroups=2, family="wgmma", staging=(32, 2), swapped=True)
-    swapped = launch.replace(config=config)
-    with generation.assumed("sm90"):
-        dw = swapped(x, dy, sizes, out_dtype="float32", interpret=True, dense=True)
-    np.testing.assert_array_equal(np.asarray(dw)[0], np.asarray(x, np.float32).T @ np.asarray(dy, np.float32))
-    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
-    options = {"out_dtype": "float32", "interpret": False, "dense": True}
-    with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(mesh):
-        jax.jit(functools.partial(swapped, **options)).trace(
-            bf16((256, 320)), bf16((256, 256)), groups).lower(lowering_platforms=("cuda",))
-
-
-@INTERPRETS
 def test_a_kernel_gradient_of_cotangents_side_by_side_is_each_ones_own():
     """`tgmm` over cotangents side by side (`beside`: a gated MLP's gate and up projections' kernel
     gradients, one launch reading the shared rows once) on an H100's bundle, interpreted: each output its own
@@ -155,6 +82,33 @@ def test_a_kernel_gradient_of_cotangents_side_by_side_is_each_ones_own():
         np.testing.assert_array_equal(np.asarray(got), np.asarray(own))
         product = np.asarray(x, np.float32).T @ np.asarray(dy, np.float32)
         np.testing.assert_array_equal(np.asarray(got)[0], product)
+    # A cotangent of 160-column blocks (320 bytes a row, no whole number of the widest swizzle's 128) staged
+    # in parts (`allocations.column_parts`: 128 at the widest swizzle, 32 at their own), a product and an
+    # accumulator a part; and the swapped launch at that tile (`(dy.T x).T`): each the product bitwise, both
+    # lowered for a GH200.
+    from dew.nn.kernels import grouped_matmul
+
+    wide = jnp.asarray(draw.integers(-2, 3, (256, 320)), jnp.bfloat16)
+    parted = tiling.Tiles(128, 160, 64, 2, 1, warpgroups=2, family="wgmma", staging=(32, 2))
+    swapped = grouped_matmul.MosaicTgmm().replace(config=dataclasses.replace(parted, swapped=True))
+    sizes = jnp.asarray([256], jnp.int32)
+
+    def both(x, wide, interpret):
+        return (run(x, wide, tiles=parted, interpret=interpret),
+                swapped(wide, x, sizes, out_dtype="float32", interpret=bool(interpret), dense=True))
+
+    with generation.assumed("sm90"):
+        family = pricing.family_of(parted, jnp.bfloat16)
+        assert allocations.column_parts(family, 160, jnp.bfloat16) == (128, 32)
+        parts, flipped = both(x, wide, grouped_launch.INTERPRETED)
+    plain = np.asarray(x, np.float32).T @ np.asarray(wide, np.float32)
+    np.testing.assert_array_equal(np.asarray(parts)[0], plain)
+    np.testing.assert_array_equal(np.asarray(flipped)[0], np.asarray(parts)[0].T)
+    bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
+    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
+    with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(mesh):
+        jax.jit(functools.partial(both, interpret=False)).trace(bf16((256, 128)), bf16((256, 320))).lower(
+            lowering_platforms=("cuda",))
 
 
 def test_cotangents_side_by_side_derive_and_pin_no_depth_split():
@@ -176,6 +130,25 @@ def test_cotangents_side_by_side_derive_and_pin_no_depth_split():
         tile = launch.derived(beside, target)
         assert tile is not None and tile.splits == 1, tile
         assert not launch.legal(beside, dataclasses.replace(tile, splits=2), target)
+    # A GH200's Qwen3.5-4B key kernel gradient (12,288 rows, 2560 x 1024): its pair tile's last wave short,
+    # balanced, its swapped tile (`MosaicTgmm._swapped`, nvjet's 128 x 160 over the 1024 x 2560 swapped, one
+    # wave, its cotangent in parts) weighed beside it and priced below it; refused on the call, another; a
+    # grouped call swaps none, its swapped pin refused, not raised.
+    from dew.nn.kernels.templates import report
+
+    gh200 = generation.gpu_target("NVIDIA GH200 480GB")
+    with report.refusals(), generation.assumed(gh200):
+        key = launch.bind(spec((12288, 2560)), spec((12288, 1024)), groups, out_dtype="float32",
+                          interpret=False, dense=True)
+        swapped = launch.derived(key, gh200)
+        assert swapped is not None and swapped.swapped and swapped.block_n == 160, swapped
+        report.refuse_launch(launch, key, swapped, {launch.KERNEL})
+        assert launch.derived(key, gh200) not in (None, swapped)
+        four = jax.ShapeDtypeStruct((4,), jnp.int32)
+        grouped = launch.bind(spec((12288, 2560)), spec((12288, 1024)), four, out_dtype="float32",
+                              interpret=False)
+        pin = launch.completed(grouped, dataclasses.replace(swapped, staging=None))
+        assert not launch.pinnable(grouped, pin)
 
 
 @pytest.mark.parametrize(("rows", "runs", "stated"), [(8192, 4, 64), (8192, 2, 128), (8192, 3, None),

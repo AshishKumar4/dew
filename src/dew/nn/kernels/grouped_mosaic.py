@@ -1972,16 +1972,18 @@ class MosaicTgmm(_Mosaic):
         # A dense walk whose last wave leaves a multiprocessor idle: the least walk of its smaller tiles'
         # that fill them (`_filling`).
         smaller = self._filling(ba, target, tile, lambda admits: self._split_tile(ba, target, admits))
-        # Where the derived tile's waves leave multiprocessors idle (`_idles`), its swapped tile besides.
+        # Where the derived tile's waves leave multiprocessors idle (`_idles`), its swapped tile besides, each
+        # priced as it walks: a balanced tail's merge against the swapped tile's one wave and transpose (the
+        # 4B key kernel gradient's at 8,192 to 24,576 rows priced the swapped tile below its balanced pair's).
         swapped = (self._swapped_tile(ba, target)
                    if self._swapped(ba, target) is not None and self._idles(ba, tile, target) else None)
         return min((tile, *smaller, *(() if swapped is None else (swapped,))),
                    key=lambda each: self._walk_seconds(ba, each, target))
 
     def _idles(self, ba, tile: tiling.Tiles, target) -> bool:
-        """Whether the launch at `tile`, unsplit and unbalanced, leaves a wave's share of its multiprocessors
-        idle (`pricing.SplitWalk.idles`): its only wave short, or its last."""
-        if tile.splits > 1 or self.balanced(ba, tile, target):
+        """Whether the launch at `tile`, unsplit, leaves a wave's share of its multiprocessors idle
+        (`pricing.SplitWalk.idles`): its only wave short, or its last, balanced or not."""
+        if tile.splits > 1:
             return False
         walk = self._priced(ba, tile, target)
         return walk is not None and walk.idles(tile.splits)
