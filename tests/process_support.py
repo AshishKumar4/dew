@@ -147,17 +147,21 @@ def worker_parser(modes: Mapping[str, Callable], doc: str | None) -> argparse.Ar
     parser.add_argument("--processes", type=int, default=1)
     parser.add_argument("--process-id", type=int, default=0)
     parser.add_argument("--fsdp-size", type=int, default=1)
+    _PARSERS[:] = [parser]
     return parser
 
 
-def serve_mode(modes: Mapping[str, Callable], args,
-               parse: Callable[[list[str]], argparse.Namespace] | None = None) -> None:
+_PARSERS: list[argparse.ArgumentParser] = []
+"""The command line this worker process built (`worker_parser`), every option its modes add among it: what a
+shared pool's worker reads each run it is asked by (`serve_runs`)."""
+
+
+def serve_mode(modes: Mapping[str, Callable], args) -> None:
     """In a worker: join the pool and write the mode's result as JSON to `args.out`; or, a shared pool's
-    (`SERVE`), each run asked of it in turn, read by `parse` (`serve_runs`)."""
+    (`SERVE`), each run asked of it in turn, read by the command line the worker built (`serve_runs`)."""
     prepare_worker(args)
     if args.mode == SERVE:
-        assert parse is not None, "a shared pool's worker reads each run's command line"
-        serve_runs(modes, args, parse)
+        serve_runs(modes, args, _PARSERS[0].parse_args)
         return
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(modes[args.mode](args)))
@@ -856,7 +860,7 @@ used first: each rank holds what it traced and compiled."""
 
 
 class SharedPool:
-    """`processes` workers of `WORKER` on `devices` CPU devices each, in one pool (one coordinator, where
+    """`processes` workers of `script` on `devices` CPU devices each, in one pool (one coordinator, where
     there are several), started once and kept, each serving the runs asked of it in turn (`serve_runs`):
     a test's run on a pool of its shape and environment (`shared_pool`) takes what a run the pool ran before
     traced and compiled, in memory, as one process's runs do, and starts no interpreter and joins no pool
@@ -864,14 +868,14 @@ class SharedPool:
     tests). A run that fails, or does not end in time, ends its pool, every worker's output the failure's;
     the next run starts another."""
 
-    def __init__(self, key: Hashable, processes: int, devices: int):
+    def __init__(self, key: Hashable, script: Path, processes: int, devices: int):
         self.key, self.processes = key, processes
         self.directory = Path(tempfile.mkdtemp(prefix="dew-pool-"))
         for index in range(processes):
             (self.directory / f"rank{index}").mkdir()
         coordinator = None if processes == 1 else f"127.0.0.1:{coordinator_port()}"
-        self.workers = [spawn(SERVE, self.directory / f"rank{index}", processes, index, coordinator, devices)
-                        for index in range(processes)]
+        self.workers = [spawn(SERVE, self.directory / f"rank{index}", processes, index, coordinator, devices,
+                              script=script) for index in range(processes)]
         self.asked = 0
         self.busy = False
         self.used = time.monotonic()
@@ -905,19 +909,25 @@ _SHARED: list[SharedPool] = []
 
 
 def shares(flags: Mapping[str, object]) -> bool:
-    """Whether a run under `flags` may run on a shared pool (`SharedPool`): one of `WORKER`'s, in the
-    environment its pool's workers start in (none of its own)."""
+    """Whether a run under `flags` may run on a shared pool (`SharedPool`): a worker script's (`WORKER`'s
+    where it names none), in the environment its pool's workers start in (none of its own)."""
     script = flags.get("script", WORKER)
-    return isinstance(script, str | Path) and Path(script) == WORKER and flags.get("environment") is None
+    return (isinstance(script, str | Path) and Path(script).name not in OWN_PROCESS
+            and flags.get("environment") is None)
 
 
-def shared_pool(processes: int, devices: int) -> SharedPool:
+OWN_PROCESS = frozenset({"tuning_worker.py"})
+"""The worker scripts a shared pool serves none of: each sets process-wide state its run reads (a tuning
+run its own compilation cache directory, which JAX takes once a process)."""
+
+
+def shared_pool(script: Path, processes: int, devices: int) -> SharedPool:
     """An idle shared pool of `processes` workers on `devices` devices each, started in this environment
     (`served_environment`), a new one where none is, those past `SHARED_AT_MOST` that run nothing ended."""
-    key = (processes, devices, frozenset(served_environment(worker_env(devices)).items()))
+    key = (script, processes, devices, frozenset(served_environment(worker_env(devices)).items()))
     pool = next((each for each in _SHARED if each.key == key and not each.busy), None)
     if pool is None:
-        pool = SharedPool(key, processes, devices)
+        pool = SharedPool(key, script, processes, devices)
         _SHARED.append(pool)
         idle = sorted((each for each in _SHARED if not each.busy and each is not pool),
                       key=lambda each: each.used)
@@ -938,7 +948,8 @@ def shared_runs(runs: Sequence[tuple[str | Path, Sequence[Path], int, Mapping[st
     try:
         for mode, outs, processes, flags in runs:
             devices = flags.get("devices")
-            pool = shared_pool(processes, MESH_DEVICES // processes if devices is None else int(str(devices)))
+            pool = shared_pool(Path(str(flags.get("script", WORKER))), processes,
+                               MESH_DEVICES // processes if devices is None else int(str(devices)))
             for out in outs:
                 out.parent.mkdir(parents=True, exist_ok=True)
             given = {name: value for name, value in flags.items() if name not in ("devices", "script")}
