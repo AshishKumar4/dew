@@ -20,6 +20,7 @@ part a sum, which a step split into microbatches pools as the whole.
 from __future__ import annotations
 
 import dataclasses
+import functools
 import math
 from collections.abc import Callable, Mapping
 from typing import NamedTuple, Protocol, runtime_checkable
@@ -278,10 +279,9 @@ def refinement_sums(query: Query | None, ends: Mapping[str, Ends], step: Step, *
         else:
             raise ValueError(f"a refinement term reads each site's query, and the forward asked none at "
                              f"{site or 'the model'}: ask it at the documents' times (`query_at`)")
-        held = owned.reshape(rows, -1) >= 0
-        wide = at_least_fp32(last.dtype)
+        held, wide = owned.reshape(rows, -1) >= 0, at_least_fp32(last.dtype)
 
-        def over_real(values: jax.Array) -> jax.Array:
+        def over_real(values: jax.Array, held: jax.Array = held) -> jax.Array:
             return jnp.sum(jnp.where(held, values, 0))
 
         errors, travels = document_sums(estimate.reshape(flat), first, last, owned.reshape(rows, -1), count)
@@ -292,10 +292,13 @@ def refinement_sums(query: Query | None, ends: Mapping[str, Ends], step: Step, *
             last.astype(wide) - walk.before.reshape(flat).astype(wide)), axis=(0, -1)))
         sums.append(Sums(errors, travels, moved, stream, stepped))
     assert sums, "a refinement term reads at least one site's walk"
-    steps = [each.stepped for each in sums]
-    fields = ("errors", "travels", "moved", "stream")
-    return Sums(*(sum(getattr(each, field) for each in sums) for field in fields),
-                None if any(stepped is None for stepped in steps) else sum(steps))
+    steps = [each.stepped for each in sums if each.stepped is not None]
+
+    def summed(field: str) -> jax.Array:
+        return functools.reduce(jnp.add, (getattr(each, field) for each in sums))
+
+    return Sums(summed("errors"), summed("travels"), summed("moved"), summed("stream"),
+                functools.reduce(jnp.add, steps) if len(steps) == len(sums) else None)
 
 
 def refinement_metrics(sums: Sums, terms: jax.Array, masses: jax.Array, drawn: jax.Array) -> dict[str, Ratio]:
@@ -353,5 +356,8 @@ def document_sums(estimate: jax.Array, first: jax.Array, last: jax.Array, docume
     travel = jax.lax.stop_gradient(jnp.sum(jnp.square(teacher - first.astype(wide)), axis=(0, -1)))
     # A token of no document is summed into a bucket past the documents', which no sum reads.
     ids = jnp.where(documents >= 0, documents, count).reshape(-1)
-    return tuple(jax.ops.segment_sum(values.reshape(-1), ids, num_segments=count + 1)[:count]
-                 for values in (error, travel))
+
+    def per_document(values: jax.Array) -> jax.Array:
+        return jax.ops.segment_sum(values.reshape(-1), ids, num_segments=count + 1)[:count]
+
+    return per_document(error), per_document(travel)
