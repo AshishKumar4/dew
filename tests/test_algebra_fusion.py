@@ -650,7 +650,8 @@ def attended(query, key, value):
     return jnp.einsum("bhqk,bkhd->bqhd", weights, value)
 
 
-@pytest.mark.parametrize("case", ["declined products", "attention by hand"])
+@pytest.mark.parametrize("case", ["declined products", "declined products in an x64 process",
+                                  "attention by hand"])
 def test_a_declined_region_records_the_facts_its_probes_read_wherever_it_is_weighed(case):
     """A step lowered twice in one process on an H100 (`dew.jit`), each within a recording, whose regions
     the pass weighs and declines (its products XLA's where no call names the template; attention written by
@@ -658,19 +659,24 @@ def test_a_declined_region_records_the_facts_its_probes_read_wherever_it_is_weig
     (`_cache.holding`), and its recording holds the facts their probes read (a launch's legality,
     `report.refusals_of`; FlashAttention's lowering and the device a call is placed on) as the first's did,
     and so does one around it (row 7167: a declined region's held decision dropped them, so a warm
-    lowering's recording could not tell when they no longer held)."""
+    lowering's recording could not tell when they no longer held). Each fact recorded answers so where the
+    step is lowered: in an x64 process its 16-bit regions are weighed with x64 off (`fusion.weighed_widths`),
+    which no recording around them holds, or the step compiled again at every call."""
+    import contextlib
+
     import dew
 
     rng = np.random.default_rng(0)
-    function, operands = ((chained, draw()) if case == "declined products" else
+    function, operands = ((chained, draw()) if case.startswith("declined products") else
                           (attended, tuple(rng.normal(size=(1, 256, 2, 64)).astype(jnp.bfloat16)
                                            for _ in range(3))))
     step = dew.jit(function)
-    with generation.assumed("sm90"):
+    with generation.assumed("sm90"), jax.enable_x64(True) if "x64" in case else contextlib.nullcontext():
         with _facts.recording() as cold:
             step.trace(*operands)
         with _facts.recording() as outer, _facts.recording() as warm:
             step.trace(*operands)
+        assert _facts.still(outer), {key: answer for key, (_, answer) in outer.items()}
     assert cold and set(warm) >= set(cold) and set(outer) >= set(cold), (cold, warm)
 
 
