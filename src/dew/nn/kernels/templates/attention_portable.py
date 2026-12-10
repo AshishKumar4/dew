@@ -555,10 +555,23 @@ def _launch(query, key, value, dout, peak, total, initial_term, maximum, key_ind
         mass = gradient.split_mass(own, others_total, forward_total, shift)
         # The forward's D, no refinement of it, so nothing a rounding lost (`gradient.dq_finish`).
         return (dq, delta, anchor, maximum, forward_total, mass, jnp.zeros_like(mass), chosen, dk, dv)
-    # The dQ launch reads its queries for their logits alone.
-    dq, softmax, chosen, dq_grads = _dq_launch(by_power(query, prescale), key, value, dout, peak, total,
+    # The dQ launch reads its queries for their logits alone; the accurate form's at its cotangents' unit
+    # scale (`gradient.unit_exponents`, row 6639), its dO-linear outputs taken back.
+    unit = gradient.unit_exponents(dout, value, scale * prescale, accurate=accurate, keys=key.dtype,
+                                   reach=1.0 if drop is None else drop.reach,
+                                   per_head=Kind.HEAD in score_kinds)
+    queried = dout if unit is None else gradient.unit_scaled(dout, unit)
+    dq, softmax, chosen, dq_grads = _dq_launch(by_power(query, prescale), key, value, queried, peak, total,
                                                initial_term, maximum, key_index, anchor_value, shift, sums,
                                                spans, score_params, split=split, **shared)
+    if unit is not None:
+        rows = jnp.swapaxes(unit, 1, 2)
+        delta, anchor, m, denominator, mass, lost = softmax
+        back = functools.partial(gradient.unit_scaled, sign=1)
+        dq, softmax = back(dq, unit), (back(delta, rows), back(anchor, rows), m, denominator, mass,
+                                       back(lost, rows))
+        dq_grads = gradient.unit_restored_grads(dq_grads, [kind for kind in score_kinds if kind in DQ_GRADS],
+                                                rows)
     delta, anchor, m, denominator, _, _ = softmax
     dk, dv, key_grads = _dkv_launch(query, key, value, dout, m, denominator, anchor, delta, chosen, spans,
                                     score_params, **shared)
