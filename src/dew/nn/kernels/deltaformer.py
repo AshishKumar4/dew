@@ -104,15 +104,27 @@ def _corrected(q, k, v, beta, first, *, chunk: int, scale: float):
         q, k, v, beta, first = primals
 
         def back(carry, c):
-            d_corrected, grads = carry
-            _, pull = jax.vjp(lambda q, k, v, beta, corrected: _step(q, k, v, beta, first, corrected, c,
-                                                                       chunk=chunk, scale=scale),
-                              q, k, v, beta, corrected)
-            *found, d_read = pull(jax.lax.dynamic_slice_in_dim(d_corrected, c * chunk, chunk, axis=1))
-            return (d_corrected + d_read, tuple(a + b for a, b in zip(grads, found, strict=True))), None
+            # The step's own rows' queries, values and gates take their gradients in their place, disjoint
+            # from every other step's; the keys and the corrected history, which later steps read too, sum.
+            d_corrected, d_q, d_k, d_v, d_beta = carry
+            place = c * chunk
+
+            def rows(x):
+                return jax.lax.dynamic_slice_in_dim(x, place, chunk, axis=1)
+
+            _, pull = jax.vjp(lambda q_c, k, v_c, beta_c, corrected: _rows_step(
+                q_c, k, v_c, beta_c, rows(first), corrected, place, scale=scale),
+                rows(q), k, rows(v), rows(beta), corrected)
+            d_q_c, d_keys, d_v_c, d_beta_c, d_read = pull(rows(d_corrected))
+
+            def placed(x, x_c):
+                return jax.lax.dynamic_update_slice_in_dim(x, x_c, place, axis=1)
+
+            return (d_corrected + d_read, placed(d_q, d_q_c), d_k + d_keys, placed(d_v, d_v_c),
+                    placed(d_beta, d_beta_c)), None
 
         zeros = tuple(jnp.zeros_like(x) for x in (q, k, v, beta))
-        (_, grads), _ = jax.lax.scan(back, (cotangent, zeros), jnp.arange(steps), reverse=True)
+        (_, *grads), _ = jax.lax.scan(back, (cotangent, *zeros), jnp.arange(steps), reverse=True)
         whole = (*grads, None)
         return tuple(whole[index] for index in live)
 
@@ -121,18 +133,25 @@ def _corrected(q, k, v, beta, first, *, chunk: int, scale: float):
 
 
 def _step(q, k, v, beta, first, corrected, c, *, chunk: int, scale: float):
-    """Step `c`'s corrected values `[B, C, H, D]`: its earlier tokens' one attention call over the values
-    corrected before it (`corrected`, read only before the step's first token; its rows' maximum and
-    denominator beside its output, `stats`) joined with the step's own strictly causal scores into one
-    softmax by their maxima, and the step's unit lower-triangular system solved."""
+    """Step `c`'s corrected values `[B, C, H, D]` (`_rows_step` at its rows)."""
     place = c * chunk
 
     def rows(x):
         return jax.lax.dynamic_slice_in_dim(x, place, chunk, axis=1)
 
-    q_c, k_c, v_c, beta_c, first_c = (rows(x) for x in (q, k, v, beta, first))
+    return _rows_step(rows(q), k, rows(v), rows(beta), rows(first), corrected, place, scale=scale)
+
+
+def _rows_step(q_c, k, v_c, beta_c, first_c, corrected, place, *, scale: float):
+    """The corrected values `[B, C, H, D]` of a step's rows from `place` (their queries, values, gates and
+    documents' first tokens `q_c`, `v_c`, `beta_c`, `first_c`): their earlier tokens' one attention call over
+    the values corrected before them (`corrected`, read only before `place`; its rows' maximum and
+    denominator beside its output, `stats`) joined with the step's own strictly causal scores into one
+    softmax by their maxima, and the step's unit lower-triangular system solved."""
+    chunk = q_c.shape[1]
+    k_c = jax.lax.dynamic_slice_in_dim(k, place, chunk, axis=1)
     # The earlier tokens of each row's document: its first token's to the step's first.
-    earlier = template.KeySpans(first_c, jnp.full_like(first_c, place), None, None, keys=q.shape[1])
+    earlier = template.KeySpans(first_c, jnp.full_like(first_c, place), None, None, keys=k.shape[1])
     read, peak, total = attention_route.attend(q_c, k, corrected, earlier, scale=scale, stats=True)
     own = jnp.einsum('bqhd,bkhd->bhqk', q_c, k_c) * scale
     places = place + jnp.arange(chunk)
