@@ -11,7 +11,6 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 from flax import linen as nn
-from interop_support import scaled_gap
 from model_support import moved
 from recorded_inputs import normals
 from reference_error import as_given
@@ -155,11 +154,6 @@ def karras_raw(x_scaled, sigma, sigma_data):
     c_skip = sigma_data**2 / (sigma_data**2 + sigma**2)
     c_out = sigma * sigma_data / root
     return (DATA_STD**2 / (DATA_STD**2 + sigma**2) * x - c_skip * x) / c_out
-
-
-def relative_gap(actual, expected) -> float:
-    """The largest per leading index of `scaled_gap`, so a small row is held to its own magnitude."""
-    return max(scaled_gap(a, e) for a, e in zip(np.asarray(actual), np.asarray(expected), strict=True))
 
 
 SCHEDULE_JITTER = 64

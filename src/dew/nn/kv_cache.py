@@ -1267,7 +1267,11 @@ class KVStore:
 
             scaled = query * jnp.asarray(1.0 / math.sqrt(self.head_dim), query.dtype)
             return paged_attention(scaled, key, value, lengths, table, attn_logits_soft_cap=softcap,
-                                   pages_per_compute_block=_pages_per_block(table.shape[1]))
+                                   # A row's pages in blocks the kernel attends at once: the largest
+                                   # divisor up to 8, which a block must be (the gcd with 8 gave a row
+                                   # of three pages, 384 tokens at 128 a page, one-page blocks).
+                                   pages_per_compute_block=max(block for block in range(1, 9)
+                                                               if table.shape[1] % block == 0))
 
         given = () if starts is None else (starts,)
         sunk = () if sinks is None else (sinks,)
@@ -1656,14 +1660,6 @@ def template_paged(softcap: float | None):
     over `(query, key, value, table, lengths, starts, sinks)` as `gpu_paged` takes them, its derivatives at
     every order the gathered attention's (`bind`'s stated reverse), as `gpu_paged`'s."""
     return _paged(_template_forward, softcap)
-
-
-def _pages_per_block(pages: int) -> int:
-    """How many of a row's `pages` the TPU paged kernel attends in one block:
-    the largest divisor of `pages` up to 8, since the kernel needs the block
-    to divide a row's pages. The gcd with 8 gave a row of three pages, a
-    capacity of 384 at 128 a page, one-page blocks."""
-    return max(block for block in range(1, 9) if pages % block == 0)
 
 
 @dataclasses.dataclass(frozen=True)

@@ -547,6 +547,18 @@ def assert_within_roundings(ours, truth, *, roundings: int, dtype) -> None:
     assert within(error, bound), (float(np.max(error / np.maximum(bound, float(info.tiny)))), roundings)
 
 
+def assert_rows_near(actual, expected, label: str, *, scaled: float) -> None:
+    """One draw's rows held to its source's recorded walk where check 1 cannot judge the walk over seeds, its
+    entries within rounding of a clip bound whatever the draw (DDIM's thresholding past its seeded steps,
+    tools/diffusers_source_reference.py's `SEEDED_STEPS`): each row's largest float64 error, scaled by
+    max(1, its source row's magnitude), within `scaled`, so a small row is held to its own magnitude."""
+    actual, expected = np.asarray(actual, np.float64), np.asarray(expected, np.float64)
+    assert actual.shape == expected.shape, (label, actual.shape, expected.shape)
+    gap = max(float(np.abs(row - held).max() / max(1.0, float(np.abs(held).max())))
+              for row, held in zip(actual, expected, strict=True))
+    assert within(gap, scaled), (label, gap, scaled)
+
+
 class UnpairedDraw(AssertionError):
     """A check's draw or arm that depends on more than its seed or its inputs (`_of_its_seed`,
     `_of_its_inputs`): randomness of its own, or state a call left, so its arms compare draws no seed

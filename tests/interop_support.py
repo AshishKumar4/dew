@@ -429,15 +429,6 @@ def posterior_of(moments) -> tuple[jax.Array, jax.Array]:
     return mean, jnp.exp(0.5 * log_variance)
 
 
-def scaled_gap(actual, expected) -> float:
-    """Maximum float64 error, scaled by max(1, the reference's magnitude): the one-draw parity the source
-    comparisons check 1 has not yet replaced still read (row 13335: the published RAEs', SD3's flow, prompt
-    and pipeline walks, the samplers' and schedulers' Diffusers walks)."""
-    expected = np.asarray(expected, np.float64)
-    difference = np.abs(np.asarray(actual, np.float64) - expected).max()
-    return float(difference / max(1.0, float(np.abs(expected).max())))
-
-
 def assert_walk_as_recorded(path: Path, label: str, draw, call, params, layouts, *, wide,
                             collection: str = "autoencoder", prefix: str = "vae/",
                             cancelled: Sequence[str] = ()) -> None:

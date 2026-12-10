@@ -1014,14 +1014,6 @@ def validity_sites(tree: InputTree) -> list[ModelInputs]:
     return [leaf for leaf in leaves if isinstance(leaf, ModelInputs)]
 
 
-def _validity_agnostic[TreeT](tree: TreeT) -> TreeT:
-    """`tree` with every validity dropped (`with_validity`)."""
-    return jax.tree.map(
-        lambda node: (replace(node, token_fields=with_validity(node.token_fields, None))
-                      if isinstance(node, ModelInputs) else node),
-        tree, is_leaf=lambda node: isinstance(node, ModelInputs))
-
-
 def assembly_signature(tree: InputTree, controls: tuple = ()) -> np.ndarray:
     """`generation_signature` of the tree with validity left out.
 
@@ -1029,7 +1021,10 @@ def assembly_signature(tree: InputTree, controls: tuple = ()) -> np.ndarray:
     which still carries every other field, shape, dtype and control, is the
     fixed-width first thing a pool agrees on.
     """
-    return generation_signature(_validity_agnostic(tree), controls)
+    agnostic = jax.tree.map(lambda node: (replace(node, token_fields=with_validity(node.token_fields, None))
+                                          if isinstance(node, ModelInputs) else node),
+                            tree, is_leaf=lambda node: isinstance(node, ModelInputs))
+    return generation_signature(agnostic, controls)
 
 
 def filled_validity[TreeT](tree: TreeT, wanted: bool | Sequence[bool] = True) -> TreeT:

@@ -51,12 +51,13 @@ def _no_rope_layers(hf_config: Mapping[str, object], used: set[str], record: Dec
     layers = _records.integer(hf_config['num_hidden_layers'], 'num_hidden_layers')
     no_rope = hf_config.get('no_rope_layers') or None
     if no_rope is None:
-        no_rope = _default_no_rope_layers(
-            layers, _records.integer(hf_config.get('no_rope_layer_interval', 4), 'no_rope_layer_interval'))
+        # `Llama4TextConfig`'s pattern: every `interval`th layer carries no rope.
+        interval = _records.integer(hf_config.get('no_rope_layer_interval', 4), 'no_rope_layer_interval')
+        no_rope = tuple(int((index + 1) % interval != 0) for index in range(layers))
     no_rope = _records.integers(no_rope, 'no_rope_layers')
     if len(no_rope) != layers or set(no_rope) - {0, 1}:
         refuse(f"no_rope_layers {list(no_rope)!r}", f"it names a flag per layer of {layers}")
-    layer_types = _rope_layer_types(no_rope)
+    layer_types = tuple('chunked_attention' if rope else 'full_attention' for rope in no_rope)
     stated = hf_config.get('layer_types')
     if stated is not None and _records.strings(stated, 'layer_types') != layer_types:
         refuse(f"layer_types {list(_records.strings(stated, 'layer_types'))!r}",
@@ -164,16 +165,6 @@ def _mixer(model: CausalTransformer, layer_type: str) -> AttentionMixer:
     if not isinstance(mixer, AttentionMixer):
         raise ValueError(f"Llama 4's layers attend; the {layer_type} kind mixes by {type(mixer).__name__}")
     return mixer
-
-
-def _default_no_rope_layers(num_layers: int, interval: int) -> tuple[int, ...]:
-    """`Llama4TextConfig`'s pattern: every `interval`th layer carries no rope."""
-    return tuple(int((index + 1) % interval != 0) for index in range(num_layers))
-
-
-def _rope_layer_types(no_rope_layers) -> tuple[str, ...]:
-    """The config's layer pattern: rotated layers chunk, the rest attend whole."""
-    return tuple('chunked_attention' if rope else 'full_attention' for rope in no_rope_layers)
 
 
 # `Llama4TextExperts` holds `[E, hidden, 2 * expert]` with the gate in the

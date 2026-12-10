@@ -697,9 +697,7 @@ class MultiHeadLatentAttention(LinearProducts):
         """
         if not self.rotary:
             return q_rot, rot, None, None
-        freqs_cos, freqs_sin = rotary_freqs(
-            positions, self.qk_rope_head_dim, self.rope_theta, rope_scaling=self.rope_scaling,
-            dtype=at_least_fp32(q_rot.dtype), reach=reach)
+        freqs_cos, freqs_sin = self._angles(positions, q_rot.dtype, reach)
         return (_rotate(self.rope_interleave, q_rot, freqs_cos, freqs_sin),
                 _rotate(self.rope_interleave, rot[:, :, None, :], freqs_cos, freqs_sin)[:, :, 0, :],
                 freqs_cos, freqs_sin)

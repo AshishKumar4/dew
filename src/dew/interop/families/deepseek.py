@@ -46,7 +46,6 @@ from dew.interop.decoder_parts import (
     SERIALIZED_TEXT_FIELDS,
     DecoderFamily,
     DecoderFields,
-    HyperConnectionsFields,
     KindFields,
     Leaves,
     MixtureFields,
@@ -963,7 +962,11 @@ def _deepseek_v4_config(hf_config: Mapping[str, object], used: set[str],
         kinds['mtp_attention']['mixer'] = mixer
         config['mtp_layer_type'] = 'mtp_attention'
     config['num_nextn_predict_layers'] = depth
-    streams = _v4_streams(hf_config)
+    # The residual streams every V4 layer reads and writes, each layer collapsing them through a learned
+    # head of its own (DeepseekV4HyperHead, modeling_deepseek_v4.py:946-962).
+    streams = native_fields(HyperConnections)(
+        hc_mult=record_int(hf_config, 'hc_mult', 4), hc_eps=record_float(hf_config, 'hc_eps', 1e-6),
+        hc_sinkhorn_iters=record_int(hf_config, 'hc_sinkhorn_iters', 20), head='weighted')
     config.update(
         mixer=mixer,
         kinds=kinds,
@@ -1003,19 +1006,6 @@ def _v4_attention_kinds(hf_config: Mapping[str, object], used: set[str],
                           mixer={'class': 'deepseek_v4', 'fields': layer_mixer})
         kinds[kind] = record
     return kinds
-
-
-def _v4_streams(hf_config: Mapping[str, object]) -> HyperConnectionsFields:
-    """Return the residual streams every V4 layer reads and writes.
-
-    A layer collapses them through a learned head of its own
-    (DeepseekV4HyperHead, modeling_deepseek_v4.py:946-962).
-    """
-    return native_fields(HyperConnections)(
-        hc_mult=record_int(hf_config, 'hc_mult', 4),
-        hc_eps=record_float(hf_config, 'hc_eps', 1e-6),
-        hc_sinkhorn_iters=record_int(hf_config, 'hc_sinkhorn_iters', 20),
-        head='weighted')
 
 
 def _v4(stored: str, leaf: str, slots: Mapping[str, Slot] | None = None) -> Route:
