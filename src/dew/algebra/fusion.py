@@ -609,7 +609,10 @@ def _named_value(equation: jcore.JaxprEqn, shape: tuple[int, ...]) -> bool:
 
 def activation_name(equation: jcore.JaxprEqn, shape: tuple[int, ...] | None = None) -> str | None:
     """The gated activation replayed on a tile, never the marked body's kernel. For region discovery,
-    require the stated tile shape; without one use the equation's output shape."""
+    require the stated tile shape; without one use the equation's output shape. An activation has one
+    result: an equation of several (a tuple-valued call) is none."""
+    if len(equation.outvars) != 1:
+        return None
     kind = equation.params.get("kind") if equation.primitive is derivative_kinds.marked_call_p else None
     if isinstance(kind, derivative_kinds.Activation) and kind.gated and len(equation.invars) == 2:
         if shape is None:
