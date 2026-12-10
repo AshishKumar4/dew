@@ -1053,32 +1053,59 @@ def _small_integer_projection(seed: int) -> tuple:
     return matrix, np.asarray(packed_values(matrix), np.float64), rows, cotangent
 
 
+@pytest.mark.parametrize("split", ["columns", "bank columns", "bank experts"])
 @pytest.mark.mesh(devices=2)
-def test_a_column_split_nvfp4_projections_input_gradient_runs_on_an_explicit_mesh():
-    """A dense NVFP4 projection whose matrix an Explicit 'tensor' axis splits by its columns (its words' and
-    scales' leading axis), over replicated rows, jitted: its forward and its rows' gradient, the cotangent
-    split by the same columns, are the product written plainly over its values (`packed_values`), exactly over
-    small integers. The input gradient contracts the columns both its operands split, which JAX asks to be
-    told where it lands (`xla_products.xla_dot` through `sharding.contracted_alike`, row 12225; the placed
-    call's XLA product raised)."""
+def test_an_nvfp4_product_split_on_an_explicit_mesh_is_its_values_product(split):
+    """An NVFP4 projection jitted over a two-device Explicit mesh, its matrix split (`split`): a dense matrix
+    by its columns (its words' and scales' leading axis) over replicated rows, the cotangent split alike (the
+    input gradient contracts the columns both its operands split, which JAX asks to be told where it lands:
+    `xla_products.xla_dot` through `sharding.contracted_alike`, row 12225); a bank of two experts whose
+    tensor scales are one a column (`NvFp4.columned`, row 13743: a ModelOpt source's fused gate and up)
+    split by its columns (`NvFp4.leaf_axes`), each row reading its group's column scales where the product
+    and its pullback expand them (`factored`'s `groups`); and that bank split by its experts, one row an
+    expert (`axes.at_rows`: the repeat along a split axis raised). Its forward and its rows' gradient are the
+    product written plainly over the values in float64, exactly over small integers, the gradient rounded
+    once to the rows' dtype (a bank's bfloat16)."""
     from jax.sharding import AxisType, PartitionSpec
 
-    matrix, values, rows, cotangent = _small_integer_projection(14031)
-    mesh = jax.make_mesh((2,), ("tensor",), axis_types=(AxisType.Explicit,))
+    from dew.quantization import packed_values
+
+    rng = np.random.default_rng(14033)
+    whole, columns = PartitionSpec(), PartitionSpec(None, "tensor")
+    if split == "columns":
+        matrix = formats.NvFp4.of(jnp.asarray(rng.integers(-2, 3, (512, 128)), jnp.float32),
+                                  jnp.ones((32, 128), jnp.float8_e4m3fn), jnp.float32(2.0 ** -8))
+        counts, dtype, axis = None, jnp.float32, "tensor"
+        specs, cotangent_spec = (PartitionSpec("tensor", None),) * 2 + (whole,), columns
+    else:
+        depth, counts = (512, (40, 24)) if split == "bank columns" else (256, (1, 1))
+        matrix = formats.NvFp4.of(jnp.asarray(rng.integers(-2, 3, (2, depth, 128)), jnp.float32),
+                                  jnp.ones((2, depth // 16, 128), jnp.float8_e4m3fn),
+                                  jnp.asarray(np.exp2(rng.integers(-10, -6, (2, 128))), jnp.float32))
+        dtype, axis = jnp.bfloat16, "tensor" if split == "bank columns" else "expert"
+        specs = (columns if axis == "tensor" else PartitionSpec("expert"),) * 3
+        cotangent_spec = columns if axis == "tensor" else whole
+    values = np.asarray(packed_values(matrix), np.float64)
+    count = 8 if counts is None else sum(counts)
+    rows = rng.integers(-3, 4, (count, values.shape[-2])).astype(np.float32)
+    cotangent = rng.integers(-3, 4, (count, 128)).astype(np.float32)
+    sizes = None if counts is None else jnp.asarray(counts, jnp.int32)
 
     @jax.jit
-    def pulled(x, matrix, cotangent):
-        out, pull = jax.vjp(lambda x: gemm.nvfp4_product(x, matrix, out_dtype=jnp.float32), x)
-        return jax.reshard(out, PartitionSpec()), pull(cotangent)[0]
+    def pulled(x, matrix, sizes, cotangent):
+        out, pull = jax.vjp(lambda x: gemm.nvfp4_product(x, matrix, sizes, out_dtype=jnp.float32), x)
+        return jax.reshard(out, whole), pull(cotangent)[0]
 
-    with jax.set_mesh(mesh):
-        split = PartitionSpec("tensor", None)
-        placed = formats.NvFp4(jax.device_put(matrix.words, split), jax.device_put(matrix.scales, split),
-                               jax.device_put(matrix.scale, PartitionSpec()))
-        out, grad = pulled(jax.device_put(rows, PartitionSpec()), placed,
-                           jax.device_put(cotangent, PartitionSpec(None, "tensor")))
-    np.testing.assert_array_equal(np.asarray(out, np.float64), rows.astype(np.float64) @ values)
-    np.testing.assert_array_equal(np.asarray(grad, np.float64), cotangent.astype(np.float64) @ values.T)
+    with jax.set_mesh(jax.make_mesh((2,), (axis,), axis_types=(AxisType.Explicit,))):
+        placed = formats.NvFp4(*(jax.device_put(field, spec) for field, spec in
+                                 zip((matrix.words, matrix.scales, matrix.scale), specs, strict=True)))
+        out, grad = pulled(jax.device_put(jnp.asarray(rows, dtype), whole), placed,
+                           None if sizes is None else jax.device_put(sizes, whole),
+                           jax.device_put(cotangent, cotangent_spec))
+    transposed = np.swapaxes(values, -1, -2)
+    np.testing.assert_array_equal(np.asarray(out, np.float64), grouped_truth(rows, values, counts))
+    rounded = jnp.asarray(grouped_truth(cotangent, transposed, counts), jnp.float32).astype(dtype)
+    np.testing.assert_array_equal(np.asarray(grad, np.float32), np.asarray(rounded, np.float32))
 
 
 @pytest.mark.mesh(devices=3)
@@ -1114,90 +1141,6 @@ def test_a_factored_product_split_three_ways_by_its_depth_runs_on_an_explicit_me
         out, grad = pulled(split_rows, deep, jax.device_put(cotangent, PartitionSpec()))
     np.testing.assert_array_equal(np.asarray(out, np.float64), rows.astype(np.float64) @ matrix)
     np.testing.assert_array_equal(np.asarray(grad, np.float64), cotangent.astype(np.float64) @ matrix.T)
-
-
-@pytest.mark.mesh(devices=2)
-def test_a_column_split_nvfp4_banks_column_scales_run_on_an_explicit_mesh():
-    """A bank of two NVFP4 experts whose tensor scales are one a column (`NvFp4.columned`, row 13743: a
-    ModelOpt source's fused gate and up), an Explicit 'tensor' axis splitting every field by its columns
-    (the bank's own layout, `NvFp4.leaf_axes`), over replicated sorted bfloat16 rows and group sizes,
-    jitted: its forward, exactly, and its rows' gradient, the cotangent split by the same columns, rounded
-    once to the rows' bfloat16, are the product written plainly over each expert's values
-    (`packed_values`) in float64, over small integers; each row reads its group's column scales where the
-    product and its pullback expand them (`factored`'s `groups`)."""
-    from jax.sharding import AxisType, PartitionSpec
-
-    from dew.quantization import packed_values
-
-    rng = np.random.default_rng(14033)
-    codes = jnp.asarray(rng.integers(-2, 3, (2, 512, 128)), jnp.float32)
-    scale = jnp.asarray(np.exp2(rng.integers(-10, -6, (2, 128))), jnp.float32)
-    bank = formats.NvFp4.of(codes, jnp.ones((2, 32, 128), jnp.float8_e4m3fn), scale)
-    values = np.asarray(packed_values(bank), np.float64)
-    counts = (40, 24)
-    sizes = jnp.asarray(counts, jnp.int32)
-    rows = rng.integers(-3, 4, (64, 512)).astype(np.float32)
-    cotangent = rng.integers(-3, 4, (64, 128)).astype(np.float32)
-    mesh = jax.make_mesh((2,), ("tensor",), axis_types=(AxisType.Explicit,))
-    narrow = jnp.asarray(rows, jnp.bfloat16)
-
-    @jax.jit
-    def pulled(x, bank, sizes, cotangent):
-        out, pull = jax.vjp(lambda x: gemm.nvfp4_product(x, bank, sizes, out_dtype=jnp.float32), x)
-        return jax.reshard(out, PartitionSpec()), pull(cotangent)[0]
-
-    with jax.set_mesh(mesh):
-        split = PartitionSpec(None, "tensor")
-        placed = formats.NvFp4(*(jax.device_put(field, split)
-                                 for field in (bank.words, bank.scales, bank.scale)))
-        whole = PartitionSpec()
-        out, grad = pulled(jax.device_put(narrow, whole), placed, jax.device_put(sizes, whole),
-                           jax.device_put(cotangent, split))
-    gradient = grouped_truth(cotangent, np.swapaxes(values, -1, -2), counts)
-    np.testing.assert_array_equal(np.asarray(out, np.float64), grouped_truth(rows, values, counts))
-    rounded = jnp.asarray(gradient, jnp.float32).astype(jnp.bfloat16)
-    np.testing.assert_array_equal(np.asarray(grad, np.float32), np.asarray(rounded, np.float32))
-
-
-@pytest.mark.mesh(devices=2)
-def test_an_expert_split_nvfp4_banks_column_scales_run_on_an_explicit_mesh():
-    """A bank of two NVFP4 experts whose tensor scales are one a column (`NvFp4.columned`), an Explicit
-    'expert' axis splitting every field by its experts (`P('expert', ...)`), over replicated rows one an
-    expert, jitted: its forward and its rows' gradient are the product written plainly over each expert's
-    values (`packed_values`) in float64, exactly over small integers, the rows' gradient rounded once to
-    their bfloat16; each row reads its expert's column scales where an Explicit axis splits the experts
-    (`axes.at_rows`: the repeat along a split axis raised)."""
-    from jax.sharding import AxisType, PartitionSpec
-
-    from dew.quantization import packed_values
-
-    rng = np.random.default_rng(14091)
-    codes = jnp.asarray(rng.integers(-2, 3, (2, 256, 128)), jnp.float32)
-    scale = jnp.asarray(np.exp2(rng.integers(-10, -6, (2, 128))), jnp.float32)
-    bank = formats.NvFp4.of(codes, jnp.ones((2, 16, 128), jnp.float8_e4m3fn), scale)
-    values = np.asarray(packed_values(bank), np.float64)
-    rows = rng.integers(-3, 4, (2, 256)).astype(np.float32)
-    cotangent = rng.integers(-3, 4, (2, 128)).astype(np.float32)
-    mesh = jax.make_mesh((2,), ("expert",), axis_types=(AxisType.Explicit,))
-
-    @jax.jit
-    def pulled(x, bank, cotangent):
-        out, pull = jax.vjp(lambda x: gemm.nvfp4_product(x, bank, jnp.asarray([1, 1], jnp.int32),
-                                                         out_dtype=jnp.float32), x)
-        return jax.reshard(out, PartitionSpec()), pull(cotangent)[0]
-
-    with jax.set_mesh(mesh):
-        experts = PartitionSpec("expert")
-        placed = formats.NvFp4(*(jax.device_put(field, experts)
-                                 for field in (bank.words, bank.scales, bank.scale)))
-        whole = PartitionSpec()
-        out, grad = pulled(jax.device_put(jnp.asarray(rows, jnp.bfloat16), whole), placed,
-                           jax.device_put(cotangent, whole))
-    product = np.stack([rows[expert].astype(np.float64) @ values[expert] for expert in range(2)])
-    gradient = np.stack([cotangent[expert].astype(np.float64) @ values[expert].T for expert in range(2)])
-    np.testing.assert_array_equal(np.asarray(out, np.float64), product)
-    rounded = jnp.asarray(gradient, jnp.float32).astype(jnp.bfloat16)
-    np.testing.assert_array_equal(np.asarray(grad, np.float32), np.asarray(rounded, np.float32))
 
 
 def _read_at_rows(side, sizes, cotangent) -> tuple:
