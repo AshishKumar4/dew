@@ -291,7 +291,7 @@ def _served_float32():
             None)
 
 
-def _served_promoted(boxed: bool):
+def _served_promoted(*, boxed: bool):
     rng = np.random.default_rng(5389)
     kernel = (rng.integers(-64, 64, (128, 64)) / 16.0).astype(jnp.bfloat16)
     x = jnp.asarray(rng.integers(-4, 4, (4, 128)), jnp.bfloat16)
@@ -317,8 +317,8 @@ def _served_algorithm(stated, run):
 
 SERVED = {
     "float32 over a bfloat16 kernel": _served_float32,
-    "its own promotion": functools.partial(_served_promoted, False),
-    "boxed with its logical axes": functools.partial(_served_promoted, True),
+    "its own promotion": functools.partial(_served_promoted, boxed=False),
+    "boxed with its logical axes": functools.partial(_served_promoted, boxed=True),
     "a narrow bias": _served_narrow_bias,
     "a narrowing algorithm": functools.partial(_served_algorithm, jax.lax.DotAlgorithmPreset.F16_F16_F32,
                                                None),
