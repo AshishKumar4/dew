@@ -895,7 +895,7 @@ def apg_projection(direction, output):
     return _projected_components(direction, output)
 
 def apg_clip(vector):
-    return _clipped(vector, 1.0)
+    return _clipped(vector, 2.5)
 
 def min_snr_weight(t):
     return process.weight(t)
