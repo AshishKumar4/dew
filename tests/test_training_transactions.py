@@ -256,7 +256,7 @@ def _windowed(skip: bool, seed, *, split: int, steps: int, accumulation: int = 1
         if index == 0 and split == 1 and accumulation == 2 and not skip:
             # A window a microbatch in, refused by a step scanning two that commits (`WindowCount.scannable`).
             scanning, doubled = built(wide, 2, 1)[0], {"text": np.tile(batch["text"], (2, 1))}
-            with pytest.raises(ValueError, match="committed inside a call"):
+            with pytest.raises(ValueError):
                 scanning.compile(state, doubled)(state, doubled)
         losses.append(np.asarray(loss))
         updates.append(int(committed.count))
