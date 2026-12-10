@@ -704,11 +704,12 @@ def analyzed(index: Index, region: Region):
     observes their unbuilt direct call without running the fuser) over its inputs' types, each laid as its
     replay reads it (`_Laid`), its routes and both prices (`fused_gemm.Analysis`); a region of a program
     staged under x64 (the CPU arithmetic's float64 sums) analyzed under it, its 64-bit values as it states
-    them."""
+    them, and under the mesh its values are typed on (`forms.meshed`: an Auto mesh's values in a pass run
+    inside an Explicit region, a gathered loop's)."""
     from dew.nn.kernels import fused_gemm
 
     replay = _replayed(index.jaxpr, region, fused_gemm)
-    with weighed_widths(region):
+    with weighed_widths(region), forms.meshed((*region.inputs, *region.outputs)):
         return fused_gemm.analysis(replay, *_shapes(region.inputs, region.laid))
 
 
@@ -1259,7 +1260,8 @@ def _traced(region: Written, *, _base: tuple[Hashable, Hashable] | None = None) 
     them (`generation.reported`, `tuning.noted`), so a report around the program that writes it holds them
     as one around its trace did (row 6708)."""
     def traced_once() -> _Trace:
-        traced, record = recorded(lambda: jax.make_jaxpr(nested(region.call))(*_shapes(region.inputs)))
+        with forms.meshed(region.inputs):
+            traced, record = recorded(lambda: jax.make_jaxpr(nested(region.call))(*_shapes(region.inputs)))
         (equation,) = traced.jaxpr.eqns
         return _Trace(equation, tuple(traced.jaxpr.invars), record)
 
