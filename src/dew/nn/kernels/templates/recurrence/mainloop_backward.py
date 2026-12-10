@@ -142,61 +142,14 @@ class Kept(NamedTuple):
 
 
 def gradients(q, k, v, g, beta, h0, do, dfinal, **options):
-    """The fast backward's gradients (`kept_backward`'s first). Where its scores' gradient compensates its
-    value products (`_compensates`), each batch row whose stored scores' gradient escaped fp32's range (not
-    finite, or a bf16 part's largest: a score past the range its parts clip, `product.formed`) or any of whose
-    gradients is not finite at the `narrowest` operand dtype the rule's cotangents return to
-    (`template.mosaic_rule`) takes the backward with the one accumulator's value sum
-    (`Call.compensated_values`) instead, run behind a branch an ordinary call does not take; a gradient
-    without a batch row (a decay or skip a head's, summed over rows) takes it where any row does and its own
-    is valid. A more accurate score near a dtype's largest can read past its overflow midpoint where the one
-    accumulator's, as float64's rounded, stays below (row 15301)."""
-    narrowest = options.pop("narrowest", None)
-    out, kept_ = kept_backward(q, k, v, g, beta, h0, do, dfinal, **options)
-    # A decay a key dimension's backward (`key_backward.KeyKept`) takes no compensated value products.
-    if not isinstance(kept_, Kept):
-        return out
-    run = kept_.run
-    if not _compensates(run.call):
-        return out
-    batch, returned = q.shape[0], jnp.dtype(narrowest or jnp.float32)
-
-    def valid(x):
-        return jnp.isfinite(x.astype(returned)) if jnp.dtype(x.dtype).itemsize >= returned.itemsize \
-            else jnp.isfinite(x)
-
-    def rowed(x) -> bool:
-        return jnp.issubdtype(x.dtype, jnp.floating) and x.ndim >= 3 and x.shape[0] == batch
-
-    rows = jnp.zeros((batch,), bool)
-    for x in jax.tree.leaves(out):
-        if rowed(x):
-            rows = rows | jnp.any(~valid(x), axis=tuple(range(1, x.ndim)))
-    if kept_.ds is not None:
-        stored = kept_.ds.astype(jnp.float32).reshape(-1, run.call.rows, kept_.ds.shape[-1])
-        escaped = jnp.any(~(jnp.abs(stored) < float(jnp.finfo(jnp.bfloat16).max)), axis=(0, 2))
-        rows = rows | jnp.any(run.unlaid(escaped), axis=1)
-    taken = jnp.any(rows)
-
-    def again():
-        return kept_backward(q, k, v, g, beta, h0, do, dfinal, compensated_values=False, **options)[0]
-
-    retried = jax.lax.cond(taken, again, lambda: out)
-
-    def merged(x, again):
-        if not jnp.issubdtype(x.dtype, jnp.floating):
-            return x
-        if rowed(x):
-            return jnp.where(rows.reshape(-1, *(1,) * (x.ndim - 1)), again, x)
-        return jnp.where(taken & valid(again), again, x)
-
-    return jax.tree.map(merged, out, retried)
+    """The fast backward's gradients (`kept_backward`'s first)."""
+    return kept_backward(q, k, v, g, beta, h0, do, dfinal, **options)[0]
 
 
 def _compensates(call) -> bool:
     """Whether the scores' gradient compensates its value products across the value blocks: operands in
-    fp32's parts (`_compensated_values`), as the call asks (`Call.compensated_values`)."""
-    return call.compensated_values and max(call.given.parts, call.held.parts) > 2
+    fp32's parts (`_compensated_values`)."""
+    return max(call.given.parts, call.held.parts) > 2
 
 
 def kept_backward(q, k, v, g, beta, h0, do, dfinal, *, tiles: Tiles, starts=None, firsts=None,
@@ -206,8 +159,8 @@ def kept_backward(q, k, v, g, beta, h0, do, dfinal, *, tiles: Tiles, starts=None
                   rounded: bool = False, apart: int = 0, values_gated: bool = False,
                   unit_pairs: bool = False, decay_bound: float | None = None, ranged: bool = False,
                   skip=None, forked: ForkedTable | None = None,
-                  reads=None, decayed: bool = True, unit_write: bool = False,
-                  compensated_values: bool = True) -> tuple[tuple, "Kept | key_backward.KeyKept"]:
+                  reads=None, decayed: bool = True, unit_write: bool = False
+                  ) -> tuple[tuple, "Kept | key_backward.KeyKept"]:
     """The fast backward of the gated delta rule, a decay a head (`forward`'s, `g` `[B, T, HV]`), in a 16-bit
     call, or of a call without it whose form it takes (`fast_backward_form`): `(dq, dk, dv, dg, dbeta, dh0,
     dskip, dentries, dreads)` for `do`, `dfinal`, fla's DAG through the algebra's backward tile functions
@@ -232,8 +185,7 @@ def kept_backward(q, k, v, g, beta, h0, do, dfinal, *, tiles: Tiles, starts=None
                    firsts=firsts, rounded=rounded, apart=apart, values_gated=values_gated,
                    unit_pairs=unit_pairs, decay_bound=decay_bound, ranged=ranged, forked=forked,
                    skipped=skip is not None, reads=reads, unit_write=unit_write)
-    run = dataclasses.replace(run, call=dataclasses.replace(run.call, decayed=decayed, unit_write=unit_write,
-                                                            compensated_values=compensated_values))
+    run = dataclasses.replace(run, call=dataclasses.replace(run.call, decayed=decayed, unit_write=unit_write))
     call = run.call
     rows, heads, width, columns = call.rows, call.heads, call.width, call.value_width
     laid_do = call.given.split(run.laid(zero_padded(do.astype(run.dtype), 3, columns)).reshape(rows, -1))

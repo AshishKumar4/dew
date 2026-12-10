@@ -35,8 +35,7 @@ import numpy as np
 from jax.ad_checkpoint import checkpoint_name
 from jax.custom_derivatives import SymbolicZero
 
-from dew.algebra import scan
-from dew.nn import float_bits
+from dew.algebra import ratios, scan
 from dew.nn.derivative_kinds import Protected
 from dew.nn.derivatives import contracted, declared_tangent
 from dew.nn.kernels import generation, recurrence, selection
@@ -272,45 +271,13 @@ def _transposed_spec(spec: str, side: int) -> str:
     return f"{out},{y}->{x}" if side == 0 else f"{x},{out}->{y}"
 
 
-def _signs(x):
-    """`x`'s stored signs, `(positive, negative, NaN)` masks: a value's sign field (`float_bits.raw_fields`)
-    and its stored nonzero word (`float_bits.stored_zero`: a subnormal a flushing comparison reads as zero is
-    no zero)."""
-    _, sign, _, _ = float_bits.raw_fields(x)
-    nan = jnp.isnan(x)
-    stored = ~float_bits.stored_zero(x) & ~nan
-    return stored & (sign == 0), stored & (sign != 0), nan
-
-
 def _product_value(spec: str, guarded: bool, placement, a, b):
     """`spec`'s product of `a` and `b` summed in fp32, placed by `placement` where an Explicit mesh splits
     an axis it contracts (a transpose's, its operand's placement: `out_sharding`, as JAX's own dot transposes
     it): plain, or where `guarded`, each term a zero factor annihilates whatever the other (a derivative's: a
-    cotangent's or a direction's zero against an infinite or NaN operand none): the product of the finite
-    parts, and where an operand holds a non-finite entry (formed apart, where any does: an unmapped call's
-    predicate; under `vmap` the predicate is batched and both branches are staged beside a select), each
-    sum's surviving infinite terms' signs counted from the stored bits, `+inf` where a positive one is,
-    `-inf` where a negative one is, NaN where both or where a NaN meets a nonzero factor."""
+    cotangent's or a direction's zero against an infinite or NaN operand none, `ratios.guarded_product`)."""
     plain = functools.partial(jnp.einsum, spec, preferred_element_type=jnp.float32, out_sharding=placement)
-    if not guarded:
-        return plain(a, b)
-    finite = plain(*(jnp.where(jnp.isfinite(x), x, jnp.zeros((), x.dtype)) for x in (a, b)))
-
-    def nonfinite():
-        def counted(*pairs):
-            return functools.reduce(jnp.add, [plain(x.astype(a.dtype), y.astype(b.dtype)) for x, y in pairs])
-
-        (a_pos, a_neg, a_nan), (b_pos, b_neg, b_nan) = _signs(a), _signs(b)
-        a_up, a_down = a_pos & jnp.isinf(a), a_neg & jnp.isinf(a)
-        b_up, b_down = b_pos & jnp.isinf(b), b_neg & jnp.isinf(b)
-        rising = counted((a_up, b_pos), (a_down, b_neg), (a_pos & ~a_up, b_up), (a_neg & ~a_down, b_down))
-        falling = counted((a_up, b_neg), (a_down, b_pos), (a_pos & ~a_up, b_down), (a_neg & ~a_down, b_up))
-        poisoned = counted((a_nan, b_pos | b_neg | b_nan), (a_pos | a_neg, b_nan))
-        signed = jnp.where(rising > 0, np.inf, 0.0) + jnp.where(falling > 0, -np.inf, 0.0)
-        return jnp.where(poisoned > 0, np.nan, signed).astype(finite.dtype)
-
-    unbounded = jnp.any(~jnp.isfinite(a)) | jnp.any(~jnp.isfinite(b))
-    return finite + jax.lax.cond(unbounded, nonfinite, lambda: jnp.zeros_like(finite))
+    return ratios.guarded_product(plain, a, b) if guarded else plain(a, b)
 
 
 def _product_tangent(spec: str, guarded: bool, placement, primals, tangents):

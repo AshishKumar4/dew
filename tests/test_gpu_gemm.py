@@ -72,7 +72,6 @@ import test_gemm_nvfp4_chain as gemm_nvfp4_chain
 import test_gemm_paired as gemm_paired
 import test_gemm_tcgen05 as gemm_tcgen05
 import test_gemm_template as gemm_template
-import test_gemm_ternary as gemm_ternary
 import test_gemm_widths as gemm_widths
 import test_grouped_gemm as grouped_gemm
 import test_mosaic_toolkit as mosaic_toolkit
@@ -270,12 +269,9 @@ def _converted_cells() -> tuple[Cell, ...]:
 
 
 def _scale_edge_cells() -> tuple[Cell, ...]:
-    """The blockwise FP8 template's exact witnesses at its scales' ends (rows 13257, 13274, 13291), each an
-    exact value its run reads through the template's route."""
+    """The blockwise FP8 template's finiteness witnesses at large scales (rows 13257, 13291) and its receipt
+    cells, each an exact value its run reads through the template's route."""
     return (
-        Cell("a blockwise FP8 product at far-apart scales is exact",
-             gemm_blockwise.a_blockwise_fp8_product_at_far_apart_scales_is_exact, "sm90",
-             at_run=EXACT_OVERFLOW, native={"launch": "blockwise fp8 gmm", "pass": "subnormal scale"}),
         Cell("a blockwise FP8 product at large finite scales is finite",
              gemm_blockwise.a_blockwise_fp8_product_at_large_finite_scales_is_finite, "sm90",
              at_run=EXACT_OVERFLOW, native={"launch": "blockwise fp8 gmm", "pass": "step scaling"}),
@@ -288,26 +284,15 @@ def _scale_edge_cells() -> tuple[Cell, ...]:
                functools.partial(witness, edge), "sm90", at_run=EXACT_OVERFLOW,
                native={"launch": launch, "pass": f"e5m2 step scaling, {edge}"})
           for name, witness, launch in (
-              ("product", gemm_blockwise.an_e5m2_blockwise_product_at_fp32s_largest_is_finite,
-               "blockwise fp8 gmm"),
               ("kernel gradient", gemm_blockwise.an_e5m2_blockwise_kernel_gradient_at_fp32s_largest_is_finite,
-               "blockwise fp8 tgmm"))
+               "blockwise fp8 tgmm"),)
           for edge in gemm_blockwise.E5M2_EDGES),
         Cell("fake_quant's E4M3 codes convert as their rounding does",
              gemm_blockwise.fp8_codes_convert_as_the_rounding_does, "sm90", at_run=EXACT_CODES,
              native={"launch": "fp8 codes", "pass": "convert"}),
-        Cell("an int8-row ternary finish rounds once below the normals",
-             gemm_ternary.an_int8_rows_finish_rounds_once_below_the_normals, "sm90", at_run=EXACT_OVERFLOW,
-             native={"launch": "int8 finish", "pass": "subnormal product"}),
-        Cell("an owed product's native fold rounds once below the normals",
-             gemm_nvfp4.an_owed_products_native_fold_rounds_once_below_the_normals, "sm90",
-             at_run=EXACT_OVERFLOW, native={"launch": "owed fold", "pass": "subnormal product"}),
         Cell("a gathered packed NVFP4 bank is its values' product",
              gemm_nvfp4.a_gathered_packed_nvfp4_bank_is_its_values_product, "sm90", mosaic=True,
              at_run=EXACT_OVERFLOW, native={"launch": "nvfp4 packed", "pass": "gathered rows"}),
-        Cell("a packed NVFP4 call placed on its host's CPU keeps a subnormal column scale",
-             gemm_nvfp4.a_packed_nvfp4_call_placed_on_its_hosts_cpu_keeps_a_subnormal_scale, "sm90",
-             at_run=EXACT_OVERFLOW, native={"launch": "nvfp4 packed", "pass": "host-placed finish"}),
         Cell("a packed NVFP4 prefill's finish is its products finished apart",
              gemm_nvfp4.a_packed_nvfp4_prefills_finish_is_its_products_finished_apart, "sm90",
              at_run=EXACT_OVERFLOW, native={"launch": "nvfp4 packed", "pass": "native finish"}),

@@ -689,7 +689,8 @@ def test_fast_fused_backward_prescales_ordinary_queries_before_launch():
     bf16 multiplies inside the traced Mosaic GPU kernel body while keeping tiny custom scales on the
     in-kernel path, deriving the Hopper dedicated TMA producer (`wgmma`) on shared-keys d256, staying on par
     with the float64 reference across separate- and shared-key fused launches (including runtime-masked
-    documents), and preserving extreme subnormal-borderline query dK under `accurate=True`."""
+    documents), and preserving extreme subnormal-borderline query dK and a query's cotangents' bits below
+    bf16's least subnormal under `accurate=True`."""
     from reference_error import equations
 
     spans = template.spans(4096, 4096, 1, causal=True)
@@ -761,6 +762,21 @@ def test_fast_fused_backward_prescales_ordinary_queries_before_launch():
             accurate=True, interpret=True)
     expected_dk = jnp.where(jnp.arange(64) % 2 == 0, 2.0 ** -124, -(2.0 ** -124)).astype(jnp.float32)
     assert jnp.allclose(edge_grads.key[0, :, 0, 0].astype(jnp.float32), expected_dk, rtol=0.0, atol=0.0)
+    # Row 6639's case: a query over four keys alike, its score cotangents (2^-112 + 2^-135, 2^-112, -2^-111 -
+    # 2^-135, 0), whose three bf16 parts at their own scale cut at bf16's least subnormal, over keys (2^30,
+    # -2^30, 0, 0): dQ's first entry 2^-105 as float32's, 0 where the parts cut. Every operand a normal bf16
+    # (the CPU interpreter flushes a subnormal one): the cotangents' tails are sums of dO's products.
+    q, one = jnp.zeros((1, 1, 1, 64), jnp.bfloat16), template.spans(1, 4, 1)
+    k = jnp.zeros((1, 4, 1, 64), jnp.bfloat16).at[0, :2, 0, 0].set(jnp.asarray([2.0**30, -2.0**30]))
+    v = jnp.zeros_like(k).at[0, :3, 0, :2].set(
+        jnp.asarray([[2.0**-110, 2.0**-110], [2.0**-110, 0], [-2.0**-109, -2.0**-110]]))
+    dout = jnp.zeros_like(q).at[0, 0, 0, :2].set(jnp.asarray([1, 2.0**-23]))
+    with generation.assumed(sm90, interpreted=True):
+        kept = attention_mosaic.forward(q, k, v, one, None, scale=1.0, natural=True,
+                                        residuals=template.Kept.SPLIT, interpret=True)[1:]
+        tails = attention_mosaic.backward(q, k, v, one, None, dout, residuals=kept, scale=1.0, natural=True,
+                                          accurate=True, interpret=True)
+    assert float(tails.query[0, 0, 0, 0]) == 2.0**-105
 
 
 @INTERPRETS
@@ -1415,7 +1431,34 @@ def test_an_fp16_backward_over_packed_documents_under_its_hooks_is_on_par_interp
 def test_a_forward_kernel_built_for_its_facts_holds_no_calls_arrays_interpreted():
     """The forward's kernel, lowered once for every call of its static facts (`tuning.lowered_once`, rows
     2440, 2808), holds none of a call's arrays, its operands' nor its hooks' (an initial state's sums, which
-    its static hooks describe by shape and dtype): each is released once the call is."""
+    its static hooks describe by shape and dtype): each is released once the call is. A score hook the
+    algebra pass prepares (`tuning.prepared`: Gemma 2's softcap) is held as its source, so two layers'
+    forward and backward lower each kernel as one layer's do (row 16061: each launch was traced again at
+    each layer's call)."""
+    from dew.nn.kernels.lowered import kernel_calls
+
+    capped = template.Hooks(score=Hook(template.Capped(30.0)))
+    spans = template.spans(256, 256, 1, causal=True)
+    operand = jax.ShapeDtypeStruct((1, 256, 2, 64), jnp.bfloat16)
+
+    def kernels(layers: int) -> int:
+        def run(query, key, value, dout):
+            # Each layer's own queries, as each layer takes the one before's.
+            grads = []
+            for layer in range(layers):
+                scaled = query * (layer + 1)
+                kept = attention_mosaic.forward(scaled, key, value, spans, capped,
+                                                residuals=template.Kept.SPLIT)
+                grads.append(attention_mosaic.backward(scaled, key, value, spans, capped, dout,
+                                                       residuals=kept[1:]).query)
+            return grads
+
+        with generation.assumed("sm90"):
+            program = jax.jit(run).trace(*[operand] * 4).lower(lowering_platforms=("cuda",))
+        return len([call for call in kernel_calls(program, unrun=True) if call.kind == "mosaic_gpu"])
+
+    one = kernels(1)
+    assert one > 0 and kernels(2) == one
     shape = SHAPES["interpreted"]
     spans = template.spans(shape[1], shape[1], shape[0], causal=True)
     for gen in INTERPRETED_ON:

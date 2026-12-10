@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 from fla_gdn_support import KernelCase
 from generation_support import lowers
-from kernel_compile import compile_mosaic_kernels
+from kernel_compile import compile_mosaic_kernels, mosaic_failures
 
 from dew.nn.kernels import generation, selection
 from dew.nn.kernels.templates.gemm import linear_ce
@@ -97,9 +97,7 @@ def test_linear_cross_entropy_compiles_spill_free(gpu: str, with_bias: bool):
     with generation.assumed(gpu), generation.chosen(linear_ce="mosaic"):
         records = compile_mosaic_kernels([KernelCase(f"linear_ce_{gpu}_bias{with_bias}",
                                                      lambda: (fn, args))], gpu)
-    for rec in records:
-        assert not rec.get("error"), rec
-        assert any(k["kernel"] == linear_ce.LINEAR_CE for k in rec["kernels"]), rec
-        assert all(k.get("spilled") == 0 for k in rec["kernels"]), rec
+    assert not (failed := mosaic_failures(records)), "\n".join(failed)
+    assert all(any(k["kernel"] == linear_ce.LINEAR_CE for k in rec["kernels"]) for rec in records), records
 
 

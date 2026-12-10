@@ -297,13 +297,25 @@ def batched_product(x, w):
     return x @ w
 
 
-def test_an_empty_product_of_rows_in_several_axes_computes_as_written():
-    """A product of rows held in several axes with an empty axis (`[2, 3, 0] @ [0, 4]`, a valid dot of no
-    depth), under the pass on an H100 whose template a call names, stays as written and computes its zeros
-    (`fusion._flattens`: no row count is inferred from an empty axis)."""
-    operands = (np.zeros((2, 3, 0), jnp.bfloat16), np.zeros((0, 4), jnp.bfloat16))
+@pytest.mark.parametrize("kept", ["an empty axis", "two meshes"])
+def test_a_product_no_region_holds_stays_as_written(kept):
+    """A product no region holds, under the pass on an H100 whose template a call names, stays as written:
+    of rows held in several axes with an empty axis (`[2, 3, 0] @ [0, 4]`, a valid dot of no depth),
+    computing its zeros (`fusion._flattens`: no row count is inferred from an empty axis); of operands typed
+    on two fully Auto meshes of one device under other names, whose product JAX's all-Auto rule takes,
+    traced to its type (`fusion._one_mesh`: no region is replayed on two meshes)."""
+    from jax.sharding import AbstractMesh, AxisType, NamedSharding, PartitionSpec
+
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
-        assert_equal(under_the_pass(batched_product, *operands), as_written(batched_product, *operands))
+        if kept == "an empty axis":
+            operands = (np.zeros((2, 3, 0), jnp.bfloat16), np.zeros((0, 4), jnp.bfloat16))
+            assert_equal(under_the_pass(batched_product, *operands), as_written(batched_product, *operands))
+            return
+        typed = [jax.ShapeDtypeStruct(shape, jnp.bfloat16, sharding=NamedSharding(
+            AbstractMesh((1,), (name,), axis_types=(AxisType.Auto,)), PartitionSpec()))
+            for shape, name in (((256, 512), "left"), ((512, 256), "right"))]
+        assert (jax.eval_shape(algebra.rewritten(batched_product, kernels=True), *typed)
+                == jax.eval_shape(batched_product, *typed))
 
 
 def _normalized(x, scale):
@@ -324,13 +336,23 @@ def normed_twice(x, w):
     return rows @ w, rows @ w[:, ::-1]
 
 
-@pytest.mark.parametrize("layer", [normed, normed_twice], ids=lambda layer: layer.__name__)
+def module_normed(x, w):
+    """An RMSNorm's rows through a model's own norm on its XLA path (`norms.rms_normalized`: a launch of its
+    arithmetic, bound for its weight's gradient), projected."""
+    from dew.nn.norms import rms_normalized
+
+    return rms_normalized(x, w[:, 0], 1e-6, x.dtype, scale_offset=False, scale_after_cast=False,
+                          fp32_statistics=True, implementation="xla") @ w
+
+
+@pytest.mark.parametrize("layer", [normed, normed_twice, module_normed], ids=lambda layer: layer.__name__)
 @lowers("sm90")
 def test_a_norms_normalization_runs_in_its_projections_prologue(layer):
     """An RMSNorm's rows projected, under the pass on an H100 whose template a call names: each product's
     prologue is the normalization (the row statistic outside it), which the template runs on each loaded
     tile (its 'gemm_prologue' route the fused kernel's), each projection of one normalized row its own,
-    where the pass took the normalized row as a given operand; and the program computes as written,
+    where the pass took the normalized row as a given operand, a model's norm bound as a launch of its
+    arithmetic opened in place (`fusion._opened_where_fused`); and the program computes as written,
     gradients too (check 1)."""
     from contract_support import normal_drawn
     from reference_error import assert_as_exact, with_gradients

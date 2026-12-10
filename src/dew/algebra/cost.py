@@ -416,13 +416,23 @@ def walk(facts: GpuTarget) -> Walk:
 def model(region: Region, schedule: Schedule) -> DagCostModel[Seconds]:
     """Each node's work (`work`) under `schedule`; extraction adds them, once a shared node. A node is priced
     from its operands' shapes, the e-classes the extractor hands its callback, and its parameters
-    (`region`'s)."""
+    (`region`'s), once a model (`_worked`): every extraction under it prices a node it priced before as it
+    did, the e-classes it reads stating one shape and dtype however the graph grows between them."""
     held: dict = {}
 
     def marginal(graph: EGraph, node) -> Seconds:
-        return Seconds(work(graph, node, region, held, schedule.facts), schedule)
+        return Seconds(_worked(graph, node, region, held, schedule.facts), schedule)
 
     return DagCostModel(marginal_cost=marginal, identity=Seconds(Work(), schedule))
+
+
+def _worked(graph: EGraph, node, region: Region, held: dict, on: GpuTarget) -> Work:
+    """`node`'s work (`work`), kept in `held` by the node (`terms.key`: its constructor and the e-classes it
+    reads), beside the shapes and dtypes `work` keeps there."""
+    named = ("work", key(node))
+    if (done := held.get(named)) is None:
+        done = held[named] = work(graph, node, region, held, on)
+    return done
 
 
 RISK = {"log": 1.0, "sub": 1e-3}
@@ -437,7 +447,7 @@ def stable(region: Region, schedule: Schedule) -> DagCostModel[Seconds]:
     held: dict = {}
 
     def marginal(graph: EGraph, node) -> Seconds:
-        done = work(graph, node, region, held, schedule.facts)
+        done = _worked(graph, node, region, held, schedule.facts)
         for constructor in (Term.unary, Term.binary):
             if (args := args_of(node, constructor)) is not None:
                 # Each operation's name follows its first operand; a fused multiply-add's is its primitive's.

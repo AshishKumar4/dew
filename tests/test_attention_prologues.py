@@ -143,7 +143,7 @@ def drawing(dtype, width: int):
 
 @COMPILES_ON_CPU
 def test_a_prologued_forward_compiles_spill_free_at_its_derived_config():
-    """Attention forwards under query and key prologues (`PROLOGUES`, a position-free scaled prologue, and
+    """Attention forwards under query and key prologues (`PROLOGUES`, each form once but the rotation's, and
     Qwen3's mixer `qwen3_hooks`) over causal tokens, at the config their derivation gives on a compile-only
     H100 (Qwen3-8B's 32 heads over 8, 128 wide, 4,096 tokens): every launch compiled by ptxas spilling
     nothing in one `compile_mosaic_kernels` session, fusing the query prologue into the kernel for both
@@ -151,10 +151,6 @@ def test_a_prologued_forward_compiles_spill_free_at_its_derived_config():
     row 15127); a B200's cells are tests/test_attention_prologues_b200.py's."""
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
-
-    def scaled(x, positions, weight, frequency):
-        del positions, frequency
-        return x * weight
 
     tokens, heads, kv_heads, width = 4096, 32, 8, 128
     spans = template.spans(tokens, tokens, 1, causal=True)
@@ -167,11 +163,11 @@ def test_a_prologued_forward_compiles_spill_free_at_its_derived_config():
                   jax.ShapeDtypeStruct((tokens, width // 2), jnp.float32))
     cases = []
     with generation.assumed("sm90"):
-        specs_list = [
-            *[(f"{name}-{kept.name.lower()}", kept, PROLOGUES[name], name == "rotated")
-              for kept in (template.Kept.SPLIT, template.Kept.NONE) for name in PROLOGUES],
-            ("scaled-none", template.Kept.NONE, scaled, False),
-        ]
+        # Each prologue's form once but the rotation's, whose in-kernel trigonometry both walks take: a
+        # weight's under training, a narrowed weight's under inference.
+        specs_list = [(f"{name}-{kept.name.lower()}", kept, PROLOGUES[name], name == "rotated")
+                      for name, kept in (("rotated", template.Kept.SPLIT), ("rotated", template.Kept.NONE),
+                                         ("weighed", template.Kept.SPLIT), ("rounded", template.Kept.NONE))]
         for label, kept, prologue_fn, expect_trig in specs_list:
             seen: list[attention_mosaic.MosaicForward] = []
 
@@ -194,7 +190,8 @@ def test_a_prologued_forward_compiles_spill_free_at_its_derived_config():
             cases.append(KernelCase(label, lambda forward=forward: (
                 forward, (query, key, key, weight, weight))))
 
-        for kept in (template.Kept.SPLIT, template.Kept.NONE):
+        # Qwen3's prologues under the training forward a 16-bit fast call takes (its output and rows).
+        for kept in (template.Kept.OUTPUT,):
             seen_qwen: list[attention_mosaic.MosaicForward] = []
 
             def check_qwen(q, k, v, qw, kw, cos, sin, *, kept=kept, seen=seen_qwen):

@@ -134,12 +134,17 @@ def _launch_backward(query, key, value, dout, peak0, total0, initial_term, maxim
     D about each query's anchor that `split_delta` took, which the dQ program's sums are about."""
     spec = dataclasses.replace(spec, scale=scale, prescale=prescale)
     width, value_width = query.shape[-1], value.shape[-1]
+    # The accurate form's dQ program at its cotangents' unit scale (`gradient.unit_exponents`, row 6639),
+    # its dO-linear outputs taken back after `dq_finish`; the dK/dV program the call's own dO's.
+    unit = gradient.unit_exponents(dout, value, scale * prescale, accurate=accurate and not tiles.fused,
+                                   keys=key.dtype, reach=1.0 if drop is None else drop.reach)
+    queried = dout if unit is None else gradient.unit_scaled(dout, unit)
     anchor, delta, chosen, state_total = _backward_delta(
-        query, dout, peak0, total0, maximum, key_index, anchor_value, shift, others, own, others_total,
+        query, queried, peak0, total0, maximum, key_index, anchor_value, shift, others, own, others_total,
         forward_total, value_width=value_width, interpret=interpret, drop=drop)
     # The family's swizzled tiles hold whole rows (`Family.column_unit`).
-    query, key, value, dout = (_columns(array, family.column_unit(array.dtype))
-                               for array in (query, key, value, dout))
+    query, key, value, dout, queried = (_columns(array, family.column_unit(array.dtype))
+                                        for array in (query, key, value, dout, queried))
     steps = key.shape[1] // tiles.block_k
     program = _Program(family, tiles, steps, min(tiles.stages, steps), spec.keys, spec.form == "causal",
                        spec.queries)
@@ -187,7 +192,7 @@ def _launch_backward(query, key, value, dout, peak0, total0, initial_term, maxim
         return (dq[..., :width], delta, anchor, maximum, forward_total, mass, jnp.zeros_like(mass), chosen,
                 dk[..., :width], dv[..., :value_width], *((delta,) if certify else ()))
     # The dQ program reads its queries for their logits alone.
-    dq_sum, keyed, rows = _dq_launch(scaled, key, value, dout, maximum, forward_total,
+    dq_sum, keyed, rows = _dq_launch(scaled, key, value, queried, maximum, forward_total,
                                      anchor, delta, chosen, spans, score_params, drop, walk=walk)
     if query_only and not accurate:
         _, ratio = gradient.dq_denominator(forward_total, state_total, rows[0])
@@ -199,6 +204,10 @@ def _launch_backward(query, key, value, dout, peak0, total0, initial_term, maxim
     dq, refined, lost, denominator, mass, dq_grads = gradient.dq_finish(
         sums, forward_total, state_total, peak0, (total0, initial_term), maximum, anchor, delta,
         accurate=accurate)
+    if unit is not None:
+        rows_unit = jnp.swapaxes(unit, 1, 2)
+        dq, refined, lost, anchor, delta, *dq_grads = (gradient.unit_scaled(x, rows_unit, 1) for x in
+                                                       (dq, refined, lost, anchor, delta, *dq_grads))
     if query_only:
         return (jnp.swapaxes(dq, 1, 2)[..., :width],)
     dkv_spans, dkv_walk = key_gradient_walk()

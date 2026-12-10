@@ -57,7 +57,7 @@ import os
 import re
 import sys
 import textwrap
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Mapping, Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
 import jax
@@ -106,9 +106,14 @@ of the source, whose tree holds none (`.gitignore`)."""
 def directory() -> str:
     """Where the entries a process writes are, read before the read-only ones (`shipped`): `DEW_DERIVED_DIR`
     where it is set (a store many processes and machines share, each entry written whole by its one rename,
-    `written`: two writers of one name write one record, its key every input of its derivation), else Dew's
-    cache's."""
-    return _environment.read("DEW_DERIVED_DIR") or os.path.join(dew_cache_dir(), "algebra", "derived")
+    `written`: two writers of one name write one record, its key every input of its derivation), else beside
+    the compilation cache as every sidecar is (`_cache.kept_beside`, `dew-derived`), so one configured
+    location keeps a node's programs and its derivations alike; Dew's own cache's where that cache is a
+    bucket's, which keeps no sidecar."""
+    from dew._cache import kept_beside
+
+    kept = kept_beside("dew-derived", variable="DEW_DERIVED_DIR")
+    return str(kept) if kept is not None else os.path.join(dew_cache_dir(), "algebra", "derived")
 
 
 def shipped() -> str:
@@ -226,6 +231,13 @@ def _inventory(region: terms.Region) -> list | None:
     its extent in the region's order, and the parameter table its terms index, normalized as the region
     interns it (`terms.Region.interned`): an entry's forms and indices then bind alike in every region of
     one key. None where a term is of no stored kind."""
+    written = _indexed_inventory(region)
+    return None if written is None else written[0]
+
+
+def _indexed_inventory(region: terms.Region) -> tuple[list, Mapping[Hashable, int]] | None:
+    """`_inventory`'s, beside each written term's index in its table by the term's key (`terms.key`): where a
+    reader names a term (`dew.algebra.derive._shape_of`'s facts of terms), by its index, never its text."""
     writer = _Writer()
     try:
         outputs = [writer.maybe(term) for term in region.outputs]
@@ -235,7 +247,7 @@ def _inventory(region: terms.Region) -> list | None:
         _log.info("a derivation not keyed: its region holds %s", unstated)
         return None
     return [writer.table, outputs, opaque, shaped,
-            [(primitive.name, params) for primitive, params in region.params]]
+            [(primitive.name, params) for primitive, params in region.params]], writer.at
 
 
 def _one_directory(first: str, second: str) -> bool:
@@ -461,7 +473,7 @@ class _Writer:
 
     def __init__(self):
         self.table: list[list] = []
-        self.at: dict[object, int] = {}
+        self.at: dict[Hashable, int] = {}
 
     def term(self, term: Term) -> int:
         """`term`'s index in the table, it and each of its terms written where they are not yet."""

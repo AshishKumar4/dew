@@ -25,7 +25,7 @@ from dew._records import scoped
 from dew.batch import PARTS, PROBES
 from dew.nn.backbones.layer_names import any_layer
 from dew.nn.derivative_kinds import Surrogate
-from dew.nn.derivatives import contracted, declared_derivative
+from dew.nn.derivatives import Realization, Reverse, Statement, bind
 from dew.nn.sharding import in_pipeline_stage
 
 INSPECTED = "inspected"
@@ -205,7 +205,7 @@ def _passed(x: jax.Array, probe: jax.Array, where: jax.Array | None, scale: jax.
     """`x` itself, its cotangent passed through unchanged, and `probe`'s the sufficient statistics
     (`sufficient`) over `where`'s entries of that cotangent over `scale`, the loss scale its backward was
     seeded with: a probe's gradient summarizes the loss's cotangent at `x` without a tensor of its size. A
-    surrogate (`tapped`, `dew.nn.derivatives.declared_derivative`): the probe's gradient is a derivative of
+    surrogate (`tapped`, a reverse law of `dew.nn.derivatives.bind`): the probe's gradient is a derivative of
     Dew's choosing."""
     del probe, where, scale, histogram
     return x
@@ -222,8 +222,8 @@ def _tapped_backward(histogram, saved, cotangent):
     return cotangent, terms, zero_from_primal(where), zero_from_primal(scale)
 
 
-tapped = contracted("test_a_probes_tap_holds_its_orders")(
-    declared_derivative(Surrogate(), _passed, _tapped_forward, _tapped_backward, nondiff_argnums=(4,)))
+tapped = bind(Statement("test_a_probes_tap_holds_its_orders", law=Reverse(_tapped_forward, _tapped_backward),
+                        nondiff_argnums=(4,)), Realization(_passed, kind=Surrogate()))
 
 
 def discovering() -> contextlib.AbstractContextManager[None]:

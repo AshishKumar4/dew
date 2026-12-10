@@ -53,7 +53,6 @@ from dew.nn.derivatives import (
     bind,
     bound_span,
     contracted,
-    declared_tangent,
     surrogate,
     with_gradients_formed_at,
     with_tangents_formed,
@@ -66,7 +65,14 @@ from dew.nn.division import (
     divided as divided,
     lowered_divide as lowered_divide,
 )
-from dew.nn.float_bits import exact_power2, split_bits, two_factor_reach, whole_power2, widened_exactly
+from dew.nn.float_bits import (
+    binade_of,
+    exact_power2,
+    split_bits,
+    two_factor_reach,
+    whole_power2,
+    widened_exactly,
+)
 from dew.nn.nested import nested
 from dew.nn.precision_values import asks_default_precision, effective_precision, precision_names
 from dew.nn.programs import canonical_precision, equations, own_preset
@@ -116,7 +122,6 @@ __all__ = [
     "head_product",
     "issued_total",
     "iteration_dtype",
-    "l2_squares",
     "l2norm",
     "operand_precision",
     "paired_sum",
@@ -1074,71 +1079,20 @@ def l2norm(x: jax.Array, eps: float = L2NORM_EPS) -> jax.Array:
     return l2_normed(x, x.dtype, eps)
 
 
-def l2_squares(x: jax.Array) -> tuple[jax.Array, jax.Array]:
-    """`x` in at least fp32 and its rows' sums of squares: `l2_normed`'s reduction."""
-    wide = x.astype(at_least_fp32(x.dtype))
-    return wide, jnp.sum(jnp.square(wide), axis=-1, keepdims=True)
-
-
 def l2_normed(x: jax.Array, dtype, eps: float = L2NORM_EPS) -> jax.Array:
-    """`x`'s rows over their L2 lengths, `wide * rsqrt(squares + eps)` of their wide copy and sums of
-    squares (`l2_squares`), rounded once to `dtype`: `l2norm`, its derivative the unit norm's own, `r (t -
-    y <y, t>)` for the unit row `y = x r` and its transpose `r (c - y <y, c>)`: every term at the row's
-    own scale, where JAX's derivative of `rsqrt` reads `rsqrt(s) / s`, which flushes to zero at a row of
-    length 2^55 and leaves a radial cotangent its `r c` term alone, 2^-55 where the exact gradient is 0
-    (nGPT's join and hidden norm, row 11940: their written transposes cancelled it)."""
-    return _unit_rows(eps, *l2_squares(x)).astype(dtype)
-
-
-def _unit_rows_value(eps: float, wide: jax.Array, squares: jax.Array) -> jax.Array:
-    """The rows `wide` over their lengths, from their sums of squares (`l2_normed`'s, in its wide dtype)."""
-    return wide * jax.lax.rsqrt(squares + eps)
-
-
-def _unit_rows_tangent(eps: float, primals, tangents):
-    wide, squares = primals
-    along, _ = tangents
-    inverse = _inverse_length(eps, wide, squares)
-    unit = wide * inverse
-
-    def projected(v: jax.Array) -> jax.Array:
-        return v - unit * jnp.sum(unit * v, axis=-1, keepdims=True)
-
-    # The sums of squares are the rows' own (`l2_squares`): their tangent is the rows' through the norm.
-    # r P(t) for P(t) = t - y <y, t>, the unit row y (`1 - eps r^2` long), written as
-    # P(r P(t)) + r eps r^2 y <y, t> (P P = P - eps r^2 y y^T, and P its own transpose): every term
-    # projected or summed before it is scaled, both forward and in the reverse JAX transposes it into, so a
-    # radial tangent or cotangent as large as float32 holds meets a short row's inverse length only as the
-    # small part the eps leaves, where either order of one projection scaled one direction's first and
-    # overflowed to inf - inf.
-    radial = (inverse * (eps * inverse * inverse)) * jnp.sum(unit * along, axis=-1, keepdims=True)
-    return unit, projected(inverse * projected(along)) + unit * radial
-
-
-def _inverse_length_value(eps: float, wide: jax.Array, squares: jax.Array) -> jax.Array:
-    del wide
-    return jax.lax.rsqrt(squares + eps)
-
-
-def _inverse_length_tangent(eps: float, primals, tangents):
-    wide, squares = primals
-    along, _ = tangents
-    inverse = _inverse_length(eps, wide, squares)
-    # dr = -r^3 <x, dx> = -r (r <y, dx>) for the unit row y = x r, read from the row's own tangent: every
-    # factor at the row's scale in both directions, where through its squares' tangent (2 <x, dx>, 2^56 at a
-    # row of length 2^55) a second order's reverse met r^3 first and flushed to 0 (2^-166).
-    return inverse, -inverse * (inverse * jnp.sum(wide * inverse * along, axis=-1, keepdims=True))
-
-
-_inverse_length = contracted("test_ngpts_join_and_normed_hidden_hold_every_order")(
-    declared_tangent(Protected(), _inverse_length_value, _inverse_length_tangent, nondiff_argnums=(0,)))
-"""The rows' inverse lengths `rsqrt(squares + eps)` from the rows `wide` and their sums of squares, its
-derivative the rows' own (`_unit_rows`')."""
-
-
-_unit_rows = contracted("test_ngpts_join_and_normed_hidden_hold_every_order")(
-    declared_tangent(Protected(), _unit_rows_value, _unit_rows_tangent, nondiff_argnums=(0,)))
-"""`_unit_rows_value` with the unit norm's own tangent, every term at the row's scale (`l2_normed`)."""
+    """`x`'s rows over their L2 lengths, `x * rsqrt(sum(x^2) + eps)` in at least fp32, rounded once to
+    `dtype`: `l2norm`. Each row is held at the binade of its largest entry or of `sqrt(eps)`, whichever is
+    larger, first (`power2` by an exact power of two held still, `eps` by its square), the same value bit for
+    bit wherever nothing over- or underflows, so its sums of squares and inverse length sit near one whatever
+    the row's length, a row far under `sqrt(eps)` keeping its `eps`-dominated value, and every derivative,
+    JAX's of the formula, stays in range at every order: a row of length 2^55 keeps its radial term, where
+    `rsqrt(s) / s` of the plain formula's derivative flushed to zero."""
+    wide = x.astype(at_least_fp32(x.dtype))
+    largest = jnp.maximum(jnp.max(jnp.abs(wide), axis=-1, keepdims=True), np.sqrt(eps).astype(wide.dtype))
+    shift = jax.lax.stop_gradient(jnp.where(largest > 0, -binade_of(largest), 0))
+    held = power2(wide, shift)
+    squares = jnp.sum(jnp.square(held), axis=-1, keepdims=True)
+    return (held * jax.lax.rsqrt(squares + power2(jnp.asarray(eps, held.dtype), 2 * shift))).astype(dtype)
 
 
 def float32_dot_general(lhs, rhs, dimension_numbers, precision: jax.lax.PrecisionLike = None,
@@ -1599,13 +1553,11 @@ def vanishing(dtype, base2: bool = False) -> float:
 
 
 def twice_scaled(product: jax.Array, first: jax.Array, second: jax.Array) -> jax.Array:
-    """`product` times two scales, each entry in the order whose intermediate is a normal float32: an
-    input's block scale near float32's largest (2**113 for inputs near 2**122) overflows the codes' product
-    the kernel's scale (2**-9) brings back in range, and one near the least normal underflows it the other
-    way (ledger 2715), as two tensor scales near 2**-76 do multiplied first (an NVFP4 product of operands
-    near 2**-65), so no one order holds both ends; the result overflows only where the product does. Its
-    tests are comparisons alone (finite: a magnitude below infinity), so a kernel's epilogue runs it as XLA
-    does: Mosaic GPU lowers no `is_finite` (`gemm.nvfp4_block_finished`, row 12721)."""
+    """`product` times two scales, each entry in the order whose intermediate is finite: an input's block
+    scale near float32's largest (2**113 for inputs near 2**122) overflows the codes' product the kernel's
+    scale (2**-9) brings back in range, so the result overflows only where the product does. Its test is a
+    comparison alone (finite: a magnitude below infinity), so a kernel's epilogue runs it as XLA does: Mosaic
+    GPU lowers no `is_finite` (`gemm.nvfp4_block_finished`, row 12721)."""
     left, right = twice_scaled_operands(product, first, second)
     return left * right
 
@@ -1613,19 +1565,16 @@ def twice_scaled(product: jax.Array, first: jax.Array, second: jax.Array) -> jax
 def twice_scaled_operands(product: jax.Array, first: jax.Array,
                           second: jax.Array) -> tuple[jax.Array, jax.Array]:
     """`twice_scaled`'s last multiply's two operands, in its order: the product times the scale whose
-    intermediate is normal, and the other scale; a caller rounding that multiply itself takes them (the
-    int8-row ternary epilogue's one rounding past a flushing platform, `factored.lowered_product`)."""
-    tiny = jnp.finfo(product.dtype).tiny
+    intermediate is finite, and the other scale; a caller rounding that multiply itself takes them."""
     once = product * first
-    magnitude = jnp.abs(once)
     # Not `jnp.isfinite`: Mosaic GPU lowers no is_finite, and the fused NVFP4 epilogue runs this in a kernel.
-    kept = (magnitude < np.inf) & ((magnitude >= tiny) | (product == 0))
+    kept = jnp.abs(once) < np.inf
     return jnp.where(kept, once, product * second), jnp.where(kept, second, first)  # no cotangent unchosen
 
 
 def scaled_partial(partial: jax.Array, row: jax.Array, column: jax.Array) -> jax.Array:
-    """A block-scaled step's `partial` times its `row` and `column` scales, each entry in `twice_scaled`'s
-    order (the row scale first where that intermediate is normal or the partial zero, else the column's),
+    """A block-scaled step's `partial` times its `row` and `column` scales, each entry in its own order
+    (the row scale first where that intermediate is normal or the partial zero, else the column's),
     or the scales' own product first where neither intermediate is normal and it is: a subnormal row scale
     beside a column scale near the largest (2**-128 and 2**127 of a 2.25 partial: 1.125, row 13274), which
     a recipe's block scales may be, as no NVFP4 tensor scale is. The one rule a blockwise product's every

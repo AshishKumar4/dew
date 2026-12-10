@@ -2,14 +2,47 @@
 power-of-two block scales and its exact values (`nvfp4`), a normal draw whose blocks of the product's depth
 span a range of binades (`spread`), as the MX and NVFP4 block-scaled products' tests and matrix cells draw
 them, and a float format's values at every edge of its bits (`edge_values`), as a reading or a scaling of
-them is tested."""
+them is tested; and the packed products' one harness: a product on a route a GPU takes (`routed`) against
+its values' float64 product (`grouped_truth`)."""
+
+import itertools
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 
 from dew.nn import fake_quant
-from dew.nn.kernels import formats
+from dew.nn.kernels import formats, generation
+
+
+def routed(product, rows, cotangent=None, *, gpu: str, choice: str, kernel: str, **chosen):
+    """`product(rows)` on `gpu` with `choice` named `kernel` (and `chosen`'s other choices), and its rows'
+    gradient under `cotangent` where given (else None), as one compiled program: run op by op, an
+    interpreted launch's derivative compiled its every operation apart. The route `choice` reported is
+    `kernel`'s."""
+    def run(rows, cotangent):
+        if cotangent is None:
+            return product(rows), None
+        out, pull = jax.vjp(product, rows)
+        return out, pull(cotangent)[0]
+
+    with (generation.assumed(gpu), generation.chosen(**{choice: kernel}, **chosen),
+          generation.routes() as routes):
+        found = jax.jit(run)(rows, cotangent)
+    assert {route.kernel for route in routes if route.choice == choice} == {kernel}, routes
+    return found
+
+
+def grouped_truth(rows, values: np.ndarray, sizes=None) -> np.ndarray:
+    """`rows @ values` in float64: each group's leading rows (`sizes` counting them) by its matrix of
+    `values`, rows past the groups zero; one matrix's product where `sizes` is None."""
+    rows = np.asarray(rows, np.float64)
+    if sizes is None:
+        return rows @ values
+    truth = np.zeros((rows.shape[0], values.shape[-1]))
+    for group, (first, last) in enumerate(itertools.pairwise(np.cumsum([0, *sizes]))):
+        truth[first:last] = rows[first:last] @ values[group]
+    return truth
 
 
 def nvfp4(seed: int, depth: int, width: int, *, scale: float) -> tuple[formats.NvFp4, np.ndarray]:

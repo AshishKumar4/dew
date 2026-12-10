@@ -216,15 +216,16 @@ def a_norm_with_dews_silu_after_it_holds_the_float64_gate():
 
 
 @pytest.mark.parametrize("rows", ["repeated", "distinct"])
-@pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16, jnp.float16])
-def test_rms_weight_gradient_accumulates_a_full_step_of_rows(dtype, rows):
-    """Repeated tokens hold the row arithmetic fixed while the column sum grows to Qwen3.5-0.8B's size,
-    isolating partial-sum error from bf16 midpoint flips: the weight gradient holds check 1 over the
+def test_rms_weight_gradient_accumulates_a_full_step_of_rows(rows):
+    """Repeated bf16 tokens hold the row arithmetic fixed while the column sum grows to Qwen3.5-0.8B's
+    size, isolating partial-sum error from bf16 midpoint flips: the weight gradient holds check 1 over the
     step's draws. Repeated rows give the output and input gradient one row's evidence a draw, so the same
     launch holds all three over a third of a step of distinct rows too (8192, its weight gradient's sum
     thousands of rows long; the full step's sum is the repeated case's to hold). Each is its own case, so
     each fits its group's time bound, which both in one and the full step of distinct rows alone ran past
-    (row 4458)."""
+    (row 4458). Its fp32 partial sums are one mechanism whatever the rows' dtype, which the norm's other
+    cases vary."""
+    dtype = jnp.bfloat16
     functions = norm_functions(dtype, offset=True, after_cast=True)
 
     if rows == "repeated":
@@ -309,10 +310,17 @@ def assert_gated_norm_holds(draw, activation, output, name, seeds):
     assert_drawn_as_exact(fused, reference, gated(jnp.float64), draw, leaves, name, seeds)
 
 
-@pytest.mark.parametrize("activation", ["silu", "sigmoid"])
-@pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16, jnp.float16])
-@pytest.mark.parametrize("shape", [(2, 3, 4, 31), (2, 64, 16, 128)])
-@pytest.mark.parametrize("gate_dtype", ["same", jnp.bfloat16])
+GATED_NORM_CELLS = [(jnp.float32, (2, 3, 4, 31), "silu", "same"),
+                    (jnp.float32, (2, 64, 16, 128), "sigmoid", jnp.bfloat16),
+                    (jnp.bfloat16, (2, 3, 4, 31), "sigmoid", "same"),
+                    (jnp.bfloat16, (2, 64, 16, 128), "silu", "same"),
+                    (jnp.float16, (2, 3, 4, 31), "silu", jnp.bfloat16),
+                    (jnp.float16, (2, 64, 16, 128), "sigmoid", "same")]
+"""The gated norm's cells: every pair of an input dtype, a shape, an activation and a gate dtype (the input's,
+or bf16 beside another) meets in some cell (a covering of their pairs)."""
+
+
+@pytest.mark.parametrize(("dtype", "shape", "activation", "gate_dtype"), GATED_NORM_CELLS)
 def test_gated_norm_and_every_gradient_hold_the_float64_gate(activation, dtype, shape, gate_dtype):
     """Qwen3-Next's gated norm: the kernel's output and its input, gate and weight gradients on par
     with XLA's over the shape's seeds (check 1), its gate in the input's dtype or in bf16 beside an
@@ -384,7 +392,7 @@ def test_a_custom_derivative_activation_after_the_norm_differentiates_on_a_padde
     """An activation after the fused norm whose derivative is a custom rule reading its input's shape (an
     identity whose tangent is twice its direction, `jnp.full(y.shape, 2)`), on a row whose width (31) the
     kernel's tile pads: its gradients are the rule's, the rule traced at the logical shape and retiled
-    (`norm_swiglu._tangents`), not replayed at the tile's shape against the logical one's arrays."""
+    (`Realization.tile`), not replayed at the tile's shape against the logical one's arrays."""
     @jax.custom_jvp
     def doubled_slope(y):
         return y

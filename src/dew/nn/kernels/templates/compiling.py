@@ -10,11 +10,13 @@ import dataclasses
 import itertools
 import json
 import logging
+import re
 import threading
 import time
 from collections.abc import Callable, Hashable, Iterator, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -23,6 +25,7 @@ from jax.extend.mlir.dialects import stablehlo
 
 from dew._devices import backend_option, deviceless, xla_flag
 from dew.nn.kernels import generation, targets
+from dew.telemetry import hlo
 
 _log = logging.getLogger("dew.kernels")
 
@@ -614,3 +617,91 @@ def price_settings() -> tuple[contextvars.ContextVar, ...]:
     """The compile options a certification's price can state (`report.price_settings`): a compile for
     devices no run has tuned (`for_devices`) and one whose kernels are read offline (`kernels_read`)."""
     return _FOR_DEVICES, _KERNELS_READ
+
+
+SETTLED_MARK = "__settled"
+"""The mark a kernel's name carries where it reads operands ahead of its wait (`bodies.settled`), each by its
+place among its call's operands (`settled_mark`), which its compiled call keeps in its module: what
+`settled_reads` checks."""
+_SETTLED_READ = re.compile(rb"__settled((?:_[0-9]+)+)__l[0-9a-f]{10}")
+
+
+def settled_mark(places: Sequence[int]) -> str:
+    """The mark (`SETTLED_MARK`) of a kernel reading its call's operands at `places` ahead of its wait."""
+    return SETTLED_MARK + "".join(f"_{place}" for place in places)
+
+
+class SettledWritten(ValueError):
+    """A compiled program one of whose kernels reads an operand ahead of its wait (`settled_reads`) that the
+    program may write first: the engine stating it settled compiles the step stating none."""
+
+
+def settled_reads(compiled: jax.stages.Compiled) -> None:
+    """Refuses (`SettledWritten`) `compiled` where a kernel reading an operand ahead of its wait
+    (`settled_mark`) reads one that comes into the program other than as an entry parameter, through
+    bitcasts, tuple elements, calls and a while loop's state it carries unchanged alone, that no output
+    aliases nor donation takes: XLA may write a value a trace held unchanged before the kernel reads it (a
+    layout's copy, a collective resharding it, an output over its parameter), and a launch reading before its
+    wait may run beside the launch writing it. An engine stating its weights settled checks its compiled step
+    so before it runs it."""
+    runtime = compiled.runtime_executable()
+    if runtime is None:
+        raise SettledWritten("a compile of no executable states no program to check its settled reads in")
+    (module,) = runtime.hlo_modules()
+    proto: Any = hlo.message_class("xla.HloModuleProto").FromString(module.as_serialized_hlo_module_proto())
+    instructions = {each.id: each for computation in proto.computations for each in computation.instructions}
+    within = {each.id: computation.id
+              for computation in proto.computations for each in computation.instructions}
+    callers: dict[int, list] = {}
+    for each in instructions.values():
+        for called in each.called_computation_ids:
+            callers.setdefault(called, []).append(each)
+    written = ({entry.parameter_number for entry in proto.input_output_alias.entries}
+               | {entry.parameter_number for entry in proto.buffer_donor.entries})
+
+    roots = {computation.id: computation.root_id for computation in proto.computations}
+
+    def parameter(operand: int) -> int | None:
+        # The entry parameter `operand` is, where XLA writes nothing between them; `index` the tuple element
+        # of the value at hand it is.
+        index: tuple[int, ...] = ()
+        while True:
+            each = instructions[operand]
+            if each.opcode == "bitcast" and not index:
+                operand = each.operand_ids[0]
+            elif each.opcode == "get-tuple-element":
+                operand, index = each.operand_ids[0], (each.tuple_index, *index)
+            elif each.opcode == "tuple" and index:
+                operand, index = each.operand_ids[index[0]], index[1:]
+            elif each.opcode != "parameter":
+                return None
+            elif within[operand] == proto.entry_computation_id:
+                return None if index else each.parameter_number
+            else:
+                calls = callers.get(within[operand], [])
+                if len(calls) != 1:
+                    return None
+                (call,) = calls
+                if call.opcode == "call":
+                    operand = call.operand_ids[each.parameter_number]
+                elif call.opcode == "while" and within[operand] == call.called_computation_ids[-1] and index:
+                    # A loop's state element its body returns as it took it: the loop's operand's.
+                    root = instructions[roots[within[operand]]]
+                    kept = root.opcode == "tuple" and instructions[root.operand_ids[index[0]]]
+                    if not (kept and kept.opcode == "get-tuple-element" and kept.tuple_index == index[0]
+                            and kept.operand_ids[0] == operand):
+                        return None
+                    operand = call.operand_ids[0]
+                else:
+                    return None
+
+    for each in instructions.values():
+        if each.opcode != "custom-call" or each.custom_call_target != "mosaic_gpu_v2":
+            continue
+        for marked in {found.group(1) for found in _SETTLED_READ.finditer(each.backend_config)}:
+            for place in map(int, marked.split(b"_")[1:]):
+                source = parameter(each.operand_ids[place])
+                if source is None or source in written:
+                    how = "computes" if source is None else f"writes over (parameter {source})"
+                    raise SettledWritten(f"{each.name} reads its operand {place} ahead of its wait, which "
+                                         f"the program {how}")

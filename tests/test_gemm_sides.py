@@ -127,57 +127,33 @@ def test_epilogue_capable_answers_for_the_epilogue_a_call_hands_it(kernel, x64, 
     assert not found
 
 
-def test_a_side_the_epilogue_reduces_keeps_its_own_gradient():
-    """A `[1, width]` side the epilogue sums over its singleton rows (`acc + b.sum(axis=0)`), not a bias it
-    only broadcasts: its gradient its own program's, each column the sum of its rows' cotangents once (2
-    under unit cotangents over two rows), where read spread to every row it summed every row's copy (4,
-    row 15193)."""
+SIDE_EPILOGUES = {
+    "summed over its rows": (lambda acc, b: acc + b.sum(axis=0), 2.0),
+    "branching on its shape": (lambda acc, b: acc + b if b.shape[0] == 1 else acc + 2 * b, 2.0),
+    "of a custom derivative": (lambda acc, b: acc + _doubled(b), 4.0),
+}
+"""Epilogues of a `[1, width]` side and its gradient under unit cotangents over two rows: summed over its
+singleton rows, not a bias it only broadcasts (2: read spread to every row it summed every row's copy, 4,
+row 15193); branching on its shape (2: called again with the side spread to every row it took the other
+branch, 4, row 15207); through a function of its own derivative, `jax.custom_jvp` (4: a staged replay bound
+its equations without their parameters, row 15222)."""
+
+
+@pytest.mark.parametrize("epilogue", SIDE_EPILOGUES)
+def test_a_side_an_epilogue_reads_keeps_its_own_gradient(epilogue):
+    """A side an epilogue reads (`SIDE_EPILOGUES`): its reverse pass differentiates the program its forward
+    ran, by JAX at the hook's own signature, the side never given it at another shape, so its gradient is
+    each column's two rows' unit cotangents as the epilogue reads them, once."""
+    read, expected = SIDE_EPILOGUES[epilogue]
     x = jnp.ones((2, 8), jnp.float32)
     w = jnp.ones((8, 4), jnp.float32)
     bias = jnp.zeros((1, 4), jnp.float32)
 
     def hooked(bias):
-        epilogue = Hook(lambda acc, b: acc + b.sum(axis=0), (Side(bias, (None, 'columns')),))
-        return gemm.gemm(x, w, epilogue=epilogue, out_dtype=jnp.float32)
+        return gemm.gemm(x, w, epilogue=Hook(read, (Side(bias, (None, 'columns')),)), out_dtype=jnp.float32)
 
     (got,) = jax.vjp(hooked, bias)[1](jnp.ones((2, 4), jnp.float32))
-    np.testing.assert_array_equal(np.asarray(got), np.full((1, 4), 2.0, np.float32))
-
-
-def test_a_side_the_epilogue_branches_on_keeps_its_own_shape_and_gradient():
-    """An epilogue branching on its side's shape (`acc + b` for a `[1, width]` side, `acc + 2 b` otherwise):
-    its reverse pass differentiates the program its forward ran, the side never given it at another shape, so
-    the bias's gradient is each column's two rows' unit cotangents summed once, 2 (row 15207: called again
-    with the side spread to every row it took the other branch, 4)."""
-    x = jnp.ones((2, 8), jnp.float32)
-    w = jnp.ones((8, 4), jnp.float32)
-    bias = jnp.zeros((1, 4), jnp.float32)
-
-    def branching(acc, b):
-        return acc + b if b.shape[0] == 1 else acc + 2 * b
-
-    def hooked(bias):
-        epilogue = Hook(branching, (Side(bias, (None, 'columns')),))
-        return gemm.gemm(x, w, epilogue=epilogue, out_dtype=jnp.float32)
-
-    (got,) = jax.vjp(hooked, bias)[1](jnp.ones((2, 4), jnp.float32))
-    np.testing.assert_array_equal(np.asarray(got), np.full((1, 4), 2.0, np.float32))
-
-
-def test_a_hook_with_a_custom_derivative_differentiates_in_reverse_mode():
-    """An epilogue adding a side through a function of its own derivative (`jax.custom_jvp`): the reverse
-    pass differentiates the hook by JAX at its own signature, the side's gradient each column's two rows'
-    unit cotangents doubled, 4 (row 15222: a staged replay bound its equations without their parameters)."""
-    x = jnp.ones((2, 8), jnp.float32)
-    w = jnp.ones((8, 4), jnp.float32)
-    bias = jnp.zeros((1, 4), jnp.float32)
-
-    def hooked(bias):
-        epilogue = Hook(lambda acc, b: acc + _doubled(b), (Side(bias, (None, 'columns')),))
-        return gemm.gemm(x, w, epilogue=epilogue, out_dtype=jnp.float32)
-
-    (got,) = jax.vjp(hooked, bias)[1](jnp.ones((2, 4), jnp.float32))
-    np.testing.assert_array_equal(np.asarray(got), np.full((1, 4), 4.0, np.float32))
+    np.testing.assert_array_equal(np.asarray(got), np.full((1, 4), expected, np.float32))
 
 
 def test_an_epilogue_of_a_custom_derivative_on_its_accumulator_differentiates_both_paths():

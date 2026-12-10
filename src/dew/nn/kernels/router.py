@@ -12,7 +12,7 @@ not a whole number of warpgroups' padded with -inf logits, which score zero afte
 logit and each choice are the warpgroup's reductions, and a compensated sum's pairs are added a block of the
 warpgroup's lanes at a time, then halved down its lanes through shared memory (`_total`), rounded once as
 `precision.compensated_sum`'s is; interpreted, it is that sum. Differentiated as XLA's router is, at the
-kernel's own outputs: the scores' softmax tangent and the chosen weights' (`categorical.tangent_at_logits`),
+kernel's own choices: the scores' and the chosen weights' a softmax's (`categorical.probabilities`),
 whatever order asks.
 """
 
@@ -29,7 +29,7 @@ from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew.nn import categorical
 from dew.nn.derivative_kinds import KernelGlue
-from dew.nn.derivatives import contracted, declared_tangent
+from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.precision import compensated_sum, divided, renormalized_sum
 
 from . import generation
@@ -115,7 +115,7 @@ def routed(logits: jax.Array, *, top_k: int, normalized: bool,
 def _differentiated(top_k: int, normalized: bool, counted: bool = False):
     """`_launch` over `[T, E]` logits, its outputs cut to `top_k` and the experts, with the tangent XLA's
     router takes, read from the kernel's own outputs, so a step's forward runs the kernel alone: the scores'
-    softmax tangent and the chosen weights' (`categorical.tangent_at_logits`), of the chosen logits'
+    softmax tangent and the chosen weights' (`categorical.probabilities`), of the chosen logits'
     directions where they renormalize, else the chosen scores' tangents; the experts' integers none, and
     with `counted` their counts' none. The rule reads its outputs through itself, so a second order meets it
     again."""
@@ -124,24 +124,19 @@ def _differentiated(top_k: int, normalized: bool, counted: bool = False):
         return (weights[:, :top_k], indices[:, :top_k], scores[:, :logits.shape[1]],
                 *(held[:logits.shape[1]] for held in counts))
 
-    def tangent(primals, tangents):
-        (logits,), (direction,) = primals, tangents
-        weights, indices, scores, *counts = rule(logits)
-        scores_tangent = categorical.tangent_at_logits(logits, scores, direction)
-        chosen = jnp.take_along_axis(direction if normalized else scores_tangent, indices, axis=-1)
-        if normalized:
-            chosen_logits = jnp.take_along_axis(logits, indices, axis=-1)
-            weights_tangent = categorical.tangent_at_logits(chosen_logits, weights, chosen)
-        else:
-            weights_tangent = chosen
-        # The integers' zero tangents typed from their own primals (a checked map's varying rows among them).
-        return (weights, indices, scores, *counts), (
-            weights_tangent, jax.custom_derivatives.zero_from_primal(indices), scores_tangent,
-            *map(jax.custom_derivatives.zero_from_primal, counts))
+    def meaning(logits, *, value):
+        # The kernel's own choices read again: the scores a softmax's at the logits (`categorical`'s, its
+        # derivative every softmax's of Dew's), the chosen weights the softmax's of their own logits where
+        # they renormalize, else the chosen scores.
+        weights, indices, scores, *counts = value
+        scored = categorical.probabilities(logits)
+        chosen = (categorical.probabilities(jnp.take_along_axis(logits, indices, axis=-1)) if normalized
+                  else jnp.take_along_axis(scored, indices, axis=-1))
+        # In the kernel's own dtypes: `categorical` widens its logits.
+        return (chosen.astype(weights.dtype), indices, scored.astype(scores.dtype), *counts)
 
-    rule = contracted("test_the_fused_router_holds_every_order")(
-        declared_tangent(KernelGlue(), value, tangent))
-    return rule
+    return bind(Statement("test_the_fused_router_holds_every_order", meaning=meaning, reads_value=True),
+                Realization(value, kind=KernelGlue()))
 
 
 def _launch(logits: jax.Array, top_k: int, normalized: bool, counted: bool = False):

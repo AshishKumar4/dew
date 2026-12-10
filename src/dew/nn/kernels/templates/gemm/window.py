@@ -65,8 +65,7 @@ def window_product(lhs: jax.Array, window: Bf16Window, group_sizes: jax.Array | 
         lambda words, sizes: launched_whole(lhs, window, group_sizes), name="window_product",
         interpret_on_cpu=interpret_on_cpu)
     if mosaic:
-        value, pulled, portable = gemm.word_packed_rules(launch, bank, interpret_on_cpu, dense=dense,
-                                                         finite=False)
+        value, pulled, portable = gemm.word_packed_rules(launch, bank, interpret_on_cpu, dense=dense)
         product = bind(Statement("test_a_window_product_holds_every_order", meaning=portable),
                        Realization(value, launch=True, pulled=pulled))
         operands = (words, sizes, meta)

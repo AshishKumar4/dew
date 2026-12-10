@@ -650,6 +650,7 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
     consumers = 1
     gathers_rows = True  # its load warp's TMA four-row gathers (`gathered.Committed`, row 1376)
     takes_pingpong = False  # its accumulators in tensor memory turn by tile (`persist`), one product warp
+    reads_settled = False  # its load warps' own `persist`
 
     turns = 2
     """The accumulator turns a launch's tensor memory holds: an epilogue reads one while the products fill
@@ -763,7 +764,8 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
                 unrolled: bool = False, accumulators: tuple = (), summed: int = 0,
                 prepared: Callable | None = None, producer: int | None = None,
                 pingpong: bool = False, chunks: tuple[int, int] | None = None,
-                once: dict | None = None, whole: bool = False, exchanged: bool = False) -> None:
+                once: dict | None = None, whole: bool = False, exchanged: bool = False,
+                settled: frozenset = frozenset()) -> None:
         """`mosaic.Family.persist`, its tiles' accumulators turning in tensor memory, no ping-pong
         (`takes_pingpong`). With `prepared`, `prepared(tile, index, slots)` rewrites each step's slots before
         its products read them (a kernel gradient's neighbouring groups' rows zeroed), run by a role of its
@@ -781,6 +783,7 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
         tile's plan whole (`mosaic.Walk.persisted`)."""
         del exchanged  # its partials leave tensor memory as its threads' stores
         self.pingponged(pingpong)
+        self.settling(settled)
         if once is not None:
             raise NotImplementedError(f"{self.name}'s tiles hold no once streams: a tile's products and its "
                                       f"read are two roles'")

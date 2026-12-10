@@ -40,7 +40,7 @@ from typing_extensions import TypeIs
 
 from dew import _environment
 from dew._builds import dew_cache_dir
-from dew._files import inside, write_atomically
+from dew._files import inside, published_by, write_atomically
 from dew._records import JSON, json_value, record, text
 from dew.data.retention import LocalRetention, evictable, read_pin
 from dew.data.shared import SharedMapping
@@ -890,14 +890,36 @@ class Store:
                     return await body.read()
 
             return Versioned(sync(loop, read_body), response["ETag"])
-        if scheme in ("gs", "gcs"):
-            metadata = fs.info(path)
-            version = str(metadata["generation"])
-            return Versioned(fs.cat_file(path, generation=version, concurrency=1), version)
+        if is_filesystem(fs, "gs"):
+            bucket, key, _ = fs.split_path(path)
+            while True:
+                # The object's generation from its own metadata (`objects.get`, never the filesystem's
+                # cached listing, which may predate another writer's object), then its bytes at that
+                # generation (`alt=media&generation=`): one version, by the JSON API's documented reads.
+                # One replaced between them, gone from a bucket keeping no versions, is read again.
+                generation = str(fs.call("GET", "b/{}/o/{}", bucket, key, json_out=True)["generation"])
+                with contextlib.suppress(FileNotFoundError):
+                    _, payload = fs.call("GET", fs.url(path), generation=generation)
+                    return Versioned(payload, generation)
         if not is_filesystem(fs, "hf"):
             raise ValueError(f"conditional publication is unavailable for {self.url}")
         version, pinned = _hub_commit(fs, path)
         return Versioned(fs.cat_file(pinned), version)
+
+    def publishes(self) -> bool | None:
+        """Whether `put_if_absent` and `put_if_match` run here: on every store `_backend` names but a zonal
+        GCS bucket, which reads through the JSON API their uploads go by but writes over gRPC alone (Rapid
+        storage's supported tools), as gcsfs reads its bucket's layout (`_bucket_layout`, where its
+        filesystem reads zonal buckets); None where that lookup failed (gcsfs's UNKNOWN, which it asks
+        again later)."""
+        try:
+            fs, path, _ = self._backend()
+        except ValueError:
+            return False
+        if not is_filesystem(fs, "gs"):
+            return True
+        layout = _bucket_layout(fs, fs.split_path(path)[0])
+        return None if layout == "UNKNOWN" else layout != "ZONAL_HIERARCHICAL"
 
     def put_if_absent(self, payload: bytes) -> str:
         return self._put(payload, None)
@@ -997,6 +1019,14 @@ class Store:
         return outcome.oid
 
 
+def _bucket_layout(fs: AbstractFileSystem, bucket: str) -> str | None:
+    """The layout gcsfs reads of `bucket` (`ExtendedGcsFileSystem._lookup_bucket_type`'s name:
+    ZONAL_HIERARCHICAL, HIERARCHICAL, NON_HIERARCHICAL, or UNKNOWN where its lookup failed), the boundary to
+    that private lookup; None where `fs` reads no zonal bucket (gcsfs's extension off)."""
+    lookup = getattr(fs, "_sync_lookup_bucket_type", None)
+    return None if lookup is None else lookup(bucket).name
+
+
 def hub_repository(fs: HfFileSystem, path: str, refused: str
                    ) -> tuple[HfFileSystemResolvedRepositoryPath, HfApi]:
     """`path`'s Hub repository as `fs` resolves it, and a client of `fs`'s own endpoint and token (`HfApi`),
@@ -1040,3 +1070,31 @@ def _registered() -> None:
             options = dict(values)
             base = options.pop("base")
             _profile(name, base, options)
+
+
+class _Published:
+    """The stores' conditional writes by object URL (`Store`'s `get_versioned`, `put_if_absent`,
+    `put_if_match`, `publishes`) as the modules below the data layer read them (`dew._files.Publisher`)."""
+
+    def versioned(self, url: str) -> tuple[bytes, str] | None:
+        with contextlib.suppress(FileNotFoundError):
+            held = Store(url).get_versioned()
+            return held.data, held.version
+        return None
+
+    def published(self, url: str, payload: bytes, version: str | None) -> bool:
+        store = Store(url)
+        try:
+            if version is None:
+                store.put_if_absent(payload)
+            else:
+                store.put_if_match(payload, version)
+        except PreconditionFailed:
+            return False
+        return True
+
+    def publishes(self, url: str) -> bool | None:
+        return Store(url).publishes()
+
+
+published_by(_Published())

@@ -29,7 +29,7 @@ from dew import _environment
 from dew._builds import dew_cache_dir
 from dew._devices import apply_xla_flags, cuda_builds, deterministic_ops_requested, xla_flag
 from dew._facts import Held, recording, replay, still
-from dew._files import is_uri, write_atomically, written_once
+from dew._files import is_uri, publisher, write_atomically, written_once
 from dew._records import JSON
 
 _log = logging.getLogger(__name__)
@@ -220,8 +220,9 @@ def enable_compilation_cache(path: str, *, implicit: bool = False):
     first configuration that compiles, but would still take a stored pick
     over that one, so such a run names an empty directory.
 
-    A bucket's cache (gs://, `is_uri`) is JAX's to read and write; the picks and
-    lowerings, files of this host's, are kept where `_sidecars` says (row 15452).
+    A bucket's cache (gs://, `is_uri`) is JAX's to read and write; XLA's picks and
+    the lowerings, files of this host's, are kept where `_sidecars` says (row 15452),
+    Dew's kernels' picks and verdicts in the bucket (`records_root`).
     JAX's settings the caller made are theirs (`_asked`, row 15453): a kernel
     cache they asked JAX for takes the picks' place, and the thresholds that
     cache every program are the implicit cache's alone (`implicit`,
@@ -423,13 +424,34 @@ def _jaxlib() -> str:
 
 
 def records_root() -> str:
-    """Where Dew's own records of the executable cache this process compiles to are kept, files of this
-    host's as XLA's picks are (`autotune_dir` of where its sidecars go, `_sidecar_place`, whether or not
-    this process can write there): its kernels' measured picks (`kernel_picks_path`), certification's
-    verdicts and derived choices (`dew.nn.kernels.tuning`), each read and written where its reader states. A
-    bucket's URI is JAX's alone to read and write (row 15528: these were made under a `gs:` tree in the
-    working directory)."""
-    return autotune_dir(_sidecar_place(default_compilation_cache_dir()))
+    """Where Dew's own records of the executable cache this process compiles to are kept, beside its
+    executables (`autotune_dir`, whether or not this process can write there): its kernels' measured picks
+    (`kernel_picks_path`), certification's verdicts and derived choices (`dew.nn.kernels.tuning`), each read
+    and written where its reader states. A bucket's cache (gs://, `is_uri`) keeps them in the bucket, read
+    and written as objects (`tuning._contents`, `tuning._published`), so every node reading the cache reads
+    them too: kept on each host apart, a node of a pool new to the cache certified and measured every kernel
+    again (row 15528's were made under a `gs:` tree in the working directory instead). A bucket that takes
+    no conditional write (`_publishing`: a zonal GCS bucket's), or none known, keeps them on this host."""
+    cache = default_compilation_cache_dir()
+    return autotune_dir(cache if is_uri(cache) and _publishing(cache) else _sidecar_place(cache))
+
+
+_PUBLISHING: dict[str, bool] = {}
+"""Each bucket root's `_publishing`, once its store answered it."""
+
+
+def _publishing(root: str) -> bool:
+    """Whether the bucket at `root` is known to take the conditional writes Dew's records are made by (the
+    data layer's store, `dew._files.publisher`), asked once a process: one whose layout its store could not
+    read (gcsfs's lookup refused or failed) keeps the process's records on its host, never asking each
+    record's lookup again. None is known where no data layer is imported, which registers the store, and
+    asked again once it is."""
+    if (known := _PUBLISHING.get(root)) is None:
+        store = publisher()
+        if store is None:
+            return False
+        known = _PUBLISHING[root] = bool(store.publishes(root))
+    return known
 
 
 def kernel_picks_path(device_kind: str) -> str:
@@ -569,6 +591,29 @@ RECORDING = (KERNEL_SEEN, KERNEL_ROUTES, KERNEL_WEIGHED)
 """The contexts a trace records into (`KERNEL_SEEN`, `KERNEL_ROUTES`, `KERNEL_WEIGHED`): JAX keys its trace
 caches on their values' identities so a cached trace records again, and the program is the same under any
 of them, as the persistent cache's key reads none."""
+
+
+@contextlib.contextmanager
+def facts_apart() -> Iterator[None]:
+    """A block in which the kernel choices (`KERNEL_CHOICES`), which a trace reads only through a traced fact
+    (`dew.nn.kernels.generation.kernel_named`), stand at their default, so the key of a trace held with the
+    facts it read (`dew.nn.kernels.options.trace_context`'s `facts_apart`) states none, and the trace holds
+    under every choice it did not read."""
+    with KERNEL_CHOICES(()):
+        yield
+
+
+READ_AS_FACTS: set[contextvars.ContextVar] = set()
+"""The context variables of Dew's a trace reads only through a traced fact (`read_as_fact`), which the key of
+a trace held with the facts it read leaves out (`dew.nn.kernels.options.trace_context`'s `facts_apart`)."""
+
+
+def read_as_fact[Variable: contextvars.ContextVar](variable: Variable) -> Variable:
+    """`variable`, a context variable a trace reads only through a traced fact (the certifying device,
+    `dew.nn.kernels.templates.report.certifying_kind`): registered so the key of a trace held with the facts
+    it read leaves it out (`READ_AS_FACTS`)."""
+    READ_AS_FACTS.add(variable)
+    return variable
 
 
 @contextlib.contextmanager
@@ -801,35 +846,51 @@ def persist_compilations() -> None:
     one. XLA reads the autotuner's flags (`enable_compilation_cache`) as the backend opens, so a
     process whose backend is open keeps its executables here and measures its picks again.
     """
-    if not jax.config.jax_enable_compilation_cache:
+    enabled, named = jax.config.jax_enable_compilation_cache, jax.config.jax_compilation_cache_dir
+    directory = default_compilation_cache_dir()
+    # Asked of every process of a pool before any of them leaves (row 15372): one process skipping the
+    # pool's round where its own setting differs, a cache it was named or turned off, left every later
+    # agreement of the run a round out of step, each process reading another's word for its own.
+    refused = _implicit_refused(directory, enabled, named or None)
+    if not enabled:
         return
-    if jax.config.jax_compilation_cache_dir:
+    if named:
         # A directory the user or a launcher named (JAX_COMPILATION_CACHE_DIR) is theirs, and the
         # kernels' lowerings follow it (`_sidecars`): left off, every program and process lowered every
         # Mosaic kernel again, 35 to 50 s a program on a 4B decoder's step (FS-TRACE-REAL).
-        if (local := _sidecars(jax.config.jax_compilation_cache_dir)) is not None:
+        if (local := _sidecars(named)) is not None:
             keep_lowerings(local)
         return
-    directory = default_compilation_cache_dir()
-    if not _implicit_refused(directory):
+    if not refused:
         enable_compilation_cache(directory, implicit=True)
 
 
 @functools.cache
-def _implicit_refused(directory: str) -> bool:
+def _implicit_refused(directory: str, enabled: bool, named: str | None) -> bool:
     """Whether the pool keeps no executables in the cache it was named none (`directory`,
     `persist_compilations`), asked once a process, agreed by the pool and said once where it keeps none: a
     process that cannot keep a file where the cache keeps them (a read-only home, row 15388: its error stopped
-    a run's load and a task's; `_unwritable`), each probing apart before any of JAX's settings move, or
-    processes reading it as directories of their own (`seen_by_every_process`). A directory a run or a caller
-    names is theirs, and its error stops them (`enable_compilation_cache`)."""
+    a run's load and a task's; `_unwritable`), each probing apart before any of JAX's settings move,
+    processes reading it as directories of their own (`seen_by_every_process`), or processes whose own
+    settings differ (one `named` a directory, or its cache not `enabled`), whose caches would hold a step on
+    some and not others. Every process of a pool takes its rounds whatever its own settings, each deciding
+    from what all stated. A directory a run or a caller names is theirs, and its error stops them
+    (`enable_compilation_cache`)."""
     from dew._coordination import from_every_process, pool_size, seen_by_every_process
 
     # A process alone probes for itself, its backend unopened: XLA reads the flags `enable_compilation_cache`
     # sets as the backend opens, which a pool's round (`jax.process_count`) would open first.
     alone = pool_size() == 1
-    reasons = [_unwritable(directory)] if alone else from_every_process(_unwritable(directory))
-    failed = next(((rank, reason) for rank, reason in enumerate(reasons) if reason is not None), None)
+    stated = (enabled, named, None if named or not enabled else _unwritable(directory))
+    statements = [stated] if alone else [tuple(each) for each in from_every_process(list(stated))]
+    if any(each[:2] != (True, None) for each in statements):
+        if any(each[:2] == (True, None) for each in statements) and stated[:2] == (True, None):
+            _log.warning("compiling with no persistent cache, so a restart compiles again: the processes' "
+                         "caches differ (%s), which would hold a step on some and compile it on others; "
+                         "name one directory every process writes (JAX_COMPILATION_CACHE_DIR, "
+                         "--trainer.compilation-cache-dir)", [each[:2] for each in statements])
+        return True
+    failed = next(((rank, each[2]) for rank, each in enumerate(statements) if each[2] is not None), None)
     if failed is not None:
         rank, reason = failed
         refused = f"is not writable{'' if alone else f' on process {rank}'} ({reason})"

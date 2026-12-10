@@ -103,26 +103,12 @@ def test_one_helper_shares_a_mask_whose_literal_is_typed_by_the_value_it_selects
     value = jnp.arange(1.0, 13.0, dtype=jnp.float32).reshape(4, 3)
     for (made,), name in ((emitted["apart"](gate, value), "apart"), (emitted["alike"](value, gate), "alike")):
         np.testing.assert_array_equal(np.asarray(made), np.asarray(masked(gate, value)), err_msg=name)
-
-
-def test_a_helper_traced_as_its_own_call_prints_what_its_caller_reads_of_it():
-    """A program calling a helper traced as a call of its own (`jax.jit`, as the bit-exact helpers trace),
-    one of whose outputs it never reads, prints the helper's body in its place without the work only that
-    output reads (`printed.formed`): the text the helper traced inline prints, no statement unread."""
-    from dew.algebra import printed
-
-    @jax.jit
-    def fields(x):
-        bits = jax.lax.bitcast_convert_type(x, jnp.int32)
-        return bits >> 23, bits & 0x7FFFFF
-
-    def inline(x):
-        return jax.lax.bitcast_convert_type(x, jnp.int32) >> 23
-
-    x = jnp.zeros((4,), jnp.float32)
-    nested, _ = printed.formed(jax.make_jaxpr(lambda x: fields(x)[0])(x))
-    flat, _ = printed.formed(jax.make_jaxpr(inline)(x))
-    assert nested.render("form") == flat.render("form"), nested.render("form")
+    # A helper traced as a call of its own (`jax.jit`), one of whose outputs its caller never reads, prints
+    # without the work only that output reads (`printed.formed`): no mask of its unread mantissa.
+    fields = jax.jit(lambda x: (jax.lax.bitcast_convert_type(x, jnp.int32) >> 23,
+                                jax.lax.bitcast_convert_type(x, jnp.int32) & 0x7FFFFF))
+    read, _ = printed.formed(jax.make_jaxpr(lambda x: fields(x)[0])(jnp.zeros((4,), jnp.float32)))
+    assert "8388607" not in read.render("form") and "0x7fffff" not in read.render("form").lower(), read
 
 
 def exponentials(x):

@@ -68,6 +68,7 @@ from dew.distributed.placement import Layout, MeshSpec, Placement, Validation, d
 from dew.held_updates import holds_back, waiting
 from dew.inputs import Field, InputSpec
 from dew.mesh import STAGE_AXIS, LayoutRefused, LogicalAxes
+from dew.nn.backbones.looping import gathered_axes, stream_axes
 from dew.nn.dense import NVFP4_HISTORY, NVFP4_PENDING, pending_amax
 from dew.nn.finite import checked
 from dew.nn.flops import MissingFlopsCount
@@ -75,7 +76,8 @@ from dew.nn.kernels.options import Compiling, attempting, shapes_of
 from dew.nn.kernels.targets import GpuTarget
 from dew.nn.kernels.templates import report
 from dew.nn.numerics import Numerics
-from dew.nn.sharding import Link, Schedule, boxed, tracing
+from dew.nn.protocols import GATHERED_COPY
+from dew.nn.sharding import Link, Schedule, boxed, stacked_axes, tracing
 from dew.objectives.base import (
     Aux,
     Initializer,
@@ -176,6 +178,7 @@ from dew.training.memory import (
     split_share,
 )
 from dew.training.model_flops import TOKENS, TRAINING_FLOPS, model_shapes, prepare_counts, uncounted
+from dew.training.narrow import HandedCopies
 from dew.training.observe import Observe
 from dew.training.phase_passes import PhasePasses, SampledPasses
 from dew.training.planning import Candidate, Planned, Trials, read_whole, released, splits
@@ -713,8 +716,19 @@ class Trainer(Generic[Loss, Effects]):
             frozen = tuple(frozen_trees(params, stack_sites(self.objective, params)))
             for path, _, _ in frozen:
                 params = placed_at(params, path, {})
-        placed = self.layout.shardings(mesh, dataclasses.replace(state, variables=params, accumulation=None))
+        handed = None if state.compute is None else state.compute.get(GATHERED_COPY)
+        compute = None if state.compute is None else (
+            {name: tree for name, tree in state.compute.items() if name != GATHERED_COPY} or None)
+        placed = self.layout.shardings(mesh, dataclasses.replace(state, variables=params, accumulation=None,
+                                                                 compute=compute))
         placed = placed if self.host_master else self.layout.hosted(placed, state)
+        stacked = NamedSharding(mesh, P(stacked_axes(
+            mesh, gathered_axes(stream_axes(self.layout.axis_rules)))))
+        if handed is not None:
+            # A window's handed copies of its looped block, stacked over the gathered axes' devices
+            # (`looping.handed_copy`).
+            copies = jax.tree.map(lambda _: stacked, handed)
+            placed = dataclasses.replace(placed, compute={**(placed.compute or {}), GATHERED_COPY: copies})
         for path, tree, sites in frozen:
             placed = dataclasses.replace(placed, variables=placed_at(
                 placed.variables, path, self._frozen_shardings(state, path, tree, sites)))
@@ -729,8 +743,11 @@ class Trainer(Generic[Loss, Effects]):
             sample = jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape[1:], x.dtype), tree)
             layout = batch_shardings(mesh, sample) if batches else self.layout.shardings(mesh, sample)
             return jax.tree.map(lambda s: NamedSharding(mesh, P(None, *s.spec)), layout)
+        # A handed copy's partial sum (a leaf of one more axis than its parameter) stacked as the copy is.
         pending = dataclasses.replace(pending,
-            gradient=None if accumulation.gradient is None else placed.variables["params"],
+            gradient=None if accumulation.gradient is None else jax.tree.map(
+                lambda spec, held, param: stacked if held.ndim == param.ndim + 1 else spec,
+                placed.variables["params"], accumulation.gradient, state.variables["params"]),
             batches=buffered_shardings(accumulation.batches, batches=True),
             variables=buffered_shardings(accumulation.variables, batches=False))
         return dataclasses.replace(placed, accumulation=pending)
@@ -996,10 +1013,11 @@ class Trainer(Generic[Loss, Effects]):
     def _builds_window(self, state: TrainState, candidate: Candidate, window: int) -> bool:
         """Whether a step of `window` microbatches over `state` builds its window first (`_window_of`): a
         state that holds none, or one whose window replays other shapes, as a ramp's stage's or a phase's
-        of other device steps does, each beginning where an update does."""
-        held = state.window
-        return window > 1 and self.step is None and (
-            held is None or not held.replays(candidate.prepared.window))
+        of other device steps does, each beginning where an update does, or sums its gradient laid out
+        otherwise (`Accumulation.sums`: an earlier Dew's, holding no looped block's copies)."""
+        held, laid = state.window, candidate.prepared.window
+        return window > 1 and self.step is None and (held is None or not held.replays(laid)
+                                                     or not held.sums(laid))
 
     def _windowing(self, device: tuple[DeviceStep, ...]) -> Windowing:
         """What its runs' empty windows are built by (`empty_window`), the records its `device` steps make."""
@@ -1034,17 +1052,19 @@ class Trainer(Generic[Loss, Effects]):
 
     def _transaction(self, shapes, copies, split: int, resting: Mapping[str, object] | None = None,
                      sampled: bool = False, placed=None, apart: bool = False, *,
-                     objective: Objective[Loss, Effects]) -> Transaction:
+                     objective: Objective[Loss, Effects], handed: HandedCopies | None = None) -> Transaction:
         """The objective transaction over a step's batch read in `split` microbatches (`_step_body`), its
-        window committed in a program of its own where `apart` (`Transaction.apart`)."""
+        window committed in a program of its own where `apart` (`Transaction.apart`), its state holding
+        `handed`'s copies a window (`Transaction.handed`)."""
         return Transaction(objective, self.optimizer, split * self.accumulation, shapes, copies, split=split,
                            record=self.record, resting=resting, examples=self._shape.examples,
                            inspection=self.inspection if sampled else None, placed=placed,
-                           skip=self.skip_nonfinite, calls=self.phase_passes.sampled is not None, apart=apart)
+                           skip=self.skip_nonfinite, calls=self.phase_passes.sampled is not None, apart=apart,
+                           handed=handed)
 
     def _step_body(self, shapes, copies, split: int, resting: Mapping[str, object] | None = None,
                    sampled: bool = False, placed=None, apart: bool = False, *,
-                   objective: Objective[Loss, Effects]):
+                   objective: Objective[Loss, Effects], handed: HandedCopies | None = None):
         """The objective transaction over a step's batch read in `split` microbatches, which brings the
         state's fields `resting` places in host memory to the device only once its gradient is ready, a
         chunk at a time (`Transaction.past`), and, `sampled`, summarizes what the run inspects at its
@@ -1052,7 +1072,7 @@ class Trainer(Generic[Loss, Effects]):
         invented commit telemetry, which reads it whole."""
         if self.step is None:
             return self._transaction(shapes, copies, split, resting, sampled, placed, apart,
-                                     objective=objective).step()
+                                     objective=objective, handed=handed).step()
         # A custom step need not run the objective's loss, which passes a model the run's progress.
         refuse_unpassed_progress(objective, passes=isinstance(self.step, PassesProgress))
         custom = self.step(objective, self.optimizer)
@@ -1063,11 +1083,12 @@ class Trainer(Generic[Loss, Effects]):
         return run
 
     def _commit_body(self, shapes, copies, split: int, resting: Mapping[str, object] | None = None,
-                     placed=None, *, objective: Objective[Loss, Effects]) -> Callable:
+                     placed=None, *, objective: Objective[Loss, Effects],
+                     handed: HandedCopies | None = None) -> Callable:
         """The commit of a window its step's microbatches pooled apart (`_step_body`'s `apart`,
         `Transaction.commit_window`)."""
         return self._transaction(shapes, copies, split, resting, placed=placed, apart=True,
-                                 objective=objective).commit_window
+                                 objective=objective, handed=handed).commit_window
 
     def _warmed(self, plan: FitPlan, run: FitRun, state: TrainState, shardings: Placement[TrainState], *,
                 first: bool) -> None:
@@ -1249,9 +1270,10 @@ class Trainer(Generic[Loss, Effects]):
         `checkpoint_final=True` also writes the final state, independently of that cadence. A duration is
         checked at each `log_every` step, so they are written at the first log step after that much time, and
         every `checkpoints.local_every` steps to the local directory. A preemption notice (a scheduler's
-        SIGTERM; `PreemptionNotice`) stops the run at the next step every process agrees on. That step's state
-        and data position are written, the final validation is skipped, and fit raises `Preempted`, which ends
-        the program with status 143 unless caught. Run it again and fit resumes from there.
+        SIGTERM; `PreemptionNotice`) stops the run at the next step every process agrees on, or where the
+        update window that step is inside closes. That step's state and data position are written, the final
+        validation is skipped, and fit raises `Preempted`, which ends the program with status 143 unless
+        caught. Run it again and fit resumes from there.
 
         Previews are generated only when `preview=True` and a tracker receives them; scalar reporting never
         triggers preview work. `scored_to`, a directory, takes every validation batch's scoring artifacts at
@@ -2055,9 +2077,11 @@ class Trainer(Generic[Loss, Effects]):
                                                                              shardings, position, branch)
         # Asked at every step on every process, as JAX's agreement needs, before the step's save, so a
         # stop's save is its one save, whole; the last step ends the run. A pause falls on the same step
-        # on every process, so where it is reached none asks.
+        # on every process, so where it is reached none asks. A notice reached inside an update window
+        # stops the run where the window closes, its save holding none (a window's handed copies' partial
+        # sums, `narrow.Handed`, a block's gradient on each device): the notice stays reached until then.
         assert run.notice is not None
-        stopping = paused or cut or (not ending and run.notice.reached())
+        stopping = paused or cut or (not ending and run.notice.reached() and not occupied(state.window))
         if not ending:
             self._saves(plan, run, interval, state, position, scores, evaluation_due=evaluation_due,
                         full=stopping)

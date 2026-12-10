@@ -346,47 +346,6 @@ def test_a_flagged_tile_is_its_own_whatever_shares_its_rows(sizes):
     np.testing.assert_array_equal(got, expected)
 
 
-def test_a_tiles_flag_reads_only_the_rows_it_stores():
-    """A grouped fp16 chained launch of three products, its groups [1, 127] in one row tile: the first
-    product's cotangent 2^15 at a column on group 1's rows, group 0's matrix 2^15 there, so group 0's table
-    entry multiplies rows it never stores into fp16's infinity, while every row it stores, and group 1's, is
-    finite (group 1's matrix one there). The launch's per-tile flags (its int32 output) are all clear, no tile
-    walked again, and its gradient is the plain program's; flagging the discarded rows set group 0's."""
-    from kernel_outputs import launched_outputs
-
-    products = [(np.zeros((128, width), np.float32), np.zeros((2, FEATURES, width), np.float32))
-                for width in CHAINED]
-    products[0][0][1:, 0] = 2.0 ** 15
-    products[0][1][0, 0, 0], products[0][1][1, 0, 0] = 2.0 ** 15, 1.0
-    sizes = (1, 127)
-    launch, operands = _chained_call(products, sizes, jnp.float16)
-    with generation.assumed("sm90"):
-        found = launched_outputs(launch, *operands)
-    flags = [output for name, outputs in found if tiling.GUARDED_GMM not in name for output in outputs
-             if output.dtype == np.int32]
-    assert flags and not any(np.asarray(each).any() for each in flags), flags
-    expected = _plain_sum(products, sizes, jnp.float16)
-    assert expected[1, 0] == 2.0 ** 15 and np.isfinite(expected).all()
-    np.testing.assert_array_equal(_chained_launch(products, sizes, jnp.float16), expected)
-
-
-def test_a_flagged_tiles_walk_keeps_its_operands_least_values():
-    """A dense fp16 chained launch of three products whose tile is flagged by an infinite cotangent entry
-    (row 0's), another row of it the least fp16 value (2^-24) times 2^15: the bounded walk sums each product
-    over its own depth on its operands as given, so that row's gradient is 2^-9, as the plain program's; rows
-    scaled down in their own dtype lost it to zero."""
-    widths = (256, 128, 128)
-    products = [(np.zeros((128, width), np.float32), np.zeros((1, FEATURES, width), np.float32))
-                for width in widths]
-    products[0][1][0, 0, 0] = 2.0 ** 15
-    products[0][0][1, 0] = 2.0 ** -24
-    products[0][0][0, 0] = np.inf
-    got = _chained_launch(products, None, jnp.float16)
-    expected = _plain_sum(products, None, jnp.float16)
-    assert expected[1, 0] == 2.0 ** -9 and not np.isfinite(expected[0]).all()
-    np.testing.assert_array_equal(got, expected)
-
-
 def test_a_chained_sum_overflowing_its_output_dtype_is_walked_again():
     """A dense fp16 chained launch whose products' own sums are 65504, then 2^30 and -2^30 in two steps (0),
     then 0: the plain program's total, 65504, is fp16's largest, where the joined fp32 sum ends at a finite

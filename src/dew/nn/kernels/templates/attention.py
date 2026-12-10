@@ -1998,11 +1998,12 @@ def output_split(out: jax.Array) -> Split:
 def takes_output_residuals(hooks: Hooks, dtype, *, accurate: bool) -> bool:
     """Whether a training forward keeps its output for the backward's D (`output_split`, FlashAttention's
     `rowsum(dO ⊙ O)`) in place of its anchor's split sums: a 16-bit call in the fast form with no initial
-    state, no dropout and no output hook (D is the attention's own output's). Its forward is the inference
-    walk alone, which writes its rows beside the output (avoiding the anchor peaks pass, split-sum walk, and
-    D reductions); the backward's D is then the rounded output's, as FlashAttention's is, which check 1 judges
-    a term at a time. The accurate form, an initial state (whose anchor keeps a sink's share) and fp32 keep
-    the anchor's."""
+    state, no dropout and no output hook within it (D is the attention's own output's: a hook's fp32 input
+    where one takes it past the call, `attention_route._attend_forward`). Its forward is the inference walk
+    alone, which writes its rows beside the output (avoiding the anchor peaks pass, split-sum walk, and D
+    reductions); the backward's D is then the output's as it leaves, the rounded one as FlashAttention's is,
+    which check 1 judges a term at a time. The accurate form, an initial state (whose anchor keeps a sink's
+    share) and fp32 keep the anchor's."""
     return (jnp.dtype(dtype).itemsize == 2 and not accurate and hooks.initial is None and hooks.drop is None
             and hooks.output.fn is None)
 

@@ -34,7 +34,8 @@ def flagged(build: grouped_cells.Reference, gpu: str) -> list[tuple]:
         if isinstance(receipt, grouped_cells.Together):
             form, cell = "together", tuple(sorted(rows.matrices))
         else:
-            forms = (("formed", receipt.formed), ("epilogued", receipt.epilogued))
+            forms = (("grouped", not receipt.dense), ("formed", receipt.formed),
+                     ("epilogued", receipt.epilogued))
             form = " ".join(name for name, held in forms if held) or "plain"
             cell = receipt.matrix
         cells.append((receipt.made.value, form, cell, (rows.fewest, rows.most), receipt.reference))

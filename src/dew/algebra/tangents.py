@@ -258,7 +258,7 @@ def derived(primal: Callable, name: str | Callable[..., str], *, layout: str = "
     (`derived_rule`)."""
     from dew.nn.derivatives import Realization, Statement, bind
 
-    return bind(Statement("test_every_derived_tangent_holds_every_order", derived=name,
+    return bind(Statement("test_every_derived_tangent_holds_its_bound_orders", derived=name,
                           nondiff_argnums=tuple(nondiff_argnums)),
                 Realization(primal, kind=kind, layout=layout, axes=axes))
 

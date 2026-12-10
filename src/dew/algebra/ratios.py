@@ -84,6 +84,17 @@ class Ratio:
     """The derivative this form is of its site's ratio (`_ratio_jvp` counts it, a transpose keeps it): its
     first, a training step's forward tangent and its transpose, the one a plain evaluation's operations
     compute where one holds it (`_realized`, `_plain_tangent`)."""
+    guarded: bool = False
+    """Its plain first derivative one contraction of two factors whose zero factors annihilate their terms
+    whatever the other (`guarded_product`: the finite parts' contraction, the non-finite terms counted by
+    sign), as the windowed engine's products annihilate them (`ieee_products` off), at one contraction's
+    cost: a guarded product's (`contraction.contracted_ratio`'s `annihilating`); a term of other factors
+    the ratio's own."""
+    einsum: tuple = ()
+    """Its plain first derivative's contraction's product (`_contracted`), the `(name, value)` keywords of
+    `precision.float32_einsum` its site's own dot takes (its precision and preferred element type, sorted),
+    so a scaled product's first derivative runs the realization's dot, summed as it sums; none, the state's
+    (`recurrence_algebra.STATE_PRECISION`)."""
     owed: bool = False
     """Its plain first derivative's products each rounded once, their coefficients' powers of two owed in
     their exponents (`_owed`: `float_bits.owed_product`), a scale's site's (`templates.gemm.factored`'s):
@@ -458,26 +469,20 @@ def _realized(operands, form: Ratio) -> jax.Array | None:
       product of a value and at most one factor in the plain formula's order, the decay applied first
       (`scan._times_decayed_value`, a decayed value's first derivative's own; `_decayed`); or
     - owed (`Ratio.owed`): each term's product rounded once, its power of two owed (`_owed`).
-    None elsewhere, every other order among them, and a coefficient the format holds as a subnormal or holds
-    none past its largest (each a ratio's then: unlanded factors, never a float out of range where the whole
-    is in it: a decay or a scale met before a direction past the range). Its operations are its own
-    equations (`_plainly`), each held to its own contract, never a ratio's."""
+    None elsewhere and every other order among them. Its operations are its own equations (`_plainly`),
+    each held to its own contract, never a ratio's."""
     if (form.order != 1 or form.denominator or form.products or form.reduced or form.power != 1
             or form.track_directions or form.store_subnormal or not form.numerator):
         return None
     rank = max(operand.ndim for operand in operands)
     laid = [_laid_to(operand, rank) for operand in operands]
     dtype = operands[0].dtype
-    limits = jnp.finfo(dtype)
-    if not form.owed and any(0 < abs(coefficient) < float(limits.tiny) or abs(coefficient) > float(limits.max)
-                             for coefficient, _ in form.numerator):
-        return None
     kinds = {factor[0] for _, factors in form.numerator for factor in factors}
     domain = np.broadcast_shapes(*(operand.shape for operand in laid))
     summed = _summed(form)
     if form.owed:
         found = _owed(laid, form) if kinds == {"v"} else None
-    elif form.ieee_products and kinds == {"v"}:
+    elif (form.ieee_products or form.guarded) and kinds == {"v"}:
         found = _contracted(laid, form, domain)
     elif not form.ieee_products and "e" in kinds and kinds <= {"v", "e", "s"} and form.units.scale == 1.0:
         found = _decayed(laid, form)
@@ -530,9 +535,19 @@ def _contracted(laid: list, form: Ratio, domain: tuple[int, ...]) -> jax.Array |
     along an axis of their own, so their products are summed in one contraction (summed apart, a replay's
     read where both its reader and its state move cancelled past its recurrence's error, Mamba-3's chunked
     forward mode); an axis summed over that no term's operand holds counts each term once (`Ratio.over`'s
-    account: an operand kept for the domain's extent alone multiplies nothing). None for terms of several
-    structures, and for operands holding one axis placed apart (`_split_apart`)."""
-    from dew.nn.kernels.recurrence_algebra import portable_einsum
+    account: an operand kept for the domain's extent alone multiplies nothing). Terms sharing one coefficient
+    are summed in one contraction and scaled after, JAX's derivative of a scaled product bitwise. None for
+    terms of several structures, and for operands holding one axis placed apart (`_split_apart`)."""
+    from dew.nn.kernels.recurrence_algebra import STATE_PRECISION
+    from dew.nn.precision import float32_einsum
+
+    def plain_einsum(subscripts, *parts):
+        return float32_einsum(subscripts, *parts, **(dict(form.einsum) or {"precision": STATE_PRECISION}))
+
+    def portable_einsum(subscripts, *parts):
+        if form.guarded:
+            return guarded_product(functools.partial(plain_einsum, subscripts), *parts)
+        return plain_einsum(subscripts, *parts)
 
     rank = len(domain)
     letters = "abcdefghijklmnopqrstuvwxyz"
@@ -546,6 +561,10 @@ def _contracted(laid: list, form: Ratio, domain: tuple[int, ...]) -> jax.Array |
     if len(structure) != 1:
         return None
     (axes,) = structure
+    if form.guarded and len(axes) != 2:
+        # A guarded product of two factors alone: a term of any other arity is the ratio's, whose zero
+        # factors annihilate it however many there are.
+        return None
     held = sorted({place for each in axes for place in each})
     if _split_apart(laid, kept):
         return None
@@ -560,19 +579,72 @@ def _contracted(laid: list, form: Ratio, domain: tuple[int, ...]) -> jax.Array |
     def labels(places, extra=""):
         return "".join(letters[place] for place in places) + extra
 
+    def stacked(weigh):
+        # The terms laid side by side along an axis of their own and summed in one contraction, its first
+        # operand's each weighed by its coefficient where `weigh`.
+        slots = [[squeezed(indices[place]) for _, indices in terms] for place in range(len(axes))]
+        if weigh:
+            slots[0] = [weighed(coefficient, part)
+                        for (coefficient, _), part in zip(terms, slots[0], strict=True)]
+        return portable_einsum(",".join(labels(each, letters[-1]) for each in axes) + "->" + labels(output),
+                               *[jnp.concatenate([part[..., None] for part in slot], axis=-1)
+                                 for slot in slots])
+
+    shared = {coefficient for coefficient, _ in terms}
+    if len(terms) > 1 and len(shared) == 1 and shared != {1.0}:
+        # One coefficient every term shares: the terms summed in one contraction and scaled after (a scaled
+        # product's derivative as JAX's of its value, `(dq k + q dk) s`, one sum rounded once).
+        (coefficient,) = shared
+        found = weighed(coefficient, stacked(weigh=False))
+        return found.reshape(tuple(domain[place] if place in output else 1 for place in range(rank)))
     if len(terms) == 1:
         coefficient, indices = terms[0]
         parts = [squeezed(index) for index in indices]
         parts[0] = weighed(coefficient, parts[0])
         subscripts = ",".join(map(labels, axes))
+        found = portable_einsum(subscripts + "->" + labels(output), *parts)
     else:
-        slots = [[squeezed(indices[place]) for _, indices in terms] for place in range(len(axes))]
-        slots[0] = [weighed(coefficient, part)
-                    for (coefficient, _), part in zip(terms, slots[0], strict=True)]
-        parts = [jnp.concatenate([part[..., None] for part in slot], axis=-1) for slot in slots]
-        subscripts = ",".join(labels(each, letters[-1]) for each in axes)
-    found = portable_einsum(subscripts + "->" + labels(output), *parts)
+        found = stacked(weigh=True)
     return found.reshape(tuple(domain[place] if place in output else 1 for place in range(rank)))
+
+
+def guarded_product(plain: Callable[[jax.Array, jax.Array], jax.Array], a: jax.Array,
+                    b: jax.Array) -> jax.Array:
+    """`plain(a, b)`, a product of two operands, each term a zero factor annihilates whatever the other (a
+    derivative's: a cotangent's or a direction's zero against an infinite or NaN operand none): the product
+    of the finite parts, and where an operand holds a non-finite entry (formed apart, where any does: an
+    unmapped call's predicate; under `vmap` the predicate is batched and both branches are staged beside a
+    select) each sum's surviving infinite terms counted by sign from the stored bits (`_stored_signs`),
+    `+inf` where a positive one is, `-inf` where a negative one is, NaN where both are or a NaN meets a
+    nonzero factor."""
+    finite = plain(*(jnp.where(jnp.isfinite(x), x, jnp.zeros((), x.dtype)) for x in (a, b)))
+
+    def nonfinite():
+        def counted(*pairs):
+            return functools.reduce(jnp.add, [plain(x.astype(a.dtype), y.astype(b.dtype)) for x, y in pairs])
+
+        (a_pos, a_neg, a_nan), (b_pos, b_neg, b_nan) = _stored_signs(a), _stored_signs(b)
+        a_up, a_down = a_pos & jnp.isinf(a), a_neg & jnp.isinf(a)
+        b_up, b_down = b_pos & jnp.isinf(b), b_neg & jnp.isinf(b)
+        rising = counted((a_up, b_pos), (a_down, b_neg), (a_pos & ~a_up, b_up), (a_neg & ~a_down, b_down))
+        falling = counted((a_up, b_neg), (a_down, b_pos), (a_pos & ~a_up, b_down), (a_neg & ~a_down, b_up))
+        poisoned = counted((a_nan, b_pos | b_neg | b_nan), (a_pos | a_neg, b_nan))
+        signed = jnp.where(rising > 0, np.inf, 0.0) + jnp.where(falling > 0, -np.inf, 0.0)
+        return jnp.where(poisoned > 0, np.nan, signed).astype(finite.dtype)
+
+    unbounded = jnp.any(~jnp.isfinite(a)) | jnp.any(~jnp.isfinite(b))
+    return finite + jax.lax.cond(unbounded, nonfinite, lambda: jnp.zeros_like(finite))
+
+
+def _stored_signs(x: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """`x`'s stored signs, `(positive, negative, NaN)` masks: its sign field and its stored nonzero word (a
+    subnormal a flushing comparison reads as zero is no zero, `float_bits.stored_zero`)."""
+    from dew.nn.float_bits import stored_zero
+
+    _, sign, _, _ = raw_fields(x)
+    nan = jnp.isnan(x)
+    stored = ~stored_zero(x) & ~nan
+    return stored & (sign == 0), stored & (sign != 0), nan
 
 
 def _split_apart(laid: list, kept: dict) -> bool:

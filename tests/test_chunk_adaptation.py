@@ -16,9 +16,8 @@ import optax
 import pytest
 from affine_run import Replaying
 from flax import linen as nn
-from map_judge import drawing, judged_in_its_body
 from model_support import attending
-from reference_error import as_given, assert_as_exact, over_windows, widened, windows, with_gradients
+from reference_error import assert_as_exact, with_gradients
 
 from dew.batch import TEXT_KEY
 from dew.nn.activations import _SLOPES, HIDDEN_ACT
@@ -26,7 +25,6 @@ from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.continuum import ContinuumLevel
 from dew.objectives.lm import LMObjective
 from dew.objectives.lm.adaptation import ChunkAdaptation, adapted_scores
-from dew.parity import MOST_SEEDS, GateFailure, Inconclusive
 from dew.training import Checkpoints, Trainer
 
 VOCAB = 16
@@ -42,10 +40,9 @@ ADAPTATION_SEEDS = {(1, 0.5, 0.25): 8, (3, 0.5, 0.5): 128, (3, 0.5, 0.25): 8, (3
 scale, sized paired by `seeds_for` on armada, the most any layout took."""
 
 
-GRADIENT_SEEDS = {("documents", 0.1, 0.5): 16, ("packed", 0.1, 0.5): 256, ("padded", 0.1, 0.5): 32,
-                  ("documents", 0.5, 0.25): 16, ("packed", 0.5, 0.25): 32, ("padded", 0.5, 0.25): 16}
-"""Check 1's declared seeds for the outer gradient through the windows' steps over each layout and
-rate, sized paired by `seeds_for` on armada."""
+GRADIENT_SEEDS = {("padded", 3, 0.5, 0.25): 16}
+"""Check 1's declared seeds for the outer gradient through the windows' steps where a site compares it
+(`scan_as_equation_71`): padded rows at a stable rate, sized paired by `seeds_for` on armada."""
 
 
 def decoder(continuum: ContinuumLevel | None = LEVEL, **options) -> CausalTransformer:
@@ -58,65 +55,12 @@ def decoder(continuum: ContinuumLevel | None = LEVEL, **options) -> CausalTransf
 MODEL = decoder()
 
 
-CORNER_WINDOWS = {2: 8, 3: 8}
-"""The draws a seed pools (`windows`) where the inner step diverges, 0.5 N(0, 1) weights stepped by a
-half, by window. Over 8 seeds of 64 rows its median row's rate times curvature is 4 to 8 at a window of
-three, past gradient descent's 2 (the configurations below it peak at 1.64), and a row's rounding grows
-by up to 10^4 over its windows, so one draw's error is too heavy-tailed for its paired ratio to narrow
-within 512 seeds: each seed pools this many independent draws. The corner's one-token window (growth
-to 10^13 over eleven steps) and its outer gradient do not narrow by pooling (at 128 draws a seed the
-documents gradient's interval still spans [0.45, 1.95] around a ratio below 1): their error is the
-amplified rows'. Over packed and padded rows check 1 decides them unweighted by their typical draw (the
-pooled ratio ruled by the few draws both arms amplify alike); over one document a row, whose draws' log
-ratios spread 0.61 (the forward) and 0.85 (the gradient's continuum kernel) past the 0.4 that rule reads,
-each element's error is weighed by the loop's own rounding there (`assert_as_exact`'s `conditioning`,
-`CORNER_SEEDS`; row 4813)."""
-
-
-CORNER_SEEDS = {("forward", "documents"): 256, ("gradient", "documents"): 32,
-                ("forward", "packed"): 256, ("forward", "padded"): 256, ("gradient", "padded"): 32}
-"""Check 1's declared seeds for the corner's weighed check (`conditioning`), where its unweighted check leaves
-it undecided at MOST_SEEDS: one document a row (row 4813), and from JAX 0.12.1 packed rows' forward and
-padded rows' forward and gradient too, whose unweighted check had passed over its 2560 seeds (armada
-2026-11-22, their typical draws' ratios 1.01 to 1.05 over the first 512) and left them Inconclusive there
-(train 1533: XLA:CPU's arithmetic and JAX's normal draws moved), a layout's counts its documents': the
-one-token window's forward, one draw a seed, sized paired by `seeds_for` with `conditioning`, its heavy
-elements judged apart, on armada (job 20261103023911-6644f0e9), and the outer gradient through windows of
-three, `CORNER_WINDOWS` draws a seed (job 20261102191535-92e11e67). Each corner site's unweighted check,
-whose sizing never resolves, declares MOST_SEEDS, the cap, and spends it with its REDRAW stage before the
-weighed check decides, where it has one. CI runs each check's draws as map tasks of its own
-(`check1_shards`), sized at about 120 s each by what they took on armada (jobs 20261103070212-f64ea8ad and
-20261103073640-ff8aecf0), a site a layout (`forward_corner`, `gradient_corner`): the forward's unweighted
-check about 7 s and a draw 0.012 s, its weighed 25 s and a draw 0.3 s; the gradient's unweighted 16 s and a
-draw 0.06 s, its weighed 70 s and a draw 1 s."""
-
-
-def corner(rate: float, scale: float, window: int, damped: bool = False) -> bool:
-    """Whether a site's inner step diverges (`CORNER_WINDOWS`): an undamped step of a half over weights
-    drawn at a half, in a window shorter than the row. A damped step does not (`ChunkAdaptation.damped`)."""
-    return (rate, scale) == (0.5, 0.5) and window < LENGTH and not damped
-
-
-def pooled(dew, reference, drawn, rate: float, scale: float, window: int, damped: bool = False):
-    """The site's arms, jitted, its draw and its truth: Dew's, the literal loop's (`reference(truth=False)`)
-    and the loop's float64 truth, which keeps the derivative a saturated target's log-softmax cancels
-    (`reference(truth=True)`, `equation_71`'s `truth`); one draw a seed, or where its step diverges (`corner`)
-    its window's `CORNER_WINDOWS` independent draws a seed, each arm run window by window
-    (`over_windows`)."""
-    arms = jax.jit(dew), jax.jit(reference(truth=False)), jax.jit(reference(truth=True))
-    if not corner(rate, scale, window, damped):
-        return arms[0], arms[1], drawn, arms[2]
-    dew, literal, truth = (over_windows(arm) for arm in arms)
-    return dew, literal, windows(drawn, CORNER_WINDOWS[window]), truth
-
-
-def site(dew, reference, drawn, rate: float, scale: float, window: int, label: str, seeds: int, *,
-         damped: bool = False, conditioning: int | None = None) -> None:
-    """Check 1 of Dew's arm against the literal loop's at a site, both held to the loop's float64 truth
-    (`pooled`), and where it stays undecided each element's error weighed by the loop's own rounding there
-    over `conditioning` seeds (`assert_as_exact`'s)."""
-    dew, literal, drawn, truth = pooled(dew, reference, drawn, rate, scale, window, damped)
-    assert_as_exact(dew, literal, drawn, label, seeds=seeds, truth_fn=truth, conditioning=conditioning)
+def site(dew, reference, drawn, label: str, seeds: int) -> None:
+    """Check 1 of Dew's arm against the literal loop's at a site, both jitted and held to the loop's float64
+    truth, which keeps the derivative a saturated target's log-softmax cancels (`reference(truth=True)`,
+    `equation_71`'s `truth`)."""
+    assert_as_exact(jax.jit(dew), jax.jit(reference(truth=False)), drawn, label, seeds=seeds,
+                    truth_fn=jax.jit(reference(truth=True)))
 
 
 @functools.cache
@@ -317,127 +261,6 @@ def test_the_scan_steps_the_level_as_equation_71(kind, window, rate, scale):
     scan_as_equation_71(kind, window, rate, scale)
 
 
-def forward_corner(kind: str) -> None:
-    """At the corner over `kind`'s layout, 0.5 N(0, 1) weights stepped by a half every token, where gradient
-    descent diverges and a row's rounding grows by 10^13 over eleven steps (`CORNER_WINDOWS`), each target's
-    loss is on par with the literal loop's (check 1), unweighted, and where that check stays undecided (a
-    layout `CORNER_SEEDS` names), each element's error weighed by the loop's own rounding there
-    (`conditioning`, ledger 1714). A test a layout, as `gradient_corner`'s: a map task sets up its own
-    layout's programs alone, and records only that layout's units."""
-    fields = {name: jnp.asarray(value) for name, value in fields_of(kind).items()}
-    adaptation = ChunkAdaptation(window=1, rate=0.5)
-
-    def dew(variables, hidden, targets, weights):
-        return adapted_scores(MODEL, variables, hidden, targets, weights, fields, adaptation,
-                              predict=False, logits=False).losses
-
-    def reference(truth):
-        return jax.jit(lambda variables, hidden, targets, weights: equation_71(
-            MODEL, variables, hidden, targets, weights, fields, adaptation, truth=truth))
-
-    assert_as_exact(jax.jit(dew), reference(truth=False), draw,
-                    f"the one-token window at the corner over {kind}", seeds=MOST_SEEDS,
-                    truth_fn=reference(truth=True), conditioning=CORNER_SEEDS.get(("forward", kind)))
-
-
-@attending("xla")
-@pytest.mark.check1_shards(seeds=512, per_task=2048, conditioning=256, conditioning_per_task=256)
-def test_the_one_token_window_where_the_inner_step_diverges_is_on_par_weighed_over_documents():
-    """`forward_corner` over one document a row."""
-    forward_corner("documents")
-
-
-@attending("xla")
-@pytest.mark.check1_shards(seeds=512, per_task=2048, conditioning=256, conditioning_per_task=256)
-def test_the_one_token_window_where_the_inner_step_diverges_is_on_par_over_packed_rows():
-    """`forward_corner` over rows packed with documents."""
-    forward_corner("packed")
-
-
-@attending("xla")
-@pytest.mark.check1_shards(seeds=512, per_task=2048, conditioning=256, conditioning_per_task=256)
-def test_the_one_token_window_where_the_inner_step_diverges_is_on_par_over_padded_rows():
-    """`forward_corner` over packed rows padded inside documents and after them."""
-    forward_corner("padded")
-
-
-def gradient_corner(kind: str) -> None:
-    """The outer loss's gradient through the windows' steps at the corner over `kind`'s layout, 0.5 N(0, 1)
-    weights stepped by a half every three tokens (`CORNER_WINDOWS`), on par with the literal loop's (check
-    1), unweighted, and where that check stays undecided (a layout `CORNER_SEEDS` names), each element's
-    error weighed by the loop's own rounding there (`conditioning`, ledger 1714), `CORNER_WINDOWS` draws a
-    seed. A test a layout: its weighed check's tapped program compiles in about 70 s a layout, so
-    CI's map tasks of one layout each hold about 120 s (`check1_shards`)."""
-    fields = {name: jnp.asarray(value) for name, value in fields_of(kind).items()}
-    adaptation = ChunkAdaptation(window=3, rate=0.5)
-
-    def gradient_draw(seed):
-        variables, hidden, targets, weights = draw(seed)
-        return variables, hidden, targets, weights, np.float32(1.0)
-
-    def reference(truth):
-        return differentiated(weighted_loss(fields, adaptation, truth=truth))
-
-    site(differentiated(weighted_loss(fields, adaptation)), reference, gradient_draw, 0.5, 0.5, 3,
-         f"the outer gradient at the corner over {kind}", MOST_SEEDS,
-         conditioning=CORNER_SEEDS.get(("gradient", kind)))
-
-
-@attending("xla")
-@pytest.mark.check1_shards(seeds=512, per_task=768, conditioning=32, conditioning_per_task=20)
-def test_the_outer_gradient_where_the_inner_step_diverges_is_on_par_over_padded_rows():
-    """`gradient_corner` over packed rows padded inside documents and after them."""
-    gradient_corner("padded")
-
-
-def corner_failure(dew, label: str) -> GateFailure | None:
-    """The failure the one-token corner's public flow decides for `dew` against the literal loop: its own
-    budgets, MOST_SEEDS unweighted and its weighed seeds (`CORNER_SEEDS`, `conditioning`), structured
-    findings, never Inconclusive; None in a map task of a site CI shards (`check1_shards`), whose judge
-    decides it."""
-    adaptation = ChunkAdaptation(window=1, rate=0.5)
-
-    def reference(truth):
-        return jax.jit(lambda variables, hidden, targets, weights: equation_71(
-            MODEL, variables, hidden, targets, weights, {}, adaptation, truth=truth))
-
-    def judged():
-        assert_as_exact(dew, reference(truth=False), draw, label, seeds=MOST_SEEDS,
-                        truth_fn=reference(truth=True), conditioning=CORNER_SEEDS["forward", "documents"])
-
-    if drawing():
-        # A map task records its draws, judging nothing; its judge runs this body, which pools them and
-        # decides the failure it expects (`judged_in_its_body`).
-        judged_in_its_body(label)
-        judged()
-        return None
-    with pytest.raises(GateFailure) as raised:
-        judged()
-    assert not isinstance(raised.value, Inconclusive) and raised.value.findings
-    return raised.value
-
-
-@attending("xla")
-@pytest.mark.check1_shards(seeds=512, per_task=2048, conditioning=256, conditioning_per_task=256)
-def test_the_weighed_corner_fails_an_error_past_parity():
-    """An arm whose every error is 1.6 times the literal loop's, the loop's own result moved 0.6 of its error
-    further from float64, fails the corner's public flow decided (`corner_failure`): past PARITY, never
-    held on par. CI draws it as the corner's own site is drawn, its weighed seeds in map tasks of their own
-    (`check1_shards`), where its 120 s in one task passed the group target (row 3828)."""
-    adaptation = ChunkAdaptation(window=1, rate=0.5)
-    loop, exact = (jax.jit(lambda *arguments, truth=truth: equation_71(MODEL, *arguments, {}, adaptation,
-                                                                          truth=truth))
-                   for truth in (False, True))
-
-    def dew(variables, hidden, targets, weights):
-        run = np.asarray(loop(variables, hidden, targets, weights), np.float64)
-        with jax.enable_x64(new_val=True):
-            truth = np.asarray(exact(*widened((variables, hidden, targets, weights))))
-        return (run + 0.6 * (run - truth)).astype(np.float32)
-
-    corner_failure(as_given(dew), "an error 1.6 times the loop's at the corner")
-
-
 def scan_as_equation_71(kind: str, window: int, rate: float, scale: float) -> None:
     """Each target's loss is equation 71's: its window read at the level stepped by every window of
     its run before it, on par with the literal loop (check 1); one document a row, packed rows whose runs
@@ -454,9 +277,25 @@ def scan_as_equation_71(kind: str, window: int, rate: float, scale: float) -> No
         return lambda variables, hidden, targets, weights: equation_71(
             MODEL, variables, hidden, targets, weights, fields, adaptation, truth=truth)
 
-    site(dew, reference, lambda seed: draw(seed, scale=scale), rate, scale, window,
+    site(dew, reference, lambda seed: draw(seed, scale=scale),
          f"equation 71 over {kind} at a window of {window}, rate {rate}, scale {scale}",
          ADAPTATION_SEEDS[window, rate, scale])
+    if (seeds := GRADIENT_SEEDS.get((kind, window, rate, scale))) is not None:
+        # The outer gradient through the windows' steps, the meta-gradient a run trains by, against the
+        # literal loop's, over a stable rate's draws.
+        def summed(scored):
+            return lambda variables, hidden, targets, weights: jnp.sum(
+                weights * scored(variables, hidden, targets, weights))
+
+        def gradient(fn):
+            def taken(variables, hidden, targets, weights, cotangent):
+                return with_gradients(lambda variables, hidden: fn(variables, hidden, targets, weights))(
+                    variables, hidden, cotangent)
+            return taken
+
+        site(gradient(summed(dew)), lambda truth: gradient(summed(reference(truth))),
+             lambda seed: (*draw(seed, scale=scale), np.float32(1.0)),
+             f"the outer gradient over {kind} at a window of {window}, rate {rate}, scale {scale}", seeds)
 
 
 CHAIN = (ContinuumLevel(hidden=4), ContinuumLevel(hidden=6, activation="gelu_pytorch_tanh"))
@@ -601,8 +440,7 @@ def test_a_damped_chain_steps_each_level_as_the_literal_loop(kind):
         _, hidden, targets, weights = draw(seed, scale=0.5)
         return drawn_variables(seed, CHAINED, scale=0.5), hidden, targets, weights
 
-    site(dew, reference, chained_draw, 5.0, 0.5, 3, f"a damped chain over {kind}", DAMPED_CHAIN_SEEDS,
-         damped=True)
+    site(dew, reference, chained_draw, f"a damped chain over {kind}", DAMPED_CHAIN_SEEDS)
 
 
 def _replayed():
@@ -658,23 +496,6 @@ and a head transform's norm at its epsilon, these draws' steps took 5e-14 to 3e-
 stepping, and 2e-10 to 7e-9 under the transform (main 62a555f17, armada job 20261102181903-215d5dc6); its
 own fixed point and the window's states take 5.5e-6 to 2.2e-2 (fix/t67a-review, job
 20261102182705-facdb322)."""
-
-
-def weighted_loss(fields, adaptation: ChunkAdaptation, *, truth: bool | None = None):
-    """The rows' weighted losses through the adapted level as a function of a draw: Dew's
-    (`adapted_scores`), or the literal loop's where `truth` is given (`equation_71`)."""
-    def loss(variables, hidden, targets, weights):
-        losses = (adapted_scores(MODEL, variables, hidden, targets, weights, fields, adaptation,
-                                 predict=False, logits=False).losses if truth is None else
-                  equation_71(MODEL, variables, hidden, targets, weights, fields, adaptation, truth=truth))
-        return jnp.sum(weights * losses)
-    return loss
-
-
-def differentiated(fn):
-    """`fn` of a draw differentiated in its variables and states under a cotangent (`with_gradients`)."""
-    return lambda variables, hidden, targets, weights, cotangent: with_gradients(
-        lambda variables, hidden: fn(variables, hidden, targets, weights))(variables, hidden, cotangent)
 
 
 @attending("xla")

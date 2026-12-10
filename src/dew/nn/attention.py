@@ -33,6 +33,7 @@ from dew.nn.derivatives import (
     bind,
     contracted,
     declared_tangent,
+    linear_tangent,
     with_tangents_formed_at,
 )
 from dew.nn.kernels.templates.hooks import Hook, Side
@@ -770,7 +771,7 @@ def range_safe(product: Callable[[jax.Array, jax.Array], jax.Array], query: jax.
     it (`-2^-12`, where quartering both rows read 0); an entry whose split sum still overflows, every row
     through the prescaled query, its sums at the common power (`2^127`, where a raw row's `2 · 2^127`
     overflowed before a recovered row's `-2^127` met it); every higher order differentiates that
-    transpose as written (`traced`, `generation.linear_tangent`)."""
+    transpose as written (`traced`, `derivatives.linear_tangent`)."""
     from .kernels.templates import attention as template
 
     width = query.shape[-1]
@@ -828,7 +829,7 @@ def range_safe(product: Callable[[jax.Array, jax.Array], jax.Array], query: jax.
         return tuple(_range_safe_pullback(product, query, key, taken, power))
 
     rule = contracted("test_jax_nns_range_safe_form_holds_every_order")(
-        generation.linear_tangent(forward, backward, portable, kind=Protected(), primal=safe, traced=True))
+        linear_tangent(forward, backward, portable, kind=Protected(), primal=safe, traced=True))
     return rule(query, key)
 
 
@@ -1851,33 +1852,17 @@ def forward_differentiable(value, tangent, *arrays, precision: str | None = None
     kernel's (an fp32 inference call's template beside xla's training, `attention_kernels.DECLARED`). The
     arrays at `parameters` are the call's parameters (a bias, the sinks), whose gradients reverse mode
     forms with the others' cotangents (`derivatives.with_tangents_formed_at`)."""
-    from jax.custom_derivatives import SymbolicZero
-
-    def attending(*arrays):
-        return value(*arrays)
-
-    def rule(primals, tangents):
-        live = [index for index, direction in enumerate(tangents) if not isinstance(direction, SymbolicZero)]
-        if not live:
-            output = tangent(*primals) if primal_alone else attend(*primals)
-            return output, jax.tree.map(jnp.zeros_like, output)
-
-        def moved(*moving):
-            arrays = list(primals)
-            for index, array in zip(live, moving, strict=True):
-                arrays[index] = array
+    def meaning(*arrays):
+        with contextlib.nullcontext() if precision is None else jax.default_matmul_precision(precision):
             return tangent(*arrays)
 
-        # The live tangents through the rule's dual (`with_tangents_formed_at`, the arrays at `parameters`
-        # the call's parameters): reverse mode returns the others' cotangents only with theirs formed.
-        held = with_tangents_formed_at(tuple(tangents), parameters)
-        with contextlib.nullcontext() if precision is None else jax.default_matmul_precision(precision):
-            taken, differentiated = jax.jvp(moved, tuple(primals[index] for index in live),
-                                            tuple(held[index] for index in live))
-        return (taken if primal_alone else attend(*primals)), differentiated
+    # The live tangents formed with the parameters' (`with_tangents_formed_at`): reverse mode returns the
+    # others' cotangents only with theirs formed.
+    def formed(*tangents):
+        return with_tangents_formed_at(tuple(tangents), parameters)
 
-    attend = contracted("test_a_fused_attention_call_in_forward_mode_holds_every_order")(
-        declared_tangent(KernelGlue(), attending, rule, symbolic_zeros=True))
+    attend = bind(Statement("test_a_fused_attention_call_in_forward_mode_holds_every_order", meaning=meaning),
+                  Realization(value, kind=KernelGlue(), schedule=formed, differentiated_meaning=primal_alone))
     return attend(*arrays)
 
 

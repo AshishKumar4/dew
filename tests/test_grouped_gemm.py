@@ -55,11 +55,11 @@ def rounded(values, dtype) -> np.ndarray:
     return np.asarray(values).astype(dtype).astype(np.float64)
 
 
-def operands(sizes, dtype, seed=0):
-    """Rows (`ROWS`, or the groups' where they are more), per-group matrices and a cotangent, rounded to
-    `dtype`, and the group of each row (-1 past the routed ones)."""
+def operands(sizes, dtype, seed=0, tail=0):
+    """Rows (`ROWS`, or the groups' and `tail` more where they are more), per-group matrices and a cotangent,
+    rounded to `dtype`, and the group of each row (-1 past the routed ones)."""
     rng = np.random.default_rng(seed)
-    rows = max(ROWS, sum(sizes))
+    rows = max(ROWS, sum(sizes) + tail)
     x = rounded(rng.normal(size=(rows, DEPTH)), dtype)
     w = rounded(rng.normal(size=(len(sizes), DEPTH, WIDTH)) / np.sqrt(DEPTH), dtype)
     dy = rounded(rng.normal(size=(rows, WIDTH)), dtype)
@@ -68,20 +68,23 @@ def operands(sizes, dtype, seed=0):
     return x, w, dy, group
 
 
+EVERY_GROUPING = [0, 64, 64, 1, 70, 128, 129, 0, 3]
+"""`SIZES`' groupings in one: empty groups, two aligned to a 64-row tile, one of a row, groups starting inside
+a 128-row tile and ending past one, a short last one, and unrouted rows past them (the cells' tail)."""
+
+
 @INTERPRETS
-@pytest.mark.parametrize("sizes", list(SIZES), ids=list(SIZES))
-@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float16])
-def test_the_hopper_grouped_matmuls_sum_each_groups_rows_as_exactly_as_xla(sizes, dtype):
+@pytest.mark.parametrize(("grouping", "dtype", "turn"), [("every grouping", jnp.bfloat16, 0),
+                                                         ("every grouping", jnp.float16, 1),
+                                                         ("all-empty", jnp.bfloat16, 1)])
+def test_the_hopper_grouped_matmuls_sum_each_groups_rows_as_exactly_as_xla(grouping, dtype, turn):
     """Both orientations of the forward, and the kernel gradient, interpreted on a CPU, at row blocks
     groups share and blocks of their own: every element a value its exact products admit summed in fp32
     and rounded once (check 2's native GEMM contract, per element, so one draw holds every element),
-    unrouted rows and empty groups exactly zero."""
-    # Each tile once a cell, in one orientation, and half the kernel gradient's tiles, by turns over the
-    # dtypes and groupings: every pair of a dtype, a grouping, a tile and an orientation meets in some cell
-    # (a covering of their pairs), half the kernels their product ran.
-    turn = (list(SIZES).index(sizes) + (dtype == jnp.float16)) % 2
-    sizes = SIZES[sizes]
-    x, w, dy, group = operands(sizes, dtype)
+    unrouted rows and empty groups exactly zero. Each tile takes the other orientation in each dtype
+    (`turn`), so every pair of a dtype, a tile and an orientation meets."""
+    sizes = EVERY_GROUPING if grouping == "every grouping" else SIZES[grouping]
+    x, w, dy, group = operands(sizes, dtype, tail=21)
     fmt = FORMAT[dtype]
     # Each product set's admitted values once (`ends`), every tile held to them: their exact sums, computed
     # again per tile, were a fifth of the cell's sampled time.
@@ -551,7 +554,13 @@ block and another L2 bandwidth than an H100's."""
 @INTERPRETS
 def test_a_tile_of_192_columns_stages_every_column_it_writes():
     """A consumer stages its bf16 output in chunks of at most 128 columns that divide its tile: a 192-column
-    tile, one warpgroup or two, writes all of its columns, each a value its exact products admit."""
+    tile, one warpgroup or two, writes all of its columns, each a value its exact products admit. A dense
+    forward at 128 x 160 (a matrix block's rows 320 bytes as it lies, no whole number of the widest swizzle's
+    128) stages its matrix's columns in parts (`allocations.parts_staged`: 128 and 32), a product and an
+    accumulator a part, bitwise the plain product and lowered for a GH200; and a 160-wide pin of a GH200's
+    2560-wide forward completes to the staging its parts take, legal."""
+    from dew.nn.kernels.templates.gemm import allocations, pricing
+
     sizes = SIZES["ragged"]
     x, w, _, group = operands(sizes, jnp.bfloat16)
     wide = np.tile(w, (1, 1, 2))[..., :192]
@@ -562,6 +571,32 @@ def test_a_tile_of_192_columns_stages_every_column_it_writes():
                              jnp.asarray(sizes, jnp.int32), tiles=tiles, transpose_rhs=False,
                              out_dtype=jnp.bfloat16, multiprocessors=1, interpret=grouped_launch.INTERPRETED)
         routed(got, group, forward, f"forward {tiles}")
+    draw = np.random.default_rng(15790)
+    rows, matrix = (jnp.asarray(draw.integers(-3, 4, shape), jnp.bfloat16)
+                    for shape in ((256, 128), (1, 128, 320)))
+    tiles = tiling.Tiles(128, 160, 64, 2, 1, warpgroups=2, family="wgmma", staging=(32, 2))
+    run = functools.partial(mosaic_gpu.gmm, group_sizes=jnp.asarray([256], jnp.int32), tiles=tiles,
+                            transpose_rhs=False, out_dtype=jnp.float32, multiprocessors=4, dense=True)
+    with generation.assumed("sm90"):
+        assert allocations.parts_staged(pricing.family_of(tiles, jnp.bfloat16), tiles, jnp.bfloat16,
+                                        plain=True) == (128, 32)
+        parted = run(rows, matrix, interpret=grouped_launch.INTERPRETED)
+    plain = np.asarray(rows, np.float32) @ np.asarray(matrix[0], np.float32)
+    np.testing.assert_array_equal(np.asarray(parted), plain)
+    bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
+    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
+    with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(mesh):
+        jax.jit(functools.partial(run, interpret=False)).trace(bf16((256, 128)), bf16((1, 128, 320))).lower(
+            lowering_platforms=("cuda",))
+    launch, target = grouped_matmul.MosaicGmm(), generation.gpu_target("NVIDIA GH200 480GB")
+    with generation.assumed(target):
+        down = launch.bind(bf16((12288, 9216)), bf16((1, 9216, 2560)), jax.ShapeDtypeStruct((1,), jnp.int32),
+                           out_dtype="bfloat16", trans_rhs=False, interpret=False, dense=True)
+        narrowed = dataclasses.replace(launch.derived(down, target), block_n=160, staging=None)
+        pinned = launch.completed(down, narrowed)
+        assert allocations.parts_staged(pricing.family_of(pinned, jnp.bfloat16, target), pinned, jnp.bfloat16,
+                                        plain=True) is not None, pinned
+        assert launch.legal(down, pinned, target), pinned
 
 
 HERE = here()
@@ -625,19 +660,15 @@ def test_a_ragged_products_portable_route_places_its_output_on_an_explicit_mesh(
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
 
 
-@pytest.mark.parametrize(("name", "layered"), [("sm90", False), ("sm90", True), ("sm100", True)],
-                         ids=["h100", "h100-stack-layer", "b200-stack-layer"])
-@pytest.mark.parametrize("scattered", [False, True])
+@pytest.mark.parametrize(("name", "layered", "scattered"),
+                         [("sm90", False, True), ("sm90", True, False), ("sm100", True, True)],
+                         ids=["h100-scattered", "h100-stack-layer", "b200-stack-layer-scattered"])
 def test_a_gathered_projections_reverse_pass_reads_its_rows_where_they_lie(scattered, name, layered):
-    """`a_gathered_projection_is_its_gathered_rows_projection` through the template, interpreted (row 1376's
-    reverse pass): on an H100 the kernel gradient reads the tokens through the gather table and a scattered
-    product's cotangent through its slots (`gemm_t`'s `gather`), and the input gradient reads that cotangent
-    through the slots (`gemm`'s `gather`), none of them gathered first; `layered`, the matrices a stack's
-    layer read in place (row 5391), the pair one launch on an H100 and its two products apart on a B200
-    (tcgen05's bundles take no pair, `Family.takes_pairs`: `gemm._apart`, each product at the layer). bf16
-    throughout, so each gradient is the template's own product (an fp32 cotangent's would be XLA's);
-    integer values, so every sum is exact whatever tile each launch derives, and each side's one rounding
-    the same."""
+    """`a_gathered_projection_is_its_gathered_rows_projection` through the template, interpreted: on an H100
+    the kernel and input gradients read the tokens and cotangent through the tables, none gathered first (row
+    1376); `layered`, a stack's layer read in place (row 5391), its pair one launch on an H100 and two on a
+    B200; `scattered`, its rows written through the permutation, by turns: each launch's reading and its
+    writing meet in some cell."""
     rng = np.random.default_rng(5)
     # 64 deep and wide, one step and one column tile a launch: every path the cell names at a quarter of
     # the interpreter's work at 128 (row 8942: past its group's target).
@@ -655,17 +686,11 @@ def test_a_gathered_projections_reverse_pass_reads_its_rows_where_they_lie(scatt
 
 def a_gathered_projection_is_its_gathered_rows_projection(tokens, matrices, rng, *, scattered: bool,
                                                           interpret_on_cpu: bool = False, layer=None):
-    """The projection of `tokens[gather]` (72 slots of 40 tokens, three groups, one empty, rows past them),
-    its value, its tangent and its reverse pass (each token's cotangent the sum of the slots reading it, a
-    token no slot reads zero), bitwise the projection of the rows gathered first, paired; `scattered`, each
-    row written at its entry of a permutation, bitwise those rows put there after, its cotangents read
-    back through it, a token's cotangent its routes' summed exactly and rounded once (row 12396); with
-    `layer`, `matrices` two stacks read at that layer (`gemm`'s `layer`), bitwise the
-    layer's matrices' projection, each stack's gradient that layer's, every other zero; and an unpaired one
-    whose epilogue reads its accumulator through its rounding alone, the rounding a named output (`gemm`'s
-    `named`, row 7131's residual), its reverse pass bitwise the gathered rows' (the saved output read back
-    where its rows landed: the scattered product's P0, [[4], [2]] for [[2], [4]]). Its outputs, tangents and
-    cotangents are in the tokens' dtype, the cotangents integers."""
+    """The projection of `tokens[gather]` (ragged groups, one empty, rows past them): its value, tangent and
+    reverse pass bitwise those of the rows gathered first, paired; `scattered`, each row written at its
+    permutation entry and its cotangents read back through it (row 12396); `layer`, two stacks read at that
+    layer, each stack's gradient that layer's; an unpaired epilogue's named rounding read back where its rows
+    landed (row 7131)."""
     table = jnp.asarray(rng.integers(0, 30, 72), jnp.int32)
     slots = jnp.asarray(rng.permutation(72), jnp.int32) if scattered else None
     sizes = jnp.asarray([20, 0, 44], jnp.int32)
@@ -746,7 +771,7 @@ def test_mma_sync_grouped_gemm_suppresses_ragged_rows_via_bounded():
     on dense), holding check 1 on `[64, 64]` and unaligned+zero-row `[48, 0, 35, 45]` groupings, and
     compiling spill-free on `sm80` (rows 5623, 7091)."""
     from fla_gdn_support import KernelCase
-    from kernel_compile import compile_mosaic_kernels
+    from kernel_compile import compile_mosaic_kernels, mosaic_failures
 
     tile_128 = tiling.Tiles(128, 128, 32, 3, 1, warpgroups=1, family="mma.sync")
     bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
@@ -852,10 +877,7 @@ def test_mma_sync_grouped_gemm_suppresses_ragged_rows_via_bounded():
             records = compile_mosaic_kernels(
                 [KernelCase("sm80_row_idle_grouped",
                             lambda: (compiled, (bf16((192, 64)), bf16((3, 64, 128)), s_spec)))], "sm80")
-        for rec in records:
-            assert not rec.get("error"), rec
-            assert rec["kernels"], rec
-            assert all(k.get("spilled") == 0 for k in rec["kernels"]), rec
+        assert not (failed := mosaic_failures(records)), "\n".join(failed)
 
 
 def test_an_amperes_transposed_walk_prefetches_where_its_panels_hold_in_l2():

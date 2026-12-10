@@ -23,21 +23,17 @@ def consumed(tile, *sides):
 
 def _dense_case(generation_name: str, made: grouped_cells.Made, matrix: tuple[int, int], rows: int,
                 dtype=jnp.bfloat16, stored=None, precision=jax.lax.Precision.DEFAULT,
-                epilogue=None, prologue: str | None = None) -> grouped_matmul.GroupedCase:
-    """The `GroupedCase` of a dense product of `dtype` operands on `generation_name` making `made` of `matrix`
-    `[in, out]` over `rows` tokens into `stored` (the receipts' own output dtype, `grouped_cells.STORED`,
-    where None), its product declared at `precision` (the default, whatever the suite configures, where not
-    given), its call asking each step's sums apart where that product is promoted (as `gemm._gemm_call`
-    passes it), a forward's or an input gradient's output written through a receipt's `epilogue`
-    (`grouped_cells.Epilogue`: `CONVERTED`, `ADDED`), stating what it computes, each fp32 side it adds the
-    product's own extents, where given; its rows formed in its prologue by `prologue` where given
-    (`_formed`)."""
+                epilogue=None, prologue: str | None = None, groups: int = 1) -> grouped_matmul.GroupedCase:
+    """The `GroupedCase` of a product of `dtype` operands on `generation_name` making `made` of `matrix` `[in,
+    out]` over `rows` into `stored` (`grouped_cells.STORED` where None), declared at `precision`; its output
+    written through a receipt's `epilogue` or its rows formed by `prologue` where given; grouped over `groups`
+    matrices where more than one."""
     from dew.nn.kernels.templates.product import declared
 
     width_in, width_out = matrix
     stored = jnp.dtype(grouped_cells.STORED[made] if stored is None else stored)
     shaped = functools.partial(jax.ShapeDtypeStruct, dtype=dtype)
-    sizes = jax.ShapeDtypeStruct((1,), jnp.int32)
+    sizes = jax.ShapeDtypeStruct((groups,), jnp.int32)
     product = declared(dtype, precision, outputs=(stored,))
     with generation.assumed(generation_name):
         if made == grouped_cells.Made.KERNEL_GRADIENT:
@@ -59,9 +55,9 @@ def _dense_case(generation_name: str, made: grouped_cells.Made, matrix: tuple[in
                                          epilogue_axes=(("rows", "columns"),) * len(sides))}
             if prologue is not None:
                 stated = _formed(rows, width_in, prologue)
-            call = grouped_matmul.gmm_call(tokens, shaped((1, width_in, width_out)), sizes, out_dtype=stored,
-                                           trans_rhs=transposed, interpret=False, dense=True,
-                                           promoted=product.promoted, **stated)
+            call = grouped_matmul.gmm_call(tokens, shaped((groups, width_in, width_out)), sizes,
+                                           out_dtype=stored, trans_rhs=transposed, interpret=False,
+                                           dense=groups == 1, promoted=product.promoted, **stated)
         return grouped_matmul.grouped_case(*call, product=product, whole=True)
 
 
@@ -115,13 +111,22 @@ def test_a_scoreboards_products_run_the_template_where_at_parity_and_its_kind_el
     untimed = (3 * 1024 + 64, 8 * 1024 + 64)
     for made, projections in board.times.items():
         lags = any(timing.winner == "xla" for timing in grouped_cells.timings()
-                   if (timing.generation, timing.made) == (board.generation, made))
+                   if (timing.generation, timing.made, timing.dense) == (board.generation, made, True))
         kind = "xla" if lags else board.winner(made)
         assert _route(_dense_case(board.generation, made, untimed, board.rows)) == kind, made
         for name in projections:
             route = _route(_dense_case(board.generation, made, grouped_cells.PROJECTIONS[name], board.rows))
             expected = "mosaic" if board.at_parity(made, name) else "xla"
             assert route == expected, (made, name)
+    # A grouped forward timed against CUTLASS's at its experts: the template's cell at parity, its kind's
+    # CUTLASS past it and at twice the experts over the same matrix and rows.
+    timed = grouped_cells.CUTLASS_A100_TIMED if board.generation == "sm80" else {}
+    for matrix, (rows, groups, ratio) in timed.items():
+        case = _dense_case("sm80", grouped_cells.Made.FORWARD, matrix, rows, groups=groups)
+        won = grouped_matmul.MOSAIC if ratio <= generation.PARITY else grouped_matmul.CUTLASS
+        assert grouped_matmul.DECLARED[case.cell][0] is won, (matrix, case.cell)
+        more = _dense_case("sm80", grouped_cells.Made.FORWARD, matrix, rows, groups=2 * groups)
+        assert grouped_matmul.DECLARED[more.cell][0] is grouped_matmul.CUTLASS, (matrix, more.cell)
 
 
 def test_a_gh200s_dense_products_run_the_route_that_won_them_at_todays_cublas():

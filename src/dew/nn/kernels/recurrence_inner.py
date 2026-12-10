@@ -54,7 +54,7 @@ import jax.numpy as jnp
 from dew.nn import sharding
 from dew.nn.aligned import aligned_sum
 from dew.nn.derivative_kinds import Protected
-from dew.nn.derivatives import Realization, Statement, bind, contracted, declared_tangent
+from dew.nn.derivatives import Realization, Statement, bind, contracted
 from dew.nn.float_bits import float_bits, two_factor_reach
 from dew.nn.inputs import sequence_blocks
 from dew.nn.kernels import generation
@@ -501,33 +501,6 @@ def _lower_tri_walk_value(spec: tuple[tuple[int, bool], ...], m00, m10, m11, ini
     return _recombine_bands(x_b), _recombine_bands(y_b)
 
 
-def _tangent_drives(spec: tuple[tuple[int, bool], ...], xp, yp, r_terms: tuple, dm: dict) -> tuple:
-    """Build `(new_spec, new_terms)` for `_lower_tri_walk_tangent`'s JVP walk without premature narrowing."""
-    new_spec, new_terms = [], []
-    for slot, target, state_prev in ((0, 0, xp), (1, 1, xp), (2, 1, yp)):
-        if slot in dm:
-            new_spec.append((target, True))
-            new_terms.extend((dm[slot], state_prev))
-    cursor = 0
-    for target, paired in spec:
-        base = 5 + cursor
-        if paired:
-            g_val, v_val = r_terms[cursor], r_terms[cursor + 1]
-            if base in dm:
-                new_spec.append((target, True))
-                new_terms.extend((dm[base], v_val))
-            if base + 1 in dm:
-                new_spec.append((target, True))
-                new_terms.extend((g_val, dm[base + 1]))
-            cursor += 2
-        else:
-            if base in dm:
-                new_spec.append((target, False))
-                new_terms.append(dm[base])
-            cursor += 1
-    return tuple(new_spec), new_terms
-
-
 def _shifted_rev(gate: jax.Array, axis: int, length: int) -> jax.Array:
     """Reverse `gate[1:]` along `axis` with a leading zero for the reverse adjoint walk."""
     zero = jnp.zeros_like(jax.lax.slice_in_dim(gate, 0, 1, axis=axis))
@@ -654,64 +627,125 @@ derivatives at every order JAX's of its plain mirror (`_plain_lower_tri_adjoint`
 second order's tangent, its value the banded walk's."""
 
 
-def _lower_tri_walk_tangent(spec: tuple[tuple[int, bool], ...], primals: tuple, tangents: tuple) -> tuple:
-    """Exact tangent and self-dual reverse lower-triangular adjoint transpose of `_lower_tri_walk`."""
-    from jax.custom_derivatives import SymbolicZero
+def _lower_tri_walk(spec: tuple[tuple[int, bool], ...], m00, m10, m11, init0, init1, *terms):
+    """`_lower_tri_walk_value` as a linear map of its entering states and its drives' vectors (`_walked`),
+    its coefficients and its paired drives' gates the map's residuals: its tangent in them the walk again,
+    driven by each coefficient's tangent times the state it multiplies and each gate's times its vector,
+    every order a walk; its transpose the reverse adjoint walk (`_lower_tri_adjoint`)."""
+    drives = tuple((target, paired, False) for target, paired in spec)
+    held, moving = _walk_parts(drives, terms)
+    return _walked(drives, (m00, m10, m11), held, (init0, init1, moving))
 
-    m00, m10, m11, init0, init1, *terms = primals
-    axis = m00.ndim - 1
-    extra = init0.ndim - axis
-    out_x, out_y = _lower_tri_walk(spec, *primals)
-    live = tuple(i for i, t in enumerate(tangents) if not isinstance(t, SymbolicZero))
-    if not live:
-        return (out_x, out_y), (jnp.zeros_like(out_x), jnp.zeros_like(out_y))
-    length = m00.shape[axis]
-    primal_avals = tuple(jax.typeof(p) for p in primals)
-    out_avals = (jax.typeof(out_x), jax.typeof(out_y))
-    x_prev = sharding.concatenated(
-        sharding.varied_alike([jnp.expand_dims(init0, axis),
-                               jax.lax.slice_in_dim(out_x, 0, length - 1, axis=axis)]), axis=axis)
-    y_prev = sharding.concatenated(
-        sharding.varied_alike([jnp.expand_dims(init1, axis),
-                               jax.lax.slice_in_dim(out_y, 0, length - 1, axis=axis)]), axis=axis)
-    residuals = (m00, m10, m11, x_prev, y_prev, *terms)
 
-    def applied(saved, dirs):
-        r00, r10, r11, xp, yp, *r_terms = saved
-        dm = dict(zip(live, dirs, strict=True))
-        new_spec, new_terms = _tangent_drives(spec, xp, yp, tuple(r_terms), dm)
-        di0 = dm.get(3, _zeros_as(primal_avals[3], *saved, *dirs))
-        di1 = dm.get(4, _zeros_as(primal_avals[4], *saved, *dirs))
-        dx, dy = _lower_tri_walk(new_spec, r00, r10, r11, di0, di1, *new_terms)
-        return sharding.placed_like(dx, out_avals[0]), sharding.placed_like(dy, out_avals[1])
+def _walk_parts(drives: tuple[tuple[int, bool, bool], ...], terms) -> tuple[tuple, tuple]:
+    """Each drive's held part and moving part among the walk's flat `terms` (`drives` each `(target, paired,
+    gate_moves)`): an unpaired drive's vector moving (none held); a paired one's gate held and vector
+    moving, or, `gate_moves`, its gate moving and vector held (a coefficient's tangent driving the state
+    it multiplies)."""
+    held, moving, cursor = [], [], 0
+    for _, paired, gate_moves in drives:
+        if paired:
+            gate, vec = terms[cursor], terms[cursor + 1]
+            held.append(vec if gate_moves else gate)
+            moving.append(gate if gate_moves else vec)
+            cursor += 2
+        else:
+            held.append(None)
+            moving.append(terms[cursor])
+            cursor += 1
+    return tuple(held), tuple(moving)
 
-    def pulled(saved, cotangents):
+
+def _walk_terms(drives: tuple[tuple[int, bool, bool], ...], held, moving) -> list:
+    """`_walk_parts`' inverse: the walk's flat terms, each paired drive's gate before its vector."""
+    terms = []
+    for (_, paired, gate_moves), kept, moved in zip(drives, held, moving, strict=True):
+        if paired:
+            terms.extend((moved, kept) if gate_moves else (kept, moved))
+        else:
+            terms.append(moved)
+    return terms
+
+
+def _walk_slot(drives: tuple[tuple[int, bool, bool], ...], index: int) -> int:
+    """The adjoint's slot (`_slot_table`'s) of drive `index`'s moving part: its vector's, or its gate's."""
+    base = 5 + sum(2 if paired else 1 for _, paired, _ in drives[:index])
+    _, paired, gate_moves = drives[index]
+    return base + 1 if paired and not gate_moves else base
+
+
+def _walked(drives: tuple[tuple[int, bool, bool], ...], coefficients: tuple, held: tuple, moving: tuple):
+    """The walk of `drives` as one linear map (`generation.linear_map`) of `moving` (its entering states
+    and each drive's moving part), `coefficients` and the drives' `held` parts its residuals."""
+    spec = tuple((target, paired) for target, paired, _ in drives)
+    avals = jax.tree.map(jax.typeof, moving)
+
+    def apply(residuals, moved):
+        (m00, m10, m11), kept = residuals
+        init0, init1, parts = moved
+        return _lower_tri_walk_value(spec, m00, m10, m11, init0, init1, *_walk_terms(drives, kept, parts))
+
+    def adjoint(residuals, cotangents):
+        (m00, m10, m11), kept = residuals
         gx, gy = cotangents
-        ct_avals = (jax.typeof(gx), jax.typeof(gy))
-        shape_axes = tuple(range(primal_avals[0].ndim, out_avals[0].ndim))
+        axis = m00.ndim - 1
+        live = (3, 4, *(_walk_slot(drives, index) for index in range(len(drives))))
+        # The moving parts' own values no slot of theirs reads (each reads its mate): zeros in their place,
+        # and the states only the coefficients' slots read.
+        placeholders = tuple(jnp.zeros((), gx.dtype) for _ in drives)
+        raw = _lower_tri_adjoint(spec, live, axis, gx.ndim - m00.ndim, tuple(range(m00.ndim, gx.ndim)),
+                                 m00, m10, m11, jnp.zeros_like(gx), jnp.zeros_like(gy), gx, gy,
+                                 *_walk_terms(drives, kept, placeholders))
+        flat = [_match_like(part, aval) for part, aval in zip(raw, jax.tree.leaves(avals), strict=True)]
+        return (flat[0], flat[1], tuple(flat[2:]))
 
-        def adj_apply(saved_in, adjoint_cotangents):
-            s00, s10, s11, sxp, syp, *s_terms = saved_in
-            cx, cy = adjoint_cotangents
-            raw = _lower_tri_adjoint(spec, live, axis, extra, shape_axes, s00, s10, s11, sxp, syp, cx, cy,
-                                     *s_terms)
-            return [_match_like(part, primal_avals[slot]) for part, slot in zip(raw, live, strict=True)]
+    def pullback(residuals, cotangents):
+        # The adjoint walk is itself a linear map of the cotangents, whose transpose is the walk (self-dual):
+        # a batched pullback reads the mesh only within it, as a shadowed vmap's lanes need
+        # (`lanes.batched_pullback`), and reverse over reverse is the walk again.
+        given = tuple(map(jax.typeof, cotangents))
 
-        def adj_pull(saved_in, directions):
-            dx, dy = applied(saved_in, directions)
-            return _match_like(dx, ct_avals[0]), _match_like(dy, ct_avals[1])
+        def walked_back(saved, directions):
+            dx, dy = apply(saved, directions)
+            return _match_like(dx, given[0]), _match_like(dy, given[1])
 
-        return generation.linear_map(adj_apply, adj_pull, saved, (gx, gy), traced_tangent=True)
+        return generation.linear_map(adjoint, walked_back, residuals, cotangents, traced_tangent=True)
 
-    out_aval = (out_avals[0].to_tangent_aval(), out_avals[1].to_tangent_aval())
-    tangent = generation.linear_map(applied, pulled, residuals, [tangents[i] for i in live],
-                                    out_aval=out_aval, traced_tangent=True)
-    return (out_x, out_y), tangent
+    def driven(residuals, tangents, moved, output, moved_tangents):
+        (m00, m10, m11), kept = residuals
+        coefficient_tangents, kept_tangents = tangents
+        init0, init1, parts = moved
+        entering_tangents = moved_tangents[:2] if moved_tangents is not None else (None, None)
+        part_tangents = moved_tangents[2] if moved_tangents is not None else (None,) * len(drives)
+        axis, length = m00.ndim - 1, m00.shape[m00.ndim - 1]
+        x_prev, y_prev = (sharding.concatenated(sharding.varied_alike(
+            [jnp.expand_dims(seed, axis), jax.lax.slice_in_dim(state, 0, length - 1, axis=axis)]), axis=axis)
+            for seed, state in ((init0, output[0]), (init1, output[1])))
+        new_drives, new_held, new_moving = [], [], []
+        for target, tangent, state in zip((0, 1, 1), coefficient_tangents, (x_prev, x_prev, y_prev),
+                                          strict=True):
+            if tangent is not None:
+                new_drives.append((target, True, True))
+                new_held.append(state)
+                new_moving.append(tangent)
+        # A held part's tangent moves, the drive's moving part held beside it (a gate's tangent times its
+        # vector, a vector's times its gate); a moving part's tangent drives as the part does, its held part
+        # beside it: the walk's whole tangent one walk, its transpose one adjoint walk.
+        for (target, paired, gate_moves), kept_part, tangent, part, part_tangent in zip(
+                drives, kept, kept_tangents, parts, part_tangents, strict=True):
+            if paired and tangent is not None:
+                new_drives.append((target, True, not gate_moves))
+                new_held.append(part)
+                new_moving.append(tangent)
+            if part_tangent is not None:
+                new_drives.append((target, paired, gate_moves))
+                new_held.append(kept_part)
+                new_moving.append(part_tangent)
+        entering = tuple(_zeros_as(jax.typeof(seed), seed, m00) if tangent is None else tangent
+                         for seed, tangent in zip((init0, init1), entering_tangents, strict=True))
+        return _walked(tuple(new_drives), (m00, m10, m11), tuple(new_held), (*entering, tuple(new_moving)))
 
-
-_lower_tri_walk = contracted("test_a_mini_batched_memorys_prefixes_and_norm_hold_every_order")(
-    declared_tangent(Protected(), _lower_tri_walk_value, _lower_tri_walk_tangent,
-                     nondiff_argnums=(0,), symbolic_zeros=True))
+    return generation.linear_map(apply, pullback, (coefficients, held), moving, residual_tangent=driven)
 
 
 def momentum_walk(mu, a, real, update, momentum, weights):
@@ -762,62 +796,25 @@ def _scaled_ratio_value(power: int, root: jax.Array, *factors: jax.Array) -> jax
     return power2(prod_m, total_exp, reach=two_factor_reach(dtype))
 
 
-def _scaled_ratio_tangent(power: int, primals: tuple, tangents: tuple) -> tuple:
-    """Exact tangent and range-safe transpose of `_scaled_ratio` at every derivative order."""
-    from jax.custom_derivatives import SymbolicZero
+def _scaled_ratio_meaning(power: int, root, *factors):
+    """`(prod factors) / root^power` as a ratio (`ratios.Ratio`): each operand laid over one more leading
+    axis of extent one, the quotient's sums over it (`reduced`), its derivatives the ratio engine's at every
+    order (the same quotient at `power + 1`), a broadcast factor's cotangent summed over the axes it is
+    broadcast along before it lands."""
+    from dew.algebra import ratios, windows
 
-    value = _scaled_ratio(power, *primals)
-    live = tuple(i for i, t in enumerate(tangents) if not isinstance(t, SymbolicZero))
-    if not live:
-        return value, jnp.zeros_like(value)
-    primal_avals = tuple(jax.typeof(p) for p in primals)
-    val_aval = jax.typeof(value)
-
-    def applied(saved, dirs):
-        r, *fs = saved
-        dm = dict(zip(live, dirs, strict=True))
-        terms = []
-        if 0 in dm:
-            terms.append(_scaled_ratio(power + 1, r, jnp.asarray(-power, r.dtype), *fs, dm[0]))
-        for slot in live:
-            if slot > 0:
-                pos = slot - 1
-                terms.append(_scaled_ratio(power, r, *fs[:pos], dm[slot], *fs[pos + 1:]))
-        out = functools.reduce(jnp.add, terms)
-        return sharding.placed_like(out, val_aval)
-
-    def pulled(saved, cotangent):
-        r, *fs = saved
-        ct_aval = jax.typeof(cotangent)
-        found = []
-        for slot in live:
-            negate = slot == 0
-            others = tuple(fs) if negate else (*fs[:slot - 1], *fs[slot:])
-            exp = power + (1 if negate else 0)
-
-            def ratio_apply(operands, scale_ct, *, exp=exp, negate=negate):
-                root_r, *rest = operands
-                args = (jnp.asarray(-power, root_r.dtype), scale_ct, *rest) if negate else (scale_ct, *rest)
-                return _scaled_ratio(exp, root_r, *args)
-
-            def ratio_pull(operands, direction, *, exp=exp, negate=negate):
-                root_r, *rest = operands
-                args = (jnp.asarray(-power, root_r.dtype), direction, *rest) if negate else (direction, *rest)
-                return _match_like(_scaled_ratio(exp, root_r, *args), ct_aval)
-
-            raw = generation.linear_map(ratio_apply, ratio_pull, (r, *others), cotangent,
-                                        traced_tangent=True)
-            found.append(_match_like(raw, primal_avals[slot]))
-        return found
-
-    tangent = generation.linear_map(applied, pulled, primals, [tangents[i] for i in live],
-                                    out_aval=val_aval.to_tangent_aval(), traced_tangent=True)
-    return value, tangent
+    dtype = jnp.result_type(jnp.float32, root, *factors)
+    operands = (root, *factors)
+    rank = max(jnp.ndim(x) for x in operands)
+    laid = [jnp.asarray(x, dtype).reshape((1,) * (rank + 1 - jnp.ndim(x)) + jnp.shape(x)) for x in operands]
+    form = ratios.Ratio(((1.0, tuple(("v", i) for i in range(1, len(laid)))),), ((1.0, (("v", 0),)),), 0,
+                        reduced=True, units=windows.Units(), power=power)
+    return ratios.ratio(laid, form)
 
 
-_scaled_ratio = contracted("test_a_mini_batched_memorys_prefixes_and_norm_hold_every_order")(
-    declared_tangent(Protected(), _scaled_ratio_value, _scaled_ratio_tangent,
-                     nondiff_argnums=(0,), symbolic_zeros=True))
+_scaled_ratio = bind(Statement("test_a_mini_batched_memorys_prefixes_and_norm_hold_every_order",
+                               meaning=_scaled_ratio_meaning, nondiff_argnums=(0,)),
+                     Realization(_scaled_ratio_value))
 
 
 def layer_normed(x, weight, bias, eps: float, live=None):

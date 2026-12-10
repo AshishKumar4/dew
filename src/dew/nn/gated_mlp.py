@@ -26,17 +26,10 @@ from jax.ad_checkpoint import checkpoint_name
 
 from dew.nn import activations
 from dew.nn.derivative_kinds import KernelGlue
-from dew.nn.derivatives import Realization, Statement, bind, contracted, declared_tangent
+from dew.nn.derivatives import Realization, Statement, bind, contracted, declared_tangent, symbolic_tangent
 from dew.nn.joined import Projections, projection_requirements, projections_of
 from dew.nn.kernels import gemm, projections
-from dew.nn.kernels.generation import (
-    INHERENT,
-    Choice,
-    chosen,
-    device_generation,
-    gpu_target,
-    symbolic_tangent,
-)
+from dew.nn.kernels.generation import INHERENT, Choice, chosen, device_generation, gpu_target
 from dew.nn.kernels.selection import Kernel, Op, Requirement, forced, select
 from dew.nn.kernels.templates.gemm import launched_whole, wide
 from dew.nn.kernels.templates.gemm.hooks import hook_lowers
@@ -604,7 +597,7 @@ def _wide_packed_jvp(spec, primals, tangents):
         return packed(value.reshape(*value.shape[:-1], -1, 2, wide.GROUP)).reshape(hidden.shape)
 
     def dense(lhs, rhs):
-        # The direction's product in the operands' dtype, as a 16-bit layer's (`dense._widened_tangent`):
+        # The direction's product in the operands' dtype, as a 16-bit layer's (`dense._sixteen_bit_widened`):
         # reverse mode transposes it into that dtype's products of the cotangent, where one summed in fp32
         # and rounded transposed into fp32 products behind upcasts (an A100's wide training, two fp32
         # GEMMs of 6.8 and 7.2 ms against the apart form's 16-bit 3.3 ms ones, row 1958).

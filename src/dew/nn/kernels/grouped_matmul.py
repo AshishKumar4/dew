@@ -218,14 +218,14 @@ def _declared() -> dict[tuple[str | None, Kind], tuple[selection.Kernel[GroupedC
     """`DECLARED`, from the receipts that hold its cells (`grouped_cells`): each scoreboard's kinds
     (`SCOREBOARDS`), the template's only where every product a receipt timed of that kind is at parity
     (none lagging, `Timing.winner`, whichever receipt timed it), the GH200's those its board names
-    (`GH200_KINDS`), the A10's and L4's (`BEHIND`), the A100's and A10's grouped forwards (`CUTLASS_FORWARD`),
-    products in one launch timed apart (`TOGETHER`), and every product a receipt timed
-    (`grouped_cells.timings`, the one record its recognition reads too: a TPU v5e's among them) where its
-    winner is not its kind's route."""
+    (`GH200_KINDS`), the A10's, L4's and TPU v5e's (`BEHIND`), the A100's and A10's grouped forwards
+    (`CUTLASS_FORWARD`), products in one launch timed apart (`TOGETHER`), and every product a receipt timed
+    (`grouped_cells.timings`, the one record its recognition reads too: the A100's grouped forwards among
+    them) where its winner is not its kind's route."""
     cells: dict[tuple[str | None, Kind], tuple[selection.Kernel[GroupedCase], str]] = {}
     lagging, timed = {}, timings()
     for timing in timed:
-        if timing.winner == REFERENCE:
+        if timing.winner == REFERENCE and timing.dense:
             lagging.setdefault((timing.generation, timing.made), timing)
     for board in SCOREBOARDS:
         for made in board.times:
@@ -246,16 +246,16 @@ def _declared() -> dict[tuple[str | None, Kind], tuple[selection.Kernel[GroupedC
     for receipt in TOGETHER:
         for matrix in receipt.timed.matrices:
             cells[receipt.generation, Kind(dense=True, made=receipt.made, together=True, matrix=matrix,
-                                           span=receipt.timed.span)] = (
+                                           span=receipt.timed.span, groups=receipt.timed.groups)] = (
                 {MOSAIC.name: MOSAIC, APART.name: PRODUCTS_APART}[receipt.winner], receipt.evidence)
-    routes = {TEMPLATE: MOSAIC, REFERENCE: XLA}
     for timing in timed:
-        kind = XLA if (timing.generation, Kind(dense=True, made=timing.made)) in cells else MOSAIC
-        if routes[timing.winner] is not kind:
-            cells[timing.generation, Kind(dense=True, made=timing.made, matrix=timing.matrix,
+        kind = cells.get((timing.generation, Kind(dense=timing.dense, made=timing.made)), (MOSAIC,))[0]
+        route = MOSAIC if timing.winner == TEMPLATE else XLA if timing.dense else CUTLASS
+        if route is not kind:
+            cells[timing.generation, Kind(dense=timing.dense, made=timing.made, matrix=timing.matrix,
                                           formed=timing.formed, epilogued=timing.epilogued,
-                                          span=timing.timed.span)] = (
-                routes[timing.winner], timing.evidence)
+                                          span=timing.timed.span, groups=timing.timed.groups)] = (
+                route, timing.evidence)
     return cells
 
 
@@ -305,9 +305,11 @@ def grouped_case(launches, arguments, options, *, product: Product, whole: bool)
     gathered = len(arguments) > tabled and arguments[tabled] is not None
     scattered = launches is not _TGMMS and len(arguments) > 8 and arguments[8] is not None
     call = base.call(launches, *arguments, **options)
-    matrix = _matrix_of(launches, arguments) if options['dense'] else None
+    matrix = _matrix_of(launches, arguments)
     extents = _extents_of(launches, arguments, options)
     rows = extents[0]
+    # Its groups (`gmm_call`'s and `tgmm_call`'s group sizes, their third argument), a receipt's experts.
+    groups = arguments[2].shape[0]
     # A left operand a prologue forms (a norm's, fused by the algebra's recognition) is a cell of its own
     # where a receipt timed it formed, and an output an epilogue writes where one timed it so; elsewhere it
     # is its matrix's cell as any call's (the 4B's normed projections keep the template FOUR_B's receipts
@@ -322,8 +324,9 @@ def grouped_case(launches, arguments, options, *, product: Product, whole: bool)
         formed by a prologue computing `prologue` or as given, through an epilogue computing `epilogue` or
         none, None where none did."""
         return None if matrix is None else next(
-            (timed for timed in MEASURED.get((name, made, prologue is not None, epilogue is not None), ())
-             if timed.holds(matrix, rows, arithmetic, stored, epilogue, prologue)), None)
+            (timed for timed in MEASURED.get((name, made, bool(options['dense']), prologue is not None,
+                                              epilogue is not None), ())
+             if timed.holds(matrix, rows, arithmetic, stored, epilogue, prologue, groups)), None)
 
     hooks = options['hooks']
     # A left operand a prologue forms as a receipt timed it formed (`Timed.prologues`), as the prologue states
@@ -333,7 +336,7 @@ def grouped_case(launches, arguments, options, *, product: Product, whole: bool)
     # Products side by side, paired or chained are one launch's, a cell of their own, keyed by their joined
     # matrix where a receipt timed it (`TOGETHER`), whatever their first matrix's.
     compound = _compound(call)
-    together = _together(compound, matrix)
+    together = _together(compound, matrix if options['dense'] else None)
     # An epilogue a receipt timed on one product's rows as given (`EPILOGUED`), as the epilogue states it
     # (`hooks.given_hook`), the product's own bf16 arithmetic (not an fp32 product's parts' probe): a
     # formed call's, a pair's and several products' no cell of theirs.
@@ -355,7 +358,8 @@ def grouped_case(launches, arguments, options, *, product: Product, whole: bool)
     kind = Kind(bool(options['dense']), made, fp8=fp8, gathered=gathered, scattered=scattered,
                 matrix=None if promoted else matrix_of, formed=formed_by is not None,
                 epilogued=epilogued_by is not None, together=together is not None,
-                span=None if found is None or promoted else found.span, promoted=promoted)
+                span=None if found is None or promoted else found.span, promoted=promoted,
+                groups=None if found is None or promoted else found.groups)
     cuda = targets.capability(call.target.generation)
     floor = cuda is not None and cuda[0] * 10 + cuda[1] >= generation.BF16_GPU
     placed = targets.tpu(call.target) or floor
@@ -394,9 +398,9 @@ def _together(compound: tuple[str, tuple] | None, matrix: tuple[int, int] | None
 
 
 def _matrix_of(launches, arguments) -> tuple[int, int]:
-    """A dense product's matrix as it lies (`Kind.matrix`): a forward's kernel `[1, in, out]`, its input
-    gradient's the same matrix read transposed, its kernel gradient's output (its rows' width by its
-    cotangent's), one tuple for a projection's three products."""
+    """A product's matrix as it lies (`Kind.matrix`), a grouped one's each group's: a forward's kernel
+    `[groups, in, out]`, its input gradient's the same matrix read transposed, its kernel gradient's output
+    (its rows' width by its cotangent's), one tuple for a projection's three products."""
     if launches is _TGMMS:
         return arguments[0].shape[1], arguments[1].shape[1]
     return tuple(arguments[1].shape[1:])

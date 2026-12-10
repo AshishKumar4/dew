@@ -716,7 +716,8 @@ def _kept() -> frozenset[tuple[str, Hashable]]:
         return frozenset(_registry().kept)
 
 
-_CERTIFYING: contextvars.ContextVar = contextvars.ContextVar("certifying_device", default=None)
+_CERTIFYING: contextvars.ContextVar = _cache.read_as_fact(contextvars.ContextVar("certifying_device",
+                                                                                   default=None))
 """The device a launch's derived config is certified on (`certified`) where a block names one
 (`certifying`)."""
 
@@ -1138,7 +1139,8 @@ def certified(op, arguments: "tokamax.BoundArguments", config: Hashable) -> tupl
     (`settled`) and `uncertified` names; a launch Mosaic refuses as it lowers raises here. Once a process by
     launch (`certifications`), once a compile target a machine: each verdict is stored beside the kernel picks
     (`_verdict_key`, `verdict_target`), so a warm start traces and compiles nothing to certify."""
-    device = _certifying_device()
+    # Its kind read as the fact its verdict reads (`certifying_kind`), the device itself to compile on.
+    device = _certifying_device() if certifying_kind() is not None else None
     if device is None or arguments.arguments.get("interpret"):
         return ()
     from dew.nn.kernels import tuning
@@ -1416,6 +1418,17 @@ def missed(op, arguments: "tokamax.BoundArguments", config: Hashable, refused: S
     had none left."""
     launch = Launch(_identity(op, arguments, generation.gpu_target()), type(op).__name__, config)
     _recorded([(None, binary, launch) for binary in refused], stepped=stepped)
+
+
+@_facts.traced_fact
+def certifying_kind() -> str | None:
+    """The kind of the device a launch is certified on (`_certifying_device`), None where it certifies on
+    none: what a certification's verdict reads of the device, one assembler a kind, so a trace reading it (a
+    launch's derivation, `certified`) is held by it (`dew._facts.traced_fact`) and not by the device the block
+    names (`certifying`, a context read as a fact, `dew._cache.read_as_fact`): a marked span traced certifying
+    on one compile-only GPU holds on another of its kind."""
+    device = _certifying_device()
+    return None if device is None else device.device_kind
 
 
 def _certifying_device():

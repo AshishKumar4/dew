@@ -59,8 +59,7 @@ from dew.nn.categorical import (
     target_loss,
 )
 from dew.nn.derivative_kinds import Protected
-from dew.nn.derivatives import Realization, Statement, bind, contracted, with_gradients_formed
-from dew.nn.kernels.generation import linear_tangent
+from dew.nn.derivatives import Realization, Statement, bind, contracted, linear_tangent, with_gradients_formed
 from dew.nn.precision import (
     added_to,
     at_least_fp32,
@@ -130,18 +129,16 @@ def _head_product(head: OutputTable, states) -> jax.lax.PrecisionLike:
 def cotangent_operand_bytes(product: jax.lax.PrecisionLike, logits: jnp.dtype) -> int:
     """The bytes per logit a tiled head holds its `logits`' cotangent in for its backward's products where
     they take it in bf16 parts: the exact float32 products of the lowering's rule (`gemm_route.part_counts`,
-    three parts at IEEE float32), each part two bytes (`dew.nn.kernels.gemm._in_parts`), and where there are
-    several the leading one read whole beside its finite form (`gemm._bf16_parts`, `_finite`), and its
-    float32 form, which the product the partitioner takes whole reads; none where the head's `product`
+    three parts at IEEE float32), each part two bytes (`dew.nn.kernels.gemm._in_parts`), and its float32
+    form, which the product the partitioner takes whole reads; none where the head's `product`
     takes its operands whole (the bf16 algorithm's, a float32 one at the default precision) or its logits
     are float64, whose cotangent is the logits' own width. `product` is the one a step's trace took
     (`head_products`), never one read off what the head stores. What a fit search prices a tiled head's
-    call by (`LMObjective.tiled_logits`; #5015, a compile-only H100 at IEEE float32: twelve bytes a logit at
-    each route's peak, four bf16 parts and their leading float32 form)."""
+    call by: at IEEE float32, ten bytes a logit, three bf16 parts and their float32 form."""
     from dew.nn.kernels.gemm_route import part_counts
 
     counts = part_counts(logits, logits, product)
-    return 0 if counts is None else 4 + 2 * (counts[0] + (counts[0] > 1))
+    return 0 if counts is None else 4 + 2 * counts[0]
 
 
 _HEAD_PRODUCTS: contextvars.ContextVar[list[jax.lax.PrecisionLike | None] | None] = _cache.untraced(

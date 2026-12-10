@@ -256,7 +256,7 @@ def test_wide_mlp_under_minimal_remat_holds_check_1_and_saves_wide_residual_only
 def test_a_wide_mlps_training_multiplies_its_16_bit_operands_in_16_bits():
     """Row 1958: the wide form's training step on an sm80 (its packed pull, `_wide_packed_rule`) multiplies
     no 16-bit operand in a wider dtype: every product of its reverse mode takes 16-bit operands, as a 16-bit
-    layer's does (`dense._widened_tangent`), where its dense pull's fp32 sum transposed into fp32 GEMMs
+    layer's does (`dense._sixteen_bit_widened`), where its dense pull's fp32 sum transposed into fp32 GEMMs
     behind upcasts (an A100's 1.579 training ratio)."""
     from dew.nn.mlp import GatedMLP
     from dew.nn.programs import equations
