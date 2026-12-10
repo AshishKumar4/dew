@@ -18,6 +18,7 @@ own dot."""
 
 import functools
 import inspect
+import itertools
 import math
 import operator
 from collections.abc import Callable, Sequence
@@ -727,12 +728,21 @@ def keys_gated_carried(state, keys: Callable[[int, int], Tile], values: Callable
     return [part * decay[i] + written(i, part) for i, part in enumerate(state)]
 
 
-def plain_decay(later: tuple, earlier: tuple = (0.0, 0.0)):
-    """`exp2(later - earlier)` of a decay's compensated prefix at two positions (broadcasting), its halves'
-    differences summed into one fp32 exponent: a decay no gradient reaches, a head's constant slope's
-    (`mainloop.Call.plain_decays`, fla's `g_gamma`), to fp32's resolution at a chunk's span of it, where
-    `range_decay`'s and `between`'s exact exponents serve a decay gradient near zero alone."""
-    return jnp.exp2((later[0] - earlier[0]) + (later[1] - earlier[1]))
+def plain_decay(later: tuple, earlier: tuple = ()):
+    """`exp2(later - earlier)` of a decay's prefix at two positions (broadcasting), each its limbs (an
+    absent one zero), their differences summed into one fp32 exponent: a decay no gradient reaches
+    (`mainloop.Call.plain_decays`, fla's `g_gamma` and chunk_kda's forward), to fp32's resolution at a
+    chunk's span of it, where `range_decay`'s and `raised`'s exact exponents serve a decay gradient near
+    zero alone. Its range is theirs: every caller's exponent is a decay's, at most zero, so it flushes where
+    they flush and never overflows; a factor past one (a pair split at an anchor, `own_anchored`) keeps its
+    guarded form."""
+    differences = [high - low for high, low in itertools.zip_longest(later, earlier, fillvalue=0.0)]
+    return jnp.exp2(functools.reduce(operator.add, differences))
+
+
+def raised_decay(limbs: tuple, *, plain: bool):
+    """`exp2` of a decay's prefix `limbs` (at most zero): `plain_decay`'s where `plain`, else `raised`'s."""
+    return plain_decay(limbs) if plain else raised(*limbs)
 
 
 def scalar_write(corrected_values, last, gate, last_lo, gate_lo, *, plain: bool = False):
@@ -787,7 +797,7 @@ def chunk_output(queries: Load, entered: Load, columns: int, gate, low, local: S
     out = jnp.zeros((gate.shape[0], value.shape[-1]), jnp.float32)
     for c in range(columns):
         out += issue("memory", queries(c), entered(c))
-    decays = plain_decay((gate, low)) if plain else raised(gate, low)
+    decays = raised_decay((gate, low), plain=plain)
     decays = decays if memory_scale is None else decays * memory_scale
     out = out * decays[:, None]
     pairs = (issue("local", *local[0]) if len(local) == 1
@@ -1048,18 +1058,20 @@ def block_masked(block: jax.Array, *, strict: bool, scale: float) -> jax.Array:
     return jnp.where(lane < token % SUB, block, 0.0) if strict else block * scale
 
 
-def key_decayed_write(key, gates: tuple, last: tuple):
+def key_decayed_write(key, gates: tuple, last: tuple, *, plain: bool = False):
     """A chunk's keys gated to its end under a decay a key dimension, `k exp2(g_last - g)` of its prefix
-    `gates` and the chunk's last token's `last` (each its limbs), their difference exact (`range_decay`), in
-    the keys' arithmetic: the write the memory takes (`carried`)."""
-    return key * range_decay(last, gates)
+    `gates` and the chunk's last token's `last` (each its limbs), their difference exact (`range_decay`;
+    `plain_decay`'s where `plain`), in the keys' arithmetic: the write the memory takes (`carried`)."""
+    return key * (plain_decay(last, gates) if plain else range_decay(last, gates))
 
 
-def key_gated(query, gates: tuple, scale: float, *, memory_scale=None):
+def key_gated(query, gates: tuple, scale: float, *, memory_scale=None, plain: bool = False):
     """A key block's queries gated by their decays to the chunk's start and scaled, `scale q exp2(g)`
-    (`gates` the prefix's limbs, `raised`; `Call.prefix_limbs`), rounded to the queries'
-    dtype: `key_decayed_output`'s left operand, as fla's chunk_gla output kernel scales its gated queries."""
-    decays = raised(*gates) if memory_scale is None else raised(*gates) * memory_scale
+    (`gates` the prefix's limbs, `raised`, `plain_decay`'s where `plain`; `Call.prefix_limbs`), rounded to
+    the queries' dtype: `key_decayed_output`'s left operand, as fla's chunk_gla output kernel scales its
+    gated queries."""
+    decays = raised_decay(gates, plain=plain)
+    decays = decays if memory_scale is None else decays * memory_scale
     return (query * decays * scale).astype(query.dtype)
 
 def key_decayed_output(gated: Load, entered: Load, columns: int, scores, value,

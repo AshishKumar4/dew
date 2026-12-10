@@ -577,11 +577,15 @@ class Call:
 
     @property
     def plain_decays(self) -> bool:
-        """Whether its forward's decays take one fp32 exponent (`algebra.plain_decay`): a head's slope
-        (`head_slope`) where no gradient reaches it (`decayed`, or a forward alone's), as fla's `g_gamma`
-        forms them, where a decay a gradient reads takes exact exponents (`algebra.range_decay`) at several
-        instructions an exponent more."""
-        return self.head_slope and (self.alone or not self.decayed)
+        """Whether its forward's decays at most one take one fp32 exponent (`algebra.plain_decay`): a head's
+        slope (`head_slope`) or a key dimension's decay (`per_key`) where no gradient reaches it (`decayed`,
+        or a forward alone's), its operands 16-bit, as fla's `g_gamma` and chunk_kda's forward form them,
+        where a decay a gradient reads takes exact exponents (`algebra.range_decay`) at several instructions
+        an exponent more. The exponent rounded once loses its last bits at a chunk's span of a steep decay,
+        below a 16-bit operand's rounding and not below an fp32 call's, which keeps them; a pair's factors
+        past one (`intra`'s, `anchored`'s) keep their guarded forms."""
+        return ((self.head_slope or self.per_key) and (self.alone or not self.decayed)
+                and jnp.dtype(self.given.dtype).itemsize == 2)
 
     @property
     def gated_keys(self) -> bool:
@@ -1960,7 +1964,7 @@ def _weighted(k, v, a, prefix: tuple, beta, taken, call: Call):
     # Under a decay a key dimension with the delta rule, the call's value block beside each step's key block,
     # not as many narrow value blocks as key blocks.
     key_steps = width // keyed if call.per_key else 1
-    vb = call.value_block
+    vb, plain = call.value_block, call.plain_decays
     value_steps = value_width // vb if call.per_key and call.delta else 0
     steps = max(key_steps, value_steps)
     # The inverse and the write gates loaded once a chunk where the family holds once streams apart.
@@ -2014,15 +2018,15 @@ def _weighted(k, v, a, prefix: tuple, beta, taken, call: Call):
                 for c in range(0 if call.per_key else value_width // vb):
                     weighted_values(slots, betas, issue, c, pl.ds(c * vb, vb))
             if halves is not None:
-                decay = lax.broadcast_in_dim(algebra.raised(*halves), (chunk, keyed), (0,))
+                decay = lax.broadcast_in_dim(algebra.raised_decay(halves, plain=plain), (chunk, keyed), (0,))
             # Under a decay a key dimension the step's own key block (its streams' slots whole), else each.
             for c, block in (([(index, None)] if keys else []) if call.per_key
                              else [(c, pl.ds(c * keyed, keyed)) for c in range(width // keyed)]):
                 tile = stream_tile(slots, "keys", call.given, columns=block).value()
                 if call.per_key:
                     limbs = tuple(tile.value() for tile in limb_tiles(call, slots))
-                    decay = algebra.raised(*limbs)
-                    written = algebra.key_decayed_write(tile, limbs, last)
+                    decay = algebra.raised_decay(limbs, plain=plain)
+                    written = algebra.key_decayed_write(tile, limbs, last, plain=plain)
                     held.store(outs[-1], written, row, chunk, h * width + c * keyed, keyed,
                                family=family, smem=landing["keyed"])
                 if applied is not None:
