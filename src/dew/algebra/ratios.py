@@ -84,6 +84,11 @@ class Ratio:
     """The derivative this form is of its site's ratio (`_ratio_jvp` counts it, a transpose keeps it): its
     first, a training step's forward tangent and its transpose, the one a plain evaluation's operations
     compute where one holds it (`_realized`, `_plain_tangent`)."""
+    einsum: tuple = ()
+    """Its plain first derivative's contraction's product (`_contracted`), the `(name, value)` keywords of
+    `precision.float32_einsum` its site's own dot takes (its precision and preferred element type, sorted),
+    so a scaled product's first derivative runs the realization's dot, summed as it sums; none, the state's
+    (`recurrence_algebra.STATE_PRECISION`)."""
     owed: bool = False
     """Its plain first derivative's products each rounded once, their coefficients' powers of two owed in
     their exponents (`_owed`: `float_bits.owed_product`), a scale's site's (`templates.gemm.factored`'s):
@@ -530,9 +535,15 @@ def _contracted(laid: list, form: Ratio, domain: tuple[int, ...]) -> jax.Array |
     along an axis of their own, so their products are summed in one contraction (summed apart, a replay's
     read where both its reader and its state move cancelled past its recurrence's error, Mamba-3's chunked
     forward mode); an axis summed over that no term's operand holds counts each term once (`Ratio.over`'s
-    account: an operand kept for the domain's extent alone multiplies nothing). None for terms of several
-    structures, and for operands holding one axis placed apart (`_split_apart`)."""
-    from dew.nn.kernels.recurrence_algebra import portable_einsum
+    account: an operand kept for the domain's extent alone multiplies nothing). Terms sharing one coefficient
+    are summed in one contraction and scaled after, JAX's derivative of a scaled product bitwise, the
+    coefficient first where that sum leaves the format. None for terms of several structures,
+    and for operands holding one axis placed apart (`_split_apart`)."""
+    from dew.nn.kernels.recurrence_algebra import STATE_PRECISION
+    from dew.nn.precision import float32_einsum
+
+    def portable_einsum(subscripts, *parts):
+        return float32_einsum(subscripts, *parts, **(dict(form.einsum) or {"precision": STATE_PRECISION}))
 
     rank = len(domain)
     letters = "abcdefghijklmnopqrstuvwxyz"
@@ -560,18 +571,39 @@ def _contracted(laid: list, form: Ratio, domain: tuple[int, ...]) -> jax.Array |
     def labels(places, extra=""):
         return "".join(letters[place] for place in places) + extra
 
+    def stacked(weigh):
+        # The terms laid side by side along an axis of their own and summed in one contraction, its first
+        # operand's each weighed by its coefficient where `weigh`.
+        slots = [[squeezed(indices[place]) for _, indices in terms] for place in range(len(axes))]
+        if weigh:
+            slots[0] = [weighed(coefficient, part)
+                        for (coefficient, _), part in zip(terms, slots[0], strict=True)]
+        return portable_einsum(",".join(labels(each, letters[-1]) for each in axes) + "->" + labels(output),
+                               *[jnp.concatenate([part[..., None] for part in slot], axis=-1)
+                                 for slot in slots])
+
+    shared = {coefficient for coefficient, _ in terms}
+    if len(terms) > 1 and len(shared) == 1 and shared != {1.0}:
+        # One coefficient every term shares: the terms summed in one contraction and scaled after (a scaled
+        # product's derivative as JAX's of its value, `(dq k + q dk) s`, one sum rounded once); where that
+        # sum leaves the format somewhere, the coefficient on each first operand first, as every other form.
+        (coefficient,) = shared
+        unscaled = stacked(weigh=False)
+
+        def rescued(unscaled):
+            return jnp.where(jnp.isfinite(unscaled), weighed(coefficient, unscaled), stacked(weigh=True))
+
+        found = jax.lax.cond(jnp.all(jnp.isfinite(unscaled)), lambda unscaled: weighed(coefficient, unscaled),
+                             rescued, unscaled)
+        return found.reshape(tuple(domain[place] if place in output else 1 for place in range(rank)))
     if len(terms) == 1:
         coefficient, indices = terms[0]
         parts = [squeezed(index) for index in indices]
         parts[0] = weighed(coefficient, parts[0])
         subscripts = ",".join(map(labels, axes))
+        found = portable_einsum(subscripts + "->" + labels(output), *parts)
     else:
-        slots = [[squeezed(indices[place]) for _, indices in terms] for place in range(len(axes))]
-        slots[0] = [weighed(coefficient, part)
-                    for (coefficient, _), part in zip(terms, slots[0], strict=True)]
-        parts = [jnp.concatenate([part[..., None] for part in slot], axis=-1) for slot in slots]
-        subscripts = ",".join(labels(each, letters[-1]) for each in axes)
-    found = portable_einsum(subscripts + "->" + labels(output), *parts)
+        found = stacked(weigh=True)
     return found.reshape(tuple(domain[place] if place in output else 1 for place in range(rank)))
 
 
