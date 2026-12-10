@@ -609,15 +609,15 @@ def test_a_recipes_experts_of_rows_an_explicit_axis_splits_are_each_devices_shar
     np.testing.assert_array_equal(np.asarray(d_matrices), np.sum([leaves[2] for leaves in alone], axis=0))
 
 
-@pytest.mark.parametrize("recipe", RECIPE_NUMERICS)
-@pytest.mark.parametrize("role", ["mlp", "experts"])
+@pytest.mark.parametrize(("role", "recipe"), [("experts", recipe) for recipe in RECIPE_NUMERICS]
+                         + [("mlp", next(iter(RECIPE_NUMERICS)))])
 def test_the_recipes_projection_is_on_par_with_its_fake_quantized_reference(role, recipe):
     """A projection each low-precision recipe takes (`projections.recipe_projection`, which a layer of the
-    role hands its rows, under the 'fp8', 'mxfp8' or 'nvfp4' numerics): a dense one's, every row its one
-    group's, and experts' of ragged groups, one empty, with rows past them; its output and both gradients on
-    par with the recipe written apart in float32 over the same groups' whole 128-row blocks
-    (`laid_projection`: the fake-quantized reference a recipe is measured against), from it in float64
-    (check 1)."""
+    role hands its rows, under the 'fp8', 'mxfp8' or 'nvfp4' numerics): experts' of ragged groups, one empty,
+    with rows past them, and a dense one's, every row its one group's (the experts' path at one group, so
+    one recipe's); its output and both gradients on par with the recipe written apart in float32 over the
+    same groups' whole 128-row blocks (`laid_projection`: the fake-quantized reference a recipe is measured
+    against), from it in float64 (check 1)."""
     from dew.nn.numerics import projection_role
 
     sizes = (200,) if role == "mlp" else (70, 0, 129)

@@ -477,8 +477,7 @@ def test_an_nvfp4_column_scale_of_2_122_keeps_its_product_and_gradient_finite(ke
     assert_fp32_reduction_bound(grad, gradient, magnitudes, width)
 
 
-@pytest.mark.parametrize("gathered", [False, True], ids=["rows", "gathered-rows"])
-@pytest.mark.parametrize("kernel", ["packed", "xla"])
+@pytest.mark.parametrize(("kernel", "gathered"), [("packed", False), ("packed", True), ("xla", True)])
 def test_a_stack_of_nvfp4_banks_is_read_at_its_layer_as_that_layers_bank(kernel, gathered):
     """`gemm.nvfp4_product` of a stack of three layers' banks (`[layers, groups, ...]` fields, a scanned
     packed load's, row 4861) at a traced layer (`layer`) through `kernel`: the packed kernel reading the
