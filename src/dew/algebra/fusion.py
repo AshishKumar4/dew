@@ -697,9 +697,12 @@ def _elementwise(equation: jcore.JaxprEqn, shape: tuple[int, ...]) -> bool:
 def _one_mesh(equation: jcore.JaxprEqn) -> bool:
     """Whether every value `equation` reads and makes is typed on one mesh, its axes' types alike: a reshard
     or mesh cast between an Auto mesh and an Explicit one (a gathered loop's values made Explicit,
-    `sharding.explicit_over`) is a region's boundary, whose replay binds each stage under one context mesh."""
+    `sharding.explicit_over`) is a region's boundary, whose replay binds each stage under one context mesh. A
+    value typed on no mesh (an empty one, of no axes: a constant, a value made outside any mesh) binds under
+    every mesh, so it splits no region."""
     meshes = {var.aval.sharding.mesh for var in (*equation.invars, *equation.outvars)
-              if not isinstance(var, jcore.Literal) and isinstance(var.aval, ShapedArray)}
+              if not isinstance(var, jcore.Literal) and isinstance(var.aval, ShapedArray)
+              and var.aval.sharding.mesh.axis_names}
     return len(meshes) <= 1
 
 
