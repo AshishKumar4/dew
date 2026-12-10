@@ -949,7 +949,7 @@ def keeping() -> Iterator[Keeping]:
     programs) is kept by its fingerprint, and the `Keeping` it yields saves them:
 
         with keeping() as programs:
-            server = ScoringServer.from_task(task, variables)
+            server = ScoringServer.from_task(task, variables, ahead=True)
         programs.save("scoring.dew-aot")
 
     A later process of the same target hands them back (`kept`). A program compiled before the block, or

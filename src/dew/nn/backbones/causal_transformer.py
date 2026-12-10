@@ -1124,7 +1124,7 @@ class CausalTransformer(LinearProducts):
                  attention_key_valid=None,
                  right_padded: bool = False, coordinates: Coordinates | None = None,
                  conditioning: Mapping[str, jax.Array] | None = None, progress: Progress | None = None,
-                 routed_experts=None, routed=None, loop_passes=None, loop_stop=None, loop_refining=None):
+                 routed_experts=None, routed=None, loop_passes=None, loop_refining=None):
         # The call's token layout, converted once (`token_coordinates`): the trunk and the
         # prediction depths read its coordinates alone. A routing replay (`routed_experts`, `routed`) as
         # `hidden_and_mtp_inputs` reads it.
@@ -1137,7 +1137,7 @@ class CausalTransformer(LinearProducts):
             attention_key_runs=attention_key_runs, attention_key_valid=attention_key_valid,
             coordinates=coordinates, conditioning=conditioning,
             progress=progress, routed_experts=routed_experts, routed=routed, loop_passes=loop_passes,
-            loop_stop=loop_stop, loop_refining=loop_refining)
+            loop_refining=loop_refining)
         if self.is_initializing() and self.drafts_blocks:
             decoder_drafts.reach(self, tokens, x.dtype)
         if self.is_initializing() and self.mtp:
@@ -1383,7 +1383,7 @@ class CausalTransformer(LinearProducts):
                               coordinates: Coordinates | None = None,
                               conditioning: Mapping[str, jax.Array] | None = None,
                               whole_blocks: bool = False, progress: Progress | None = None,
-                              loop_passes=None, loop_stop=None, loop_refining=None):
+                              loop_passes=None, loop_refining=None, loop_piece=None):
         """Return the final normalized states and the prediction depths' input.
 
         V4's depth reads the raw residual streams from before the collapse head
@@ -1437,15 +1437,15 @@ class CausalTransformer(LinearProducts):
           how many of its `loop`'s passes a training call runs, from one
           program of `loop.steps` (`looping.run_loop`): a count drawn per
           microbatch. None runs every pass.
-        - `loop_stop` (`loop_stopping.RowStop`) stops a scoring call's passes by its
-          own rule, each stopped token's state its stopping pass's exit state
-          (a decision's confidence exit, `DecisionModel.row_stop`); `looped`
-          is handed it as its `stop` where given.
         - `loop_refining`, a time a token `[B, S]` (a row's `[B]` or one scalar)
           for a loop of residual reads by time, asks the forward the refined
           query at it after its walk, under the block's copy its passes read,
           its estimate sown as `REFINEMENT`'s `estimate` (`looping.run_loop`'s
           `refining`, `refined`); `looped` is handed it where given.
+        - `loop_piece` (`looping.LoopPiece`) runs one piece of an inference
+          call's loop, a program of its own whose passes a caller drives: an
+          `opened` or a `later` piece returns its `PassCarry` (and None), a
+          `closed` piece the final states from the carry it is handed.
         """
         x, ple, attention_metadata = self._prepared(
             tokens, train, decode, input_embeddings=input_embeddings, image_groups=image_groups,
@@ -1461,11 +1461,13 @@ class CausalTransformer(LinearProducts):
             per_layer_input=ple,
             attention_metadata=attention_metadata,
             passes=loop_passes,
-            # A `looped` override that drives its own passes takes a stop or a query only where a call gives
+            # A `looped` override that drives its own passes takes a query or a piece only where a call gives
             # one.
-            **({} if loop_stop is None else {"stop": loop_stop}),
             **({} if loop_refining is None else {"refining": loop_refining}),
+            **({} if loop_piece is None else {"piece": loop_piece}),
         )
+        if loop_piece is not None and loop_piece.kind != "closed":
+            return residual, None
         return self._exited(residual)
 
     def _prepared(self, tokens, train: bool, decode: bool, *, input_embeddings=None, image_groups=None,

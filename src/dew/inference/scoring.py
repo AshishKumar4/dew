@@ -191,21 +191,35 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
         front (`from_task`), and those the requests waiting run (`compile_waiting`)."""
         self._behind: tuple[threading.Thread, Future[None]] | None = None
         """The thread compiling the programs a warm-up compiles behind its first pass's
-        (`compile_waiting(behind=True)`), and the future it settles, which `run` waits on as it ends."""
+        (`compile_waiting(behind=True)`), or every program the task states behind a lazy server's first
+        answer (`from_task`), and the future it settles, which `run` waits on as it ends."""
+        self._lazy = False
+        """Whether every program the task states compiles behind the first pass once it has answered
+        (`from_task`)."""
 
     @classmethod
     def from_task(cls, task: Scoring[Request, Row, Payload, Output, Answer], variables: Variables, *,
-                  rows: int | None = None) -> ScoringServer[Request, Row, Payload, Output, Answer]:
-        """A server over `task`'s passes with `variables`, held resident, every program its passes run
-        compiled up front (`Scoring.compile`, the shapes `ScoringServer.programs` holds); a step looks at
-        every waiting request, or at most `rows`. A server built directly compiles each program on its
-        first pass. Built within `dew.training.ahead.kept`, with the file an earlier process of this
-        task kept its programs in (`dew.training.ahead.keeping`), it loads each program the file holds
-        for a pass in place of compiling it, its trace and lowering proving it."""
+                  rows: int | None = None, ahead: bool = False
+                  ) -> ScoringServer[Request, Row, Payload, Output, Answer]:
+        """A server over `task`'s passes with `variables`, held resident; a step looks at every waiting
+        request, or at most `rows`. Its first pass compiles its own programs as it runs, and once it has
+        answered, every other program the task states (`Scoring.compile`) compiles behind the steps on a
+        thread of its own, so a cold start's first answer waits on its own pass's programs alone, never every
+        shape's. `ahead` compiles every program before it returns (the shapes `ScoringServer.programs`
+        holds), for an offline job compiling none while it serves. Built within `dew.training.ahead.kept`,
+        with the file an earlier process of this task kept its programs in (`dew.training.ahead.keeping`),
+        it loads each program the file holds for a pass in place of compiling it, its trace and lowering
+        proving it. The process's GPU pool is Dew's where JAX has not opened it (`ready_process`)."""
+        from dew.training.runtime import ready_process
+
+        ready_process()
         server = cls(task, variables, rows=rows)
-        # Under the context its passes run in (`_context`), so the programs compiled are the ones they run.
-        with server._context():
-            server.programs = tuple(task.compile(server.variables))
+        if ahead:
+            # Under the context its passes run in (`_context`), so the programs compiled are the ones they
+            # run.
+            with server._context():
+                server.programs = tuple(task.compile(server.variables))
+        server._lazy = not ahead
         return server
 
     @property
@@ -275,6 +289,11 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
             self._waiting.queue.remove(request)
             request.future.finished = now
             settled(request.future, answer)
+        if self._lazy:
+            # The first pass answered: every other program the task states compiles behind the steps.
+            self._lazy = False
+            self._joined()
+            self._behind = _behind(self, lambda: task.compile(variables))
 
     def _chosen(self) -> tuple[list[tuple[_Request[Row, Payload, Output, Answer], int]],
                                PassPlan[Row] | None]:
@@ -351,7 +370,7 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
         if behind and pairs:
             (served, (first, *rest)), *later = pairs
             self._held(self._compiled([(served, [first])]))
-            self._behind = _behind(self, [(served, rest), *later])
+            self._behind = _behind(self, lambda: self._compiled([(served, rest), *later]))
         else:
             self._held(self._compiled(pairs))
 
@@ -492,10 +511,11 @@ def _nothing() -> None:
     """No engine to wake."""
 
 
-def _behind(server: ScoringServer, pairs) -> tuple[threading.Thread, Future[None]]:
-    """`pairs`' programs compiled on a thread of their own under the caller's context and one block of its
-    own (`compiled_together`, which compiles them at once; the caller holds none open, `compile_waiting`):
-    the thread, started, and the future it settles once the block settled, or with its failure."""
+def _behind(server: ScoringServer, compiling: Callable[[], object]) -> tuple[threading.Thread, Future[None]]:
+    """`compiling()`'s programs compiled on a thread of their own under the server's context and one block of
+    its own (`compiled_together`, which compiles them at once; the caller holds none open, `compile_waiting`,
+    `from_task`): the thread, started, and the future it settles once the block settled, or with its
+    failure."""
     from dew.nn.kernels.options import compiled_together
 
     settled_by: Future[None] = Future()
@@ -503,8 +523,8 @@ def _behind(server: ScoringServer, pairs) -> tuple[threading.Thread, Future[None
 
     def compiled() -> None:
         try:
-            with compiled_together():
-                server._compiled(pairs)
+            with server._context(), compiled_together():
+                compiling()
         except BaseException as failure:
             settled_by.set_exception(failure)
         else:

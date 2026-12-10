@@ -1,9 +1,9 @@
 """A looped decision model's scoring that stops each row's passes on its own answers (`ConfidenceExit`,
-`DecisionModel.row_stop`, `loop_stopping.RowStop`): it answers every row as its first pass does where that
-pass is sure and as its last does where not, which is asking every request at one pass and then the unsure
-ones at every pass (check 1, against those two passes in float64); rows packed into one window stop apart, a
-window of sure rows and the windows repeating others to fill the pass leave the later passes' batch, and a
-loop that drives its own passes (`Loop.drive`) runs and stops alike."""
+`Decide._walked`, the loop's pieces driven between passes): it answers every row as its first pass does
+where that pass is sure and as its last does where not, which is asking every request at one pass and then
+the unsure ones at every pass (check 1, against those two passes in float64); rows packed into one window
+stop apart, a window of sure rows and the windows repeating others to fill the pass leave the later passes'
+batch, and a loop that drives its own passes (`Loop.drive`) runs and stops alike."""
 
 import collections
 import dataclasses
@@ -40,17 +40,19 @@ from dew.inference.scoring import ScoringServer
 from dew.interop.hf_decoders import translate_config
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import Loop
-from dew.nn.backbones.loop_stopping import RowStop
 from dew.nn.cross_attention import CrossAttention
-from dew.nn.protocols import EXIT_PASSES, EXITS
+from dew.nn.protocols import EXITS
 
 FIXTURES = Path(__file__).with_name("fixtures") / "hf"
 STEPS = 3
 """The passes every looped backbone here runs."""
 CALIBRATION = Calibration(Temperatures(types={"choice": 1.5, "noul": 0.7, "score": 2.0}))
 """Temperatures apart by type, which each question's answer reads its own of."""
-SEEDS = {"labels": 8, "joint": 8, "driven": 8, "drive": 8, "kept": 8}
+SEEDS = {"labels": 8, "joint": 8, "driven": 8, "drive": 8}
 """Check 1's declared seeds for each site of the file."""
+HALVINGS = (1, 2, 4, 8, 16, "most")
+"""Window counts a pass may take (`Budget.counts`) whose every halving of a pass is one: the windows a
+confidence exit's later passes run, the fewest declared holding the unsure ones."""
 
 
 class _Damped(CausalTransformer):
@@ -59,7 +61,7 @@ class _Damped(CausalTransformer):
 
     damping: float = 0.5
 
-    def looped(self, x, *, passes=None, stop=None, **stack):
+    def looped(self, x, *, passes=None, piece=None, **stack):
         assert passes is None, "a driven loop runs every pass"
         first, end = self.loop.span(self.num_layers)
 
@@ -68,7 +70,7 @@ class _Damped(CausalTransformer):
 
         def later(model, step, a, h, stack):
             return h + model.damping * (block(model, h, stack) - h)
-        return self.loop.drive(self, x, stack, first=block, later=later, stop=stop)
+        return self.loop.drive(self, x, stack, first=block, later=later, piece=piece)
 
 
 ARMS = {
@@ -225,8 +227,10 @@ def test_a_confidence_exits_rows_stop_apart_and_its_sure_windows_leave_the_later
     """Under a threshold that splits a packed window's rows and leaves a window whose rows are all sure, each
     row answers at its first pass where it is sure and at its last where not, whatever its window's other
     rows, and each later pass runs over the smallest of the batch's halvings that holds the windows with an
-    unsure row: a window of sure rows leaves it, and so do the windows repeating others to fill the pass."""
+    unsure row, its budget declaring those halvings (`Budget.counts`): a window of sure rows leaves it, and so
+    do the windows repeating others to fill the pass."""
     looped, once = _tasks(arm, _variables(arm, 0))
+    looped = dataclasses.replace(looped, budget=dataclasses.replace(looped.budget, counts=HALVINGS))
     requests = _requests()
     rows = [row for laid in looped.rows(requests) for row in laid]
     least = _least_sure(requests, rows, once._pass(once._planned(rows)))
@@ -259,8 +263,7 @@ def test_a_confidence_exits_stopped_pass_traces_once_at_any_threshold():
     traced = []
 
     def heard(event: str, seconds: float, **fields) -> None:
-        if event == "/jax/core/compile/jaxpr_trace_duration" and fields.get("fun_name") == (
-                "_confident_logits"):
+        if event == "/jax/core/compile/jaxpr_trace_duration" and fields.get("fun_name") == "_unsure_first":
             traced.append(seconds)
 
     jax.monitoring.register_event_duration_secs_listener(heard)
@@ -354,68 +357,6 @@ def test_a_driven_loop_whose_rule_is_run_loops_computes_its_passes_and_their_exi
     assert_as_exact(run(driven), dew_path(run(standard)), model_draw(standard, (2, 12), standard.vocab_size),
                     f"a driven loop: {'plain' if plain else 'sharing'}", seeds=SEEDS["drive"],
                     truth_fn=run(standard.clone(dtype=jnp.float64)))
-
-
-def _even_rows(batch: int, length: int) -> RowStop:
-    """A stop after the first pass of the rows of even place, a row's tokens together."""
-    rows = jnp.arange(batch) % 2 == 0
-    return RowStop(lambda exits: jnp.broadcast_to(rows[:, None], (batch, length)), frozenset({1}))
-
-
-@attending("xla")
-@pytest.mark.parametrize("compacted", [True, False], ids=["compacted", "whole"])
-@pytest.mark.parametrize("driven", [False, True], ids=["block gate", "driven"])
-def test_a_stopped_row_keeps_the_exit_its_stop_read_in_its_passs_own_publications(driven, compacted):
-    """A stopped row hands on the exit its stop read, the layer after the block run on its stopping pass's
-    state in that pass's own publications, and the rows still looping their last pass's: the logits of the
-    rows a stop stops after the first pass are a loop of one pass's, the others' every pass's (check 1
-    against them, in float64), over Gemma 4's decoder sharing its keys and values, whose layer after the
-    block reads what a layer in it publishes. The loop gates its block's output with no threshold, whose
-    exits hand on block states a threshold chooses but not a call's own stop; or it drives its own passes
-    (`Loop.drive`), carrying each pass's publications. Its later passes run over the rows still looping
-    alone, or over every row where the call writes beside its exit passes (`loop_stopping.compacted`), the
-    rows stopped writing on with the rest."""
-    model = (_Damped(**_sharing(dict)) if driven
-             else _sharing(CausalTransformer, exit_gate=True, exit_at="block"))
-    opened = [EXIT_PASSES] if compacted else [EXIT_PASSES, "intermediates"]
-    batch, length = 4, 12
-    rows = jnp.arange(batch) % 2 == 0
-
-    def apply(model, stop=None):
-        def run(variables, ids):
-            return model.apply(variables, ids, loop_stop=stop, mutable=opened)[0]
-        return run
-
-    def gated(model):
-        once = model.clone(loop=dataclasses.replace(model.loop, steps=1))
-
-        def run(variables, ids):
-            return jnp.where(rows[:, None, None], once.apply(variables, ids), model.apply(variables, ids))
-        return jax.jit(run)
-    label = (f"a stopped row's exit: {'driven' if driven else 'block gate'}, "
-             f"{'compacted' if compacted else 'whole'}")
-    assert_as_exact(jax.jit(apply(model, _even_rows(batch, length))), dew_path(gated(model)),
-                    model_draw(model, (batch, length), model.vocab_size), label, seeds=SEEDS["kept"],
-                    truth_fn=gated(model.clone(dtype=jnp.float64)))
-
-
-@attending("xla")
-@pytest.mark.parametrize("driven", [False, True], ids=["standard", "driven"])
-def test_a_stopping_loop_compacts_its_rows_only_where_the_call_writes_nothing_beside_its_exit_passes(driven):
-    """A stopping loop runs each later pass over the smallest of the batch's halvings holding its rows still
-    looping (two of four rows: two) where the call writes nothing beside its exit passes, and over every row
-    where it writes into another collection, whose rows no bucket's pass returns whole (`compacted`); the
-    windows each later pass ran read off the loop's own record (`EXIT_PASSES`)."""
-    fields = {**TINY_DECODER, "vocab_size": 64, "num_layers": 4, "dtype": "float32",
-              "loop": Loop(STEPS, layers=(1, 3), step_norm=False)}
-    model = _Damped(**fields) if driven else CausalTransformer(**fields)
-    variables, ids = model_draw(model, (4, 12), model.vocab_size)(0)
-
-    def widths(opened):
-        _, sown = model.apply(variables, ids, loop_stop=_even_rows(4, 12), mutable=opened)
-        return np.asarray(sown[EXIT_PASSES]["widths"][0]).tolist()
-    assert widths([EXIT_PASSES]) == [2] * (STEPS - 1)
-    assert widths([EXIT_PASSES, "intermediates"]) == [4] * (STEPS - 1)
 
 
 ONLY = Choice("Is it this one?", {"only": "the one there is"})
@@ -550,11 +491,11 @@ def test_a_servers_passes_alike_in_windows_and_length_are_counted_together():
 def test_a_multimodal_backbones_rows_stop_through_its_language_model(tmp_path):
     """A released decision task over a multimodal backbone (`MultimodalTransformer`: Qwen 3.8's tiny
     release under a joint schema head), its language model looping its middle layers, stops its rows
-    through the wrapper, which hands the stop to the language model: at a threshold every answer meets each
-    row answers at its first pass and no later pass runs, at one none meets each answers at the last and
-    every later pass runs over the smallest of the batch's halvings holding the request's windows, the
-    windows repeating them to fill the pass left out; a server's pass of rows holding images records the
-    windows its later passes ran as a text pass does."""
+    through the wrapper, which hands the loop's pieces to the language model: at a threshold every answer
+    meets each row answers at its first pass and no later pass runs, at one none meets each answers at the
+    last and every later pass runs over the smallest of the batch's halvings holding the request's windows
+    (its budget declaring them), the windows repeating them to fill the pass left out; a server's pass of
+    rows holding images records the windows its later passes ran as a text pass does."""
     from dew.nn.multimodal import MultimodalTransformer
 
     fixtures = Path(__file__).with_name("fixtures")
@@ -566,7 +507,8 @@ def test_a_multimodal_backbones_rows_stop_through_its_language_model(tmp_path):
     wrapper = released.model.backbone
     assert isinstance(wrapper, MultimodalTransformer)
     looped = wrapper.clone(language_model=wrapper.language_model.clone(loop=Loop(STEPS, layers=(1, 3))))
-    decide = dataclasses.replace(released, model=dataclasses.replace(released.model, backbone=looped))
+    decide = dataclasses.replace(released, model=dataclasses.replace(released.model, backbone=looped),
+                                 budget=dataclasses.replace(released.budget, counts=HALVINGS))
     rows = [row for laid in decide.rows([("the card was charged twice", {"team": TEAM}),
                                          ("the site is down", {"team": TEAM, "urgent": URGENT})])
             for row in laid]
@@ -600,28 +542,3 @@ def test_a_multimodal_backbones_rows_stop_through_its_language_model(tmp_path):
     assert all(int(width) > 0 for width in widths)
 
 
-@attending("xla")
-def test_a_row_stop_stops_a_scoring_call_alone():
-    """A call's own stop runs in scoring alone, and where a pass before the last leaves an exit: a training
-    step, which runs every pass, a loop stopping at its gate's threshold, which chooses its passes by that
-    rule, and a decoder passing messages over attention residuals, whose earlier passes leave the depth
-    state no head reads (`decoder_fields.early_exits_refused`), are refused it."""
-    from test_cross_pass import decoder
-
-    looped, _ = _tasks("labels", _variables("labels", 0))
-    inputs = DecisionInputs.collate([row for laid in looped.rows(_requests(2)) for row in laid], SPECIALS.pad)
-    model, variables = looped.model, looped.variables
-
-    def never_sure(logits):
-        return jnp.zeros(inputs.segments.shape, bool)
-    stop = model.row_stop(variables, inputs, never_sure)
-    with pytest.raises(ValueError):
-        model.observed_logits(variables, inputs, train=True, stop=stop)
-    gated = dataclasses.replace(model, backbone=model.backbone.with_passes(exit_gate=True,
-                                                                         exit_threshold=0.5))
-    with pytest.raises(ValueError):
-        gated.observed_logits(variables, inputs, stop=stop)
-    depth = decoder("depth", steps=STEPS)
-    drawn, ids = model_draw(depth, (2, 8), depth.vocab_size)(0)
-    with pytest.raises(ValueError):
-        depth.apply(drawn, ids, loop_stop=_even_rows(2, 8))

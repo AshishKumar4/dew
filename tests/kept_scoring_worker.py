@@ -33,7 +33,7 @@ def served(server: ScoringServer) -> list:
 found: dict = {}
 if mode == "keep":
     with keeping() as programs:
-        server = ScoringServer.from_task(*task.scoring())
+        server = ScoringServer.from_task(*task.scoring(), ahead=True)
     saved = programs.save(path)
     found = {"kept": len(saved.kept), "programs": len(server.programs),
              "refused": list(programs.refused.values())}
@@ -42,7 +42,7 @@ else:
     with Compiles("logits") as compiles:
         # Each program traced and lowered, and run as kept where it lowers to the kept one.
         with kept(path):
-            server = ScoringServer.from_task(*task.scoring())
+            server = ScoringServer.from_task(*task.scoring(), ahead=True)
         responses = served(server)
     found = {"programs": len(server.programs),
              "compiled": [program.name for program in compiles.programs if program.kind == "compiled"]}
