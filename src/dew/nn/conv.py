@@ -14,7 +14,7 @@ forward and VJP on the RTX 4080 at 16x16x768, batch 16, take 0.097 ms at
 dilation 2 against 0.31 ms as nine shifted products, the 176M hybrid DiT's
 bf16 step 70.2 ms against 75.3; in fp32 as those nine products held in memory
 (`_materialized_depthwise_3x3`), where cuDNN's grouped direct kernels make the
-polyphase form slower (docs/performance.md, `tools/benchmark_depthwise.py`).
+polyphase form slower (docs/performance.md).
 Accumulation stays fp32 and ordinary JAX differentiation keeps higher-order
 derivatives; other backends use lax, as does a convolution a Qwix rule
 quantizes (`dew.quantization`).
@@ -142,8 +142,8 @@ def _conv_general_dilated(
         dilated: Callable[[jax.Array, jax.Array, int], jax.Array] | None = None) -> jax.Array:
     """`lax.conv_general_dilated` with Dew's depthwise forms. A dilated 3x3
     depthwise one runs on CUDA as `dilated(x, kernel, dilation)`, by default
-    the form measured faster for its dtype; `tools/benchmark_depthwise.py`
-    passes lax's own to time against it."""
+    the form measured faster for its dtype; a benchmark passes lax's own to
+    time against it."""
 
     def convolve(x: jax.Array, w: jax.Array) -> jax.Array:
         return jax.lax.conv_general_dilated(
