@@ -414,7 +414,7 @@ def _backward(x, taps, bias, valid, documents, *dys, parts: tuple, activation: b
     count, lanes_ = taps.shape[1], lanes(parts, x.dtype)
     normed = any(head is not None for _, head in parts)
     unrolled = backward_unrolled(lanes_, count, family, normed=normed)
-    block = _sums_block(whole(tokens + count - 1, unrolled), unrolled)
+    sums_block = _sums_block(whole(tokens + count - 1, unrolled), unrolled)
     blocks = pl.cdiv(length, tokens)
     operands = [x, taps, bias, valid, documents]
 
@@ -430,11 +430,11 @@ def _backward(x, taps, bias, valid, documents, *dys, parts: tuple, activation: b
                 piece = _Piece(found, first=first, local=(program - lo) * lanes_, length=length, count=count,
                                tokens=tokens, lanes_=lanes_, interpret=interpret)
                 norm = None if head is None else functools.partial(
-                    _norm_sums, piece, dy_ref, sums_ref, exchanged, head=head, tokens=block,
+                    _norm_sums, piece, dy_ref, sums_ref, exchanged, head=head, tokens=sums_block,
                     activation=activation, eps=eps, interpret=interpret)
                 _backward_walk(piece, dy_ref, (dx_ref, dw_ref, db_ref), activation=activation,
-                               tokens=tokens, unrolled=unrolled, block=block, norm=norm, sums_ref=sums_ref,
-                               interpret=interpret)
+                               tokens=tokens, unrolled=unrolled, sums_block=sums_block, norm=norm,
+                               sums_ref=sums_ref, interpret=interpret)
 
     # The input's gradient `x`'s axes; the taps' and bias's partials a program's rows by its token spans
     # (`x`'s tokens over `tokens`), the taps' count and the channels.
@@ -443,7 +443,7 @@ def _backward(x, taps, bias, valid, documents, *dys, parts: tuple, activation: b
                 outputs.output(jnp.float32, row, spans, outputs.axis(taps, 1), channel),
                 outputs.output(jnp.float32, row, spans, channel))
     # A normalised piece's walk's sums a thread (`_norm_sums`), a column each; none where no piece is.
-    sums = plgpu.SMEM((2, block if normed else 1, scan.THREADS), jnp.float32)
+    sums = plgpu.SMEM((2, sums_block if normed else 1, scan.THREADS), jnp.float32)
     launched = mosaic.kernel(entry, out_type=out_type, grid=(rows, blocks, channels // lanes_),
                              grid_names=("rows", "tokens", "channels"), warpgroups=1, interpret=interpret,
                              family=family.name, compiled=mosaic.compiler_params(),
@@ -461,18 +461,18 @@ def pieces(parts):
         first += width
 
 
-def _backward_walk(piece: _Piece, dy_ref, outs, *, activation: bool, tokens: int, unrolled: int, block: int,
-                   norm: Callable | None, sums_ref, interpret: bool):
+def _backward_walk(piece: _Piece, dy_ref, outs, *, activation: bool, tokens: int, unrolled: int,
+                   sums_block: int, norm: Callable | None, sums_ref, interpret: bool):
     """A program's tokens' gradients, walked from its block's last and the K-1 past it which the next block
     owns, carrying the pre-activation gradients of the K-1 tokens after a token: its input's gradient written
     once at its channels (`piece.columns`), its tap and bias gradients summed over its own tokens compensated
     (`precision.compensated_add`), each block's rounded once: summed plainly the taps' gradient lost
     precision against XLA's conv (row 5441). A normalised piece's output gradient is taken through its norm
-    first, its head's sums formed a block of `block` tokens ahead of the walk (`norm`, `_norm_sums`, into
+    first, its head's sums formed `sums_block` tokens ahead of the walk (`norm`, `_norm_sums`, into
     `sums_ref`; None for another piece's)."""
     dx_ref, dw_ref, db_ref = outs
     count, length = piece.count, piece.length
-    block = lax.axis_index("tokens")
+    span_index = lax.axis_index("tokens")
     zero = jnp.zeros((piece.lanes,), jnp.float32)
     # The walk's tokens a whole number of turns (`backward_unrolled`): those past the block's last K-1 add
     # only to tokens no program here owns.
@@ -481,7 +481,7 @@ def _backward_walk(piece: _Piece, dy_ref, outs, *, activation: bool, tokens: int
 
     def row(t):
         # A token's row of its block's sums: a block's tokens down from its newest.
-        return (last - t) % block
+        return (last - t) % sums_block
 
     def normed(t, out, dy):
         """`dy` through a normalised head's norm, `scale (dy - (u . dy) u)`, its sums `_norm_sums`'."""
@@ -504,9 +504,9 @@ def _backward_walk(piece: _Piece, dy_ref, outs, *, activation: bool, tokens: int
         newest = last - i * unrolled
         if norm is not None:
             # A block's sums formed as the walk enters it, its tokens down from its newest.
-            @pl.when(i % (block // unrolled) == 0)
+            @pl.when(i % (sums_block // unrolled) == 0)
             def _(form: Callable = norm):
-                form(first=newest - block + 1, row=row)
+                form(first=newest - sums_block + 1, row=row)
 
         tokens_ = [newest - u for u in range(unrolled)]
         reads = [piece.read(t - count + 1) for t in tokens_]
@@ -532,5 +532,5 @@ def _backward_walk(piece: _Piece, dy_ref, outs, *, activation: bool, tokens: int
     # Each compensated sum's two halves added once, as it is stored.
     totals = [high + low for high, low in sums]
     for tap in range(count):
-        plgpu.store(dw_ref.at[piece.row, block, tap, piece.columns], totals[tap], optimized=False)
-    plgpu.store(db_ref.at[piece.row, block, piece.columns], totals[count], optimized=False)
+        plgpu.store(dw_ref.at[piece.row, span_index, tap, piece.columns], totals[tap], optimized=False)
+    plgpu.store(db_ref.at[piece.row, span_index, piece.columns], totals[count], optimized=False)
