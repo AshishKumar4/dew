@@ -1359,3 +1359,33 @@ def assert_decode_contract(edge: str, seeds: int | None = None) -> None:
     assert_drawn_contract(flattened(stepped), draw, SCALES[edge], f"the decode step {edge}",
                           truth_fn=flattened(plain), plain_fn=flattened(plain), without=INTERPRETED_REMAT,
                           seeds=seeds)
+
+
+def test_deltaformers_corrected_values_hold_every_order():
+    """`deltaformer._corrected`, DeltaFormer's corrected values a step of 16 tokens at a time, its pullback a
+    reverse walk over the final values (its realization's), every other order its steps' own: every order
+    finite wherever float64 is a normal float32 and the dense triangular solve's is, over two steps and a
+    document starting inside the second."""
+    from jax.scipy.linalg import solve_triangular
+
+    from dew.nn.kernels import deltaformer
+
+    shape, scale = (1, 32, 2, 8), 8 ** -0.5
+    q, k, v, d_q, d_k, d_v, cotangent = normal_draw(1450, *[shape] * 7)
+    gates, d_gates = normal_draw(1451, shape[:3], shape[:3])
+    gates = jax.nn.sigmoid(gates)
+    first = jnp.where(jnp.arange(32) >= 20, 20, 0)[None].astype(jnp.int32)
+
+    def corrected(q, k, v, gates):
+        return deltaformer._corrected(q, k, v, gates, first, chunk=16, scale=scale)
+
+    def plain(q, k, v, gates):
+        tokens = jnp.arange(32)
+        strict = (tokens[None, :] < tokens[:, None]) & (tokens[None, :] >= first[0][:, None])
+        weights = deltaformer.masked_softmax(jnp.einsum('bthd,bshd->bhts', q, k) * scale, strict[None, None])
+        system = jnp.eye(32, dtype=q.dtype) + jnp.moveaxis(gates, 2, 1)[..., None] * weights
+        return jnp.moveaxis(solve_triangular(system, jnp.moveaxis(v, 2, 1), lower=True, unit_diagonal=True),
+                            1, 2)
+
+    assert_contract(corrected, (q, k, v, gates), (d_q, d_k, d_v, d_gates), cotangent,
+                    "DeltaFormer's corrected values", truth_fn=plain, plain_fn=plain)
