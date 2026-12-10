@@ -511,7 +511,8 @@ def _nothing() -> None:
     """No engine to wake."""
 
 
-def _behind(server: ScoringServer, compiling: Callable[[], object]) -> tuple[threading.Thread, Future[None]]:
+def _behind(server: ScoringServer, compiling: Callable[[], Iterable]
+            ) -> tuple[threading.Thread, Future[None]]:
     """`compiling()`'s programs compiled on a thread of their own under the server's context and one block of
     its own (`compiled_together`, which compiles them at once; the caller holds none open, `compile_waiting`,
     `from_task`): the thread, started, and the future it settles once the block settled, or with its

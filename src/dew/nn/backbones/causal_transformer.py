@@ -1138,6 +1138,7 @@ class CausalTransformer(LinearProducts):
             coordinates=coordinates, conditioning=conditioning,
             progress=progress, routed_experts=routed_experts, routed=routed, loop_passes=loop_passes,
             loop_refining=loop_refining)
+        assert isinstance(x, jax.Array), "a call of no loop piece hands on its final states"
         if self.is_initializing() and self.drafts_blocks:
             decoder_drafts.reach(self, tokens, x.dtype)
         if self.is_initializing() and self.mtp:
@@ -1172,6 +1173,7 @@ class CausalTransformer(LinearProducts):
         work to [rows, features].
         """
         x, prediction = self.hidden_and_mtp_inputs(tokens, **kwargs)
+        assert isinstance(x, jax.Array), "a call of no loop piece hands on its final states"
         rows = jnp.arange(x.shape[0]).reshape(-1, *(1,) * (jnp.ndim(slots) - 1))
         return prediction, self.logits_from_hidden(x[rows, slots])
 

@@ -547,6 +547,7 @@ class MultimodalTransformer(DecoderWrapper):
                                     block_groups=block_groups, rotary_positions=rotary_positions,
                                     audio_indices=audio_indices, coordinates=coordinates, progress=progress,
                                     loop_passes=loop_passes)
+        assert isinstance(hidden, jax.Array), "a call of no loop piece hands on its final states"
         if self.is_initializing() and self.language_model.drafts_blocks:
             self.language_model.reach_drafter(tokens, hidden.dtype)
         if self.is_initializing() and self.num_nextn_predict_layers:
@@ -620,6 +621,7 @@ class MultimodalTransformer(DecoderWrapper):
         long request's transient memory, so this scores only `slots`.
         """
         hidden = self.hidden_states(tokens, **kwargs)
+        assert isinstance(hidden, jax.Array), "a call of no loop piece hands on its final states"
         return hidden, self.language_model.logits_from_hidden(hidden[jnp.arange(hidden.shape[0]), slots])
 
     def output_table(self) -> OutputTable | None:

@@ -91,8 +91,7 @@ from dew.interop.sources import SourceReference
 from dew.mesh import batch_axes
 from dew.nn.cross_attention import ContextEncoder
 from dew.nn.inputs import ModelInputs, RowPlan, mesh_of
-from dew.nn.backbones.looping import residual_reads
-from dew.nn.kernels.options import compiled_together, compiling_together, program
+from dew.nn.kernels.options import compiled_together, program
 from dew.objectives.base import Metric, Objective, joined
 
 if TYPE_CHECKING:
@@ -147,8 +146,8 @@ class Budget:
     of its own, at most that most. A pass takes the fewest declared that hold its rows, its rows placed over
     the largest (`PassPlan`), padded to them: the default's two counts a length, two lengths, are four pass
     shapes, the few a cold start compiles, where the powers of 8 at four lengths were fourteen; a confidence
-    exit's windows running on take the eighth (`Decide._walked`). ("most",) is one program a length, (1,
-    "most") a lone request's pass beside it."""
+    exit's windows running on take the eighth (`dew.decision.walking`). ("most",) is one program a length,
+    (1, "most") a lone request's pass beside it."""
 
     def __post_init__(self) -> None:
         if self.lengths < 1:
@@ -200,11 +199,11 @@ class ConfidenceExit:
     """A looped model's scoring that stops a row's passes on its own answers (`Decide.scoring`): after pass
     `after` the head reads each row's exit, and a row whose every answer's top calibrated probability is at
     least `threshold` (a choice's and a score's likeliest option, a yes or no's likelier side) answers there,
-    its tokens running no later pass; every other row answers at the loop's last pass (`Decide._walked`,
-    `sure_rows`). A row is a laid-out row, one document of its window: rows packed into one window stop
-    apart, and the window leaves the windows the later passes run once all of them have, those still
-    running taken into the fewest windows a pass of their length declares. One pass, then the unsure rows
-    again at every pass, answers
+    its tokens running no later pass; every other row answers at the loop's last pass
+    (`dew.decision.walking`, `sure_rows`). A row is a laid-out row, one document of its window: rows packed
+    into one window stop apart, and the window leaves the windows the later passes run once all of them
+    have, those still running taken into the fewest windows a pass of their length declares. One pass, then
+    the unsure rows again at every pass, answers
     alike, each pass run once, but for a row at the threshold's boundary: a row stops only where a stated
     rounding bound proves its served probabilities clear the threshold (`sure_rows`), so a row whose served
     top lies within float32's rounding of the threshold runs its full passes, never answering early where
@@ -245,11 +244,12 @@ def sure_rows(logits: jax.Array, inputs: DecisionInputs, temperatures: jax.Array
 
     Conservative, not exact: a question is sure where rest, widened by a stated rounding bound, still lies
     under `bound`, a confidence exit's `rest_bound` (`ConfidenceExit`), an operand of the program that reads
-    it (`_unsure_first`), so one program serves every threshold. The bound covers the float32 cast of the
-    logits' quotient and of the temperature, the difference to the maximum and its exponential (2^-21 of the
-    largest |z| among the question's real options), an exponential within 64 units in the last place and the
-    sum's roundings (2^-16 and 2^-23 an option), float64's own (far under these), and float32 flushing a term
-    under 2^-126 to zero; every product and the comparison round the safe way by a factor of 4 on the bound.
+    it (`dew.decision.walking`), so one program serves every threshold. The bound covers the float32 cast of
+    the logits' quotient and of the temperature, the difference to the maximum and its exponential (2^-21 of
+    the largest |z| among the question's real options), an exponential within 64 units in the last place and
+    the sum's roundings (2^-16 and 2^-23 an option), float64's own (far under these), and float32 flushing a
+    term under 2^-126 to zero; every product and the comparison round the safe way by a factor of 4 on the
+    bound.
     A question whose served top lies within that bound of the threshold is unsure here though served sure:
     its row runs its full passes. A question whose every other real option has logit -inf has a served top of
     exactly 1 and is sure. A question whose served probabilities are NaN (an option's logit NaN or +inf, or
@@ -1425,68 +1425,22 @@ class Decide(SavedRunTask, InItsForm):
         encoder's int8 products among them, whatever tower makes them; each question's exit pass `[B, Q]`
         where the model reports them (`DecisionModel.reports_exits`, its one program then `exit_logits`,
         which a warm start or `compile_scoring` compiles as it compiles the plain one) or `confidence_exit`
-        stops its rows (`_walked`, the windows `repeats` marks `[B]` stopped as sure ones), else None; and
-        where it does, the windows each later pass ran, else None. A looped backbone's passes run by its
-        pieces (`walked_in_pieces`, `_walked`), every reading sharing their programs."""
+        stops its rows (`dew.decision.walking`, the windows `repeats` marks `[B]` stopped as sure ones),
+        else None; and where it does, the windows each later pass ran, else None. A looped backbone's passes
+        run by its pieces (`dew.decision.walking`), every reading sharing their programs."""
         model = self.model
         if model.reports_exits:
             reported = program(type(model).exit_logits, static_argnums=(0,))
             return *reported(model, variables, inputs, media=media), None
-        if walked_in_pieces(model):
-            return self._walked(variables, inputs, media, confidence_exit, repeats)
+        from dew.decision.walking import walked, walks_in_pieces
+
+        if walks_in_pieces(model):
+            return walked(self, variables, inputs, media, confidence_exit, repeats)
         if confidence_exit is not None:
             raise ValueError(f"a confidence exit stops a looped backbone's passes by pieces of one block, "
-                             f"which this {type(model.backbone).__name__} does not run "
-                             "(`walked_in_pieces`)")
+                             f"which this {type(model.backbone).__name__} does not run (`walks_in_pieces`)")
         logits = program(type(model).logits, static_argnums=(0,))(model, variables, inputs, media=media)
         return logits, None, None
-
-    def _walked(self, variables: Variables, inputs: DecisionInputs, media: ModelInputs | None,
-                confidence_exit: ConfidenceExit | None, repeats: jax.Array | None
-                ) -> tuple[jax.Array, jax.Array | None, jax.Array | None]:
-        """`_forward` over a looped backbone, its passes driven here between three programs, each compiled
-        once a pass shape and shared by every reading (`DecisionModel.scoring_opened`, `scoring_later`,
-        `scoring_answered`): the walk opened, its later passes, the head's read. Under `confidence_exit`,
-        after pass `after` the head reads each row and the windows holding a row not yet sure
-        (`_unsure_first`, the windows `repeats` marks sure) run on alone, taken into the fewest of the
-        task's windows of this length that hold them (`_taken`), their unsure questions answered at the
-        last pass, the sure ones where they stopped (`_merged`); then each question's 1-based pass and the
-        windows each later pass ran, else None of either; a pass of rows holding media runs on every window,
-        its media's rows apart from its windows'. Within a block compiling at once (`compiled_together`)
-        each program is lowered once over the pass's shapes, its values unread."""
-        model = self.model
-        steps = model.backbone.loop.steps
-        after = steps if confidence_exit is None else min(confidence_exit.after, steps)
-        opened = program(type(model).scoring_opened, static_argnums=(0,))
-        later = program(type(model).scoring_later, static_argnums=(0,))
-        answered = program(type(model).scoring_answered, static_argnums=(0,))
-
-        def walked(held, inputs, start: int, end: int):
-            for step in range(start, end):
-                held = later(model, variables, held, inputs, jnp.int32(step), media=media)
-            return held, answered(model, variables, held, inputs, media=media)
-        held, logits = walked(opened(model, variables, inputs, media=media), inputs, 1, after)
-        if confidence_exit is None or compiling_together():
-            return logits, None, None
-        # The questions' temperatures as a response divides their logits by (`Calibration`).
-        table = self.calibration.temperatures.table([kind.kind for kind in KINDS], inputs.options.shape[-1])
-        sure, order, going = program(_unsure_first)(logits, inputs, table, repeats,
-                                                    confidence_exit.rest_bound)
-        widths = [inputs.tokens.shape[0]] * (after - 1)
-        if after < steps and media is not None and int(going):
-            every = jnp.arange(inputs.tokens.shape[0], dtype=jnp.int32)
-            logits = program(_merged)(logits, walked(held, inputs, after, steps)[1], sure, every)
-            widths += [inputs.tokens.shape[0]] * (steps - after)
-        elif after < steps and (count := int(going)):
-            # The windows running on, placed as a pass of that many is, so its programs are that pass's.
-            plan = RowPlan.over(mesh_of(variables), self._windows_holding(inputs.tokens.shape[1], count))
-            part, offsets = order[:plan.global_rows], residual_reads(model.backbone.loop) is not None
-            taken = _by_rows(program(_taken, static_argnums=(2,))((held, inputs), part, offsets), offsets,
-                             *_placing(plan))
-            logits = program(_merged)(logits, walked(*taken, after, steps)[1], sure, part)
-            widths += [plan.global_rows] * (steps - after)
-        passes = jnp.where(sure, after, steps).astype(jnp.int32)
-        return logits, passes, jnp.asarray(widths + [0] * (steps - 1 - len(widths)), jnp.int32)
 
     def _windows_holding(self, length: int, count: int) -> int:
         """The fewest windows a pass shape of `length` declares that hold `count` (`pass_shapes`), where a
@@ -1997,76 +1951,6 @@ class PassPlan:
 
 
 
-def walked_in_pieces(model: DecisionModel) -> bool:
-    """Whether `model` scores by its looped backbone's pieces (`Decide._walked`): a causal decoder looping
-    one block fixed, every pass run, of two passes or more (`looping.LoopPiece`)."""
-    from dew.nn.backbones.causal_transformer import CausalTransformer
-    from dew.nn.backbones.looping import residual_reads
-
-    backbone = model.backbone
-    loop = getattr(backbone, "loop", None)
-    if not isinstance(backbone, CausalTransformer) or loop is None or loop.steps < 2:
-        return False
-    sampled = residual_reads(loop) is not None and loop.sampler != "fixed"
-    return not (loop.blocks is not None or loop.exit_threshold is not None or loop.shared_cache
-                or loop.exit_gate or sampled)
-
-
-def _unsure_first(logits: jax.Array, inputs: DecisionInputs, temperatures: jax.Array,
-                  repeats: jax.Array | None, bound: jax.typing.ArrayLike
-                  ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """A confidence exit's read of the head's `logits` after its pass (`Decide._walked`): whether each
-    question's row is sure `[B, Q]` (`sure_rows`, a row's every token alike; a window `repeats` marks `[B]`,
-    repeating another to fill the pass, sure as its rows are), the windows in the order they run on, those
-    holding a real row not yet sure first, and how many those are."""
-    rows = sure_rows(logits, inputs, temperatures, bound)
-    rows = rows if repeats is None else rows | repeats[:, None]
-    owned = inputs.question_segments[:, :, None] == inputs.segments[:, None, :]
-    sure = jnp.all(jnp.where(owned, rows[:, None, :], True), axis=-1)
-    going = jnp.any(~rows & (inputs.segments > 0), axis=-1)
-    return sure, jnp.argsort(~going, stable=True).astype(jnp.int32), jnp.sum(going)
-
-
-def _by_rows(tree, reads_offsets: bool, first, second):
-    """A scoring walk and its inputs `tree` (`Decide._walked`), `first` applied to every array whose rows lead
-    it (the inputs', the walk's states and publications, the context's) and `second` to a residual-read
-    loop's offsets, whose sub-blocks lead them (`looping.PassCarry`'s `bank` and `first`)."""
-    held, inputs = tree
-    loop = held.loop
-
-    def mapped(function, value):
-        return jax.tree.map(lambda leaf: function(leaf) if isinstance(leaf, jax.Array) and leaf.ndim
-                            else leaf, value)
-    offsets = functools.partial(mapped, second if reads_offsets else first)
-    walked = loop._replace(x=mapped(first, loop.x), injected=mapped(first, loop.injected),
-                           store=mapped(first, loop.store), left=mapped(first, loop.left),
-                           bank=offsets(loop.bank), first=offsets(loop.first))
-    return (held._replace(loop=walked, conditioning=mapped(first, held.conditioning),
-                          spanned=mapped(first, held.spanned)), mapped(first, inputs))
-
-
-def _taken(tree, rows: jax.Array, reads_offsets: bool):
-    """The windows `rows` of a scoring walk and its inputs `tree` (`_by_rows`)."""
-    return _by_rows(tree, reads_offsets, lambda leaf: leaf[rows], lambda leaf: leaf[:, rows])
-
-
-def _placing(plan: RowPlan):
-    """How a pass of `plan`'s windows places a row-led array and a residual read's offsets (`_by_rows`):
-    split by row over the mesh's request axes (`RowPlan.sharding`), as it is, without a mesh."""
-    sharding = plan.sharding
-    if sharding is None:
-        return (lambda leaf: leaf), (lambda leaf: leaf)
-    after = jax.sharding.NamedSharding(sharding.mesh, jax.sharding.PartitionSpec(None, *sharding.spec))
-    return (lambda leaf: jax.device_put(leaf, sharding)), (lambda leaf: jax.device_put(leaf, after))
-
-
-def _merged(logits: jax.Array, gone: jax.Array, sure: jax.Array, rows: jax.Array) -> jax.Array:
-    """The pass's option logits, each unsure question of the windows `rows` that ran on answered at the last
-    pass (`gone`, theirs in order), every other where it stopped (`Decide._walked`)."""
-    stopped = logits[rows]
-    return logits.at[rows].set(jnp.where(sure[rows][..., None], stopped, gone))
-
-
 class _Passes(NamedTuple):
     """One pass shape's passes so far (`PassTokens`): how many, the windows they computed, the declared
     ones and those a mesh's devices padded them to (`RowPlan.count`), their rows' real tokens, and its
@@ -2096,7 +1980,7 @@ class PassTokens:
             ) -> None:
         """Count a pass at `shape` over `rows`, computed in `windows` windows, its loop's later passes by
         the windows each ran (`widths`, read on the host; None where its loop stopped no rows,
-        `Decide._walked`)."""
+        `dew.decision.walking.walked`)."""
         named = shape.rows, shape.length
         held = self.shapes.get(named, _Passes())
         looped = collections.Counter(dict(held.widths))

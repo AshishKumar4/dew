@@ -1,5 +1,5 @@
 """A looped decision model's scoring that stops each row's passes on its own answers (`ConfidenceExit`,
-`Decide._walked`, the loop's pieces driven between passes): it answers every row as its first pass does
+`dew.decision.walking`, the loop's pieces driven between passes): it answers every row as its first pass does
 where that pass is sure and as its last does where not, which is asking every request at one pass and then
 the unsure ones at every pass (check 1, against those two passes in float64); rows packed into one window
 stop apart, a window of sure rows and the windows repeating others to fill the pass leave the later passes'

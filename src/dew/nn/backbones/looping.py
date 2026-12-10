@@ -802,6 +802,7 @@ def _piece(model, x, piece: LoopPiece, driven: Driven | None, inputs: dict):
         if first:
             x = model.stack(x, span=(0, first), train=False, decode=False, kv_store=store, **inputs)
         x, bank = run.opened(model, x)
+        assert run.injected is not None, "a first pass reads the block's input"
         return PassCarry(x, bank, run.injected, store, run.left, run.first_offsets)
     assert held is not None, "a later pass and the coda run from a carry"
     if piece.kind == "later":
