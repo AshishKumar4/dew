@@ -1,4 +1,4 @@
-"""What a compiled program's kernels assembled to, read from the executable XLA serializes: each Mosaic GPU
+"""What a compiled program's kernels assembled to, read from the executable's thunks: each Mosaic GPU
 and Pallas-Triton kernel's binary (`binaries`), its registers, stack frame, spills, shared memory and
 ptxas's notes (`Binary`), and the thunks and custom kernels a run launches. A kernel's name carries the
 launch that traced it (`LAUNCH_SUFFIX`, `report.named`), so a binary names its launch and config.
@@ -16,7 +16,6 @@ from google.protobuf import empty_pb2
 from google.protobuf.message import DecodeError
 from google.protobuf.unknown_fields import UnknownFieldSet
 from jax.extend import mosaic_gpu as mosaic_gpu_records
-from jax.extend.mlir import ir
 
 if TYPE_CHECKING:
     from dew.nn.kernels.templates.report import Launch
@@ -171,12 +170,13 @@ class Binary:
 
 
 def binaries(executable: jax.stages.Compiled, *, decoded: bool = False, spills: bool = False) -> list[Binary]:
-    """Every Mosaic GPU and Pallas-Triton kernel binary `executable` carries, read from its own serialized
-    form: XLA keeps a Mosaic kernel's cubin in its custom call's state (`MosaicGpuKernelProto`) whether this
-    compile ran ptxas for it, another thread's program compiled it first (Mosaic compiles a module once a
-    process) or the executable came from the persistent cache, and a Pallas-Triton template launch's in its
-    custom kernel's (`custom_kernel`), its kernel naming its launch: the thunk's own `binary` is its module's,
-    in a program holding a constant that constant's module alone, no kernel's code in it. Nothing is read
+    """Every Mosaic GPU and Pallas-Triton kernel binary `executable` carries, read from its thunks
+    (`executable_thunks`): XLA keeps a Mosaic kernel's cubin in its custom call's state
+    (`MosaicGpuKernelProto`) whether this compile ran ptxas for it, another thread's program compiled it
+    first (Mosaic compiles a module once a process) or the executable came from the persistent cache, and a
+    Pallas-Triton template launch's in its custom kernel's (`custom_kernel`), its kernel naming its launch:
+    the thunk's own `binary` is its module's, in a program holding a constant that constant's module alone,
+    no kernel's code in it. Nothing is read
     from or written to the process's environment or disk: Mosaic's dump settings are process-wide, so a
     compile setting them hands its directory to every other thread's compile and removes it under them, and
     they turn on every dump Mosaic has. `decoded`, each binary's SASS findings too (`sass_findings_of`),
@@ -186,11 +186,13 @@ def binaries(executable: jax.stages.Compiled, *, decoded: bool = False, spills: 
 
 
 def executable_thunks(executable: jax.stages.Compiled) -> list[tuple[str, bytes]]:
-    """Every thunk `executable` calls, extracted once from its serialized form (`_thunk_protos`)."""
+    """Every thunk `executable` calls, by its kernel's name, with its serialized proto, read one at a time
+    from the executable it holds (`carried_thunks`): never through its serialized form, which protobuf
+    cannot hold past 2 GiB (row 16009: a 2.28 GiB program's kernels unread)."""
     runtime = executable.runtime_executable()
     if runtime is None:
         raise ValueError("a compiled program with no runtime executable carries no kernel binaries to read")
-    return _thunk_protos(runtime.serialize())
+    return runtime.carried_thunks()
 
 
 def carried_entries(thunks: list[tuple[str, bytes]]) -> list[tuple[Binary, bytes]]:
@@ -241,19 +243,16 @@ def _decode_entries(entries: list[tuple[Binary, bytes]], *, decoded: bool, spill
     return [decoded_entry(binary, elf, decoded=decoded, spills=spills) for binary, elf in entries]
 
 
-def carried(serialized: bytes, decoded: bool = False, spills: bool = False) -> list[Binary]:
-    """`binaries`' reading of an executable as XLA serializes it (a program's, or a kernel's compiled alone,
-    `lowered.compiled_alone`)."""
-    return _decode_entries(carried_entries(_thunk_protos(serialized)), decoded=decoded, spills=spills)
+def carried(executable, decoded: bool = False, spills: bool = False) -> list[Binary]:
+    """`binaries`' reading of an executable jaxlib compiled (a kernel's compiled alone,
+    `lowered.compiled_alone`), its thunks read one at a time (`carried_thunks`)."""
+    return _decode_entries(carried_entries(executable.carried_thunks()), decoded=decoded, spills=spills)
 
 def custom_kernels(executable: jax.stages.Compiled) -> list[tuple[str, bytes, int]]:
     """Every custom kernel `executable` launches, by the name its thunk gives it, with its cubin and the
     shared bytes its launch asks for (`custom_kernel`): a Pallas-Triton call's whatever its name (`binaries`
-    keeps a template launch's), and XLA's own custom kernels, read from its serialized form."""
-    runtime = executable.runtime_executable()
-    if runtime is None:
-        raise ValueError("a compiled program with no runtime executable launches no kernel to read")
-    return [(name, *kernel) for name, proto in _thunk_protos(runtime.serialize())
+    keeps a template launch's), and XLA's own custom kernels, read a thunk at a time (`executable_thunks`)."""
+    return [(name, *kernel) for name, proto in executable_thunks(executable)
             if (kernel := custom_kernel(proto)) is not None]
 
 
@@ -261,29 +260,6 @@ def launched_kernels(executable: jax.stages.Compiled) -> list[tuple[str, int]]:
     """Every custom kernel `executable` launches (`custom_kernels`), by its name, with the shared bytes its
     launch asks for."""
     return [(name, shared) for name, _, shared in custom_kernels(executable)]
-
-
-def _thunk_protos(serialized: bytes) -> list[tuple[str, bytes]]:
-    """Each thunk an executable XLA serialized as `serialized` calls (its thunk sequence, read by thunky's
-    reader of the serialized form), by its kernel's name, with its serialized proto."""
-    # Imported where it is read: the lowering cache keys a lowering by the rules it can reach alone
-    # (row 5919), so thunky's discharge rule splits no lowering's key.
-    from jax._src.thunky import thunky
-
-    found: list[tuple[str, bytes]] = []
-    context = thunky.make_ir_context()
-    with context:
-        module = thunky._thunky.jax_executable_to_mlir(serialized, context)
-
-        def visit(operation: ir.Operation) -> ir.WalkResult:
-            if operation.name == "thunky.call_thunk_proto":
-                attributes = operation.attributes
-                found.append((ir.StringAttr(attributes["kernel_name"]).value,
-                              ir.StringAttr(attributes["thunk_proto"]).value_bytes))
-            return ir.WalkResult.ADVANCE
-
-        module.operation.walk(visit)
-    return found
 
 
 def thunk_kernels(proto: bytes, *, decoded: bool = False, spills: bool = False) -> list[Binary]:

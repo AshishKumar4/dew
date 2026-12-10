@@ -655,7 +655,8 @@ def test_a_triton_launch_issues_over_its_warps_and_is_held_by_them():
         kernel = launched(warps)
         work, held = emission.work_of(kernel), emission.held_of(kernel, target)
         assert work is not None and held is not None, (work, held)
-        warps = emission.warps_of(kernel) or 0.0
+        counted = emission.launched_of(kernel)
+        warps = (None if counted is None else counted.warps) or 0.0
         return cost.launch_seconds(work, 1, target, resident=held, warps=warps), held
 
     with generation.assumed("sm90"):
