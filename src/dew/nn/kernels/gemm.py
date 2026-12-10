@@ -58,14 +58,7 @@ from dew.nn import float_bits
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, Tiling, bind, with_gradients_formed
 from dew.nn.kernels import generation, selection, targets, xla_products
-from dew.nn.kernels.formats import (
-    PACKED_FORMATS,
-    Bf16Window,
-    MxFp8,
-    NvFp4,
-    NvFp4Block,
-    TernaryWeights,
-)
+from dew.nn.kernels.formats import PACKED_FORMATS, Bf16Window, MxFp8, NvFp4, NvFp4Block, TernaryWeights
 from dew.nn.kernels.gemm_xla import XlaConfig, as_tuple, direct_dtype, xla_mainloop
 from dew.nn.kernels.grouped_cells import (
     BLOCKWISE_CELLS,
