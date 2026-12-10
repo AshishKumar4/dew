@@ -328,7 +328,8 @@ def _spread(values: jax.Array, lanes_: int, *, interpret: bool) -> jax.Array:
 def _resized(x: fa.FragmentedArray, width: int) -> fa.FragmentedArray:
     """A thread's register's first element at each of `width` positions (`_per_thread`, `_spread`)."""
     [register] = x.registers.flat
-    first = vector_dialect.extract(register, [], [0]) if isinstance(register.type, ir.VectorType) else register
+    vector = isinstance(register.type, ir.VectorType)
+    first = vector_dialect.extract(register, [], [0]) if vector else register
     held = vector_dialect.broadcast(ir.VectorType.get([width], ir.F32Type.get()), first)
     return fa.FragmentedArray(_registers=np.array([held], dtype=object),
                               _layout=fa.WGStridedFragLayout((scan.THREADS * width,), vec_size=width),
