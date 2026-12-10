@@ -1425,7 +1425,8 @@ def _held_trace(region: Written, _base: tuple[Hashable, Hashable] | None) -> _Tr
     # A family's call (a recognized attention's) places its own values on the mesh they are typed on, its
     # shard map's specs read from the mesh's rules, so it traces at them as typed: unplaced under that mesh
     # they read as replicated and its shard map refused them. A product's replay places none (`_shapes`).
-    placed = region.key[0] != "product" and forms.mesh_named(region.inputs) is not None
+    product = isinstance(region.key, tuple) and region.key[0] == "product"
+    placed = not product and forms.mesh_named(region.inputs) is not None
 
     def traced_once() -> _Trace:
         with forms.meshed(region.inputs):
