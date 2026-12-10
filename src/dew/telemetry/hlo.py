@@ -28,7 +28,7 @@ from __future__ import annotations
 import functools
 import importlib
 import importlib.resources
-from collections.abc import Iterator
+from collections.abc import Iterator, Set as AbstractSet
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
 if TYPE_CHECKING:
@@ -101,6 +101,30 @@ def module_from_text(text: str) -> NativeModule:
     `instructions` reads as it reads a compiled one."""
     # jaxlib's binding of XLA's parser (`jaxlib._hlo`), which no typed module states.
     return importlib.import_module("jaxlib._hlo").hlo_module_from_text(text)
+
+
+def collective_groups(module: NativeModule | bytes, collectives: AbstractSet[tuple[str, str]]
+                      ) -> dict[tuple[str, str], tuple[tuple[int, ...], ...]]:
+    """The device groups of `collectives` (each by its computation's name and its own) in `module`, as XLA's
+    own reader states them: each group the positions in the module's device assignment that take part
+    together, however its schema writes them (listed, an iota, over a mesh's axes:
+    `HloInstruction.replica_groups`), a collective-permute's pairs a group each (`source_target_pairs`), none
+    where every device takes part. A serialization (an `xla.HloModuleProto`'s bytes) is read as XLA reads
+    it (`XlaComputation.get_hlo_module`)."""
+    if not collectives:
+        return {}
+    native: Any = (importlib.import_module("jaxlib._hlo").XlaComputation(module).get_hlo_module()
+                   if isinstance(module, bytes) else module)
+    within = {computation for computation, _ in collectives}
+    found = {}
+    for computation in native.computations():
+        if computation.name not in within:
+            continue
+        for instruction in computation.instructions():
+            if (key := (computation.name, instruction.name)) in collectives:
+                read = instruction.source_target_pairs() or instruction.replica_groups() or ()
+                found[key] = tuple(map(tuple, read))
+    return found
 
 
 def module_proto(module: HloModule | bytes) -> Message:
