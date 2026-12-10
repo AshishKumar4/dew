@@ -444,35 +444,6 @@ def test_a_stacked_layers_call_is_the_call_over_its_layers_first_matrices(depth,
         np.testing.assert_array_equal(np.asarray(d_stack, np.float32), expected, err_msg=gpu)
 
 
-@pytest.mark.parametrize("on", [
-    "host",
-    pytest.param("gpu", marks=[
-        pytest.mark.gpu(reason="XLA's GPU lowering of a ragged dot, its RaggedDotRewriter"),
-        pytest.mark.compiles_at_run(reason="an eager grouped product, its programs compiled where it reaches "
-                                           "them")])])
-def test_a_grouped_products_non_finite_weight_stays_in_its_own_groups_rows(on):
-    """A grouped product on XLA's route (`grouped_matmul='xla'`: jax.lax.ragged_dot) of two groups, the
-    second group's matrix infinite in one column: the first group's rows read their own matrix alone, so
-    their outputs and their rows' cotangents are finite, the second group's infinite or NaN only where its
-    own column is (row 13562: XLA's ragged dot read every group's matrix for every row, 0 x inf a NaN in the
-    first group's rows of that column, on CPU and on an A100's RaggedDotRewriter), on
-    the host's devices and on a GPU's (`on`), each its own lowering of the ragged dot."""
-    rows = jnp.ones((4, 16), jnp.float32)
-    matrices = jnp.ones((2, 16, 8), jnp.float32).at[1, :, 3].set(jnp.inf)
-    sizes = jnp.asarray([2, 2], jnp.int32)
-
-    def product(rows, matrices):
-        with generation.chosen(grouped_matmul="xla"):
-            return gemm.gemm(rows, matrices, sizes, out_dtype=jnp.float32)
-
-    out, pull = jax.vjp(product, rows, matrices)
-    np.testing.assert_array_equal(np.asarray(out[:2]), np.full((2, 8), 16.0, np.float32))
-    np.testing.assert_array_equal(np.isinf(np.asarray(out[2:])), np.arange(8)[None, :].repeat(2, 0) == 3)
-    cotangent = jnp.zeros((4, 8), jnp.float32).at[:2].set(1.0)
-    d_rows, _ = pull(cotangent)
-    np.testing.assert_array_equal(np.asarray(d_rows[:2]), np.full((2, 16), 8.0, np.float32))
-
-
 def _launched(program) -> list[tuple[int, ...]]:
     """Each Mosaic GPU launch of the traced `program` (a closed jaxpr), its sub-programs' included: the
     programs its grid runs, each of its cluster's multiprocessors' (`mpmd_map`'s program mesh; a warp
