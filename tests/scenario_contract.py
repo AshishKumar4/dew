@@ -313,15 +313,18 @@ def assert_resumes_onto_its_uninterrupted_run(prepared: Recorded | Called, root:
     the cache the runs before them left, and each ends where the uninterrupted run ends. The uninterrupted
     run's directory, which a claim of `prepared`'s trained run reads after (a sampling's,
     `assert_samples_from_its_cached_programs`). The resumed run's process starts beside the runs it resumes
-    (`Recorded.process`), its imports run while they train."""
+    (`Recorded.process`), its imports run while they train, as the paused run's do while the uninterrupted
+    run trains."""
     whole_phase, paused_phase, resumed_phase = resumption(root, pauses=pauses)
     cache = Path(str(resumed_phase.cache))
     with contextlib.ExitStack() as processes:
         resumes = [(resumed_phase, processes.enter_context(prepared.process()))]
-        # Processes of their own, one after the other: each its own run directory over one cache, the paused
-        # run reading the programs the uninterrupted one compiled.
+        pausing = processes.enter_context(prepared.process()) if pauses else None
+        # Runs of their own, one after the other: each its own run directory over one cache, the paused run
+        # reading the programs the uninterrupted one compiled, its process's imports run while that trains.
         whole, _ = prepared.trained(whole_phase)
-        paused = prepared.trained(paused_phase)[0] if pauses else kept_until(whole, resumed_phase.name)
+        paused = (prepared.trained(paused_phase, pausing)[0] if pausing is not None
+                  else kept_until(whole, resumed_phase.name))
         end = Checkpoints(str(whole)).latest
         assert end is not None and 0 < Checkpoints(str(paused)).latest < end
         if Checkpoints(str(paused)).stored().get("ema") is not None:
