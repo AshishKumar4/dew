@@ -66,14 +66,7 @@ from jax.extend import core
 
 from dew.mesh import logical_spec
 from dew.nn.derivative_kinds import KernelGlue
-from dew.nn.derivatives import (
-    Realization,
-    Statement,
-    bind,
-    contracted,
-    declared_tangent,
-    with_gradients_formed,
-)
+from dew.nn.derivatives import LogicalShape, Realization, Statement, bind, with_gradients_formed
 from dew.nn.kernels import launches
 
 from .. import programs
@@ -305,7 +298,7 @@ def elementwise(function, shape: tuple[int, ...]) -> bool:
             return False
         for equation in jaxpr.eqns:
             avals = [variable.aval for variable in (*equation.invars, *equation.outvars)]
-            # A custom reverse derivative has no forward one to state the tile's (`_tangents`).
+            # A custom reverse derivative has no forward one to state the tile's (`Realization.tile`).
             if (equation.primitive is core.primitives.custom_vjp_call_p
                     or any(not isinstance(aval, ShapedArray) or aval.shape not in (tuple(shape), ())
                            for aval in avals)):
@@ -339,41 +332,20 @@ def _traced(function, shape: tuple[int, ...]) -> core.Jaxpr:
     return jax.make_jaxpr(function)(jax.ShapeDtypeStruct(shape, jnp.float32))
 
 
-@functools.lru_cache(maxsize=256)
-def _tangents(function, shape: tuple[int, ...]) -> core.Jaxpr:
-    """`function`'s forward derivative at an fp32 input of the call's logical `shape`, `(y, t) -> (out,
-    t_out)`, as JAX derives it (a custom derivative's rule applied, a relu's 0 at 0), once a function and
-    shape."""
-    aval = jax.ShapeDtypeStruct(shape, jnp.float32)
-    return jax.make_jaxpr(lambda y, t: jax.jvp(function, (y,), (t,)))(aval, aval)
-
-
 @dataclasses.dataclass(frozen=True)
 class _Logical:
-    """An `elementwise` activation as the kernels apply it: its graph traced once at the call's logical
-    `shape` (`_traced`), evaluated on a tile of any shape (`_on_tile`). Each shape a parameter states that is
-    the logical one (a scalar broadcast to it) is the tile's, and every value the activation derived from the
-    shape a literal of the logical one, so `y / y.shape[-1]` divides a padded tile's row by the row's width.
-    Its derivative is its own, derived at the logical shape (`_tangents`, a custom rule kept) and evaluated
-    on the tile alike. Keyed by the activation and the shape, as a launch's static arguments are."""
+    """An `elementwise` activation as the kernels apply it: traced once at the call's logical `shape` and
+    evaluated on a tile of any shape (`Realization.tile`). Each shape a parameter states that is the logical
+    one (a scalar broadcast to it) is the tile's, and every value the activation derived from the shape a
+    literal of the logical one, so `y / y.shape[-1]` divides a padded tile's row by the row's width; its
+    derivatives its own at every order, derived at the logical shape and evaluated on the tile alike. Keyed
+    by the activation and the shape, as a launch's static arguments are."""
     function: Callable[[jax.Array], jax.Array]
     shape: tuple[int, ...]
 
     def __call__(self, y: jax.Array) -> jax.Array:
-        traced = _traced(self.function, self.shape)
-
-        def applied(y):
-            (out,) = programs.on_tile(traced, traced.consts, self.shape, y.shape, y)
-            return out
-
-        def tangent(primals, tangents):
-            derived = _tangents(self.function, self.shape)
-            out, tangent = programs.on_tile(derived, derived.consts, self.shape, primals[0].shape, *primals,
-                                            *tangents)
-            return out, tangent
-
-        return contracted("test_the_fused_norms_and_products_hold_every_order")(
-            declared_tangent(KernelGlue(), applied, tangent))(y)
+        return bind(Statement("test_the_fused_norms_and_products_hold_every_order", meaning=self.function),
+                    Realization(self.function, kind=KernelGlue(), tile=LogicalShape(self.shape)))(y)
 
 
 def _placed(operands, spec: jax.sharding.PartitionSpec | None, *, whole_last: bool) -> bool:

@@ -17,6 +17,7 @@ from contract_support import (
     FORWARD_ORDERS,
     INTERPRETED_REMAT,
     ORDER_SETS,
+    SCALES,
     assert_contract,
     assert_drawn_contract,
     contract_draw,
@@ -28,6 +29,7 @@ from reference_error import Followed, Rounded, as_given, assert_as_exact, widene
 from dew.nn import precision
 from dew.nn.blocks import table_rows
 from dew.nn.dense import Dense
+from dew.nn.derivatives import linear_tangent
 from dew.nn.kernels import formats, gemm, generation, low_rank, projections, router
 from dew.nn.kernels.symmetric import symmetric_gram, symmetric_polynomial
 from dew.nn.sharding import automatic_axes
@@ -39,9 +41,9 @@ def test_an_embedding_lookup_holds_every_order(edge):
     """`blocks.table_rows` (a gather whose reverse mode sums each token's cotangent into its row, row
     1869): every order runs in the table, the ids not differentiable, and each is finite wherever float64
     is a normal float32."""
-    (table,) = normal_draw(1869, (11, 6), scale=EDGES[edge])
+    (table,) = normal_draw(1869, (11, 6), scale=SCALES[edge])
     ids = jnp.asarray([[0, 3, 3, 10], [7, 0, 2, 2]], jnp.int32)
-    (direction,) = normal_draw(1870, table.shape, scale=EDGES[edge])
+    (direction,) = normal_draw(1870, table.shape, scale=SCALES[edge])
     (cotangent,) = normal_draw(1871, (2, 4, 6))
     assert_contract(lambda table: table_rows(table, ids, table.dtype), (table,), (direction,), cotangent,
                     f"an embedding lookup {edge}")
@@ -50,7 +52,7 @@ def test_an_embedding_lookup_holds_every_order(edge):
 @pytest.mark.parametrize("edge", EDGES)
 def test_a_grouped_gemm_holds_every_order(edge):
     """The GEMM template's grouped product (`gemm.gemm`, its custom derivative through
-    `generation.linear_tangent`): every order runs in the rows and the matrices, the group sizes not
+    `derivatives.linear_tangent`): every order runs in the rows and the matrices, the group sizes not
     differentiable, finite wherever float64 is a normal float32 and wherever the plain grouped product is
     (each row's product with its group's matrix, by a mask, its float64 run the truth), at values whose
     products near float32's ends."""
@@ -61,7 +63,7 @@ def test_a_grouped_gemm_holds_every_order(edge):
                 normal_draw([147, seed], (8, 16), (3, 16, 4), scale=scale), cotangent)
 
     # Module functions, so each order's programs compile once across the edges.
-    assert_drawn_contract(_grouped_gemm, inputs, EDGES[edge], f"a grouped GEMM {edge}",
+    assert_drawn_contract(_grouped_gemm, inputs, SCALES[edge], f"a grouped GEMM {edge}",
                           truth_fn=_grouped_plain, plain_fn=_grouped_plain)
 
 
@@ -92,7 +94,7 @@ def test_a_paired_products_kernel_gradients_hold_every_order(edge):
         return (normal_draw([1958, seed], *shapes, scale=scale),
                 normal_draw([1959, seed], *shapes, scale=scale), cotangent)
 
-    assert_drawn_contract(_grouped_pair, inputs, EDGES[edge], f"a pair's kernel gradients {edge}",
+    assert_drawn_contract(_grouped_pair, inputs, SCALES[edge], f"a pair's kernel gradients {edge}",
                           truth_fn=_grouped_plain, plain_fn=_grouped_plain)
 
 
@@ -116,7 +118,7 @@ def test_a_normed_product_holds_every_order(edge):
 
     for offset, after_cast in ((False, True), (True, False)):
         fused, plain = _normed(offset, after_cast)
-        assert_drawn_contract(fused, inputs, EDGES[edge],
+        assert_drawn_contract(fused, inputs, SCALES[edge],
                               f"a normed product ({'1 + w' if offset else 'w'}) {edge}", truth_fn=plain,
                               plain_fn=plain)
 
@@ -148,8 +150,8 @@ def test_an_adapted_product_holds_every_reverse_order(edge):
     float32's ends. It takes no forward order yet: a custom VJP has none (row 1304; the appended pair walked
     in place brings one)."""
     shapes = ((8, 16), (16, 12), (16, 4), (4, 12))
-    primals = normal_draw(1304, *shapes, scale=EDGES[edge])
-    direction = normal_draw(1305, *shapes, scale=EDGES[edge])
+    primals = normal_draw(1304, *shapes, scale=SCALES[edge])
+    direction = normal_draw(1305, *shapes, scale=SCALES[edge])
     (cotangent,) = normal_draw(1306, (8, 12))
 
     assert_contract(_adapted, primals, direction, cotangent, f"an adapted product {edge}",
@@ -174,8 +176,8 @@ def test_an_mxfp8_projection_holds_every_reverse_order(edge):
     `recipe_truth`, its float64 run the truth: a value quantized can round up past float32's largest where the
     unquantized one does not), at values whose products near float32's ends (row 2513). It takes no forward
     order: a custom VJP has none."""
-    primals = normal_draw(2519, (256, 128), (3, 128, 128), scale=EDGES[edge])
-    direction = normal_draw(2520, (256, 128), (3, 128, 128), scale=EDGES[edge])
+    primals = normal_draw(2519, (256, 128), (3, 128, 128), scale=SCALES[edge])
+    direction = normal_draw(2520, (256, 128), (3, 128, 128), scale=SCALES[edge])
     (cotangent,) = normal_draw(2521, (256, 128))
     assert_contract(_recipe(projections.mxfp8_projection), primals, direction, cotangent,
                     f"an mxfp8 projection {edge}", truth_fn=_recipe_truth(jnp.float64),
@@ -189,8 +191,8 @@ def test_an_nvfp4_projection_holds_every_reverse_order(edge):
     matrices, finite wherever float64 is a normal float32 and wherever the recipe's own fp32 sums are
     (`mx_matrix.recipe_truth` of `formats.NvFp4Block`, its float64 run the truth), at values whose products
     near float32's ends (row 2513). It takes no forward order: a custom VJP has none."""
-    primals = normal_draw(2522, (256, 128), (3, 128, 128), scale=EDGES[edge])
-    direction = normal_draw(2523, (256, 128), (3, 128, 128), scale=EDGES[edge])
+    primals = normal_draw(2522, (256, 128), (3, 128, 128), scale=SCALES[edge])
+    direction = normal_draw(2523, (256, 128), (3, 128, 128), scale=SCALES[edge])
     (cotangent,) = normal_draw(2524, (256, 128))
     assert_contract(_recipe(projections.nvfp4_projection), primals, direction, cotangent,
                     f"an nvfp4 projection {edge}", truth_fn=_recipe_truth(jnp.float64, nvfp4=True),
@@ -502,8 +504,8 @@ def test_a_quantized_convolution_holds_every_order_it_takes(groups, edge):
                            if groups > 1 else (1, 1))
         return quantized_convolution(x / inward, kernel, groups) * outward
 
-    primals = normal_draw(1134, (1, 6, 6, 4), (3, 3, 4 // groups, 8), scale=EDGES[edge])
-    direction = normal_draw(1135, (1, 6, 6, 4), (3, 3, 4 // groups, 8), scale=EDGES[edge])
+    primals = normal_draw(1134, (1, 6, 6, 4), (3, 3, 4 // groups, 8), scale=SCALES[edge])
+    direction = normal_draw(1135, (1, 6, 6, 4), (3, 3, 4 // groups, 8), scale=SCALES[edge])
     (cotangent,) = normal_draw(1136, (1, 6, 6, 8))
     assert_contract(convolved, primals, direction, cotangent, f"a quantized convolution of {groups} {edge}",
                     truth_fn=plain, plain_fn=plain)
@@ -584,7 +586,7 @@ def test_a_broadcast_summing_its_gradient_wide_holds_every_order(edge):
     value's dtype, as torch's autograd reduces a bf16 gradient, which tier 3's broadcasts run): every
     order runs, forward mode's included (ledger 2653), finite wherever float64 is a normal float32, at
     values near float32's ends, beside the plain broadcast."""
-    value, direction = normal_draw(959, (3, 1, 4), (3, 1, 4), scale=EDGES[edge])
+    value, direction = normal_draw(959, (3, 1, 4), (3, 1, 4), scale=SCALES[edge])
     (cotangent,) = normal_draw(961, (3, 5, 4))
 
     def broadcast(value):
@@ -651,8 +653,8 @@ def test_a_symmetric_gram_and_polynomial_hold_every_order(edge):
     them, a rectangular transposed Gram and a float32 output's polynomial of moving float32 coefficients
     with them, under a nested jit and a scan, finite wherever float64 is a normal float32 and wherever the
     plain formula is (rows 11941, 15626)."""
-    (x_fat,) = normal_draw(11941, (2, 6, 10), scale=EDGES[edge])
-    (d_fat,) = normal_draw(11942, (2, 6, 10), scale=EDGES[edge])
+    (x_fat,) = normal_draw(11941, (2, 6, 10), scale=SCALES[edge])
+    (d_fat,) = normal_draw(11942, (2, 6, 10), scale=SCALES[edge])
     (c_gram,) = normal_draw(11943, (2, 6, 6))
 
     def plain_gram(operand):
@@ -662,8 +664,8 @@ def test_a_symmetric_gram_and_polynomial_hold_every_order(edge):
                     (x_fat,), (d_fat,), c_gram, f"symmetric_gram fat {edge}",
                     truth_fn=plain_gram, plain_fn=plain_gram, without=FORWARD_ORDERS)
 
-    (x_tall,) = normal_draw(11944, (2, 10, 6), scale=EDGES[edge])
-    (d_tall,) = normal_draw(11945, (2, 10, 6), scale=EDGES[edge])
+    (x_tall,) = normal_draw(11944, (2, 10, 6), scale=SCALES[edge])
+    (d_tall,) = normal_draw(11945, (2, 10, 6), scale=SCALES[edge])
 
     def plain_gram_t(operand):
         return jax.lax.dot_general(operand, operand, (((1,), (1,)), ((0,), (0,))))
@@ -672,8 +674,8 @@ def test_a_symmetric_gram_and_polynomial_hold_every_order(edge):
                     (x_tall,), (d_tall,), c_gram, f"symmetric_gram tall {edge}",
                     truth_fn=plain_gram_t, plain_fn=plain_gram_t, without=FORWARD_ORDERS)
 
-    mat, coeffs = normal_draw(11946, (2, 6, 6), (3,), scale=EDGES[edge])
-    d_mat, d_coeffs = normal_draw(11947, (2, 6, 6), (3,), scale=EDGES[edge])
+    mat, coeffs = normal_draw(11946, (2, 6, 6), (3,), scale=SCALES[edge])
+    d_mat, d_coeffs = normal_draw(11947, (2, 6, 6), (3,), scale=SCALES[edge])
 
     def plain_poly(operand, poly):
         sq = jax.lax.dot_general(operand, operand, (((2,), (1,)), ((0,), (0,))))
@@ -693,13 +695,13 @@ def test_a_symmetric_gram_and_polynomial_hold_every_order(edge):
 
     # The native Mosaic SYRK launch (row 12036): bf16 under assumed sm90 + chosen mosaic + interpret_on_cpu,
     # every order through the binder's launch (`symmetric._launched_gram`, `_launched_polynomial`).
-    (x_bf,) = normal_draw(11948, (1, 64, 64), scale=EDGES[edge])
-    (d_bf,) = normal_draw(11949, (1, 64, 64), scale=EDGES[edge])
+    (x_bf,) = normal_draw(11948, (1, 64, 64), scale=SCALES[edge])
+    (d_bf,) = normal_draw(11949, (1, 64, 64), scale=SCALES[edge])
     (c_bf,) = normal_draw(11950, (1, 64, 64))
     sym_bf = 0.5 * (x_bf + jnp.swapaxes(x_bf, -1, -2))
     d_sym_bf = 0.5 * (d_bf + jnp.swapaxes(d_bf, -1, -2))
-    (_, p_bf) = normal_draw(11951, (1,), (3,), scale=EDGES[edge])
-    (_, dp_bf) = normal_draw(11952, (1,), (3,), scale=EDGES[edge])
+    (_, p_bf) = normal_draw(11951, (1,), (3,), scale=SCALES[edge])
+    (_, dp_bf) = normal_draw(11952, (1,), (3,), scale=SCALES[edge])
 
     def native_gram_bf(operand):
         with _native_syrk():
@@ -715,8 +717,8 @@ def test_a_symmetric_gram_and_polynomial_hold_every_order(edge):
                     truth_fn=plain_gram, plain_fn=plain_gram_bf, without=INTERPRETED_REMAT)
 
     # A rectangular transposed Gram, bf16 operands stored as float32 (row 15626).
-    (x_rect,) = normal_draw(11953, (1, 128, 64), scale=EDGES[edge])
-    (d_rect,) = normal_draw(11954, (1, 128, 64), scale=EDGES[edge])
+    (x_rect,) = normal_draw(11953, (1, 128, 64), scale=SCALES[edge])
+    (d_rect,) = normal_draw(11954, (1, 128, 64), scale=SCALES[edge])
 
     def native_gram_t32(operand):
         with _native_syrk():
@@ -834,8 +836,8 @@ def _check_ternary_weight_product_contract(edge: str) -> None:
     raw_w = normal_draw(1464, (depth, 64), scale=1.0)[0]
     weights = formats.TernaryWeights.of(raw_w, scale=jnp.float32(0.5))
     decoded = weights.decoded(jnp.bfloat16)
-    (x,) = normal_draw(8549, (64, depth), scale=EDGES[edge])
-    (dx,) = normal_draw(8550, (64, depth), scale=EDGES[edge])
+    (x,) = normal_draw(8549, (64, depth), scale=SCALES[edge])
+    (dx,) = normal_draw(8550, (64, depth), scale=SCALES[edge])
     (cotangent,) = normal_draw(8551, (64, 64))
 
     def product(rows):
@@ -865,8 +867,8 @@ def test_a_wide_mlp_holds_every_order(edge, rung):
     recomp = recomputed_inside(policy) if rung == "minimal" else ()
     retained = (*policy.save, *policy.offload) if rung == "minimal" else ()
     shapes = ((8, 32), (32, 32), (32, 32), (32, 32))
-    primals = normal_draw(19580, *shapes, scale=EDGES[edge])
-    direction = normal_draw(19581, *shapes, scale=EDGES[edge])
+    primals = normal_draw(19580, *shapes, scale=SCALES[edge])
+    direction = normal_draw(19581, *shapes, scale=SCALES[edge])
     (cotangent,) = normal_draw(19582, (8, 32))
     product = activations.gated_product("swiglu", implementation="xla")
 
@@ -887,8 +889,8 @@ def test_a_bf16_dot_holds_every_order(edge):
     """`precision.bf16_dot_general` (the BF16_BF16_F32 algorithm's dot and its cotangent's one rounding
     to bf16): every order runs, finite wherever float64 is a normal float32, at values whose products
     near float32's ends."""
-    primals = normal_draw(956, (5, 8), (8, 3), scale=EDGES[edge])
-    direction = normal_draw(957, (5, 8), (8, 3), scale=EDGES[edge])
+    primals = normal_draw(956, (5, 8), (8, 3), scale=SCALES[edge])
+    direction = normal_draw(957, (5, 8), (8, 3), scale=SCALES[edge])
     (cotangent,) = normal_draw(958, (5, 3))
 
     def dot(lhs, rhs):
@@ -913,8 +915,8 @@ def test_a_wide_cpu_sum_of_products_holds_every_order(monkeypatch, edge):
     custom derivative of the float64-summed product): every order runs, finite wherever float64 is a
     normal float32 and wherever XLA's plain product is, at values whose products near float32's ends."""
     monkeypatch.setenv(precision.WIDE_CPU_ARITHMETIC, "1")
-    primals = normal_draw(343, (4, 16), (16, 5), scale=EDGES[edge])
-    direction = normal_draw(344, (4, 16), (16, 5), scale=EDGES[edge])
+    primals = normal_draw(343, (4, 16), (16, 5), scale=SCALES[edge])
+    direction = normal_draw(344, (4, 16), (16, 5), scale=SCALES[edge])
     (cotangent,) = normal_draw(345, (4, 5))
     assert_contract(lambda lhs, rhs: precision.accumulated(jnp.matmul, lhs, rhs), primals, direction,
                     cotangent, f"a wide CPU sum of products {edge}", plain_fn=jnp.matmul)
@@ -927,8 +929,8 @@ def test_a_once_rounded_biased_layer_holds_every_order(edge):
     finite wherever float64 is a normal float32 and wherever the plain formula (JAX's derivatives of the
     fp32 product plus the bias, rounded once) is, at values whose products near float32's ends."""
     layer = Dense(16, dtype=jnp.bfloat16, param_dtype=jnp.float32)
-    primals = normal_draw(634, (8, 16), (16, 16), (16,), scale=EDGES[edge])
-    direction = normal_draw(635, (8, 16), (16, 16), (16,), scale=EDGES[edge])
+    primals = normal_draw(634, (8, 16), (16, 16), (16,), scale=SCALES[edge])
+    direction = normal_draw(635, (8, 16), (16, 16), (16,), scale=SCALES[edge])
     (cotangent,) = normal_draw(636, (8, 16))
 
     def dense(x, kernel, bias):
@@ -948,8 +950,8 @@ def test_a_biased_sum_holds_every_order(edge):
     """A product plus its bias as a biased layer adds them (`precision.biased`: the bias spread at fp32, its
     reverse mode through the rule's dual): every order, in the product and the bias, finite wherever float64
     is a normal float32 and wherever the plain sum is, at values near float32's ends."""
-    primals = normal_draw(6471, (8, 16), (16,), scale=EDGES[edge])
-    direction = normal_draw(6472, (8, 16), (16,), scale=EDGES[edge])
+    primals = normal_draw(6471, (8, 16), (16,), scale=SCALES[edge])
+    direction = normal_draw(6472, (8, 16), (16,), scale=SCALES[edge])
     (cotangent,) = normal_draw(6473, (8, 16))
 
     def plain(product, bias):
@@ -1068,8 +1070,8 @@ def test_a_blockwise_fp8_projection_holds_every_reverse_order(edge):
     under a nested jit and a scan, in the rows and the matrices, finite wherever float64 is a normal float32
     and wherever the plain grouped product (its float64 run the truth) is, at values whose products near
     float32's ends (row 2513). It takes no forward order: a custom VJP has none."""
-    primals = normal_draw(2513, (256, 128), (3, 128, 128), scale=EDGES[edge])
-    direction = normal_draw(2514, (256, 128), (3, 128, 128), scale=EDGES[edge])
+    primals = normal_draw(2513, (256, 128), (3, 128, 128), scale=SCALES[edge])
+    direction = normal_draw(2514, (256, 128), (3, 128, 128), scale=SCALES[edge])
     (cotangent,) = normal_draw(2515, (256, 128))
     assert_contract(_recipe(projections.blockwise_fp8_projection), primals, direction, cotangent,
                     f"a blockwise fp8 projection {edge}", truth_fn=_recipe_plain, plain_fn=_recipe_plain,
@@ -1095,8 +1097,8 @@ def test_a_recipe_chain_holds_every_reverse_order(edge, chain):
     forward order: a custom VJP has none."""
     gated = chain.startswith("gated")
     shapes = ((256, 128), *((1, 128, 256),) * (1 + gated), (1, 256, 128))
-    primals = normal_draw(8547, *shapes, scale=EDGES[edge])
-    direction = normal_draw(8548, *shapes, scale=EDGES[edge])
+    primals = normal_draw(8547, *shapes, scale=SCALES[edge])
+    direction = normal_draw(8548, *shapes, scale=SCALES[edge])
     (cotangent,) = normal_draw(8549, (256, 128))
     activation = _swiglu if gated else jax.nn.relu
     plain = _chained_plain(activation)
@@ -1139,7 +1141,7 @@ def _chained_plain(activation):
 @pytest.mark.parametrize("edge", EDGES)
 def test_an_nvfp4_products_kernels_hold_every_order(edge, kernel="xla"):
     """`gemm.nvfp4_product` on its selector's `kernel` (`xla` here, the decoded matrix's product; `packed`,
-    the template's mainloop decoding each stage in place through `generation.linear_tangent` as `gemm` is,
+    the template's mainloop decoding each stage in place through `derivatives.linear_tangent` as `gemm` is,
     on an H100 and an A100 in the GPU flow, tests/test_gpu_gemm.py: Mosaic GPU's interpreter runs its kernel
     through ordered callbacks, which no rematerialization differentiates): every order runs in the rows,
     finite wherever float64 is a normal float32 and wherever the plain product (the rows times the decoded
@@ -1155,8 +1157,8 @@ def test_an_nvfp4_products_kernels_hold_every_order(edge, kernel="xla"):
         matrix = formats.NvFp4.of(magnitudes.astype(np.float32),
                                   np.exp2(exponents).astype(jnp.float8_e4m3fn), 0.5)
         values = np.asarray(packed_values(matrix))
-    primals = normal_draw(3623, (64, 256), scale=EDGES[edge])
-    direction = normal_draw(3624, (64, 256), scale=EDGES[edge])
+    primals = normal_draw(3623, (64, 256), scale=SCALES[edge])
+    direction = normal_draw(3624, (64, 256), scale=SCALES[edge])
     (cotangent,) = normal_draw(3625, (64, 64))
 
     def product(rows):
@@ -1178,8 +1180,8 @@ def test_a_portable_grouped_projection_holds_every_order(edge):
     adds the edge."""
     from dew.nn.kernels import xla_products
 
-    primals = normal_draw(1564, (8, 16), (3, 16, 4), scale=EDGES[edge])
-    direction = normal_draw(1565, (8, 16), (3, 16, 4), scale=EDGES[edge])
+    primals = normal_draw(1564, (8, 16), (3, 16, 4), scale=SCALES[edge])
+    direction = normal_draw(1565, (8, 16), (3, 16, 4), scale=SCALES[edge])
     (cotangent,) = normal_draw(1566, (8, 4))
     def projected(rows, matrices):
         return xla_products.portable_projection(rows, matrices, jnp.asarray(GROUPS), None, None)
@@ -1235,8 +1237,8 @@ def test_a_transposed_hooks_custom_vjp_holds_every_reverse_order(edge):
     order, as the call itself does not (ledger 2658)."""
     from dew.nn.kernels.templates import layout
 
-    (tile,) = normal_draw(108, (6, 4), scale=EDGES[edge])
-    (direction,) = normal_draw(109, (6, 4), scale=EDGES[edge])
+    (tile,) = normal_draw(108, (6, 4), scale=SCALES[edge])
+    (direction,) = normal_draw(109, (6, 4), scale=SCALES[edge])
     (cotangent,) = normal_draw(110, (6, 4))
 
     def plain(tile):
@@ -1269,7 +1271,7 @@ def test_a_gemm_prologue_holds_every_order(edge, stated):
         return (normal_draw([394, seed], (6, 16), (16,), scale=scale),
                 normal_draw([395, seed], (6, 16), (16,), scale=scale), cotangent)
 
-    assert_drawn_contract(prologued, inputs, EDGES[edge], f"a GEMM prologue {edge} by its {stated}",
+    assert_drawn_contract(prologued, inputs, SCALES[edge], f"a GEMM prologue {edge} by its {stated}",
                           truth_fn=rms_producer, plain_fn=rms_producer)
 
 
@@ -1302,7 +1304,7 @@ def test_a_fused_gemm_epilogue_holds_every_order(edge):
         return (normal_draw([397, seed], (6, 16), (6, 16), scale=scale),
                 normal_draw([398, seed], (6, 16), (6, 16), scale=scale), cotangent)
 
-    assert_drawn_contract(epilogue, inputs, EDGES[edge], f"a fused GEMM epilogue {edge}", truth_fn=plain,
+    assert_drawn_contract(epilogue, inputs, SCALES[edge], f"a fused GEMM epilogue {edge}", truth_fn=plain,
                           plain_fn=plain)
 
 
@@ -1314,8 +1316,8 @@ def test_a_transposed_hooks_custom_derivative_holds_every_order(edge):
     rule was a custom VJP whatever the call's own, so it took no forward order)."""
     from dew.nn.kernels.templates import layout
 
-    (tile,) = normal_draw(105, (6, 4), scale=EDGES[edge])
-    (direction,) = normal_draw(106, (6, 4), scale=EDGES[edge])
+    (tile,) = normal_draw(105, (6, 4), scale=SCALES[edge])
+    (direction,) = normal_draw(106, (6, 4), scale=SCALES[edge])
     (cotangent,) = normal_draw(107, (6, 4))
 
     def plain(tile):
@@ -1344,8 +1346,8 @@ def test_a_stored_expert_primal_holds_every_order(edge):
     def plain(x, kernel, weights):
         return run(x, indices, {"kernel": kernel}, weights)
 
-    primals = normal_draw(597, (6, 16), (16, 4), (6,), scale=EDGES[edge])
-    direction = normal_draw(598, (6, 16), (16, 4), (6,), scale=EDGES[edge])
+    primals = normal_draw(597, (6, 16), (16, 4), (6,), scale=SCALES[edge])
+    direction = normal_draw(598, (6, 16), (16, 4), (6,), scale=SCALES[edge])
     (cotangent,) = normal_draw(599, (6, 4))
     assert_contract(stored, primals, direction, cotangent, f"a stored expert primal {edge}", truth_fn=plain,
                     plain_fn=plain)
@@ -1360,8 +1362,8 @@ def test_a_routers_differentiation_report_holds_every_order(edge):
     from dew.nn import moe
 
     reports = []
-    (kernel,) = normal_draw(3211, (8, 4), scale=EDGES[edge])
-    (direction,) = normal_draw(3212, (8, 4), scale=EDGES[edge])
+    (kernel,) = normal_draw(3211, (8, 4), scale=SCALES[edge])
+    (direction,) = normal_draw(3212, (8, 4), scale=SCALES[edge])
     (cotangent,) = normal_draw(3213, (8, 4))
 
     def reported(kernel):
@@ -1383,7 +1385,7 @@ def test_an_expert_softmax_holds_every_order(edge):
         return jax.nn.softmax(logits, axis=-1)
 
     # A seed's router logits over eight experts and their direction at the edge, and a cotangent.
-    assert_drawn_contract(moe.expert_softmax, contract_draw(14084, ((3, 8),), (3, 8)), EDGES[edge],
+    assert_drawn_contract(moe.expert_softmax, contract_draw(14084, ((3, 8),), (3, 8)), SCALES[edge],
                           f"an expert softmax {edge}", truth_fn=plain, plain_fn=plain)
 
 
@@ -1415,7 +1417,7 @@ def test_the_fused_router_holds_every_order(edge):
 
     # A seed's logits of three tokens over eight experts and their direction at the edge, and a cotangent of
     # the three outputs flattened.
-    assert_drawn_contract(fused, contract_draw(14176, ((3, 8),), (3 * (3 + 3 + 8),)), EDGES[edge],
+    assert_drawn_contract(fused, contract_draw(14176, ((3, 8),), (3 * (3 + 3 + 8),)), SCALES[edge],
                           f"the fused router {edge}", truth_fn=plain, plain_fn=plain,
                           without=INTERPRETED_REMAT, placement="local")
 
@@ -1492,8 +1494,8 @@ def test_a_bound_launch_holds_every_order(edge):
     every order, forward and reverse, under a nested jit and a scan, in the rows and the parameter, finite
     wherever float64 is a normal float32 and wherever the program itself (its float64 run the truth) is, at
     values near float32's ends."""
-    primals = normal_draw(6471, (4, 32, 64), (64,), scale=EDGES[edge])
-    direction = normal_draw(6472, (4, 32, 64), (64,), scale=EDGES[edge])
+    primals = normal_draw(6471, (4, 32, 64), (64,), scale=SCALES[edge])
+    direction = normal_draw(6472, (4, 32, 64), (64,), scale=SCALES[edge])
     (cotangent,) = normal_draw(6473, (4, 32, 64))
 
     def plain(rows, weight):
@@ -1512,8 +1514,8 @@ def test_a_cpu_channel_blocked_convolution_holds_every_order(edge):
     from dew.nn.conv import _conv_general_dilated
 
     numbers = ("NHWC", "HWIO", "NHWC")
-    primals = normal_draw(15316, (1, 4, 4, 128), (3, 3, 128, 64), scale=EDGES[edge])
-    direction = normal_draw(15317, (1, 4, 4, 128), (3, 3, 128, 64), scale=EDGES[edge])
+    primals = normal_draw(15316, (1, 4, 4, 128), (3, 3, 128, 64), scale=SCALES[edge])
+    direction = normal_draw(15317, (1, 4, 4, 128), (3, 3, 128, 64), scale=SCALES[edge])
     (cotangent,) = normal_draw(15318, (1, 4, 4, 64))
 
     def blocked(x, w):
@@ -1692,7 +1694,7 @@ def test_a_launchs_second_order_sums_its_gathered_routes_wide_and_leaves_the_res
     """Forward over reverse through a launch bound by its meaning (`_launch`): the
     tangent of a bf16 token's cotangent along its matrix, the token's row read by two routes whose
     cotangents are 256 and -255.5, sums those routes in float32 and rounds once, 0.5, as the launch's first
-    order does (`generation.linear_tangent`'s `wide_orders`, its pulled rule's tangent through
+    order does (`derivatives.linear_tangent`'s `wide_orders`, its pulled rule's tangent through
     `widening.wide_pullback`, row 13588), where each rounded to bf16 first summed 0. A launch whose routes
     meet nowhere (one row each, no gather) has the second order JAX's own, bit for bit."""
 
@@ -1728,7 +1730,6 @@ def test_a_launchs_second_order_pulls_an_output_no_pass_reached_back_as_zeros(wi
     `2 dx`, the unreached output's cotangent zeros of its type, the structural None none, whether its higher
     order's pullback sums its routes wide (`wide_orders`) or is JAX's own (row 15871)."""
     from dew.nn.derivative_kinds import KernelGlue
-    from dew.nn.kernels import generation
 
     def portable(x):
         return x * x, None, x + 1.0
@@ -1742,7 +1743,7 @@ def test_a_launchs_second_order_pulls_an_output_no_pass_reached_back_as_zeros(wi
         square, _, shifted = cotangent
         return (2 * x * square if shifted is None else 2 * x * square + shifted,)
 
-    launch = generation.linear_tangent(forward, backward, portable, kind=KernelGlue(), live_cotangents=True,
+    launch = linear_tangent(forward, backward, portable, kind=KernelGlue(), live_cotangents=True,
                                        zero_cotangents=True, wide_orders=wide)
     x, dx = jnp.asarray([1.5, -2.0], jnp.float32), jnp.asarray([0.25, 1.0], jnp.float32)
     _, second = jax.jvp(jax.grad(lambda x: jnp.sum(launch(x)[0])), (x,), (dx,))
@@ -2214,8 +2215,8 @@ def test_a_window_product_holds_every_order(edge):
     window = formats.Bf16Window.of(np.asarray(weights))
     banked = formats.Bf16Window.of(np.stack([np.asarray(weights), np.asarray(weights)[:, ::-1]]))
     sizes = jnp.asarray([24, 40], jnp.int32)
-    (x,) = normal_draw(5388, (64, depth), scale=EDGES[edge])
-    (dx,) = normal_draw(5389, (64, depth), scale=EDGES[edge])
+    (x,) = normal_draw(5388, (64, depth), scale=SCALES[edge])
+    (dx,) = normal_draw(5389, (64, depth), scale=SCALES[edge])
     (cotangent,) = normal_draw(5390, (64, 64))
 
     def product(rows):

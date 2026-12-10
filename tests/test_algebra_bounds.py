@@ -22,11 +22,9 @@ largest one: a bound at or under the output dtype's reach holds every output; ab
 to infinity, which no reordering reads (`rules.dominated`)."""
 
 import itertools
-import math
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 import pytest
 from jax import lax
 
@@ -85,65 +83,6 @@ def _admits(name: str, dtypes) -> bool:
     if boolean:
         return name.startswith("to ") or name in ("reshape", "lt", "eq", "max", "min", "select_n")
     return not (name == "abs" and any(jnp.issubdtype(dtype, jnp.unsignedinteger) for dtype in dtypes))
-
-
-def _values(dtype, bound: int | None, *, arity: int) -> np.ndarray:
-    """The operand values of `dtype` within `2**bound` a check reads: a boolean's, an 8-bit integer's each
-    one, a 16-bit integer's each one for a unary equation, any wider one's box corners (`_corners`), a
-    float's edges (the bound, the 24 powers of two under it, each one's neighbours, zero, the least
-    subnormal and normal) and 64 draws between, each with its negation; with no bound, the dtype's own
-    range."""
-    dtype = jnp.dtype(dtype)
-    if dtype == jnp.bool_:
-        return np.asarray([False, True] if bound is None or bound >= 0 else [False])
-    if jnp.issubdtype(dtype, jnp.integer):
-        integers = jnp.iinfo(dtype)
-        if integers.bits == 8 or (integers.bits == 16 and arity == 1):
-            every = np.arange(int(integers.min), int(integers.max) + 1)
-            return (every if bound is None else every[np.abs(every) <= 2 ** bound]).astype(dtype)
-        return _corners(dtype, bound)
-    floats = jnp.finfo(dtype)
-    top = float(floats.max) if bound is None else min(2.0 ** bound, float(floats.max))
-    highest = math.frexp(top)[1] - 1
-    powers = [2.0 ** k for k in range(highest - 24, highest + 1)]
-    edges = np.asarray([*powers, top, float(floats.smallest_subnormal), float(floats.tiny)], dtype)
-    # Each edge's neighbours, its bits' one apart (every edge positive).
-    unsigned = np.dtype(f"uint{8 * dtype.itemsize}")
-    bits = edges.view(unsigned)
-    neighbours = [np.asarray(bits + 1, unsigned).view(dtype), np.asarray(bits - 1, unsigned).view(dtype)]
-    # Scaled after the draw: float64's whole range is past the generator's span.
-    draws = (np.random.default_rng(0).uniform(-1.0, 1.0, 64) * top).astype(dtype)
-    found = np.concatenate([edges, *neighbours, draws, np.zeros(1, dtype)]).astype(np.float64)
-    found = np.concatenate([found, -found])
-    return found[np.isfinite(found) & (np.abs(found) <= top)].astype(dtype)
-
-
-def _corners(dtype, bound: int | None) -> np.ndarray:
-    """An integer dtype's box of values within `2**bound` by its corners and its transfers' critical points:
-    its ends, their neighbours inside it, zero (where an absolute value, a square and an even power take
-    their least) and one, each signed where the dtype holds it (in Python's integers, exact at 64 bits)."""
-    integers = jnp.iinfo(dtype)
-    largest = 2 ** bound if bound is not None and bound >= 0 else 0
-    high = int(integers.max) if bound is None else min(largest, int(integers.max))
-    low = int(integers.min) if bound is None else max(-high, int(integers.min))
-    picked = {value for end in (low, high) for value in (end, end - 1, end + 1)} | {0, 1, -1}
-    return np.asarray(sorted(value for value in picked if low <= value <= high), dtype)
-
-
-def _claimed(fn, operands, bounds) -> int | None:
-    """The bound the region states for `fn`'s output over `operands` declared at `bounds`."""
-    closed = jax.make_jaxpr(fn)(*operands)
-    declared = {index: 2.0 ** bound for index, bound in enumerate(bounds) if bound is not None}
-    region = terms.region(closed, declared)
-    return region.magnitudes.get(terms.key(region.outputs[0])) if region.outputs[0] is not None else None
-
-
-def _reach(dtype) -> float:
-    """The output dtype's largest power of two, past which a float's claim may be infinite."""
-    dtype = jnp.dtype(dtype)
-    if jnp.issubdtype(dtype, jnp.floating):
-        return math.frexp(float(jnp.finfo(dtype).max))[1] - 1
-    return math.inf
 
 
 CASES = [(name, dtypes, bounds) for table, arity in ((UNARY, 1), (BINARY, 2))

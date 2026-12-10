@@ -51,7 +51,7 @@ import contextvars
 import dataclasses
 import math
 import weakref
-from collections.abc import Callable, Collection, Hashable, Iterator, Sequence
+from collections.abc import Callable, Collection, Hashable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
 import jax
@@ -70,8 +70,11 @@ from dew.nn.nested import nested
 from dew.nn.programs import (
     RaggedLayout,
     bound,
+    called,
     dtype_of,
     entrywise,
+    equations,
+    inlined,
     ragged_layout,
     shape_of,
     with_bodies,
@@ -122,33 +125,175 @@ def fused_program(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None
     each product region the template takes fused (the module's account), and each RMSNorm and SwiGLU region
     the fused norms take written as Dew's, every call by `recognize`; `jaxpr` itself where none is."""
     from dew.algebra import recognize
-    from dew.nn.kernels import fused_gemm
 
     # A body binding no product and no family's anchor at any depth holds no region of either, neither
     # weighed nor recognized: its index is never built (row 15691: the pass visits every nested body).
     if not recognize.binds_any(jaxpr, (*PRODUCTS, *recognize.ANCHORS)):
         return jaxpr
-    index = Index(jaxpr)
     base = choice_context(_base)
+    index = Index(jaxpr)
     front = _front(index, base)
     held = {place for region in front for place in region.places}
-    identities = {}
+    products = []
     for found in _outside(index, held):
         selected = taken(index, found, _base=base)
         if selected is not None:
-            identities[selected] = index.structure(selected.inputs, selected.replayed, selected.outputs)
+            products.append(selected)
         if selected != found and (made := decided(index, found, _base=base)).candidate is not None:
             _listed(made)
-    products = list(identities)
     # A norm a product's prologue replays is the product's (`_prologue`), as an epilogue's norm is.
     held |= {place for region in products for place in region.replayed}
     written = front + recognize.recognized(jaxpr, index, recognize.NORMS, frozenset(held), _base=base)
     if not products and not written:
         return jaxpr
-    written += [Written(region.places, region.inputs, region.outputs, region.at,
-                        _fusing(jaxpr, region, fused_gemm, _launch_of(index, region, base)),
-                        ("product", identities[region])) for region in products]
+    written += [_written_product(jaxpr, index, region, base) for region in products]
     return _spliced(jaxpr, written, _base=base)
+
+
+def _written_product(jaxpr: jcore.Jaxpr, index: Index, region: Region, base: tuple[Hashable, Hashable]
+                     ) -> Written:
+    """A product region the pass takes as its splice writes it (`_spliced`): its call (`_fusing`, its bare
+    product's launch the one its weighing decided, `_launch_of`), keyed by its structure."""
+    from dew.nn.kernels import fused_gemm
+
+    return Written(region.places, region.inputs, region.outputs, region.at,
+                   _fusing(jaxpr, region, fused_gemm, _launch_of(index, region, base)),
+                   ("product", index.structure(region.inputs, region.replayed, region.outputs)))
+
+
+def opened_launches(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None = None) -> jcore.Jaxpr:
+    """`jaxpr` with each launch of XLA's arithmetic a product region the pass takes opened in place
+    (`_opened_where_fused`), before the pass rewrites its bodies (`program._rewritten`), which would leave its
+    span declaring its statement no more; `jaxpr` itself where it holds no product."""
+    from dew.algebra import recognize
+
+    if not recognize.binds_any(jaxpr, PRODUCTS):
+        return jaxpr
+    return _opened_where_fused(jaxpr, choice_context(_base))
+
+
+def _opened_where_fused(jaxpr: jcore.Jaxpr, base: tuple[Hashable, Hashable]) -> jcore.Jaxpr:
+    """`jaxpr` with each launch of XLA's arithmetic its meaning states (`_launched_arithmetic`: a norm's
+    portable path, bound for its weight gradient's schedule) opened in place where a product region the
+    pass takes and its splice writes (`_writes`, of the trace the splice then takes, reporting nothing:
+    the splice reports what it writes) replays any of it, and as
+    written elsewhere: its elementwise part then a product's prologue and its row statistic outside it, as
+    a plain norm's (`_prologue`), its derivatives JAX's of the meaning it ran, which the launch's were; a
+    launch no written region takes keeps its own rule, its recomputation and its weight gradient's order."""
+    if not any(product_form(equation) for equation in jaxpr.eqns):
+        return jaxpr
+    meanings = {place: meaning for place, equation in enumerate(jaxpr.eqns)
+                if (meaning := _launched_arithmetic(equation)) is not None}
+    if not meanings:
+        return jaxpr
+    trial, made = _opened(jaxpr, meanings)
+    index = Index(trial)
+    held = {place for region in _front(index, base) for place in region.places}
+    fused = {place for found in _outside(index, held)
+             if (selected := taken(index, found, _base=base)) is not None
+             and _writes(written := _written_product(trial, index, selected, base),
+                         _held_trace(written, base))
+             for place in selected.replayed}
+    kept = {place: meanings[place] for place, laid in made.items() if fused.intersection(laid)}
+    return _opened(jaxpr, kept)[0] if kept else jaxpr
+
+
+def _launched_arithmetic(equation: jcore.JaxprEqn
+                         ) -> tuple[jcore.Jaxpr, list[jcore.Var | jcore.Literal]] | None:
+    """The arithmetic of a bound launch (`derivatives.bind`'s `Realization.launch`: a custom derivative whose
+    value is one `KernelGlue` span declared with its statement, `derivatives._launched`) whose body runs
+    XLA's arithmetic alone, no kernel or host call at any depth (a norm's portable path,
+    `norms.stream_rms_normalized`): the declared span's own body, its jits and checkpoints unwrapped
+    (`_unwrapped`), its results the launch's that survive the pass's pruning (`_declared_launch`), and the
+    span's operands as the launch reads them; None for any other equation."""
+    if equation.primitive is not jcore.primitives.custom_jvp_call_p:
+        return None
+    if any(word in str(inner.primitive) for inner in equations(equation.params["call_jaxpr"].jaxpr)
+           for word in ("pallas", "mosaic", "callback", "custom_call")):
+        return None
+    found = _declared_launch(equation)
+    if found is None:
+        return None
+    span, operands, outputs = found
+    body = called(span)
+    if body is None or body.constvars:
+        return None
+    program = with_equations(body, list(body.eqns), outvars=[body.outvars[index] for index in outputs])
+    return _unwrapped(program), operands
+
+
+_WRAPPING = frozenset({"pjit", "jit", "closed_call", "core_call", "remat2", "checkpoint"})
+"""The calls an opened meaning's program runs as its own equations (`_unwrapped`): a jit's, an evaluated
+jaxpr's, a checkpoint's, whose body's elementwise part a product's prologue then reads; a custom derivative
+and a marked span keep their rules."""
+
+
+def _unwrapped(jaxpr: jcore.Jaxpr) -> jcore.Jaxpr:
+    """`jaxpr` with each call of `_WRAPPING` run in place as its body's equations (`_opened`), at any
+    depth."""
+    bodies = {place: (_unwrapped(body), list(equation.invars))
+              for place, equation in enumerate(jaxpr.eqns)
+              if str(equation.primitive) in _WRAPPING and (body := called(equation)) is not None
+              and not body.constvars}
+    return _opened(jaxpr, bodies)[0] if bodies else jaxpr
+
+
+def _declared_launch(equation: jcore.JaxprEqn
+                     ) -> tuple[jcore.JaxprEqn, list[jcore.Var | jcore.Literal], list[int]] | None:
+    """The span declared with a launch's statement (`KernelGlue.declared`) that the launch's custom
+    derivative runs as its value, reached through the rule's own calls (its undeclared glue span, its
+    nested forward's custom derivative), each the one call of its program and reading only that program's
+    operands; the launch's operands in the span's operands' places; and the place among the span's results
+    of each of the launch's (the pass's pruning keeps some of them, `program._read`). None where no such
+    chain reaches one."""
+    operands: list[jcore.Var | jcore.Literal] = list(equation.invars)
+    outputs = list(range(len(equation.outvars)))
+    current = equation
+    for _ in range(8):
+        kind = current.params.get("kind") if current.primitive is derivative_kinds.marked_call_p else None
+        if isinstance(kind, derivative_kinds.KernelGlue) and kind.declared is not None:
+            return current, operands, outputs
+        body = called(current)
+        if body is None or len(body.eqns) != 1 or body.constvars:
+            return None
+        (inner,) = body.eqns
+        given = {id(var): atom for var, atom in zip(body.invars, operands, strict=True)}
+        if not all(isinstance(atom, jcore.Literal) or id(atom) in given for atom in inner.invars):
+            return None
+        made = {id(atom): place for place, atom in enumerate(inner.outvars)}
+        if not all(id(body.outvars[index]) in made for index in outputs):
+            return None
+        outputs = [made[id(body.outvars[index])] for index in outputs]
+        operands = [atom if isinstance(atom, jcore.Literal) else given[id(atom)] for atom in inner.invars]
+        current = inner
+    return None
+
+
+def _opened(jaxpr: jcore.Jaxpr, meanings: Mapping[int, tuple[jcore.Jaxpr, list]]
+            ) -> tuple[jcore.Jaxpr, dict[int, range]]:
+    """`jaxpr` with each bound launch at a place of `meanings` run in place as its meaning's own equations
+    (`_launched_arithmetic`'s, `programs.inlined`) over the launch's operands, every later reader of its
+    results reading the meaning's; and each opened launch's places in the result."""
+    renamed: dict[jcore.Var, jcore.Var | jcore.Literal] = {}
+    written: list[jcore.JaxprEqn] = []
+    made: dict[int, range] = {}
+
+    def read(atom):
+        held = isinstance(atom, jcore.Var) and not isinstance(atom, jcore.Literal)
+        return renamed.get(atom, atom) if held else atom
+
+    for place, equation in enumerate(jaxpr.eqns):
+        equation = equation.replace(invars=[read(atom) for atom in equation.invars])
+        found = meanings.get(place)
+        if found is None:
+            written.append(equation)
+            continue
+        meaning, operands = found
+        inner, opened = inlined(meaning, [read(atom) for atom in operands])
+        made[place] = range(len(written), len(written) + len(inner))
+        written.extend(inner)
+        renamed.update(zip(equation.outvars, opened, strict=True))
+    return with_equations(jaxpr, written, outvars=[read(atom) for atom in jaxpr.outvars]), made
 
 
 def _launch_of(index: Index, region: Region, base: tuple[Hashable, Hashable]):
@@ -1244,27 +1389,37 @@ _traces: collections.OrderedDict[Hashable, Held[_Trace]] = collections.OrderedDi
 
 
 def _traced(region: Written, *, _base: tuple[Hashable, Hashable] | None = None) -> _Trace | None:
+    """`region`'s written trace (`_held_trace`) where its splice writes it (`_writes`), its routes and
+    launches reported where it is written, as its trace reported them (`generation.reported`,
+    `tuning.noted`), so a report around the program that writes it holds them as one around its trace did
+    (row 6708); None where it is not written, its routes reported refused (`_unwritten`)."""
+    held = _held_trace(region, _base)
+    if not _writes(region, held):
+        _unwritten(region, held)
+        return None
+    held.record.replay()
+    return held
+
+
+def _held_trace(region: Written, _base: tuple[Hashable, Hashable] | None) -> _Trace:
     """`region`'s call traced as one nested program over its inputs' types (`nested`), once a process for
     its identity (`Written.key`) in the context a kernel is chosen in (`choice_context`), held with the
     facts its trace read while each answers alike, those read again wherever it is taken
-    (`_cache.holding`); its routes and launches reported where it is written, as its trace reported
-    them (`generation.reported`, `tuning.noted`), so a report around the program that writes it holds them
-    as one around its trace did (row 6708)."""
+    (`_cache.holding`); nothing reported (`_traced` reports where it writes it)."""
     def traced_once() -> _Trace:
         traced, record = recorded(lambda: jax.make_jaxpr(nested(region.call))(*_shapes(region.inputs)))
         (equation,) = traced.jaxpr.eqns
         return _Trace(equation, tuple(traced.jaxpr.invars), record)
 
-    held = _cache.holding(_traces, (region.key, choice_context(_base)), traced_once, DECISIONS_HELD)
-    # Its outputs the very types the region made (`jax_core.typematch`: shape, dtype, sharding, the manual
-    # axes they vary over), else it is not written, a value of another type in its place a program JAX
-    # refuses, and its routes reported refused (`_unwritten`).
-    if not all(jax_core.typematch(out.aval, made.aval)
-               for out, made in zip(region.outputs, held.equation.outvars, strict=True)):
-        _unwritten(region, held)
-        return None
-    held.record.replay()
-    return held
+    return _cache.holding(_traces, (region.key, choice_context(_base)), traced_once, DECISIONS_HELD)
+
+
+def _writes(region: Written, trace: _Trace) -> bool:
+    """Whether `trace`'s outputs are the very types `region` made (`jax_core.typematch`: shape, dtype,
+    sharding, the manual axes they vary over), where its splice writes it: a value of another type in its
+    place is a program JAX refuses."""
+    return all(jax_core.typematch(out.aval, made.aval)
+               for out, made in zip(region.outputs, trace.equation.outvars, strict=True))
 
 
 UNWRITTEN = "unwritten"

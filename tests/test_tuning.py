@@ -41,7 +41,7 @@ def seam(x, branch, scale):
 def loss(x, branch, scale, gate, up):
     stream, normed = seam(x, branch, scale)
     # The product feeds the rest of the step, as a down projection reads it: a step whose gradient
-    # never reads a fused kernel's output drops its forward launch (`generation.linear_tangent`).
+    # never reads a fused kernel's output drops its forward launch (`derivatives.linear_tangent`).
     product = norm_swiglu.swiglu(gate, up, gated_product("swiglu", implementation="xla"))
     return jnp.sum(stream * normed) + jnp.sum(product * product)
 

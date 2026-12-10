@@ -1127,7 +1127,11 @@ def _rewritten(closed: jcore.Jaxpr, accurate: bool, saturation: engine.Saturatio
     so nothing it discards is derived, written as a kernel, certified or built; nested bodies visited after
     an enclosing `_read` (`_cleaned`) skip redundant recursive DCE passes."""
     read = closed if _cleaned else _read(closed)
-    made = _within(read, accurate, saturation, kernels, _scope=_scope)
+    base = None if _scope is None else _scope.fusion_base
+    # A launch of XLA's arithmetic a product's region takes opened first (`fusion.opened_launches`): its
+    # bodies, rewritten within, would hold its statement no more.
+    made = _within(fusion.opened_launches(read, _base=base) if kernels else read, accurate, saturation,
+                   kernels, _scope=_scope)
     if _saturating(accurate):
         spans: list[_Span] = []
         opened = _opened(made, spans)
@@ -1135,8 +1139,7 @@ def _rewritten(closed: jcore.Jaxpr, accurate: bool, saturation: engine.Saturatio
         windowed = _windowed(opened, accurate, saturation, spliced,
                              _deriving_key=None if _scope is None else _scope.deriving)
         made = made if windowed is opened else _reclosed(windowed, spans, spliced)
-    made = (fusion.fused_program(made, _base=None if _scope is None else _scope.fusion_base)
-            if kernels else made)
+    made = fusion.fused_program(made, _base=base) if kernels else made
     return closed if made is read else made
 
 

@@ -8,7 +8,15 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from contract_support import EDGES, OWN_FORWARD_ORDERS, REVERSE_ONLY, assert_contract, normal_draw, on_a_tpu
+from contract_support import (
+    EDGES,
+    OWN_FORWARD_ORDERS,
+    REVERSE_ONLY,
+    SCALES,
+    assert_contract,
+    normal_draw,
+    on_a_tpu,
+)
 
 from dew.nn import activations, ngpt, precision
 from dew.nn.activations import exact_gelu, gated_product
@@ -25,8 +33,8 @@ def joined(seam):
 def test_an_exact_gelu_holds_every_order(edge):
     """`activations.exact_gelu` (rounded once to its dtype in both directions): every order finite wherever
     float64 is a normal float32 and the plain formula, x (1 + erf(x / sqrt 2)) / 2, is."""
-    (x,) = normal_draw(2641, (4, 7), scale=EDGES[edge])
-    (direction,) = normal_draw(2642, x.shape, scale=EDGES[edge])
+    (x,) = normal_draw(2641, (4, 7), scale=SCALES[edge])
+    (direction,) = normal_draw(2642, x.shape, scale=SCALES[edge])
     (cotangent,) = normal_draw(2643, x.shape)
 
     def plain(x):
@@ -73,8 +81,8 @@ def test_silu_holds_every_order(edge):
     """`activations.silu` (`x / (1 + e^-x)`, Dew's one logistic: its exp accurate and a true division, its
     tangent declared, row 7062): every order finite wherever float64 is a normal float32 and JAX's silu
     is."""
-    (x,) = normal_draw(2671, (4, 7), scale=EDGES[edge])
-    (direction,) = normal_draw(2672, x.shape, scale=EDGES[edge])
+    (x,) = normal_draw(2671, (4, 7), scale=SCALES[edge])
+    (direction,) = normal_draw(2672, x.shape, scale=SCALES[edge])
     (cotangent,) = normal_draw(2673, x.shape)
     assert_contract(activations.silu, (x,), (direction,), cotangent, f"silu {edge}",
                     truth_fn=jax.nn.silu, plain_fn=jax.nn.silu)
@@ -85,8 +93,8 @@ def test_accurate_exp_holds_every_order(edge):
     """`precision.accurate_exp` as a TPU takes it (Dew's own exp, `e^x` and `2^x`, its tangent declared, row
     7062), traced for an assumed v5e: every order finite wherever float64 is a normal float32 and JAX's exp
     is."""
-    (x,) = normal_draw(2681, (4, 7), scale=EDGES[edge])
-    (direction,) = normal_draw(2682, x.shape, scale=EDGES[edge])
+    (x,) = normal_draw(2681, (4, 7), scale=SCALES[edge])
+    (direction,) = normal_draw(2682, x.shape, scale=SCALES[edge])
     (cotangent,) = normal_draw(2683, x.shape)
     for base2, plain in ((False, jnp.exp), (True, jnp.exp2)):
         assert_contract(on_a_tpu(functools.partial(precision.accurate_exp, base2=base2)), (x,), (direction,),
@@ -100,8 +108,8 @@ def test_an_aligned_sum_holds_every_order(edge, compensated):
     terms aligned to the largest before the sum, its tangent the terms' own), exact and in its compensated
     form (its value and first derivative so, a solved sampler step's): every order finite wherever float64
     is a normal float32 and the plain sum of products is."""
-    primals = normal_draw(7951, (2, 1, 1), (2, 6, 1), (2, 1, 5), scale=EDGES[edge])
-    directions = normal_draw(7952, (2, 1, 1), (2, 6, 1), (2, 1, 5), scale=EDGES[edge])
+    primals = normal_draw(7951, (2, 1, 1), (2, 6, 1), (2, 1, 5), scale=SCALES[edge])
+    directions = normal_draw(7952, (2, 1, 1), (2, 6, 1), (2, 1, 5), scale=SCALES[edge])
     (cotangent,) = normal_draw(7953, (1, 6, 5))
 
     def aligned(weight, value, key):
@@ -119,8 +127,8 @@ def test_softplus_holds_every_order(edge):
     """`precision.softplus` (its log1p by its own series, its derivative the logistic, row 7062): every
     order finite wherever float64 is a normal float32 and the plain formula, log(1 + exp(x)) as JAX writes
     it, is."""
-    (x,) = normal_draw(2661, (4, 7), scale=EDGES[edge])
-    (direction,) = normal_draw(2662, x.shape, scale=EDGES[edge])
+    (x,) = normal_draw(2661, (4, 7), scale=SCALES[edge])
+    (direction,) = normal_draw(2662, x.shape, scale=SCALES[edge])
     (cotangent,) = normal_draw(2663, x.shape)
     assert_contract(precision.softplus, (x,), (direction,), cotangent, f"softplus {edge}",
                     truth_fn=jax.nn.softplus, plain_fn=jax.nn.softplus)
@@ -132,17 +140,17 @@ def test_the_precision_seams_hold_every_order(edge):
     and sum of products rounded once (each a custom derivative): every order finite wherever float64 is a
     normal float32 and the plain formula, the division, the sum, the identity and the sum of products as JAX
     writes them, is."""
-    numerator, denominator = normal_draw(2648, (5, 4), (5, 4), scale=EDGES[edge])
-    numerator_direction, denominator_direction = normal_draw(2649, (5, 4), (5, 4), scale=EDGES[edge])
+    numerator, denominator = normal_draw(2648, (5, 4), (5, 4), scale=SCALES[edge])
+    numerator_direction, denominator_direction = normal_draw(2649, (5, 4), (5, 4), scale=SCALES[edge])
     (cotangent,) = normal_draw(2650, (5, 4))
     # Denominators a quarter of the scale or more from zero, so the quotient is a normal float32 wherever
     # float64's is.
-    denominator = jnp.copysign(jnp.abs(denominator) + 0.25 * EDGES[edge], denominator)
+    denominator = jnp.copysign(jnp.abs(denominator) + 0.25 * SCALES[edge], denominator)
     assert_contract(precision.correctly_rounded_divide, (numerator, denominator),
                     (numerator_direction, denominator_direction), cotangent,
                     f"a correctly rounded division {edge}", truth_fn=jnp.divide, plain_fn=jnp.divide)
-    (summed,) = normal_draw(2651, (3, 64), scale=EDGES[edge])
-    (summed_direction,) = normal_draw(2652, summed.shape, scale=EDGES[edge])
+    (summed,) = normal_draw(2651, (3, 64), scale=SCALES[edge])
+    (summed_direction,) = normal_draw(2652, summed.shape, scale=SCALES[edge])
     (summed_cotangent,) = normal_draw(2653, (3,))
 
     def plain_sum(values):
@@ -150,7 +158,7 @@ def test_the_precision_seams_hold_every_order(edge):
 
     assert_contract(lambda values: precision.compensated_sum(values, (1,)), (summed,), (summed_direction,),
                     summed_cotangent, f"a compensated sum {edge}", truth_fn=plain_sum, plain_fn=plain_sum)
-    (residual,) = normal_draw(2654, summed.shape, scale=EDGES[edge] * 2 ** -25)
+    (residual,) = normal_draw(2654, summed.shape, scale=SCALES[edge] * 2 ** -25)
     assert_contract(lambda values, low: precision.compensated_sum(values, (1,), residual=low),
                     (summed, residual), (summed_direction, summed_direction), summed_cotangent,
                     f"a compensated sum of pairs {edge}",
@@ -166,8 +174,8 @@ def test_the_precision_seams_hold_every_order(edge):
     def terms_once(x, eps, dt, slope):
         return precision.summed_once((x,), ((eps, dt), (slope, dt ** 2)))
 
-    (scale,) = normal_draw(2657, (5, 1), scale=EDGES[edge] ** 0.25)
-    (scale_direction,) = normal_draw(2658, (5, 1), scale=EDGES[edge] ** 0.25)
+    (scale,) = normal_draw(2657, (5, 1), scale=SCALES[edge] ** 0.25)
+    (scale_direction,) = normal_draw(2658, (5, 1), scale=SCALES[edge] ** 0.25)
     assert_contract(terms_once, (numerator, denominator, scale, numerator),
                     (numerator_direction, denominator_direction, scale_direction, numerator_direction),
                     cotangent, f"a sum of products rounded once {edge}", truth_fn=plain_terms,
@@ -186,7 +194,7 @@ def test_generated_compensated_words_hold_every_order(edge):
         return high + low
 
     shape = (2, 5)
-    values = tuple(normal_draw(2670 + i, shape, scale=EDGES[edge] ** 0.25)[0] for i in range(4))
+    values = tuple(normal_draw(2670 + i, shape, scale=SCALES[edge] ** 0.25)[0] for i in range(4))
     directions = tuple(normal_draw(2680 + i, shape)[0] for i in range(4))
     (cotangent,) = normal_draw(2690, shape)
     assert_contract(compensated, values, directions, cotangent, f"generated compensated words {edge}",
@@ -200,8 +208,8 @@ def test_a_straight_through_rounding_holds_every_order(edge):
     the rounding as JAX writes it, is."""
     from dew.nn.derivatives import straight_through
 
-    (x,) = normal_draw(2654, (5, 4), scale=EDGES[edge])
-    (direction,) = normal_draw(2655, x.shape, scale=EDGES[edge])
+    (x,) = normal_draw(2654, (5, 4), scale=SCALES[edge])
+    (direction,) = normal_draw(2655, x.shape, scale=SCALES[edge])
     (cotangent,) = normal_draw(2656, x.shape)
     rounded = x.at[0, 0].set(-0.0).astype(jnp.bfloat16)
     value = np.asarray(straight_through(x, rounded))
@@ -222,8 +230,8 @@ def test_a_largest_peak_holds_the_float_maximums_derivative_at_every_order(edge)
     maximum of magnitudes as JAX writes it, is (row 14202)."""
     from dew.nn.fake_quant import largest_peak
 
-    (x,) = normal_draw(14202, (4, 6), scale=EDGES[edge])
-    (direction,) = normal_draw(14203, x.shape, scale=EDGES[edge])
+    (x,) = normal_draw(14202, (4, 6), scale=SCALES[edge])
+    (direction,) = normal_draw(14203, x.shape, scale=SCALES[edge])
     (cotangent,) = normal_draw(14204, (4,))
     np.testing.assert_array_equal(np.asarray(largest_peak((1,), x)), np.asarray(jnp.max(jnp.abs(x), axis=1)))
     assert np.isnan(np.asarray(largest_peak((1,), x.at[2, 3].set(jnp.nan)))[2])
@@ -270,8 +278,8 @@ def test_a_declared_derivative_holds_every_order(declare, edge):
     float32 and the plain formula is; a reverse-mode rule takes no forward order, as a bare `jax.custom_vjp`
     takes none (`REVERSE_ONLY`)."""
     declared = _declared_cube(declare)
-    (x,) = normal_draw(4012, (5,), scale=EDGES[edge] ** (1 / 3))
-    (direction,) = normal_draw(4013, (5,), scale=EDGES[edge] ** (1 / 3))
+    (x,) = normal_draw(4012, (5,), scale=SCALES[edge] ** (1 / 3))
+    (direction,) = normal_draw(4013, (5,), scale=SCALES[edge] ** (1 / 3))
     (cotangent,) = normal_draw(4014, (5,))
     assert_contract(declared, (x,), (direction,), cotangent, f"{declare} {edge}",
                     plain_fn=lambda x: x * x * x,
@@ -308,8 +316,8 @@ def test_a_bound_meaning_holds_every_order(edge, mode):
     cube = bind(Statement("test_a_bound_meaning_holds_every_order", meaning=cubed, nondiff_argnums=(2, 0),
                           reads_value=mode == "reads"),
                 Realization(rounded_cube, differentiated_meaning=mode == "differentiated"))
-    (x,) = normal_draw(3281, (5,), scale=EDGES[edge] ** (1 / 3))
-    (direction,) = normal_draw(3282, (5,), scale=EDGES[edge] ** (1 / 3))
+    (x,) = normal_draw(3281, (5,), scale=SCALES[edge] ** (1 / 3))
+    (direction,) = normal_draw(3282, (5,), scale=SCALES[edge] ** (1 / 3))
     (cotangent,) = normal_draw(3283, (5,))
     np.testing.assert_array_equal(np.asarray(cube(2.0, x, jnp.bfloat16)),
                                   np.asarray(rounded_cube(2.0, x, jnp.bfloat16)))
@@ -347,8 +355,8 @@ def test_a_stated_reverse_holds_every_order(edge):
 
     bound = bind(Statement("test_a_stated_reverse_holds_every_order", meaning=cube),
                  Realization(cube, pulled=pulled, forward=forward))
-    (x,) = normal_draw(3291, (5,), scale=EDGES[edge] ** (1 / 3))
-    (direction,) = normal_draw(3292, (5,), scale=EDGES[edge] ** (1 / 3))
+    (x,) = normal_draw(3291, (5,), scale=SCALES[edge] ** (1 / 3))
+    (direction,) = normal_draw(3292, (5,), scale=SCALES[edge] ** (1 / 3))
     (cotangent,) = normal_draw(3293, (5,))
     np.testing.assert_array_equal(np.asarray(jax.vjp(bound, x)[1](cotangent)[0]),
                                   np.asarray(3.0 * (x * x) * cotangent))
@@ -606,8 +614,8 @@ def test_a_surrogate_holds_every_order(edge):
 
     cube = surrogate(rounded_cube, lambda dtype, primals, tangents, value: 3 * primals[0] ** 2 * tangents[0],
                      nondiff_argnums=(1,))
-    (x,) = normal_draw(3271, (5,), scale=EDGES[edge] ** (1 / 3))
-    (direction,) = normal_draw(3272, (5,), scale=EDGES[edge] ** (1 / 3))
+    (x,) = normal_draw(3271, (5,), scale=SCALES[edge] ** (1 / 3))
+    (direction,) = normal_draw(3272, (5,), scale=SCALES[edge] ** (1 / 3))
     (cotangent,) = normal_draw(3273, (5,))
     np.testing.assert_array_equal(np.asarray(cube(x, jnp.bfloat16)),
                                   np.asarray(rounded_cube(x, jnp.bfloat16)))
@@ -635,7 +643,7 @@ def test_a_surrogate_holds_every_order(edge):
 def test_the_fused_norms_and_products_hold_every_order(edge):
     """`norm_swiglu`'s fused pre-norm seam, RMS norm, RMS norm with an activation after it (its tangent on
     the tile declared), gated norm, SiLU product and packed SiLU product (each through
-    `generation.linear_tangent`), interpreted on a CPU as the norm tests call them, each launched as its
+    `derivatives.linear_tangent`), interpreted on a CPU as the norm tests call them, each launched as its
     selector's choice launches it, on the logical axes production names (`RESIDUAL` a norm's rows,
     `MLP_HIDDEN` a product's), so a mesh runs it per shard: every order finite wherever float64 is a normal
     float32 and the plain formula, the norm and the product as written, is."""
@@ -644,9 +652,9 @@ def test_the_fused_norms_and_products_hold_every_order(edge):
     from dew.nn.sharding import MLP_HIDDEN, RESIDUAL
 
     rows = (2, 3, 16)
-    x, branch, gate, up = normal_draw(2661, rows, rows, rows, rows, scale=EDGES[edge])
+    x, branch, gate, up = normal_draw(2661, rows, rows, rows, rows, scale=SCALES[edge])
     (scale,) = normal_draw(2662, (16,))
-    dx, dbranch, dgate, dup = normal_draw(2663, rows, rows, rows, rows, scale=EDGES[edge])
+    dx, dbranch, dgate, dup = normal_draw(2663, rows, rows, rows, rows, scale=SCALES[edge])
     (dscale,) = normal_draw(2664, (16,))
     (cotangent,) = normal_draw(2665, rows)
     sites = {
@@ -706,16 +714,17 @@ STEP, HIDDEN = 0.05, 4.0
 """A join's step scale and the hidden gains' factor, at a model's magnitudes."""
 
 
-@pytest.mark.parametrize("edge", EDGES)
+@pytest.mark.parametrize("edge", SCALES)
 def test_ngpts_join_and_normed_hidden_hold_every_order(edge):
     """nGPT's join (`ngpt.stepped`), normed hidden (`ngpt.normed_hidden`) and unit norm (`precision.l2norm`,
     its queries', keys', stream's and cross-attention join's, row 12771), each JAX's derivatives of its
-    formula but for the unit norm's own (row 11940): every order finite wherever float64 is a normal float32
-    and the plain formula, the norms, the step, the gains and the product as written, is."""
-    residual, branch, gate, up = normal_draw(2671, (3, 16), (3, 16), (3, 16), (3, 16), scale=EDGES[edge])
+    formula: every order finite wherever float64 is a normal float32 and the plain formula, the norms, the
+    step, the gains and the product as written, is; at every scale (`SCALES`), the unit norm's witness of
+    the default finite at adversarial row lengths."""
+    residual, branch, gate, up = normal_draw(2671, (3, 16), (3, 16), (3, 16), (3, 16), scale=SCALES[edge])
     alpha, gate_gain, up_gain = normal_draw(2672, (16,), (16,), (16,))
     directions = normal_draw(2673, (3, 16), (3, 16), (16,), (3, 16), (3, 16), (16,), (16,),
-                             scale=EDGES[edge])
+                             scale=SCALES[edge])
     (cotangent,) = normal_draw(2674, (3, 16))
     product = gated_product("swiglu", implementation="xla")
     sites = {
@@ -728,6 +737,14 @@ def test_ngpts_join_and_normed_hidden_hold_every_order(edge):
     }
     for name, (fn, plain, primals, direction) in sites.items():
         assert_contract(fn, primals, direction, cotangent, f"{name} {edge}", truth_fn=plain, plain_fn=plain)
+        if name == "nGPT's join":
+            continue
+        # A normalized row far under `sqrt(eps)` (the hidden at 2^-63, its product near 2^-123) keeps its
+        # eps-dominated value: never a zero where the plain formula's is finite and nonzero (no cancellation
+        # stands between them, as the join's difference may).
+        plain_value = np.asarray(plain(*primals))
+        zeroed = (np.asarray(fn(*primals)) == 0) & np.isfinite(plain_value) & (plain_value != 0)
+        assert not zeroed.any(), f"{name} {edge}: zeros where the plain formula's {plain_value[zeroed][:4]}"
 
 
 @pytest.mark.parametrize("edge", EDGES)
@@ -739,8 +756,8 @@ def test_a_default_precision_call_holds_every_order_it_takes(edge):
     def product(x, y):
         return x @ y
 
-    primals = normal_draw(1208, (5, 16), (16, 3), scale=EDGES[edge])
-    direction = normal_draw(1209, (5, 16), (16, 3), scale=EDGES[edge])
+    primals = normal_draw(1208, (5, 16), (16, 3), scale=SCALES[edge])
+    direction = normal_draw(1209, (5, 16), (16, 3), scale=SCALES[edge])
     (cotangent,) = normal_draw(1210, (5, 3))
     assert_contract(precision.at_precision('default')(product), primals, direction, cotangent,
                     f"a default-precision call {edge}", truth_fn=product, plain_fn=product,
@@ -755,8 +772,8 @@ def test_a_module_reading_its_parameters_formed_together_holds_every_order(edge)
     without the tie) is, at values near float32's ends."""
     from dew.nn.derivatives import formed_together
 
-    primals = normal_draw(11713, (4, 8), (8,), (8,), scale=EDGES[edge])
-    direction = normal_draw(11714, (4, 8), (8,), (8,), scale=EDGES[edge])
+    primals = normal_draw(11713, (4, 8), (8,), (8,), scale=SCALES[edge])
+    direction = normal_draw(11714, (4, 8), (8,), (8,), scale=SCALES[edge])
     (cotangent,) = normal_draw(11715, (4, 8))
 
     def read(x, gain, shift, fixed, count):

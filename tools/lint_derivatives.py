@@ -1,7 +1,7 @@
 """SLOP028's reading of a file, for tools/lint_slop.py: every custom derivative of the package's source
 declares, at its seam, the contract that holds it (rows 4411, 4450). A seam is a function a maker
 decorates (JAX's custom_jvp and custom_vjp, Dew's declaring functions of `dew.nn.derivatives`,
-`generation.linear_tangent`, as a decorator or within functools.partial), or any call of a maker
+`derivatives.linear_tangent`, as a decorator or within functools.partial), or any call of a maker
 outside a decorator list, assigned, returned, called at once or passed on; its contract is
 `contracted(test)` of `dew.nn.derivatives`, a decorator of the function or the call wrapping the
 making call, or, for the binder (`bind`), its `Statement`'s contract (the statement written as the call's
@@ -24,7 +24,7 @@ from tools import lint_scopes as scopes
 DERIVATIVE_MAKERS = frozenset({"custom_jvp", "custom_vjp", "surrogate", "declared_derivative",
                                "declared_tangent", "linear_tangent", "bind"})
 """What makes a custom derivative (SLOP028): JAX's own, and Dew's (`dew.nn.derivatives`; a declaring builder's
-kind its first argument; `generation.linear_tangent`, whose call makes one), as a decorator, a call, or
+kind its first argument; `derivatives.linear_tangent`, whose call makes one), as a decorator, a call, or
 within functools.partial."""
 
 def _maker_of(node: ast.expr, statements: Mapping[str, ast.Call], given: tuple = ()) -> str | None:

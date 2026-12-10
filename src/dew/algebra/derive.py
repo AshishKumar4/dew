@@ -713,12 +713,11 @@ def _walked_reductions(graph: EGraph, region: terms.Region, ref: Callable[[Term]
     return tuple(found)
 
 
-def _priced(region: terms.Region, schedule) -> DagCostModel[cost.Seconds]:
-    """The template's tile walk's price of each node (`cost.model` under `cost.walk`: a form the template's
-    algebra takes runs between its mainloop's products, not as XLA fuses it), each of the derivation's
-    readings infinite in every schedule (`cost.Seconds.extra`: a form that keeps one is no form, whatever
-    rates the target states)."""
-    timed = cost.model(region, schedule)
+def _priced(timed: DagCostModel[cost.Seconds], schedule) -> DagCostModel[cost.Seconds]:
+    """The template's tile walk's price of each node (`timed`, `cost.model` under `cost.walk`: a form the
+    template's algebra takes runs between its mainloop's products, not as XLA fuses it), each of the
+    derivation's readings infinite in every schedule (`cost.Seconds.extra`: a form that keeps one is no form,
+    whatever rates the target states)."""
 
     def marginal(graph: EGraph, node) -> cost.Seconds:
         if terms.made_by(node) in _READINGS:
@@ -947,7 +946,9 @@ def _derived_on(graph: EGraph, declaration: Reduction, names: tuple[str, ...],
     bundle = Term.bundle(Vec[Term](*roots) if roots else Vec[Term].empty())
     graph.register(declared, bundle)
     schedule = cost.walk(target)
-    _, before = extract.cheapest(graph, declared, cost.model(region, schedule))
+    # One model prices the declared program and the forms: a node of both is worked once (`cost._worked`).
+    timed = cost.model(region, schedule)
+    _, before = extract.cheapest(graph, declared, timed)
     floors = _floors(graph, region, reductions)
     facts = seq(rules.FACTS.saturate(), derivation.shapes.saturate(), derivation.walking.saturate(),
                 _sets().floored.saturate())
@@ -973,7 +974,7 @@ def _derived_on(graph: EGraph, declaration: Reduction, names: tuple[str, ...],
     if parts:
         bundle = Term.bundle(Vec[Term](*roots, *parts))
         graph.register(bundle)
-    chosen, after = engine.extracted(graph, bundle, _priced(region, schedule), exact=declaration.exact,
+    chosen, after = engine.extracted(graph, bundle, _priced(timed, schedule), exact=declaration.exact,
                                       checked=ALGEBRA.value.checked)
     held = iter(chosen[len(roots):])
     accumulated, added = [], []
@@ -1115,11 +1116,13 @@ other parameter's value its own."""
 
 @dataclasses.dataclass(frozen=True)
 class _Shape:
-    """A traced region's structure as a class of its sizes keys it (`_shape_of`): its key, and the extents
-    past one it holds in the order they are first read (each a symbol in the key)."""
+    """A traced region's structure as a class of its sizes keys it (`_shape_of`): its key, the extents past
+    one it holds in the order they are first read (each a symbol in the key), and whether a fact a derivation
+    states reads each one's power (`_summed`), which the key then holds."""
 
     key: Hashable
     sizes: tuple[int, ...]
+    summed: tuple[bool, ...]
 
 
 class Diverged(AssertionError):
@@ -1130,22 +1133,29 @@ class Diverged(AssertionError):
 def _shape_of(closed, region: terms.Region, parts: Hashable) -> _Shape | None:
     """`region`'s structure (`closed`'s, read beside `parts`, held as they are) with each extent past one a
     symbol, numbered as first read, and what the facts a derivation states read of its sizes beside them:
-    each symbol's power of two (`rules.log2_of`), the order of their values (a table built in it,
-    `engine._products`), each reduction's length's power and whether it counts exactly, and each product's
-    contracted length's power and whether it is at most 256 (`engine.reduced`, `engine.contracted`, the
-    facts' own); every other value its own.
+    the power of two (`rules.log2_of`) of each symbol a reduction or a product sums along (`_summed`: no
+    rule reads another's), the order of their values (a table built in it, `engine._products`, and what
+    an extraction weighs one extent against another by), each reduction's length's power and whether it
+    counts exactly, and each product's contracted length's power and whether it is at most 256
+    (`engine.reduced`, `engine.contracted`, the facts' own); every other value its own.
     Two regions of one key differ in their sizes alone, and a derivation states of each the same facts but
     for its extents (an extent of none or one its own in the key), each rule reading an extent only as one
-    (equal to another, ordered, its power): forms derived at one compute the declaration at the other
-    (`_classed`). None where the region holds an equation outside the language (whose parameters state
-    what the key does not read), a captured constant no host holds (an outer trace's), or a part a key
-    holds by identity."""
-    if region.opaque or not all(isinstance(const, (np.ndarray, np.generic, bool, int, float))
-                                for const in closed.consts):
+    (equal to another, ordered, a summed one's power): forms derived at one compute the declaration at the
+    other (`_classed`). An equation outside the language is keyed by its primitive and its parameters as
+    they are (a platform's index, which a wide CPU sum's switch reads), so two regions of one key hold it
+    alike. None where such a parameter is a part a key holds by identity, as any other, or where a captured
+    constant is one no host holds (an outer trace's)."""
+    if not all(isinstance(const, (np.ndarray, np.generic, bool, int, float)) for const in closed.consts):
         return None
-    inventory = stored._inventory(region)
-    if inventory is None:
+    written = stored._indexed_inventory(region)
+    if written is None:
         return None
+    inventory, at = written
+
+    def named(key) -> tuple[int, int | str]:
+        # A term by its index in the inventory's table, read in no text (a term's text is its whole tree's).
+        return (0, at[key]) if key in at else (1, repr(key))
+
     sizes: dict[int, int] = {}
 
     def symbol(size) -> int | tuple[str, int]:
@@ -1159,37 +1169,78 @@ def _shape_of(closed, region: terms.Region, parts: Hashable) -> _Shape | None:
                       for field, value in values.items()}) for name, values in params]
     coarse = [(engine.reduced(region, term), engine.contracted(region, term)) for term, _ in region.shapes]
     held = list(sizes)
+    summed = _summed(region)
+    outside = [(each.equation.primitive.name, each.equation.params) for each in region.opaque]
     stated = terms.plain_key((
-        table, outputs, opaque, shaped, params, coarse, [max(size - 1, 0).bit_length() for size in held],
+        table, outputs, opaque, outside, shaped, params, coarse,
+        [max(size - 1, 0).bit_length() if size in summed else None for size in held],
         sorted(range(len(held)), key=held.__getitem__), region.leaves, region.depth, region.equations,
         [stored.encoded_value(np.asarray(value)) for value in region.literals],
         [stored.encoded_value(np.asarray(value)) for value in region.literal_outputs],
-        sorted((repr(key), np.dtype(dtype).name) for key, dtype in region.dtypes.items()),
-        sorted((repr(key), repr(held_bound)) for key, held_bound in region.magnitudes.items()),
-        sorted((repr(key), repr(apart)) for key, apart in region.floors.items()),
-        sorted(map(repr, region.nonnegative)), sorted(map(repr, region.unplaced_full_fp32)),
+        sorted((named(key), np.dtype(dtype).name) for key, dtype in region.dtypes.items()),
+        sorted((named(key), repr(held_bound)) for key, held_bound in region.magnitudes.items()),
+        sorted((named(key), repr(apart)) for key, apart in region.floors.items()),
+        sorted(map(named, region.nonnegative)), sorted(map(named, region.unplaced_full_fp32)),
         [(terms.key(narrow), terms.key(original)) for narrow, original in region.exact_roundtrips],
         sorted((index, repr(product)) for index, product in region.products.items()),
         sorted(region.stock.items()), len(closed.jaxpr.constvars),
         [stored.encoded_value(np.asarray(const)) for const in closed.consts]))
-    return None if stated is None else _Shape((stated, parts), tuple(held))
+    return None if stated is None else _Shape((stated, parts), tuple(held),
+                                              tuple(size in summed for size in held))
 
 
-def _canonical(sizes: tuple[int, ...]) -> tuple[int, ...] | None:
-    """The canonical sizes of a class (`_shape_of`'s, of `sizes`, its extents past one): each extent the top
-    of its power of two's range (`2**p`, `p` its `rules.log2_of`), extents of one power apart below it, the
-    largest highest, so their order holds; None where they are more than its range holds. A function of the
-    class alone: every size of it derives at the same sizes, whichever the process derives first."""
-    powers: dict[int, list[int]] = {}
-    for size in sizes:
-        powers.setdefault((size - 1).bit_length(), []).append(size)
+def _summed(region: terms.Region) -> set[int]:
+    """The extents a reduction of `region` reduces along or a product of it contracts: the ones whose power a
+    fact a derivation states reads (a sum's or a contraction's length, `engine.reduced`, `engine.contracted`,
+    and `rules.log2_of` of a sum's or a contraction's axis, as a rule's new sum or product sums along one of
+    them), every other extent read by a rule only as itself (equal to another or not)."""
+    found: set[int] = set()
+    for term, _ in region.shapes:
+        if (args := terms.args_of(term, Term.reduce)) is not None:
+            axes = region.params[terms.integer(args[3])][1]["axes"]
+        elif (args := terms.args_of(term, Term.dot)) is not None:
+            (axes, _), _ = region.params[terms.integer(args[2])][1]["dimension_numbers"]
+        else:
+            continue
+        operand = region.shape(args[0])
+        found.update(int(operand[axis]) for axis in axes)
+    return found
+
+
+def _canonical(shaped: _Shape) -> tuple[int, ...] | None:
+    """The canonical sizes of a class (`_shape_of`'s, of its extents past one), each above the one below it,
+    so their order holds: a summed extent (`_Shape.summed`) the top of its power of two's range (`2**p`, `p`
+    its `rules.log2_of`), less one for each summed extent of its power above it; any other the greatest power
+    of two below the extent above it, or past the largest summed one the least power of two above the extent
+    below it, so a class of powers of two derives at sizes it holds. None where a summed extent falls out of
+    its range or the order does not hold. A function of the class alone: every size of it derives at the
+    same sizes, whichever the process derives first."""
+    order = sorted(zip(shaped.sizes, shaped.summed, strict=True))
+    above: collections.Counter[int] = collections.Counter()
     canonical: dict[int, int] = {}
-    for power, members in powers.items():
-        for rank, size in enumerate(sorted(members, reverse=True)):
-            if (value := (1 << power) - rank) <= 1 << (power - 1):
+    for size, summed in reversed(order):
+        if summed:
+            power = (size - 1).bit_length()
+            canonical[size] = (1 << power) - above[power]
+            above[power] += 1
+    top = max((place for place, (_, summed) in enumerate(order) if summed), default=-1)
+    floor = canonical[order[top][0]] if top >= 0 else 1
+    for size, _ in order[top + 1:]:
+        canonical[size] = floor = 1 << floor.bit_length()
+    ceiling = 1
+    for size, summed in reversed(order[:top + 1]):
+        if not summed:
+            if ceiling <= 2:
+                # No power of two past one under it: the class's order holds at no canonical sizes.
                 return None
-            canonical[size] = value
-    return tuple(canonical[size] for size in sizes)
+            canonical[size] = 1 << ((ceiling - 1).bit_length() - 1)
+        ceiling = canonical[size]
+    floor = 1
+    for size, summed in order:
+        if canonical[size] <= floor or (summed and canonical[size] <= 1 << ((size - 1).bit_length() - 1)):
+            return None
+        floor = canonical[size]
+    return tuple(canonical[size] for size in shaped.sizes)
 
 
 def _resized(values: Mapping, sizes: Mapping[int, int]) -> dict:
@@ -1208,15 +1259,15 @@ def _classed(tile: _Tile, admitted: tuple[rules.Rules, ...], classes: collection
     is held in `classes` by the class's key (its traced structure and parts, `_shape_of`, `context` among
     them: never by the canonical sizes alone, whose trace may read what a shape does not), through
     `_cache.holding`, with the facts its canonical trace read checked where it is taken; a size of a known
-    class traces nothing more, an unknown one derives its class (`_class_record`). A rebound size is held by
-    the oracle to a derivation afresh there (`_checked`). None where the class has no canonical sizes or
-    record; where a set the source does not register is admitted (a set registered at run time states no
-    class's contract, `rules.sourced`)."""
+    class traces nothing more, an unknown one derives its class (`_class_record`). A size other than the
+    canonical ones is held by the oracle to a derivation afresh there (`_checked`). None where the class has
+    no canonical sizes or record; where a set the source does not register is admitted (a set registered at
+    run time states no class's contract, `rules.sourced`)."""
     if not rules.sourced(admitted):
         return None
     parts = (tile.context, tuple(sets.name for sets in admitted))
     shaped = _shape_of(tile.closed, tile.region, parts)
-    sizes = None if shaped is None else _canonical(shaped.sizes)
+    sizes = None if shaped is None else _canonical(shaped)
     if shaped is None or sizes is None:
         return None
     # The canonical sizes asked themselves derive in the making, their own forms taken as they are.
@@ -1232,7 +1283,8 @@ def _classed(tile: _Tile, admitted: tuple[rules.Rules, ...], classes: collection
     back = dict(zip(sizes, shaped.sizes, strict=True))
     made = stored.bound(record, tile.region, tile.assembled(spent), rescaled=tile.rescaled,
                         resized=None if sizes == shaped.sizes else functools.partial(_resized, sizes=back))
-    if ALGEBRA.value.checked:
+    if ALGEBRA.value.checked and sizes != shaped.sizes:
+        # A size the class's record was derived at binds it unresized: nothing for the oracle to hold.
         _checked(record, back, tile, admitted)
     return made
 

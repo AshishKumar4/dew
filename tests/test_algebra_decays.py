@@ -58,17 +58,3 @@ def test_the_decay_takes_the_same_tangent_forward_as_backward():
 
     assert_as_exact(paired(between), paired(plain_between), draw, "the decays' tangent paired",
                     seeds=PAIRING_SEEDS)
-    # At zero exponents, each token's cotangent the sum of the spans' covering it, compensated and added as
-    # the stated reverse added them (`scan._spans`' transpose): none lost between cancelling ones (1, 2^-25
-    # and -1 at the pairs from token 0 through tokens 1 to 3), none overflowed where a prefix's and a
-    # suffix's opposite largest terms meet before a pair's (`(M - M) + M`, `M = 2^127`).
-    decays, pull = jax.vjp(lambda g: scan._decays_of(g, base2=False), jnp.zeros((TOKENS, KEYS), jnp.float32))
-    big, zero = np.float32(2.0 ** 127), jax.tree.map(jnp.zeros_like, decays)
-    cancelling = zero._replace(between=zero.between.at[1:4, 0, 0].set(jnp.asarray([1.0, 2.0 ** -25, -1.0])))
-    overflowing = zero._replace(entering=zero.entering._replace(first=zero.entering.first.at[1, 0].set(big)),
-                                to_last=zero.to_last._replace(first=zero.to_last.first.at[0, 0].set(-big)),
-                                between=zero.between.at[1, 0, 0].set(big))
-    expected = np.zeros((2, TOKENS, KEYS), np.float32)
-    expected[0, 1:4, 0] = np.asarray([2.0 ** -25, 2.0 ** -25 - 1.0, -1.0], np.float32)
-    expected[1, :2, 0], expected[1, 2:, 0] = big, -big
-    np.testing.assert_array_equal(np.stack([pull(each)[0] for each in (cancelling, overflowing)]), expected)

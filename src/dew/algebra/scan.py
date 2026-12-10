@@ -74,6 +74,7 @@ from dew.nn.precision import (
     accurate_exp,
     at_least_fp32,
     compensated_add,
+    compensated_sum,
     renormalized_add,
     rounding_alone,
     twice_scaled,
@@ -2215,17 +2216,17 @@ def _decays_value(exponents, base2: bool) -> _Decays:
     holding -2**127 twice is -inf; one holding -2**70 loses a later -1 to its rounding, its decay 1 in place
     of `exp(-1)`), and each span through one is zero."""
     live, cut = vanished(exponents, base2)
-    pairs, prefix, suffix, total = _spans(live, cut)
     segments = jnp.cumsum(cut.astype(jnp.int32), axis=0)
     count = exponents.shape[0]
     below = (jnp.arange(count)[:, None] >= jnp.arange(count)[None, :])[:, :, None]
     # A span holds a vanished token where its ends lie in two segments, or its start in the first's.
     joined = below & (segments[:, None] == segments[None, :])
+    pairs, prefix, suffix, total = _spans(live, cut, joined)
     started, ending = segments == 0, segments == segments[-1]
-    # Each exponent masked before its exponential, as each span's: one across a vanished token is no sum
-    # of a live span's (`exp(100)` unselected is infinite, its derivative's zero times it NaN), and its
-    # decay negative zero, which no exponential is (`_crossed`).
-    between = jnp.where(joined, _exp(base2, jnp.where(joined, pairs, 0.0)), -0.0)
+    # A span's exponent zero across a vanished token (`_spans`: no sum of a live span's, `exp(100)`
+    # unselected infinite and its derivative's zero times it NaN), and its decay negative zero, which no
+    # exponential is (`_crossed`).
+    between = jnp.where(joined, _exp(base2, pairs), -0.0)
     entering = _factors(base2, prefix, started)
     return _Decays(entering=entering, to_last=_factors(base2, suffix, ending),
                    whole=_factors(base2, total, started[-1]), between=between,
@@ -2236,9 +2237,10 @@ def _decays_value(exponents, base2: bool) -> _Decays:
                    between_before=_back(between, first=-0.0))
 
 
-def _spans(live, cut) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+def _spans(live, cut, joined) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """The sums of a chunk's tokens' values `live` `[C, K]` over its spans, one linear map of them: each
-    pair's from after token `j` through token `i` (`[C, C, K]`, zero for `i <= j`), each token's prefix
+    pair's from after token `j` through token `i` (`[C, C, K]`, zero outside `joined`: `i < j`, or its ends
+    in two segments), each token's prefix
     through it, its suffix after it, and the whole. Its value is the compensated prefix's of each segment
     (`compensated`, `cut` a token starting one): a span's the difference of its ends' prefixes, high and low
     words apart, each exact within a segment, a span across one the walk's to cut (`_decays_value`). Its
@@ -2246,33 +2248,35 @@ def _spans(live, cut) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     opposite terms cancel a small cotangent away: every derivative of the decays is JAX's through it."""
     from dew.nn.kernels import generation
 
-    return generation.linear_map(_spans_value, _spans_adjoint, cut, live)
+    return generation.linear_map(_spans_value, _spans_adjoint, (cut, joined), live)
 
 
-def _spans_value(cut, live):
-    """`_spans`' sums of `live` from the compensated prefix of each segment `cut` starts."""
+def _spans_value(held, live):
+    """`_spans`' sums of `live` from the compensated prefix of each segment `cut` starts, the pairs' within
+    `joined` alone (`held`, the two)."""
+    cut, joined = held
     high, low = compensated(live, restarts=cut)
-    count = live.shape[0]
-    below = (jnp.arange(count)[:, None] >= jnp.arange(count)[None, :])[:, :, None]
-    pairs = jnp.where(below, (high[:, None] - high[None, :]) + (low[:, None] - low[None, :]), 0.0)
+    pairs = jnp.where(joined, (high[:, None] - high[None, :]) + (low[:, None] - low[None, :]), 0.0)
     return pairs, high + low, (high[-1] - high) + (low[-1] - low), high[-1] + low[-1]
 
 
-def _spans_adjoint(cut, cotangents):
+def _spans_adjoint(held, cotangents):
     """`_spans`' transpose: each token's cotangent the sum of the spans' cotangents whose spans cover it,
-    every sum compensated (`_scanned`), never a difference of two: the prefixes' from the token on, the
-    suffixes' before it, the pairs' `j < s <= i` over their rectangle (each row's columns before the token,
-    then the rows from the token's on), and the whole's, added in that order, so a prefix's and a suffix's
-    opposite largest terms meet before a pair's (`(M - M) + M`, where `(M + M) - M` overflowed)."""
-    del cut
+    every sum compensated, never a difference of two: the prefixes' from the token on, the suffixes' before
+    it, the pairs' `j < s <= i` over their rectangle, and the whole's. The rectangle is one compensated
+    scan of the pairs' rows from each on (`_scanned`), each token's row of it summed over the columns before
+    the token in one compensated reduction (`compensated_sum`)."""
+    _, joined = held
     pairs, prefix, suffix, total = cotangents
+    pairs = jnp.where(joined, pairs, 0.0)
     if pairs.shape[-1] > 1:
-        # A key's pairs' terms `[C, C, K]` formed once, ahead of their scans: fused into the first, XLA:CPU
-        # formed them again in its every step, Kimi delta attention's derived forward and backward many
-        # times slower (row 1966); a head's, its pairs a key's alone, is no slower fused.
+        # A key's pairs' terms `[C, C, K]` formed once, ahead of their scan: fused into it, XLA:CPU formed
+        # them again in its every step, Kimi delta attention's derived forward and backward many times
+        # slower (row 1966); a head's, its pairs a key's alone, is no slower fused.
         pairs = lax.optimization_barrier(pairs)
-    left = jnp.swapaxes(_earlier(_scanned(jnp.swapaxes(pairs, 0, 1))), 0, 1)
-    spanning = jnp.diagonal(_scanned(left, reverse=True), axis1=0, axis2=1).T
+    count = pairs.shape[0]
+    before = (jnp.arange(count)[None, :] < jnp.arange(count)[:, None])[:, :, None]
+    spanning = compensated_sum(jnp.where(before, _scanned(pairs, reverse=True), 0.0), (1,))
     return _scanned(prefix, reverse=True) + _earlier(_scanned(suffix)) + spanning + total[None]
 
 
