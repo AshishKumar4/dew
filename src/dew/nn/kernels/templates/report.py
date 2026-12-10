@@ -1002,9 +1002,11 @@ def settled_trace[T](trace: Callable[[], T], retrace: Callable[[], T]) -> T:
     Each trace runs in the caller's context, which JAX's trace cache keys on, so a program compiled ahead is
     found by its trace (row 11766); an abandoned trace's routes are withdrawn (`generation.withdrawn`), a
     nested program retraces past the refusal (`options.OuterProgram._nested`, row 11783), and a failed trace
-    keeps the routes it reported. Outside such a block, `trace()`'s."""
+    keeps the routes it reported. Outside such a block, or within a launch's held trace (`held_body`, whose
+    caller's trace or compile settles the block: settled here, its config a static of the trace, its retrace
+    stepped nothing and its settle recorded each miss unstepped), `trace()`'s."""
     aside = _ASIDE.get()
-    if aside is None:
+    if aside is None or _BODY.get() is not None:
         return trace()
     with settling():
         marks = generation.route_marks()
