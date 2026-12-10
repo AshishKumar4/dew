@@ -34,7 +34,7 @@ from pool_records import (
     online_pipeline,
     replicated_loader,
 )
-from process_support import grid_refusals, refusal, serve_mode, worker_parser
+from process_support import compiled_while, grid_refusals, refusal, serve_mode, worker_parser
 from rl_support import pooled_rollout, rollout_prompts
 
 from dew.data import Loading, Phase, Tokens, phases
@@ -2266,13 +2266,20 @@ def mode_whole_validation(args) -> dict:
     from objective_data import corpus_windows
     from test_whole_validation import POOLED, evaluated, perplexity
 
+    from dew.training import evaluation
+
     index = int(args.part)
     root = Path(args.run_dir) / f"process{jax.process_index()}"
     windows = corpus_windows(root / "corpus")
-    passes = {name: evaluated(name, windows, root / name) for name in POOLED[index]}
+    # The programs compiled while a pass scores its batches, which it compiles on every process before
+    # (`evaluation.compiled_on_every_process`).
+    with compiled_while(evaluation, "_score_split") as compiled:
+        passes = {name: evaluated(name, windows, root / name) for name in POOLED[index]}
+    scored = sorted(set(compiled))
     if index:
-        return {"passes": passes}
-    return {"passes": passes, "perplexity": perplexity(windows), "one": perplexity(windows, 1)}
+        return {"passes": passes, "compiled_while_scoring": scored}
+    return {"passes": passes, "perplexity": perplexity(windows), "one": perplexity(windows, 1),
+            "compiled_while_scoring": scored}
 
 
 def mode_host_fields(args) -> dict:

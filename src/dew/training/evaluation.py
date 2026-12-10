@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any
 
 import jax
 import numpy as np
-from jax.sharding import Mesh
+from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 from typing_extensions import TypeIs
 
 from dew._coordination import (
@@ -43,7 +43,7 @@ from dew.distributed.batches import (
     with_host,
 )
 from dew.distributed.placement import Layout, MeshSpec, Placement
-from dew.nn.kernels.options import program, shapes_of
+from dew.nn.kernels.options import collecting, program, shapes_of
 from dew.nn.sharding import Link, boxed, tracing
 from dew.objectives.base import Effects, Loss, Metric, Objective, Ratio, Shown, Step, TrainingScalar, Weighted
 from dew.objectives.passes import PassReports
@@ -306,6 +306,14 @@ class Evaluation:
         root = jax.process_index() == 0
         _agree_configuration(metrics, batches, split, loss=loss, training=training is not None, warm=warm)
         preview_enabled = bool(broadcast_from_process_zero(root and preview))
+        pooled = (MeshSpec().build() if mesh is None else mesh) if jax.process_count() > 1 else None
+        if pooled is not None and not key.committed:
+            # On every device of the pass's mesh, as a run's state holds its key: the programs a pool compiles
+            # ahead over its folds (`compiled_on_every_process`) are then those it runs, where an uncommitted
+            # key's fold compiles ahead placed and runs unplaced. Its words placed from the host, as JAX
+            # places no device array on devices of other processes.
+            words = jax.device_put(np.asarray(jax.random.key_data(key)), NamedSharding(pooled, P()))
+            key = jax.random.wrap_key_data(words, impl=jax.random.key_impl(key))
         event_step, context, event_words, training_scores = _event(
             key, step, schedule_step, averaged, training, updates)
         score_key, preview_key = _folded(context.key, _SCORE), _folded(context.key, _PREVIEW)
@@ -318,9 +326,12 @@ class Evaluation:
         # runs the same collectives: root's ask is the pool's.
         kept = bool(broadcast_from_process_zero(root and written is not None))
         if batches is not None and (metrics or preview_enabled or loss or kept):
+            if pooled is not None:
+                compiled_on_every_process(objective, variables, batches, pooled, context, score_key=score_key,
+                                          split=split, metrics=metrics, loss=loss, kept=kept)
             scores, previews, scored, records, share = _score_split(
-                objective, variables, batches, context, mesh, metrics=metrics, split=split,
-                root=root, preview_enabled=preview_enabled, score_key=score_key,
+                objective, variables, batches, context, mesh if pooled is None else pooled, metrics=metrics,
+                split=split, root=root, preview_enabled=preview_enabled, score_key=score_key,
                 preview_key=preview_key, loss=loss, warm=warm, written=written if root else None,
                 kept=kept)
         scores.update(training_scores)
@@ -604,16 +615,9 @@ def _score_split(objective: Objective[Loss, Effects], variables: Variables, batc
                 # under it: the model's placements and its sequence and stage
                 # splits read it. A preview decodes, which neither split does.
                 with jax.set_mesh(mesh):
-                    statistics, produced = agreed(
-                        f"scoring batch {scored}",
-                        lambda batch=batch, scored=scored: _dispatched(
-                            objective, variables, batch, context, scored,
-                            loss=loss, evaluate=evaluating, score_key=score_key))
-                    loss_sums.add(statistics)
-                    reported = _pass_reports(produced)
-                    passes.extend((_Accumulators(), _LossSums()) for _ in range(len(reported) - len(passes)))
-                    for (pass_statistics, _), (_, sums) in zip(reported, passes, strict=True):
-                        sums.add(pass_statistics)
+                    produced = _scored_batch(objective, variables, batch, context, scored, loss=loss,
+                                             evaluate=evaluating, score_key=score_key, loss_sums=loss_sums,
+                                             passes=passes)
                     if evaluating:
                         produced = _merged(produced, batch, held, scored, mesh=mesh, metrics=metrics,
                                            written=written,
@@ -781,6 +785,44 @@ def warmed_ahead(objective: Objective[Loss, Effects], variables: Variables, batc
         _close_source(iterator)
 
 
+def compiled_on_every_process(objective: Objective[Loss, Effects], variables: Variables, batches: Reader,
+                              mesh: Mesh, context: Step, *, score_key: jax.Array, split: str,
+                              metrics: Sequence[Metric], loss: bool, kept: bool) -> None:
+    """The programs a pass over `batches` under its event's `context` and scoring key runs, compiled on every
+    process of the pool, running nothing (`dew.nn.kernels.options.collecting`), before any process runs one:
+    each process compiles its own, and the first to finish would otherwise start the program while another
+    still compiles it, its devices' first collectives waiting on the other's in XLA's thunk initialization
+    until its deadline ends the process (a two-node run's final evaluation, its first since mid-run evaluation
+    was off: 2 of 8 of rank 0's devices initialized in 30 s). Its first `WARM_BATCHES` batches are read,
+    covered and placed as `_score_split` reads them, each agreed with every process's, so each compiles what
+    every other runs (an empty share scores a copy of its last batch); their scoring, loss sums and the sums'
+    reduction compile over them, as `warmed_ahead` compiles a run's ahead. Each call of the pass then runs the
+    executable compiled here, and a later pass over the same shapes compiles nothing. A scoring that runs an
+    `evaluate` of the objective's own, which may read on the host what its programs give, compiles where the
+    pass runs it."""
+    evaluating = bool(metrics) or kept
+    if not (evaluating or loss) or not objective._reports_by_program(loss=loss, evaluate=evaluating):
+        return
+    loss_sums = _LossSums()
+    passes: list[tuple[_Accumulators, _LossSums]] = []
+    iterator, last = None, None
+    with collecting():
+        try:
+            iterator = agreed("iterator construction", lambda: iter(batches(DataPartition.of(mesh))))
+            for index in range(WARM_BATCHES):
+                held, available = _next_batch(iterator, index)
+                if not available:
+                    break
+                held, last, batch = _covered(mesh, held, last, index, objective.inputs)
+                with jax.set_mesh(mesh):
+                    _scored_batch(objective, variables, batch, context, index, loss=loss, evaluate=evaluating,
+                                  score_key=score_key, loss_sums=loss_sums, passes=passes)
+        finally:
+            _close_source(iterator)
+        agreed(f"{split} evaluation's programs compiled", lambda: [
+            sums.reduction(objective, mesh) for sums in (loss_sums, *(sums for _, sums in passes))])
+
+
 def _next_batch(iterator: Iterator, index: int) -> tuple[Batch | None, int]:
     """Read one batch, and agree how many ranks still had one to read.
 
@@ -860,6 +902,23 @@ def _real_batch(batch: Batch, keep: np.ndarray) -> Batch:
     return jax.tree.map(lambda leaf: _cut(leaf, keep),
                         {name: leaf for name, leaf in batch.items() if name != VALID_ROWS},
                         is_leaf=lambda leaf: isinstance(leaf, list))
+
+
+def _scored_batch(objective: Objective[Loss, Effects], variables: Variables, batch: Batch, context: Step,
+                  index: int, *, loss: bool, evaluate: bool, score_key: jax.Array, loss_sums: _LossSums,
+                  passes: list[tuple[_Accumulators, _LossSums]]):
+    """What the objective produces of one placed batch, its scoring dispatched under one agreement
+    (`_dispatched`), with its loss statistics added to `loss_sums` and each of its passes' to that pass's
+    (`passes`, grown to as many as its report holds): `_score_split`'s batch before its metrics merge it,
+    and a pool's compiled ahead (`compiled_on_every_process`)."""
+    statistics, produced = agreed(f"scoring batch {index}", lambda: _dispatched(
+        objective, variables, batch, context, index, loss=loss, evaluate=evaluate, score_key=score_key))
+    loss_sums.add(statistics)
+    reported = _pass_reports(produced)
+    passes.extend((_Accumulators(), _LossSums()) for _ in range(len(reported) - len(passes)))
+    for (pass_statistics, _), (_, sums) in zip(reported, passes, strict=True):
+        sums.add(pass_statistics)
+    return produced
 
 
 def _dispatched(objective: Objective[Loss, Effects], variables: Variables, batch: Batch, context: Step,

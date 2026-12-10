@@ -3,6 +3,7 @@
 import argparse
 import atexit
 import contextlib
+import functools
 import http.server
 import io
 import json
@@ -18,7 +19,7 @@ import threading
 import time
 import warnings
 import weakref
-from collections.abc import Callable, Hashable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from pathlib import Path
 from types import TracebackType
 from typing import IO, NamedTuple
@@ -723,6 +724,38 @@ def spawn(mode: str, out: Path, processes: int = 1, process_id: int = 0,
         # A server for each rank, importing at once (`warm`).
         warm({**worker_env(devices), **(environment or {})}, processes)
     return start_process(command, devices, environment=environment)
+
+
+@contextlib.contextmanager
+def compiled_while(owner: object, name: str) -> Iterator[list[str]]:
+    """The programs XLA compiles, by name, while `owner`'s function `name` runs in this process, each call of
+    it the block makes."""
+    import jax
+
+    compiled: list[str] = []
+    running = [False]
+    held = getattr(owner, name)
+
+    def listened(event: str, seconds: float, **named: object) -> None:
+        if event == "/jax/core/compile/backend_compile_duration" and running[0]:
+            compiled.append(str(named.get("fun_name")))
+
+    @functools.wraps(held)
+    def called(*args, **kwargs):
+        running[0] = True
+        try:
+            return held(*args, **kwargs)
+        finally:
+            running[0] = False
+
+    jax.monitoring.register_event_duration_secs_listener(listened)
+    setattr(owner, name, called)
+    try:
+        yield compiled
+    finally:
+        # A shared pool's worker runs other tests' runs after this one.
+        setattr(owner, name, held)
+        jax.monitoring.unregister_event_duration_listener(listened)
 
 
 def flag_arguments(flags: Mapping[str, object]) -> list[str]:

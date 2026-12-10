@@ -551,12 +551,24 @@ def test_every_objective_scores_every_record_of_a_split_once_on_two_processes(tm
     repeat, and every objective's loss and `Perplexity` count each record once.
     A split of one record leaves process 1's share empty, and it is scored once.
     Each part is a pool of its own over its objectives (`POOLED`, which holds
-    every evaluated objective once), and the first also scores `Perplexity`."""
+    every evaluated objective once), and the first also scores `Perplexity`.
+    Each pass's programs are compiled on every process before any process runs
+    one, so none compiles while a pass scores (a two-node run's first
+    evaluation started its program on one node while the other still compiled
+    it, and XLA's deadline ended the first)."""
     from test_whole_validation import EVALUATED, assert_every_record_once, assert_the_metric_over_every_record
 
     assert sorted(name for names in POOLED for name in names) == EVALUATED
     reports = run_pool("whole_validation", tmp_path / "out", 2, run_dir=tmp_path / "run", timeout=1800,
                        part=str(part))
+    # Every process holds a pass's programs before any runs one: none compiles while the pass scores but the
+    # copy `collective_host` reads its results home through (`dew.collective._identity`), which compiles in
+    # milliseconds where it first reads a shape. Guidance distillation's loss weighs its fused regions with
+    # x64 off (`dew.algebra.fusion.weighed_widths`), which its trace records among its facts: under this
+    # test's x64 its executable never holds again, and it compiles at every call wherever it runs.
+    apart = {"jit(_identity)", *(["jit(validated_loss)"] if "guidance_distillation" in POOLED[part] else [])}
+    compiled = [report["compiled_while_scoring"] for report in reports]
+    assert not [name for names in compiled for name in names if name not in apart], compiled
     assert reports[0]["passes"] == reports[1]["passes"]
     assert sorted(reports[0]["passes"]) == sorted(POOLED[part])
     for name, report in reports[0]["passes"].items():
