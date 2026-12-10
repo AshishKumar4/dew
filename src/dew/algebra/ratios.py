@@ -471,8 +471,8 @@ def _realized(operands, form: Ratio) -> jax.Array | None:
     - owed (`Ratio.owed`): each term's product rounded once, its power of two owed (`_owed`).
     None elsewhere and every other order among them. Its operations are its own equations (`_plainly`),
     each held to its own contract, never a ratio's."""
-    if (form.order != 1 or form.denominator or form.products or form.reduced or form.power != 1
-            or form.track_directions or form.store_subnormal or not form.numerator):
+    if ((form.order != 1 and not _contraction(form)) or form.denominator or form.products or form.reduced
+            or form.power != 1 or form.track_directions or form.store_subnormal or not form.numerator):
         return None
     rank = max(operand.ndim for operand in operands)
     laid = [_laid_to(operand, rank) for operand in operands]
@@ -600,9 +600,15 @@ def _contracted(laid: list, form: Ratio, domain: tuple[int, ...]) -> jax.Array |
     if len(terms) == 1:
         coefficient, indices = terms[0]
         parts = [squeezed(index) for index in indices]
-        parts[0] = weighed(coefficient, parts[0])
+        # A first derivative's coefficient on its first operand (the plain formula's scaled operand); above
+        # it, after the products, as JAX's derivative of a scaled product takes it (a scale of 2^-80 never
+        # met with a direction of 2^-80 alone).
+        if form.order == 1:
+            parts[0] = weighed(coefficient, parts[0])
         subscripts = ",".join(map(labels, axes))
         found = portable_einsum(subscripts + "->" + labels(output), *parts)
+        if form.order != 1:
+            found = weighed(coefficient, found)
     else:
         found = stacked(weigh=True)
     return found.reshape(tuple(domain[place] if place in output else 1 for place in range(rank)))
@@ -918,10 +924,21 @@ def _tangent(primals, tangents, form: Ratio) -> jax.Array | None:
     return ratio(operands, derived_form)
 
 
+def _contraction(form: Ratio) -> bool:
+    """Whether `form` is a contraction's (`contraction.contracted_ratio`: operands alone, IEEE or guarded
+    products), whose every order a plain evaluation holds (`_realized`): its derivatives contractions again,
+    each the one einsum JAX's derivative of its value is (a second order's two cross terms summed in one,
+    rounded once, as a wide sum's derivative sums them)."""
+    return bool((form.ieee_products or form.guarded) and form.numerator and not form.products
+                and not form.owed and all(factor[0] == "v" for _, factors in form.numerator
+                                          for factor in factors))
+
+
 def _plain_aval(operands, form: Ratio):
     """The type of `form`'s plain evaluation at `operands` (`_realized`, traced once, its sharding included),
-    None where none holds it: every order but the first, read off the form before any trace."""
-    if form.order != 1:
+    None where none holds it: every order but the first, but a contraction's (`_contraction`), read off the
+    form before any trace."""
+    if form.order != 1 and not _contraction(form):
         return None
     traced, shape = jax.make_jaxpr(lambda *values: _realized(values, form), return_shape=True)(*operands)
     return None if shape is None else traced.out_avals[0]
