@@ -810,9 +810,56 @@ def _compacted(operands: list, form: Ratio):
 
 
 def ratio(operands: list, form: Ratio) -> jax.Array:
-    """`ratio_p` over the operands its form reads (`_compacted`)."""
+    """`ratio_p` over the operands its form reads (`_compacted`), placed so they broadcast
+    (`_placed_alike`)."""
     operands, form = _compacted(list(operands), form)
-    return ratio_p.bind(*operands, form=form)
+    return ratio_p.bind(*_placed_alike(operands, form), form=form)
+
+
+def _placed_alike(operands: list, form: Ratio) -> list:
+    """`operands` (laid along their leading axes) with each mesh axis an Explicit mesh splits two of their
+    broadcast's axes along (a reader's summed axis and a state's kept one) kept on one alone, a kept axis
+    before a summed one, the others resharded whole along it: as JAX's dot_general places a contraction one
+    operand splits and its result, where their broadcast would split two axes along one mesh axis, which JAX
+    refuses. Unchanged within a manual mesh, where several meshes place them, and where one is held reduced
+    or unreduced."""
+    from dew.nn.sharding import explicit_placement
+
+    if jax.sharding.get_abstract_mesh().manual_axes:
+        return operands
+    placed = [explicit_placement(jax.typeof(operand)) for operand in operands]
+    meshes = {each.mesh for each in placed if each is not None}
+    if len(meshes) != 1 or any(each is not None and (each.spec.unreduced or each.spec.reduced)
+                               for each in placed):
+        return operands
+    (mesh,) = meshes
+    summed = {*form.over, *form.across, *((form.axis,) if form.reduced else ())}
+
+    def partitions(operand, each) -> list:
+        given = tuple(each.spec.partitions)
+        return [given[place] if place < len(given) and np.shape(operand)[place] > 1 else None
+                for place in range(np.ndim(operand))]
+
+    held = [None if each is None else partitions(operand, each) for operand, each in zip(operands, placed,
+                                                                                       strict=True)]
+    first: dict[str, int] = {}
+    rank = max(np.ndim(operand) for operand in operands)
+    for place in sorted(range(rank), key=lambda place: place in summed):
+        for parts in held:
+            if parts is not None and place < len(parts) and parts[place] is not None:
+                for name in (parts[place],) if isinstance(parts[place], str) else parts[place]:
+                    first.setdefault(name, place)
+    made = []
+    for operand, parts in zip(operands, held, strict=True):
+        if parts is None:
+            made.append(operand)
+            continue
+        wanted = [part if part is None or all(first[name] == place for name in
+                                              ((part,) if isinstance(part, str) else part)) else None
+                  for place, part in enumerate(parts)]
+        made.append(operand if wanted == parts else jax.sharding.reshard(
+            operand, jax.sharding.NamedSharding(mesh, PartitionSpec(*wanted))))
+    return made
 
 
 def _remapped(terms, to: Callable[[int], int]) -> tuple:

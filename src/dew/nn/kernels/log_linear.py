@@ -33,11 +33,9 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax.ad_checkpoint import checkpoint_name
-from jax.custom_derivatives import SymbolicZero
 
-from dew.algebra import ratios, scan
-from dew.nn.derivative_kinds import Protected
-from dew.nn.derivatives import contracted, declared_tangent
+from dew.algebra import scan
+from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels import generation, recurrence, selection
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk
 from dew.nn.precision import at_least_fp32
@@ -251,75 +249,62 @@ def _level_read(memory, poisoned, before, emptied, prefix_spent, weight, facts, 
     return _read_decayed(read, local, local_spent, reset, keyed, read_nan)
 
 
-PLAIN, GUARDED = False, True
-"""`_product`'s forms: the plain product, or each term a zero factor annihilates."""
-
-
 def _read(readers, held):
     """Each reader's read of its chunk's held memory, `[B, G, n, r, E, t, P]` (the product's own layout): the
-    plain product (`_product`), its derivatives each term a zero factor annihilates, so an overflowed reader
-    (an infinite one its finite query and weight formed) meets another output's zero cotangent as zero, not
+    product (`_product`), its derivatives each term a zero factor annihilates, so an overflowed reader (an
+    infinite one its finite query and weight formed) meets another output's zero cotangent as zero, not
     `inf * 0`, its finite channels' partials kept."""
-    return _product('bgnretk,bgnrepk->bgnretp', PLAIN, None, readers, held)
+    return _product('bgnretk,bgnrepk->bgnretp', readers, held)
 
 
-def _transposed_spec(spec: str, side: int) -> str:
-    """The transpose of the product `spec` (`x,y->z`, every index of the output its operands') in its operand
-    `side`: the output's cotangent with the other operand."""
-    given, out = spec.split('->')
-    x, y = given.split(',')
-    return f"{out},{y}->{x}" if side == 0 else f"{x},{out}->{y}"
+def _product(spec: str, a, b):
+    """`spec`'s product of `a` and `b` summed in fp32 (`_bound_product`'s)."""
+    return _bound_product(spec)(a, b)
 
 
-def _product_value(spec: str, guarded: bool, placement, a, b):
-    """`spec`'s product of `a` and `b` summed in fp32, placed by `placement` where an Explicit mesh splits
-    an axis it contracts (a transpose's, its operand's placement: `out_sharding`, as JAX's own dot transposes
-    it): plain, or where `guarded`, each term a zero factor annihilates whatever the other (a derivative's: a
-    cotangent's or a direction's zero against an infinite or NaN operand none, `ratios.guarded_product`)."""
-    plain = functools.partial(jnp.einsum, spec, preferred_element_type=jnp.float32, out_sharding=placement)
-    return ratios.guarded_product(plain, a, b) if guarded else plain(a, b)
-
-
-def _product_tangent(spec: str, guarded: bool, placement, primals, tangents):
-    """`_product`'s value and tangent, bilinear: each moving operand's product with the other held, guarded
-    (a zero direction annihilating an infinite operand: the surviving finite channel's tangent), a linear
-    map whose transposes are the transposed products, guarded and placed as their operand
-    (`_product_value`), each summed as its operand varies and in its dtype (`sharding.summed_like`), the map's
-    own derivative its products' (`generation.linear_map`'s `traced_tangent`): every order a guarded
-    product."""
+@functools.cache
+def _bound_product(spec: str):
+    """`_product` at `spec`, bound to its meaning: `spec`'s contraction of its operands in fp32 as a ratio
+    whose zero factors annihilate their terms (`contraction.contracted_ratio`'s `annihilating`, its operands
+    placed as JAX's own dot places them where an Explicit mesh splits an axis it contracts), so a zero
+    direction or cotangent kills a non-finite operand's term and a nonzero one carries it, at every order.
+    Its value the plain einsum; its first-order reverse stated, each operand's transpose a guarded dot
+    (`ratios.guarded_product`: the plain one where no factor is infinite) placed as its operand
+    (`out_sharding`, as JAX's own dot transposes it) and summed to it (`sharding.summed_like`), read from its
+    operands held as the levels' reads (`Residual.LOG_LINEAR_LEVELS`), so a rung recomputing the levels keeps
+    none of them; its forward mode and every higher order the meaning's."""
+    from dew.algebra import contraction, ratios
     from dew.nn import sharding
 
-    a, b = primals
-    out = _product(spec, guarded, placement, a, b)
-    live = tuple(side for side, part in enumerate(tangents) if not isinstance(part, SymbolicZero))
-    if not live:
-        return out, SymbolicZero(jax.typeof(out).to_tangent_aval())
-    types = {side: jax.typeof(tangents[side]) for side in live}
+    inputs, output = spec.split("->")
+    left, right = inputs.split(",")
 
-    def applied(held, moving):
-        a, b = held
-        terms = [_product(spec, GUARDED, placement, *((direction, b) if side == 0 else (a, direction)))
-                 for side, direction in zip(live, moving, strict=True)]
-        return functools.reduce(jnp.add, terms)
+    def value(a, b):
+        return jnp.einsum(spec, a, b, preferred_element_type=jnp.float32)
 
-    def transposed(held, cotangent):
-        def pulled(side):
-            other, aval = held[1 - side], types[side]
-            operands = (cotangent, other) if side == 0 else (other, cotangent)
-            typed = jax.ShapeDtypeStruct(aval.shape, aval.dtype, sharding=aval.sharding,
-                                         manual_axis_type=aval.mat)
-            placed = sharding.explicit_placement(aval)
-            product = _product(_transposed_spec(spec, side), GUARDED, placed, *operands)
-            return sharding.summed_like(product, typed).astype(typed.dtype)
-        return tuple(pulled(side) for side in live)
+    def forward(a, b):
+        return value(a, b), tuple(checkpoint_name(x, Residual.LOG_LINEAR_LEVELS) for x in (a, b))
 
-    return out, generation.linear_map(applied, transposed, (a, b), tuple(tangents[side] for side in live),
-                                      out_aval=jax.typeof(out).to_tangent_aval(), traced_tangent=True)
+    def pulled(saved, operands, cotangent, live):
+        del operands
 
+        def transposed(side):
+            operand, other = saved[side], saved[1 - side]
+            given = (f"{output},{right}->{left}", (cotangent, other)) if side == 0 else (
+                f"{left},{output}->{right}", (other, cotangent))
+            plain = functools.partial(jnp.einsum, given[0], preferred_element_type=jnp.float32,
+                                      out_sharding=sharding.explicit_placement(jax.typeof(operand)))
+            product = ratios.guarded_product(plain, *given[1])
+            return sharding.summed_like(product, operand).astype(operand.dtype)
 
-_product = contracted("test_a_guarded_product_holds_every_order")(
-    declared_tangent(Protected(), _product_value, _product_tangent, nondiff_argnums=(0, 1, 2),
-                     symbolic_zeros=True))
+        return tuple(transposed(side) for side in live)
+
+    def meaning(a, b):
+        return contraction.contracted_ratio((left, right), output, (a, b), 1.0, jnp.float32,
+                                            annihilating=True)
+
+    return bind(Statement("test_a_guarded_product_holds_every_order", meaning=meaning),
+                Realization(value, forward=forward, pulled=pulled))
 
 
 def _held_memory(memory, poisoned, before, emptied, prefix_spent, dtype):
