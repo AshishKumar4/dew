@@ -17,9 +17,9 @@ def test_a_time_shift_holds_every_order():
         return 3.0 * t / (1 + 2.0 * t)
 
     def inputs(seed, scale):
-        """A seed's times in (0, 1] and their direction at `scale`, and its cotangent."""
+        """A seed's times in [0, 1] and their direction at `scale`, and its cotangent."""
         drawn = np.random.default_rng((2644, seed))
-        times = jnp.asarray(drawn.uniform(1e-3, 1.0, (9,)) * scale, jnp.float32)
+        times = jnp.asarray(np.r_[0.0, drawn.uniform(1e-3, 1.0, (8,))] * scale, jnp.float32)  # a grid's 0 too
         along = jnp.asarray(drawn.standard_normal(9) * scale, jnp.float32)
         return (times,), (along,), jnp.asarray(drawn.standard_normal(9), jnp.float32)
 
