@@ -38,6 +38,7 @@ import stat
 import sys
 from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
+from typing import Protocol
 
 from etils import epath
 
@@ -49,6 +50,40 @@ def is_uri(path: str) -> bool:
     """Whether a path names a `<scheme>://` location, such as a gs:// bucket, which a store makes visible
     whole and which has no rename to stage a write with."""
     return "://" in path
+
+
+class Publisher(Protocol):
+    """A store's conditional writes of an object by its URL (`is_uri`), the data layer's
+    (`dew.data.storage`, which registers its own, `published_by`), read by the modules below that layer
+    (`dew._cache.records_root`, `dew.nn.kernels.tuning`'s records), which import none of it."""
+
+    def versioned(self, url: str) -> tuple[bytes, str] | None:
+        """The object at `url` read whole as one version of it, and that version; None where none is."""
+        ...
+
+    def published(self, url: str, payload: bytes, version: str | None) -> bool:
+        """Whether `payload` is written as the object at `url` while the store holds `version` of it, or
+        none where `version` is None (it is, where not: another writer's version stands)."""
+        ...
+
+    def publishes(self, url: str) -> bool | None:
+        """Whether the store at `url` takes `published`'s conditional writes; None where it cannot tell."""
+        ...
+
+
+_PUBLISHERS: list[Publisher] = []
+
+
+def published_by(publisher: Publisher) -> None:
+    """`publisher` as the store's conditional writes (`publisher`): the data layer's, registered as it is
+    imported."""
+    _PUBLISHERS[:] = [publisher]
+
+
+def publisher() -> Publisher | None:
+    """The store's conditional writes the data layer registered (`published_by`), None where it is not
+    imported: a bucket's records are then kept on each host (`dew._cache.records_root`)."""
+    return _PUBLISHERS[0] if _PUBLISHERS else None
 
 
 def inside(path: str, *, directory: bool = True) -> bool:

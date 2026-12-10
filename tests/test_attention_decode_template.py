@@ -9,7 +9,6 @@ covering each row's keys.
 
 
 import functools
-import itertools
 import math
 
 import jax
@@ -237,25 +236,6 @@ QUANTIZED = [(device, page, stored) for stored in ("int8", "float8_e4m3fn")
 """The quantized decode's devices, layouts and codes: dense, pages of 16 keys several to a key tile, their
 rows gathered (`Transport.gathers_rows`), and on an A100 of whole key tiles; both int8 and FP8 on every GPU
 (`mosaic.converts`, row 8549)."""
-
-
-def _states(logits: jax.Array, values: jax.Array, cuts) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Each slice's softmax state over its keys `cuts[s]` to `cuts[s + 1]`, and one more of no key: its output
-    normalized `[B, S, Q, KV, Dv]`, its maximum and denominator `[B, KV, S, Q]`."""
-    outs, maxima, totals = [], [], []
-    for lo, hi in itertools.pairwise(cuts):
-        part = logits[..., lo:hi]
-        peak = jnp.max(part, axis=-1)
-        weights = jnp.exp(part - peak[..., None])
-        total = jnp.sum(weights, axis=-1)
-        outs.append(jnp.einsum("bqhk,bqhkd->bqhd", weights, values[..., lo:hi, :]) / total[..., None])
-        maxima.append(peak)
-        totals.append(total)
-    outs.append(jnp.zeros_like(outs[0]))
-    maxima.append(jnp.full_like(maxima[0], -jnp.inf))
-    totals.append(jnp.zeros_like(totals[0]))
-    maximum, total = (jnp.transpose(jnp.stack(x, axis=1), (0, 3, 1, 2)) for x in (maxima, totals))
-    return jnp.stack(outs, axis=1), maximum, total
 
 
 @COMPILES_ON_CPU

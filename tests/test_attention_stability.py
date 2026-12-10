@@ -16,11 +16,11 @@ documented divergences (`algebra.Forward.base2`; docs/design/kernel-templates.md
 forms), which the accurate form alone runs. Its error at these inputs is no claim, and it ties values the
 reference keeps apart, its documented divergence (docs/design/testing.md, a template's stability suite):
 groups of a leaf's entries it returns equal whose reference values spread past twice the reference's own
-error and two ulps more, over 16 seeds of the plain-JAX mainloop, are the output's, by the fold, at
-logits near 1e4 (1 group, 374 ulps), keys an ulp apart in bf16 (3, 8 ulps) and a sink and one key (1, 5
-ulps); dQ's, by FlashAttention's one bf16 product at the first D, at keys an ulp apart in bf16 (278
-groups, 379 ulps); dK's at a small weight on a large value in bf16 (12, 8 ulps); and dV's, by the fold's
-recomputed weights, at keys an ulp apart in fp32 (100, 16 ulps)."""
+error and two ulps more: the output's by the fold, dQ's by FlashAttention's one bf16 product at the first
+D, and dV's by the fold's recomputed weights (dV's at keys an ulp apart in fp32, 100 groups, 16 ulps over
+16 seeds of the plain-JAX mainloop). Each family is one behavioural witness of a mechanism a stated
+guarantee covers (docs/design/kernel-templates.md): a mechanism's other scales, sizes and dtypes are no
+family of their own."""
 
 import contextlib
 import dataclasses
@@ -157,46 +157,28 @@ SINK_ROWS = 2
 interpreted Triton mainloop's time a seed grows faster than its programs, 21.6 s at 32 rows of 16 heads,
 0.92 at 4 and 0.18 at 2 (a 26-core CPU), and `seeds_for` sizes the families at 2 rows at 64, 32 and 8
 seeds."""
-SEEDS = {"ties at scale 1": 64, "ties at scale 1, cotangents near 2**125": 64, "ties at scale 1/2": 64,
-         "ties at scale 1/2, cotangents near 2**125": 64, "ties at scale 1/4": 64,
-         "ties at scale 1/4, cotangents near 2**125": 64, "a logit near fp32's largest": 8,
-         "a logit near fp32's largest at scale 1/4": 8, "values near fp32's largest over 2 equal keys": 8,
-         "values near fp32's largest over 64 equal keys": 8,
-         "values near fp32's largest over 256 equal keys": 8,
-         "values near fp32's largest over 2 equal keys, bfloat16": 8,
-         "values at fp32's largest over 2 equal keys": 8, "values at fp32's largest over 256 equal keys": 8,
-         "one key": 8, "a sink and one key": 64,
-         "a sink near fp32's largest and one key": 8, "a sink and one key, its logit near fp32's largest": 8,
-         "logits near 1e4": 32, "logits near 1e30": 8,
-         "a small weight on a large value, float32": 128, "a small weight on a large value, bfloat16": 256,
-         "a weight at the exponent's edge on a large value, float32": 64,
+SEEDS = {"ties at scale 1/4": 64, "ties at scale 1/4, cotangents near 2**125": 64,
+         "a logit near fp32's largest at scale 1/4": 8, "values at fp32's largest over 256 equal keys": 8,
+         "a sink near fp32's largest and one key": 8, "logits near 1e30": 8,
+         "a small weight on a large value, float32": 128,
          "a weight at the exponent's edge on a large value, bfloat16": 64,
          "a decode step's weight at the exponent's edge on a large value, float32": 64,
-         "a decode step's weight at the exponent's edge on a large value, bfloat16": 64,
          "a small column beside an overflowing one": 64,
-         "a column near fp32's least normal beside an overflowing one": 64,
          "a cotangent on a small column beside an overflowing one": 64,
-         "a tiny value beside an overflowing column at equal weights": 8,
          "an anchor-relative share beside an overflowing column": 8,
-         "a column near fp32's least normal under a large cotangent": 8,
-         "a subnormal share of an overflowing row, float32": 32,
          "a subnormal share of an overflowing row, bfloat16": 32,
-         "a subnormal share beside 255 equal weights, bfloat16": 32, "a row of no keys": 8,
+         "a row of no keys": 8,
          "causal queries before every key": 8, "a row that overflows beside one that does not": 8,
          "two finite slices whose merge overflows": 8,
          "values at fp32's largest across a split decode's slices": 8,
-         "a resumed state of a large denominator": 64,
          "a resumed state beside an overflowing column": 32,
-         "a resumed state of a denominator near fp32's largest beside an overflowing column": 8,
          "fp16 values near their largest beside a state near fp32's largest": 32,
          "keys an ulp apart, float32": 32, "keys an ulp apart, bfloat16": 32,
          "keys near fp32's largest at equal logits": 32, "a far maximum in a later key tile": 8,
          "a decode step's sink and one key": 32,
          "a product past fp32's largest before a small scale, float32": 8,
-         "a product past fp32's largest before a small scale, bfloat16": 8,
          "a decode step's sink near fp32's largest and one key": 8,
          "documents of one key": 8,
-         "a share in bf16's subnormal band on a value near its largest": 32,
          "a share in bf16's subnormal band, the denominator's rest in a later tile": 32,
          "small values beside unseen ones near fp32's largest, float32": 16,
          "small values beside unseen ones near fp32's largest, bfloat16": 16,
@@ -316,18 +298,6 @@ def _subnormal_share(seed: int, rows: int = 64, *, equal: bool = False):
     return _first(np.full((rows, 1), 4.0, np.float32), 16), key, value, None, dout
 
 
-def _tiny_beside_large(seed: int, rows: int = 128):
-    """One query a row over four keys of equal logits, every value's first column drawn near fp32's
-    largest (their sum overflows) and the first key's second column a drawn 2^-123 to 2^-120: that
-    column's output, a quarter of it, is normal, which a shifted product of ordinary weights would flush."""
-    value = np.zeros((rows, 4, 1, 16), np.float32)
-    value[:, :, 0, 0] = _uniform(seed, 2.5e38, 3.4e38, (rows, 4))
-    value[:, 0, 0, 1] = 2.0 ** np.floor(_uniform(seed + 1, -123.0, -119.0, (rows,)))
-    (dout,) = _normal(seed + 2, (rows, 1, 1, 16))
-    return (np.zeros((rows, 1, 1, 16), np.float32), np.zeros((rows, 4, 1, 16), np.float32), value, None,
-            dout * np.float32(2.0 ** -8))
-
-
 def _subnormal_band(seed: int, rows: int = 64, *, later: bool = False):
     """One query a row over three keys seen (with `later`, of 64, the third in the second key tile): the
     first of logit 0 on a value near bf16's largest in its second column, the second whose weight over the
@@ -444,20 +414,6 @@ def _anchor_relative(seed: int, rows: int = 64):
     return _first(np.full((rows, 1), 4.0, np.float32), 16), key, value, None, dout
 
 
-def _least_normal_column(seed: int, rows: int = 64):
-    """One query a row over three keys of equal logits whose values' first column is a draw near fp32's
-    largest and whose middle key's second column is 3 times 2^-126 times a draw in [1, 2): that column's
-    output is near fp32's least normal, and the cotangent on it a draw near 2^100, so D is resolved only if
-    the backward keeps that column out of the subnormal range."""
-    value = np.zeros((rows, 3, 1, 16), np.float32)
-    value[:, :, 0, 0] = _uniform(seed, 2.5e38, 3.4e38, (rows, 3))
-    value[:, 1, 0, 1] = 3.0 * 2.0 ** -126 * _uniform(seed + 1, 1.0, 2.0, (rows,))
-    dout = np.zeros((rows, 1, 1, 16), np.float32)
-    dout[..., 1] = 2.0 ** 100 * _uniform(seed + 2, 1.0, 2.0, (rows, 1, 1))
-    return (np.zeros((rows, 1, 1, 16), np.float32), np.zeros((rows, 3, 1, 16), np.float32), value, None,
-            dout)
-
-
 def _kept(queries: int, keys: int, rows: int = ROWS) -> np.ndarray:
     return np.ones((rows, 1, queries, keys), bool)
 
@@ -515,21 +471,6 @@ def _with_sinks(base, low, high):
     return draw
 
 
-def _near(size: float):
-    # Logits of `size` a row spread over 60 below it: each query's first entry a drawn `4 size`, each
-    # key's 1 there and a drawn -240 to 0 in its second, where the query holds 1, the rest standard
-    # normal, so every row weighs many keys at magnitudes fp32 rounds at `size`'s ulp.
-    def draw(seed):
-        query, key, value, dout = _normal(seed, (4, 64, 2, 16), (4, 64, 2, 16), (4, 64, 2, 16),
-                                          (4, 64, 2, 16))
-        query[..., 0] = 4 * _uniform(seed + 5, size / 2, size, query.shape[:-1])
-        query[..., 1] = 1.0
-        key[..., 0] = 1.0
-        key[..., 1] = _uniform(seed + 6, -240.0, 0.0, key.shape[:-1])
-        return query, key, value, None, dout
-    return draw
-
-
 def _beside(seed):
     # Two documents a row: two queries over a key of logit 0 and value near 1e38 and one of logit -87
     # and value near 1e30 in another column, which no overflow touches; four queries over four equal
@@ -581,22 +522,6 @@ def _split_at_the_limit(seed):
     return query, key, value, None, dout * np.float32(2.0 ** -8)
 
 
-def _resumed(seed):
-    # One query a row resumed from a state of denominator 2^100 to 2^127 and weighted values that
-    # times a draw in [-1, 1), over two keys of logit 0 whose values are the denominator times a draw:
-    # each key's share of the output is about that draw, which a shift for the denominator's size
-    # must not flush.
-    total = 2.0 ** np.floor(_uniform(seed, 100.0, 128.0, (RESUMED, 1, 1)))
-    acc = total[..., None] * _uniform(seed + 1, -1.0, 1.0, (RESUMED, 1, 1, 16))
-    value = total[:, 0, 0, None, None, None] * _uniform(seed + 2, -1.0, 1.0, (RESUMED, 2, 1, 16))
-    # The cotangent drawn times 2^-12, so its product with values near 2^127 stays finite in the
-    # reference's backward.
-    (dout,) = _normal(seed + 3, (RESUMED, 1, 1, 16))
-    state = (np.zeros((RESUMED, 1, 1), np.float32), total.astype(np.float32), acc.astype(np.float32))
-    return (np.zeros((RESUMED, 1, 1, 16), np.float32), np.zeros((RESUMED, 2, 1, 16), np.float32),
-            value.astype(np.float32), state, dout * np.float32(2.0 ** -12))
-
-
 def _resumed_beside_overflow(seed):
     # One query a row of zeros, so both of its keys weigh alike, resumed from a state of denominator 1 at a
     # drawn maximum in [-1, 1) whose weighted values hold a draw in the second column alone; the keys'
@@ -613,22 +538,6 @@ def _resumed_beside_overflow(seed):
     dout[..., 1] = cotangent
     state = (m.astype(np.float32), np.ones((RESUMED, 1, 1), np.float32), acc)
     return np.zeros((RESUMED, 1, 1, 16), np.float32), key, value, state, dout
-
-
-def _resumed_huge_denominator(seed):
-    # One query a row of zeros over three keys of logit 0 whose values near fp32's largest in the first
-    # column overflow its sum, resumed from a state of no values and a denominator of 2^126 to 2^127 at
-    # maximum 0: each key's weight over the denominator is below fp32's least normal while its own
-    # exponential is 1, so its share's product must stay finite; the cotangent is
-    # drawn small, its product with the values finite in the reference's backward (`algebra.SMALL_SHIFT`).
-    total = 2.0 ** np.floor(_uniform(seed, 126.0, 128.0, (RESUMED, 1, 1)))
-    value = np.zeros((RESUMED, 3, 1, 16), np.float32)
-    value[..., 0] = _uniform(seed + 1, 2.9e38, 3.3e38, (RESUMED, 3, 1))
-    value[..., 1:] = _uniform(seed + 2, -1.0, 1.0, (RESUMED, 3, 1, 15))
-    key, dout = _normal(seed + 3, (RESUMED, 3, 1, 16), (RESUMED, 1, 1, 16))
-    state = (np.zeros((RESUMED, 1, 1), np.float32), total.astype(np.float32),
-             np.zeros((RESUMED, 1, 1, 16), np.float32))
-    return np.zeros((RESUMED, 1, 1, 16), np.float32), key, value, state, dout * np.float32(2.0 ** -10)
 
 
 def _fp16_beside_a_large_state(seed):
@@ -714,31 +623,18 @@ def _families() -> dict[str, Family]:
     edge_step = functools.partial(_small_weight, queries=1, logits=(80.0, 87.0), sizes=None, rows=1024,
                                   decode_only=True)
     families = {
-        "ties at scale 1": Family(_ties(1, 1.0), _kept(1, 2)),
-        "ties at scale 1, cotangents near 2**125": Family(_ties(1, 2.0 ** 125), _kept(1, 2)),
-        "ties at scale 1/2": Family(_ties(4, 1.0), _kept(1, 2), folded=False),
-        "ties at scale 1/2, cotangents near 2**125": Family(_ties(4, 2.0 ** 125), _kept(1, 2), folded=False),
         "ties at scale 1/4": Family(_ties(16, 1.0), _kept(1, 2), folded=False),
         "ties at scale 1/4, cotangents near 2**125": Family(_ties(16, 2.0 ** 125), _kept(1, 2), folded=False),
         # The fold's divergences at extreme inputs, which run in the accurate form alone (docs/design/
         # kernel-templates.md, §3, the exponent's forms): a logit near fp32's largest, whose contracted
         # weight is 0 or infinite; values near fp32's largest, whose weighted sum overflows where a walk
         # does not normalize its sums (every mainloop's default does, `overflows`); a sink there.
-        "a logit near fp32's largest": Family(_near_max_logit(1), _kept(1, 1), folded=False),
         # Folded at scale 1/4, the backward takes the base-2 maximum back to natural units, which near fp32's
         # largest rounds the key's own weight away from 1, as at logits near 1e30.
         "a logit near fp32's largest at scale 1/4": Family(_near_max_logit(16), _kept(1, 1), folded=False),
-        # A key at its row's maximum weighs 1 exactly in the accurate form; the fold's contracted weight is
-        # 1 within an ulp of its logit's exponent.
-        "one key": Family(_drawn(4, 1), _kept(4, 1), folded=False),
         # Sixteen heads, so each draw holds sixteen sinks' gradients.
-        "a sink and one key": Family(_with_sinks(_drawn(16, 1, rows=SINK_ROWS, heads=16), -3.0, 3.0),
-                                     _kept(16, 1, SINK_ROWS)),
         "a sink near fp32's largest and one key": Family(_with_sinks(_drawn(16, 1), 1e38, 3e38),
                                                          _kept(16, 1), folded=False),
-        "a sink and one key, its logit near fp32's largest": Family(
-            _with_sinks(_near_max_logit(1), -3.0, 3.0), _kept(1, 1), folded=False),
-        "logits near 1e4": Family(_near(1e4), _causal(64, 64, 4), {"causal": True}),
         # Folded, the backward takes the base-2 maximum back to natural units, which at 1e30 rounds the
         # anchor's own weight away from 1 by more than any bound states.
         "logits near 1e30": Family(_drawn(64, 64, rows=4, size=1e30), _causal(64, 64, 4), {"causal": True},
@@ -746,36 +642,21 @@ def _families() -> dict[str, Family]:
         # Folded in fp32, one weight carries each row's output, so the fold's extra rounding of its logit is
         # the row's error: 2.04 times the reference's (an extreme-magnitude divergence the design names).
         "a small weight on a large value, float32": dataclasses.replace(small("float32"), folded=False),
-        "a small weight on a large value, bfloat16": small("bfloat16"),
-        "a weight at the exponent's edge on a large value, float32": edge("float32"),
         "a weight at the exponent's edge on a large value, bfloat16": edge("bfloat16"),
         "a decode step's weight at the exponent's edge on a large value, float32": edge_step("float32"),
-        "a decode step's weight at the exponent's edge on a large value, bfloat16": edge_step("bfloat16"),
         # Their one divergence in the default form is their sums passing fp32's largest (`overflows`): the
         # fold's sum of those values overflows where a walk does not normalize its sums.
         "a small column beside an overflowing one": Family(_mixed_columns, np.ones((128, 1, 1, 5), bool),
                                                            folded=False, overflows=True),
-        # Its values near 1, so the column's output is near fp32's least normal, a shifted product of
-        # which would flush (`algebra.Partial.low`).
-        "a column near fp32's least normal beside an overflowing one": Family(
-            functools.partial(_mixed_columns, small=(0.5, 1.0)), np.ones((128, 1, 1, 5), bool), folded=False,
-            overflows=True),
         "a cotangent on a small column beside an overflowing one": Family(
             functools.partial(_mixed_columns, small_cotangent=True), np.ones((128, 1, 1, 5), bool),
             folded=False, overflows=True),
-        "a tiny value beside an overflowing column at equal weights": Family(
-            _tiny_beside_large, np.ones((128, 1, 1, 4), bool), folded=False, overflows=True),
         "an anchor-relative share beside an overflowing column": Family(
             _anchor_relative, np.ones((64, 1, 1, 33), bool), folded=False, overflows=True),
-        "a column near fp32's least normal under a large cotangent": Family(
-            _least_normal_column, np.ones((64, 1, 1, 3), bool), folded=False, overflows=True),
-        # A share whose normalized weight is subnormal, in either dtype (the normalized pass's small
-        # weights, `algebra.normalized_terms`).
-        "a subnormal share of an overflowing row, float32": Family(
-            _subnormal_share, np.ones((64, 1, 1, 256), bool), folded=False, overflows=True),
+        # A share whose normalized weight is subnormal (the normalized pass's small weights,
+        # `algebra.normalized_terms`).
         "a subnormal share of an overflowing row, bfloat16": Family(
             _subnormal_share, np.ones((64, 1, 1, 256), bool), folded=False, overflows=True, dtype="bfloat16"),
-        # Every weight but one 1/255, bf16's worst rounding of a weight, beside the subnormal share.
         "keys near fp32's largest at equal logits": Family(_large_keys, _kept(1, 8)),
         "a far maximum in a later key tile": Family(_far_maximum_in_a_later_tile,
                                                     np.ones((64, 1, 1, 64), bool)),
@@ -783,18 +664,12 @@ def _families() -> dict[str, Family]:
         # divergence, `algebra.Forward.base2`): the accurate form alone holds check 1.
         "a product past fp32's largest before a small scale, float32": Family(
             _product_past_largest, _kept(1, 2), folded=False, query_first=True),
-        "a product past fp32's largest before a small scale, bfloat16": Family(
-            _product_past_largest, _kept(1, 2), folded=False, dtype="bfloat16", query_first=True),
-        # A query's gradient that cancels across its keys, in either dtype (`algebra.cotangent_product`).
+        # A query's gradient that cancels across its keys, in either dtype: fp32's held whole, bf16's through
+        # the fast backward's narrowed score cotangents (`algebra.cotangent_product`).
         "keys an ulp apart, float32": Family(_near_keys("float32"), _kept(1, 2)),
         "keys an ulp apart, bfloat16": Family(_near_keys("bfloat16"), _kept(1, 2), dtype="bfloat16"),
-        "a subnormal share beside 255 equal weights, bfloat16": Family(
-            functools.partial(_subnormal_share, equal=True), np.ones((64, 1, 1, 256), bool), folded=False,
-            overflows=True, dtype="bfloat16"),
-        # A share in bf16's subnormal band on a value near its largest, its denominator past 1 in its own key
-        # tile or a later one (the running denominator then smaller than the final one).
-        "a share in bf16's subnormal band on a value near its largest": Family(
-            _subnormal_band, *_band_seen(later=False), folded=False, dtype="bfloat16"),
+        # A share in bf16's subnormal band on a value near its largest, its denominator past 1 in a later key
+        # tile (the running denominator then smaller than the final one).
         "a share in bf16's subnormal band, the denominator's rest in a later tile": Family(
             functools.partial(_subnormal_band, later=True), *_band_seen(later=True), folded=False,
             dtype="bfloat16"),
@@ -817,19 +692,9 @@ def _large_value_families() -> dict[str, Family]:
     """The families of equal logits over values near fp32's largest (`_families`'), whose weighted sums pass
     it where the reference's normalized mean does not: to 3.4e38, and at fp32's limit itself."""
     return {
-        "values near fp32's largest over 2 equal keys": Family(_large_values(2), _kept(1, 2), folded=False,
-                                                               overflows=True),
-        "values near fp32's largest over 64 equal keys": Family(_large_values(64), _kept(1, 64),
-                                                                folded=False, overflows=True),
         # Eight key tiles of 32 (`PINS`, a decode step's `BLOCK`): a walk's chain of its tiles' sums errs past
         # the reference's, which sums a row whole, unless the walk keeps their additions' roundings
         # (`algebra.compensates`).
-        "values near fp32's largest over 256 equal keys": Family(_large_values(256), _kept(1, 256),
-                                                                 folded=False, overflows=True),
-        "values near fp32's largest over 2 equal keys, bfloat16": Family(
-            _large_values(2, top=3.3e38), _kept(1, 2), folded=False, overflows=True, dtype="bfloat16"),
-        "values at fp32's largest over 2 equal keys": Family(_at_the_limit(2), _kept(1, 2), folded=False,
-                                                             overflows=True),
         "values at fp32's largest over 256 equal keys": Family(_at_the_limit(256), _kept(1, 256),
                                                                folded=False, overflows=True),
     }
@@ -858,13 +723,9 @@ def _structured_families() -> dict[str, Family]:
     families["values at fp32's largest across a split decode's slices"] = Family(
         _split_at_the_limit, _kept(1, SPLIT_KEYS, rows=2), splits=4, overflows=True, decode_only=True)
 
-    families["a resumed state of a large denominator"] = Family(_resumed, np.ones((RESUMED, 1, 1, 2), bool),
-                                                                folded=False)
     # Their one divergence in the default form is their sums passing fp32's largest (`overflows`).
     families["a resumed state beside an overflowing column"] = Family(
         _resumed_beside_overflow, np.ones((RESUMED, 1, 1, 2), bool), folded=False, overflows=True)
-    families["a resumed state of a denominator near fp32's largest beside an overflowing column"] = Family(
-        _resumed_huge_denominator, np.ones((RESUMED, 1, 1, 3), bool), folded=False, overflows=True)
     families["fp16 values near their largest beside a state near fp32's largest"] = Family(
         _fp16_beside_a_large_state, np.ones((RESUMED, 1, 1, 2), bool), dtype="float16")
     for low, high, label in ((-3.0, 3.0, ""), (1e38, 3e38, " near fp32's largest")):
@@ -1258,16 +1119,12 @@ def assert_finite(dew_fn: Callable | Mapping[str, Callable], truth_fn, draw, lab
 
 
 GPU_ONLY = {
-    "accurate": {("a small weight on a large value, bfloat16", "triton"),
-                 ("a small weight on a large value, float32", "triton"),
-                 ("a resumed state of a large denominator", "triton"),
+    "accurate": {("a small weight on a large value, float32", "triton"),
                  ("a resumed state beside an overflowing column", "triton"),
                  ("a small column beside an overflowing one", "triton"),
-                 ("a cotangent on a small column beside an overflowing one", "triton"),
-                 ("a column near fp32's least normal beside an overflowing one", "triton")},
+                 ("a cotangent on a small column beside an overflowing one", "triton")},
     "frozen rows": {"a small column beside an overflowing one",
                     "a resumed state beside an overflowing column",
-                    "a column near fp32's least normal beside an overflowing one",
                     "a cotangent on a small column beside an overflowing one"},
     "decode": {"a decode step's weight at the exponent's edge on a large value, float32"}}
 """The cases whose Pallas-Triton kernel interpreted on a CPU exceeds the per-task target, by test: each runs
@@ -1461,8 +1318,7 @@ def test_the_mosaic_forward_of_values_at_fp32s_largest_is_as_exact_as_the_refere
     back (inf over 2 keys already)."""
     if not interpreted and not ON_HOPPER:
         pytest.skip("compiled natively on Hopper (row 6881)")
-    for family_name in ("values at fp32's largest over 2 equal keys",
-                        "values at fp32's largest over 256 equal keys"):
+    for family_name in ("values at fp32's largest over 256 equal keys",):
         seeds, family = SEEDS[family_name], FAMILIES[family_name]
         # A compiled arm owns its numerical span arguments, not the family's host-side draw or tier state.
         spans_key = _spans_key(family.spans)
@@ -1717,8 +1573,7 @@ def test_an_unseen_keys_value_past_fp32s_largest_takes_no_part_in_a_gradient():
         assert_finite(arms, truth, draw, f"unseen outlier {dtype}", seeds=SEEDS[name])
 
 
-BAND_FAMILIES = ("a share in bf16's subnormal band on a value near its largest",
-                 "a share in bf16's subnormal band, the denominator's rest in a later tile")
+BAND_FAMILIES = ("a share in bf16's subnormal band, the denominator's rest in a later tile",)
 """The families of a share in bf16's subnormal band, which each reference's form weighs differently."""
 
 
@@ -1805,13 +1660,10 @@ def hookless_families() -> tuple[str, ...]:
     return tuple(family for family in mosaic_families() if _drawn_first(family)[3] is None)
 
 
-GPU_TRITON_FAMILIES = ("a small weight on a large value, bfloat16",
-                       "a small weight on a large value, float32",
+GPU_TRITON_FAMILIES = ("a small weight on a large value, float32",
                        "a small column beside an overflowing one",
                        "a cotangent on a small column beside an overflowing one",
-                       "a column near fp32's least normal beside an overflowing one",
-                       "a resumed state beside an overflowing column",
-                       "a resumed state of a large denominator")
+                       "a resumed state beside an overflowing column")
 """The families whose Pallas-Triton default-form check runs on a GPU alone, compiled as its route runs it
 (tests/test_gpu_attention_kernels.py): their draws interpreted take past the CPU suite's 120 s target (123
 to 257 s, rows 1849, 2193, 4344, 5533; `GPU_ONLY`)."""

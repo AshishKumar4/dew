@@ -252,9 +252,10 @@ def _attend_forward(config: _Config, query: jax.Array, key: jax.Array, value: ja
                     hooks: Hooks) -> tuple[jax.Array, Residuals | OutputResiduals]:
     """The forward of a differentiated call, which keeps the residuals its backward reads, named
     (`Residual.ATTENTION_KEPT`) so a remat policy saving them skips this forward's replay in the backward:
-    `(out, peak, total)` when a non-portable mainloop runs `Kept.OUTPUT` and attention residuals are kept
-    across the step (`_Config.keep_output_residuals`, rebuilding `output_split` in the backward without
-    storing a wide copy or constant broadcasts), else `(out, (peak, total, anchors, split))`."""
+    `(out, peak, total)`, its output as it leaves (a hook's fp32 input), when a non-portable mainloop runs
+    `Kept.OUTPUT` and attention residuals are kept across the step (`_Config.keep_output_residuals`,
+    rebuilding `output_split` in the backward without storing a wide copy or constant broadcasts), else
+    `(out, (peak, total, anchors, split))`."""
     narrow_query, narrow_key, narrow_value = config.narrowed(query, key, value)
     kept, binding, decodes, mainloop = _planned(narrow_query, narrow_key, narrow_value, spans, hooks, config,
                                                 residuals=True)
@@ -262,6 +263,7 @@ def _attend_forward(config: _Config, query: jax.Array, key: jax.Array, value: ja
         narrow_query, narrow_key, narrow_value, spans, hooks, config, kept, binding, decodes, mainloop,
         residuals=True)
     if kept is Kept.OUTPUT and mainloop != 'portable' and config.keep_output_residuals:
+        # The output as it leaves, a hook's fp32 input too: D and the hook's derivative read the one array.
         out, peak, total = checkpoint_name((out, peak, total), Residual.ATTENTION_KEPT)
         return out, OutputResiduals(out, peak, total)
     return checkpoint_name((out, (peak, total, anchors, split)), Residual.ATTENTION_KEPT)
@@ -342,8 +344,9 @@ def _planned(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans
         kept = Kept.SPLIT
     elif not residuals:
         kept = Kept.NONE
-    elif config.out_dtype is None and takes_output_residuals(hooks, query.dtype, accurate=config.accurate):
-        # A call whose output a hook takes past it (`out_dtype`) keeps its split sums, as a hooked call does.
+    elif takes_output_residuals(hooks, query.dtype, accurate=config.accurate):
+        # A call whose output a hook takes past it (`out_dtype`) keeps that fp32 output beside its rows, its
+        # split sums let go.
         kept = Kept.OUTPUT
     else:
         kept = Kept.SPLIT

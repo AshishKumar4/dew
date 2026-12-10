@@ -456,9 +456,11 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
                 *, consumers: int, axis: str, outputs: tuple, interpret: bool, in_flight: int = 0,
                 unrolled: bool = False, accumulators: tuple = (), producer: int | None = None,
                 pingpong: bool = False, chunks: tuple[int, int] | None = None,
-                once: dict | None = None, whole: bool = False, exchanged: bool = False) -> None:
+                once: dict | None = None, whole: bool = False, exchanged: bool = False,
+                settled: frozenset = frozenset()) -> None:
         del producer  # no producer role of its own
         self.pingponged(pingpong)
+        self.settling(settled)
         # A launch's tiles round-robin over its programs, each tile's outputs staged in VMEM and copied out
         # before the next tile's walk, its once streams folded into its walked ones as its plain walk folds
         # them (`walked_once`), each step's block the tile's one block. The fp32 accumulators it states

@@ -189,35 +189,55 @@ assert int(jax.jit(lambda x: x + 1)(1)) == 2
 
 
 CACHED = """
-import sys
-import jax
-from dew._cache import enable_compilation_cache
+import concurrent.futures, json, sys, threading
+import fsspec, jax
+from dew._cache import enable_compilation_cache, kernel_picks_path, records_root
 from dew.nn.kernels import tuning
 jax.config.update("jax_persistent_cache_min_compile_time_secs", 5.0)
 jax.config.update("jax_persistent_cache_enable_xla_caches", "all")
 enable_compilation_cache(sys.argv[1])
 print(jax.config.jax_compilation_cache_dir, jax.config.jax_persistent_cache_min_compile_time_secs,
       jax.config.jax_persistent_cache_min_entry_size_bytes, jax.config.jax_persistent_cache_enable_xla_caches)
+# The records kept on this host until the data layer, which registers the bucket's store, is imported.
+on_the_host = "://" not in records_root()
+import dew.data.storage
+print(on_the_host, records_root().startswith(sys.argv[1]))
 # Dew's own records of the cache: a derived choice, a certification verdict and a GPU's measured picks.
 tuning.store_choice("sm90", "a launch", (64, 128))
 tuning.store_verdict("sm90", "a launch", {})
 tuning._store("NVIDIA H100", {})
 print(tuning.stored_choice("sm90", "a launch") == (64, 128))
+print(len(fsspec.filesystem("memory").find(sys.argv[1].split("://")[1])))
+# Two nodes keeping one record at once, a third reading it: the first's is kept, read whole or not at all, and
+# a later writer's leaves it.
+directory, start = tuning._records_dir("sm90"), threading.Barrier(3)
+record = lambda: tuning._read_record(directory, "raced", "a key", "key", "value")
+def keeping(mark):
+    start.wait()
+    tuning._write_record(directory, "raced", "a key", "key", "value", mark * 65536)
+def reading():
+    start.wait()
+    return [record() for _ in range(500)]
+with concurrent.futures.ThreadPoolExecutor(3) as pool:
+    ran = [pool.submit(keeping, "a"), pool.submit(keeping, "b"), pool.submit(reading)]
+    seen = [each.result() for each in ran][2]
+kept = record()
+tuning._write_record(directory, "raced", "a key", "key", "value", "c" * 65536)
+print(kept in ("a" * 65536, "b" * 65536), all(read in (None, kept) for read in seen), record() == kept)
+# A writer of picks whose read another node's write outdated merges again, keeping the other's entry.
+picks, versioned = kernel_picks_path("NVIDIA H100"), tuning._versioned
+def outdated(path):
+    found, tuning._versioned = versioned(path), versioned
+    tuning._published(path, json.dumps({"data": ["another's"]}).encode(), found[1])
+    return found
+tuning._versioned = outdated
+tuning._store("NVIDIA H100", {})
+print(tuning._stored(picks, tuning._contents(picks)))
 """
 """A process that set two of JAX's cache settings naming its cache (`enable_compilation_cache`), printing
 JAX's cache directory and its settings after, then keeping Dew's own records of the cache and printing
-whether its derived choice reads back."""
-
-
-UNHOMED = """
-import sys
-from dew._cache import enable_compilation_cache
-from dew.nn.kernels import tuning
-enable_compilation_cache(sys.argv[1])
-print(tuning.gaps("NVIDIA H100"))
-"""
-"""A process naming a bucket's cache, printing the launches its stored picks for a GPU hold
-(`tuning.gaps`)."""
+whether its derived choice reads back, how many objects an in-memory bucket's cache holds, a raced record's
+and a raced store of picks'."""
 
 
 def _uncached_environment(tmp_path) -> dict[str, str]:
@@ -239,23 +259,22 @@ def test_a_named_cache_keeps_the_settings_its_caller_made_and_a_buckets_is_jaxs_
     and the settings its caller made of JAX's are kept, a compile-time threshold and a kernel cache asked
     of JAX, where a named cache's set every program cached and took JAX's kernel caches off (row 15453);
     a named cache sets no threshold of its own: JAX's size threshold stays its default. Dew's own records of
-    the cache, its kernels' derived choices, verdicts and measured picks, are kept on this host's disk and
-    read back, none under the bucket's URL in the working directory (row 15528: they were); a host that can
-    keep none reads no picks, and compiles."""
+    the cache, its kernels' derived choices, verdicts and measured picks, are kept in the bucket beside its
+    executables and read back, so a node new to the cache reads them (they were kept on each host apart, a
+    pool's new node certifying every kernel again), none under the bucket's URL in the working directory
+    (row 15528). Two nodes keeping one record at once keep the first's whole, the store making an object
+    only where none is, and every read sees it whole or none; a store of picks another node replaced since
+    it was read is merged again. fsspec's in-memory filesystem stands for the bucket, as gcsfs stands for a
+    gs:// one. The records are kept on the host until the data layer, which registers the bucket's store
+    (`dew._files.publisher`), is imported: the modules below it import none of it."""
     import subprocess
     import sys
 
     work = tmp_path / "work"
     work.mkdir()
-    ran = subprocess.run([sys.executable, "-c", CACHED, "gs://a-bucket/cache"], cwd=work,
+    ran = subprocess.run([sys.executable, "-c", CACHED, "memory://a-bucket/cache"], cwd=work,
                          env=_uncached_environment(tmp_path), capture_output=True, text=True, timeout=120)
     assert ran.returncode == 0, ran.stderr
-    assert ran.stdout.split() == ["gs://a-bucket/cache", "5.0", "0", "all", "True"]
+    assert ran.stdout.split() == ["memory://a-bucket/cache", "5.0", "0", "all", "True", "True", "True", "3",
+                                  "True", "True", "True", '["another\'s"]']
     assert not any(work.iterdir())
-    # A host whose cache home is no directory keeps no records: its kernels read no picks, and measure anew.
-    (tmp_path / "file").write_text("")
-    homeless = {**_uncached_environment(tmp_path), "XDG_CACHE_HOME": str(tmp_path / "file")}
-    unhomed = subprocess.run([sys.executable, "-c", UNHOMED, "gs://a-bucket/cache"], cwd=work, env=homeless,
-                             capture_output=True, text=True, timeout=120)
-    assert unhomed.returncode == 0, unhomed.stderr
-    assert unhomed.stdout.split() == ["[]"]

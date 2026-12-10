@@ -162,7 +162,7 @@ class HeadedObjective(Objective[Loss, Effects]):
         width = logits.itemsize
         # Where its backward takes the cotangent in parts, the forms it holds them in (`cotangent_operand_
         # bytes`): an unfused tile's beside its logits, a fused chunk's in their place, which it forms its
-        # cotangent from within one fusion (#5015: 16 and 12 bytes a logit at each route's peak).
+        # cotangent from within one fusion (#5015).
         operand = cotangent_operand_bytes(product, logits)
         if not fused:
             return ((width + operand) * min(tile[0], tokens)

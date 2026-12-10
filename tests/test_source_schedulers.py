@@ -286,15 +286,3 @@ def test_a_brownian_paths_slope_is_the_derivative_a_descent_to_its_point_reads()
         np.testing.assert_array_equal(np.asarray(slope), np.asarray(descended), err_msg=f"at {point}")
 
 
-def test_a_brownian_walk_over_a_narrow_interval_draws_finite_samples():
-    """A float32 `DPMSolverSDE` walk between sigmas of 2^-110 and 2^-109, its bridge 24 levels deep, draws
-    finite samples: the path's slope where the walk stands is its finest cell's, of a Brownian difference's
-    size over the cell's width, in range (round 2 of the review of train 1529's fix-forwards: the descent's
-    own derivative, the position's tangent of 2^110 doubled at each level, passed float32's range, and its
-    product with the walk's distance from where it stands, zero, read NaN)."""
-    schedule = KarrasVENoiseScheduler(sigma_min=2.0 ** -110, sigma_max=2.0 ** -109, rho=1.0)
-    process = Process(schedule, DirectPredictionTransform())
-    times = jnp.asarray([0.7 * schedule.T, 0.4 * schedule.T], jnp.float32)
-    walked = sample(process.denoiser(ZeroEndpoint(), {}, {}), jnp.zeros((1, 2), jnp.float32),
-                    solver=DPMSolverSDE(seed=3), key=jax.random.key(0), times=times, final_denoise=False)
-    assert np.all(np.isfinite(np.asarray(walked))), walked

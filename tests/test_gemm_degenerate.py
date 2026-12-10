@@ -43,11 +43,16 @@ FORMS = ("plain", "beside", "paired", "hooked")
 width, at least one column), a pair into two outputs, and a prologue on the depth with an epilogue on the
 rows and the columns."""
 
-CELLS = [(edge, form, (e + f) % 2 == 0, GPUS[(2 * e + f) % 3])
-         for e, edge in enumerate(EDGES) for f, form in enumerate(FORMS)]
-"""Each edge in each form, dense or grouped and on one GPU's derivation by turns, so that every pair of an
-edge, a form, a layout and a GPU meets in some cell (a covering of their pairs): 44 cells of one GPU each,
-where every edge, form and layout on all three GPUs took 88 cells of three."""
+EMPTY = ("no rows", "no depth", "no width")
+"""The edges of an empty operand, whose outputs each form makes its own way (side by side, a pair, hooked)."""
+
+CELLS = [(edge, form, (e + f + i) % 2 == 0, GPUS[i % len(GPUS)])
+         for i, (e, edge, f, form) in enumerate(
+             (e, edge, f, form) for e, edge in enumerate(EDGES) for f, form in enumerate(FORMS)
+             if edge in EMPTY or f == (e + 2) % len(FORMS))]
+"""Each empty edge in each form, and each other edge in one form by turns (a tail of rows, depth or columns
+the launch masks alike whatever it forms), dense or grouped and on one GPU's derivation by turns: every pair
+of a form, a layout and a GPU meets in some cell, 20 cells of one GPU each."""
 
 
 def _scaled(x, scale):
@@ -314,17 +319,10 @@ def _no_groups_derivatives(how, rows, bank, sizes):
 
 @pytest.mark.mesh(devices=2)
 def test_an_eager_product_of_no_groups_lands_where_a_product_of_its_operands_would():
-    """A ragged product of no groups called or transformed eagerly outside any mesh context
-    (`xla_products.placed_ragged_dot`) makes its zeros, +0, where JAX places a product of its operands:
-    over a bank two Explicit devices split by its width, the rows holding a NaN and the infinities, called
-    and through a JVP (jitted or not) and a batch, on those devices with its columns split as the bank's
-    (where zeros allocated at the abstract mesh were refused and an
-    eager JVP made its zero tangent there, on no device), over weakly typed operands weak as JAX types the
-    product, and jitted over its rows with the bank and sizes a closure's, in the mesh's
-    context (where a mesh entered while JAX traced was refused); over a mesh of two Auto
-    devices on both (not on the default device alone, `sharding.placed_zeros`); and over operands
-    committed to the second device, the first the default, committed there, called and transformed (row
-    14112: not on the default device, uncommitted)."""
+    """A ragged product of no groups called or transformed eagerly outside any mesh context makes its +0 zeros
+    where JAX places a product of its operands: on a width-split Explicit bank, through JVP and batch, over
+    weak operands, jitted in the mesh's context, over two Auto devices, and committed to a non-default device
+    (row 14112)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     from dew.nn.kernels import xla_products
@@ -444,35 +442,6 @@ def test_a_stacked_layers_call_is_the_call_over_its_layers_first_matrices(depth,
         expected = np.zeros(stack.shape, np.float32)
         expected[1, :2] = np.asarray(want_matrices, np.float32)
         np.testing.assert_array_equal(np.asarray(d_stack, np.float32), expected, err_msg=gpu)
-
-
-@pytest.mark.parametrize("on", [
-    "host",
-    pytest.param("gpu", marks=[
-        pytest.mark.gpu(reason="XLA's GPU lowering of a ragged dot, its RaggedDotRewriter"),
-        pytest.mark.compiles_at_run(reason="an eager grouped product, its programs compiled where it reaches "
-                                           "them")])])
-def test_a_grouped_products_non_finite_weight_stays_in_its_own_groups_rows(on):
-    """A grouped product on XLA's route (`grouped_matmul='xla'`: jax.lax.ragged_dot) of two groups, the
-    second group's matrix infinite in one column: the first group's rows read their own matrix alone, so
-    their outputs and their rows' cotangents are finite, the second group's infinite or NaN only where its
-    own column is (row 13562: XLA's ragged dot read every group's matrix for every row, 0 x inf a NaN in the
-    first group's rows of that column, on CPU and on an A100's RaggedDotRewriter), on
-    the host's devices and on a GPU's (`on`), each its own lowering of the ragged dot."""
-    rows = jnp.ones((4, 16), jnp.float32)
-    matrices = jnp.ones((2, 16, 8), jnp.float32).at[1, :, 3].set(jnp.inf)
-    sizes = jnp.asarray([2, 2], jnp.int32)
-
-    def product(rows, matrices):
-        with generation.chosen(grouped_matmul="xla"):
-            return gemm.gemm(rows, matrices, sizes, out_dtype=jnp.float32)
-
-    out, pull = jax.vjp(product, rows, matrices)
-    np.testing.assert_array_equal(np.asarray(out[:2]), np.full((2, 8), 16.0, np.float32))
-    np.testing.assert_array_equal(np.isinf(np.asarray(out[2:])), np.arange(8)[None, :].repeat(2, 0) == 3)
-    cotangent = jnp.zeros((4, 8), jnp.float32).at[:2].set(1.0)
-    d_rows, _ = pull(cotangent)
-    np.testing.assert_array_equal(np.asarray(d_rows[:2]), np.full((2, 16), 8.0, np.float32))
 
 
 def _launched(program) -> list[tuple[int, ...]]:

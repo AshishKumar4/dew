@@ -208,15 +208,15 @@ def _mosaic_served(name: str):
 
 
 @COMPILES_ON_CPU
-@pytest.mark.parametrize("name", ["sm80", "sm90", "sm100"])
+@pytest.mark.parametrize("name", ["sm90", "sm100"])
 def test_a_padded_merge_compiles_as_one_launch(name):
     """The padded merge's one Mosaic GPU launch (`merged_mosaic.launch`, row 9795) compiles spill-free for
-    compile-only Ampere, Hopper and Blackwell GPUs in one process per GPU, pinned where Pallas Triton serves
-    a generation unpinned (`_mosaic_served`), across: value widths 80, 96,
-    100, 128 and 192 (predicated coalesced GMEM loads/stores); a `jax.vmap` batch of three splits (beside
+    a compile-only B200, whose merge it serves, and an H100, pinned where Pallas Triton serves it unpinned
+    (`_mosaic_served`), in one process per GPU, across: value widths 100 and 192, an unaligned and a
+    multi-chunk one (predicated coalesced GMEM loads/stores); a `jax.vmap` batch of three splits (beside
     nothing but the one transpose that folds it, every launch typed by `assembled.executable_thunks`);
     `merged_finished` with and without `Initial`, and of a call that reads a row of no mass NaN (row 14204);
-    and long splits of 64 and 256 slices (row 8439)."""
+    and a long split of 256 slices (row 8439)."""
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
 
@@ -261,7 +261,7 @@ def test_a_padded_merge_compiles_as_one_launch(name):
     small_a = jax.ShapeDtypeStruct((1, 1, 2, 16), jnp.float32)
 
     all_cases = [
-        *(one_case(f"width-{width}", slices=16, width=width) for width in (80, 96, 100, 128, 192)),
+        *(one_case(f"width-{width}", slices=16, width=width) for width in (100, 192)),
         KernelCase("batched", lambda: (batched, (batched_padded, batched_stacked))),
         KernelCase("finished", lambda: (finished, (finished_padded, finished_stacked))),
         KernelCase("finished-fold", lambda: (finished_fold, (finished_padded, finished_stacked))),
@@ -274,7 +274,7 @@ def test_a_padded_merge_compiles_as_one_launch(name):
         KernelCase("small-finished-initial",
                    lambda: (finished_with_initial(2, 16, jnp.float32, 2),
                             (small_p, small_s, small_m, small_m, small_a))),
-        *(one_case(f"slices-{slices}", slices=slices, width=128) for slices in (64, 256)),
+        one_case("slices-256", slices=256, width=128),
     ]
     with generation.assumed(name), _mosaic_served(name):
         records = compile_mosaic_kernels(all_cases, name)

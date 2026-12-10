@@ -481,7 +481,7 @@ class MultimodalTransformer(DecoderWrapper):
                       coordinates: Coordinates | None = None, whole_blocks: bool = False,
                       progress: Progress | None = None, attention_pairwise_mask=None,
                       attention_key_positions=None, attention_key_runs=None, attention_key_valid=None,
-                      loop_passes=None, loop_stop=None):
+                      loop_passes=None, loop_piece=None):
         """Run the decoder over text with the media embeddings spliced in.
 
         `conditioning` holds the towers' payloads, and `image_indices` and
@@ -493,8 +493,8 @@ class MultimodalTransformer(DecoderWrapper):
         position too, so the `[B, S, layers, top_k]` layout matches the text.
         `coordinates`, `whole_blocks`, `progress` and the keys each token reads
         (`attention_pairwise_mask`, `attention_key_positions`, `attention_key_runs`,
-        `attention_key_valid`), the count of its loop's passes a call runs (`loop_passes`) and a scoring
-        call's stop of them (`loop_stop`) are the language model's
+        `attention_key_valid`), the count of its loop's passes a call runs (`loop_passes`) and the piece
+        of its loop a scoring call runs (`loop_piece`) are the language model's
         (`CausalTransformer.hidden_and_mtp_inputs`):
         the tokens as the decoder reads them, so the cursor counts the places the layers do. The
         media replace their placeholders in place, so a token's keys are the same places with media
@@ -531,14 +531,14 @@ class MultimodalTransformer(DecoderWrapper):
             conditioning=context, whole_blocks=whole_blocks, progress=progress,
             attention_pairwise_mask=attention_pairwise_mask, attention_key_positions=attention_key_positions,
             attention_key_runs=attention_key_runs, attention_key_valid=attention_key_valid,
-            loop_passes=loop_passes, loop_stop=loop_stop)
+            loop_passes=loop_passes, loop_piece=loop_piece)
 
     def __call__(self, tokens, train: bool = False, decode: bool = False,
                  positions=None, segment_ids=None, image_indices=None,
                  conditioning: Mapping[str, jax.Array] | None = None,
                  attention_mask=None, image_groups=None, block_groups=None, rotary_positions=None,
                  audio_indices=None, coordinates: Coordinates | None = None,
-                 progress: Progress | None = None, loop_passes=None, loop_stop=None):
+                 progress: Progress | None = None, loop_passes=None):
         # The call's token layout converted once (`token_coordinates`), read alone from here on.
         coordinates = token_coordinates(tokens.shape, coordinates, segments=segment_ids, valid=attention_mask,
                                         positions=positions)
@@ -546,7 +546,8 @@ class MultimodalTransformer(DecoderWrapper):
                                     conditioning=conditioning, image_groups=image_groups,
                                     block_groups=block_groups, rotary_positions=rotary_positions,
                                     audio_indices=audio_indices, coordinates=coordinates, progress=progress,
-                                    loop_passes=loop_passes, loop_stop=loop_stop)
+                                    loop_passes=loop_passes)
+        assert isinstance(hidden, jax.Array), "a call of no loop piece hands on its final states"
         if self.is_initializing() and self.language_model.drafts_blocks:
             self.language_model.reach_drafter(tokens, hidden.dtype)
         if self.is_initializing() and self.num_nextn_predict_layers:
@@ -620,6 +621,7 @@ class MultimodalTransformer(DecoderWrapper):
         long request's transient memory, so this scores only `slots`.
         """
         hidden = self.hidden_states(tokens, **kwargs)
+        assert isinstance(hidden, jax.Array), "a call of no loop piece hands on its final states"
         return hidden, self.language_model.logits_from_hidden(hidden[jnp.arange(hidden.shape[0]), slots])
 
     def output_table(self) -> OutputTable | None:

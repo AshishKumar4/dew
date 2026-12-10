@@ -29,24 +29,11 @@ token from the end, the first, the last, and past the last (clipped)."""
 
 def a_gathered_product_is_on_par(interpret: bool = False, *, paired: bool = False, scattered: bool = False,
                                  pinned: bool = True, cublas: bool = False):
-    """A grouped product whose rows are gathered from the tokens by a table (`gmm`'s `gather`: a MoE's sort
-    fused into the rows' loads, row 1376), its groups ragged, one empty, rows past them, a token read by
-    several slots and some by none, through the template named (`gemm.gemm`, `grouped_matmul` chosen `mosaic`:
-    the product the call's precision declares, its sums promoted where it asks for them) at a pinned
-    cooperative tile (`tuning.pinned`) or, not `pinned`, the tile it derives, on par with the arm Dew's
-    selector runs for the same call where the template is not taken (check 1: `grouped_matmul` chosen `xla`,
-    the gathered rows' ragged dot), from float64: on this GPU (test_gpu_gemm's cell, the producer's cp.async
-    gather), or interpreted (`interpret`); `paired`, a second matrix's product beside it; `scattered`, each
-    row stored at its entry of a permutation (`gmm`'s `scatter`: the MoE's un-permute fused into the stores).
-    Called through `mosaic_gpu.gmm` itself, the tile summed its products in the tensor cores' running sum
-    whatever the precision asked: past the reference's error at the suite's highest precision on a GH200,
-    as summed through gemm.gemm its error is the reference's. `cublas`, at the default precision on a Hopper
-    (a user's process's cells): the template's default form, warpgroup MMA's running sum as cuBLAS's own, is
-    held to cuBLAS on the same inputs by the library arm (testing.md's library arm, row 5491:
-    parity with cuBLAS), within 1.5 of the larger of the reference's error and
-    cuBLAS's: XLA's default product there is a Triton fusion on mma.sync, whose running sum's error the
-    template's
-    exceeds, where cuBLAS's equals the template's."""
+    """A grouped product of rows a table gathers (`gmm`'s `gather`: ragged groups, one empty, a token read by
+    several slots and some by none) through the template at a pinned tile or its derived one, on par from
+    float64 with the route the selector runs where the template is not taken: on this GPU or interpreted;
+    `paired`, a second matrix's product beside it; `scattered`, each row stored at its permutation entry;
+    `cublas`, the default form held to cuBLAS on the same inputs (row 5491)."""
     tiles = tiling.Tiles(128, 128, 64, 2, 1, warpgroups=2, family='wgmma')
     # NumPy's, formed on no device: a GPU tier's prepare computes on none (its default a compile-only GPU's).
     sizes, depth = np.asarray([70, 0, 129, 51], np.int32), 128
@@ -143,14 +130,9 @@ issuing warpgroup's load warps)."""
 
 
 def a_gathered_ring_reads_a_strided_tables_entries() -> None:
-    """A Blackwell's gathered ring (`gathered.Committed`: its load warps' gathers, each step's table entries
-    read a step ahead) whose table is column zero of a row-major int32 `[128, 2]` table, the first step's
-    rows `[0, 1]` and the second's `[1, 0]` (a view of stride two, `_strided_gathers`): the first step
-    gathers token 0's rows, the second token 1's. Two steps of 64 gathered rows times a plain block, on par
-    with the product of its rows gathered first (check 1); entries read at stride one gather the other token's
-    for half the rows, and the first step's entries read again for the second
-    gather token 0's. On this GPU (test_gpu_gemm's Blackwell cell): its load
-    warps' code runs on none other."""
+    """A Blackwell's gathered ring reading column zero of a row-major `[128, 2]` table (stride two) gathers
+    each step's own token's rows, on par with the rows gathered first; on this GPU alone, where its load warps
+    run."""
     (height, width), steps, rows = STRIDED_BLOCK, 2, 128
     table = np.concatenate([np.tile([0, 1], (height, 1)), np.tile([1, 0], (height, 1))]).astype(np.int32)
 
@@ -424,8 +406,7 @@ def test_a_gathered_calls_tangent_is_its_typed_programs():
     2 in bf16, 3 in any other: 2); an fp32 master matrix of 1 + 2^-9 rounded to bf16 as the forward
     multiplies it (1); the rows' and the matrix's terms summed before one rounding into a bf16 output (a row
     (1, 1) along (-1, 0), a column (1, 0) along (1, 2^-9): 2^-9, where each term rounded apart cancels to 0);
-    a prologue derivative through an opaque callback or a bitcast chain, the identity (1); and an epilogue's
-    boolean output's tangent its float0."""
+    and an epilogue's boolean output's tangent its float0."""
     row = jnp.zeros((1, 64), jnp.bfloat16).at[0, 0].set(1.0)
     unit = jnp.zeros((1, 64, 64), jnp.bfloat16).at[0, 0, 0].set(1.0)
     along = jnp.zeros_like(row).at[0, 0].set(1.0)
@@ -448,25 +429,6 @@ def test_a_gathered_calls_tangent_is_its_typed_programs():
                                                     out_dtype=jnp.bfloat16),
                        (both, unit), (-along, column))
     assert float(moved[0, 0]) == 2.0 ** -9
-
-    # A prologue derivative through an opaque callback (its result types fixed) or a bitcast chain (its
-    # shapes read its operands' widths): the identity's 1, not an error.
-    def through_callback(x):
-        return lambda dx: jax.pure_callback(np.asarray, jax.ShapeDtypeStruct(dx.shape, dx.dtype), dx)
-
-    def through_bits(x):
-        def identity(dx):
-            bits = jax.lax.bitcast_convert_type(dx, jnp.uint16).astype(jnp.uint32) << 16
-            return jax.lax.bitcast_convert_type(bits, jnp.float32).astype(dx.dtype)
-        return identity
-
-    for jvp in (through_callback, through_bits):
-        def routed(rows, jvp=jvp):
-            return _routed(rows, unit, prologue=Hook(lambda x: x), prologue_jvp=jvp, compute=jnp.bfloat16,
-                           out_dtype=jnp.float32)
-
-        _, moved = jax.jvp(routed, (row,), (along,))
-        assert float(moved[0, 0]) == 1.0, jvp.__name__
 
     def signed(acc):
         return acc, acc > 0

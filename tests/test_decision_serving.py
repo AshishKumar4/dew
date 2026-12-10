@@ -139,9 +139,9 @@ def test_a_saved_run_records_its_widths_and_a_server_of_it_compiles_its_passes_u
     today, before = (Decide.from_run(str(tmp_path / name)) for name in ("today", "earlier"))
     # A pass's question slots are its windows' (`Decide.pass_shapes`): its options pad to the run's.
     assert today.budget.options == options and before.budget.options is None
-    server = ScoringServer.from_task(*today.scoring())
+    server = ScoringServer.from_task(*today.scoring(), ahead=True)
     assert server.programs and server.programs == today.pass_shapes
-    assert not ScoringServer.from_task(*before.scoring()).programs
+    assert not ScoringServer.from_task(*before.scoring(), ahead=True).programs
 
 
 @attending("xla")
@@ -203,7 +203,7 @@ def test_a_server_of_a_known_workload_compiles_the_shapes_its_passes_take_alone(
              for body in bodies]
     options = max(len(question.options) for _, questions in asked for question in questions.values())
     task = replace(decide, budget=replace(decide.budget, options=options))
-    online = ScoringServer.from_task(*task.scoring())
+    online = ScoringServer.from_task(*task.scoring(), ahead=True)
     known = ScoringServer(*task.scoring())
     futures = [[server.submit(body) for body in bodies] for server in (online, known)]
     known.compile_waiting()

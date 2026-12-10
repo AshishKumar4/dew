@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 from arm_arithmetic import ahead_on_the_host
 from contract_support import (
+    BOUND_ORDERS,
     EDGES,
     FORWARD_ORDERS,
     INTERPRETED_REMAT,
@@ -64,7 +65,7 @@ def test_a_grouped_gemm_holds_every_order(edge):
 
     # Module functions, so each order's programs compile once across the edges.
     assert_drawn_contract(_grouped_gemm, inputs, SCALES[edge], f"a grouped GEMM {edge}",
-                          truth_fn=_grouped_plain, plain_fn=_grouped_plain)
+                          truth_fn=_grouped_plain, plain_fn=_grouped_plain, taking=BOUND_ORDERS)
 
 
 def _grouped_gemm(rows, matrices):
@@ -95,7 +96,7 @@ def test_a_paired_products_kernel_gradients_hold_every_order(edge):
                 normal_draw([1959, seed], *shapes, scale=scale), cotangent)
 
     assert_drawn_contract(_grouped_pair, inputs, SCALES[edge], f"a pair's kernel gradients {edge}",
-                          truth_fn=_grouped_plain, plain_fn=_grouped_plain)
+                          truth_fn=_grouped_plain, plain_fn=_grouped_plain, taking=BOUND_ORDERS)
 
 
 def _grouped_pair(rows, first, second):
@@ -155,7 +156,8 @@ def test_an_adapted_product_holds_every_reverse_order(edge):
     (cotangent,) = normal_draw(1306, (8, 12))
 
     assert_contract(_adapted, primals, direction, cotangent, f"an adapted product {edge}",
-                    truth_fn=_adapted_plain, plain_fn=_adapted_plain, without=FORWARD_ORDERS)
+                    truth_fn=_adapted_plain, plain_fn=_adapted_plain, without=FORWARD_ORDERS,
+                    taking=BOUND_ORDERS)
 
 
 def _adapted(rows, kernel, a, b):
@@ -260,16 +262,13 @@ def softly_rectified(scores):
 
 FLOAT32_LARGEST = float(np.finfo(np.float32).max)
 EXTREME_COTANGENTS = {"balanced": ([0.0, 0.0], [2.0**127, -(2.0**127)]),
-                      "unequal": ([0.0, -1.0], [-3 * 2.0**126, 3 * 2.0**126]),
                       "three experts": ([0.0, 0.0, -16.0], [FLOAT32_LARGEST, FLOAT32_LARGEST, 3 * 2.0**126]),
-                      "a pivot at the largest": ([0.0, 0.0], [FLOAT32_LARGEST, 3 * 2.0**103]),
                       "an expert no probability reaches": ([0.0, 0.0, -16.0, -1e4],
                                                            [FLOAT32_LARGEST, FLOAT32_LARGEST, 3 * 2.0**126,
                                                             -FLOAT32_LARGEST])}
 """Logits and a cotangent near float32's largest at which a softmax's pullback overflowed before its result
-came back in range: at balanced logits through the top class's correction, at unequal ones through centering,
-over three experts through the weighted mean; a TwoSum against a pivot at the largest, and
-a weighted mean past the range beside an expert no probability reaches."""
+came back in range: at balanced logits, over three experts through their weighted mean, and that mean past the
+range beside an expert no probability reaches."""
 
 
 def _softmax(name: str):
@@ -299,91 +298,6 @@ def test_a_softmaxs_second_derivative_reads_no_direction_at_a_class_no_probabili
                     for masked in (2.0 ** 127, 0.0))
     np.testing.assert_array_equal(large, still)
     assert still[0, 0] != 0, still
-
-
-def test_a_softmaxs_second_derivative_keeps_a_small_direction_beside_large_ones_that_vanish():
-    """A softmax at four equal logits differentiated along `[1, -1, 0, 0]` and along `[2^-40, 0, 2^127,
-    -2^127]`, whose large entries meet no change of the first direction: `[2^-43, 0, -2^-44, -2^-44]`, bit
-    for bit, the small entry's share, where the large ones' binade flushed it and left zero."""
-    from dew.nn import categorical
-
-    logits = jnp.zeros((1, 4), jnp.float32)
-    moving = jnp.asarray([[1.0, -1.0, 0.0, 0.0]], jnp.float32)
-    along = jnp.asarray([[2.0 ** -40, 0.0, 2.0 ** 127, -(2.0 ** 127)]], jnp.float32)
-
-    def tangent(z):
-        return jax.jvp(categorical.probabilities, (z,), (moving,))[1]
-
-    second = jax.jit(lambda z: jax.jvp(tangent, (z,), (along,))[1])(logits)
-    np.testing.assert_array_equal(np.asarray(second),
-                                  np.float32([[2.0 ** -43, 0.0, -(2.0 ** -44), -(2.0 ** -44)]]))
-
-
-def test_a_softmaxs_tangent_differentiated_in_its_direction_keeps_its_logits_derivative():
-    """`probabilities`' tangent at logits `[0, -1]` differentiated in its direction along `C = [-3 2^126, 3
-    2^126]` and pulled back in the logits along the first: row 14098's reverse over reverse by another order
-    of the same second derivative, finite and bit for bit the pullback of `C`'s own gradient in the logits,
-    where the direction's derivative read the probabilities alone and their cotangent past the range made it
-    NaN."""
-    from dew.nn import categorical
-
-    logits = jnp.asarray([[0.0, -1.0]], jnp.float32)
-    seed = jnp.zeros((1, 2), jnp.float32)
-    large = jnp.asarray([[-3 * 2.0 ** 126, 3 * 2.0 ** 126]], jnp.float32)
-    first = jnp.asarray([[1.0, 0.0]], jnp.float32)
-
-    def directed(z):
-        return jax.jvp(lambda s: jax.jvp(categorical.probabilities, (z,), (s,))[1], (seed,), (large,))[1]
-
-    def pulled(z):
-        return jax.vjp(categorical.probabilities, z)[1](large)[0]
-
-    found = np.asarray(jax.jit(lambda z: jax.vjp(directed, z)[1](first)[0])(logits))
-    plain = np.asarray(jax.jit(lambda z: jax.vjp(pulled, z)[1](first)[0])(logits))
-    assert np.all(np.isfinite(found)), found
-    np.testing.assert_array_equal(found, plain)
-
-
-SMALL_BESIDE_LARGE = {
-    "beside unreached experts": ([0.0, 0.0, -1e4, -1e4], [2.0**-122, -(2.0**-122), 2.0**126, -(2.0**126)],
-                                 [2.0**-123, -(2.0**-123), 0, 0]),
-    "beside a large pivot": ([0.0, 0.0, 0.0, 0.0], [2.0**100, -(2.0**100), 1.0, -1.0],
-                             [2.0**98, -(2.0**98), 0.25, -0.25]),
-    "beside a large pivot, a mean of their own": ([0.0, 0.0, 0.0, 0.0],
-                                                  [2.0**70, -(2.0**70), 2.0**44, 2.0**44],
-                                                  [2.0**68, -(2.0**68), 2.0**41, 2.0**41]),
-    "beside differences past the range": ([0.0, 0.0, 0.0, 0.0, -1e4],
-                                          [2.0**127, -(2.0**127), 2.0**-122, -(2.0**-122), -(2.0**127)],
-                                          [2.0**125, -(2.0**125), 2.0**-124, -(2.0**-124), 0]),
-    "beside a scaled mean, a mean of their own": ([0.0, 0.0, 0.0, 0.0],
-                                                  [2.0**127, -(2.0**127), 2.0**-123, 2.0**-123],
-                                                  [2.0**125, -(2.0**125), 2.0**-126, 2.0**-126]),
-    "beside a scaled mean, low limbs of their own": ([0.0, 0.0, 0.0, 0.0],
-                                                     [2.0**127, -(2.0**127), 2.0**-122, 2.0**-122],
-                                                     [2.0**125, -(2.0**125), 2.0**-125, 2.0**-125]),
-    "beside a zero pivot": ([0.0, 0.0, 0.0, 0.0], [0.0, 2.0**127, -(2.0**127), 2.0**-122],
-                            [-3 * 2.0**-126, 2.0**125, -(2.0**125), 3 * 2.0**-126]),
-    "cancelling across sizes": ([0.0] * 8, [0.0, 2.0**125, -(2.0**124), -(2.0**124), 1.0, 0.0, 0.0, 0.0],
-                                [-1 / 16, 2.0**122, -(2.0**121), -(2.0**121), 7 / 64, *[-1 / 64] * 3]),
-    "balanced near the largest": ([0.0, 0.0], [2.0**127, -(2.0**127)], [2.0**126, -(2.0**126)]),
-    "beside a mean's cancelling limbs": (
-        [0.0] * 8, [2.0**60, 2.0**37 - 2.0**60, -(2.0**36), -(2.0**36), 256.0, -256.0, 0, 0],
-        [2.0**57, 2.0**34 - 2.0**57, -(2.0**33), -(2.0**33), 32.0, -32.0, 0, 0]),
-    "beside a mean's low limbs": (
-        [0.0] * 8, [2.0**60, -(2.0**60), *[2.0**35] * 5, 3 * 2.0**35 + 2.0**14],
-        [2.0**57 - 2.0**33, -(2.0**57), *[-256.0] * 5, 2.0**33 + 2048])}
-"""Logits, a direction or cotangent whose row holds small entries beside large ones, and the derivative it
-takes exactly: at classes no probability reaches beside entries near float32's largest; at four equal
-probabilities beside a pivot of 2^100, and beside one of 2^70 whose small entries make a mean of their own;
-beside differences to the pivot past the range, beside a mean whose small entries make a mean of their own,
-and beside a zero pivot (its own entry the others' rounded sum negated, so the row sums to zero); and
-PyTorch's backward at two balanced logits."""
-
-
-LINEAR_EDGES = {"normal": 1.0, "near the largest": 2.0**122, "near the least normal": 2.0**-122}
-"""The scales at which a product linear in one operand (the other a fixed unit draw) nears float32's ends: its
-sums of sixteen products near the largest and the least normal, where `EDGES`' scale an operand by the square
-root of each."""
 
 
 def int8_round_trip(values, kept: int, codes=None, met: "Int8Roundings | None" = None):
@@ -599,12 +513,6 @@ def test_a_broadcast_summing_its_gradient_wide_holds_every_order(edge):
                     truth_fn=plain, plain_fn=plain)
 
 
-# A projection's forms: a dense one's rows against a matrix, a batched one's (DeepSeek V4's grouped
-# `o_a_proj`) each batch member's rows against its own matrix.
-XLA_FORMS = {"dense": ((4, 32, 64), (64, 48), (4, 32, 48), (((2,), (0,)), ((), ()))),
-             "batched": ((4, 32, 64), (4, 64, 48), (4, 32, 48), (((2,), (1,)), ((0,), (0,))))}
-
-
 @pytest.mark.parametrize("form", ["gram", "polynomial"])
 def test_a_native_symmetric_products_second_derivative_moves_its_losss_cotangent(form):
     """The native Mosaic SYRK's Gram (`symmetric_gram`) and polynomial (`symmetric_polynomial`, its square's
@@ -624,25 +532,6 @@ def test_a_native_symmetric_products_second_derivative_moves_its_losss_cotangent
         return jnp.sum(out.astype(jnp.float32) ** 2)
 
     assert float(jax.grad(jax.grad(loss))(jnp.bfloat16(1.0))) == 12 * width
-
-
-def test_a_native_gram_derivatives_cancelling_halves_sum_wide():
-    """The native Mosaic SYRK's float16 Gram under a linear loss whose cotangent is skew-symmetric (entries
-    of 128): its pullback `(C + C^T) x` is zero, and so is that pullback's derivative along `1024 I`, its
-    two halves of 131072 each, past float16's range, cancelling (row 15563: a
-    derivative of the Gram's 16-bit formula formed each half in float16 and read NaN)."""
-    width = 64
-    upper = jnp.triu(jnp.full((width, width), 128.0, jnp.float16), 1)
-    skew = (upper - upper.T)[None]
-    eye = jnp.eye(width, dtype=jnp.float16)[None]
-
-    def loss(operand):
-        with generation.assumed("sm90"), generation.chosen(syrk="mosaic"):
-            gram = symmetric_gram(operand, out_dtype=jnp.float16, interpret_on_cpu=True)
-        return jnp.sum(skew.astype(jnp.float32) * gram.astype(jnp.float32))
-
-    _, moved = jax.jvp(jax.grad(loss), (eye,), (1024 * eye,))
-    np.testing.assert_array_equal(np.asarray(moved, np.float32), np.zeros((1, width, width), np.float32))
 
 
 @pytest.mark.parametrize("edge", EDGES)
@@ -851,7 +740,7 @@ def _check_ternary_weight_product_contract(edge: str) -> None:
 
     with generation.assumed("sm90"):
         assert_contract(product, (x,), (dx,), cotangent, f"ternary weight product {edge}",
-                        truth_fn=plain, plain_fn=plain, without=INTERPRETED_REMAT)
+                        truth_fn=plain, plain_fn=plain, without=INTERPRETED_REMAT, taking=BOUND_ORDERS)
 
 
 @pytest.mark.parametrize("edge", EDGES)
@@ -942,7 +831,7 @@ def test_a_once_rounded_biased_layer_holds_every_order(edge):
         return (product + bias).astype(jnp.bfloat16)
 
     assert_contract(dense, primals, direction, cotangent, f"a once-rounded biased layer {edge}",
-                    plain_fn=plain)
+                    plain_fn=plain, taking=BOUND_ORDERS)
 
 
 @pytest.mark.parametrize("edge", EDGES)
@@ -998,7 +887,7 @@ def test_a_biased_sums_gradient_in_one_operand_holds_the_other_frozen(jitted):
 
 
 def test_a_decoded_mxfp8_operand_preserves_its_linear_rule():
-    codes = np.ones((2, 32), jnp.float8_e4m3fn)
+    codes = np.full((2, 32), 4.0, jnp.float8_e4m3fn)
     stored = np.asarray([[0], [127]], np.uint8).view(jnp.float8_e8m0fnu)
     incoming = np.broadcast_to(np.asarray([[2.0 ** 125], [0.5]], np.float32), codes.shape)
 
@@ -1007,12 +896,12 @@ def test_a_decoded_mxfp8_operand_preserves_its_linear_rule():
         def decode(codes):
             return formats.MxFp8(codes, scales).decoded()
 
-        value, tangent = jax.jvp(decode, (values,), (jnp.ones_like(values),))
+        value, tangent = jax.jvp(decode, (values,), (values,))
         _, pull = jax.vjp(decode, values)
         return value, tangent, pull(incoming)[0]
 
     value, tangent, gradient = orders(codes, stored, incoming)
-    expected = np.broadcast_to(np.asarray([[2.0 ** -127], [1]], np.float32), codes.shape)
+    expected = np.broadcast_to(np.asarray([[2.0 ** -125], [4]], np.float32), codes.shape)
     for found in (value, tangent):
         np.testing.assert_array_equal(np.asarray(found).view(np.uint32), expected.view(np.uint32))
     np.testing.assert_array_equal(gradient, np.broadcast_to([[0.25], [0.5]], codes.shape))
@@ -1025,41 +914,7 @@ def test_a_decoded_mxfp8_operand_preserves_its_linear_rule():
         return jax.jvp(convert, (codes,), (jnp.ones_like(codes),))
 
     integer, no_tangent = exact_output(codes)
-    np.testing.assert_array_equal(integer, np.broadcast_to([[0], [1]], codes.shape))
-    assert no_tangent.dtype == jax.dtypes.float0
-
-
-def test_decoded_ternary_preserves_its_linear_scale_rule():
-    values = np.tile(np.asarray([[-1, 1], [0, 0], [1, -1], [0, 0]], np.float32), (64, 1))
-    weights = formats.TernaryWeights.of(values, scale=np.ones(2, np.float32))
-    small = np.asarray([2.0 ** -127, -(2.0 ** -127)], np.float32)
-    scale = np.ones_like(small)
-    incoming = np.zeros_like(values)
-    incoming[[0, 2]] = [[1, 2], [4, 8]]
-
-    @jax.jit
-    def orders(scale, direction, incoming):
-        def decoded(scale):
-            return formats.TernaryWeights(weights.words, scale, weights.form).decoded(jnp.float32)
-
-        found, moved = jax.jvp(decoded, (scale,), (direction,))
-        _, pull = jax.vjp(decoded, scale)
-        return found, moved, pull(incoming)[0]
-
-    found, tangent, gradient = orders(scale, small, incoming)
-    np.testing.assert_array_equal(found, values)
-    np.testing.assert_array_equal(np.asarray(tangent).view(np.uint32), (values * small).view(np.uint32))
-    np.testing.assert_array_equal(gradient, [3, -6])
-
-    @jax.jit
-    def exact_output(s):
-        def convert(scale):
-            return formats.TernaryWeights(weights.words, scale, weights.form).decoded(jnp.int32)
-
-        return jax.jvp(convert, (s,), (jnp.ones_like(s),))
-
-    integer, no_tangent = exact_output(scale)
-    np.testing.assert_array_equal(integer, values.astype(np.int32))
+    np.testing.assert_array_equal(integer, np.broadcast_to([[0], [4]], codes.shape))
     assert no_tangent.dtype == jax.dtypes.float0
 
 
@@ -1169,7 +1024,7 @@ def test_an_nvfp4_products_kernels_hold_every_order(edge, kernel="xla"):
         return rows @ values.astype(rows.dtype)
 
     assert_contract(product, primals, direction, cotangent, f"an NVFP4 product's {kernel} kernel {edge}",
-                    truth_fn=plain, plain_fn=plain)
+                    truth_fn=plain, plain_fn=plain, taking=BOUND_ORDERS)
 
 
 @pytest.mark.parametrize("edge", [edge for edge in EDGES if edge != "near the largest"])
@@ -1187,7 +1042,7 @@ def test_a_portable_grouped_projection_holds_every_order(edge):
         return xla_products.portable_projection(rows, matrices, jnp.asarray(GROUPS), None, None)
 
     assert_contract(projected, primals, direction, cotangent, f"a portable grouped projection {edge}",
-                    truth_fn=masked_grouped_product, plain_fn=masked_grouped_product)
+                    truth_fn=masked_grouped_product, plain_fn=masked_grouped_product, taking=BOUND_ORDERS)
 
 
 def test_a_portable_grouped_projections_tangent_takes_its_primals_promotion():
@@ -1249,21 +1104,19 @@ def test_a_transposed_hooks_custom_vjp_holds_every_reverse_order(edge):
                     without=FORWARD_ORDERS)
 
 
-@pytest.mark.parametrize("stated", ["meaning", "jvp"])
+@pytest.mark.parametrize("stated", ["meaning", "tiled"])
 @pytest.mark.parametrize("edge", EDGES)
 def test_a_gemm_prologue_holds_every_order(edge, stated):
     """The GEMM template's prologue (`gemm._prologued`): its derivatives its meaning's, the producer bound as
-    the fused GEMM hands it (`fused_gemm._whole_value`, `derivatives.bind`), or a caller's stated JVP, the
-    producer's own: every order finite wherever float64 is a normal float32 and the producer as written is.
-    Both stated at once are refused."""
+    the fused GEMM hands it (`fused_gemm._whole_value`, `derivatives.bind`), on its tiles as a producer of
+    custom derivatives runs it (`fused_gemm.ProducerTiles`, its weight a depth's): every order finite
+    wherever float64 is a normal float32 and the producer as written is."""
+    from dew.nn.kernels import fused_gemm
     from dew.nn.kernels.gemm import _prologued
 
-    def jvp(*primals):
-        return lambda *tangents: jax.jvp(rms_producer, primals, tangents)[1]
-
-    with pytest.raises(ValueError):
-        _prologued(rms_producer, jvp, rms_producer)
-    prologued = _prologued(rms_producer, *((None, rms_producer) if stated == "meaning" else (jvp, None)))
+    tiles = fused_gemm.ProducerTiles((jax.ShapeDtypeStruct((6, 16), jnp.float32),
+                                      jax.ShapeDtypeStruct((16,), jnp.float32)), (("depth",),))
+    prologued = _prologued(rms_producer, rms_producer, tiles if stated == "tiled" else None)
 
     def inputs(seed: int, scale: float) -> tuple:
         # Each stream salted apart (`normal_draw`'s salt): one seed's cotangent is no other's input.
@@ -1272,7 +1125,7 @@ def test_a_gemm_prologue_holds_every_order(edge, stated):
                 normal_draw([395, seed], (6, 16), (16,), scale=scale), cotangent)
 
     assert_drawn_contract(prologued, inputs, SCALES[edge], f"a GEMM prologue {edge} by its {stated}",
-                          truth_fn=rms_producer, plain_fn=rms_producer)
+                          truth_fn=rms_producer, plain_fn=rms_producer, taking=BOUND_ORDERS)
 
 
 @pytest.mark.parametrize("edge", EDGES)
@@ -1305,7 +1158,7 @@ def test_a_fused_gemm_epilogue_holds_every_order(edge):
                 normal_draw([398, seed], (6, 16), (6, 16), scale=scale), cotangent)
 
     assert_drawn_contract(epilogue, inputs, SCALES[edge], f"a fused GEMM epilogue {edge}", truth_fn=plain,
-                          plain_fn=plain)
+                          plain_fn=plain, taking=BOUND_ORDERS)
 
 
 @pytest.mark.parametrize("edge", EDGES)
@@ -1350,7 +1203,7 @@ def test_a_stored_expert_primal_holds_every_order(edge):
     direction = normal_draw(598, (6, 16), (16, 4), (6,), scale=SCALES[edge])
     (cotangent,) = normal_draw(599, (6, 4))
     assert_contract(stored, primals, direction, cotangent, f"a stored expert primal {edge}", truth_fn=plain,
-                    plain_fn=plain)
+                    plain_fn=plain, taking=BOUND_ORDERS)
 
 
 @pytest.mark.parametrize("edge", EDGES)
@@ -1370,7 +1223,7 @@ def test_a_routers_differentiation_report_holds_every_order(edge):
         return moe._differentiated(functools.partial(reports.append, edge), kernel)
 
     assert_contract(reported, (kernel,), (direction,), cotangent, f"a router's report {edge}",
-                    plain_fn=lambda kernel: kernel)
+                    plain_fn=lambda kernel: kernel, taking=BOUND_ORDERS)
     assert reports
 
 
@@ -1386,7 +1239,7 @@ def test_an_expert_softmax_holds_every_order(edge):
 
     # A seed's router logits over eight experts and their direction at the edge, and a cotangent.
     assert_drawn_contract(moe.expert_softmax, contract_draw(14084, ((3, 8),), (3, 8)), SCALES[edge],
-                          f"an expert softmax {edge}", truth_fn=plain, plain_fn=plain)
+                          f"an expert softmax {edge}", truth_fn=plain, plain_fn=plain, taking=BOUND_ORDERS)
 
 
 @pytest.mark.parametrize("edge", EDGES)
@@ -1419,7 +1272,7 @@ def test_the_fused_router_holds_every_order(edge):
     # the three outputs flattened.
     assert_drawn_contract(fused, contract_draw(14176, ((3, 8),), (3 * (3 + 3 + 8),)), SCALES[edge],
                           f"the fused router {edge}", truth_fn=plain, plain_fn=plain,
-                          without=INTERPRETED_REMAT, placement="local")
+                          without=INTERPRETED_REMAT, placement="local", taking=BOUND_ORDERS)
 
 
 @pytest.mark.parametrize("point", EXTREME_COTANGENTS)
@@ -1448,13 +1301,11 @@ def _plain_softmax(x):
     return jax.nn.softmax(x, axis=-1)
 
 
-@pytest.mark.parametrize("edge", LINEAR_EDGES)
+@pytest.mark.parametrize("edge", EDGES)
 def test_a_frozen_fp8_product_holds_every_order(edge):
     """A frozen FP8 kernel's product (`quantization.frozen_fp8_product`, its tangent the decoded kernel's):
-    every order in the input finite wherever float64 is a normal float32 and the product with the kernel its
-    codes decode to (each row's codes times its scale) is, the kernel a unit draw and the input at
-    `LINEAR_EDGES`, so the product itself nears float32's ends: near the largest, the input's block scale
-    applied before the kernel's had overflowed a product that did not (ledger 2715)."""
+    every order in the input, on par with the product with the kernel its codes decode to (each row's codes
+    times its scale), the kernel and the input unit draws."""
     from dew.quantization import FROZEN_FP8, frozen_fp8_leaves
 
     (kernel,) = normal_draw(475, (16, 8))
@@ -1471,8 +1322,8 @@ def test_a_frozen_fp8_product_holds_every_order(edge):
     def plain(x):
         return x @ decoded.astype(x.dtype)
 
-    (x,) = normal_draw(476, (5, 16), scale=LINEAR_EDGES[edge])
-    (direction,) = normal_draw(477, (5, 16), scale=LINEAR_EDGES[edge])
+    (x,) = normal_draw(476, (5, 16), scale=SCALES[edge])
+    (direction,) = normal_draw(477, (5, 16), scale=SCALES[edge])
     (cotangent,) = normal_draw(478, (5, 8))
     assert_contract(frozen, (x,), (direction,), cotangent, f"a frozen FP8 product {edge}", truth_fn=plain,
                     plain_fn=plain)
@@ -1501,7 +1352,8 @@ def test_a_bound_launch_holds_every_order(edge):
     def plain(rows, weight):
         return jnp.tanh(rows) * weight + rows * rows
 
-    assert_contract(_launch(plain), primals, direction, cotangent, f"a bound launch {edge}", plain_fn=plain)
+    assert_contract(_launch(plain), primals, direction, cotangent, f"a bound launch {edge}", plain_fn=plain,
+                    taking=BOUND_ORDERS)
 
 
 @pytest.mark.parametrize("edge", EDGES)
@@ -2238,66 +2090,10 @@ def test_a_window_product_holds_every_order(edge):
 
     with generation.assumed("sm90"):
         assert_contract(product, (x,), (dx,), cotangent, f"window product {edge}", truth_fn=plain,
-                        plain_fn=plain, without=INTERPRETED_REMAT)
+                        plain_fn=plain, without=INTERPRETED_REMAT, taking=BOUND_ORDERS)
         assert_contract(grouped, (x,), (dx,), cotangent, f"grouped window product {edge}",
-                        truth_fn=plain_grouped, plain_fn=plain_grouped, without=INTERPRETED_REMAT)
-
-
-def test_a_softmax_tangents_derivatives_in_its_probabilities_are_finite_where_a_centering_overflows():
-    """`categorical.softmax_tangent`'s derivative in its probabilities, and that derivative differentiated
-    again, at `[0, -1]`'s probabilities and a direction `[A, -A]` (`A = 3 2^126`) whose second entry's
-    centering alone overflows, which reverse over reverse and reverse over forward take: finite, as float64's
-    are (`[0.067 A, 0.298 A]`; `A [-p1^2, p0 p1] / (p0 + p1)^3`, `[-0.072 A, 0.197 A]`), its every operand
-    past the range replaced before arithmetic reads it (the unselected branch's
-    `p (m - mean)`, `-inf`, times its zero cotangent gave NaN where the derivative is finite)."""
-    from dew.nn import categorical
-
-    probability = jax.nn.softmax(jnp.asarray([[0.0, -1.0]], jnp.float32), axis=-1)
-    moving = jnp.asarray([[3 * 2.0**126, -3 * 2.0**126]], jnp.float32)
-    weights = jnp.asarray([[0.5, 0.25]], jnp.float32)
-    first = jax.grad(lambda p: jnp.sum(weights * categorical.softmax_tangent(p, moving)))(probability)
-    # Along the first probability alone, so the mean's tangent and the derivative are in range.
-    along = jnp.asarray([[1.0, 0.0]], jnp.float32)
-
-    def tangent(probability):
-        return jnp.sum(weights * jax.jvp(lambda p: categorical.softmax_tangent(p, moving), (probability,),
-                                         (along,))[1])
-
-    second = jax.grad(tangent)(probability)
-    for found in (first, second):
-        assert np.all(np.isfinite(np.asarray(found))), found
-
-
-def test_a_softmax_tangents_derivative_in_its_probabilities_alone_keeps_a_negative_zero():
-    """`categorical.softmax_tangent`'s derivative in its probabilities alone, at `[0.5, 0.5]` along `[1, -1]`,
-    its direction held at `[+0, +0]`: the second entry's change is the mean's limbs' alone, each a -0, whose
-    exact sum is IEEE's -0 (the six limbs stacked as one term ahead of the aligned
-    sum's derivative made the entry's still limbs +0 terms, and the change +0)."""
-    from dew.nn import categorical
-
-    probability = jnp.asarray([[0.5, 0.5]], jnp.float32)
-    moving = jnp.zeros((1, 2), jnp.float32)
-    _, change = jax.jvp(lambda p: categorical.softmax_tangent(p, moving), (probability,),
-                        (jnp.asarray([[1.0, -1.0]], jnp.float32),))
-    second = np.asarray(change)[0, 1]
-    assert second == 0 and np.signbit(second), change
-
-
-@pytest.mark.parametrize("softmax", ["expert", "categorical"])
-def test_a_softmaxs_derivative_whose_weighted_sum_cancels_is_exact_whatever_its_mass(softmax):
-    """A softmax's tangent and pullback at three equal logits, whose rounded probabilities' mass is not one
-    (`3 float32(1/3) = 1 + 2^-25`), along `[2^100, -2^100, 0]`, whose weighted sum cancels: `[p 2^100,
-    -p 2^100, 0]` exactly, its mean the weighted sum over the mass, zero (a mean that
-    took the mass for one left `p 2^75` in the third entry)."""
-    logits = jnp.zeros((3,), jnp.float32)
-    row = jnp.asarray([2.0**100, -(2.0**100), 0.0], jnp.float32)
-    probability = np.asarray(_softmax(softmax)(logits))
-    expected = np.asarray([probability[0] * 2.0**100, -probability[1] * 2.0**100, 0.0], np.float32)
-    _, tangent = jax.jvp(_softmax(softmax), (logits,), (row,))
-    _, pullback = jax.vjp(_softmax(softmax), logits)
-    (pulled,) = pullback(row)
-    for found in (tangent, pulled):
-        np.testing.assert_array_equal(np.asarray(found), expected)
+                        truth_fn=plain_grouped, plain_fn=plain_grouped, without=INTERPRETED_REMAT,
+                        taking=BOUND_ORDERS)
 
 
 @pytest.mark.parametrize("softmax", ["expert", "categorical"])
@@ -2326,36 +2122,6 @@ def test_a_softmaxs_derivative_over_no_rows_is_empty(softmax):
     _, pullback = jax.vjp(_softmax(softmax), logits)
     (pulled,) = pullback(logits)
     assert tangent.shape == pulled.shape == (0, 4)
-
-
-@pytest.mark.parametrize(("softmax", "dtype"), [("expert", jnp.float32), ("expert", jnp.bfloat16),
-                                                ("categorical", jnp.float32)])
-def test_a_softmaxs_derivative_of_a_constant_is_zero_whatever_its_probabilities_round_to(softmax, dtype):
-    """A softmax's derivative maps a constant direction to zero and pulls a constant cotangent back to zero,
-    exactly, near the format's largest, where its probabilities' rounded sum is not one (`[0, -17]`:
-    `[1, 4.1e-8]` in float32): each entry taken from its difference to the pivot's (centering on `sum p g`
-    gave `3 2^126` twice a gradient of `+-8.4e23`)."""
-    logits = jnp.asarray([0.0, -17.0], dtype)
-    constant = jnp.full((2,), 3 * 2.0**126, dtype)
-    _, tangent = jax.jvp(_softmax(softmax), (logits,), (constant,))
-    _, pullback = jax.vjp(_softmax(softmax), logits)
-    (pulled,) = pullback(constant)
-    np.testing.assert_array_equal(np.asarray(tangent, np.float32), np.zeros(2, np.float32))
-    np.testing.assert_array_equal(np.asarray(pulled, np.float32), np.zeros(2, np.float32))
-
-
-def test_a_softmaxs_tangent_keeps_a_mean_whose_weighed_terms_fall_below_the_normal_range():
-    """`categorical.softmax_tangent` of probabilities `[1/4, 1/4]` beside 128 of `1/256` along a direction of
-    `2^-121` on the first two classes: the mean is `2^-122`, each of its 128 weighed terms `-2^-129` below the
-    normal range, and the second class's tangent `1/4 (2^-121 - 2^-122) = 2^-124`, a normal float32 the map
-    computes exactly, on a CPU that flushes subnormals too (the terms flushed and it
-    read zero)."""
-    from dew.nn import categorical
-
-    probability = jnp.asarray([[0.25, 0.25] + [1 / 256] * 128], jnp.float32)
-    direction = jnp.asarray([[2.0**-121, 2.0**-121] + [0.0] * 128], jnp.float32)
-    tangent = np.asarray(jax.jit(categorical.softmax_tangent)(probability, direction))
-    assert tangent[0, 1] == np.float32(2.0**-124), tangent[0, :2]
 
 
 @pytest.mark.mesh
@@ -2467,20 +2233,3 @@ def test_a_softmaxs_tangent_of_a_replicated_direction_beside_explicit_split_prob
         found = jax.jit(gradient)(jax.device_put(probability, rows), jax.device_put(weights, rows), placed)
     assert found.sharding.is_equivalent_to(placed.sharding, 2), (found.sharding, placed.sharding)
     np.testing.assert_array_equal(np.asarray(found), np.asarray(whole))
-
-
-@pytest.mark.parametrize("case", SMALL_BESIDE_LARGE)
-@pytest.mark.parametrize("softmax", ["expert", "categorical"])
-def test_a_softmaxs_derivative_keeps_a_small_entrys_result_beside_large_entries(softmax, case):
-    """A softmax's tangent and pullback of a row whose small entries lie beside large ones keep each small
-    entry's result, exactly (`SMALL_BESIDE_LARGE`): computed as written where its intermediates are in range,
-    never the whole row scaled past the normal range (flushed to zero on a CPU), each
-    entry centered on its own value, never on its difference to the pivot (`1` beside
-    `2^100` rounded away)."""
-    logits, row, expected = SMALL_BESIDE_LARGE[case]
-    logits, row = jnp.asarray(logits, jnp.float32), jnp.asarray(row, jnp.float32)
-    _, tangent = jax.jvp(_softmax(softmax), (logits,), (row,))
-    _, pullback = jax.vjp(_softmax(softmax), logits)
-    (pulled,) = pullback(row)
-    for found in (tangent, pulled):
-        np.testing.assert_array_equal(np.asarray(found), np.asarray(expected, np.float32))

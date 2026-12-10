@@ -146,9 +146,9 @@ def test_a_parts_prepare_draws_an_nvfp4_tiles_values_on_the_host(tmp_path, monke
     assert all(store.holds(armed(f"an NVFP4 tile's values, {step}")) for step in ("quantized", "decoded"))
 
 
-def test_a_parts_prepare_prepares_the_apg_edges_arms(tmp_path, monkeypatch):
+def test_a_parts_prepare_prepares_the_apg_arms(tmp_path, monkeypatch):
     """In a GPU tier part's prepare (its node an H100), the numerics flow's APG cell
-    (`test_guidance.apg_holds_its_projection_at_its_ranges_edges`) prepares each edge's arm in the store: its
+    (`test_guidance.apg_holds_its_projection`) prepares each case's arm in the store: its
     arm closed over the guidance's process, an object no statement holds, and the GH200 prepare named the cell
     unprepared, "its arm has no statement of what it computes"."""
     import model_flows
@@ -162,9 +162,8 @@ def test_a_parts_prepare_prepares_the_apg_edges_arms(tmp_path, monkeypatch):
     monkeypatch.setenv(model_flows.TOPOLOGY, str(node_topology(tmp_path / "topology.bin", gpu="sm90")))
     monkeypatch.setenv(tier_wire.PREPARE, "1")
     with prepared(tmp_path / "store", stamp="a", target=node_target()):
-        run_cells([Cell("APG at its range's edges",
-                        test_guidance.apg_holds_its_projection_at_its_ranges_edges)])
+        run_cells([Cell("APG's projection", test_guidance.apg_holds_its_projection)])
     store = CompiledTruths(tmp_path / "store", prepare=False, stamp="a")
-    assert all(store.holds(armed(f"APG at {name}")) for name in test_guidance.APG_EDGES)
+    assert all(store.holds(armed(f"APG at {name}")) for name in test_guidance.APG_CASES)
 
 

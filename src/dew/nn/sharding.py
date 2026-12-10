@@ -770,9 +770,11 @@ def gathered_over(x: jax.Array, spec: jax.sharding.PartitionSpec, axes: str | Co
     (`explicit_over`), and a matrix reduced over them (`PartitionSpec`'s `reduced`): every device holds the
     one copy, and a gradient reaching it through a product stays unreduced, each use's partial sum added
     as it lies, reduced over `axes` once where its transpose places it back as `spec` places it over the
-    mesh's Explicit axes (a reduce-scatter or all-reduce). A vector (a norm's scale, a bias), and a matrix
-    not `reduced` (one a product with no operand the axes split reads, which JAX types no reduced operand
-    of), is held replicated over `axes`, so each of its uses reduces its gradient as an Auto axis would.
+    mesh's Explicit axes: the shard each device holds all-gathered whole in a map over the axes, whose
+    transpose reduce-scatters the partial sums back to it, never an all-reduce of the whole matrix. A
+    vector (a norm's scale, a bias), and a matrix not `reduced` (one a product with no operand the axes
+    split reads, which JAX types no reduced operand of), is held replicated over `axes`, so each of its uses
+    reduces its gradient as an Auto axis would.
     `x` is first placed over the Explicit axes as `spec` places it there (from a type placing it on the
     mesh the step traces): what `dew.nn.backbones.looping`'s gathered block reads."""
     mesh = jax.sharding.get_abstract_mesh()
@@ -782,8 +784,24 @@ def gathered_over(x: jax.Array, spec: jax.sharding.PartitionSpec, axes: str | Co
     kept = kept_axes(spec, (explicit - dropped).__contains__)
     if x.ndim < 2 or not reduced:
         return jax.sharding.reshard(placed, kept)
-    return jax.sharding.reshard(placed, jax.sharding.PartitionSpec(*kept, reduced=frozenset(
-        stacked_axes(mesh, dropped & explicit))))
+    stacked = stacked_axes(mesh, dropped & explicit)
+    whole = jax.sharding.PartitionSpec(*kept, reduced=frozenset(stacked))
+    split = {dim: tuple(mesh_axes(entry)) for dim, entry in enumerate(jax.typeof(placed).sharding.spec)
+             if set(mesh_axes(entry)) & set(stacked)}
+    if not stacked or any(not set(names) <= set(stacked) for names in split.values()):
+        # A dimension the gathered axes split beside another axis: the partitioner's reduction of it.
+        return jax.sharding.reshard(placed, whole)
+    # Each device's shard gathered over the axes, whose transpose is each device's partial sum
+    # reduce-scattered back to its shard (`psum_scatter`), the sum over an axis no dimension splits taken
+    # beside it: one reduce-scatter a matrix after the passes, never an all-reduce of the whole.
+    def gather(shard):
+        for dim, names in split.items():
+            shard = jax.lax.all_gather(shard, names, axis=dim, tiled=True)
+        return shard
+    own = jax.sharding.PartitionSpec(*(split.get(dim) for dim in range(x.ndim)))
+    out = jax.sharding.PartitionSpec(*(None,) * x.ndim, reduced=frozenset(stacked))
+    return jax.shard_map(gather, in_specs=own, out_specs=out, axis_names=set(stacked),
+                         check_vma=False)(placed)
 
 
 def stacked_axes(mesh: jax.sharding.AbstractMesh | jax.sharding.Mesh, axes: Collection[str]
@@ -794,6 +812,15 @@ def stacked_axes(mesh: jax.sharding.AbstractMesh | jax.sharding.Mesh, axes: Coll
     return tuple(name for name in mesh.axis_names if name in axes and mesh.shape[name] > 1)
 
 
+def splits_beside(mesh: jax.sharding.AbstractMesh | jax.sharding.Mesh, axes: Collection[str]
+                  ) -> tuple[str, ...]:
+    """The axes of `mesh` of more than one device beside those a copy handed whole on each device of `axes`
+    is stacked over (`stacked_axes`): where any is, it may split the matrix, and no copy is handed
+    (`handed_over`)."""
+    stacked = stacked_axes(mesh, axes)
+    return tuple(name for name in mesh.axis_names if name not in stacked and mesh.shape[name] > 1)
+
+
 def handed_over(copy: jax.Array, axes: Collection[str]) -> jax.Array:
     """A matrix's copy a caller hands whole on each device of `axes` (Explicit axes of the mesh in context),
     stacked `[n, *leaf]` with its axis 0 over them (`stacked_axes`, `n` their devices), read as
@@ -802,11 +829,11 @@ def handed_over(copy: jax.Array, axes: Collection[str]) -> jax.Array:
     several steps and reduces once (a reduce-scatter of axis 0's sum to where the parameter lies). It is
     read where `looping.handed_copy` places it, whose placement makes it so; its trace holds its shape
     alone, so a copy of another count than the axes' devices is refused, as is a mesh another axis of which
-    may split the matrix (a tensor or an expert axis), the copy being whole."""
+    may split the matrix (a tensor or an expert axis, `splits_beside`), the copy being whole."""
     mesh = jax.sharding.get_abstract_mesh()
     stacked = stacked_axes(mesh, axes)
     count = math.prod(mesh.shape[name] for name in stacked)
-    if split := [name for name in mesh.axis_names if name not in stacked and mesh.shape[name] > 1]:
+    if split := splits_beside(mesh, axes):
         raise ValueError(f"a copy handed whole on each device is read where no other axis splits the "
                          f"matrix, and this mesh splits {split}")
     if copy.ndim < 3 or copy.shape[0] != count:

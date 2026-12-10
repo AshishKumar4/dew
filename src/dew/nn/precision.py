@@ -1599,13 +1599,11 @@ def vanishing(dtype, base2: bool = False) -> float:
 
 
 def twice_scaled(product: jax.Array, first: jax.Array, second: jax.Array) -> jax.Array:
-    """`product` times two scales, each entry in the order whose intermediate is a normal float32: an
-    input's block scale near float32's largest (2**113 for inputs near 2**122) overflows the codes' product
-    the kernel's scale (2**-9) brings back in range, and one near the least normal underflows it the other
-    way (ledger 2715), as two tensor scales near 2**-76 do multiplied first (an NVFP4 product of operands
-    near 2**-65), so no one order holds both ends; the result overflows only where the product does. Its
-    tests are comparisons alone (finite: a magnitude below infinity), so a kernel's epilogue runs it as XLA
-    does: Mosaic GPU lowers no `is_finite` (`gemm.nvfp4_block_finished`, row 12721)."""
+    """`product` times two scales, each entry in the order whose intermediate is finite: an input's block
+    scale near float32's largest (2**113 for inputs near 2**122) overflows the codes' product the kernel's
+    scale (2**-9) brings back in range, so the result overflows only where the product does. Its test is a
+    comparison alone (finite: a magnitude below infinity), so a kernel's epilogue runs it as XLA does: Mosaic
+    GPU lowers no `is_finite` (`gemm.nvfp4_block_finished`, row 12721)."""
     left, right = twice_scaled_operands(product, first, second)
     return left * right
 
@@ -1613,18 +1611,16 @@ def twice_scaled(product: jax.Array, first: jax.Array, second: jax.Array) -> jax
 def twice_scaled_operands(product: jax.Array, first: jax.Array,
                           second: jax.Array) -> tuple[jax.Array, jax.Array]:
     """`twice_scaled`'s last multiply's two operands, in its order: the product times the scale whose
-    intermediate is normal, and the other scale; a caller rounding that multiply itself takes them."""
-    tiny = jnp.finfo(product.dtype).tiny
+    intermediate is finite, and the other scale; a caller rounding that multiply itself takes them."""
     once = product * first
-    magnitude = jnp.abs(once)
     # Not `jnp.isfinite`: Mosaic GPU lowers no is_finite, and the fused NVFP4 epilogue runs this in a kernel.
-    kept = (magnitude < np.inf) & ((magnitude >= tiny) | (product == 0))
+    kept = jnp.abs(once) < np.inf
     return jnp.where(kept, once, product * second), jnp.where(kept, second, first)  # no cotangent unchosen
 
 
 def scaled_partial(partial: jax.Array, row: jax.Array, column: jax.Array) -> jax.Array:
-    """A block-scaled step's `partial` times its `row` and `column` scales, each entry in `twice_scaled`'s
-    order (the row scale first where that intermediate is normal or the partial zero, else the column's),
+    """A block-scaled step's `partial` times its `row` and `column` scales, each entry in its own order
+    (the row scale first where that intermediate is normal or the partial zero, else the column's),
     or the scales' own product first where neither intermediate is normal and it is: a subnormal row scale
     beside a column scale near the largest (2**-128 and 2**127 of a 2.25 partial: 1.125, row 13274), which
     a recipe's block scales may be, as no NVFP4 tensor scale is. The one rule a blockwise product's every

@@ -14,8 +14,7 @@ from dew.decision.inputs import DecisionInputs
 from dew.decision.layout import HOWS, ContextReader
 from dew.inputs.condition import BackboneCall, BackboneEncoder, ConditionEncoder
 from dew.inputs.spec import Condition, encode_conditions, token_widths
-from dew.nn.backbones.loop_stopping import PassExit, RowStop
-from dew.nn.backbones.looping import never_exiting
+from dew.nn.backbones.looping import LoopPiece, PassCarry, never_exiting
 from dew.nn.cross_attention import ContextEncoder, encode_context
 from dew.nn.dense import NVFP4_AMAX
 from dew.nn.inputs import CONTEXT, CONTEXT_LENGTHS, CONTEXT_SEGMENTS, ModelInputs
@@ -73,6 +72,16 @@ class PassLogits(NamedTuple):
     gates: tuple[jax.Array, ...]
     ran: tuple[jax.Array | bool, ...]
     sown: Variables
+
+
+class ScoringCarry(NamedTuple):
+    """A scoring call's walk between two of its backbone's passes (`DecisionModel.scoring_opened`): its loop's
+    (`looping.PassCarry`), the conditioning the backbone's cross-attention reads of the rows' context and
+    the context's states the head pools the questions' spans from (None of either where none)."""
+
+    loop: PassCarry
+    conditioning: Mapping[str, jax.Array] | None
+    spanned: jax.Array | None
 
 
 @dataclass(frozen=True)
@@ -201,25 +210,28 @@ class DecisionModel(HeadedModel):
         the backbone's own final states over it (`encode_context`). The backbone reads the run's
         `progress` where it reads it (`dew.nn.progress`), the run's end by default.
         """
-        return self._read(variables, inputs, media=media, train=train, rngs=rngs, progress=progress)[0]
+        states, _, _ = self._read(variables, inputs, media=media, train=train, rngs=rngs, progress=progress)
+        return _array(states)
 
     def _read(self, variables: Variables, inputs: DecisionInputs, *, media: ModelInputs | None,
               train: bool, rngs: dict[str, jax.Array] | None, progress: Progress,
               opened: Sequence[str] = (), loop_passes: jax.Array | None = None,
-              stop: Callable[[jax.Array | None], RowStop] | None = None
-              ) -> tuple[jax.Array, jax.Array | None, Variables]:
+              piece: LoopPiece | None = None,
+              conditioned: tuple[Mapping[str, jax.Array] | None, jax.Array | None] | None = None
+              ) -> tuple[jax.Array | PassCarry, jax.Array | None, Variables]:
         """The row's final states (`states`), the context's where the questions' spans are in it, and
         what the row's pass sowed into the `opened` collections; a looped backbone runs `loop_passes` of its
-        loop's passes where the call gives a count (`dew.batch.LOOP_PASSES`), every pass where None, and stops
-        them by the stop `stop` binds to the context's states the head reads (those it returns, None where the
-        spans are not in the context) once the context's pass ran (`row_stop`; scoring alone, which the
-        backbone's loop holds it to: no training step, `looping.run_loop`). The context's own pass, where the
-        backbone encodes it, runs every pass."""
+        loop's passes where the call gives a count (`dew.batch.LOOP_PASSES`), every pass where None, or its
+        loop's `piece` (`looping.LoopPiece`), whose states are its `PassCarry` but a closing piece's. The
+        context's conditioning and the states the head pools its spans from are `conditioned`'s where given
+        (a scoring piece's, read once by the first, `scoring_opened`), else read here; the context's own
+        pass, where the backbone encodes it, runs every pass."""
         backbone = thaw(part(variables, "backbone"))
         # The run's progress, the declared input of a backbone that reads it (`dew.nn.progress`), and the
-        # call's pass count, where it gives one; its stop once the context is read, below.
+        # call's pass count or loop piece, where it gives one.
         stepped: dict[str, object] = {**progressed(self.backbone, progress),
-                                      **({} if loop_passes is None else {"loop_passes": loop_passes})}
+                                      **({} if loop_passes is None else {"loop_passes": loop_passes}),
+                                      **({} if piece is None else {"loop_piece": piece})}
 
         def applied(*args, **kwargs) -> tuple[jax.Array, Variables]:
             # Applied over its own subtree, the backbone's parameters stored under `backbone` (`stored_at`).
@@ -228,23 +240,8 @@ class DecisionModel(HeadedModel):
             return out if opened else (out, {})
         # The backbone's final states: its `hidden_states`, or a native encoder's own forward.
         states_method = self.states_method
-        spanned = conditioning = None
-        if inputs.context is not None:
-            if self.context_length is None:
-                raise TypeError(f"rows carry a context, which a {type(self.backbone).__name__} without "
-                                "cross-attention layers does not read")
-            assert inputs.context_lengths is not None, "a row's context comes with its length"
-            # The row's context condition (`context_condition`), the backbone handed to it where it is its
-            # encoder; a window's rows each read their own context (`DecisionInputs.context_segments`).
-            live = BackboneCall(self.backbone, part(variables, "backbone"), train, rngs, progress,
-                                loop_passes)
-            condition = self.context_condition(inputs.spans_in_context)
-            conditioning = self._conditioned(condition, variables, inputs, live)
-            spanned = conditioning[CONTEXT] if inputs.spans_in_context else None
-        if stop is not None:
-            # The call's stop, its head reading each exit with the context's states the last pass's reads
-            # (row 15822: a stop bound before the context's pass found no spans in it).
-            stepped["loop_stop"] = stop(spanned)
+        conditioning, spanned = (self._context_read(variables, inputs, train, rngs, progress, loop_passes)
+                                 if conditioned is None else conditioned)
         if media is not None:
             if inputs.slots is not None or inputs.streams is not None:
                 raise ValueError("a row of option positions, or of streams, holds no images")
@@ -259,14 +256,66 @@ class DecisionModel(HeadedModel):
                 return getattr(module, states_method)(rows.tokens, train=train, **self._layout(inputs),
                                                       **kwargs, **stepped)
             states, sown = applied(inputs, media, rngs=rngs, method=read_media)
-            return _array(states), spanned, sown
+            return states, spanned, sown
         layout = self._layout(inputs)
 
         def read(module, tokens):
             return getattr(module, states_method)(tokens, train=train, conditioning=conditioning, **layout,
                                                   **stepped)
         states, sown = applied(inputs.tokens, rngs=rngs, method=read)
-        return _array(states), spanned, sown
+        return states, spanned, sown
+
+    def _context_read(self, variables: Variables, inputs: DecisionInputs, train: bool,
+                      rngs: dict[str, jax.Array] | None, progress: Progress, loop_passes: jax.Array | None
+                      ) -> tuple[Mapping[str, jax.Array] | None, jax.Array | None]:
+        """The conditioning the backbone's cross-attention reads of the rows' context, and the context's
+        states the head pools the questions' spans from where they lie in it; None of either for rows of no
+        context."""
+        if inputs.context is None:
+            return None, None
+        if self.context_length is None:
+            raise TypeError(f"rows carry a context, which a {type(self.backbone).__name__} without "
+                            "cross-attention layers does not read")
+        assert inputs.context_lengths is not None, "a row's context comes with its length"
+        # The row's context condition (`context_condition`), the backbone handed to it where it is its
+        # encoder; a window's rows each read their own context (`DecisionInputs.context_segments`).
+        live = BackboneCall(self.backbone, part(variables, "backbone"), train, rngs, progress, loop_passes)
+        conditioning = self._conditioned(self.context_condition(inputs.spans_in_context), variables, inputs,
+                                         live)
+        return conditioning, conditioning[CONTEXT] if inputs.spans_in_context else None
+
+    def scoring_opened(self, variables: Variables, inputs: DecisionInputs, *,
+                       media: ModelInputs | None = None) -> ScoringCarry:
+        """The first piece of a scoring call over a looped backbone, a program of its own: the rows' context
+        read, then the layers before the loop's block and its first pass (`looping.LoopPiece`). The walk
+        so far (`ScoringCarry`), which `scoring_later` runs on and `scoring_answered` reads, so a call of
+        any count of passes, or one stopping some rows after a pass (a confidence exit), runs these three
+        programs alone."""
+        conditioned = self._context_read(variables, inputs, train=False, rngs=None, progress=END,
+                                         loop_passes=None)
+        carry, _, _ = self._read(variables, inputs, media=media, train=False, rngs=None, progress=END,
+                                 piece=LoopPiece("opened"), conditioned=conditioned)
+        assert isinstance(carry, PassCarry), "an opening piece's walk"
+        return ScoringCarry(carry, *conditioned)
+
+    def scoring_later(self, variables: Variables, held: ScoringCarry, inputs: DecisionInputs,
+                      step: jax.Array, *, media: ModelInputs | None = None) -> ScoringCarry:
+        """Later pass `step` (an int32, 1 the second) of a scoring call's walk `held` (`scoring_opened`)."""
+        carry, _, _ = self._read(variables, inputs, media=media, train=False, rngs=None, progress=END,
+                                 piece=LoopPiece("later", held.loop, step),
+                                 conditioned=(held.conditioning, held.spanned))
+        assert isinstance(carry, PassCarry), "a later piece's walk"
+        return held._replace(loop=carry)
+
+    def scoring_answered(self, variables: Variables, held: ScoringCarry, inputs: DecisionInputs, *,
+                         media: ModelInputs | None = None) -> jax.Array:
+        """The option logits `[B, Q, K]` the head reads of a scoring call's walk `held` after its latest
+        pass, the layers after the block run on it (`scoring_opened`): a row stopping there answers so, as
+        does every row after the loop's last pass."""
+        states, _, _ = self._read(variables, inputs, media=media, train=False, rngs=None, progress=END,
+                                  piece=LoopPiece("closed", held.loop),
+                                  conditioned=(held.conditioning, held.spanned))
+        return self.head_logits(variables, _array(states), inputs, held.spanned)[0]
 
     def _layout(self, inputs: DecisionInputs) -> Mapping[str, object]:
         """The backbone's inputs a window's rows are read by beside their tokens and their context's
@@ -331,17 +380,15 @@ class DecisionModel(HeadedModel):
     def observed_logits(self, variables: Variables, inputs: DecisionInputs, *,
                         media: ModelInputs | None = None, train: bool = False,
                         rngs: dict[str, jax.Array] | None = None, progress: Progress = END,
-                        opened: Sequence[str] = (), loop_passes: jax.Array | None = None,
-                        stop: RowStop | None = None) -> tuple[jax.Array, Variables]:
+                        opened: Sequence[str] = (), loop_passes: jax.Array | None = None
+                        ) -> tuple[jax.Array, Variables]:
         """The option logits (`logits`), and what the row's pass sowed into the `opened` collections
         (`dew.objectives.base.Step.sown`): the backbone's and the head's, each of which it applies apart
-        (`beside_head`); the backbone at the call's pass count, where it gives one, and under its stop
-        (`row_stop`), where it gives one (`_read`)."""
+        (`beside_head`); the backbone at the call's pass count, where it gives one (`_read`)."""
         states, spanned, sown = self._read(variables, inputs, media=media, train=train, rngs=rngs,
-                                           progress=progress, opened=opened, loop_passes=loop_passes,
-                                           stop=None if stop is None else lambda _: stop)
-        logits, head_sown = self.head_logits(variables, states, inputs, spanned, train=train, rngs=rngs,
-                                             opened=opened)
+                                           progress=progress, opened=opened, loop_passes=loop_passes)
+        logits, head_sown = self.head_logits(variables, _array(states), inputs, spanned, train=train,
+                                             rngs=rngs, opened=opened)
         return logits, beside_head(sown, head_sown, opened)
 
     def exit_logits(self, variables: Variables, inputs: DecisionInputs, *,
@@ -352,50 +399,6 @@ class DecisionModel(HeadedModel):
         readout of labels over a looped backbone under an exit threshold (`reports_exits`)."""
         logits, sown = self.observed_logits(variables, inputs, media=media, opened=(EXIT_PASSES,))
         return logits, answer_states(_exit_record(sown, "chosen")[..., None], inputs)[..., 0]
-
-    def row_stop(self, variables: Variables, inputs: DecisionInputs, sure: Callable[[jax.Array], jax.Array],
-                 *, spanned: jax.Array | None = None, after: int = 1) -> RowStop:
-        """A scoring call's stop of its looped backbone's passes by the call's own answers (`RowStop`, which
-        `observed_logits` takes): after pass `after`, the head reads that pass's exit as it reads the last
-        pass's states (`head_logits`, the questions' spans pooled from `spanned` where the head pools them
-        from a pass that holds them, the row's where None), and each token whose row `sure` holds sure
-        stops there, keeping that pass's state; every other token runs every pass. `sure` maps the option
-        logits `[B, Q, K]` to whether each token's row is sure `[B, L]` (a decision task's
-        `ConfidenceExit.sure_rows`). Refused for a backbone that loops none of its layers, and where the head
-        pools spans that lie in the context (`DecisionInputs.spans_in_context`) and no `spanned` holds
-        them."""
-        backbone = self.backbone
-        if not isinstance(backbone, Looped) or backbone.loop is None:
-            raise ValueError(f"a row stop stops a looped backbone's passes, and this "
-                             f"{type(backbone).__name__} loops none of its layers")
-        if inputs.spans_in_context and self.head.pools_spans and spanned is None:
-            raise ValueError("the head pools its questions' spans from the context, whose states a row stop "
-                             "reads where `spanned` holds them")
-
-        def rule(exits: Sequence[PassExit]) -> jax.Array:
-            states = exits[-1].states
-            assert states is not None, "a call's own stop reads the states its head reads of each exit"
-            logits, _ = self.head_logits(variables, states, inputs, spanned)
-            return sure(logits)
-        return RowStop(rule, frozenset({after}))
-
-    def stopped_logits(self, variables: Variables, inputs: DecisionInputs,
-                       sure: Callable[[jax.Array], jax.Array], *, after: int = 1,
-                       media: ModelInputs | None = None) -> tuple[jax.Array, jax.Array, jax.Array]:
-        """The option logits with each row's passes stopped on its own answers (`row_stop`: `sure`, after pass
-        `after`), each question's 1-based pass `[B, Q]` int32, its row's, and the batch rows each later pass
-        ran `[steps - 1]` (0 where it ran none: `loop_stopping.compacted`), as the backbone's loop writes them
-        (`EXIT_PASSES`). The stop is bound once the context is read (`_read`): its head reads each exit with
-        the context's states the last pass's head reads, a joint schema's spans in the context among them."""
-        def bound(spanned: jax.Array | None) -> RowStop:
-            return self.row_stop(variables, inputs, sure, spanned=spanned, after=after)
-        states, spanned, sown = self._read(variables, inputs, media=media, train=False, rngs=None,
-                                           progress=END, opened=(EXIT_PASSES,), stop=bound)
-        logits, _ = self.head_logits(variables, states, inputs, spanned)
-        # A row's tokens stop together: each question's pass its row's tokens' (`question_segments`).
-        owned = inputs.question_segments[:, :, None] == inputs.segments[:, None, :]
-        passes = jnp.max(jnp.where(owned, _exit_record(sown, "chosen")[:, None, :], 0), axis=-1)
-        return logits, passes, _exit_record(sown, "widths")
 
     @property
     def reports_exits(self) -> bool:
@@ -430,7 +433,7 @@ class DecisionModel(HeadedModel):
         # a watched module keeps its latest call's summary, the last pass's, as a module run more than once
         # does (`dew.nn.inspection.watching`).
         read = [self.head_logits(variables, state, inputs, spanned, train=train, rngs=rngs, opened=opened)
-                for state in (*earlier, states)]
+                for state in (*earlier, _array(states))]
         sown = {name: value for name, value in sown.items() if name != EXITS}
         head = dict(read[-1][1])
         # Every scored exit's records, as its maxima are: the history takes the largest any exit read.

@@ -74,7 +74,7 @@ from .layer_names import (
 from .layer_plan import LayerSpec, run_period
 
 if TYPE_CHECKING:
-    from .loop_stopping import RowStop
+    from .looping import LoopPiece
 
 Block = Callable[[int, str], DecoderBlock]
 """Layer `index`'s block under a module name: what the stack and its stages
@@ -460,7 +460,7 @@ class Loop:
         return self.exit_gate or self.exits
 
     def drive(self, model: nn.Module, x: jax.Array, stack: Mapping[str, object], *, first: Callable,
-              later: Callable, state: Callable | None = None, stop: "RowStop | None" = None) -> jax.Array:
+              later: Callable, state: Callable | None = None, piece: "LoopPiece | None" = None):
         """`model`'s layer stack over `x` by this loop, its passes moved by a rule of the caller's own (a
         loop whose later passes move its state otherwise than `looping.run_loop`'s: damped, relaxed, reading
         every layer's departure), as a looped decoder's `looped` override calls it: the layers before the
@@ -477,19 +477,13 @@ class Loop:
         (`looping.Driven`): each later pass over its own collections (`PassView`), so a cached call keeps
         each pass's cache its own and decodes what it prefilled. It runs no exit gate.
 
-        Under `stop` (`loop_stopping.RowStop`: an inference call's own, uncached) the tokens it stops after
-        each pass it reads keep that pass's exit state, the coda run on it, and each later pass runs only
-        where some real token has not stopped, over the batch rows still looping alone
-        (`loop_stopping.compacted`). `later` and `state` then run row-wise. Each reads the module and the rows
-        it is handed, never the call's: Flax binds the module afresh inside the switch over the rows still
-        looping (`loop_stopping.sown_switch`) and refuses one closed over from outside it, and the rows are
-        the bucket's. A row's next carry is a function of its own carry, its own `a` and its own rows of
-        `stack` alone (no statistic over the batch, no draw across rows), and every array of the carry holds
-        the rows first and the tokens second `[B, S, ...]`: a carry or an input holding its rows alone runs
-        every row (`loop_stopping.compactable`)."""
+        A `piece` (`looping.LoopPiece`, the override handed it) runs one piece of an inference call's loop,
+        a program of its own whose passes a caller drives (a scorer stopping rows between them): its first
+        pass, a later one at a traced `step`, or the layers after the block, `later` reading the pass's
+        step as it is handed."""
         from .looping import _driven
 
-        return _driven(self, model, x, stack, first=first, later=later, state=state, stop=stop)
+        return _driven(self, model, x, stack, first=first, later=later, state=state, piece=piece)
 
     def _check_blocks(self) -> None:
         """Normalize `blocks` (a single block is `layers`'s) and refuse what several cannot hold."""

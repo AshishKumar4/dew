@@ -13,7 +13,7 @@ from generation_support import INTERPRETS
 from jax.sharding import Mesh
 
 from dew.nn.kernels import generation, grouped_launch
-from dew.nn.kernels.templates.gemm import mosaic_tgmm, tiling
+from dew.nn.kernels.templates.gemm import allocations, mosaic_tgmm, pricing, tiling
 
 pytestmark = pytest.mark.kernel
 
@@ -82,6 +82,33 @@ def test_a_kernel_gradient_of_cotangents_side_by_side_is_each_ones_own():
         np.testing.assert_array_equal(np.asarray(got), np.asarray(own))
         product = np.asarray(x, np.float32).T @ np.asarray(dy, np.float32)
         np.testing.assert_array_equal(np.asarray(got)[0], product)
+    # A cotangent of 160-column blocks (320 bytes a row, no whole number of the widest swizzle's 128) staged
+    # in parts (`allocations.column_parts`: 128 at the widest swizzle, 32 at their own), a product and an
+    # accumulator a part; and the swapped launch at that tile (`(dy.T x).T`): each the product bitwise, both
+    # lowered for a GH200.
+    from dew.nn.kernels import grouped_matmul
+
+    wide = jnp.asarray(draw.integers(-2, 3, (256, 320)), jnp.bfloat16)
+    parted = tiling.Tiles(128, 160, 64, 2, 1, warpgroups=2, family="wgmma", staging=(32, 2))
+    swapped = grouped_matmul.MosaicTgmm().replace(config=dataclasses.replace(parted, swapped=True))
+    sizes = jnp.asarray([256], jnp.int32)
+
+    def both(x, wide, interpret):
+        return (run(x, wide, tiles=parted, interpret=interpret),
+                swapped(wide, x, sizes, out_dtype="float32", interpret=bool(interpret), dense=True))
+
+    with generation.assumed("sm90"):
+        family = pricing.family_of(parted, jnp.bfloat16)
+        assert allocations.column_parts(family, 160, jnp.bfloat16) == (128, 32)
+        parts, flipped = both(x, wide, grouped_launch.INTERPRETED)
+    plain = np.asarray(x, np.float32).T @ np.asarray(wide, np.float32)
+    np.testing.assert_array_equal(np.asarray(parts)[0], plain)
+    np.testing.assert_array_equal(np.asarray(flipped)[0], np.asarray(parts)[0].T)
+    bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
+    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
+    with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(mesh):
+        jax.jit(functools.partial(both, interpret=False)).trace(bf16((256, 128)), bf16((256, 320))).lower(
+            lowering_platforms=("cuda",))
 
 
 def test_cotangents_side_by_side_derive_and_pin_no_depth_split():
@@ -103,6 +130,28 @@ def test_cotangents_side_by_side_derive_and_pin_no_depth_split():
         tile = launch.derived(beside, target)
         assert tile is not None and tile.splits == 1, tile
         assert not launch.legal(beside, dataclasses.replace(tile, splits=2), target)
+    # A GH200's Qwen3.5-4B key kernel gradient (12,288 rows, 2560 x 1024): its pair tile's last wave short,
+    # balanced, its swapped tile (`MosaicTgmm._swapped`, nvjet's 128 x 160 over the 1024 x 2560 swapped, one
+    # wave, its cotangent in parts) weighed beside it and priced below it; refused on the call, another; a
+    # grouped call swaps none, its swapped pin refused, not raised.
+    from dew.nn.kernels.templates import report
+
+    gh200 = generation.gpu_target("NVIDIA GH200 480GB")
+    with report.refusals(), generation.assumed(gh200):
+        key = launch.bind(spec((12288, 2560)), spec((12288, 1024)), groups, out_dtype="float32",
+                          interpret=False, dense=True)
+        swapped = launch.derived(key, gh200)
+        assert swapped is not None and swapped.swapped, swapped
+        unswapped = dataclasses.replace(swapped, swapped=False)
+        family = pricing.family_of(unswapped, jnp.bfloat16, gh200)
+        assert allocations.parts_staged(family, unswapped, jnp.bfloat16, plain=True) is not None, swapped
+        report.refuse_launch(launch, key, swapped, {launch.KERNEL})
+        assert launch.derived(key, gh200) not in (None, swapped)
+        four = jax.ShapeDtypeStruct((4,), jnp.int32)
+        grouped = launch.bind(spec((12288, 2560)), spec((12288, 1024)), four, out_dtype="float32",
+                              interpret=False)
+        pin = launch.completed(grouped, dataclasses.replace(swapped, staging=None))
+        assert not launch.pinnable(grouped, pin)
 
 
 @pytest.mark.parametrize(("rows", "runs", "stated"), [(8192, 4, 64), (8192, 2, 128), (8192, 3, None),

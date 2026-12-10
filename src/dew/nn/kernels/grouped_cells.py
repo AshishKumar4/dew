@@ -34,9 +34,10 @@ class Kind(NamedTuple):
     generation is its cell (`grouped_matmul.DECLARED`): dense (one matrix, every row) or grouped, what it
     makes, the operands no receipt of a 16-bit call times: FP8 ones (XLA's dot of them sums narrower than the
     FP8 contract holds, row 1625), rows gathered through a table or stored through one (no old route reads
-    them); and, for a dense product a receipt timed on its generation (`MEASURED`: its matrix, over the rows
-    it timed), that matrix's `[in, out]` extents and the rows the receipt timed (`span`), a cell of its own,
-    which the receipt's winner for it holds (None for every other product, the kind's cell)."""
+    them); and, for a product a receipt timed on its generation (`MEASURED`: its matrix, a grouped product's
+    each group's, over the rows it timed), that matrix's `[in, out]` extents and the rows the receipt timed
+    (`span`), a cell of its own, which the receipt's winner for it holds (None for every other product, the
+    kind's cell)."""
 
     dense: bool
     made: Made
@@ -64,6 +65,10 @@ class Kind(NamedTuple):
     """The fewest and most rows the receipt timing its `matrix` timed (`Timed.span`): one matrix's products
     over another receipt's rows are a cell of their own (the 4B's up input gradient: the template's at 24,576
     tokens, XLA's at 8,192), None where no receipt timed it."""
+    groups: int | None = None
+    """The groups the receipt timing its grouped `matrix` timed (`Timed.groups`): a call of as many experts'
+    matrices of that shape over its rows, another count's products a cell of their kind's (Mixtral's eight
+    experts' up, timed on an A100, no sixteen experts' of its shape and rows); None for any other."""
     promoted: bool = False
     """Whether its call asks each depth step's partial added apart (a promoted product's `exact_sums`: an
     fp32 output asked above the default precision): a cell no declaration holds, its route its precision's,
@@ -131,7 +136,7 @@ class Prologue:
 
 
 class Timed(NamedTuple):
-    """The dense products a kind's receipts timed (`MEASURED`): of these `matrices` `[in, out]`, over `rows`
+    """The products a kind's receipts timed (`MEASURED`): of these `matrices` `[in, out]`, over `rows`
     from `fewest` to `most` tokens, of operands of `dtype` (the arithmetic it timed: a float32 call's TF32
     kernel is no bf16 receipt's). A receipt is evidence for the products it measured alone: a product of
     another matrix, or of one of these over rows outside them, takes its kind's cell (row 6794: the 4B
@@ -150,14 +155,19 @@ class Timed(NamedTuple):
     prologues: frozenset[Prologue] | None = None
     """The prologues forming its products' rows it holds for (`Prologue`); None where it timed the rows as
     given."""
+    groups: int | None = None
+    """The groups a grouped receipt's call held (its experts), which a call's own count is held to; None
+    where it states none (a dense product's, one group)."""
 
     def holds(self, matrix: tuple, rows: int, dtype: str = 'bfloat16', stored: str | None = None,
-              epilogue: tuple | None = None, prologue: tuple | None = None) -> bool:
-        """Whether a product of `matrix` over `rows` tokens of `dtype` operands, its rows formed by a prologue
-        stating `prologue`, stored in `stored` through an epilogue stating `epilogue` (`hooks.consumer_form`,
-        `hooks.prologue_form`, where these receipts timed one), is one these receipts timed."""
+              epilogue: tuple | None = None, prologue: tuple | None = None,
+              groups: int | None = None) -> bool:
+        """Whether a product of `matrix` over `rows` tokens of `dtype` operands in `groups` groups, its rows
+        formed by a prologue stating `prologue`, stored in `stored` through an epilogue stating `epilogue`
+        (`hooks.consumer_form`, `hooks.prologue_form`, where these receipts timed one), is one these receipts
+        timed."""
         return (matrix in self.matrices and self.fewest <= rows <= self.most and dtype == self.dtype
-                and self.stored in (None, stored)
+                and self.stored in (None, stored) and self.groups in (None, groups)
                 and (self.epilogue is None or self.epilogue.form == epilogue)
                 and (self.prologues is None or any(each.form == prologue for each in self.prologues)))
 
@@ -237,7 +247,10 @@ class Timing(NamedTuple):
     epilogued: bool = False
     reference: Reference | None = None
     ratio: float | None = None
-    """The template's median over XLA's dot it timed, None where its receipt states none."""
+    """The template's median over its reference's (XLA's dot, a grouped forward's CUTLASS) it timed, None
+    where its receipt states none."""
+    dense: bool = True
+    """Whether it timed one matrix over every row, or a grouped product's (its `matrix` each group's)."""
 
 
 class Scoreboard(NamedTuple):
@@ -407,24 +420,14 @@ BEHIND = {
              "projections at 8192 tokens)"),
     'sm89': ("an L4, XLA tuned on the GPU: the template 1.211x, "
              "1.445x and 1.214x XLA's dot (forward, input and kernel gradient, medians of 13 projections at "
-             "8192 tokens)")}
+             "8192 tokens)"),
+    'v5e': ("a TPU v5e, row 10152's: the template behind XLA's dot at every product of Qwen3.5-4B's and "
+            "the 8B-32B projections its two boards timed, forward, input and kernel gradient, its wider "
+            "forwards and input gradients refused at compile there (scoped VMEM)")}
 """The generations whose dense products the template runs behind XLA's dot at every kind, by kind alone,
-each with its receipt: each times the scoreboard's 13 projections (`PROJECTIONS`), as a scoreboard's kinds
-are (`Scoreboard.winner`), its cells too noisy to part."""
-
-V5E_TIMED_BY = ("row 10152's TPU GEMM cells: a Colab TPU v5e's wall medians of the template's and XLA's "
-                "calls at 8192 tokens, bf16 forwards and input gradients, the kernel gradients into fp32")
-V5E_TIMED = {
-    Made.FORWARD: {(2560, 9216): 1.573, (9216, 2560): 1.253, (2560, 1024): 1.421},
-    Made.INPUT_GRADIENT: {(2560, 9216): 1.252, (9216, 2560): 1.566, (2560, 1024): 1.813},
-    Made.KERNEL_GRADIENT: {(2560, 9216): 1.390, (9216, 2560): 1.399, (2560, 1024): 1.226, (4096, 4096): 1.209,
-                           (4096, 28672): 1.219, (12288, 4096): 1.218, (5120, 10240): 1.196}}
-"""A TPU v5e's dense products its receipt timed (`V5E_TIMED_BY`), the template's time over XLA's dot's by
-what each makes and its matrix `[in, out]`: Qwen3.5-4B's up, down and key projections at 8,192 tokens, and
-Llama-3-8B's o and gate_up, Qwen3-8B's down and Qwen3-32B's qkv kernel gradients there, each a cell of its
-own XLA's dot holds over the rows timed; a product it did not time (another matrix, those at
-other rows, another arithmetic) takes the template (kernel-templates.md §7: a receipt is evidence for the
-shapes it measured, where these three had declared every v5e dense kind XLA's)."""
+each with its receipt: the A10's and L4's time the scoreboard's 13 projections (`PROJECTIONS`), as a
+scoreboard's kinds are (`Scoreboard.winner`), its cells too noisy to part; the v5e's two boards found no
+product at parity."""
 
 CUTLASS_A100 = ("an A100-SXM4-40GB, role-swapped pairs: the template in aggregate behind CUTLASS's grouped "
                 "forward on Qwen3-30B-A3B's, Mixtral's and GPT-OSS-20B's grouped MoE rows, and again when "
@@ -436,6 +439,13 @@ CUTLASS_A10 = ("an A10, XLA tuned on the GPU: the template behind CUTLASS's grou
 CUTLASS_FORWARD = {'sm80': CUTLASS_A100, 'sm86': CUTLASS_A10}
 """The generations whose grouped forward CUTLASS's launches hold, each with its receipt
 (`grouped_matmul._declared`)."""
+CUTLASS_A100_TIMED: dict[tuple[int, int], tuple[int, int, float]] = {
+    (4096, 14336): (16384, 8, 0.795), (14336, 4096): (16384, 8, 1.090), (2048, 768): (65536, 128, 1.193),
+    (768, 2048): (65536, 128, 1.090), (2880, 2880): (32768, 32, 1.244)}
+"""`CUTLASS_A100`'s grouped forwards by each group's matrix `[in, out]`: the routed rows and the experts it
+timed and the template's median over CUTLASS's (Mixtral's up and down over 8 experts, Qwen3-30B-A3B's over
+128, GPT-OSS-20B's up over 32), each a cell of those rows and experts (`timings`): the template's where at
+parity, the kind's CUTLASS past it."""
 
 FOUR_B_TIMED = Timed(frozenset(FOUR_B), 24576, 24576)
 """The rows the GH200's and the B200's receipts timed the 4B's projections at (`FOUR_B_CELLS`): 24,576
@@ -558,16 +568,16 @@ with the epilogue fused faster than XLA's default at each count timed (`FORMS_EV
 tokens, its epilogue and its matrix `[in, out]`, the template's cell. SiLU alone so timed ran behind XLA's and
 holds none: its product's route."""
 
-Cell = tuple[str, Made, bool, bool]
+Cell = tuple[str, Made, bool, bool, bool]
 """A receipt's cells' generation, what they make, and whether a prologue forms their rows and an epilogue
 writes their output (`MEASURED`)."""
 
 
 def timings() -> tuple[Timing, ...]:
-    """Every product a receipt timed (`Timing`): the 4B's (`FOUR_B_CELLS`), a TPU v5e's (`V5E_TIMED`), the
-    normed projections' (`NORMED`, `GH200_NORMED`), the epilogued ones' (`EPILOGUED`, `EPILOGUED_GH200`,
-    `EPILOGUED_FORMS_GH200`) and each scoreboard's (`SCOREBOARDS`), the one source `MEASURED` and
-    `grouped_matmul.DECLARED` both read."""
+    """Every product a receipt timed (`Timing`): the 4B's (`FOUR_B_CELLS`), the normed projections'
+    (`NORMED`, `GH200_NORMED`), the epilogued ones' (`EPILOGUED`, `EPILOGUED_GH200`, `EPILOGUED_FORMS_GH200`),
+    the A100's grouped forwards' (`CUTLASS_A100_TIMED`) and each scoreboard's (`SCOREBOARDS`), the one source
+    `MEASURED` and `grouped_matmul.DECLARED` both read."""
     return (*(Timing(generation, made, matrix, FOUR_B_TIMED._replace(stored=STORED[made]), winner, evidence)
               for (generation, made, matrix), (winner, evidence) in FOUR_B_CELLS.items()),
             *(Timing('sm90', made, matrix, Timed(frozenset({matrix}), rows, rows, stored=STORED[made]),
@@ -576,10 +586,6 @@ def timings() -> tuple[Timing, ...]:
                      ratio=ratio)
               for made, matrices in GH200_DENSE.items() for matrix, timed in matrices.items()
               for rows, ratio in timed.items()),
-            *(Timing('v5e', made, matrix, Timed(frozenset(ratios), 8192, 8192, stored=STORED[made]),
-                     TEMPLATE if ratio <= 1 else REFERENCE,
-                     f"{V5E_TIMED_BY}: the template {ratio:.3f}x XLA's dot", ratio=ratio)
-              for made, ratios in V5E_TIMED.items() for matrix, ratio in ratios.items()),
             *(Timing(generation, made, matrix, timed, TEMPLATE, evidence, formed=True)
               for timed, evidence, generations in NORMED for generation in generations
               for made in (Made.FORWARD, Made.KERNEL_GRADIENT) for matrix in sorted(timed.matrices)),
@@ -598,6 +604,11 @@ def timings() -> tuple[Timing, ...]:
                      Timed(frozenset({matrix}), rows, rows, stored='bfloat16', epilogue=epilogue), TEMPLATE,
                      FORMS_EVIDENCE, epilogued=True)
               for rows, epilogue, matrix in EPILOGUED_FORMS_GH200),
+            *(Timing('sm80', Made.FORWARD, matrix,
+                     Timed(frozenset({matrix}), rows, rows, stored='bfloat16', groups=groups),
+                     TEMPLATE if ratio <= generation.PARITY else REFERENCE,
+                     f"{CUTLASS_A100}: the template {ratio:.3f}x CUTLASS's", ratio=ratio, dense=False)
+              for matrix, (rows, groups, ratio) in CUTLASS_A100_TIMED.items()),
             *(timing for board in SCOREBOARDS for timing in board.timings()))
 
 
@@ -617,22 +628,22 @@ def timed_ratio(generation_name: str, made: Made, matrix: tuple[int, int], rows:
 
 @functools.cache
 def _ratios() -> dict[tuple[str, Made, tuple[int, int], str, str | None], tuple[tuple[int, float], ...]]:
-    """Each bare product's stated ratios (`Timing.ratio`) by generation, what it makes, its matrix and the
-    dtypes it was timed at: each timed rows' ratio (`timed_ratio`'s table, read once)."""
+    """Each bare dense product's stated ratios (`Timing.ratio`) by generation, what it makes, its matrix and
+    the dtypes it was timed at: each timed rows' ratio (`timed_ratio`'s table, read once)."""
     found: dict[tuple[str, Made, tuple[int, int], str, str | None], list[tuple[int, float]]] = {}
     for timing in timings():
-        if timing.ratio is not None and not (timing.formed or timing.epilogued):
+        if timing.ratio is not None and timing.dense and not (timing.formed or timing.epilogued):
             key = (timing.generation, timing.made, timing.matrix, timing.timed.dtype, timing.timed.stored)
             found.setdefault(key, []).append((timing.timed.fewest, timing.ratio))
     return {key: tuple(sorted(each)) for key, each in found.items()}
 
 
 def _measured() -> dict[Cell, tuple[Timed, ...]]:
-    """Each receipt's scope by its cells' generation, what they make, and whether a prologue forms their rows
-    and an epilogue writes their output (`MEASURED`), from `timings`."""
+    """Each receipt's scope by its cells' generation, what they make, whether they are dense, and whether a
+    prologue forms their rows and an epilogue writes their output (`MEASURED`), from `timings`."""
     measured: dict[Cell, tuple[Timed, ...]] = {}
     for timing in timings():
-        key = (timing.generation, timing.made, timing.formed, timing.epilogued)
+        key = (timing.generation, timing.made, timing.dense, timing.formed, timing.epilogued)
         measured[key] = (*measured.get(key, ()), timing.timed)
     return measured
 
@@ -761,10 +772,10 @@ holds no more than gemm's own reverse."""
 
 
 MEASURED = _measured()
-"""The dense products each generation's receipts timed (`timings`), by what the product makes and whether a
-prologue forms its rows: one of them is a cell of its own (`Kind.matrix` over `Kind.span`) where its winner
-is not its kind's route (`grouped_matmul.DECLARED`), its kind's otherwise (`grouped_matmul.GroupedCase.cell`);
-every other product its kind's."""
+"""The products each generation's receipts timed (`timings`), by what the product makes, whether it is dense
+and whether a prologue forms its rows: one of them is a cell of its own (`Kind.matrix` over `Kind.span`) where
+its winner is not its kind's route (`grouped_matmul.DECLARED`), its kind's otherwise
+(`grouped_matmul.GroupedCase.cell`); every other product its kind's."""
 
 
 def stale(build: Reference) -> tuple[Timing | Together, ...]:

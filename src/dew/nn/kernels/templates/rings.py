@@ -317,17 +317,45 @@ def _lead(group: dict) -> "Ring":
     return next(iter(group.values()))
 
 
-def loads(rings: dict, counter, scheduled, done, *, once: dict | None = None) -> None:
+def loads(rings: dict, counter, scheduled, done, *, once: dict | None = None,
+          settled: frozenset = frozenset(), waited: Callable[[], None] | None = None) -> None:
     """A producer's loads of one persistent tile (`persistent.tiled`'s visit of its `Scheduled`): its once
     streams' blocks first (`Scheduled.once`), each into its one-deep ring at the tile's turn (`done`, the
     active tiles before it), then each of its steps' blocks into its stream's ring at the step the rings are
     at (`counter`, `step_loaded`), none where it streams nothing. A tile's once blocks load before its
     steps': its consumers wait for them before their first step, and a once slot is free once every
-    consumer has walked the tile before."""
+    consumer has walked the tile before.
+
+    With `settled` streams (`bodies.settled`'s operands), the program's first tile with steps (no step
+    loaded before it: `counter` 0) issues their first steps, as many as their rings hold, before the
+    producer's wait (`waited`, `bodies.dependent`'s `roles`), then the others' and its later steps after it:
+    each copy at its own step's turn into its slot's first fill, which waits for no release (`Ring.free`),
+    one arrival at its slot's load barrier (a joined pair's every member's, `Ring.copy`), so the copies
+    are the ones a plain walk issues, earlier."""
     active, steps = scheduled.active, scheduled.steps
+    walked = jnp.where(active, steps, 0)
+    if settled:
+        if waited is None:
+            raise ValueError("a producer reading settled streams ahead waits after them: `waited` its wait")
+        early = {name: ring for name, ring in rings.items() if name in settled}
+        later = {name: ring for name, ring in rings.items() if name not in settled}
+        first = counter == 0
+        filled = jnp.where(first, jnp.minimum(walked, min(ring.stages for ring in early.values())), 0)
+
+        def ahead() -> None:
+            pl.loop(0, filled)(lambda step: step_loaded(early, scheduled.views, counter, step, walked))
+            waited()
+
+        pl.when(active & first)(ahead)
+
+        @pl.loop(0, walked)
+        def _(step):
+            if later:
+                pl.when(step < filled)(lambda: step_loaded(later, scheduled.views, counter, step, walked))
+            pl.when(step >= filled)(lambda: step_loaded(rings, scheduled.views, counter, step, walked))
+        return
     if once:
         pl.when(active)(lambda: loaded_once(once, scheduled.once, done))
-    walked = jnp.where(active, steps, 0)
     pl.loop(0, walked)(lambda step: step_loaded(rings, scheduled.views, counter, step, walked))
 
 

@@ -17,12 +17,11 @@ from typing_extensions import TypeVar
 from dew.diffusion.process import Process
 from dew.diffusion.schedules import GeneralizedNoiseScheduler
 from dew.nn.aligned import aligned_sum
-from dew.nn.derivative_kinds import Protected
-from dew.nn.derivatives import contracted, declared_tangent, straight_through
+from dew.nn.derivatives import straight_through
 from dew.nn.kernels.generation import linear_map
 from dew.nn.precision import at_least_fp32
 from dew.nn.programs import on_host
-from dew.nn.sharding import broadcast_axes, placed_like, varying, varying_like
+from dew.nn.sharding import broadcast_axes, placed_like, varying
 
 # tests/test_samplers.py checks the Diffusers-named solvers' trajectories and
 # trajectory gradients against fixtures recorded by tools/diffusers_reference.py;
@@ -331,7 +330,7 @@ def _apart(a, b) -> Apart:
 
 
 def _typed(term: jax.Array) -> jax.ShapeDtypeStruct:
-    """`term`'s type, as its cotangent takes it (`_spread`): its shape, dtype and placement, and
+    """`term`'s type, as its cotangent takes it (`_sum_pulled`): its shape, dtype and placement, and
     the manual axes it varies over."""
     aval = jax.typeof(term)
     return jax.ShapeDtypeStruct(aval.shape, aval.dtype, sharding=aval.sharding, manual_axis_type=aval.mat)
@@ -346,7 +345,7 @@ def _weighted(row: jax.Array, terms: Sequence[Term], timed: jax.Array | None = N
     float's range, and whole where it is not; the weights a walk without them takes, so no step that walk
     takes finite overflows or loses x for them.
     `timed`, where given, is the row's weights as the walk forms them from its times (`_timed_weights`):
-    the step's derivatives in them are theirs, at every order (`_linear`)."""
+    the step's derivatives in them are theirs, at every order."""
     # Each shifted difference's rounding weighed beside it, among the weights' residuals (`Moved.low`).
     total = _sum(row, [term if isinstance(term, jax.Array) else term.whole for term in terms],
                  [(index, term.low) for index, term in enumerate(terms) if isinstance(term, Moved)])
@@ -387,148 +386,20 @@ def _weighted(row: jax.Array, terms: Sequence[Term], timed: jax.Array | None = N
     # Its derivatives the step's on its operands as the row weighs them, each shifted difference unshifted (a
     # difference's tangent formed before it is weighed passes the float's range where the step's does not:
     # x = m = 1, their tangents 2^127 and -2^127) and each history's difference as its two
-    # operands; and, where the row moves with the walk's times (`timed`), in them (`_linear`).
+    # operands; and, where the row moves with the walk's times (`timed`), in them.
     rows, operands, moving = _unshifted(partnered, row, terms, timed)
-    return straight_through(_formed(rows, operands) if moving is None else _linear(rows, moving, operands),
-                            stepped)
+    formed = _formed(rows, operands)
+    if moving is not None:
+        # The weights as the walk forms them from its times, in a term of no value: its derivatives at every
+        # order JAX's own, the step's in the times their tangents under its operands, and a gradient in the
+        # operands moving with the times by them.
+        formed = formed + _moved_by(*_flat(moving - lax.stop_gradient(moving), operands))
+    return straight_through(formed, stepped)
 
 
 Operands = tuple[tuple[jax.Array, ...], ...]
 """A tabled step's operands as its linear form reads them (`_unshifted`): each column's one term, or a
 history's difference's two."""
-
-Types = tuple[tuple[jax.ShapeDtypeStruct, ...], ...]
-"""A tabled step's operands' types (`_types`), as their cotangents take them."""
-
-
-def _linear_value(row: jax.Array, timed: jax.Array, operands: Operands) -> jax.Array:
-    """`_formed`, its row's weights the walk forms from its times as `timed` (`_timed_weights`), which its
-    derivatives read (`_linear_tangent`)."""
-    del timed
-    return _formed(row, operands)
-
-
-def _linear_tangent(primals, tangents):
-    """`_linear`'s tangent, the product's: its operands' directions under the row (`_in_operands`, `_linear`
-    itself, transposed by `_transposed`), so its derivative in the times is the walk's weights' tangents
-    under those directions, the derivative in the times of a gradient in the operands too; beside them, the
-    weights' tangents under the operands (`_moved_by`), whose derivative in the operands is the other
-    order's. No term of no value multiplies a direction a column weighs by zero (the terms held under the
-    weights' tangents would read a mixed derivative of zero; a zero factor beside an unused infinite
-    direction would read NaN)."""
-    row, timed, operands = primals
-    _, moved, directions = tangents
-    weights, flat = _flat(moved, operands)
-    value = _linear(row, timed, operands)
-    formed = _in_operands(row, timed, directions, _types(operands), value)
-    return value, formed + _moved_by(weights, flat).astype(formed.dtype)
-
-
-_linear = contracted("test_a_tabled_steps_linear_form_holds_every_order")(
-    declared_tangent(Protected(), _linear_value, _linear_tangent))
-"""A tabled step's linear form in its operands (`_formed`) with its weights' derivative in the walk's times
-(`timed`): one rule its derivatives at every order follow (`_linear_tangent`)."""
-
-
-def _types(operands: Operands) -> Types:
-    """Each of `operands`' types (`_typed`), as their cotangents take them (`_transposed`)."""
-    return tuple(tuple(_typed(part) for part in operand) for operand in operands)
-
-
-def _in_operands(row: jax.Array, timed: jax.Array, directions: Operands,
-                 types: Types, value: jax.Array) -> jax.Array:
-    """`_linear` at `directions`, its operands' (of `types`), as a map linear in them (`linear_map`) whose
-    transpose is `_transposed`: a cotangent weighed by the weights the step's are, their derivatives in the
-    walk's times the step's own, so a gradient in the operands moves with the times as the step does (train
-    1529's P-F1: transposed as `_formed` is, by the table's weights alone, a gradient in the sample moved with
-    no time). Of `value`'s type, `_linear`'s at the operands."""
-    return linear_map(_linear_at, functools.partial(_transposed_at, types=types), (row, timed), directions,
-                      out_aval=jax.typeof(value))
-
-
-def _in_cotangent(row: jax.Array, timed: jax.Array, along: jax.Array,
-                  types: Types, value: Operands) -> Operands:
-    """`_transposed` at `along`, its cotangent's direction, as a map linear in it whose transpose is `_linear`
-    (`_in_operands` transposed): of `value`'s types, `_transposed`'s at the cotangent."""
-    return linear_map(functools.partial(_transposed_at, types=types), _linear_at, (row, timed), along,
-                      out_aval=jax.tree.map(jax.typeof, value))
-
-
-def _linear_at(weights: tuple[jax.Array, jax.Array], directions: Operands) -> jax.Array:
-    """`_linear` at `directions` under `weights`, its row and their times' form (`_in_operands`)."""
-    return _linear(*weights, directions)
-
-
-def _transposed_at(weights: tuple[jax.Array, jax.Array], cotangent: jax.Array, *,
-                   types: Types) -> Operands:
-    """`_transposed` at `cotangent` under `weights`, its row and their times' form (`_in_cotangent`)."""
-    return _transposed(types, *weights, cotangent)
-
-
-def _transposed_value(types: Types, row: jax.Array, timed: jax.Array,
-                      cotangent: jax.Array) -> Operands:
-    """`_formed`'s transpose at `cotangent`: each operand's cotangent (of `types`) as the step's linear form
-    pulls it back (`jax.linear_transpose` of its maps, `_sum`'s and `_weighed_apart`'s own transposes), its
-    weights the walk forms from its times as `timed`, which its derivatives read (`_transposed_tangent`)."""
-    del timed
-    return jax.linear_transpose(functools.partial(_formed, row), types)(cotangent)[0]
-
-
-def _transposed_tangent(types, primals, tangents):
-    """`_transposed`'s tangent, the product's, as `_linear`'s is: its cotangent's direction under the row
-    (`_in_cotangent`, transposed by `_linear`), and beside it the weights' tangents under the cotangent
-    (`_pulled_by`): a gradient in the operands moves with the walk's times by them."""
-    row, timed, cotangent = primals
-    _, moved, along = tangents
-    value = _transposed(types, row, timed, cotangent)
-    return value, jax.tree.map(jnp.add, _in_cotangent(row, timed, along, types, value),
-                               _pulled_by(moved, cotangent, types))
-
-
-_transposed = contracted("test_a_tabled_steps_linear_form_holds_every_order")(
-    declared_tangent(Protected(), _transposed_value, _transposed_tangent, nondiff_argnums=(0,)))
-"""`_linear`'s transpose in its operands (`_formed`'s) with its weights' derivative in the walk's times: the
-rule a derivative of a gradient through a tabled step follows (`_transposed_tangent`)."""
-
-
-def _pulled_by(weights: jax.Array, cotangent: jax.Array,
-               types: Types) -> Operands:
-    """Each operand's cotangent under `weights`, the tangents of the step's weights in the walk's times: its
-    column's times `cotangent`, a history difference's second negated (`_flat`), summed to its type
-    (`_spread`); `_moved_by`'s transpose in the terms, so a gradient's derivative in the times."""
-    signed, likes = _flat(weights, types)
-    parts = iter(_spread(signed, cotangent, tuple(likes)))
-    return tuple(tuple(next(parts) for _ in operand) for operand in types)
-
-
-def _spread(weights: jax.Array, cotangent: jax.Array, likes: tuple[jax.ShapeDtypeStruct, ...]
-            ) -> tuple[jax.Array, ...]:
-    """Each of `weights` times `cotangent`, summed to its term's type of `likes` (`_spread_to`, compensated,
-    every product formed exactly): a second derivative's map (`_pulled_by`), which a cancellation rounded
-    early loses: a pullback's target-time tangent 1.5 over pixels of 1 + 2^-23 and -1 is -3 2^-24 (each
-    product rounded first reads -2^-22); 2 (2^127) and 2 (-2^127) on two devices cancel in range; a device's
-    least normal outlives another's cancelling top-binade products. A map linear in `weights` (`linear_map`)
-    whose transpose is each term's cotangent against `cotangent` (`_against`)."""
-    def spread(cotangent: jax.Array, weights: jax.Array) -> tuple[jax.Array, ...]:
-        return tuple(_spread_to(cotangent, [weights[index]], like)
-                     for index, like in enumerate(likes))
-
-    return linear_map(spread, functools.partial(_against, like=jax.typeof(weights)), cotangent, weights)
-
-
-def _against(read: jax.Array, cotangents: Sequence[jax.Array], *, like) -> jax.Array:
-    """Each of `cotangents` summed against `read` over every axis of their product and the manual axes it
-    varies over and `like` does not (`aligned.aligned_sum`, compensated): the weights' cotangent, typed as
-    `like`, of a map that weighs `read` (`_spread`, `_moved_by`)."""
-    def against(cotangent: jax.Array) -> jax.Array:
-        rank = max(np.ndim(cotangent), np.ndim(read))
-        pooled = tuple(sorted(varying(cotangent, read) - varying(like)))
-        return aligned_sum([(cotangent, read)], axis=tuple(range(rank)) or None, pooled=pooled,
-                           compensated=True).reshape(())
-
-    # Varying as the weights do, each device's own weight its own cotangent (a split weight's over a
-    # replicated read).
-    return varying_like(jnp.stack([against(cotangent) for cotangent in cotangents]).astype(like.dtype), like)
 
 
 def _flat(weights: jax.Array, operands: Sequence[Sequence]) -> tuple[jax.Array, list]:
@@ -541,22 +412,11 @@ def _flat(weights: jax.Array, operands: Sequence[Sequence]) -> tuple[jax.Array, 
 
 def _moved_by(weights: jax.Array, terms: Sequence[jax.Array]) -> jax.Array:
     """The sum of `terms` weighed plainly by `weights`, the tangents of a step's weights in the walk's times
-    (`_linear_tangent`): sum_i dw_i t_i, aligned (`aligned.aligned_sum`, compensated), a map linear in the
-    weights (`linear_map`) whose transpose is each term against the cotangent (`_against`). Every finite
-    term is read, a term the row weighs by zero among them, whose weight may move off zero (a step of no
-    length's: its review's F1)."""
-    held = tuple(jnp.where(jnp.isfinite(lax.stop_gradient(term)), term, 0).astype(weights.dtype)
-                 for term in terms)
-
-    like = jax.typeof(weights)
-
-    def weighed(terms: tuple[jax.Array, ...], weights: jax.Array) -> jax.Array:
-        return aligned_sum([(weights[index], term) for index, term in enumerate(terms)], compensated=True)
-
-    def pulled(terms: tuple[jax.Array, ...], cotangent: jax.Array) -> jax.Array:
-        return jnp.concatenate([_against(term, [cotangent], like=like) for term in terms])
-
-    return linear_map(weighed, pulled, held, weights)
+    (`_weighted`): sum_i dw_i t_i, each term pulled back to its own shape by JAX's own transpose. Every
+    finite term is read, a term the row weighs by zero among them, whose weight may move off zero (a step of
+    no length's: its review's F1)."""
+    held = [jnp.where(jnp.isfinite(lax.stop_gradient(term)), term, 0).astype(weights.dtype) for term in terms]
+    return functools.reduce(jnp.add, [weights[index] * term for index, term in enumerate(held)])
 
 
 def _partnered(row: jax.Array, terms: Sequence[Term], weights: jax.Array | None = None) -> jax.Array:

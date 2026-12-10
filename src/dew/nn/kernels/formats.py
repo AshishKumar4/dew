@@ -14,13 +14,10 @@ from typing import ClassVar
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax.custom_derivatives import SymbolicZero
 from jax.typing import DTypeLike
 
 from dew.algebra import bits
-from dew.nn.derivative_kinds import Protected
-from dew.nn.derivatives import contracted, declared_tangent
-from dew.nn.float_bits import exact_power2, largest_magnitude, quiet_nan, raw_fields, rounded_binary
+from dew.nn.float_bits import exact_power2, largest_magnitude, quiet_nan, raw_fields
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import product as formats_of
 from dew.nn.kernels.templates.gemm import packed
@@ -139,10 +136,6 @@ class NvFp4(_Packed):
     them, so a checkpoint's words carry the encoder that packed them (`checked`, `stored`)."""
     FORM_OF: ClassVar[bytes] = FORM
     FACTORY: ClassVar[str] = "NvFp4.of"
-    LEAST: ClassVar[float] = (float(jnp.finfo(jnp.float4_e2m1fn).smallest_subnormal)
-                              * float(jnp.finfo(jnp.float8_e4m3fn).smallest_subnormal) / bits.NVFP4_OWED)
-    """The least magnitude of a nonzero value its decode forms (`decoded`, owing `bits.NVFP4_OWED`): an E2M1
-    code's least times an E4M3 block scale's least, over the owed 2^8 (2**-18)."""
 
     def checked(self) -> "NvFp4":
         """Itself, its form this Dew's (`_Packed.checked`) and its tensor scale one a matrix or one a column
@@ -403,17 +396,16 @@ class MxFp8:
         return cls(codes.astype(jnp.float8_e4m3fn), scales[..., 0])
 
     def decoded(self, dtype=jnp.float32) -> jax.Array:
-        """Each E4M3 code times its E8M0 scale in `dtype`, with one destination rounding. The least
-        scale byte and subnormal result bits are kept on FTZ backends. A NaN code keeps its sign at a valid
-        scale; scale byte 255 gives a positive quiet NaN (OCP MX 5.4.1).
-        """
+        """Each E4M3 code times its E8M0 scale in `dtype`, with one destination rounding. A NaN code keeps
+        its sign at a valid scale; scale byte 255 gives a positive quiet NaN (OCP MX 5.4.1)."""
         exponent, invalid = e8m0_exponents(self.scales)
         exponent, invalid = (jnp.repeat(x, formats_of.MXFP8.depth, axis=-1) for x in (exponent, invalid))
         return _decode_mxfp8(jax.dtypes.canonicalize_dtype(dtype), self.codes, exponent, invalid)
 
 
 def _mxfp8_scale_arithmetic(dtype, codes, exponents, invalid):
-    """The floating linear rule; two normal factors even for the least E8M0 scale."""
+    """Each code times its block's power of two in `dtype` (at least fp32's width), rounded once to `dtype`:
+    two normal factors even at the least E8M0 scale, so the product is exact wherever it is normal."""
     wide = jnp.promote_types(dtype, jnp.float32)
     values = codes.astype(wide)
     values = jnp.where(exponents == -127, values * jnp.asarray(0.5, wide), values)
@@ -422,18 +414,10 @@ def _mxfp8_scale_arithmetic(dtype, codes, exponents, invalid):
 
 
 def _mxfp8_decoded(dtype, codes, exponents, invalid):
-    if dtype == jnp.float64:
-        landed = _mxfp8_scale_arithmetic(dtype, codes, exponents, invalid)
-    else:
-        # Every nonzero finite E4M3 code first widens to a normal fp32. Only the final exponent
-        # application can enter the subnormals, so round the stored product at its destination.
-        _, sign, biased, fraction = raw_fields(codes.astype(jnp.float32))
-        held = jnp.where(biased != 0, fraction | np.uint32(1 << 23), fraction)
-        power = biased.astype(jnp.int32) - 150 + exponents
-        landing = dtype if dtype in (jnp.float16, jnp.bfloat16, jnp.float32) else jnp.float32
-        place = power + 23 - jnp.finfo(landing).nmant
-        landed = rounded_binary(sign, held, power, landing, last=place)
-
+    """The codes at their blocks' scales (`_mxfp8_scale_arithmetic`), each NaN OCP MX's: a NaN code's its
+    stored sign, the NaN scale's positive; an integer `dtype`'s values the fp32 ones converted."""
+    landing = dtype if jnp.issubdtype(dtype, jnp.inexact) else jnp.dtype(jnp.float32)
+    landed = _mxfp8_scale_arithmetic(landing, codes, exponents, invalid)
     # Read the E4M3 sign from storage; an invalid E8M0 scale instead denotes an unsigned NaN.
     stored = jax.lax.bitcast_convert_type(codes, jnp.uint8)
     special = (stored & np.uint8(0x7F)) == np.uint8(0x7F)
@@ -441,29 +425,21 @@ def _mxfp8_decoded(dtype, codes, exponents, invalid):
     return jnp.where(special | invalid, quiet_nan(negative, landed.dtype), landed).astype(dtype)
 
 
-def _mxfp8_decode_tangent(dtype, primals, tangents):
-    codes, exponents, invalid = primals
-    moved, _, _ = tangents
-    value = _decode_mxfp8(dtype, *primals)
-    if isinstance(moved, SymbolicZero) or not jnp.issubdtype(dtype, jnp.inexact):
-        return value, SymbolicZero(jax.typeof(value).to_tangent_aval())
+def _decode_mxfp8(dtype, codes, exponents, invalid):
+    """The codes decoded at their blocks' scales (`_mxfp8_decoded`), linear in the codes
+    (`generation.linear_map`): its tangent the same decode at the codes' direction, its transpose the
+    arithmetic narrowed only to the stored code type, at every order."""
+    if not jnp.issubdtype(dtype, jnp.inexact):
+        return _mxfp8_decoded(dtype, codes, exponents, invalid)
 
     def applied(scales, direction):
-        return _decode_mxfp8(dtype, direction, *scales)
+        return _mxfp8_decoded(dtype, direction, *scales)
 
     def pulled(scales, cotangent):
-        # Keep the established floating transpose, narrowing only to the stored code type.
         wide = jnp.promote_types(dtype, jnp.float32)
         return _mxfp8_scale_arithmetic(wide, cotangent, *scales).astype(codes.dtype)
 
-    direction = generation.linear_map(applied, pulled, (exponents, invalid), moved,
-                                      out_aval=jax.typeof(value))
-    return value, direction
-
-
-_decode_mxfp8 = contracted("test_a_decoded_mxfp8_operand_preserves_its_linear_rule")(
-    declared_tangent(Protected(), _mxfp8_decoded, _mxfp8_decode_tangent,
-                     nondiff_argnums=(0,), symbolic_zeros=True))
+    return generation.linear_map(applied, pulled, (exponents, invalid), codes)
 
 
 def mxfp8_scale_bytes(largest: jax.Array) -> tuple[jax.Array, jax.Array]:
@@ -474,8 +450,6 @@ def mxfp8_scale_bytes(largest: jax.Array) -> tuple[jax.Array, jax.Array]:
     NaN (the field all ones) its codes at a unit scale (0) and its byte the NaN scale `0xFF` (row 13164).
     Integer arithmetic on the bits alone: the one mapping `MxFp8.quantized` and the GEMM's quantizing
     epilogue (`quantized._mxfp8_quantize_epilogue`, in a kernel) share (row 13249)."""
-    from dew.nn.float_bits import raw_fields
-
     limits = jnp.finfo(largest.dtype)
     biased = raw_fields(largest)[2].astype(jnp.int32)
     finite = biased != (1 << limits.nexp) - 1
@@ -486,8 +460,7 @@ def mxfp8_scale_bytes(largest: jax.Array) -> tuple[jax.Array, jax.Array]:
 
 def e8m0_exponents(scales: jax.Array) -> tuple[jax.Array, jax.Array]:
     """E8M0 `scales` as their powers' exponents (int32: a byte less 127, `0x00`'s -127 too) and the mask of
-    the NaN byte `0xFF`: a block-scaled product's scales as they meet in a sum of exponents
-    (`xla_products.exponent_scaled`), no power decoded alone."""
+    the NaN byte `0xFF`, as `MxFp8.decoded` applies them."""
     held = jax.lax.bitcast_convert_type(scales, jnp.uint8).astype(jnp.int32)
     return held - 127, held == 0xFF
 
@@ -721,61 +694,15 @@ class TernaryWeights(_Packed):
         return decoded.reshape(*batches, depth, width).astype(dtype)
 
     def decoded(self, dtype=jnp.bfloat16) -> jax.Array:
-        """Decode the packed values in `dtype`, including a representable subnormal stored scale."""
+        """Decode the packed values in `dtype`: each code times its scale."""
         scale_checked(jnp.shape(self.scale), self.shape)
         dtype = jax.dtypes.canonicalize_dtype(dtype)
-        codes, scale = self.unscaled(jnp.float32), jnp.asarray(self.scale)
-        if scale.dtype == jnp.float32 and dtype in (jnp.float16, jnp.bfloat16, jnp.float32, jnp.float64):
-            return _decode_ternary(dtype, codes, scale)
-        return _ternary_arithmetic(dtype, codes, scale)
+        return _ternary_arithmetic(dtype, self.unscaled(jnp.float32), jnp.asarray(self.scale))
 
 
 def _ternary_arithmetic(dtype, codes, scale):
     wide = jnp.promote_types(dtype, jnp.float32)
     return (codes.astype(wide) * scale.astype(wide)).astype(dtype)
-
-
-def _ternary_decoded(dtype, codes, scale):
-    ordinary = _ternary_arithmetic(dtype, codes, scale)
-    _, sign, biased, fraction = raw_fields(scale)
-    power = jnp.full(fraction.shape, -149, jnp.int32)
-    if dtype == jnp.float64:
-        widened = fraction.astype(dtype) * exact_power2(power, dtype)
-    else:
-        widened = rounded_binary(jnp.zeros_like(sign), fraction, power, dtype)
-    width = jnp.finfo(dtype).bits
-    word = jnp.dtype(f"uint{width}")
-    bits = jax.lax.bitcast_convert_type(widened, word)
-    # Stored zero codes have positive sign; multiplying by a negative scale gives them negative zero.
-    negative = ((sign != 0) ^ (codes < 0)).astype(word) << word.type(width - 1)
-    magnitude = jnp.where(codes != 0, bits, word.type(0))
-    exact = jax.lax.bitcast_convert_type(magnitude | negative, dtype)
-    return jnp.where((biased == 0) & (fraction != 0), exact, ordinary)
-
-
-def _ternary_decode_tangent(dtype, primals, tangents):
-    codes, scale = primals
-    _, moving = tangents
-    value = _decode_ternary(dtype, codes, scale)
-    if isinstance(moving, SymbolicZero):
-        return value, SymbolicZero(jax.typeof(value).to_tangent_aval())
-
-    def applied(held, direction):
-        return _decode_ternary(dtype, held[0], direction)
-
-    def pulled(held, cotangent):
-        # Let the floating linear rule reduce broadcasts in the scale's original layout.
-        codes, scale = held
-        _, pull = jax.vjp(lambda weights: _ternary_arithmetic(dtype, codes, weights), scale)
-        return pull(cotangent)[0]
-
-    direction = generation.linear_map(applied, pulled, primals, moving, out_aval=jax.typeof(value))
-    return value, direction
-
-
-_decode_ternary = contracted("test_decoded_ternary_preserves_its_linear_scale_rule")(
-    declared_tangent(Protected(), _ternary_decoded, _ternary_decode_tangent,
-                     nondiff_argnums=(0,), symbolic_zeros=True))
 
 
 def window_byte_rows(depth: int, layout: packed.WindowLayout = packed.WINDOW) -> np.ndarray:

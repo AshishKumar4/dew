@@ -42,11 +42,11 @@ from jax._src.interpreters import partial_eval
 from jax.core import ShapedArray
 from jax.extend import core
 
-from dew.batch import FROZEN, Variables, merge, select, under_roots
+from dew.batch import FROZEN, Variables, merge, select, unboxed, under_roots
 from dew.nn.derivatives import forms_together
 from dew.nn.kernels.options import OuterProgram, owned_program
 from dew.nn.programs import branches, called, own_derivative, scan_body
-from dew.nn.protocols import COPIES_SCOPE
+from dew.nn.protocols import COPIES_SCOPE, GATHERED_COPY
 
 
 def _inner(eqn, index: int):
@@ -206,6 +206,54 @@ def narrowed(variables: Variables, paths: dict[tuple[str, ...], jnp.dtype]) -> V
             lambda path, leaf: leaf.astype(paths[tuple(key.key for key in path)[1:]]), chosen)
 
 
+class HandedCopies(NamedTuple):
+    """A looped block's matrices a window holds a whole copy of on each device of `axes` (the step's
+    gathered axes of more than one device, `sharding.stacked_axes`, in `mesh`'s order) by their `paths`
+    under `params` (`looping.summed_reads`'): made once a window (`forward_copies`), their gradients each
+    device's partial sum until its commit reduces them (`dew.training.transaction.folded_partials`)."""
+
+    paths: tuple[tuple[str, ...], ...]
+    axes: tuple[str, ...]
+    mesh: jax.sharding.Mesh
+
+
+def dict_keys(path) -> tuple[str, ...]:
+    """A tree path's dictionary keys, a box's attribute among them dropped: a leaf's path under `params`."""
+    return tuple(str(key.key) for key in path if isinstance(key, jax.tree_util.DictKey))
+
+
+def handed_in(placement: Variables | None) -> HandedCopies | None:
+    """The handed copies a state's compute holds (`forward_copies`' `GATHERED_COPY`), read off its placement
+    (a step's `Placement.compute`, a `NamedSharding` a leaf, the traced arrays' types carrying none on Auto
+    axes): their paths, and the axes their stack lies over (its leading axis's) on the placement's mesh;
+    None where it holds none."""
+    held = {} if placement is None else placement.get(GATHERED_COPY, {})
+    leaves = jax.tree_util.tree_leaves_with_path(held)
+    if not leaves:
+        return None
+    sharding = leaves[0][1]
+    lead = sharding.spec[0] if len(sharding.spec) else None
+    return HandedCopies(tuple(dict_keys(path) for path, _ in leaves),
+                        (lead,) if isinstance(lead, str) else tuple(lead or ()), sharding.mesh)
+
+
+def forward_copies(variables: Variables, copies: dict[tuple[str, ...], jnp.dtype],
+                   handed: HandedCopies | None) -> Variables:
+    """What a state holds beside its parameters for its forward (its `compute`): the narrow copies
+    `copies` plans (`narrowed`) and, where a window hands its looped block's matrices (`handed`), each one's
+    stacked copy as the step reads it (its narrow copy where it holds one), `GATHERED_COPY`'s, at its path
+    (`looping.handed_copy`)."""
+    from dew.nn.backbones.looping import handed_copy
+
+    narrow = narrowed(variables, copies) if copies else {}
+    if handed is None:
+        return narrow
+    paths = frozenset(("params", *path) for path in handed.paths)
+    read = select(forward_variables(variables, narrow), lambda path: path in paths)
+    return {**narrow, GATHERED_COPY: jax.tree.map(lambda leaf: handed_copy(leaf, handed.axes, handed.mesh),
+                                                  unboxed(read["params"]))}
+
+
 def forward_variables(variables: Variables, compute: Variables | None) -> Variables:
     """The variables the forward reads: the narrow copies in place of their parameters."""
     return variables if compute is None else merge(variables, compute)
@@ -234,23 +282,35 @@ def state_reads(state, traced: core.Jaxpr) -> Reads:
 
 
 def held_copies(compute: Variables | None) -> dict[tuple[str, ...], jnp.dtype]:
-    """The narrow copies a state's `compute` holds (`narrowed`'s tree), by path under `params`, each its
-    dtype: the plan of the program that made them, none for a state that holds none."""
+    """The narrow copies a state's `compute` holds (`narrowed`'s tree, its `params`; a looped block's handed
+    copies beside them are no narrow copies), by path under `params`, each its dtype: the plan of the program
+    that made them, none for a state that holds none."""
     if compute is None:
         return {}
     return {tuple(key.key for key in path)[1:]: jnp.dtype(leaf.dtype)
-            for path, leaf in jax.tree_util.tree_flatten_with_path(compute)[0]}
+            for path, leaf in jax.tree_util.tree_flatten_with_path({"params": compute.get("params", {})})[0]}
 
 
-def holds_copies(compute: Variables | None, copies: dict[tuple[str, ...], jnp.dtype]) -> bool:
-    """Whether a state's `compute` holds the narrow copies `copies` plans (`held_copies`): a step reads the
-    state with its own, made where it does not (`dew.training.compiler.StepCompiler.runner`), and a plan's
-    fit counts them built where it does not (`dew.training._candidates`)."""
-    return held_copies(compute) == {path: jnp.dtype(dtype) for path, dtype in copies.items()}
+def holds_copies(compute: Variables | None, copies: dict[tuple[str, ...], jnp.dtype],
+                 handed: Variables | None = None) -> bool:
+    """Whether a state's `compute` holds the narrow copies `copies` plans (`held_copies`) and the handed
+    copies `handed` lays out (a step's `GATHERED_COPY` tree, of arrays or shapes; none where None), path by
+    path, of their shapes and dtypes: a step reads the state with its own, made where it does not
+    (`dew.training.compiler.StepCompiler.runner`), and a plan's fit counts them built where it does not
+    (`dew.training._candidates`)."""
+    def laid(tree: Variables | None) -> dict:
+        return {dict_keys(path): (tuple(leaf.shape), jnp.dtype(leaf.dtype))
+                for path, leaf in jax.tree_util.tree_leaves_with_path(tree or {})}
+
+    return (held_copies(compute) == {path: jnp.dtype(dtype) for path, dtype in copies.items()}
+            and laid((compute or {}).get(GATHERED_COPY)) == laid(handed))
 
 
-def narrowing(copies: dict[tuple[str, ...], jnp.dtype], out_shardings) -> OuterProgram:
-    """The program a step's state runs to make its narrowed copies of its weights (`narrowed`), placed by
-    `out_shardings`, compiled through Dew's compile point: the one program a run's first step runs and a
-    run compiled ahead compiles for it (`dew.training.ahead.started`)."""
-    return owned_program(lambda variables: narrowed(variables, copies), out_shardings=out_shardings)
+def narrowing(copies: dict[tuple[str, ...], jnp.dtype], out_shardings, handed: HandedCopies | None = None
+              ) -> OuterProgram:
+    """The program a step's state runs to make what it holds for its forward (`forward_copies`: its
+    narrowed copies of its weights and a window's handed copies), placed by `out_shardings`, compiled
+    through Dew's compile point: the one program a run's first step runs and a run compiled ahead compiles
+    for it (`dew.training.ahead.started`)."""
+    return owned_program(lambda variables: forward_copies(variables, copies, handed),
+                         out_shardings=out_shardings)

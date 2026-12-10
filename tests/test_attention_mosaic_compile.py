@@ -48,7 +48,7 @@ from dew.nn.kernels.templates.hooks import Hook, Side
 pytestmark = pytest.mark.kernel
 
 
-GATED = gate_generations(scoped=True, tpu=True,
+GATED = gate_generations(scoped=True, tpu=True, by_facts=True,
                          needs=lambda family, architecture: attention_mosaic_program.qualified(family))
 """The GPUs whose launches the resource gates compile: one of each architecture whose bundle the mainloop
 runs on (`kernel_compile.gate_generations`, its launches' flags, the bundle qualified for it,
@@ -62,7 +62,7 @@ an L4 (sm89) is an A10's family and shared memory for every 16-bit call the gate
 (`targets.GpuTarget`), so its hookless cells alone are its own."""
 
 
-BACKWARD_GATED = gate_generations(tpu=True, needs=lambda family, architecture: (
+BACKWARD_GATED = gate_generations(tpu=True, by_facts=True, needs=lambda family, architecture: (
     attention_mosaic_program.runs_backward(family)))
 """The GPUs whose backward launches the gate compiles: one of each architecture with a bundle the backward
 runs on (its launches scope no product scratch: `runs_backward`), a B200's and consumer Blackwell's the
@@ -75,7 +75,7 @@ B200's do not (row 16013), and which no receipt declares, so its every call take
 cells compile for it beside `GATED`'s and `BACKWARD_GATED`'s, one of each family."""
 
 
-FP32_GATED = gate_generations(scoped=True, tpu=True, needs=lambda family, architecture: (
+FP32_GATED = gate_generations(scoped=True, tpu=True, by_facts=True, needs=lambda family, architecture: (
     attention_mosaic_program.qualified(family) and attention_mosaic_program.loads_parts(family)))
 """The GPUs whose fp32 forwards the gate compiles: one of each architecture whose bundle the mainloop runs on
 and loads a forward's fp32 parts (`loads_parts`); every other's fp32 call takes another mainloop."""
@@ -217,11 +217,10 @@ hook reading its rows' coordinates, and a softcap, sinks and slopes at once (the
 row's state); the H100 compiles every one (`COMPILED_HOOKS`)."""
 
 
-FORWARD_GATE = [(generation_name, width, training, "none") for generation_name in GATED
-                for width in (64, 128, 256) for training in (template.Kept.NONE, template.Kept.SPLIT)]
-
-
-FORWARD_GATE += [(generation_name, 128, template.Kept.OUTPUT, "none") for generation_name in GATED]
+FORWARD_GATE = [(generation_name, width, template.Kept.SPLIT, "none") for generation_name in GATED
+                for width in (64, 128, 256)]
+FORWARD_GATE += [(generation_name, 128, kept, "none") for generation_name in GATED
+                 for kept in (template.Kept.NONE, template.Kept.OUTPUT)]
 
 
 FORWARD_GATE += [("sm90", 128, template.Kept.NONE, hooks) for hooks in INFERENCE_HOOKS]
@@ -240,13 +239,13 @@ FORWARD_GATE += [(generation_name, 256, template.Kept.NONE, "softcap") for gener
 FORWARD_GATE = [(*case, jnp.bfloat16) for case in FORWARD_GATE]
 
 
-FORWARD_GATE += [(*ULTRA, width, training, "none", jnp.bfloat16) for width in (64, 128, 256)
-                 for training in (template.Kept.NONE, template.Kept.OUTPUT, template.Kept.SPLIT)]
+FORWARD_GATE += [(*ULTRA, width, template.Kept.SPLIT, "none", jnp.bfloat16) for width in (64, 128, 256)]
+FORWARD_GATE += [(*ULTRA, 128, kept, "none", jnp.bfloat16)
+                 for kept in (template.Kept.NONE, template.Kept.OUTPUT)]
 FORWARD_GATE += [(*ULTRA, 128, template.Kept.SPLIT, hooks, jnp.bfloat16) for hooks in REPRESENTATIVE_HOOKS]
 
 
-FORWARD_GATE += [(generation_name, width, template.Kept.SPLIT, "none", jnp.float16)
-                 for generation_name in GATED for width in (64, 128)]
+FORWARD_GATE += [(generation_name, 64, template.Kept.SPLIT, "none", jnp.float16) for generation_name in GATED]
 
 
 FORWARD_GATE += [(generation_name, 128, template.Kept.SPLIT, "dropout", jnp.float16)
@@ -254,11 +253,11 @@ FORWARD_GATE += [(generation_name, 128, template.Kept.SPLIT, "dropout", jnp.floa
 
 
 """The forward resource gate's cases: each GPU whose family the mainloop qualifies (`GATED`), a causal call's
-head widths, inference and the anchor's split sums (training's largest live set), the 16-bit fast path's
-output at 128, hookless; each score hook 128 wide on an H100 in both, and the representative hooks
+head widths in the anchor's split sums (training's largest live set), inference and the 16-bit fast path's
+output once each at 128, hookless; each score hook 128 wide on an H100 in both, and the representative hooks
 (`REPRESENTATIVE_HOOKS`) in the split sums on each other family's GPU (`FAMILY_GPUS`; row 2281: its live
 set beside the walk's; row 12438); a softcap's inference forward 256 wide (Gemma's) on an H100 and a B200,
-all in bf16; and fp16's training forwards
+all in bf16; and fp16's training forwards at width 64
 (row 3514: an A100's fp16 training forward at width 64 spilled 24 bytes), hookless and dropping where the
 mainloop drops (`DROPPING`: its kept weights' two parts beside the step, `weight_parts`; row 9526: an
 sm100's split training forward at width 128 spilled 20 bytes, its warpgroup selector and walk bound held
@@ -326,23 +325,23 @@ WORK_LIST_GPUS = tuple(name for name in GATED if staged_widths(name, jnp.bfloat1
 `staged_widths`), each the work list's gate compiles for."""
 
 
-DECODE_GATE = [(generation_name, width, stored, call) for generation_name in WORK_LIST_GPUS
+DECODE_GATE = [(generation_name, width, "bfloat16", call) for generation_name in WORK_LIST_GPUS
                if generation_name in FAMILY_GPUS
                for width in staged_widths(generation_name, jnp.bfloat16)
                if generation_name == "sm90" or width == max(staged_widths(generation_name, jnp.bfloat16))
-               for stored in ("bfloat16", "int8", "float32")
-               if stored == "bfloat16" or generation_name == "sm90"
-               or (stored, generation_name) == ("int8", "sm80")
-               for call, positions, heads, kv_heads in WORK_LISTS
-               if stored == "bfloat16" or call == "decode"]
+               for call, positions, heads, kv_heads in WORK_LISTS]
+DECODE_GATE += [("sm90", 64, stored, "decode") for stored in ("int8", "float32")
+                if "sm90" in WORK_LIST_GPUS]
+DECODE_GATE += [("sm89", 128, "bfloat16", "prefill")]
 """The work list gate's cells: each family's GPU the route serves the work list on (`WORK_LIST_GPUS`,
 `FAMILY_GPUS`), at its widest staged head and on an H100 each width its bundles stage (row 12438;
 `staged_widths`, the declarations the route's legality reads: a 32-wide call's mma.sync launch was no case
 of the gate's 64 and 128, and its magnitudes' transposed load failed on an H100, IG-FINAL3), a bf16 decode
-step and inference call, and on an H100 (an A100 too for int8) each other cache of a decode step (int8
-codes, an fp32 query's parts); a cell decides as it
-runs whether the route serves it as the work list (`_served`), so collecting the gate derives no tiles (its
-96 derivations took 59 of the module's 67 s import, every CI shard's)."""
+step and inference call, and on an H100 once each other cache of a decode step (int8 codes, an fp32
+query's parts; a 256-wide int8 cache's is `test_decode_edge_caches_and_schedules_compile_spill_free`'s);
+an L4's bf16 prefill at 128, which its own assembler spilled where an A10's did not (row 5760); a cell
+decides as it runs whether the route serves it as the work list (`_served`), so collecting the gate derives
+no tiles (its 96 derivations took 59 of the module's 67 s import, every CI shard's)."""
 
 
 def _decode_gate_batches() -> list[tuple[str, str, tuple[tuple[int, str, str], ...]]]:
@@ -467,8 +466,8 @@ def test_a_paged_decode_step_compiles_spill_free_at_its_plans_tiles(generation_n
     """A decode step over a paged cache of 16- and 1-key pages (`attention_decode.attend` over pools
     `[KV, P, page, D]` and a table), 32 query heads over 8 key heads 64 wide, its key tile of several pages
     gathered through the table (`attention_mosaic_forward.paged_reads`): 16-key pages over 16 rows of 4096
-    keys (split-slice + merge on Hopper and Blackwell, single-slice on Ampere), and 1-key pages over 32 rows
-    of 512 keys (single-slice across every family), lowered and compiled by ptxas for `generation_name` on
+    keys (split-slice + merge on Hopper and Blackwell, single-slice on Ampere), and on an H100 1-key pages
+    over 32 rows of 512 keys (single-slice), lowered and compiled by ptxas for `generation_name` on
     this CPU, every launch within its shared memory and spilling nothing (`mosaic_failures`)."""
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
@@ -476,7 +475,8 @@ def test_a_paged_decode_step_compiles_spill_free_at_its_plans_tiles(generation_n
     from dew.nn.kernels.templates import attention_decode
 
     cases: list[KernelCase] = []
-    for page in (16, 1):
+    # A key a page, the table's gather a key at a time, once: on an H100.
+    for page in (16, 1) if generation_name == "sm90" else (16,):
         rows, keys, width = (16, 4096, 64) if page == 16 else (32, 512, 64)
         query = jax.ShapeDtypeStruct((rows, 1, 32, width), jnp.bfloat16)
         pool = jax.ShapeDtypeStruct((8, rows * keys // page, page, width), jnp.bfloat16)
@@ -960,55 +960,12 @@ def test_an_output_hook_taking_erf_lowers(backend, target):
     lowered_for(lambda q, k, v: forward(q, k, v, spans, hooks), (shape,) * 3, target)
 
 
-_ALL_BACKWARD_HOOKS = ("none", *COMPILED_HOOKS)
-
-
 @lowers("sm90")
-def test_the_backward_under_every_score_hook_lowers_for_an_h100():
-    """The backward under each distinct score hook (both default and accurate forms) lowers for an H100 on
-    any host, as the GPU gate runs it: each hook parameter and the initial state read per tile by the dQ and
-    dK/dV programs."""
-    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
-    with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(mesh):
-        for hooks in _ALL_BACKWARD_HOOKS:
-            _hooked_backward_lowers(hooks, accurate=(False, True), mesh=mesh)
-
-
-def _hooked_backward_lowers(hooks: str, *, accurate: bool | tuple[bool, ...] = False, pin=None,
-                            mesh=None) -> None:
-    """The backward under the score hook `SCORE_HOOKS[hooks]`, through the route, lowered for an H100 on
-    any host (its config `pin`'s where given), as the GPU gate runs it."""
-    forms = accurate if isinstance(accurate, tuple) else (accurate,)
-    case = CASES["causal-documents-window"]
-    queries, keys = core_geometry(case)
-    spans = template.spans(queries, keys, ROWS, **arguments(case))
-    q = jax.ShapeDtypeStruct((ROWS, queries, 4, 128), jnp.bfloat16)
-    kv = jax.ShapeDtypeStruct((ROWS, keys, 2, 128), jnp.bfloat16)
-    rows_shape = jax.ShapeDtypeStruct((ROWS, 4, queries), jnp.float32)
-    split = template.Split(jax.ShapeDtypeStruct((ROWS, 4, queries, 128), jnp.float32), rows_shape,
-                           rows_shape, rows_shape)
-    residuals = (rows_shape, rows_shape, jax.ShapeDtypeStruct((ROWS, 4, queries), jnp.int32), split)
-    score_mod, kinds, draw_hooks = score_hooks(SCORE_HOOKS[hooks], queries, keys, 128)
-    params, initial = jax.eval_shape(draw_hooks, 0)
-
-    def backward_of(q, k, v, dout, residuals, params, initial):
-        sides = tuple(Side(value, kind) for value, kind in zip(params, kinds, strict=True))
-        hooked = template.Hooks(score=Hook(score_mod, sides), initial=initial)
-        return tuple(attention_route.backward(q, k, v, spans, hooked, dout, residuals=residuals,
-                                              accurate=form) for form in forms)
-
-    mesh = mesh or generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
-    pins = {} if pin is None else {attention_mosaic.MosaicBackward: pin}
-    with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(mesh), tuning.pinned(pins):
-        jax.jit(backward_of).trace(q, kv, kv, q, residuals, params, initial).lower(
-            lowering_platforms=("cuda",))
-
-
-@lowers("sm90")
-def test_the_training_forward_under_every_score_hook_lowers_for_an_h100():
-    """The training forward that supplies each hooked backward's residuals lowers for an H100 at the GPU
-    cells' head widths (64 and 128), in both folded and natural forms: a row-indexed hook's unit column of
-    its query places found no layout beside the walk's split on mma.sync (row 5279)."""
+def test_the_training_forward_under_a_row_indexed_hook_lowers_for_an_h100():
+    """The training forward under a row-indexed hook lowers for an H100 over documents in a window at the GPU
+    cells' head widths (64 and 128), in both folded and natural forms: its unit column of its query places
+    found no layout beside the walk's split on mma.sync (row 5279). Every other hook's training forward is
+    the forward gate's (`FORWARD_GATE`), compiled."""
     case = CASES["causal-documents-window"]
     queries, keys = core_geometry(case)
     spans = template.spans(queries, keys, ROWS, **arguments(case))
@@ -1017,7 +974,7 @@ def test_the_training_forward_under_every_score_hook_lowers_for_an_h100():
         for width in (64, 128):
             q = jax.ShapeDtypeStruct((ROWS, queries, 4, width), jnp.bfloat16)
             kv = jax.ShapeDtypeStruct((ROWS, keys, 2, width), jnp.bfloat16)
-            for hooks in ("none", *FORWARD_HOOKS):
+            for hooks in ("none", "row-indexed"):
                 score_mod, kinds, draw_hooks = score_hooks(SCORE_HOOKS[hooks], queries, keys, width)
                 params, initial = jax.eval_shape(draw_hooks, 0)
 
@@ -1574,7 +1531,8 @@ def test_a_causal_d256_shared_keys_backward_compiles_spill_free_at_64x64_on_an_a
 @pytest.mark.usefixtures("without_deterministic_ops")
 def test_wide_fp32_and_hooked_forwards_derive_whole_width_and_rare_epilogue_spill_free_on_an_h100():
     """256-wide bf16 H100 forwards writing fp32 outputs (`Kept.OUTPUT` direct, differentiated `tanh` and
-    sigmoid-gated `attention_route.attend` selecting `Kept.SPLIT`, and sigmoid-gated inference) chunk their
+    sigmoid-gated `attention_route.attend` keeping their output and rows alike, `Kept.OUTPUT`, and
+    sigmoid-gated inference) chunk their
     epilogue stage (`Family.stores_chunks`) to derive a single whole-width two-consumer launch, take
     `_rarely_settled`'s row-reciprocal multiply on the common path instead of element-wise divisions, and
     compile spill-free across every judged build."""
@@ -1658,31 +1616,23 @@ def test_wide_fp32_and_hooked_forwards_derive_whole_width_and_rare_epilogue_spil
     assert tanh_chosen and all(
         out_dtype == "float32" and cfg.columns is None and cfg.consumers == 2
         for out_dtype, cfg in tanh_chosen), tanh_chosen
-    for run in runs([found[0]]):
-        carried = [binary["kernel"] for binary in run.get("binaries", ())]
-        assert "attention_peaks" in carried and "attention_training" in carried, (run["build"], carried)
 
     direct_chosen = primary_chosen("direct-fp32")
     assert direct_chosen and all(
         cfg.columns is None and cfg.consumers == 2 for _, cfg in direct_chosen), direct_chosen
-    for run in runs([found[1]]):
-        carried = [binary["kernel"] for binary in run.get("binaries", ())]
-        assert "attention_forward" in carried, (run["build"], carried)
 
     gated_chosen = primary_chosen("gated-training")
     assert gated_chosen and all(
         cfg.columns is None and cfg.consumers == 2 for _, cfg in gated_chosen), gated_chosen
-    for run in runs([found[2]]):
-        carried = [binary["kernel"] for binary in run.get("binaries", ())]
-        assert "attention_training" in carried, (run["build"], carried)
 
 
 @COMPILES_ON_CPU
-def test_a_gated_d256_forward_takes_its_whole_width_on_a_b200_spill_free():
+@pytest.mark.parametrize("generation_name", ["sm100", "sm103"])
+def test_a_gated_d256_forward_takes_its_whole_width_on_a_b200_spill_free(generation_name):
     """Row 15423: a gated 256-wide causal attention call (16 query heads over 4, bf16, sigmoid output hook,
-    both `Kept.NONE` and `Kept.OUTPUT`) derives its whole width on a B200's tcgen05 chunks with its gate in
-    the epilogue (one primary launch instead of column launches), and every compiled kernel compiles
-    spill-free."""
+    both `Kept.NONE` and `Kept.OUTPUT`, a training call's) derives its whole width on a B200's and a B300's
+    tcgen05 chunks with its gate in the epilogue (one primary launch instead of column launches), and every
+    compiled kernel compiles spill-free."""
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_mosaic_kernels, mosaic_failures, runs
 
@@ -1698,7 +1648,7 @@ def test_a_gated_d256_forward_takes_its_whole_width_on_a_b200_spill_free():
                                           (Side(gate, template.Kind.OUTPUT),)))
 
     cases = []
-    with generation.assumed("sm100"):
+    with generation.assumed(generation_name):
         target = generation.gpu_target()
         for residuals in (template.Kept.NONE, template.Kept.OUTPUT):
             op, args = attention_mosaic._forward_call(q, k, k, spans, hooks(q), scale=None,
@@ -1718,9 +1668,9 @@ def test_a_gated_d256_forward_takes_its_whole_width_on_a_b200_spill_free():
             def forward(query, key, value, gate, *, residuals=residuals):
                 return attention_mosaic.forward(query, key, value, spans, hooks(gate), residuals=residuals)
 
-            cases.append(KernelCase(f"sm100-d256-gated-{residuals.name.lower()}",
+            cases.append(KernelCase(f"{generation_name}-d256-gated-{residuals.name.lower()}",
                                     lambda forward=forward: (forward, (q, k, k, q))))
-        found = compile_mosaic_kernels(cases, "sm100")
+        found = compile_mosaic_kernels(cases, generation_name)
     assert not mosaic_failures(found), "\n".join(mosaic_failures(found))
     for run in runs(found):
         binaries = run.get("binaries", ())

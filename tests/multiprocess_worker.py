@@ -251,10 +251,12 @@ def dump_params(path: Path, params) -> None:
 def mode_topology(args) -> dict:
     import jax
 
+    from dew._cache import persist_compilations
     from dew.distributed.batches import shard_batch
     from dew.distributed.placement import MeshSpec
     from dew.training import runtime
 
+    persist_compilations()
     mesh = MeshSpec(fsdp=args.fsdp_size).build()
     rows = BATCH // args.processes
     local = row_marked_batch()[args.process_id * rows:(args.process_id + 1) * rows]

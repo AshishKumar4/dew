@@ -27,6 +27,8 @@ import jax.numpy as jnp
 import numpy as np
 from flax import linen as nn
 
+from .sharding import constrained
+
 
 @dataclasses.dataclass(frozen=True)
 class RuleParameter:
@@ -148,7 +150,9 @@ class AnchorShift(nn.Module):
 
     @nn.compact
     def __call__(self, weights) -> jax.Array:
+        # Held whole before the tokens' weights contract it, as a read's queries are (`DepthAttention`).
         shift = self.param('bias', nn.initializers.zeros, (self.knots, self.features), jnp.float32)
+        shift = constrained(shift, jax.sharding.PartitionSpec())
         return jnp.einsum('...r,rd->...d', jnp.asarray(weights, jnp.float32), shift)
 
 

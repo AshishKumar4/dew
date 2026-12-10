@@ -835,9 +835,11 @@ def test_a_looped_decoder_states_what_its_gathered_passes_read():
                       model.gathered_span(), fsdp=2)
 
 
-@pytest.mark.parametrize("rule", [None, ResidualReads(1, TimeReads(3))],
-                         ids=["by state", "by residual reads"])
-def test_a_looped_fsdp_step_reduces_each_layers_gradients_once_where_its_passes_read_it_gathered(rule):
+@pytest.mark.parametrize(("rule", "refined"), [(None, False), (ResidualReads(1, TimeReads(3)), False),
+                                               (ResidualReads(1, TimeReads(3)), True)],
+                         ids=["by state", "by residual reads", "by residual reads, refined"])
+def test_a_looped_fsdp_step_reduces_each_layers_gradients_once_where_its_passes_read_it_gathered(rule,
+                                                                                                refined):
     """A looped training step under FSDP (four CPU devices) whose passes read their block gathered
     (`Loop.gathered`) reduces no more of its layers' matrix gradients than the same decoder run once: each
     layer's once, its passes' partial sums summed before. Reading it sharded, its passes reduce their own
@@ -847,32 +849,65 @@ def test_a_looped_fsdp_step_reduces_each_layers_gradients_once_where_its_passes_
     its own per shard, `sharding.tied_at_layer`): a norm's scale, of rank one, read by each pass apart, is
     reduced each pass either way, and an activation's cotangent is of rank three. A loop of residual reads
     gathers alike, its reads' parameters held replicated (`looping.summed_reads`): a product of them and a
-    pass's weights alone, which a reduced copy failed to type, each pass reducing its rank-one gradient."""
+    pass's weights alone, which a reduced copy failed to type, each pass reducing its rank-one gradient. No
+    read exchanges tokens all-to-all. A refinement query's times (`RefinementLoss`) enter the gathered region
+    through a reshard, which ends a fused product's region (`fusion._one_mesh`). At split 2 a window of two
+    microbatches holds the block's copies across them (`narrow.HandedCopies`), its passes' partial sums
+    reduced once, at its commit: each reduction counted as often as it runs, the scan's of every other
+    matrix twice, so fewer than twice split 1's; where a tensor axis splits the block beside FSDP, none is
+    held whole, and the passes gather it a microbatch (`sharding.splits_beside`)."""
     import optax
     from token_support import repeated_token_batch
 
     from dew.distributed.batches import shard_batch
+    from dew.objectives.refinement import RefinementLoss
     from dew.telemetry.instrumentation import hlo_instructions
     from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
 
-    def reductions(loop: Loop | None) -> int:
-        mesh = MeshSpec(fsdp=4)
+    def reductions(loop: Loop | None, split: int = 1, tensor: int = 1) -> tuple[int, ...]:
+        mesh = MeshSpec(fsdp=4 // tensor, tensor=tensor)
         advanced = TrainerAdvanced(layout=Layout(min_shard=1))
-        trainer = Trainer(LMObjective(tiny(num_layers=4, loop=loop), 16), optax.adam(1e-3),
+        refinement = RefinementLoss(0.5) if refined and loop is not None else None
+        objective = LMObjective(tiny(num_layers=4, loop=loop), 16, refinement=refinement)
+        trainer = Trainer(objective, optax.adam(1e-3), split=split,
                           key=jax.random.key(0), mesh=mesh, advanced=advanced, checkpoints=None, tracker=None)
         trainer.device_mesh = mesh.build(jax.devices()[:4])
         state, _, _ = trainer.place()
         trainer.compile(state, shard_batch(trainer.device_mesh, next(repeated_token_batch(VOCAB, 8, 17))))
         assert trainer.executable is not None
-        return sum(sum(len(shape) == 2 for shape in instruction.shapes)
-                   for instruction in hlo_instructions(trainer.executable).values()
-                   if {"all-reduce", "reduce-scatter"} & {instruction.op, *instruction.fused}
-                   and not (instruction.groups and all(len(group) == 1 for group in instruction.groups)))
+        commit = trainer._compiled.planned.commit
+        # The matrices reduced, as often as each runs, in the step and its window's commit where apart, and of
+        # the loop's, those reduce-scattered back to their shards and those all-reduced whole: none
+        # (`sharding.gathered_over`), the CPU's wide sums (`dew_float64_sum`) apart; and the reads'
+        # all-to-alls, none, a read's parameters held whole before the tokens meet them.
+        programs = (trainer.executable, *(() if commit is None else (commit.executable,)))
+        moving = [instruction for program in programs for instruction in hlo_instructions(program).values()
+                  if not (instruction.groups and all(len(group) == 1 for group in instruction.groups))]
+        reduced = [(instruction,
+                    round(instruction.runs) * sum(len(shape) == 2 for shape in instruction.shapes))
+                   for instruction in moving
+                   if {"all-reduce", "reduce-scatter"} & {instruction.op, *instruction.fused}]
+        exchanged = sum("all-to-all" in {instruction.op, *instruction.fused} and any(
+            "loop_read" in str(at.op_name) or "loop_shift" in str(at.op_name) for at in instruction.traced)
+            for instruction in moving)
+        return exchanged, sum(count for _, count in reduced), *(sum(
+            count for instruction, count in reduced if kind in {instruction.op, *instruction.fused}
+            and any("looped" in (name := str(at.op_name)) and "dew_float64_sum" not in name
+                    for at in instruction.traced))
+            for kind in ("reduce-scatter", "all-reduce"))
 
     stated = {} if rule is None else {"step_norm": False, "rule": rule}
     loop = functools.partial(Loop, 3, layers=(1, 3), **stated)
-    once, gathered, sharded = reductions(None), reductions(loop(gathered=True)), reductions(loop())
-    assert gathered <= once < sharded, (gathered, once, sharded)
+    found = list(map(reductions, (None, loop(gathered=True), loop())))
+    (_, once, *_), (_, gathered, scattered, whole), (_, sharded, *_) = found
+    # A refinement query's parameters reduce beside the layers', which the step run once has none of.
+    assert gathered < sharded if refined else gathered <= once < sharded, found
+    assert scattered and not whole and not any(row[0] for row in found), found
+    if not refined:
+        split = [reductions(loop(gathered=True), split=2),
+                 *([] if rule else [reductions(loop(gathered=True), split=2, tensor=2)])]
+        (_, windowed, _, held), *_ = split
+        assert windowed < 2 * gathered and not held and not any(row[0] for row in split), split
 
 
 UNROLLED_SEEDS = 8
@@ -1089,10 +1124,16 @@ def test_a_sum_a_gathered_region_writes_out_is_placed_back_taken(sum_, placed):
     placed back within the region, as a pass's sown value is, or returned from it, `explicit_over` placing
     it back outside the region's mesh. A copy of the matrix handed whole on each device, stacked over the axis
     (`looping.handed_copy`), reads as the gathered one (`handed_over`), no move made, and a product's gradient
-    of it over the region's rows is each device's own rows' share, stacked as the copy is."""
+    of it over the region's rows is each device's own rows' share, stacked as the copy is: summed back onto
+    the matrix's shard beside its own gradient, as a window's commit takes them, it is their total
+    (`transaction.with_partials`, `folded_partials`); and a state's copies of another layout hold none of
+    a step's (`narrow.holds_copies`)."""
     from dew.nn.backbones.looping import handed_copy
+    from dew.nn.protocols import GATHERED_COPY
     from dew.nn.sharding import explicit_over, gathered_over, handed_over, typed_on
     from dew.training import MeshSpec
+    from dew.training.narrow import HandedCopies, holds_copies
+    from dew.training.transaction import folded_partials, with_partials
 
     mesh = MeshSpec(fsdp=8).build(jax.devices()[:8])
     weight = np.arange(64, dtype=np.float32).reshape(16, 4)
@@ -1120,9 +1161,15 @@ def test_a_sum_a_gathered_region_writes_out_is_placed_back_taken(sum_, placed):
         out = jax.jit(region)(rows)
         shares = jax.jit(jax.grad(lambda copy, rows: jnp.sum(explicit_over(
             lambda rows: rows @ handed_over(copy, {"fsdp"}).T, rows))))(copy, rows)
+        handed, laid = HandedCopies((("w",),), ("fsdp",), mesh), {"w": held.sharding}
+        total = jax.jit(lambda own, shares: folded_partials(
+            with_partials({"w": own}, {"w": shares}, handed, laid), handed, laid))(held, shares)["w"]
     expected = columns.T @ columns if sum_ == "unreduced" else weight
     np.testing.assert_array_equal(np.asarray(out), expected)
     np.testing.assert_array_equal(np.asarray(shares), np.broadcast_to(columns[:, None, :], (8, 16, 4)))
+    np.testing.assert_array_equal(np.asarray(total), weight + np.asarray(shares).sum(0))
+    assert holds_copies({GATHERED_COPY: {"w": copy}}, {}, {"w": copy})
+    assert not holds_copies({GATHERED_COPY: {"v": copy}}, {}, {"w": copy})
 
 
 @pytest.mark.parametrize("loop", [
@@ -1147,24 +1194,3 @@ def test_a_looped_decoders_program_holds_one_pass_whatever_its_count(loop):
     assert loops >= 1 and eight - four < four / 10
 
 
-def test_a_calls_own_stop_reads_every_exit_it_read_whole():
-    """A call's own stop's rule reads the exits its stop has read, whole and in pass order, the last the one
-    just read (`RowStop.rule`): a three-pass loop's stop reading after its first and second passes reads
-    the first pass's exit states beside the second's at its second read, where it compares them (row
-    16028: the loop's threshold's slots of logits alone, handed to every rule, left a rule reading an
-    earlier exit's states nothing)."""
-    from dew.nn.backbones.loop_stopping import RowStop
-
-    model = tiny(num_layers=4, loop=Loop(3, layers=(1, 3), exit_gate=True))
-    ids = jnp.zeros((2, 12), jnp.int32)
-    variables = model.init(jax.random.key(0), ids)
-    read = []
-
-    def rule(exits):
-        read.append([each.states.shape for each in exits])
-        earlier = exits[-2].states if len(exits) > 1 else exits[-1].states
-        return jnp.all(earlier == exits[-1].states, axis=-1) & False
-    model.apply(variables, ids, loop_stop=RowStop(rule, frozenset({1, 2})))
-    # The second read's rule traced once a branch its switch traces (`sown_switch`), each alike.
-    (first, *second) = read
-    assert len(first) == 1 and second and all(each == first * 2 for each in second)

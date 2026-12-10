@@ -7,14 +7,20 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
-- Dew's JAX build is 0.12.2.post14 across `jax`, `jaxlib` (Linux x86_64 and aarch64, macOS arm64,
+- Dew's JAX build is 0.12.2.post15 across `jax`, `jaxlib` (Linux x86_64 and aarch64, macOS arm64,
   and Windows x86_64), and the Linux CUDA 12 and CUDA 13 plugins and PJRT plugins. Multi-GPU
   profiler traces larger than protobuf's 2 GiB single-message limit stream across the plugin C API
   boundary and write to Riegeli archives instead of failing collection or locking the profiler
   session. Concurrent GPU FFI instantiations run on a dedicated thread pool rather than the shared
-  kernel compile pool, preventing compile deadlocks under the LLVM options lock. The Pallas GPU
-  interpreter runs load and store callbacks as host callbacks without entering device meshes or
-  building unused log records.
+  kernel compile pool, preventing compile deadlocks under the LLVM options lock, and a thunk's
+  kernel emission releases that lock while it waits. The Pallas GPU and TPU interpreters run their
+  load, store and synchronization callbacks on the host without entering device meshes or building
+  unused log records. A GPU executable compiled ahead of time carries its thunks, those inside
+  dynamic-slice fusions included, so a loaded executable names each kernel it launches. The Mosaic
+  GPU lowering cache's seal is kept warm across processes yet still notices files edited in place,
+  and a corrupt or deeply nested seal file is rehashed rather than failing the lowering. A
+  compilation cache listener or logger may reset the cache from inside its own callback without
+  deadlocking.
 
 - A Dew kernel's reverse-mode derivative sums its cotangent routes in float32. Its forward is
   computed as the kernel's meaning computes it, with every rounding kept. Where routes meet (a row

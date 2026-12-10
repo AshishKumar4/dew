@@ -396,6 +396,7 @@ class PreemptionNotice:
         # The notice's checks, each process's in step with its peers': the pool's sync points count
         # them, so a run's cooldown branches ask between their own steps too (`reached`).
         self._asked = 0
+        self._reached = False
         self._previous: Callable[[int, types.FrameType | None], object] | int | None = None
         self._installed = False
         # Only the main thread may set a handler; a fit run on another thread
@@ -416,7 +417,9 @@ class PreemptionNotice:
         self._signalled = True
 
     def reached(self) -> bool:
-        """Return whether to stop here, at this check.
+        """Return whether to stop here, at this check or at one before it: a notice
+        once reached stays reached, a run holding its stop to its update window's
+        close (`Trainer.fit`) asking on until then.
 
         In a pool, that is whether every process agreed to stop at this check,
         the sync point counting each check every process makes in step (each
@@ -424,12 +427,12 @@ class PreemptionNotice:
         run however its steps run; a pool without the preemption service
         never stops. A process outside a pool stops once SIGTERM has arrived.
         """
-        if not self._pool:
-            return self._signalled
-        if not preemption_service():
-            return False
-        self._asked += 1
-        return multihost_utils.reached_preemption_sync_point(self._asked)
+        if not self._reached and not self._pool:
+            self._reached = self._signalled
+        elif not self._reached and preemption_service():
+            self._asked += 1
+            self._reached = multihost_utils.reached_preemption_sync_point(self._asked)
+        return self._reached
 
 
 class SignalWake:

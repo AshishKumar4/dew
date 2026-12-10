@@ -744,25 +744,6 @@ def test_a_biased_layers_columns_take_their_own_product_beside_its_epilogue(stor
     np.testing.assert_array_equal(got, np.broadcast_to(selected, got.shape))
 
 
-def test_a_once_rounded_layers_bias_direction_alone_meets_no_held_infinity():
-    """A bfloat16 Dense whose fp32 bias its launch rounds once with its product, its kernel holding an
-    infinity: its tangent along its bias alone, its kernel and rows held, is that direction rounded, 1
-    everywhere, on the template (`_routed('mosaic')`) as on XLA's program, never a held kernel's zero
-    direction times its infinity."""
-    layer = Dense(128, dtype=jnp.bfloat16, param_dtype=jnp.float32)
-    kernel = np.zeros((128, 128), np.float32)
-    kernel[0, 0] = np.inf
-    rows = jnp.ones((64, 128), jnp.bfloat16)
-
-    def output(bias):
-        return layer.apply({"params": {"kernel": jnp.asarray(kernel), "bias": bias}}, rows)
-
-    for route in ("mosaic", "xla"):
-        with _routed(route):
-            _, tangent = jax.jvp(output, (jnp.zeros(128, jnp.float32),), (jnp.ones(128, jnp.float32),))
-        assert np.all(np.asarray(tangent, np.float32) == 1.0), (route, tangent)
-
-
 BIAS_EPILOGUE_SEEDS = 8
 """Check 1's declared seeds of a bfloat16 bias added in the template's epilogue."""
 

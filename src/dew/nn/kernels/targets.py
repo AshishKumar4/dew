@@ -905,7 +905,10 @@ TARGETS = {target.generation: target for target in (
               # A B200's steps: on XLA's path a loop iteration, 5.41 us (a one-element loop's slope over 64
               # to 1024 iterations, its rounds within a few percent of the line); in-kernel a dependent lane
               # reduction's 144.0 ns.
-              clocked={'NVIDIA B200': Clocked(step=5.41e-6, kernel_step=144.0e-9)},
+              # Its waited copy from the L2: one CTA's TMA copy into shared memory, issue to its barrier's
+              # completion.
+              clocked={'NVIDIA B200': Clocked(step=5.41e-6, kernel_step=144.0e-9,
+                                             copy=(175.4e-9, 4.032e-12))},
               # tools/device_facts.py on a B200: its stream's line over 1 MiB to 1 GiB, matching the dram
               # read of its 1 GiB; its launch a kernel after another with no programmatic dependent
               # launch (1.20 us); its hand-off device_facts' (0.651 us a round trip). Its multiprocessors'

@@ -145,12 +145,12 @@ media or multi-axis positions also keeps its own shapes.
 
 def length_ladder(top: int, smallest: int, rungs: int) -> tuple[int, ...]:
     """The lengths a task that scores whole requests compiles its passes at, shortest first: `top`, the
-    layout's window, so a request at the training window reads training's shape, and its halvings, `rungs`
+    layout's window, so a request at the training window reads training's shape, and its quarters, `rungs`
     of them at most (a budget's, `dew.decision.task.Budget.lengths`) and none shorter than `smallest`, the
-    shortest row the layout lays out. Each length is one program, which the task compiles once, up front,
-    rather than one per power of two of every request's length, rows and options
-    (`dew.decision.task.Decide.pass_shapes`)."""
-    return tuple(sorted({max(min(smallest, top), top >> step) for step in range(rungs)}))
+    shortest row the layout lays out. Each length is a few programs, which the task compiles once, rather
+    than one per power of two of every request's length, rows and options: a coarse ladder, a pass padding
+    its rows to the next rung (`dew.decision.task.Decide.pass_shapes`)."""
+    return tuple(sorted({max(min(smallest, top), top >> (2 * step)) for step in range(rungs)}))
 
 
 @runtime_checkable

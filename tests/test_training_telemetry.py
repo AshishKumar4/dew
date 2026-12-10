@@ -88,13 +88,23 @@ def parts(value):
 
 
 @pytest.mark.parametrize('accumulation', [1, 2])
-def test_complex_weights_descend_and_resume_where_the_whole_run_lands(tmp_path, accumulation):
+def test_complex_weights_descend_and_resume_where_the_whole_run_lands(tmp_path, monkeypatch, accumulation):
     """A real loss of complex weights descends. JAX's gradient of a real function of a complex
     weight is the conjugate of its steepest ascent, so the optimizer takes its conjugate: SGD at
     0.1 on |w - t|^2 moves w by -0.2 (w - t) each update, w_k = t (1 - 0.8^k). The committed norm is
-    the gradient's Euclidean norm, 2|t| at w = 0, and a run resumed from its checkpoint after two
-    updates lands where the whole run does."""
+    the gradient's Euclidean norm, 2|t| at w = 0, and a run a scheduler's notice reaches at its first
+    step stops where its first update's window closes, and resumed from there lands where the whole run
+    does."""
+    import signal
+
+    import dew.training.trainer as fitting
     from dew.training import Checkpoints
+    from dew.training.runtime import Preempted, PreemptionNotice
+
+    class Noticed(PreemptionNotice):
+        def reached(self) -> bool:
+            signal.raise_signal(signal.SIGTERM)  # the scheduler's notice, before the run's first check
+            return super().reached()
 
     target = np.array([1 + 2j, 3 + 4j], np.complex64)
     untracked = Trainer(ComplexSquared(COMPLEX_WIDTH), optax.sgd(.1), key=0,
@@ -140,7 +150,10 @@ def test_complex_weights_descend_and_resume_where_the_whole_run_lands(tmp_path, 
     norms = {step: scalars['train/grad_norm'] for step, scalars in sink.scalars
              if 'train/grad_norm' in scalars}
     assert norms[accumulation] == pytest.approx(np.sqrt(120.))
-    fit(2, directory=tmp_path)
+    with monkeypatch.context() as patched, pytest.raises(Preempted) as stopped:
+        patched.setattr(fitting, 'PreemptionNotice', Noticed)
+        fit(4, directory=tmp_path)
+    assert stopped.value.step == accumulation
     resumed = fit(4, directory=tmp_path).variables['params']['weight']
     np.testing.assert_array_equal(np.asarray(resumed), weight)
 

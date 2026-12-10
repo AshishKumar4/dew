@@ -100,6 +100,7 @@ if TYPE_CHECKING:
     from dew.data.placement import FirstFit
     from dew.decision.objective import DecisionObjective
     from dew.decision.sources import PretrainedDecision
+    from dew.decision.walking import Laid
     from dew.distributed.placement import Layout as Placement, MeshSpec
     from dew.inference.tasks import ResumedStep
     from dew.interop.layouts import Unwritable
@@ -136,24 +137,27 @@ class Budget:
     """The options every question of a pass pads to, the run's widest (training's own static width);
     None rounds each pass's widest up to a power of two, a program for each, compiled as it comes. A
     request of more widens its pass, compiling it."""
-    lengths: int = 4
-    """The window lengths a pass may take, longest first: the layout's window and its halvings, as many
+    lengths: int = 2
+    """The window lengths a pass may take, longest first: the layout's window and its quarters, as many
     as this names and none shorter than the layout's shortest row (`dew.inference.tasks.length_ladder`);
     1 is the layout's window alone."""
-    counts: tuple[int | Literal["powers", "most"], ...] = ("powers", "most")
+    counts: tuple[int | Literal["powers", "eighth", "most"], ...] = ("eighth", "most")
     """The window counts a pass of each length may take: "most", as many as `tokens` and `rows` allow;
-    "powers", the powers of 8 below that most (1, 8, 64, ...); or a count of its own, at most that most.
-    A pass takes the fewest declared that hold its rows, its rows placed over the largest (`PassPlan`):
-    the default is a lone request's one window, the powers of 8 and the most; ("most",) one program a
-    length, (1, "most") a lone request's pass beside it."""
+    "eighth", an eighth of that most; "powers", the powers of 8 below that most (1, 8, 64, ...); or a count
+    of its own, at most that most. A pass takes the fewest declared that hold its rows, its rows placed over
+    the largest (`PassPlan`), padded to them: the default's two counts a length, two lengths, are four pass
+    shapes, the few a cold start compiles, where the powers of 8 at four lengths were fourteen; a confidence
+    exit's windows running on take the eighth (`dew.decision.walking`). ("most",) is one program a length,
+    (1, "most") a lone request's pass beside it."""
 
     def __post_init__(self) -> None:
         if self.lengths < 1:
             raise ValueError(f"a pass takes windows of a length or more, not {self.lengths}")
-        if not self.counts or any(not (count in ("powers", "most") or (isinstance(count, int) and count >= 1))
+        if not self.counts or any(not (count in ("powers", "eighth", "most")
+                                       or (isinstance(count, int) and count >= 1))
                                   for count in self.counts):
-            raise ValueError(f"a budget's window counts are 'powers', 'most' or a count of 1 or more, and "
-                             f"name one or more; got {self.counts!r}")
+            raise ValueError(f"a budget's window counts are 'powers', 'eighth', 'most' or a count of 1 or "
+                             f"more, and name one or more; got {self.counts!r}")
 
 
 @dataclass(frozen=True)
@@ -197,9 +201,10 @@ class ConfidenceExit:
     `after` the head reads each row's exit, and a row whose every answer's top calibrated probability is at
     least `threshold` (a choice's and a score's likeliest option, a yes or no's likelier side) answers there,
     its tokens running no later pass; every other row answers at the loop's last pass
-    (`DecisionModel.row_stop`, `sure_rows`). A row is a laid-out row, one document of its window: rows packed
-    into one window stop apart, and the window leaves the batch a later pass computes over once all of them
-    have (`loop_stopping.compacted`). One pass, then the unsure rows again at every pass, answers
+    (`dew.decision.walking`, `sure_rows`). A row is a laid-out row, one document of its window: rows packed
+    into one window stop apart, and those still running move whole into the fewest windows of their device's
+    rows, a window's sure rows running no later pass (where a moved token would read what stayed behind, the
+    windows holding them run on whole). One pass, then the unsure rows again at every pass, answers
     alike, each pass run once, but for a row at the threshold's boundary: a row stops only where a stated
     rounding bound proves its served probabilities clear the threshold (`sure_rows`), so a row whose served
     top lies within float32's rounding of the threshold runs its full passes, never answering early where
@@ -240,11 +245,12 @@ def sure_rows(logits: jax.Array, inputs: DecisionInputs, temperatures: jax.Array
 
     Conservative, not exact: a question is sure where rest, widened by a stated rounding bound, still lies
     under `bound`, a confidence exit's `rest_bound` (`ConfidenceExit`), an operand of the program that reads
-    it (`_confident_logits`), so one program serves every threshold. The bound covers the float32 cast of the
-    logits' quotient and of the temperature, the difference to the maximum and its exponential (2^-21 of the
-    largest |z| among the question's real options), an exponential within 64 units in the last place and the
-    sum's roundings (2^-16 and 2^-23 an option), float64's own (far under these), and float32 flushing a term
-    under 2^-126 to zero; every product and the comparison round the safe way by a factor of 4 on the bound.
+    it (`dew.decision.walking`), so one program serves every threshold. The bound covers the float32 cast of
+    the logits' quotient and of the temperature, the difference to the maximum and its exponential (2^-21 of
+    the largest |z| among the question's real options), an exponential within 64 units in the last place and
+    the sum's roundings (2^-16 and 2^-23 an option), float64's own (far under these), and float32 flushing a
+    term under 2^-126 to zero; every product and the comparison round the safe way by a factor of 4 on the
+    bound.
     A question whose served top lies within that bound of the threshold is unsure here though served sure:
     its row runs its full passes. A question whose every other real option has logit -inf has a served top of
     exactly 1 and is sure. A question whose served probabilities are NaN (an option's logit NaN or +inf, or
@@ -640,8 +646,12 @@ class Decide(SavedRunTask, InItsForm):
         from dew.decision.sources import PretrainedDecision
         from dew.interop.pretrained import Pretrained
         from dew.registry import import_trusted
+        from dew.training.runtime import ready_process
 
         import_trusted(None, trust)
+        # A scoring process's first call: Dew's GPU pool taken before the load opens JAX's backend, where
+        # JAX's own would hold every pass to 75% of each GPU (`ready_process`).
+        ready_process()
         bundle = Pretrained.load(name, subfolder=subfolder, revision=revision, dtype=dtype,
                                   param_dtype="auto" if param_dtype is None else param_dtype)
         if not isinstance(bundle, PretrainedDecision):
@@ -1079,12 +1089,11 @@ class Decide(SavedRunTask, InItsForm):
     @functools.cached_property
     def pass_shapes(self) -> tuple[PassShape, ...]:
         """The shapes a text pass packs its rows into, declared once by the budget (`Budget.lengths`,
-        `Budget.counts`): windows of the layout's length and its halvings
-        (`dew.inference.tasks.length_ladder`), each at its window counts, by default one (a lone request's
-        pass), the powers of 8 below the most the budget's tokens and rows allow, and that most; each
-        window's question slots a run's window's of that length (`DecisionObjective.bounds`), its options
-        the budget's (`Budget`). Where the budget declares its options, each shape is one program, which
-        `compile_scoring` compiles."""
+        `Budget.counts`): windows of the layout's length and its quarters
+        (`dew.inference.tasks.length_ladder`), each at its window counts, by default an eighth of the most
+        the budget's tokens and rows allow, and that most; each window's question slots a run's window's of
+        that length (`DecisionObjective.bounds`), its options the budget's (`Budget`). Where the budget
+        declares its options, each shape's programs are known, which `compile_scoring` compiles."""
         shapes = []
         for length, bounds in self._bounds.items():
             most = max(1, min(self.budget.rows, self.budget.tokens // length))
@@ -1092,6 +1101,8 @@ class Decide(SavedRunTask, InItsForm):
             for count in self.budget.counts:
                 if count == "powers":
                     counts.update(8 ** power for power in range(math.floor(math.log(most, 8)) + 1))
+                elif count == "eighth":
+                    counts.add(max(1, most // 8))
                 else:
                     counts.add(most if count == "most" else min(count, most))
             shapes.extend(PassShape(length, count, bounds.questions, self.budget.options)
@@ -1368,10 +1379,12 @@ class Decide(SavedRunTask, InItsForm):
         """`_pass`'s forward over `rows`, before its logits are read: the logits on the weights' mesh with
         the exit passes where the model reports them or `confidence_exit` stops its rows, and the rows each
         later pass ran where it does (`_forward`), each window's rows (laid in the window its plan placed
-        them in, in the order the plan took them, one set of windows, `placed_windows`), the windows' fields
-        and their plan."""
+        them in, in the order the plan took them, one set of windows, `placed_windows`; under
+        `confidence_exit` a request's windows, side by side, spread over the mesh's devices,
+        `walking.striped`), the windows' fields and their plan."""
         from dew.data.packing import placed_windows
         from dew.decision.rows import PackedRows, forked_documents, model_row
+        from dew.decision.walking import Laid, Window, striped
 
         shape, rows, options, questions = planned.shape, planned.rows, planned.options, planned.questions
         pack = self.packing(shape, questions)
@@ -1381,6 +1394,11 @@ class Decide(SavedRunTask, InItsForm):
             raise ValueError(f"{len(rows)} rows pack into {len(windows)} windows of {shape.length} "
                              f"tokens, more than the {shape.rows} the pass holds; a plan says which rows "
                              "a pass holds (`planned`)")
+        held = self.variables if variables is None else variables
+        plan = RowPlan.over(mesh_of(held), shape.rows)
+        if confidence_exit is not None:
+            # Each device moves its own rows not yet sure on (`walking.walked`), so a request's are spread.
+            windows = striped(windows, plan)
         bounds = self._bounds[shape.length]
         in_context = self.layout.spans_in_context
         # A joint layout's windows hold their real options in as many slots as its bounds allow, as a
@@ -1390,47 +1408,57 @@ class Decide(SavedRunTask, InItsForm):
         read = PackedRows(shape.length, compact, in_context,
                           documents=forked_documents(self.layout, replace(bounds, questions=max(
                               bounds.questions, *(len(row.questions) for row in rows)))))
-        laid = [read.map(window) for window, _ in windows]
-        batch = {name: np.stack([window[name] for window in laid]) for name in laid[0]}
-        inputs = laid_out(batch, bounds.segments, spans_in_context=in_context,
-                          whole_blocks=whole_blocks_of(self.layout), attention=self.layout.attention,
-                          fork_depth=fork_depth(self.layout), joint_forks=joint(self.layout))
+
+        def laid(placed: Sequence[Window]) -> tuple[Batch, DecisionInputs]:
+            fields = [read.map(window) for window, _ in placed]
+            batch = {name: np.stack([window[name] for window in fields]) for name in fields[0]}
+            return batch, laid_out(batch, bounds.segments, spans_in_context=in_context,
+                                   whole_blocks=whole_blocks_of(self.layout),
+                                   attention=self.layout.attention, fork_depth=fork_depth(self.layout),
+                                   joint_forks=joint(self.layout))
+        batch, inputs = laid(windows)
         padded = RowPlan(None, len(windows), shape.rows, 0, 1).pad(inputs)
-        held = self.variables if variables is None else variables
-        plan = RowPlan.over(mesh_of(held), shape.rows)
-        # The places repeating a window to fill the pass's rows and its mesh's (`RowPlan.pad`), whose rows a
-        # stopping loop stops as it stops a sure row: their answers are read by none.
-        repeats = None if confidence_exit is None else plan.place(
-            plan.pad(np.arange(shape.rows) >= len(windows)) | plan.padding)
+        again = None if confidence_exit is None else Laid(documents, pack, windows, laid, batch, shape.rows,
+                                                          plan)
         forwarded = self._forward(held, plan.place(plan.pad(padded)), confidence_exit=confidence_exit,
-                                  repeats=repeats)
+                                  laid=again)
         return forwarded, windows, batch, plan
 
     @traced_in_its_form
     def _forward(self, variables: Variables, inputs: DecisionInputs, *, media: ModelInputs | None = None,
-                 confidence_exit: ConfidenceExit | None = None, repeats: jax.Array | None = None
+                 confidence_exit: ConfidenceExit | None = None, laid: "Laid | None" = None
                  ) -> tuple[jax.Array, jax.Array | None, jax.Array | None]:
         """`model.logits`, compiled through Dew's compile point (`program`), each GEMM's backend chosen from
         the program's own dots (`dew.nn.kernels.templates.compiling.targeted`): a configured context
         encoder's int8 products among them, whatever tower makes them; each question's exit pass `[B, Q]`
         where the model reports them (`DecisionModel.reports_exits`, its one program then `exit_logits`,
         which a warm start or `compile_scoring` compiles as it compiles the plain one) or `confidence_exit`
-        stops its rows (`_confident_logits`, the windows `repeats` marks `[B]` stopped as sure ones), else
-        None; and where it does, the batch rows each later pass ran (`DecisionModel.stopped_logits`), else
-        None."""
+        stops its rows (`dew.decision.walking`, a text pass's windows as `laid` laid them, which it lays its
+        rows not yet sure again from), else None; and where it does, the windows each later pass ran, else
+        None. A looped backbone's passes run by its pieces (`dew.decision.walking`), every reading sharing
+        their programs."""
+        from dew.decision.walking import walked, walks_in_pieces
+
         model = self.model
-        if confidence_exit is not None:
-            # The questions' temperatures as a response divides their logits by (`Calibration`).
-            table = self.calibration.temperatures.table([kind.kind for kind in KINDS],
-                                                        inputs.options.shape[-1])
-            confident = program(_confident_logits, static_argnums=(0, 5))
-            return confident(model, variables, inputs, table, repeats, confidence_exit.after,
-                             confidence_exit.rest_bound, media=media)
+        if confidence_exit is not None and not walks_in_pieces(model):
+            # One rule stops a call's passes: an exit threshold's gate is a rule of its own.
+            raise ValueError(f"a confidence exit stops a looped backbone's passes by pieces of one block, "
+                             f"every pass run: no exit threshold (its gate's own stop), several blocks, "
+                             f"shared cache or other sampler, which this {type(model.backbone).__name__} "
+                             f"holds (`looping.walks_in_pieces`)")
         if model.reports_exits:
             reported = program(type(model).exit_logits, static_argnums=(0,))
             return *reported(model, variables, inputs, media=media), None
+        if walks_in_pieces(model):
+            return walked(self, variables, inputs, media, confidence_exit, laid)
         logits = program(type(model).logits, static_argnums=(0,))(model, variables, inputs, media=media)
         return logits, None, None
+
+    def _windows_holding(self, length: int, count: int) -> int:
+        """The fewest windows a pass shape of `length` declares that hold `count` (`pass_shapes`), where a
+        confidence exit's unsure windows run on; `count` where none of them does."""
+        return min((shape.rows for shape in self.pass_shapes
+                    if shape.length == length and shape.rows >= count), default=count)
 
     def tournament(self, state: JSON, questions: Mapping[str, Question], *,
                    rounds: Knockout | Finalists = LAYA_ROUNDS) -> dict[str, Answer]:
@@ -1935,20 +1963,6 @@ class PassPlan:
 
 
 
-def _confident_logits(model: DecisionModel, variables: Variables, inputs: DecisionInputs,
-                      temperatures: jax.Array, repeats: jax.Array | None, after: int,
-                      bound: jax.typing.ArrayLike, *, media: ModelInputs | None = None
-                      ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """`model`'s option logits with each row's passes stopped on its own answers (`ConfidenceExit`, its
-    questions' `temperatures` a `Temperatures.table`), every row of a window `repeats` marks `[B]` (one
-    repeating another to fill the pass) stopped as a sure row is, each question's 1-based pass and the
-    batch rows each later pass ran (`DecisionModel.stopped_logits`): `Decide._forward`'s program."""
-    def sure(logits: jax.Array) -> jax.Array:
-        rows = sure_rows(logits, inputs, temperatures, bound)
-        return rows if repeats is None else rows | repeats[:, None]
-    return model.stopped_logits(variables, inputs, sure, after=after, media=media)
-
-
 class _Passes(NamedTuple):
     """One pass shape's passes so far (`PassTokens`): how many, the windows they computed, the declared
     ones and those a mesh's devices padded them to (`RowPlan.count`), their rows' real tokens, and its
@@ -1978,7 +1992,7 @@ class PassTokens:
             ) -> None:
         """Count a pass at `shape` over `rows`, computed in `windows` windows, its loop's later passes by
         the windows each ran (`widths`, read on the host; None where its loop stopped no rows,
-        `DecisionModel.stopped_logits`)."""
+        `dew.decision.walking.walked`)."""
         named = shape.rows, shape.length
         held = self.shapes.get(named, _Passes())
         looped = collections.Counter(dict(held.widths))

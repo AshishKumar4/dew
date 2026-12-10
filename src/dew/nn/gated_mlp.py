@@ -597,7 +597,7 @@ def _wide_packed_jvp(spec, primals, tangents):
         return packed(value.reshape(*value.shape[:-1], -1, 2, wide.GROUP)).reshape(hidden.shape)
 
     def dense(lhs, rhs):
-        # The direction's product in the operands' dtype, as a 16-bit layer's (`dense._widened_tangent`):
+        # The direction's product in the operands' dtype, as a 16-bit layer's (`dense._sixteen_bit_widened`):
         # reverse mode transposes it into that dtype's products of the cotangent, where one summed in fp32
         # and rounded transposed into fp32 products behind upcasts (an A100's wide training, two fp32
         # GEMMs of 6.8 and 7.2 ms against the apart form's 16-bit 3.3 ms ones, row 1958).
