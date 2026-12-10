@@ -20,14 +20,7 @@ from dew._facts import Held
 from dew.algebra import bits
 from dew.mesh import mesh_axes, spec_axes
 from dew.nn.derivative_kinds import KernelGlue, Protected, Surrogate
-from dew.nn.derivatives import (
-    Realization,
-    Reverse,
-    Statement,
-    bind,
-    marked,
-    with_gradients_formed,
-)
+from dew.nn.derivatives import Realization, Reverse, Statement, bind, marked, with_gradients_formed
 from dew.nn.kernels import generation, selection
 from dew.nn.kernels.formats import MxFp8, NvFp4Block
 from dew.nn.kernels.gemm import (

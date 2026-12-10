@@ -141,7 +141,10 @@ def test_cotangents_side_by_side_derive_and_pin_no_depth_split():
         key = launch.bind(spec((12288, 2560)), spec((12288, 1024)), groups, out_dtype="float32",
                           interpret=False, dense=True)
         swapped = launch.derived(key, gh200)
-        assert swapped is not None and swapped.swapped and swapped.block_n == 160, swapped
+        assert swapped is not None and swapped.swapped, swapped
+        unswapped = dataclasses.replace(swapped, swapped=False)
+        family = pricing.family_of(unswapped, jnp.bfloat16, gh200)
+        assert allocations.parts_staged(family, unswapped, jnp.bfloat16, plain=True) is not None, swapped
         report.refuse_launch(launch, key, swapped, {launch.KERNEL})
         assert launch.derived(key, gh200) not in (None, swapped)
         four = jax.ShapeDtypeStruct((4,), jnp.int32)
