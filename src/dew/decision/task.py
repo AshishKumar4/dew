@@ -100,7 +100,7 @@ if TYPE_CHECKING:
     from dew.data.placement import FirstFit
     from dew.decision.objective import DecisionObjective
     from dew.decision.sources import PretrainedDecision
-    from dew.decision.walking import Laid
+    from dew.decision.walking import LaidWindows
     from dew.distributed.placement import Layout as Placement, MeshSpec
     from dew.inference.tasks import ResumedStep
     from dew.interop.layouts import Unwritable
@@ -1384,7 +1384,7 @@ class Decide(SavedRunTask, InItsForm):
         `walking.striped`), the windows' fields and their plan."""
         from dew.data.packing import placed_windows
         from dew.decision.rows import PackedRows, forked_documents, model_row
-        from dew.decision.walking import Laid, Window, striped
+        from dew.decision.walking import LaidWindows, Window, striped
 
         shape, rows, options, questions = planned.shape, planned.rows, planned.options, planned.questions
         pack = self.packing(shape, questions)
@@ -1418,15 +1418,15 @@ class Decide(SavedRunTask, InItsForm):
                                    joint_forks=joint(self.layout))
         batch, inputs = laid(windows)
         padded = RowPlan(None, len(windows), shape.rows, 0, 1).pad(inputs)
-        again = None if confidence_exit is None else Laid(documents, pack, windows, laid, batch, shape.rows,
-                                                          plan)
+        again = None if confidence_exit is None else LaidWindows(documents, pack, windows, laid, batch,
+                                                                 shape.rows, plan)
         forwarded = self._forward(held, plan.place(plan.pad(padded)), confidence_exit=confidence_exit,
                                   laid=again)
         return forwarded, windows, batch, plan
 
     @traced_in_its_form
     def _forward(self, variables: Variables, inputs: DecisionInputs, *, media: ModelInputs | None = None,
-                 confidence_exit: ConfidenceExit | None = None, laid: "Laid | None" = None
+                 confidence_exit: ConfidenceExit | None = None, laid: "LaidWindows | None" = None
                  ) -> tuple[jax.Array, jax.Array | None, jax.Array | None]:
         """`model.logits`, compiled through Dew's compile point (`program`), each GEMM's backend chosen from
         the program's own dots (`dew.nn.kernels.templates.compiling.targeted`): a configured context

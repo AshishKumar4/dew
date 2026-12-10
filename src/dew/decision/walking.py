@@ -2,7 +2,8 @@
 before the block and its first pass, each later pass, the head's read, three programs a pass shape whatever
 the reading (one pass, every pass, a confidence exit stopping rows between passes), so a cold start compiles
 those and no switch over the batch's buckets holds a copy of the block (`dew.nn.backbones.looping.LoopPiece`).
-A confidence exit's rows not yet sure run on moved whole into the fewest windows of their device's (`Laid`).
+A confidence exit's rows not yet sure run on moved whole into the fewest windows of their device's
+(`LaidWindows`).
 """
 
 from __future__ import annotations
@@ -40,7 +41,7 @@ ids number from 1 (`dew.data.packing.placed_windows`)."""
 
 
 @dataclasses.dataclass(frozen=True)
-class Laid:
+class LaidWindows:
     """A text pass's windows as `Decide._forwarded` laid them, which a confidence exit's walk lays its rows
     not yet sure again from (`walked`): each row as the pass's packer reads one (`documents`) and the packer
     (`pack`), each window (`windows`), how the pass reads windows into its fields and inputs (`read`), the
@@ -81,7 +82,7 @@ class _Moved(NamedTuple):
 
 
 def walked(decide: Decide, variables: Variables, inputs: DecisionInputs, media: ModelInputs | None,
-           confidence_exit: ConfidenceExit | None, laid: Laid | None
+           confidence_exit: ConfidenceExit | None, laid: LaidWindows | None
            ) -> tuple[jax.Array, jax.Array | None, jax.Array | None]:
     """`Decide._forward` over a looped backbone (`walks_in_pieces`), its passes driven here between three
     programs, each compiled once a pass shape and shared by every reading (`DecisionModel.scoring_opened`,
@@ -128,7 +129,7 @@ def walked(decide: Decide, variables: Variables, inputs: DecisionInputs, media: 
         # Every window runs on as it is.
         return merged(logits, ran(held, inputs, after, steps)[1], sure)
 
-    def moved(moving: Laid, windows: Sequence[Sequence[_Moved]]):
+    def moved(moving: LaidWindows, windows: Sequence[Sequence[_Moved]]):
         relaid, source, back, _ = _relaid(moving, windows)
         devices = _devices(moving.plan) * moving.plan.processes
         walk = program(_moved, static_argnames=("devices", "reads_offsets"))(
@@ -214,7 +215,7 @@ def _devices(plan: RowPlan) -> int:
     return 1 if mesh is None else math.prod(mesh.shape[axis] for axis in request_axes(mesh)) // plan.processes
 
 
-def _halvings(laid: Laid) -> list[int]:
+def _halvings(laid: LaidWindows) -> list[int]:
     """A device's windows of `laid`'s pass and their halvings, `[n, n // 2, ..., 1]`: the sizes its rows not
     yet sure run on in, each device as many (`walked`)."""
     sizes = [laid.plan.count // _devices(laid.plan)]
@@ -243,7 +244,7 @@ def _movable(held: ScoringCarry, inputs: DecisionInputs, plan: RowPlan, reads_of
             and led((loop.bank, loop.first), 1 if reads_offsets else 0))
 
 
-def _documents(laid: Laid, sure: jax.Array) -> tuple[list[list[_Moved]], int] | None:
+def _documents(laid: LaidWindows, sure: jax.Array) -> tuple[list[list[_Moved]], int] | None:
     """Each of this process's devices' rows of `laid`'s pass not yet sure (`sure` `[count, Q]`, each
     question's), moved whole and in order into the fewest windows of its own its packer lays them in
     (`first_fit_windows`), and the smallest of a device's halvings of its windows that holds every device's
@@ -276,7 +277,7 @@ def _agreed(plan: RowPlan, most: int) -> int:
     return int(program(jnp.max)(plan.place(np.full(plan.count, most, np.int32))))
 
 
-def _filled(laid: Laid, windows: Sequence[Sequence[_Moved]], size: int) -> list[list[_Moved]]:
+def _filled(laid: LaidWindows, windows: Sequence[Sequence[_Moved]], size: int) -> list[list[_Moved]]:
     """Each device's `windows` filled to `size` with its first again, whose answers none reads, or where it
     moves none with its first window of `laid`'s pass whole (`_whole`): no token leaves its device."""
     per = laid.plan.count // len(windows)
@@ -287,13 +288,13 @@ def _filled(laid: Laid, windows: Sequence[Sequence[_Moved]], size: int) -> list[
     return filled
 
 
-def _whole(laid: Laid, place: int) -> _Moved:
+def _whole(laid: LaidWindows, place: int) -> _Moved:
     """The window at `place` of `laid`'s pass whole, as it was laid, its answers read by none."""
     fields, rows = laid.windows[laid.placed[place]]
     return _Moved(fields, tuple((place, row) for row in range(1, len(rows) + 1)), False)
 
 
-def _relaid(laid: Laid, windows: Sequence[Sequence[_Moved]]
+def _relaid(laid: LaidWindows, windows: Sequence[Sequence[_Moved]]
             ) -> tuple[DecisionInputs, jax.Array, jax.Array, RowPlan]:
     """A pass of `windows`, each device's own and as many each, read as `laid`'s pass reads its windows and
     placed as a pass of that many is (`RowPlan`): its inputs; each of its tokens' place among its device's
