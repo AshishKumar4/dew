@@ -214,11 +214,13 @@ def guarded_walk(walk: Callable, outs: tuple, tiles: "Tiles", products: int, pro
     accumulators hold the flagged walk's registers. Its stores land in the first launch's outputs in place
     (`into`, a mutable ref: no copy). Where no tile is flagged it walks nothing."""
     outs, flags = outs[:-1], outs[-1]
+    return (walked_again(walk, outs[0], flags, replay_tile(tiles, products), programs, epilogue=_summed),)
 
-    def summed(*accs):
-        return functools.reduce(jnp.add, accs)
 
-    return (walked_again(walk, outs[0], flags, replay_tile(tiles, products), programs, epilogue=summed),)
+def _summed(*accs):
+    """`guarded_walk`'s epilogue: its accumulators added in the walk's order. One function for every replay,
+    so equal replays hold one trace (a launch's statics compare it by identity)."""
+    return functools.reduce(jnp.add, accs)
 
 
 def walked_again(walk: Callable, stored: jax.Array, flags: jax.Array, tiles: "Tiles", programs: int, *,
