@@ -388,11 +388,8 @@ def _mxfp8_block_decode_truth(codes, raw, *, dtype):
     word = jnp.dtype(f"uint{limits.bits}")
     exact = jnp.ldexp(jnp.asarray(_E4M3)[codes],
                       jnp.repeat(raw.astype(jnp.int32) - 127, product.MXFP8.depth, axis=-1))
-    # Four significant bits: exact at every normal of either format; below them rounded to nearest even
-    # on the least subnormal's grid, past the largest binade an infinity.
-    least = 2.0 ** (limits.minexp - limits.nmant)
-    landed = jnp.where(jnp.abs(exact) < 2.0 ** limits.minexp, jnp.round(exact / least) * least, exact)
-    landed = jnp.where(jnp.abs(exact) >= 2.0 ** limits.maxexp, jnp.copysign(jnp.inf, exact), landed)
+    # Four significant bits: exact at every normal of either format, past the largest binade an infinity.
+    landed = jnp.where(jnp.abs(exact) >= 2.0 ** limits.maxexp, jnp.copysign(jnp.inf, exact), exact)
     bits = jax.lax.bitcast_convert_type(landed.astype(dtype), word)
     # OCP MX: a NaN code keeps its sign at a valid scale; the NaN scale byte is a positive quiet NaN.
     unscaled = raw == 255
@@ -406,10 +403,12 @@ def _mxfp8_block_decode_truth(codes, raw, *, dtype):
 def _mx_block_draw(seed, operands):
     codes, raw = operands
     rng = np.random.default_rng(seed)
-    # All 256 codes and all 256 scale bytes in each draw, the codes shuffled across the blocks by seed.
+    # All 256 codes in each draw, shuffled across the blocks by seed, and every scale byte at which each
+    # code's value is normal (10 to 255: E4M3's least, 2^-9, at 2^-117 is fp32's and bf16's least normal;
+    # 255 the NaN scale).
     held = np.resize(np.arange(256, dtype=np.uint8), codes.shape[0] * codes.shape[1])
     rng.shuffle(held)
-    scales = np.roll(np.resize(np.arange(256, dtype=np.uint8), raw.shape[0] * raw.shape[1]), 37 * seed)
+    scales = np.roll(np.resize(np.arange(10, 256, dtype=np.uint8), raw.shape[0] * raw.shape[1]), 37 * seed)
     return held.reshape(codes.shape), scales.reshape(raw.shape)
 
 

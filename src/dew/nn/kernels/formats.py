@@ -17,7 +17,7 @@ import numpy as np
 from jax.typing import DTypeLike
 
 from dew.algebra import bits
-from dew.nn.float_bits import exact_power2, largest_magnitude, quiet_nan, raw_fields, rounded_binary
+from dew.nn.float_bits import exact_power2, largest_magnitude, quiet_nan, raw_fields
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import product as formats_of
 from dew.nn.kernels.templates.gemm import packed
@@ -396,17 +396,16 @@ class MxFp8:
         return cls(codes.astype(jnp.float8_e4m3fn), scales[..., 0])
 
     def decoded(self, dtype=jnp.float32) -> jax.Array:
-        """Each E4M3 code times its E8M0 scale in `dtype`, with one destination rounding. The least
-        scale byte and subnormal result bits are kept on FTZ backends. A NaN code keeps its sign at a valid
-        scale; scale byte 255 gives a positive quiet NaN (OCP MX 5.4.1).
-        """
+        """Each E4M3 code times its E8M0 scale in `dtype`, with one destination rounding. A NaN code keeps
+        its sign at a valid scale; scale byte 255 gives a positive quiet NaN (OCP MX 5.4.1)."""
         exponent, invalid = e8m0_exponents(self.scales)
         exponent, invalid = (jnp.repeat(x, formats_of.MXFP8.depth, axis=-1) for x in (exponent, invalid))
         return _decode_mxfp8(jax.dtypes.canonicalize_dtype(dtype), self.codes, exponent, invalid)
 
 
 def _mxfp8_scale_arithmetic(dtype, codes, exponents, invalid):
-    """The floating linear rule; two normal factors even for the least E8M0 scale."""
+    """Each code times its block's power of two in `dtype` (at least fp32's width), rounded once to `dtype`:
+    two normal factors even at the least E8M0 scale, so the product is exact wherever it is normal."""
     wide = jnp.promote_types(dtype, jnp.float32)
     values = codes.astype(wide)
     values = jnp.where(exponents == -127, values * jnp.asarray(0.5, wide), values)
@@ -415,18 +414,9 @@ def _mxfp8_scale_arithmetic(dtype, codes, exponents, invalid):
 
 
 def _mxfp8_decoded(dtype, codes, exponents, invalid):
-    if dtype == jnp.float64:
-        landed = _mxfp8_scale_arithmetic(dtype, codes, exponents, invalid)
-    else:
-        # Every nonzero finite E4M3 code first widens to a normal fp32. Only the final exponent
-        # application can enter the subnormals, so round the stored product at its destination.
-        _, sign, biased, fraction = raw_fields(codes.astype(jnp.float32))
-        held = jnp.where(biased != 0, fraction | np.uint32(1 << 23), fraction)
-        power = biased.astype(jnp.int32) - 150 + exponents
-        landing = dtype if dtype in (jnp.float16, jnp.bfloat16, jnp.float32) else jnp.float32
-        place = power + 23 - jnp.finfo(landing).nmant
-        landed = rounded_binary(sign, held, power, landing, last=place)
-
+    """The codes at their blocks' scales (`_mxfp8_scale_arithmetic`), each NaN OCP MX's: a NaN code's its
+    stored sign, the NaN scale's positive."""
+    landed = _mxfp8_scale_arithmetic(dtype, codes, exponents, invalid)
     # Read the E4M3 sign from storage; an invalid E8M0 scale instead denotes an unsigned NaN.
     stored = jax.lax.bitcast_convert_type(codes, jnp.uint8)
     special = (stored & np.uint8(0x7F)) == np.uint8(0x7F)
@@ -436,8 +426,8 @@ def _mxfp8_decoded(dtype, codes, exponents, invalid):
 
 def _decode_mxfp8(dtype, codes, exponents, invalid):
     """The codes decoded at their blocks' scales (`_mxfp8_decoded`), linear in the codes
-    (`generation.linear_map`): its tangent the same exact decode at the codes' direction, its transpose the
-    floating arithmetic narrowed only to the stored code type, at every order."""
+    (`generation.linear_map`): its tangent the same decode at the codes' direction, its transpose the
+    arithmetic narrowed only to the stored code type, at every order."""
     if not jnp.issubdtype(dtype, jnp.inexact):
         return _mxfp8_decoded(dtype, codes, exponents, invalid)
 
@@ -459,8 +449,6 @@ def mxfp8_scale_bytes(largest: jax.Array) -> tuple[jax.Array, jax.Array]:
     NaN (the field all ones) its codes at a unit scale (0) and its byte the NaN scale `0xFF` (row 13164).
     Integer arithmetic on the bits alone: the one mapping `MxFp8.quantized` and the GEMM's quantizing
     epilogue (`quantized._mxfp8_quantize_epilogue`, in a kernel) share (row 13249)."""
-    from dew.nn.float_bits import raw_fields
-
     limits = jnp.finfo(largest.dtype)
     biased = raw_fields(largest)[2].astype(jnp.int32)
     finite = biased != (1 << limits.nexp) - 1
