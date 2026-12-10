@@ -158,6 +158,8 @@ def opened_launches(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | No
     """`jaxpr` with each launch of XLA's arithmetic a product region the pass takes opened in place
     (`_opened_where_fused`), before the pass rewrites its bodies (`program._rewritten`), which would leave its
     span declaring its statement no more; `jaxpr` itself where it holds no product."""
+    from dew.algebra import recognize
+
     if not recognize.binds_any(jaxpr, PRODUCTS):
         return jaxpr
     return _opened_where_fused(jaxpr, choice_context(_base))
