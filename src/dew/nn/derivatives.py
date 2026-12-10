@@ -642,7 +642,7 @@ def bind(statement: Statement, realization: Realization) -> Callable:
             *static, primals, tangents = arguments
             return derived(*static, primals, scheduled(*tangents))
 
-        declared = contracted("test_every_derived_tangent_holds_every_order")(
+        declared = contracted("test_every_derived_tangent_holds_its_bound_orders")(
             declared_tangent(_tangent_kind(statement, realization), at_policy, tangent,
                              nondiff_argnums=(0, *(index + 1 for index in fixed)), rule_kind=Algebra()))
 
