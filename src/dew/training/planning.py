@@ -2040,7 +2040,8 @@ class FitSearch[LossT, EffectsT]:
         (candidate, executable, _), sampled = fit[1], fit[2]
         headroom = next((probe.headroom for probe in reversed(self.probes)
                          if probe.fits and probe.split == split and probe.rung == rung), None)
-        copy = self.gathered_copy(candidate)
+        # Its copy quoted only where a compile at the rung measured its room (a probe that fitted there).
+        copy = None if headroom is None else self.gathered_copy(candidate)
         if copy is not None and headroom is not None and 0 <= headroom < copy * self.factor:
             # Past its whole charge, priced where it lives in the schedule its headroom was measured on.
             judged = executable if sampled is None else sampled.executable
