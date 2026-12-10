@@ -417,17 +417,17 @@ def _check_shared(directory: str) -> None:
             f"beside it (local_directory).")
 
 
-def _written_in_place(tree: Mapping[str, object]) -> bool:
-    """Whether orbax writes an array of `tree` from the array's own buffer.
-
-    Orbax copies each array to host memory before its async write and holds
-    the copy until the write lands. An array already in pinned host memory,
-    as a host layout keeps the optimizer state and the EMA copy, stays
-    where it is (`np.asarray` of it is a view), so the caller's buffer is
-    what the write reads, and the step after a save donates that buffer: a
-    GPU refuses ("Donation requested for buffer with external reference")."""
-    return any(isinstance(leaf, jax.Array) and leaf.sharding.memory_kind == "pinned_host"
-               for leaf in jax.tree.leaves(tree))
+def _landed_in_place(store: ocp.CheckpointManager, tree: Mapping[str, object]) -> None:
+    """A save of `tree` by `store` landed before it returns where orbax writes an array of it from the
+    array's own buffer: the persistent and the local save alike. Orbax copies each array to host memory
+    before its async write and holds the copy until the write lands. An array already in pinned host
+    memory, as a host layout keeps the optimizer state and the EMA copy, stays where it is (`np.asarray` of
+    it is a view), so the caller's buffer is what the write reads, and the step after a save donates that
+    buffer: a GPU refuses ("Donation requested for buffer with external reference")."""
+    if any(isinstance(leaf, jax.Array) and leaf.sharding.memory_kind == "pinned_host"
+           for leaf in jax.tree.leaves(tree)):
+        with region("checkpoint.write_in_place"):
+            store.wait_until_finished()
 
 
 def placement(tree: Mapping[str, StateLeaf]) -> dict[str, str]:
@@ -1499,10 +1499,8 @@ class Checkpoints:
         self._committed.pop(step, None)
         self._pending = (step, scores)
         self._frozen_pending = {digest for held in frozen.values() for digest in held.values()}
-        # Pinned-host state is written before returning; the docstring says why.
-        if _written_in_place(state_tree):
-            with region("checkpoint.write_in_place"):
-                persistent.wait_until_finished()
+        # Pinned-host state is written before returning (`_landed_in_place` says why).
+        _landed_in_place(persistent, state_tree)
 
     def scored(self, step: int, metrics: Mapping[str, float], ranking: Sequence[Ranking] = ()) -> None:
         """Publish `metrics` and the rankings they give for `step`, a committed step its save recorded without
@@ -1809,12 +1807,9 @@ class Checkpoints:
         (`_in_payloads`), its model alone where `weights_only`."""
         if weights_only and rollout is not None:
             raise ValueError("a weights-only snapshot resumes nothing, so it holds no rollout's state")
-        state, held_apart = laid.held(state, weights_only=weights_only), laid.held_apart
-        # A weights-only snapshot holds no data position, so gathers none.
-        state_tree = self._item(state, None if weights_only else saved, share, rollout,
-                                weights_only=weights_only)
+        state_tree = self._stage_item(state, saved, share, rollout, laid, weights_only=weights_only)
         profiles = None if weights_only else _profiles_at(state_tree)
-        state_tree, frozen = self._frozen(state_tree, held_apart)
+        state_tree, frozen = self._frozen(state_tree, laid.held_apart)
         state_tree, deltas = _with_ema_deltas(state_tree)
         return profiles, state_tree, frozen, deltas, _in_payloads(state_tree, None if profiles is None
                                                                   else profiles[0])
@@ -1841,8 +1836,7 @@ class Checkpoints:
         (`_check_placement`). A non-finite state is refused before the previous local step is touched
         (`refuse_non_finite`): a local copy is the one a restarted node reads first."""
         refuse_non_finite(state, step, lambda: self.latest)
-        state = _laid.held(state, weights_only=False)
-        state_tree = self._item(state, saved, share, rollout)
+        state_tree = self._stage_item(state, saved, share, rollout, _laid)
         written = placement(state_tree)
         grids = Grid.each({name: leaf for name, leaf in state_tree.items() if name != 'position'})
         coded, deltas = _with_ema_deltas(state_tree)
@@ -1870,9 +1864,15 @@ class Checkpoints:
                     "grids": None if grids is None else [to_record(grid, Grid) for grid in grids],
                 },
             )
-        if _written_in_place(state_tree):
-            with region("checkpoint.write_in_place"):
-                local.wait_until_finished()
+        _landed_in_place(local, state_tree)
+
+    def _stage_item(self, state: TrainState, saved: bytes | None, share: DataPartition | None,
+                    rollout: Mapping[str, object] | None, laid: _Laid, *,
+                    weights_only: bool = False) -> dict[str, StateLeaf]:
+        """`state` as a persistent and a local save stage it: the part its checkpoint holds, as `laid` lays
+        it out (`_Laid.held`), one item (`_item`), a weights-only snapshot's with no data position."""
+        return self._item(laid.held(state, weights_only=weights_only), None if weights_only else saved, share,
+                          rollout, weights_only=weights_only)
 
     @staticmethod
     def _item(state: TrainState, saved: bytes | None, share: DataPartition | None,

@@ -228,7 +228,7 @@ def _stored_as_delta(average, live) -> bool:
     Both have to be device arrays of one floating dtype and shape, placed
     by a sharding the planes' can be derived from. An average in pinned
     host memory is written as itself: orbax writes it from its own buffer
-    (`_written_in_place`), and differencing it would hold a second copy of
+    (`checkpoints._landed_in_place`), and differencing it would hold a second copy of
     it in the memory it was put there to spare.
     """
     return (isinstance(average, jax.Array) and isinstance(live, jax.Array)
