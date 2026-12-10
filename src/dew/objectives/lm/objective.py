@@ -156,7 +156,9 @@ from dew.objectives.refinement import (
     owners,
     query_at,
     query_flops,
-    refinement_terms,
+    refinement_metrics,
+    refinement_sums,
+    terms_of,
     times,
     token_documents,
     walks,
@@ -1924,8 +1926,9 @@ class LMObjective(TokenScorer):
             prediction = Ratio(prediction.total + self.mtp_weight * mtp_total, mass)
         if refining:
             assert scores.refinement is not None
-            prediction, units, reported["refinement"] = self._refined(prepared, scores.refinement, drawn,
-                                                                      weights, step, prediction, units)
+            prediction, units, refined = self._refined(prepared, scores.refinement, drawn, weights, step,
+                                                       prediction, units)
+            reported.update(refined)
         indexed = None
         if self.indexer is not None:
             # The KL per counted query, the paper's quantity, which the loss weighs by its own count: the
@@ -1973,7 +1976,7 @@ class LMObjective(TokenScorer):
         return (query_times, documents, segments), at
 
     def _refined(self, prepared: ModelInputs, walked, drawn: tuple | None, weights: jax.Array, step: Step,
-                 prediction: Ratio, units: jax.Array) -> tuple[Ratio, jax.Array, Ratio]:
+                 prediction: Ratio, units: jax.Array) -> tuple[Ratio, jax.Array, dict[str, Ratio]]:
         """`prediction` with the refinement term joined (`dew.objectives.refinement`), its tokens' `units`
         with each document's term weighed at its targets' `weights`, and the term's own report: the
         documents' target-weighted mean term, of the estimate the forward's own refined query sowed
@@ -1986,9 +1989,10 @@ class LMObjective(TokenScorer):
         assert drawn is not None, "a refining step's times are drawn before its forward (`_query_times`)"
         query_times, documents, segments = drawn
         rows = weights.shape[0]
-        terms = refinement_terms(None, walks(walked), step, rows=rows, documents=documents, segments=segments,
-                                 real=real_slots(_inputs(prepared).token_fields, weights.shape),
-                                 query_times=query_times)
+        sums = refinement_sums(None, walks(walked), step, rows=rows, documents=documents, segments=segments,
+                               real=real_slots(_inputs(prepared).token_fields, weights.shape),
+                               query_times=query_times)
+        terms = terms_of(sums)
         owned = owners(rows, documents, weights if segments is None else segments)
         masses = owned_masses(weights, owned, terms.shape[0])
         # Each token's share of its document's term, at its own target's weight (`_Scored.units`).
@@ -1996,7 +2000,9 @@ class LMObjective(TokenScorer):
         shared = shared * weights.astype(terms.dtype)
         units = units + term.weight * jnp.pad(shared, ((0, 0), (0, units.shape[1] - shared.shape[1])))
         refined = mass_weighted(terms, masses)
-        return with_term(prediction, refined, term.weight), units, refined
+        drawn_times = (query_times if documents is None else query_times[:, 1:]).reshape(-1)
+        return with_term(prediction, refined, term.weight), units, {
+            "refinement": refined, **refinement_metrics(sums, terms, masses, drawn_times)}
 
     def evaluate(self, params, batch, step: Step):
         """Score the complete batch teacher-forced, using EMA when present; the

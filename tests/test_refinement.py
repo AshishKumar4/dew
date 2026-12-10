@@ -56,11 +56,11 @@ def halves(*document_ids: int) -> np.ndarray:
 
 
 def test_a_documents_term_is_its_blocks_errors_over_their_travel_its_own_tokens_alone():
-    """Each document's term is, over its blocks, ‖G - Y‖² over ‖Y - X‖², each summed over its own tokens and
-    features (a window's filler, -1, in none): a block it did not travel is left out, two blocks' opposite
-    errors each count, as no sum of errors before their squares would. Only G trains: X and Y, the walk's
-    ends, take no gradient, and neither does the point between them, which is X at τ = 0 and Y at 1. Every
-    value a small integer and every travel a power of two, so float32 holds each sum and ratio exactly."""
+    """Each document's term is ‖G - Y‖² over ‖Y - X‖², each summed over its blocks, its own tokens and
+    features (a window's filler, -1, in none): one ratio of sums, a block it did not travel erring all the
+    same, two blocks' opposite errors each counting, as no sum of errors before their squares would. Only G
+    trains: X and Y, the walk's ends, take no gradient, and neither does the point between them, which is X
+    at τ = 0 and Y at 1. Every value a small integer, each ratio float32's own rounding of it."""
     first = np.arange(2 * 2 * 5 * 2, dtype=np.float32).reshape(2, 2, 5, 2) % 7
     owned = np.array([[0, 0, 1, 1, -1], [2, 2, 2, -1, -1]], np.int32)
     moved = np.zeros_like(first)
@@ -71,15 +71,15 @@ def test_a_documents_term_is_its_blocks_errors_over_their_travel_its_own_tokens_
     moved[:, 0, 4] = (9, 9)  # filler, which no document reads
     last = first + moved
     error = np.zeros_like(first)
-    error[0, 0, 1] = (1, 1)  # document 0: 2 / 4, then nothing
-    error[1, 0, 3] = (3, 0)  # document 1's untraveled block errs, and is left out
-    error[0, 1, 1] = (1, 0)  # document 2's blocks err one way, then the other: 1 / 16 each
+    error[0, 0, 1] = (1, 1)  # document 0: 2 over 4 + 16
+    error[1, 0, 3] = (3, 0)  # document 1's untraveled block errs: 9 over 8
+    error[0, 1, 1] = (1, 0)  # document 2's blocks err one way, then the other: 2 over 32
     error[1, 1, 2] = (-1, 0)
     error[:, 0, 4] = (5, 5)
     estimate = last + error
     x, y, g = jnp.asarray(first), jnp.asarray(last), jnp.asarray(estimate)
     terms = document_terms(g, x, y, jnp.asarray(owned), 3)
-    np.testing.assert_array_equal(terms, np.array([0.5, 0.0, 0.125], np.float32))
+    np.testing.assert_array_equal(terms, np.array([2 / 20, 9 / 8, 2 / 32], np.float32))
 
     def summed(x, y, g):
         return jnp.sum(document_terms(g, x, y, jnp.asarray(owned), 3))
@@ -134,12 +134,10 @@ def lm(refinement: RefinementLoss | None = None) -> LMObjective:
 
 
 def test_the_loss_takes_the_term_at_its_weight_and_the_walks_ends_train_nothing():
-    """A refinement term joins the training loss at its weight: the loss's numerator is the cross entropy's
-    plus the weight times the documents' target-weighted term, over the cross entropy's mass, which is the
-    term's own. The term trains the loop's block alone, through its one query of the field: the walk's ends
-    (its anchor, its first and its last offsets) are cut from the gradient, so the embedding they are computed
-    from, which the query does not read, takes none of it, bit for bit. A validation pass, as a step that does
-    not train, takes no term, and so is the objective's without it."""
+    """A refinement term joins the training loss at its weight: the cross entropy's numerator plus the weight
+    times the documents' target-weighted term, over the cross entropy's mass, the term's own. It trains the
+    loop's block alone, through its one query: the walk's ends are cut from the gradient, so the embedding
+    takes none of it, bit for bit. A validation pass, which does not train, takes no term."""
     rows = ids(2, 13, seed=5)
     rows = rows.at[1, 9:].set(0)  # the second row's tail padding counts no target
     batch = {TEXT_KEY: rows}
@@ -151,6 +149,8 @@ def test_the_loss_takes_the_term_at_its_weight_and_the_walks_ends_train_nothing(
     np.testing.assert_array_equal(joined.total, task.total + (0.5 * term.total).astype(task.total.dtype))
     np.testing.assert_array_equal(joined.mass, task.mass)
     np.testing.assert_array_equal(term.mass, task.mass)
+    shown = {name: ratio(aux.pooled[f"refinement/{name}"]) for name in ("low", "mid", "high", "still")}
+    assert sum(shown[name].mass for name in ("low", "mid", "high")) == term.mass and shown["still"].total == 0
 
     def term_total(params):
         return reported(refined.loss({**variables, "params": params}, batch, at)[1]).total

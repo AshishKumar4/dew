@@ -197,6 +197,10 @@ class Candidate:
     saves (`FitSearch.kept`, `keeping.named_saves`), read only by a jump."""
     share: float = 1.0
     """The share of a microbatch's rows a device holds, its batch's leading leaf as placed."""
+    scanned: bool = False
+    """Whether its step scans its microbatches in one program and commits their window at its end
+    (`dew.training._candidates.scans_window`): one call a step, no conditional and no host gap between
+    microbatches."""
 
     @property
     def lowered(self) -> jax.stages.Lowered:
@@ -723,8 +727,10 @@ class Planned:
         return record
 
     def parts(self, mesh: Mesh) -> list[jax.Array]:
-        """The microbatch index of each of the step's `split` calls, on every device of `mesh`."""
-        return [jax.device_put(np.int32(part), NamedSharding(mesh, P())) for part in range(self.split)]
+        """The microbatch index of each of the step's `split` calls, on every device of `mesh`: one call, its
+        first, where its program scans them all (`Candidate.scanned`)."""
+        calls = 1 if self.candidate.scanned else self.split
+        return [jax.device_put(np.int32(part), NamedSharding(mesh, P())) for part in range(calls)]
 
     def guided(self, profile: bytes, runs: int, mesh: Mesh, relower: Callable[[], Candidate]) -> Planned:
         """This plan with its program compiled again under the options its executable compiled under, guided
@@ -829,15 +835,20 @@ class Trials:
 
             # The window its microbatches pool apart committed as the run commits it, once it fills
             # (`WindowCount`, the runner's).
-            count = None if planned.commit is None else WindowCount(local_count(stepped.window_size))
+            scanned = planned.candidate.scanned
+            count = (None if planned.commit is None and not scanned
+                     else WindowCount(local_count(stepped.window_size)))
 
             def once() -> None:
                 nonlocal current
                 if count is not None:
                     count.read(current.accumulation)
+                    if scanned:
+                        count.scannable(planned.split, closes=planned.commit is None)
                 for part in parts:
                     current, *stepped = planned.executable(current, held, self.batch, part)
-                    if planned.commit is not None and count is not None and count.filled():
+                    covered = planned.split if planned.candidate.scanned else 1
+                    if planned.commit is not None and count is not None and count.filled_by(covered):
                         loss, _, finite, *_ = stepped
                         current, *_ = planned.commit.executable(current, held, loss, finite)
                 if count is not None:
