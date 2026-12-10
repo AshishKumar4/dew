@@ -534,6 +534,9 @@ jobs:
     needs: shards-plan
     runs-on: ubuntu-latest
     timeout-minutes: 35
+    env:
+      # The tasks a shard runs at once, one a runner core (ubuntu-latest: 4); the land queue packs each shard to it.
+      DEW_SHARD_WORKERS: "4"
     strategy:
       fail-fast: false
       max-parallel: 16
@@ -608,7 +611,8 @@ jobs:
         run: |
           set -uo pipefail
           python3 - <<'PY'
-          import base64, gzip, hashlib, io, json, os, shutil, subprocess, sys, tarfile, time
+          import base64, concurrent.futures, gzip, hashlib, io, json, os, shutil, subprocess, sys, tarfile, threading
+          import time
           from pathlib import Path
 
           MAX_TASK_ARTIFACT_BYTES = 10 * 1024 * 1024
@@ -642,79 +646,83 @@ jobs:
           shard_artifact_files = 0
           archived_any = False
 
-          with tarfile.open(art_tar_path, "w:gz") as art_tar:
-            for task in shard["tasks"]:
-              idx = int(task["idx"])
-              task_root = runner_tmp / f"task-{idx}"
-              task_tmp = task_root / "tmp"
-              task_art = task_root / "artifacts"
-              task_tree = task_root / "dew"
-              task_tmp.mkdir(parents=True, exist_ok=True)
-              task_art.mkdir(parents=True, exist_ok=True)
-              out_file = task_root / "verdict.json"
-              env = {
-                **os.environ,
-                "JAX_PLATFORMS": "cpu",
-                "PYTHONFAULTHANDLER": "1",
-                "DEW_TEST_CACHE": "off",
-                "DEW_MAINLINE": task.get("main") or mainline,
-                "TMPDIR": str(task_tmp),
-                "ARMADA_ARTIFACTS": str(task_art),
-              }
-              cmd = [
-                "python3",
-                "tools/armada/ci.py",
-                "task",
-                f"--python={task['python']}",
-                f"--tests={task['tests']}",
-                f"--split={task.get('split') or ''}",
-                f"--out={out_file}",
-                "--cache=off",
-                f"--census={task.get('census') or ''}",
-                f"--main={task.get('main') or mainline}",
-              ]
-              t0 = time.monotonic()
-              timed_out = False
-              try:
-                # Isolate each task in its own fresh detached worktree of INPUT_SHA so tracked, untracked,
-                # or sibling writes from an earlier task can never leak into a later task in the same shard.
+          # DEW_SHARD_WORKERS tasks at once, each in its own worktree; Git's worktree list written one task at a time.
+          worktrees = threading.Lock()
+
+          def ran(task):
+            idx = int(task["idx"])
+            task_root = runner_tmp / f"task-{idx}"
+            task_tmp = task_root / "tmp"
+            task_art = task_root / "artifacts"
+            task_tree = task_root / "dew"
+            task_tmp.mkdir(parents=True, exist_ok=True)
+            task_art.mkdir(parents=True, exist_ok=True)
+            out_file = task_root / "verdict.json"
+            env = {
+              **os.environ,
+              "JAX_PLATFORMS": "cpu",
+              "PYTHONFAULTHANDLER": "1",
+              "DEW_TEST_CACHE": "off",
+              "DEW_MAINLINE": task.get("main") or mainline,
+              "TMPDIR": str(task_tmp),
+              "ARMADA_ARTIFACTS": str(task_art),
+            }
+            cmd = [
+              "python3",
+              "tools/armada/ci.py",
+              "task",
+              f"--python={task['python']}",
+              f"--tests={task['tests']}",
+              f"--split={task.get('split') or ''}",
+              f"--out={out_file}",
+              "--cache=off",
+              f"--census={task.get('census') or ''}",
+              f"--main={task.get('main') or mainline}",
+            ]
+            t0 = time.monotonic()
+            timed_out = False
+            try:
+              # Isolate each task in its own fresh detached worktree of INPUT_SHA so tracked, untracked,
+              # or sibling writes from an earlier task can never leak into a later task in the same shard.
+              with worktrees:
                 subprocess.run(
                   ["git", "-C", str(base_repo), "worktree", "add", "-q", "--detach", str(task_tree), input_sha],
                   check=True,
                 )
-                for name, target in venv_links.items():
-                  link_path = task_tree / name
-                  if not os.path.lexists(link_path):
-                    os.symlink(target, link_path)
-                if fetched_src.exists():
-                  fetched_dst = task_tree / "tests" / "fixtures" / "fetched"
-                  fetched_dst.parent.mkdir(parents=True, exist_ok=True)
-                  if not os.path.lexists(fetched_dst):
-                    os.symlink(fetched_src, fetched_dst)
-                # Copy checked-hash src/__pycache__ produced by tools/armada/install.sh so each isolated
-                # worktree reuses precompiled Dew bytecode without sharing writable directories across tasks.
-                for cache_dir in base_src_caches:
-                  if cache_dir.is_dir():
-                    rel_cache = cache_dir.relative_to(base_repo)
-                    shutil.copytree(cache_dir, task_tree / rel_cache, dirs_exist_ok=True)
-                proc = subprocess.run(
-                  cmd,
-                  cwd=str(task_tree),
-                  env=env,
-                  stdout=subprocess.PIPE,
-                  stderr=subprocess.STDOUT,
-                  text=True,
-                  errors="replace",
-                  timeout=1200,
-                )
-                rc = proc.returncode
-                output = proc.stdout
-              except subprocess.TimeoutExpired as exc:
-                timed_out = True
-                rc = 124
-                raw_out = exc.stdout or ""
-                output = raw_out.decode("utf-8", errors="replace") if isinstance(raw_out, bytes) else str(raw_out)
-              finally:
+              for name, target in venv_links.items():
+                link_path = task_tree / name
+                if not os.path.lexists(link_path):
+                  os.symlink(target, link_path)
+              if fetched_src.exists():
+                fetched_dst = task_tree / "tests" / "fixtures" / "fetched"
+                fetched_dst.parent.mkdir(parents=True, exist_ok=True)
+                if not os.path.lexists(fetched_dst):
+                  os.symlink(fetched_src, fetched_dst)
+              # Copy checked-hash src/__pycache__ produced by tools/armada/install.sh so each isolated
+              # worktree reuses precompiled Dew bytecode without sharing writable directories across tasks.
+              for cache_dir in base_src_caches:
+                if cache_dir.is_dir():
+                  rel_cache = cache_dir.relative_to(base_repo)
+                  shutil.copytree(cache_dir, task_tree / rel_cache, dirs_exist_ok=True)
+              proc = subprocess.run(
+                cmd,
+                cwd=str(task_tree),
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                errors="replace",
+                timeout=1200,
+              )
+              rc = proc.returncode
+              output = proc.stdout
+            except subprocess.TimeoutExpired as exc:
+              timed_out = True
+              rc = 124
+              raw_out = exc.stdout or ""
+              output = raw_out.decode("utf-8", errors="replace") if isinstance(raw_out, bytes) else str(raw_out)
+            finally:
+              with worktrees:
                 subprocess.run(
                   ["git", "-C", str(base_repo), "worktree", "remove", "--force", str(task_tree)],
                   check=False,
@@ -728,7 +736,14 @@ jobs:
                   stdout=subprocess.DEVNULL,
                   stderr=subprocess.DEVNULL,
                 )
-              elapsed = round(time.monotonic() - t0, 2)
+            return out_file, task_art, rc, output, round(time.monotonic() - t0, 2), timed_out
+
+          with concurrent.futures.ThreadPoolExecutor(int(os.environ["DEW_SHARD_WORKERS"])) as pool:
+            results = list(pool.map(ran, shard["tasks"]))
+
+          with tarfile.open(art_tar_path, "w:gz") as art_tar:
+            for task, (out_file, task_art, rc, output, elapsed, timed_out) in zip(shard["tasks"], results):
+              idx = int(task["idx"])
               tail = "\n".join(output.splitlines()[-120:])
               rows_obj = None
               if out_file.is_file():
