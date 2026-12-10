@@ -24,8 +24,7 @@ from dew.nn.programs import on_host
 from dew.nn.sharding import broadcast_axes, placed_like, varying
 
 # tests/test_samplers.py checks the Diffusers-named solvers' trajectories and
-# trajectory gradients against fixtures recorded by tools/diffusers_reference.py;
-# tools/diffusers_limits_reference.py verifies the finite endpoint limits.
+# trajectory gradients against fixtures recorded by tools/diffusers_reference.py.
 
 # A solver whose state nobody names is a solver over any state: `StateT` is
 # covariant, so `Solver` written bare is the type every concrete solver

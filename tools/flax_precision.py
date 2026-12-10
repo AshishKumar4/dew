@@ -1,6 +1,6 @@
 """The one precision context a reference's array code runs its float64 oracles under where a module pins a
-dtype, the counterpart to src/_dew_torch/precision.py's `float64`: Diffusers' Flax modules', MaxText's
-(tools/maxtext_worker.py), and the NumPy of Diffusers' image processor.
+dtype, the counterpart to src/_dew_torch/precision.py's `float64`: Diffusers' Flax modules', MaxText's,
+and the NumPy of Diffusers' image processor.
 
 A Flax module built at float64 (`dtype=jnp.float64`, its parameters widened, JAX's x64 on) still computes in
 a narrower dtype wherever its code names one: Diffusers' `get_sinusoidal_embeddings` takes its frequencies'
@@ -46,7 +46,7 @@ def float64(modules: tuple[str, ...] = MODELS, names: tuple[str, ...] = ("float3
     """Within the block, the dtypes in `names` that each of `modules` (by import name) names through its
     `library` (`jnp`, or `np`: NUMPY) read as float64: float32 by default, the dtype a module pins where it
     means full precision; another where a module casts to a narrower one it means to keep (MaxText's tied
-    table's bfloat16, tools/maxtext_worker.py). NumPy's is Diffusers' image processor's, whose
+    table's bfloat16). NumPy's is Diffusers' image processor's, whose
     `pil_to_numpy` and normalization pin float32 (tools/native_diffusion_worker.py)."""
     with contextlib.ExitStack() as scope:
         for name in modules:

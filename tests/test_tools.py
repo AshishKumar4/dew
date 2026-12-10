@@ -1,7 +1,6 @@
 """The scripts under tools/ that no other test imports and runs.
 
-Each is loaded from its file, the way tests/test_benchmark_data.py loads
-benchmark_data.py, and run on a case small enough for CPU in seconds. A
+Each is loaded from its file and run on a case small enough for CPU in seconds. A
 reference generator writes its tiny fixture into a temporary directory and
 the result is compared with what is committed: data/config/weight identity,
 and named arithmetic outputs under the existing family parity contracts.
@@ -10,15 +9,12 @@ benchmark runs its pure pieces, and its real entry point where the step
 compiles on CPU in seconds.
 """
 
-import dataclasses
 import json
-from pathlib import Path
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from flax import linen as nn
 from tool_support import FIXTURES, REPO_ROOT, linted, load
 
 CLAIMS = json.loads((FIXTURES / "provenance.json").read_text())["references"]
@@ -51,20 +47,6 @@ CLAIMS = json.loads((FIXTURES / "provenance.json").read_text())["references"]
 
 # ---------------------------------------------------------------------------
 # tools/flaxdiff_reference.py
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
-# tools/optimizer_curve.py
-# ---------------------------------------------------------------------------
-
-# ---------------------------------------------------------------------------
-# tools/lm_step_parity.py
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
-# tools/benchmark_lm_head.py
 # ---------------------------------------------------------------------------
 
 
@@ -179,10 +161,6 @@ def test_the_delta_gates_timing_cells_run_each_arm_on_its_route():
 
 
 # ---------------------------------------------------------------------------
-# tools/reference_runs/scoreboard.py
-# ---------------------------------------------------------------------------
-
-# ---------------------------------------------------------------------------
 # tools/benchmark_host_offload.py
 # ---------------------------------------------------------------------------
 
@@ -196,50 +174,6 @@ def test_the_host_offload_benchmark_counts_each_parameter_in_the_memory_space_it
     compiled = jax.jit(lambda banked, x: x + 1.0, in_shardings=(host, resident), keep_unused=True).lower(
         jax.ShapeDtypeStruct((4,), jnp.float32), jax.ShapeDtypeStruct((4,), jnp.float32)).compile()
     assert tool.entry_spaces(compiled) == {"pinned_host": 1, "device": 1}
-
-
-# ---------------------------------------------------------------------------
-# tools/benchmark_quantized_serving.py
-# ---------------------------------------------------------------------------
-
-def test_the_quantized_serving_benchmark_samples_through_the_task_and_reads_its_real_rows(tmp_path):
-    """The benchmark's samples are the task's own walk and decode, read back as their real rows: a
-    pixel-space model's too, which has no autoencoder, and its twelve prompts once on eight devices,
-    which the walk pads to sixteen rows, so quality() scores twelve images against twelve prompts."""
-
-    from dew.diffusion import DirectPredictionTransform, FlowMatchingScheduler, Process
-    from dew.inference import TextToImage
-    from dew.inputs import Field, InputSpec
-    from dew.sampling import Euler
-
-    class Zero(nn.Module):
-        def __call__(self, x, time, train=False):
-            return jnp.zeros_like(x)
-
-    tool = load("benchmark_quantized_serving")
-    pipe = TextToImage(Zero(), Process(FlowMatchingScheduler(), DirectPredictionTransform()),
-                       InputSpec(Field("image", (2, 2, 1))), {}, steps=1, guidance=None, solver=Euler())
-    pixels, found = tool.sample(pipe, 0)
-    assert pixels.shape == (len(tool.PROMPTS), 2, 2, 1) and pixels.dtype == np.uint8
-    assert found == {"latents": 0, "pixels": 0}
-    # Its timed forward is the denoiser's program over the model, which sampling compiles through (3032).
-    class Scaled(nn.Module):
-        @nn.compact
-        def __call__(self, x, time, train=False):
-            return x * self.param("scale", nn.initializers.ones, ())
-
-    scaled = TextToImage(Scaled(), Process(FlowMatchingScheduler(), DirectPredictionTransform()),
-                         InputSpec(Field("image", (2, 2, 1))), {"params": {"scale": jnp.ones(())}}, steps=1,
-                         guidance=None, solver=Euler())
-    # The model's program's options reach the timed executable: an option `compiled_with` adds is one of
-    # them, and a bare jit of the step dumps nothing (row 3062); the prompts' own programs dump apart.
-    dumps = tmp_path / "dumps"
-    from dew.nn.kernels import options
-
-    with options.compiled_with({"xla_dump_to": str(dumps)}):
-        row = tool.forward(scaled)
-    assert row["forward_ms"] > 0 and row["weights_mib"] >= 0
-    assert any(dumps.glob("*jit_step*.txt"))
 
 
 # ---------------------------------------------------------------------------
@@ -981,42 +915,6 @@ def test_a_module_rebound_for_every_caller_is_reported_outside_the_suite(tmp_pat
                      *[("tools/bench.py", line, "SLOP012") for line in (5, 6, 7, 8, 8, 9, 10, 16)]]
 
 
-# ---------------------------------------------------------------------------
-# tools/benchmark_data.py
-# ---------------------------------------------------------------------------
-
-def test_the_data_benchmark_times_a_chain_under_its_own_loading_unless_its_flags_set_one():
-    """Without a `--loading.` flag the benchmark compiles the chain with no loading of its own, so the
-    chain's `loading(...)` is what it times, as a run reads it; a flag sets the tool's, which the
-    compile takes over the chain's."""
-    from dew.data.dataset import Loading
-
-    tool = load("benchmark_data")
-    assert tool.benchmark(["--steps", "3"]).loading is None
-    assert tool.benchmark(["--loading.workers", "2", "--steps", "3"]).loading == Loading(workers=2)
-
-
-@pytest.mark.parametrize("timeline", [None, 0.01, 0.2])
-def test_the_data_benchmark_checks_the_device_timelines_idle_and_reports_the_hosts_wait_beside_it(timeline):
-    """The loop's wait in `next(reader)` overlaps the updates still running on the device, so a host
-    that waits half of each step leaves the check to the device's own traced idle: it passes at 1%,
-    fails at 20%, and a run with no accelerator to trace has no check."""
-    tool = load("benchmark_data")
-    device = None if timeline is None else {"device_idle_fraction": timeline,
-                                            "device_input_idle_fraction": 0.0}
-
-    def arm(engine):
-        return {"workload": "text", "engine": engine, "loader": {"tokens_per_second": 100.0},
-                "parent_rss_peak_bytes": 1, "worker_rss_peak_bytes": 1,
-                "first_batch_from_open_seconds": 1.0,
-                "training": {"data_wait_ms": 2.0, "step_ms": 2.0, "device_timeline": device}}
-
-    [verdict] = tool.comparison([arm("dew"), arm("grain")])
-    assert verdict["host_data_wait_fraction"] == 0.5
-    checked = verdict["checks"].get("device_idle_under_5_percent")
-    assert checked == (None if timeline is None else timeline < 0.05)
-
-
 def test_an_image_pipeline_receipt_names_its_dataset_and_none_of_its_hosts_directories(tmp_path):
     """The image pipeline's receipt records its config as the data benchmark's does (tools/receipt_paths):
     the flowers' TFDS directory, given shell-expanded outside the checkout as its docstring lays it out
@@ -1034,126 +932,13 @@ def test_an_image_pipeline_receipt_names_its_dataset_and_none_of_its_hosts_direc
     assert tool.recorded_config(tool.Config(flowers=local))["flowers"] == "oxford_flowers102/2.1.1"
 
 
-def test_the_disk_bank_and_host_offload_receipts_name_none_of_their_hosts_directories(tmp_path):
-    """The disk-bank and host-offload benchmarks record their configs through tools/receipt_paths: a
-    checkpoint, a trace and an output outside the checkout by name, none whole (row 4210: their receipts
-    recorded resolved paths)."""
-    banks = load("benchmark_disk_banks")
-    config = banks.DiskConfig(checkpoint=tmp_path / "models" / "qwen3", trace=str(tmp_path / "trace"))
-    assert banks.recorded_config(config) == {**dataclasses.asdict(config), "checkpoint": "qwen3",
-                                            "trace": "trace"}
+def test_the_host_offload_receipt_names_none_of_its_hosts_directories(tmp_path):
+    """The host-offload benchmark records its config through tools/receipt_paths: an output outside the
+    checkout by name, never whole (row 4210: its receipt recorded resolved paths)."""
     offload = load("benchmark_host_offload")
     written = tmp_path / "offload.json"
     offload.main(offload.OffloadConfig(depths=[], out=str(written)))
     assert json.loads(written.read_text())["config"]["out"] == "offload.json"
-
-
-def test_a_data_scaling_receipt_names_no_directory_of_the_host_that_ran_it(tmp_path):
-    """The scaling receipt records its config's paths by their names outside the checkout (relative to it
-    within), so a receipt written on a CI host or a workstation names none of its directories (a
-    receipt recorded /home/ci/work/... and /armada/task/... paths)."""
-    tool = load("benchmark_data")
-    tool.run_scaling(tool.Scaling(output=tmp_path / "scaling.json", work=tmp_path / "work", shards=2,
-                                  records=8, cycles=(1,), steps=2, warmup=0, batch=2, image_size=8))
-    config = json.loads((tmp_path / "scaling.json").read_text())["config"]
-    assert (config["output"], config["work"]) == ("scaling.json", "work")
-
-
-def test_the_data_benchmark_counts_a_grain_packing_and_dews_alike_as_the_objective_counts_them():
-    """The data benchmark counts a batch's tokens and work as the run's objective counts them
-    (`real_lengths`, `training_flops`), whichever packer laid the batch out: Grain's first-fit
-    windows, laid out as Dew's read lays its own (`Coordinated`), hold the same real tokens as Dew's
-    windows of the same documents. An image's rows count, and its objective declares no work."""
-    import grain.experimental as gx
-    import grain.python as grain
-
-    from dew.data.compile import compile
-    from dew.data.dataset import DataPartition, Loading
-    from dew.data.pipeline import Pipeline
-    from dew.data.sources.memory import Memory
-    from dew.data.steps.generic import Coordinated
-
-    tool = load("benchmark_data")
-    worker = tool.Worker("dew", "text", Path("in"), Path("out"), tool.Measurement(seq_len=8))
-    objective = tool.objective_for(worker)
-    documents = [{"text": np.arange(1, size + 1, dtype=np.int32)} for size in (3, 5, 2, 4, 6)]
-    rows = grain.MapDataset.source(documents).to_iter_dataset()
-    native = list(gx.FirstFitPackIterDataset(rows, length_struct={"text": 9}, num_packing_bins=2,
-                                             shuffle_bins=False))
-    stacked = {name: np.stack([window[name] for window in native]) for name in native[0]}
-    laid = Coordinated(("text",), None).map(stacked)
-    loader = compile(Pipeline(Memory(documents)).pack(9, bins=2).batch(len(native)), read="memory",
-                     loading=Loading(workers=0, threads=1, read_buffer=0))
-    reader = loader.train(DataPartition())
-    try:
-        ours = next(reader)
-    finally:
-        reader.close()
-    expected = int(np.sum(objective.real_lengths(ours)))
-    counted = [tool.batch_counts(batch, objective)["tokens"] for batch in (laid, ours)]
-    assert counted == [expected, expected]
-    work = tool.Counted(iter([laid]), objective)
-    next(work)
-    assert work.counts.get()["model_flops"] == objective.training_flops(None, ours) > 0
-    image = tool.objective_for(tool.Worker("dew", "image", Path("in"), Path("out"), tool.Measurement()))
-    pictures = tool.Counted(iter([{"image": np.zeros((2, 8, 8, 3), np.uint8)}]), image)
-    next(pictures)
-    assert {key: value for key, value in pictures.counts.get().items() if key != "padded_tokens"} == {
-        "rows": 2, "tokens": 2, "model_flops": None}
-
-
-def test_the_data_benchmark_rates_its_training_window_over_the_whole_mesh_as_the_trainer_does():
-    """The data benchmark's training window is rated as the trainer's interval rates its steps
-    (`dew.training.interval.throughput`): the objective's work on the host's whole batch over the peak of
-    every device the step's mesh spans, not over one device's, and the compiled work, each device's, a
-    lower bound beside the launches it left out (row 3023)."""
-    from dew.nn.kernels.generation import gpu_target
-    from dew.telemetry.instrumentation import StepFlops
-
-    tool = load("benchmark_data")
-    peak = gpu_target("a100").bf16_peak
-    work, compiled = 3.0e13, StepFlops(2.0e12, 4.0e12)
-    rates = tool.rated(2.0, 2, 16, compiled, work, 8, peak=peak)
-    assert rates["model_mfu_bf16_peak"] == work / 8 / 2 / (2.0 / 2) / peak
-    assert rates["hlo_utilization_bf16_peak"] == compiled.hardware / 2 / (2.0 / 2) / peak
-    assert (rates["unsized_kernels_per_step"], rates["hlo_utilization_bound"]) == (0, "")
-    uncounted = tool.rated(2.0, 2, 16, StepFlops(2.0e12, 4.0e12, 6.0), None, 8, peak=peak)
-    assert uncounted["model_mfu_bf16_peak"] is None
-    assert uncounted["hlo_utilization_bf16_peak"] == compiled.hardware / 2 / (2.0 / 2) / peak
-    assert uncounted["unsized_kernels_per_step"] == 3.0
-    assert uncounted["hlo_utilization_bound"] == "_lower_bound"
-    # A loop counted at its stated bound: an upper bound, named so (train 1025's F3).
-    bounded = tool.rated(2.0, 2, 16, StepFlops(2.0e12, 4.0e12, 0.0, 1.0e12), None, 8, peak=peak)
-    assert bounded["hlo_utilization_bf16_peak"] == compiled.hardware / 2 / (2.0 / 2) / peak
-    assert bounded["hlo_utilization_bound"] == "_upper_bound"
-
-
-@pytest.mark.mesh
-def test_the_data_benchmark_reports_a_steps_uncounted_launches_beside_its_utilization():
-    """A step that runs a launch no count sizes (here LAPACK's Cholesky on a CPU, which no table
-    knows) is reported as the trainer reports it, beside the launches it left out, so its compiled work
-    reads as the lower bound it is, never as a complete count (row 3023)."""
-    import itertools
-
-    from dew.inputs import Field, InputSpec
-    from dew.objectives.supervised import Supervised
-
-    class Factored(nn.Module):
-        @nn.compact
-        def __call__(self, image):
-            values = nn.Dense(3)(jnp.mean(image.astype(jnp.float32), axis=(1, 2)))
-            gram = values.T @ values + jnp.eye(3)
-            return values @ jnp.linalg.cholesky(gram)
-
-    tool = load("benchmark_data")
-    worker = tool.Worker("dew", "image", Path("in"), Path("out"),
-                         tool.Measurement(batch=8, image_size=4, warmup=1, train_steps=2))
-    objective = Supervised(Factored(), lambda outputs, batch: jnp.mean(jnp.square(outputs), axis=-1),
-                           inputs=InputSpec(Field("image", (4, 4, 3))))
-    batch = {"image": np.ones((8, 4, 4, 3), np.uint8)}
-    measured = tool.training_measure(lambda: itertools.repeat(batch), objective, worker)
-    assert measured["unsized_kernels_per_step"] >= 1
-    assert measured["model_mfu_bf16_peak"] is None
 
 
 def test_lint_slop_shares_alias_decoding_and_slop009_directs_deletion_first(tmp_path):
@@ -1269,6 +1054,3 @@ def test_hf_reference_b_overlays_mtp_checkpoint_and_drops_retired_layer_scalars(
     assert not any(k.endswith("gate_up_proj") for k in saved)
     assert np.array_equal(saved["model.layers.2.embed_tokens.weight"], saved["model.embed_tokens.weight"])
     assert np.array_equal(saved["model.layers.2.shared_head.head.weight"], saved["lm_head.weight"])
-
-
-# tools/kernel_routes.py

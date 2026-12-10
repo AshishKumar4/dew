@@ -41,27 +41,13 @@ RELEASES = importlib.import_module("reference_releases")
 PINS = RELEASES.RELEASES
 PIPELINES = PINS["diffusers-pipelines"]
 MODELOPT = PINS["modelopt"]["nvidia-modelopt"]
-MAXTEXT = PINS["maxtext"]["maxtext"]
-VLLM = PINS["vllm"]["vllm"]
-TORCHAUDIO = PINS["torchaudio"]["torchaudio"]
 NATIVE_PIPELINES = (f"huggingface/diffusers {PIPELINES['diffusers']} with huggingface/transformers "
                     f"{PIPELINES['transformers']}")
 """The diffusers-pipelines cohort (tools/reference_releases.py) the saved tiny pipelines' own calls run in,
 as a recording names it."""
-SITES = {"conv": {"test": "test_dreamerv3_conv", "worker": "dreamerv3_worker.py",
-                  "reference": f"danijar/dreamerv3 {RELEASES.commit('dreamerv3', 'dreamerv3')}",
-                  "license": "MIT"},
-         **{site: {"test": f"test_maxtext_{site}", "worker": "maxtext_worker.py",
-                   "reference": f"AI-Hypercomputer/maxtext {MAXTEXT}", "license": "Apache-2.0",
-                   "distribution": ("maxtext", MAXTEXT)} for site in ("gpt3", "engram")},
-         "llama-cpp": {"test": "test_llama_cpp_export", "worker": "llama_cpp_worker.py",
+SITES = {"llama-cpp": {"test": "test_llama_cpp_export", "worker": "llama_cpp_worker.py",
                        "reference": "ggml-org/llama.cpp 7fe450e19305b828c199d602c23a8337aaa1f03b (v0.5.0)",
                        "license": "MIT", "host": True, "outputs": True, "judged": True},
-         "vllm-replay": {"test": "test_engine_replay", "worker": "vllm_replay_worker.py", "device": "cuda",
-                         "reference": (f"vllm-project/vllm {VLLM} (its CUDA 12.9 build) with "
-                                       "huggingface/transformers 5.16.1"),
-                         "license": "Apache-2.0", "distribution": ("vllm", f"{VLLM}+cu129"), "host": True,
-                         "outputs": True},
          "laya": {"test": "test_decision_laya", "worker": "laya_worker.py",
                   "reference": f"NandhaKishorM/laya {RELEASES.commit('laya', 'laya')}",
                   "license": "Apache-2.0", "distribution": ("transformers", PINS["laya"]["transformers"])},
@@ -72,20 +58,6 @@ SITES = {"conv": {"test": "test_dreamerv3_conv", "worker": "dreamerv3_worker.py"
                          "reference": "moonshotai/Kimi-Linear-48B-A3B-Instruct "
                                       "e1df551a447157d4658b573f9a695d57658590e9",
                          "license": "MIT", "distribution": ("fla-core", PINS["kimi-linear"]["fla-core"])},
-         **{f"uvit-{case}": {"test": "test_uvit_source", "arms": case, "worker": "uvit_worker.py",
-                             "reference": "baofff/U-ViT ce551708dc9cde9818d2af7d84dfadfeb7bd9034",
-                             "license": "MIT"} for case in ("published", "variant")},
-         **{f"jepa-{case}": {"test": "test_jepa_source", "arms": case, "worker": "vjepa_worker.py",
-                             "reference": "facebookresearch/jepa 51c59d518fc63c08464af6de585f78ac0c7ed4d5",
-                             "license": "CC-BY-NC-4.0"} for case in ("published", "variant")},
-         "repa-preprocessing": {"test": "test_alignment", "worker": "repa_worker.py",
-                                "reference": "sihyun-yu/REPA 67f714503e3892f993844aab088ffc5791c92613 with "
-                                             "End2End-Diffusion/iREPA "
-                                             "99ad4ac234efe8de52ce157120f72856e836d09f",
-                                "license": "MIT"},
-         "mimo-mel": {"test": "test_mimo_audio", "arms": "mel", "worker": "torchaudio_mel_worker.py",
-                      "reference": f"pytorch/audio {TORCHAUDIO} MelSpectrogram", "license": "BSD-2-Clause",
-                      "distribution": ("torchaudio", f"{TORCHAUDIO}+cpu"), "host": True, "outputs": True},
          **{"flaxdiff-" + case.replace("/", "-"): {
              "test": "test_flaxdiff_family_source", "arms": case, "worker": "flaxdiff_family_worker.py",
              "reference": f"AshishKumar4/FlaxDiff {RELEASES.commit('flaxdiff-trainer', 'flaxdiff')}",

@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """Time the real training step, one architecture at a time.
 
-tools/benchmark_data.py measures the loader. This measures what a step of the
-Trainer costs for a given architecture, batch size and mesh. The step is
+This measures what a step of the Trainer costs for a given architecture, batch size and mesh. The step is
 the one the trainer compiles for a real run (same objective, same sharding
 and state ownership), so a number from this tool is a number from training.
 Under `dew launch` every process measures its own devices and process 0
@@ -62,7 +61,6 @@ import contextlib
 import dataclasses
 import datetime
 import hashlib
-import importlib
 import io
 import json
 import os
@@ -211,8 +209,7 @@ class BenchmarkConfig:
     """The attention kernel every case's programs run (`generation.chosen(attention=...)`), the selector's
     where 'auto', through the same precision policy a recipe uses."""
     fixed_batch: bool = False
-    """Reuse one placed batch in every step, as tools/benchmark_torch.py does
-    without --h2d. Unset, each step takes a fresh placement of the host batch
+    """Reuse one placed batch in every step. Unset, each step takes a fresh placement of the host batch
     from DevicePrefetchIterator, as Trainer.fit does."""
     xla_flags: str | None = None
     """Appended to XLA_FLAGS before the first JAX call, as TrainerConfig.xla_flags
@@ -243,10 +240,6 @@ class BenchmarkConfig:
     json_out: str | None = None
     quiet: bool = True
     """Silence the trainer's own prints, which are per-run noise here."""
-    within: str | None = None
-    """`module:function` (a module beside this tool), whose context manager every case runs inside, in this
-    process that measures a case: a diagnostic's swapped implementation (tools/benchmark_depthwise.py's
-    lax form)."""
     peak_run: bool = False
     """A case run in a process of its own (`measured_row`), its stage tools/peak_memory.py's
     (`PEAK_STAGE`): the warm stage compiles and profiles nothing; the measure stage measures, its peak read
@@ -439,7 +432,6 @@ def measured_row(case: Case, config: BenchmarkConfig) -> Row:
                  str(config.warmup), "--steps", str(config.steps),
                  "--fixed-batch" if config.fixed_batch else "--no-fixed-batch", "--json-out", out,
                  *(["--xla-flags", config.xla_flags] if config.xla_flags else []),
-                 *(["--within", config.within] if config.within else []),
                  *(["--ahead", config.ahead] if config.ahead else []),
                  *(["--profile-dir", config.profile_dir, "--profile-steps", str(config.profile_steps)]
                    if config.profile_dir else []), "--peak-run"])
@@ -828,14 +820,6 @@ def run(config: BenchmarkConfig, apart: bool) -> list[Row]:
     return rows
 
 
-def entered(within: str | None) -> contextlib.AbstractContextManager:
-    """The context `within` (`BenchmarkConfig.within`) names, or none."""
-    if within is None:
-        return contextlib.nullcontext()
-    module, _, function = within.partition(":")
-    return getattr(importlib.import_module(module), function)()
-
-
 def tracked(rows: list[Row], tracker: Tracker) -> None:
     """`rows`' numbers logged into `tracker` and it closed, one step a row in their order, each named by its
     row's architecture: after every case's measurement, so no timed window holds it (row 285). A row any of
@@ -893,8 +877,7 @@ def main(config: BenchmarkConfig) -> list[Row]:
         if speaker:
             print(f"dtype {config.dtype}, attention {config.attention}, "
                   f"XLA_FLAGS {os.environ.get('XLA_FLAGS', '')!r}")
-        with contextlib.nullcontext() if apart else entered(config.within):
-            rows = run(config, apart)
+        rows = run(config, apart)
         if not speaker:
             return rows
         if rows:

@@ -81,8 +81,8 @@ and reports the recorded green row
 instead of running a file whose key matches, which ran green on exactly these
 inputs there. A row keeps no key, and is never reused, where its run was red,
 where its task's watch of the files it opened was blind, where it read a file
-its own processes wrote, or where it is a group of a file the record its groups
-are cut by does not wholly name (`record`). The fleet keeps records under `CACHE_PREFIX`
+its own processes wrote, or where it is a dry prepare's group of a file whose
+collection is not its record's (`record`). The fleet keeps records under `CACHE_PREFIX`
 in its shared filesystem. With DEW_TEST_CACHE=off where the plan runs, which its
 entries carry to their tasks (`--cache`), or without a configured result store,
 a task runs every file; with 'cold', it looks rows up as with 'on',

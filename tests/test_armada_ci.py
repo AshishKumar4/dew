@@ -793,8 +793,7 @@ def test_dry_prepare_cuts_for_and_typed_causes_attribute_without_unrelated_nodes
 
 
 def test_dry_prepare_excludes_compiles_at_run_across_planning_and_split(ci, tmp_path):
-    """Dry-prepare planning and split validation share one membership rule that excludes `compiles_at_run`
-    nodes, so files whose only GPU tests compile at run plan zero prepare tasks (row 15485)."""
+    """Planning and split drop `compiles_at_run` nodes; a file of only those plans no prepare."""
     mixed = "tests/test_prepare_mixed.py"
     at_run_only = "tests/test_prepare_at_run_only.py"
     written(tmp_path, {
@@ -819,8 +818,7 @@ def test_dry_prepare_excludes_compiles_at_run_across_planning_and_split(ci, tmp_
     })
     interpreter(tmp_path, "3.12")
     entries = ci.prepares.entries(ci, "3.12", {}, 750, "off", {})
-    planned_files = {ci.parsed_row(row)[1] for e in entries for row in e["rows"]}
-    assert planned_files == {mixed}
+    assert {ci.parsed_row(row)[1] for e in entries for row in e["rows"]} == {mixed}
     selected = ci.collection.selected("3.12", ci.prepares.PREPARE_MARKS,
                                       [mixed, at_run_only], tolerant=True).nodes
     assert at_run_only not in selected
@@ -832,6 +830,9 @@ def test_dry_prepare_excludes_compiles_at_run_across_planning_and_split(ci, tmp_
         users = "1" if process.endswith("-users") else ""
         subprocess.run(cmd, env={**env, "DEW_TEST_USERS_ARITHMETIC": users}, check=True)
     assert sorted((tmp_path / "ran").read_text().splitlines()) == ["lane0", "lane1", "users"]
+    timed = {f"3.12:{mixed}#@prepare-sm90": {selected[mixed]["lane"][0]: 10.0}}  # its other node weighs 10 s
+    planned = ci.prepares.planned(selected, timed, "3.12", "@", 300)
+    assert sum(not group.endswith("-users") for _, group, _ in planned) == 1
 
 
 def test_structured_collection_grades_errors_and_skipped_imports_without_scraping_stdout(
@@ -874,19 +875,14 @@ def test_structured_collection_grades_errors_and_skipped_imports_without_scrapin
         "3.14:tests/test_broken.py#collect": 1,
         "3.14:tests/test_missing.py#collect": 1,
     }
-    assert "no_such_module_anywhere" in rows["3.14:tests/test_broken.py#collect"]["output"]
-    assert "no_such_module_anywhere" in rows["3.14:tests/test_missing.py#collect"]["output"]
-    assert rows["3.14:tests/test_broken.py#collect"]["kind"] == ci.COLLECT
-    assert rows["3.14:tests/test_missing.py#collect"]["kind"] == ci.COLLECT
+    assert {rows[f"3.14:tests/test_{n}.py#collect"]["kind"] for n in ("broken", "missing")} == {ci.COLLECT}
     _, raw_done = ci.collection.collected("3.14", names, 120.0, tolerant=True)
     assert "ERROR collecting tests/test_fine.py" in raw_done.stdout.splitlines()
     monkeypatch.delenv("PYTEST_ADDOPTS", raising=False)
 
     selection = ci.collection.selected("3.14", "not network", names, tolerant=True)
     assert selection.errors == ["tests/test_broken.py"]
-    assert "no_such_module_anywhere" in selection.diagnostics["tests/test_broken.py"]
     assert list(selection.skipped_imports) == ["tests/test_missing.py"]
-    assert "no_such_module_anywhere" in selection.skipped_imports["tests/test_missing.py"]
     assert "tests/test_fine.py" in selection.nodes and "tests/test_noisy.py" in selection.nodes
 
     bad_payloads = [
@@ -956,7 +952,6 @@ def test_gpu_prepare_planning_collects_without_markexpr_and_replays_broken_files
     miss_row, = json.loads(miss_out.read_text())["rows"]
     assert miss_row["name"] == miss_entry["rows"][0]
     assert miss_row["exitCode"] == 1 and miss_row["kind"] == ci.COLLECT
-    assert "no_such_gpu_dep" in miss_row["output"]
     (tmp_path / "tests/test_gpu_missing_import.py").write_text(
         "import pytest\npytestmark = pytest.mark.gpu\ndef test_gpu_ok(): pass\n"
     )

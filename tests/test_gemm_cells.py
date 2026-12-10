@@ -135,8 +135,7 @@ def test_a_gh200s_dense_products_run_the_route_that_won_them_at_todays_cublas():
     behind past parity, the template where it was at parity or faster (its ratio within `generation.PARITY`),
     the ratio it states its own (`grouped_cells.timed_ratio`). At rows no receipt timed, its forwards, input
     gradients (since row 15799) and kernel gradients are XLA's (`GH200_KINDS`); a cell no re-timing replaced
-    keeps its route (a 2560 -> 1024 input gradient timed apart at other rows, the template's), flagged by
-    `stale` rather than dropped."""
+    keeps its route (a 2560 -> 1024 input gradient timed apart at other rows, the template's)."""
     for made, matrices in grouped_cells.GH200_DENSE.items():
         for matrix, timed in matrices.items():
             for rows, ratio in timed.items():
@@ -213,83 +212,6 @@ def test_a_fused_products_prologue_states_a_norms_apply_only_where_its_producer_
     forms = {each.form for each in given if isinstance(each, StatedPrologue)}
     applies = {each.form for each in grouped_cells.NORM_APPLIES}
     assert forms and all((form in applies) == normed for form in forms), forms
-
-
-def test_a_cell_timed_against_another_build_than_the_running_one_is_flagged():
-    """`stale` flags each GPU receipt whose reference ran another build than the one given, or recorded
-    none, and none timed against it: at the GH200's re-timed build every sm90 cell no build stamped and none
-    of `GH200_DENSE`'s; at a later cuBLAS, those too."""
-    build = grouped_cells.GH200_BUILD
-    rebuilt = [timing for timing in grouped_cells.timings() if timing.reference == build]
-    flagged = grouped_cells.stale(build)
-    assert rebuilt and not set(rebuilt) & set(flagged)
-    assert any(timing.reference is None and timing.generation == "sm90" for timing in flagged)
-    assert set(rebuilt) <= set(grouped_cells.stale(build._replace(cublas=build.cublas + 1)))
-
-
-@pytest.mark.parametrize("raised", [RuntimeError, SystemError])
-def test_the_stale_cell_report_is_untested_where_no_cublas_version_reads(raised, monkeypatch):
-    """tools/stale_cells.py on a host whose JAX enumerates a GPU but whose CUDA plugin's cuBLAS version
-    reader raises (its library unloadable, the plugin's constraints check skipped; the native binding's
-    status error or its untranslated SystemError): untested (exit 2), not raised; on a host with no GPU,
-    untested before any plugin is asked."""
-    from tool_support import load
-
-    report = load("stale_cells")
-    gpu = type("Gpu", (), {"platform": "gpu", "device_kind": "NVIDIA GH200 480GB",
-                           "compute_capability": "9.0"})
-
-    def unreadable():
-        raise raised("cuBLAS version unavailable")
-
-    monkeypatch.setattr(report.jax, "devices", lambda: [gpu()])
-    monkeypatch.setattr(report.grouped_cells, "installed", unreadable)
-    assert report.main() == 2
-
-    def asked():
-        raise AssertionError("a host with no GPU asked its CUDA plugin for cuBLAS")
-
-    monkeypatch.setattr(report.jax, "devices", list)
-    monkeypatch.setattr(report.grouped_cells, "installed", asked)
-    assert report.main() == 2
-
-
-def test_the_stale_cell_report_names_a_timings_own_matrix_and_a_launch_togethers_matrices(monkeypatch):
-    """tools/stale_cells.py's flagged cells (`flagged`) on a GH200 at the build its dense cells were
-    re-timed at, a receipt's cohort of two matrices mixed: its fresh timing (re-timed at the build) is no
-    stale cell, its stale one names its own matrix and launch form, not the cohort's (row 15925), and a launch
-    of products together names its matrices."""
-    from tool_support import load
-
-    report = load("stale_cells")
-    build, made, won = grouped_cells.GH200_BUILD, grouped_cells.Made, grouped_cells.TEMPLATE
-    cohort = grouped_cells.Timed(frozenset({(2560, 9216), (2560, 1024)}), 12288, 12288)
-    fresh = grouped_cells.Timing("sm90", made.FORWARD, (2560, 9216), cohort, won, "receipts", reference=build)
-    stale = grouped_cells.Timing("sm90", made.FORWARD, (2560, 1024), cohort, won, "receipts", epilogued=True)
-    joined = grouped_cells.Timed(frozenset({(2560, 8192), (2560, 1024)}), 2048, 2048)
-    together = grouped_cells.Together("sm90", made.INPUT_GRADIENT, joined, won, "receipts")
-    monkeypatch.setattr(report.grouped_cells, "timings", lambda: (fresh, stale))
-    monkeypatch.setattr(report.grouped_cells, "TOGETHER", (together,))
-    assert report.flagged(build, "sm90") == [
-        ("forward", "epilogued", (2560, 1024), (12288, 12288), None),
-        ("input_gradient", "together", ((2560, 1024), (2560, 8192)), (2048, 2048), None)]
-
-
-def test_the_stale_cell_report_counts_the_other_gemm_products_cells(monkeypatch):
-    """tools/stale_cells.py on a GH200 at the build its dense cells were re-timed at, its dense receipts
-    aside: the NVFP4 and blockwise FP8 cells its receipts declare, which record no build, are stale (exit 1),
-    not a generation no receipt timed (row 15858)."""
-    from tool_support import load
-
-    report = load("stale_cells")
-    gpu = type("Gpu", (), {"platform": "gpu", "device_kind": "NVIDIA GH200 480GB",
-                           "compute_capability": "9.0"})
-    monkeypatch.setattr(report.jax, "devices", lambda: [gpu()])
-    monkeypatch.setattr(report.grouped_cells, "installed", lambda: grouped_cells.GH200_BUILD)
-    monkeypatch.setattr(report.generation, "device_generation", lambda: "sm90")
-    monkeypatch.setattr(report.grouped_cells, "timings", tuple)
-    monkeypatch.setattr(report.grouped_cells, "TOGETHER", ())
-    assert report.main() == 1
 
 
 RECEIPTS = {f"{matrix[0]}x{matrix[1]} at {timed.fewest}": (timed, matrix)

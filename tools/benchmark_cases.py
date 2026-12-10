@@ -513,7 +513,7 @@ def small_cases(dtype: str) -> list[Case]:
 
 def parity_case(model: str, size: str, *, batch_size: int | None = None,
                 vocab_size: int | None = None) -> Case:
-    """The case the framework parity study steps (tools/benchmark_torch.py, research/benchmark-parity.md).
+    """The case the framework parity study steps (research/benchmark-parity.md).
 
     `size="small"` is `small_cases`' case of `model` at 64-pixel images,
     the size the torch command line reports even for its token-only case;

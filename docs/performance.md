@@ -4,6 +4,8 @@ This page records performance experiments: where a training step's time goes, wh
 
 The timeline busy percentages below were taken before `da25a99`, which fixed the measurement window for nested kernel intervals. Before you reuse those percentages, replay the original traces. The synchronized wall-clock step times are separate measurements, and that arithmetic bug does not affect them.
 
+Measurement tools that have since left the tree are linked at [`0bbb9fdd54`](https://github.com/AshishKumar4/dew/tree/0bbb9fdd54430500517321ff787cb5cba6ae8423/tools), the last commit that holds them; a command below that runs one runs from a checkout of that commit.
+
 The commands below are templates. Replace the angle-bracket fields with your experiment's architecture, kernel and data:
 
 ```
@@ -124,7 +126,7 @@ extra transfer or a hidden full-FT assumption for LoRA.
 
 ## Recurrence templates against fla and mamba_ssm, 2026-11
 
-Device milliseconds, the template against the kernel it replaces, each pair in one job on the same operands. The delta-rule rows come from `tools/benchmark_recurrence_mosaic.py` (shapes in `tools/benchmark_recurrence.py`'s `SHAPES`, one row of 4,096 tokens, bf16):
+Device milliseconds, the template against the kernel it replaces, each pair in one job on the same operands. The delta-rule rows come from [`tools/benchmark_recurrence_mosaic.py`](https://github.com/AshishKumar4/dew/blob/0bbb9fdd54430500517321ff787cb5cba6ae8423/tools/benchmark_recurrence_mosaic.py) (shapes in `tools/benchmark_recurrence.py`'s `SHAPES`, one row of 4,096 tokens, bf16):
 
 ```
 XLA_FLAGS=--xla_gpu_enable_command_buffer= PYTHONPATH=src:tools python tools/benchmark_recurrence_mosaic.py --arm <mosaic|port> \
@@ -185,8 +187,8 @@ The three repeats agree to 0.1 tokens/s. From 64 to 128 slots, the A100 node doe
 
 ## A CPU cluster against one GPU, 2026-10-08
 
-Could a gang of Cloudflare containers train faster or more cheaply than one A100? `tools/cluster_vs_gpu.py` trains
-one model the same way on both and times it to a loss, and `tools/armada/gang_bench.py` measures the gang's network.
+Could a gang of Cloudflare containers train faster or more cheaply than one A100? [`tools/cluster_vs_gpu.py`](https://github.com/AshishKumar4/dew/blob/0bbb9fdd54430500517321ff787cb5cba6ae8423/tools/cluster_vs_gpu.py) trains
+one model the same way on both and times it to a loss, and [`tools/armada/gang_bench.py`](https://github.com/AshishKumar4/dew/blob/0bbb9fdd54430500517321ff787cb5cba6ae8423/tools/armada/gang_bench.py) measures the gang's network.
 The containers are armada's `medium` size (Cloudflare's standard-4: 4 vCPU, 12 GiB), one process each, joined over
 the gang relay (armada 6809794 for the network and the 64-container run, 64c844c for the 8 and 32). The GPU is an
 A100-SXM4-40GB on Colab. Both run JAX 0.11.2, and the tools as of Dew 3f9e5b59e.
@@ -471,7 +473,7 @@ the same warm step (forward, backward, update, and the EMA where both keep
 one), with one process per row. The ratio is Dew's throughput divided by the
 best reference row's, so a ratio above 1 means Dew is faster. The torch rows
 come from `tools/reference_runs/torch_lm.py` (transformers models) and
-`tools/benchmark_torch.py` (line-by-line ports of Dew's modules), and the
+[`tools/benchmark_torch.py`](https://github.com/AshishKumar4/dew/blob/0bbb9fdd54430500517321ff787cb5cba6ae8423/tools/benchmark_torch.py) (line-by-line ports of Dew's modules), and the
 Dew rows from `tools/reference_runs/dew_lm.py` and
 `tools/benchmark_step.py`. `tools/reference_runs/scoreboard.py` collects the
 reference-run rows into one table.
@@ -1056,7 +1058,7 @@ named below, not general framework rankings. For the currently unresolved
 Qwen3.5-0.8B hybrid-backbone gap, see the scoreboard above; a new speed claim
 requires the same-session pair in the performance-gate section.
 
-`tools/benchmark_torch.py` ran in a fresh venv with torch 2.14.0+cu130 and
+[`tools/benchmark_torch.py`](https://github.com/AshishKumar4/dew/blob/0bbb9fdd54430500517321ff787cb5cba6ae8423/tools/benchmark_torch.py) ran in a fresh venv with torch 2.14.0+cu130 and
 cuDNN 9.24. The run the week before used 2.11.0+cu128 with cuDNN 9.19. The
 flags were `--mode compile --warmup 20 --steps 100`, with the small presets
 and one process per row. The dew columns are the rows of
@@ -1081,7 +1083,7 @@ Correction, 2026-10-01. The 0.82x row set Dew's loop, which places a fresh
 batch every step, against torch's run without `--h2d`, which keeps one batch
 on the device, and nothing showed that the 7.6 ms was loop overhead. At
 `61037036` I compared the two tools like with like: `tools/benchmark_step.py
---fixed-batch` against `tools/benchmark_torch.py` without `--h2d`, and Dew's
+--fixed-batch` against [`tools/benchmark_torch.py`](https://github.com/AshishKumar4/dew/blob/0bbb9fdd54430500517321ff787cb5cba6ae8423/tools/benchmark_torch.py) without `--h2d`, and Dew's
 default fresh-batch loop against `--h2d` (pinned host memory, copied every
 step). The runs used torch 2.13.0+cu130, transformers 5.17.0, `--mode
 compile --attention sdpa` and `--warmup 20 --steps 100`, with one process
@@ -2995,7 +2997,7 @@ quantize weights and activations, so a matmul of two quantized operands runs
 in the quantized dtype. `int8w` and `fp8w` quantize weights only and
 dequantize them into the compute dtype. The model is dewml/hybrid-dit-176m.
 
-Each row is one process of `tools/benchmark_quantized_serving.py`, and the
+Each row is one process of [`tools/benchmark_quantized_serving.py`](https://github.com/AshishKumar4/dew/blob/0bbb9fdd54430500517321ff787cb5cba6ae8423/tools/benchmark_quantized_serving.py), and the
 columns are:
 
 - forward: the warm guided denoiser call over 12 prompts (batch 24, median
@@ -3132,7 +3134,7 @@ other GPU.
 
 ## Kernel choices per generation, 2026-09-22
 
-Each kernel's implementation is chosen in one place and keyed by hardware generation (`dew.nn.kernels.device_generation`: `sm80`, `sm86`, `sm89`, `v5e`, `v6e`, ...), and a generation without a measurement here runs the XLA path. `tools/benchmark_kernels.py` and `tools/benchmark_lm_head.py` reproduce the rows. Each row is one process with jax 0.11.1 and bf16 compute, on a Colab NVIDIA L4 (the RTX 4080's architecture, sm_89), a Colab TPU v6e-1, or, for the kernel-level rows, the local RTX 4080. The step rows come from `tools/benchmark_kernels.py step` (built on `tools/benchmark_step.py`'s trainer), with 30 timed steps after 5 warmup. lm-moe has 321.8M parameters with 8 experts and top-2 routing, and lm-dense has 359.8M; both run at sequence 1024. The batch is 4 (moe) and 1 (dense) on the L4, and 8 and 8 on the v6e. "before" is main at 462e9a39.
+Each kernel's implementation is chosen in one place and keyed by hardware generation (`dew.nn.kernels.device_generation`: `sm80`, `sm86`, `sm89`, `v5e`, `v6e`, ...), and a generation without a measurement here runs the XLA path. `tools/benchmark_kernels.py` and [`tools/benchmark_lm_head.py`](https://github.com/AshishKumar4/dew/blob/0bbb9fdd54430500517321ff787cb5cba6ae8423/tools/benchmark_lm_head.py) reproduce the rows. Each row is one process with jax 0.11.1 and bf16 compute, on a Colab NVIDIA L4 (the RTX 4080's architecture, sm_89), a Colab TPU v6e-1, or, for the kernel-level rows, the local RTX 4080. The step rows come from `tools/benchmark_kernels.py step` (built on `tools/benchmark_step.py`'s trainer), with 30 timed steps after 5 warmup. lm-moe has 321.8M parameters with 8 experts and top-2 routing, and lm-dense has 359.8M; both run at sequence 1024. The batch is 4 (moe) and 1 (dense) on the L4, and 8 and 8 on the v6e. "before" is main at 462e9a39.
 
 A call that runs another kernel where a row here measured one fastest logs a warning, once a process for each kernel and reason, on the `dew` logger: `attention runs 'cudnn', not 'flash', the kernel measured fastest on sm80: dew_flash_attn is not installed` (`dew.nn.kernels.generation.route`). A change that sends calls off the measured kernel shows in a run's log, not only in its step time.
 
@@ -3163,7 +3165,7 @@ The Pallas kernels are JAX's own `gmm` and `tgmm` from the jax-v0.11.2 source tr
 
 On TPU, tokamax's `mosaic_tpu_v2` was within 1% of XLA on the step; tokamax's default dispatch picked its v1 kernel there, which is 13x slower, so Dew named the kernel. With XLA as fast or faster on a v6e at the step and at 128 experts, TPUs run XLA, and Dew has no tokamax grouped matmul.
 
-At real MoE shapes on an H100 SXM and an A100 40 GB (2026-10-12, jax 0.11.2, torch 2.14.1), forward and forward plus backward, median of 30, in ms: `tools/benchmark_kernels.py projection --implementation xla|pallas --rows R --experts E --width W --features F`, whose tokamax column ran at dac71ca23 with `--implementation tokamax --tokamax-kernel mosaic`, and `tools/benchmark_grouped_mm_torch.py` with the same flags for torch's. Every Dew row lies at the same distance from the float64 oracle as XLA's or closer.
+At real MoE shapes on an H100 SXM and an A100 40 GB (2026-10-12, jax 0.11.2, torch 2.14.1), forward and forward plus backward, median of 30, in ms: `tools/benchmark_kernels.py projection --implementation xla|pallas --rows R --experts E --width W --features F`, whose tokamax column ran at dac71ca23 with `--implementation tokamax --tokamax-kernel mosaic`, and [`tools/benchmark_grouped_mm_torch.py`](https://github.com/AshishKumar4/dew/blob/0bbb9fdd54430500517321ff787cb5cba6ae8423/tools/benchmark_grouped_mm_torch.py) with the same flags for torch's. Every Dew row lies at the same distance from the float64 oracle as XLA's or closer.
 
 | GPU | shape (rows, width to features, experts) | XLA | Pallas | tokamax Mosaic GPU | torch `_grouped_mm` |
 |---|---|---:|---:|---:|---:|
@@ -3220,7 +3222,7 @@ The head's product follows the compute dtype, as torch autocast and MaxText (`lo
 
 On the v6e the fp32 operands already multiplied in one bf16 pass, so only skipping the argmax (`token_accuracy=False`) changes the head's time. On the L4 the argmax fuses into the head's own kernels. With the bf16 product, the lm-dense step on the L4 went from 138.72 ms to 129.36 ms, and on the RTX 4080 (jax 0.11.2) the head at 4 x 1024 tokens went from 45.25 ms to 28.00 ms.
 
-The bf16 product changes the loss by less than the loss changes between reruns. I ran `tools/lm_step_parity.py`, 100 steps of the 39M-parameter decoder on the RTX 4080, twice each way. Two fp32-head runs differ by at most 2.3e-4 relative at any step and two bf16-head runs by 7.7e-4, while a bf16-head run differs from an fp32-head run by 3.4e-4 and 7.2e-4, within the bf16 head's own rerun spread. The final losses are 0.0078378 and 0.0078376 with the fp32 head, and 0.0078368 and 0.0078387 with the bf16 head. I rejected the fused Pallas kernel, which is 6% slower than the chunked head on the L4, and tokamax's `mosaic_tpu` head, which is 2.24x slower on the v6e (kernel catalog, 2026-09-22).
+The bf16 product changes the loss by less than the loss changes between reruns. I ran [`tools/lm_step_parity.py`](https://github.com/AshishKumar4/dew/blob/0bbb9fdd54430500517321ff787cb5cba6ae8423/tools/lm_step_parity.py), 100 steps of the 39M-parameter decoder on the RTX 4080, twice each way. Two fp32-head runs differ by at most 2.3e-4 relative at any step and two bf16-head runs by 7.7e-4, while a bf16-head run differs from an fp32-head run by 3.4e-4 and 7.2e-4, within the bf16 head's own rerun spread. The final losses are 0.0078378 and 0.0078376 with the fp32 head, and 0.0078368 and 0.0078387 with the bf16 head. I rejected the fused Pallas kernel, which is 6% slower than the chunked head on the L4, and tokamax's `mosaic_tpu` head, which is 2.24x slower on the v6e (kernel catalog, 2026-09-22).
 
 On an A100, the reference runs measured the fp32 head at 38 ms a step, 21% of a Qwen3-0.6B bf16 fine-tune's busy time, running as TF32 GEMMs where torch autocast runs bf16. That and the rows above made the bf16 product the default.
 
@@ -3340,7 +3342,7 @@ is still fp32. A deterministic Qwen3-0.6B run (dew_lm, AdamW and its clip)
 is bitwise the same for 13 steps and within 2.7e-3 of the loss at step 40,
 where two default runs of the parent differ by 3.9e-3.
 
-I also ran `tools/lm_step_parity.py`'s decoder (100 steps) and the hybrid
+I also ran [`tools/lm_step_parity.py`](https://github.com/AshishKumar4/dew/blob/0bbb9fdd54430500517321ff787cb5cba6ae8423/tools/lm_step_parity.py)'s decoder (100 steps) and the hybrid
 DiT on one batch (300 steps), twice each way. The DiT's four runs are
 bitwise equal at every step, and the decoder's two runs with copies equal
 one of the parent's two at every step, where the parent's pair is at most
@@ -3485,7 +3487,7 @@ Kernel matrix, 2026-09-22, jax 0.11.2, forward plus backward medians, every cell
 
 ### The Mamba-2 SSD scan: `ssd_kernel_runs`
 
-`tools/benchmark_ssd.py`, forward plus backward, batch 1, 8 heads of 64, state 128, jax 0.11.2. These
+[`tools/benchmark_ssd.py`](https://github.com/AshishKumar4/dew/blob/0bbb9fdd54430500517321ff787cb5cba6ae8423/tools/benchmark_ssd.py), forward plus backward, batch 1, 8 heads of 64, state 128, jax 0.11.2. These
 were timed as the gradients alone, which let XLA drop the forward's readout (ledger 1574); the benchmark
 now times the scan's outputs with their VJP, and the rows wait on a re-measure:
 

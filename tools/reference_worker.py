@@ -1,5 +1,5 @@
-"""The protocol a recorder and a reference's worker speak (tools/dreamerv3_worker.py, tools/kimi_worker.py,
-tools/maxtext_worker.py, tools/mamba_selective_reference.py, tools/mamba_ssd_worker.py,
+"""The protocol a recorder and a reference's worker speak (tools/kimi_worker.py,
+tools/mamba_selective_reference.py, tools/mamba_ssd_worker.py,
 tools/fla_gdn_reference.py, tools/remote_code_reference.py, tools/llada_moe_reference.py), the worker run in
 the reference's own environment, which holds no Dew.
 

@@ -347,7 +347,7 @@ def _lightning_parts(shape: Shape, given: dict) -> tuple:
 def gated_hooks(shape: Shape):
     """A gated delta rule's or KDA's shape's hooks as its layer declares them (`GatedDeltaNet.declared`,
     `KimiDeltaAttention.declared`: a sigmoid's write gates; Kimi's unit queries and least log decay a token),
-    so an arm times the program its layer runs; this and tools/benchmark_recurrence_mosaic.py's arms alike.
+    so an arm times the program its layer runs.
     Built here, the gated delta nets' arms timed unit queries their layers never declare and Kimi's no
     decay bound, its clamped prefix (row 12263)."""
     from dew.nn import kda, linear

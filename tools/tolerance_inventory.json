@@ -97,10 +97,6 @@
    "comparisons": 2,
    "lane": "Training"
   },
-  "tools/benchmark_depthwise.py": {
-   "comparisons": 2,
-   "lane": "Training"
-  },
   "tools/check_native_diffusion.py": {
    "comparisons": 1,
    "lane": "Models, Serving & RL"
@@ -117,10 +113,6 @@
    "comparisons": 1,
    "lane": "Models, Serving & RL"
   },
-  "tools/diffusers_limits_reference.py": {
-   "comparisons": 2,
-   "lane": "Models, Serving & RL"
-  },
   "tools/diffusers_sd3_reference.py": {
    "comparisons": 1,
    "lane": "Models, Serving & RL"
@@ -129,29 +121,13 @@
    "comparisons": 3,
    "lane": "Training"
   },
-  "tools/landing_visuals.py": {
-   "comparisons": 1,
-   "lane": "Training"
-  },
   "tools/lora_reference.py": {
    "comparisons": 3,
    "lane": "Models, Serving & RL"
   },
-  "tools/moe_exchange_probe.py": {
-   "comparisons": 1,
-   "lane": "Training"
-  },
   "tools/reference_runs/torch_qwen35_step.py": {
    "comparisons": 3,
    "lane": "Models, Serving & RL"
-  },
-  "tools/repa_reference.py": {
-   "comparisons": 1,
-   "lane": "Training"
-  },
-  "tools/stopping_reference.py": {
-   "comparisons": 1,
-   "lane": "Training"
   }
  }
 }

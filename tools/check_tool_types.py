@@ -3,7 +3,7 @@
 A tool runs in Dew's own environment unless it names the reference releases it records against: a module-level
 `COHORTS` (tools/reference_releases.py's RELEASES names: one or a list, run in together, or a mapping of the
 tool's variants to them, each variant run in its own), or a PEP 723 header, which `uv run` reads
-(tools/superoptimize_bits.py). Each cohort set's tools are checked in a virtual environment holding exactly
+(tools/xla_protos.py). Each cohort set's tools are checked in a virtual environment holding exactly
 its pins, built here by uv and kept under `ENVIRONMENTS` by its pins' digest, so a reference library's types
 are its own release's: with its import unresolved, pyright reads its every use as Unknown and finds none of
 the tool's errors. Cohorts run in together that pin one distribution at two releases make no one

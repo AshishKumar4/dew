@@ -704,7 +704,6 @@ The template enters each Op as one `Kernel('template', TEMPLATE_SUPPORTS)`. Its 
 
 1. **Route / SUPPORTS.**
    - `generation.route` reports 'template' with its refusals.
-   - `tools/kernel_routes.py` audits it per target.
    - `decodes(case)` keeps deciding the op.
    - An inherent limit carries `inherent`; a gap carries its ledger row.
 2. **`generation.chosen(...)`.**

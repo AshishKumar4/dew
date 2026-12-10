@@ -331,7 +331,6 @@ kernel-compile = ["jax-cuda12-plugin==0.12.2.post15; sys_platform == 'linux' and
 # of one. CI's jobs, armada's (tools/armada/install.sh), and the GPU fleet's jobs install
 # it under constraints.txt, locked in locks/ (tools/lock_environment.sh).
 ci = ["dewml[test,av,tfds,metrics,inference-clients,serve,environments,vision,augment,quantization,profile,torchax,gguf,curation]",
-      "flake8",
       # The compile gate's SASS rules disassemble the cubins it reads, wherever the suite runs: a CUDA 13 wheel,
       # laid out in nvidia/cu13, which post52's JAX takes as its CUDA root only where it holds ptxas too
       # (tests/test_cuda_root.py).
