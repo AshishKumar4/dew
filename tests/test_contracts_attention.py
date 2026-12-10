@@ -14,6 +14,7 @@ from contract_support import (
     INTERPRETED_REMAT,
     ORDER_SETS,
     REVERSE_ONLY,
+    SCALES,
     assert_drawn_contract,
     normal_draw,
 )
@@ -124,7 +125,7 @@ def test_the_paged_decode_kernel_holds_every_order(edge: str | None = None, kern
     # Declared seed count so prepared GPU-tier runs (`test_gpu_attention_kernels.py`'s `template_paged` cell)
     # never call `seeds_for` under `COMPILED` (row 9656).
     for edge_name in (EDGES if edge is None else (edge,)):
-        assert_drawn_contract(paged, inputs, EDGES[edge_name],
+        assert_drawn_contract(paged, inputs, SCALES[edge_name],
                               f"the paged decode kernel {edge_name} {kernel}",
                               truth_fn=plain, plain_fn=plain, seeds=8)
 

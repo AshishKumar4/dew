@@ -6,7 +6,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from contract_support import EDGES, assert_drawn_contract, contract_draw, normal_draw
+from contract_support import EDGES, SCALES, assert_drawn_contract, contract_draw, normal_draw
 
 from dew.diffusion.schedules.flow import time_shift
 
@@ -32,7 +32,7 @@ def test_a_time_shift_holds_every_order(edge):
         along = jnp.asarray(drawn.standard_normal(9) * scale, jnp.float32)
         return (times,), (along,), jnp.asarray(drawn.standard_normal(9), jnp.float32)
 
-    assert_drawn_contract(lambda t: time_shift(3.0, t), inputs, EDGES[edge], f"a time shift {edge}",
+    assert_drawn_contract(lambda t: time_shift(3.0, t), inputs, SCALES[edge], f"a time shift {edge}",
                           truth_fn=plain, plain_fn=plain)
 
 
@@ -104,7 +104,7 @@ def test_a_transitions_quadratic_term_holds_every_order(edge):
         return ((value.at[0].set(centre[0]), centre, positive_draw((2284, seed), (3,), scale)), along,
                 normal_draw((2287, seed), (3,))[0])
 
-    assert_drawn_contract(flow._half_mahalanobis, inputs, EDGES[edge],
+    assert_drawn_contract(flow._half_mahalanobis, inputs, SCALES[edge],
                           f"a transition's quadratic term {edge}", truth_fn=half_squared_over)
 
     unit = jnp.ones((1,), jnp.float32)
@@ -171,7 +171,7 @@ def test_a_transitions_kl_holds_every_order(edge):
         drawn = (centre, held, positive_draw((2289, seed), (3,), scale))
         return drawn, along, normal_draw((2292, seed), (3,))[0]
 
-    assert_drawn_contract(kl, inputs, EDGES[edge], f"a transition's KL {edge}", truth_fn=half_squared_over,
+    assert_drawn_contract(kl, inputs, SCALES[edge], f"a transition's KL {edge}", truth_fn=half_squared_over,
                           plain_fn=half_squared_over)
 
 
@@ -193,5 +193,5 @@ def test_a_guided_prediction_holds_every_order(edge):
         along = (*normal_draw((2299, seed), (4, 5), (4, 5), scale=at), *normal_draw((2300, seed), (4,)))
         return (drawn, unguided, scale), along, normal_draw((2301, seed), (4, 5))[0]
 
-    assert_drawn_contract(guidance.guide, inputs, EDGES[edge], f"a guided prediction {edge}", truth_fn=affine,
-                          plain_fn=affine)
+    assert_drawn_contract(guidance.guide, inputs, SCALES[edge], f"a guided prediction {edge}",
+                          truth_fn=affine, plain_fn=affine)

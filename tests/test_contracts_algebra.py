@@ -10,7 +10,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from contract_support import EDGES, ORDER_SETS, assert_contract, normal_draw
+from contract_support import EDGES, ORDER_SETS, SCALES, assert_contract, normal_draw
 from reference_error import assert_as_exact, seeds_for
 
 from dew.algebra import _generated, format_cases, means, scan, windows
@@ -92,14 +92,15 @@ def test_the_convex_mean_holds_every_order(taken):
     """The merge of finished states (`means.merged_output`, its derivative the law's own over scaled values,
     `dew.algebra.scaled`'s `applied` and `_split` within it): every order, forward and reverse, under a nested
     jit and a scan, in the outputs, the totals and the anchors, finite wherever its own float64 run is a
-    normal float32 and the plain mean is, its outputs and totals at each edge (`EDGES`): the law runs in
+    normal float32 and the plain mean is, its outputs and totals at each scale (`SCALES`, the algebra's laws'
+    witness of the fast default finite at adversarial inputs): the law runs in
     float64 too, its construct of its operands' format. The order set `taken` (`ORDER_SETS`), at every edge,
     each order's programs compiled once a cell (`contract_support._mesh_program`): a cell an order set, where
     sets sharing a cell ran past the CI group target (row 11720)."""
     outputs, totals, anchors = normal_draw(6096, (3, 4, 8), (3, 4), (3, 4))
     along = normal_draw(6097, (3, 4, 8), (3, 4), (3, 4))
     (cotangent,) = normal_draw(6098, (4, 8))
-    for edge, scale in EDGES.items():
+    for edge, scale in SCALES.items():
         primals = (outputs * scale, (jnp.abs(totals) + 0.25) * scale, anchors)
         direction = (along[0] * scale, along[1] * scale, along[2])
         assert_contract(_merged, primals, direction, cotangent, f"the convex mean {edge}", plain_fn=_plain,
@@ -119,7 +120,8 @@ def test_every_derived_tangent_holds_every_order(name):
     """Each tangent the engine derived (`dew.algebra.tangents.derived`, its generated form), bound to its
     declaration's meaning over a leading axis of its own (a site's batch, which the binder maps the form
     over) at extents of no case: every order, forward and reverse, finite wherever its float64 run is a
-    normal float32 and the meaning's own JAX derivatives are, at each edge (`EDGES`)."""
+    normal float32 and the meaning's own JAX derivatives are, at each scale (`SCALES`: the derived tangents'
+    witness of the range the engine derives)."""
     from dew.algebra import generate, tangent_cases, tangents
 
     form = generate.DECLARATIONS[f"{tangent_cases.__name__}.{name}"]
@@ -133,7 +135,7 @@ def test_every_derived_tangent_holds_every_order(name):
     drawn = normal_draw(6201, *shapes)
     along = normal_draw(6202, *shapes)
     (cotangent,) = normal_draw(6203, jax.eval_shape(meaning, *drawn).shape)
-    for edge, scale in EDGES.items():
+    for edge, scale in SCALES.items():
         assert_contract(bound, tuple(x * scale for x in drawn), tuple(along), cotangent,
                         f"the derived {name} {edge}", plain_fn=meaning)
 
@@ -327,7 +329,7 @@ def test_a_launch_bound_to_its_twin_holds_every_order(edge):
     """A launch bound to its eager twin's meaning (`_launch`): its value the launch's, its tangent the twin's
     own, and every order finite wherever float64 is."""
     bound, eager, launched = _launch()
-    x, gain, weight = normal_draw(6501, (4, 8), (8,), (8, 6), scale=EDGES[edge])
+    x, gain, weight = normal_draw(6501, (4, 8), (8,), (8, 6), scale=SCALES[edge])
     dx, dgain, dweight = normal_draw(6502, (4, 8), (8,), (8, 6))
     (cotangent,) = normal_draw(6503, (4, 6))
     parameters, along = (gain, weight), (dx, (dgain, dweight))

@@ -6,7 +6,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from contract_support import EDGES, LessFinite, assert_contract, assert_drawn_contract, normal_draw
+from contract_support import SCALES, LessFinite, assert_contract, assert_drawn_contract, normal_draw
 
 
 def test_the_contract_refuses_a_formula_less_finite_than_the_plain_one():
@@ -103,9 +103,9 @@ def test_the_contract_runs_every_order_on_trainings_mesh():
         assert_contract(_split_over_the_mesh(1), x, x, cotangent, "a product a spec short")
 
     # A dot of 1024, its rounding errors check 1's to resolve (four of them resolve no ratio).
-    assert_drawn_contract(_summed_over_the_mesh(1), split_dot, EDGES["normal"], "a split sum")
+    assert_drawn_contract(_summed_over_the_mesh(1), split_dot, SCALES["normal"], "a split sum")
     with pytest.raises(AssertionError):
-        assert_drawn_contract(_summed_over_the_mesh(2), split_dot, EDGES["normal"],
+        assert_drawn_contract(_summed_over_the_mesh(2), split_dot, SCALES["normal"],
                               "a split sum counted twice")
 
 
@@ -126,7 +126,7 @@ def test_a_contracts_mesh_sites_draw_their_declared_seeds_and_size_none(monkeypa
         drawn.add(int(seed))
         return split_dot(seed, scale)
 
-    assert_drawn_contract(_summed_over_the_mesh(1), inputs, EDGES["normal"], "a split sum of declared seeds",
+    assert_drawn_contract(_summed_over_the_mesh(1), inputs, SCALES["normal"], "a split sum of declared seeds",
                           seeds=16)
     assert set(range(16)) <= drawn <= set(range(staged_units(16)))
 
