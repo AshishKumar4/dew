@@ -1322,7 +1322,8 @@ def test_the_scalar_replay_keeps_a_read_its_state_rescues_from_its_decay():
     its decay is past fp32's subnormals (a query of 2^-100 against a decay of e^-80) and the state rescues it
     (2^100): the output and the log decay's cotangent are normal, exactly sixteen and 128 times fp32's e^-80
     (every product a power of two times it), as a read of the decayed state forms them (a decay moved onto
-    the reader underflowed both to 0)."""
+    the reader underflowed both to 0); the chunked rule's read of a memory through `-100 log 2` (its stated
+    range, no write) on par with the recurrence a token at a time (check 1, each row by its own size)."""
     from types import SimpleNamespace
 
     from dew.algebra import scan
@@ -1343,3 +1344,14 @@ def test_the_scalar_replay_keeps_a_read_its_state_rescues_from_its_decay():
     unit = np.asarray(jnp.exp(jnp.float32(-80.)))  # the replay's own exp
     np.testing.assert_array_equal(np.asarray(out), np.full((8,), 16 * unit, np.float32))
     np.testing.assert_array_equal(np.asarray(pull(d_out)[0]), np.float32(128 * unit))
+
+    def drawn(seed):  # each draw's decay a head summing to -100 log 2 over its 64 tokens
+        rng = np.random.default_rng(seed)
+        draws = (rng.standard_normal(shape, np.float32) for shape in [(1, 64, 2, 8)] * 3 + [(1, 2, 8, 8)])
+        return (*draws, np.full((1, 64, 2), -100 * np.log(2) / 64, np.float32))
+
+    chunked = jax.jit(lambda q, k, v, memory, g: recurrence_chunk.xla_mainloop(
+        recurrence_chunk.Tiles(16), q, k, v, g, 0 * g, memory, scale=8 ** -0.5, delta=True)[0])
+    tokens = jax.jit(lambda q, k, v, memory, g: recurrence_chunk.recurrent_delta_rule(
+        q, k, v, g[..., None], 0 * g, memory)[0])
+    assert_as_exact(chunked, tokens, drawn, "a read through -100 log 2, no write", seeds=FEWEST_SEEDS)
