@@ -23,6 +23,7 @@ from model_support import decoder, greedy_walk as walk
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.inputs import ModelInputs
+from dew.nn.programs import equations
 from dew.sampling import Sampling, generate
 from dew.sampling.text import decode_ops, prefill_state
 
@@ -210,18 +211,7 @@ def test_a_regrouped_step_is_its_reindex_and_advance_exactly(kind):
                 else (lambda state: ops.advance(ops.reindex(state, parents[0]), token, actives[0])))
         program = jax.make_jaxpr(step)(prefilled)
         return sum(math.prod(getattr(eqn.outvars[0].aval, "shape", ())) in banks
-                   for eqn in _equations(program.jaxpr) if eqn.primitive.name == "gather")
+                   for eqn in equations(program.jaxpr) if eqn.primitive.name == "gather")
 
     assert whole_gathers(fused=False) > 0
     assert (whole_gathers(fused=True) == 0) == FUSED[kind]
-
-
-def _equations(jaxpr):
-    """Every equation of `jaxpr` and of the jaxprs its equations call (a scan's body, a jit's)."""
-    for eqn in jaxpr.eqns:
-        yield eqn
-        for param in eqn.params.values():
-            for inner in param if isinstance(param, (list, tuple)) else (param,):
-                held = getattr(inner, "jaxpr", inner)
-                if hasattr(held, "eqns"):
-                    yield from _equations(held)
