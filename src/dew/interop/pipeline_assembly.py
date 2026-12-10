@@ -725,21 +725,18 @@ def _shapes(stored: StoredWeights | None, folder: str) -> dict[str, tuple[int, .
     return None if held is None else {name: spec.shape for name, (_, spec) in held.items()}
 
 
-def _unread_component(
-    directory: Path,
-    component: str,
-    stored: StoredWeights | None,
-    *,
-    weights: bool,
-    metadata: tuple[str, ...] = (),
-) -> Mapping[str, Stored] | None:
-    if weights:
+def _component_tensors(directory: Path, component: str, stored: StoredWeights | None,
+                       params: Variables | None, *, weights: bool, metadata: tuple[str, ...] = ()
+                       ) -> Mapping[str, Stored] | None:
+    """What `component` binds its parameters from: nothing where `params` are given (bound as they are),
+    else its stored tensors, their headers alone (with `metadata`'s small tensors) where `weights` is False
+    (`diffusion.component_tensors`)."""
+    if params is not None:
         return None
     from dew.interop import diffusion
 
-    return diffusion.component_tensors(
-        directory, component, stored=stored, weights_loaded=False, metadata=metadata
-    )
+    return diffusion.component_tensors(directory, component, stored=stored, weights_loaded=weights,
+                                       metadata=metadata)
 
 
 def _diffusion_vae(directory: Path, compute, *, param_dtype: str = "float32",
@@ -755,17 +752,8 @@ def _diffusion_vae(directory: Path, compute, *, param_dtype: str = "float32",
     class_name = _component_config(directory, "vae").get("_class_name")
     entry = registration(class_name if isinstance(class_name, str) else None)
     load = LOADERS.get(class_name or "", load_kl_vae)
-    tensors = (
-        None
-        if params is not None
-        else _unread_component(
-            directory,
-            "vae",
-            stored,
-            weights=weights,
-            metadata=() if entry is None else entry.metadata_tensors,
-        )
-    )
+    tensors = _component_tensors(directory, "vae", stored, params, weights=weights,
+                                 metadata=() if entry is None else entry.metadata_tensors)
     return load(directory, compute, subfolder="vae", param_dtype=param_dtype, params=params, lazy=lazy,
                 shapes=_shapes(stored, "vae"), tensors=tensors)
 
@@ -847,7 +835,7 @@ def _conditioning_tower(directory: Path, component: str, translate, path_of, com
     config = _component_config(directory, component)
     tower = translate(config).value.clone(dtype=compute)
     pinned = pin_tokenizer(str(directory / ("tokenizer" + component.removeprefix("text_encoder"))))
-    tensors = None if params is not None else _unread_component(directory, component, stored, weights=weights)
+    tensors = _component_tensors(directory, component, stored, params, weights=weights)
     return bind_component(
         directory / component, component, config, tower, lambda name, rank: path_of(name),
         lambda bound: wrap(tower, pinned, bound), prefix=("encoders", "conditioning", component),
@@ -1053,11 +1041,7 @@ def _image_safety(directory: Path, compute, *, param_dtype: str = "float32",
         transform = json.load(handle)
     head = CLIPSafetyHead(translate_vision_config(config).value.clone(dtype=compute),
                           int(config["projection_dim"]), dtype=compute)
-    tensors = (
-        None
-        if params is not None
-        else _unread_component(directory, "safety_checker", stored, weights=weights)
-    )
+    tensors = _component_tensors(directory, "safety_checker", stored, params, weights=weights)
     finish, params, layouts, _ = bind_component(
         directory / "safety_checker", "safety_checker", config, head, lambda name, rank: _safety_path(name),
         lambda bound: ImageSafety(head, CLIPImageTransform.from_config(transform)),
