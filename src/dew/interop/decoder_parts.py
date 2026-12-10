@@ -16,15 +16,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import (
-    TYPE_CHECKING,
-    ClassVar,
-    NamedTuple,
-    NoReturn,
-    NotRequired,
-    Protocol,
-    TypedDict,
-)
+from typing import TYPE_CHECKING, ClassVar, NamedTuple, NoReturn, NotRequired, Protocol, TypedDict
 
 import jax
 import jax.numpy as jnp
@@ -62,7 +54,6 @@ from dew.nn.backbones.decoder_block import Mixture
 from dew.nn.backbones.layer_plan import LayerKind
 from dew.nn.hyper_connections import HyperConnections
 from dew.nn.mixers import AttentionMixer, MixerBase
-from dew.nn.mixers.gated_delta_net import GatedDeltaNetMixer
 from dew.nn.rope import RopeScaling, YarnScaling
 from dew.nn.sharding import boxed_axes, drawn_axes
 from dew.registry import from_record, to_record
