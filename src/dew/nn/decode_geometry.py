@@ -80,7 +80,7 @@ def grouped_query(attend, query, key, value):
     positions, `[B, T * N // K, K, D]` over the `K` key heads, and its output back in the query's
     layout: a decode step's lone query, whose heads read the same keys (key lengths alone end a
     row's), reads its key head's keys once per group, avoiding cuDNN single-query
-    padding and matching the decode kernel's equal-head requirement (`decode_attention.SUPPORTS`)."""
+    padding."""
     heads, kv_heads = query.shape[2], key.shape[-2]
     if heads == kv_heads:
         return attend(query, key, value)

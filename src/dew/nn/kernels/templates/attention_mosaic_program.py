@@ -1674,7 +1674,7 @@ class _Program[T: (Tiles, BackwardTiles)]:
     query_program: tuple | None = None
     """A forward launch's staged query prologue `(program, read)` (`staged_prologue_for`), built once in
     `attention_mosaic_launch._launched` and shared by `approximate` and `_prologued`."""
-    place: tuple | None = None  # a persistent launch's tile's batch row, head and query tile
+    place: tuple | None = None  # a persistent or strided launch's (batch row, head, query tile[, col block])
 
     @property
     def ahead(self) -> bool:

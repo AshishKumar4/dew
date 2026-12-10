@@ -45,6 +45,7 @@ from dew.nn.kernels.templates.attention import (
     Kept,
     KeySpans,
     Kind,
+    OutputResiduals,
     Split,
     gradients,
     head_width,
@@ -1220,9 +1221,10 @@ class MosaicForward(_Mainloop[Tiles]):
         codes = _codes_of(arguments["key"], arguments.get("scales"))
         in_key = self.reads_key_slot(family)
         cached = self.cached(arguments.get("table"), arguments.get("sources"), arguments.get("scales"))
+        in_place = arguments.get("active") is not None
         scaled = self.scales_in_kernel(ba)
         reduced = reducing(family, config.consumers, self.score_reduces or plan.output_hook,
-                           magnitudes=(cached and scaled) or deciding)
+                           magnitudes=((cached or in_place) and scaled) or deciding)
 
         tpu_spec = None
         span_runs = 1
@@ -2338,11 +2340,13 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
 
 
 def backward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None,
-             dout: jax.Array, *, residuals: tuple[jax.Array, jax.Array, jax.Array, Split],
+             dout: jax.Array, *,
+             residuals: tuple[jax.Array, jax.Array, jax.Array, Split] | OutputResiduals,
              scale: float | None = None, natural: bool = NATURAL, accurate: bool = ACCURATE,
              interpret: bool = False, rounded: bool = True) -> Gradients:
     """The template's backward on this mainloop (`MosaicBackward`, `gradients`) from a training forward's
-    `residuals` (its maxima, denominators, anchor keys and split sums): D about each query's anchor from the
+    `residuals` (its maxima, denominators, anchor keys and split sums, or a fast-form call's output and its
+    rows, `OutputResiduals`, whose D the launch forms from the output): D about each query's anchor from the
     split sums (`gradient.split_delta`), a dQ launch and a dK/dV launch, and `dq_finish`'s refinement between
     them, in the form `accurate` names; or the fast form's one launch (`BackwardTiles.fused`,
     `_launch_backward`), the derived default of a call whose score hook takes no parameters
@@ -2358,9 +2362,9 @@ def backward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans
 
 def backward_declined(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
                       hooks: Hooks | None, dout: jax.Array, *,
-                      residuals: tuple[jax.Array, jax.Array, jax.Array, Split], scale: float | None = None,
-                      natural: bool = NATURAL, accurate: bool = ACCURATE, rounded: bool = True,
-                      certified: bool = False) -> Refusal | None:
+                      residuals: tuple[jax.Array, jax.Array, jax.Array, Split] | OutputResiduals,
+                      scale: float | None = None, natural: bool = NATURAL, accurate: bool = ACCURATE,
+                      rounded: bool = True, certified: bool = False) -> Refusal | None:
     """Why the backward is refused on this device, or None, optionally inspecting its assembled config."""
     op, ba = bind_backward(query, key, value, spans, hooks, dout, residuals=residuals, scale=scale,
                            natural=natural, accurate=accurate, rounded=rounded)
@@ -2445,7 +2449,8 @@ def certified(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpan
 
 def backward_certified(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
                        hooks: Hooks | None, dout: jax.Array, *,
-                       residuals: tuple[jax.Array, jax.Array, jax.Array, Split], scale: float | None = None,
+                       residuals: tuple[jax.Array, jax.Array, jax.Array, Split] | OutputResiduals,
+                       scale: float | None = None,
                        natural: bool = NATURAL, accurate: bool = True, interpret: bool = False
                        ) -> tuple[Gradients, BackwardRows, BackwardTiles]:
     """The backward's certify form in the form `accurate` names, `backward`'s launches at the tiles its call

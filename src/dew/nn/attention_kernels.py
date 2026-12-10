@@ -216,7 +216,7 @@ class AttentionCase:
     attention rounding the weights at each row's largest where it takes the rule and the call
     (`attention_quantized.takes`: no sinks, no draw), else 'reference', which forms each product
     whole before Qwix quantizes it. A kernel forming its products inside a launch the rule never sees (a
-    vendor's or a Pallas kernel: flash, triton, cuDNN, splash, the decode kernel) refuses such a call, a
+    vendor's or a Pallas kernel: flash, triton, cuDNN, splash) refuses such a call, a
     declared cell's and a call's own order's included (`_WHOLE_PRODUCTS`): their receipts timed kernels of
     whole products. jax.nn's xla attention forms its products through dot_general, which the rule quantizes
     as it does the reference path's, so it takes them where a call or a run names it. None where no rule owns
@@ -305,7 +305,7 @@ _WHOLE_PRODUCTS = _Need('quantized', lambda case: case.quantized is None,
 _ON_GPU = _Need('backend', lambda case: generation.backend() == 'gpu', "it runs on a GPU", row=INHERENT)
 _HEAD_SINKS = _Need('query_sinks', lambda case: not case.query_sinks,
                     "it takes a head's sinks, not a query's own", row=INHERENT)
-"""A kernel reading one sink a head (splash's, the decode kernel's), which refuses a call whose every query
+"""A kernel reading one sink a head (splash's), which refuses a call whose every query
 weighs its own (`AttentionCase.query_sinks`), however named."""
 _FAST = _Need('form', lambda case: case.form == "fast", "no accurate form", row=INHERENT)
 _FAST_HANDOFF = _Need('form', lambda case: case.form == "fast", "no accurate form", row=INHERENT,
@@ -416,8 +416,8 @@ CUDNN_SUPPORTS = (
                 "mean, a dense bias, as it takes an arbitrary mask",
                 row='measured: cuDNN dense-mask bias (docs/performance.md)', kind='measured'),
     _Need('key_starts', lambda case: not case.starts,
-                "cuDNN takes key starts only as their mask, a dense bias, where the decode kernel reads "
-                "each row's span of the cache alone (`decode_attention.attend`)",
+                "cuDNN takes key starts only as their mask, a dense bias, where the template reads "
+                "each row's span of the cache alone (`attention_decode.attend`)",
                 row='measured: cuDNN dense-mask bias (docs/performance.md)', kind='measured'),
     _Need('dropout', lambda case: not case.dropout,
           "the call drops attention weights, which cuDNN's fused path here does not take",
@@ -1011,7 +1011,7 @@ def _attention_preferred(case: AttentionCase) -> str:
     included. A separable bias (`AttentionCase.separable_bias`, FoX's) runs the template on every backend,
     which alone holds its two terms, not the `[B, H, S, S]` bias every other route writes out; a call of
     each query's own sinks (`AttentionCase.query_sinks`) runs it on a GPU and a TPU, whose initial state
-    holds them as it streams, where splash and the decode kernel take a head's alone and the reference path
+    holds them as it streams, where splash takes a head's alone and the reference path
     forms the scores whole."""
     backend = generation.backend()
     if case.quantized is not None:
@@ -1085,19 +1085,16 @@ for a call no derivative is taken of and the template for one differentiated, wh
 
 
 def _decode_preferred(case: AttentionCase) -> str:
-    """The kernel a decode call runs: on a GPU the hand-written decode kernel (`decode_attention`, the
-    default by policy: the template's decode measured mixed against it, faster at some dense cells and
-    slower at others), which hands a call it does not take to the
-    next kernel by legality, a declared cell's old route first (`DECODE_DECLARED`); xla elsewhere; the
-    kernel computing a quantized model's rule where the rule owns the call's products, as attention's
-    (`AttentionCase.quantized`); the template for a call of each query's own sinks."""
+    """The kernel a decode call runs: on a GPU the template's decode (`attention_decode.attend`), which
+    replaced a hand-written decode kernel its receipts timed at parity with it or ahead on an A100 and an RTX
+    PRO 6000 at every step timed and within 15% on an H100 (bf16, one query a row over a full key cache, one
+    and eight rows over 4096 and 32768 keys, widths 64 and 128, 32 query heads over 8), handing a call it does
+    not take to the next kernel by legality, a declared cell's old route first (`DECODE_DECLARED`); xla
+    elsewhere; the kernel computing a quantized model's rule where the rule owns the call's products, as
+    attention's (`AttentionCase.quantized`)."""
     if case.quantized is not None:
         return case.quantized
-    if generation.backend() != 'gpu':
-        return 'xla'
-    # Each query's own sinks, which the decode kernel takes a head's of alone: the template's initial state
-    # (`_attention_preferred`'s).
-    return 'template' if case.query_sinks else 'decode'
+    return 'template' if generation.backend() == 'gpu' else 'xla'
 
 
 _FP32_DECODE = ("jax.nn's xla attention measured faster than the decode kernel and the attention template's "
@@ -1112,26 +1109,23 @@ DECODE_DECLARED: dict[tuple[str | None, CallKind], tuple[Kernel[AttentionCase], 
         "on an H100, faster than the decode kernel and the template at every shape")),
 }
 """The decode selector's declared cells (`Op.declared`), by (device generation, kind of call), each an old
-route measured faster than the decode kernel at every shape a receipt timed on the generation, and that
+route measured faster than the template's decode at every shape a receipt timed on the generation, and that
 receipt. cuDNN declares none: faster at most 16-bit rows, it measured slower at some on each generation
 timed."""
 
 
 DECODE = Op[AttentionCase](Choice.DECODE, (
-    Kernel[AttentionCase]('decode', (_FAST, _WHOLE_PRODUCTS, _HEAD_SINKS, *decode_attention.SUPPORTS)),
+    Kernel[AttentionCase]('template', (*TEMPLATE_SUPPORTS, decode_attention.PRODUCTS)),
     Kernel[AttentionCase]('cudnn', (*CUDNN_NEEDS, decode_attention.PRODUCTS), reverse_only=True),
     XLA,
-    Kernel[AttentionCase]('template', (*TEMPLATE_SUPPORTS, decode_attention.PRODUCTS)),
     Kernel[AttentionCase]('reference', (), generic=True),
 ), _decode_preferred, unlowered, DECODE_DECLARED)
-"""The selector of a call of few query positions over key lengths (`decodes`): the decode kernel
-(`decode_attention.attend`), cuDNN and the folded xla attention (`folded_attention`), a declared cell's
-kernel first (`DECODE_DECLARED`), each fused kernel only where it computes the run's declared products
-(`decode_attention.PRODUCTS`), the fast form's alone (`_FAST`); the attention template's decode
-(`attention_decode.attend`, through `attention_route.attend`) where a call or a run's context names it
-(`generation.chosen(decode='template')`), the decode kernel the default until a like-for-like receipt ranks
-them, and ahead of the reference path, whose scores are whole, where every kernel before it refuses the
-call."""
+"""The selector of a call of few query positions over key lengths (`decodes`): the attention template's
+decode (`attention_decode.attend`, through `attention_route.attend`), the default on a GPU
+(`_decode_preferred`), cuDNN and the folded xla attention (`folded_attention`), a declared cell's kernel
+first (`DECODE_DECLARED`), each fused kernel only where it computes the run's declared products
+(`decode_attention.PRODUCTS`), the fast form's alone (`_FAST`), and the reference path, whose scores are
+whole, where every kernel refuses the call."""
 
 
 def keeps_reference_rows(kernel: str, *, masked: bool, filled: bool, sunk: bool, biased: bool) -> bool:
@@ -1172,7 +1166,7 @@ def decodes(case: AttentionCase) -> bool:
     """Whether a call is the decode selector's (`DECODE`): a few query positions over key lengths, with
     no mask, key validity, bias, causality, window, documents or dropout. Plain, they are the keys' own
     heads, which the folded attention reads (`decode_geometry.folds`) and differentiates; with sinks or a
-    softcap, which the decode kernel applies itself, any query heads that group over the key heads on a GPU,
+    softcap, which the template applies itself, any query heads that group over the key heads on a GPU,
     which the reference path differentiates."""
     if case.dropout or not (case.lengths and case.queries <= decode_attention.QUERIES
             and not (case.mask or case.spans_only or case.bias or case.causal) and case.window is None

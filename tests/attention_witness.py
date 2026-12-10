@@ -97,13 +97,13 @@ def summed(p: Iv, lane: Lane) -> Iv:
 
 
 def step(m_before, l_before, acc_before, q, keys, values, kept, factor: float, m_after, lane: Lane,
-         capped: tuple[float, float] | None = None) -> dict:
+         capped: tuple[float, float] | None = None, *, products: Iv | None = None) -> dict:
     """One plain step's enclosures of a query block's rows over a key tile: `m`, `l` and `acc` after it, from
     the stored state before it (`m_before` -inf on a first tile) and the stored maximum after it, which the
     weights and the factor read (each state is held from the stored ones). Under a cap (`capped`, its two
     folded constants, `capped_constants`), the logits are the products times the first rounded, their tanh,
     times the second (`attention_algebra.logits_of`'s base-2 cap), and the tile's maximum is theirs."""
-    products = dot(point(q), point(keys.T), lane)
+    products = dot(point(q), point(keys.T), lane) if products is None else products
     if capped is None:
         products = Iv(np.where(kept, products.lo, -np.inf), np.where(kept, products.hi, -np.inf))
         peak = fp32(mul(Iv(products.lo.max(-1), products.hi.max(-1)), point(factor)), lane)
@@ -140,17 +140,42 @@ def finished(acc, total, fmt) -> Iv:
     return cast(Iv(np.where(quotient == 0, 0.0, lo), np.where(quotient == 0, 0.0, hi)), fmt)
 
 
+class ForwardProducts:
+    """Cached interval `Q @ K^T` tile products bound to one `(query, key, lane)` draw (`witnessed`)."""
+
+    def __init__(self, query, key, lane: Lane | None = None):
+        self._query = np.asarray(np.asarray(query, np.float32), np.float64)
+        self._key = np.asarray(np.asarray(key, np.float32), np.float64)
+        self._lane = attention_lane() if lane is None else lane
+        self._tiles: dict[tuple[int, int, int, int], Iv] = {}
+
+    def tile(self, q: np.ndarray, k: np.ndarray, lane: Lane, b: int, h: int, j: int, width: int) -> Iv:
+        """Cached interval dot product for `(b, h, j, width)`, verifying `(q, k, lane)` match this cache."""
+        if (lane != self._lane or q.shape != self._query.shape or k.shape != self._key.shape
+                or not np.array_equal(q, self._query) or not np.array_equal(k, self._key)):
+            raise ValueError("ForwardProducts cache used with mismatched operands or lane")
+        key = (b, h, j, width)
+        if (found := self._tiles.get(key)) is None:
+            at = slice(j * width, (j + 1) * width)
+            kv = h * k.shape[2] // q.shape[2]
+            found = dot(point(q[b, :, h]), point(k[b, at, kv].T), dataclasses.replace(lane, block=width))
+            self._tiles[key] = found
+        return found
+
+
 def witnessed(query, key, value, kept, records: dict, *, lane: Lane | None = None,
-              capped: tuple[float, float] | None = None) -> dict[str, tuple[np.ndarray, ...]]:
+              capped: tuple[float, float] | None = None,
+              products: ForwardProducts | None = None
+              ) -> dict[str, tuple[np.ndarray, ...]]:
     """Each stored state and the output of a certify launch's `records` (`launched`) over `query`, `key` and
     `value` (`[B, S, H, D]`, bf16), held to their enclosures under the mask `kept` (`[B or 1, 1, Q, K]`,
     `attention_oracle.kept`'s), under a cap's constants where `capped` (`capped_constants`): for each record,
     the entries held and those inside."""
-    lane = attention_lane() if lane is None else lane
+    base_lane = attention_lane() if lane is None else lane
     q, k, v = (np.asarray(np.asarray(x, np.float32), np.float64) for x in (query, key, value))
     count, width = records["m"].shape[2], records["tile"]
     factor = walk_factor(q.shape[3])
-    lane = dataclasses.replace(lane, block=width)
+    lane = dataclasses.replace(base_lane, block=width)
     held = {name: [] for name in ("m", "l", "acc", "out")}
     for b in range(q.shape[0]):
         keeps = np.broadcast_to(kept, (q.shape[0], 1, *kept.shape[2:]))[b, 0]
@@ -166,8 +191,10 @@ def witnessed(query, key, value, kept, records: dict, *, lane: Lane | None = Non
                     continue
                 kv = h * k.shape[2] // q.shape[2]
                 m_after = records["m"][b, h, j]
+                tile_products = (dot(point(q[b, :, h]), point(k[b, at, kv].T), lane) if products is None
+                                 else products.tile(q, k, base_lane, b, h, j, width))
                 found = step(m_before, l_before, acc_before, q[b, :, h], k[b, at, kv], v[b, at, kv],
-                             tile_kept, factor, m_after, lane, capped)
+                             tile_kept, factor, m_after, lane, capped, products=tile_products)
                 for name in ("m", "l", "acc"):
                     stored = records[name][b, h, j]
                     rows = walked if name != "acc" else walked[:, None] & np.ones(stored.shape, bool)
@@ -331,7 +358,8 @@ def refused(found: dict, name: str) -> int:
     return int(np.sum(rows & ~inside))
 
 
-def assert_witnessed(seed: int, form: str, *, interpret: bool, lane: Lane | None = None) -> None:
+def assert_witnessed(seed: int, form: str, *, interpret: bool, lane: Lane | None = None,
+                     products: ForwardProducts | None = None) -> None:
     """Every stored state and the output of the certify launch over draw `seed` under `form` (`FORMS`), inside
     its step's enclosure."""
     import tier_wire
@@ -340,7 +368,8 @@ def assert_witnessed(seed: int, form: str, *, interpret: bool, lane: Lane | None
     records = launched(q, k, v, form, interpret=interpret)
     if not interpret and tier_wire.preparing():
         return
-    found = witnessed(q, k, v, mask_of(form), records, lane=lane, capped=capped_constants(form, SHAPE[3]))
+    found = witnessed(q, k, v, mask_of(form), records, lane=lane, capped=capped_constants(form, SHAPE[3]),
+                      products=products)
     for name, (rows, inside) in found.items():
         assert rows.any(), name
         assert inside[rows].all(), f"{name}: {refused(found, name)} of {int(rows.sum())} held entries outside"
@@ -363,56 +392,58 @@ def assert_faults_refused(*, interpret: bool, lane: Lane | None = None,
     runs = {form: launched(q, k, v, form, interpret=interpret, site="faults") for form in forms}
     if not interpret and tier_wire.preparing():
         return
+    products = ForwardProducts(q, k, lane)
     for fault in faults:
         forms, check = FAULTS[fault]
-        check(q, k, v, *(runs[form] for form in forms), lane=lane)
+        check(q, k, v, *(runs[form] for form in forms), lane=lane, products=products)
 
 
-def _rescale_refused(q, k, v, truth: dict, *, lane) -> None:
+def _rescale_refused(q, k, v, truth: dict, *, lane, products=None) -> None:
     """A full launch's records (`truth`) with a dropped rescale, refused at the sums."""
     m, acc = truth["m"], truth["acc"]
     alpha = np.exp2(np.where(np.isfinite(m[:, :, :-1]), m[:, :, :-1] - m[:, :, 1:], 0.0))
     dropped = dict(truth, acc=np.concatenate(
         [acc[:, :, :1], acc[:, :, 1:] + acc[:, :, :-1] * (1 - alpha)[..., None]], 2))
-    assert refused(witnessed(q, k, v, mask_of("full"), dropped, lane=lane), "acc")
+    assert refused(witnessed(q, k, v, mask_of("full"), dropped, lane=lane, products=products), "acc")
 
 
-def _maximum_refused(q, k, v, truth: dict, *, lane) -> None:
+def _maximum_refused(q, k, v, truth: dict, *, lane, products=None) -> None:
     """A full launch's records (`truth`) with a maximum from the wrong tile, refused at the maxima."""
     wrong = dict(truth, m=np.concatenate([truth["m"][:, :, :1], truth["m"][:, :, :-1]], 2))
-    assert refused(witnessed(q, k, v, mask_of("full"), wrong, lane=lane), "m")
+    assert refused(witnessed(q, k, v, mask_of("full"), wrong, lane=lane, products=products), "m")
 
 
-def _narrowed_refused(q, k, v, truth: dict, *, lane) -> None:
+def _narrowed_refused(q, k, v, truth: dict, *, lane, products=None) -> None:
     """A full launch's records (`truth`) with sums rounded to bf16 where the walk holds fp32, refused at the
     sums."""
     narrowed = dict(truth, acc=np.asarray(nearest(truth["acc"], BFLOAT16)))
-    assert refused(witnessed(q, k, v, mask_of("full"), narrowed, lane=lane), "acc")
+    assert refused(witnessed(q, k, v, mask_of("full"), narrowed, lane=lane, products=products), "acc")
 
 
-def _shifted_refused(q, k, v, causal: dict, *, lane) -> None:
+def _shifted_refused(q, k, v, causal: dict, *, lane, products=None) -> None:
     """A causal launch's records held under a mask one key short of its own."""
     shifted = mask_of("causal") & ~np.eye(SHAPE[1], dtype=bool)[None, None]
-    held = witnessed(q, k, v, shifted, causal, lane=lane)
+    held = witnessed(q, k, v, shifted, causal, lane=lane, products=products)
     assert sum(refused(held, name) for name in ("m", "l", "acc"))
 
 
-def _bounded_refused(q, k, v, *bounded: dict, lane) -> None:
+def _bounded_refused(q, k, v, *bounded: dict, lane, products=None) -> None:
     """Each bounded launch's records (a window's, the documents') held as one undivided causal call: its
     bounds read."""
     for records in bounded:
-        held = witnessed(q, k, v, mask_of("causal"), records, lane=lane)
+        held = witnessed(q, k, v, mask_of("causal"), records, lane=lane, products=products)
         assert sum(refused(held, name) for name in ("m", "l", "acc"))
 
 
-def _capped_refused(q, k, v, causal: dict, capped: dict, *, lane) -> None:
+def _capped_refused(q, k, v, causal: dict, capped: dict, *, lane, products=None) -> None:
     """A capped launch held as an uncapped call's, and an uncapped (causal) one as a capped call's: its cap
     read."""
     mask = mask_of("causal")
-    assert sum(refused(witnessed(q, k, v, mask, capped, lane=lane), name) for name in ("m", "l", "acc"))
+    held_capped = witnessed(q, k, v, mask, capped, lane=lane, products=products)
+    assert sum(refused(held_capped, name) for name in ("m", "l", "acc"))
     constants = capped_constants("capped", SHAPE[3])
-    assert sum(refused(witnessed(q, k, v, mask, causal, lane=lane, capped=constants), name)
-               for name in ("m", "l", "acc"))
+    held_causal = witnessed(q, k, v, mask, causal, lane=lane, capped=constants, products=products)
+    assert sum(refused(held_causal, name) for name in ("m", "l", "acc"))
 
 
 FAULTS = {"rescale": (("full",), _rescale_refused), "maximum": (("full",), _maximum_refused),
@@ -469,25 +500,39 @@ def backward_launched(query, key, value, dout, form: str, *, interpret: bool, si
 
 
 def _backward_enclosures(query, key, value, dout, kept, records: dict, *, lane: Lane | None = None,
-                         softcap: float | None = None, sloped: bool = True
+                         softcap: float | None = None, sloped: bool = True,
+                         dots: dict[tuple[int, int], tuple[Iv, Iv]] | None = None,
+                         only: frozenset[str] | None = None
                          ) -> tuple[list[tuple[int, int, int, dict[str, Iv], np.ndarray, np.ndarray]],
                                     dict[str, list[tuple[np.ndarray, np.ndarray]]]]:
     """Compute the `(dq, dk, dv)` BF16 enclosures and non-gradient row verdicts (`_fast_rows`) for
     `backward_witnessed` without reading `records['dq']`, `records['dk']`, or `records['dv']`, so
-    gradient-only fault checks reuse one enclosure pass."""
+    gradient-only fault checks reuse one enclosure pass. `dots` shares operand `(q k^T, dO v^T)` interval
+    products across faults over the same inputs, and `only` restricts computation to the named records."""
     lane = attention_lane() if lane is None else lane
     lane = dataclasses.replace(lane, block=0)
     q, k, v, do = (np.asarray(np.asarray(x, np.float32), np.float64) for x in (query, key, value, dout))
     power, left = template.prescale(np.dtype(query.dtype), q.shape[3], None)
     grad_scale = power * left
     accurate = bool(records["accurate"])
+    need_dv = only is None or "dv" in only
+    need_dk = only is None or "dk" in only
+    need_dq = only is None or "dq" in only
+    need_rows = not accurate and (only is None or bool(only - {"dq", "dk", "dv"}))
     grad_bounds: list[tuple[int, int, int, dict[str, Iv], np.ndarray, np.ndarray]] = []
     extra_held: dict[str, list[tuple[np.ndarray, np.ndarray]]] = {}
     for b in range(q.shape[0]):
         keeps = np.broadcast_to(kept, (q.shape[0], 1, *kept.shape[2:]))[b, 0]
         for h in range(q.shape[2]):
             kv = h * k.shape[2] // q.shape[2]
-            products = dot(point(q[b, :, h]), point(k[b, :, kv].T), lane)
+            cached_dots = None if dots is None else dots.get((b, h))
+            if cached_dots is None:
+                products = dot(point(q[b, :, h]), point(k[b, :, kv].T), lane)
+                pulled = dot(point(do[b, :, h]), point(v[b, :, kv].T), lane)
+                if dots is not None:
+                    dots[(b, h)] = (products, pulled)
+            else:
+                products, pulled = cached_dots
             exponents, slope, natural = exponents_of(
                 products, records["m"][b, h], lane, natural=accurate, power=power, left=left,
                 softcap=softcap, sloped=sloped)
@@ -515,25 +560,36 @@ def _backward_enclosures(query, key, value, dout, kept, records: dict, *, lane: 
             outside = _unbounded_denominators(forward, unnormalized, exponents, keeps, total, own, lane,
                                               online=not accurate)
             unbounded = outside["total"] | outside["denominator"]
-            weights = over(total)
-            weighed = over(records["denominator"][b, h])
-            pulled = dot(point(do[b, :, h]), point(v[b, :, kv].T), lane)
-            cotangents = _scored(fp32(mul(weighed, _centred(pulled, records, b, h, lane)), lane), slope,
-                                 grad_scale, keeps, lane)
-            dv = dot(cast(Iv(weighed.lo.T, weighed.hi.T), BFLOAT16), point(do[b, :, h]), lane)
-            if accurate:
-                dk = dot(Iv(cotangents.lo.T, cotangents.hi.T), point(q[b, :, h]), lane, parts=(3, 1))
-                dq = _accurate_dq(pulled, weights, slope, grad_scale, keeps, k[b, :, kv], records, b, h, lane)
-            else:
-                cotangents = cast(cotangents, BFLOAT16)
-                dk = dot(Iv(cotangents.lo.T, cotangents.hi.T), point(q[b, :, h]), lane)
-                dq = _fast_dq(pulled, weights, slope, grad_scale, keeps, k[b, :, kv], records, b, h, lane)
+            weights = over(total) if (need_dq or need_rows) else None
+            weighed = over(records["denominator"][b, h]) if (need_dv or need_dk) else None
+            bounds: dict[str, Iv] = {}
+            if need_dv:
+                assert weighed is not None
+                dv = dot(cast(Iv(weighed.lo.T, weighed.hi.T), BFLOAT16), point(do[b, :, h]), lane)
+                bounds["dv"] = cast(dv, BFLOAT16)
+            if need_dk:
+                assert weighed is not None
+                cotangents = _scored(fp32(mul(weighed, _centred(pulled, records, b, h, lane)), lane), slope,
+                                     grad_scale, keeps, lane)
+                if accurate:
+                    dk = dot(Iv(cotangents.lo.T, cotangents.hi.T), point(q[b, :, h]), lane, parts=(3, 1))
+                else:
+                    narrowed = cast(cotangents, BFLOAT16)
+                    dk = dot(Iv(narrowed.lo.T, narrowed.hi.T), point(q[b, :, h]), lane)
+                bounds["dk"] = cast(dk, BFLOAT16)
+            if need_dq:
+                assert weights is not None
+                dq = (_accurate_dq(pulled, weights, slope, grad_scale, keeps, k[b, :, kv], records, b, h,
+                                   lane) if accurate else
+                      _fast_dq(pulled, weights, slope, grad_scale, keeps, k[b, :, kv], records, b, h, lane))
+                bounds["dq"] = cast(dq, BFLOAT16)
+            if need_rows:
+                assert weights is not None
                 for name, inside in _fast_rows(pulled, weights, ~outside["denominator"], keeps, do[b, :, h],
                                                records["out"][b, :, h], v[b, :, kv], records, b, h,
                                                lane).items():
                     extra_held.setdefault(name, []).append((np.ones(inside.shape, bool), inside))
             weighs = (keeps & unbounded[:, None]).any(0)
-            bounds = {name: cast(found, BFLOAT16) for name, found in (("dq", dq), ("dk", dk), ("dv", dv))}
             grad_bounds.append((b, h, kv, bounds, unbounded, weighs))
     return grad_bounds, extra_held
 
@@ -547,20 +603,20 @@ def _check_backward_enclosures(
     grad_bounds, extra_held = enclosures
     held: dict[str, list[tuple[np.ndarray, np.ndarray]]] = {
         name: list(items) for name, items in extra_held.items()}
-    for name in ("dq", "dk", "dv"):
-        held.setdefault(name, [])
     for b, h, kv, bounds, unbounded, weighs in grad_bounds:
-        for name in ("dq", "dk", "dv"):
+        for name, bound in bounds.items():
             stored = records[name][b, :, h if name == "dq" else kv]
             read = unbounded if name == "dq" else weighs
-            inside = within(stored, bounds[name]) & ~read[:, None]
-            held[name].append((np.ones(stored.shape, bool), inside))
+            inside = within(stored, bound) & ~read[:, None]
+            held.setdefault(name, []).append((np.ones(stored.shape, bool), inside))
     return {name: (np.concatenate([rows.ravel() for rows, _ in found]),
                    np.concatenate([inside.ravel() for _, inside in found])) for name, found in held.items()}
 
 
 def backward_witnessed(query, key, value, dout, kept, records: dict, *, lane: Lane | None = None,
-                       softcap: float | None = None, sloped: bool = True
+                       softcap: float | None = None, sloped: bool = True,
+                       dots: dict[tuple[int, int], tuple[Iv, Iv]] | None = None,
+                       only: frozenset[str] | None = None
                        ) -> dict[str, tuple[np.ndarray, np.ndarray]]:
     """Each gradient of the backward's `records` (`backward_launched`: its certify form's, with the rows of D
     its launches took, `template.BackwardRows`) held elementwise to its enclosure under the mask `kept`, from
@@ -588,7 +644,7 @@ def backward_witnessed(query, key, value, dout, kept, records: dict, *, lane: La
     entries held and those inside."""
     return _check_backward_enclosures(
         _backward_enclosures(query, key, value, dout, kept, records, lane=lane, softcap=softcap,
-                             sloped=sloped),
+                             sloped=sloped, dots=dots, only=only),
         records)
 
 
@@ -887,12 +943,15 @@ def assert_two_launches_held_to_their_own_d(*, interpret: bool, lane: Lane | Non
         return
     assert (records["denominator"] != records["l"]).any(), "two launches ran: the dQ launch's own denominator"
     mask = mask_of("causal")
+    dots: dict[tuple[int, int], tuple[Iv, Iv]] = {}
     if held:
-        found = backward_witnessed(q, k, v, do, mask, records, lane=lane)
+        found = backward_witnessed(q, k, v, do, mask, records, lane=lane, dots=dots,
+                                   only=frozenset({"dq", "dk", "dv"}))
         assert not sum(refused(found, name) for name in ("dq", "dk", "dv"))
     for fault in faults:
         faulty, at = TWO_LAUNCH_FAULTS[fault]
-        assert refused(backward_witnessed(q, k, v, do, mask, faulty(records), lane=lane), at), fault
+        assert refused(backward_witnessed(q, k, v, do, mask, faulty(records), lane=lane, dots=dots,
+                                          only=frozenset({at})), at), fault
 
 
 def _anchored(records: dict) -> dict:
@@ -1013,11 +1072,13 @@ def assert_backward_faults_refused(*, interpret: bool, lane: Lane | None = None,
     if not interpret and tier_wire.preparing():
         return
     mask = mask_of("causal")
+    dots: dict[tuple[int, int], tuple[Iv, Iv]] = {}
     cached: dict[str, tuple] = {}
 
     def enclosures_of(name: str) -> tuple:
         if name not in cached:
-            cached[name] = _backward_enclosures(q, k, v, do, mask, runs[name], lane=lane)
+            cached[name] = _backward_enclosures(q, k, v, do, mask, runs[name], lane=lane, dots=dots,
+                                                only=frozenset({"dq", "dk", "dv"}))
         return cached[name]
 
     for fault in faults:
@@ -1028,44 +1089,49 @@ def assert_backward_faults_refused(*, interpret: bool, lane: Lane | None = None,
             _parts_refused(q, k, v, do, mask, runs[names[0]], runs[names[1]], lane=lane,
                            enclosures=enclosures_of(names[1]))
         else:
-            check(q, k, v, do, mask, *(runs[name] for name in names), lane=lane)
+            check(q, k, v, do, mask, *(runs[name] for name in names), lane=lane, dots=dots)
 
 
-def _bent_refused(q, k, v, do, mask, records: dict, *, lane, enclosures=None) -> None:
+def _bent_refused(q, k, v, do, mask, records: dict, *, lane, enclosures=None, dots=None) -> None:
     """A run's dK at twice its scale, dQ and dV a sixty-fourth off, each refused at its gradient."""
-    enc = _backward_enclosures(q, k, v, do, mask, records, lane=lane) if enclosures is None else enclosures
+    enc = (_backward_enclosures(q, k, v, do, mask, records, lane=lane, dots=dots)
+           if enclosures is None else enclosures)
     for name, bent in (("dk", 2.0), ("dq", 1.0 + 2.0 ** -6), ("dv", 1.0 - 2.0 ** -6)):
         held = _check_backward_enclosures(enc, dict(records, **{name: records[name] * bent}))
         assert refused(held, name), name
 
 
-def _masked_refused(q, k, v, do, mask, causal: dict, *, lane) -> None:
+def _masked_refused(q, k, v, do, mask, causal: dict, *, lane, dots=None) -> None:
     """A causal call's gradients held as a full call's."""
-    held = backward_witnessed(q, k, v, do, mask_of("full"), causal, lane=lane)
+    held = backward_witnessed(q, k, v, do, mask_of("full"), causal, lane=lane, dots=dots,
+                              only=frozenset({"dq", "dk", "dv"}))
     assert sum(refused(held, name) for name in ("dq", "dk", "dv"))
 
 
-def _delta_refused(q, k, v, do, mask, causal: dict, *, lane) -> None:
+def _delta_refused(q, k, v, do, mask, causal: dict, *, lane, dots=None) -> None:
     """The fast form's D taken and stated a sixty-fourth off (its prior and the D its launch read alike),
     refused at the row whatever the gradients."""
     off = dict(causal, prior=causal["prior"] * (1 + 2.0 ** -6) + 2.0 ** -6,
                delta=causal["delta"] * (1 + 2.0 ** -6) + 2.0 ** -6)
-    assert refused(backward_witnessed(q, k, v, do, mask, off, lane=lane), "prior")
+    assert refused(backward_witnessed(q, k, v, do, mask, off, lane=lane, dots=dots,
+                                      only=frozenset({"prior"})), "prior")
 
 
-def _cap_refused(q, k, v, do, mask, capped: dict, *, lane) -> None:
+def _cap_refused(q, k, v, do, mask, capped: dict, *, lane, dots=None) -> None:
     """The cap's slope read: a capped call's gradients held with it, and without it, its logits and weights
     capped (`sloped`), its dQ and dK refused and its dV (no slope in it) held."""
     for sloped in (True, False):
         held = backward_witnessed(q, k, v, do, mask, capped, lane=lane, softcap=CAPS["capped"],
-                                  sloped=sloped)
+                                  sloped=sloped, dots=dots, only=frozenset({"dq", "dk", "dv"}))
         assert [bool(refused(held, name)) for name in ("dq", "dk", "dv")] == [not sloped, not sloped, False]
 
 
-def _parts_refused(q, k, v, do, mask, causal: dict, accurate: dict, *, lane, enclosures=None) -> None:
+def _parts_refused(q, k, v, do, mask, causal: dict, accurate: dict, *, lane, enclosures=None,
+                   dots=None) -> None:
     """The accurate dK of the exact cotangents whole held, cast to one bf16 part first refused; the fast
     form's dQ and dK held as the accurate form's refused."""
-    enc = _backward_enclosures(q, k, v, do, mask, accurate, lane=lane) if enclosures is None else enclosures
+    enc = (_backward_enclosures(q, k, v, do, mask, accurate, lane=lane, dots=dots)
+           if enclosures is None else enclosures)
     scores = _exact_scores(q, k, v, do, mask)
     one_part = nearest(nearest(scores, FLOAT32), BFLOAT16)
     for cotangents, wrong in ((scores, False), (one_part, True)):
@@ -1075,7 +1141,7 @@ def _parts_refused(q, k, v, do, mask, causal: dict, accurate: dict, *, lane, enc
     assert refused(held, "dq") and refused(held, "dk")
 
 
-def _combine_refused(q, k, v, do, mask, causal: dict, *, lane) -> None:
+def _combine_refused(q, k, v, do, mask, causal: dict, *, lane, dots=None) -> None:
     """The fast form's one-key causal row's forward denominator past its one live combine's bound."""
     # The fast form's first causal row, its one key at its maximum: its forward's denominator exactly 1 and
     # nudged by 2^-13, refused, its online walk charged its one live combine, 8e-6 beyond its sum's own
@@ -1084,28 +1150,30 @@ def _combine_refused(q, k, v, do, mask, causal: dict, *, lane) -> None:
     assert causal["l"][0, 0, 0] == 1.0
     nudged = causal["l"].copy()
     nudged[0, 0, 0] = 1 + 2.0 ** -13
-    assert refused(backward_witnessed(q, k, v, do, mask, dict(causal, l=nudged), lane=lane), "dq")
+    assert refused(backward_witnessed(q, k, v, do, mask, dict(causal, l=nudged), lane=lane, dots=dots,
+                                      only=frozenset({"dq"})), "dq")
 
 
-def _doubled_refused(q, k, v, do, mask, accurate: dict, *, lane) -> None:
+def _doubled_refused(q, k, v, do, mask, accurate: dict, *, lane, dots=None) -> None:
     """The accurate form's dQ pass denominators bent: doubled with the dV it weighs halved, and a row's
     nudged or NaN."""
     # A dQ pass's denominator twice its own with the dV it weighs half its own, each consistent with the other
     # (`dq_finish` doubling its total): refused by the denominators' bound on the weights' sum.
     doubled = dict(accurate, denominator=accurate["denominator"] * 2, dv=accurate["dv"] / 2)
-    assert refused(backward_witnessed(q, k, v, do, mask, doubled, lane=lane), "dv")
+    assert refused(backward_witnessed(q, k, v, do, mask, doubled, lane=lane, dots=dots,
+                                      only=frozenset({"dv"})), "dv")
     # The first causal row's one key at its maximum: its denominator exactly 1, nudged by 2^-13 (within the
     # fast walk's allowance, past a fixed maximum's sum), and NaN, each refusing its dQ.
     for wrong in (1 + 2.0 ** -13, np.nan):
         nudged = accurate["denominator"].copy()
         nudged[0, 0, 0] = wrong
-        assert refused(backward_witnessed(q, k, v, do, mask, dict(accurate, denominator=nudged), lane=lane),
-                       "dq")
+        assert refused(backward_witnessed(q, k, v, do, mask, dict(accurate, denominator=nudged), lane=lane,
+                                          dots=dots, only=frozenset({"dq"})), "dq")
 
 
-def _row_sums_bounded(q, k, v, do, mask, *, lane) -> None:
+def _row_sums_bounded(q, k, v, do, mask, *, lane, dots=None) -> None:
     """A fixed maximum's row sums against their bound: its denominators' rows held and refused."""
-    del q, k, v, do, mask
+    del q, k, v, do, mask, dots
     # A fixed maximum's row of 512 exact unit weights: its fp32 sum 512 held, and 512 + 3 2^-7, past an fp32
     # row sum's gamma_n (512 + 2^-6) though within a tensor-core sum's twice that, refused; one such weight
     # beside 511 masked keys, its sum 1 held and 1 + 2^-16 refused (an add of a masked zero no rounding);

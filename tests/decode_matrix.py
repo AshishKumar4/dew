@@ -38,10 +38,10 @@ CHOICES = frozenset({"decode", "paged_decode", "attention_mainloop", "merge"})
 """The kernel choices (`generation.CHOICES`) its cells run: a dense cache's step's selector and a paged
 pool's, the template's mainloop where a cell names the template's decode, and the merge of its split walk's
 slices (`merged.merged_finished`) at its generation's lowering (`generation.chosen(merge=...)` unnamed)."""
-KERNELS = {"decode": frozenset({"decode", "cudnn", "template"}),
+KERNELS = {"decode": frozenset({"cudnn", "template"}),
            "paged_decode": frozenset({"triton", "template", "tpu"})}
 """The kernels its cells run under test, each named by its choice (`generation.chosen`, the `kernel` axis):
-the decode selector's hand kernel, cuDNN's and the attention template's decode; the paged selector's Pallas
+cuDNN's and the attention template's decode on the decode selector; the paged selector's Pallas
 kernel and the template's decode over the pages on a GPU, jax's Pallas paged attention on a TPU."""
 
 
@@ -181,19 +181,19 @@ def _drawn(case: dict[str, str]):
 
 
 CASES = (
-    ('sm90', 'dense', 'mha-8', 'plain', 'float32', '64', 'decode'),
+    ('sm90', 'dense', 'mha-8', 'plain', 'float32', '64', 'template'),
     ('sm80', 'dense', 'gqa-16-8', 'softcap', 'float32', '128', 'template'),
     ('sm90', 'paged', 'gqa-16-8', 'sinks', 'bfloat16', '64', 'triton'),
     ('sm80', 'paged', 'mha-8', 'sinks', 'float16', '64', 'template'),
-    ('sm90', 'dense', 'gqa-16-8', 'sinks', 'float16', '128', 'decode'),
+    ('sm90', 'dense', 'gqa-16-8', 'sinks', 'float16', '128', 'template'),
     ('sm80', 'dense', 'mha-8', 'plain', 'bfloat16', '64', 'cudnn'),
     ('sm90', 'paged', 'mha-8', 'softcap', 'bfloat16', '128', 'triton'),
     ('sm90', 'dense', 'mha-8', 'plain', 'float16', '128', 'cudnn'),
     ('sm90', 'paged', 'gqa-16-8', 'plain', 'bfloat16', '64', 'template'),
-    ('sm80', 'dense', 'gqa-16-8', 'softcap', 'bfloat16', '64', 'decode'),
+    ('sm80', 'dense', 'gqa-16-8', 'softcap', 'bfloat16', '64', 'template'),
     ('sm80', 'paged', 'gqa-16-8', 'plain', 'bfloat16', '64', 'triton'),
-    ('sm90', 'dense', 'gqa-16-8', 'sinks', 'float32', '64', 'decode'),
-    ('sm90', 'dense', 'gqa-16-8', 'softcap', 'float16', '64', 'decode'),
+    ('sm90', 'dense', 'gqa-16-8', 'sinks', 'float32', '64', 'template'),
+    ('sm90', 'dense', 'gqa-16-8', 'softcap', 'float16', '64', 'template'),
     ('v5e', 'paged', 'gqa-16-8', 'plain', 'bfloat16', '128', 'tpu'),
     ('v5e', 'paged', 'mha-8', 'softcap', 'bfloat16', '128', 'tpu'),
 )

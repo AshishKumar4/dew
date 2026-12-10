@@ -87,7 +87,7 @@ from .documents import (
     with_documents,
 )
 from .inputs import cu_seqlens
-from .kernels import decode_attention, generation
+from .kernels import generation
 from .kernels.generation import Route, bf16_dot_runs
 from .kernels.selection import Unlowerable, decided, forced, select, selected
 from .kernels.templates import band
@@ -494,7 +494,7 @@ def template_attention(query, key, value, causal: bool, sliding_window, *, sinks
     call walking every key; a call that hides no key, a fill's among them, reads a row of no mass NaN, as
     jax.nn's softmax does (`KeySpans.excluded`); a -inf fill's call is the masked walk's, its rows that see
     no key NaN past it (`_filled`). On
-    a mesh it runs per shard (`on_attention_shards`), as the decode kernel does: the key heads repeat until
+    a mesh it runs per shard (`on_attention_shards`): the key heads repeat until
     the tensor axes split them, the sinks split with their heads, and the ids, lengths, starts, groups,
     validity and places with
     their rows. Its requirements (`attention_kernels.TEMPLATE_SUPPORTS`) keep it off a sharded sequence axis.
@@ -994,7 +994,7 @@ def reference_attention(query, key, value, *, mask=None, bias=None, sinks=None, 
     no group of jax.nn's to match); with sinks the query heads
     group over their key head and no key or value repeats, as the decode
     selector (`attention_kernels.decodes`) needs where it routes a sink
-    layer here rather than to the fused decode kernel, which takes sinks on a
+    layer here rather than to the template's decode, which takes sinks on a
     GPU. `wide_logits` computes the logits from the query and keys widened to
     at least fp32 and scales them after the product, as DeepSeek V4 does
     (modeling_deepseek_v4.py:708-736); the value product stays in the inputs'
@@ -1353,8 +1353,8 @@ def scaled_dot_product_attention(query, key, value, dtype=None, precision=None,
     mask that only ends rows early costs cuDNN a dense bias per head, so pass
     lengths for right padding. `key_value_seq_starts` `[B]`, below the
     lengths, starts each row's keys there: a windowed decode step's cache,
-    which the decode kernel and the template read from the window's first block
-    (`decode_attention.attend`) and every other path as the mask they mean.
+    which the template reads from the window's first block and every other path
+    as the mask they mean.
     `block_groups` and `image_groups` `[B, K]` number the keys' blocks, -1
     outside any: under causality a block's query also sees its block whole,
     an image's its later keys within the window (`template.spans`).
@@ -1579,47 +1579,10 @@ def _fused_attention(query, key, value, bias, mask, causal, sliding_window, impl
         out = triton_attention(query, key, value, causal)
     elif implementation == 'flash':
         out = flash_attention(query, key, value, causal, sliding_window, sinks, segment_ids, max_segments)
-    elif implementation == 'decode':
-        # The keys' lengths and starts are the callbacks' operands, not their closure: a closed-over integer
-        # tracer stays in a nested derivative's call as a constant no lowering takes.
-        rest = {name: x for name, x in (("starts", key_value_seq_starts), ("sinks", sinks)) if x is not None}
-
-        def decoded(query, key, value, lengths, *given):
-            held = dict(zip(rest, given, strict=True))
-
-            # A Pallas call has no partitioning rule: each shard decodes its own rows and heads.
-            def attend(query, key, value, lengths, starts=None, sinks=None):
-                return decode_attention.attend(query, key, value, lengths, starts, softcap=softcap,
-                                               sinks=sinks)
-
-            rows = ("activation_batch",)
-            return on_attention_shards(attend, query, key, value, lengths=(lengths, rows),
-                                       starts=(held.get("starts"), rows),
-                                       sinks=(held.get("sinks"), ("activation_heads",)))
-
-        def decoded_reference(query, key, value, lengths, *given):
-            held = dict(zip(rest, given, strict=True))
-            visible = with_key_starts(with_key_lengths(None, lengths, key.shape[-3]), held.get("starts"),
-                                      key.shape[-3])
-            # Range-safe as the kernel forms its logits, its query prescaled before its products
-            # (`decode_attention`'s `prescaled`), keeping large finite logits from overflowing raw products.
-            return reference_attention(query, key, value, mask=visible, sinks=held.get("sinks"),
-                                       softcap=softcap, scale_logits=True, range_safe=True)
-
-        # The kernel has no derivative, so both modes differentiate the attention it stands in for, the
-        # sinks among its operands, at the kernel's arithmetic (IEEE products for fp32 operands, 16-bit
-        # ones summed in fp32, logits fp32: `scale_logits`) on the reference path rather than the folded form,
-        # whose cross-head products degrade fp32 gradient accuracy. A differentiated call's output stays the
-        # kernel's, which normalizes after the value product rather than before it.
-        kernel_precision = "highest" if query.dtype == jnp.float32 else None
-        out = forward_differentiable(decoded, decoded_reference, query, key, value, key_value_seq_lengths,
-                                     *rest.values(), precision=kernel_precision,
-                                     parameters=tuple(4 + index for index, name in enumerate(rest)
-                                                      if name == "sinks"))
     elif implementation == 'xla' and folds(query, key, bias, mask, causal, sliding_window):
         # Key lengths and the prefix mask they mean take one path here, so where no lengths-only
-        # kernel takes the call the two forms agree bitwise. Its derivative is the reference path's, as
-        # the decode kernel's is: the folded form's cross-head products degrade fp32 gradient accuracy.
+        # kernel takes the call the two forms agree bitwise. Its derivative is the reference path's: the
+        # folded form's cross-head products degrade fp32 gradient accuracy.
         visible = (mask if key_value_seq_lengths is None
                    else with_key_lengths(mask, key_value_seq_lengths, key.shape[-3]))
         held = () if visible is None else (visible,)
@@ -2011,8 +1974,8 @@ def _attention_kernel(query, key, value, *, bias, sinks, implementation, dtype, 
                                    dropout_seed=dropout_seed, dropout_places=dropout_places,
                                    excluded=mask_fill is None, range_safe=range_safe)
 
-    # The decode kernel and the template read key starts as their own spans; elsewhere they are the mask.
-    if implementation not in ('decode', 'template'):
+    # The template reads key starts as its own spans; elsewhere they are the mask.
+    if implementation != 'template':
         mask = with_key_starts(mask, starts, key.shape[-3])
         starts = None
 
@@ -2143,12 +2106,11 @@ def resolve_implementation(implementation: AttentionImpl, query, key, *, dtype=N
     reports it (`select`, over `attention_case`): 'auto' takes the kernel the target's row measured
     fastest for the call where it takes it, else the first that does; a named kernel is forced, and
     raises where it does not take the call (xla handing what it cannot honour to the reference path).
-    A call of few positions over key lengths is the decode selector's (`DECODE`), whose decode kernel
-    runs as 'decode' (`_fused_attention`); a named xla lowers it there too, as jax.nn's own lowering
-    of a decode step, unless `generation.chosen(decode='xla')` names the folded attention. A kernel this
-    host cannot lower for an assumed GPU raises (`selection.Unlowerable`). Unless `published`, the route
-    is reported nowhere (`selection.decided`): a call's decision read ahead of its dispatch
-    (`dispatched_route`), which its dispatch then runs and reports."""
+    A call of few positions over key lengths is the decode selector's (`DECODE`); a named xla lowers it
+    there as jax.nn's own lowering of a decode step, unless `generation.chosen(decode='xla')` names the
+    folded attention. A kernel this host cannot lower for an assumed GPU raises (`selection.Unlowerable`).
+    Unless `published`, the route is reported nowhere (`selection.decided`): a call's decision read ahead
+    of its dispatch (`dispatched_route`), which its dispatch then runs and reports."""
     attention_implementation(implementation)
     case = attention_case(query, key, dtype=dtype, precision=precision,
                           force_fp32_for_softmax=force_fp32_for_softmax, softcap=softcap, sinks=sinks,
@@ -2163,9 +2125,8 @@ def resolve_implementation(implementation: AttentionImpl, query, key, *, dtype=N
     if not (decodes(case) and implementation in ('auto', 'cudnn', 'xla')):
         return chosen(ATTENTION, case, None if implementation == 'auto' else implementation)
     if implementation == 'xla':
-        # An explicit xla's decode step: the decode kernel where it takes the call, else xla's lowering of
-        # it, a decode choice `chosen` names overriding both.
-        return chosen(DECODE, case, preference=('decode', 'xla', 'reference'))
+        # An explicit xla's decode step: xla's lowering of it, a decode choice `chosen` names overriding it.
+        return chosen(DECODE, case, preference=('xla', 'reference'))
     return chosen(DECODE, case, {'auto': None, 'cudnn': 'cudnn'}[implementation])
 
 

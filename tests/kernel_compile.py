@@ -290,18 +290,6 @@ def _device(generation: str, axes: tuple[tuple[str, int], ...] = (("data", 1),),
     return Mesh(np.array(devices).reshape(sizes), tuple(name for name, _ in axes))
 
 
-def live_and_dead(launch: Callable) -> Callable:
-    """A step running `launch` on its first two arguments and tracing it on its last two in a loop no run
-    enters: one launch live, one traced and dead (what `tuning.reach` tells apart)."""
-
-    def step(x, operand, wide, wide_operand):
-        held = jax.lax.while_loop(lambda _: False, lambda held: (launch(*held), held[1]),
-                                  (wide, wide_operand))
-        return launch(x, operand), held[0]
-
-    return step
-
-
 def lowered_for(fn, args, generation: str, expected: Expected | None = None, *, memory: int | None = None,
                 kept: list | None = None):
     """`fn` traced on `args`, its abstract leaves placed on compile-only devices of the CUDA `generation`
@@ -987,13 +975,6 @@ def _ptxas_text(ptx: str, generation: str, relocatable: bool, ptxas: Path | None
                               source.name, "-o", str(output or os.devnull)], capture_output=True, text=True,
                              check=False)
     return ran.stdout + ran.stderr, ran.returncode == 0
-
-
-def ptxas_notes(ptx: str, generation: str) -> str:
-    """What ptxas says of the kernel `ptx` as the GPU compiles it (`RELOCATABLE`): its registers and spills,
-    and the notes it makes of the code, a warpgroup MMA's serialization among them ("wgmma.mma_async
-    instructions are serialized"), which the gate's registers and spills do not state."""
-    return _ptxas_text(ptx, generation, RELOCATABLE)[0]
 
 
 def _ptxas_cubin(ptx: str, generation: str, relocatable: bool, ptxas: Path) -> tuple[str, bytes | None]:

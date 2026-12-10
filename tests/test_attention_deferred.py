@@ -162,7 +162,7 @@ def test_a_wide_h100_forward_derives_deferred_without_turns():
     """An H100's 256-wide causal inference forward derives two ring stages with deferred weighted values
     (`Tiles.ahead is True`) and unpaired consumers (`pairs_turns` false by default, true only when pinned),
     while a two-stage borrowed-key (`in_key=True`) call leaves `ahead` unset and still refuses a forced
-    `ahead=True` pin."""
+    `ahead=True` pin; a forward stating its rows' rewalk flags runs persistent."""
     from dew.nn.kernels.templates import attention_mosaic_forward as fwd
 
     tokens, heads, kv_heads, width = 8192, 16, 4, 256
@@ -181,6 +181,14 @@ def test_a_wide_h100_forward_derives_deferred_without_turns():
         assert fwd.ring_stages(family, config, tokens) == 2, config
         assert not fwd.pairs_turns(family, config), config
         assert fwd.pairs_turns(family, dataclasses.replace(config, turns=True)), config
+        # A 128-wide call of 2 x 8192 tokens, 32/8 heads, rewalks its rows in place (`rewalks_in_place`), its
+        # launch stating their flags, and runs persistent all the same: a 1-D grid of at most a program a
+        # multiprocessor.
+        rows = template.spans(tokens, tokens, 2, causal=True)
+        flagged = (jax.ShapeDtypeStruct((2, tokens, 32, 128), jnp.bfloat16),
+                   *(jax.ShapeDtypeStruct((2, tokens, 8, 128), jnp.bfloat16),) * 2)
+        grids = _grids(lambda q, k, v: attention_mosaic.forward(q, k, v, rows, natural=False), *flagged)
+        assert any(len(grid) == 1 and grid[0] <= target.multiprocessors for grid in grids), grids
 
         borrowed_op, borrowed_args = attention_mosaic._forward_call(
             query, key, key, spans, None, scale=None, natural=attention_mosaic.NATURAL, in_key=True)
@@ -216,3 +224,4 @@ def test_a_pinned_schedule_leaves_its_natural_rewalk_its_own(width, block_k):
     tiles = [walk for walk in walks if isinstance(walk, attention_mosaic.Tiles)]
     rewalks = {(walk.relaunch_k, walk.relaunch_consumers, walk.relaunch_columns) for walk in tiles}
     assert len(tiles) == 3 and len(rewalks) == 1 and tiles[0].relaunch_k is not None, walks
+

@@ -8,6 +8,7 @@ import dataclasses
 import functools
 from collections.abc import Callable
 
+import jax
 import jax.numpy as jnp
 
 from dew.nn.float_bits import stored_zero
@@ -79,6 +80,34 @@ def _row_stats(walk: _Backward, peak, total):
     return *_prepared_rows(peak, total, accurate=walk.accurate), dataclasses.replace(walk, inverted=True)
 
 
+def _backward_delta(query, dout, peak0, total0, maximum, key_index, anchor_value, shift, others, own,
+                    others_total, forward_total, *, value_width: int, interpret: bool,
+                    drop: Dropout | None) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Compute `(anchor, delta, chosen, state_total)` for `_launch_backward`: direct fused `output_delta` on
+    compact `OutputResiduals` (`anchor_value is None`), else `split_delta` over anchored split sums."""
+    rows_fn = interpreted_rows if interpret else gradient.summed_rows
+    if anchor_value is None:
+        q_len, v_len = others.shape[1], others.shape[3]
+        raw_delta = gradient.output_delta(others, dout[:, :q_len, :, :v_len], shift, rows=rows_fn)
+        delta = jnp.pad(raw_delta, ((0, 0), (0, 0), (0, query.shape[1] - q_len)))
+        return jnp.zeros_like(delta), delta, jnp.full(delta.shape, -1, jnp.int32), total0
+    _, state_total = gradient.off_anchor_start(peak0, total0, maximum, value_width, shift)
+    cotangent = jnp.swapaxes(dout, 1, 2).astype(jnp.float32)
+    values = jnp.swapaxes(anchor_value, 1, 2)
+    if drop is not None:
+        # A dropping call's D from the forward's dropped split sums too, about its anchor's value where its
+        # draw keeps it (`algebra.kept`; its multiplier `split_delta`'s, as the forward's output takes it).
+        values = kept(values, anchor_multipliers(drop, key_index)[..., None])
+    # D's and the anchor's products with dO, summed as the launch's issuer sums dP
+    # (`gradient.off_anchor_delta`), the numerators that read the split sums in one product (`together`).
+    # The forward's split sums hold its multiplier's reach (`algebra.Forward.units`).
+    bound, reach = (1.0, 1.0) if drop is None else (drop.bound, drop.reach)
+    anchor, delta, chosen = gradient.split_delta(
+        others, own, others_total, forward_total, state_total, values, cotangent, key_index, shift,
+        rows=rows_fn, dropped=bound, power=reach, together=True)
+    return anchor, delta, chosen, state_total
+
+
 def _launch_backward(query, key, value, dout, peak0, total0, initial_term, maximum, key_index, anchor_value,
                      shift, others, own, others_total, forward_total, start, end, query_ids, key_ids,
                      score_params, *, score_mod, score_kinds, score_dtypes, scale: float, prescale: float,
@@ -87,7 +116,8 @@ def _launch_backward(query, key, value, dout, peak0, total0, initial_term, maxim
                      registered: BackwardRegisters | None = None, certify: bool = False,
                      query_only: bool = False):
     """`gradients`' launch on this mainloop: D from the forward's split sums, each query's anchor key as the
-    first pass chose it. Two launches: the dQ program's sums, their finish (`gradient.dq_finish`) and the
+    first pass chose it, or from a fast-form call's output where it hands that alone (`anchor_value` None,
+    `_backward_delta`). Two launches: the dQ program's sums, their finish (`gradient.dq_finish`) and the
     dK/dV program under its refined D, whose cotangents sum to 0 where the first pass's do not, the accurate
     form's always, and a score hook's parameters', whose gradients need the refined D (`gradient.dq_issued`).
     The fast form's one launch (`tiles.fused`, a call whose score hook, if any, takes no parameters, an
@@ -104,21 +134,9 @@ def _launch_backward(query, key, value, dout, peak0, total0, initial_term, maxim
     D about each query's anchor that `split_delta` took, which the dQ program's sums are about."""
     spec = dataclasses.replace(spec, scale=scale, prescale=prescale)
     width, value_width = query.shape[-1], value.shape[-1]
-    _, state_total = gradient.off_anchor_start(peak0, total0, maximum, value_width, shift)
-    cotangent = jnp.swapaxes(dout, 1, 2).astype(jnp.float32)
-    values = jnp.swapaxes(anchor_value, 1, 2)
-    if drop is not None:
-        # A dropping call's D from the forward's dropped split sums too, about its anchor's value where its
-        # draw keeps it (`algebra.kept`; its multiplier `split_delta`'s, as the forward's output takes it).
-        values = kept(values, anchor_multipliers(drop, key_index)[..., None])
-    # D's and the anchor's products with dO, summed as the launch's issuer sums dP
-    # (`gradient.off_anchor_delta`), the numerators that read the split sums in one product (`together`).
-    # The forward's split sums hold its multiplier's reach (`algebra.Forward.units`).
-    bound, reach = (1.0, 1.0) if drop is None else (drop.bound, drop.reach)
-    anchor, delta, chosen = gradient.split_delta(others, own, others_total, forward_total, state_total,
-                                                values, cotangent, key_index, shift,
-                                                rows=interpreted_rows if interpret else gradient.summed_rows,
-                                                dropped=bound, power=reach, together=True)
+    anchor, delta, chosen, state_total = _backward_delta(
+        query, dout, peak0, total0, maximum, key_index, anchor_value, shift, others, own, others_total,
+        forward_total, value_width=value_width, interpret=interpret, drop=drop)
     # The family's swizzled tiles hold whole rows (`Family.column_unit`).
     query, key, value, dout = (_columns(array, family.column_unit(array.dtype))
                                for array in (query, key, value, dout))
@@ -163,7 +181,8 @@ def _launch_backward(query, key, value, dout, peak0, total0, initial_term, maxim
                                        chosen, spans, walk=fused_walk) if tiles.shared_keys else
                           _fused_launch(fused_query, key, value, dout, row_peak, inv_total, anchor, delta,
                                         chosen, spans, drop, walk=fused_walk))
-        mass = gradient.split_mass(own, others_total, forward_total, shift)
+        mass = (jnp.ones_like(delta) if anchor_value is None
+                else gradient.split_mass(own, others_total, forward_total, shift))
         # The forward's D, no refinement of it, so nothing a rounding lost (`gradient.dq_finish`).
         return (dq[..., :width], delta, anchor, maximum, forward_total, mass, jnp.zeros_like(mass), chosen,
                 dk[..., :width], dv[..., :value_width], *((delta,) if certify else ()))
@@ -206,4 +225,4 @@ def launch_gradients[Result](finish: Callable[..., Result], query, key, value, d
                                drop=placed_draws(hooks.drop, padded_queries, padded_keys),
                                rounded=rounded, registered=registered, query_only=query_only, certify=certify)
     return finish(launch, query, key, value, spans, hooks, dout, residuals, block=_block(config),
-                  scale=spec.scale, prepare=padding_for(family))
+                  scale=spec.scale, prepare=padding_for(family), compact=True)

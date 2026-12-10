@@ -21,7 +21,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from generation_support import COMPILES_ON_CPU, INTERPRETS, here
-from reference_error import assert_as_exact
+from reference_error import assert_as_exact, equations
 from test_attention_template import CASES, ROWS, RUN_CASES, arguments, geometry as core_geometry
 from test_attention_triton import (
     BACKWARD_SEEDS,
@@ -562,7 +562,10 @@ def _check_backward_each(call: str, shape,
         results = {}
         for where, entries in grouped.items():
             with _device_at(interpret, where):
-                residuals = trained(query, key, value, built_spans, hooks, interpret=interpret)[1:]
+                out, *kept_rows = trained(query, key, value, built_spans, hooks, interpret=interpret)
+                # A kept output and its rows as a differentiated call keeps them (`OutputResiduals`).
+                residuals = (template.OutputResiduals(out, *kept_rows[:2])
+                             if kept is template.Kept.OUTPUT and residuals_from is None else tuple(kept_rows))
                 for key_name, accurate, bwd_pin in entries:
                     with _pinned(backward=bwd_pin):
                         grads = attention_mosaic.backward(query, key, value, built_spans, hooks, dout,
@@ -1661,7 +1664,8 @@ def test_a_mosaic_forward_emits_no_host_sync_cond_for_scaled_guard():
 def test_active_guarded_scaled_forward_matches_ordinary_and_extreme_values_interpreted():
     """Row 15740: the device-gated in-place scaled launch (including pointwise output hooks across column
     blocks) leaves ordinary (`may_scale == False`) outputs untouched and overwrites them cleanly when
-    `may_scale == True`, including when folded logits cross `FOLD_REACH` and trigger Pass 2."""
+    `may_scale == True`, including when folded logits cross `FOLD_REACH` and trigger Pass 2; a guarded launch
+    over column blocks walks them in one wave (`_Strided`) reading no host magnitudes."""
     for residuals, gated in (
             (template.Kept.NONE, False),
             (template.Kept.OUTPUT, False),
@@ -1721,6 +1725,22 @@ def test_active_guarded_scaled_forward_matches_ordinary_and_extreme_values_inter
             np.testing.assert_array_equal(np.asarray(ext[2][:, 0]), np.asarray(direct_scaled[2][:, 0]))
             np.testing.assert_array_equal(np.asarray(ext[1][:, 0]), np.asarray(small[1][:, 0]))
             np.testing.assert_array_equal(np.asarray(ext[2][:, 0]), np.asarray(small[2][:, 0]))
+
+    # A 256-wide inference call on an A100 rewalks in place over two column blocks: each guarded launch
+    # (`_scaled_`, `_natural_`) walks both in one wave of at most a program a multiprocessor (`_Strided`) and
+    # reads its values' magnitudes from their slots, no host reduction over V.
+    wide = template.spans(256, 256, 2, causal=True)
+    q_s, k_s = (jax.ShapeDtypeStruct((2, 256, heads, 256), jnp.bfloat16) for heads in (8, 2))
+    with generation.assumed("sm80"):
+        processors = generation.gpu_target().multiprocessors
+        found = list(equations(jax.make_jaxpr(functools.partial(attention_mosaic.forward, spans=wide,
+                                                                natural=False))(q_s, k_s, k_s).jaxpr))
+    assert not [e for e in found if e.primitive.name == "reduce_max"
+                and tuple(e.outvars[0].aval.shape) == (2, 2, 256)], found
+    guarded = [tuple(e.params["meshes"][0].grid) for e in found if e.primitive.name == "mpmd_map"
+               and any(part in assembled.kernel_of(e.params["meshes"][0].kernel_name)[0]
+                       for part in ("_scaled_", "_natural_"))]
+    assert guarded and all(len(grid) == 1 and grid[0] <= processors for grid in guarded), guarded
 
 
 @INTERPRETS
@@ -1997,3 +2017,4 @@ def test_reference_forward_skips_scaled_contraction_and_prunes_dead_terms():
     bwd_sc = [e for e in equations(bwd_jaxpr) if e.primitive.name == "scaled_contraction"]
     assert bwd_sc and all(len(e.params["form"].divisor) <= 1 for e in bwd_sc), bwd_sc
     assert all(len(e.params["form"].terms) <= 3 for e in bwd_sc), bwd_sc
+

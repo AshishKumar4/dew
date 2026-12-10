@@ -50,7 +50,7 @@ AXES: dict[str, dict[str, tuple[str, ...]]] = {
         "hook": ("plain", "sinks", "softcap"),
         "dtype": ("bfloat16", "float16", "float32"),
         "width": ("64", "128"),
-        "kernel": ("decode", "cudnn", "triton", "template", "tpu"),
+        "kernel": ("cudnn", "triton", "template", "tpu"),
     },
     "gemm": {
         "generation": ("sm90", "sm80", "v5e"),
@@ -233,7 +233,7 @@ SEEDED: dict[str, tuple[tuple[int, tuple[str, ...]], ...]] = {
         (3522, ("sm90", "256", "gqa-8-4", "causal", "plain", "two", "float32", "fast")),
     ),
     "decode": (
-        (5268, ("sm90", "dense", "mha-8", "plain", "float32", "64", "decode")),
+        (5268, ("sm90", "dense", "mha-8", "plain", "float32", "64", "template")),
         (5404, ("sm80", "dense", "gqa-16-8", "softcap", "float32", "128", "template")),
     ),
     "gemm": (
