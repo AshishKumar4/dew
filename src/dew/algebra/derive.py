@@ -1259,8 +1259,8 @@ def _classed(tile: _Tile, admitted: tuple[rules.Rules, ...], classes: collection
     is held in `classes` by the class's key (its traced structure and parts, `_shape_of`, `context` among
     them: never by the canonical sizes alone, whose trace may read what a shape does not), through
     `_cache.holding`, with the facts its canonical trace read checked where it is taken; a size of a known
-    class traces nothing more, an unknown one derives its class (`_class_record`). A rebound size is held by
-    the oracle to a derivation afresh there (`_checked`). None where the class has no canonical sizes or
+    class traces nothing more, an unknown one derives its class (`_class_record`). A size other than the
+    canonical ones is held by the oracle to a derivation afresh there (`_checked`). None where the class has no canonical sizes or
     record; where a set the source does not register is admitted (a set registered at run time states no
     class's contract, `rules.sourced`)."""
     if not rules.sourced(admitted):
@@ -1283,7 +1283,8 @@ def _classed(tile: _Tile, admitted: tuple[rules.Rules, ...], classes: collection
     back = dict(zip(sizes, shaped.sizes, strict=True))
     made = stored.bound(record, tile.region, tile.assembled(spent), rescaled=tile.rescaled,
                         resized=None if sizes == shaped.sizes else functools.partial(_resized, sizes=back))
-    if ALGEBRA.value.checked:
+    if ALGEBRA.value.checked and sizes != shaped.sizes:
+        # A size the class's record was derived at binds it unresized: nothing for the oracle to hold.
         _checked(record, back, tile, admitted)
     return made
 
