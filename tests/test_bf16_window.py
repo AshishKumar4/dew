@@ -4,6 +4,7 @@ kernel (`quantization.bf16_windows`), its variables' kernels back bitwise (`deco
 
 import contextlib
 import dataclasses
+import functools
 
 import jax
 import jax.numpy as jnp
@@ -276,40 +277,85 @@ def test_a_window_product_compiles_spill_free(gpu: str, tokens: int):
         assert not (failed := mosaic_failures(records)), "\n".join(failed)
 
 
-def test_a_float32_dense_served_its_window_computes_as_its_kernel():
-    """A Dense computing in float32 over a bfloat16 kernel (its dtype float32, its inputs `1 + 2**-9` that
-    bfloat16 rounds away) served its window computes what it computes over its kernel, bit for bit: a
-    window multiplies bfloat16 rows alone (`gemm.window_product`), so the layer multiplies its weights as
-    its kernel there."""
-    rng = np.random.default_rng(5388)
-    kernel = (rng.integers(-64, 64, (128, 64)) / 16.0).astype(jnp.bfloat16)
-    x = jnp.full((4, 128), 1 + 2.0 ** -9, jnp.float32)
-    layer = Dense(64, dtype=jnp.float32, param_dtype=jnp.bfloat16, use_bias=False)
-    variables = {"params": {"kernel": jnp.asarray(kernel)}}
-    plain = jax.jit(layer.apply)(variables, x)
-    served = jax.jit(layer.apply)(quantization.bf16_windows(variables, sites=[""]), x)
-    np.testing.assert_array_equal(np.asarray(served).view(np.uint32), np.asarray(plain).view(np.uint32))
+def _unit_column(*values) -> dict:
+    """A `[128, 64]` bfloat16 kernel of zeros but its first column's leading `values`."""
+    kernel = np.zeros((128, 64), jnp.bfloat16)
+    kernel[:len(values), 0] = values
+    return {"params": {"kernel": jnp.asarray(kernel)}}
 
 
-def test_a_dense_of_its_own_promotion_served_its_window_computes_as_its_kernel():
-    """A Dense of no dtype over bfloat16 inputs and kernel and a float32 bias (`1 + 2**-9`, which bfloat16
-    rounds away; flax's promotion computes in float32), and one boxing its kernel with its logical axes
-    (`kernel_axes`, `nn.LogicallyPartitioned`), each served its window: each computes what it computes over
-    its kernel, bit for bit."""
+def _served_float32():
+    kernel = (np.random.default_rng(5388).integers(-64, 64, (128, 64)) / 16.0).astype(jnp.bfloat16)
+    return (Dense(64, dtype=jnp.float32, param_dtype=jnp.bfloat16, use_bias=False),
+            {"params": {"kernel": jnp.asarray(kernel)}}, jnp.full((4, 128), 1 + 2.0 ** -9, jnp.float32),
+            None)
+
+
+def _served_promoted(boxed: bool):
     rng = np.random.default_rng(5389)
     kernel = (rng.integers(-64, 64, (128, 64)) / 16.0).astype(jnp.bfloat16)
     x = jnp.asarray(rng.integers(-4, 4, (4, 128)), jnp.bfloat16)
-    promoted = Dense(64, param_dtype=jnp.bfloat16)
+    if boxed:
+        layer = Dense(64, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16, kernel_axes=("embed", "mlp"))
+        return layer, layer.init(jax.random.key(0), x), x, None
     bias = jnp.full((64,), 1 + 2.0 ** -9, jnp.float32)
     variables = {"params": {"kernel": jnp.asarray(kernel), "bias": bias}}
-    boxed = Dense(64, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16, kernel_axes=("embed", "mlp"))
-    drawn = boxed.init(jax.random.key(0), x)
-    for layer, held in ((promoted, variables), (boxed, drawn)):
-        plain = jax.jit(layer.apply)(held, x)
-        served = jax.jit(layer.apply)(quantization.bf16_windows(held, sites=[""]), x)
-        assert served.dtype == plain.dtype
-        np.testing.assert_array_equal(np.asarray(served, np.float32).view(np.uint32),
-                                      np.asarray(plain, np.float32).view(np.uint32))
+    return Dense(64, param_dtype=jnp.bfloat16), variables, x, None
+
+
+def _served_narrow_bias():
+    variables = _unit_column(1.0, 2.0 ** -8)
+    variables["params"]["bias"] = jnp.full((64,), 2.0 ** -8, jnp.bfloat16)
+    layer = Dense(64, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16)
+    return layer, variables, jnp.ones((2, 128), jnp.bfloat16), None
+
+
+def _served_algorithm(stated, run):
+    layer = Dense(64, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16, use_bias=False, precision=stated)
+    return layer, _unit_column(1.0), jnp.full((2, 128), 2.0 ** -30, jnp.bfloat16), run
+
+
+SERVED = {
+    "float32 over a bfloat16 kernel": _served_float32,
+    "its own promotion": functools.partial(_served_promoted, False),
+    "boxed with its logical axes": functools.partial(_served_promoted, True),
+    "a narrow bias": _served_narrow_bias,
+    "a narrowing algorithm": functools.partial(_served_algorithm, jax.lax.DotAlgorithmPreset.F16_F16_F32,
+                                               None),
+    "a whole algorithm under a narrowing run": functools.partial(
+        _served_algorithm, jax.lax.DotAlgorithmPreset.F32_F32_F32, "F16_F16_F32"),
+}
+"""Dense layers a window serves, each `(layer, variables, rows, the run's matmul precision)`: one computing in
+float32 over a bfloat16 kernel (rows `1 + 2**-9`, which bfloat16 rounds away: a window multiplies bfloat16
+rows alone, `gemm.window_product`); one of no dtype over bfloat16 rows and kernel and a float32 bias (flax's
+promotion computes in float32), and one boxing its kernel with its logical axes (`nn.LogicallyPartitioned`);
+a bfloat16 one whose bias is stored bfloat16 (`2**-8`, over a column `[1, 2**-8, 0, ...]` and rows of ones:
+its product rounds before the bias adds, two ties to even, `1`, not once with it, `1 + 2**-7`); and ones
+stating a dot algorithm that narrows its operands (`F16_F16_F32`: a bfloat16 row of `2**-30` is zero in fp16),
+or `F32_F32_F32` under a run's narrowing one, the window's dot reading the run's."""
+
+
+@pytest.mark.parametrize("case", SERVED)
+def test_a_dense_served_its_window_computes_as_over_its_kernel(case):
+    """A Dense served its window (`SERVED`) computes what it computes over its kernel, bit for bit and in its
+    dtype, or refuses alike where the backend runs no such algorithm (a CPU): the window's product multiplies
+    its operands whole, so each layer's own product runs."""
+    layer, variables, x, run = SERVED[case]()
+
+    def applied(held):
+        with jax.default_matmul_precision(run):
+            try:
+                out = jax.jit(layer.apply)(held, x)
+            except ValueError as refused:
+                return type(refused)
+        return out.dtype, np.asarray(out, np.float32).view(np.uint32)
+
+    plain, served = applied(variables), applied(quantization.bf16_windows(variables, sites=[""]))
+    if isinstance(plain, tuple):
+        assert served[0] == plain[0]
+        np.testing.assert_array_equal(served[1], plain[1])
+    else:
+        assert served is plain
 
 
 def test_a_window_products_rows_cotangent_keeps_a_cancellation():
@@ -329,48 +375,6 @@ def test_a_window_products_rows_cotangent_keeps_a_cancellation():
                                                              interpret_on_cpu=True), rows)[1](cotangent)
         np.testing.assert_array_equal(np.asarray(got, np.float32), np.full((2, 256), 2.0 ** -12, np.float32),
                                       err_msg=kernel)
-
-
-def test_a_bf16_dense_with_a_narrow_bias_served_its_window_rounds_as_its_kernel():
-    """A bfloat16 Dense whose bias is stored bfloat16 (`2**-8`) over a kernel column `[1, 2**-8, 0, ...]`
-    and inputs of ones: its product rounds to bfloat16 before the bias adds, as over its kernel (two ties to
-    even, `1`), not once with it (`1 + 2**-7`), served its window too, bit for bit."""
-    kernel = np.zeros((128, 64), jnp.bfloat16)
-    kernel[0, 0], kernel[1, 0] = 1.0, 2.0 ** -8
-    layer = Dense(64, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16)
-    variables = {"params": {"kernel": jnp.asarray(kernel), "bias": jnp.full((64,), 2.0 ** -8, jnp.bfloat16)}}
-    x = jnp.ones((2, 128), jnp.bfloat16)
-    plain = jax.jit(layer.apply)(variables, x)
-    served = jax.jit(layer.apply)(quantization.bf16_windows(variables, sites=[""]), x)
-    np.testing.assert_array_equal(np.asarray(served).view(np.uint16), np.asarray(plain).view(np.uint16))
-
-
-def test_a_bf16_dense_stating_a_narrowing_algorithm_served_its_window_computes_as_its_kernel():
-    """A bfloat16 Dense stating a dot algorithm that narrows its operands (`F16_F16_F32`: a bfloat16 input of
-    `2**-30` is zero in fp16) over a unit kernel, and one stating `F32_F32_F32` under a run's narrowing one
-    (the window's dot reading the run's), compute what they compute over their kernel, served their window
-    too, bit for bit, or refuse alike where the backend runs no such algorithm (a CPU): the window's product
-    multiplies its operands whole, so each layer's own product runs."""
-    kernel = np.zeros((128, 64), jnp.bfloat16)
-    kernel[0, 0] = 1.0
-    variables = {"params": {"kernel": jnp.asarray(kernel)}}
-    x = jnp.full((2, 128), 2.0 ** -30, jnp.bfloat16)
-    narrowing = Dense(64, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16, use_bias=False,
-                      precision=jax.lax.DotAlgorithmPreset.F16_F16_F32)
-    whole = Dense(64, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16, use_bias=False,
-                  precision=jax.lax.DotAlgorithmPreset.F32_F32_F32)
-    for layer, run in ((narrowing, None), (whole, "F16_F16_F32")):
-        with jax.default_matmul_precision(run):
-            outs = []
-            for held in (variables, quantization.bf16_windows(variables, sites=[""])):
-                try:
-                    outs.append(np.asarray(jax.jit(layer.apply)(held, x)).view(np.uint16))
-                except ValueError as refused:
-                    outs.append(type(refused))
-        if isinstance(outs[0], np.ndarray):
-            np.testing.assert_array_equal(outs[1], outs[0])
-        else:
-            assert outs[1] is outs[0]
 
 
 def test_a_windowed_source_saves_as_its_kernels_would(tmp_path):
