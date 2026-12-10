@@ -1481,7 +1481,7 @@ def _given_tuple(given) -> tuple:
 type TraceContext = tuple[tuple, jax.sharding.Mesh, tuple, tuple, tuple, tuple, bool]
 
 
-def trace_context() -> TraceContext:
+def trace_context(*, facts_apart: bool = False) -> TraceContext:
     """This thread's context a trace reads beside its function and argument types: the key of a trace kept
     outside the compile point. What JAX keys a trace on (its configuration's traced states, meshes and
     contexts, and Dew's contexts but `_cache.RECORDING`, which a trace records into); the concrete mesh in
@@ -1492,7 +1492,10 @@ def trace_context() -> TraceContext:
     operations (`_devices.deterministic_ops_requested`), which no `DEW_` variable holds and kernel selection
     reads outside the trace's target. The process's facts (`_facts.traced_fact`) are no part of it: each is
     answered under the asking trace's target, maybe none outside one; a caller whose trace reads one names it
-    beside this key. A value it leaves out costs a trace, never a program traced under other state."""
+    beside this key. A value it leaves out costs a trace, never a program traced under other state. With
+    `facts_apart`, the key of a trace held with the facts it read (`_cache.holding`: a marked span's), the
+    contexts it reads only as facts leave it too (`_cache.facts_apart`, `_cache.READ_AS_FACTS`):
+    its holding asks each fact again where it is taken."""
     import decimal
     import os
 
@@ -1504,11 +1507,11 @@ def trace_context() -> TraceContext:
 
     # Read as no trace records into (`_cache.unrecorded`, the one owner of `RECORDING`'s defaults), so the key
     # holds alike under any enclosing recording.
-    with _cache.unrecorded():
+    with _cache.unrecorded(), _cache.facts_apart() if facts_apart else contextlib.nullcontext():
         traced = jax_config.trace_context()
+    apart = _cache.UNTRACED | sharding.STATED | (_cache.READ_AS_FACTS if facts_apart else set())
     variables = sorted(((variable, stated(value)) for variable, value in contextvars.copy_context().items()
-                        if variable not in _cache.UNTRACED | sharding.STATED
-                        and not isinstance(value, decimal.Context)),
+                        if variable not in apart and not isinstance(value, decimal.Context)),
                        key=lambda pair: (pair[0].name, id(pair[0])))
     entry = (sharding.trace_context(), tuple(sorted(sharding.current_boxes().items(), key=repr)),
              sharding.stage_sites())
@@ -1638,17 +1641,18 @@ def _price_device(device) -> tuple:
     return "device", *location, deviceless(device)
 
 
-def held_context() -> Hashable:
+def held_context(*, facts_apart: bool = False) -> Hashable:
     """The key a trace kept outside the compile point is held by: the state a trace reads of this thread's
     context (`trace_context`) and the launches the compiles refused, which a template's legality reads as
     the call traces (`report.refusal_snapshot`, a process's fact a caller names beside the trace's state).
     A step's candidates (`dew.training._candidates`) and the algebra's held kernel decisions
     (`fusion.choice_context`, the derivation's context beside it) are each held by it, so a fact added to
     it reaches both; a launch's derived config is keyed by what its derivation reads
-    (`report.derivation_inputs`, `templates.base`)."""
+    (`report.derivation_inputs`, `templates.base`). With `facts_apart`, a trace's held with the facts it
+    read (`trace_context`'s)."""
     from dew.nn.kernels.templates import report
 
-    return trace_context(), report.refusal_snapshot()
+    return trace_context(facts_apart=facts_apart), report.refusal_snapshot()
 
 
 def _signature(leaf) -> Hashable:

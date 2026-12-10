@@ -983,7 +983,8 @@ def _span_key(kind: Kind, function: Callable, structure, flat: Sequence) -> Hash
     them (`jax.typeof`: shape, dtype, weak type, sharding, the manual axes they vary over), the context a
     trace reads (`options.held_context`: JAX's traced configuration, its compute_on and XLA metadata among
     it, the meshes, Dew's contexts, the logical axis rules, Dew's environment and the compiles' refused
-    launches, the key every held trace of Dew's is kept by) and NumPy's error policy,
+    launches, the key every held trace of Dew's is kept by, less what it reads as facts, `facts_apart`: the
+    kernel choices and the certifying device, which its holding asks again) and NumPy's error policy,
     which a host split reads. None for a function no statement holds (a value of the enclosing trace among its
     reads) or within a launch's trace, whose span is traced at every call."""
     from dew._stated import Unestablished, stated
@@ -1001,8 +1002,8 @@ def _span_key(kind: Kind, function: Callable, structure, flat: Sequence) -> Hash
     except Unestablished as unstated:
         _log.debug("a marked span no statement holds is traced at each call: %s", unstated)
         return None
-    return (kind, structure, statement, tuple(jax.typeof(leaf) for leaf in flat), options.held_context(),
-            tuple(sorted(np.geterr().items())))
+    return (kind, structure, statement, tuple(jax.typeof(leaf) for leaf in flat),
+            options.held_context(facts_apart=True), tuple(sorted(np.geterr().items())))
 
 
 _UNHELD_WHILE: list[contextvars.ContextVar] = []

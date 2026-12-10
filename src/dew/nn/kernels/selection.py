@@ -242,10 +242,11 @@ class KernelRefused(ValueError):
 
 
 def forced(choice: Choice) -> str | None:
-    """The kernel `generation.chosen` names for `choice` within its block, or None."""
-    from dew import _cache
+    """The kernel `generation.chosen` names for `choice` within its block, or None (`generation.kernel_named`,
+    a fact a trace reads)."""
+    from . import generation
 
-    return dict(_cache.KERNEL_CHOICES.value).get(choice)
+    return generation.kernel_named(choice)
 
 
 def _named(op: Op, named: str | None) -> str | None:
