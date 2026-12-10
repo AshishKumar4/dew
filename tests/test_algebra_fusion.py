@@ -659,11 +659,8 @@ def test_a_declined_region_records_the_facts_its_probes_read_wherever_it_is_weig
     (`_cache.holding`), and its recording holds the facts their probes read (a launch's legality,
     `report.refusals_of`; FlashAttention's lowering and the device a call is placed on) as the first's did,
     and so does one around it (row 7167: a declined region's held decision dropped them, so a warm
-    lowering's recording could not tell when they no longer held). Each fact recorded answers so where the
-    step is lowered: in an x64 process its 16-bit regions are weighed with x64 off (`fusion.weighed_widths`),
-    which no recording around them holds, or the step compiled again at every call."""
-    import contextlib
-
+    lowering's recording could not tell when they no longer held), each answering so where it is lowered,
+    an x64 process's 16-bit regions weighed with x64 off among them (`fusion.weighed_widths`)."""
     import dew
 
     rng = np.random.default_rng(0)
@@ -671,8 +668,7 @@ def test_a_declined_region_records_the_facts_its_probes_read_wherever_it_is_weig
                           (attended, tuple(rng.normal(size=(1, 256, 2, 64)).astype(jnp.bfloat16)
                                            for _ in range(3))))
     step = dew.jit(function)
-    widths = jax.enable_x64(new_val=True) if "x64" in case else contextlib.nullcontext()
-    with generation.assumed("sm90"), widths:
+    with generation.assumed("sm90"), jax.enable_x64(new_val="x64" in case or jax.config.jax_enable_x64):
         with _facts.recording() as cold:
             step.trace(*operands)
         with _facts.recording() as outer, _facts.recording() as warm:

@@ -10,10 +10,12 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from contract_support import normal_draw
 from reference_error import assert_as_exact, assert_within_roundings
 
 from dew.algebra import SATURATION, scan
 from dew.nn.kernels import generation
+from dew.nn.precision import float32_einsum
 
 TOKENS, CHUNK = 128, 32
 
@@ -244,12 +246,7 @@ def test_a_scaled_reads_mixed_second_order_meets_its_scale_with_both_directions(
 
     _, mixed = jax.jvp(in_state, (reader,), (jnp.full(1, 2.0 ** -80, jnp.float32),))
     np.testing.assert_array_equal(np.asarray(mixed), np.full(1, 2.0 ** -60, np.float32))
-    # A normal draw's second order the plain product's to the bit: its cross terms summed once, then scaled
-    # (`ratios._contraction`), as JAX's derivative of `einsum * s` is.
-    from contract_support import normal_draw
-
-    from dew.nn.precision import float32_einsum
-
+    # A normal draw's orders the plain product's to the bit, its scale met as JAX's of `einsum * s` meet it.
     def contracted(q, k):
         return contraction.contracted_ratio(("bqd", "bkd"), "bqk", (q, k), 32 ** -0.5, jnp.float32,
                                             einsum={"precision": None, "preferred_element_type": jnp.float32})
@@ -258,12 +255,19 @@ def test_a_scaled_reads_mixed_second_order_meets_its_scale_with_both_directions(
         return float32_einsum("bqd,bkd->bqk", q, k, preferred_element_type=jnp.float32) * 32 ** -0.5
 
     (q, k), (dq, dk), (tq, tk) = (normal_draw([14102, n], (1, 8, 32), (1, 8, 32)) for n in range(3))
+    (cotangent,) = normal_draw([14102, 3], (1, 8, 8))
 
-    def second(function):
-        return jax.jit(lambda *drawn: jax.jvp(lambda x, y: jax.jvp(function, (x, y), drawn[2:4])[1],
-                                              drawn[:2], drawn[4:])[1])(q, k, dq, dk, tq, tk)
+    def orders(function):
+        def tangent(x, y):
+            return jax.jvp(function, (x, y), (dq, dk))[1]
 
-    np.testing.assert_array_equal(np.asarray(second(contracted)), np.asarray(second(plain)))
+        def pulled(of):
+            return jax.grad(lambda x, y: jnp.sum(of(x, y) * cotangent), argnums=(0, 1))(q, k)
+
+        return jax.jit(lambda: (jax.jvp(tangent, (q, k), (tq, tk))[1], *pulled(function), *pulled(tangent)))()
+
+    for mine, theirs in zip(orders(contracted), orders(plain), strict=True):
+        np.testing.assert_array_equal(np.asarray(mine), np.asarray(theirs))
 
 
 def test_a_decayed_values_mixed_second_order_meets_its_decay_with_both_directions():

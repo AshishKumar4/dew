@@ -84,6 +84,10 @@ class Ratio:
     """The derivative this form is of its site's ratio (`_ratio_jvp` counts it, a transpose keeps it): its
     first, a training step's forward tangent and its transpose, the one a plain evaluation's operations
     compute where one holds it (`_realized`, `_plain_tangent`)."""
+    transposed: bool = False
+    """A transpose's form (`_cotangent_of`): its terms' last factor the cotangent, which a contraction's
+    coefficient other than a power of two weighs before the products, as JAX's transpose of a scaled
+    product takes it (`_contracted`)."""
     guarded: bool = False
     """Its plain first derivative one contraction of two factors whose zero factors annihilate their terms
     whatever the other (`guarded_product`: the finite parts' contraction, the non-finite terms counted by
@@ -600,14 +604,20 @@ def _contracted(laid: list, form: Ratio, domain: tuple[int, ...]) -> jax.Array |
     if len(terms) == 1:
         coefficient, indices = terms[0]
         parts = [squeezed(index) for index in indices]
-        # A first derivative's coefficient on its first operand (the plain formula's scaled operand); above
-        # it, after the products, as JAX's derivative of a scaled product takes it (a scale of 2^-80 never
-        # met with a direction of 2^-80 alone).
-        if form.order == 1:
+        # As JAX's derivatives of a scaled product take its scale: a transpose's on its cotangent (its last
+        # factor) before the products, a coefficient whose rounding it moves (no power of two: one of a
+        # power of two rounds alike wherever it is met in range, met where its range holds); a first
+        # derivative's on its first operand (the plain formula's scaled operand); above it, after the
+        # products (a scale of 2^-80 never met with a direction of 2^-80 alone).
+        rounds = math.frexp(abs(coefficient))[0] != 0.5
+        after = form.order != 1 and not (form.transposed and rounds)
+        if form.transposed and rounds:
+            parts[-1] = weighed(coefficient, parts[-1])
+        elif form.order == 1:
             parts[0] = weighed(coefficient, parts[0])
         subscripts = ",".join(map(labels, axes))
         found = portable_einsum(subscripts + "->" + labels(output), *parts)
-        if form.order != 1:
+        if after:
             found = weighed(coefficient, found)
     else:
         found = stacked(weigh=True)
@@ -1150,6 +1160,7 @@ def _cotangent_of(index: int, aval, form: Ratio, full: list, held: int, rank: in
         return None
     transposed = _classic(dataclasses.replace(
         form, numerator=(), denominator=denominator_terms, products=products, reduced=False, over=within,
+        transposed=True,
         across=(*(axis for axis in broadcast if axis not in within), *fresh.values()),
         directions=tuple(direction for i in form.directions if i != index
                          for direction in ((i, moved[i]) if i in moved else (i,)))))
