@@ -431,25 +431,6 @@ def test_a_gathered_calls_tangent_is_its_typed_programs():
                        (both, unit), (-along, column))
     assert float(moved[0, 0]) == 2.0 ** -9
 
-    # A prologue derivative through an opaque callback (its result types fixed) or a bitcast chain (its
-    # shapes read its operands' widths): the identity's 1, not an error.
-    def through_callback(x):
-        return lambda dx: jax.pure_callback(np.asarray, jax.ShapeDtypeStruct(dx.shape, dx.dtype), dx)
-
-    def through_bits(x):
-        def identity(dx):
-            bits = jax.lax.bitcast_convert_type(dx, jnp.uint16).astype(jnp.uint32) << 16
-            return jax.lax.bitcast_convert_type(bits, jnp.float32).astype(dx.dtype)
-        return identity
-
-    for jvp in (through_callback, through_bits):
-        def routed(rows, jvp=jvp):
-            return _routed(rows, unit, prologue=Hook(lambda x: x), prologue_jvp=jvp, compute=jnp.bfloat16,
-                           out_dtype=jnp.float32)
-
-        _, moved = jax.jvp(routed, (row,), (along,))
-        assert float(moved[0, 0]) == 1.0, jvp.__name__
-
     def signed(acc):
         return acc, acc > 0
 

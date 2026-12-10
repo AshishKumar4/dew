@@ -56,14 +56,7 @@ from dew._facts import Held
 from dew.algebra import bits
 from dew.nn import float_bits
 from dew.nn.derivative_kinds import KernelGlue
-from dew.nn.derivatives import (
-    Realization,
-    Statement,
-    bind,
-    contracted,
-    declared_tangent,
-    with_gradients_formed,
-)
+from dew.nn.derivatives import Realization, Statement, Tiling, bind, with_gradients_formed
 from dew.nn.kernels import generation, selection, targets, xla_products
 from dew.nn.kernels.formats import (
     PACKED_FORMATS,
@@ -145,8 +138,8 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
          group_sizes: jax.Array | None = None, *,
          transpose_rhs: bool = False, prologue: Hook = NO_HOOK, epilogue: Hook = NO_HOOK, out_dtype,
          out_dtypes: tuple | None = None,
-         precision: PrecisionLike = None, interpret_on_cpu: bool = False, prologue_jvp=None,
-         prologue_meaning: Callable | None = None, compute=None,
+         precision: PrecisionLike = None, interpret_on_cpu: bool = False,
+         prologue_meaning: Callable | None = None, prologue_tiling: Tiling | None = None, compute=None,
          layer: jax.Array | None = None, paired: jax.Array | None = None, gather: jax.Array | None = None,
          scatter: jax.Array | None = None, applied: jax.Array | None = None, applied_name: str | None = None,
          named: tuple = (), beside: tuple = (), selected: generation.Route | None = None):
@@ -155,7 +148,8 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
     through `jax_default_matmul_precision`) sums an fp32 output in IEEE fp32, in XLA as in the kernels: the
     product `precision` declares (`templates.product.declared`), which every launch of the call and of its
     derivative keeps. The prologue's derivatives are those of `prologue_meaning(lhs, *sides)`, what it
-    computes (a fused producer's program, `fused`), or a caller's `prologue_jvp`, at most one (`_prologued`).
+    computes (a fused producer's program, `fused`), on tiles as `prologue_tiling` runs it where given
+    (`_prologued`).
     `compute`, where given, is the dtype the products take, `lhs` rounded to it as `rhs` is, where `lhs`'s own
     dtype is what its cotangent takes, summed in fp32 and rounded once to it (an fp32 input's of a bf16
     product); the rounding passes tangents through unrounded, the MoE projection's law
@@ -189,8 +183,7 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
     if isinstance(rhs, PACKED_FORMATS):
         return _packed_gemm(lhs, rhs, group_sizes, epilogue=epilogue, out_dtype=out_dtype, layer=layer,
                             gather=gather, scatter=scatter, interpret_on_cpu=interpret_on_cpu,
-                            refused=(transpose_rhs, prologue.fn, prologue.sides, paired, prologue_jvp,
-                                     prologue_meaning,
+                            refused=(transpose_rhs, prologue.fn, prologue.sides, paired, prologue_meaning,
                                      out_dtypes, applied, beside, selected))
     prologue_arrays, prologue_axes = hook_sides.split(prologue.sides, 'prologue', group_sizes)
     epilogue_arrays, epilogue_axes = hook_sides.split(epilogue.sides, 'epilogue', group_sizes)
@@ -201,7 +194,7 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
                                      out_dtypes, *named))
     straight, compute = compute is not None, jnp.dtype(lhs.dtype if compute is None else compute)
     dense = group_sizes is None and layer is None
-    before = _prologued(before, prologue_jvp, prologue_meaning)
+    before = _prologued(before, prologue_meaning, prologue_tiling)
     group_sizes, first = _grouped(lhs, rhs, group_sizes, layer)
     dtypes = tuple(jnp.dtype(dtype) for dtype in (out_dtypes or (out_dtype,) * (1 + len(beside))))
     several = out_dtypes is not None or bool(beside)
@@ -2202,33 +2195,15 @@ def _apart(lhs, matrices: tuple, group_sizes, prologue, prologue_arrays, prologu
     return outs if several else outs[0]
 
 
-@dataclasses.dataclass(frozen=True)
-class _ProloguedTangent:
-    """Picklable custom-JVP tangent rule for `_prologued`, avoiding local closures/lambdas that break
-    GPU-tier prepare serialization."""
-    prologue: Callable
-    prologue_jvp: Callable
-
-    def __call__(self, primals, tangents):
-        return (_prologued(self.prologue, self.prologue_jvp, None)(*primals),
-                self.prologue_jvp(*primals)(*tangents))
-
-
-def _prologued(prologue, prologue_jvp, prologue_meaning):
-    """`prologue`, its derivatives those of `prologue_meaning` (bound, `derivatives.bind`) or of a caller's
-    `prologue_jvp` where given (`gemm`): one derivative contract for forward mode, reverse mode and every
-    higher order; the form a prologue states (`StatedPrologue`, `fused_gemm`'s) kept stated, as a receipt
-    keys its cell by it."""
-    if prologue_jvp is not None and prologue_meaning is not None:
-        raise ValueError("a prologue states its derivative once: its meaning or a JVP, not both")
-    if prologue is None or (prologue_jvp is None and prologue_meaning is None):
+def _prologued(prologue, prologue_meaning, prologue_tiling):
+    """`prologue`, its derivatives those of `prologue_meaning` (bound, `derivatives.bind`), on tiles as
+    `prologue_tiling` runs it where given (a producer of custom derivatives, `fused_gemm.ProducerTiles`): one
+    derivative contract for forward mode, reverse mode and every higher order; the form a prologue states
+    (`StatedPrologue`, `fused_gemm`'s) kept stated, as a receipt keys its cell by it."""
+    if prologue is None or prologue_meaning is None:
         return prologue
-    if prologue_meaning is not None:
-        derived = bind(Statement("test_a_gemm_prologue_holds_every_order", meaning=prologue_meaning),
-                       Realization(prologue, kind=KernelGlue()))
-    else:
-        derived = contracted("test_a_gemm_prologue_holds_every_order")(
-            declared_tangent(KernelGlue(), prologue, _ProloguedTangent(prologue, prologue_jvp)))
+    derived = bind(Statement("test_a_gemm_prologue_holds_every_order", meaning=prologue_meaning),
+                   Realization(prologue, kind=KernelGlue(), tile=prologue_tiling))
     given = given_hook(prologue)
     return StatedPrologue(derived, given.form) if isinstance(given, StatedPrologue) else derived
 
