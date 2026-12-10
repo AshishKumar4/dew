@@ -1,11 +1,10 @@
-"""A loop's stops (`RowStop`): which tokens of an inference call stop its passes, and after which pass. One
-schedule runs a stop for every driver of passes (`Stopping`: the standard loop's `looping._Passes.stopping`,
-and a loop driving its own passes, `looping._driven`), each handing it only its pass, its exit and what
-follows each pass; what the stop leaves (`Stopped`) is handed on by `stopped_on`, and a stop is refused
-where no pass stops (`refuse_stop`). A stopping pass runs over the batch rows still looping alone where its
-call allows (`compactable`, `compacted`). A pass is skipped, or run over one bucket of rows, under a switch
-whose branches' sows agree (`sown_switch`), the switch a count of passes given per call skips its passes
-by too (`looping._Passes.counted_step`).
+"""A loop's stops (`RowStop`): which tokens of an inference call stop its passes at an exit threshold's gate,
+and after which pass. One schedule runs a stop for every driver of passes (`Stopping`, the standard loop's
+`looping._Passes.stopping`), each handing it only its pass, its exit and what follows each pass; what the
+stop leaves (`Stopped`) is handed on by `stopped_on`. A stopping pass runs over the batch rows still looping
+alone where its call allows (`compactable`, `compacted`). A pass is skipped, or run over one bucket of rows,
+under a switch whose branches' sows agree (`sown_switch`), the switch a count of passes given per call skips
+its passes by too (`looping._Passes.counted_step`).
 
 The drivers keep their callbacks and their caches and publications; the stop's state, its policy and the
 rows it compacts are this module's.
@@ -26,11 +25,8 @@ from flax.linen.transforms import lift_direct_transform
 from jax.sharding import NamedSharding
 
 from dew.batch import Coordinates
-from dew.nn.dense import captures_any_method
 
-from ..protocols import EXIT_PASSES, EXITS
-from .decoder_fields import early_exits_refused
-from .decoder_stack import Loop
+from ..protocols import EXIT_PASSES
 
 NEVER_EXITS = -1e4
 """The exit-gate logit a pass that did not run exits by: one a call's count left unrun
@@ -58,14 +54,13 @@ class RowStop:
     `looping._gate_stop`) maps one exit for each pass but the last instead, each its gate logit alone
     (no states; `NEVER_EXITS` where the stop has not read it), then the exit just read, whole: one tree at
     every pass, which a scan of the passes hands it (`Stopping.rolls`). The tokens stopped: a row's
-    together where it stops rows (a decision's rows, each a document of a packed window:
-    `dew.decision.model.DecisionModel.row_stop`; a row's exit gate,
-    `Loop.exit_by='row'`), or each token alone (a gate exiting by token). A stopped token keeps that
+    together where it stops rows (a row's exit gate, `Loop.exit_by='row'`: a decision's rows, each a
+    document of a packed window), or each token alone (a gate exiting by token). A stopped token keeps that
     pass's exit state, the layers after the block run on it once; each later pass runs only where some
     real token has not stopped, and under a row-wise stop in scoring over the batch rows still looping
     alone (`compacted`). A training step, a cached call, an initialization and a call collecting every
-    pass's exit run every pass (`looping.run_loop`, `Loop.drive`). A loop under an exit threshold stops at
-    its gate's (`looping._gate_stop`), and refuses a call's own."""
+    pass's exit run every pass (`looping.run_loop`). A loop under an exit threshold stops at its gate's
+    (`looping._gate_stop`)."""
 
     rule: Callable[[Sequence[PassExit]], jax.Array]
     after: frozenset[int]
@@ -93,10 +88,10 @@ class Stopped(NamedTuple):
 class Stopping:
     """A call's `RowStop` as its passes run, and the one schedule they run by, a pass at a time (`ran_pass`,
     `read`), traced alone for each pass (`passes`) or once for a scan of them (`looping._Passes.stopping`),
-    which the standard loop and a loop driving its own passes (`Loop.drive`) each hand only their pass, exit
-    and cache: its tokens stopped so far (`exited`), the pass each stopped at (`chosen`, the last for those
-    none stopped), the state each keeps (`kept`), the gate logits of the exits its rule has read (`logits`,
-    `[steps - 1, B, S, 1]`, `NEVER_EXITS` where unread), and the batch rows each later pass ran (`widths`).
+    which the loop hands only its pass, exit and cache: its tokens stopped so far (`exited`), the pass each
+    stopped at (`chosen`, the last for those none stopped), the state each keeps (`kept`), the gate logits
+    of the exits its rule has read (`logits`, `[steps - 1, B, S, 1]`, `NEVER_EXITS` where unread), and the
+    batch rows each later pass ran (`widths`).
     A token of no real row (`real`, a pass's padding) is never waited for."""
 
     stop: RowStop
@@ -256,51 +251,6 @@ def stopped_on(model, stopped: Stopped, last: jax.Array) -> jax.Array:
     model.sow(EXIT_PASSES, 'widths', stopped.widths)
     held = stopped.exited.reshape(*stopped.exited.shape, *(1,) * (last.ndim - stopped.exited.ndim))
     return jnp.where(held, stopped.kept, last)
-
-
-def refuse_stop(model, loop: Loop, stop: RowStop, *, train: bool, decode: bool) -> None:
-    """Refuse a call's own `stop` (`looping.run_loop`, `Loop.drive`) where its passes run every pass (a
-    training step, a cached call, an initialization, a call collecting every pass's exit, a capture of every
-    method, whose helpers no switch returns), where it reads no exit before `loop`'s last, or where the
-    loop's earlier passes exit with no state of their own: the loop's own rule refusing `Loop.exits` (an
-    Euler loop's, a reinjecting one's) or the decoder's (`decoder_fields.early_exits_refused`: messages over
-    attention residuals)."""
-    if train or decode or model.is_initializing():
-        raise ValueError("a row stop stops an inference call's passes, uncached: no training step, cached "
-                         "call or initialization runs one")
-    if max(stop.after) >= loop.steps:
-        raise ValueError(f"a stop reading the exit after pass {max(stop.after)} reads none of a loop of "
-                         f"{loop.steps} passes, whose last exits with the call")
-    if model.is_mutable_collection(EXITS):
-        raise ValueError("a call collecting every pass's exit (`exits`) runs every pass, stopping none")
-    if captures_any_method(model):
-        raise ValueError("a row stop skips its passes under switches, which return no method's non-array "
-                         "return: capture the modules' calls (capture_intermediates=True)")
-    try:
-        dataclasses.replace(loop, exits=True)
-    except ValueError as refused:
-        raise ValueError(f"a row stop hands on a pass's exit, which this loop's earlier passes leave none "
-                         f"of: {refused}") from None
-    if (reason := early_exits_refused(model)) is not None:
-        raise ValueError(f"a row stop hands on a pass's exit, which this decoder's earlier passes leave none "
-                         f"of: {reason}")
-
-
-def refuse_run_stop(model, stop: RowStop, *, train: bool, decode: bool, passes) -> None:
-    """Refuse a call's own `stop` where `looping.run_loop` runs no loop of one block whose passes it chooses:
-    a model looping none of its layers, a count of passes given per call, a loop stopping at its gate's
-    threshold and a loop over several blocks; then as any driver of passes refuses one (`refuse_stop`)."""
-    loop = model.loop
-    if loop is None:
-        raise ValueError("a row stop is given a model that loops none of its layers")
-    if passes is not None:
-        raise ValueError("a count of passes given per call and a row stop each choose the passes a call runs")
-    if loop.exit_threshold is not None:
-        raise ValueError("a loop under an exit threshold stops at its gate (Loop.exit_threshold): a call "
-                         "stops by one rule, the gate's or its own")
-    if loop.blocks is not None:
-        raise ValueError("a loop over several blocks runs every pass of each (Loop.blocks)")
-    refuse_stop(model, loop, stop, train=train, decode=decode)
 
 
 def compactable(model, held, batch: int, length: int) -> bool:
