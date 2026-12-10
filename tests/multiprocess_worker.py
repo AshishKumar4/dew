@@ -13,6 +13,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import hashlib
+import os
 import shutil
 import threading
 import time
@@ -626,6 +627,24 @@ def mode_fit(args) -> dict:
             loader = BlockUntilKilled(loader, args.block_after)
         def open_train(partition):
             return iter(loader)
+    trained: list[int] = []
+    if args.exit_in_evaluation:
+        # A validation split whose read past the run's last batch ends the process at once, as a kill does,
+        # no cleanup run: inside the run's final evaluation, its only read but the one its start declares by.
+        reading = open_train
+
+        def open_train(partition):
+            for index, batch in enumerate(reading(partition), start=1):
+                trained.append(index)
+                yield batch
+
+    def open_validation(partition):
+        if len(trained) >= args.steps:
+            os._exit(9)
+        yield next(iter(indexed_loader(args.records, rows)))
+
+    from diffusion_support import RowsRead
+
     from dew.training import Observe
     # The variables, split over the processes by fsdp, which an observation gathers whole on each.
     observe = None if args.observe_every is None else Observe(args.observe_every,
@@ -640,8 +659,10 @@ def mode_fit(args) -> dict:
         observe = Observe(1, blocked(checkpoints, loader, (restored_step or 0) + args.block_after,
                                      Path(args.notify)))
     try:
-        state = trainer.fit(Loader(open_train, val=None, batch=BATCH, records=args.records),
-                            steps=args.steps, log_every=1, checkpoint_every=args.save_every, observe=observe)
+        state = trainer.fit(Loader(open_train, val=open_validation if args.exit_in_evaluation else None,
+                                   batch=BATCH, records=args.records),
+                            steps=args.steps, log_every=1, checkpoint_every=args.save_every, observe=observe,
+                            metrics=(RowsRead(),) if args.exit_in_evaluation else ())
     except ValueError as refusal:
         if not args.refusal:
             raise
@@ -2429,6 +2450,8 @@ def parse_args(argv=None):
     parser.add_argument("--local-dir", help="every process's local checkpoint directory")
     parser.add_argument("--local-every", type=int)
     parser.add_argument("--records", type=int, default=BATCH * 16)
+    parser.add_argument("--exit-in-evaluation", action="store_true",
+                        help="the process exits at once inside the run's final evaluation")
     parser.add_argument("--block-after", type=int,
                         help="batches to hand out before waiting to be killed")
     parser.add_argument("--notify", help="the FIFO told once the source blocks with its checkpoints landed")

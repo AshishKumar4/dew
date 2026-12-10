@@ -1407,7 +1407,10 @@ def persistent_bytes(checkpoints: Path) -> dict[str, bytes]:
 def test_every_process_writes_its_own_local_checkpoint_every_n_steps(tmp_path):
     """A pool run to the end: every process holds exactly the newest local
     step under a directory of its own, the persistent directory holds the
-    persistent cadence and nothing of the local one."""
+    persistent cadence and nothing of the local one. A run whose last step
+    no cadence saves, its processes killed inside its final evaluation (each
+    ends at once, as a kill ends it, no cleanup run), wrote that step whole
+    before the evaluation ran, and a fresh pool restores it."""
     directory = tmp_path
     reports = run_pool("fit", directory / "out", 2, **local_flags(directory))
     for index, report in enumerate(reports):
@@ -1419,6 +1422,12 @@ def test_every_process_writes_its_own_local_checkpoint_every_n_steps(tmp_path):
         assert report["written_steps"] == [SAVE_EVERY, 2 * SAVE_EVERY, STEPS]
     assert committed_steps(worker.checkpoint_dir(directory / "run", "local")) == [
         SAVE_EVERY, 2 * SAVE_EVERY, STEPS]
+    ended = {"name": "ended", "run_dir": directory / "ended", "fsdp_size": 2, "steps": STEPS - 1,
+             "save_every": SAVE_EVERY, "records": RECORDS}
+    with pytest.raises(AssertionError):
+        run_pool("fit", directory / "killed", 2, exit_in_evaluation=True, **ended)
+    assert all(report["restored_step"] == STEPS - 1
+               for report in run_pool("fit", directory / "restored", 2, **ended))
 
 
 @pytest.mark.distributed

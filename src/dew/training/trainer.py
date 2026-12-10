@@ -2272,10 +2272,10 @@ class Trainer(Generic[Loss, Effects]):
     def _wind_down(self, plan: FitPlan, run: FitRun, interval: Interval, state: TrainState,
                    shardings: Placement[TrainState], position, profiler: Profiler | None) -> TrainState:
         """`fit` after its last step: the stream closed, a preemption
-        announced, the trace window stopped, the final validation of every suite the step has not scored
-        (skipped on a preemption or a pause, which a resume continues) and the checkpoint of the state the run
-        ends on, ranked by them: a budget's last step, a stream's that ran out and a
-        plateau's (`_between_steps`)."""
+        announced, the trace window stopped, the checkpoint of the state the run ends on, written whole and
+        landed before the final validation of every suite the step has not scored (skipped on a preemption or
+        a pause, which a resume continues), then ranked by its scores: a budget's last step, a stream's that
+        ran out and a plateau's (`_between_steps`)."""
         profile, checkpoints, current, loss = self.profile, self.checkpoints, run.current, run.loss
         self._take(plan, run, interval, state, unlogged=True)
         read_taken(self, run)
@@ -2316,6 +2316,12 @@ class Trainer(Generic[Loss, Effects]):
         scored = run.scored if joined is not None else frozenset()
         if plan.evaluates and run.preempted is None and run.paused is None:
             missing = [name for name in plan.suites if name not in scored]
+            if ((not plan.suites or missing) and checkpoints is not None
+                    and (plan.checkpoint_final or run.checkpoint_due)):
+                # Landed whole everywhere before the evaluation, which then loses no training if it fails or
+                # is killed; held so (provisional) till its scores settle what is kept (`Checkpoints.scored`).
+                self._saves(plan, run, interval, state, position, {}, evaluation_due=False, full=True)
+                checkpoints.wait()
             if not plan.suites or missing:
                 run.evaluation = self._evaluator().evaluation(
                     plan, state, shardings, self._compiler.links(self.device_mesh), run.training, missing,

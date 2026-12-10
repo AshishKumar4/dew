@@ -478,3 +478,22 @@ def assert_export_recomputes(forward, reader, draw, label: str) -> None:
 
     assert_as_exact(as_given(lambda *inputs: np.asarray(forward(*inputs))), as_given(reader(wide=False)),
                     draw, label, seeds=EXPORT_SEEDS, truth_fn=as_given(reader(wide=True)))
+
+
+class RowsRead:
+    """A metric over a deterministic objective's representations (`DeterministicObjective.evaluate`'s): the
+    rows an evaluation read, which it scores by reading its split."""
+
+    name = "rows_read"
+
+    def __init__(self):
+        self.reads = Representations
+
+    def __call__(self, artifact, batch) -> int:
+        return len(np.asarray(batch["image"]))
+
+    def merge(self, accumulated, contribution):
+        return accumulated + contribution
+
+    def finalize(self, accumulated):
+        return accumulated
