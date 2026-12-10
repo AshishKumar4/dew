@@ -31,22 +31,25 @@ def subnormal_reader_scale(scale: float | np.floating, dtype) -> np.floating | N
 
 
 def contracted_ratio(axes: Sequence[str], output: str, operands: tuple, scale, dtype, *,
-                     einsum: Mapping | None = None):
+                     einsum: Mapping | None = None, annihilating: bool = False):
     """The contraction of `operands` (each laid along its `axes`) to `output`, times `scale`, as one ratio of
     its operands with the scale its coefficient (`ratios.Ratio`, IEEE products): the scale and the operands
     unlanded factors of one product, so neither a subnormal scale underflows an input nor a product leaves the
     format before the scale meets it, and every derivative and transpose a ratio again
     (`ratios._ratio_jvp`, `_ratio_transpose`), its first, where the scale is normal, one einsum's own
     operations (`ratios._plain_tangent`), at `einsum`'s keywords where given (`Ratio.einsum`: the site's own
-    dot's precision and preferred element type)."""
+    dot's precision and preferred element type). `annihilating`, a guarded product's: a zero factor kills its
+    term whatever the others (a zero direction or cotangent meeting an infinite operand gives 0, not NaN), in
+    its value, every derivative and every transpose, the windowed engine's products (`Ratio.ieee_products`
+    off), where IEEE products keep `0 inf`."""
     reduced = tuple(dict.fromkeys(tag for used in axes for tag in used if tag not in output))
     layout = (*output, *reduced)
     factors = [laid(operand.astype(dtype), used, layout)
                for used, operand in zip(axes, operands, strict=True)]
     over = tuple(range(len(output), len(layout)))
     terms = ((float(scale), tuple(("v", i) for i in range(len(factors)))),)
-    form = ratios.Ratio(terms, (), 0, reduced=False, units=windows.Units(), over=over, ieee_products=True,
-                        einsum=tuple(sorted((einsum or {}).items())))
+    form = ratios.Ratio(terms, (), 0, reduced=False, units=windows.Units(), over=over,
+                        ieee_products=not annihilating, einsum=tuple(sorted((einsum or {}).items())))
     value = ratios.ratio(factors, form)
     return jnp.squeeze(value, axis=over) if over else value
 
