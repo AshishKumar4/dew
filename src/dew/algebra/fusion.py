@@ -70,6 +70,7 @@ from dew.nn.nested import nested
 from dew.nn.programs import (
     RaggedLayout,
     bound,
+    called,
     dtype_of,
     entrywise,
     equations,
@@ -175,34 +176,61 @@ def _opened_where_fused(jaxpr: jcore.Jaxpr, base: tuple[Hashable, Hashable]) -> 
     return _opened(jaxpr, kept)[0] if kept else jaxpr
 
 
-def _launched_arithmetic(equation: jcore.JaxprEqn) -> jcore.ClosedJaxpr | None:
+def _launched_arithmetic(equation: jcore.JaxprEqn
+                         ) -> tuple[jcore.ClosedJaxpr, list[jcore.Var | jcore.Literal]] | None:
     """The meaning of a bound launch (`derivatives.bind`'s `Realization.launch`: a custom derivative whose
-    primal is one `KernelGlue` span declared with its statement) whose body runs XLA's arithmetic alone, no
-    kernel or host call at any depth (a norm's portable path, `norms.stream_rms_normalized`), traced over
-    the span's operands as the span calls its own (`KernelGlue.layout`): the arithmetic its derivatives are
-    JAX's of, run as written; None for any other equation."""
+    value is one `KernelGlue` span declared with its statement, `derivatives._launched`) whose body runs
+    XLA's arithmetic alone, no kernel or host call at any depth (a norm's portable path,
+    `norms.stream_rms_normalized`): its statement's meaning traced over the declared span's operands as the
+    span calls its own (`KernelGlue.layout`), and those operands as the launch reads them, reached through
+    the rule's own calls, each forwarding its operands (`_declared_launch`); None for any other equation."""
     if equation.primitive is not jcore.primitives.custom_jvp_call_p:
         return None
-    primal = equation.params["call_jaxpr"].jaxpr
-    if len(primal.eqns) != 1 or list(primal.outvars) != list(primal.eqns[0].outvars):
-        return None
-    (span,) = primal.eqns
-    kind = span.params.get("kind") if span.primitive is derivative_kinds.marked_call_p else None
-    if not (isinstance(kind, derivative_kinds.KernelGlue) and kind.declared is not None
-            and kind.declared.meaning is not None and kind.layout is not None):
-        return None
-    if any(word in str(inner.primitive) for inner in equations(span.params["call_jaxpr"])
+    if any(word in str(inner.primitive) for inner in equations(equation.params["call_jaxpr"].jaxpr)
            for word in ("pallas", "mosaic", "callback", "custom_call")):
         return None
-    meaning = kind.declared.meaning
-    traced = jax.make_jaxpr(lambda *arrays: jax.tree.leaves(kind.layout(meaning, *arrays)))(
-        *(forms.typed(var) for var in span.invars))
-    if [var.aval for var in traced.jaxpr.outvars] != [var.aval for var in span.outvars]:
+    found = _declared_launch(equation)
+    if found is None:
         return None
-    return traced
+    span, operands = found
+    kind = span.params["kind"]
+    traced = jax.make_jaxpr(lambda *arrays: jax.tree.leaves(kind.layout(kind.declared.meaning, *arrays)))(
+        *(forms.typed(atom) for atom in operands))
+    if [var.aval for var in traced.jaxpr.outvars] != [var.aval for var in equation.outvars]:
+        return None
+    return traced, operands
 
 
-def _opened(jaxpr: jcore.Jaxpr, meanings: Mapping[int, jcore.ClosedJaxpr]
+def _declared_launch(equation: jcore.JaxprEqn
+                     ) -> tuple[jcore.JaxprEqn, list[jcore.Var | jcore.Literal]] | None:
+    """The span declared with a launch's statement (`KernelGlue.declared`, its layout stated) that the
+    launch's custom derivative runs as its value, reached through the rule's own calls (its undeclared glue
+    span, its nested forward's custom derivative), each the one call of its program and reading only that
+    program's operands, its results the program's own; and the launch's operands in its operands' places.
+    None where no such chain reaches one."""
+    operands: list[jcore.Var | jcore.Literal] = list(equation.invars)
+    current = equation
+    for _ in range(8):
+        kind = current.params.get("kind") if current.primitive is derivative_kinds.marked_call_p else None
+        if (isinstance(kind, derivative_kinds.KernelGlue) and kind.declared is not None
+                and kind.declared.meaning is not None and kind.layout is not None):
+            return current, operands
+        body = called(current)
+        if body is None or len(body.eqns) != 1 or body.constvars:
+            return None
+        (inner,) = body.eqns
+        given = {id(var): atom for var, atom in zip(body.invars, operands, strict=True)}
+        if not all(isinstance(atom, jcore.Literal) or id(atom) in given for atom in inner.invars):
+            return None
+        made = {id(atom) for atom in inner.outvars}
+        if not all(id(atom) in made for atom in body.outvars):
+            return None
+        operands = [atom if isinstance(atom, jcore.Literal) else given[id(atom)] for atom in inner.invars]
+        current = inner
+    return None
+
+
+def _opened(jaxpr: jcore.Jaxpr, meanings: Mapping[int, tuple[jcore.ClosedJaxpr, list]]
             ) -> tuple[jcore.Jaxpr, dict[int, range]]:
     """`jaxpr` with each bound launch at a place of `meanings` run in place as its meaning's own equations
     (`_launched_arithmetic`'s, `programs.inlined`) over the launch's operands, every later reader of its
@@ -217,18 +245,15 @@ def _opened(jaxpr: jcore.Jaxpr, meanings: Mapping[int, jcore.ClosedJaxpr]
 
     for place, equation in enumerate(jaxpr.eqns):
         equation = equation.replace(invars=[read(atom) for atom in equation.invars])
-        meaning = meanings.get(place)
-        if meaning is None:
+        found = meanings.get(place)
+        if found is None:
             written.append(equation)
             continue
-        closed = equation.params["call_jaxpr"]
-        (span,), launched = inlined(closed.jaxpr, equation.invars, closed.consts)
-        inner, opened = inlined(meaning.jaxpr, span.invars, meaning.consts)
-        held = dict(zip(span.outvars, opened, strict=True))
+        meaning, operands = found
+        inner, opened = inlined(meaning.jaxpr, [read(atom) for atom in operands], meaning.consts)
         made[place] = range(len(written), len(written) + len(inner))
         written.extend(inner)
-        for out, atom in zip(equation.outvars, launched, strict=True):
-            renamed[out] = held.get(atom, atom) if isinstance(atom, jcore.Var) else atom
+        renamed.update(zip(equation.outvars, opened, strict=True))
     return with_equations(jaxpr, written, outvars=[read(atom) for atom in jaxpr.outvars]), made
 
 
