@@ -406,8 +406,7 @@ def test_a_gathered_calls_tangent_is_its_typed_programs():
     2 in bf16, 3 in any other: 2); an fp32 master matrix of 1 + 2^-9 rounded to bf16 as the forward
     multiplies it (1); the rows' and the matrix's terms summed before one rounding into a bf16 output (a row
     (1, 1) along (-1, 0), a column (1, 0) along (1, 2^-9): 2^-9, where each term rounded apart cancels to 0);
-    a prologue derivative through an opaque callback or a bitcast chain, the identity (1); and an epilogue's
-    boolean output's tangent its float0."""
+    and an epilogue's boolean output's tangent its float0."""
     row = jnp.zeros((1, 64), jnp.bfloat16).at[0, 0].set(1.0)
     unit = jnp.zeros((1, 64, 64), jnp.bfloat16).at[0, 0, 0].set(1.0)
     along = jnp.zeros_like(row).at[0, 0].set(1.0)
