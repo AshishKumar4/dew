@@ -140,10 +140,12 @@ def recentered(logits: jax.Array, probability: jax.Array) -> jax.Array:
     """A softmax at `logits` whose probabilities are `probability`, read again: `probability`'s own
     renormalization, differentiated in the logits as a softmax is (`p (t - sum p t)`, its higher orders the
     softmax's) from these probabilities rather than recomputed; an entry of no probability, whatever its
-    logit (a masked expert's infinite one), none of the derivative's."""
+    logit (a masked expert's infinite one), none of the derivative's. Each probability multiplies its own
+    term before any sum (`p * (e / sum p e)`), so reverse mode forms `p t - p (sum p t)`, each term finite
+    where the cotangent is, never `t - sum p t` first (two cotangents near fp32's largest of either sign)."""
     held = probability > 0
-    moved = probability * jnp.exp(jnp.where(held, logits - jax.lax.stop_gradient(logits), 0))
-    return moved / jnp.sum(moved, axis=-1, keepdims=True)
+    moved = jnp.exp(jnp.where(held, logits - jax.lax.stop_gradient(logits), 0))
+    return probability * (moved / jnp.sum(probability * moved, axis=-1, keepdims=True))
 
 
 def _launch(logits: jax.Array, top_k: int, normalized: bool, counted: bool = False):
