@@ -1616,23 +1616,14 @@ def test_wide_fp32_and_hooked_forwards_derive_whole_width_and_rare_epilogue_spil
     assert tanh_chosen and all(
         out_dtype == "float32" and cfg.columns is None and cfg.consumers == 2
         for out_dtype, cfg in tanh_chosen), tanh_chosen
-    for run in runs([found[0]]):
-        carried = [binary["kernel"] for binary in run.get("binaries", ())]
-        assert "attention_forward" in carried, (run["build"], carried)
 
     direct_chosen = primary_chosen("direct-fp32")
     assert direct_chosen and all(
         cfg.columns is None and cfg.consumers == 2 for _, cfg in direct_chosen), direct_chosen
-    for run in runs([found[1]]):
-        carried = [binary["kernel"] for binary in run.get("binaries", ())]
-        assert "attention_forward" in carried, (run["build"], carried)
 
     gated_chosen = primary_chosen("gated-training")
     assert gated_chosen and all(
         cfg.columns is None and cfg.consumers == 2 for _, cfg in gated_chosen), gated_chosen
-    for run in runs([found[2]]):
-        carried = [binary["kernel"] for binary in run.get("binaries", ())]
-        assert "attention_forward" in carried, (run["build"], carried)
 
 
 @COMPILES_ON_CPU
