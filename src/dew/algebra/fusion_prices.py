@@ -184,15 +184,16 @@ def _data(value) -> str:
 
 def _reader(name: str, args: tuple) -> Callable | None:
     """The facts the shape-only trace may save, JAX's settings a launch's derivation reads among them
-    (`base.SETTINGS`, row 15691: since they were facts, a price reading them was never kept); an unknown
-    reader remains process-local."""
+    (`base.SETTINGS`, row 15691: since they were facts, a price reading them was never kept) and the kernel
+    choices a weighing reads (`generation.kernel_named`, a choice by its name); an unknown reader remains
+    process-local."""
     from dew.nn import precision
     from dew.nn.kernels.templates import base
 
-    for reader, arg in ((report.refusals_of, str), (precision.wide_cpu_arithmetic, None),
-                        (generation.cutlass_built, None), (generation.gpu_placed, None),
-                        *((setting, None) for setting in base.SETTINGS)):
-        arity = (arg is None and not args) or (arg is str and len(args) == 1 and type(args[0]) is str)
+    for reader, arg in ((report.refusals_of, str), (generation.kernel_named, str),
+                        (precision.wide_cpu_arithmetic, None), (generation.cutlass_built, None),
+                        (generation.gpu_placed, None), *((setting, None) for setting in base.SETTINGS)):
+        arity = (arg is None and not args) or (arg is str and len(args) == 1 and isinstance(args[0], str))
         if name == f"{reader.__module__}.{reader.__qualname__}" and arity:
             return reader
     return None
@@ -205,7 +206,9 @@ def _storable(reads: _facts.Facts) -> tuple | None:
             match key:
                 case (str(name), (tuple() as args, ())):
                     if _reader(name, args) is not None:
-                        stored.append((name, args, _data(answer)))
+                        # A kernel choice's name as itself (`generation.Choice` is a string's enum).
+                        stored.append((name, tuple(str(arg) if isinstance(arg, str) else arg for arg in args),
+                                       _data(answer)))
                         continue
             return None
     except _Unstated as rejected:
