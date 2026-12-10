@@ -55,7 +55,7 @@ from dew.nn.numerics import Numerics
 from dew.nn.precision import at_least_fp32
 from dew.nn.programs import called, computed
 from dew.nn.protocols import GATHERED_COPY, UPDATE_SCOPE
-from dew.nn.sharding import constrained, rows_spec
+from dew.nn.sharding import constrained, manual_map, rows_spec
 from dew.objectives.base import (
     EXAMPLE_STREAM,
     Aux,
@@ -310,15 +310,15 @@ def with_partials(gradient: Variables, partials: Variables, handed: HandedCopies
             once = jax.lax.dynamic_update_slice(once, shard.astype(local.dtype), starts)
             first = jax.lax.axis_index(replicas) == 0 if replicas else True
             return local + jnp.where(first, once, jnp.zeros_like(once))[None]
-        return jax.shard_map(added, mesh=handed.mesh, in_specs=(jax.sharding.PartitionSpec(handed.axes),
-                                                                sharding.spec),
-                             out_specs=jax.sharding.PartitionSpec(handed.axes))(stack, own)
+        spec = jax.sharding.PartitionSpec(handed.axes)
+        return manual_map(added, in_specs=(spec, sharding.spec), out_specs=spec)(stack, own)
     return jax.tree_util.tree_map_with_path(joined, gradient, placed)
 
 
 def folded_partials(gradient: Variables, handed: HandedCopies, placed: Variables) -> Variables:
     """`gradient` with each of `handed`'s stacked partial sums (`with_partials`) reduced once to its
-    parameter's placement (`placed`'s), in one explicit program over the stack's axes: each that splits a
+    parameter's placement (`placed`'s), in one explicit program over the stack's axes (`manual_map`, which
+    places each operand as its spec does where the mesh's axes are Explicit): each that splits a
     dimension of the parameter, in the order the placement splits it, reduce-scatters each device's partial
     onto its shard, and those that split none (the replicas') sum what is left."""
     paths = frozenset(handed.paths)
@@ -336,8 +336,8 @@ def folded_partials(gradient: Variables, handed: HandedCopies, placed: Variables
                     if axis in handed.axes:
                         whole = jax.lax.psum_scatter(whole, axis, scatter_dimension=dim, tiled=True)
             return jax.lax.psum(whole, replicas) if replicas else whole
-        return jax.shard_map(reduced, mesh=handed.mesh, in_specs=jax.sharding.PartitionSpec(handed.axes),
-                             out_specs=sharding.spec)(grad)
+        return manual_map(reduced, in_specs=jax.sharding.PartitionSpec(handed.axes),
+                          out_specs=sharding.spec)(grad)
     return jax.tree_util.tree_map_with_path(folded, gradient, placed)
 
 
