@@ -10,6 +10,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from blockwise_matrix import CUBLASLT_PRECISION, cublaslt_shares
+from low_precision_support import routed
 from reference_error import assert_as_exact, with_gradients
 
 from dew.nn.kernels import gemm, generation, grouped_cells, projections
@@ -36,12 +37,11 @@ def _edge_product(row_codes, column_codes, scales: tuple[float, float], dtype, i
                                (1, blockwise_matrix.WIDTH, blockwise_matrix.DEPTH))
     row_scales = np.full((blocks, blockwise_matrix.ROWS), scales[0], np.float32)
     column_scales = np.full((1, blocks, blockwise_matrix.WIDTH), scales[1], np.float32)
-    with generation.chosen(blockwise_fp8="mosaic"), generation.routes() as routes:
-        out = jax.jit(lambda *ops: gemm.blockwise_fp8_product(
-            *ops[:2], blockwise_matrix._sizes(1), *ops[2:], out_dtype=jnp.float32,
-            interpret_on_cpu=interpret_on_cpu))(rows.astype(dtype), matrices.astype(dtype), row_scales,
-                                                column_scales)
-    assert ("blockwise_fp8", "mosaic") in {(route.choice, route.kernel) for route in routes}
+    out, _ = routed(lambda *ops: gemm.blockwise_fp8_product(*ops[:2], blockwise_matrix._sizes(1), *ops[2:],
+                                                            out_dtype=jnp.float32,
+                                                            interpret_on_cpu=interpret_on_cpu),
+                    rows.astype(dtype), matrices.astype(dtype), row_scales, column_scales,
+                    choice="blockwise_fp8", kernel="mosaic")
     return np.asarray(out)
 
 
@@ -167,11 +167,11 @@ def an_e5m2_blockwise_kernel_gradient_at_fp32s_largest_is_finite(edge: str, inte
     rhs_t = np.broadcast_to(matrix[:128], (GRADIENT_WIDTH, 128)).astype(jnp.float8_e5m2)
     scales = (np.full((1, GRADIENT_DEPTH), row_scale, np.float32), np.full((1, GRADIENT_WIDTH), column_scale,
                                                                             np.float32))
-    with generation.chosen(blockwise_fp8="mosaic"), generation.routes() as routes:
-        out = jax.jit(lambda *ops: gemm.blockwise_fp8_kernel_gradient(
-            *ops[:2], np.asarray([1], np.int32), *ops[2:], out_dtype=jnp.float32,
-            interpret_on_cpu=interpret_on_cpu))(lhs_t, rhs_t, *scales)
-    assert ("blockwise_fp8", "mosaic") in {(route.choice, route.kernel) for route in routes}
+    def gradient(*ops):
+        return gemm.blockwise_fp8_kernel_gradient(*ops[:2], np.asarray([1], np.int32), *ops[2:],
+                                                  out_dtype=jnp.float32, interpret_on_cpu=interpret_on_cpu)
+
+    out, _ = routed(gradient, lhs_t, rhs_t, *scales, choice="blockwise_fp8", kernel="mosaic")
     np.testing.assert_array_equal(np.asarray(out), np.full(out.shape, want, np.float32))
 
 

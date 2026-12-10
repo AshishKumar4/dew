@@ -5,6 +5,7 @@ them, and a float format's values at every edge of its bits (`edge_values`), as 
 them is tested; and the packed products' one harness: a product on a route a GPU takes (`routed`) against
 its values' float64 product (`grouped_truth`)."""
 
+import contextlib
 import itertools
 
 import jax
@@ -15,20 +16,20 @@ from dew.nn import fake_quant
 from dew.nn.kernels import formats, generation
 
 
-def routed(product, rows, cotangent=None, *, gpu: str, choice: str, kernel: str, **chosen):
-    """`product(rows)` on `gpu` with `choice` named `kernel` (and `chosen`'s other choices), and its rows'
-    gradient under `cotangent` where given (else None), as one compiled program: run op by op, an
-    interpreted launch's derivative compiled its every operation apart. The route `choice` reported is
-    `kernel`'s."""
-    def run(rows, cotangent):
+def routed(product, *operands, cotangent=None, gpu: str | None = None, choice: str, kernel: str, **chosen):
+    """`product(*operands)` on `gpu` (assumed; the device's own where None) with `choice` named `kernel` (and
+    `chosen`'s other choices), and its first operand's gradient under `cotangent` where given (else None),
+    as one compiled program: run op by op, an interpreted launch's derivative compiled its every operation
+    apart. The route `choice` reported is `kernel`'s."""
+    def run(cotangent, rows, *rest):
         if cotangent is None:
-            return product(rows), None
-        out, pull = jax.vjp(product, rows)
+            return product(rows, *rest), None
+        out, pull = jax.vjp(lambda rows: product(rows, *rest), rows)
         return out, pull(cotangent)[0]
 
-    with (generation.assumed(gpu), generation.chosen(**{choice: kernel}, **chosen),
-          generation.routes() as routes):
-        found = jax.jit(run)(rows, cotangent)
+    assumed = contextlib.nullcontext() if gpu is None else generation.assumed(gpu)
+    with assumed, generation.chosen(**{choice: kernel}, **chosen), generation.routes() as routes:
+        found = jax.jit(run)(cotangent, *operands)
     assert {route.kernel for route in routes if route.choice == choice} == {kernel}, routes
     return found
 

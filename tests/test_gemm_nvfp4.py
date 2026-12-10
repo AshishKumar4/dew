@@ -185,8 +185,8 @@ def test_an_nvfp4_products_packed_kernel_is_its_decoded_product(generation_name)
     def product(x):
         return gemm.nvfp4_product(x, matrix, out_dtype=jnp.float32, interpret_on_cpu=True)
 
-    got, want = (routed(product, rows, cotangent, gpu=generation_name, choice="nvfp4", kernel=kernel)
-                 for kernel in ("packed", "xla"))
+    got, want = (routed(product, rows, cotangent=cotangent, gpu=generation_name, choice="nvfp4",
+                        kernel=kernel) for kernel in ("packed", "xla"))
     for got_leaf, want_leaf in zip(got, want, strict=True):
         np.testing.assert_array_equal(np.asarray(got_leaf), np.asarray(want_leaf))
     np.testing.assert_array_equal(np.asarray(got[0], np.float64), grouped_truth(rows, values))
@@ -432,7 +432,7 @@ def test_an_nvfp4_column_scale_of_2_122_keeps_its_product_and_gradient_finite(ke
     inner = {} if kernel == "packed" else {"grouped_matmul": "xla"}
     out, grad = routed(lambda rows: gemm.nvfp4_product(rows, matrix, sizes, out_dtype=jnp.float32,
                                                        interpret_on_cpu=True),
-                       rows, cotangent, gpu="sm90", choice="nvfp4", kernel=kernel, **inner)
+                       rows, cotangent=cotangent, gpu="sm90", choice="nvfp4", kernel=kernel, **inner)
     transposed = np.swapaxes(values, -1, -2)
     gradient = grouped_truth(cotangent, transposed, counts)
     magnitudes = grouped_truth(np.abs(np.asarray(cotangent)), transposed, counts)
@@ -534,7 +534,7 @@ def test_an_nvfp4_products_input_gradient_keeps_its_cotangents_precision():
     rows = jnp.zeros((8, 256), jnp.float32)
     cotangent = jnp.zeros((8, 128), jnp.float32).at[:, 0].set(1.0).at[:, 1].set(-511 / 512)
     _, d_rows = routed(lambda x: gemm.nvfp4_product(x, matrix, out_dtype=jnp.float32, interpret_on_cpu=True),
-                       rows, cotangent, gpu="sm90", choice="nvfp4", kernel="packed")
+                       rows, cotangent=cotangent, gpu="sm90", choice="nvfp4", kernel="packed")
     np.testing.assert_array_equal(np.asarray(d_rows), np.full((8, 256), 1 / 512, np.float32))
 
 
