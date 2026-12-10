@@ -848,7 +848,7 @@ def test_a_looped_fsdp_step_reduces_each_layers_gradients_once_where_its_passes_
     reduced each pass either way, and an activation's cotangent is of rank three. A loop of residual reads
     gathers alike, its reads' parameters held replicated (`looping.summed_reads`): a product of them and a
     pass's weights alone, which a reduced copy failed to type, each pass reducing its rank-one gradient. The
-    gathered matrices' sums are reduce-scattered to their shards, no more all-reduced than the decoder's."""
+    gathered matrices' sums are reduce-scattered to their shards, the loop all-reducing none."""
     import optax
     from token_support import repeated_token_batch
 
@@ -865,19 +865,26 @@ def test_a_looped_fsdp_step_reduces_each_layers_gradients_once_where_its_passes_
         state, _, _ = trainer.place()
         trainer.compile(state, shard_batch(trainer.device_mesh, next(repeated_token_batch(VOCAB, 8, 17))))
         assert trainer.executable is not None
-        found = {"all-reduce": 0, "reduce-scatter": 0}
+        found = {"all-reduce": 0, "reduce-scatter": 0, "looped all-reduce": 0}
         for instruction in hlo_instructions(trainer.executable).values():
             if not (instruction.groups and all(len(group) == 1 for group in instruction.groups)):
+                matrices = sum(len(shape) == 2 for shape in instruction.shapes)
                 for kind in found.keys() & {instruction.op, *instruction.fused}:
-                    found[kind] += sum(len(shape) == 2 for shape in instruction.shapes)
+                    found[kind] += matrices
+                if "all-reduce" in {instruction.op, *instruction.fused} and any(
+                        "looped" in str(traced.op_name) for traced in instruction.traced):
+                    found["looped all-reduce"] += matrices
         return found
 
     stated = {} if rule is None else {"step_norm": False, "rule": rule}
     loop = functools.partial(Loop, 3, layers=(1, 3), **stated)
     once, gathered, sharded = reductions(None), reductions(loop(gathered=True)), reductions(loop())
-    # Reduce-scattered back to their shards, no matrix all-reduced whole (`sharding.gathered_over`).
-    assert sum(gathered.values()) <= sum(once.values()) < sum(sharded.values()), (gathered, once, sharded)
-    assert gathered["all-reduce"] <= once["all-reduce"], (gathered, once)
+    total = {name: found["all-reduce"] + found["reduce-scatter"]
+             for name, found in (("gathered", gathered), ("once", once), ("sharded", sharded))}
+    assert total["gathered"] <= total["once"] < total["sharded"], (gathered, once, sharded)
+    # The loop's matrices reduce-scattered back to their shards, none all-reduced whole
+    # (`sharding.gathered_over`).
+    assert gathered["looped all-reduce"] == 0, gathered
 
 
 UNROLLED_SEEDS = 8
