@@ -202,23 +202,19 @@ def test_a_memorys_recomputed_pullback_replays_no_forward_scan(form):
 
 
 def test_ttts_prefix_keeps_cancelling_large_and_small_steps_finite():
-    """TTT-Linear over four fp32 tokens in one mini-batch: (1) bias steps `(-2^127, 0, 2^127, 2^127)` stay
-    finite at `2^127` (never overflowing the adjacent `2^127` pair as pairwise fp32 grouping did, row 14200),
-    (2) cancelling steps `(2^24, 0, 1, -2^24)` and `(2^24, 1, 0, -2^24)` keep `1`, and (3) four steps of
-    `-0.98` into an entering bias of `2^25` leave `2^25 - 4`."""
+    """TTT-Linear over four fp32 tokens in one mini-batch: (1) bias steps `(-2^127, 0, 2^127, 2^127)` read
+    finite at `2^127` (never overflowing the adjacent `2^127` pair as pairwise fp32 grouping did, row 14200;
+    the prefix's forward alone, its derivatives past the stated 2^100 range), (2) cancelling steps
+    `(2^24, 0, 1, -2^24)` and `(2^24, 1, 0, -2^24)` keep `1`, and (3) four steps of `-0.98` into an entering
+    bias of `2^25` leave `2^25 - 4`."""
     q = jnp.zeros((1, 4, 1, 2), jnp.float32)
     k = jnp.zeros_like(q)
     affine = (jnp.ones((1, 2), jnp.float32), jnp.zeros((1, 2), jnp.float32))
     eta = jnp.asarray([1.0, 0.0, 1.0, 1.0], jnp.float32).reshape(1, 4, 1)
     a = 2.0 ** 127
     v_large = _pair([-a, a], [0.0, 0.0], [a, -a], [a, -a])
-    (_, (_, bias_large)), pull = jax.vjp(
-        lambda val: ttt_linear(q, k, val, *affine, eta, chunk=4, eps=1.0), v_large)
+    _, (_, bias_large) = ttt_linear(q, k, v_large, *affine, eta, chunk=4, eps=1.0)
     np.testing.assert_array_equal(np.asarray(bias_large).reshape(-1), [a, -a])
-    (dv_large,) = pull((jnp.zeros_like(q), (jnp.zeros((1, 1, 2, 2), jnp.float32),
-                                            jnp.asarray([[[[1.0, -1.0]]]], jnp.float32))))
-    assert np.isfinite(np.asarray(dv_large)).all()
-    np.testing.assert_array_equal(np.asarray(dv_large)[0, :, 0, 0], [1.0, 0.0, 1.0, 1.0])
 
     for v_small, e_small in (
         (_pair([2.0 ** 24, -(2.0 ** 24)], [0.0, 0.0], [1.0, -1.0], [-(2.0 ** 24), 2.0 ** 24]),
@@ -479,9 +475,11 @@ def test_a_width_sharded_momentum_walk_accepts_replicated_entering_states():
 def test_inner_memory_pullbacks_under_shadowed_vmap_in_checked_shard_map():
     """Differentiating `layer_normed`, `_prefix_added`, and `momentum_walk` under a local
     `vmap(axis_name='data')` inside a checked `shard_map` over `'data'` leaves manual-axis sums to
-    `linear_map`'s transpose instead of running an internal `psum` (row 14200, `lanes.batched_pullback`)."""
+    `linear_map`'s transpose instead of running an internal `psum` (row 14200, `lanes.batched_pullback`):
+    rows normalized to `±1` exactly (no epsilon), so the weight's sum over the lanes is exact in either
+    order, and an internal `psum` counting it twice is what the bitwise comparison finds."""
     mesh = Mesh(np.asarray(jax.devices()[:2]), ('data',))
-    x = jnp.arange(1, 25, dtype=jnp.float32).reshape(2, 3, 4)
+    x = (4 * jnp.arange(6, dtype=jnp.float32)[:, None] + jnp.asarray([0.0, 0.0, 2.0, 2.0])).reshape(2, 3, 4)
     w = jnp.ones((4,), jnp.float32)
     b = jnp.zeros((4,), jnp.float32)
     mu = jnp.full((2, 3, 2), 0.5, jnp.float32)
@@ -492,7 +490,7 @@ def test_inner_memory_pullbacks_under_shadowed_vmap_in_checked_shard_map():
     init_w = jnp.full((4,), 2.0, jnp.float32)
 
     def body(weight, s0, w0, xl, mul, al, reall, updl):
-        ln = recurrence_inner.layer_normed(xl, weight, b, 1e-5)
+        ln = recurrence_inner.layer_normed(xl, weight, b, 0.0)
         pref = recurrence_inner._prefix_added(0, s0, updl)
         ms, ws = recurrence_inner.momentum_walk(mul, al, reall, updl, s0, w0)
         return jnp.sum(ln) + jnp.sum(pref) + jnp.sum(ms) + jnp.sum(ws)
