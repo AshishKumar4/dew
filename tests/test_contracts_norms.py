@@ -15,7 +15,6 @@ from contract_support import (
     SCALES,
     assert_contract,
     normal_draw,
-    normal_float32,
     on_a_tpu,
 )
 
@@ -741,12 +740,11 @@ def test_ngpts_join_and_normed_hidden_hold_every_order(edge):
         if name == "nGPT's join":
             continue
         # A normalized row far under `sqrt(eps)` (the hidden at 2^-63, its product near 2^-123) keeps its
-        # eps-dominated value: never a zero where the float64 formula's is a normal float32 (no cancellation
+        # eps-dominated value: never a zero where the plain formula's is finite and nonzero (no cancellation
         # stands between them, as the join's difference may).
-        with jax.enable_x64():
-            truth = np.asarray(plain(*(np.asarray(each, np.float64) for each in primals)), np.float64)
-        zeroed = (np.asarray(fn(*primals)) == 0) & (truth != 0) & normal_float32(truth)
-        assert not zeroed.any(), f"{name} {edge}: zeros where float64 gives {truth[zeroed][:4]}"
+        plain_value = np.asarray(plain(*primals))
+        zeroed = (np.asarray(fn(*primals)) == 0) & np.isfinite(plain_value) & (plain_value != 0)
+        assert not zeroed.any(), f"{name} {edge}: zeros where the plain formula gives {plain_value[zeroed][:4]}"
 
 
 @pytest.mark.parametrize("edge", EDGES)
