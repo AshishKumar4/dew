@@ -1305,7 +1305,7 @@ def _gradients(gate, up, dy):
     """SwiGLU's fp32 gradients of its gate and up, SiLU recomputed from the gate (`activation_and_slope`).
     The gate's in the reference's order by default, the cotangent through SiLU(gate) * up first (`dy * slope`
     may already overflow where JAX's derivative is finite); under the accurate numerics in whichever order
-    keeps the intermediate normal (`twice_scaled`), finite wherever the product is (row 15166: `dy * up`
+    keeps the intermediate finite (`twice_scaled`), finite wherever the product is (row 15166: `dy * up`
     overflows at dy = 2^127, up = 2, where the gradient, 2^127 at a zero gate, is finite)."""
     activated, slope = activation_and_slope(gate, 'silu')
     if generation.numerics().forms == "accurate":

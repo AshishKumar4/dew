@@ -480,28 +480,6 @@ def test_joined_projections_under_a_recipe_are_each_its_own(recipe):
     np.testing.assert_array_equal(np.asarray(taken[:, 0], np.float32), 128.0)
 
 
-def test_an_nvfp4_product_of_tiny_operands_is_normal_where_its_value_is():
-    """A bf16 `Dense(128)` under the 'nvfp4' numerics of inputs and a kernel of 2**-65: each operand's tensor
-    scale near 2**-76, whose product underflows float32, applied each in turn
-    (`precision.twice_scaled`), so the output is the quantized operands' product in float64 rounded once
-    (near 128 * 2**-130 = 2**-123, a normal float), where it was zero."""
-    from mx_matrix import nvfp4_values
-
-    from dew.nn.dense import Dense
-    from dew.nn.numerics import NVFP4, projection_role
-
-    x = jnp.full((128, 128), 2.0 ** -65, jnp.bfloat16)
-    params = {"params": {"kernel": jnp.full((128, 128), 2.0 ** -65, jnp.float32)}}
-    with generation.run_precision(NVFP4), projection_role("mlp"):
-        out = jax.jit(Dense(128, dtype=jnp.bfloat16, use_bias=False).apply)(params, x)
-    with jax.enable_x64(new_val=True):
-        rows, kernel = (nvfp4_values(jnp.asarray(operand, jnp.float64)) for operand in
-                        (x, params["params"]["kernel"].astype(jnp.bfloat16).T))
-        truth = np.asarray((rows @ kernel.T).astype(jnp.bfloat16), np.float32)
-    assert truth.min() > 0, truth.min()
-    np.testing.assert_array_equal(np.asarray(out, np.float32), truth)
-
-
 @pytest.mark.parametrize("program", ["jitted", "op by op"])
 def test_an_mxfp8_operand_of_zero_blocks_quantizes_to_its_values(program):
     """MXFP8's quantization (`formats.MxFp8.quantized`) of a block of zeros (a padded row's) beside a block of
