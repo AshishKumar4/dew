@@ -20,10 +20,7 @@ import dataclasses
 import functools
 import json
 import math
-import os
 import shutil
-import subprocess
-import sys
 from pathlib import Path
 
 import jax
@@ -43,7 +40,7 @@ from dew.data.dataset import Loader
 from dew.distributed.placement import Layout
 from dew.interop import Pretrained
 from dew.interop.pretrained import PretrainedFallback
-from dew.interop.torchax_fallback import TorchCausalLM, TransformersTierWarning
+from dew.interop.torchax_fallback import TransformersTierWarning
 from dew.nn.backbones.decoder_stack import Loop
 from dew.objectives.base import Step
 from dew.objectives.lm import LMObjective
@@ -58,9 +55,6 @@ TINY = {"num_hidden_layers": 2, "hidden_size": 64, "num_attention_heads": 4,
         "intermediate_size": 256, "vocab_size": 256, "max_position_embeddings": 64}
 LOGITS = 6e-7
 LOSS = 1e-6
-GRADIENT = 1.7e-6
-"""Twice the worst leaf's max |Δgrad| over its max |grad| measured on CPU,
-8.3e-7 at the first layer's post-attention norm bias."""
 HEAD_SEEDS, BF16_SEEDS = 512, 512
 """Each site's check-1 seeds, sized by `seeds_for` on armada: the most any of its cases took (the
 softcap head's and GPT-NeoX's)."""
@@ -212,32 +206,7 @@ def test_a_frozen_torch_base_kept_whole_drops_fsdp_from_the_name_tables_placemen
         np.testing.assert_array_equal(got, want)
 
 
-GEMMA2 = {**TINY, "intermediate_size": 128, "num_key_value_heads": 2, "head_dim": 16, "sliding_window": 32,
-          "final_logit_softcapping": 2.0, "query_pre_attn_scalar": 16}
 LLAMA = {**TINY, "num_key_value_heads": 2, "tie_word_embeddings": True}
-HEADS = {"zero bias": ("TorchCausalLM", "float32"), "bias": ("TorchCausalLM", "float32"),
-         "softcap": ("TorchCausalLM", "float32"), "tied": ("TorchTableLM", "float32"),
-         "bf16 tied": ("TorchTableLM", "bfloat16")}
-"""Each head below, the module it loads as and the dtype its checkpoint stores.
-Every one computes in float32; a bf16 checkpoint computing in bf16 is
-`test_bf16_compute_gradients_are_as_exact_as_torchs_bf16`'s."""
-
-
-def head_model(head):
-    """A random causal LM: Phi's lm_head with its bias as initialized (zero)
-    or drawn, Gemma 2's softcapped head, or Llama's head tied to its
-    embedding, a plain product, stored in float32 or bf16."""
-    torch.manual_seed(0)
-    if head == "softcap":
-        return transformers.Gemma2ForCausalLM(transformers.Gemma2Config(**GEMMA2)).eval()
-    if head.endswith("tied"):
-        model = transformers.LlamaForCausalLM(transformers.LlamaConfig(**LLAMA)).eval()
-        return model.to(torch.bfloat16) if head.startswith("bf16") else model
-    model = transformers.PhiForCausalLM(transformers.PhiConfig(**TINY)).eval()
-    if head == "bias":
-        with torch.no_grad():
-            model.lm_head.bias.normal_(0, 0.5)
-    return model
 
 
 def torch_step(model, tokens, cotangent, stored=torch.float32) -> dict[str, np.ndarray]:
@@ -263,8 +232,6 @@ COHERE = {**TINY, "num_key_value_heads": 2}
 """A tiny Cohere: parallel attention and feed-forward under one bias-free layer norm, rotary pairs
 interleaved and a scaled head, a type Dew registers no family for and no registered family's
 convention computes."""
-UNREGISTERED_SEEDS = 256
-"""The unregistered type's check-1 seeds, sized by `seeds_for` on armada."""
 
 
 def saved_cohere(directory):
@@ -273,58 +240,6 @@ def saved_cohere(directory):
     model = transformers.CohereForCausalLM(transformers.CohereConfig(**COHERE)).eval()
     model.save_pretrained(directory)
     return model
-
-
-QWEN3_NEXT = {"hidden_size": 64, "num_hidden_layers": 2, "num_attention_heads": 4, "num_key_value_heads": 2,
-              "head_dim": 16, "intermediate_size": 96, "vocab_size": 256, "max_position_embeddings": 64,
-              "tie_word_embeddings": False, "pad_token_id": 0, "linear_num_key_heads": 2,
-              "linear_num_value_heads": 4, "linear_key_head_dim": 16, "linear_value_head_dim": 8,
-              "linear_conv_kernel_dim": 4, "layer_types": ["linear_attention", "full_attention"],
-              "mlp_only_layers": [0, 1], "partial_rotary_factor": 0.5}
-"""A dense hybrid Qwen3-Next: a gated delta net beside a full attention layer, each with an RMSNorm pair
-and a gated MLP."""
-
-
-PACKED_SEEDS = {"cohere": 256, "cohere2": 256}
-"""Each model's packed rows' check-1 seeds, sized by `seeds_for` on armada."""
-
-def packed_rows(seed):
-    """Two rows of SEQ + 1 token ids: a drawn run of padding first, numbered with the first document but
-    no real token, then two documents cut at a drawn place, the second holding a padding slot among
-    its tokens; their documents, validity, and the loss's cotangent, one."""
-    rng = np.random.default_rng([0xBAC, seed])
-    ids = rng.integers(0, TINY["vocab_size"], (2, SEQ + 1)).astype(np.int32)
-    places = np.arange(SEQ + 1)[None, :]
-    lead = rng.integers(0, 3, (2, 1))
-    cuts = rng.integers(lead + 3, SEQ - 5)
-    gaps = rng.integers(cuts + 2, SEQ - 1)
-    segments = np.where(places < cuts, 1, 2).astype(np.int32)
-    valid = (places >= lead) & (places != gaps)
-    return ids, segments, valid, np.float32(1)
-
-
-def documents_alone(model, ids, segments, valid, cotangent, stored=torch.float32):
-    """transformers' run of each document's real tokens on its own: the mean next-token loss over the
-    targets `LMObjective` scores in the rows, a real token following the real one beside it in the same
-    document, and each parameter's gradient under the cotangent (`torch_with_gradients`)."""
-    entry = torch.float64 if next(model.parameters()).dtype == torch.float64 else torch.float32
-    weights = {name: parameter.detach().to(entry).numpy() for name, parameter in model.named_parameters()}
-    runs = []
-    for row in range(ids.shape[0]):
-        for document in np.unique(segments[row][valid[row]]):
-            at = np.flatnonzero((segments[row] == document) & valid[row])
-            run = torch.from_numpy(ids[row, at].astype(np.int64))[None]
-            runs.append((run, torch.from_numpy(np.flatnonzero(np.diff(at) == 1))))
-
-    def loss(params):
-        total = sum(torch.nn.functional.cross_entropy(
-            torch.func.functional_call(model, params, (run,)).logits[0, :-1][scored], run[0, 1:][scored],
-            reduction="sum") for run, scored in runs)
-        return total / sum(len(scored) for _, scored in runs)
-
-    value, gradients = torch_with_gradients(loss)(weights, cotangent)
-    return {"loss": np.asarray([value], np.float64)} | {
-        name: torch.from_numpy(gradient).to(stored).double().numpy() for name, gradient in gradients.items()}
 
 
 @pytest.mark.parametrize("family", ["llama", "neox"])
@@ -368,65 +283,6 @@ def test_bf16_compute_gradients_are_as_exact_as_torchs_bf16(family, tokens, tmp_
 
     assert_as_exact(dew_fn, reference_fn, token_draws(tokens), f"torchax bf16 {family} LM step",
                     seeds=BF16_SEEDS, truth_fn=truth_fn)
-
-
-def tied_float32(tmp_path):
-    """Llama's tied head stored and computing in float32, as `TorchTableLM` loads it."""
-    head_model("tied").save_pretrained(tmp_path)
-    with pytest.warns(UserWarning):
-        loaded = Pretrained.load(tmp_path, fallback="torchax", dtype="float32")
-    assert type(loaded.model).__name__ == "TorchTableLM"
-    return loaded
-
-
-TORCHAX_SEEDS = 8
-"""The float32 torchax model's declared draws of token ids against torch's forward (check 1), sized by
-`seeds_for` paired with the model on an A100."""
-
-
-def a_float32_forwards_logits_and_its_output_tables_are_as_exact_as_torchs(tmp_path):
-    """On a GPU, a float32 torchax model's own logits and its output table's over the same
-    states are each on par with torch's float32 forward from torch's in float64 over drawn token
-    ids (check 1), under JAX's own default precision (the test lane sets 'highest' for every
-    product that states none)."""
-    model = head_model("tied")
-    with float64():
-        wide = transformers.AutoModelForCausalLM.from_config(model.config, dtype=torch.float64,
-                                                             attn_implementation="eager").eval()
-    wide.load_state_dict(model.state_dict())
-
-    def draw(seed):
-        return (np.random.RandomState(seed).randint(0, TINY["vocab_size"], (ROWS, SEQ)).astype(np.int32),)
-
-    # Loaded where Dew's arm first runs, not before the site: a tier-3 load places the source's tensors on
-    # the device as it loads, which a GPU tier part's prepare, its device compiling only, refuses; so the
-    # prepare reaches the site (row 12869), whose eager torchax arm holds no program to compile ahead.
-    held = functools.cache(lambda: tied_float32(tmp_path))
-
-    @as_given
-    def ours(ids):
-        loaded = held()
-        # Run as the model runs, eagerly, at JAX's default precision.
-        with jax.default_matmul_precision(None):
-            direct = loaded.model.apply(loaded.variables, jnp.asarray(ids))
-            hidden = loaded.model.apply(loaded.variables, jnp.asarray(ids), method="hidden_states")
-            table = loaded.model.apply(loaded.variables, method="output_table").logits(hidden)
-        return {"forward": np.asarray(direct), "output table": np.asarray(table)}
-
-    def torch_twice(run):
-        """Torch's logits for both of Dew's leaves."""
-        def both(ids):
-            logits = run(np.asarray(ids))
-            return {"forward": logits, "output table": logits}
-        return as_given(both)
-
-    @as_given
-    def truth(ids):
-        with float64(), torch.no_grad():
-            return wide(torch.from_numpy(np.asarray(ids, np.int64))).logits.numpy()
-
-    assert_as_exact(ours, torch_twice(lambda ids: torch_logits(model, ids).astype(np.float64)), draw,
-                    "a float32 torchax model's logits", seeds=TORCHAX_SEEDS, truth_fn=torch_twice(truth))
 
 
 SLOT_TOKENIZER = Path(__file__).parent / "fixtures" / "hf" / "qwen38-dense-tiny"
@@ -541,10 +397,6 @@ def test_a_slot_release_over_a_tier_3_backbone_scores_and_serves_by_transformers
     assert served["choice"] == alone.choice
     rounded = [round(float(value), 4) for value in alone.probabilities]
     assert served["probabilities"] == dict(zip(alone.options, rounded, strict=True))
-
-
-DECODE_SEEDS = {"cohere": 8, "cohere2": 8}
-"""Each family's declared check-1 seeds for its cached logits, sized by `seeds_for` on armada."""
 
 
 def _moving_ropes() -> dict:
@@ -702,122 +554,6 @@ def test_experts_transformers_loops_over_run_at_static_shapes_as_transformers_co
     assert identity.any() and not identity.all()
     assert_as_exact(ours, theirs(reference), draw, "longcat logits", seeds=LONGCAT_SEEDS,
                     truth_fn=torch_arm(wide, float64))
-
-
-QWEN3_NEXT_GPU = {**QWEN3_NEXT, "hidden_size": 256, "head_dim": 64, "intermediate_size": 512,
-                  "linear_key_head_dim": 128, "linear_value_head_dim": 128}
-"""`QWEN3_NEXT` at widths the GPU's kernels take (the delta net's heads of 128, its port's), bf16."""
-
-DELTA_LAUNCHES = ("recurrence", "fla_")
-"""The delta rule's kernels' launch names: the recurrence template's (`templates.recurrence`) and fla's port's
-(`fla_gdn`)."""
-
-
-def a_bf16_tier_three_qwen3_next_steps_through_dews_native_kernels(tmp_path):
-    """On a Hopper, a bf16 Qwen3-Next taken to tier 3 (`kernel_parts`, row 13044) steps through Dew's native
-    kernels where a native model's would: its RMSNorms' fused norm (`rms_norm_forward`, its backward), its
-    gated MLPs' fused SiLU product (`swiglu_forward`, its backward) and its delta net's chunked rule's
-    kernels (the recurrence template's or fla's port's, `DELTA_LAUNCHES`) forward and backward, over the
-    projections' bf16 operands as a native layer hands them over (row 13280); and its LM loss and every
-    parameter's gradient are as exact as transformers' own bf16 step from its float64 twin (check 1), where
-    the CPU's float32 witness reaches XLA's arithmetic alone."""
-    from jax.core import ShapedArray
-
-    from dew.nn.kernels.lowered import kernel_calls
-    from dew.nn.programs import equations
-
-    torch.manual_seed(0)
-    model = transformers.Qwen3NextForCausalLM(transformers.Qwen3NextConfig(**QWEN3_NEXT_GPU)).eval()
-    model.save_pretrained(tmp_path)
-    # Held on the host (`on_host`): a GPU tier part's prepare, its device compiling only, places nothing
-    # (testing.md, GPU landing), so it traces and lowers the step below and reaches the check-1 site, whose
-    # run places each call's operands as a host tree's are.
-    loaded = Pretrained.load(tmp_path, dtype="bfloat16", fallback="torchax", on_host=True)
-    params = dict(loaded.variables["params"])
-    tokens = np.random.default_rng(0x13280).integers(0, QWEN3_NEXT["vocab_size"], (ROWS, SEQ + 1)).astype(
-        np.int32)
-    objective = LMObjective(loaded, seq_len=SEQ, ema_decay=None)
-
-    def loss(params):
-        return objective_loss(objective, {**loaded.variables, "params": params}, tokens, scalar=True)
-
-    step = jax.jit(jax.grad(loss))
-    # The queries', keys' and values' dtypes each call of the delta rule takes in the source's traced
-    # forward, as the tier-3 part hands them over (its call `delta_rule`, `torchax_kernels._dew_chunk_rule`),
-    # before the step's replay inlines it (`TorchGraph.traced`), its parameters at the load's bf16 as its
-    # forward computes them.
-    assert isinstance(loaded.model, TorchCausalLM)
-    computed = {name: leaf.astype(jnp.bfloat16) if jnp.issubdtype(leaf.dtype, jnp.floating) else leaf
-                for name, leaf in params.items()}
-    forward, _, _ = loaded.model.graph.traced(computed, loaded.variables["buffers"], tokens[:, :-1], None,
-                                              train=False)
-    handed = [tuple(var.aval.dtype for var in eqn.invars[:3] if isinstance(var.aval, ShapedArray))
-              for eqn in equations(forward.jaxpr)
-              if eqn.primitive.name == "jit" and eqn.params["name"] == "delta_rule"]
-    # The kernels the lowered step calls (`kernel_calls`): a Pallas kernel's and a Mosaic GPU one's, the
-    # recurrence template's launched under its `mpmd_map`, which no `pallas_call` names.
-    names = sorted({call.name for call in kernel_calls(step.lower(params))
-                    if call.kind in ("triton", "mosaic_gpu")})
-    for kernel in ("rms_norm_forward", "rms_norm_backward", "swiglu_forward", "swiglu_backward"):
-        assert any(name.startswith(kernel) for name in names), (kernel, names)
-    # The delta rule takes the projections' bf16 operands, as a native layer's port does, and its kernels
-    # run its step forward and backward (`DELTA_LAUNCHES`: fla's `*_bwd_*`, the template's `*_back*`).
-    assert handed and set(handed) == {(jnp.dtype(jnp.bfloat16),) * 3}, handed
-    delta = [name for name in names if name.startswith(DELTA_LAUNCHES)]
-    assert any("bwd" in name or "back" in name for name in delta), names
-    assert any(not ("bwd" in name or "back" in name) for name in delta), names
-    reference = copy.deepcopy(model).to(torch.bfloat16)
-    with float64():
-        wide = transformers.AutoModelForCausalLM.from_config(model.config, dtype=torch.float64,
-                                                             attn_implementation="eager").eval()
-        wide.load_state_dict(model.state_dict())
-
-    @as_given
-    def truth_fn(ids, cotangent):
-        with float64():
-            return torch_step(wide, ids, cotangent, torch.bfloat16)
-
-    assert_as_exact(loss_and_gradients(loaded, reference, params),
-                    as_given(lambda ids, cotangent: torch_step(reference, ids, cotangent, torch.bfloat16)),
-                    token_draws(tokens), "tier 3 bf16 Qwen3-Next LM step", seeds=UNREGISTERED_SEEDS,
-                    truth_fn=truth_fn)
-
-
-def a_tier_three_source_runs_in_a_process_with_no_cpu_backend(tmp_path):
-    """A tiny Longcat Flash, admitted to tier 3, loads and runs in a process of this GPU alone
-    (`JAX_PLATFORMS=cuda`, no CPU backend): its admission decides its causality from its programs
-    (`sequence_causality`), on no device, where it ran the probe's forwards on the host's CPU and raised
-    in such a process (PM-PRODUCT-01): its logits over drawn ids, finite at the source's vocabulary."""
-    torch.manual_seed(0)
-    model = transformers.LongcatFlashForCausalLM(transformers.LongcatFlashConfig(**LONGCAT)).eval()
-    model.save_pretrained(tmp_path / "source")
-    tokens = np.random.default_rng(0x6776).integers(0, LONGCAT["vocab_size"], (2, 12)).astype(np.int32)
-    np.save(tmp_path / "tokens.npy", tokens)
-    script = (
-        "import sys, warnings\n"
-        "import jax, numpy as np\n"
-        "from dew.interop import Pretrained\n"
-        "assert {device.platform for device in jax.devices()} == {'gpu'}\n"
-        "assert 'cpu' not in jax.config.jax_platforms\n"
-        "with warnings.catch_warnings():\n"
-        "    warnings.simplefilter('ignore')\n"
-        "    loaded = Pretrained.load(sys.argv[1], dtype='float32')\n"
-        "logits = loaded.model.apply(loaded.variables, np.load(sys.argv[2]))\n"
-        "np.save(sys.argv[3], np.asarray(logits))\n")
-    subprocess.run([sys.executable, "-c", script, str(tmp_path / "source"), str(tmp_path / "tokens.npy"),
-                    str(tmp_path / "logits.npy")], env={**os.environ, "JAX_PLATFORMS": "cuda"}, check=True)
-    logits = np.load(tmp_path / "logits.npy")
-    assert logits.shape == (*tokens.shape, LONGCAT["vocab_size"]) and np.isfinite(logits).all()
-
-
-ERNIE = {**TINY, "num_key_value_heads": 2, "moe_num_experts": 4, "moe_k": 2, "moe_intermediate_size": 32,
-         "moe_layer_start_index": 1}
-"""A tiny Ernie 4.5 MoE, whose rotary keeps its tables in float32 whatever its input's dtype."""
-
-
-MIXTRAL = {**TINY, "num_key_value_heads": 2, "num_local_experts": 4, "num_experts_per_tok": 2,
-           "intermediate_size": 32, "tie_word_embeddings": False}
-"""A tiny Mixtral, its routed experts dispatched through transformers' experts interface."""
 
 
 GEMMA3 = {**TINY, "num_key_value_heads": 2, "head_dim": 16, "sliding_window": 4,

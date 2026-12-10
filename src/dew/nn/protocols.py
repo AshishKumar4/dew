@@ -790,6 +790,13 @@ the last estimate's sub-block offsets (`[blocks, B, S, D]`, at least float32), e
 an objective reads the walk its own forward ran, its model's `refined` query evaluating the field at a point
 between them."""
 
+GATHERED_COPY = "gathered_copy"
+"""The collection a caller hands a gathered loop's step copies of its block's matrices in
+(`looping.handed_copy`), each at its parameter's path, stacked `[n, *leaf]` whole on each of the gathered
+axes' `n` devices: the passes read them in place of gathering their own (`Loop.gathered`), and the step's
+gradient of each is every device's own partial sum, stacked as the copy is, for the caller to add up over
+its steps and reduce once (`sharding.handed_over`)."""
+
 EXIT_PASSES = "exit_passes"
 """The collection a looped decoder under an exit threshold (`Loop.exit_threshold`) writes each token's
 1-based exit pass in, `[B, L]` int32, where a caller opens it: the pass the threshold chose, the one whose
@@ -898,6 +905,12 @@ class LoopGathering(Protocol):
     def gathered_reads(self, path: tuple[str, ...]) -> bool:
         """Whether its gathered passes read the parameter at `path` (its keys below the decoder's params,
         `('layers_14', 'mlp', 'up_proj', 'kernel')`) gathered whole."""
+        ...
+
+    def summed_reads(self, path: tuple[str, ...], ndim: int) -> bool:
+        """Whether its gathered passes read the parameter at `path`, of `ndim` dimensions, as a copy whose
+        gradient stays each device's partial sum until their loop ends: the leaves a plan prices a partial
+        sum of and a caller may hand a copy of (`GATHERED_COPY`)."""
         ...
 
 

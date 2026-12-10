@@ -813,6 +813,10 @@ def test_a_looped_decoder_states_what_its_gathered_passes_read():
                               ("norm", "scale"), ("embed_tokens", "embedding")) if model.gathered_reads(path)]
     assert read == [("layers_1", "mlp", "up_proj", "kernel"), ("layers_1_2", "attn", "q", "kernel"),
                     ("norm", "scale")]
+    # Of those, the matrices alone keep each pass's gradient a partial sum (`summed_reads`).
+    ranks = (2, 3, 1)  # a layer's kernel, a run's stacked kernel, a norm's scale
+    summed = [path for path, rank in zip(read, ranks, strict=True) if model.summed_reads(path, rank)]
+    assert summed == read[:2]
     exiting = model.with_loop(Loop(3, layers=(1, 3), exits=True))
     assert exiting.gathered_span() == (1, 4) and exiting.gathered_reads(("embed_tokens", "embedding"))
     assert tiny(loop=None).loop_gathered() is None
@@ -828,7 +832,9 @@ def test_a_looped_decoder_states_what_its_gathered_passes_read():
                       model.gathered_span(), fsdp=2)
 
 
-def test_a_looped_fsdp_step_reduces_each_layers_gradients_once_where_its_passes_read_it_gathered():
+@pytest.mark.parametrize("rule", [None, ResidualReads(1, TimeReads(3))],
+                         ids=["by state", "by residual reads"])
+def test_a_looped_fsdp_step_reduces_each_layers_gradients_once_where_its_passes_read_it_gathered(rule):
     """A looped training step under FSDP (four CPU devices) whose passes read their block gathered
     (`Loop.gathered`) reduces no more of its layers' matrix gradients than the same decoder run once: each
     layer's once, its passes' partial sums summed before. Reading it sharded, its passes reduce their own
@@ -836,7 +842,9 @@ def test_a_looped_fsdp_step_reduces_each_layers_gradients_once_where_its_passes_
     step's reductions over more than one device carry, each array of rank two of each all-reduce or
     reduce-scatter (XLA's combiner may join several in one; a layer its decoder stack ties reduce-scatters
     its own per shard, `sharding.tied_at_layer`): a norm's scale, of rank one, read by each pass apart, is
-    reduced each pass either way, and an activation's cotangent is of rank three."""
+    reduced each pass either way, and an activation's cotangent is of rank three. A loop of residual reads
+    gathers alike, its reads' parameters held replicated (`looping.summed_reads`): a product of them and a
+    pass's weights alone, which a reduced copy failed to type, each pass reducing its rank-one gradient."""
     import optax
     from token_support import repeated_token_batch
 
@@ -858,8 +866,9 @@ def test_a_looped_fsdp_step_reduces_each_layers_gradients_once_where_its_passes_
                    if {"all-reduce", "reduce-scatter"} & {instruction.op, *instruction.fused}
                    and not (instruction.groups and all(len(group) == 1 for group in instruction.groups)))
 
-    once, gathered = reductions(None), reductions(Loop(3, layers=(1, 3), gathered=True))
-    sharded = reductions(Loop(3, layers=(1, 3)))
+    stated = {} if rule is None else {"step_norm": False, "rule": rule}
+    loop = functools.partial(Loop, 3, layers=(1, 3), **stated)
+    once, gathered, sharded = reductions(None), reductions(loop(gathered=True)), reductions(loop())
     assert gathered <= once < sharded, (gathered, once, sharded)
 
 
@@ -1067,7 +1076,7 @@ def test_each_pass_of_a_shared_cache_step_starts_from_the_cache_the_step_found(r
 
 @pytest.mark.mesh(devices=8)
 @pytest.mark.parametrize("placed", ["within", "returned"])
-@pytest.mark.parametrize("sum_", ["reduced", "unreduced"])
+@pytest.mark.parametrize("sum_", ["reduced", "unreduced", "handed"])
 def test_a_sum_a_gathered_region_writes_out_is_placed_back_taken(sum_, placed):
     """A value a gathered loop's Explicit region (`sharding.explicit_over`) writes out as a pass's sown value
     is (`sharding.typed_on`), whose placement carries a sum over the FSDP axis the step's mesh leaves Auto, is
@@ -1075,8 +1084,11 @@ def test_a_sum_a_gathered_region_writes_out_is_placed_back_taken(sum_, placed):
     is; a product's partial sums over the axis (`unreduced`), their total. Its sum over an Auto axis is no
     placement there, which JAX refused, with its kind too where no axis was left (the row 12849 review):
     placed back within the region, as a pass's sown value is, or returned from it, `explicit_over` placing
-    it back outside the region's mesh."""
-    from dew.nn.sharding import explicit_over, gathered_over, typed_on
+    it back outside the region's mesh. A copy of the matrix handed whole on each device, stacked over the axis
+    (`looping.handed_copy`), reads as the gathered one (`handed_over`), no move made, and a product's gradient
+    of it over the region's rows is each device's own rows' share, stacked as the copy is."""
+    from dew.nn.backbones.looping import handed_copy
+    from dew.nn.sharding import explicit_over, gathered_over, handed_over, typed_on
     from dew.training import MeshSpec
 
     mesh = MeshSpec(fsdp=8).build(jax.devices()[:8])
@@ -1088,7 +1100,11 @@ def test_a_sum_a_gathered_region_writes_out_is_placed_back_taken(sum_, placed):
         rows = jax.device_put(columns, jax.sharding.PartitionSpec("fsdp"))
         outer = jax.sharding.get_abstract_mesh()
 
+        copy = jax.jit(lambda held: handed_copy(held, {"fsdp"}, mesh))(held)
+
         def inside(rows):
+            if sum_ == "handed":
+                return handed_over(copy, {"fsdp"})
             if sum_ == "reduced":
                 return gathered_over(held, jax.sharding.PartitionSpec("fsdp"), {"fsdp"})
             # Each device's rows' product, unreduced over the axis that splits them.
@@ -1099,8 +1115,11 @@ def test_a_sum_a_gathered_region_writes_out_is_placed_back_taken(sum_, placed):
             return explicit_over(lambda rows: typed_on(inside(rows), outer) if placed == "within"
                                  else inside(rows), rows)
         out = jax.jit(region)(rows)
-    expected = weight if sum_ == "reduced" else columns.T @ columns
+        shares = jax.jit(jax.grad(lambda copy, rows: jnp.sum(explicit_over(
+            lambda rows: rows @ handed_over(copy, {"fsdp"}).T, rows))))(copy, rows)
+    expected = columns.T @ columns if sum_ == "unreduced" else weight
     np.testing.assert_array_equal(np.asarray(out), expected)
+    np.testing.assert_array_equal(np.asarray(shares), np.broadcast_to(columns[:, None, :], (8, 16, 4)))
 
 
 @pytest.mark.parametrize("loop", [

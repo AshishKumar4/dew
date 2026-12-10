@@ -1202,7 +1202,7 @@ class _Draws:
     on the same example, each over its size (`_example_worst_rows`), else None."""
     shares: np.ndarray | None = None
     """Each seed's worst row's shares of its squared error, Dew's and the reference's, `[seed, leaf, kind,
-    arm]` (`SHARE_KINDS`: its largest element's, `ELEMENT`, and its share along its truth row, `COLLINEAR`,
+    arm]` (`SHARE_KINDS`: its largest element's, `ELEMENT`, and its share along its truth row,
     `_collinear_share`), zero where no row is sized and NaN where one is unknown (a recording's summary keeps
     no row's elements, a row of float64 zero a live reference measured); None where none was kept
     (`held_shares`)."""
@@ -1448,8 +1448,8 @@ SHARE_KINDS = ("share", "collinear")
 order `Paired.shares` and `_Draws.shares` hold them: its largest element's (`share`) and its share along its
 truth row (`collinear`, row 9780)."""
 
-ELEMENT, COLLINEAR = (SHARE_KINDS.index(kind) for kind in SHARE_KINDS)
-"""Each kind's place on a shares array's kind axis (`SHARE_KINDS`)."""
+ELEMENT = SHARE_KINDS.index("share")
+"""The largest element's share's place on a shares array's kind axis (`SHARE_KINDS`)."""
 
 
 def _shares_of(mine: RecordedLeaf | None, theirs: RecordedLeaf | None) -> np.ndarray:

@@ -41,6 +41,7 @@ import contextlib
 import copy
 import dataclasses
 import functools
+import math
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from typing import Literal
 
@@ -75,8 +76,8 @@ from ..pass_rules import (
     walked_point,
 )
 from ..precision import at_least_fp32, softplus
-from ..protocols import EXIT_PASSES, EXITS, REFINEMENT, fixed_remat
-from ..sharding import explicit_over, gathered_over, placed_layout, typed_on
+from ..protocols import EXIT_PASSES, EXITS, GATHERED_COPY, REFINEMENT, fixed_remat
+from ..sharding import explicit_over, gathered_over, handed_over, placed_layout, stacked_axes, typed_on
 from .decoder_stack import BY_CALL, WRITTEN, Loop, PassView, SharedPassView, banked_collections
 from .layer_names import group_layers
 from .loop_stopping import (
@@ -502,6 +503,22 @@ def _read_weights_at(reads: ResidualReads, tau, segments) -> jax.Array:
     return weights[:, None] if weights.ndim == 2 else weights
 
 
+def token_times(tau, tokens: tuple[int, ...]) -> jax.Array:
+    """A refined query's times `tau` a token, `[B, *tokens]` float32 (`tokens` the call's `(B, *tokens)`):
+    as given, or a row's `[B]` or one scalar broadcast over its tokens."""
+    tau = jnp.asarray(tau, jnp.float32)
+    return jnp.broadcast_to(tau.reshape(tau.shape + (1,) * (len(tokens) - tau.ndim)), tokens)
+
+
+def refined_point(first: jax.Array, last: jax.Array, at: jax.Array) -> jax.Array:
+    """Z_τ = (1 - τ) X + τ Y, between a walk's first pass's offsets `first` (X) and its last estimate's `last`
+    (Y), each `[blocks, B, *tokens, D]`, at the times `at` a token `[B, *tokens]`, both ends cut from the
+    gradient: the point a refined query evaluates the block's field at (`refined`)."""
+    first, last = jax.lax.stop_gradient(first), jax.lax.stop_gradient(last)
+    tau = at.astype(first.dtype)[None, ..., None]
+    return first + tau * (last - first)
+
+
 def refined(model, anchor, offsets, tau, *, segments=None, train: bool = False, **inputs) -> jax.Array:
     """One evaluation of a residual-read loop's block by time (`ResidualReads`, `TimeReads`) at the point
     `offsets` (`[blocks, B, S, D]`) and time `tau` from its input `anchor` (`[B, S, D]`, a walk's `REFINEMENT`
@@ -626,7 +643,7 @@ def _entered(model, x, bank, injected, *, stop: bool, normed=None, theta=None):
 
 
 def run_loop(model, x, *, train: bool, decode: bool, passes=None, stop: RowStop | None = None,
-             driven: Driven | None = None, **inputs):
+             driven: Driven | None = None, refining=None, **inputs):
     """Run `model`'s layer stack over `x` once, or as its `loop` says (the module doc): the layers before
     its block once, the block `steps` times, each later pass reading the last one's output, normed under
     `step_norm`, and the layers after it once; the passes before the last `backprop_steps` pass no gradient
@@ -640,10 +657,19 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, stop: RowStop 
     microbatch, `dew.training.phase_passes.SampledPasses`), runs that many passes of the one program the
     loop's `steps` compile (`_Passes.counted`); None runs every pass. `stop` (`RowStop`) stops a scoring
     call's passes by the call's own rule, the output each stopped token's stopping pass's
-    (`_Passes.stopping`). `driven` (`Loop.drive`) runs a caller's own passes in place of the block's."""
+    (`_Passes.stopping`). `driven` (`Loop.drive`) runs a caller's own passes in place of the block's.
+
+    `refining`, a time τ in [0, 1] a token `[B, *tokens]` (a row's `[B]` or one scalar, broadcast), asks the
+    forward the refined query of a loop of residual reads by time (`refined`) at it, after the walk, as one
+    more evaluation of the block from its input at the point between the walk's first and last offsets
+    (`refined_point`): under whatever copy of the block the passes read (gathered once where they gather,
+    `Loop.gathered`), no second call gathering it again. Its estimate is sown as `REFINEMENT`'s `estimate`
+    beside the walk's ends, its gradient reaching the block's parameters and reads alone."""
     loop = model.loop
     if loop is None and passes is not None:
         raise ValueError("a count of passes is given a model that loops none of its layers")
+    if refining is not None:
+        _refuse_refining(model, decode=decode, driven=driven)
     if stop is not None:
         refuse_run_stop(model, stop, train=train, decode=decode, passes=passes)
     if loop is not None and loop.sampler != "fixed" and (passes is not None or stop is not None):
@@ -683,27 +709,28 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, stop: RowStop 
                          "coda (Loop.exit_at='coda')")
     valid = None if (metadata := inputs.get('attention_metadata')) is None else metadata.valid
 
-    def every_pass(module, x, inputs, passes, prelude):
+    def every_pass(module, x, inputs, passes, prelude, refining):
         # The block's passes, first and later, what each exits, the publications the last leaves, and where
         # the passes stopped, what the stop left.
         run = _Passes(module, train=train, decode=decode, inputs=inputs, prelude=prelude, stop=stop,
-                      driven=driven)
+                      driven=driven, refining=refining)
         x = run.ran(module, x, passes)
         return x, run.exited, run.left, run.stopped
 
     layout = placed_layout()
-    # The layers the passes run: the block's, and under `exiting`, where every pass runs the coda, the coda's.
-    read = gathered_span(loop, layers)
-    # A decode (a server's step), an initialization and a call stopping by its own rule, whose rule reads its
-    # caller's weights, read the block where it lies.
-    if (loop_gathers(loop) and not decode and not model.is_initializing() and layout is not None
-            and stop is None and gatherable(loop, model.variables, read,
-                                            jax.sharding.get_abstract_mesh().shape.get(FSDP_AXIS, 1))):
+    # The layers the passes read gathered (`gathered_passes`): a decode (a server's step), an
+    # initialization and a call stopping by its own rule, whose rule reads its caller's weights, read the
+    # block where it lies.
+    called = not (decode or model.is_initializing() or layout is None or stop is not None)
+    read = gathered_passes(loop, model.variables, layers,
+                           jax.sharding.get_abstract_mesh().shape.get(FSDP_AXIS, 1)) if called else None
+    if read is not None:
         gathered = functools.partial(_gathered_params, layout=layout, mesh=jax.sharding.get_abstract_mesh(),
                                      scope=('params', *model.scope.path), loop=loop, span=read)
-        x, exited, left, stopped = _gathered_passes(model, every_pass, x, inputs, passes, prelude, gathered)
+        x, exited, left, stopped = _gathered_passes(model, every_pass, x, inputs, (passes, prelude, refining),
+                                                    gathered)
     else:
-        x, exited, left, stopped = every_pass(model, x, inputs, passes, prelude)
+        x, exited, left, stopped = every_pass(model, x, inputs, passes, prelude, refining)
     if loop.reinject and driven is None:
         x = model.norm(x)
     if loop.exit_gate and loop.exit_at == "block":
@@ -733,6 +760,19 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, stop: RowStop 
     if not handing or at_block:
         return x
     return handed_on(x)
+
+
+def _refuse_refining(model, *, decode: bool, driven: Driven | None) -> None:
+    """Refuse a forward's refined query (`run_loop`'s `refining`) of a loop that answers none
+    (`answers_refined`), or outside a call of its one block's own passes that sows it."""
+    refuse_refined(model.loop)
+    if decode or driven is not None or model.loop.blocks is not None or model.provides:
+        raise ValueError("a forward's refined query runs the one block's own passes, its layers reading no "
+                         "publication: not in decode, under driven passes, a loop of blocks or a decoder "
+                         "whose layers publish keys, values or selections")
+    if not model.is_initializing() and not model.is_mutable_collection(REFINEMENT):
+        raise ValueError("a forward's refined query sows its estimate into REFINEMENT, which the call opens "
+                         "none of (mutable=[REFINEMENT])")
 
 
 def _run_blocks(model, x, *, train: bool, decode: bool, passes=None, **inputs):
@@ -793,6 +833,20 @@ def gathered_span(loop: Loop, num_layers: int) -> tuple[int, int]:
     return first, num_layers if loop.exiting else end
 
 
+def gathered_passes(loop: Loop | None, variables: Mapping[str, Mapping], num_layers: int,
+                    fsdp: int) -> tuple[int, int] | None:
+    """The layers a training step's passes of `loop` read gathered (`gathered_span`), None where they read
+    none: a loop of one block whose passes gather (`loop_gathers`) where they may (`gatherable`: the decoder's
+    `variables` on a mesh whose FSDP axis holds `fsdp` devices). The one predicate by which a caller makes
+    copies of the block's matrices (`handed_copy`) and `run_loop` reads them, so a copy is made only where
+    the passes read it; a decode, an initialization and a call's own stop, which no caller hands one, read
+    the block where it lies."""
+    if loop is None or loop.blocks is not None or not loop_gathers(loop):
+        return None
+    span = gathered_span(loop, num_layers)
+    return span if gatherable(loop, variables, span, fsdp) else None
+
+
 def gathered_reads(loop: Loop, span: tuple[int, int], path: tuple[str, ...]) -> bool:
     """Whether a gathered loop's passes read the decoder's parameter at `path` (its keys below the decoder's
     params) gathered whole, the one rule its passes gather by (`_gathered_params`) and a plan prices the
@@ -808,12 +862,41 @@ def gathered_reads(loop: Loop, span: tuple[int, int], path: tuple[str, ...]) -> 
     if runs is not None:
         return span[0] <= runs.start and runs.stop <= span[1]
     own = path[0] if path else ""
-    if residual_reads(loop) is not None and (own.startswith("loop_read_") or own == "loop_shift"):
+    if _read_leaf(loop, own):
         return True
     return loop.exiting or (loop.implicit and (own == "loop_theta" or (
         loop.rule is not None and own.startswith("loop_rule_")))) or (
         own == "norm" and (loop.step_norm or loop.reinject or loop.exit_gate)) or (
         own == "early_exit_gate" and loop.exit_gate)
+
+
+def _read_leaf(loop: Loop, own: str) -> bool:
+    """Whether the decoder's own subtree `own` is a residual read's (`read_modules`: `loop_read_<layer>`,
+    `loop_shift`)."""
+    return residual_reads(loop) is not None and (own.startswith("loop_read_") or own == "loop_shift")
+
+
+def summed_reads(loop: Loop, span: tuple[int, int], path: tuple[str, ...], ndim: int) -> bool:
+    """Whether a gathered loop's passes read the parameter at `path` (its keys below the decoder's params, of
+    `ndim` dimensions) as a copy reduced over the gathered axes (`sharding.gathered_over`), each pass's
+    gradient of it its devices' partial sum until the loop ends: a matrix they read gathered
+    (`gathered_reads`) but a residual read's, held replicated, as a product of its parameters and a pass's
+    weights at the walk's times reads no operand the axes split. The leaves a copy handed the step holds
+    (`GATHERED_COPY`, `handed_copy`) and a plan prices a partial sum of."""
+    return ndim >= 2 and gathered_reads(loop, span, path) and not _read_leaf(loop, path[0] if path else "")
+
+
+def handed_copy(leaf: jax.Array, axes: Collection[str], mesh: jax.sharding.Mesh) -> jax.Array:
+    """A copy of a matrix a gathered loop's passes sum (`summed_reads`), for a caller to hand its steps under
+    `GATHERED_COPY` at the matrix's path where they read it gathered (`gathered_passes`): `leaf` as the steps
+    read it, whole on each device of `axes` (the step's `gathered_axes`) and stacked `[n, *leaf]` over them
+    (`sharding.stacked_axes`), placed so by this constraint in a program on the step's `mesh`, the one
+    placement its reader takes with no move. Its one all-gather made, a step's passes read it, its gradient
+    each device's own partial sum (`sharding.handed_over`)."""
+    stacked = stacked_axes(mesh, axes)
+    count = math.prod(mesh.shape[name] for name in stacked)
+    stacked_spec = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(stacked))
+    return jax.lax.with_sharding_constraint(jnp.broadcast_to(leaf[None], (count, *leaf.shape)), stacked_spec)
 
 
 def gatherable(loop: Loop, variables: Mapping[str, Mapping], span: tuple[int, int], fsdp: int) -> bool:
@@ -858,28 +941,28 @@ def gathered_axes(token_axes: Collection[str]) -> frozenset[str]:
     return frozenset({*token_axes, FSDP_AXIS})
 
 
-def _gathered_passes(model, every_pass: Callable, x, inputs: dict, passes, prelude, gathered: Callable):
-    """`every_pass(model, x, inputs)` traced with every Auto axis Explicit (`sharding.explicit_over`),
+def _gathered_passes(model, every_pass: Callable, x, inputs: dict, given: tuple, gathered: Callable):
+    """`every_pass(model, x, inputs, *given)` traced with every Auto axis Explicit (`sharding.explicit_over`),
     every parameter the passes read gathered whole once before the first over the FSDP axis and every axis
     the stream's tokens are split over (a hybrid run's data axis, a sequence axis), a matrix reduced over
     them (`gathered`, `_gathered_params`), so each pass's gradient of it stays unreduced, the passes' sum
     of it reduced once after the loop (`Loop.gathered`): a product's gradient sums over every axis its
-    tokens split. `inputs`' arrays, a count of `passes` given per call and the `prelude`'s publications
-    held whole on every device, and what the passes write (their sown and cached collections) placed back
-    on the mesh the step traces (`sharding.typed_on`). The passes' operations are typed on the mesh: a
-    projection takes no launch mapped per shard there (`projections.rows_split`), the partitioner's product
-    running it."""
+    tokens split. `inputs`' arrays and what the call `given` (a count of passes, the prelude's
+    publications, a refined query's times) held whole on every device, and what the passes write (their
+    sown and cached collections) placed back on the mesh the step traces (`sharding.typed_on`). The
+    passes' operations are typed on the mesh: a projection takes no launch mapped per shard there
+    (`projections.rows_split`), the partitioner's product running it."""
     from dew.nn.kernels import generation
 
     whole = jax.sharding.PartitionSpec()
     mesh = jax.sharding.get_abstract_mesh()
 
     def held(module, x):
-        # What the passes read from outside the region placed on its mesh: the inputs, a count of passes and
-        # the prelude's publications.
-        inside = jax.tree.map(lambda value: jax.sharding.reshard(value, whole)
-                              if isinstance(value, jax.Array) else value, (inputs, passes, prelude))
-        return every_pass(module, x, *inside)
+        # What the passes read from outside the region placed on its mesh: the inputs and what the call
+        # gave.
+        inside, rest = jax.tree.map(lambda value: jax.sharding.reshard(value, whole)
+                                    if isinstance(value, jax.Array) else value, (inputs, given))
+        return every_pass(module, x, inside, *rest)
 
     def run_inside(x):
         placed = jax.typeof(x).sharding.spec.partitions[:x.ndim - 1]
@@ -902,19 +985,33 @@ def _gathered_params(variables: Mapping[str, Mapping], *, layout, mesh, scope: t
                      span: tuple[int, int], axes: Collection[str]) -> dict:
     """`variables`' `params` (a decoder's, under its variables `scope`, `('params', ...)`) with each leaf
     `loop`'s passes read gathered (`gathered_reads`, over `span`) gathered whole over `axes` from where
-    `layout` places it on the step's `mesh` (`sharding.gathered_over`, `Layout.leaf_spec`); every other as
-    it is. Each leaves its box (`flax.core.meta`'s) unconstrained (`dew.batch.unboxed`): its logical axes
-    would place it by a constraint, which an Explicit axis takes none of, and a gathered one's back on the
-    FSDP axis."""
+    `layout` places it on the step's `mesh` (`sharding.gathered_over`, `Layout.leaf_spec`), a matrix they
+    sum reduced (`summed_reads`); every other as it is. A matrix a caller hands a copy of (`GATHERED_COPY`,
+    `handed_copy`) is read from it (`sharding.handed_over`), gathered by none; a copy of any other leaf is
+    refused, its gradient no partial sum. Each leaves its box (`flax.core.meta`'s) unconstrained
+    (`dew.batch.unboxed`): its logical axes would place it by a constraint, which an Explicit axis takes none
+    of, and a gathered one's back on the FSDP axis."""
+    handed = {tuple(str(key.key) for key in where): stacked
+              for where, stacked in jax.tree_util.tree_leaves_with_path(variables.get(GATHERED_COPY, {}))}
+    read = set()
+
     def leaf(where, value):
         keys = tuple(jax.tree_util.DictKey(key) for key in scope) + tuple(where)
         raw = unboxed(value)
         path = tuple(str(key.key) for key in where if isinstance(key, jax.tree_util.DictKey))
-        held = gathered_reads(loop, span, path)
-        return gathered_over(raw, layout.leaf_spec(mesh, keys, raw), axes) if held else raw
+        summed = summed_reads(loop, span, path, raw.ndim)
+        if path in handed and summed:
+            read.add(path)
+            return handed_over(handed[path], axes)
+        if not gathered_reads(loop, span, path):
+            return raw
+        return gathered_over(raw, layout.leaf_spec(mesh, keys, raw), axes, reduced=summed)
 
     params = jax.tree_util.tree_map_with_path(leaf, variables.get('params', {}),
                                               is_leaf=lambda value: isinstance(value, meta.AxisMetadata))
+    if unread := sorted(set(handed) - read):
+        raise ValueError(f"a handed copy is a matrix's the gathered passes sum (`summed_reads`), not "
+                         f"{'/'.join(unread[0])}'s")
     return {**variables, 'params': params}
 
 
@@ -953,6 +1050,9 @@ class _Passes:
     """A residual-read loop's first pass's sub-blocks' offsets (`_read_pass`), which a sampler reads beside
     each estimate and the walk's ends sow (`REFINEMENT`, a loop answering a refined query alone:
     `answers_refined`); None for any other loop."""
+    refining: jax.Array | None = None
+    """The times of the refined query the call asks after the walk (`run_loop`'s, `queried`), None where it
+    asks none."""
     span: tuple[int, int] = dataclasses.field(init=False)
     """The block the passes repeat (`repeated`)."""
     shared: SharedPassView | None = dataclasses.field(init=False)
@@ -1111,7 +1211,27 @@ class _Passes:
             # where a refined query answers it (`answers_refined`), a loop by pass sowing none.
             for name, value in (("anchor", self.injected), ("first", self.first_offsets), ("last", bank)):
                 module.sow(REFINEMENT, name, jax.lax.stop_gradient(value))
+        if self.refining is not None and not module.is_initializing():
+            module.sow(REFINEMENT, "estimate", self.queried(module, bank))
         return x
+
+    def queried(self, module, last):
+        """The refined query at the call's times (`refining`) after the walk: one more evaluation of the
+        block, a pass's (`run_block`, checkpointed as each is), from the walk's input at the point between
+        its first offsets and `last` (`refined_point`), both cut from the gradient, under the parameters the
+        passes read, every collection the block writes left as the passes left it (`refined`'s call writes
+        none). Its sub-blocks' offsets, the estimate an objective regresses."""
+        reads = residual_reads(self.loop)
+        assert reads is not None and self.first_offsets is not None and self.injected is not None
+        anchor = jax.lax.stop_gradient(self.injected)
+        point = refined_point(self.first_offsets, last, token_times(self.refining, anchor.shape[:-1]))
+        # The reads' weights at the times as `refined` forms them: one scalar's `[knots]`, a row's
+        # `[B, 1, knots]`, a token's `[B, S, knots]`.
+        weights = reads.row_weights(tau=jnp.asarray(self.refining, jnp.float32))
+        weights = weights[:, None] if weights.ndim == 2 else weights
+        unwritten = nn.map_variables(self.run_block, mapped_collections=True, init=False, mutable=False)
+        _, estimate, _ = unwritten(module, anchor, (point, weights), **self.inputs)
+        return estimate
 
     def sampled(self, module, x, first):
         """A residual-read loop's later evaluations by its sampler (`Loop.sampler`, `evaluation_plan`), its
