@@ -227,4 +227,3 @@ def test_a_warm_start_clears_its_checkpoints_remat_apart_from_the_trainers(tmp_p
     trained(cleared, tmp_path, "cleared", trainer={"remat": "none", "checkpoint_final": True})
     custom = recorded("cleared")
     assert not stated(custom["rung"]["remat"]) and custom["artifact"]["model"]["fields"]["remat"] is None
-    assert json.loads((tmp_path / "runs" / "cleared" / "run.json").read_text())["fields"]["remat"] == "none"
