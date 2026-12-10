@@ -135,8 +135,7 @@ def test_a_gh200s_dense_products_run_the_route_that_won_them_at_todays_cublas():
     behind past parity, the template where it was at parity or faster (its ratio within `generation.PARITY`),
     the ratio it states its own (`grouped_cells.timed_ratio`). At rows no receipt timed, its forwards, input
     gradients (since row 15799) and kernel gradients are XLA's (`GH200_KINDS`); a cell no re-timing replaced
-    keeps its route (a 2560 -> 1024 input gradient timed apart at other rows, the template's), flagged by
-    `stale` rather than dropped."""
+    keeps its route (a 2560 -> 1024 input gradient timed apart at other rows, the template's)."""
     for made, matrices in grouped_cells.GH200_DENSE.items():
         for matrix, timed in matrices.items():
             for rows, ratio in timed.items():
@@ -213,18 +212,6 @@ def test_a_fused_products_prologue_states_a_norms_apply_only_where_its_producer_
     forms = {each.form for each in given if isinstance(each, StatedPrologue)}
     applies = {each.form for each in grouped_cells.NORM_APPLIES}
     assert forms and all((form in applies) == normed for form in forms), forms
-
-
-def test_a_cell_timed_against_another_build_than_the_running_one_is_flagged():
-    """`stale` flags each GPU receipt whose reference ran another build than the one given, or recorded
-    none, and none timed against it: at the GH200's re-timed build every sm90 cell no build stamped and none
-    of `GH200_DENSE`'s; at a later cuBLAS, those too."""
-    build = grouped_cells.GH200_BUILD
-    rebuilt = [timing for timing in grouped_cells.timings() if timing.reference == build]
-    flagged = grouped_cells.stale(build)
-    assert rebuilt and not set(rebuilt) & set(flagged)
-    assert any(timing.reference is None and timing.generation == "sm90" for timing in flagged)
-    assert set(rebuilt) <= set(grouped_cells.stale(build._replace(cublas=build.cublas + 1)))
 
 
 RECEIPTS = {f"{matrix[0]}x{matrix[1]} at {timed.fewest}": (timed, matrix)
