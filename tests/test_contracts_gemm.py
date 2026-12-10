@@ -1248,21 +1248,19 @@ def test_a_transposed_hooks_custom_vjp_holds_every_reverse_order(edge):
                     without=FORWARD_ORDERS)
 
 
-@pytest.mark.parametrize("stated", ["meaning", "jvp"])
+@pytest.mark.parametrize("stated", ["meaning", "tiled"])
 @pytest.mark.parametrize("edge", EDGES)
 def test_a_gemm_prologue_holds_every_order(edge, stated):
     """The GEMM template's prologue (`gemm._prologued`): its derivatives its meaning's, the producer bound as
-    the fused GEMM hands it (`fused_gemm._whole_value`, `derivatives.bind`), or a caller's stated JVP, the
-    producer's own: every order finite wherever float64 is a normal float32 and the producer as written is.
-    Both stated at once are refused."""
+    the fused GEMM hands it (`fused_gemm._whole_value`, `derivatives.bind`), on its tiles as a producer of
+    custom derivatives runs it (`fused_gemm.ProducerTiles`, its weight a depth's): every order finite
+    wherever float64 is a normal float32 and the producer as written is."""
+    from dew.nn.kernels import fused_gemm
     from dew.nn.kernels.gemm import _prologued
 
-    def jvp(*primals):
-        return lambda *tangents: jax.jvp(rms_producer, primals, tangents)[1]
-
-    with pytest.raises(ValueError):
-        _prologued(rms_producer, jvp, rms_producer)
-    prologued = _prologued(rms_producer, *((None, rms_producer) if stated == "meaning" else (jvp, None)))
+    tiles = fused_gemm.ProducerTiles((jax.ShapeDtypeStruct((6, 16), jnp.float32),
+                                      jax.ShapeDtypeStruct((16,), jnp.float32)), (("depth",),))
+    prologued = _prologued(rms_producer, rms_producer, tiles if stated == "tiled" else None)
 
     def inputs(seed: int, scale: float) -> tuple:
         # Each stream salted apart (`normal_draw`'s salt): one seed's cotangent is no other's input.
