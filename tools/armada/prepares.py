@@ -100,6 +100,13 @@ def parsed(row_variant: str) -> tuple[str, bool]:
     return named.removesuffix(USERS), named.endswith(USERS)
 
 
+def booked_cpus() -> int:
+    """The CPUs this task's threads may use: the count its node booked it (the fleet agent sets OMP_NUM_THREADS
+    from the task's booked cores), else every CPU its affinity spans, which a task its node leaves unpinned
+    would read as the whole node's."""
+    return int(os.environ.get("OMP_NUM_THREADS") or 0) or max(1, len(os.sched_getaffinity(0)))
+
+
 def process(ci, python: str, file: str, group: str, verdict: Path, left: float, *, unit: str, threads: str,
             users: bool, variant: str, cache: str = "off", common: str = "", recorded: bool = False,
             environ: Mapping[str, str] | None = None, kept: Mapping[str, tuple[str, str]] | None = None,
@@ -845,7 +852,7 @@ def run(ci, python: str, tests: list[str], split: str, out: Path, deadline: floa
             untouched = ci.untracked() if index < len(units) - 1 else set()
             process(
                 ci, python, name, ci.cut_of(group), verdict, deadline - (time.monotonic() - began),
-                unit=ci.row(python, name, group), threads=str(max(1, len(os.sched_getaffinity(0)))),
+                unit=ci.row(python, name, group), threads=str(booked_cpus()),
                 users=users, variant=row_variant, cache=cache, common=common(), recorded=True, capped=True,
                 # The node's one GPU, counted as a node's prepare counts its own (tests/lane_environment.py);
                 # a tier's files, its gpu-marked tests alone (`tier_wire.GPU_TIER`).
