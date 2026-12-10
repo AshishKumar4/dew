@@ -68,19 +68,6 @@ class Settled(Walk):
         return x, TimeStep(x[None], jnp.zeros(()), jnp.zeros((), bool), jnp.zeros((), bool))
 
 
-class Lent:
-    """A buffer a simulator lends through DLPack, another framework's array as it hands it over."""
-
-    def __init__(self, held: np.ndarray):
-        self.held = held
-
-    def __dlpack__(self, **options):
-        return self.held.__dlpack__(**options)
-
-    def __dlpack_device__(self):
-        return self.held.__dlpack_device__()
-
-
 def aligned(shape: tuple[int, ...]) -> np.ndarray:
     """A float32 buffer of `shape` on a 64-byte boundary, which XLA:CPU reads in place through DLPack
     (an unaligned one it copies)."""
