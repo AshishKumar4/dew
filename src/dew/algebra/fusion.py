@@ -125,7 +125,6 @@ def fused_program(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None
     each product region the template takes fused (the module's account), and each RMSNorm and SwiGLU region
     the fused norms take written as Dew's, every call by `recognize`; `jaxpr` itself where none is."""
     from dew.algebra import recognize
-    from dew.nn.kernels import fused_gemm
 
     # A body binding no product and no family's anchor at any depth holds no region of either, neither
     # weighed nor recognized: its index is never built (row 15691: the pass visits every nested body).
@@ -135,23 +134,31 @@ def fused_program(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None
     index = Index(jaxpr)
     front = _front(index, base)
     held = {place for region in front for place in region.places}
-    identities = {}
+    products = []
     for found in _outside(index, held):
         selected = taken(index, found, _base=base)
         if selected is not None:
-            identities[selected] = index.structure(selected.inputs, selected.replayed, selected.outputs)
+            products.append(selected)
         if selected != found and (made := decided(index, found, _base=base)).candidate is not None:
             _listed(made)
-    products = list(identities)
     # A norm a product's prologue replays is the product's (`_prologue`), as an epilogue's norm is.
     held |= {place for region in products for place in region.replayed}
     written = front + recognize.recognized(jaxpr, index, recognize.NORMS, frozenset(held), _base=base)
     if not products and not written:
         return jaxpr
-    written += [Written(region.places, region.inputs, region.outputs, region.at,
-                        _fusing(jaxpr, region, fused_gemm, _launch_of(index, region, base)),
-                        ("product", identities[region])) for region in products]
+    written += [_written_product(jaxpr, index, region, base) for region in products]
     return _spliced(jaxpr, written, _base=base)
+
+
+def _written_product(jaxpr: jcore.Jaxpr, index: Index, region: Region, base: tuple[Hashable, Hashable]
+                     ) -> Written:
+    """A product region the pass takes as its splice writes it (`_spliced`): its call (`_fusing`, its bare
+    product's launch the one its weighing decided, `_launch_of`), keyed by its structure."""
+    from dew.nn.kernels import fused_gemm
+
+    return Written(region.places, region.inputs, region.outputs, region.at,
+                   _fusing(jaxpr, region, fused_gemm, _launch_of(index, region, base)),
+                   ("product", index.structure(region.inputs, region.replayed, region.outputs)))
 
 
 def opened_launches(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None = None) -> jcore.Jaxpr:
@@ -168,9 +175,10 @@ def opened_launches(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | No
 def _opened_where_fused(jaxpr: jcore.Jaxpr, base: tuple[Hashable, Hashable]) -> jcore.Jaxpr:
     """`jaxpr` with each launch of XLA's arithmetic its meaning states (`_launched_arithmetic`: a norm's
     portable path, bound for its weight gradient's schedule) opened in place where a product region the
-    pass takes replays any of it, and as written elsewhere: its elementwise part then a product's prologue
-    and its row statistic outside it, as a plain norm's (`_prologue`), its derivatives JAX's of the meaning
-    it ran, which the launch's were; a launch no region takes keeps its own rule."""
+    pass takes and its splice writes (`_traced`, the trace the splice then takes) replays any of it, and as
+    written elsewhere: its elementwise part then a product's prologue and its row statistic outside it, as
+    a plain norm's (`_prologue`), its derivatives JAX's of the meaning it ran, which the launch's were; a
+    launch no written region takes keeps its own rule, its recomputation and its weight gradient's order."""
     if not any(product_form(equation) for equation in jaxpr.eqns):
         return jaxpr
     meanings = {place: meaning for place, equation in enumerate(jaxpr.eqns)
@@ -181,7 +189,9 @@ def _opened_where_fused(jaxpr: jcore.Jaxpr, base: tuple[Hashable, Hashable]) -> 
     index = Index(trial)
     held = {place for region in _front(index, base) for place in region.places}
     fused = {place for found in _outside(index, held)
-             if (selected := taken(index, found, _base=base)) is not None for place in selected.replayed}
+             if (selected := taken(index, found, _base=base)) is not None
+             and _traced(_written_product(trial, index, selected, base), _base=base) is not None
+             for place in selected.replayed}
     kept = {place: meanings[place] for place, laid in made.items() if fused.intersection(laid)}
     return _opened(jaxpr, kept)[0] if kept else jaxpr
 

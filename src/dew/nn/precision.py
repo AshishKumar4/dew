@@ -1081,13 +1081,14 @@ def l2norm(x: jax.Array, eps: float = L2NORM_EPS) -> jax.Array:
 
 def l2_normed(x: jax.Array, dtype, eps: float = L2NORM_EPS) -> jax.Array:
     """`x`'s rows over their L2 lengths, `x * rsqrt(sum(x^2) + eps)` in at least fp32, rounded once to
-    `dtype`: `l2norm`. Each row is held at its largest entry's binade first (`power2` by an exact power of two
-    held still, `eps` by its square), the same value bit for bit wherever nothing over- or underflows, so
-    its sums of squares and inverse length sit near one whatever the row's length and every derivative,
+    `dtype`: `l2norm`. Each row is held at the binade of its largest entry or of `sqrt(eps)`, whichever is
+    larger, first (`power2` by an exact power of two held still, `eps` by its square), the same value bit for
+    bit wherever nothing over- or underflows, so its sums of squares and inverse length sit near one whatever
+    the row's length, a row far under `sqrt(eps)` keeping its `eps`-dominated value, and every derivative,
     JAX's of the formula, stays in range at every order: a row of length 2^55 keeps its radial term, where
     `rsqrt(s) / s` of the plain formula's derivative flushed to zero."""
     wide = x.astype(at_least_fp32(x.dtype))
-    largest = jnp.max(jnp.abs(wide), axis=-1, keepdims=True)
+    largest = jnp.maximum(jnp.max(jnp.abs(wide), axis=-1, keepdims=True), np.sqrt(eps).astype(wide.dtype))
     shift = jax.lax.stop_gradient(jnp.where(largest > 0, -binade_of(largest), 0))
     held = power2(wide, shift)
     squares = jnp.sum(jnp.square(held), axis=-1, keepdims=True)

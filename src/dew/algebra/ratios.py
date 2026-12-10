@@ -85,10 +85,11 @@ class Ratio:
     first, a training step's forward tangent and its transpose, the one a plain evaluation's operations
     compute where one holds it (`_realized`, `_plain_tangent`)."""
     guarded: bool = False
-    """Its plain first derivative one contraction whose zero factors annihilate their terms whatever the
-    others (`_guarded_einsum`: the finite parts' contraction, the non-finite terms counted by sign), as the
-    windowed engine's products annihilate them (`ieee_products` off), at one contraction's cost: a guarded
-    product's (`contraction.contracted_ratio`'s `annihilating`)."""
+    """Its plain first derivative one contraction of two factors whose zero factors annihilate their terms
+    whatever the other (`guarded_product`: the finite parts' contraction, the non-finite terms counted by
+    sign), as the windowed engine's products annihilate them (`ieee_products` off), at one contraction's
+    cost: a guarded product's (`contraction.contracted_ratio`'s `annihilating`); a term of other factors
+    the ratio's own."""
     einsum: tuple = ()
     """Its plain first derivative's contraction's product (`_contracted`), the `(name, value)` keywords of
     `precision.float32_einsum` its site's own dot takes (its precision and preferred element type, sorted),
@@ -544,8 +545,9 @@ def _contracted(laid: list, form: Ratio, domain: tuple[int, ...]) -> jax.Array |
         return float32_einsum(subscripts, *parts, **(dict(form.einsum) or {"precision": STATE_PRECISION}))
 
     def portable_einsum(subscripts, *parts):
-        return _guarded_einsum(plain_einsum, subscripts, *parts) if form.guarded else plain_einsum(
-            subscripts, *parts)
+        if form.guarded:
+            return guarded_product(functools.partial(plain_einsum, subscripts), *parts)
+        return plain_einsum(subscripts, *parts)
 
     rank = len(domain)
     letters = "abcdefghijklmnopqrstuvwxyz"
@@ -559,6 +561,10 @@ def _contracted(laid: list, form: Ratio, domain: tuple[int, ...]) -> jax.Array |
     if len(structure) != 1:
         return None
     (axes,) = structure
+    if form.guarded and len(axes) != 2:
+        # A guarded product of two factors alone: a term of any other arity is the ratio's, whose zero
+        # factors annihilate it however many there are.
+        return None
     held = sorted({place for each in axes for place in each})
     if _split_apart(laid, kept):
         return None
@@ -600,15 +606,6 @@ def _contracted(laid: list, form: Ratio, domain: tuple[int, ...]) -> jax.Array |
     else:
         found = stacked(weigh=True)
     return found.reshape(tuple(domain[place] if place in output else 1 for place in range(rank)))
-
-
-def _guarded_einsum(plain: Callable, subscripts: str, *parts: jax.Array) -> jax.Array:
-    """`plain`'s contraction of two operands whose zero factors annihilate their terms whatever the other
-    (`Ratio.guarded`, `guarded_product`); more than two operands each finite part's contraction alone."""
-    if len(parts) == 2:
-        return guarded_product(functools.partial(plain, subscripts), *parts)
-    return plain(subscripts, *(jnp.where(jnp.isfinite(part), part, jnp.zeros((), part.dtype))
-                               for part in parts))
 
 
 def guarded_product(plain: Callable[[jax.Array, jax.Array], jax.Array], a: jax.Array,

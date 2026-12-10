@@ -878,9 +878,10 @@ def bilinear_map(apply: Callable, pull_first: Callable, pull_second: Callable, f
     import jax.numpy as jnp
 
     def held(moved, operand):
-        # A leaf no direction reaches (None) a zero of its operand's leaf, so `apply` reads arrays alone.
-        return jax.tree.map(lambda leaf, given: jnp.zeros_like(leaf) if given is None else given, operand,
-                            moved, is_leaf=lambda leaf: leaf is None)
+        # A leaf no direction reaches (None) a zero of its operand's leaf, so `apply` reads arrays alone; an
+        # absent one (an optional bias's None) absent still.
+        return jax.tree.map(lambda leaf, given: given if given is not None or leaf is None
+                            else jnp.zeros_like(leaf), operand, moved, is_leaf=lambda leaf: leaf is None)
 
     def summed(*parts):
         return functools.reduce(lambda left, right: jax.tree.map(jnp.add, left, right),

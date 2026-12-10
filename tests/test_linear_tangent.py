@@ -192,5 +192,10 @@ def test_a_linear_maps_tangent_in_its_residuals_and_operand_keeps_an_output_its_
 
     crossed = jax.jvp(lambda r, x: jax.jvp(product, (r, x), (dr, dx))[1], (r, x), (dr, dx))[1]
     np.testing.assert_array_equal(np.asarray(crossed), np.asarray(2.0 * dr * dx))
+    # An operand whose optional leaf is absent (a bias's None) keeps it absent through the tangent in both.
+    _, both = jax.jvp(lambda r, x: generation.bilinear_map(
+        lambda r, pair: held(r, pair[0]), lambda pair, cotangent: held(pair[0], cotangent),
+        lambda r, cotangent: (held(r, cotangent), None), r, (x, None)), (r, x), (dr, dx))
+    np.testing.assert_array_equal(np.asarray(both), np.asarray(dr * x + r * dx))
     curved = jax.grad(lambda x: jnp.sum(jax.grad(lambda r: jnp.sum(product(r, x)))(r)))(x)
     np.testing.assert_array_equal(np.asarray(curved), np.ones_like(x))
