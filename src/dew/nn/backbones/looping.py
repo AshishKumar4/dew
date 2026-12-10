@@ -700,6 +700,7 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, stop: RowStop 
     # and a block's last pass leaves the store every part after it reads (`_passed`): a provider's lifetime
     # its part's and every part after it.
     left, end = {} if model.provides else None, 0
+    exited, stopped = [], None
     for index, (first, following) in enumerate(loop.schedule(layers)):
         if end < first:
             x = model.stack(x, span=(end, first), train=train, decode=decode, kv_store=left, **inputs)
