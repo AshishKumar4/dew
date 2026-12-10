@@ -503,18 +503,26 @@ def test_the_gradient_of_each_tensor_is_the_references(name, loops, backprop_ste
 def test_a_step_computes_in_the_widest_of_its_operands():
     """nGPT's residual step runs in at least fp32 of its residual, its branch and its rate: a float32
     residual stepped toward a float64 branch by a float64 rate, or by a float64 rate alone, takes its
-    rate and its difference in float64, inside its two-pass reverse's rule as well, and rounds once to the
-    residual's float32."""
+    rate and its difference in float64 and rounds once to the residual's float32; each end's own unit norm
+    (`l2_normed`, in the end's dtype) aside."""
+    from collections import Counter
+
+    from dew.nn.precision import l2_normed
+
+    def signed(function, *operands):
+        found = equations(jax.make_jaxpr(function)(*operands))
+        return Counter((each.primitive.name, each.outvars[0].aval.dtype) for each in found
+                       if each.primitive.name in ("abs", "sub"))
+
     with jax.enable_x64(new_val=True):
         residual = jnp.ones((2, 4), jnp.float32)
         for branch, alpha in ((jnp.ones((2, 4), jnp.float64), jnp.ones(4, jnp.float64)),
                               (jnp.ones((2, 4), jnp.float32), jnp.ones(4, jnp.float64))):
-            traced = jax.make_jaxpr(lambda residual, branch, alpha: stepped(residual, branch, alpha, 0.5))(
-                residual, branch, alpha)
-            stepping = {equation.outvars[0].aval.dtype for equation in equations(traced)
-                        if equation.primitive.name in ("abs", "sub")}
-            assert stepping == {np.dtype(np.float64)}
-            assert traced.out_avals[0].dtype == np.float32
+            step = signed(lambda *operands: stepped(*operands, 0.5), residual, branch, alpha)
+            for end in (residual, branch):
+                step -= signed(lambda x: l2_normed(x, x.dtype), end)
+            assert {dtype for _, dtype in step} == {np.dtype(np.float64)}, step
+            assert stepped(residual, branch, alpha, 0.5).dtype == np.float32
 
 
 @attending("xla")
