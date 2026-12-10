@@ -1010,9 +1010,16 @@ class TritonBackward(AttentionLaunch, Template[BackwardTiles]):
         shared["blocks"] = block_map(KeySpans(start, end, query_ids, key_ids, key.shape[1]), config.block_q,
                                      config.block_k)
         sums = (others, own, others_total, forward_total) if self.split else None
-        dq_out = _dq_launch(query, key, value, dout, peak, total, initial_term, maximum, key_index,
+        # The accurate form's dQ launch at its cotangents' unit scale (`gradient.unit_exponents`, row 6639),
+        # its dO-linear outputs taken back; the dK/dV launch the call's own dO's.
+        unit = gradient.unit_exponents(dout, value, self.scale * self.prescale, accurate=self.accurate,
+                                       keys=key.dtype, per_head=Kind.HEAD in self.score_kinds)
+        queried = dout if unit is None else gradient.unit_scaled(dout, unit)
+        dq_out = _dq_launch(query, key, value, queried, peak, total, initial_term, maximum, key_index,
                             anchor_value, shift, sums, *spans, warps=config.dq_warps,
                             stages=config.dq_stages, **shared)
+        if unit is not None:
+            dq_out = _unit_restored(dq_out, unit, self.score_kinds)
         delta, anchor, peak, total = dq_out[1:5]
         # Each query's anchor key as the dQ launch chose it, -1 where it took D about 0.
         dkv_out = _dkv_launch(query, key, value, dout, peak, total, anchor, delta, dq_out[7], *spans,
@@ -1142,6 +1149,19 @@ def _geometry(query, key, value):
     batch, queries, heads, width = query.shape
     keys, kv_heads, value_width = key.shape[1], key.shape[2], value.shape[-1]
     return batch, queries, heads, width, keys, value_width, heads // kv_heads
+
+
+def _unit_restored(dq_out: tuple, unit: jax.Array, score_kinds: tuple[Kind, ...]) -> tuple:
+    """A dQ launch's outputs (`_dq_launch`) at its call's dO from its unit scale (`gradient.unit_exponents`'s
+    `unit`, `[B, Qp, H]`): dQ, `D - c`, `c`, what the refinement's rounding lost and the hooks' gradients a
+    query's power each, a head's partials its head's (`per_head`); the softmax's rows and anchors as they
+    are."""
+    rows = jnp.swapaxes(unit, 1, 2)
+    dq, refined, anchor, peak, total, mass, lost, chosen, *grads = dq_out
+    back = functools.partial(gradient.unit_scaled, sign=1)
+    grads = gradient.unit_restored_grads(grads, [kind for kind in score_kinds if kind in DQ_GRADS], rows)
+    return (back(dq, unit), back(refined, rows), back(anchor, rows), peak, total, mass, back(lost, rows),
+            chosen, *grads)
 
 
 def _dq_launch(query, key, value, dout, peak, total, initial_term, maximum, key_index, anchor_value, shift,

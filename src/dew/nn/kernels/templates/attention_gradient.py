@@ -484,6 +484,44 @@ def dq_denominator(prior: jax.Array, state_total: jax.Array, key_mass: jax.Array
     return total, jnp.where(total > 0, prior / jnp.where(total > 0, total, 1.0), 0.0)
 
 
+def unit_exponents(dout: jax.Array, value: jax.Array, scale: float, *, accurate: bool, keys: jnp.dtype,
+                   reach: float = 1.0, per_head: bool = False) -> jax.Array | None:
+    """Each query's power of two `e`, `[B, Q, H]` (`dout`'s rows), that its score cotangents lie within: a
+    cotangent `P (dP - D) scale` is at most `2 max|dO| max_k sum|V_k| |scale| reach` (`P <= 1`, `|D|` at
+    most `|dP|`'s largest), whose exponent rounded up `e` is. The accurate form takes a query's dO by `2^-e`
+    before its dQ (`unit_scaled`), so the cotangents' three bf16 parts hold every bit fp32's do where they
+    lie far below 1, their least above bf16's least subnormal (row 6639: dQ 0 where float32 gives 2^-105),
+    and takes the dQ program's dO-linear outputs back by `2^e`. 0 where a query's bound is 1 or more (dO
+    lowered would carry its small entries under fp32's normals), 0 or no finite power. With `per_head`, a
+    head's largest for each of its queries, so a score hook's head parameter's gradient, summed over its
+    queries in the launch, takes one power back. None where the call forms no cotangent in bf16 parts: the
+    fast form, and `keys` other than bf16 (fp32's held whole, fp16's parts at each row's own scale)."""
+    if not accurate or jnp.dtype(keys) != jnp.bfloat16:
+        return None
+    largest = jnp.max(jnp.sum(jnp.abs(value.astype(jnp.float32)), axis=-1))
+    bound = jnp.max(jnp.abs(dout.astype(jnp.float32)), axis=-1) * (2.0 * abs(scale) * reach) * largest
+    if per_head:
+        bound = jnp.broadcast_to(jnp.max(bound, axis=1, keepdims=True), bound.shape)
+    raised = jnp.minimum(jnp.ceil(jnp.log2(jnp.where(bound > 0, bound, 1.0))), 0.0)
+    return jnp.where(finite(raised), raised, 0.0)
+
+
+def unit_scaled(x: jax.Array, exponent: jax.Array, sign: int = -1) -> jax.Array:
+    """`x` by `2^(sign e)` of its rows' exponents `e` (`unit_exponents`'s, broadcast over `x`'s trailing
+    axes), exactly, in `x`'s dtype: a query's dO taken to its cotangents' unit scale (`sign` -1), or a dQ
+    program's dO-linear output back from it (1)."""
+    raised = jax.lax.broadcast_in_dim(sign * exponent, x.shape, tuple(range(exponent.ndim)))
+    return power2(x.astype(jnp.float32), raised).astype(x.dtype)
+
+
+def unit_restored_grads(grads, kinds, rows: jax.Array) -> list[jax.Array]:
+    """A unit-scaled dQ launch's hook gradients (`unit_exponents`) at its call's dO: a query parameter's
+    (`[B, H, Qp]`) by its query's power (`rows`, `[B, H, Qp]`), a head's partials (`[nQb, B, H, 1]`) by their
+    head's (`per_head`)."""
+    return [unit_scaled(grad, jnp.broadcast_to(rows[None, :, :, 0], grad.shape[:3]), 1) if kind == Kind.HEAD
+            else unit_scaled(grad, rows, 1) for grad, kind in zip(grads, kinds, strict=True)]
+
+
 def dq_finish(sums: DqSums, prior: jax.Array, state_total: jax.Array, peak0: jax.Array,
               shares: tuple[jax.Array, jax.Array], peak: jax.Array, anchor: jax.Array, delta: jax.Array, *,
               accurate: bool):
