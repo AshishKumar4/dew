@@ -35,7 +35,7 @@ from arm_store import ShapedAlike
 from fla_sites import FAINT_CROSS, FLOOR_GATES, LEAVES, the_template_is_as_exact_as_fla
 from generation_support import COMPILES_ON_CPU
 from reference_error import FEWEST_SEEDS, assert_as_exact, widened, with_gradients
-from test_recurrence_chunk import against_the_portable_math, chunk_on, draw, oracle, token_by_token
+from test_recurrence_chunk import against_the_portable_math, chunk_on, oracle, token_by_token
 from test_recurrence_mosaic import REFUSED, refuses_its_gradient, taken, template_call
 from test_recurrence_stability import (
     GRADIENT_SEEDS,
@@ -49,7 +49,7 @@ from test_recurrence_stability import (
     stressed,
 )
 
-from dew.nn.kernels import generation, recurrence
+from dew.nn.kernels import generation
 from dew.nn.kernels.recurrence_chunk import Chunk
 from dew.nn.kernels.templates.recurrence import template
 

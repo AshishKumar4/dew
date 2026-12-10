@@ -32,12 +32,7 @@ from reference_error import (
     run_to_run,
     with_gradients,
 )
-from selective_support import (
-    mamba_selective_side,
-    selective_draw,
-    selective_xla,
-    stepwise,
-)
+from selective_support import mamba_selective_side, selective_draw, selective_xla, stepwise
 from test_recurrence_chunk import ROUTES, against_the_portable_math, on_route
 from upstream_support import upstream_arm
 
