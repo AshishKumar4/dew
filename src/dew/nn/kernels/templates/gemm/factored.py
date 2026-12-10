@@ -18,14 +18,7 @@ from dew.nn.derivative_kinds import Protected
 from dew.nn.derivatives import contracted, declared_tangent
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import axes as side_axes
-from dew.nn.sharding import (
-    concrete_mesh,
-    explicit_spec,
-    placed_zeros,
-    summed_to,
-    unbroadcast,
-    varying_like,
-)
+from dew.nn.sharding import concrete_mesh, explicit_spec, placed_zeros, summed_to, unbroadcast, varying_like
 
 
 def factored(run: Callable, operands: tuple, factor: jax.Array, rows: jax.Array, *,
