@@ -744,7 +744,7 @@ def test_ngpts_join_and_normed_hidden_hold_every_order(edge):
         # stands between them, as the join's difference may).
         plain_value = np.asarray(plain(*primals))
         zeroed = (np.asarray(fn(*primals)) == 0) & np.isfinite(plain_value) & (plain_value != 0)
-        assert not zeroed.any(), f"{name} {edge}: zeros where the plain formula gives {plain_value[zeroed][:4]}"
+        assert not zeroed.any(), f"{name} {edge}: zeros where the plain formula's {plain_value[zeroed][:4]}"
 
 
 @pytest.mark.parametrize("edge", EDGES)
