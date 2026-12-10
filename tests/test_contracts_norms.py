@@ -714,12 +714,13 @@ STEP, HIDDEN = 0.05, 4.0
 """A join's step scale and the hidden gains' factor, at a model's magnitudes."""
 
 
-@pytest.mark.parametrize("edge", EDGES)
+@pytest.mark.parametrize("edge", SCALES)
 def test_ngpts_join_and_normed_hidden_hold_every_order(edge):
     """nGPT's join (`ngpt.stepped`), normed hidden (`ngpt.normed_hidden`) and unit norm (`precision.l2norm`,
     its queries', keys', stream's and cross-attention join's, row 12771), each JAX's derivatives of its
-    formula but for the unit norm's own (row 11940): every order finite wherever float64 is a normal float32
-    and the plain formula, the norms, the step, the gains and the product as written, is."""
+    formula: every order finite wherever float64 is a normal float32 and the plain formula, the norms, the
+    step, the gains and the product as written, is; at every scale (`SCALES`), the unit norm's witness of
+    the default finite at adversarial row lengths."""
     residual, branch, gate, up = normal_draw(2671, (3, 16), (3, 16), (3, 16), (3, 16), scale=SCALES[edge])
     alpha, gate_gain, up_gain = normal_draw(2672, (16,), (16,), (16,))
     directions = normal_draw(2673, (3, 16), (3, 16), (16,), (3, 16), (3, 16), (16,), (16,),
