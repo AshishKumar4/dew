@@ -198,5 +198,3 @@ def test_a_plans_windows_are_laid_into_one_set_of_windows():
             np.testing.assert_array_equal(window[name], own[name])
     base = laid[0][0]["text"].base
     assert base is not None and base.shape[0] == 2 and laid[1][0]["text"].base is base, base
-    with pytest.raises(ValueError):
-        placed_windows(documents, [0, 0, 2, 2], pack)

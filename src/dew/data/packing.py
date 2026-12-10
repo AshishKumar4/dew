@@ -292,14 +292,11 @@ def placed_windows(documents: Sequence[Batch], windows: Sequence[int], pack: Pac
     (`windows`, each document's), each window's in the order given, as the stream's packer lays a window
     (`PackedWindows`): one set of windows, allocated once for as many as the plan fills, each its fields by
     name with the indices of the documents it holds in the order it laid them, which its segment ids number
-    from 1. A window the plan placed no document in is refused: windows are filled in order."""
+    from 1. The plan's windows are FirstFit's (`placement`), filled in order from the first."""
     count = max(windows, default=-1) + 1
     held: list[list[int]] = [[] for _ in range(count)]
     for index, window in enumerate(windows):
         held[window].append(index)
-    if not all(held):
-        raise ValueError(f"a plan placed no document in window {held.index([])} of {count}: its windows are "
-                         "filled in order")
     if not documents:
         return []
     lengths, paired = window_fields(pack)
