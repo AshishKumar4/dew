@@ -95,9 +95,9 @@ def _keys_gated_write(call: Call, slots, keys: Operand, values: Operand, loaded,
     assert loaded is not None, "a decay a head's walk prefetches its prefix"
     (ending, ending_low), rows, betas, memory = loaded
     pair = call.pair
-    gates = [algebra.range_decay((ending, ending_low), halves) * beta for halves, beta in zip(rows, betas,
-                                                                                              strict=True)]
-    decays = algebra.raised(*memory)[:, None]
+    decay = algebra.plain_decay if call.plain_decays else algebra.range_decay
+    gates = [decay((ending, ending_low), halves) * beta for halves, beta in zip(rows, betas, strict=True)]
+    decays = algebra.raised_decay(memory, plain=call.plain_decays)[:, None]
     if load_scale is not None:
         decays = decays * load_scale
     return algebra.keys_gated_carried(
@@ -117,11 +117,11 @@ def _gated_write(call: Call, corrected, loaded, *, load_scale=None) -> tuple:
     slices = call.width // call.block
     assert loaded is not None, "a states walk prefetches its prefix"
     if call.per_key:
-        decays = [algebra.raised(*limbs)[:, None] for limbs in loaded]
+        decays = [algebra.raised_decay(limbs, plain=call.plain_decays)[:, None] for limbs in loaded]
         return corrected, decays if load_scale is None else [d * load_scale for d in decays]
     # One block of rows: a call whose chunk is its pairs' (`Call.pair`), its values gated.
     (ending, ending_low), ((gate, low),), _, memory = loaded
-    decays = (algebra.plain_decay(memory) if call.plain_decays else algebra.raised(*memory))[:, None]
+    decays = algebra.raised_decay(memory, plain=call.plain_decays)[:, None]
     if load_scale is not None:
         decays = decays * load_scale
     return (algebra.scalar_write(corrected, ending, gate, ending_low, low, plain=call.plain_decays),

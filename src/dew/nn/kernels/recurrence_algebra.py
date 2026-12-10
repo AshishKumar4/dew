@@ -18,6 +18,7 @@ own dot."""
 
 import functools
 import inspect
+import itertools
 import math
 import operator
 from collections.abc import Callable, Sequence
@@ -27,7 +28,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from dew.nn import derivative_kinds, derivatives
+from dew.nn import derivatives
 from dew.nn.float_bits import TWO_FACTOR_REACH, exact_power2
 from dew.nn.kernels.generation import linear_map
 from dew.nn.kernels.options import program
@@ -306,14 +307,24 @@ def first_decays(dg, entered, d_entered, first, memory, takes, live, passed=None
     return dg.at[index].set(value.astype(dg.dtype), mode="drop")
 
 
-def _remembered(decayed, entered, issue: Issue = portable, name: str = "memory"):
+@derivatives.contracted("test_the_chunked_delta_rule_holds_every_order")
+def remembered(decayed, entered, issue: Issue = portable, name: str = "memory"):
     """A chunk's tokens reading through their decays, `decayed @ entered` (the product `name`): the memory the
     chunk entered read through its decayed queries ('memory'), or its corrected values through its scores
-    ('local'). The gradient in `entered` sums the chunk's tokens from its last (`_remembered_transpose`):
-    `decayed` falls along the chunk with its decay, so the smallest terms add first, as the recurrence a token
-    at a time adds them; summed from the first, the memory's and the values' gradients lose the token
-    recurrence's precision (tests/test_recurrence_stability.py)."""
-    return issue(name, decayed, entered)
+    ('local'). Bilinear: a linear map of `entered` (its transpose `_remembered_transpose`) inside a linear map
+    of `decayed` (its transpose `_remembered_left`), so its tangent is the two maps of their tangents and
+    each operand's cotangent its own transpose's, at every order. The gradient in `entered` sums the chunk's
+    tokens from its last: `decayed` falls along the chunk with its decay, so the smallest terms add first, as
+    the recurrence a token at a time adds them; summed from the first, the memory's and the values'
+    gradients lose the token recurrence's precision (tests/test_recurrence_stability.py)."""
+    def read(decayed, entered):
+        return linear_map(lambda decayed, entered: issue(name, decayed, entered),
+                          functools.partial(_remembered_transpose, issue=issue, name=name), decayed, entered)
+
+    return linear_map(lambda entered, decayed: read(decayed, entered),
+                      functools.partial(_remembered_left, issue=issue, name=name, shape=decayed.shape),
+                      entered, decayed)
+
 
 def _remembered_transpose(decayed, cotangent, issue: Issue, name: str):
     """`decayed^T @ cotangent`, the chunk's tokens summed from its last."""
@@ -336,24 +347,6 @@ def _remembered_left(entered, cotangent, issue: Issue, name: str, shape: tuple[i
               for start in range(0, width, LEFT_CHUNK)]
     left = pieces[0] if len(pieces) == 1 else compensated_sum(jnp.stack(pieces), (0,))
     return left if left.shape == shape else unbroadcast(left, shape)
-
-
-def _remembered_tangent(issue, name, primals, tangents):
-    """The product's tangent, linear in each side: its `entered` side with the transpose
-    `_remembered_transpose`, its decayed side with `_remembered_left`, in forward and reverse mode alike."""
-    decayed, entered = primals
-    d_decayed, d_entered = tangents
-    read = linear_map(lambda decayed, entered: issue(name, decayed, entered),
-                      functools.partial(_remembered_transpose, issue=issue, name=name), decayed, d_entered)
-    moved = linear_map(lambda entered, decayed: issue(name, decayed, entered),
-                       functools.partial(_remembered_left, issue=issue, name=name, shape=d_decayed.shape),
-                       entered, d_decayed)
-    return remembered(decayed, entered, issue, name), moved + read
-
-
-remembered = derivatives.contracted("test_the_chunked_delta_rule_holds_every_order")(
-    derivatives.declared_tangent(derivative_kinds.Protected(), _remembered, _remembered_tangent,
-                                 nondiff_argnums=(2, 3)))
 
 
 class Span(NamedTuple):
@@ -727,12 +720,21 @@ def keys_gated_carried(state, keys: Callable[[int, int], Tile], values: Callable
     return [part * decay[i] + written(i, part) for i, part in enumerate(state)]
 
 
-def plain_decay(later: tuple, earlier: tuple = (0.0, 0.0)):
-    """`exp2(later - earlier)` of a decay's compensated prefix at two positions (broadcasting), its halves'
-    differences summed into one fp32 exponent: a decay no gradient reaches, a head's constant slope's
-    (`mainloop.Call.plain_decays`, fla's `g_gamma`), to fp32's resolution at a chunk's span of it, where
-    `range_decay`'s and `between`'s exact exponents serve a decay gradient near zero alone."""
-    return jnp.exp2((later[0] - earlier[0]) + (later[1] - earlier[1]))
+def plain_decay(later: tuple, earlier: tuple = ()):
+    """`exp2(later - earlier)` of a decay's prefix at two positions (broadcasting), each its limbs (an
+    absent one zero), their differences summed into one fp32 exponent: a decay no gradient reaches
+    (`mainloop.Call.plain_decays`, fla's `g_gamma` and chunk_kda's forward), to fp32's resolution at a
+    chunk's span of it, where `range_decay`'s and `raised`'s exact exponents serve a decay gradient near
+    zero alone. Its range is theirs: every caller's exponent is a decay's, at most zero, so it flushes where
+    they flush and never overflows; a factor past one (a pair split at an anchor, `own_anchored`) keeps its
+    guarded form."""
+    differences = [high - low for high, low in itertools.zip_longest(later, earlier, fillvalue=0.0)]
+    return jnp.exp2(functools.reduce(operator.add, differences))
+
+
+def raised_decay(limbs: tuple, *, plain: bool):
+    """`exp2` of a decay's prefix `limbs` (at most zero): `plain_decay`'s where `plain`, else `raised`'s."""
+    return plain_decay(limbs) if plain else raised(*limbs)
 
 
 def scalar_write(corrected_values, last, gate, last_lo, gate_lo, *, plain: bool = False):
@@ -787,7 +789,7 @@ def chunk_output(queries: Load, entered: Load, columns: int, gate, low, local: S
     out = jnp.zeros((gate.shape[0], value.shape[-1]), jnp.float32)
     for c in range(columns):
         out += issue("memory", queries(c), entered(c))
-    decays = plain_decay((gate, low)) if plain else raised(gate, low)
+    decays = raised_decay((gate, low), plain=plain)
     decays = decays if memory_scale is None else decays * memory_scale
     out = out * decays[:, None]
     pairs = (issue("local", *local[0]) if len(local) == 1
@@ -1048,18 +1050,20 @@ def block_masked(block: jax.Array, *, strict: bool, scale: float) -> jax.Array:
     return jnp.where(lane < token % SUB, block, 0.0) if strict else block * scale
 
 
-def key_decayed_write(key, gates: tuple, last: tuple):
+def key_decayed_write(key, gates: tuple, last: tuple, *, plain: bool = False):
     """A chunk's keys gated to its end under a decay a key dimension, `k exp2(g_last - g)` of its prefix
-    `gates` and the chunk's last token's `last` (each its limbs), their difference exact (`range_decay`), in
-    the keys' arithmetic: the write the memory takes (`carried`)."""
-    return key * range_decay(last, gates)
+    `gates` and the chunk's last token's `last` (each its limbs), their difference exact (`range_decay`;
+    `plain_decay`'s where `plain`), in the keys' arithmetic: the write the memory takes (`carried`)."""
+    return key * (plain_decay(last, gates) if plain else range_decay(last, gates))
 
 
-def key_gated(query, gates: tuple, scale: float, *, memory_scale=None):
+def key_gated(query, gates: tuple, scale: float, *, memory_scale=None, plain: bool = False):
     """A key block's queries gated by their decays to the chunk's start and scaled, `scale q exp2(g)`
-    (`gates` the prefix's limbs, `raised`; `Call.prefix_limbs`), rounded to the queries'
-    dtype: `key_decayed_output`'s left operand, as fla's chunk_gla output kernel scales its gated queries."""
-    decays = raised(*gates) if memory_scale is None else raised(*gates) * memory_scale
+    (`gates` the prefix's limbs, `raised`, `plain_decay`'s where `plain`; `Call.prefix_limbs`), rounded to
+    the queries' dtype: `key_decayed_output`'s left operand, as fla's chunk_gla output kernel scales its
+    gated queries."""
+    decays = raised_decay(gates, plain=plain)
+    decays = decays if memory_scale is None else decays * memory_scale
     return (query * decays * scale).astype(query.dtype)
 
 def key_decayed_output(gated: Load, entered: Load, columns: int, scores, value,
@@ -1460,8 +1464,7 @@ def scores_gradient(queries: TileLoad, keys: TileLoad, columns: int, values: Til
     # Where `value_issue` is given (a call's operands in fp32's bf16 parts), the value blocks' products as it
     # sums them, compensated across the blocks: in one accumulator, a later block's products accumulated onto
     # the earlier ones' sum lose their bits to a tensor core's truncation (row 15301), and a residual of the
-    # blocks' cancelling products stays where float64 has none (row 15314). Where its gradients are not
-    # finite, the backward is taken again with the one accumulator's (`mainloop_backward.gradients`).
+    # blocks' cancelling products stays where float64 has none (row 15314).
     ds = (summed([Blocks("values_ds", out_grads, lambda j: values(j).T, blocks)]) if value_issue is None
           else value_issue("values_ds", [(out_grads(j), values(j).T) for j in range(blocks)]))
     if column_scale is not None:

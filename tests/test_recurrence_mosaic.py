@@ -1260,6 +1260,12 @@ TWO_ROLES = 'two roles'
 from its derived tiles."""
 
 
+PACKED_GATED = ('qwen3.5-27b-gdn', jnp.bfloat16, True, True, None)
+"""The packed group every family's resource gate compiles: a scalar decay's packed training call takes its
+quiet chunks' resets (`chunk_forward.resets`, `Call.runs`), a predicate in its state and reverse kernels'
+stores that an unpacked call's launches hold none of."""
+
+
 GATE_GROUPS = [(name, dtype, training, packed, variant) for name in RESOURCE_SHAPES
                for dtype in (jnp.bfloat16, jnp.float32) for packed in (False, True)
                for training in (False, True) for variant in (None, TWO_ROLES, *range(NEIGHBOURS))
@@ -1535,10 +1541,11 @@ def _gated(target: str, group: tuple):
     return pytest.param(target, group, id=f"{target}-{group_name(group)}")
 
 
-@pytest.mark.shared_setup("sm100_kda_packed", by=r"^sm100-kimi-linear-kda-bfloat16-training-packed$")
 @pytest.mark.parametrize('target, group', [_gated(target, group) for target in gate_generations(scoped=True)
                                            for group in GATE_GROUPS
-                                           if (group[4] is None or target == 'sm90')
+                                           if (target == 'sm90' or group == PACKED_GATED
+                                               or (group[4] is None and not group[3]
+                                                   and group[1] == jnp.bfloat16))
                                            and not (group[3] and group[1] == jnp.float32)])
 def test_the_mosaic_mainloop_compiles_within_each_gpus_resources_as_its_model_decides(target, group):
     """The mainloop's launches (`compiled_cases`), compiled by Mosaic for a compile-only A100, A10, H100 and
@@ -1552,7 +1559,8 @@ def test_the_mosaic_mainloop_compiles_within_each_gpus_resources_as_its_model_de
     holding wherever no open row declares it refused (`production_refusals`: a blanket pass on its refusal
     left a GPU's training cell compiling nothing). A GPU host's ptxas builds for its own GPU and those
     before it, not a newer one's (an A100's refuses sm_90a), so there the newer targets are the CPU suite's
-    alone. A test a group of cases (`GATE_GROUPS`)."""
+    alone. A test a group of cases (`GATE_GROUPS`): every group on an H100, the production 16-bit unpacked
+    ones and a packed scalar decay's training (`PACKED_GATED`) on every other family."""
     if jax.default_backend() == 'gpu':
         local = targets.capability(generation.device_generation())
         if local is not None and local < targets.capability(target):
@@ -1612,9 +1620,6 @@ def test_a_persistent_launch_walking_many_tiles_holds_within_its_model_on_a_blac
         assert not mosaic_failures([record]), (build, mosaic_failures([record]))
 
 
-_PACKED_KDA_SM100_GROUP = ('kimi-linear-kda', jnp.bfloat16, True, True, None)
-
-
 def stepped_down(target: str, group: tuple, plans: dict, refused: list, apart: dict, build: str) -> tuple:
     """The gate's cases of `group` on `target` (`compiled_cases`), their records and the kernels refused for
     spilling, compiled under the CUDA `build` alone (its ladder's, `kernel_compile.each_build`), then, for as
@@ -1628,11 +1633,8 @@ def stepped_down(target: str, group: tuple, plans: dict, refused: list, apart: d
     retry's; the plans and launches held apart are the cases'."""
 
     launched, stepped, spilled = {}, set(), set()
-    share_rungs = target == 'sm100' and group == _PACKED_KDA_SM100_GROUP
 
     def compile_full(current_cases: list) -> list[dict]:
-        if share_rungs and len(current_cases) == 1 and current_cases[0].name in launched:
-            return compile_packed_kda_rung(current_cases[0], launched[current_cases[0].name][1], build)
         return compile_mosaic_kernels(current_cases, target, builds=(build,))
 
     cases = compiled_cases(target, plans, refused, apart, only=group, launched=launched)
@@ -1676,16 +1678,6 @@ def stepped_down(target: str, group: tuple, plans: dict, refused: list, apart: d
                  if prev_owners and len(cases) == 1 and cases[0].name in launched
                  and template._base(launched[cases[0].name][1]) == prev_base
                  else None)
-        if (share_rungs and len(cases) == 1 and cases[0].name in launched
-                and has_packed_kda_rung(build, launched[cases[0].name][1])):
-            probed = False
-            ignored = apart.get(cases[0].name, set())
-            spilled_probe = (
-                None if probe is None or not prev_owners
-                else probe_spilled(prev_owners, functools.partial(refused_kernels, launches=ignored)))
-            found = compile_packed_kda_rung(cases[0], launched[cases[0].name][1], build,
-                                            spilled_probe=spilled_probe)
-            continue
         probed = probe is not None
         found = compile_mosaic_kernels([probe], target, builds=(build,)) if probed else compile_full(cases)
     return cases, found, spilled
