@@ -173,7 +173,7 @@ SEEDS = {"ties at scale 1/4": 64, "ties at scale 1/4, cotangents near 2**125": 6
          "values at fp32's largest across a split decode's slices": 8,
          "a resumed state beside an overflowing column": 32,
          "fp16 values near their largest beside a state near fp32's largest": 32,
-         "keys an ulp apart, float32": 32,
+         "keys an ulp apart, float32": 32, "keys an ulp apart, bfloat16": 32,
          "keys near fp32's largest at equal logits": 32, "a far maximum in a later key tile": 8,
          "a decode step's sink and one key": 32,
          "a product past fp32's largest before a small scale, float32": 8,
@@ -664,8 +664,10 @@ def _families() -> dict[str, Family]:
         # divergence, `algebra.Forward.base2`): the accurate form alone holds check 1.
         "a product past fp32's largest before a small scale, float32": Family(
             _product_past_largest, _kept(1, 2), folded=False, query_first=True),
-        # A query's gradient that cancels across its keys (`algebra.cotangent_product`).
+        # A query's gradient that cancels across its keys, in either dtype: fp32's held whole, bf16's through
+        # the fast backward's narrowed score cotangents (`algebra.cotangent_product`).
         "keys an ulp apart, float32": Family(_near_keys("float32"), _kept(1, 2)),
+        "keys an ulp apart, bfloat16": Family(_near_keys("bfloat16"), _kept(1, 2), dtype="bfloat16"),
         # A share in bf16's subnormal band on a value near its largest, its denominator past 1 in a later key
         # tile (the running denominator then smaller than the final one).
         "a share in bf16's subnormal band, the denominator's rest in a later tile": Family(
