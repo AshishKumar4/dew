@@ -205,6 +205,28 @@ def test_the_chunked_delta_rule_holds_every_order(packed, edge, taken):
     assert_chunked_delta_contract(packed, edge, taken, _chunked_delta_seeds(packed, taken))
 
 
+def test_the_chunked_delta_rule_reads_its_memory_through_its_stated_decay():
+    """The chunked rule (`recurrence_chunk.xla_mainloop`, 16 tokens a chunk) over 64 tokens that write nothing
+    (zero write gates), reading a seeded memory through a decay a head whose sum reaches `-100 log 2` at the
+    last token, the recurrence's stated range: every read finite, nonzero and on par with the token
+    recurrence's (`recurrent_delta_rule`), its last at the memory decayed by 2^-100."""
+    rows, length, heads, width = 1, 64, 2, 8
+    rng = np.random.default_rng(1861)
+    query, key, value = (rng.standard_normal((rows, length, heads, width)).astype(np.float32)
+                         for _ in range(3))
+    g = np.full((rows, length, heads, 1), -100 * np.log(2) / length, np.float32)
+    beta = np.zeros((rows, length, heads), np.float32)
+    memory = rng.standard_normal((rows, heads, width, width)).astype(np.float32)
+    read = np.asarray(recurrence_chunk.xla_mainloop(
+        recurrence_chunk.Tiles(16), query, key, value, g[..., 0], beta, memory, scale=width ** -0.5,
+        delta=True, dtype=jnp.float32)[0], np.float64)
+    tokens = np.asarray(recurrence_chunk.recurrent_delta_rule(query, key, value, g, beta, memory)[0],
+                        np.float64)
+    assert np.isfinite(read).all() and (read != 0).all(), read
+    relative = np.max(np.abs(read - tokens) / np.abs(tokens))
+    assert relative < 1e-4, relative
+
+
 CHUNKED_NORMAL_UNITS = tuple((packed, taken) for packed in (False, True) for taken in ORDER_SETS)
 """The chunked delta rule's normal-domain cells, one sequence's or packed documents' and an order set each:
 the units of `test_the_chunked_delta_rule_holds_every_order_over_normal_draws`."""
