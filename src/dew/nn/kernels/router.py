@@ -12,7 +12,7 @@ not a whole number of warpgroups' padded with -inf logits, which score zero afte
 logit and each choice are the warpgroup's reductions, and a compensated sum's pairs are added a block of the
 warpgroup's lanes at a time, then halved down its lanes through shared memory (`_total`), rounded once as
 `precision.compensated_sum`'s is; interpreted, it is that sum. Differentiated as XLA's router is, at the
-kernel's own outputs: the scores' softmax tangent and the chosen weights' (`recentered`),
+kernel's own choices: the scores' and the chosen weights' a softmax's (`categorical.probabilities`),
 whatever order asks.
 """
 
@@ -27,6 +27,7 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
+from dew.nn import categorical
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.precision import compensated_sum, divided, renormalized_sum
@@ -114,7 +115,7 @@ def routed(logits: jax.Array, *, top_k: int, normalized: bool,
 def _differentiated(top_k: int, normalized: bool, counted: bool = False):
     """`_launch` over `[T, E]` logits, its outputs cut to `top_k` and the experts, with the tangent XLA's
     router takes, read from the kernel's own outputs, so a step's forward runs the kernel alone: the scores'
-    softmax tangent and the chosen weights' (`recentered`), of the chosen logits'
+    softmax tangent and the chosen weights' (`categorical.probabilities`), of the chosen logits'
     directions where they renormalize, else the chosen scores' tangents; the experts' integers none, and
     with `counted` their counts' none. The rule reads its outputs through itself, so a second order meets it
     again."""
@@ -124,28 +125,17 @@ def _differentiated(top_k: int, normalized: bool, counted: bool = False):
                 *(held[:logits.shape[1]] for held in counts))
 
     def meaning(logits, *, value):
-        # The kernel's own probabilities read again (`recentered`): the scores' a softmax's at the logits, the
-        # chosen weights' the softmax's of their own logits where they renormalize, else the chosen scores'.
-        weights, indices, scores, *counts = value
-        scored = recentered(logits, scores)
-        chosen = (recentered(jnp.take_along_axis(logits, indices, axis=-1), weights) if normalized
+        # The kernel's own choices read again: the scores a softmax's at the logits (`categorical`'s, its
+        # derivative every softmax's of Dew's), the chosen weights the softmax's of their own logits where
+        # they renormalize, else the chosen scores.
+        _, indices, _, *counts = value
+        scored = categorical.probabilities(logits)
+        chosen = (categorical.probabilities(jnp.take_along_axis(logits, indices, axis=-1)) if normalized
                   else jnp.take_along_axis(scored, indices, axis=-1))
         return (chosen, indices, scored, *counts)
 
     return bind(Statement("test_the_fused_router_holds_every_order", meaning=meaning, reads_value=True),
                 Realization(value, kind=KernelGlue()))
-
-
-def recentered(logits: jax.Array, probability: jax.Array) -> jax.Array:
-    """A softmax at `logits` whose probabilities are `probability`, read again: `probability`'s own
-    renormalization, differentiated in the logits as a softmax is (`p (t - sum p t)`, its higher orders the
-    softmax's) from these probabilities rather than recomputed; an entry of no probability, whatever its
-    logit (a masked expert's infinite one), none of the derivative's. Each probability multiplies its own
-    term before any sum (`p * (e / sum p e)`), so reverse mode forms `p t - p (sum p t)`, each term finite
-    where the cotangent is, never `t - sum p t` first (two cotangents near fp32's largest of either sign)."""
-    held = probability > 0
-    moved = jnp.exp(jnp.where(held, logits - jax.lax.stop_gradient(logits), 0))
-    return probability * (moved / jnp.sum(probability * moved, axis=-1, keepdims=True))
 
 
 def _launch(logits: jax.Array, top_k: int, normalized: bool, counted: bool = False):
