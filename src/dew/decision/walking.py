@@ -2,42 +2,99 @@
 before the block and its first pass, each later pass, the head's read, three programs a pass shape whatever
 the reading (one pass, every pass, a confidence exit stopping rows between passes), so a cold start compiles
 those and no switch over the batch's buckets holds a copy of the block (`dew.nn.backbones.looping.LoopPiece`).
+A confidence exit's rows not yet sure run on moved whole into the fewest windows of their device's (`Laid`).
 """
 
 from __future__ import annotations
 
+import dataclasses
 import functools
-from typing import TYPE_CHECKING
+import math
+from collections.abc import Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, NamedTuple
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
+from dew.data.packing import first_fit_windows
 from dew.decision.inputs import DecisionInputs
-from dew.decision.model import DecisionModel
+from dew.decision.model import DecisionModel, ScoringCarry
 from dew.decision.questions import KINDS
+from dew.distributed.placement import explicit_axes
+from dew.mesh import SEQUENCE_AXIS
 from dew.nn.backbones.looping import residual_reads
-from dew.nn.inputs import ModelInputs, RowPlan, mesh_of
+from dew.nn.inputs import ModelInputs, RowPlan, mesh_of, request_axes
 from dew.nn.kernels.options import compiling_together, program
 from dew.nn.protocols import Looped
 
 if TYPE_CHECKING:
-    from dew.batch import Variables
+    from dew.batch import Batch, Variables
+    from dew.data.pipeline import Pack
     from dew.decision.task import ConfidenceExit, Decide
+
+type Window = tuple[Batch, tuple[int, ...]]
+"""A window's fields by name and the rows it holds, in the order its packer laid them, which its segment
+ids number from 1 (`dew.data.packing.placed_windows`)."""
+
+
+@dataclasses.dataclass(frozen=True)
+class Laid:
+    """A text pass's windows as `Decide._forwarded` laid them, which a confidence exit's walk lays its rows
+    not yet sure again from (`walked`): each row as the pass's packer reads one (`documents`) and the packer
+    (`pack`), each window (`windows`), how the pass reads windows into its fields and inputs (`read`), the
+    windows' fields so read (`batch`, `[W, ...]`), the windows the pass declares (`rows`) and where they sit
+    (`plan`)."""
+
+    documents: Sequence[Batch]
+    pack: Pack
+    windows: Sequence[Window]
+    read: Callable[[Sequence[Window]], tuple[Mapping[str, np.ndarray], DecisionInputs]]
+    batch: Mapping[str, np.ndarray]
+    rows: int
+    plan: RowPlan
+
+    @functools.cached_property
+    def placed(self) -> np.ndarray:
+        """Each placed window's own among `windows` `[count]`: a window repeating another to fill the pass's
+        rows and its mesh's (`RowPlan.pad`), the one it repeats."""
+        windows = np.arange(len(self.windows))
+        return self.plan.pad(RowPlan(None, len(windows), self.rows, 0, 1).pad(windows))
+
+    @property
+    def repeats(self) -> jax.Array:
+        """Whether each placed window repeats another `[count]`, whose rows the walk stops as it stops a sure
+        row: their answers are read by none."""
+        plan = self.plan
+        return plan.place(plan.pad(np.arange(self.rows) >= len(self.windows)) | plan.padding)
+
+
+class _Moved(NamedTuple):
+    """A window of a confidence exit's later passes (`_relaid`): its fields, each of its rows' place in the
+    pass it moves from and segment id there in order, and whether its answers are read (a window filling its
+    device's rows, none of them)."""
+
+    fields: Batch
+    rows: tuple[tuple[int, int], ...]
+    read: bool
 
 
 def walked(decide: Decide, variables: Variables, inputs: DecisionInputs, media: ModelInputs | None,
-           confidence_exit: ConfidenceExit | None, repeats: jax.Array | None
+           confidence_exit: ConfidenceExit | None, laid: Laid | None
            ) -> tuple[jax.Array, jax.Array | None, jax.Array | None]:
     """`Decide._forward` over a looped backbone (`walks_in_pieces`), its passes driven here between three
     programs, each compiled once a pass shape and shared by every reading (`DecisionModel.scoring_opened`,
     `scoring_later`, `scoring_answered`): the walk opened, its later passes, the head's read. Under
-    `confidence_exit`, after pass `after` the head reads each row and the windows holding a row not yet sure
-    (`_unsure_first`, the windows `repeats` marks sure) run on alone, taken into the fewest of the task's
-    windows of this length that hold them (`_taken`), their unsure questions answered at the last pass, the
-    sure ones where they stopped (`_merged`); then each question's 1-based pass and the windows each later
-    pass ran, else None of either; a pass of rows holding media runs on every window, its media's rows apart
-    from its windows'. Within a block compiling at once (`compiled_together`) each program is lowered once
-    over the pass's shapes, its values unread."""
+    `confidence_exit`, after pass `after` the head reads each row (`_unsure_first`, the rows of the windows
+    `laid` repeats sure) and the rows not yet sure run on: each device's moved whole into the fewest windows
+    of its own rows the pass's packer lays them in, the smallest of a device's halvings of its windows that
+    holds every device's (`_documents`, `_moved`), where nothing a moved token reads stays behind
+    (`_movable`); else the windows holding them, taken into the fewest of the task's windows of this length
+    that hold them (`_taken`). Their unsure questions answer at the last pass, the sure ones where they
+    stopped (`_returned`, `_merged`); then each question's 1-based pass and the windows each later pass ran,
+    else None of either; a pass of rows holding media runs on every window, its media's rows apart from its
+    windows'. Within a block compiling at once (`compiled_together`) each program is lowered once over the
+    pass's shapes, its values unread, and so are the later passes' at each halving moved rows run on."""
     model, backbone = decide.model, decide.model.backbone
     assert isinstance(backbone, Looped) and backbone.loop is not None, "a looped backbone's walk"
     steps = backbone.loop.steps
@@ -51,25 +108,53 @@ def walked(decide: Decide, variables: Variables, inputs: DecisionInputs, media: 
             held = later(model, variables, held, inputs, jnp.int32(step), media=media)
         return held, answered(model, variables, held, inputs, media=media)
     held, logits = ran(opened(model, variables, inputs, media=media), inputs, 1, after)
-    if confidence_exit is None or compiling_together():
+    if confidence_exit is None:
+        return logits, None, None
+    offsets = residual_reads(backbone.loop) is not None
+    moving = (laid is not None and media is None and after < steps
+              and _movable(held, inputs, laid.plan, offsets))
+    moved = program(_moved, static_argnames=("devices", "reads_offsets"))
+    if compiling_together():
+        if moving:
+            (per, *sizes), devices = _halvings(laid), _devices(laid.plan)
+            for size in sizes:
+                kept = [[_whole(laid, device * per + index) for index in range(size)]
+                        for device in range(devices)]
+                relaid, source, _, _ = _relaid(laid, kept)
+                ran(moved(held, source, devices=devices * laid.plan.processes, reads_offsets=offsets), relaid,
+                    after, steps)
         return logits, None, None
     # The questions' temperatures as a response divides their logits by (`Calibration`).
     table = decide.calibration.temperatures.table([kind.kind for kind in KINDS], inputs.options.shape[-1])
-    sure, order, going = program(_unsure_first)(logits, inputs, table, repeats,
-                                                confidence_exit.rest_bound)
-    widths = [inputs.tokens.shape[0]] * (after - 1)
-    if after < steps and media is not None and int(going):
-        every = jnp.arange(inputs.tokens.shape[0], dtype=jnp.int32)
+    repeats = None if laid is None else laid.repeats
+    sure, order, going = program(_unsure_first)(logits, inputs, table, repeats, confidence_exit.rest_bound)
+    width = inputs.tokens.shape[0]
+    every = jnp.arange(width, dtype=jnp.int32)
+    widths = [width] * (after - 1)
+    documents = _documents(laid, sure) if moving else None
+    if documents is not None:
+        windows, size = documents
+        devices = _devices(laid.plan) * laid.plan.processes
+        if size == _halvings(laid)[0]:
+            # A device's rows not yet sure fill its every window: each window runs on as it is.
+            logits = program(_merged)(logits, ran(held, inputs, after, steps)[1], sure, every)
+        elif size:
+            relaid, source, back, _ = _relaid(laid, _filled(laid, windows, size))
+            gone = ran(moved(held, source, devices=devices, reads_offsets=offsets), relaid, after, steps)[1]
+            logits = program(_returned, static_argnames="devices")(logits, gone, back, devices=devices)
+        widths += [size * devices] * (steps - after)
+    elif after < steps and media is not None and int(going):
         logits = program(_merged)(logits, ran(held, inputs, after, steps)[1], sure, every)
-        widths += [inputs.tokens.shape[0]] * (steps - after)
+        widths += [width] * (steps - after)
     elif after < steps and (count := int(going)):
         # The windows running on, placed as a pass of that many is, so its programs are that pass's.
         plan = RowPlan.over(mesh_of(variables), decide._windows_holding(inputs.tokens.shape[1], count))
-        part, offsets = order[:plan.global_rows], residual_reads(backbone.loop) is not None
-        taken = _by_rows(program(_taken, static_argnames="reads_offsets")((held, inputs), part,
-                                                                          reads_offsets=offsets),
-                         *_placing(plan), reads_offsets=offsets)
-        logits = program(_merged)(logits, ran(*taken, after, steps)[1], sure, part)
+        part = order[:plan.global_rows]
+        kept, taken = program(_taken, static_argnames="reads_offsets")((held, inputs), part,
+                                                                       reads_offsets=offsets)
+        put, put_offsets = _placing(plan)
+        logits = program(_merged)(logits, ran(_by_rows(kept, put, put_offsets, reads_offsets=offsets),
+                                              _mapped(put, taken), after, steps)[1], sure, part)
         widths += [plan.global_rows] * (steps - after)
     passes = jnp.where(sure, after, steps).astype(jnp.int32)
     return logits, passes, jnp.asarray(widths + [0] * (steps - 1 - len(widths)), jnp.int32)
@@ -85,6 +170,164 @@ def walks_in_pieces(model: DecisionModel) -> bool:
     sampled = residual_reads(loop) is not None and loop.sampler != "fixed"
     return not (loop.blocks is not None or loop.exit_threshold is not None or loop.shared_cache
                 or loop.exit_gate or sampled)
+
+
+def striped[T](windows: Sequence[T], plan: RowPlan) -> list[T]:
+    """`windows` in the order `plan` places them so windows side by side (a request's) sit on different
+    devices: each device's block of places takes one in turn with every other block that has room left, a
+    block's room its places among the first `len(windows)` (the rest repeat them, `RowPlan.pad`), so a
+    confidence exit's rows not yet sure spread over the devices, each of which moves its own (`walked`)."""
+    devices = _devices(plan)
+    if devices == 1:
+        return list(windows)
+    per = plan.count // devices
+    rooms = [min(per, max(0, len(windows) - device * per)) for device in range(devices)]
+    blocks: list[list[T]] = [[] for _ in range(devices)]
+    device = 0
+    for window in windows:
+        while len(blocks[device]) == rooms[device]:
+            device = (device + 1) % devices
+        blocks[device].append(window)
+        device = (device + 1) % devices
+    return [window for block in blocks for window in block]
+
+
+def _devices(plan: RowPlan) -> int:
+    """The devices of this process `plan`'s windows split over, each holding as many of them in a block of
+    its own (`RowPlan.sharding`); one off a mesh."""
+    mesh = plan.mesh
+    return 1 if mesh is None else math.prod(mesh.shape[axis] for axis in request_axes(mesh)) // plan.processes
+
+
+def _halvings(laid: Laid) -> list[int]:
+    """A device's windows of `laid`'s pass and their halvings, `[n, n // 2, ..., 1]`: the sizes its rows not
+    yet sure run on in, each device as many (`walked`)."""
+    sizes = [laid.plan.count // _devices(laid.plan)]
+    while sizes[-1] > 1:
+        sizes.append(sizes[-1] // 2)
+    return sizes
+
+
+def _movable(held: ScoringCarry, inputs: DecisionInputs, plan: RowPlan, reads_offsets: bool) -> bool:
+    """Whether a confidence exit's walk `held` may move its rows not yet sure whole into other windows of
+    their device's (`walked`), nothing a moved token reads left behind: rows of no context (whose
+    conditioning lies by window); every array of the walk its windows' tokens' `[W, L, ...]` (a residual
+    read's offsets `[K, W, L, ...]`; no table every window shares, none a window's own) and none of integers
+    (a publication naming tokens by their slots, as MLA's shared top-k does); its windows split over Auto
+    axes of a mesh alone (no Explicit one, no sequence axis splitting their tokens)."""
+    mesh = plan.mesh
+    if inputs.context is not None or mesh is not None and (
+            mesh.shape.get(SEQUENCE_AXIS, 1) > 1 or set(request_axes(mesh)) & set(explicit_axes(mesh))):
+        return False
+    loop, tokens = held.loop, tuple(inputs.tokens.shape)
+
+    def led(tree, axis: int) -> bool:
+        return all(not leaf.shape or tuple(leaf.shape[axis:axis + 2]) == tokens
+                   and not jnp.issubdtype(leaf.dtype, jnp.integer) for leaf in jax.tree.leaves(tree))
+    return (led((loop.x, loop.injected, loop.store, loop.left), 0)
+            and led((loop.bank, loop.first), 1 if reads_offsets else 0))
+
+
+def _documents(laid: Laid, sure: jax.Array) -> tuple[list[list[_Moved]], int] | None:
+    """Each of this process's devices' rows of `laid`'s pass not yet sure (`sure` `[count, Q]`, each
+    question's), moved whole and in order into the fewest windows of its own its packer lays them in
+    (`first_fit_windows`), and the smallest of a device's halvings of its windows that holds every device's
+    of every process (`_halvings`), 0 where none moves; None where a device's need more windows than it
+    holds."""
+    plan, sizes = laid.plan, _halvings(laid)
+    asked, owners = laid.batch["questions"], laid.batch["question_rows"]
+    # A device's windows open at once: rows past them lay into more, which it does not hold.
+    pack = dataclasses.replace(laid.pack, bins=sizes[0])
+    moving: list[list[tuple[int, int]]] = [[] for _ in range(_devices(plan))]
+    for place, held in enumerate(np.asarray(plan.host(sure))):
+        window = laid.placed[place]
+        unsure = np.unique(owners[window][asked[window] & ~held])
+        moving[place // sizes[0]].extend((place, int(row)) for row in unsure)
+    windows = []
+    for own in moving:
+        documents = [laid.documents[laid.windows[laid.placed[place]][1][row - 1]] for place, row in own]
+        windows.append([_Moved(fields, tuple(own[index] for index in rows), True)
+                        for fields, rows in (first_fit_windows(documents, pack) if own else ())])
+    most = _agreed(plan, max(len(own) if len(own) <= sizes[0] else sizes[0] + 1 for own in windows))
+    if most > sizes[0]:
+        return None
+    return windows, min(size for size in sizes if size >= most) if most else 0
+
+
+def _agreed(plan: RowPlan, most: int) -> int:
+    """The largest of every process's `most`, each its own windows' (`RowPlan.place`)."""
+    if plan.processes == 1:
+        return most
+    return int(program(jnp.max)(plan.place(np.full(plan.count, most, np.int32))))
+
+
+def _filled(laid: Laid, windows: Sequence[Sequence[_Moved]], size: int) -> list[list[_Moved]]:
+    """Each device's `windows` filled to `size` with its first again, whose answers none reads, or where it
+    moves none with its first window of `laid`'s pass whole (`_whole`): no token leaves its device."""
+    per = laid.plan.count // len(windows)
+    filled = []
+    for device, own in enumerate(windows):
+        first = own[0]._replace(read=False) if own else _whole(laid, device * per)
+        filled.append([*own, *[first] * (size - len(own))])
+    return filled
+
+
+def _whole(laid: Laid, place: int) -> _Moved:
+    """The window at `place` of `laid`'s pass whole, as it was laid, its answers read by none."""
+    fields, rows = laid.windows[laid.placed[place]]
+    return _Moved(fields, tuple((place, row) for row in range(1, len(rows) + 1)), False)
+
+
+def _relaid(laid: Laid, windows: Sequence[Sequence[_Moved]]
+            ) -> tuple[DecisionInputs, jax.Array, jax.Array, RowPlan]:
+    """A pass of `windows`, each device's own and as many each, read as `laid`'s pass reads its windows and
+    placed as a pass of that many is (`RowPlan`): its inputs; each of its tokens' place among its device's
+    tokens of `laid`'s pass `[n * L]`, which it moves from (-1 on its padding, `_moved`); and each question
+    of `laid`'s pass its place among its device's questions of this one `[size * Q]` where a window read
+    holds its row, else -1 (`_returned`)."""
+    plan, size = laid.plan, len(windows[0])
+    per = plan.count // len(windows)
+    flat = [window for own in windows for window in own]
+    batch, inputs = laid.read([(window.fields, ()) for window in flat])
+    (length,), (questions,) = laid.batch["segments"].shape[1:], laid.batch["question_rows"].shape[1:]
+    source = np.full((len(flat), length), -1, np.int32)
+    back = np.full((plan.count, questions), -1, np.int32)
+    for index, window in enumerate(flat):
+        device = index // size
+        for row, (place, was) in enumerate(window.rows, start=1):
+            held = laid.placed[place]
+            tokens = np.flatnonzero(laid.batch["segments"][held] == was)
+            source[index, batch["segments"][index] == row] = (place - device * per) * length + tokens
+            if window.read:
+                asked = np.flatnonzero(batch["question_rows"][index] == row)
+                own = laid.batch["question_rows"][held] == was
+                back[place, own] = (index - device * size) * questions + asked
+    moved = RowPlan.over(plan.mesh, len(flat))
+    return moved.place(inputs), moved.place(source), plan.place(back), moved
+
+
+def _local(leaf: jax.Array, index: jax.Array, devices: int) -> jax.Array:
+    """`leaf` `[D * n, S, ...]` at the places `index` `[D * m, T]` names among each of its `devices` D's own
+    `[n * S]`, zero where -1: `[D * m, T, ...]`, each device's rows read from its own alone."""
+    flat = leaf.reshape(devices, -1, *leaf.shape[2:])
+    at = index.reshape(devices, -1)
+    taken = jax.vmap(lambda own, places: own[jnp.maximum(places, 0)])(flat, at)
+    held = (at >= 0).reshape(*at.shape, *(1,) * (taken.ndim - 2))
+    taken = jnp.where(held, taken, jnp.zeros((), taken.dtype))
+    return taken.reshape(*index.shape, *leaf.shape[2:])
+
+
+def _moved(held: ScoringCarry, source: jax.Array, *, devices: int, reads_offsets: bool) -> ScoringCarry:
+    """A scoring walk `held` with each of its tokens moved to the place `source` names it at among its
+    device's (`_relaid`, `_local`)."""
+    take = functools.partial(_local, index=source, devices=devices)
+    return _by_rows(held, take, jax.vmap(take), reads_offsets=reads_offsets)
+
+
+def _returned(logits: jax.Array, gone: jax.Array, back: jax.Array, *, devices: int) -> jax.Array:
+    """The pass's option logits, each question of a row that moved on answered at the last pass (`gone`, the
+    moved pass's, at `back`, `_relaid`), every other where it stopped (`walked`)."""
+    return jnp.where((back >= 0)[..., None], _local(gone, back, devices), logits)
 
 
 def _unsure_first(logits: jax.Array, inputs: DecisionInputs, temperatures: jax.Array,
@@ -104,27 +347,33 @@ def _unsure_first(logits: jax.Array, inputs: DecisionInputs, temperatures: jax.A
     return sure, jnp.argsort(~going, stable=True).astype(jnp.int32), jnp.sum(going)
 
 
-def _by_rows(tree, first, second, *, reads_offsets: bool):
-    """A scoring walk and its inputs `tree` (`walked`), `first` applied to every array whose rows lead
-    it (the inputs', the walk's states and publications, the context's) and `second` to a residual-read
-    loop's offsets, whose sub-blocks lead them (`looping.PassCarry`'s `bank` and `first`)."""
-    held, inputs = tree
-    loop = held.loop
+def _mapped(function, value):
+    """`function` applied to every array of `value` but a scalar."""
+    return jax.tree.map(lambda leaf: function(leaf) if isinstance(leaf, jax.Array) and leaf.ndim else leaf,
+                        value)
 
-    def mapped(function, value):
-        return jax.tree.map(lambda leaf: function(leaf) if isinstance(leaf, jax.Array) and leaf.ndim
-                            else leaf, value)
-    offsets = functools.partial(mapped, second if reads_offsets else first)
-    walked = loop._replace(x=mapped(first, loop.x), injected=mapped(first, loop.injected),
-                           store=mapped(first, loop.store), left=mapped(first, loop.left),
+
+def _by_rows(held: ScoringCarry, first, second, *, reads_offsets: bool) -> ScoringCarry:
+    """A scoring walk `held` (`walked`), `first` applied to every array whose rows lead it (its states and
+    publications, the context's) and `second` to a residual-read loop's offsets, whose sub-blocks lead them
+    (`looping.PassCarry`'s `bank` and `first`)."""
+    loop = held.loop
+    offsets = functools.partial(_mapped, second if reads_offsets else first)
+    walked = loop._replace(x=_mapped(first, loop.x), injected=_mapped(first, loop.injected),
+                           store=_mapped(first, loop.store), left=_mapped(first, loop.left),
                            bank=offsets(loop.bank), first=offsets(loop.first))
-    return (held._replace(loop=walked, conditioning=mapped(first, held.conditioning),
-                          spanned=mapped(first, held.spanned)), mapped(first, inputs))
+    return held._replace(loop=walked, conditioning=_mapped(first, held.conditioning),
+                         spanned=_mapped(first, held.spanned))
 
 
 def _taken(tree, rows: jax.Array, *, reads_offsets: bool):
     """The windows `rows` of a scoring walk and its inputs `tree` (`_by_rows`)."""
-    return _by_rows(tree, lambda leaf: leaf[rows], lambda leaf: leaf[:, rows], reads_offsets=reads_offsets)
+    held, inputs = tree
+
+    def take(leaf):
+        return leaf[rows]
+    taken = _by_rows(held, take, lambda leaf: leaf[:, rows], reads_offsets=reads_offsets)
+    return taken, _mapped(take, inputs)
 
 
 def _placing(plan: RowPlan):

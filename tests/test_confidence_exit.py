@@ -2,8 +2,8 @@
 `dew.decision.walking`, the loop's pieces driven between passes): it answers every row as its first pass does
 where that pass is sure and as its last does where not, which is asking every request at one pass and then
 the unsure ones at every pass (check 1, against those two passes in float64); rows packed into one window
-stop apart, a window of sure rows and the windows repeating others to fill the pass leave the later passes'
-batch, and a loop that drives its own passes (`Loop.drive`) runs and stops alike."""
+stop apart, those not yet sure moving whole into the fewest windows the later passes run, and a loop that
+drives its own passes (`Loop.drive`) runs and stops alike."""
 
 import collections
 import dataclasses
@@ -35,7 +35,7 @@ from dew.decision import (
 from dew.decision.head import JointSchemaHead, LabelReadout
 from dew.decision.inputs import DecisionInputs
 from dew.decision.layout import Encoded, SegmentLayout
-from dew.decision.task import PassShape, PassTokens
+from dew.decision.task import PassPlan, PassShape, PassTokens
 from dew.inference.scoring import ScoringServer
 from dew.interop.hf_decoders import translate_config
 from dew.nn.backbones.causal_transformer import CausalTransformer
@@ -50,9 +50,6 @@ CALIBRATION = Calibration(Temperatures(types={"choice": 1.5, "noul": 0.7, "score
 """Temperatures apart by type, which each question's answer reads its own of."""
 SEEDS = {"labels": 8, "joint": 8, "driven": 8, "drive": 8}
 """Check 1's declared seeds for each site of the file."""
-HALVINGS = (1, 2, 4, 8, 16, "most")
-"""Window counts a pass may take (`Budget.counts`) whose every halving of a pass is one: the windows a
-confidence exit's later passes run, the fewest declared holding the unsure ones."""
 
 
 class _Damped(CausalTransformer):
@@ -223,34 +220,39 @@ def test_a_confidence_exit_answers_each_row_at_its_first_pass_where_sure_and_its
 
 @attending("xla")
 @pytest.mark.parametrize("arm", ["labels", "driven"])
-def test_a_confidence_exits_rows_stop_apart_and_its_sure_windows_leave_the_later_passes(arm):
-    """Under a threshold that splits a packed window's rows and leaves a window whose rows are all sure, each
-    row answers at its first pass where it is sure and at its last where not, whatever its window's other
-    rows, and each later pass runs over the smallest of the batch's halvings that holds the windows with an
-    unsure row, its budget declaring those halvings (`Budget.counts`): a window of sure rows leaves it, and so
-    do the windows repeating others to fill the pass."""
+def test_a_confidence_exits_unsure_rows_move_whole_into_the_fewest_windows_the_later_passes_run(arm):
+    """Under a threshold leaving rows not yet sure in most of a pass's windows, each row answers at its first
+    pass where it is sure and at its last where not, whatever its window's other rows, and each later pass
+    runs over the smallest of the pass's halvings holding the fewest windows a pass of those rows alone
+    takes, fewer than hold the windows they sat in: the rows not yet sure move whole into the fewest windows
+    (`dew.decision.walking`), and a window's sure rows and the windows repeating others to fill the pass run
+    no later pass."""
     looped, once = _tasks(arm, _variables(arm, 0))
-    looped = dataclasses.replace(looped, budget=dataclasses.replace(looped.budget, counts=HALVINGS))
     requests = _requests()
     rows = [row for laid in looped.rows(requests) for row in laid]
     least = _least_sure(requests, rows, once._pass(once._planned(rows)))
-    _, windows, _, plan = looped._forwarded(looped._planned(rows))
+    planned = looped._planned(rows)
+    _, windows, _, plan = looped._forwarded(planned)
     assert plan.count > len(windows), "the pass repeats a window to fill its rows"
 
-    def kinds(threshold):
-        return [{bool(least[index] >= threshold) for index in standing} for _, standing in windows]
-    threshold = next(threshold for threshold in _candidates(least)
-                     if {True, False} in kinds(threshold) and {True} in kinds(threshold))
-    sure = least >= threshold
+    def holding(threshold):
+        return sum(any(least[index] < threshold for index in standing) for _, standing in windows)
+    threshold = max((threshold for threshold in _candidates(least)
+                     if sum(least < threshold) <= len(rows) // 2), key=holding)
+    unsure = [rows[index] for _, standing in windows for index in standing if least[index] < threshold]
+    needed = max(PassPlan.holding(looped, unsure).placing[planned.shape.length].windows) + 1
+
+    def halving(count):
+        width = plan.count
+        while width > 1 and width // 2 >= count:
+            width //= 2
+        return width
     counted = PassTokens()
-    stopped = looped._pass(looped._planned(rows), counted=counted, confidence_exit=ConfidenceExit(threshold))
-    for held, alone in zip(stopped, sure, strict=True):
-        np.testing.assert_array_equal(held.exit_passes, np.full(len(held.logits), 1 if alone else STEPS))
-    looping = sum(not all(sure[index] for index in standing) for _, standing in windows)
-    width = plan.count
-    while width > 1 and width // 2 >= looping:
-        width //= 2
-    assert list(counted.widths.values()) == [collections.Counter({width: STEPS - 1})]
+    stopped = looped._pass(planned, counted=counted, confidence_exit=ConfidenceExit(threshold))
+    for held, sure in zip(stopped, least >= threshold, strict=True):
+        np.testing.assert_array_equal(held.exit_passes, np.full(len(held.logits), 1 if sure else STEPS))
+    assert list(counted.widths.values()) == [collections.Counter({halving(needed): STEPS - 1})]
+    assert halving(needed) < halving(holding(threshold)), (needed, holding(threshold), plan.count)
 
 
 @attending("xla")
@@ -493,9 +495,9 @@ def test_a_multimodal_backbones_rows_stop_through_its_language_model(tmp_path):
     release under a joint schema head), its language model looping its middle layers, stops its rows
     through the wrapper, which hands the loop's pieces to the language model: at a threshold every answer
     meets each row answers at its first pass and no later pass runs, at one none meets each answers at the
-    last and every later pass runs over the smallest of the batch's halvings holding the request's windows
-    (its budget declaring them), the windows repeating them to fill the pass left out; a server's pass of
-    rows holding images records the windows its later passes ran as a text pass does."""
+    last and every later pass runs over the smallest of the pass's halvings holding the request's windows,
+    the windows repeating them to fill the pass left out; a server's pass of rows holding images records the
+    windows its later passes ran as a text pass does."""
     from dew.nn.multimodal import MultimodalTransformer
 
     fixtures = Path(__file__).with_name("fixtures")
@@ -507,8 +509,7 @@ def test_a_multimodal_backbones_rows_stop_through_its_language_model(tmp_path):
     wrapper = released.model.backbone
     assert isinstance(wrapper, MultimodalTransformer)
     looped = wrapper.clone(language_model=wrapper.language_model.clone(loop=Loop(STEPS, layers=(1, 3))))
-    decide = dataclasses.replace(released, model=dataclasses.replace(released.model, backbone=looped),
-                                 budget=dataclasses.replace(released.budget, counts=HALVINGS))
+    decide = dataclasses.replace(released, model=dataclasses.replace(released.model, backbone=looped))
     rows = [row for laid in decide.rows([("the card was charged twice", {"team": TEAM}),
                                          ("the site is down", {"team": TEAM, "urgent": URGENT})])
             for row in laid]

@@ -100,6 +100,7 @@ if TYPE_CHECKING:
     from dew.data.placement import FirstFit
     from dew.decision.objective import DecisionObjective
     from dew.decision.sources import PretrainedDecision
+    from dew.decision.walking import Laid
     from dew.distributed.placement import Layout as Placement, MeshSpec
     from dew.inference.tasks import ResumedStep
     from dew.interop.layouts import Unwritable
@@ -201,9 +202,9 @@ class ConfidenceExit:
     least `threshold` (a choice's and a score's likeliest option, a yes or no's likelier side) answers there,
     its tokens running no later pass; every other row answers at the loop's last pass
     (`dew.decision.walking`, `sure_rows`). A row is a laid-out row, one document of its window: rows packed
-    into one window stop apart, and the window leaves the windows the later passes run once all of them
-    have, those still running taken into the fewest windows a pass of their length declares. One pass, then
-    the unsure rows again at every pass, answers
+    into one window stop apart, and those still running move whole into the fewest windows of their device's
+    rows, a window's sure rows running no later pass (where a moved token would read what stayed behind, the
+    windows holding them run on whole). One pass, then the unsure rows again at every pass, answers
     alike, each pass run once, but for a row at the threshold's boundary: a row stops only where a stated
     rounding bound proves its served probabilities clear the threshold (`sure_rows`), so a row whose served
     top lies within float32's rounding of the threshold runs its full passes, never answering early where
@@ -1378,10 +1379,12 @@ class Decide(SavedRunTask, InItsForm):
         """`_pass`'s forward over `rows`, before its logits are read: the logits on the weights' mesh with
         the exit passes where the model reports them or `confidence_exit` stops its rows, and the rows each
         later pass ran where it does (`_forward`), each window's rows (laid in the window its plan placed
-        them in, in the order the plan took them, one set of windows, `placed_windows`), the windows' fields
-        and their plan."""
+        them in, in the order the plan took them, one set of windows, `placed_windows`; under
+        `confidence_exit` a request's windows, side by side, spread over the mesh's devices,
+        `walking.striped`), the windows' fields and their plan."""
         from dew.data.packing import placed_windows
         from dew.decision.rows import PackedRows, forked_documents, model_row
+        from dew.decision.walking import Laid, Window, striped
 
         shape, rows, options, questions = planned.shape, planned.rows, planned.options, planned.questions
         pack = self.packing(shape, questions)
@@ -1391,6 +1394,11 @@ class Decide(SavedRunTask, InItsForm):
             raise ValueError(f"{len(rows)} rows pack into {len(windows)} windows of {shape.length} "
                              f"tokens, more than the {shape.rows} the pass holds; a plan says which rows "
                              "a pass holds (`planned`)")
+        held = self.variables if variables is None else variables
+        plan = RowPlan.over(mesh_of(held), shape.rows)
+        if confidence_exit is not None:
+            # Each device moves its own rows not yet sure on (`walking.walked`), so a request's are spread.
+            windows = striped(windows, plan)
         bounds = self._bounds[shape.length]
         in_context = self.layout.spans_in_context
         # A joint layout's windows hold their real options in as many slots as its bounds allow, as a
@@ -1400,34 +1408,35 @@ class Decide(SavedRunTask, InItsForm):
         read = PackedRows(shape.length, compact, in_context,
                           documents=forked_documents(self.layout, replace(bounds, questions=max(
                               bounds.questions, *(len(row.questions) for row in rows)))))
-        laid = [read.map(window) for window, _ in windows]
-        batch = {name: np.stack([window[name] for window in laid]) for name in laid[0]}
-        inputs = laid_out(batch, bounds.segments, spans_in_context=in_context,
-                          whole_blocks=whole_blocks_of(self.layout), attention=self.layout.attention,
-                          fork_depth=fork_depth(self.layout), joint_forks=joint(self.layout))
+
+        def laid(placed: Sequence[Window]) -> tuple[Batch, DecisionInputs]:
+            fields = [read.map(window) for window, _ in placed]
+            batch = {name: np.stack([window[name] for window in fields]) for name in fields[0]}
+            return batch, laid_out(batch, bounds.segments, spans_in_context=in_context,
+                                   whole_blocks=whole_blocks_of(self.layout),
+                                   attention=self.layout.attention, fork_depth=fork_depth(self.layout),
+                                   joint_forks=joint(self.layout))
+        batch, inputs = laid(windows)
         padded = RowPlan(None, len(windows), shape.rows, 0, 1).pad(inputs)
-        held = self.variables if variables is None else variables
-        plan = RowPlan.over(mesh_of(held), shape.rows)
-        # The places repeating a window to fill the pass's rows and its mesh's (`RowPlan.pad`), whose rows a
-        # stopping loop stops as it stops a sure row: their answers are read by none.
-        repeats = None if confidence_exit is None else plan.place(
-            plan.pad(np.arange(shape.rows) >= len(windows)) | plan.padding)
+        again = None if confidence_exit is None else Laid(documents, pack, windows, laid, batch, shape.rows,
+                                                          plan)
         forwarded = self._forward(held, plan.place(plan.pad(padded)), confidence_exit=confidence_exit,
-                                  repeats=repeats)
+                                  laid=again)
         return forwarded, windows, batch, plan
 
     @traced_in_its_form
     def _forward(self, variables: Variables, inputs: DecisionInputs, *, media: ModelInputs | None = None,
-                 confidence_exit: ConfidenceExit | None = None, repeats: jax.Array | None = None
+                 confidence_exit: ConfidenceExit | None = None, laid: "Laid | None" = None
                  ) -> tuple[jax.Array, jax.Array | None, jax.Array | None]:
         """`model.logits`, compiled through Dew's compile point (`program`), each GEMM's backend chosen from
         the program's own dots (`dew.nn.kernels.templates.compiling.targeted`): a configured context
         encoder's int8 products among them, whatever tower makes them; each question's exit pass `[B, Q]`
         where the model reports them (`DecisionModel.reports_exits`, its one program then `exit_logits`,
         which a warm start or `compile_scoring` compiles as it compiles the plain one) or `confidence_exit`
-        stops its rows (`dew.decision.walking`, the windows `repeats` marks `[B]` stopped as sure ones),
-        else None; and where it does, the windows each later pass ran, else None. A looped backbone's passes
-        run by its pieces (`dew.decision.walking`), every reading sharing their programs."""
+        stops its rows (`dew.decision.walking`, a text pass's windows as `laid` laid them, which it lays its
+        rows not yet sure again from), else None; and where it does, the windows each later pass ran, else
+        None. A looped backbone's passes run by its pieces (`dew.decision.walking`), every reading sharing
+        their programs."""
         model = self.model
         if model.reports_exits:
             reported = program(type(model).exit_logits, static_argnums=(0,))
@@ -1435,7 +1444,7 @@ class Decide(SavedRunTask, InItsForm):
         from dew.decision.walking import walked, walks_in_pieces
 
         if walks_in_pieces(model):
-            return walked(self, variables, inputs, media, confidence_exit, repeats)
+            return walked(self, variables, inputs, media, confidence_exit, laid)
         if confidence_exit is not None:
             raise ValueError(f"a confidence exit stops a looped backbone's passes by pieces of one block, "
                              f"which this {type(model.backbone).__name__} does not run (`walks_in_pieces`)")
