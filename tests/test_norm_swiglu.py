@@ -384,7 +384,7 @@ def test_a_custom_derivative_activation_after_the_norm_differentiates_on_a_padde
     """An activation after the fused norm whose derivative is a custom rule reading its input's shape (an
     identity whose tangent is twice its direction, `jnp.full(y.shape, 2)`), on a row whose width (31) the
     kernel's tile pads: its gradients are the rule's, the rule traced at the logical shape and retiled
-    (`norm_swiglu._tangents`), not replayed at the tile's shape against the logical one's arrays."""
+    (`Realization.tile`), not replayed at the tile's shape against the logical one's arrays."""
     @jax.custom_jvp
     def doubled_slope(y):
         return y

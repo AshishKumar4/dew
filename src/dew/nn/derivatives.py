@@ -33,7 +33,7 @@ import json
 import logging
 import math
 from collections.abc import Callable, Collection, Hashable, Sequence
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple, Protocol
 
 import jax
 import jax.numpy as jnp
@@ -68,10 +68,12 @@ _log = logging.getLogger(__name__)
 programs.register_call(marked_call_p)
 
 __all__ = [
+    "LogicalShape",
     "Realization",
     "Reverse",
     "Statement",
     "StraightThrough",
+    "Tiling",
     "bind",
     "bound_span",
     "contracted",
@@ -79,10 +81,12 @@ __all__ = [
     "declared_tangent",
     "formed_together",
     "held_together",
+    "linear_tangent",
     "live_tangent",
     "marked",
     "straight_through",
     "surrogate",
+    "symbolic_tangent",
     "with_gradients_formed",
     "with_gradients_formed_at",
     "with_tangents_formed",
@@ -479,6 +483,11 @@ class Realization:
     forward: Callable | None = None
     zero_cotangents: bool = False
     differentiated_meaning: bool = False
+    tile: Tiling | None = None
+    """How it runs on tiles of its operands (a kernel's stage, an epilogue on a tile of a row's columns, a
+    product's prologue on its base's tile beside its sides'): its value the meaning traced at its operands'
+    logical types and evaluated on each tile (`Tiling.evaluate`), each value derived from a shape the
+    logical one's, and every order of it the meaning's derivative evaluated alike (`_tiled`)."""
 
     def __post_init__(self):
         policy = (self.unread, not self.nested, self.primal, self.live_forward, self.traced, self.placed)
@@ -592,6 +601,10 @@ def bind(statement: Statement, realization: Realization) -> Callable:
                          "of the realization's")
     if realization.launch and isinstance(law, Reverse):
         raise ValueError(f"{statement.contract}: a launch's reverse mode is its rule's, not a reverse law's")
+    if realization.tile is not None:
+        if fixed or statement.meaning is None or realization.launch or realization.pulled is not None:
+            raise ValueError(f"{statement.contract}: a tiled value is its meaning's of its operands alone")
+        return contracted(statement.contract)(_tiled(statement.meaning, realization.tile, kind))
     if isinstance(law, Reverse):
         return contracted("test_a_declared_derivative_holds_every_order")(declared_derivative(
             kind, realization.value, law.forward, law.backward, nondiff_argnums=fixed,
@@ -1331,3 +1344,66 @@ def _unreached_zeros(cotangent, outputs):
     arrived = structure.flatten_up_to(cotangent)
     return structure.unflatten([jnp.zeros_like(output) if each is None else each
                                 for each, output in zip(arrived, flat, strict=True)])
+
+
+class Tiling(Protocol):
+    """How a value runs on tiles of its operands (`Realization.tile`): `evaluate(function, *tiles)` runs a
+    function of whole operands (their logical types) on the tiles given, each value it derives from a
+    shape the logical one's; `doubled()` the tiling of those operands followed by their tangents, each
+    tangent tiled as its operand is (a meaning's derivative's operands). Hashable: a tiled meaning is
+    traced once a tiling."""
+
+    def evaluate(self, function: Callable, *tiles): ...
+
+    def doubled(self) -> Tiling: ...
+
+
+@dataclasses.dataclass(frozen=True)
+class LogicalShape:
+    """Operands that share one logical `shape`, each tile any shape (`programs.on_tile`: a parameter
+    stating the logical shape the tile's): a row kernel's epilogue on a tile of a row's columns. Traced at
+    fp32 operands of that shape, once a function and operand count."""
+
+    shape: tuple[int, ...]
+
+    def evaluate(self, function: Callable, *tiles):
+        program, shapes = _traced_at(function, self.shape, len(tiles))
+        made = programs.on_tile(program, program.consts, self.shape, tiles[0].shape, *tiles)
+        return jax.tree.unflatten(jax.tree.structure(shapes), made)
+
+    def doubled(self) -> LogicalShape:
+        return self
+
+
+@functools.lru_cache(maxsize=256)
+def _traced_at(function: Callable, shape: tuple[int, ...], count: int):
+    """`function`'s program and output types at `count` fp32 operands of `shape` (`LogicalShape`'s)."""
+    aval = jax.ShapeDtypeStruct(shape, jnp.float32)
+    return jax.make_jaxpr(function, return_shape=True)(*(aval,) * count)
+
+
+@functools.lru_cache(maxsize=256)
+def _tiled(meaning: Callable, tiling: Tiling, kind: TangentKind) -> Callable:
+    """`meaning` as a kernel's stage runs it on tiles of its operands (`Realization.tile`): evaluated on
+    the tiles by `tiling` at its operands' logical types; its tangent the meaning's forward derivative
+    evaluated alike over the operands and their tangents (`Tiling.doubled`), a tiled meaning again
+    (`_jvp_of`), so every order is the meaning's, each value derived from a shape the logical one's (a
+    row's width, not a padded tile's)."""
+    def value(*tiles):
+        return tiling.evaluate(meaning, *tiles)
+
+    def tangent(primals, tangents):
+        return value(*primals), _tiled(_jvp_of(meaning, len(primals)), tiling.doubled(), kind)(
+            *primals, *tangents)[1]
+
+    return declared_tangent(kind, value, tangent)
+
+
+@functools.lru_cache(maxsize=256)
+def _jvp_of(meaning: Callable, count: int) -> Callable:
+    """`meaning`'s forward derivative as a function of its `count` operands and then their tangents, its
+    outputs `(value, tangent)`: one function a meaning and arity, so a tiled meaning's orders share it."""
+    def derived(*arrays):
+        return jax.jvp(meaning, arrays[:count], arrays[count:])
+
+    return derived
