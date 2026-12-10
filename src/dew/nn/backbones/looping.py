@@ -490,15 +490,20 @@ def _offset(state, opened) -> jax.Array:
 
 def _read_weights_at(reads: ResidualReads, tau, segments) -> jax.Array:
     """Time reads' weights over their knots at `tau`: a scalar's `[knots]`, a row's `[B]` as `[B, 1, knots]`,
-    or each packed example's `[B, slots]` gathered at its tokens' `segments` `[B, S]` (a token's slot its
-    document's number) as `[B, S, knots]`, so no read's parameters are formed a token before the read."""
-    weights = reads.row_weights(tau=tau)
-    if weights.ndim == 3:
+    or each packed example's `[B, slots]` at its tokens' `segments` `[B, S]` (a token's slot its document's
+    number) as `[B, S, knots]`, so no read's parameters are formed a token before the read. A token's time
+    is its slot's selected by a one-hot over the row's few slots, exact and local to its row: no gather,
+    which a partitioner lowers to an all-to-all where the times and the tokens are placed apart."""
+    tau = jnp.asarray(tau, jnp.float32)
+    if tau.ndim == 2:
         if segments is None:
             raise ValueError("a time a packed example reads at its tokens' documents, which this call "
                              "numbers none of (its coordinates' segments)")
-        return jax.vmap(lambda row, ids: row[ids])(weights, jnp.asarray(segments, jnp.int32))
-    return weights[:, None] if weights.ndim == 2 else weights
+        slots = jnp.arange(tau.shape[1], dtype=jnp.int32)
+        own = jnp.asarray(segments, jnp.int32)[..., None] == slots
+        tau = jnp.sum(jnp.where(own, tau[:, None, :], 0.0), -1)
+    weights = reads.row_weights(tau=tau)
+    return weights[:, None] if weights.ndim == 2 and tau.ndim == 1 else weights
 
 
 def token_times(tau, tokens: tuple[int, ...]) -> jax.Array:
@@ -1034,6 +1039,10 @@ class _Passes:
     refining: jax.Array | None = None
     """The times of the refined query the call asks after the walk (`run_loop`'s, `queried`), None where it
     asks none."""
+    before: jax.Array | None = None
+    """The fixed walk's estimate before its last, the offsets its last evaluation read, which the walk's ends
+    sow beside the last (`REFINEMENT`'s `before`) where they are sown; None where none is held (a count given
+    per call, another sampler, a stop's passes)."""
     span: tuple[int, int] = dataclasses.field(init=False)
     """The block the passes repeat (`repeated`)."""
     shared: SharedPassView | None = dataclasses.field(init=False)
@@ -1198,7 +1207,9 @@ class _Passes:
                 and not module.is_initializing() and bank is not None):
             # The walk's ends, cut from the gradient: what an objective reads of the forward it ran, sown
             # where a refined query answers it (`answers_refined`), a loop by pass sowing none.
-            for name, value in (("anchor", self.injected), ("first", self.first_offsets), ("last", bank)):
+            before = self.before if loop.sampler == "fixed" and passes is None else None
+            for name, value in (("anchor", self.injected), ("first", self.first_offsets), ("last", bank),
+                                *((("before", before),) if before is not None else ())):
                 module.sow(REFINEMENT, name, jax.lax.stop_gradient(value))
         if self.refining is not None and not module.is_initializing():
             module.sow(REFINEMENT, "estimate", self.queried(module, bank))
@@ -1551,6 +1562,7 @@ class _Passes:
             selected, output, gated = self.exit_of(model, x, step - 1, stop=exit_stop)
             self.sown(model, output, gated, selected)
             normed = output if end == model.num_layers and model.normed_output else None
+        self.before = bank
         (x, bank), _, self.left = self.stepped(model, (x, bank), theta, step=step, view=view, normed=normed,
                                                enter_stop=enter_stop, exits=False)
         return x, bank
@@ -1642,6 +1654,7 @@ class _Passes:
                      else jax.tree.map(lambda row, index=index: row[index], rows))
             run = nn.map_variables(program, mapped_collections=mapped, trans_in_fn=view.inside,
                                    trans_out_fn=view.outside, mutable=True)
+            self.before = bank
             (x, bank), exited = run(model, (x, bank), theta, (self.inputs, self.prelude, self.injected))
             exits.append(exited)
         # Each pass's exit sown in pass order as an unrolled pass sows its own (`sown`), its gate reading
@@ -1697,8 +1710,18 @@ class _Passes:
             rows = jax.tree.map(lambda column: column[steps.start - 1:steps.stop - 1], plan)
             thetas = reads.row_weights(index=jnp.arange(steps.start - 1, steps.stop - 1), tau=rows.tau)
             bank = (latest, slope)
-        (x, bank), (leavings, outputs, gated) = self.scan(later, steps, (x, bank), (
-            thetas, jnp.arange(steps.start, steps.stop, dtype=jnp.int32), rows))
+        xs = (thetas, jnp.arange(steps.start, steps.stop, dtype=jnp.int32), rows)
+        if walk is None and passes is None and residual_reads(loop) is not None:
+            # The offsets each pass enters with carried beside the ones it leaves, cut from the gradient: the
+            # last pass's are the walk's estimate before its last (`before`), a buffer the carry holds and
+            # nothing computed.
+            def keeping(module, carry, step_inputs):
+                ran, exits = later(module, carry[0], step_inputs)
+                return (ran, jax.lax.stop_gradient(carry[0][1])), exits
+            ((x, bank), self.before), (leavings, outputs, gated) = self.scan(
+                keeping, steps, ((x, bank), jax.lax.stop_gradient(bank)), xs)
+        else:
+            (x, bank), (leavings, outputs, gated) = self.scan(later, steps, (x, bank), xs)
         if self.exit_outputs or gated is not None:
             ran = None if passes is None else jnp.arange(steps.start, steps.stop) < passes
             self.exited.extend(_sown_exits(model, leavings, outputs, gated, ran, self.valid))
