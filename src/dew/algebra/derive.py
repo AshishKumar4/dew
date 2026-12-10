@@ -1141,11 +1141,11 @@ def _shape_of(closed, region: terms.Region, parts: Hashable) -> _Shape | None:
     Two regions of one key differ in their sizes alone, and a derivation states of each the same facts but
     for its extents (an extent of none or one its own in the key), each rule reading an extent only as one
     (equal to another, ordered, a summed one's power): forms derived at one compute the declaration at the
-    other (`_classed`). None where the region holds an equation outside the language (whose parameters
-    state what the key does not read), a captured constant no host holds (an outer trace's), or a part a key
-    holds by identity."""
-    if region.opaque or not all(isinstance(const, (np.ndarray, np.generic, bool, int, float))
-                                for const in closed.consts):
+    other (`_classed`). An equation outside the language is keyed by its primitive and its parameters as
+    they are (a platform's index, which a wide CPU sum's switch reads), so two regions of one key hold it
+    alike. None where such a parameter is a part a key holds by identity, as any other, or where a captured
+    constant is one no host holds (an outer trace's)."""
+    if not all(isinstance(const, (np.ndarray, np.generic, bool, int, float)) for const in closed.consts):
         return None
     inventory = stored._inventory(region)
     if inventory is None:
@@ -1164,8 +1164,9 @@ def _shape_of(closed, region: terms.Region, parts: Hashable) -> _Shape | None:
     coarse = [(engine.reduced(region, term), engine.contracted(region, term)) for term, _ in region.shapes]
     held = list(sizes)
     summed = _summed(region)
+    outside = [(each.equation.primitive.name, each.equation.params) for each in region.opaque]
     stated = terms.plain_key((
-        table, outputs, opaque, shaped, params, coarse,
+        table, outputs, opaque, outside, shaped, params, coarse,
         [max(size - 1, 0).bit_length() if size in summed else None for size in held],
         sorted(range(len(held)), key=held.__getitem__), region.leaves, region.depth, region.equations,
         [stored.encoded_value(np.asarray(value)) for value in region.literals],
