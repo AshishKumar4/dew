@@ -674,63 +674,52 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, stop: RowStop 
         raise ValueError(f"the {loop.sampler!r} sampler walks every evaluation its steps plan "
                          "(`pass_rules.evaluation_plan`), which a count given per call or a call's stop "
                          "would cut short")
-    if loop is not None and loop.euler and passes is not None:
-        raise ValueError("an Euler loop moves its state by a share of its steps every pass (`Loop.euler`), "
-                         "which fewer passes given per call would leave short of the block's output")
     if loop is None:
         return model.stack(x, train=train, decode=decode, **inputs)
-    if passes is not None and (decode or loop.shared_cache or loop.exit_threshold is not None):
-        raise ValueError("a loop runs a count of passes given per call in training alone: not in decode, "
-                         "under a shared cache or an exit threshold, which choose their passes themselves")
-    if (passes is not None and model.block_draft is not None
-            and model.is_mutable_collection('prediction_inputs')):
-        raise ValueError("a count of passes given per call skips visits a block drafter's taps name in the "
-                         "loop's order (`CausalTransformer.visits`): record its context over every pass")
-    if passes is not None and captures_any_method(model):
-        raise ValueError("a count of passes given per call runs every pass under one scan, which stacks no "
-                         "method's non-array return: capture the modules' calls (capture_intermediates=True)")
-    if loop.blocks is not None:
-        return _run_blocks(model, x, train=train, decode=decode, passes=passes, **inputs)
-    layers, (first, end) = model.num_layers, loop.layers or (0, model.num_layers)
-    # The prelude's publications (`kv_store`), which every pass enters with and the coda reads beside the
-    # last pass's own (`_passed`): a provider's lifetime its part's and every part after it.
-    prelude = {} if model.provides else None
-    if first:
-        x = model.stack(x, span=(0, first), train=train, decode=decode, kv_store=prelude, **inputs)
-    if passes is not None and _coda_reads_block(model):
-        raise ValueError("a count of passes given per call runs its passes under one scan, which leaves no "
-                         "publication of its last pass for the layers after the block, which read one")
+    if passes is not None:
+        _refuse_count(model, decode=decode)
+    if loop.blocks is not None and (decode or driven is not None):
+        raise ValueError("a loop over several blocks runs uncached and its blocks' own passes: a decode "
+                         "cache keeps one block's passes (`pass_entries`), and a caller drives one block's")
     if (loop.exit_threshold is not None and loop.exit_at == "block" and loop.steps > 1
             and _coda_reads_block(model)):
         raise ValueError("a gate on the block's output runs the coda once over its tokens' exiting states, "
                          "each exiting pass's publications its own: a coda reading the block's exits at the "
                          "coda (Loop.exit_at='coda')")
     valid = None if (metadata := inputs.get('attention_metadata')) is None else metadata.valid
-
-    def every_pass(module, x, inputs, passes, prelude, refining):
-        # The block's passes, first and later, what each exits, the publications the last leaves, and where
-        # the passes stopped, what the stop left.
-        run = _Passes(module, train=train, decode=decode, inputs=inputs, prelude=prelude, stop=stop,
-                      driven=driven, refining=refining)
-        x = run.ran(module, x, passes)
-        return x, run.exited, run.left, run.stopped
-
-    layout = placed_layout()
+    layers, layout = model.num_layers, placed_layout()
     # The layers the passes read gathered (`gathered_passes`): a decode (a server's step), an
     # initialization and a call stopping by its own rule, whose rule reads its caller's weights, read the
     # block where it lies.
     called = not (decode or model.is_initializing() or layout is None or stop is not None)
-    read = gathered_passes(loop, model.variables, layers,
-                           jax.sharding.get_abstract_mesh().shape.get(FSDP_AXIS, 1)) if called else None
-    if read is not None:
-        gathered = functools.partial(_gathered_params, layout=layout, mesh=jax.sharding.get_abstract_mesh(),
-                                     scope=('params', *model.scope.path), loop=loop, span=read)
-        x, exited, left, stopped = _gathered_passes(model, every_pass, x, inputs, (passes, prelude, refining),
-                                                    gathered)
-    else:
-        x, exited, left, stopped = every_pass(model, x, inputs, passes, prelude, refining)
-    if loop.reinject and driven is None:
-        x = model.norm(x)
+    mesh = jax.sharding.get_abstract_mesh()
+    read = gathered_passes(loop, model.variables, layers, mesh.shape.get(FSDP_AXIS, 1)) if called else None
+    gathered = None if read is None else functools.partial(
+        _gathered_params, layout=layout, mesh=mesh, scope=('params', *model.scope.path), loop=loop, span=read)
+    # The publications (`kv_store`) every part enters with: the layers before a block write theirs into it,
+    # and a block's last pass leaves the store every part after it reads (`_passed`): a provider's lifetime
+    # its part's and every part after it.
+    left, end = {} if model.provides else None, 0
+    for index, (first, following) in enumerate(loop.schedule(layers)):
+        if end < first:
+            x = model.stack(x, span=(end, first), train=train, decode=decode, kv_store=left, **inputs)
+        end = following
+
+        def every_pass(module, x, inputs, passes, prelude, refining, span=(first, end), index=index):
+            # The block's passes, first and later, what each exits, the publications the last leaves, and
+            # where the passes stopped, what the stop left; each block's later passes keep their collections
+            # apart from every other's (`pass_offset`).
+            run = _Passes(module, train=train, decode=decode, inputs=inputs, prelude=prelude, stop=stop,
+                          driven=driven, refining=refining, repeated=span, block=index)
+            x = run.ran(module, x, passes)
+            return x, run.exited, run.left, run.stopped
+
+        given = (passes, left, refining)
+        x, exited, held, stopped = (every_pass(model, x, inputs, *given) if gathered is None
+                                    else _gathered_passes(model, every_pass, x, inputs, given, gathered))
+        left = left if held is None else dict(held)
+        if loop.reinject and driven is None:
+            x = model.norm(x)
     if loop.exit_gate and loop.exit_at == "block":
         # The last pass's gate reads its block output as every earlier pass's does (`gate_logit`).
         _final_gate(model, model.exit_states(x), valid)
@@ -760,6 +749,27 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, stop: RowStop 
     return handed_on(x)
 
 
+def _refuse_count(model, *, decode: bool) -> None:
+    """Refuse a count of passes given per call (`run_loop`'s `passes`) where its one scan of every pass the
+    loop allows cannot run them (`_Passes.counted_step`)."""
+    loop = model.loop
+    if loop.euler:
+        raise ValueError("an Euler loop moves its state by a share of its steps every pass (`Loop.euler`), "
+                         "which fewer passes given per call would leave short of the block's output")
+    if decode or loop.shared_cache or loop.exit_threshold is not None or loop.blocks is not None:
+        raise ValueError("a loop runs a count of passes given per call in training alone, over one block: "
+                         "not in decode, under a shared cache, an exit threshold or several blocks")
+    if model.block_draft is not None and model.is_mutable_collection('prediction_inputs'):
+        raise ValueError("a count of passes given per call skips visits a block drafter's taps name in the "
+                         "loop's order (`CausalTransformer.visits`): record its context over every pass")
+    if captures_any_method(model):
+        raise ValueError("a count of passes given per call runs every pass under one scan, which stacks no "
+                         "method's non-array return: capture the modules' calls (capture_intermediates=True)")
+    if _coda_reads_block(model):
+        raise ValueError("a count of passes given per call runs its passes under one scan, which leaves no "
+                         "publication of its last pass for the layers after the block, which read one")
+
+
 def _refuse_refining(model, *, decode: bool, driven: Driven | None) -> None:
     """Refuse a forward's refined query (`run_loop`'s `refining`) of a loop that answers none
     (`answers_refined`), or outside a call of its one block's own passes that sows it."""
@@ -771,34 +781,6 @@ def _refuse_refining(model, *, decode: bool, driven: Driven | None) -> None:
     if not model.is_initializing() and not model.is_mutable_collection(REFINEMENT):
         raise ValueError("a forward's refined query sows its estimate into REFINEMENT, which the call opens "
                          "none of (mutable=[REFINEMENT])")
-
-
-def _run_blocks(model, x, *, train: bool, decode: bool, passes=None, **inputs):
-    """`run_loop` over a loop of several blocks (`Loop.blocks`): the layers before the first once, each
-    block `steps` times, its first pass as one block's (`every_pass`'s, moved under `euler`), the layers
-    between it and the next once, and those after the last once; each block's later passes keep their
-    collections apart from every other's (`pass_offset`)."""
-    loop, layers = model.loop, model.num_layers
-    if decode or passes is not None:
-        raise ValueError("a loop over several blocks runs uncached and every pass: a decode cache keeps one "
-                         "block's passes (`pass_entries`), and a count given per call one block's")
-    # The publications every part enters with (`kv_store`): the layers before a block write theirs into it,
-    # and a block's last pass leaves the store the layers after it read (`_Passes.left`).
-    store = {} if model.provides else None
-    following = 0
-    for index, (first, end) in enumerate(loop.schedule(layers)):
-        if following < first:
-            x = model.stack(x, span=(following, first), train=train, decode=False, kv_store=store, **inputs)
-        run = _Passes(model, train=train, decode=False, inputs=inputs, prelude=store, repeated=(first, end),
-                      block=index)
-        x = run.ran(model, x)
-        if loop.reinject:
-            x = model.norm(x)
-        store = store if run.left is None else dict(run.left)
-        following = end
-    if following < layers:
-        x = model.stack(x, span=(following, layers), train=train, decode=False, kv_store=store, **inputs)
-    return x
 
 
 def _final_gate(model, states: jax.Array, valid: jax.Array | None) -> None:

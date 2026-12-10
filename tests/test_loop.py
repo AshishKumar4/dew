@@ -228,10 +228,13 @@ def test_a_decoder_gains_a_loop_over_its_own_block_that_one_pass_leaves_as_it_wa
     params = nn.unbox(plain.init(rng, ids))
     once, twice = plain.with_passes(1, (1, 3)), plain.with_passes(2, (1, 3))
     assert twice.loop == Loop(2, step_norm=False, layers=(1, 3))
-    assert_forwards_alike(lambda tokens: once.apply(params, tokens), (plain, params),
-                          lambda seed: (tokens(jax.random.key(seed)),), "a loop of one pass",
-                          seeds=ONE_PASS_SEEDS)
-    assert not np.array_equal(twice.apply(params, ids), plain.apply(params, ids))
+    # A loop of several blocks (`Loop.blocks`) runs each block's passes as a loop of one does.
+    blocks = [plain.with_loop(Loop(steps, step_norm=False, blocks=((0, 1), (2, 3)))) for steps in (1, 2)]
+    for looped, label in ((once, "a loop of one pass"), (blocks[0], "a loop of blocks of one pass")):
+        assert_forwards_alike(lambda tokens, looped=looped: looped.apply(params, tokens), (plain, params),
+                              lambda seed: (tokens(jax.random.key(seed)),), label, seeds=ONE_PASS_SEEDS)
+    for looped in (twice, blocks[1]):
+        assert not np.array_equal(looped.apply(params, ids), plain.apply(params, ids))
     assert plain.with_passes(2) is None and plain.with_passes(None, (1, 3)) is None
     assert twice.with_passes(4).loop == Loop(4, step_norm=False, layers=(1, 3))
 
