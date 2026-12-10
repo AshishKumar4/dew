@@ -621,7 +621,8 @@ class Call:
         """Whether its launches walk a chunk's blocks of pairs (`pair_blocks`) in loops, not unrolled: on a
         family whose products read their operands from registers (mma.sync's, `Family.operands_in_registers`)
         over several blocks, where unrolled ptxas held every block's fragments and addresses at once (a
-        128-token chunk's output spilled on an A100)."""
+        128-token chunk's output, scores' backward, local backward and query/key launch spilled on an
+        A100)."""
         return self.family.operands_in_registers and self.pair_blocks > 1
 
     @property

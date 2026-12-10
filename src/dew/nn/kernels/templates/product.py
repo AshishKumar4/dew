@@ -390,7 +390,9 @@ class Support:
 class Blocks:
     """`count` products named `name` to sum, `left(j) @ right(j)` a block `j` (tiles in memory): one a
     block, which a mainloop may issue as a loop over `j`, its operands' fragments loaded a block at a time
-    (`operands.Issuer.summed`), where unrolled ptxas held every block's at once."""
+    (`operands.Issuer.summed`), where unrolled ptxas held every block's at once. `count` an int, or a
+    traced count (a looped walk's, its blocks to a traced row's diagonal): a traced count always loops
+    (`Issuer._entries`)."""
 
-    def __init__(self, name: str, left: Callable, right: Callable, count: int):
+    def __init__(self, name: str, left: Callable, right: Callable, count: int | jax.Array):
         self.name, self.left, self.right, self.count = name, left, right, count
