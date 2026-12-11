@@ -398,8 +398,12 @@ def test_a_file_whose_followed_child_opened_a_checkout_file_to_write_says_so(tmp
     record = followed.recorded(log)["tests/a.py"]
     assert record["depends"] is None and record["why"] == ["opened tests/data.bin to write"]
     (children / "1.log").write_text("owner\ttests/a.py\nbegan\t0\nfile\tsrc/b.py\nended\t1\nclosed\t1\n")
-    record = followed.recorded(log)["tests/a.py"]
-    assert record["depends"] == ["src/b.py", "tests/a.py"] and record["why"] is None
+    # Shared harness code is an input only in the execution contract; a file's own run of it always is.
+    harness = "tests/a.py\ttools/armada/split.py::kept\n\ttools/armada/session.py::kept\n\ttools/armada/"
+    log.write_text(log.read_text().replace("\tclosed", harness + "grading.py::graded\n\tclosed"))
+    record = followed.recorded(log, ("tools/armada/grading.py",))["tests/a.py"]
+    assert record["depends"] == ["src/b.py", "tests/a.py", "tools/armada/grading.py::graded",
+                                 "tools/armada/split.py::kept"] and record["why"] is None
 
 
 def test_read_only_mount_hardlink_ctime_bump_does_not_mark_fixture_written(tmp_path, monkeypatch):
@@ -434,10 +438,7 @@ def test_read_only_mount_hardlink_ctime_bump_does_not_mark_fixture_written(tmp_p
     os.link(unsealed, unsealed_alias)
     writable = checkout / "tests/data.txt"
     writable.write_bytes(b"before")
-    ro_ids = {
-        (fetched.stat().st_dev, fetched.stat().st_ino),
-        (ro_other.stat().st_dev, ro_other.stat().st_ino),
-    }
+    ro_ids = {(each.stat().st_dev, each.stat().st_ino) for each in (fetched, ro_other)}
     real_fstatvfs = os.fstatvfs
 
     def marked_fstatvfs(fd: int):
@@ -458,18 +459,11 @@ def test_read_only_mount_hardlink_ctime_bump_does_not_mark_fixture_written(tmp_p
         os.chmod(payload, payload.stat().st_mode)
     assert payload.stat().st_ctime_ns != before_payload_ctime
     # Same-size writes with mtime rolled back: every alias write must be detected via ctime.
-    for path, content in (
-        (writable, b"after!"),
-        (writable_alias, b"after!"),
-        (unsealed_alias, b"WRITABLE-MODE!"),
-        (symlink_target, b"SYMLINK-ESCAPE"),
-    ):
+    for path, content in ((writable, b"after!"), (writable_alias, b"after!"),
+                          (unsealed_alias, b"WRITABLE-MODE!"), (symlink_target, b"SYMLINK-ESCAPE")):
         path.write_bytes(content)
         os.utime(path, ns=(mtimes[path], mtimes[path]))
     after = watched.stamps(str(checkout), ())
-    assert watched.changed(before, after) == {
-        "tests/data.txt",
-        "tests/ro_view/data.txt",
-        f"tests/fixtures/fetched/{'b' * 64}.npz",
-        f"tests/fixtures/fetched/{'c' * 64}.npz",
-    }
+    assert watched.changed(before, after) == {"tests/data.txt", "tests/ro_view/data.txt",
+                                              f"tests/fixtures/fetched/{'b' * 64}.npz",
+                                              f"tests/fixtures/fetched/{'c' * 64}.npz"}

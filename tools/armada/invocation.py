@@ -12,6 +12,16 @@ import re
 from collections.abc import Mapping
 from pathlib import Path
 
+WHOLE_HARNESS = ("tools/armada/invocation.py", "tools/armada/child_groups.py", "tools/armada/executed.py",
+                 "tools/armada/followed.py", "tools/armada/lifetime.py", "tools/armada/watched.py",
+                 "tools/armada/progress.py")
+"""The harness every test process runs from its start, which every row's key holds whole (ci.py's `SHARED`):
+how it is started, its process group, its recorder and plugins."""
+CONTRACT = (*WHOLE_HARNESS, "tools/armada/grading.py", "tools/armada/recycle.py", "tools/armada/cells.py")
+"""The harness's execution contract: the modules whose code decides how a test is collected, isolated, run
+and judged, each executed part of which a row's key holds (followed.py's `recorded`); `WHOLE_HARNESS`, the
+grader, the recycler of a test process, and a site's cell selection. No other harness code a test process
+runs keys a row: placement, boot, booking, receipts, logging, and the plan's selection a group's members key."""
 DURATIONS = Path("tests/test_durations.json")
 """Each test's seconds, by its node id, as main's CI fold estimates them (fold.py's `entries`): a number, its
 warm time, where only runs whose programs the shared compilation cache held have timed it; [warm, cold] once

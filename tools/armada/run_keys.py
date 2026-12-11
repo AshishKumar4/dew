@@ -686,7 +686,7 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
     held = device_class(network)
     unnamed = baselines(python, rows, held)
     # Each file's record in the process's log (followed.py's `recorded`): none for a file it never reached.
-    executed = followed.recorded(log)
+    executed = followed.recorded(log, invocation.CONTRACT)
     if opened is not None:
         recorded = {read for ran in executed.values() for read in ran["depends"] or ()}
         opened = opened | native_inputs(opened, recorded)

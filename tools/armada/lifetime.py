@@ -99,8 +99,6 @@ def pop() -> None:
     sys.monitoring.restart_events()
 
 
-HARNESS = "tools/armada/"
-"""Where the harness's own modules are, which every key holds by their code (ci.py's `SHARED`, `boot`)."""
 
 
 def kept(read: str | None) -> None:
@@ -228,7 +226,7 @@ def boot() -> None:
         write(SHARED, followed.shadowing(name))
         if followed.checkout(file := getattr(module, "__file__", None) or "", root):
             own = file[len(root):]
-            write(SHARED, own + (followed.CODE + followed.WHOLE if own.startswith(HARNESS) else ""))
+            write(SHARED, own + (followed.CODE + followed.WHOLE if own.startswith(followed.HARNESS) else ""))
     importer = followed.imports(lambda item: write(owner(), item))
     sys.meta_path.insert(0, importer)
     sys.meta_path.append(followed.missed(lambda item: write(owner(), item), root))

@@ -25,7 +25,7 @@ import threading
 import time
 import types
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from pathlib import Path
 
 TOOLS = {"git", "nvidia-smi", "uname", "file", "ptxas", "nvdisasm", "ffmpeg"}
@@ -82,6 +82,8 @@ use of another library in tools/armada; the pool is then read through `jax.devic
 FRACTION = "XLA_PYTHON_CLIENT_MEM_FRACTION"
 SHARED = ""
 """The owner of what runs for every file: before the first test, around them, and after the last."""
+HARNESS = "tools/armada/"
+"""The harness's directory: the recorder, plugins and cache client every test process runs, this file's."""
 CLOSED = "closed"
 """The last line of a log the process wrote to its end: its atexit, registered before any other."""
 READ = "read:"
@@ -822,13 +824,18 @@ def visited(lines: list[list[str]]) -> list[str]:
     return [name for name, item in lines if item == VISIT and name != SHARED]
 
 
-def recorded(path: Path) -> dict[str, dict]:
+def recorded(path: Path, contract: Collection[str] = ()) -> dict[str, dict]:
     """Each test file's record in the log at `path` and its children's (followed.py's `gathered`): the files
     it executed and read, every earlier file's up to the end of its last visit, `SHARED`'s whenever, and its
     own and `SHARED`'s children's (`depends`, None for a file without a key); its reads of the backend and its
     marks; and the GPU memory it held, its children's pools and shares. A file the log never names has no
-    record."""
-    lines = log_events(path)
+    record. The harness's code `SHARED` ran is an input only where it is the execution `contract`'s (how a
+    test is collected, isolated, run and judged): the rest of it, the plan's selection a split file's
+    collection runs (split.py's group, which its key holds by its members), is none (2026-12-10: session.py's
+    `kept`, run in every split file's collection, re-keyed 109,000 seconds of rows a train)."""
+    lines = [[name, item] for name, item in log_events(path)
+             if name != SHARED or not item.startswith(HARNESS) or CODE not in item
+             or item.partition(CODE)[0] in contract]
     closed = [SHARED, CLOSED] in lines
     starts = Counter(name for name, item in lines if item == f"{STARTED}followed")
     launches = Counter(name for name, item in lines if item == f"{STARTED}launched")

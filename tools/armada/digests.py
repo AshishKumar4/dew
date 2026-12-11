@@ -194,10 +194,6 @@ def shapes(module: types.CodeType) -> list[list]:
     return sorted(found, key=json.dumps)
 
 
-HARNESS = "tools/armada/"
-"""The harness's directory: the recorder, plugins and cache client every test process runs, this file's."""
-
-
 FIXTURES = Path("tests/fixtures")
 """The tests' fixtures: each its openers', listers' and probers' input alone (`shared`), and a native reader's
 directories up to it (`native_inputs`)."""
@@ -314,7 +310,7 @@ def lookups(path: str) -> tuple[str, ...]:
     """The import lookups that find module `path` under src/ or tools/ (followed.py's `LOOKUP`), its own name
     in its directory and each package's name on the way down to it, none for any other path. A function of
     the path's text alone, kept: a plan asks it of each of a row's ~3,000 inputs for every row."""
-    if not path.startswith(("src/", "tools/")) or not path.endswith(".py") or path.startswith(HARNESS):
+    if not path.startswith(("src/", "tools/")) or not path.endswith(".py") or path.startswith(followed.HARNESS):
         return ()
     module = Path(path)
     found = module.parent if module.name == "__init__.py" else module.with_suffix("")

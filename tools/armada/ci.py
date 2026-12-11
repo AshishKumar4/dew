@@ -267,9 +267,7 @@ SKIPPED = {"tests/test_multihost.py"}
 """CI runs it in the multihost job, across the containers of an armada gang."""
 
 
-SHARED = ("pyproject.toml", "constraints.txt", "tools/armada/invocation.py", "tools/armada/child_groups.py",
-          "src/dew/_cleanup.py", "tools/armada/executed.py", "tools/armada/followed.py",
-          "tools/armada/lifetime.py", "tools/armada/watched.py", "tools/armada/progress.py")
+SHARED = ("pyproject.toml", "constraints.txt", "src/dew/_cleanup.py", *invocation.WHOLE_HARNESS)
 """The files every test file's key covers whole, a Python module by its code (`code_of`), beside its
 environment's locks (`shared`), the environment's own inputs, which .armada.json names (`environment_files`),
 and .armada.json's parts a test process sees (`armada_seen`): what every test process runs or reads, what it
