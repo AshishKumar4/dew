@@ -9,7 +9,7 @@ import pytest
 
 from dew.config import RunConfig
 from dew.data import Loading, Memory
-from dew.decision import Choice, Decide, decisions, mixture
+from dew.decision import Choice, decisions, mixture
 from dew.decision.config import CrossContext, DecisionRunConfig
 
 pytestmark = pytest.mark.mesh
@@ -54,15 +54,6 @@ ROWS = {
 `tickets` corpus's two training shards and its held rows, and the `billing` and `legacy` corpora."""
 
 
-def replacing(root: Path, manifest: dict, name: str, **changes) -> str:
-    """A descriptor at `name` beside `root` that replaces its manifest by `manifest` with `changes`,
-    naming the canonical manifest `root`'s was made from; its URL."""
-    provenance = {"original_manifest_sha": (root / "manifest.sha256").read_text().strip()}
-    path = root.parent / name
-    path.write_text(json.dumps({"provenance": provenance, **manifest, **changes}))
-    return str(path)
-
-
 def mixture_directory(root: Path, rows: int = 40) -> Path:
     """A mixture directory under `root` of two corpora of `rows` decision rows each, at equal weights."""
     directory = root / "mixture"
@@ -90,69 +81,39 @@ def mixed_run(tmp_path: Path, root: Path, order: str) -> RunConfig:
 
 @pytest.mark.mesh(devices=8)
 def test_a_decision_run_over_a_mixture_resumes_from_its_record_and_its_changed_command_names_it(tmp_path):
-    """A decision run over a mixture records its chain (row 3874): read back from its run.json
-    (`RunConfig.load`), it resumes its checkpoint and trains on (row 3882). Its command run again with the
-    mixture's order changed is refused that position by its plan, naming the record route first, as the
-    run it resumes recorded its chain (`PlanOrderChanged.routes`, row 3881), where it resumes its data
-    exactly (`data_resume="exact"`; relaxed, its default, restarts the data), and the saved schedule's route
-    as a decision run reads its mixture, not the data layer's mix (row 3976), before it writes its own
-    record: the one it resumes is left byte for byte as it was, and resumes."""
+    """Exact resume preserves the record after a changed command. Only a rebuildable chain offers it."""
     from run_kinds import trained
 
-    from dew.data.plan import REBUILD, RECORD, SCHEDULE, PlanOrderChanged
+    from dew.data.plan import REBUILD, RECORD, PlanOrderChanged
 
     root = mixture_directory(tmp_path)
-    trained(mixed_run(tmp_path, root, "schedule"), tmp_path, "mixed",
-            trainer={"name": "mixed", "checkpoint_final": True})
+    original, changed = (mixed_run(tmp_path, root, order) for order in ("schedule", "seeded"))
     directory = tmp_path / "runs" / "mixed"
-    loaded = RunConfig.load(str(directory))
-    trained(loaded, tmp_path, "mixed", trainer={"name": "mixed", "steps": 2,
-                                                "checkpoint_final": True})
-    assert "2" in {path.name for path in directory.iterdir()}
     saved = directory / "run.json"
-    record, written = saved.read_bytes(), saved.stat()
-    with pytest.raises(PlanOrderChanged) as refused:
-        trained(mixed_run(tmp_path, root, "seeded"), tmp_path, "mixed",
-                trainer={"name": "mixed", "steps": 3, "data_resume": "exact"})
-    routes = refused.value.routes
-    assert len(routes) == 3 and (routes[0], routes[-1]) == (RECORD, REBUILD) and SCHEDULE not in routes
-    assert routes[1] == DecisionRunConfig.UNSEEDED
-    # Refused before it writes its record, it never replaces the one it resumes (a write replaces the
-    # file, `write_atomically`), which is as it was, byte for byte, and resumes.
-    assert saved.read_bytes() == record
-    assert (saved.stat().st_ino, saved.stat().st_mtime_ns) == (written.st_ino, written.st_mtime_ns)
-    trained(RunConfig.load(str(directory)), tmp_path, "mixed",
-            trainer={"name": "mixed", "steps": 3, "checkpoint_final": True})
-    assert "3" in {path.name for path in directory.iterdir()}
+    def train(run, steps, **options):
+        return trained(run, tmp_path, "mixed", trainer={"name": "mixed", "steps": steps,
+                                                       "checkpoint_final": True, **options})
 
-
-@pytest.mark.mesh(devices=8)
-def test_a_changed_command_names_no_record_route_where_the_record_would_not_rebuild_its_chains(tmp_path):
-    """A decision run whose record would not rebuild its chains, its validation built in Python, is
-    refused its changed mixture order, resuming its data exactly, without the record route, which would
-    refuse it again (`_read_chain`), where it records its data alone (row 3913)."""
-    from run_kinds import trained
-
-    from dew.data.plan import RECORD, PlanOrderChanged
-
-    root = mixture_directory(tmp_path)
-    trained(mixed_run(tmp_path, root, "schedule"), tmp_path, "mixed",
-            trainer={"name": "mixed", "checkpoint_final": True})
-    saved = tmp_path / "runs" / "mixed" / "run.json"
-    unrebuilt = json.loads(saved.read_text())
-    unrebuilt["fields"]["validation"] = {"unrecorded": "built in Python"}
-    saved.write_text(json.dumps(unrebuilt))
-    with pytest.raises(PlanOrderChanged) as refused:
-        trained(mixed_run(tmp_path, root, "seeded"), tmp_path, "mixed",
-                trainer={"name": "mixed", "steps": 2, "data_resume": "exact"})
-    assert RECORD not in refused.value.routes
-
-
-class Started(DecisionRunConfig):
-    """A decision run that hands back the objective it would train, rather than training it."""
-
-    def train(self, objective, dataset, **settings):
-        return objective
+    train(original, 1)
+    train(RunConfig.load(str(directory)), 2)
+    assert (directory / "2").is_dir()
+    record = saved.read_bytes()
+    for reproducible in (True, False):
+        if not reproducible:
+            unrebuilt = json.loads(record)
+            unrebuilt["fields"]["validation"] = {"unrecorded": "built in Python"}
+            saved.write_text(json.dumps(unrebuilt))
+        before, written = saved.read_bytes(), saved.stat()
+        with pytest.raises(PlanOrderChanged) as refused:
+            train(changed, 3, data_resume="exact")
+        assert (RECORD in refused.value.routes) == reproducible
+        if reproducible:
+            assert tuple(refused.value.routes) == (RECORD, DecisionRunConfig.UNSEEDED, REBUILD)
+        assert saved.read_bytes() == before and saved.stat().st_ino == written.st_ino
+        assert saved.stat().st_mtime_ns == written.st_mtime_ns
+    saved.write_bytes(record)
+    train(RunConfig.load(str(directory)), 3)
+    assert (directory / "3").is_dir()
 
 
 class Fitted(DecisionRunConfig):
@@ -160,17 +121,6 @@ class Fitted(DecisionRunConfig):
 
     def train(self, objective, dataset, **settings):
         return objective, dataset
-
-
-def answered(run: Path) -> Decide:
-    """The task `run` saved, loaded as its users load it, having answered one request over options it
-    states (`run_kinds.requested`) with one of them."""
-    from run_kinds import requested
-
-    task = Decide.from_run(str(run))
-    [answer] = requested(task)
-    assert answer["team"].choice in ("billing", "technical", "sales")
-    return task
 
 
 def context_run() -> DecisionRunConfig:

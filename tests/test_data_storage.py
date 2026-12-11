@@ -1,11 +1,11 @@
 """Conditional publication, transport bounds and URL credentials."""
 
+import contextlib
 import json
 import os
 import subprocess
 import sys
 import threading
-from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -149,21 +149,6 @@ for url, options in (("gs://bucket/value", {"token": "anon", "endpoint_url": sys
         assert [payload for _, payload in versions[key]] == [b"first", b"second"], key
 
 
-class _Observed:
-    """Each process's mirror counters as it last read a row, written to `directory` by its process id: a
-    loading worker's, which the reading process cannot see itself."""
-
-    def __init__(self, directory):
-        self.directory = str(directory)
-
-    def __call__(self, row):
-        from dew.data.storage import Mirrored
-
-        # A loading worker is a process of its own: its mirrors' counters since it began are its reads'.
-        Path(self.directory, f"{os.getpid()}.json").write_text(json.dumps(Mirrored().metrics()))
-        return row
-
-
 COUNTED = ("data/mirror/hits", "data/mirror/misses", "data/mirror/downloaded_bytes")
 """The mirror counters a run's statistics hold to the processes' own, each counted exactly."""
 
@@ -222,12 +207,9 @@ def test_a_runs_mirror_metrics_count_its_loading_workers_reads(tmp_path, workers
                      loading=Loading(workers=workers, max_workers=2, threads=1, read_buffer=1,
                                      worker_buffer=1, cache=False,
                                      host=dataclasses.replace(Host.current(), cpus=4)))
-    reader = loader.train(DataPartition())
-    try:
+    with contextlib.closing(loader.train(DataPartition())) as reader:
         assert len(list(reader)) == 40
         statistics = dict(loader.statistics())
-    finally:
-        reader.close()
     workers_did = _workers_counters(tmp_path / "observed")
     in_workers = not (workers == "auto" and read == "streamed" and not elastic)
     assert (workers_did["data/mirror/misses"] > 0) == in_workers

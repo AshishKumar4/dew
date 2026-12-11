@@ -40,6 +40,13 @@ def given(value: float | int | jax.Array | jax.stages.ArgInfo) -> bool:
     return not isinstance(value, jax.Array | jax.stages.ArgInfo)
 
 
+class Stateless:
+    """One-step solver with no state to carry through the walk."""
+
+    def init(self, x, times, process, *, key) -> tuple[()]:
+        return ()
+
+
 class Solver(Protocol[StateT]):
     """The interface for one diffusion solver step and the state it keeps between steps.
 
@@ -466,11 +473,6 @@ def _moved(x, output, row: jax.Array, shift: int, partner: int, kept: int) -> Mo
     held = ~over & jnp.isfinite(low)
     return Moved(jnp.where(over, jnp.zeros_like(whole), whole), jnp.where(held, low, jnp.zeros_like(low)), x,
                  over, finite, shift, partner, kept)
-
-
-def _column(names: tuple[str, ...], name: str) -> int:
-    """`name`'s column in a row of weights that leads with `names`."""
-    return names.index(name)
 
 
 def _history_gaps(orders: Sequence[int]) -> list[tuple[int, int]]:

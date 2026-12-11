@@ -68,11 +68,8 @@ def test_a_compiled_reader_hashes_its_store_in_memory_no_more_to_name_it(read):
     data = compile(kept.repeat().batch(2), read=read, loading=READ)
     before = len(store.hashed)
     for _ in range(3):
-        reader = data.train(DataPartition())
-        try:
+        with contextlib.closing(data.train(DataPartition())) as reader:
             listed(reader, 2)
-        finally:
-            reader.close()
     assert len(store.hashed) == before
 
 
@@ -97,12 +94,9 @@ def test_a_mixture_members_draws_stay_as_they_were_when_another_member_joins():
     name draw apart."""
     def draws(members):
         data = compile(mix(members).batch(4), read="indexed", loading=READ, seed=5)
-        stream = data.train(DataPartition())
-        try:
+        with contextlib.closing(data.train(DataPartition())) as stream:
             return {(int(index), int(of)): int(draw) for batch in stream
                     for index, of, draw in zip(batch["id"], batch["member"], batch["draw"], strict=True)}
-        finally:
-            stream.close()
 
     alone = draws([member("kept", 1)])
     joined = draws([member("joining", 0), member("kept", 1)])
@@ -117,13 +111,10 @@ def test_a_member_named_as_a_place_keeps_its_draws_when_an_unnamed_one_joins():
     unnamed member keeps its own when that named member joins ahead of it."""
     def draws(members, of):
         data = compile(mix(members).batch(4), read="indexed", loading=READ, seed=5)
-        stream = data.train(DataPartition())
-        try:
+        with contextlib.closing(data.train(DataPartition())) as stream:
             return {int(index): int(draw) for batch in stream
                     for index, at, draw in zip(batch["id"], batch["member"], batch["draw"], strict=True)
                     if at == of}
-        finally:
-            stream.close()
 
     for name in ("place:0", "#0", "0"):
         alone = draws([member(name, 1)], 1)
@@ -273,26 +264,6 @@ class Scored:
                 "targets": np.int32(ValidTargets(role=self.role, measured=False)(scored))}
 
 
-@dataclasses.dataclass(frozen=True)
-class Encoded(grain.MapTransform):
-    """A step that stores a record as the artifact codec's bytes, which `Restored` reads back."""
-
-    def map(self, element):
-        from dew.data.sources.codec import encode
-
-        return encode(element)
-
-
-@dataclasses.dataclass(frozen=True)
-class Restored(grain.MapTransform):
-    """A step that reads back the record `Encoded` stored."""
-
-    def map(self, element):
-        from dew.data.sources.codec import decode
-
-        return decode(element)
-
-
 def roled(source, length, scored, count=4):
     """`count` token rows of `length`, the first `scored` of each row's targets in role 1."""
     roles = np.asarray([1] * (scored + 1) + [0] * (length - scored - 1), np.int32)
@@ -439,27 +410,18 @@ def test_an_edit_to_a_configured_factorys_module_alone_is_environment(tmp_path, 
         pipeline = Pipeline(source(8)).map(configured).shuffle(0).repeat().batch(2)
         return compile(pipeline, read=read, loading=READ).train(DataPartition())
 
-    first = reader(1)
-    try:
+    with contextlib.closing(reader(1)) as first:
         next(first)
         state = first.get_state()
         expected = listed(first, 2)
-    finally:
-        first.close()
     module.write_text(factory + "# an edit that changes no code\n")
-    edited = reader(1)
-    try:
+    with contextlib.closing(reader(1)) as edited:
         edited.set_state(state)
         assert edited.manifest_changes == ()
         assert listed(edited, 2) == expected
-    finally:
-        edited.close()
-    other = reader(2)
-    try:
+    with contextlib.closing(reader(2)) as other:
         with pytest.raises(ValueError):
             other.set_state(state)
-    finally:
-        other.close()
 
 
 @dataclasses.dataclass(frozen=True)

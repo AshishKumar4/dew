@@ -1,10 +1,10 @@
 """Automatic caching: a chain's leading deterministic maps read back from what an earlier run made."""
 
+import contextlib
 import itertools
 from dataclasses import dataclass, field
 from pathlib import Path
 
-import grain.python as grain
 import numpy as np
 import pytest
 
@@ -13,7 +13,6 @@ from dew.data.cache import automatic_root
 from dew.data.compile import compile
 from dew.data.dataset import DataPartition
 from dew.data.pipeline import Pipeline, Rejected
-from dew.data.sources.grain import from_grain
 
 RECORDS = 8
 READS = ["memory", "indexed"]
@@ -57,25 +56,13 @@ def sharded() -> Memory:
     return Memory([{"id": np.int32(index)} for index in range(RECORDS)], shard_rows=3)
 
 
-def mapped(step: Counted, source: Memory | None = None) -> Pipeline:
-    """`step` over `source` as a chain's leading map, its records shuffled after it: globally, or in a
-    window where it rejects some, as a read by index shuffles no order a step can drop from."""
-    pipeline = Pipeline(records() if source is None else source)
-    if step.rejects:
-        return pipeline.filter_map(step, identity="counted@1").shuffle(0, window=4)
-    return pipeline.map(step, identity="counted@1").shuffle(0)
-
-
 def read(chain: Pipeline, how: str, *, cache: bool = True, passes: int = 1) -> list[tuple[int, int]]:
     """`passes` whole passes of `chain`, batched by two, as `(id, value)` pairs in the order read."""
     loader = compile(chain.repeat(passes).batch(2, drop_remainder=False), read=how,
                      loading=Loading(workers=0, threads=1, read_buffer=1, cache=cache))
-    stream = loader.train(DataPartition())
-    try:
+    with contextlib.closing(loader.train(DataPartition())) as stream:
         return [(int(row), int(value)) for batch in stream
                 for row, value in zip(batch["id"], batch["value"], strict=True)]
-    finally:
-        stream.close()
 
 
 def generations(root: str | None = None) -> list[Path]:
@@ -107,23 +94,14 @@ def test_a_chain_resumes_across_its_automatic_cache_turned_on_or_off(saved_with,
 
     read(windowed(Counted(rejects=rejects)), how)
     assert generations()
-    whole = loader(saved_with).train(DataPartition())
-    try:
+    with contextlib.closing(loader(saved_with).train(DataPartition())) as whole:
         expected = ids(whole)
-    finally:
-        whole.close()
-    stopped = loader(saved_with).train(DataPartition())
-    try:
+    with contextlib.closing(loader(saved_with).train(DataPartition())) as stopped:
         assert ids(itertools.islice(stopped, 3)) == expected[:3]
         state = stopped.get_state()
-    finally:
-        stopped.close()
-    resumed = loader(not saved_with).train(DataPartition())
-    try:
+    with contextlib.closing(loader(not saved_with).train(DataPartition())) as resumed:
         resumed.set_state(state)
         assert ids(resumed) == expected[3:]
-    finally:
-        resumed.close()
 
 
 @dataclass(frozen=True)
@@ -139,11 +117,6 @@ LAYOUTS = {
     "mixture": lambda: mix([Pipeline(records(offset)).map(Counted(), identity=f"counted-{offset}@1")
                             .filter(Kept(), identity="kept@1") for offset in (0, 100)]),
 }
-
-
-def unnamed():
-    """A Grain dataset given no name, whose content no cache can key."""
-    return from_grain(grain.MapDataset.source([{"id": np.int32(index)} for index in range(RECORDS)]))
 
 
 @pytest.mark.parametrize("how", READS)
@@ -170,11 +143,8 @@ def test_an_image_a_record_names_by_path_is_read_past_the_automatic_cache(tmp_pa
     def pixels() -> list[int]:
         loader = compile(chain.repeat(1).batch(2, drop_remainder=False), read=how,
                          loading=Loading(workers=0, threads=1, read_buffer=1))
-        stream = loader.train(DataPartition())
-        try:
+        with contextlib.closing(loader.train(DataPartition())) as stream:
             return sorted(int(image[0, 0, 0]) for batch in stream for image in batch["image"])
-        finally:
-            stream.close()
 
     drawn(10)
     assert pixels() == [10] * RECORDS and generations()
@@ -184,8 +154,3 @@ def test_an_image_a_record_names_by_path_is_read_past_the_automatic_cache(tmp_pa
     assert len(step.calls) == calls, "the costly map before the decode is read back"
 
 
-@dataclass(frozen=True)
-class Plain:
-    """A dataclass of no module of Dew's, which the artifact codec has no schema for."""
-
-    name: str = "plain"

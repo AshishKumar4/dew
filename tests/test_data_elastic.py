@@ -6,6 +6,7 @@ so its rows are one reader's and its position, the same on every reader, resumes
 pool's own resume is tests/test_multiprocess.py's
 (`test_an_elastic_filtered_stream_resumes_on_another_process_count`)."""
 
+import contextlib
 import dataclasses
 import itertools
 import json
@@ -75,6 +76,27 @@ def one_readers(shares, count: int, whole: list, steps, read=rows) -> None:
         assert held == [whole[step][index::count] for index in range(count)]
 
 
+def check_replay(opened, expected, saved, resumed, *, stop=3, read=rows):
+    """Check each reader's records against the independent order, before and after one saved cursor."""
+    def readers(stack, count, workers, state=None):
+        shares = []
+        for i in range(count):
+            share = stack.enter_context(contextlib.closing(opened(i, count, workers)))
+            if state is not None:
+                share.set_state(state)
+            shares.append(share)
+        return shares
+
+    with contextlib.ExitStack() as stack:
+        shares = readers(stack, *saved)
+        one_readers(shares, saved[0], expected, range(stop), read)
+        state, = {share.get_state() for share in shares}
+    with contextlib.ExitStack() as stack:
+        shares = readers(stack, *resumed, state=state)
+        one_readers(shares, resumed[0], expected, range(stop, len(expected)), read)
+    return state
+
+
 @dataclasses.dataclass(frozen=True)
 class Counting:
     """The record as it is, its id noted in `calls`."""
@@ -106,18 +128,12 @@ def test_an_elastic_position_is_every_readers_and_resumes_on_another_count(saved
     checkpoint lets any reader count read (`position.translates`); readers of another count restored from
     it read the batches one reader reads from there, each its share."""
     whole = [rows(batch) for batch in itertools.islice(reader(stream(elastic=False), 0, 1), 5)]
-    shares = [reader(stream(), index, saved) for index in range(saved)]
-    one_readers(shares, saved, whole, range(3))
-    per_share = [rows(next(reader(stream(elastic=False), index, saved))) for index in range(saved)]
-    assert sorted(itertools.chain(*per_share)) != sorted(whole[0])
-    states = {share.get_state() for share in shares}
-    assert len(states) == 1
-    (state,) = states
+    apart = [rows(next(reader(stream(elastic=False), i, saved))) for i in range(saved)]
+    assert sorted(itertools.chain(*apart)) != sorted(whole[0])
+    def opened(i, n, w):
+        return worker_reader(stream(), i, n, w)
+    state = check_replay(opened, whole, (saved, 0), (resumed, 0))
     assert _position.translates(state) and _position.decode(state) is None
-    again = [reader(stream(), index, resumed) for index in range(resumed)]
-    for share in again:
-        share.set_state(state)
-    one_readers(again, resumed, whole, range(3, 5))
 
 
 def test_a_finite_elastic_read_ends_on_every_reader_at_once_its_last_batch_filled():
@@ -149,24 +165,7 @@ def test_an_elastic_read_in_loading_workers_reads_one_readers_order_and_resumes_
     and the position readers of one count save in workers of one count resumes readers of another
     in another count of workers, in the batches one reader reads from there, without `.elastic()`."""
     whole = [rows(batch) for batch in itertools.islice(reader(stream(elastic=False), 0, 1), 5)]
-    (readers, workers), (again, more) = saved, resumed
-    shares = [worker_reader(stream(), index, readers, workers) for index in range(readers)]
-    try:
-        one_readers(shares, readers, whole, range(3))
-        states = {share.get_state() for share in shares}
-    finally:
-        for share in shares:
-            share.close()
-    assert len(states) == 1
-    (state,) = states
-    shares = [worker_reader(stream(), index, again, more) for index in range(again)]
-    try:
-        for share in shares:
-            share.set_state(state)
-        one_readers(shares, again, whole, range(3, 5))
-    finally:
-        for share in shares:
-            share.close()
+    check_replay(lambda i, n, w: worker_reader(stream(), i, n, w), whole, saved, resumed)
 
 
 def jsonl_ids(tmp_path, *, elastic: bool = True) -> Pipeline:
@@ -208,35 +207,15 @@ def test_an_elastic_stream_in_loading_workers_reads_one_readers_order_and_resume
         chain = Pipeline(Files(tuple(urls), format="jsonl")).repeat().filter(odd).batch(BATCH)
         return (chain.elastic() if elastic else chain).read("streamed")
 
-    one = [np.asarray(batch["id"]).tolist()
-           for batch in itertools.islice(reader(ids(elastic=False), 0, 1), 5)]
-    (readers, workers), (again, more) = saved, resumed
-
-    def opened(count: int, loaders: int):
-        loading = Loading(workers=loaders, threads=2, read_buffer=2, worker_buffer=2)
-        return [compile(ids(elastic=True), loading=loading, seed=3).train(DataPartition(index, count))
-                for index in range(count)]
-
-    def ids_of(batch) -> list[int]:
+    def ids_of(batch):
         return np.asarray(batch["id"]).tolist()
 
-    shares = opened(readers, workers)
-    try:
-        one_readers(shares, readers, one, range(3), ids_of)
-        states = {share.get_state() for share in shares}
-    finally:
-        for share in shares:
-            share.close()
-    assert len(states) == 1
-    (state,) = states
-    shares = opened(again, more)
-    try:
-        for share in shares:
-            share.set_state(state)
-        one_readers(shares, again, one, range(3, 5), ids_of)
-    finally:
-        for share in shares:
-            share.close()
+    chain = ids(elastic=True)
+    def opened(i, n, w):
+        data = compile(chain, loading=dataclasses.replace(READ, workers=w), seed=3)
+        return data.train(DataPartition(i, n))
+    one = [ids_of(batch) for batch in itertools.islice(reader(ids(elastic=False), 0, 1), 5)]
+    check_replay(opened, one, saved, resumed, read=ids_of)
 
 
 def test_an_elastic_stream_of_one_file_reads_one_order_whatever_its_workers(tmp_path):
@@ -257,19 +236,13 @@ def test_an_elastic_stream_of_one_file_reads_one_order_whatever_its_workers(tmp_
 
     one = [np.asarray(batch["id"]).tolist()
            for batch in itertools.islice(reader(chain(elastic=False), 0, 1), 6)]
-    saved = opened(2)
-    try:
+    with contextlib.closing(opened(2)) as saved:
         assert [np.asarray(next(saved)["id"]).tolist() for _ in range(2)] == one[:2]
         state = saved.get_state()
-    finally:
-        saved.close()
     for loaders in (0, 3):
-        resumed = opened(loaders)
-        try:
+        with contextlib.closing(opened(loaders)) as resumed:
             resumed.set_state(state)
             assert [np.asarray(next(resumed)["id"]).tolist() for _ in range(4)] == one[2:6], loaders
-        finally:
-            resumed.close()
 
 
 def test_an_elastic_stream_of_a_volatile_source_reads_in_no_loading_workers_alone(tmp_path):
@@ -309,21 +282,15 @@ def test_an_elastic_streams_chunk_counts_hold_every_row_it_handed_on(tmp_path, w
              .batch(4).elastic().read("streamed"))
     loading = Loading(workers=workers, threads=2, read_buffer=2, worker_buffer=2)
     data = compile(chain, loading=loading, seed=3)
-    opened = data.train(DataPartition(0, 1))
-    try:
+    with contextlib.closing(data.train(DataPartition(0, 1))) as opened:
         listed(opened, 1)
         assert data.statistics()["data/chunks_per_record/docs"] == 2.0
         state = opened.get_state()
-    finally:
-        opened.close()
-    resumed = data.train(DataPartition(0, 1))
-    try:
+    with contextlib.closing(data.train(DataPartition(0, 1))) as resumed:
         resumed.set_state(state)
         assert data.statistics()["data/chunks_per_record/docs"] == 2.0
         listed(resumed, 1)
         assert data.statistics()["data/chunks_per_record/docs"] == 2.0
-    finally:
-        resumed.close()
 
 
 @pytest.mark.parametrize("workers", [0, 2])
@@ -339,24 +306,15 @@ def test_an_elastic_stream_restored_and_saved_again_resumes_where_it_was(tmp_pat
     loading = Loading(workers=workers, threads=2, read_buffer=2, worker_buffer=2)
     whole = [np.asarray(batch["id"]).tolist()
              for batch in itertools.islice(compile(chain, loading=loading, seed=3).train(DataPartition()), 4)]
-    first = compile(chain, loading=loading, seed=3).train(DataPartition())
-    try:
+    with contextlib.closing(compile(chain, loading=loading, seed=3).train(DataPartition())) as first:
         next(first)
         saved = first.get_state()
-    finally:
-        first.close()
-    again = compile(chain, loading=loading, seed=3).train(DataPartition())
-    try:
+    with contextlib.closing(compile(chain, loading=loading, seed=3).train(DataPartition())) as again:
         again.set_state(saved)
         saved_again = again.get_state()
-    finally:
-        again.close()
-    last = compile(chain, loading=loading, seed=3).train(DataPartition())
-    try:
+    with contextlib.closing(compile(chain, loading=loading, seed=3).train(DataPartition())) as last:
         last.set_state(saved_again)
         assert [np.asarray(next(last)["id"]).tolist() for _ in range(3)] == whole[1:4]
-    finally:
-        last.close()
 
 
 @pytest.mark.parametrize("within", [False, True], ids=["after-the-stream", "within-each-shard"])
@@ -385,14 +343,11 @@ def test_an_elastic_stream_without_workers_counts_chunks_as_an_ordinary_read_doe
             state = opened.get_state()
         finally:
             opened.close()
-        resumed = data.train(DataPartition())
-        try:
+        with contextlib.closing(data.train(DataPartition())) as resumed:
             resumed.set_state(state)
             found.append(data.statistics()["data/chunks_per_record/docs"])
             next(resumed)
             found.append(data.statistics()["data/chunks_per_record/docs"])
-        finally:
-            resumed.close()
         return found
 
     assert statistics(elastic=True) == statistics(elastic=False)
@@ -413,23 +368,14 @@ def test_an_elastic_stream_saved_inside_a_group_resumes_on_another_count_of_work
         loading = Loading(workers=workers, threads=2, read_buffer=2, worker_buffer=2)
         return compile(chain, loading=loading, seed=3).train(DataPartition())
 
-    whole = opened(saved)
-    try:
+    with contextlib.closing(opened(saved)) as whole:
         batches = [np.asarray(next(whole)["id"]).tolist() for _ in range(4)]
-    finally:
-        whole.close()
-    first = opened(saved)
-    try:
+    with contextlib.closing(opened(saved)) as first:
         assert np.asarray(next(first)["id"]).tolist() == batches[0]
         state = first.get_state()
-    finally:
-        first.close()
-    again = opened(resumed)
-    try:
+    with contextlib.closing(opened(resumed)) as again:
         again.set_state(state)
         assert [np.asarray(next(again)["id"]).tolist() for _ in range(3)] == batches[1:]
-    finally:
-        again.close()
 
 
 def test_elastic_and_per_share_positions_refuse_each_others_read():
@@ -750,28 +696,11 @@ def test_a_ramped_elastic_read_reads_one_readers_steps_and_resumes_on_another_co
     1913: an elastic read under a ramp was refused where the ramp opened it)."""
     ramp = Ramp(start=4, increment=4, samples=16)
 
-    def ramped_reader(index, count):
-        return ramped(compile(stream(), loading=READ, seed=3), ramp).train(DataPartition(index, count))
-
-    whole = [rows(batch) for batch in listed(ramped_reader(0, 1), 7)]
+    train = ramped(compile(stream(), loading=READ, seed=3), ramp).train
+    whole = [rows(batch) for batch in listed(train(DataPartition()), 7)]
     assert {len(step) for step in whole[:3]} == {4} and len(whole[-1]) == BATCH
-    shares = [ramped_reader(index, saved) for index in range(saved)]
-    # Three steps of four records: the read's second batch half handed over.
-    for step in range(3):
-        held = [rows(next(share)) for share in shares]
-        assert [row for index in range(saved) for row in held[index]] == [
-            whole[step][at] for index in range(saved) for at in range(index, len(whole[step]), saved)]
-    states = {share.get_state() for share in shares}
-    assert len(states) == 1
-    (state,) = states
+    state = check_replay(lambda i, n, _: train(DataPartition(i, n)), whole, (saved, 0), (resumed, 0))
     assert _position.translates(state)
-    again = [ramped_reader(index, resumed) for index in range(resumed)]
-    for share in again:
-        share.set_state(state)
-    for step in range(3, 7):
-        held = [rows(next(share)) for share in again]
-        assert [row for index in range(resumed) for row in held[index]] == [
-            whole[step][at] for index in range(resumed) for at in range(index, len(whole[step]), resumed)]
 
 
 @pytest.mark.parametrize("count", [2, 4])

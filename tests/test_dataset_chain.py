@@ -1,5 +1,6 @@
 """The chain surface: stores carry the verbs, mix reads members of every kind, holdout splits by identity."""
 
+import contextlib
 import collections
 import dataclasses
 from dataclasses import dataclass
@@ -184,12 +185,9 @@ def test_a_corpus_counts_the_source_examples_an_objective_makes_its_rows_of(read
              else (text.Chunks(2, fields=("tokens",)),))
     data = compile(_asked(read).batch(2), objective=ObjectiveData(train=steps), read=read,
                    loading=dataclasses.replace(READ, workers=workers), examples=12)
-    stream = data.train(DataPartition())
-    try:
+    with contextlib.closing(data.train(DataPartition())) as stream:
         rows = sum(len(batch["id"]) for batch in stream)
         counts = data.statistics()
-    finally:
-        stream.close()
     if expansion == "questions":
         assert rows == 24 - 4 == 20
         assert (counts["data/rows/asked"], counts["data/rejected/asked/third question"]) == (8, 4)
@@ -221,14 +219,11 @@ def test_a_memory_read_that_makes_its_rows_as_it_holds_them_counts_its_source_ex
     data = compile(_asked("memory", shuffled=False).batch(2), read="memory",
                    loading=dataclasses.replace(READ, workers=workers),
                    objective=ObjectiveData(train=(Questioned(), step, ThirdQuestionRefused())))
-    stream = data.train(DataPartition())
-    try:
+    with contextlib.closing(data.train(DataPartition())) as stream:
         for read in (3, 12):
             for _ in range(read):
                 next(stream)
             assert data.statistics()["data/rows/asked"] == 12
-    finally:
-        stream.close()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -328,12 +323,9 @@ def test_a_token_holdouts_spans_are_resolved_by_one_scan_of_its_order():
     counted = Pipeline(Memory(documents)).map(Counted(), identity="counted@1")
     train, _ = counted.shuffle(0).holdout(tokens=0.25)
     loader = compile(train.batch(1), read="indexed", loading=Loading(workers=0))
-    stream = loader.train(DataPartition())
-    try:
+    with contextlib.closing(loader.train(DataPartition())) as stream:
         rows = [next(stream) for _ in range(loader.records)]
         stream.get_state()
-    finally:
-        stream.close()
     read = {int(row["text"][0][0]) // 100 * 100 for row in rows}
     held = [start for start in range(0, 800, 100) if start not in read]
     assert held and all(mapped[start] == 1 for start in held), (mapped, read)
@@ -355,12 +347,9 @@ def test_a_reads_rejection_warning_is_its_loadings_warn_over(read, caplog):
         caplog.clear()
         loading = dataclasses.replace(READ, warn_over=warn_over)
         chain = Memory(rows("a", 30)).named("sample").filter_map(drop_lasts_of_threes).repeat().batch(2)
-        stream = compile(chain, read=read, loading=loading).train(DataPartition())
-        try:
+        with contextlib.closing(compile(chain, read=read, loading=loading).train(DataPartition())) as stream:
             for _ in range(8):
                 next(stream)
-        finally:
-            stream.close()
         return any(record.name == "dew.data.mixing" and record.levelname == "WARNING"
                    for record in caplog.records)
 
@@ -414,12 +403,9 @@ def test_a_batched_map_that_keeps_its_rows_groups_the_order_whatever_reads_it(re
     def read_by(partition: DataPartition) -> list[tuple[int, int]]:
         data = compile(chain, read=read, loading=READ)
         assert data.plan is not None and data.plan.lowering == "global"
-        reader = data.train(partition)
-        try:
+        with contextlib.closing(data.train(partition)) as reader:
             # An epoch's twelve steps, each share's part of each step's two rows.
             batches = [next(reader) for _ in range(24 // 2)]
-        finally:
-            reader.close()
         ids = [int(i) for batch in batches for i in np.asarray(batch["i"]).ravel()]
         groups = [int(group) for batch in batches for group in np.asarray(batch["group"]).ravel()]
         assert len(ids) == len(groups) == 24 // partition.count, (len(ids), np.shape(batches[0]["i"]))
@@ -474,11 +460,8 @@ def test_a_batched_map_that_keeps_its_rows_makes_each_group_once_however_its_row
     def read(chain) -> list[tuple[int, int]]:
         GROUPS_MADE.clear()
         data = compile(chain, read="indexed", loading=dataclasses.replace(READ, threads=threads))
-        reader = data.train(DataPartition())
-        try:
+        with contextlib.closing(data.train(DataPartition())) as reader:
             batches = [next(reader) for _ in range(24 // 2)]
-        finally:
-            reader.close()
         return [(int(i), int(group)) for batch in batches
                 for i, group in zip(np.asarray(batch["i"]).ravel(), np.asarray(batch["group"]).ravel(),
                                     strict=True)]
@@ -511,11 +494,8 @@ def test_a_batched_map_that_keeps_its_rows_groups_alike_at_any_share_count_under
 
     def read_by(partition: DataPartition) -> list[tuple[int, int]]:
         data = compile(chain.batch(2), read=read, loading=READ)
-        reader = data.train(partition)
-        try:
+        with contextlib.closing(data.train(partition)) as reader:
             batches = [next(reader) for _ in range(24 // 2)]
-        finally:
-            reader.close()
         return [(int(i), int(group)) for batch in batches
                 for i, group in zip(np.asarray(batch["i"]).ravel(), np.asarray(batch["group"]).ravel(),
                                     strict=True)]

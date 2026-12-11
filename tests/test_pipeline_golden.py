@@ -2,6 +2,7 @@
 the recipe it replaced compiled it (the public image steps pinned), two workers over two shares, saved
 and resumed (the one case of the frozen references that went red in CI)."""
 
+import contextlib
 import gzip
 import importlib.util
 import itertools
@@ -52,26 +53,17 @@ def test_loader_batches_positions_and_rng_match_the_frozen_reference():
     assert loaded.held_out == expected["held_out"]
     for share in range(shares):
         partition = DataPartition(share, shares)
-        reader = loaded.train(partition)
-        try:
+        with contextlib.closing(loaded.train(partition)) as reader:
             first = [_oracle().digest(row) for row in itertools.islice(reader, 4)]
             state = reader.get_state()
             rest = [_oracle().digest(row) for row in itertools.islice(reader, 4)]
-        finally:
-            reader.close()
         assert first == expected["shares"][share]["first"]
         assert rest == expected["shares"][share]["after_save"]
-        resumed = loaded.train(partition)
-        try:
+        with contextlib.closing(loaded.train(partition)) as resumed:
             resumed.set_state(state)
             assert [_oracle().digest(row) for row in itertools.islice(resumed, 4)] == rest
-        finally:
-            resumed.close()
         if loaded.val is not None:
-            held = loaded.val(partition)
-            try:
+            with contextlib.closing(loaded.val(partition)) as held:
                 observed = [_oracle().digest(row) for row in itertools.islice(held, 100)]
                 assert next(held, None) is None
-            finally:
-                held.close()
             assert observed == expected["shares"][share]["validation"]

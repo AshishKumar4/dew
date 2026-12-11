@@ -17,7 +17,7 @@ from dew.data.pipeline import Dataset
 
 from .base import Read, Shard, ShardManifest, _single_indexed_manifest, source_record
 from .codec import Value
-from .iterator import _StreamIterator
+from .iterator import _Stream, _StreamIterator
 
 if TYPE_CHECKING:
     import datasets
@@ -116,7 +116,7 @@ class HF(Dataset):
 
         if not isinstance(shard, _HFShard) or not isinstance(self.dataset, IterableDataset):
             raise ValueError("a Hugging Face stream needs its own shard descriptor")
-        return _Streamed(_undecoded(self.dataset), shard)
+        return _Stream(_shard_reader, _undecoded(self.dataset), shard)
 
     def metadata(self) -> Mapping[str, object]:
         """Its class names (`class_names`), as Hub states a prepared dataset's, and
@@ -156,29 +156,17 @@ def class_names(features: Mapping[str, object] | None) -> dict[str, tuple[str, .
             if isinstance(feature, ClassLabel)}
 
 
-class _Streamed(grain.IterDataset):
-    """An `IterableDataset` as a Grain stream, its position its `state_dict`.
-    Each opening shards its own dataset, also before a row-wise node split:
-    an IterableDataset keeps the position of the iterator it made last, and
-    the position `load_state_dict` gave it for every later one."""
+def _shard_reader(source: datasets.IterableDataset, shard: _HFShard) -> grain.DatasetIterator:
+    """Each opening owns its HF iterator and state, including a row-wise split of one file."""
+    if shard.count <= source.n_shards:
+        dataset = source.shard(num_shards=shard.count, index=shard.index, contiguous=True)
+    else:
+        from datasets.distributed import split_dataset_by_node
 
-    def __init__(self, dataset: datasets.IterableDataset, shard: _HFShard):
-        super().__init__()
-        self._dataset = dataset
-        self._shard = shard
-
-    def __iter__(self) -> grain.DatasetIterator:
-        shard = self._shard
-        if shard.count <= self._dataset.n_shards:
-            dataset = self._dataset.shard(num_shards=shard.count, index=shard.index, contiguous=True)
-        else:
-            from datasets.distributed import split_dataset_by_node
-
-            dataset = self._dataset.shard(num_shards=1, index=0, contiguous=True)
-            dataset = split_dataset_by_node(dataset, rank=shard.index, world_size=shard.count)
-        # The iterator bridge reads it (`iterator._StreamIterator`), its position the dataset's own.
-        return _StreamIterator(functools.partial(_Rows, dataset), shard.id, state=_Rows.state,
-                               load_state=_Rows.resume)
+        dataset = split_dataset_by_node(source.shard(num_shards=1, index=0, contiguous=True),
+                                        rank=shard.index, world_size=shard.count)
+    return _StreamIterator(functools.partial(_Rows, dataset), shard.id, state=_Rows.state,
+                           load_state=_Rows.resume)
 
 
 class _Rows(Iterator[Batch]):

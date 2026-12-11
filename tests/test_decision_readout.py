@@ -46,12 +46,6 @@ def model(head, softcap: float | None = 3.0) -> DecisionModel:
     return DecisionModel(backbone(softcap), head)
 
 
-def moved(tree, seed: int):
-    """`tree` with each leaf moved by a seed's draw, so the draws differ in every weight."""
-    key = jax.random.key(seed)
-    return jax.tree.map(lambda leaf: leaf * (1 + 0.05 * jax.random.normal(key, leaf.shape)), tree)
-
-
 def rows_of(seed: int, count: int = 4):
     rng = np.random.default_rng([0x1AB, seed])
     words = ["one", "two", "three", "four", "five", "six"]

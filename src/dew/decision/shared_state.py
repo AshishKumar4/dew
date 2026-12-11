@@ -80,10 +80,10 @@ def takes(held: Sequence[Encoded], row: Encoded, max_len: int, count: int, *, em
     shared = held[0].questions[0].span[0]
     if not shared and not empty:
         return False
-    whole = all(each.state_kept == each.state_tokens for each in (held[0], row))
-    alike = held[0].tokens[:shared] == row.tokens[:row.questions[0].span[0]]
-    return (whole and alike and len(held) < count
-            and shared + sum(len(each.tokens) - shared for each in (*held, row)) <= max_len)
+    return (len(held) < count and held[0].state_kept == held[0].state_tokens
+            and row.state_kept == row.state_tokens and row.questions[0].span[0] == shared
+            and held[0].tokens[:shared] == row.tokens[:shared]
+            and len(row.tokens) + sum(len(each.tokens) - shared for each in held) <= max_len)
 
 
 def merged(rows: Sequence[Encoded], *, chained: bool = False, streamed: bool = False) -> Encoded:
@@ -121,17 +121,14 @@ def merged(rows: Sequence[Encoded], *, chained: bool = False, streamed: bool = F
             readout=None if laid.readout is None else laid.readout + moved))
         moved += len(row.tokens) - shared
     first = rows[0]
-    row = Encoded(tuple(tokens), tuple(questions), tuple(positions), None, first.state_tokens,
+    branches = tuple(document - 1 for document in documents) if streamed or chained else None
+    return Encoded(tuple(tokens), tuple(questions), tuple(positions), None, first.state_tokens,
                   first.state_kept, instructions_cut=sum(row.instructions_cut for row in rows),
                   options_cut=sum(row.options_cut for row in rows), state_cut=first.state_cut,
                   state_characters_cut=first.state_characters_cut,
-                  options_alike=any(row.options_alike for row in rows))
-    if streamed:
-        # A stream is its document's number less one: the shared part's 0.
-        return dataclasses.replace(row, streams=tuple(document - 1 for document in documents))
-    return dataclasses.replace(
-        row, forked=tuple(documents),
-        forked_parents=tuple(document - 1 for document in documents) if chained else None)
+                  options_alike=any(row.options_alike for row in rows),
+                  streams=branches if streamed else None, forked=None if streamed else tuple(documents),
+                  forked_parents=branches if chained and not streamed else None)
 
 
 def fork_depth(layout: Layout) -> int:

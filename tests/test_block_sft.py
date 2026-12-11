@@ -17,19 +17,15 @@ import optax
 import pytest
 from diffusion_support import moved_weights, objective_gradient
 from flax import linen as nn
-from flax.traverse_util import flatten_dict, unflatten_dict
 from model_support import attending
 from reference_error import assert_computes_the_oracle, widened
-from safetensors.numpy import load_file
 
 from dew import Trainer
 from dew.checkpoints import Checkpoints
 from dew.data.dataset import Loader
 from dew.interop import Pretrained
-from dew.interop.diffusion_gemma import translate_weights
 from dew.objectives.base import Step
 from dew.objectives.diffusion.block import BlockDiffusionObjective
-from dew.optim import scale_by_qk_clip
 from dew.training import MeshSpec, TrainerAdvanced
 from dew.training.transaction import example_fields
 
@@ -65,11 +61,6 @@ def objective(loaded, *, variables=None, **kwargs):
     values = loaded.variables if variables is None else variables
     return BlockDiffusionObjective(loaded.model, prompt_length=4, num_canvases=2,
                                    variables=values, **kwargs)
-
-
-def reference_variables(loaded, name):
-    values, _ = translate_weights(load_file(str(REFERENCES / name)), loaded.config)
-    return nn.unbox(objective(loaded, variables=values).init(jax.random.key(0)))
 
 
 def trainer_update(obj, batch, run_key, optimizer, advanced: TrainerAdvanced | None = None):
@@ -211,22 +202,3 @@ def test_real_trainer_update_and_checkpoint_resume(source, tmp_path):
     assert int(resumed.updates) == 2
 
 
-def merged(passes):
-    """The union by module path of several passes' `qk` trees, in NumPy: a path more than one pass sowed
-    holds each pass's calls after the last's, which the clip reads at their largest (row 7909), and a path
-    one pass sowed holds what it sowed."""
-    found: dict[tuple, tuple] = {}
-    for tree in passes:
-        for path, sown in flatten_dict(tree).items():
-            found[path] = (*found.get(path, ()), *(np.asarray(call) for call in sown))
-    return unflatten_dict(found)
-
-
-def peaks(tree):
-    """The per-layer `[rows, heads]` maxima of a `qk` tree, past the layers' geometry scalars."""
-    return [leaf for leaf in jax.tree.leaves(tree) if leaf.ndim == 2]
-
-
-def qk_clip(limit):
-    """sgd(0) then `limit`'s QK-Clip: the step's own update is zero, so what it moves is the clip alone."""
-    return optax.chain(optax.sgd(0.0), scale_by_qk_clip(limit))

@@ -16,8 +16,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import os
-import typing
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import ClassVar, Literal, NamedTuple, Protocol, runtime_checkable
 
@@ -376,20 +375,40 @@ def _released(pipelines: Sequence[Pipeline]) -> None:
                 source.held.records = None
 
 
+def _read_together[Result](sources: Iterable[Source], read: Callable[[list[Source]], list[tuple[int, Result]]]
+                           ) -> dict[int, Result]:
+    """Read independent stores in parallel; serialize every view sharing an underlying store."""
+    parents: dict[int, int] = {}
+    def root(key: int) -> int:
+        while key in parents:
+            following = parents[key]
+            parents[key] = parents.get(following, following)
+            key = parents[key]
+        return key
+
+    places = []
+    for source in sources:
+        roots = {root(key) for key in _opened(_store(source))}
+        first = roots.pop()
+        for other in roots:
+            parents[other] = first
+        places.append((first, source))
+    groups: dict[int, list[Source]] = {}
+    for key, source in places:
+        groups.setdefault(root(key), []).append(source)
+    if len(groups) <= 1:
+        return dict(read(next(iter(groups.values()), [])))
+    work = [within(functools.partial(read, group)) for group in groups.values()]
+    with ThreadPoolExecutor(max_workers=min(8, len(work))) as pool:
+        return dict(pair for group in pool.map(lambda task: task(), work) for pair in group)
+
+
 def _pin_sources(pipelines: Sequence[Pipeline], read: Read) -> tuple[Pipeline, ...]:
     sources = {id(source): source for branch in pipelines for _, source in _leaves(branch)}
     measured: dict[int, dict[str, Measuring]] = {}
     for branch in pipelines:
         for key, measuring in _measured(branch).items():
             measured.setdefault(key, {}).update({each.measure.fact: each for each in measuring})
-    # Sources whose reads open a store in common pinned together, others beside them, no lock across a read.
-    groups: list[tuple[set[int], list[Source]]] = []
-    for source in sources.values():
-        opens = _opened(_store(source))
-        joined = [group for group in groups if group[0] & opens]
-        groups = [*(group for group in groups if all(group is not each for each in joined)),
-                  (opens.union(*(each[0] for each in joined)), [*(s for e in joined for s in e[1]), source])]
-
     def pinned_group(group: Sequence[Source]) -> list[tuple[int, _Facts]]:
         stores: dict[int, tuple[Source, Records]] = {}  # each beside its records: no address reused
 
@@ -410,11 +429,7 @@ def _pin_sources(pipelines: Sequence[Pipeline], read: Read) -> tuple[Pipeline, .
         held = None if records is None else _PinnedRead(records)
         return _Facts(source, read, source.fingerprint(), metadata, source.describe(), held, label)
 
-    with ThreadPoolExecutor(max_workers=min(8, max(1, len(groups)))) as readers:
-        # Each read in this compilation, which fingerprints each source once (`compiling`).
-        tasks = [within(functools.partial(pinned_group, group)) for _, group in groups]
-        pinned = dict(pair for done in readers.map(lambda task: task(), tasks) for pair in done)
-
+    pinned = _read_together(sources.values(), pinned_group)
     return tuple(with_stores(branch, lambda source: pinned[id(source)]) for branch in pipelines)
 
 
@@ -440,20 +455,10 @@ def _tokenizer_contract(pipelines: Sequence[Pipeline]) -> None:
     another)."""
     corpora = [(f"corpus {_name(leaf)}", source)
                for pipeline in pipelines for leaf, source in _leaves(pipeline)]
-    # Each source read once, those over one store one after another in one thread: a store's facts are
-    # cached unlocked, which two threads reading one store at once, through views or not, would race on
-    # (row 11638).
-    sources = {id(source): source for _, source in corpora}
-    stores: dict[int, list[Source]] = {}
-    for source in sources.values():
-        *_, store = beneath(source, typing.get_args(Rows.__value__))
-        stores.setdefault(id(store), []).append(source)
+    def read(group: list[Source]) -> list[tuple[int, Mapping[str, object]]]:
+        return [(id(source), asked(source, TOKENIZER_CONTRACT)) for source in group]
 
-    def read(over: list[Source]) -> list[tuple[int, Mapping[str, object]]]:
-        return [(id(source), asked(source, TOKENIZER_CONTRACT)) for source in over]
-
-    with ThreadPoolExecutor(max_workers=min(8, max(1, len(stores)))) as readers:
-        facts = dict(pair for pairs in readers.map(read, stores.values()) for pair in pairs)
+    facts = _read_together({id(source): source for _, source in corpora}.values(), read)
     tokenizer_contract((name, facts[id(source)]) for name, source in corpora)
 
 
@@ -626,7 +631,8 @@ def _prepared(
     if metadata is not None:
         # A run's static widths, measured over every branch it reads, bind this one's run-scoped steps
         # (`run_widths`): a validation split takes training's shapes, not its own.
-        branches = tuple(_configured(branch, {**metadata, **(widths or {})}, read) for branch in branches)
+        bound = {**metadata, **(widths or {})}
+        branches = tuple(_configured(branch, bound, read) for branch in branches)
     if objective is not None:
         branches = tuple(_windowed(branch, objective) for branch in branches)
     if any(isinstance(stage, TokenBudget) for branch in branches for stage in branch.stages):

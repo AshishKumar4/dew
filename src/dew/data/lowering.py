@@ -608,20 +608,10 @@ class _PerInput:
     process by the row's place among the rows handed on, Grain's draw (`_handoff`). A marker of an input
     dropped before the run goes on as it is."""
 
-    stages: tuple[RecordStage, ...]
-    unplaced: bool = False
+    rows: _Rows
 
     def __call__(self, element: Record) -> Record | _Spread:
-        if isinstance(element, Rejected):
-            return element
-        position = _position(element)
-        held: tuple[Record, ...] = (element if position is None else _unplaced(element),)
-        for stage in self.stages:
-            made = functools.partial(_outputs, stage, position, rng=None)
-            held = tuple(output for given in held for output in consumed_by(given, made))
-        if position is not None and not self.unplaced:
-            held = tuple(_placed(output, position) for output in held)
-        return _Spread(held)
+        return element if isinstance(element, Rejected) else _Spread(self.rows.flat_map(element))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -761,11 +751,14 @@ class _GroupedRows(_WrappingDataset):
     def record(self, index: int) -> Batch:
         group = index // self._size
         with self._lock:
-            owner = group not in self._made
-            made = self._made.setdefault(group, concurrent.futures.Future())
-            self._made.move_to_end(group)
-            while len(self._made) > self._held:
-                self._made.popitem(last=False)
+            made = self._made.get(group)
+            owner = made is None
+            if made is None:
+                self._made[group] = made = concurrent.futures.Future()
+                if len(self._made) > self._held:
+                    self._made.popitem(last=False)
+            else:
+                self._made.move_to_end(group)
         if owner:
             try:
                 first = group * self._size
@@ -774,7 +767,8 @@ class _GroupedRows(_WrappingDataset):
             except BaseException as error:
                 made.set_exception(error)
                 with self._lock:
-                    self._made.pop(group, None)
+                    if self._made.get(group) is made:
+                        del self._made[group]
                 raise
         return record(made.result()[index % self._size], "batched row")
 
@@ -927,13 +921,15 @@ class _Ruled(pygrain.IterDataset):
 
     def __iter__(self) -> pygrain.DatasetIterator:
         # Imported where a pack or windows lower, so a chain that packs nothing imports no packer.
-        from dew.data.packing import numbered, packed_documents
+        from dew.data.packing import numbering, packed_documents
         from dew.data.steps.windows import CausalWindows
 
         seen = LayoutRule()
         documents, stage = self._documents.map(seen), self._stage
         # A numbered pack's documents lay their ids beside their tokens (`numbered`).
-        documents, stage, named = numbered(documents, stage)
+        stage, identify, named = numbering(stage)
+        if identify is not None:
+            documents = documents.map(identify)
         held = Documents() if self._consumed and (self._members or self._drawn) else None
         if self._consumed:
             documents = documents.map(_ConsumedAt(stage.fields[0], held))
@@ -986,15 +982,11 @@ class _RuledIterator(pygrain.DatasetIterator):
         window = counted_window(next(self._windows), self._seen.rule, self._field)
         if self._named is not None:
             window = self._named(window)
-        if not self._consumed:
-            return window
-        # The window consumes the source examples its documents' last tokens hold.
-        counted = {**window, **{name: int(np.sum(window[name])) for name in ACCOUNTS}}
         if self._documents is None:
-            return counted
+            return window
         # A mixture's: the examples by member the documents that end in it complete, and its member where its
         # documents are all one member's.
-        ids = np.asarray(counted.pop(DOCUMENT))
+        ids = np.asarray(window[DOCUMENT])
         held = self._documents.held
         present, ends = np.unique(np.abs(ids[ids != 0])).tolist(), np.unique(-ids[ids < 0]).tolist()
         owners = {held[document][0] for document in present if document in held}
@@ -1002,8 +994,13 @@ class _RuledIterator(pygrain.DatasetIterator):
         owner = owners.pop() if len(owners) == 1 else None
         # The draws of the documents that end in it (`DRAWN`), where the run draws any.
         drawn = {DRAWN: tuple(draw for _, _, draws in ended for draw in draws)} if self._drawn else {}
-        return {**counted, MEMBERS: joined(*(members for _, members, _ in ended)), **drawn,
-                **({} if owner is None else {MEMBER: owner})}
+        counted = dict(window)
+        del counted[DOCUMENT]
+        counted[MEMBERS] = joined(*(members for _, members, _ in ended))
+        if owner is not None:
+            counted[MEMBER] = owner
+        counted.update(drawn)
+        return counted
 
     def get_state(self) -> Mapping[str, object]:
         # A mixture's documents' next id: a packer restored lays the documents it reads again anew.
@@ -1924,7 +1921,7 @@ class _Build:
         run = tuple(stage for stage in pipeline.stages[at:carried] if record_stage_of(stage))
         assert len(run) == carried - at, "a spread runs record steps alone"
         assert isinstance(rows, pygrain.MapDataset), "a spread read's rows are indexed to its expansion"
-        spread = rows.map(_PerInput(run, unplaced=at <= last < carried))
+        spread = rows.map(_PerInput(_Rows(run, unplaced=at <= last < carried)))
         return spread, (at, counted and not counting), examples, counting, carried
 
     def handed_on(self, rows: Rows, pipeline: Pipeline, partition: DataPartition, pool: Workers, carried: int,

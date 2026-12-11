@@ -12,7 +12,7 @@ from dew.diffusion.schedules.discrete import DiscreteNoiseScheduler
 from dew.nn.precision import divided, scaled
 from dew.nn.programs import on_host
 
-from .common import _check_endpoint_domain, _push, _unit_noise, holds
+from .common import Stateless, _check_endpoint_domain, _push, _unit_noise, holds
 
 
 def transition_variance(rates_t, rates_s):
@@ -37,7 +37,7 @@ def posterior_std(rates_t, rates_s):
 
 
 @struct.dataclass
-class DDPM:
+class DDPM(Stateless):
     """Exact ancestral sampler for the reverse diffusion SDE.
 
     One step draws from the forward posterior q(x_s | x_t, x_0) for
@@ -67,9 +67,6 @@ class DDPM:
         if self.variance not in ("small", "large"):
             raise ValueError(f"DDPM's fixed variances are 'small' and 'large', not {self.variance}")
 
-    def init(self, x, times, process, *, key):
-        return ()
-
     def step(self, x, t, t_next, denoised, eps, state, key, process, denoise):
         alpha_t, sigma_t = process.rates(t, like=x)
         alpha_s, sigma_s = process.rates(t_next, like=x)
@@ -85,7 +82,7 @@ class DDPM:
 
 
 @struct.dataclass
-class DDIM:
+class DDIM(Stateless):
     """The DDIM update, where `eta` sets the stochasticity: 0 is deterministic, 1 is DDPM-like.
 
     DDIM is from Song et al. (2021). Diffusers 0.34.0's `DDIMScheduler` limits the clean prediction under
@@ -95,9 +92,6 @@ class DDIM:
     """
 
     eta: float = struct.field(pytree_node=False, default=0.0)
-
-    def init(self, x, times, process, *, key):
-        return ()
 
     def step(self, x, t, t_next, denoised, eps, state, key, process, denoise):
         schedule = process.sampler_schedule
@@ -231,7 +225,7 @@ class Consistency:
 
 
 @struct.dataclass
-class TCD:
+class TCD(Stateless):
     """Trajectory consistency sampling, as Diffusers 0.34.0's `TCDScheduler`.
 
     This is from Zheng et al. (2024, arXiv 2402.19159). The deterministic DDIM
@@ -252,9 +246,6 @@ class TCD:
     def __post_init__(self) -> None:
         if not 0 <= self.eta <= 1:
             raise ValueError(f"TCD's eta is in [0, 1], not {self.eta}")
-
-    def init(self, x, times, process, *, key):
-        return ()
 
     def step(self, x, t, t_next, denoised, eps, state, key, process, denoise):
         alpha_s, sigma_s = process.rates(t_next, like=x)

@@ -7,13 +7,12 @@ answer at its last token, and its state cut only where its segments say."""
 
 import json
 from pathlib import Path
-from typing import Literal
 
 import pytest
 
 from dew.data.text import HFTokenizer, least_tokens
 from dew.decision import Choice
-from dew.decision.layout import SegmentLayout, Specials, State
+from dew.decision.layout import Specials
 from dew.decision.slot_source import SlotSource
 
 QWEN = Path(__file__).parent / "fixtures" / "hf" / "qwen38-dense-tiny"
@@ -38,33 +37,6 @@ def qwen() -> HFTokenizer:
     return HFTokenizer(str(QWEN), local_files_only=True)
 
 
-def overlapping(tokenizer: HFTokenizer, prompt: str, span: tuple[int, int]) -> tuple[int, int]:
-    """The tokens of `prompt` that overlap `span`'s characters, as serve.patch's `token_layout` finds
-    them, from the tokenizer's own offsets."""
-    _, starts, ends = tokenizer.offsets(prompt)
-    first = next(index for index, end in enumerate(ends) if end > span[0])
-    last = max(index for index, start in enumerate(starts) if start < span[1]) + 1
-    return first, last
-
-
-def cutting(keep: Literal["start", "end"], unit: Literal["pieces", "whole"], room: int) -> SegmentLayout:
-    layout = release()
-    segments = tuple(State(render="state", keep=keep) if isinstance(segment, State) else segment
-                     for segment in layout.segments or ())
-    return SegmentLayout.state_first_row(max_len=room, labels=layout.labels, unit=unit,
-                                         framing=layout.framing,
-                          segments=segments)
-
-
-class Marked:
-    """An encoder whose every text, the empty one too, opens with a marker id: a vocabulary whose
-    encoding of nothing is not nothing."""
-
-    def encode(self, text, *, add_special_tokens=False):
-        del add_special_tokens
-        return [7, *text.encode()]
-
-
 # Texts a vocabulary splits at seams of every kind: whitespace runs before a word that their last space
 # joins (`a   b` cut to `a   `), a letter run and a symbol run no split breaks, characters of several bytes,
 # combining marks NFC composes with the letter before them, Hangul jamo it composes into syllables, and an
@@ -78,14 +50,6 @@ its sha256)."""
 _GEMMA4 = _FIXTURES / "tokenizers" / "gemma-4-e2b"
 """The pinned Gemma 4 E2B's tokenizer.json, at revision 433813a66963 of its release (fetched, pinned by its
 sha256): characters under one-for-one replacement, falling back to bytes."""
-
-
-class _Walked(HFTokenizer):
-    """A vocabulary, its offsets its own, so nothing proves its tokens apart and a cut asks every longer one
-    (`dew.data.text.least_tokens`): the walk a proved cut must lay out the row of."""
-
-    def offsets(self, text: str):
-        return super().offsets(text)
 
 
 _BLOCK = "\u2580"
@@ -125,9 +89,3 @@ def test_a_vocabulary_whose_merges_join_byte_tokens_counts_no_more_tokens_than_i
     assert of is None or of(text)(0, len(text)) <= spent
 
 
-def _rows(encoder, segments, state: str, max_len: int):
-    """A question row over `segments` and `release`'s question, its state `state`, in `max_len` tokens."""
-    _, _, _, *question = release().segments
-    layout = SegmentLayout.state_first_row(max_len=max_len, labels=release().labels, unit="whole",
-                                           segments=(*segments, *question))
-    return layout.rows(encoder, SPECIALS, state, {"team": TEAM})

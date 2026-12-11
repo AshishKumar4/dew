@@ -164,25 +164,16 @@ def test_a_named_chains_order_is_its_names_and_a_position_of_another_name_is_ref
         chain = Pipeline(Memory(Indexed(1, 16)), name=name).shuffle(5).repeat().batch(4)
         return compile(chain, read="indexed", loading=READ).train(DataPartition())
 
-    saving = opened("wiki")
-    try:
+    with contextlib.closing(opened("wiki")) as saving:
         taken(saving, 1)
         saved = saving.get_state()
         expected = taken(saving, 1)
-    finally:
-        saving.close()
-    other = opened("code")
-    try:
+    with contextlib.closing(opened("code")) as other:
         with pytest.raises(ValueError):
             other.set_state(saved)
-    finally:
-        other.close()
-    same = opened("wiki")
-    try:
+    with contextlib.closing(opened("wiki")) as same:
         same.set_state(saved)
         assert taken(same, 1) == expected
-    finally:
-        same.close()
 
 
 def test_a_mixtures_position_resumes_on_another_process_count():
@@ -319,11 +310,8 @@ def test_a_weighted_mixture_of_two_datasets_holds_each_share_of_every_batch(two_
     # An epoch is the fewest records in which the big split's 40 are read, three in every four: 53,
     # in 14 steps of four, the last leading into the next epoch.
     assert data.records == 53 and data.batch == 4 and data.steps_per_epoch == 14
-    stream = data.train(DataPartition())
-    try:
+    with contextlib.closing(data.train(DataPartition())) as stream:
         batches = taken(stream, 6)
-    finally:
-        stream.close()
     assert all(sum(value >= 2000 for value in step) == 1 for step in batches)
 
 
@@ -350,21 +338,15 @@ def test_sources_from_different_stores_mix_before_the_share_cut(two_splits):
     memory = Pipeline(Memory([{"id": np.int32(2000 + index)} for index in range(8)]))
     data = compile(mix([files.shuffle(0).repeat(), memory.shuffle(0).repeat()], weights=(3, 1)).batch(4),
                    read="memory", loading=READ)
-    stream = data.train(DataPartition())
-    try:
+    with contextlib.closing(data.train(DataPartition())) as stream:
         assert all(sum(value >= 2000 for value in batch) == 1 for batch in taken(stream, 8))
-    finally:
-        stream.close()
 
 
 def test_a_streamed_mixture_keeps_accepted_row_shares(two_splits):
     big, small = two_splits
     data = row_mix({big: 0.75, small: 0.25}, read="streamed")
-    stream = data.train(DataPartition())
-    try:
+    with contextlib.closing(data.train(DataPartition())) as stream:
         assert all(sum(value >= 2000 for value in batch) == 1 for batch in taken(stream, 8))
-    finally:
-        stream.close()
 
 
 def document_dir(root: Path, documents, eos: int = 0, tokenizer: str = "byte") -> str:
@@ -543,21 +525,15 @@ def test_a_packed_stream_asks_each_corpus_its_position_only_after_the_corpus_rea
 
     run = compile(mix([corpus(tag) for tag in range(1, 7)], weights=[1] * 6).pack(8, bins=2).batch(2),
                   read="streamed", loading=READ)
-    stream = run.train(DataPartition())
-    try:
+    with contextlib.closing(run.train(DataPartition())) as stream:
         packed_rows(stream, 8)
         state = stream.get_state()
         rest = packed_rows(stream, 4)
-    finally:
-        stream.close()
     assert set(gave) == set(range(1, 7))
     assert all(asked[tag] <= gave[tag] + 2 for tag in gave)
-    resumed = run.train(DataPartition())
-    try:
+    with contextlib.closing(run.train(DataPartition())) as resumed:
         resumed.set_state(state)
         assert packed_rows(resumed, 4) == rest
-    finally:
-        resumed.close()
 
 
 def test_a_weighted_packed_pass_counts_and_scores_every_corpus(tmp_path):
@@ -943,11 +919,8 @@ def test_a_ramp_over_an_order_read_once_ends_where_its_records_do(records, keep,
     order = Pipeline(Memory(Indexed(1, records))).repeat(1).batch(6, drop_remainder=not keep)
     data = ramped(compile(order, loading=READ), Ramp(start=4, increment=2, samples=100))
     assert data.epoch_steps(1) == len(real)
-    stream = data.train(DataPartition())
-    try:
+    with contextlib.closing(data.train(DataPartition())) as stream:
         steps = list(stream)
-    finally:
-        stream.close()
     held = [np.asarray(step[VALID_ROWS], bool) if VALID_ROWS in step else np.ones(4, bool) for step in steps]
     assert [int(np.count_nonzero(valid)) for valid in held] == real
     ids = sorted(int(value) for step, valid in zip(steps, held, strict=True)
@@ -962,11 +935,8 @@ def test_a_ramp_over_batches_repeated_a_counted_number_of_times_reads_every_pass
     order = Pipeline(Memory(Indexed(1, 12))).batch(6, drop_remainder=not keep).repeat(2)
     data = ramped(compile(order, loading=READ), Ramp(start=4, increment=2, samples=100))
     assert (data.epoch_steps(1), data.epoch_steps(2)) == (3, 6)
-    stream = data.train(DataPartition())
-    try:
+    with contextlib.closing(data.train(DataPartition())) as stream:
         steps = list(stream)
-    finally:
-        stream.close()
     assert len(steps) == 6
     ids = sorted(int(value) for step in steps for value in np.asarray(step["id"]))
     assert ids == sorted([1000 + index for index in range(12)] * 2)
@@ -2003,19 +1973,13 @@ def test_one_corpus_starts_past_its_offset_as_a_mixed_one_does():
     phase gives a recurring corpus included, for one corpus as for several."""
     data = compile(Pipeline(Memory(Indexed(1, 40)), name="wiki").shuffle(0).repeat().batch(4),
                    read="memory", seed=0, loading=READ)
-    stream = data.train(DataPartition())
-    try:
+    with contextlib.closing(data.train(DataPartition())) as stream:
         taken(stream, 2)
         saved = stream.get_state()
         whole = taken(stream, 2)
-    finally:
-        stream.close()
-    resumed = data.train(DataPartition())
-    try:
+    with contextlib.closing(data.train(DataPartition())) as resumed:
         resumed.set_state(saved)
         later = taken(resumed, 2)
-    finally:
-        resumed.close()
     assert later == whole
 
 
@@ -2066,14 +2030,11 @@ def test_a_token_mixture_of_published_generations_weighs_the_targets_each_states
                    read="indexed", loading=READ)
 
     def read(count: int, state=None):
-        reader = data.train(DataPartition())
-        try:
+        with contextlib.closing(data.train(DataPartition())) as reader:
             if state is not None:
                 reader.set_state(state)
             return [int(identity) for batch in itertools.islice(reader, count) for identity in batch["id"]], \
                 reader.get_state()
-        finally:
-            reader.close()
 
     # Stopped within a cycle of the two members' shares, and resumed.
     ids, state = read(23)
@@ -2103,11 +2064,8 @@ def test_a_streamed_token_mix_of_stated_counts_draws_as_its_indexed_read(tmp_pat
 
     def read(how: str, chains: list[Pipeline]) -> tuple[list[int], str]:
         loader = compile(mix(chains, weights=[1, 3], by="tokens").repeat().batch(1), read=how, loading=READ)
-        reader = loader.train(DataPartition())
-        try:
+        with contextlib.closing(loader.train(DataPartition())) as reader:
             ids = [int(identity) for batch in itertools.islice(reader, 40) for identity in batch["id"]]
-        finally:
-            reader.close()
         assert loader.plan is not None
         return ids, str(loader.plan.order["shares"])
 
@@ -2178,25 +2136,16 @@ def test_a_finite_mixture_resumed_after_a_member_ends_reads_what_the_uninterrupt
     def ids(stream) -> list[int]:
         return [int(batch["id"][0]) for batch in stream]
 
-    whole = data.train(DataPartition())
-    try:
+    with contextlib.closing(data.train(DataPartition())) as whole:
         expected = ids(whole)
-    finally:
-        whole.close()
     assert len(expected) > 1
     for step in range(1, len(expected)):
-        stopped = data.train(DataPartition())
-        try:
+        with contextlib.closing(data.train(DataPartition())) as stopped:
             assert ids(itertools.islice(stopped, step)) == expected[:step]
             state = stopped.get_state()
-        finally:
-            stopped.close()
-        resumed = data.train(DataPartition())
-        try:
+        with contextlib.closing(data.train(DataPartition())) as resumed:
             resumed.set_state(state)
             assert ids(resumed) == expected[step:]
-        finally:
-            resumed.close()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2244,14 +2193,11 @@ def test_a_mix_of_hundreds_of_corpora_reads_with_one_read_budget_and_only_the_co
                    loading=Loading(workers=0, threads=16, read_buffer=16, cache=False))
     before = threading.active_count()
     touched.clear()
-    reader = data.train(DataPartition())
-    try:
+    with contextlib.closing(data.train(DataPartition())) as reader:
         for _ in range(4):
             next(reader)
         assert threading.active_count() - before <= 16
         assert touched == {0, 1}
-    finally:
-        reader.close()
 
 
 def _unless_third(row) -> bool:
@@ -2268,19 +2214,13 @@ def test_a_token_mixture_logs_the_tokens_it_drew_of_each_member_through_a_resume
     chain = mix([_token_rows("short", 1, 2).repeat(), _token_rows("long", 2, 10).repeat()],
                 by="tokens").filter(_unless_third, reason="third").batch(1)
     data = compile(chain, read=read, loading=READ)
-    stopped = data.train(DataPartition())
-    try:
+    with contextlib.closing(data.train(DataPartition())) as stopped:
         read_ids = [int(identity) for batch in itertools.islice(stopped, 10) for identity in batch["id"]]
         state = stopped.get_state()
-    finally:
-        stopped.close()
-    resumed = data.train(DataPartition())
-    try:
+    with contextlib.closing(data.train(DataPartition())) as resumed:
         resumed.set_state(state)
         read_ids += [int(identity) for batch in itertools.islice(resumed, 10) for identity in batch["id"]]
         statistics = data.statistics()
-    finally:
-        resumed.close()
     refused = sum(count for name, count in statistics.items() if name.endswith("/third"))
     assert refused > 0
     for name, tag, targets, after in (("short", 1, 1, 0), ("long", 2, 9, refused)):
@@ -2298,11 +2238,8 @@ def test_an_unseeded_mix_reads_its_members_in_the_order_it_declares_them(read):
     """A mix of no seed reads its members in the order it declares them, 'z' before 'a', streamed as it
     is read by index and as every prefix of it is counted (`Proportions`)."""
     chain = mix([_named("z", 1).repeat(), _named("a", 2).repeat()]).batch(4)
-    first = compile(chain, read=read, loading=READ).train(DataPartition())
-    try:
+    with contextlib.closing(compile(chain, read=read, loading=READ).train(DataPartition())) as first:
         assert ids(itertools.islice(first, 2)) == [[1000, 2000, 1001, 2001], [1002, 2002, 1003, 2003]]
-    finally:
-        first.close()
 
 
 def test_a_phased_runs_statistics_count_each_phase_it_reached(tmp_path):
@@ -2312,12 +2249,9 @@ def test_a_phased_runs_statistics_count_each_phase_it_reached(tmp_path):
     loader measures the same prefix of it."""
     _, first, second = weighted_packed(tmp_path, (1.0, 1.0))
     data = phased_packed((first, 3), ({first: 1.0, second: 1.0}, None))
-    stream = data.train(DataPartition())
-    try:
+    with contextlib.closing(data.train(DataPartition())) as stream:
         list(itertools.islice(stream, 4))
         rows = {name: count for name, count in data.statistics().items() if name.startswith("data/rows/")}
-    finally:
-        stream.close()
     alone = phased_packed((first, None))
     (counted,) = [count for name, count in alone.statistics().items() if name.startswith("data/rows/")]
     assert len(rows) == 2 and counted in rows.values() and all(count > 0 for count in rows.values()), rows
@@ -2434,8 +2368,5 @@ def test_a_streamed_unseeded_mix_of_a_file_with_no_length_is_refused_or_provisio
         compile(Pipeline(Memory([{"id": 0}])).repeat().batch(1), validation=chain(), read="streamed",
                 loading=READ)
     # A pass read once provisions what its read needs, as `fit` does.
-    reader = held(chain().read("streamed").loading(READ))(DataPartition())
-    try:
+    with contextlib.closing(held(chain().read("streamed").loading(READ))(DataPartition())) as reader:
         assert [value for batch in ids(reader) for value in batch] == [0, 1, 1000]
-    finally:
-        reader.close()

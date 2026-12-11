@@ -154,8 +154,8 @@ def sample[StateT, RecordT](
             stepping = walk if spanned is None else Walk.over(spanned.spanning(t, t_next), guidance, count)
             predicted, guided = stepping.step(x, t, index, guided)
             denoised, eps = pair_of(predicted)
-            x, state = _stepped(solver, key, index)(x, t, t_next, denoised, eps, state,
-                                                    process=process, denoise=stepping.at(guided, index))
+            x, state = _stepped(solver, key, index, x, t, t_next, denoised, eps, state, process,
+                                stepping.at(guided, index))
             return (x, state, guided), read(x, state, denoised)
 
         (x, _, walked), readings = lax.scan(
@@ -186,27 +186,18 @@ def _sampling_key(key: int | jax.Array | RowKeys, solver: Solver, rows: int) -> 
     return RowKeys(keys)
 
 
-def _stepped(solver: Solver, key: jax.Array | RowKeys, index: jax.Array) -> Callable[..., tuple]:
-    """`solver`'s step at the step `index`, from `key` folded with it: `step_rows` over each row's
-    key folded alike for `RowKeys`, `step` over the one key otherwise, rounded alone (`_rounded_alone`)."""
+def _stepped(solver: Solver, key: jax.Array | RowKeys, index: jax.Array, x, t, t_next, denoised, eps,
+             state, process, denoise):
+    """Run the same solver arithmetic for a batch key and for folded per-row keys. A model called by
+    a corrector keeps the prediction's own rounding, not its solver's arithmetic marks."""
     if isinstance(key, RowKeys):
         assert isinstance(solver, RowSolver)
-        keys = jax.vmap(jax.random.fold_in, in_axes=(0, None))(key.keys, index)
-        return lambda x, t, t_next, denoised, eps, state, *, process, denoise: _rounded_alone(
-            solver.step_rows, x, t, t_next, denoised, eps, state, keys, process, _AsCompiled(denoise))
-    folded = jax.random.fold_in(key, index)
-    return lambda x, t, t_next, denoised, eps, state, *, process, denoise: _rounded_alone(
-        solver.step, x, t, t_next, denoised, eps, state, folded, process, _AsCompiled(denoise))
-
-
-def _rounded_alone[ResultT](step: Callable[..., ResultT], *arguments) -> ResultT:
-    """`step` of `arguments`, each add and multiply it traces rounded alone where the trace marks so (a CPU's,
-    `rounding_alone`): as the sources' eager steps round them, not as XLA's fusion grouping happens to
-    contract them, which another op's lowering anywhere in the program moves (a gradient's error past the
-    reference's, a native pipeline's images an ulp apart). The model the step calls is no step arithmetic
-    (`_AsCompiled`)."""
+        method = solver.step_rows
+        folded = jax.vmap(jax.random.fold_in, in_axes=(0, None))(key.keys, index)
+    else:
+        method, folded = solver.step, jax.random.fold_in(key, index)
     with rounding_alone():
-        return step(*arguments)
+        return method(x, t, t_next, denoised, eps, state, folded, process, _AsCompiled(denoise))
 
 
 class _AsCompiled:

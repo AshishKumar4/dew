@@ -540,12 +540,13 @@ class _DeficitIterator(pygrain.DatasetIterator[Batch]):
         self._reads, self._weights, self._tokens, self._keys = parents, weights, tokens, tuple(reads)
         self._stamping, self._scale = stamping, sum(weights)
         self._delivered = [0] * len(reads)
+        self._total = 0
         # The targets each corpus delivered as a position holds them, the one corpus a row read replaced.
         self._sent: SharedMapping[int] = SharedMapping(self._keys, self._delivered)
         self._positions = _Captured(reads)
 
     def __next__(self) -> Batch:
-        total = sum(self._delivered)
+        total = self._total
         scale = self._scale
         # The first corpus furthest behind its share, scored in one pass: a key function called for each
         # of a thousand corpora took a tenth of such a mix's read (row 7840).
@@ -559,6 +560,7 @@ class _DeficitIterator(pygrain.DatasetIterator[Batch]):
             raise RuntimeError(
                 "token deficit mix received a window without valid targets; filter it before mixing"
             )
+        self._total += tokens
         self._delivered[chosen] += tokens
         self._sent = self._sent.replaced({self._keys[chosen]: self._delivered[chosen]})
         return value
@@ -588,6 +590,7 @@ class _DeficitIterator(pygrain.DatasetIterator[Batch]):
         total, weight = sum(restored), sum(w for w, held in zip(self._weights, kept, strict=True) if held)
         self._delivered = [delivered[key] if held else (w * total // weight if weight else 0)
                            for key, w, held in zip(self._keys, self._weights, kept, strict=True)]
+        self._total = sum(self._delivered)
         self._sent = SharedMapping(self._keys, self._delivered)
         restamped(self._stamping, state)
 
