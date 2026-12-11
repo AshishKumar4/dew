@@ -1533,6 +1533,10 @@ class Transport[Allocated, Opened](abc.ABC):
     """Whether a tile's steps may be walked by several programs in turn (`tail.Tail`), each leaving its fp32
     partial in global memory and the last to arrive at the tile's GPU-scope counter merging them
     (`fixed_up`, `partials_ready`)."""
+    fixes_up_in_tensor_memory: bool = False
+    """Whether a tile's programs fix it up (`fixed_up`) where its accumulator stays in tensor memory
+    (`tensor_columns`), each program's partial left and the last arriver's merge a chunk of columns at a
+    time (`moved_partials`): tcgen05's."""
 
     stores_through_registers: bool
     """Whether a program copies its stored output tiles out through its registers (no TMA store before
@@ -2359,6 +2363,14 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
         a partial through in bulk (`moved_partials`), the same handoff."""
         opening = partials if firsts is None else firsts
         opened = first if slot is None else slot
+        moved = self.moved_partials(summed, partials, opening, opened, first, gathered, store, combine,
+                                    interpret=ready is None, exchange=exchange)
+        if moved is not None:
+            # Its partials moved by its family (`moved_partials`: in bulk, or a chunk of tensor memory at a
+            # time), the same handoff below.
+            self._handed_over(summed, partials, opening, opened, first, gathered, program, ready, store,
+                              *moved)
+            return
 
         def left_whole(refs, at) -> None:
             # Unoptimized: a partial's leaf may move less than a cache line (a 16-row decode's statistics,
@@ -2410,13 +2422,16 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
 
             store(lax.fori_loop(0, (gathered - first - 1 + ahead - 1) // ahead, merged, running))
 
-        if (moved := self.moved_partials(summed, partials, opening, opened, first, gathered, store, combine,
-                                         interpret=ready is None, exchange=exchange)) is not None:
-            # Its partials moved in bulk (`moved_partials`), the same handoff below.
-            left, merged = moved
-        else:
-            left, merged = left_whole, (lambda: combined(read(opening, opened)))
-        # A tile one program walks it stores alone; a shared tile's programs hand their partials over.
+        self._handed_over(summed, partials, opening, opened, first, gathered, program, ready, store,
+                          left_whole, lambda: combined(read(opening, opened)))
+
+    @staticmethod
+    def _handed_over(summed, partials, opening, opened, first, gathered, program, ready, store, left,
+                     merged) -> None:
+        """`fixed_up`'s handoff, its partials written by `left(refs, at)` and merged by `merged()`: a tile one
+        program walks stores alone; a shared tile's programs each leave a partial, every write of it before
+        the program's one arrival at the tile's counter (`across.arrived`'s release), and the last to arrive
+        merges them after it (its acquire before any read of another's)."""
         pl.when(gathered - first == 1)(lambda: store(summed))
 
         @pl.when(gathered - first > 1)

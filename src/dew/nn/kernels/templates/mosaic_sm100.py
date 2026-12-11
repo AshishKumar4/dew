@@ -651,10 +651,48 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
     gathers_rows = True  # its load warp's TMA four-row gathers (`gathered.Committed`, row 1376)
     takes_pingpong = False  # its accumulators in tensor memory turn by tile (`persist`), one product warp
     reads_settled = False  # its load warps' own `persist`
+    fixes_up_in_tensor_memory = True  # its partials a chunk of tensor memory at a time (`moved_partials`)
 
     turns = 2
     """The accumulator turns a launch's tensor memory holds: an epilogue reads one while the products fill
     the other."""
+
+    def moved_partials(self, summed, partials, opening, opened, first, gathered, store, combine, *,
+                       interpret: bool, exchange) -> tuple[Callable, Callable] | None:
+        """`Family.moved_partials` of a tile whose fp32 accumulator stays in tensor memory (`Accumulator`), a
+        chunk of its columns at a time (`chunk_columns`), never the whole tile in a thread's registers: a
+        program's partial left by its threads' stores, each chunk read out of tensor memory into its slot's
+        columns, every chunk's before its one arrival (`fixed_up`); the last arriver's merge, each chunk's
+        partials read back in the programs' order (the first program's from its slot, then each later one's)
+        and combined, written back into the accumulator's columns, the accumulator then stored as a tile
+        one program walked is (`store`), its epilogue reading it out as ever. A register value (a merged
+        tile's) moves as a register family's does (None)."""
+        del exchange, interpret
+        if not isinstance(summed, Accumulator):
+            return None
+        width = summed.shape[1]
+        span = self.chunk_columns(width)
+
+        def left(refs, at) -> None:
+            for column in range(0, width, span):
+                chunk = self.read(summed, first=column, columns=span)
+                plgpu.wait_load_tmem()
+                plgpu.store(refs.at[at, :, pl.ds(column, span)], chunk, optimized=False)
+
+        def merged() -> None:
+            def read(refs, at, column):
+                return plgpu.load(refs.at[at, :, pl.ds(column, span)], layout=STORED, optimized=False)
+
+            for column in range(0, width, span):
+                running = lax.fori_loop(
+                    first + 1, gathered,
+                    lambda other, running, column=column: combine(running, read(partials, other, column)),
+                    read(opening, opened, column))
+                self.write(summed, running, first=column)
+            plgpu.commit_tmem()
+            store(summed)
+
+        return left, merged
 
     def held_area(self, consumers: int) -> int:
         # Its accumulators live in tensor memory, a tile's a turn of it (`turns`), its epilogue reading them

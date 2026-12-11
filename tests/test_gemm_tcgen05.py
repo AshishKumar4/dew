@@ -96,6 +96,72 @@ def _on_tcgen05(*, interpret: bool) -> None:
             np.testing.assert_array_equal(got, expected, err_msg=f"dense kernel gradient into {out_dtype}")
 
 
+TAIL_TILE = tiling.Tiles(128, 256, 64, 3, 2, family='tcgen05')
+"""A tcgen05 tile of two of tensor memory's chunks (128 columns each) a tile, whose balanced tail its
+programs fix up a chunk at a time (`Tcgen05Rings.moved_partials`)."""
+
+
+def _tail_product(generation_name: str, rows: int, depth: int, width: int, programs: int | None = None,
+                  tail=None):
+    """A dense forward of `rows` x `depth` by `depth` x `width` bf16 at `TAIL_TILE` on `generation_name`,
+    its last wave balanced as `tail` states or as its planner prices it over `programs` multiprocessors (the
+    target's every one where None, `pricing.dense_tail`), its abstract operands beside it."""
+    from dew.nn.kernels.templates.gemm import pricing
+
+    with generation.assumed(generation_name):
+        target = generation.gpu_target()
+        programs = programs or target.multiprocessors
+        if tail is None:
+            quote = pricing.dense_tail(TAIL_TILE, jnp.bfloat16, (rows, depth, width), (2, 2), target,
+                                       programs, stored=2, plain=True)
+            assert quote is not None, (generation_name, rows, depth, width)
+            tail = quote.tail
+
+    def product(x, w, interpret=False):
+        with generation.assumed(generation_name):
+            return mosaic_gpu.gmm(x, w, jnp.asarray([rows], jnp.int32), tiles=TAIL_TILE, transpose_rhs=False,
+                                  out_dtype=jnp.float32, multiprocessors=programs, interpret=interpret,
+                                  dense=True, balanced=tail)
+
+    return product, (jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16),
+                     jax.ShapeDtypeStruct((1, depth, width), jnp.bfloat16))
+
+
+@INTERPRETS
+@pytest.mark.parametrize("generation_name", ["sm100", "sm103"])
+def test_a_dense_product_on_tcgen05_fixes_its_balanced_tail_up_in_tensor_memory(generation_name):
+    """A dense forward on tcgen05 whose last wave is balanced (`tail.Tail`: three programs walk one tile
+    each, then share the fourth's eight steps in ranges of 2, 3 and 3), interpreted as a B200 and a B300:
+    each program's partial left a chunk of tensor memory at a time and the last arriver's merge read back
+    chunk by chunk (`Tcgen05Rings.moved_partials`), so every column of every tile is exactly numpy's over
+    integers from -1 to 1 (a chunk's partial merged at another's columns, or one left out, would not be)."""
+    from dew.nn.kernels.templates import tail
+
+    balanced = tail.Tail(waves=1, iterations=8, partitions=3, steps=8)
+    product, _ = _tail_product(generation_name, 256, 512, 512, programs=3, tail=balanced)
+    x, w = (jax.random.randint(jax.random.key(key), shape, -1, 2).astype(jnp.bfloat16)
+            for key, shape in ((0, (256, 512)), (1, (1, 512, 512))))
+    got = jax.jit(functools.partial(product, interpret=grouped_launch.INTERPRETED))(x, w)
+    expected = np.asarray(x, np.float32) @ np.asarray(w[0], np.float32)
+    np.testing.assert_array_equal(np.asarray(got, np.float32).reshape(expected.shape), expected)
+
+
+@COMPILES_ON_CPU
+@pytest.mark.parametrize("generation_name", ["sm100", "sm103"])
+def test_a_balanced_tail_on_tcgen05_compiles_within_its_resources(generation_name):
+    """A 4096 x 4096 x 4096 dense forward on tcgen05 (`TAIL_TILE`), its last wave balanced as its planner
+    prices it over every multiprocessor (`pricing.dense_tail`: the 3.5 waves its tiles walk round-robin lose
+    about a seventh, M-HS-60), compiled by Mosaic for a compile-only B200 and B300 through ptxas: within
+    its shared and tensor memory, no register spilled, its partials moved a chunk at a time."""
+    from kernel_compile import compile_mosaic_kernels, mosaic_failures
+
+    case = support.KernelCase(f"tcgen05 balanced tail {generation_name}",
+                              lambda: _tail_product(generation_name, 4096, 4096, 4096))
+    found = compile_mosaic_kernels([case], generation_name)
+    assert found and all(record.get("kernels") for record in found), found
+    assert not mosaic_failures(found), "\n".join(mosaic_failures(found))
+
+
 def the_shared_mainloop_runs_exactly_on_blackwell():
     """`_on_tcgen05` on a B200 or a B300 itself (tests/test_gpu_gemm.py's cell)."""
     _on_tcgen05(interpret=False)
