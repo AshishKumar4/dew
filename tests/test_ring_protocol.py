@@ -49,11 +49,6 @@ REWRITTEN_CASES = [
 """A rewritten ring's configurations: its producer's lag (its slots less two) none, one and two."""
 
 
-def _ROWS(consumers: int) -> tuple[int, int]:
-    """A consumer's share of a slot's rows, as a cooperative tile's left operand is split."""
-    return (BLOCK[0] // consumers, BLOCK[1])
-
-
 def _rewriting(family, names: tuple, wg, consumers: int, *, fenced: bool):
     """A walk's step that rewrites consumer `wg`'s rows of its first stream's slots a step ahead
     (`Slots.opened` at its range's first step, `Slots.following` where more follow, each write published by
@@ -109,7 +104,7 @@ def walked(stages: int, consumers: int, tiles: tuple, in_flight: int, unrolled: 
                 shapes = (BLOCK,) if products else ()
                 if ahead:
                     stepped = _rewriting(family, names, wg, consumers, fenced=fenced)
-                    shapes = (_ROWS(consumers),)
+                    shapes = ((BLOCK[0] // consumers, BLOCK[1]),)
                     walk(stepped, None, shapes, reads_ahead=names[:1])
                     return
                 if deferred:
@@ -535,44 +530,23 @@ def test_the_gathered_programs_are_the_load_warps_own_gathers():
         ((plain, step % 2), (gathered, step % 2)) for step in range(steps)]
 
 
-def _first_release(threads) -> tuple[int, int, int]:
-    """The product warp of a gathered walk's programs (`gathered_walk`), and the places in its program of its
-    first product and of the first commit after it, which releases the product's slots."""
+@pytest.mark.parametrize("early", [True, False], ids=["early-commit", "early-write"])
+def test_a_slots_release_must_follow_its_product_and_land_before_its_overwrite(early):
+    """Move the product's commit before its issue, or overwrite its slot just after issuing
+    the commit. In either case a refill can race a product still reading its slot."""
+    threads, arrivals = gathered_walk(1, (2,))
     [at] = [index for index, program in enumerate(threads)
             if any(event.kind == "product" for event in program)]
-    program = threads[at]
-    product = next(position for position, event in enumerate(program) if event.kind == "product")
-    release = next(position for position, event in enumerate(program)
-                   if position > product and event.kind == "committed")
-    return at, product, release
-
-
-def test_a_tcgen05_release_committed_before_its_product_is_caught():
-    """The gathered walk's programs with the product warp's first commit releasing a slot moved before the
-    product that reads it (a release before its product, `CommittedRing.release` ahead of `products`): the
-    load warps refill the slot while the product may still read it, which the explorer finds."""
-    threads, arrivals = gathered_walk(1, (2,))
-    at, product, release = _first_release(threads)
-    program, mutated = threads[at], [*threads]
-    mutated[at] = [*program[:product], *program[product + 1:release + 1], program[product],
-                   *program[release + 1:]]
+    program = threads[at].copy()
+    product = _first(program, "product")
+    release = _first(program, "committed", after=product + 1)
+    if early:
+        program.insert(release, program.pop(product))
+    else:
+        program.insert(release + 1, Event("write", program[product].argument[0]))
     with pytest.raises(Violation):
-        explore(mutated, arrivals)
+        explore([*threads[:at], program, *threads[at + 1:]], arrivals)
 
-
-def test_a_slot_written_after_its_products_commit_issues_but_before_it_completes_is_caught():
-    """The gathered walk's programs with the product warp writing its first product's left slot right after
-    the commit that releases it: a commit completes asynchronously (`tcgen05.commit`), so its issue orders
-    nothing of its thread's after it, and the write may land while the product still reads the slot, which
-    the explorer finds; a thread orders itself after the product only by a wait observing the commit's
-    arrival."""
-    threads, arrivals = gathered_walk(1, (2,))
-    at, product, release = _first_release(threads)
-    program, mutated = threads[at], [*threads]
-    mutated[at] = [*program[:release + 1], Event("write", program[product].argument[0]),
-                   *program[release + 1:]]
-    with pytest.raises(Violation):
-        explore(mutated, arrivals)
 
 
 def test_the_load_warps_read_each_steps_entries_a_step_ahead():
@@ -586,10 +560,7 @@ def test_the_load_warps_read_each_steps_entries_a_step_ahead():
     for program in loaders:
         kinds = [event.kind for event in program if event.kind in ("fill", "fill_wait", "read", "copy")]
         tiles = sum(kind == "copy" for kind in kinds) // steps
-        step = ["copy"] * tiles
-        assert kinds == ["fill", "fill_wait", "read", *step, "fill",
-                         "fill_wait", "read", *step, "fill",
-                         "fill_wait", "read", *step], kinds
+        assert kinds == ["fill", "fill_wait", "read", *(["copy"] * tiles)] * steps, kinds
         fills = [event.at[1] for event in program if event.kind == "fill"]
         reads = [event.at[1] for event in program if event.kind == "read"]
         assert fills == reads and fills[0] != fills[1], (fills, reads)
@@ -673,20 +644,19 @@ def test_a_load_warp_reading_its_entries_before_their_fills_land_is_caught(mutat
         explore(threads, arrivals)
 
 
-def test_a_load_warp_reading_entries_no_fill_wrote_is_caught():
-    """The gathered walk's programs with a load warp's fill of its next step's entries left out (the fill
-    `gathered.Held.copied_ahead` issues after a step's gathers): the next step reads the other parity's
-    entries, which no fill wrote, and the explorer refuses it ("unwritten"), where a read was ordered only
-    against writes and passed a parity never filled."""
+@pytest.mark.parametrize("step", [1, 2], ids=["unwritten", "stale"])
+def test_a_load_warp_must_read_its_own_steps_fill(step):
+    """Omit a fill of an empty slot or a slot still holding the previous turn's entries."""
     threads, arrivals = gathered_walk(1, (3,))
-    [at, *_] = [index for index, program in enumerate(threads)
-                if any(event.kind == "fill" for event in program)]
-    fills = [position for position, event in enumerate(threads[at]) if event.kind == "fill"]
     mutated = [*threads]
-    mutated[at] = [event for position, event in enumerate(threads[at]) if position != fills[1]]
+    at = next(index for index, program in enumerate(threads) if any(e.kind == "fill" for e in program))
+    program = mutated[at] = threads[at].copy()
+    fills = [i for i, event in enumerate(program) if event.kind == "fill"]
+    assert program.pop(fills[step]).argument == step
     with pytest.raises(Violation) as found:
         explore(mutated, arrivals)
     assert found.value.kind == "unwritten"
+
 
 
 @pytest.mark.parametrize(("stages", "tiles"), [(1, (3,)), (1, (2, 0, 2))], ids=["one-tile", "three-tiles"])
@@ -701,22 +671,6 @@ def test_a_tiles_rows_are_read_once_a_tile(stages, tiles):
         assert sum(event.kind == "fill" for event in program) == walked, program
         assert sum(event.kind == "read" for event in program) == sum(tiles), program
     assert explore(threads, arrivals) > 0
-
-
-def test_a_load_warp_reading_a_stale_steps_entries_is_caught():
-    """The gathered walk's programs with a load warp's fill of its third step's entries left out (the fill
-    its second step issues, `gathered.Filled`): the third step reads the parity its first step's entries
-    still hold, which a fill wrote and its wait ordered, and the explorer refuses it ("unwritten": no fill of
-    that step's), where an untagged read passed a stale step's entries."""
-    threads, arrivals = gathered_walk(1, (3,))
-    [at, *_] = [index for index, program in enumerate(threads)
-                if any(event.kind == "fill" for event in program)]
-    mutated = [*threads]
-    mutated[at] = [event for event in threads[at] if not (event.kind == "fill" and event.argument == 2)]
-    assert len(mutated[at]) == len(threads[at]) - 1
-    with pytest.raises(Violation) as found:
-        explore(mutated, arrivals)
-    assert found.value.kind == "unwritten"
 
 
 def test_a_load_warps_rings_await_their_entries_before_either_gathers():
