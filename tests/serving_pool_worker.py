@@ -6,7 +6,6 @@ import threading
 from collections.abc import Callable
 
 import numpy as np
-from flax import linen as nn
 from multiprocess_worker import TINY
 from process_support import serve_mode, worker_parser
 from rl_support import pooled_rollout
@@ -15,42 +14,37 @@ from dew.training import TrainerAdvanced
 
 
 def mode_served_refusals(args) -> dict:
-    """What a pool refuses to serve from one process's engine, on every process and before any program
-    compiles: an engine over a scoring server whose weights span the pool (`ScoringServer.pooled`). The
-    outcome is the error's text, or None for one that served, and the programs compiled meanwhile."""
+    """A pooled server refuses a single-process engine before compiling. Stepped together, its first
+    live pass agrees on the continuation width without compiling, even when every row stops."""
     import jax
-    import jax.numpy as jnp
+    from test_confidence_exit import TEAM, _tasks, _variables
 
+    from dew.decision import ConfidenceExit
     from dew.inference import Engine
     from dew.inference.scoring import ScoringServer
-    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.kernels.options import keeping
+    from dew.telemetry.compiles import Compiles
     from dew.training import MeshSpec
 
-    model = CausalTransformer(vocab_size=13, emb_features=16, num_layers=1, num_heads=2,
-                              head_dim=8, mlp_features=32, max_seq_len=12,
-                              dtype="float32")
-    params = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, 2), jnp.int32)))
     mesh = MeshSpec(fsdp=jax.device_count()).build()
     pooled = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
     weights = jax.tree.map(lambda leaf: jax.make_array_from_callback(
-        leaf.shape, pooled, lambda index: np.asarray(leaf)[index]), params)
-    compiled = []
-
-    def counted(event: str, duration: float, **_) -> None:
-        if event.endswith("backend_compile_duration"):
-            compiled.append(duration)
-
-    jax.monitoring.register_event_duration_secs_listener(counted)
-
-    class Unscored:
-        """A scoring task whose passes none reaches: the engine refuses its server first."""
-
-    try:
-        Engine(ScoringServer(Unscored(), weights))
-        scoring = None
-    except ValueError as error:
-        scoring = str(error)
-    return {"scoring": scoring, "compiled": len(compiled)}
+        leaf.shape, pooled, lambda index: np.asarray(leaf)[index]), _variables("labels", 0))
+    task, _ = _tasks("labels", weights)
+    with Compiles(None) as compiled:
+        server = ScoringServer(*task.scoring(confidence_exit=ConfidenceExit(1e-6)))
+        try:
+            Engine(server)
+            scoring = None
+        except ValueError as error:
+            scoring = str(error)
+    reply = server.submit({"state": "refund", "questions": {"team": TEAM.wire()}})
+    server.compile_waiting()
+    live = []
+    with keeping(lambda program, *_: live.append(program.called)):
+        server.run()
+    assert reply.result()["answers"]["team"]["exit_pass"] == 1 and not live, live
+    return {"scoring": scoring, "compiled": compiled.count}
 
 
 def served_run(records: list) -> tuple:

@@ -204,6 +204,7 @@ def _staged(whole: Callable[[], jax.Array], moved: Callable[[PackedPass, list[li
     if moving is not None:
         whole()
         (per, *sizes), devices = _halvings(moving), _devices(moving.plan)
+        _agreed(moving.plan, per)
         for size in sizes:
             moved(moving, [[_whole(moving, device * per + index) for index in range(size)]
                            for device in range(devices)])
@@ -300,17 +301,17 @@ def _documents(laid: PackedPass, sure: jax.Array) -> tuple[list[list[_Moved]], i
         documents = [laid.documents[laid.windows[laid.placed[place]][1][row - 1]] for place, row in own]
         windows.append([_Moved(fields, tuple(own[index] for index in rows), read=True)
                         for fields, rows in (first_fit_windows(documents, pack) if own else ())])
-    most = _agreed(plan, max(len(own) if len(own) <= sizes[0] else sizes[0] + 1 for own in windows))
+    most = int(_agreed(plan, max(map(len, windows))))
     if most > sizes[0]:
         return None
     return windows, min(size for size in sizes if size >= most) if most else 0
 
 
-def _agreed(plan: RowPlan, most: int) -> int:
-    """The largest of every process's `most`, each its own windows' (`RowPlan.place`)."""
+def _agreed(plan: RowPlan, most: int) -> int | jax.Array:
+    """The largest window count across the pool, or its shape while warming the pass."""
     if plan.processes == 1:
         return most
-    return int(program(jnp.max)(plan.place(np.full(plan.count, most, np.int32))))
+    return program(jnp.max)(plan.place(staged(np.full(plan.count, most, np.int32))))
 
 
 def _filled(laid: PackedPass, windows: Sequence[Sequence[_Moved]], size: int) -> list[list[_Moved]]:
