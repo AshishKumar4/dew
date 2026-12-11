@@ -26,7 +26,7 @@ import numpy as np
 from jax import lax
 from jax._src import core as jax_core, pjit
 from jax._src.lax import control_flow
-from jax._src.pallas import mpmd, primitives as pallas
+from jax._src.pallas import core as pallas_core, mpmd, primitives as pallas
 from jax._src.pallas.mosaic import primitives as tpu
 from jax._src.pallas.mosaic_gpu import core as gpu_core, primitives as gpu
 from jax._src.pallas.triton import core as triton_core
@@ -492,11 +492,13 @@ def _unreffed(aval) -> jax_core.ShapedArray:
 
 def _transformed(aval, tree, leaves: Sequence) -> jax_core.ShapedArray:
     """A ref's aval through its transforms (`tree` of `leaves`), applied in order by JAX's own walk of a
-    transform sequence (`state_types.transform_type`, Mosaic GPU's)."""
+    transform sequence (`state_types.transform_type`, Mosaic GPU's); a member of a ref union (whose own
+    value is none) taken from the union first (`ExtractAliasedRef`)."""
+    transforms = () if tree is None else tuple(jax.tree.unflatten(tree, leaves))
+    if transforms and isinstance(transforms[0], pallas_core.ExtractAliasedRef):
+        aval, transforms = transforms[0].transform_type(aval), transforms[1:]
     shaped = _unreffed(aval)
-    if tree is None:
-        return shaped
-    return _unreffed(state_types.transform_type(jax.tree.unflatten(tree, leaves), shaped))
+    return _unreffed(state_types.transform_type(transforms, shaped)) if transforms else shaped
 
 
 def _logical(aval, tree, leaves: Sequence) -> tuple[int, ...]:
