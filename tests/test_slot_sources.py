@@ -11,7 +11,7 @@ import jax
 import numpy as np
 from model_support import attending
 from reference_error import as_given, assert_as_exact
-from test_decision_batches import clear, discrete
+from test_decision_batches import MARGIN, discrete
 from tool_support import run_from
 
 from dew.decision import Choice, Decide
@@ -122,7 +122,9 @@ def test_a_block_slot_source_trains_checkpoints_exports_and_serves_its_updated_r
     # Through a server stepping it after another body, in another window, whose place a CPU's arithmetic may
     # round apart: its discrete fields exactly, its margin clear (`test_decision_batches.DISCRETE`), its
     # continuous ones on par with its scores alone (check 1).
-    assert clear(exported, request)
+    # Wire probabilities are rounded to four places; even their maximum rounding leaves a clear gap.
+    probabilities = sorted(alone["answers"]["team"]["probabilities"].values())
+    assert probabilities[-1] - probabilities[-2] > MARGIN + 1e-4
     server = ScoringServer.from_task(*exported.scoring())
     _, after = server.submit(other), server.submit(request)
     server.step()
@@ -137,10 +139,11 @@ def assert_scored_after_another(task, path: Path, question, before: str) -> None
     scores it, on par from float64 with its rows scored alone, over drawn states of one row length."""
     exact = functools.cache(lambda: Decide.from_pretrained(path, dtype="float64"))
 
-    def rows_of(reading, seed):
+    @functools.cache
+    def rows_of(seed):
         # A drawn order of the same words: every draw's rows are as long, so each arm compiles its pass once.
         state = "Customer writes: " + " ".join(np.random.default_rng([0x5107, int(seed)]).permutation(WORDS))
-        return reading.layout.rows(reading.tokenizer, reading.specials, state, question)
+        return task.layout.rows(task.tokenizer, task.specials, state, question)
 
     def options(rows, scores) -> np.ndarray:
         # Each question's real options' logits, its row's slots past them being no option's.
@@ -151,17 +154,17 @@ def assert_scored_after_another(task, path: Path, question, before: str) -> None
     others = task.layout.rows(task.tokenizer, task.specials, before, question)
 
     def after(seed) -> np.ndarray:
-        rows = rows_of(task, seed)
+        rows = rows_of(int(seed))
         return options(rows, task.scored([*others, *rows])[len(others):])
 
     def alone(seed) -> np.ndarray:
-        rows = rows_of(task, seed)
+        rows = rows_of(int(seed))
         return options(rows, task.scored(rows))
 
     @as_given
     def truth(seed) -> np.ndarray:
         with jax.enable_x64(new_val=True):
-            rows = rows_of(exact(), seed)
+            rows = rows_of(int(seed))
             return options(rows, exact().scored(rows))
 
     assert_as_exact(as_given(after), as_given(alone), lambda seed: (np.int64(seed),),

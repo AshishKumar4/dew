@@ -222,6 +222,8 @@ def test_a_context_read_by_a_configured_encoder_trains_saves_and_resumes_exactly
     the encoder's work; a run trains, saves, and its task loads the encoder from the run's record and
     weights and answers as the trained task does, to the bit; a resume reads on exactly. A run's context
     was only ever the backbone's own (6141)."""
+    from scenario_contract import kept_until
+
     from dew.batch import FROZEN
     from dew.checkpoints import Checkpoints
 
@@ -239,7 +241,7 @@ def test_a_context_read_by_a_configured_encoder_trains_saves_and_resumes_exactly
     assert held and held <= notes
     directory = str(tmp_path / "run")
     trainer = Trainer(objective, optax.adam(1e-3), key=0, checkpoints=Checkpoints(directory, keep=2))
-    state = trainer.fit(data, steps=2, log_every=1, checkpoint_every=1)
+    state = trainer.fit(data, steps=3, log_every=1, checkpoint_every=2, checkpoint_final=True)
     trainer.checkpoints.wait()
     # Its encoder held frozen (`FROZEN`), as a configured encoder's is unless trained: two steps, the second
     # reaching the encoder past the cross-attention's gate, leave it as drawn and hold no Adam state of it.
@@ -255,15 +257,15 @@ def test_a_context_read_by_a_configured_encoder_trains_saves_and_resumes_exactly
         got = loaded("one two three", QUESTION, context=context)["pick"].probabilities
         want = trained("one two three", QUESTION, context=context)["pick"].probabilities
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
-    again = Trainer(configured(), optax.adam(1e-3), key=0, checkpoints=Checkpoints(directory, keep=2),
+    again = Trainer(configured(), optax.adam(1e-3), key=0,
+                    checkpoints=Checkpoints(str(kept_until(Path(directory), "continued")), keep=2),
                     advanced=TrainerAdvanced(data_resume="exact"))
     resumed = again.fit(dataclasses.replace(data, resume="exact"), steps=3, log_every=1, checkpoint_every=1)
     # Every weight, the encoder's among them, and the optimizer's state as a run of three steps leaves them.
-    whole = Trainer(configured(), optax.adam(1e-3), key=0).fit(data, steps=3, log_every=1)
     # The encoder's weights held frozen, as a configured encoder's are unless trained (`context_trained`).
     assert "context" in resumed.variables[FROZEN]
     for got, want in zip(jax.tree.leaves((resumed.variables, resumed.opt_state)),
-                         jax.tree.leaves((whole.variables, whole.opt_state)), strict=True):
+                         jax.tree.leaves((state.variables, state.opt_state)), strict=True):
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
     # A note longer than the encoder's own width is cut by its tokenization, and the cut is counted.
     note = "a note longer than twelve characters"
