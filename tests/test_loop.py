@@ -900,6 +900,7 @@ resolved at the fewest seeds (`FEWEST_SEEDS`)."""
 def test_a_training_steps_later_passes_stack_no_residuals_and_compute_what_the_scan_computed(form):
     """Plain and adapted training loops avoid copying residuals into a pass stack. Their logits and
     gradients agree with the scanned forward and its transpose under check 1 against float64."""
+    from model_support import scanning
     from test_residual_reads import moved_reads
 
     from dew.lora import LoRA
@@ -920,13 +921,13 @@ def test_a_training_steps_later_passes_stack_no_residuals_and_compute_what_the_s
         return moved_reads(variables, seed) if reads else variables, ids, cotangent
 
     training = _logits_and_gradients(plain)
-    if not reads:
-        compiled = training.lower(*draw(0)).compile()
-        stacked = [name for name, instruction in hlo_instructions(compiled).items()
-                   if "dynamic-update-slice" in {instruction.op, *instruction.fused}
-                   and any("looped/while" in traced for traced in instruction.traced)]
-        assert not stacked, stacked[:3]
-    assert_as_exact(training, dew_path(_logits_and_gradients(plain, train=False)), draw,
+    compiled = training.lower(*draw(0)).compile()
+    stacked = [name for name, instruction in hlo_instructions(compiled).items()
+               if "dynamic-update-slice" in {instruction.op, *instruction.fused}
+               and any("looped/while" in traced for traced in instruction.traced)]
+    assert not stacked, stacked[:3]
+    evaluated = scanning(training) if reads else training
+    assert_as_exact(evaluated, dew_path(_logits_and_gradients(plain, train=False)), draw,
                     f"training and inference passes, {form}",
                     seeds=UNROLLED_SEEDS, truth_fn=_logits_and_gradients(plain.clone(dtype=jnp.float64)))
 
@@ -1151,7 +1152,7 @@ def test_a_sum_a_gathered_region_writes_out_is_placed_back_taken(sum_, placed):
 def test_a_looped_decoders_program_holds_one_pass_whatever_its_count(loop):
     """A gate's inference, an integration and a training walk each lower one body for the later passes.
     Doubling their count adds at most a few operations, including in the training walk's backward."""
-    from model_support import unrolled
+    from model_support import scanning
 
     def lowered(steps):
         # The lowered module's operations, every region's walked (`compiler_ir`): their count and its loops'.
@@ -1170,10 +1171,11 @@ def test_a_looped_decoders_program_holds_one_pass_whatever_its_count(loop):
         walk(jax.jit(run).lower(tree, ids).compiler_ir().operation)
         return len(names), names.count("stablehlo.while")
 
-    (four, loops), (eight, _) = lowered(4), lowered(8)
-    assert loops >= (4 if loop(4).sampler == "spread" else 1) and eight - four < four / 10
-    if loop(4).sampler == "spread":
-        _, plain_loops = unrolled(lowered)(4)
-        assert plain_loops < loops
+    train = loop(4).sampler == "spread"
+    measured = scanning(lowered) if train else lowered
+    (four, loops), (eight, _) = measured(4), measured(8)
+    assert loops >= (4 if train else 1) and eight - four < four / 10
+    if train:
+        assert lowered(4)[1] < loops
 
 

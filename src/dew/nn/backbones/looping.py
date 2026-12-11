@@ -3,8 +3,8 @@ scan, and the coda.
 
 The block's later passes are one body under flax's scan over the passes, so a step's program holds the
 first pass and one later pass whatever the loop's count: Dory's at four loops traces two passes, not four.
-Residual reads keep their walk under the scan in training too. A plain training loop instead calls
-one traced body per later pass to avoid stacking and copying each pass's saved residuals. A count given
+With scanned layers, a residual walk can scan passes too. By default a training loop calls one
+traced body per later pass to avoid stacking and copying each pass's saved residuals. A count given
 per call (`counted_step`) and a training step drawing dropout masks keep the scan and its split keys.
 The scan stacks what each later pass writes (`WRITTEN`) on a leading pass axis under the block's own layer
 names, and the stack holds them as each pass stores them (`PassStack`). Under `shared_cache` every later
@@ -439,13 +439,11 @@ def _read_pass(module, x, bank, *, block: tuple[int, int] | None, train: bool, d
 
 def _scan_reads(module) -> bool:
     """Only resident banks with no stochastic layer or intercepted read can scan the same body."""
-    from dew.nn.kernels import generation
-
     from ..host_memory import on_host
+    from .decoder_stages import scanned
 
-    return (not module.is_initializing() and not module.provides and not module.drops_masks
-            and not adapter_dropout()
-            and generation.kernel_named(generation.Choice.LAYER_SCAN) != "plain"
+    return (scanned() and not module.is_initializing() and not module.provides
+            and not module.drops_masks and not adapter_dropout()
             and not on_host(module.variables.get("params", {}))
             and not any(watched_or_owned(site) for site in module.loop_reads))
 
