@@ -194,8 +194,8 @@ def walked(decide: Decide, variables: Variables, inputs: DecisionInputs, media: 
     return logits, passes, jnp.asarray(widths + [0] * (steps - 1 - len(widths)), jnp.int32)
 
 
-def _staged(whole: Callable[[], object], moved: Callable[[PackedPass, list], object],
-            taken: Callable[[RowPlan], object], holding: Callable[[int], RowPlan | None],
+def _staged(whole: Callable[[], jax.Array], moved: Callable[[PackedPass, list[list[_Moved]]], jax.Array],
+            taken: Callable[[RowPlan], jax.Array], holding: Callable[[int], RowPlan | None],
             moving: PackedPass | None, seen: bool, width: int) -> None:
     """Every continuation a confidence exit's walk may take after its stop (`walked`), lowered with the
     pass's own programs within a block compiling at once: each device's windows moved whole at each of its
