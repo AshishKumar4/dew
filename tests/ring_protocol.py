@@ -1229,12 +1229,15 @@ def explore(threads: list[list[Event]], arrivals: dict[str, int], *, limit: int 
     landings, each barrier's arrivals a phase by name (`arrivals`): the properties of the module's account
     checked in every reachable state, and the happens-before order of one execution checked for races.
     Returns the states explored; raises `Violation` with its interleaving where a property fails."""
-    counts = [_waits(program) for program in threads]
-    awaited = [_awaited(program) for program in threads]
-    observed = [_observed(program) for program in threads]
+    waits = [_waits(program) for program in threads]
+    counts = [wait.passed for wait in waits]
+    awaited = [wait.upcoming for wait in waits]
+    observed = [wait.observed for wait in waits]
     seen: set = set()
     start = _State(len(threads))
-    first = start.advance_local(threads, None)
+    first = None
+    for thread, program in enumerate(threads):
+        first = start.advance(thread, program, 0, first)
     stack: list = [(start, first, start.key())]
     completed = None
     while stack:
@@ -1263,48 +1266,41 @@ def explore(threads: list[list[Event]], arrivals: dict[str, int], *, limit: int 
     return len(seen)
 
 
-def _waits(program: list[Event]) -> list[dict]:
-    """For each position of a program, how many waits it has passed on each barrier slot."""
-    found, passed = [], {}
-    for event in program:
-        found.append(dict(passed))
-        if event.kind == "wait":
-            passed[event.at] = passed.get(event.at, 0) + 1
-    found.append(dict(passed))
-    return found
+class _Waits(NamedTuple):
+    passed: dict[int, int]
+    upcoming: list[dict]
+    observed: dict
 
 
-def _awaited(program: list[Event]) -> list[dict]:
-    """For each position of a program, the completion its next wait on each barrier slot awaits: the one it
-    names (its phase's, counted from one), or, naming none, the one past those its waits before observed."""
-    found, upcoming = [], {}
-    for event in reversed(program):
-        found.append(dict(upcoming))
-        if event.kind == "wait":
-            upcoming[event.at] = event.argument + 1 if event.argument is not None else None
-    found.append(dict(upcoming))
-    found.reverse()
-    # A wait naming no phase awaits the completion past those observed before it.
-    observed: dict = {}
+def _waits(program: list[Event]) -> _Waits:
+    """Index the waits once per program. A tracked wait uses its slot's ordinal. A named wait
+    can skip phases, so the next completion and the set of observed phases are separate facts."""
+    passed, counts, latest, observed = {}, {}, {}, {}
+    completions: dict[int, int] = {}
     for position, event in enumerate(program):
-        found[position] = {at: observed.get(at, 0) + 1 if completion is None else completion
-                           for at, completion in found[position].items()}
-        if event.kind == "wait":
-            observed[event.at] = (observed.get(event.at, 0) + 1 if event.argument is None
-                                  else event.argument + 1)
-    return found
+        if event.kind != "wait":
+            continue
+        at = event.at
+        passed[position] = counts.get(at, 0)
+        counts[at] = passed[position] + 1
+        seen, named = observed.get(at, (frozenset(), True))
+        if event.argument is None:
+            completions[position] = latest.get(at, 0) + 1
+            observed[at] = seen | {len(seen) + 1}, False
+        else:
+            completions[position] = event.argument + 1
+            observed[at] = seen | {event.argument + 1}, named
+        latest[at] = completions[position]
 
+    upcoming = [{}]
+    for position in reversed(range(len(program))):
+        following = upcoming[-1]
+        if position in passed:
+            following = {**following, program[position].at: completions[position]}
+        upcoming.append(following)
+    upcoming.reverse()
+    return _Waits(passed, upcoming, observed)
 
-def _observed(program: list[Event]) -> dict:
-    """Each barrier slot a program waits on: the completions its waits observe (counted from one) and whether
-    each names its phase."""
-    found: dict = {}
-    for event in program:
-        if event.kind == "wait":
-            seen, named = found.get(event.at, (frozenset(), True))
-            completion = len(seen) + 1 if event.argument is None else event.argument + 1
-            found[event.at] = (seen | {completion}, named and event.argument is not None)
-    return found
 
 
 class _State:
@@ -1340,7 +1336,7 @@ class _State:
     def whole(self, arrivals, observed: list[dict], trace) -> None:
         """The ended state's barriers: each phase complete, each completed phase seen by some thread that
         waits on it, and every one by each that waits on it naming no phase (`observed`, each thread's
-        completions observed on each barrier slot, `_observed`)."""
+        completions observed on each barrier slot, `_Waits.observed`)."""
         for at, state in self.barriers.items():
             if state.pending != arrivals[at[0]] or state.transactions:
                 left = arrivals[at[0]] - state.pending
@@ -1386,25 +1382,18 @@ class _State:
             return None
         return _State._EFFECTS.get(event.kind)
 
-    def advance_local(self, threads, trace):
-        """Advance every thread past consecutive local events (those with no `_handler`) in program order."""
-        positions = list(self.positions)
-        changed = False
-        for thread, program in enumerate(threads):
-            pos = positions[thread]
-            while pos < len(program) and self._handler(program[pos]) is None:
-                trace = (trace, (thread, (thread, pos)))
-                pos += 1
-                changed = True
-            positions[thread] = pos
-        if changed:
-            self.positions = tuple(positions)
+    def advance(self, thread, program, pos, trace):
+        """Only a thread that moved can reach new local events. Keep them in the race trace."""
+        while pos < len(program) and self._handler(program[pos]) is None:
+            trace = (trace, (thread, (thread, pos)))
+            pos += 1
+        self.positions = (*self.positions[:thread], pos, *self.positions[thread + 1:])
         return trace
 
     def moves(self, threads, arrivals, counts, trace) -> Iterator:
         """Each state one move makes of this one, unchecked: the state, the trace to its move, which its check
         reports (`check`), the thread that moved (None for a landing) and the trace past the local events it
-        then advances over (`advance_local`), which leave what `check` reads as it was."""
+        then advances over (`advance`), which leave what `check` reads as it was."""
         for flight in sorted(self.flight):
             issuer, position, barrier = flight
             made = self.copy()
@@ -1423,8 +1412,7 @@ class _State:
             moved = (trace, (thread, (thread, position)))
             made = self.step(thread, program, arrivals, counts, moved)
             if made is not None:
-                made.positions = (*self.positions[:thread], position + 1, *self.positions[thread + 1:])
-                yield made, moved, thread, made.advance_local(threads, moved)
+                yield made, moved, thread, made.advance(thread, program, position + 1, moved)
 
     def step(self, thread, program, arrivals, counts, trace) -> "_State | None":
         event = program[self.positions[thread]]
@@ -1442,7 +1430,7 @@ class _State:
         if state.phases % 2 == int(parity):
             return None
         # The completion it waits for: the one it names, or its next.
-        awaited = (counts[thread][self.positions[thread]].get(event.at, 0) if event.argument is None
+        awaited = (counts[thread][self.positions[thread]] if event.argument is None
                    else event.argument) + 1
         if state.phases != awaited:
             raise Violation(
@@ -1497,14 +1485,12 @@ class _State:
     }
 
     def check(self, awaited, trace, mover: int | None) -> None:
-        """No barrier runs past the completion a thread's next wait on it awaits (`_awaited`): a wait naming
-        no phase, two phases past the thread's last observed. The state this one was made from held it
-        (every explored state is checked, and a position advanced past local events awaits what it did), so
-        only the thread that moved (`mover`, None for a landing) and the barriers the move changed
-        (`changed`) can break it, and are read first; a break is reported as the whole read reports it."""
+        """A barrier cannot run past any thread's upcoming wait. Only a changed barrier or the thread
+        that moved can break the invariant. Report failures in thread order."""
         positions, barriers = self.positions, self.barriers
-        broken = any(barriers[at].phases > completion for thread, position in enumerate(positions)
-                     for at in self.changed if (completion := awaited[thread][position].get(at)) is not None)
+        broken = any(barriers[at].phases > completion for at in self.changed
+                     for thread, position in enumerate(positions)
+                     if (completion := awaited[thread][position].get(at)) is not None)
         if mover is not None and not broken:
             broken = any((state := barriers.get(at)) is not None and state.phases > completion
                          for at, completion in awaited[mover][positions[mover]].items())

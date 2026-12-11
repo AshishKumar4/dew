@@ -597,16 +597,17 @@ def attempts(programs: Sequence[tuple[jax.stages.Lowered, jax.stages.CompilerOpt
     return independent(programs, lambda program: attempted(*program))
 
 
-def independent[Item, Result](items: Sequence[Item], compile_one: Callable[[Item], Result]) -> list[Result]:
+def independent[Source, Result](sources: Sequence[Source], compile_one: Callable[[Source], Result]
+                                ) -> list[Result]:
     """Run independent compiler work in the caller's context, joined in input order. A single item
     needs no pool. Finish every worker before leaving the caller's scope, including on failure."""
-    if len(items) < 2:
-        return [compile_one(item) for item in items]
+    if len(sources) < 2:
+        return [compile_one(source) for source in sources]
     from dew.nn.kernels.options import pallas_backends_imported
 
     pallas_backends_imported()
-    with ThreadPoolExecutor(min(len(items), compile_threads()), thread_name_prefix="dew-compile") as pool:
-        pending = [pool.submit(contextvars.copy_context().run, compile_one, item) for item in items]
+    with ThreadPoolExecutor(min(len(sources), compile_threads()), thread_name_prefix="dew-compile") as pool:
+        pending = [pool.submit(contextvars.copy_context().run, compile_one, source) for source in sources]
         return [each.result() for each in pending]
 
 

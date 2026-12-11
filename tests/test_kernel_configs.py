@@ -603,22 +603,18 @@ def test_every_gemm_form_derives_a_tile_at_every_shape(generation_name, shape):
     # rows must be whole 128-byte units (row 14182: an RTX PRO 6000 faults otherwise); a grouped form whose
     # output rows are none may derive no Mosaic tile, its call routed elsewhere. Every other form, and every
     # form at an aligned width, derives one.
-    assert forms <= wanted and wanted - forms <= _grouped_unaligned(generation_name, shape), wanted - forms
+    assert forms <= wanted, forms - wanted
+    if missing := wanted - forms:
+        assert missing <= _grouped_unaligned(generation_name, shape, missing), missing
 
 
-def _grouped_unaligned(generation_name: str, shape: str) -> set[str]:
-    """The gate's forms at `shape` that store a grouped call's rows by TMA (a `gmm` launch, neither dense nor
-    scattered, its padding family, `_families`' first as `_aligned` reads it, staging its outputs by TMA,
-    `Transport.stores_chunks`) into rows of no whole 128-byte units at the width its launch's tiles pad it
-    to (`_aligned_extents`' whole tiles, as its derivation reads it: a partial last tile's chunks are its
-    whole tiles') in a dtype it stores (`_stored_dtypes`, its epilogue's outputs'): those a grouped call's
-    alignment may leave without a Mosaic tile (row 14182)."""
+def _grouped_unaligned(generation_name: str, shape: str, missing: set[str]) -> set[str]:
+    """Check missing forms against each grouped TMA store's actual padded width and output dtypes."""
     found = set()
     with generation.assumed(generation_name):
         target = generation.gpu_target()
         for form, launch, operands, options in _gemm_forms(*GEMM_SHAPES[shape]):
-            if (form not in _generation_forms(generation_name)
-                    or not isinstance(launch, grouped_matmul.MosaicGmm)
+            if (form not in missing or not isinstance(launch, grouped_matmul.MosaicGmm)
                     or options.get("dense") or options.get("scatter") is not None):
                 continue
             ba = launch.bind(*operands, **options)
@@ -631,28 +627,24 @@ def _grouped_unaligned(generation_name: str, shape: str) -> set[str]:
                 found.add(form)
     return found
 
+
 def _family_first(generation_name: str) -> bool:
     """Whether `generation_name` is the first of the gate's generations (`gate_generations`, by capability)
     whose most capable bundle is its family's (`bundles.of`'s name): the one that compiles the family's
     crossings and its contract, each of its forms' code its family's whatever the generation."""
     family = bundles.of(generation_name, jnp.bfloat16, stated=True)
-    for param in generations(*gate_generations(stated=True)):
-        for name in param.values:
-            found = bundles.of(name, jnp.bfloat16, stated=True)
-            if found is not None and found.name == family.name:
-                return name == generation_name
+    for name in gate_generations(stated=True):
+        found = bundles.of(name, jnp.bfloat16, stated=True)
+        if found is not None and found.name == family.name:
+            return name == generation_name
     return False
 
 
 def _generation_forms(generation_name: str) -> set[str]:
     """The forms a generation's GEMM launches emit (`_emitted_forms`), each on the most capable issuer
     whose bundle takes it (`bundles.groups`)."""
-    forms, taken = set(), set()
-    for group in bundles.groups(generation_name, jnp.bfloat16, stated=True):
-        own = _emitted_forms(group[0]) - taken
-        taken |= own
-        forms |= own
-    return forms
+    return {form for group in bundles.groups(generation_name, jnp.bfloat16, stated=True)
+            for form in _emitted_forms(group[0])}
 
 
 def _gate_forms(generation_name: str) -> set[str]:
@@ -732,10 +724,9 @@ def _gated(names: tuple[str, ...]) -> list:
     without deriving a tile, so collecting the module derives nothing (row 5492: a derivation of every case
     at import was costly for each of the gate's rows). One process a generation: each of its tests paid much
     of its time in a process's and its gate's start."""
-    held = {name: _gate_forms(name) - set(CROSSED_FORMS)
-            for param in generations(*names) for name in param.values}
-    return [pytest.param(name, tuple(sorted(held[name])), marks=param.marks, id=name)
-            for param in generations(*names) for name in param.values if held[name]]
+    return [pytest.param(name, tuple(sorted(forms)), marks=param.marks, id=name)
+            for param in generations(*names) for name in param.values
+            if (forms := _gate_forms(name) - CROSSED_FORMS.keys())]
 
 
 @COMPILES_ON_CPU
@@ -1219,8 +1210,7 @@ def test_each_family_emits_every_launch_form_at_each_consumer_count(generation_n
     family = bundles.of(generation_name, jnp.bfloat16)
     assert family is not None
     # Every contract form is compiled beside the gate's picks (`test_each_gemm_mainloop_compiles_...`).
-    assert generation_name in {name for param in generations(*gate_generations(stated=True))
-                               for name in param.values}
+    assert generation_name in gate_generations(stated=True)
     gated = _family_forms(generation_name) if _family_first(generation_name) else set(PLAIN_GATE_FORMS)
     assert _family_forms(generation_name) & gated <= _gate_forms(generation_name)
     cases = _contract_cases(generation_name)
@@ -1488,22 +1478,6 @@ def test_an_amperes_dense_product_compiles_its_tile_within_its_registers():
     assert not failed, "\n".join(failed)
 
 
-@COMPILES_ON_CPU
-def test_an_amperes_gpt_oss_projection_runs_the_template_named_for_it():
-    """gpt-oss-120b's 2880-wide expert projection, forward and backward, the template named, compiled for a
-    compile-only A100: its program launches the template's grouped product and kernel gradient, a product
-    reading the experts' matrices whole (`kernel_compile.Expected`, its route evidence). Every tile width
-    dividing 2880 is an odd multiple of 64, whose ragged store's one-row rung no warpgroup's strided layout
-    holds: the template refused each such tile, so the call it was named for (row 4474), until that rung was
-    copied in a row's layout (`swizzling.copied`)."""
-    from kernel_compile import Expected, compile_mosaic_kernels, route_failures
-
-    expected = Expected(axes=(("data", 1),), specs=(None, None, None),
-                        launches=frozenset({"dew_gmm", "dew_tgmm"}), shards={"dew_gmm": (4, 2880, 2880)})
-    cases = [support.KernelCase("gpt-oss projection", _gpt_oss_projected, expected=expected)]
-    assert route_failures(cases, compile_mosaic_kernels(cases, "sm80")) == []
-
-
 def _blockwise_projected():
     """A blockwise-scaled FP8 MoE projection (`gemm.blockwise_fp8_product`, DeepSeek-V3's 1 x 128 rows and
     128 x 128 weight blocks, eight experts) through the template named."""
@@ -1520,19 +1494,6 @@ def _blockwise_projected():
                      f32((16, 4096)), f32((8, 16, 6)))
 
 
-@COMPILES_ON_CPU
-def test_an_hoppers_blockwise_fp8_product_runs_the_template_named_for_it():
-    """A blockwise-scaled FP8 MoE projection, the template named, compiled for a compile-only H100: its
-    program launches the template's grouped product, reading the experts' FP8 matrices whole
-    (`kernel_compile.Expected`, its route evidence; row 4518)."""
-    from kernel_compile import Expected, compile_mosaic_kernels, route_failures
-
-    expected = Expected(axes=(("data", 1),), specs=(None,) * 5, launches=frozenset({"dew_gmm"}),
-                        shards={"dew_gmm": (8, 768, 2048)})
-    cases = [support.KernelCase("blockwise fp8", _blockwise_projected, expected=expected)]
-    assert route_failures(cases, compile_mosaic_kernels(cases, "sm90")) == []
-
-
 def _nvfp4_projected(rows: int, named: str | None):
     """An NVFP4 projection of `rows` rows (`gemm.nvfp4_product`, Llama-3-8B's up: 4096 deep, 14336 wide),
     its kernel `named`, else the selector's."""
@@ -1546,23 +1507,6 @@ def _nvfp4_projected(rows: int, named: str | None):
             return gemm.nvfp4_product(lhs, matrix, out_dtype=jnp.bfloat16)
 
     return product, (jax.ShapeDtypeStruct((rows, 4096), jnp.bfloat16),)
-
-
-@COMPILES_ON_CPU
-@pytest.mark.parametrize(("rows", "named"), [(64, "packed"), (16, None)], ids=["named", "decode-cell"])
-def test_an_amperes_nvfp4_product_compiles_and_runs_its_packed_kernel(rows, named):
-    """An NVFP4 projection on a compile-only A100, its packed kernel named, or at a decode step's rows with no
-    kernel named (`grouped_cells.NVFP4_CELLS`' A100 decode cell, measured faster than the matrix decoded once
-    a call): its program launches the template's packed product (`kernel_compile.Expected`, its route
-    evidence), which ptxas compiles, its E2M1 codes decoded by their form's traced reading (`BitForm.traced`,
-    row 3733), its E4M3 block scales by integer arithmetic (`bits.scales_decoded`) where their FP8 conversion
-    took sm89's `cvt .e4m3x2` and an A100's ptxas refused the kernel (row 3621)."""
-    from kernel_compile import Expected, compile_mosaic_kernels, route_failures
-
-    expected = Expected(axes=(("data", 1),), specs=(None,), launches=frozenset({"dew_gmm"}))
-    cases = [support.KernelCase(f"nvfp4 {rows} rows", functools.partial(_nvfp4_projected, rows, named),
-                                expected=expected)]
-    assert route_failures(cases, compile_mosaic_kernels(cases, "sm80")) == []
 
 
 @pytest.mark.parametrize("rows", [1, 16, 64])
@@ -1621,21 +1565,6 @@ def test_a_bands_columns_are_its_clusters_and_its_rows_the_walked_ones(generatio
     assert tile.grid_block_n == band, tile
 
 
-def test_a_hoppers_nvfp4_decode_runs_its_packed_kernel():
-    """An NVFP4 projection at a decode step's 16 rows on a compile-only H100, no kernel named
-    (`grouped_cells.NVFP4_CELLS`' H100 decode cell, measured faster than the matrix decoded once a call):
-    its program launches the template's packed product (`kernel_compile.Expected`, its route evidence)."""
-    _assert_launches("sm90", "nvfp4 16 rows", functools.partial(_nvfp4_projected, 16, None), 1, "dew_gmm")
-
-
-def test_a_hoppers_nvfp4_prefill_shares_its_stage_decode():
-    """An NVFP4 projection at a prefill's 4096 rows on a compile-only H100, its packed kernel named: its
-    consumers share each stage's decode, each its share of the columns, meeting at a named barrier
-    (`packed.shared_decode`, row 3621's prefill), which ptxas compiles (`kernel_compile.Expected`)."""
-    _assert_launches("sm90", "nvfp4 4096 rows", functools.partial(_nvfp4_projected, 4096, "packed"), 1,
-                     "dew_gmm")
-
-
 def _gathered_projection():
     """An expert projection of gathered rows (`gemm.gemm`'s `gather`: Qwen3-30B-A3B's gate|up, 2048 deep and
     768 wide, eight experts, 1024 tokens of top-2 slots), its tokens read where they lie."""
@@ -1651,21 +1580,6 @@ def _gathered_projection():
     return product, (jax.ShapeDtypeStruct((1024, 2048), jnp.bfloat16),
                      jax.ShapeDtypeStruct((2048,), jnp.int32),
                      *(jax.ShapeDtypeStruct((8, 2048, 768), jnp.bfloat16),) * 2)
-
-
-def test_a_hoppers_gathered_projection_runs_the_template_producers_gather():
-    """A paired expert projection of gathered rows on a compile-only H100 (row 1376): its own cell
-    ('grouped forward gathered', which no old route reads), its program launching the template's grouped
-    product, whose producer warpgroup gathers each step's rows by cp.async into the swizzled ring
-    (`gathered.Ring`), which ptxas compiles (`kernel_compile.Expected`, its route evidence)."""
-    _assert_launches("sm90", "gathered projection", _gathered_projection, 4, "dew_gmm")
-
-
-def test_a_b200s_gathered_projection_runs_the_template_load_warps_gathers():
-    """A paired expert projection of gathered rows on a compile-only B200 (row 1376): its program launches the
-    template's grouped product on tcgen05's bundle, whose load warp gathers each step's rows by TMA's
-    four-row gathers (`gathered.Committed`), which ptxas compiles (`kernel_compile.Expected`)."""
-    _assert_launches("sm100", "gathered projection", _gathered_projection, 4, "dew_gmm")
 
 
 def _gathered_projection_gradient():
@@ -1688,20 +1602,6 @@ def _gathered_projection_gradient():
                       jax.ShapeDtypeStruct((2048, 768), jnp.bfloat16))
 
 
-def test_a_hoppers_gathered_projections_reverse_pass_reads_its_rows_where_they_lie():
-    """The reverse pass of a gathered, scattered expert projection on a compile-only H100 (row 1376): its
-    program launches the template's kernel gradient, whose producer gathers each step's token rows and
-    cotangent rows by cp.async (`gathered.Ring`), which ptxas compiles (`kernel_compile.Expected`)."""
-    _assert_launches("sm90", "gathered projection gradient", _gathered_projection_gradient, 5, "dew_tgmm")
-
-
-def test_a_b200s_gathered_projections_reverse_pass_reads_its_rows_on_the_template():
-    """The reverse pass of a gathered, scattered expert projection on a compile-only B200 (row 4852): its
-    kernel gradient on the template's next issuer, mma.sync's consumer-fed rings, whose loading consumer
-    gathers each step's token and cotangent rows by cp.async (`gathered.Ring`), which ptxas compiles."""
-    _assert_launches("sm100", "gathered projection gradient", _gathered_projection_gradient, 5, "dew_tgmm")
-
-
 def _blockwise_gradient():
     """A blockwise-scaled FP8 MoE projection's kernel gradient (`gemm.blockwise_fp8_kernel_gradient`: 2048
     deep, 768 wide, eight experts of 4 to 12 whole 128-row blocks) through the template named."""
@@ -1715,23 +1615,6 @@ def _blockwise_gradient():
     fp8 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.float8_e4m3fn)
     f32 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.float32)
     return gradient, (fp8((2048, 8192)), fp8((768, 8192)), f32((64, 2048)), f32((64, 768)))
-
-
-def test_an_hoppers_blockwise_fp8_kernel_gradient_runs_the_template_named_for_it():
-    """A blockwise-scaled FP8 kernel gradient, the template named, compiled for a compile-only H100: its
-    program launches the template's kernel gradient (`kernel_compile.Expected`, its route evidence; row
-    4518)."""
-    _assert_launches("sm90", "blockwise fp8 gradient", _blockwise_gradient, 4, "dew_tgmm")
-
-
-def _assert_launches(target: str, name: str, case, operands: int, launch: str):
-    """`case`, compiled for a compile-only `target` on one device, its `operands` unplaced, launches the
-    template's `launch` (`kernel_compile.Expected`, its route evidence)."""
-    from kernel_compile import Expected, compile_mosaic_kernels, route_failures
-
-    expected = Expected(axes=(("data", 1),), specs=(None,) * operands, launches=frozenset({launch}))
-    cases = [support.KernelCase(name, case, expected=expected)]
-    assert route_failures(cases, compile_mosaic_kernels(cases, target)) == []
 
 
 MX_BLOCKS = {"experts": (4, 12, 8, 4, 4, 8, 8, 16), "dense": (64,)}
@@ -1756,25 +1639,55 @@ def _block_scaled(choice: str, of, blocks: tuple[int, ...]):
     return run, (f32((128 * sum(blocks), 2048)), f32((len(blocks), 768, 2048)))
 
 
-@pytest.mark.parametrize("blocks", MX_BLOCKS)
-@pytest.mark.parametrize("target", ["sm100", "sm103"])
-def test_a_blackwells_mx_product_runs_the_template_named_for_it(target, blocks):
-    """An MX projection (`MX_BLOCKS`: an MoE layer's or a dense one's), the template named, compiled for a
-    compile-only B200 and B300: its program launches the template's grouped product
-    (`kernel_compile.Expected`, its route evidence), each 32 depths of its FP8 operands scaled in the
-    block-scaled tensor cores' products (row 4519)."""
-    _assert_launches(target, f"mx {blocks} projection", functools.partial(
-        _block_scaled, "mxfp8", lambda formats, gemm: (formats.MxFp8, gemm.mxfp8_product), MX_BLOCKS[blocks]),
-                     2, "dew_gmm")
+def _projection(name, call, operands, *launches, weights=None):
+    """A replicated projection. When the experts must stay whole, check the shard they actually read."""
+    from kernel_compile import Expected
+
+    expected = Expected(axes=(("data", 1),), specs=(None,) * operands, launches=frozenset(launches),
+                        shards={} if weights is None else {"dew_gmm": weights})
+    return support.KernelCase(name, call, expected=expected)
 
 
-def test_a_blackwells_nvfp4_product_runs_the_template_named_for_it():
-    """An NVFP4 MoE projection, the template named, compiled for a compile-only B200: its program launches
-    the template's grouped product (`kernel_compile.Expected`), each sixteen depths of its E2M1 operands
-    scaled by their E4M3 scales in the block-scaled tensor cores' products (`kind::mxf4nvf4`, row 4519)."""
-    _assert_launches("sm100", "nvfp4 projection", functools.partial(
-        _block_scaled, "nvfp4_block", lambda formats, gemm: (formats.NvFp4Block, gemm.nvfp4_block_product),
-        MX_BLOCKS["experts"]), 2, "dew_gmm")
+def _nvfp4(rows, named=None):
+    return _projection(f"nvfp4 {rows} rows", functools.partial(_nvfp4_projected, rows, named), 1, "dew_gmm")
+
+
+GATHERED = (
+    _projection("gathered projection", _gathered_projection, 4, "dew_gmm"),
+    _projection("gathered projection gradient", _gathered_projection_gradient, 5, "dew_tgmm"),
+)
+MX = tuple(_projection(f"mx {name} projection", functools.partial(
+    _block_scaled, "mxfp8", lambda formats, gemm: (formats.MxFp8, gemm.mxfp8_product), blocks), 2, "dew_gmm")
+           for name, blocks in MX_BLOCKS.items())
+
+
+@pytest.mark.parametrize(("target", "cases"), [
+    pytest.param("sm80", (
+        _projection("gpt-oss projection", _gpt_oss_projected, 3, "dew_gmm", "dew_tgmm",
+                    weights=(4, 2880, 2880)),
+        _nvfp4(64, "packed"), _nvfp4(16),
+    ), id="sm80", marks=COMPILES_ON_CPU),
+    pytest.param("sm90", (
+        _projection("blockwise fp8", _blockwise_projected, 5, "dew_gmm", weights=(8, 768, 2048)),
+    ), id="sm90-fp8", marks=COMPILES_ON_CPU),
+    pytest.param("sm90", (
+        _nvfp4(16), _nvfp4(4096, "packed"), *GATHERED,
+        _projection("blockwise fp8 gradient", _blockwise_gradient, 4, "dew_tgmm"),
+    ), id="sm90"),
+    pytest.param("sm100", (
+        *GATHERED, *MX, _projection("nvfp4 projection", functools.partial(
+            _block_scaled, "nvfp4_block", lambda fmt, ops: (fmt.NvFp4Block, ops.nvfp4_block_product),
+            MX_BLOCKS["experts"]), 2, "dew_gmm"),
+    ), id="sm100"),
+    pytest.param("sm103", MX, id="sm103"),
+])
+def test_compiled_projections_launch_their_products_and_gradients(target, cases):
+    """Read all the target's routes from the same compile gate. Check each CUDA build separately,
+    including the automatic decode routes and the named packed prefill and block-scaled projections."""
+    from kernel_compile import compile_mosaic_kernels, route_failures
+
+    assert route_failures(cases, compile_mosaic_kernels(cases, target)) == []
+
 
 
 def test_each_triton_call_needs_a_launch_of_its_own():

@@ -705,7 +705,11 @@ class KernelOp(tokamax.Op):
                 knobs = self.tuning_config(config)
                 collected.found.append(Observed(self, keyed, knobs, ba, report.launch_digest(),
                                                 Placement.current(), admission))
-            return self._captured(ba, config, ba.args, ba.kwargs, lowering=False)
+            awaiting = report.awaiting()
+            if awaiting is None and not report.hooked(self, ba):
+                return self._fwd(*ba.args, config=config, **ba.kwargs)[0]
+            walk = None if awaiting is None else self.certified_walk(ba, config)
+            return self._captured(ba, config, ba.args, ba.kwargs, walk, awaiting)
 
     def certified_walk(self, ba: tokamax.BoundArguments, config: Hashable
                        ) -> Callable[[tuple, dict], jax.Array | tuple[jax.Array, ...]] | None:
@@ -717,37 +721,31 @@ class KernelOp(tokamax.Op):
         del ba, config
         return None
 
-    def _captured(self, ba: tokamax.BoundArguments, config: Hashable, args: tuple, kwargs: dict, *,
-                  lowering: bool):
+    def _captured(self, ba: tokamax.BoundArguments, config: Hashable, args: tuple, kwargs: dict,
+                  walk: Callable | None, awaiting: tuple | None = None):
         """Name hooked kernels from the programs their bodies ran, both in the call and when lowered
         alone. A certification captures the actual call unless the op states a narrower walk."""
         from jax.extend import core as jax_core
 
-        awaiting = None if lowering else report.awaiting()
-        walk = self.certified_walk(ba, config) if lowering or awaiting is not None else None
-        hooked = report.hooked(self, ba)
-
-        def call(args, kwargs):
-            if walk is not None:
-                return walk(args, kwargs)
-            return self._fwd(*args, config=config, **kwargs)[0]
-
-        if awaiting is None and not hooked:
-            return call(args, kwargs)
         arrays, fill = programs.holes((args, kwargs), lambda leaf: isinstance(leaf, jax.Array))
 
-        def renamed() -> tuple:
-            closed, shapes = jax.make_jaxpr(lambda *xs: call(*fill(xs)), return_shape=True)(*arrays)
+        def renamed(only: Callable | None) -> tuple:
+            def call(*xs):
+                args, kwargs = fill(xs)
+                if only is not None:
+                    return only(args, kwargs)
+                return self._fwd(*args, config=config, **kwargs)[0]
+
+            closed, shapes = jax.make_jaxpr(call, return_shape=True)(*arrays)
             return closed.replace(jaxpr=report.kernels_renamed(closed.jaxpr, report.call_renames())), shapes
 
-        closed, shapes = renamed()
+        closed, shapes = renamed(walk)
         if awaiting is not None:
             report.capture(awaiting, closed)
             if walk is not None:
-                walk = None
-                if not hooked:
-                    return call(args, kwargs)
-                closed, shapes = renamed()
+                if not report.hooked(self, ba):
+                    return self._fwd(*args, config=config, **kwargs)[0]
+                closed, shapes = renamed(None)
         return jax.tree.unflatten(jax.tree.structure(shapes), jax_core.jaxpr_as_fun(closed)(*arrays))
 
     def exhausted(self, ba: tokamax.BoundArguments) -> report.Exhausted:
@@ -1037,6 +1035,7 @@ class KernelOp(tokamax.Op):
         their abstract values; compiled, not interpreted, where the launch takes `interpret`."""
         leaves, treedef = jax.tree.flatten((ba.args, ba.kwargs))
         held = [hasattr(leaf, "shape") and hasattr(leaf, "dtype") for leaf in leaves]
+        walk = None if config is None else self.certified_walk(ba, config)
 
         def fn(*arrays):
             given = iter(arrays)
@@ -1049,7 +1048,11 @@ class KernelOp(tokamax.Op):
             # Traced as a call of it is (`__call__`): its kernels carry the launch's digest and state the
             # launch's register models (`report.Launch.kernels`).
             with report.launching(self, ba, config):
-                return self._captured(ba, config, args, kwargs, lowering=True)
+                if report.hooked(self, ba):
+                    return self._captured(ba, config, args, kwargs, walk)
+                if walk is not None:
+                    return walk(args, kwargs)
+                return self._fwd(*args, config=config, **kwargs)[0]
 
         return fn, tuple(jax.ShapeDtypeStruct(leaf.shape, leaf.dtype)
                          for leaf, array in zip(leaves, held, strict=True) if array)

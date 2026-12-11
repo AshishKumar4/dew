@@ -69,7 +69,7 @@ def descriptions(equations: Sequence, laid: Mapping, threads: int, indexed: froz
                     "" if equation is None else _traced(equation))
 
     def described(variables: Iterable) -> tuple[Held, ...]:
-        return tuple(sorted((held(var) for var in variables if counted(var)), key=lambda item: -item.words))
+        return tuple(sorted((held(var) for var in variables if counted(var)), key=lambda value: -value.words))
 
     return described
 

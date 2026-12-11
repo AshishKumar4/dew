@@ -1394,7 +1394,8 @@ def certified(op, arguments: "tokamax.BoundArguments", config: Hashable) -> tupl
             if key in _UNCERTIFIED:
                 return None
             if aside is not None and (taken := aside.pending.get(key)) is not None:
-                if not any(scope[0] is reporting[0] and scope[1] is reporting[1] for scope in taken.reporting):
+                if not any(scope is reporting[0] and records is reporting[1]
+                           for scope, records in taken.reporting):
                     taken.reporting.append(reporting)
                 return ()
     if held is not None:
