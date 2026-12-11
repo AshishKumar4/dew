@@ -173,14 +173,8 @@ def as_numpy(tree):
 
 
 class BlockUntilKilled:
-    """Hands out `limit` batches and then waits to be killed.
-
-    A preemption has to land mid-epoch, between two checkpoints. The loop
-    spends its waiting time asking the source for a batch, so stopping there
-    leaves the process in the state a preempted run dies in, and makes the step
-    it dies on the same on every machine. The wait is one blocking wait, bounded
-    so a test that never kills anything fails on the timeout.
-    """
+    """Stop in the next batch read after exactly `limit` batches. The parent kills the pool
+    between checkpoints, or the read times out and fails the test."""
 
     def __init__(self, loader, limit: int, timeout: float = 300.0):
         self._iterator = iter(loader)
@@ -247,11 +241,21 @@ def dump_params(path: Path, params) -> None:
 def mode_topology(args) -> dict:
     import jax
 
+    from dew.communicators import CommunicatorRoom
     from dew.distributed.batches import shard_batch
     from dew.distributed.placement import MeshSpec
     from dew.training import runtime
+    from dew.training.memory import fits_everywhere
 
     runtime.ready_process()  # A fit readies the process again after prepare_process joined the pool.
+    errors = []
+
+    def sibling():
+        if args.process_id == 1:
+            raise CommunicatorRoom("extra collective", {0: 64}, {0: 32})
+        return 32
+
+    admitted = [fits_everywhere(read, errors)[0] for read in (lambda: 8, sibling, lambda: 4)]
     mesh = MeshSpec(fsdp=args.fsdp_size).build()
     rows = BATCH // args.processes
     local = row_marked_batch()[args.process_id * rows:(args.process_id + 1) * rows]
@@ -284,6 +288,7 @@ def mode_topology(args) -> dict:
         "preserved_rows": sorted({int(value) for shard in owned.addressable_shards
                                   for value in np.asarray(shard.data)[:, 0]}),
         "run_timestamp": runtime.run_timestamp(), "cached": jax.config.jax_enable_compilation_cache,
+        "fits": admitted, "refusals": len(errors),
         "own_clock": datetime.now().strftime("%Y-%m-%d_%H:%M:%S"),
         "grid_refusals": grid_refusals(mesh),
     }
@@ -544,12 +549,7 @@ def mode_schedule_fit(args) -> dict:
 
 
 def mode_steps(args) -> dict:
-    """`--steps` more steps of the executable fit runs, from the directory's state.
-
-    Driven step by step here, not through fit, so every process records
-    the losses it computed; fit reports them through the tracker on process 0
-    alone.
-    """
+    """Take steps from a checkpoint and capture every rank's losses. Fit logs only on rank zero."""
     from dew.distributed.batches import shard_batch
 
     trainer = build_trainer(args.name, args.run_dir, args.fsdp_size)
@@ -732,7 +732,7 @@ def mode_local_made(args, *, lost: bool = False) -> dict:
     written = own((state.variables, state.opt_state, state.ema))
     kept = {name: tree for name, tree in restored.variables.items() if name != "made"}
     read = own((kept, restored.opt_state, restored.ema))
-    return {"refused": None, "control": checkpoints.control(1),
+    return {"refused": None, "control": checkpoints.control(1), "window": checkpoints.window_size(1),
             "made": np.asarray(restored.variables["made"]["leaf"]).tolist(),
             "as_written": len(written) == len(read) and all(
                 np.array_equal(left, right) for left, right in zip(written, read, strict=True))}

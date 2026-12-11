@@ -1,17 +1,85 @@
-"""A run's restore from a checkpoint an earlier Dew wrote, which may lack the delayed-scaling NVFP4 state
-this one keeps: what waits to roll into its amax histories held as nothing waiting (`waiting_restored`), and
-the restores no default can stand in for refused (`refuse_lost_reference`, `refuse_lost_waiting`)."""
+"""Admit the checkpoint and its data position before starting the array read.
+Earlier checkpoints can lack delayed-scaling histories needed for exact continuation."""
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import functools
+from typing import TYPE_CHECKING
 
 import jax
 import jax.numpy as jnp
 
 from dew.checkpoints import Checkpoints
+from dew.data.dataset import DataPartition
+from dew.data.plan import PlanChanged, environment_changes
+from dew.distributed.placement import placed_shapes
 from dew.held_updates import input_held
 from dew.nn.dense import NVFP4_HISTORY, NVFP4_PENDING
 from dew.state import TrainState
+from dew.training.startup import refuse_other_computation
+
+if TYPE_CHECKING:
+    from dew.training._fit import FitRun, Start
+    from dew.training.trainer import Trainer
+
+
+def admit_checkpoint[L, E](trainer: Trainer[L, E], resume: int, *,
+                           numerics_admitted: bool = False) -> None:
+    """Install the saved rung before comparing the computation and tracing the step."""
+    checkpoints = trainer.checkpoints
+    assert checkpoints is not None
+    trainer._compiler.resume_rung(checkpoints._rung(resume))
+    refuse_other_computation(trainer, checkpoints, resume, numerics_admitted=numerics_admitted)
+    if (wrote := checkpoints.environment(resume)) is not None:
+        environment_changes(wrote)
+
+
+def cursor[L, E](trainer: Trainer[L, E], step: int) -> tuple[bytes | None, tuple[str, ...]]:
+    """Read the admitted step's position before opening the data source."""
+    checkpoints = trainer.checkpoints
+    assert checkpoints is not None
+    try:
+        return checkpoints.position(step, DataPartition.of(trainer.device_mesh)), ()
+    except PlanChanged as changed:
+        if trainer.data_resume == "exact":
+            raise
+        return None, tuple(changed.differs)
+
+
+def array_read[L, E](trainer: Trainer[L, E], start: Start, abstract: TrainState, *, positioned: bool):
+    """Bind a restore to its admitted template. A fit has already read the position on the caller."""
+    checkpoints, step = trainer.checkpoints, start.resume
+    assert checkpoints is not None and step is not None
+    template = waiting_restored(trainer._configured(placed_shapes(abstract, start.shardings)))
+    refuse_lost_reference(template, checkpoints, step)
+    share = DataPartition.of(trainer.device_mesh) if positioned else None
+    return functools.partial(trainer._staging.restore, checkpoints, template, step, share)
+
+
+def restoring[L, E](trainer: Trainer[L, E], run: FitRun, start: Start,
+                    scope: contextlib.ExitStack) -> Start:
+    """Start the array read once admission and the data cursor are settled. A pool restores in order
+    with its other agreements. A host-mastered restore needs the banked shapes made at placement."""
+    if trainer.host_master or jax.process_count() > 1:
+        return start
+    resume_shape(trainer, start)
+    load = array_read(trainer, start, start.abstract, positioned=False)
+    future = scope.enter_context(run.startup.beside("restore", load))
+    return dataclasses.replace(start, restoring=future)
+
+
+def resume_shape[L, E](trainer: Trainer[L, E], start: Start) -> None:
+    """Plan a resume at the split its checkpoint's accumulation window binds, also for compile-ahead."""
+    from dew.training.compiler import resumed_stepping
+
+    checkpoints, step = trainer.checkpoints, start.resume
+    assert checkpoints is not None and step is not None
+    # The checkpoint drops empty windows. A saved one already holds part of an update.
+    window = start.abstract.window is not None
+    trainer._shape = resumed_stepping(
+        trainer._stepping(), checkpoints.window_size(step), held=window, pools=window,
+        replicas=start.abstract.inner is not None and step > 0).shape
 
 
 def waiting_restored(template: TrainState) -> TrainState:

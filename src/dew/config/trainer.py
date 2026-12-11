@@ -4,6 +4,8 @@ where a run keeps its local records (`local_records`)."""
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import dataclasses
 import datetime
 import functools
@@ -12,14 +14,16 @@ import logging
 import operator
 import os
 import re
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from typing import TYPE_CHECKING, Annotated, ClassVar, Literal
 
 import tyro
 
 from dew._builds import dew_cache_dir
+from dew._cache import untraced
 from dew._records import duration, is_share, recorded_duration
-from dew.checkpoints import Checkpoints, Keep, Resume
+from dew.checkpoints import Checkpoints, Keep, Resume, location
+from dew.checkpoints._step_records import Selected, selecting
 from dew.data.dataset import Loader, Ramp
 from dew.data.plan import DataResume
 from dew.data.ramp import ramped
@@ -138,6 +142,24 @@ class Located:
     name: str
     checkpoint_dir: str
     directory: str
+
+
+@dataclasses.dataclass(frozen=True)
+class ResumeRead:
+    """The run record and checkpoint behind one build, shared by its source and training readers."""
+
+    checkpoints: Checkpoints
+    selected: Selected
+
+    @functools.cached_property
+    def record(self) -> Mapping[str, object] | None:
+        from dew.config import RunConfig
+
+        return None if self.selected.step is None else RunConfig._saved_record(
+            self.checkpoints.directory, self.checkpoints)
+
+
+_READING = untraced(contextvars.ContextVar[ResumeRead | None]("reading_resume", default=None))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -390,14 +412,36 @@ class TrainerConfig:
         """The policies the run ranks its checkpoints by (`best`), None for the run's default."""
         return None if self.best is None else (self.best,)
 
+    @contextlib.contextmanager
+    def _reading(self, name: str, prepared: ResumeRead | None = None) -> Iterator[ResumeRead]:
+        """Share a snapshot across a build's config replacements without adding it to the run record."""
+        read = prepared or _READING.get()
+        if read is not None and read.checkpoints.directory == str(location(self.directory(name))):
+            if read is _READING.get():
+                yield read
+                return
+            checkpoints = read.checkpoints
+        else:
+            read = None
+            checkpoints = self.checkpoints(name)
+        with checkpoints:
+            if read is None:
+                read = ResumeRead(checkpoints, Selected.of(checkpoints))
+            elif read.selected.step is None and Selected.of(checkpoints).step is not None:
+                raise ValueError(f"a checkpoint appeared in {checkpoints.directory} after preparation; "
+                                 "prepare the run again to resume it")
+            with selecting(checkpoints, read.selected) as scope:
+                scope.callback(_READING.reset, _READING.set(read))
+                yield read
+
     def resumes(self) -> bool:
         """Whether this run continues from a checkpoint of its own: a named run whose directory holds a
         step a resume reads (`Checkpoints.latest`). Its weights then come from that step, so the source
         it started from need not be read (`Pretrained.load`'s `weights`)."""
         if self.name is None:
             return False
-        with self.checkpoints(self.name) as checkpoints:
-            return checkpoints.latest is not None
+        with self._reading(self.name) as read:
+            return read.selected.step is not None
 
     def directory(self, name: str) -> str:
         """The directory of the run `name`'s checkpoints and record: where this run lives (`location`) for its

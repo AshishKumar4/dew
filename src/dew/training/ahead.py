@@ -1344,43 +1344,34 @@ def stated_limit(devices: Sequence) -> int | None:
 
 def first_step_batch[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], loader: Loader, steps: int | None,
                                       examples: int | None = None, resume: Resume = "auto") -> Batch:
-    """The batch `trainer`'s first step takes from `loader`, as `fit` would start the run: the loader read
-    through its device steps, each phase's, and the run's clock (its `steps`, or the `examples` it is
-    bounded to, `Trainer._reading`), the first batch of the stream of this process's share fit opens
-    (`Trainer._stream_partition`, its ramp's stages beginning where updates do) from the position its
-    checkpoint left a run resumed under `resume` at (`Checkpoints.position`), under the layout's rules,
-    or started again where its plan changed and the run resumes its data relaxed, as the run's resume
-    reads it (`dew.training.startup.resume_admitted`, row 3917), an input its objective names alone
-    declared from it, through its phase's device steps (`Trainer._declare_input`), and the run checked
-    (`Trainer.validate`). A run its checkpoint completes has no step to take, and is refused. What a step
-    compiled ahead (`AheadTarget.compiled`) and an offline view of a run (`dew.config.RunConfig.viewed`)
-    start from."""
+    """Read the first batch as fit would, including a relaxed restart and any phase skipped
+    by committed tokens. Declare the objective's input and validate it before building the step."""
     from dew.data.dataset import DataPartition
     from dew.mesh import bound_rules
     from dew.training._fit import committed_place, first_batch, resumed_first
     from dew.training.interval import committed_tokens
+    from dew.training.restoring import admit_checkpoint
     from dew.training.startup import resumed_step
 
-    trainer._reading(loader, examples=examples, steps=steps)
     checkpoints = trainer.checkpoints
     resumed = resumed_step(trainer, resume)
     if resumed is not None and steps is not None and resumed >= steps:
         raise ValueError(f"the run is complete at step {resumed}, its last checkpoint written, so it has no "
                          "step to take")
-    # The shares fit reads by, its layout placing the rows, the saved one's among them, read on from or
-    # started again as the run's data resume decides (`Trainer.data_resume`, `data_resumed`).
+    if resumed is not None:
+        admit_checkpoint(trainer, resumed)
+    trainer._reading(loader, examples=examples, steps=steps)
     with bound_rules(trainer.layout.axis_rules):
         partition = trainer._stream_partition(loader)
         if checkpoints is None or resumed is None:
             batch = first_batch(loader, partition)
         else:
-            saved = DataPartition.of(trainer.device_mesh)
-
             def placed(position: bytes) -> bytes:
                 # Its phases its checkpoint's commits reached ended, as the run's resume ends them.
                 return committed_place(loader, partition, position,
                                        committed_tokens(checkpoints.control(resumed)))
 
+            saved = DataPartition.of(trainer.device_mesh)
             batch = resumed_first(loader, partition, lambda: checkpoints.position(resumed, saved),
                                   resume=trainer.data_resume, step=resumed, placed=placed)
     trainer._declare_input(lambda: batch)
@@ -1702,6 +1693,9 @@ def compile_ahead[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Bat
 def fit_plan[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], dataset: Dataset | Loader | Handed,
                               fit: FitArguments) -> FitPlan:
     """What `trainer.fit(dataset, **fit)` runs (`Trainer._fit_plan`, which states `fit`'s defaults)."""
+    from dew.training.runtime import ready_process
+
+    ready_process()
     return trainer._fit_plan(dataset, **fit)
 
 
@@ -1790,18 +1784,10 @@ def _targeted[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Batch, 
     with under_numerics(trainer.numerics), assumed(on, portable=portable), certifying:
         start = trainer._started() if start is None else start
         if start.resume is not None and trainer.checkpoints is not None:
-            # A resumed run's step compiles at the rung its checkpoint records and the split its state was
-            # saved at (a checkpoint keeps a window only part filled, `dew.state.without_empty_window`), as
-            # its resume would: a split-2 checkpoint compiled at split 1 was another program than its
-            # resume's.
-            from dew.training.compiler import resumed_stepping
+            from dew.training.restoring import resume_shape
 
             trainer._compiler.resume_rung(trainer.checkpoints._rung(start.resume))
-            resumed = resumed_stepping(
-                trainer._stepping(), trainer.checkpoints.window_size(start.resume),
-                held=start.abstract.window is not None, pools=start.abstract.window is not None,
-                replicas=start.abstract.inner is not None and start.resume > 0)
-            trainer._shape = resumed.shape
+            resume_shape(trainer, start)
         # The first step's pass count, the phase its batch was read in (`Trainer`'s `phase_passes`).
         trainer.phase_passes.at(batch)
         with trainer.phase_passes.scoped(trainer, trainer._compiler):
@@ -1861,16 +1847,8 @@ def _planned_ahead[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Ba
 
 def _step_programs(planned: Planned, starts: Started, placed: TrainState
                    ) -> list[tuple[jax.stages.Compiled, int, int]]:
-    """Every program a run of a step compiled ahead runs, each with the bytes its run holds beside it and
-    those of them its first call builds (`memory.admission`'s `held` and `built`): the one list the build's
-    need (`programs_need`) and its choices left to run time (`compiling.left_at_run`) read (row 8713). Its
-    step and sampled step beside what their loop keeps (`Candidate.held`); its fresh state's build beside
-    none, run before any state is placed; every other program it runs (`started`) beside what the run holds
-    between its steps (the step's arguments, its first call's builds charged once, and what its loop
-    keeps), less the bytes of the state among the program's own arguments (row 8710: a program run beside
-    the placed state admitted beside none, so a device admitted at the need ran out of memory where the
-    run's own admission refused it); and each beside what of the run's placed state (`placed`) the step's
-    arguments hold none of (`_unread`). The step's memory is stated (`_planned_ahead`)."""
+    """Pair each executable with the bytes held beside it and built on first call.
+    Count unread state once and exclude its arguments when charging an auxiliary executable."""
     candidate = planned.candidate
     memory = compiled_memory(planned.executable)
     assert memory is not None

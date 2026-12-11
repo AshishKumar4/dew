@@ -156,13 +156,21 @@ def agreed_reads[T](phase: str, stream: Iterator[T],
     item (None for a rank whose stream has run out), in rank order, learned in one round: a pool's shares
     that end apart, each reading on until every one has (a run on the examples clock). A rank that fails
     stops every rank, as `agreed` does."""
-    held: tuple[T | None] | None = None
+    return agreed_values(phase, lambda: next(stream, None),
+                         lambda read: None if read is None else said(read))
+
+
+def agreed_values[T](phase: str, operation: Callable[[], T],
+                     said: Callable[[T], JSON]) -> tuple[T, list[JSON]]:
+    """Return the local result and a small verdict from every rank, including any failure in this round."""
+    held: tuple[T] | None = None
     error: BaseException | None = None
+    word = ""
     try:
-        held = (next(stream, None),)
+        held = (operation(),)
+        word = json.dumps(said(held[0]))
     except BaseException as failure:
         error = _unheard(failure)
-    word = json.dumps(None if held is None or held[0] is None else said(held[0]))
     if jax.process_count() == 1:
         if error is not None:
             raise error

@@ -92,6 +92,7 @@ from dew.training.planning import (
     Planned,
     PlanRefused,
     Probe,
+    Restoring,
     Room,
     Rung,
     Trials,
@@ -1148,7 +1149,7 @@ class StepCompiler[L, E]:
         return held.compiled.validation if held is not None and held.signature == signature else None
 
     def planned_unplaced(self, stepping: Stepping, state: TrainState, batch: Batch,
-                         unplaced: int, placed: Variables) -> Hashable:
+                         unplaced: int | Restoring, placed: Variables) -> Hashable:
         """A fresh run's first step planned and compiled over `state`, its shapes, before the `unplaced`
         bytes a device holds of it are placed, so the step compiles while the run's start builds the state
         (`Trainer._opened`), not after it: each candidate is judged on the devices' free bytes in all beside
@@ -1301,7 +1302,7 @@ class StepCompiler[L, E]:
         return whole_step_program(self.objective, parted_work=self.phase_passes.sampled is not None)
 
     def _plan(self, stepping: Stepping, state: TrainState, batch: Batch, trials: Trials | None,
-              frontier: bool = False, *, unplaced: int | None = None, provisional: bool = False,
+              frontier: bool = False, *, unplaced: int | Restoring | None = None, provisional: bool = False,
               placed: Variables | None = None) -> tuple[Planned, Compiled, Callable[[], None]]:
         """`plan`, over a state whose devices hold `unplaced` bytes a device holds of it none of yet where
         given (`FitSearch.unplaced`), and the record of its rung, which the caller keeps once it takes the
@@ -1470,14 +1471,10 @@ class StepCompiler[L, E]:
 
     def _planned(self, stepping: Stepping, state: TrainState, batch: Batch,
                  mesh: Mesh, schedule: Schedule, resumed: JSON, trials: Trials | None,
-                 frontier: bool, unplaced: int | None, provisional: bool, placed: Variables | None = None
+                 frontier: bool, unplaced: int | Restoring | None, provisional: bool,
+                 placed: Variables | None = None
                  ) -> tuple[Planned, StepFlops | None, JSON, Validation, Callable[[], None]]:
-        """The plan `compile` reads `batch` in (`FitSearch`), from the run's splits (`splits`), the first that
-        fits, guided under AutoPGLE (`Planned.guided`), with `plan` its record and the objective at its rung,
-        a microbatch's FLOPs (`plan_flops`) and the state it holds between steps, as the layout validates
-        it. A plan recorded beside the compilation cache
-        (`recorded_rung`) is the first candidate, kept untimed; `resumed` is a checkpoint's rung; `frontier`
-        asks the rungs above."""
+        """Plan the step from its saved rung, report its FLOPs and validate the state it keeps."""
         settings = stepping.settings
         replicated = NamedSharding(mesh, P())
         placement = batch_shardings(mesh, batch)
@@ -1529,7 +1526,9 @@ class StepCompiler[L, E]:
             self.objective, mesh, self._xla_defaults, self._narrow, self._ns_group,
             None if self._base_rung is None
             else self._base_rung[1], resumed, remat=self.remat, ahead=self.ahead,
-            provisional=provisional, stated_remat=stated, unplaced=unplaced, executables=self._executables,
+            provisional=provisional, stated_remat=stated, executables=self._executables,
+            unplaced=0 if callable(unplaced) else unplaced,
+            restoring=unplaced if callable(unplaced) else None,
             copies=copies_narrow(settings, state), gathered=self._gathered, loop_gathered=self._loop_gathered,
             staged=bool(stepping.staging.sites), token_axes=stream_axes(settings.layout.axis_rules),
             frontier=frontier)
@@ -1538,8 +1537,9 @@ class StepCompiler[L, E]:
             # refuses (`Unplaced.release`, `dew.training.ahead.LaterPlans`).
             self._settle = functools.partial(search.released_unplanned, settled=True)
         try:
-            planned, probes = search.admitted(
-                candidates, candidates.index(first) if isinstance(first, int) and first in candidates else 0)
+            index = candidates.index(first) if isinstance(first, int) and first in candidates else 0
+            cold = recorded is None and resumed is None and self.ahead is None
+            planned, probes = search.admitted(candidates, index, cold=cold)
         except PlanRefused as refused:
             # Begun where a record or a checkpoint named, which a search of other shardings may not read.
             refused.recorded_start = recorded is not None or resumed is not None

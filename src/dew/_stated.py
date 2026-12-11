@@ -25,6 +25,7 @@ from collections.abc import Callable, Hashable, Mapping
 from pathlib import Path
 
 import jax
+import jax.extend
 import numpy as np
 from jax._src.named_sharding import UNSPECIFIED
 from jax.core import Tracer
@@ -477,9 +478,8 @@ def _jitted(value, at: str, again: Callable[..., JSON]) -> JSON:
     shardings and layouts, their trees, `keep_unused`, `inline`, a backend or device, compiler options),
     each stated as its value is: two wrappings of one function under other options trace other
     programs."""
-    recorded = value._jit_info
-    options = {name: _jit_option(getattr(recorded, name), f"{at} (jit option {name})", again)
-               for name in sorted(_JIT_OPTIONS)}
+    options = {name: _jit_option(option, f"{at} (jit option {name})", again)
+               for name, option in sorted(_jit_options(value).items())}
     return ["jit", again(value.__wrapped__, at=at), options]
 
 
@@ -493,13 +493,25 @@ def _jit_option(value, at: str, again: Callable[..., JSON]) -> JSON:
     return again(value, at=at)
 
 
-_JIT_OPTIONS = frozenset({"static_argnums", "static_argnames", "donate_argnums", "donate_argnames",
-                          "in_shardings_treedef", "in_shardings_leaves", "out_shardings_treedef",
-                          "out_shardings_leaves", "in_layouts_treedef", "in_layouts_leaves",
-                          "out_layouts_treedef", "out_layouts_leaves", "keep_unused", "inline", "backend",
-                          "device", "compiler_options_kvs", "user_specified_in_shardings"})
-"""The parts of a jit's recorded options (`PjitInfo`) that decide what it traces and compiles; its source
-line, signature and counters, which a function's own statement holds or which decide nothing, apart."""
+def _jit_options(value) -> dict:
+    """JAX's jit options in the shape saved data positions use. A plain jit has always ignored the
+    resource environment. Only a pjit needs to add that distinction to its identity."""
+    read = getattr(jax.extend, "jit_options", None)
+    if read is None:
+        # Remove when all supported platforms have JAX's jit_options.
+        options = value._jit_info._asdict()
+        del options["fun_sourceinfo"], options["fun_signature"]
+    else:
+        options = read(value)
+        given = options["in_shardings"]
+        options["user_specified_in_shardings"] = given is not None and given is not UNSPECIFIED
+        options["compiler_options_kvs"] = tuple(options.pop("compiler_options").items())
+        for name in ("in_shardings", "out_shardings", "in_layouts", "out_layouts"):
+            leaves, tree = jax.tree.flatten(options.pop(name), is_leaf=lambda leaf: leaf is None)
+            options[name + "_treedef"], options[name + "_leaves"] = tree, tuple(leaves)
+    if not options["use_resource_env"]:
+        del options["use_resource_env"]
+    return options
 
 
 def _jax_array(value: jax.Array, at: str, again: Callable[..., JSON]) -> JSON:

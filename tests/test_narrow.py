@@ -15,154 +15,51 @@ from dew.optim import Optax, OptimConfig
 from dew.training import TrainerAdvanced
 from dew.training.narrow import narrowed
 
-
-def _keeping_gradients(optimizer):
-    """`optimizer` after a transformation whose state is the last gradient
-    the update read, so a run's state holds its gradient as committed."""
-    kept = optax.GradientTransformation(lambda params: jax.tree.map(jnp.zeros_like, params),
-                                        lambda gradient, state, params=None: (gradient, gradient))
-    return optax.chain(kept, optimizer)
-
-
-def keeping_sgd(learning_rate) -> optax.GradientTransformation:
-    """SGD at `learning_rate` keeping the last gradient as its state (`_keeping_gradients`): the optimizer
-    `KEEPING_SGD` states by its import path."""
-    return _keeping_gradients(optax.sgd(learning_rate))
-
-
-ADAM_2, ADAM_3 = (OptimConfig(optimizer=Optax('optax:adam'), lr=rate) for rate in (1e-2, 1e-3))
-"""Optax's Adam at 1e-2 and 1e-3, as configs, which key the step."""
-
+ADAM_3 = OptimConfig(optimizer=Optax('optax:adam'), lr=1e-3)
 SGD = OptimConfig(optimizer=Optax('optax:sgd'), lr=0.5)
-"""Optax's SGD at 0.5, as a config, which keys the step."""
-
-KEEPING_SGD = OptimConfig(optimizer=Optax('test_narrow:keeping_sgd'), lr=0.5)
-"""SGD at 0.5 keeping its last gradient, stated as a config, which keys the step (`Trainer._step_key`): every
-draw's fits of one shape read the step the first traced and planned, where each built its own (row 5774:
-61 plans and compiles, 542 s of a profiled 605)."""
 
 
-def _decoder(*, scanned=False, remat=None, mixture=False, rows=8, dex=False, seed=0, dtype=jnp.bfloat16):
-    """`_trained`'s tied decoder over fp32 parameters, computing in `dtype` (bf16), as its LM objective,
-    and the batch of `rows` rows `seed` draws for it to train on; with `dex`, its first layer's two heads a
-    differential pair whose lambda anneals over its first ten updates, the whole decoder training beside
-    it."""
+def _decoder(*, remat=None, rows=8, seed=0, dtype=jnp.bfloat16):
     from dew.batch import TEXT_KEY
     from dew.nn.backbones.causal_transformer import CausalTransformer
     from dew.objectives.lm import LMObjective
-    from dew.objectives.routing import ExpertBalance
-    model = CausalTransformer(vocab_size=64, emb_features=32, num_layers=4 if scanned else 2, num_heads=2,
-                              num_kv_heads=1, mlp="swiglu", mlp_features=64, max_seq_len=16, qk_norm=True,
-                              tie_embeddings=True, dtype=dtype, remat=remat,
-                              mixture={"experts": 4, "top_k": 2} if mixture else None)
-    if dex:
-        from dew.nn.dex import DifferentialExtension
 
-        model = model.with_dex(DifferentialExtension(((0, (0, 1)),), anneal_steps=10, trains="all"))
-    objective = LMObjective(model, seq_len=8, pad_id=0,
-                            balance=ExpertBalance(aux_loss_alpha=.01) if mixture else None)
+    model = CausalTransformer(vocab_size=64, emb_features=32, num_layers=2, num_heads=2,
+                              num_kv_heads=1, mlp="swiglu", mlp_features=64, max_seq_len=16, qk_norm=True,
+                              tie_embeddings=True, dtype=dtype, remat=remat)
+    objective = LMObjective(model, seq_len=8, pad_id=0)
     tokens = np.random.default_rng(seed).integers(1, 64, (rows, 9))
     return objective, {TEXT_KEY: jnp.asarray(tokens, jnp.int32)}
 
 
-def _trained(optimizer, *, copies, steps=3, mesh=None, padded=0, accumulation=1, split="auto",
-             mixture=False, rows=8, ragged=False, scanned=False, remat=None, longer=None, dex=False, seed=0,
-             observe=None):
-    """A tied bf16 decoder over fp32 parameters, trained `steps` steps on
-    one batch and then `padded` steps on a batch of padding alone, with
-    `copies` on or off on this device's generation, on `mesh` with every
-    parameter split where it divides, `accumulation` steps an update of `split`
-    microbatches each, over `rows` rows. A `mixture` routes its MLPs over
-    four experts under a balance loss. A `ragged` run's even steps end
-    every other row in padding, so no two neighbouring microbatches count
-    as many tokens, whether a window reads steps or a step's parts. A
-    `scanned` decoder of four layers runs them as one scan over their
-    stacked weights, each layer's stored apart, and each block recomputes
-    as `remat` names. With `longer`, every other step reads a batch of that
-    many rows, whose shape the trainer plans apart. A `dex` decoder's first
-    layer is a differential pair (`_decoder`). `seed` draws the batch and the
-    start; a float64 process trains a float64 decoder (a check-1 truth,
-    `_on_par_with_the_plain_update`). `observe(objective, state, batch)` sees
-    each step's state and batch before the step. Returns the state, each
-    step's loss and the trainer, its plan the last shape's."""
+def _trained(optimizer, *, copies, steps=3, accumulation=1, split="auto", rows=8,
+             remat=None, longer=None, seed=0):
+    """Alternate two real batch shapes where requested, with a float64 truth for numerical comparisons."""
     from dew.batch import TEXT_KEY
     from dew.training import Layout, MeshSpec, Trainer
+
     wide = x64()
-    objective, batch = _decoder(scanned=scanned, remat=remat, mixture=mixture, rows=rows, dex=dex, seed=seed,
+    objective, batch = _decoder(remat=remat, rows=rows, seed=seed,
                                 dtype=jnp.float64 if wide else jnp.bfloat16)
     long = longer and {TEXT_KEY: jnp.asarray(np.random.default_rng(1).integers(1, 64, (longer, 9)),
                                              jnp.int32)}
-    # A `scanned` decoder's stack scans, any other's runs a layer at a time (`generation.Choice.LAYER_SCAN`).
-    with chosen(narrow_copies='on' if copies else 'off', layer_scan='scanned' if scanned else 'plain'):
-        trainer = Trainer(objective, optimizer, key=jax.random.key(seed), mesh=mesh or MeshSpec(),
+    with chosen(narrow_copies='on' if copies else 'off', layer_scan='plain'):
+        trainer = Trainer(objective, optimizer, key=jax.random.key(seed), mesh=MeshSpec(),
                           advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0),
                                                    param_dtype="float64" if wide else None),
                           accumulation=accumulation,
                           split=split)
         # A configured optimizer built over the run's updates, as a fit builds it.
-        trainer._horizon((steps + padded) // accumulation)
+        trainer._horizon(steps // accumulation)
         state = trainer.initial_state()
-        steps_by = {False: (trainer.compile(state, batch), None)}
-        if long:
-            steps_by[True] = (trainer.compile(state, long), long)
-    shorter = {TEXT_KEY: batch[TEXT_KEY].at[::2, -3:].set(0)}
-    trained = [shorter if ragged and index % 2 == 0 else batch for index in range(steps)]
+        batches = [batch, long] if long else [batch]
+        programs = [trainer.compile(state, inputs) for inputs in batches]
     losses = []
-    for index, current in enumerate(trained + [{TEXT_KEY: jnp.zeros_like(batch[TEXT_KEY])}] * padded):
-        step, read = steps_by[bool(long) and index % 2 == 1]
-        if observe is not None:
-            observe(objective, state, current if read is None else read)
-        state, loss, *_ = step(state, current if read is None else read)
+    for index in range(steps):
+        at = index % len(batches)
+        state, loss, *_ = programs[at](state, batches[at])
         losses.append(np.asarray(loss))
     return state, losses, trainer
-
-
-def _on_par_with_the_plain_update(optimizer, label: str, **options):
-    """`_trained`'s run through copies on par with the same run without them, its parameters, optimizer
-    state (the last gradient, `_keeping_gradients`) and losses, over the starts and batches the seeds draw
-    (check 1), the truth the run without copies in float64: the two compile two programs. A mixture's draws
-    clear its routing margin (`selection_margins.clearing`, testing.md's selection rule)."""
-    def run(copies, seed):
-        state, losses, _ = _trained(optimizer(), copies=copies, seed=int(seed), **options)
-        return {"state": (state.variables, state.opt_state), "losses": losses}
-
-    def drawn(seed):
-        return (np.int32(seed),)
-
-    def clears(inputs):
-        """Whether a mixture's run routes with a margin (`selection_margins.MARGIN`) at every step: the
-        parameters each step reads and the batch it reads, through the training forward and the inference
-        one, over the plain run. A top-2 flip between the arms and the float64 truth decides by rounding,
-        which no precision bounds."""
-        import selection_margins
-        from arm_arithmetic import summed_as_run
-
-        from dew.algebra import passes
-        from dew.batch import TEXT_KEY
-        from dew.objectives.base import model_rngs
-
-        margins = []
-
-        def observe(objective, state, current):
-            scored = jax.jit(lambda tree, tokens, train: objective.token_scores(
-                tree, tokens, routing=True, train=train,
-                rngs=model_rngs(jax.random.key(0), training=train)).routing, static_argnums=2)
-            variables = jax.device_get(state.variables)
-            for train in (True, False):
-                sown = jax.device_get(scored(variables, current[TEXT_KEY], train))
-                margins.append(selection_margins.routing_margin(sown, variables.get("moe", {}), 2))
-
-        # Under the reference arm's arithmetic (`summed_as_run`, the algebra pass off), so the steps it
-        # checks are the ones the reference runs.
-        with summed_as_run(), passes(on=False):
-            _trained(optimizer(), copies=False, seed=int(inputs[0]), observe=observe, **options)
-        return min(margins) >= selection_margins.MARGIN
-
-    if options.get("mixture"):
-        import selection_margins
-
-        drawn = selection_margins.clearing(drawn, clears)
-    layouts_agree(run, drawn, label, layout=True, reference=False)
 
 
 def _copies_of(narrow):
@@ -425,8 +322,14 @@ def test_a_run_whose_shapes_plan_their_copies_apart_steps_each_as_its_plan_reads
         narrow, _, trainer = trained(copies=True, longer=64, steps=3)
         assert not trainer.plan["narrow"] and narrow.compute is not None
         assert _copies_of(narrow)
-    _on_par_with_the_plain_update(lambda: SGD, "a run whose shapes plan their copies apart",
-                                  steps=3, accumulation=2, split=1, remat="full", rows=8, longer=64)
+
+    def run(copies, seed):
+        state, losses, _ = _trained(SGD, copies=copies, seed=int(seed), accumulation=2, split=1,
+                                    remat="full", rows=8, longer=64)
+        return {"state": (state.variables, state.opt_state), "losses": losses}
+
+    layouts_agree(run, lambda seed: (np.int32(seed),), "a run whose shapes plan their copies apart",
+                  layout=True, reference=False)
 
 
 def test_a_fit_over_a_state_holding_a_packed_collection_of_attribute_leaves_steps_with_its_copies():

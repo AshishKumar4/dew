@@ -294,11 +294,19 @@ def _child(configured: Mapping) -> Needs:
     return Needs.of({**written, "seconds": time.perf_counter() - began})
 
 
-def everything(gpus: Iterable[int]) -> Collectives:
+def everything(gpus: Iterable[int], processes: int = 1) -> Collectives:
     """What a program over `gpus` may make before it compiles: a collective's communicator over all of them,
     its all-to-all's connections to every peer, and a permute's along every pair."""
     every = tuple(sorted(gpus))
-    return Collectives(frozenset({every}), frozenset({every}),
+    # sync_global_devices gathers one value per process on the process axis. Each local device
+    # therefore participates in one additional group, distinct from the local collective.
+    groups: set[tuple[int, ...]] = set()
+    if processes > 1:
+        groups.update((gpu, *range(-1, -processes, -1)) for gpu in every)
+    if len(every) < 2:
+        return Collectives(frozenset(groups))
+    groups.add(every)
+    return Collectives(frozenset(groups), frozenset({every}),
                        {every: frozenset((source, target) for source in every for target in every
                                          if source != target)})
 
@@ -328,6 +336,11 @@ def assigned(devices: Iterable) -> tuple[int, ...]:
     """The `devices` a program loaded on this process runs on (its loaded runtime's, `admit`), as ordinals
     in the order of its device assignment, which its collectives' groups count positions in."""
     return tuple(ordinal(device) for device in devices)
+
+
+def _assignment(devices: Iterable) -> tuple[int, ...]:
+    rank = jax.process_index()
+    return tuple(ordinal(device) if device.process_index == rank else -1 - device.id for device in devices)
 
 
 def collectives_of(program: str | jax.stages.Compiled, gpus: tuple[int, ...]) -> Collectives:
@@ -432,6 +445,24 @@ class Resident:
         return made, {gpu: (own + sum(gpu in pending.gpus for pending in others))
                       * self.cost.get(gpu, PROGRAM_FLOOR) for gpu in gpus}
 
+    def joined(self, sizing: Sizing, assignment: tuple[int, ...], processes: int,
+               before: Free, after: Free) -> Sizing:
+        """Keep the process-axis groups the join created in the fixed reserve only.
+        Free memory already excludes those groups. Account for any allocator growth separately."""
+        start, pools = before
+        end, grown = after
+        measured = max((start[gpu] - end[gpu] - (grown[gpu] - pools[gpu])
+                        for gpu in start.keys() & end.keys() & pools.keys() & grown.keys()), default=0)
+        prior = sizing.needs.collective
+        needs = dataclasses.replace(sizing.needs, collective={
+            **prior, processes: max(_at(prior, processes), measured)})
+        local = len(assignment) // processes
+        groups = frozenset(assignment[column::local] for column in range(local))
+        with self.lock:
+            self.held |= Collectives(groups=groups)
+        needed = needs.needed(everything(sizing.room, processes), sizing.room, runtime=True)
+        return dataclasses.replace(sizing, needs=needs, needed=needed)
+
     def dispatched(self, key: int) -> None:
         """Take the program `key` names as run, its first run seen to complete, its load unmeasured: its
         communicators made (`held`), its load what free memory reads from here on."""
@@ -461,22 +492,10 @@ class Resident:
 
     def admit(self, made: Collectives, needs: Needs, room: Mapping[int, int],
               free: Callable[[int], int | None], loaded: Loaded | None = None) -> None:
-        """Admit a compiled program's communicators (`made`), refusing it, naming the bytes, before it runs,
-        where they and the process's earlier ones, each counted once, with the runtime's need more than the
-        room Dew left outside XLA's pool (`room`, by ordinal, as `sized_pool` left it), or where those it
-        adds (`Needs.needed`) need more than its GPUs have free there now (`free`, by ordinal; a GPU of no
-        answer is held to the room alone). What is free now is read after the runtime started and after
-        the earlier programs that ran made their communicators, so neither is charged again. NCCL takes a
-        communicator's buffers as its program first runs, which no process can see, so free memory cannot
-        tell an earlier program not yet run from one that ran: the room holds every program's together,
-        and what is free now refuses a program whose own communicators cannot fit even beside the earlier
-        ones all made. A program (`loaded`) loads as it first runs, which free memory then counts; its code as
-        XLA states it is no measure of what that takes (a GPU step's states its host code alone, 2 to 4 KB,
-        row 12131's probe), so a program not yet run is charged what a first run measured loading one took,
-        beside the communicators and load of every other admitted on its GPUs that has not run (`ahead`),
-        which what is free now has not counted either; a program of no `loaded` is charged its communicators
-        alone. Each refusal names the comparison that failed, before
-        the program runs on any of its GPUs."""
+        """Check both budgets before adding the executable. The fixed reserve covers every distinct
+        communicator and runtime. Free memory already excludes the communicators that ran, but must
+        still cover pending groups and outstanding code loads. Release drops a pending charge if a
+        program is discarded before dispatch."""
         with self.lock:
             self._forget_released()
             gpus = () if loaded is None else loaded.gpus
@@ -551,13 +570,13 @@ def gpu_memories() -> dict[int, tuple[int, int]]:
 
 def sized_pool(*, measure: Callable[[], Needs | None] = needs_of,
                memories: Callable[[], Mapping[int, tuple[int, int]]] = gpu_memories,
-               cuda: bool | None = None, opened: bool | None = None) -> Sizing | None:
+               cuda: bool | None = None, opened: bool | None = None, processes: int = 1) -> Sizing | None:
     """Size XLA's pool on a host of several GPUs to leave room for its communicators (`pool_share`), before
     the backend opens, the run's share its upper bound, and return the sizing; the process holds it once
     `hold` is given it. None where nothing is sized: a process off CUDA (`cuda`, JAX's CUDA plugin by
     default) or whose backend has opened (`opened`), a pool of no fixed share (`dew._devices.pool_bound`), or
-    a host that makes no communicator (`needs_of`). A pool of processes is not measured: its communicators
-    span hosts, whose network buffers one host's child does not make. Once the backend has opened, the pool
+    a host that makes no communicator (`needs_of`). Each process measures its assigned GPUs. The child
+    measures no network transport between hosts. Once the backend has opened, the pool
     keeps the share it took, so a process prepared again (a sweep's next run, a profile after a run) gets the
     sizing it holds (`held`)."""
     cuda = cuda_plugin() if cuda is None else cuda
@@ -566,12 +585,18 @@ def sized_pool(*, measure: Callable[[], Needs | None] = needs_of,
     if (bound := pool_bound(cuda=cuda)) is None:
         return None
     needs = measure()
-    if needs is None:
+    if needs is None and processes == 1:
         return None
     memory = memories()
+    if needs is None:
+        if len(memory) != 1:
+            return None
+        # A single local device has no peer for the measurement child. Charge the live pool's
+        # first cross-process all-gather at the join barrier below.
+        needs = Needs({}, {}, {}, {}, {}, 0.)
     # Every communicator a program over this host's GPUs may make, as a program's are known only once it
     # compiles; each compiled program's own are held to the room left (`admit`).
-    held = everything(memory)
+    held = everything(memory, processes)
     share = pool_share(needs, memory, bound, held)
     write_share(share, "sized")
     sizing = Sizing(needs, bound, share, needs.needed(held, memory, runtime=True),
@@ -595,6 +620,19 @@ def hold(sizing: Sizing | None) -> None:
 def held() -> Sizing | None:
     """The sizing this process holds (`hold`), None where its pool was not sized."""
     return _HELD
+
+
+def joined(barrier: Callable[[], None]) -> None:
+    """Measure the process group's first collective, excluding allocator growth. Its devices
+    are ordered by rank, one from each host at each local index (sync_global_devices)."""
+    sizing = _HELD
+    if sizing is None:
+        barrier()
+        return
+    devices = jax.local_devices()
+    before = _free(devices)
+    barrier()
+    hold(_RESIDENT.joined(sizing, _assignment(jax.devices()), jax.process_count(), before, _free(devices)))
 
 
 def collectives_kept(fingerprint: bytes, gpus: tuple[int, ...],
@@ -661,10 +699,8 @@ def admit(executable: jax.stages.Compiled, free: Callable[[int], int | None] = g
           probe: RuntimeProbe = runtime_probe) -> None:
     """Admit a compiled or loaded program's communicators and load against the room the process's sizing left
     them and its GPUs have free outside XLA's pool now (`Resident`), refusing one that would not fit before it
-    runs on any of its GPUs. A process that holds no sizing admits every program, and so does every process
-    of a pool of processes, whose communicators span hosts no process's sizing measures
-    (`dew.training.runtime.pooled` sizes none of them): its programs are admitted on every process or on
-    none, never refused on one while its peer goes on into a collective. A program compiled for devices this
+    runs on any of its GPUs. A pool defers admission to the step or evaluation's agreement
+    (`admit_pool_program`), where every rank can hear a refusal. A program compiled for devices this
     process has not (`dew.nn.kernels.generation.compile_only_gpus`) is never loaded here, so it takes none of
     this host's room, as does a program on the host's CPU. Every program Dew compiles passes here
     (`dew.nn.kernels.templates.report`), the RL rollouts' among them (`dew.nn.kernels.options.OuterProgram`),
@@ -685,19 +721,48 @@ def admit(executable: jax.stages.Compiled, free: Callable[[int], int | None] = g
     # The runtime's handles its library calls take made before what its GPUs have free is read, on any host
     # (`runtime_started`): its own calls, in the types they read, read off it only where one is not made yet.
     unmade = runtime_started(devices, lambda: program_calls(executable), probe)
-    # A pool of processes admits every program on every rank alike: no rank holds a sizing there, and a
-    # verdict agreed across ranks needs a round keyed by the program, not by its order (row 12351).
+    # Compilers can finish in different orders. Only the caller of a whole step can agree a refusal.
     if _HELD is None or jax.process_count() > 1:
         return
     if unmade:
         raise RuntimeUnmade(unmade)
-    gpus = assigned(devices)
-    if program.fingerprint is None:
-        _RESIDENT.admit(collectives_of(executable, gpus), _HELD.needs, _HELD.room, free)
+    _admit(executable, program, _HELD, assigned(devices), free)
+
+
+def admit_pool_program(executable: jax.stages.Compiled, mesh: Mesh) -> None:
+    """Charge a pool's executable inside the caller's existing agreement, without a collective here.
+
+    The HLO groups index the global assignment. A remote device must distinguish two groups
+    sharing local GPUs, but only local ordinals incur charges on this process. Cross-host groups
+    take the largest measured local cost when they exceed the local group sizes.
+    """
+    if _HELD is None or jax.process_count() == 1:
         return
-    made = collectives_kept(program.fingerprint, gpus, lambda: executable)
+    program = loaded_program(executable)
+    if program is None or not program.devices or program.devices[0].platform != "gpu":
+        return
+    _admit(executable, program, _HELD, _assignment(mesh.devices.flat), gpu_free_bytes)
+
+
+def _admit(executable: jax.stages.Compiled, program: LoadedProgram, sizing: Sizing,
+           assignment: tuple[int, ...], free: Callable[[int], int | None]) -> None:
+    if program.fingerprint is None:
+        _RESIDENT.admit(collectives_of(executable, assignment), sizing.needs, sizing.room, free)
+        return
+    made = collectives_kept(program.fingerprint, assignment, lambda: executable)
     _RESIDENT.watch(id(executable), executable)
-    _RESIDENT.admit(made, _HELD.needs, _HELD.room, free, Loaded(gpus, id(executable)))
+    _RESIDENT.admit(made, sizing.needs, sizing.room, free, Loaded(assigned(program.devices), id(executable)))
+
+
+type Free = tuple[dict[int, int], dict[int, int]]
+
+
+def _free(devices: Sequence) -> Free:
+    """Current free memory and reserved allocator bytes, by GPU ordinal."""
+    return ({ordinal(device): answered for device in devices
+             if (answered := gpu_free_bytes(device.local_hardware_id)) is not None},
+            {ordinal(device): pool for device in devices
+             if isinstance(pool := (device.memory_stats() or {}).get("pool_bytes"), int)})
 
 
 def called[T](executable: jax.stages.Compiled, call: Callable[[], T]) -> T:
@@ -716,19 +781,12 @@ def called[T](executable: jax.stages.Compiled, call: Callable[[], T]) -> T:
     devices = () if program is None else tuple(device for device in program.devices
                                                if device.platform == "gpu")
 
-    def read() -> tuple[dict[int, int], dict[int, int]]:
-        free = {ordinal(device): answered for device in devices
-                if (answered := gpu_free_bytes(device.local_hardware_id)) is not None}
-        pools = {ordinal(device): pool for device in devices
-                 if isinstance(pool := (device.memory_stats() or {}).get("pool_bytes"), int)}
-        return free, pools
-
-    before, pooled = read()
+    before, pooled = _free(devices)
     outputs = call()
     # A run that fails on its devices raises here, its program charged as not run, its caller naming it
     # (a step's first run, `dew.training.memory.first_run_failed`).
     jax.block_until_ready(outputs)
-    after, grown = read()
+    after, grown = _free(devices)
     _RESIDENT.ran(id(executable), before, after,
                   {gpu: grown[gpu] - pooled[gpu] for gpu in grown if gpu in pooled})
     return outputs

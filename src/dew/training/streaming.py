@@ -161,18 +161,9 @@ def priced(plan, dtype) -> StepPrice:
 
 def streamed(trainer, start: Start, batch, dtype, device_steps: tuple, update: float
              ) -> tuple[bool, int | None, StepPrice | None]:
-    """Whether the devices hold the step of `trainer`, laid out streamed, that streams `start`'s parameters
-    from the host over `batch`, the loader's `device_steps` run in it, its update on the host `update`
-    seconds (`host_update_seconds` of `host_updated`), traced in the run's own context
-    (`Trainer._traced_on`; `HostExecution.compiled_whole`), admitted before anything is placed as a
-    plan's candidate is (`_candidates._candidate`: `step_fits`, the inputs each realization places counted
-    as built, and the batches the run prefetches beside them, `prefetched_bytes`), and its price
-    (`streamed_price`), None where its part rates no step computing in `dtype`, with the bytes its fit check
-    found the tightest device had to spare (`step_fits`'s headroom, None where it read none). A run that
-    inspects (`Trainer.inspection`) is admitted where its sampled step fits too, its forward differentiating
-    the watched outputs' probes (`loss_arguments`' `watched`), as a device plan's rung is
-    (`FitSearch.measured`). Its bytes are each device's: the shards its link moves, and the shards its
-    process's update reads and writes on its host, every local device's."""
+    """Admit the streamed step and any sampled variant before placement. Include input staging and
+    prefetched batches in the memory estimate. Price one microbatch per link transfer and one update
+    on the host, returning the tightest local headroom as well as the fit and estimated latency."""
     mesh, abstract = trainer.device_mesh, start.abstract
     # The batch read in the split the run states, each microbatch an attempt of its own that fetches the
     # parameters again (`StepCompiler._compile_host`).
@@ -309,30 +300,19 @@ def said(choice: Choice) -> None:
         _log.info("the step keeps its parameters on the devices: %s", choice.record())
 
 
-def laid_start(trainer, run, dataset, resume) -> Start:
-    """A run's start (`Trainer._started`) in its layout. A run resuming a checkpoint trained in its
-    checkpoint's layout (`resumed_layout`), laid out alike. A fresh one in the layout its step is cheaper in:
-    the plan its devices hold of the given layout's step (`Trainer._planned_unplaced`, which the run's first
-    compile takes, the start's program compiling beside it), priced, against the step that streams its
-    parameters from the host, priced where its devices hold it (`_streamed_taken`), over the run's first
-    batch (`Trainer._primed_first`, which the run then reads as its first), the choice every process's
-    first's (`broadcast_from_process_zero`), said and kept (`Trainer.layout_choice`). A run that states a
-    layout (`Layout()` among them: `Trainer`'s argument given, row 9016), or one the streamed step cannot
-    run, keeps its layout, said by name."""
+def laid_start(trainer, run, dataset, known) -> Start:
+    """Restore the checkpoint's layout, honor a stated layout, or price the streamed and resident
+    plans over the first batch. Rank zero chooses for the pool and fitting reuses the batch."""
     stated = trainer._layout_stated
-    # The step it resumes and its position, read once for the start (`Trainer._resumed`).
-    known = trainer._resumed(run, resume, dataset)
     resumed = None if stated else resumed_layout(trainer, known.step)
+    refused = None if resumed is not None else refusal(
+        trainer, stated=stated, ahead=trainer._compiler.ahead is not None)
     if resumed is not None:
         trainer._laid_out(resumed)
-        trainer.layout_choice = Choice(held=False, fits=False, device=None, streamed=None, refused=None,
-                                       streams=resumed.host == STREAMED, resumed=True)
-        said(trainer.layout_choice)
-        return trainer._started(known=known)
-    refused = refusal(trainer, stated=stated, ahead=trainer._compiler.ahead is not None)
-    if refused is not None:
+    if resumed is not None or refused is not None:
         trainer.layout_choice = Choice(held=False, fits=False, device=None, streamed=None, refused=refused,
-                                       streams=False)
+                                       streams=resumed is not None and resumed.host == STREAMED,
+                                       resumed=resumed is not None)
         said(trainer.layout_choice)
         return trainer._started(known=known)
     # Each fit chooses afresh, from the layout it was given (a refit's of a run that streamed among them).
