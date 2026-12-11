@@ -294,24 +294,39 @@ def test_a_ternary_weight_product_quantizes_its_activations_as_bitnet_does():
         np.testing.assert_array_equal(np.asarray(y_tan[1]), np.asarray(jvp_exact[1]))
 
 
+PACKED_COMPILES = {
+    "ternary": (lambda: formats.TernaryWeights.of(np.ones((256, 128), np.float32)), (256, 256),
+                gemm.ternary_weight_product),
+    "window, decode": (lambda: formats.Bf16Window.of(np.ones((2560, 9728), jnp.bfloat16)), (16, 2560),
+                       gemm.window_product),
+    "window, prefill": (lambda: formats.Bf16Window.of(np.ones((2560, 9728), jnp.bfloat16)), (4096, 2560),
+                        gemm.window_product),
+}
+"""Packed products' Mosaic launches by a sample matrix, the rows, and the product: the ternary one (row 1464),
+and a window's, each stage decoded in place, at a Qwen3-4B projection's shape, a decode step's rows and a
+prefill's (row 5387)."""
+
+
+@pytest.mark.parametrize("product", PACKED_COMPILES)
 @pytest.mark.parametrize("gpu", [pytest.param("sm80", marks=lowers("sm80")),
                                  pytest.param("sm90", marks=lowers("sm90"))])
-def test_a_ternary_weight_product_compiles_spill_free(gpu: str):
-    """The ternary product's Mosaic launch compiles spill-free on a compile-only sm80 and sm90 (row 1464)."""
-    if generation.compile_only_gpus(gpu):
-        x_s = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16)
-        w_sample = formats.TernaryWeights.of(np.ones((256, 128), np.float32))
-        w_spec = jax.tree.map(lambda a: jax.ShapeDtypeStruct(np.shape(a), np.asarray(a).dtype), w_sample)
+def test_a_packed_products_launch_compiles_spill_free(gpu: str, product: str):
+    """A packed product's Mosaic launch (`PACKED_COMPILES`) compiles spill-free on a compile-only sm80 and
+    sm90."""
+    if not generation.compile_only_gpus(gpu):
+        return
+    sample, shape, run = PACKED_COMPILES[product]
+    matrix = jax.tree.map(lambda a: jax.ShapeDtypeStruct(np.shape(a), np.asarray(a).dtype), sample())
+    rows = jax.ShapeDtypeStruct(shape, jnp.bfloat16)
 
-        def compiled_ternary(a, w):
-            with generation.chosen(grouped_matmul="mosaic"):
-                return gemm.ternary_weight_product(a, w, out_dtype=jnp.bfloat16)
+    def compiled(a, w):
+        with generation.chosen(grouped_matmul="mosaic"):
+            return run(a, w, out_dtype=jnp.bfloat16)
 
-        with generation.assumed(gpu), generation.chosen(grouped_matmul="mosaic"):
-            records = compile_mosaic_kernels(
-                [KernelCase(f"ternary_weight_{gpu}",
-                            lambda fn=compiled_ternary, x=x_s, w=w_spec: (fn, (x, w)))], gpu)
-        assert not (failed := mosaic_failures(records)), "\n".join(failed)
+    with generation.assumed(gpu), generation.chosen(grouped_matmul="mosaic"):
+        records = compile_mosaic_kernels([KernelCase(f"{product} {gpu}", lambda: (compiled, (rows, matrix)))],
+                                         gpu)
+    assert not (failed := mosaic_failures(records)), "\n".join(failed)
 
 
 @pytest.mark.parametrize("gpu", [pytest.param("sm80", marks=lowers("sm80")),

@@ -10,9 +10,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from fla_gdn_support import KernelCase
-from generation_support import lowers
-from kernel_compile import compile_mosaic_kernels, mosaic_failures
 from low_precision_support import routed
 
 from dew import quantization
@@ -256,25 +253,6 @@ def test_a_window_holds_a_group_of_the_least_normal_binades():
     weights = bits.view(jnp.bfloat16).reshape(128, 2)
     window = Bf16Window.of(weights)
     np.testing.assert_array_equal(np.asarray(window.decoded()).view(np.uint16), weights.view(np.uint16))
-
-
-@pytest.mark.parametrize("tokens", [16, 4096], ids=["decode", "prefill"])
-@pytest.mark.parametrize("gpu", [pytest.param("sm80", marks=lowers("sm80")),
-                                 pytest.param("sm90", marks=lowers("sm90"))])
-def test_a_window_product_compiles_spill_free(gpu: str, tokens: int):
-    """A window's Mosaic launch, each stage decoded in place, compiles spill-free on a compile-only sm80
-    and sm90 at a Qwen3-4B projection's shape, a decode step's rows and a prefill's (row 5387)."""
-    if generation.compile_only_gpus(gpu):
-        rows = jax.ShapeDtypeStruct((tokens, 2560), jnp.bfloat16)
-        sample = Bf16Window.of(np.ones((2560, 9728), jnp.bfloat16))
-        spec = jax.tree.map(lambda a: jax.ShapeDtypeStruct(np.shape(a), np.asarray(a).dtype), sample)
-        def compiled(a, w):
-            return gemm.window_product(a, w, out_dtype=jnp.bfloat16)
-
-        with generation.assumed(gpu), generation.chosen(grouped_matmul="mosaic"):
-            records = compile_mosaic_kernels(
-                [KernelCase(f"window_{gpu}", lambda fn=compiled, x=rows, w=spec: (fn, (x, w)))], gpu)
-        assert not (failed := mosaic_failures(records)), "\n".join(failed)
 
 
 def _unit_column(*values) -> dict:
