@@ -26,8 +26,9 @@ CASES = json.loads((FIXTURES / "laya" / "cases.json").read_text())
 
 DISCRETE = ("type", "choice", "legend", "abstained")
 """A wire answer's fields a padded batch cannot move: its kind, its argmax option, its legend and its
-abstention. Its probabilities, confidence, noul and score are continuous, held by check 1 at the
-answers they are rounded from (`test_a_batchs_probabilities_are_each_bodys_alone`)."""
+abstention. Its probabilities, confidence, noul and score are continuous, held by check 1 at the logits
+they are rounded from, scored after another body's as a server's pass scores them
+(tests/test_slot_sources.py's `assert_scored_after_another`)."""
 
 MARGIN = 1e-3
 """The least gap a case admits between an answer's two likeliest options where its choice is held
