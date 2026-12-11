@@ -20,7 +20,7 @@ from test_algebra import cheaper_spliced, rows, two_sums
 from dew import algebra
 from dew.algebra import cost, engine, program, setting, terms
 from dew.nn import programs
-from dew.nn.kernels import generation, options
+from dew.nn.kernels import generation, options, targets
 from dew.nn.kernels.templates import cost as kernel_cost, report
 
 
@@ -222,37 +222,33 @@ def attention_draw(salt: int):
     return draw
 
 
-def test_an_attention_closing_over_a_typed_key_compiles_through_the_pass():
-    """A multi-head attention whose logits add a bias drawn from a typed PRNG key the function closes over,
-    compiled through Dew's seam: the pass recognizes the attention, its bias's draw inside the candidate
-    (`recognize`), its normal form taking the key as the constant it is (`normal_form.canonical`), and the
-    program it compiles is on par with the function under `jax.jit` from the function in float64 (check
-    1). NumPy reads no typed key's bits, which refused every such program (row 5860)."""
+CAPTURED_KEYS = {
+    "a captured key's": (5861, lambda keys, q: keys[0]),
+    "a selected key's": (5862, lambda keys, q: jax.lax.select(q[0, 0, 0, 0] > 0, *keys)),
+}
+"""Typed PRNG keys an attention's bias draws from: its salt (its keys' seeds start there) and the key it
+draws with, one it closes over or one of two its query's sign selects."""
+
+
+@pytest.mark.parametrize("bias", list(CAPTURED_KEYS))
+def test_an_attention_whose_bias_draws_from_a_captured_key_compiles_through_the_pass(bias):
+    """A multi-head attention whose logits add a bias drawn from a typed PRNG key it closes over
+    (`CAPTURED_KEYS`), compiled through Dew's seam: the pass recognizes the attention, its bias's draw inside
+    the candidate (`recognize`), its normal form taking the key as the constant it is
+    (`normal_form.canonical`), a key a selection moves a value of the candidate, which the pass reads as no
+    number (`terms`, its bound and its literals' facts); the program it compiles is on par with the function
+    under `jax.jit` from the function in float64 (check 1). NumPy reads no typed key's bits, which refused
+    every such program (row 5860)."""
     from reference_error import dew_programs
 
-    key = jax.random.key(5861)
+    salt, chosen = CAPTURED_KEYS[bias]
+    keys = jax.random.key(salt), jax.random.key(salt + 1)
 
     def attended(q, k, v):
-        return keyed_attention(q, k, v, key)
+        return keyed_attention(q, k, v, chosen(keys, q))
 
-    assert_as_exact(dew_programs(options.program(attended)), attended, attention_draw(5861),
-                    "an attention with a captured key's bias", seeds=ATTENTION_KEY_SEEDS)
-
-
-def test_an_attention_selecting_one_of_two_captured_keys_compiles_through_the_pass():
-    """A multi-head attention whose bias draws from one of two typed PRNG keys it closes over, the key chosen
-    by its query's sign: the key a selection moves is a value of the attention's candidate, which the pass
-    reads as no number (`terms`, its bound and its literals' facts), and the program it compiles is on par
-    with the function under `jax.jit` from the function in float64 (check 1, row 5860)."""
-    from reference_error import dew_programs
-
-    keys = jax.random.key(5862), jax.random.key(5863)
-
-    def attended(q, k, v):
-        return keyed_attention(q, k, v, jax.lax.select(q[0, 0, 0, 0] > 0, *keys))
-
-    assert_as_exact(dew_programs(options.program(attended)), attended, attention_draw(5862),
-                    "an attention with a selected key's bias", seeds=ATTENTION_KEY_SEEDS)
+    assert_as_exact(dew_programs(options.program(attended)), attended, attention_draw(salt),
+                    f"an attention with {bias} bias", seeds=ATTENTION_KEY_SEEDS)
 
 
 def test_every_outer_program_is_rewritten_unless_its_arm_turns_the_pass_off():
@@ -760,7 +756,7 @@ def test_a_held_body_rewritten_under_another_tile_pin_takes_that_pin():
 
 def _mapped_over_rows(program, specs, devices: int = 2):
     """`program` mapped per shard (`jax.shard_map`) over `devices` of this process's devices, its axis
-    `data`, its inputs split as `specs` (each a PartitionSpec's axes) and its output along its rows."""
+    `data`, its inputs split as `specs` (each a PartitionSpec's axes) and its outputs along their rows."""
     from jax.sharding import Mesh, PartitionSpec
 
     mesh = Mesh(np.asarray(jax.devices()[:devices]), ("data",))
@@ -768,17 +764,35 @@ def _mapped_over_rows(program, specs, devices: int = 2):
                          out_specs=PartitionSpec("data"))
 
 
-@pytest.mark.mesh(devices=2)
-def test_a_mapped_bodys_sums_take_their_cheaper_form_varying_as_the_values_they_replace():
-    """Two sums a manual mesh's body joins (`two_sums`, every input split along their rows): the cheaper
-    form, traced over the window's inputs as the body types them (their manual axes among them,
-    `forms.typed`), varies as the values it replaces do, so it is spliced (row 6578: traced
-    over unsplit types, its values varied over nothing and the output-type gate discarded it), and the
-    program computes what it computes (check 1)."""
-    mapped = _mapped_over_rows(two_sums, (("data",), ("data",), ("data",)))
-    assert cheaper_spliced(mapped, *rows(17, *SHAPES_MARKED))
-    assert_as_exact(jax.jit(algebra.rewritten(mapped)), jax.jit(mapped),
-                    lambda seed: rows(seed, *SHAPES_MARKED), "a mapped body's joined sums", seeds=8)
+SPLICED_BODIES = {
+    "a mapped body's joined sums": (
+        lambda: _mapped_over_rows(two_sums, (("data",), ("data",), ("data",))), 17, True),
+    "a mapped body's span beside joined sums": (
+        lambda: _mapped_over_rows(_span_of_a_constant_beside_joined_sums, (("data",),) * 3), 18, True),
+    "a checkpoint's span of a constant beside joined sums": (
+        lambda: jax.checkpoint(_span_of_a_constant_beside_joined_sums), 20, False),
+}
+"""Bodies the pass splices a cheaper form into: each made, its draw's seed, and whether it maps over a mesh.
+Two sums a manual mesh's body joins (`two_sums`, every input split along their rows): the cheaper form,
+traced over the window's inputs as the body types them (their manual axes among them, `forms.typed`), varies
+as the values it replaces do, so it is spliced, where traced over unsplit types its values varied over
+nothing and the output-type gate discarded it (row 6578). An Algebra span closing over an array
+(`cumsum(sin(x * held))`, nothing the rules lower) beside them, in a manual mesh's body or a checkpoint's
+(`jax.checkpoint`): the span, its array a constant of its own, is rewritten within its call, so no constant
+reaches the body, which JAX's lowering of the map and the checkpoint binds none of, where opened, its array
+was the body's and the lowering refused it (row 6578)."""
+
+
+@pytest.mark.parametrize("body", [pytest.param(name, marks=pytest.mark.mesh(devices=2)) if mapped else name
+                                  for name, (_, _, mapped) in SPLICED_BODIES.items()])
+def test_a_bodys_joined_sums_are_spliced_and_it_computes_what_it_computes(body):
+    """Each body (`SPLICED_BODIES`): the pass splices its join's cheaper form and the program computes what
+    it computes (check 1)."""
+    made, seed, _ = SPLICED_BODIES[body]
+    wrapped = made()
+    assert cheaper_spliced(wrapped, *rows(seed, *SHAPES_MARKED))
+    assert_as_exact(jax.jit(algebra.rewritten(wrapped)), jax.jit(wrapped),
+                    lambda seed: rows(seed, *SHAPES_MARKED), body, seeds=8)
 
 
 def _span_of_a_constant_beside_joined_sums(x, y, a):
@@ -792,37 +806,6 @@ def _span_of_a_constant_beside_joined_sums(x, y, a):
     return kept, two_sums(x, y, a)
 
 
-@pytest.mark.mesh(devices=2)
-def test_a_mapped_body_whose_rewrite_holds_a_constant_binds_it_as_an_operand():
-    """A manual mesh's body holding an Algebra span that closes over an array (`cumsum(sin(x * held))`,
-    nothing the rules lower) beside two sums the pass joins (`two_sums`): the join is spliced and the span,
-    its array a constant of its own, is rewritten within its call, so no constant reaches the map's body,
-    which JAX's lowering binds none of (row 6578: opened, its array was the body's and the
-    map's lowering refused it), and the program computes what it computes."""
-    from jax.sharding import Mesh, PartitionSpec
-
-    split = PartitionSpec("data")
-    mesh = Mesh(np.asarray(jax.devices()[:2]), ("data",))
-    mapped = jax.shard_map(_span_of_a_constant_beside_joined_sums, mesh=mesh, in_specs=(split,) * 3,
-                           out_specs=(split, split))
-    assert cheaper_spliced(mapped, *rows(18, *SHAPES_MARKED))
-    assert_as_exact(jax.jit(algebra.rewritten(mapped)), jax.jit(mapped),
-                    lambda seed: rows(seed, *SHAPES_MARKED), "a mapped body's span beside joined sums",
-                    seeds=8)
-
-
-def test_a_checkpoints_body_holding_a_span_of_a_constant_lowers_as_written():
-    """A checkpoint (`jax.checkpoint`) whose body holds an Algebra span that closes over an array beside two
-    sums the pass joins: the join is spliced and the span, its array a constant of its own, is rewritten
-    within its call, so no constant reaches the checkpoint's body, which JAX stages and lowers with none
-    (row 6578: opened, its array was the body's and the checkpoint's lowering refused it), and the
-    program computes what it computes."""
-    both = jax.checkpoint(_span_of_a_constant_beside_joined_sums)
-    assert cheaper_spliced(both, *rows(20, *SHAPES_MARKED))
-    assert_as_exact(jax.jit(algebra.rewritten(both)), jax.jit(both), lambda seed: rows(seed, *SHAPES_MARKED),
-                    "a checkpoint's span of a constant beside joined sums", seeds=8)
-
-
 def test_a_partition_spec_with_unreduced_axes_keys_apart_from_one_without():
     """A parameter's partition spec keyed by its partitions as it states them and by its unreduced and reduced
     axes beside them (`terms.parameter_key`): a spec with unreduced axes (an Explicit mesh's partial sums, a
@@ -830,8 +813,8 @@ def test_a_partition_spec_with_unreduced_axes_keys_apart_from_one_without():
     plain = jax.sharding.PartitionSpec("data", None)
     partial = jax.sharding.PartitionSpec("data", None, unreduced={"model"})
     assert terms.parameter_key(partial) != terms.parameter_key(plain)
-    assert terms.parameter_key(partial) == terms.parameter_key(jax.sharding.PartitionSpec("data", None,
-                                                                                          unreduced={"model"}))
+    unreduced = jax.sharding.PartitionSpec("data", None, unreduced={"model"})
+    assert terms.parameter_key(partial) == terms.parameter_key(unreduced)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -855,3 +838,79 @@ def test_a_parameter_leaving_a_field_unset_keys_in_process_as_across_processes()
     for keyed in (terms.body_key, lambda made: terms.jaxpr_digest(made)[0]):
         assert keyed(body(_Tiles(4))) == keyed(body(_Tiles(4)))
         assert keyed(body(_Tiles(4))) != keyed(body(_Tiles(8)))
+
+
+@pytest.mark.parametrize("target_name", ["v5e", "v6e"])
+def test_an_fp32_product_on_a_tpu_is_its_matrix_units_bf16_passes(target_name):
+    """An fp32 product priced for a TPU is its matrix units' bfloat16 passes (`jax.lax.Precision`'s: one at
+    the default precision, three at HIGH, six at HIGHEST), a bf16 product's work that many times, all of it
+    work the TPU's rates price (row 7201: counted as CUDA-core operations, which a TPU states no rate of,
+    every product of a scan's chunk forms priced at nothing)."""
+    tpu = targets.TARGETS[target_name]
+
+    def work(dtype, precision):
+        with program.passes(target=target_name):
+            made = cost.product_work(1024, 1024, 1024, dtype=dtype, precision=precision, on=setting.target())
+        assert not any(kernel_cost.units(made, kernel_cost.rates(tpu, device=True))[1])
+        return made.flops
+
+    bf16 = work(jnp.bfloat16, None)
+    assert [work(jnp.float32, precision) for precision in ("default", "high", "highest")] == [
+        bf16, 3 * bf16, 6 * bf16]
+
+
+def test_device_memory_is_priced_at_the_parts_measured_stream():
+    """A GPU's device-memory bytes are priced at its part's measured stream (`GpuTarget.part`,
+    tools/device_facts.py's plateau), whatever bandwidth its memory clock and bus state, which no transfer
+    reaches; a part no one measured, at its clocks' (row 3612)."""
+    hopper = targets.TARGETS["sm90"]
+
+    def memory_rate(device_kind, clocked):
+        target = dataclasses.replace(hopper, device_kind=device_kind, memory_bandwidth=clocked)
+        return kernel_cost.rates(target, device=True).device
+
+    (measured,) = {memory_rate("NVIDIA GH200 480GB", clocked) for clocked in (4.0e12, 4.9e12)}
+    assert measured is not None and measured < 4.0e12
+    # A part no device reports (its kind the test's own), which no row's streams can name: its clocks'.
+    assert memory_rate("a Hopper part no one measured", 2.0e12) == 2.0e12
+
+
+def test_a_products_mode_prices_it():
+    """A product of fp32 operands at the default precision (`Precision.DEFAULT`, stated: the suite configures
+    the highest) takes the tensor cores' TF32 mode, one of 16-bit operands their 16-bit mode, and one at
+    `Precision.HIGHEST` the CUDA cores (`cost.work`): an H100's TF32 rate is half its 16-bit one and its
+    CUDA cores' far below both, so the three price apart."""
+    def product(precision, dtype, result=jnp.float32):
+        def contracted(a, b):
+            return jnp.dot(a, b, precision=precision, preferred_element_type=result)
+
+        a, b = (jnp.ones((64, 64), dtype) for _ in range(2))
+        region = terms.region(jax.make_jaxpr(contracted)(a, b))
+        return written_price(region, cost.fused(setting.target("sm90"))).work
+
+    half, tf32, highest = (product(None, jnp.bfloat16), product(jax.lax.Precision.DEFAULT, jnp.float32),
+                           product(jax.lax.Precision.HIGHEST, jnp.float32))
+    flops = 2.0 * 64 ** 3
+    # The CUDA cores' FFMAs, a multiply an instruction and its add fused into it (`Work.fused_multiply_adds`).
+    assert (half.flops, tf32.tf32_flops, highest.operations, highest.fused_multiply_adds) == (
+        flops, flops, flops / 2, flops / 2)
+    # A dot algorithm by its fields is its preset's: three 16-bit products.
+    spelled = jax.lax.DotAlgorithm(jnp.bfloat16, jnp.bfloat16, jnp.float32, num_primitive_operations=3)
+    assert product(spelled, jnp.float32) == product(jax.lax.DotAlgorithmPreset.BF16_BF16_F32_X3, jnp.float32)
+    assert product(spelled, jnp.float32).flops == 3 * flops
+    # A preset is priced by what JAX lowers it to, whatever its operands' storage: bf16 products of fp32
+    # storage accumulated in bf16 are the 16-bit mode's, where a preset not named `..._F32` was the CUDA
+    # cores'.
+    narrow = product(jax.lax.DotAlgorithmPreset.BF16_BF16_BF16, jnp.float32, jnp.bfloat16)
+    assert (narrow.flops, narrow.operations) == (flops, 0.0)
+    # An FP8 dot algorithm's products are the 8-bit mode's, as FP8 operands' are.
+    eight = jax.lax.DotAlgorithm(jnp.float8_e4m3fn, jnp.float8_e4m3fn, jnp.float32)
+    assert product(eight, jnp.float8_e4m3fn).fp8_flops == flops
+
+
+def _priced(fn, *shapes, schedule=None):
+    """`fn`'s program over fp32 ones of `shapes`, its price (`cost.model`, under XLA's schedule on an H100
+    where none is given) and its traced program."""
+    traced = jax.make_jaxpr(fn)(*(jnp.ones(shape, jnp.float32) for shape in shapes))
+    region = terms.region(traced)
+    return written_price(region, schedule or cost.fused(targets.TARGETS["sm90"])), traced

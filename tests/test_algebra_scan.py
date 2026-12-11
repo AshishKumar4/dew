@@ -335,3 +335,41 @@ def test_a_plain_first_derivative_keeps_the_zero_of_a_direction_it_does_not_read
 
     _, along = jax.jvp(rooted, (y,), (jnp.ones_like(y),))
     np.testing.assert_array_equal(np.asarray(along), np.zeros(3, np.float32))
+
+
+def _plain_between(g):
+    """A chunk's decays between positions as their declaration states them, with no compensation:
+    `exp(G_s - G_t)` of the plain prefix sums `G` of its log decays `g` `[T, K]`, on and below the diagonal
+    (`_Decays.between`'s), every other pair zero."""
+    below = jnp.asarray(np.tril(np.ones((g.shape[0],) * 2, bool)))[..., None]
+    prefix = jnp.cumsum(g, axis=0)
+    return jnp.where(below, jnp.exp(jnp.where(below, prefix[:, None] - prefix[None, :], 0.0)), 0.0)
+
+
+def test_the_decay_takes_the_same_tangent_forward_as_backward():
+    """The decays a chunk reads (`scan._Decays.between`, each key's log decays drawn in [-3, -1]): forward
+    mode takes the decay gradient's tangent, a drawn tangent's forward-mode decays paired with a drawn
+    cotangent, and the cotangent's gradient paired with the tangent, each on par with JAX's own derivatives
+    of the plain decays (`_plain_between`) from them in float64 (check 1), each batch row's and key
+    dimension's pairing a value of its own (each walks its own decays; row 5858). The two pairings are not
+    held to each other: the forward one sums 64 x 64 products in float32 where the reverse one sums 64, and
+    errs further for that alone."""
+    rows, tokens, keys = 4, 64, 16
+
+    def draw(seed):
+        rng = np.random.default_rng([0x7A9E, seed])
+        return tuple(jnp.asarray(x, jnp.float32) for x in (
+            rng.uniform(-3, -1, (rows, tokens, keys)), rng.standard_normal((rows, tokens, keys)),
+            rng.standard_normal((rows, tokens, tokens, keys))))
+
+    def paired(decays):
+        decays = jax.vmap(decays)
+
+        def run(g, tangent, cotangent):
+            forward = jnp.sum(jax.jvp(decays, (g,), (tangent,))[1] * cotangent, axis=(1, 2))
+            backward = jnp.sum(tangent * jax.vjp(decays, g)[1](cotangent)[0], axis=1)
+            return {"forward": forward, "backward": backward}
+        return run
+
+    assert_as_exact(paired(lambda g: scan._decays_of(g, base2=False).between), paired(_plain_between), draw,
+                    "the decays' tangent paired", seeds=8)
