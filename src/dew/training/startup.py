@@ -7,10 +7,12 @@ compilation cache or compiled (`announce`), and the first step's result logs the
 (`Startup.timeline`): its traces, lowerings, XLA compiles and algebra passes beside its phases."""
 
 import contextlib
+import contextvars
 import dataclasses
 import logging
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import TYPE_CHECKING, Protocol
 
 import jax
@@ -18,10 +20,10 @@ import jax
 from dew._records import JSON
 from dew.algebra.records import Recorded, recording
 from dew.data.compile import fitted
-from dew.data.dataset import DataPartition, Loader
+from dew.data.dataset import Loader
 from dew.data.handed import Handed
 from dew.data.pipeline import Dataset, ObjectiveData
-from dew.data.plan import DataResume, PlanChanged
+from dew.data.plan import DataResume
 from dew.mesh import bound_rules
 from dew.telemetry.compiles import Ledger, Program
 from dew.telemetry.instrumentation import count_compilation_cache
@@ -29,7 +31,6 @@ from dew.training._fit import data_resumed
 from dew.training.budget import Horizon, run_steps, run_tokens
 from dew.training.evaluation import EvalSuite, Split
 from dew.training.policy import UpdateBatch
-from dew.training.runtime import ready_process
 
 if TYPE_CHECKING:
     from dew.checkpoints import Checkpoints, Resume
@@ -90,6 +91,8 @@ class Startup:
     algebra: Recorded = dataclasses.field(default_factory=Recorded)
     open: list[str] = dataclasses.field(default_factory=list)
     """The phases open now, the outermost first: its work is heard from the outermost's start to its end."""
+    apart: set[str] = dataclasses.field(default_factory=set)
+    """The phases run beside the others (`beside`), whose seconds no part of the start's own path holds."""
 
     @contextlib.contextmanager
     def phase(self, name: str, doing: str, *, when: bool = True) -> Iterator[None]:
@@ -116,6 +119,20 @@ class Startup:
                 self.later.add(name)
             _log.info("%s took %.1f s", doing, took)
 
+    @contextlib.contextmanager
+    def beside[T](self, name: str, work: Callable[[], T]) -> Iterator[Future[T]]:
+        """Run a startup task in the caller's context and drain it before its resources close."""
+        def timed() -> T:
+            began = time.perf_counter()
+            try:
+                return work()
+            finally:
+                self.seconds[name] = time.perf_counter() - began
+
+        self.apart.add(name)
+        with ThreadPoolExecutor(1, thread_name_prefix=f"dew-{name}") as pool:
+            yield pool.submit(contextvars.copy_context().run, timed)
+
     def first_step(self, started: float) -> float:
         """Mark the first step's result as come now (`stepped`), log the start that reached it
         (`timeline`), and give its seconds since `started`."""
@@ -141,7 +158,7 @@ class Startup:
         and its work (`work`), the persistent cache's misses and its stored derivations' lookups among it."""
         assert self.stepped is not None and self.reached is not None
         work = self.reached
-        held = sum(seconds for name, seconds in self.seconds.items() if name not in self.later)
+        held = sum(seconds for name, seconds in self.seconds.items() if name not in self.later | self.apart)
         phases = ", ".join(f"{name} {seconds:.1f} s" for name, seconds in self.seconds.items())
         missed = sum(program.cache == "missed" for program in self.compiles.programs)
         stored = {str(outcome): count for outcome, count in self.algebra.stored.items()}
@@ -167,7 +184,7 @@ class Startup:
         phases.update({f"startup/{name}": value for name, value in (self.reached or self.work()).items()})
         if self.stepped is not None:
             phases["startup/other_seconds"] = self.stepped - self.began - sum(
-                seconds for name, seconds in self.seconds.items() if name not in self.later)
+                seconds for name, seconds in self.seconds.items() if name not in self.later | self.apart)
         if self.overlapped is None:
             return phases
         return {**phases, "startup/start_overlapped": float(self.overlapped)}
@@ -197,7 +214,6 @@ def run_data(objective: DataObjective, dataset: Dataset | Loader | Handed,
     source examples among them (`Loader.pass_examples`) (`run_tokens`, `run_steps`), each long phase reported
     (`Startup`); and the steps an update pools, `update`'s batches or its tokens' over the data's token
     batches (`UpdateBatch.of_tokens`)."""
-    ready_process()
     examples = horizon.examples
     with startup.phase("data", "preparing the data"):
         loader, validation = fitted(dataset, validation, objective=objective.data(), examples=examples,
@@ -215,36 +231,16 @@ def run_data(objective: DataObjective, dataset: Dataset | Loader | Handed,
 
 
 def resume_admitted[LossT, EffectsT](trainer: "Trainer[LossT, EffectsT]", loader: Loader,
-                                     step: int | None) -> tuple[bytes | None, tuple[str, ...]]:
-    """Refuse a resume of `step` (`resumed_step`'s) whose saved data position `loader` would not read on
-    from, as `trainer.fit` refuses it where it opens its data, before a run writes anything over what it
-    resumes (`RunConfig.train`): the data fit reads, compiled once as the run reads it
-    (`RunConfig.readied`), the position of this process's share at the step it continues
-    (`Checkpoints.position`), and the stream of that share fit opens (`Trainer._stream_partition`), under
-    the layout's rules, restored and closed (`_fit.data_resumed`). Nothing where it continues no step or
-    saved no position; a relaxed resume (`Trainer.data_resume`) refuses no position whose data can start
-    again, the one decision fit makes too (`_fit.data_resumed`). Returns its reading of the saved position
-    as fit's start reads it (`Trainer._resumed`): the position the step saved for this process's share, or
-    none and what changed where that read finds its plan changed."""
-    checkpoints = trainer.checkpoints
-    if checkpoints is None or step is None:
-        return None, ()
-    read: list[tuple[bytes | None, tuple[str, ...]]] = []
+                                     step: int) -> tuple[bytes | None, tuple[str, ...]]:
+    """Check the selected position against the stream before replacing the run record.
+    The fit receives the original cursor and makes the same relaxed restart on its own stream."""
+    from dew.training.restoring import cursor
 
-    def position() -> bytes | None:
-        try:
-            saved = checkpoints.position(step, DataPartition.of(trainer.device_mesh))
-        except PlanChanged as changed:
-            read.append((None, tuple(changed.differs)))
-            raise
-        read.append((saved, ()))
-        return saved
-
-    # The shares fit reads by, its layout placing the rows, the saved one's among them.
+    position, differs = cursor(trainer, step)
     with bound_rules(trainer.layout.axis_rules):
-        data_resumed(loader, trainer._stream_partition(loader), position, resume=trainer.data_resume,
-                     step=step)
-    return read[0]
+        data_resumed(loader, trainer._stream_partition(loader), lambda: position,
+                     resume=trainer.data_resume, step=step)
+    return position, differs
 
 
 def resumed_step[LossT, EffectsT](trainer: "Trainer[LossT, EffectsT]", resume: "Resume") -> int | None:

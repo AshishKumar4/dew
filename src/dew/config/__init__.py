@@ -64,6 +64,7 @@ from dew.config.trainer import (
     PASSES,
     Diagnostics as Diagnostics,
     Located,
+    ResumeRead,
     SourceOptions as SourceOptions,
     SourceOptionsKeywords,
     TrainerConfig as TrainerConfig,
@@ -211,11 +212,11 @@ def _metric_class(name: str) -> type:
     return member
 
 
-def recorded_param_groups(saved: epath.Path) -> tuple[ParamGroup, ...] | None:
+def recorded_param_groups(saved: Mapping[str, object]) -> tuple[ParamGroup, ...] | None:
     """The param groups the run whose record is `saved` trained in, read alone: the rest of the record,
     a data chain only its Python holds among it, may not rebuild here. () for a record written before
     runs took groups; None where the record holds no optimizer, a run defined in Python without one."""
-    fields = json.loads(saved.read_text()).get("fields")
+    fields = saved.get("fields")
     optim = fields.get("optim") if isinstance(fields, Mapping) else None
     if not isinstance(optim, Mapping):
         return None
@@ -294,23 +295,27 @@ class Prepared[LossT, EffectsT]:
     summary: Mapping[str, object] | None = None
     validation: Dataset | Mapping[str, Dataset | Split] | None = None
     after: Callable[[TrainState, str], None] | None = None
+    _resume: ResumeRead | None = dataclasses.field(default=None, repr=False, compare=False)
 
     def train(self, name: str) -> TrainState:
-        return self.run.train(self.objective, self.dataset, name=name, metrics=self.metrics,
-                              rollout=self.rollout, summary=self.summary, validation=self.validation,
-                              after=self.after)
+        with self.run.trainer._reading(name, self._resume):
+            return self.run.train(self.objective, self.dataset, name=name, metrics=self.metrics,
+                                  rollout=self.rollout, summary=self.summary, validation=self.validation,
+                                  after=self.after)
 
     def lower(self, name: str, target: LowerTarget) -> NoReturn:
         """Build the run under `name` as `train` would and compile (`AheadTarget`) or lower (`LowerFor`) its
         first step for `target`, training nothing: it ends by raising what says it did (`CompiledAhead`,
         `dew.training._lowering.Lowered`), a `SystemExit` of status 0."""
-        self.run.train(self.objective, self.dataset, name=name, metrics=self.metrics, rollout=self.rollout,
-                       summary=self.summary, validation=self.validation, after=self.after, lowering=target)
+        with self.run.trainer._reading(name, self._resume):
+            self.run.train(self.objective, self.dataset, name=name, metrics=self.metrics, rollout=self.rollout,
+                           summary=self.summary, validation=self.validation, after=self.after, lowering=target)
         raise AssertionError("a run lowered for a target ends by raising")
 
     def inspected(self, name: str) -> dict[str, float]:
-        return self.run.viewed(self.objective, self.dataset, name=name, rollout=self.rollout,
-                               validation=self.validation)
+        with self.run.trainer._reading(name, self._resume):
+            return self.run.viewed(self.objective, self.dataset, name=name, rollout=self.rollout,
+                                   validation=self.validation)
 
 
 _SUBCOMMAND = _SubcommandConfig
@@ -1167,7 +1172,11 @@ class RunConfig:
         """Build what this run trains, as `build_run` builds it from the run with the fields it leaves to
         its build at the run it resumes (`resumed`) and its Hub sources pinned (`pinned`), so the record
         names what it started from and is what it loads."""
-        return self.resumed().pinned().build_run()
+        trainer = self.trainer
+        if trainer.name is None or trainer.resume == "never":
+            return self.resumed().pinned().build_run()
+        with trainer._reading(trainer.name) as read:
+            return dataclasses.replace(self.resumed().pinned().build_run(), _resume=read)
 
     def resumed(self, paths: Sequence[str] | None = None) -> Self:
         """This run with each field it leaves None for its build to resolve (`BUILT`, or those of them
@@ -1190,10 +1199,9 @@ class RunConfig:
         # The classes' defaults are resolved where the run builds its objective and model from them
         # (`prepare`, every field), never where they are built already (`readied`'s data plan version).
         defaulting = paths is None
-        if ((unset or defaulting) and trainer.name is not None and trainer.resume != "never"
-                and trainer.resumes()):
-            with trainer.checkpoints(trainer.name) as checkpoints:
-                saved = self._saved_record(trainer.directory(trainer.name), checkpoints)
+        if (unset or defaulting) and trainer.name is not None and trainer.resume != "never":
+            with trainer._reading(trainer.name) as read:
+                saved = read.record
             recorded = None if saved is None else self._saved_as(saved)
             # A field of a record the saved run held none of (a teacher it had not) takes nothing.
             if recorded is not None:
@@ -1223,9 +1231,9 @@ class RunConfig:
                              lambda: json.loads(mark.read_text()) if mark.exists() else None)
         if marked is None:
             return self
-        with self.trainer.checkpoints(name) as checkpoints:
-            step = checkpoints.latest
-            if step is not None and saved_under(checkpoints, step, TYPED_OPTIMIZER) is True:
+        with self.trainer._reading(name) as read:
+            step = read.selected.step
+            if step is not None and saved_under(read.checkpoints, step, TYPED_OPTIMIZER) is True:
                 return self
         earlier = unmarked(self.record(), _records.record(marked, MASKED_DECAY_MARK))
         fields = _records.record(earlier["fields"], "run fields")
@@ -1392,11 +1400,8 @@ class RunConfig:
         if trainer.name is None or trainer.resume == "never":
             return None
         directory = trainer.directory(trainer.name)
-        # A run its record does not state (one trained from Python, no `RUN_FILE`) pins as it starts.
-        if not (epath.Path(directory) / RUN_FILE).exists():
-            return None
-        with trainer.checkpoints(trainer.name) as checkpoints:
-            return None if checkpoints.latest is None else directory
+        with trainer._reading(trainer.name) as read:
+            return None if read.record is None else directory
 
     def resumed_own(self) -> "ResumedStep | None":
         """The step of its own this run resumes from, where it resumes one (a named run its `resume` lets
@@ -1412,8 +1417,8 @@ class RunConfig:
         trainer = self.trainer
         if trainer.name is None or trainer.resume == "never":
             return None
-        with trainer.checkpoints(trainer.name) as checkpoints:
-            return ResumedStep.of(checkpoints, trainer.directory(trainer.name))
+        with trainer._reading(trainer.name) as read:
+            return ResumedStep.of(read.checkpoints, trainer.directory(trainer.name))
 
     def pinned_as_resumed(self, directory: str, *paths: str) -> Self:
         """This run resuming its own step in `directory` (`resumed_run`) with each source pin at `paths` it
@@ -1425,7 +1430,15 @@ class RunConfig:
         # The pins as its record holds them, read off the record alone: a run its record does not rebuild
         # whole (a validation built in Python) resumes all the same, or is refused by its resume as it is
         # (`PlanOrderChanged`, row 15434).
-        recorded = earlier_run(json.loads((epath.Path(directory) / RUN_FILE).read_text()))["fields"]
+        name = self.trainer.name
+        if name is not None and self.trainer.directory(name) == directory:
+            with self.trainer._reading(name) as read:
+                saved = read.record
+        else:
+            saved = None
+        if saved is None:
+            saved = earlier_run(json.loads((epath.Path(directory) / RUN_FILE).read_text()))
+        recorded = saved["fields"]
         if not isinstance(recorded, dict):
             raise ValueError(f"{directory}'s {RUN_FILE} records no run's fields, which its resume reads")
         resolved = {}
@@ -1609,8 +1622,9 @@ class RunConfig:
         on and the run's directory before the checkpoint is published, as a
         decision run fits its calibration there, so what it writes is published.
         """
-        self, dataset, validation, suites, steps = self.readied(objective, dataset, validation, metrics,
-                                                                name)
+        with self.trainer._reading(name) as read:
+            self, dataset, validation, suites, steps = self.readied(objective, dataset, validation, metrics,
+                                                                    name)
         trainer = self.trainer
         if dataset.plan is not None:
             summary = {**(summary or {}), "data_plan": dataset.plan.record()}
@@ -1648,7 +1662,8 @@ class RunConfig:
                 wandb_tracker = WandbTracker(
                     trainer.wandb.project, name if trainer.wandb.name is None else trainer.wandb.name,
                     entity=trainer.wandb.entity, offline=trainer.wandb.offline, shared=trainer.wandb.shared)
-            checkpoints = trainer.checkpoints(name)
+            checkpoints = read.checkpoints
+            checkpoints._selected = read.selected
             local = _local_tracker(checkpoints.directory, name)
             tracker = Trackers(local, *(() if wandb_tracker is None else (wandb_tracker,)))
             # The trainer (`built`) holds mesh, layout, update, fit policy, loss scaling,
@@ -1673,7 +1688,7 @@ class RunConfig:
 
             # The whole pool accepts the resume, its data among it, before its record is replaced or its
             # state restored.
-            admitted = self._agree_resume(checkpoints, built, dataset)
+            admitted = self._agree_resume(read, built, dataset)
             agreed("run metadata", record_run)
             with self.traced():
                 state = built._fit(dataset, resume=trainer.resume, admitted=admitted, **fitted)
@@ -1716,8 +1731,8 @@ class RunConfig:
         read, the step its resume takes compiled, and one that holds none is asked and not created
         (`Checkpoints.latest`)."""
         mesh = self.trainer.mesh.build(target.compile_only())
-        trainer = self.built(objective, mesh, rollout, checkpoints=self.trainer.checkpoints(name))
-        with self.traced():
+        with self.trainer._reading(name) as read, self.traced():
+            trainer = self.built(objective, mesh, rollout, checkpoints=read.checkpoints)
             plan = None if fitted is None else fit_plan(trainer, dataset, fitted)
             # The run's bound in examples as its data was compiled to it (`viewed`).
             return target.compiled(trainer, dataset, steps, dataset.examples if steps is None else None,
@@ -1735,9 +1750,9 @@ class RunConfig:
 
         run, loader, _, _, steps = self.readied(objective, dataset, validation, (), name)
         held = epath.Path(run.trainer.directory(name)).is_dir()
-        trainer = run.built(objective, run.trainer.mesh, rollout,
-                            checkpoints=run.trainer.checkpoints(name) if held else None)
-        with run.traced():
+        with run.trainer._reading(name) as read, run.traced():
+            trainer = run.built(objective, run.trainer.mesh, rollout,
+                                checkpoints=read.checkpoints if held else None)
             # The run's bound in examples as its data was compiled to it: its `examples`, or its `epochs`'
             # passes over a read with no record count (`fitted`).
             batch = first_step_batch(trainer, loader, steps, loader.examples if steps is None else None)
@@ -1769,10 +1784,9 @@ class RunConfig:
         resumes (`partitioned`). Every process agrees on the groups before any records them."""
         def resolved() -> JSON:
             named = self.optim.param_groups
-            checkpoints = self.trainer.checkpoints(name)
-            saved = epath.Path(checkpoints.directory) / RUN_FILE
-            recorded = recorded_param_groups(saved) if checkpoints.resumed(
-                self.trainer.resume) is not None and saved.exists() else None
+            with self.trainer._reading(name) as read:
+                read.checkpoints.resumed(self.trainer.resume)
+                recorded = recorded_param_groups(read.record) if read.record is not None else None
             # The record's own groups where the run names none, else its own; either claims what the run
             # draws fresh, or is refused where it draws none, as a `Trainer` given the config takes them
             # (`OptimConfig.claiming`), which then finds them claimed. Its own on a resume whose objective
@@ -1793,7 +1807,7 @@ class RunConfig:
         return self.optim if groups == self.optim.param_groups else dataclasses.replace(
             self.optim, param_groups=groups)
 
-    def _agree_resume[LossT, EffectsT](self, checkpoints: Checkpoints,
+    def _agree_resume[LossT, EffectsT](self, read: ResumeRead,
                                        built: "Trainer[LossT, EffectsT]", dataset: Loader) -> "Resumed":
         """The step the run continues, chosen and admitted once (`Resumed`, which its fit takes as it is,
         `Trainer._fit`: none of it chosen, its position read or its numerics checked again, row 13708), with
@@ -1806,10 +1820,11 @@ class RunConfig:
         holds its chain (`_routed`)."""
         from dew.training._fit import Resumed
 
-        resume = self.trainer.resume
+        resume, checkpoints = self.trainer.resume, read.checkpoints
 
         def check_resumed() -> tuple[int | None, Mapping[str, object] | None, JSON]:
             from dew.training.distributed import under_numerics
+            from dew.training.restoring import admit_checkpoint
             from dew.training.startup import refuse_other_computation, resumed_step
 
             # Its checkpoint chosen, and a weights-only directory's guard taken (`resumed_step`), under the
@@ -1819,7 +1834,7 @@ class RunConfig:
             if step is None:
                 return None, None, None
             training = checkpoints.training(step)
-            record = self._saved_record(checkpoints.directory, checkpoints)
+            record = read.record
             if record is not None:
                 # The record the run's admission and its fit's restore read (`_trained_record`), and the
                 # resume's check of the saved run's fields, the run's own `check_resume`, a subclass's
@@ -1831,9 +1846,10 @@ class RunConfig:
             # The trainer's admission of its numerics, under the numerics its steps trace under (the run's,
             # then its trainer's own), before the record is replaced: a refusal leaves the run's record as it
             # was (row 13708).
-            if training is not None:
-                with self.traced():
+            with self.traced():
+                if training is not None:
                     refuse_other_computation(built, checkpoints, step, training=training)
+                admit_checkpoint(built, step, numerics_admitted=training is not None)
             return step, record, training
 
         # The record of the run this one resumes, as each rank read it once the pool agreed it.
@@ -1842,16 +1858,20 @@ class RunConfig:
         def check_data() -> tuple[bytes | None, tuple[str, ...]] | None:
             from dew.training.startup import resume_admitted
 
-            if record is None:
+            if step is None:
                 return None
+            if record is None:
+                from dew.training.restoring import cursor
+
+                return cursor(built, step)
             with _routed(record, self.UNSEEDED):
                 return resume_admitted(built, dataset, step)
 
         # Its saved position read here once, which the fit's stream restores as read (`Trainer._fit`).
         position = agreed("run data", check_data)
         if position is None:
-            return Resumed(step, numerics_admitted=training is not None, read=False, training=training)
-        return Resumed(step, *position, numerics_admitted=training is not None, training=training)
+            return Resumed(step, training=training)
+        return Resumed(step, *position, training=training)
 
     def _trained_record(self, record: Mapping[str, object], training: JSON | None, step: int) -> JSON | None:
         """The training record of the checkpoint at `step` the run resumes as its admission and its fit's

@@ -313,9 +313,12 @@ class DecisionRunConfig(DecoderRunConfig):
         named = class_record(record)
         if named is None or "option_text" not in named[1] or named[1]["option_text"] is not None:
             return record
+        # The same step whose weights and cursor this build restores, even if another save lands.
         step = checkpoints.latest
-        artifact = None if step is None else saved_artifact(checkpoints, step)
-        laid = None if artifact is None else artifact.get("layout")
+        if step is None:
+            return record
+        artifact = saved_artifact(checkpoints, step)
+        laid = artifact.get("layout") if artifact is not None else None
         if not isinstance(laid, Mapping):
             return record
         writing = layout_writing(from_record(Layout, laid))

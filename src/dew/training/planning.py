@@ -1208,6 +1208,9 @@ class FitSearch[LossT, EffectsT]:
     the state reshapes, so a state its pool's largest block cannot hold beside the step still fits. A
     candidate holds none of them (`Candidate.held`), so one cached for a placed state serves an unplaced
     one."""
+    restoring: Callable[[], object] | None = None
+    """Finish the state read before measuring the allocator. Its arrays can already be resident during
+    compilation, so the compiler's upper limit credits them as arguments (`unplaced=0`)."""
     parting: Parting | None = None
     """How its search parted its joined Newton-Schulz stacks (`searched`), None before it climbed."""
     jumping: Rung | None = None
@@ -1371,6 +1374,9 @@ class FitSearch[LossT, EffectsT]:
         `unplaced` bytes beside it where the devices hold none of it yet, and the terms it admitted by
         (`admission`), None where its executable states no memory: one XLA stopped past its limit in the
         `options` it compiled under fits nowhere (`step_fits_admitted`)."""
+        if self.restoring is not None:
+            self.restoring()
+            self.restoring = None
         return step_fits_admitted(executable, self.mesh, self.held(candidate),
                                   candidate.built + (self.unplaced or 0), placed=self.unplaced is None,
                                   options=options)

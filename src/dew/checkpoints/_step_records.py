@@ -6,6 +6,7 @@ save share."""
 from __future__ import annotations
 
 import copy
+import dataclasses
 from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
@@ -14,13 +15,34 @@ import jax.numpy as jnp
 import numpy as np
 
 from dew import _position
-from dew._coordination import from_every_process
+from dew._coordination import agreed_same, from_every_process
 from dew._records import JSON, json_value
 from dew.mesh import LogicalAxes
 
 if TYPE_CHECKING:
     from dew.checkpoints import Checkpoints
     from dew.data.dataset import DataPartition
+
+
+@dataclasses.dataclass(frozen=True)
+class Selected:
+    """The step and tier a resume chose, including a fresh start when neither tier has a step."""
+
+    step: int | None
+    local: int | None
+    custom: Mapping[str, object]
+
+
+    @classmethod
+    def of(cls, checkpoints: Checkpoints) -> Selected:
+        """Choose once, before building the model or reading the data cursor."""
+        from dew.checkpoints._payloads import RESUME
+
+        local = checkpoints._local_latest()
+        step = agreed_same("resume checkpoint", lambda: checkpoints._newest(RESUME, local))
+        custom = ({} if step is None else checkpoints._custom(step) if step != local
+                  else checkpoints._step_metadata(step, local=True).custom_metadata or {})
+        return cls(step, local, custom)
 
 
 def saved_under(checkpoints: Checkpoints, step: int, key: str) -> JSON:

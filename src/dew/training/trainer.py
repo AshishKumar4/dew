@@ -51,7 +51,7 @@ from dew.data.dataset import (
 )
 from dew.data.handed import Handed
 from dew.data.pipeline import Dataset, DeviceStep
-from dew.data.plan import DataResume, PlanChanged, environment_changes
+from dew.data.plan import DataResume
 from dew.data.ramp import RampedStream
 from dew.distributed.batches import (
     PREFETCH_DEPTH,
@@ -185,13 +185,15 @@ from dew.training.planning import Candidate, Planned, Trials, read_whole, releas
 from dew.training.policy import FitPolicy, Remat, UpdateBatch
 from dew.training.profiling import ProfileWindow, owned_capture, pgle_runs, waited_export
 from dew.training.reading import UNTIMED, reopenable, retimed
-from dew.training.restoring import refuse_lost_reference, refuse_lost_waiting, waiting_restored
+from dew.training.restoring import (
+    admit_checkpoint, cursor, refuse_lost_waiting, restore, restoring, resume_shape, selected,
+)
 from dew.training.rollout import Rollout, _branched, _reported, _rollout_metrics
 from dew.training.runtime import Preempted, PreemptionNotice, ready_process, signal_wake
 from dew.training.selection import Best, rankings
 from dew.training.stages import StageLocal
 from dew.training.staging import fetched_state
-from dew.training.startup import Startup, refuse_other_computation, resumed_step, run_data
+from dew.training.startup import Startup, resumed_step, run_data
 from dew.training.tracker import Tracker
 from dew.training.transaction import (
     PassesProgress,
@@ -782,7 +784,7 @@ class Trainer(Generic[Loss, Effects]):
         mesh lacks.
         """
         self._horizon(None if steps is None else steps // self.accumulation)
-        state = jax.eval_shape(self._staged_start)
+        state = jax.eval_shape(self._staged_start, self.objective.initializer)
         if batch is None:
             return self._validated(state)[1]
         return self._fitting(state, placed_abstract(
@@ -833,7 +835,9 @@ class Trainer(Generic[Loss, Effects]):
         the step holds it, which `compile` takes: a pipelined run's layers stacked by stage, and a one-stage
         scan's runs of parameters stacked as the scan reads them; `stored` reads it on its stored layers.
         """
-        return self._placed(self._started(), positioned=True)
+        ready_process()
+        with selected(self.checkpoints):
+            return self._placed(self._started(), positioned=True)
 
     def _taking(self) -> contextlib.AbstractContextManager[None]:
         """The block a run builds its start and its first step's copies in: a run handed a step compiled
@@ -875,16 +879,14 @@ class Trainer(Generic[Loss, Effects]):
                                owner=self._draws)
         abstract, checkpoints = draw.abstract, self.checkpoints
         # Each process lists the checkpoints itself, one listing may lag another's: all resume or none.
-        # The step a fit's start read already (`known`, `_resumed`), else as `resume` asks.
+        # A fit has already chosen its step and admitted the cursor.
         step = known.step if known is not None else resumed_step(self, resume)
         if checkpoints is not None and step is not None:
             abstract = self._staging.state(abstract.with_window(checkpoints.accumulation_template(step)),
                                           self._staging.staged_shapes)
         shardings, validation = self._validated(abstract)
         return Start(initializer, key, abstract, draw.through, draw.built, step, shardings, draw.replay,
-                     validation.device_bytes, kept=stated is not None,
-                     numerics_admitted=known is not None and known.numerics_admitted,
-                     training=None if known is None else known.training)
+                     validation.device_bytes, kept=stated is not None)
 
     def _placed(self, start: Start, *, positioned: bool
                 ) -> tuple[TrainState, Placement[TrainState], bytes | None]:
@@ -933,23 +935,14 @@ class Trainer(Generic[Loss, Effects]):
             abstract = dataclasses.replace(abstract, variables=banked_frozen(
                 self.objective, abstract.variables,
                 lambda rows, path: jax.ShapeDtypeStruct((len(rows), *rows[0].shape), rows[0].dtype)))
-        share = DataPartition.of(self.device_mesh) if positioned else None
-        template = waiting_restored(self._configured(placed_shapes(abstract, shardings)))
-        refuse_lost_reference(template, checkpoints, resume)
-        state, position = self._staging.restore(checkpoints, template, resume, share)
+        if positioned:
+            admit_checkpoint(self, resume)
+            self.phase_passes.resumed(checkpoints.training(resume))
+        state, position = (start.restoring.result() if start.restoring is not None else
+                           restore(self, start, abstract, positioned=positioned)())
         refuse_lost_waiting(state, checkpoints, resume)
         state = restored(state, resume, self._shape.examples)
         _rollout_resumed(self.rollout, checkpoints, resume, state.key.sharding)
-        self._compiler.resume_rung(checkpoints._rung(resume))
-        # At the rung it trained on, the run's computation is the checkpoint's or the resume is refused.
-        refuse_other_computation(self, checkpoints, resume, numerics_admitted=start.numerics_admitted)
-        # The phases its checkpoint trained, which every later checkpoint of the run records (`read`): as its
-        # run admitted them, where it read them (`Start.training`).
-        self.phase_passes.resumed(checkpoints.training(resume) if start.training is None else start.training)
-        # The code and machine that wrote the step's data position, which decide none of its rows: warned of.
-        wrote = checkpoints.environment(resume)
-        if wrote is not None:
-            environment_changes(wrote)
         # A step an earlier Dew wrote records no key's implementation (`key_record`): its key data is the
         # run's own key's.
         key = state.key if jnp.issubdtype(state.key.dtype, jax.dtypes.prng_key) else (
@@ -1158,8 +1151,9 @@ class Trainer(Generic[Loss, Effects]):
         will place in a device's own memory beside it (`Start.unplaced`), its layers' gathers sized over the
         variables as placed (`Start.placed_variables`). The fit `run` keeps what it searched over."""
         with self.phase_passes.scoped(self, self._compiler):
-            run.searched = self._compiler.planned_unplaced(self._stepping(), start.abstract, batch,
-                                                           start.unplaced(self.device_mesh),
+            pending = (start.restoring.result if start.restoring is not None
+                       else start.unplaced(self.device_mesh))
+            run.searched = self._compiler.planned_unplaced(self._stepping(), start.abstract, batch, pending,
                                                            start.placed_variables)
 
     @ruled
@@ -1308,7 +1302,13 @@ class Trainer(Generic[Loss, Effects]):
         # the plan's first read of the data on. A fatal signal's stacks go to the run's directory, where it
         # keeps one, for the fit's whole length, its teardown's included (`faults.recording`).
         directory = None if self.checkpoints is None else self.checkpoints.directory
-        with faults.recording(directory), signal_wake():
+        ready_process()
+        with faults.recording(directory), signal_wake(), selected(self.checkpoints if state is None else None):
+            if state is None and admitted is None:
+                admitted = Resumed(resumed_step(self, resume))
+                if admitted.step is not None:
+                    admit_checkpoint(self, admitted.step)
+                    admitted = Resumed(admitted.step, *cursor(self, admitted.step))
             self._handed_ahead()
             plan = self._fit_plan(dataset, **asked)
             run = FitRun(time.perf_counter(), plan.startup)
@@ -1439,13 +1439,18 @@ class Trainer(Generic[Loss, Effects]):
 
         The loop is the state's one holder: each step donates the state it is handed, and a reference
         kept past that, as fit's own once was, holds an array whose buffers the step consumed."""
-        with run.startup.phase("start", "tracing the state's start"):
-            current, position, placed, abstract, fresh = self._starting(run, plan.dataset, initial, resume)
-        run.last_checkpoint = time.perf_counter()
-        interval = self._interval(run, current, checkpoints, abstract)
-        state, shardings, complete = self._opened(plan, run, interval, current, position, placed, abstract,
-                                                  resumed=initial is None and interval.last_saved is not None,
-                                                  fresh=fresh)
+        with contextlib.ExitStack() as scope:
+            with run.startup.phase("start", "tracing the state's start"):
+                current, position, placed, abstract, fresh = self._starting(
+                    run, plan.dataset, initial, resume, scope)
+            run.last_checkpoint = time.perf_counter()
+            interval = self._interval(run, current, checkpoints, abstract)
+            state, shardings, complete = self._opened(
+                plan, run, interval, current, position, placed, abstract,
+                resumed=initial is None and interval.last_saved is not None, fresh=fresh)
+        if checkpoints is not None:
+            checkpoints._selected = None
+        del placed, fresh, abstract
         if complete:
             return state
         # The update's work beyond the model's, of an optimizer the objective steps its params with whole: one
@@ -1604,22 +1609,25 @@ class Trainer(Generic[Loss, Effects]):
         run.other += time.perf_counter() - paused
         return reported_outcome(self, error, run)
 
-    def _starting(self, run: FitRun, dataset: Loader, initial: TrainState | None, resume: Resume
+    def _starting(self, run: FitRun, dataset: Loader, initial: TrainState | None, resume: Resume,
+                  scope: contextlib.ExitStack
                   ) -> tuple[int, bytes | None,
                              Callable[[Compiling | None], tuple[TrainState, Placement[TrainState]]],
                              TrainState, Start | None]:
-        """Where `fit` starts, before it places anything: the step, the data position a resume reads
-        alone (`Checkpoints.position`), so the data opens where the run left it, the placement still
-        to make (handed the start's compile where one began, `attempting`), the state's shapes it checks
-        first and, for a fresh state, its start. A supplied `initial` state is placed as it
-        is given, once its shapes are checked as a fresh one's are: no continuation, which
-        `resume="require"` refuses, and under "never" into a directory that holds no run either. An
-        objective that names its input field alone declares it first (`_declare_input`), a resume's from the
-        first batch its saved position admits (`_resumed_position`)."""
+        """The starting step, cursor, placement, abstract state and start available for planning.
+        The first input declared by the data comes from that cursor. A supplied state starts afresh."""
         checkpoints = self.checkpoints
         # The phases its state was trained in, as its start places it (`PhasePasses.read`).
         self.phase_passes.began(handed=initial is not None)
-        resumed = None if initial is not None else self._resumed(run, resume, dataset)
+        resumed = run.resumed
+        if checkpoints is not None and resumed is not None and resumed.step is not None:
+            run.stop_control = checkpoints.control(resumed.step)
+            if dataset.token_ends is not None:
+                resumed = committed_resume(dataset, self._stream_partition(dataset), resumed,
+                                           committed_tokens(run.stop_control), exact=self.data_resume == "exact")
+                run.resumed = resumed
+            self.phase_passes.resumed(resumed.training if resumed.training is not None
+                                      else checkpoints.training(resumed.step))
         self._declare_input(lambda: self._primed_first(run, dataset,
                                                        None if resumed is None else resumed.position))
         if resume == "require" and (checkpoints is None or initial is not None):
@@ -1645,10 +1653,8 @@ class Trainer(Generic[Loss, Effects]):
                     lambda begun=None: self._staging.supplied(
                         initial, lambda staged: self._validated(staged)[0], consumed=True, sources=handed),
                     self._staging.stacked_shapes(initial), None)
-        start = streaming.laid_start(self, run, dataset, resume)
-        # The run's control read off the step it continues, the one its start restores, not one saved since.
-        if checkpoints is not None and start.resume is not None:
-            run.stop_control = checkpoints.control(start.resume)
+        assert resumed is not None
+        start = streaming.laid_start(self, run, dataset, resumed)
         if checkpoints is None or start.resume is None:
             def placed(begun: Compiling | None = None) -> tuple[TrainState, Placement[TrainState]]:
                 # Its compile begun beside its plan, taken however it is placed (`_start_compiling`).
@@ -1658,13 +1664,12 @@ class Trainer(Generic[Loss, Effects]):
                 with attempting(begun):
                     return self._placed(start, positioned=False)[:2]
             return 0, None, placed, start.abstract, start
-        # Its saved position, read once (`_resumed`), which the stream the run opens restores, or starts
-        # again where its plan changed (`_prefetched`).
-        resumed = self._resumed(run, resume, dataset)
+        resume_shape(self, start)
+        start = restoring(self, run, start, scope)
         if resumed.differs:
             run.restarting(resumed.differs)
         return (start.resume, resumed.position, lambda begun=None: self._placed(start, positioned=False)[:2],
-                start.abstract, None)
+                start.abstract, start if start.restoring is not None else None)
 
     def _stream_partition(self, dataset: Loader) -> DataPartition:
         """The share of `dataset` this process's stream reads: the mesh's, its ramp's stages where updates
@@ -1698,38 +1703,9 @@ class Trainer(Generic[Loss, Effects]):
         return batch
 
     def _continued(self, run: FitRun, checkpoints: Checkpoints) -> int | None:
-        """The checkpoint step this fit continues: the one it resumed (`_resumed`), else, a run handed its
+        """The checkpoint step this fit continues: the one it resumed, else, a run handed its
         state, the newest its directory holds."""
         return run.resumed.step if run.resumed is not None else checkpoints.latest
-
-    def _resumed(self, run: FitRun, resume: Resume, dataset: Loader) -> Resumed:
-        """What this fit resumes (`Resumed`), read once for its start and kept on `run`: the step every
-        process agrees (`resumed_step`) and, where it continues one, this share's saved data position
-        (`Checkpoints.position`), none where its plan changed and the run resumes relaxed (what changed its
-        `differs`), the phases of `dataset` its checkpoint's commits reached ended (`committed_resume`)."""
-        resumed, checkpoints = run.resumed, self.checkpoints
-        if resumed is not None and resumed.read and resumed.committed:
-            return resumed
-        if resumed is None or not resumed.read:
-            # The step a configured run admitted (`_fit`), its position read here where it read none.
-            step = resumed_step(self, resume) if resumed is None else resumed.step
-            position, differs = None, ()
-            if checkpoints is not None and step is not None:
-                try:
-                    position = checkpoints.position(step, DataPartition.of(self.device_mesh))
-                except PlanChanged as changed:
-                    if self.data_resume == "exact":
-                        raise
-                    differs = tuple(changed.differs)
-            resumed = Resumed(step, position, differs,
-                              numerics_admitted=resumed is not None and resumed.numerics_admitted,
-                              training=None if resumed is None else resumed.training)
-        if checkpoints is not None and resumed.step is not None and dataset.token_ends is not None:
-            resumed = committed_resume(dataset, self._stream_partition(dataset), resumed,
-                                       committed_tokens(checkpoints.control(resumed.step)),
-                                       exact=self.data_resume == "exact")
-        run.resumed = dataclasses.replace(resumed, committed=True)
-        return run.resumed
 
     def _declare_input(self, first: Callable[[], Batch]) -> None:
         """Declare the objective's input where it names its field alone (`Objective.named_inputs`), at the
@@ -1749,14 +1725,8 @@ class Trainer(Generic[Loss, Effects]):
                 placed: Callable[[Compiling | None], tuple[TrainState, Placement[TrainState]]],
                 abstract: TrainState, *, resumed: bool, fresh: Start | None = None,
                 ) -> tuple[TrainState, Placement[TrainState], bool]:
-        """Start `fit` at step `current`: refuse a run already past its steps, a checkpoint cadence with no
-        checkpointer or a resume its stream cannot continue; open the training stream on its prefetch worker
-        at `position` and read its first batch, against which the whole state a fresh or resumed run holds
-        between steps (`abstract`'s, its accumulation included) is checked before anything is placed
-        (`_whole_validated`); a `fresh` start's first step is planned and compiled there, over its state's
-        shapes (`_planned_unplaced`), while its start's program compiles beside it; then place the state
-        (`placed`) and report it. Returns the placed state, its shardings and whether the run is already
-        complete, a checkpoint at its last step having been written, so there is nothing to do."""
+        """Open at the admitted cursor, check the first batch and plan over the state's shapes while
+        the start compiles or restores. Return the placed state, shardings and completion status."""
         mesh, checkpoints, steps = self.device_mesh, self.checkpoints, plan.steps
         begun: Compiling | None = None
         if steps is not None and current > steps:
@@ -1871,13 +1841,14 @@ class Trainer(Generic[Loss, Effects]):
         interrupt stops the run as the start compiles; its exit then waits for it (`options.compiling`)."""
         if not self._compiles_beside():
             return None
-        begun = self._start_compiling(run, fresh)
+        begun = self._start_compiling(run, fresh) if fresh.resume is None else None
         with run.startup.phase("compile", "compiling the step"), run.held():
             # As the loop hands its step the batch, planned once: where the layout's choice did, not again.
             if run.searched != planned_over(batch := handed(placed, self._shape.examples), self._shape):
                 self._planned_unplaced(run, fresh, batch)
             mesh = self.device_mesh
-            self._compiler.refuse_unplaced(run.searched, lambda: fresh.freed(mesh), mesh, begun)
+            if fresh.resume is None:
+                self._compiler.refuse_unplaced(run.searched, lambda: fresh.freed(mesh), mesh, begun)
         return begun
 
     def _start_compiling(self, run: FitRun, start: Start) -> Compiling | None:

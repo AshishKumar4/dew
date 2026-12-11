@@ -309,7 +309,7 @@ def said(choice: Choice) -> None:
         _log.info("the step keeps its parameters on the devices: %s", choice.record())
 
 
-def laid_start(trainer, run, dataset, resume) -> Start:
+def laid_start(trainer, run, dataset, known) -> Start:
     """A run's start (`Trainer._started`) in its layout. A run resuming a checkpoint trained in its
     checkpoint's layout (`resumed_layout`), laid out alike. A fresh one in the layout its step is cheaper in:
     the plan its devices hold of the given layout's step (`Trainer._planned_unplaced`, which the run's first
@@ -320,8 +320,6 @@ def laid_start(trainer, run, dataset, resume) -> Start:
     layout (`Layout()` among them: `Trainer`'s argument given, row 9016), or one the streamed step cannot
     run, keeps its layout, said by name."""
     stated = trainer._layout_stated
-    # The step it resumes and its position, read once for the start (`Trainer._resumed`).
-    known = trainer._resumed(run, resume, dataset)
     resumed = None if stated else resumed_layout(trainer, known.step)
     if resumed is not None:
         trainer._laid_out(resumed)
