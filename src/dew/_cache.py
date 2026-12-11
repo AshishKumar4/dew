@@ -264,6 +264,12 @@ def enable_compilation_cache(path: str, *, implicit: bool = False):
         apply_xla_flags(f"--xla_gpu_per_fusion_autotune_cache_dir={picks}")
     if local is not None:
         keep_lowerings(local)
+    # A pool's processes agree, program by program, whether every one reads it from the cache: one that read
+    # it while a peer compiled it, its autotuning spread over the hosts and waiting on every process, left
+    # the peer's compile and its own step waiting on each other with every GPU idle (row 16011). A process
+    # alone compiles with no vote.
+    if _asked('jax_agree_cache_reads_between_hosts') is None:
+        _set('jax_agree_cache_reads_between_hosts', value=True)
     # JAX's defaults skip small and fast compilations; a run's many small programs (its schedule, its
     # metrics, its data's transforms) each compile again on every restart without them, so the implicit
     # cache keeps every program, unless the user set a threshold, which is theirs.
@@ -291,7 +297,8 @@ type Setting = int | float | str
 
 _JAX_DEFAULTS: dict[str, Setting] = {'jax_persistent_cache_min_entry_size_bytes': 0,
                  'jax_persistent_cache_min_compile_time_secs': 1.0,
-                 'jax_persistent_cache_enable_xla_caches': 'xla_gpu_per_fusion_autotune_cache_dir'}
+                 'jax_persistent_cache_enable_xla_caches': 'xla_gpu_per_fusion_autotune_cache_dir',
+                 'jax_agree_cache_reads_between_hosts': False}
 """JAX's own values of the cache settings Dew may set (`jax._src.config`): a live value neither these nor
 Dew's own (`_SET`) is the caller's."""
 

@@ -2220,18 +2220,31 @@ def compiled_at_once(programs: Sequence[tuple[jax.stages.Lowered, jax.stages.Com
     releases the GIL and runs one program on only part of a host's cores; then kept (`settled`) and admitted
     in this thread in the order given, under whose contexts a spill's refusal commits and its program
     relowers, so one lowered before an earlier one's refusals committed is relowered past them and compiled
-    in turn. `kept_from` given, each program's kept lowering is appended to its own list."""
-    firsts = compiling.attempts([(lowered, options) for lowered, options, _ in programs])
+    in turn. `kept_from` given, each program's kept lowering is appended to its own list. A pool's processes
+    take theirs in one order (`_pool_order`): each multi-process program's cache read is agreed, and its
+    autotuning spans the hosts, so orders of their own would wait on programs the others have not begun."""
+    order = _pool_order([lowered for lowered, _, _ in programs])
+    taken = [programs[index] for index in order]
+    firsts = compiling.attempts([(lowered, options) for lowered, options, _ in taken])
     held = refusal_snapshot()
-    kept_programs = []
+    kept_programs: list[jax.stages.Compiled | None] = [None] * len(programs)
     lists = [None] * len(programs) if kept_from is None else kept_from
-    for (lowered, options, relower), first, keeping in zip(programs, firsts, lists, strict=True):
+    for index, (lowered, options, relower), first in zip(order, taken, firsts, strict=True):
         # A program launching a config an earlier one's compile refused after its trace took it, each program
         # by what it launches (row 8603); refusals held before every trace, its derivations read.
         if refusal_snapshot() != held and refused_in(lowered):
             lowered, first = relower(), None
-        kept_programs.append(compiled(lowered, options, relower=relower, first=first, kept_from=keeping))
-    return kept_programs
+        kept_programs[index] = compiled(lowered, options, relower=relower, first=first,
+                                        kept_from=lists[index])
+    return [program for program in kept_programs if program is not None]
+
+
+def _pool_order(lowerings: Sequence[jax.stages.Lowered]) -> list[int]:
+    """The order a process takes `lowerings` in: as given alone, in a pool by their modules' digests."""
+    if jax.process_count() == 1:
+        return list(range(len(lowerings)))
+    digests = [hashlib.sha256(lowered.as_text().encode()).hexdigest() for lowered in lowerings]
+    return sorted(range(len(lowerings)), key=lambda index: (digests[index], index))
 
 
 def reads_binaries(lowered: jax.stages.Lowered) -> bool:
