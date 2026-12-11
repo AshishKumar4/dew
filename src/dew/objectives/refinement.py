@@ -360,8 +360,8 @@ def refinement_sums(query: Query | None, ends: Mapping[str, Ends], step: Step, *
                 chosen = jnp.where(owned >= 0, chosen, len(walk.estimates))[None, ..., None]
                 target = jnp.where(chosen == 0, walk.first, reach)
                 if len(walk.estimates) > 1:
-                    def select(i, target, estimates=walk.estimates, chosen=chosen):
-                        return jnp.where(chosen == i, estimates[i - 1], target)
+                    def select(i, current, estimates=walk.estimates, chosen=chosen) -> jax.Array:
+                        return jnp.where(chosen == i, estimates[i - 1], current)
 
                     target = jax.lax.fori_loop(1, len(walk.estimates), select, target)
         if walk.estimate is not None and not targeted:

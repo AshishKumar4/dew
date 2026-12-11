@@ -1242,7 +1242,7 @@ def operand_precision(dtype: Dtype | None, precision: jax.lax.PrecisionLike = No
 
 
 def fp32_result_dot_general(precision: PrecisionLike = None):
-    """Use the layer’s promoted operand dtype, widening the accumulation and result to at least FP32."""
+    """Use the layer's promoted operand dtype, widening the accumulation and result to at least FP32."""
     requested = precision
 
     def dot_general(lhs, rhs, dimension_numbers, precision=None,
@@ -1333,7 +1333,7 @@ def no_contract() -> str | None:
 def rounding_alone():
     """Keep adds, subtracts and multiplies separate for error-free transforms. On a target supporting
     `no_contract`, mark the operations once instead of fencing each operand. Elsewhere, including
-    inside a Pallas kernel, use barriers. Raw Pallas calls outside Dew’s launches have no public
+    inside a Pallas kernel, use barriers. Raw Pallas calls outside Dew's launches have no public
     JAX trace predicate and must avoid tracing the platform choice."""
     from dew.nn.kernels.generation import backend
     from dew.nn.kernels.launches import interpreting
@@ -1959,8 +1959,8 @@ def bf16_logits(logits: jax.Array) -> jax.Array:
 
 
 def head_dot_general(dtype: Dtype | None, precision: PrecisionLike = None):
-    """Flax adapter for `head_product`. Use the model’s compute dtype to decide bf16 rounding
-    before the layer promotes operands. Otherwise use the layer’s dtype at the requested precision,
+    """Flax adapter for `head_product`. Use the model's compute dtype to decide bf16 rounding
+    before the layer promotes operands. Otherwise use the layer's dtype at the requested precision,
     IEEE float32 by default, so the sampler and loss read the same logits."""
     resolved = operand_precision(dtype, precision)
     rounds = rounds_to_bf16(dtype, precision)

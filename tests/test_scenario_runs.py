@@ -107,10 +107,13 @@ class Scenario:
 
 
 def _first(cells: list[dict], key: Callable[[Mapping], object]) -> list[dict]:
-    held = {}
+    seen = set()
+    kept = []
     for cell in cells:
-        held.setdefault(key(cell), cell)
-    return list(held.values())
+        if (group := key(cell)) not in seen:
+            seen.add(group)
+            kept.append(cell)
+    return kept
 
 
 def settings(cell: Mapping, root: Path, more: Mapping[str, str] | None = None) -> dict[str, str]:

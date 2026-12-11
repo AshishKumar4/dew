@@ -167,8 +167,8 @@ def stack(decoder: CausalTransformer, x, *, train: bool, decode: bool, per_layer
           attention_metadata=None, span: tuple[int, int] | None = None, prior_bank=None, kv_store=None):
     """Run the decoder layers in `span`, using the same checkpoint tree for plain, scanned and
     pipelined execution. Carry key and value publications in `kv_store` and write updates
-    back after a mapped call. A loop’s `prior_bank` supplies its cross-pass summaries or the
-    current sub-block’s anchored reads. Decode and stage initialization draw layers apart."""
+    back after a mapped call. A loop's `prior_bank` supplies its cross-pass summaries or the
+    current sub-block's anchored reads. Decode and stage initialization draw layers apart."""
     stored = (off_stages(decoder, type(decoder).stack, functools.partial(stage_view, decoder))
               or _held_apart(decoder, span))
     if stored is not None:
@@ -224,7 +224,7 @@ def stack(decoder: CausalTransformer, x, *, train: bool, decode: bool, per_layer
             raise LayoutRefused("a looped pass reads the bank its pass before left in every layer, which "
                                 "a pipeline over the stage axis does not carry: run the loop on one stage")
         view, split = pipelined(decoder, x, stages, decode=decode, banked=banked, span=span)
-    dtype = x.dtype if reading else decoder.residual_dtype(
+    dtype = x.dtype if reading and not isinstance(x, Carried) else decoder.residual_dtype(
         x, train=train, decode=decode, per_layer_input=per_layer_input,
         attention_metadata=attention_metadata, first=first, kv_store=store)
     # A carried collapse stays fp32, as the reference keeps it.

@@ -74,7 +74,7 @@ from ..pass_rules import (
     walked_point,
 )
 from ..precision import at_least_fp32, softplus
-from ..protocols import EXIT_PASSES, EXITS, GATHERED_COPY, REFINEMENT, fixed_remat
+from ..protocols import EXIT_PASSES, EXITS, GATHERED_COPY, REFINEMENT, BankedStacks, fixed_remat
 from ..sharding import explicit_over, gathered_over, handed_over, placed_layout, stacked_axes, typed_on
 from .decoder_stack import BY_CALL, WRITTEN, Loop, PassView, SharedPassView, banked_collections
 from .layer_names import group_layers
@@ -458,11 +458,10 @@ def _evaluated(module, reads: ResidualReads, a, point, weights, span: tuple[int,
     from dew.nn.kernels import generation
 
     from ..host_memory import on_host
-    from .causal_transformer import CausalTransformer
 
     # Only the first layer of a sub-block lacks a partial offset. Subsequent decoder layers can
     # share a scanned body. A captured read and a layer drawing randomness keep their Flax scopes.
-    grouped = (reads.block_size > 2 and isinstance(module, CausalTransformer)
+    grouped = (reads.block_size > 2 and isinstance(module, BankedStacks)
                and stack.keywords["train"] and not stack.keywords["decode"] and not module.is_initializing()
                and not module.provides and not module.drops_masks and not adapter_dropout()
                and generation.kernel_named(generation.Choice.LAYER_SCAN) != "plain"
@@ -483,7 +482,7 @@ def _evaluated(module, reads: ResidualReads, a, point, weights, span: tuple[int,
             tables = jax.tree.map(lambda *values: jnp.stack(values),
                                   *(site.read_parameters() for site in sites))
             bank = ReadBank(sources, opened, jnp.asarray(weights, jnp.float32), tables, start + 1,
-                            sites[0].anchored, sites[0].norm_eps)
+                            read_starts(reads, reads.sources(span, start + 1)), sites[0].norm_eps)
             state = stack(state, span=(start + 1, end), prior_bank=bank)
         finished.append(state - opened)
         written.append(_offset(state, opened))

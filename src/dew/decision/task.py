@@ -1042,7 +1042,7 @@ class Decide(SavedRunTask, InItsForm):
         if contexts is not None:
             raise ValueError("one request reads its context in context=; contexts= is a batch's, each "
                              "request's own")
-        return _told(*self._answered([self._laid(state, questions, images, context, request=request)],
+        return _told(*self._answered([self.request_rows(state, questions, images, context, request=request)],
                                      [questions])[0])
 
     def _requests_answered(self, requests: Sequence[tuple[JSON, Mapping[str, Question]]],
@@ -1056,7 +1056,7 @@ class Decide(SavedRunTask, InItsForm):
         if len(shown) != len(requests):
             raise ValueError(f"{len(shown)} requests' images for {len(requests)} requests")
         held = self._contexts(requests, contexts)
-        laid = [self._laid(state, questions, seen, context)
+        laid = [self.request_rows(state, questions, seen, context)
                 for (state, questions), seen, context in zip(requests, shown, held, strict=True)]
         return self._answered(laid, [questions for _, questions in requests])
 
@@ -1064,7 +1064,7 @@ class Decide(SavedRunTask, InItsForm):
              contexts: Sequence[JSON | None] | None = None) -> list[list[Encoded]]:
         """Each request's rows as a call scores them: its state and questions laid out, with its
         context (`contexts`, in order, or None for none) beside them."""
-        return [[row.encoded for row in self._laid(state, questions, (), context)]
+        return [[row.encoded for row in self.request_rows(state, questions, (), context)]
                 for (state, questions), context in zip(requests, self._contexts(requests, contexts),
                                                        strict=True)]
 
@@ -1076,7 +1076,7 @@ class Decide(SavedRunTask, InItsForm):
             raise ValueError(f"{len(held)} contexts for {len(requests)} requests")
         return held
 
-    def _laid(self, state: JSON, questions: Mapping[str, Question], images: Sequence[Image.Image] = (),
+    def request_rows(self, state: JSON, questions: Mapping[str, Question], images: Sequence[Image.Image] = (),
               context: JSON | None = None, *, request: Mapping[str, Question] | None = None,
               tokens: Sequence[int] | None = None) -> list["_Row"]:
         """A request's rows as one server scores them (`_Row`): its one row with its images laid out before
@@ -1088,7 +1088,7 @@ class Decide(SavedRunTask, InItsForm):
 
     def _answered(self, laid: Sequence[Sequence["_Row"]], asked: Sequence[Mapping[str, Question]]
                   ) -> list[tuple[dict[str, Answer], Usage]]:
-        """Each request's answers and usage, from its rows (`_laid`) and its questions: every request's
+        """Each request's answers and usage, from its rows (`request_rows`) and its questions: every request's
         rows, text and images alike, scored by one server of the task's passes (`_rows_scored`), alike
         image rows joined in a pass (rows 9634, 9661: a request of images ran a pass of its own)."""
         scores = iter(self._rows_scored([row for rows in laid for row in rows]))
@@ -1203,7 +1203,7 @@ class Decide(SavedRunTask, InItsForm):
     def compile_passes(self, variables: Variables | None,
                        passes: Sequence[PlannedPass[Encoded] | Sequence[Encoded]], *,
                        confidence_exit: ConfidenceExit | None = None) -> tuple[PassShape, ...]:
-        """Compile the text passes selected for a known workload. Keep a supplied plan’s placements."""
+        """Compile the text passes selected for a known workload. Keep a supplied plan's placements."""
         return self._compiled(variables, [rows if isinstance(rows, PlannedPass) else self._planned(rows)
                                           for rows in passes], confidence_exit)
 
@@ -1376,8 +1376,8 @@ class Decide(SavedRunTask, InItsForm):
     def _forwarded(self, planned: PlannedPass[Encoded], variables: Variables | None = None, *,
                    confidence_exit: ConfidenceExit | None = None, depths: tuple[int, ...] | None = None
                    ) -> tuple[_Forward, list[tuple[Batch, tuple[int, ...]]], Batch, RowPlan]:
-        """Pack each window once, place it on the weights’ mesh and return device outputs together
-        with the metadata needed to recover row order. Spread a gated request’s windows across devices."""
+        """Pack each window once, place it on the weights' mesh and return device outputs together
+        with the metadata needed to recover row order. Spread a gated request's windows across devices."""
         from dew.data.packing import placed_windows
         from dew.decision.rows import PackedRows, forked_documents, model_row
         from dew.decision.walking import PackedPass, Window, staged, striped
@@ -1495,7 +1495,7 @@ class Decide(SavedRunTask, InItsForm):
         names = {key: key.rsplit("/", 1)[0] for key in played}
         # The state's tokens encoded once for every group's row (`Layout.state`).
         tokens = self.layout.state(self.tokenizer, self.specials, state)
-        laid = [self._laid(state, {names[key]: question}, request=request, tokens=tokens)
+        laid = [self.request_rows(state, {names[key]: question}, request=request, tokens=tokens)
                 for key, question in played.items()]
         answered = self._answered(laid, [{names[key]: question} for key, question in played.items()])
         return {key: answers[names[key]] for key, (answers, _) in zip(played, answered, strict=True)}
@@ -1836,14 +1836,8 @@ class _Placing:
 
 
 class PassPlan:
-    """A pass growing a row at a time (`Decide.planned`): each length a pass may take (`pass_shapes`)
-    keeps its first-fit placement of the rows so far over its most windows, so a row is placed once at
-    each length rather than every row replayed for each one more (ledger 2424). A length drops out when
-    a row is longer than its windows or finds no room in them; first-fit opens a window only where those
-    before it have no room, so no later row brings it back. The pass holds its rows while a length
-    does. A row that asks more questions than a length's windows hold widens them (`Decide.packing`),
-    its rows placed again; a row refused leaves the plan as it held the rows before it, the pass they run
-    (`taken`, `final`), and its caller takes none after it (`ScoringServer._selected`)."""
+    """Place text rows incrementally. The first viable length with enough windows wins.
+    If a new row closes the pass, keep the placed prefix for `final`."""
 
     def __init__(self, decide: Decide):
         self.decide = decide
@@ -1868,9 +1862,7 @@ class PassPlan:
         return placing if all(placing.place(row) is not None for row in self.rows) else None
 
     def add(self, row: Encoded) -> bool:
-        """Take `row` into the pass where a length still holds every row so far and it; False where none
-        does, its lengths, placements and widths left as they held the rows before it (a refused placement
-        places nothing, `FirstFit.place`)."""
+        """Place the row if it fits without increasing the budget."""
         questions, placing = self.questions, self.placing
         if len(row.questions) > questions:
             self.questions, self.placing = len(row.questions), {}
@@ -1992,10 +1984,7 @@ class _Passes(NamedTuple):
 
 @dataclass
 class PassTokens:
-    """What padding costs a served task's passes (`_DecideScoring.forward`), per pass shape: the windows
-    its passes computed, each `length` tokens, their rows' real tokens among them and the passes.
-    `metrics` reads the share of each shape's tokens, and of every pass's, its rows held, as a run reads
-    its own (`train/real_token_share`, row 2772)."""
+    """Record logical tokens and the windows actually computed at each depth."""
 
     shapes: dict[tuple[int, int], _Passes] = field(default_factory=dict)
     """Each shape's passes by what names it, its windows and their length (`rows`, `length`): an image pass's
@@ -2059,10 +2048,7 @@ class _Row:
 
 
 class _WirePlan:
-    """A wire pass growing a row at a time (`WireScoring.planned`): rows of text packed as `Decide`'s
-    passes pack them (`PassPlan`); rows of images, which run a row a batch row (`Decide._seen_pass`),
-    all of one length and their images alike, as many as one row a window of their length's most
-    windows (`pass_shapes`)."""
+    """Keep text packing and one-window-per-image placement separate."""
 
     def __init__(self, decide: Decide):
         self.decide = decide
@@ -2107,11 +2093,7 @@ class _WirePlan:
 @dataclass(frozen=True)
 class _DecideScoring[RequestT, PayloadT, AnswerT](
         scoring.Scoring[RequestT, _Row, PayloadT, RowScores, AnswerT]):
-    """A `Decide` task's passes as a scoring task's (`dew.inference.scoring.Scoring`): a pass is one
-    within the task's budget (`Decide.planned`) over text rows, or one over rows of images as long as each
-    other and of alike images (`Images.joined`), which `forward` runs over the weights it is handed;
-    `decide` holds no weights. Every scoring of the task, a call's (`RowScoring`) and a server's of Jev
-    bodies (`WireScoring`), runs these passes over the same compiled programs."""
+    """One pass planner for typed and wire requests. The server holds the weights."""
 
     decide: Decide
     passes: PassTokens = field(default_factory=PassTokens, compare=False)
@@ -2168,7 +2150,7 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
             if not isinstance(device, jax.Device) or device.platform != "gpu":
                 return width
             mesh = jax.sharding.Mesh(np.asarray([device]), ("data",))
-        if mesh.devices.flat[0].platform != "gpu":
+        if not any(device.platform == "gpu" for device in mesh.local_devices):
             return width
         key = (mesh, text.shape, text.options, text.questions)
         if key in self._widths:
@@ -2229,12 +2211,7 @@ class RowScoring(_DecideScoring[_Row, None, np.ndarray]):
 
 @dataclass(frozen=True)
 class WireScoring(_DecideScoring[Mapping[str, object], _Admitted, dict[str, JSON]]):
-    """A `Decide` task as a scoring task of Jev request bodies (`dew.inference.scoring.Scoring`),
-    answering each as `Decide.systemone` does under `details`, `strict` and `whole`.
-
-    `admit` parses and lays out a body, refusing what Jev would refuse, a body the layout could
-    answer only by cutting it under `whole` included; `answer` reads a body's answers off its rows'
-    logits."""
+    """Adapt a decision task to the wire format, preserving the answers' request order."""
 
     details: bool = False
     strict: bool = False
@@ -2259,7 +2236,7 @@ class WireScoring(_DecideScoring[Mapping[str, object], _Admitted, dict[str, JSON
         decide = self.decide
         state, questions, images, context = decide._read_wire(request, strict=self.strict)
         try:
-            rows = tuple(decide._laid(state, questions, images, context))
+            rows = tuple(decide.request_rows(state, questions, images, context))
         except Refused as refused:
             with self.counting:
                 self.counts.dropped(Rejected(refused.reason))

@@ -1164,7 +1164,7 @@ def test_a_looped_decoders_program_holds_one_pass_whatever_its_count(loop):
         tree = jax.eval_shape(model.init, jax.random.key(0), ids)
         run = model.apply
         if model.loop.sampler == "spread":
-            run = jax.value_and_grad(lambda tree, ids: model.apply(tree, ids, train=True).sum())
+            run = jax.value_and_grad(lambda tree, ids: jnp.sum(model.apply(tree, ids, train=True)))
         walk(jax.jit(run).lower(tree, ids).compiler_ir().operation)
         return len(names), names.count("stablehlo.while")
 

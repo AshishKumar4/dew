@@ -1578,7 +1578,7 @@ class StackView:
                      if tuple(keys[:len(group.keys)]) == group.keys), None)
 
     def formed(self, tree: Mapping) -> bool:
-        """Whether a tree holds this view’s run names directly."""
+        """Whether a tree holds this view's run names directly."""
         groups = self._groups
         return (any(group.keys[0] in tree for group in groups)
                 and not any(layer in tree for group in groups for layer in group.layers))

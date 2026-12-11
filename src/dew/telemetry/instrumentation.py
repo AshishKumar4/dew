@@ -1405,9 +1405,9 @@ def collective_overlap(source: str | Iterable[str] | jax.stages.Compiled) -> tup
             work = [described[other].flops for other in order[index + 1:end]
                     if ops[other] not in _UNLAUNCHED and not collective(ops[other])
                     and not ops[other].endswith(("-start", "-done"))]
-            result = described[wrapped.get(name, order[end])]
-            found.append(Overlap(kind, computation, name, described[name].traced | result.traced,
-                                 sum(result.buffers), op.endswith("-start"), len(work), _summed(work)))
+            completed = described[wrapped.get(name, order[end])]
+            found.append(Overlap(kind, computation, name, described[name].traced | completed.traced,
+                                 sum(completed.buffers), op.endswith("-start"), len(work), _summed(work)))
     return tuple(found)
 
 

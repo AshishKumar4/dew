@@ -250,7 +250,7 @@ def test_a_direct_qwix_ptq_decoder_computes_scanned_what_it_computes_unrolled():
     qwix = pytest.importorskip("qwix")
     model = tiny()
     variables = initialized(model, jnp.zeros((1, 4), jnp.int32))
-    direct, held = _direct_ptq(model, variables, jnp.int8, False)
+    direct, held = _direct_ptq(model, variables, jnp.int8, weight_only=False)
     # The truth is Qwix's own quantized training of the same rules in float64 over the float weights.
     rule = qwix.QtRule(module_path=".*_proj", weight_qtype=jnp.int8, act_qtype=jnp.int8)
     trained = quantize_with(model, qwix.QtProvider([rule]), methods=entry_methods(model))
@@ -359,7 +359,7 @@ def test_quantizing_host_weights_keeps_numpy_storage_and_matches_qwix():
     assert all(isinstance(leaf, np.ndarray) for leaf in jax.tree.leaves(served.variables))
     # The weights its generations read are placed once, a quantized kernel's buffers included.
     assert all(isinstance(leaf, jax.Array) for leaf in jax.tree.leaves(served.placed))
-    reference, reference_variables = _direct_ptq(model, resident, jnp.int8, True)
+    reference, reference_variables = _direct_ptq(model, resident, jnp.int8, weight_only=True)
     expected = TextGeneration(reference, jax.device_get(reference_variables), sampling=task.sampling)
     np.testing.assert_array_equal(jax.jit(served.model.apply)(served.variables, prompt),
                                   jax.jit(expected.model.apply)(expected.variables, prompt))

@@ -86,22 +86,10 @@ def walked(decide: Decide, variables: Variables, inputs: DecisionInputs, media: 
            confidence_exit: ConfidenceExit | None, laid: PackedPass | None,
            depths: tuple[int, ...] | None = None
            ) -> tuple[jax.Array | tuple[jax.Array, ...], jax.Array | None, jax.Array | None]:
-    """`Decide._forward` over a looped backbone (`walks_in_pieces`), its passes driven here between its
-    programs, each a pass's size, compiled once a pass shape and shared by every reading
-    (`DecisionModel.scoring_opened`, `scoring_later`, `scoring_answered`): each block opened from the one
-    before, its later passes, the head's read. At fixed `depths` only the head and coda run again for
-    each answer. The walk continues from the state that produced it. Under
-    `confidence_exit`, after pass `after` the head reads each row (`_unsure_first`, the rows of the windows
-    `laid` repeats sure) and the rows not yet sure run on: each device's moved whole into the fewest windows
-    of its own rows the pass's packer lays them in, the smallest of a device's halvings of its windows that
-    holds every device's (`_documents`, `_moved`), where nothing a moved token reads stays behind
-    (`_movable`); else the windows holding them, taken into the fewest of the task's windows of this length
-    that hold them (`_taken`). Their unsure questions answer at the last pass, the sure ones where they
-    stopped (`_returned`, `_merged`); then each question's 1-based pass and the windows each later pass ran,
-    else None of either; a pass of rows holding media runs on every window, its media's rows apart from its
-    windows'. Within a block compiling at once (`compiled_together`) each program the walk may run is
-    lowered once over the pass's shapes, every continuation's, its values unread, so a warm-up leaves its
-    first unsure row nothing to compile."""
+    """Walk the backbone by compiled pieces, sharing earlier passes across depths. With a confidence
+    exit, either compact unsure windows or continue the whole pass. A warm-up visits all possible
+    continuations without reading any device values. Return the logits, optional per-question exit
+    pass and number of windows each later pass evaluated."""
     model, backbone = decide.model, decide.model.backbone
     assert isinstance(backbone, Looped) and backbone.loop is not None, "a looped backbone's walk"
     # The loop's last block: of its blocks, or its one (`Loop.schedule`), whatever stack holds it (a
@@ -215,10 +203,8 @@ def walked(decide: Decide, variables: Variables, inputs: DecisionInputs, media: 
 def _staged(whole: Callable[[], jax.Array], moved: Callable[[PackedPass, list[list[_Moved]]], jax.Array],
             taken: Callable[[RowPlan], jax.Array], holding: Callable[[int], RowPlan | None],
             moving: PackedPass | None, seen: bool, width: int) -> None:
-    """Every continuation a confidence exit's walk may take after its stop (`walked`), lowered with the
-    pass's own programs within a block compiling at once: each device's windows moved whole at each of its
-    halvings (`moved`), or, a pass of `width` windows not moved (its media's, `seen`, run whole), each
-    bucket's windows taken (`taken`, `holding`); and the pass's every window running on (`whole`)."""
+    """Warm each continuation. Text windows move by device, schema windows by declared count,
+    and image windows stay together."""
     if moving is not None:
         whole()
         (per, *sizes), devices = _halvings(moving), _devices(moving.plan)

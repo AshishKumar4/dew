@@ -510,7 +510,7 @@ def _after(earlier: tuple[threading.Thread, Future[None]] | None, compiling: Cal
 
 def _behind(server: ScoringServer, compiling: Callable[[], Iterable]
             ) -> tuple[threading.Thread, Future[None]]:
-    """Compile the remaining programs together in a copy of the caller’s context. Publish success
+    """Compile the remaining programs together in a copy of the caller's context. Publish success
     or failure through the future only once the whole block has settled."""
     from dew.nn.kernels.options import compiled_together
 
