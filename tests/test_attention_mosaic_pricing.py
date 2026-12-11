@@ -774,9 +774,9 @@ def test_cp_async_shared_keys_requires_per_consumer_rows_to_divide_transposed_ro
 
 def _hand_by_kernel(query, key, spans, config, target) -> tuple[dict, dict, attention_mosaic.Tiles]:
     """A training forward of `query` over `key` (its residuals split) at `config` (its derivation's where
-    None): the hand model's registers for each kernel its launches name (`attention_mosaic_registers`: the walk, its
-    natural rewalk at `Tiles.relaunch`, the peak walk; a rare call's scaled op's for a `scaled` kernel), and
-    its emission's (`lowered.kernels_live`), both by the kernel's name, and the config."""
+    None): the hand model's registers for each kernel its launches name (`attention_mosaic_registers`: the
+    walk, its natural rewalk at `Tiles.relaunch`, the peak walk; a rare call's scaled op's for a `scaled`
+    kernel), and its emission's (`lowered.kernels_live`), both by the kernel's name, and the config."""
     from dew.nn.kernels.lowered import kernels_live
 
     hand: dict[str, int] = {}
@@ -831,8 +831,8 @@ def test_liveness_words_caches_layout_word_counts_across_calls():
     assert after_second.misses == after_first.misses and after_second.hits > after_first.hits
 
     # The training forward's launches as a step takes them (its residuals split), counted as they trace: each
-    # kernel by the name its launch gave it (`lowered.kernels_live`). An H100's folded training walk's count is
-    # the hand model's (`_hand_by_kernel`), within its consumers' registers.
+    # kernel by the name its launch gave it (`lowered.kernels_live`). An H100's folded training walk's count
+    # is the hand model's (`_hand_by_kernel`), within its consumers' registers.
     causal = template.spans(4096, 4096, 1, causal=True)
     with generation.assumed("sm90"):
         target = generation.gpu_target()
