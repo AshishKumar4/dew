@@ -78,9 +78,10 @@ def published_records(checkpoints: Checkpoints, steps: Iterable[int]) -> dict[in
 
 
 def published_scores(checkpoints: Checkpoints, step: int, metrics: Mapping[str, float],
-                     rankings: Sequence[Ranking]) -> None:
+                     rankings: Sequence[Ranking], control: Mapping[str, object] | None = None) -> None:
     """`Checkpoints.scored`: `metrics` with the scores of the `rankings` that score them, their rules
-    held for the run's retention (`Checkpoints._ranked`), naming the committed save they score, written by
+    held for the run's retention (`Checkpoints._ranked`), and the run's `control` as their evaluation left
+    it (its stop rule's count), naming the committed save they score, written by
     process 0 once `step`'s save has landed, agreed by every process; then the run's retention decided
     again with them (`_RankedSteps.roles`, over the steps Orbax last handed it) before any step is cut
     to it, the step no longer held whole for them (`Checkpoints.save`'s `provisional`). With no
@@ -96,7 +97,8 @@ def published_scores(checkpoints: Checkpoints, step: int, metrics: Mapping[str, 
         scores = dict(metrics)
         rules = checkpoints._ranked(rankings, scores)
         late = {"metrics": scores, "rankings": rules, "primary": next(iter(rules), None),
-                "save": checkpoints._committed[step][1].get("save")}
+                "save": checkpoints._committed[step][1].get("save"),
+                **({} if control is None else {"control": dict(control)})}
 
         def write() -> None:
             if jax.process_index() == 0:
@@ -132,9 +134,12 @@ def merged(metrics: Mapping[str, float], custom: Mapping[str, object],
            scores: Mapping[str, object] | None) -> tuple[dict, dict]:
     """A step's metrics and custom metadata as its save recorded them, with the scores published for that
     save after it (`scores`; none of another save of its step): their metrics beside its own, their
-    rankings' rules beside its own, and the first of them its primary ranking where its save named none."""
+    rankings' rules beside its own, the first of them its primary ranking where its save named none, and the
+    run's control as their evaluation left it in place of the one it was saved with (row 16173)."""
     if scores is None or custom.get("save") is None or scores.get("save") != custom.get("save"):
         return dict(metrics), dict(custom)
     rankings = {**record(custom.get("rankings") or {}, "rankings"), **record(scores["rankings"], "rankings")}
+    control = {"control": scores["control"]} if "control" in scores else {}
     return ({**metrics, **record(scores["metrics"], "metrics")},
-            {**custom, "rankings": rankings, "primary": custom.get("primary") or scores.get("primary")})
+            {**custom, "rankings": rankings, "primary": custom.get("primary") or scores.get("primary"),
+             **control})

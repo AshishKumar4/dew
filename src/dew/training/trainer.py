@@ -769,14 +769,13 @@ class Trainer(Generic[Loss, Effects]):
         placing anything, so a run is checked on a CPU host before a costly launch.
 
         The state is a fresh run's: its parameters, optimizer state and EMA, and, given one global `batch` as
-        the run reads it (its arrays as the run places them, `placed_abstract`, as a fit's check and plan
-        read its first), the
-        accumulation its steps pool where `accumulation` is above 1, read in the first of the splits its plan
-        may take whose devices hold it, the trainer's own where it fixes one (`splits`). It leaves out the
-        narrow copies a step may read (`TrainState.compute`), which the plan drops first where the step does
-        not fit with them. An `OptimConfig` is built over `steps`, as `fit(steps=...)` builds it. A trainer
-        on compile-only GPUs (`dew.nn.kernels.generation.compile_only_gpus`) checks it against the memory
-        stated for them, on a host that holds none.
+        the run reads it (its arrays as the run places them, `placed_abstract`, as a fit's check and plan read
+        its first), the accumulation its steps pool where `accumulation` is above 1, read in the first of the
+        splits its plan may take whose devices hold it, the trainer's own where it fixes one (`splits`). It
+        leaves out the narrow copies a step may read (`TrainState.compute`), which the plan drops first where
+        the step does not fit with them. An `OptimConfig` is built over `steps`, as `fit(steps=...)` builds
+        it. A trainer on compile-only GPUs (`dew.nn.kernels.generation.compile_only_gpus`) checks it against
+        the memory stated for them, on a host that holds none.
 
         Raises what `fit` raises before placing the state: `LayoutRefused` for a state over a device's memory
         or a layout that replicates too much of the model, and ValueError for rules that name an axis the
@@ -2266,7 +2265,8 @@ class Trainer(Generic[Loss, Effects]):
                 and all(rank.weights_only for rank in winners) and not run.ends_here(interval))
             run.last_checkpoint, run.saved = time.perf_counter(), (current, frozenset(scores))
         elif scores and checkpoints is not None and run.saved is not None and run.saved[0] == current:
-            checkpoints.scored(current, {k: v for k, v in scores.items() if k not in run.saved[1]}, ranking)
+            checkpoints.scored(current, {k: v for k, v in scores.items() if k not in run.saved[1]}, ranking,
+                               run.stop_control)
         if run.local_due and checkpoints is not None and run.last_local_saved != current:
             read_taken(self, run)
             run.other += saved_local_checkpoint(self, checkpoints, current, state, position, interval, run)

@@ -118,6 +118,18 @@ def test_a_checkpoint_between_evaluations_scores_only_the_suites_its_policies_re
     assert (scored[2], scored[4], scored[5]) == (ranked, ranked, {"near", "far"}), scored
 
 
+def test_a_save_its_evaluation_scores_once_landed_resumes_with_the_count_that_evaluation_left(tmp_path):
+    """A cadence save its evaluation scores once it has landed (the save before its score) resumes with the
+    stop rule's count as that evaluation left it, published with its scores, so a restart from it counts on
+    where the run did (row 16173: it resumed with the count before that evaluation, and stopped later)."""
+    from dew.training.budget import Plateau
+
+    trainer(tmp_path / "run", keep=5).fit(dataset(train=Training), steps=4, checkpoint_every=2, eval_every=2,
+                                         log_every=1, stop=Plateau("loss", evals=5), validation=two_suites())
+    control = Checkpoints(str(tmp_path / "run")).control(2)
+    assert [held["step"] for name, held in control.items() if name.startswith("plateau:")] == [2], control
+
+
 def test_a_pause_ranks_its_step_so_a_resume_restoring_the_best_restores_it(tmp_path):
     """A run pausing at a step its checkpoint cadence saves, restoring no best, ranks that checkpoint by the
     suite its run ranks by, its first suite's loss (rows 15980, 15993): fitted again with the same pause and

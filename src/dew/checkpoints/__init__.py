@@ -1136,9 +1136,14 @@ class Checkpoints:
         return json_value(self._custom_of(step).get('training'), 'training')
 
     def control(self, step: int) -> dict:
+        """The run's control `step` resumes with: as its save holds it, or as the evaluation that scored a
+        committed save after it landed left it, published with its scores (`published_records`, row 16173: a
+        save before its score held the stop rule's count before the evaluation)."""
+        custom = self._custom_of(step)
         if step != self._local_latest():
             self.kept()
-        return copy.deepcopy(dict(record(self._custom_of(step).get('control', {}), 'control')))
+            custom = published_records(self, [step]).get(step, (None, custom))[1]
+        return copy.deepcopy(dict(record(custom.get('control', {}), 'control')))
 
     def _custom_of(self, step: int) -> Mapping[str, object]:
         """The custom metadata `step` was saved with, alone (`_custom`): the local step's as its process
@@ -1503,10 +1508,12 @@ class Checkpoints:
         # Pinned-host state is written before returning (`_landed_in_place` says why).
         _landed_in_place(persistent, state_tree)
 
-    def scored(self, step: int, metrics: Mapping[str, float], ranking: Sequence[Ranking] = ()) -> None:
-        """Publish `metrics` and the rankings they give for `step`, a committed step its save recorded without
-        them, beside its saved state, which stays as it was (`_published.published_scores`, row 15994)."""
-        published_scores(self, step, metrics, tuple(ranking))
+    def scored(self, step: int, metrics: Mapping[str, float], ranking: Sequence[Ranking] = (),
+               control: Mapping[str, object] | None = None) -> None:
+        """Publish `metrics`, the rankings they give and the run's `control` as their evaluation left it for
+        `step`, a committed step its save recorded without them, beside its saved state, which stays as it
+        was (`_published.published_scores`, rows 15994, 16173)."""
+        published_scores(self, step, metrics, tuple(ranking), control)
 
     def _ranked(self, rankings: Sequence[Ranking], scores: dict[str, float]) -> dict[str, dict]:
         """Each of a save's `rankings` that scored it, as its step records it, its score added to the
