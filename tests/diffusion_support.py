@@ -13,7 +13,6 @@ import optax
 from flax import linen as nn
 from model_support import moved
 from recorded_inputs import normals
-from reference_error import as_given
 
 from dew.artifacts import Representations
 from dew.diffusion.schedules import expand
@@ -398,22 +397,6 @@ def objective_gradient(objective, variables, batch, step):
         return objective.scalar_loss({**variables, "params": params}, batch, step)[0]
 
     return jax.grad(loss)(variables["params"])
-
-
-def as_a_step(trainer, variables, micro, gradient):
-    """`gradient` jitted with the compiler options `trainer`'s step of a `micro` microbatch takes over
-    its mesh (`dew.training.memory.step_options`, its layers' gathers among them, as `StepCompiler`
-    derives them), so a check of that step against it compiles both arms alike: on a GPU the step keeps
-    dots that share an input apart, where XLA's default merges them into one GEMM, which rounds otherwise
-    (row 10899: the options rebuilt here by hand dropped the gathers)."""
-    from dew.training.memory import layer_gathers, step_options
-
-    mesh = trainer.device_mesh
-    options = step_options(trainer.objective, micro, variables, mesh,
-                           layer_gathers(trainer.objective, variables, mesh.devices.size))
-    # Compiled here with the step's own options, so the gate runs it as given: a jit nested in another
-    # with compiler options of its own is refused (row 1800).
-    return as_given(jax.jit(gradient, compiler_options=options))
 
 
 def float64_gradient(twin, step):

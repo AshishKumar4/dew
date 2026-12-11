@@ -308,30 +308,6 @@ def test_an_mpirun_inside_one_slurm_task_forms_its_pool():
     assert joined(done.stdout) == {"initialized": True, "processes": 1, "rank": 0}, done.stdout
 
 
-def a_launched_process_keeps_every_device_inside_a_slurm_step():
-    """`dew launch --processes-per-host 1` gives its one process every local
-    device, and names none of them. Inside a Slurm step, JAX's detection would
-    still place it:
-    it pins a process it finds in Slurm's variables to the GPU at the step's
-    SLURM_LOCALID, one device of the launcher's several. A process dew launch
-    started takes its placement from the launcher: it counts every device
-    this process counts."""
-
-    import jax
-
-    env = {**outside_any_cluster(os.environ), **ONE_SLURM_TASK, "PYTHONPATH": str(REPO_ROOT / "src")}
-    program = ("from dew.training.runtime import prepare_process\n"
-               "prepare_process()\n"
-               "import jax\n"
-               "print('local devices', jax.local_device_count())\n")
-    done = finished(subprocess.Popen(
-        [sys.executable, "-m", "dew._cli.main", "launch", "--processes-per-host", "1", "--",
-         sys.executable, "-c", program],
-        cwd=REPO_ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True), timeout=300)
-    assert done.returncode == 0, done.stdout + done.stderr
-    assert f"local devices {jax.local_device_count()}\n" in done.stdout, done.stdout + done.stderr
-
-
 def a_rank_that_stalls_between_collectives_ends_the_pool():
     """Rank 1 stops before its fourth step without failing, as a rank blocked
     on a read, or on a compile that waits for its peers, does. Rank 0 waits

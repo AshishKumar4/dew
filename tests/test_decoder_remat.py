@@ -31,7 +31,6 @@ from dew.nn.sharding import pipeline_microbatches
 from dew.objectives.base import Step, model_rngs
 from dew.objectives.lm import LMObjective
 from dew.objectives.routing import ExpertBalance
-from dew.state import TrainState
 from dew.training.transaction import write_back
 
 SHAPES = {
@@ -86,14 +85,6 @@ def training_step(model):
         return moved, state, loss, grads, aux
 
     return jax.jit(step), optimizer
-
-
-def train_state(step, variables, opt_state, key):
-    """A single-microbatch state after `step` committed updates."""
-    count = jnp.asarray(step, jnp.int32)
-    return TrainState(step=count, microstep=count, updates=count, variables=variables,
-                      opt_state=opt_state, ema=None, key=key, scale=None,
-                      window_size=jnp.asarray(1, jnp.int32))
 
 
 STEP_SEEDS = 8
