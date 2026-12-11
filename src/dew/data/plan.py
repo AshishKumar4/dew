@@ -393,15 +393,16 @@ class StepIdentity:
     def of(cls, step: object, identity: str | None = None, *, cache: bool = False) -> StepIdentity:
         """`step`'s identity, refused where a cache keys it (`cache`) and
         cannot (`keyable`): its configuration described once, field by field (`structured`)."""
-        kind = step if inspect.isfunction(step) else type(step)
+        function = inspect.isfunction(step)
+        kind = step if function else type(step)
         module = kind.__module__
         name = f"{module}.{kind.__qualname__}"
         frozen = _sources.generated_instance(step)
         # A step that declares its identity and states none (a batch encoder of a reader no name holds,
         # `reader_name`) computes what no record holds.
-        stating = identity is None and isinstance(step, _DeclaredIdentity)
-        declared = identity or (step.identity if isinstance(step, _DeclaredIdentity) else None)
-        config = repr(step) if frozen else declared or name
+        owner = step if not identity and isinstance(step, _DeclaredIdentity) else None
+        declared = identity or (owner.identity if owner is not None else None)
+        config = declared or (repr(step) if frozen else name)
         # A function made inside another is its code and reads (`dew._stated.stated`); a class made inside one
         # stays refused there.
         unstable = any(marker in name or marker in config for marker in ("<lambda>", " at 0x"))
@@ -416,28 +417,24 @@ class StepIdentity:
         reached = [_code_digest(holder) for holder in dict.fromkeys(held)]
         digests = [digest for digest in reached if isinstance(digest, str)]
         holdable = holdable and len(digests) == len(reached)
-        exact = bool(declared) or (not stating and not unstable and holdable
-                                   and (frozen or inspect.isfunction(step)))
+        exact = bool(declared) or (not (identity is None and owner is not None) and not unstable and holdable
+                                   and (frozen or function))
         external = not module.startswith("dew.")
-        path = (None if inspect.isbuiltin(step) or kind.__module__ == "builtins"
-                else _sources.source_file(kind))
-        modules = (hashlib.sha256(path.read_bytes()).hexdigest(),) if external and path is not None else ()
-        config = re.sub(r" at 0x[0-9a-fA-F]+", "", config)
-        dependencies = (
-            step.dependencies()
-            if isinstance(step, _Dependencies)
-            else _dependencies(step)
-            if _sources.generated_instance(step)
-            else {}
-        )
+        path = (_sources.source_file(kind) if external and module != "builtins"
+                and not inspect.isbuiltin(step) else None)
+        modules = (hashlib.sha256(path.read_bytes()).hexdigest(),) if path is not None else ()
+        dependencies = (step.dependencies() if isinstance(step, _Dependencies) else
+                        _dependencies(step) if frozen else {})
         if frozen:
             # A generated instance (a dataclass's, an attrs class's) by its fields, never its repr, which
             # elides a long array's middle.
             config = json.dumps(structured(step), sort_keys=True)
-        code = (0,) if inspect.isfunction(step) and declared is None and modules else ()
+        else:
+            config = re.sub(r" at 0x[0-9a-fA-F]+", "", config)
+        code = (0,) if function and declared is None and modules else ()
         named = cls(name, config, exact, modules, declared, dependencies, code,
                     tuple(digests))
-        if cache and not named.keyable(function=inspect.isfunction(step), external=external):
+        if cache and not named.keyable(function=function, external=external):
             raise ValueError(f"cache prefix step {name} needs identity='name@version'")
         return named
 
@@ -632,12 +629,6 @@ def _stated_fields(value) -> list[str]:
             if dict(field.parts).get("repr", True) is not False]
 
 
-def _walked(value) -> bool:
-    """Whether `_described` walks into `value`'s parts, where a part can lead back to it: a generated
-    class's instance, a list, a tuple or a mapping."""
-    return _sources.generated_instance(value) or isinstance(value, (list, tuple, Mapping))
-
-
 def _added(field: _sources.GeneratedField) -> bool:
     """Whether `field` was added to its class after records of it were written (`dew._records.ADDED`), so
     an identity states it only where it is set, an earlier identity unchanged."""
@@ -658,11 +649,12 @@ def _described(value, walking: tuple[int, ...] = ()) -> tuple[JSON, bool]:
     """`structured`'s description of `value` and whether it is `value`'s alone (`by_content`): one walk, a
     value met again on its own path (`walking`) stated as a reference back to it (`dew._stated.met_again`), as
     a step whose fields loop back to it does, where the walk would recurse past Python's limit."""
-    if _walked(value):
+    generated = _sources.generated_instance(value)
+    if generated or isinstance(value, (list, tuple, Mapping)):
         if id(value) in walking:
             return met_again(value, walking), True
         walking = (*walking, id(value))
-    if _sources.generated_instance(value):
+    if generated:
         kind = type(value)
         described: dict[str, JSON] = {"class": f"{kind.__module__}.{kind.__qualname__}"}
         alone = True
@@ -870,19 +862,15 @@ class Manifest:
     def record(self) -> dict[str, JSON]:
         """The manifest as a plan or a cache's key records it, each step's identity as `StepIdentity.record`
         does, and its environment's fields beside its own."""
-        recorded: dict[str, JSON] = {
-            field.name: json_value(getattr(self, field.name), field.name)
-            for field in dataclasses.fields(self)
-            if field.name not in ("steps", "ran", "environment")
-        }
-        recorded["steps"] = [step.record() for step in self.steps]
-        recorded["ran"] = [step.record() for step in self.ran]
-        for name, value in dataclasses.asdict(self.environment).items():
-            recorded[name] = json_value(value, name)
-        return recorded
+        return {**self._fields(), "steps": [step.record() for step in self.steps],
+                "ran": [step.record() for step in self.ran], **dataclasses.asdict(self.environment)}
+
+    def _fields(self) -> dict[str, JSON]:
+        return {field.name: json_value(getattr(self, field.name), field.name)
+                for field in dataclasses.fields(self) if field.name not in ("steps", "ran", "environment")}
 
     def semantic(self) -> dict[str, JSON]:
-        return _semantic(self.record())
+        return {**self._fields(), "steps": [step.semantic() for step in self.steps]}
 
     def code(self) -> list[list[JSON]]:
         """What decides a step's rows that its identity does not state: each step's module digests at its
@@ -1222,14 +1210,13 @@ class Plan:
             "code": json_value(self.manifest.code(), "code"),
             "reached": json_value(self.manifest.held(), "reached"),
             "order": referenced(self.spelled_order(), _identities(manifest["steps"])),
-            "derived": json_value(self.derived, "derived"),
-            "topology": json_value(self.topology, "topology"),
-            "rejections": self.rejections,
-            "cache": list(self.cache),
-            "volatile": self.volatile,
-            "members": json_value(self.members, "members"),
-            "exact": self.manifest.exact,
+            **self._facts(self.topology),
         }
+
+    def _facts(self, topology: Mapping[str, object]) -> dict[str, JSON]:
+        return {"derived": json_value(self.derived, "derived"), "topology": json_value(topology, "topology"),
+                "rejections": self.rejections, "cache": list(self.cache), "volatile": self.volatile,
+                "members": json_value(self.members, "members"), "exact": self.manifest.exact}
 
     def identity(self) -> str:
         """What every process of a pool reads, which the pool agrees before any
@@ -1269,12 +1256,9 @@ class Plan:
         reads the same rows at every version this Dew reads (`PLAN_VERSIONS`), and the share this process
         reads, which only the position it saves keeps: the manifest's parts each apart, and a list's entries,
         such as each source's content and each step's identity, one by one."""
-        recorded = self.record()
-        for name in ("order", "code", "reached", "manifest", "version"):
-            del recorded[name]
-        recorded["topology"] = json_value(
-            {name: value for name, value in self.topology.items() if name != "share"}, "topology"
-        )
+        topology = {name: value for name, value in self.topology.items() if name != "share"}
+        recorded: dict[str, JSON] = {"rules": dict(self.rules), "lowering": self.lowering,
+                                     **self._facts(topology)}
         return {**{name: _digests(value) for name, value in recorded.items()},
                 **{f"manifest {name}": _digests(value)
                    for name, value in self.manifest.semantic().items()}}
@@ -1300,7 +1284,6 @@ class Plan:
             earlier = self.under(written)
             with described_under(written):
                 return earlier.check(saved, resume=resume)
-        current = self.record()
         # Its rules first, and what else differs beside them, named together (`PlanChanged.differs`).
         rules = None
         try:
@@ -1308,7 +1291,7 @@ class Plan:
         except PlanChanged as differ:
             rules = differ
         try:
-            changes = self._compared(saved, current, resume)
+            changes = self._compared(saved, resume)
         except PlanChanged as other:
             if rules is None:
                 raise
@@ -1317,8 +1300,7 @@ class Plan:
             raise rules
         return changes
 
-    def _compared(self, saved: Mapping[str, object], current: Mapping[str, JSON], resume: DataResume
-                  ) -> tuple[str, ...]:
+    def _compared(self, saved: Mapping[str, object], resume: DataResume) -> tuple[str, ...]:
         """`check` of all but the version and the rules, the changed environment and members returned; the
         saved plan's classes by the paths they have now (`moved_paths`, row 5996)."""
         original = saved
@@ -1335,16 +1317,19 @@ class Plan:
         # The saved order described, as this plan's is (`spelled_order`), whichever version recorded it.
         saved_order = _resolved(json_value(saved.get("order"), "saved order"), saved_steps)
         order = self.spelled_order()
-        members, current = self.compared_digests(original, saved, current)
-        edited = self._edited_members(saved, saved_order, members)
+        prior = self.compared_digests(original, saved)
+        edited = self._edited_members(saved, saved_order, prior.members)
         # A mix whose members changed is compared member by member (`_edited_members`): each kept
         # member's order, sources, steps, facts and caches are its digest's, and the rest is the
         # mixture's.
-        member_scoped = () if edited is None else ("cache",)
-        for name in ("lowering", "rejections", "cache", "volatile"):
-            if name not in member_scoped and current[name] != saved.get(name):
-                raise PlanChanged((name,), f"saved data plan {name} changed: {saved.get(name)!r} -> "
-                                           f"{current[name]!r}")
+        fields: dict[str, JSON] = {"lowering": self.lowering, "rejections": self.rejections,
+                                   "volatile": self.volatile}
+        if edited is None:
+            fields["cache"] = list(prior.cache)
+        for name, value in fields.items():
+            if value != saved.get(name):
+                raise PlanChanged((name,), f"saved data plan {name} changed: "
+                                           f"{saved.get(name)!r} -> {value!r}")
         # An order is the same wherever its sources are mounted (`same_order`), or reads on past a bound
         # it grows (`grown_limits`).
         grown = grown_limits(unplaced(saved_order), unplaced(order)) if edited is None else frozenset()
@@ -1355,7 +1340,7 @@ class Plan:
             if previous.get(name) != self.derived.get(name):
                 raise PlanChanged((f"derived.{name}",), f"saved data plan derived order {name} changed")
         if self.lowering == "per-share":
-            topology = record(current["topology"], "data plan topology")
+            topology = record(json_value(self.topology, "data plan topology"), "data plan topology")
             saved_topology = record(saved.get("topology", {}), "saved data plan topology")
             # The workers each corpus read in (`pools`): a corpus an edited mix keeps reads in as many.
             pools = record(topology.get("pools", {}), "data plan pools")
@@ -1366,14 +1351,16 @@ class Plan:
                     or any(pools.get(name) != saved_pools.get(name) for name in compared)):
                 raise PlanChanged(("topology",), f"saved per-share data plan topology changed (shares, "
                                                  f"workers or cycle length): {PER_SHARE}")
-        # A bound the order grew is its step's limit too: the step both records hold the grown stage by.
-        bounds = (_held_steps(referenced(saved_order, saved_steps), grown)
-                  & _held_steps(current["order"], grown))
-        differing = _differing_steps(saved_steps, _identities(semantic["steps"]))
-        changed = tuple(name for name in _changed(manifest, semantic)
-                        if not (name == "steps" and differing is not None and differing <= bounds))
+        changed = _changed(manifest, semantic)
         if edited is not None:
             changed = tuple(name for name in changed if name not in ("source", "steps", "tokenizer"))
+        elif "steps" in changed and grown:
+            current_steps = _identities(semantic["steps"])
+            bounds = (_held_steps(referenced(saved_order, saved_steps), grown)
+                      & _held_steps(referenced(order, current_steps), grown))
+            differing = _differing_steps(saved_steps, current_steps)
+            if differing is not None and differing <= bounds:
+                changed = tuple(name for name in changed if name != "steps")
         if changed:
             raise PlanChanged(
                 tuple(f"manifest.{name}" for name in changed),
@@ -1463,17 +1450,15 @@ class Plan:
                               f"the saved data position read by other rules ({read}), which decide other "
                               f"rows next (docs/design/data.md, the rules): {_RESUMED}")
 
-    def compared_digests(self, original: Mapping[str, object], saved: Mapping[str, object],
-                         current: Mapping[str, JSON]) -> tuple[Mapping[str, str], Mapping[str, JSON]]:
-        """Member and cache hashes as an old scalar-class description hashed the live plan."""
-        members = self.members
-        changed_digest = original.get("members") != members or original.get("cache") != current["cache"]
-        if self.rebuilt is not None and changed_digest and original != saved:
+    def compared_digests(self, original: Mapping[str, object], saved: Mapping[str, object]) -> Plan:
+        """The live plan whose member and cache hashes use the saved dtype spellings."""
+        if self.rebuilt is not None and (
+                (self.members and original.get("members") != self.members)
+                or (self.cache and original.get("cache") != list(self.cache))) and original != saved:
             with dtype_spellings(json_value(original, "saved plan")) as changed:
                 if changed:
-                    old = self.rebuilt()
-                    return old.members, {**current, "cache": list(old.cache)}
-        return members, current
+                    return self.rebuilt()
+        return self
 
     def _edited_members(self, saved: Mapping[str, object], order: JSON, current_members: Mapping[str, str]
                         ) -> tuple[str, ...] | None:
