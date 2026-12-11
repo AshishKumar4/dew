@@ -3,7 +3,6 @@ and template, the decode step, the SSD port and the TPU scan, the short convolut
 `dew.algebra.scan` derives (ledger 2641; the harness is tests/contract_support.py)."""
 
 
-import contextlib
 import functools
 import itertools
 import os
@@ -157,57 +156,32 @@ CHECK1_SHARDS = {
 (tools/armada/ci.py): the selective scan's order sets, eight draws in one map task."""
 
 
-def normal_order_cases(test: str, sets: dict) -> list:
-    """`sets`' order sets (`ORDER_SETS`, `TEMPLATE_ORDER_SETS`) as `test`'s normal-draw parameters, each
-    marked from `CHECK1_SHARDS`."""
-    cases = [(taken, taken.replace(",", "").replace(" ", "-")) for taken in sets]
-    return [pytest.param(taken, id=ident,
-                         marks=pytest.mark.check1_shards(**CHECK1_SHARDS[f"{test}[{ident}]"]))
-            for taken, ident in cases]
+def _order_cells(label, cases, check):
+    """Each shard takes full contract cells. Check 1 within a cell keeps its own seeds and looks."""
+    def held(start, stop):
+        saved = {name: os.environ.pop(name) for name in (DRAWS, RECORDS) if name in os.environ}
+        try:
+            for case in cases[start:stop]:
+                check(*case)
+        finally:
+            os.environ.update(saved)
+        return stop - start
+
+    sharded(label, held, len(cases))
 
 
-@contextlib.contextmanager
-def _cells_whole():
-    """A unit's cells judged whole within it: a map task's draw range (DRAWS) and its records (RECORDS)
-    unset while they run, so each cell's check 1 draws and judges its own declared draws, rather than taking
-    the task's range of units for its draws and recording them as a site no judge reads."""
-    held = {name: os.environ.pop(name) for name in (DRAWS, RECORDS) if name in os.environ}
-    try:
-        yield
-    finally:
-        os.environ.update(held)
-
-
-def _chunked_delta_seeds(packed: bool, taken: str) -> int:
-    """The draws a chunked delta rule cell declares: one sequence's second jvps 16, every other set 8
-    (`SIZED_SEEDS`)."""
-    return 2 * SIZED_SEEDS if not packed and taken.startswith("second jvp") else SIZED_SEEDS
-
-
-CHUNKED_UNITS = tuple((packed, taken) for packed in (False, True) for taken in ORDER_SETS)
-"""The chunked delta rule's cells, one sequence's or packed documents' and an order set each, at every edge:
-the units of `test_the_chunked_delta_rule_holds_every_order`."""
+DELTA_UNITS = tuple(itertools.product((False, True), ORDER_SETS))
+"""Two forms of a call over each group of orders. A shard compiles its programs once across edges."""
 
 
 @pytest.mark.shards(units=16, per_task=2)
 def test_the_chunked_delta_rule_holds_every_order():
-    """`assert_chunked_delta_contract` at every edge (`DELTA_RULE_EDGES`), a packing and an order set a unit
-    (`CHUNKED_UNITS`): in the normal domain each cell's check 1 judged over its declared draws
-    (`_chunked_delta_seeds`) within its unit, then each edge past it at the same order programs, compiled once
-    a unit (as cells of their own, an edge's split across the file's tasks compiled them again in each); two
-    of a packing's units a map task through its cached arms (`map_judge.sharded`): an order set a task, each
-    cold task set its arms up again; the packed sets in one file task ran past its deadline. Run whole, every
-    unit in turn."""
-    assert len(CHUNKED_UNITS) == 16, "the shards mark counts each unit"
+    def check(packed, taken):
+        seeds = 2 * SIZED_SEEDS if not packed and taken.startswith("second jvp") else SIZED_SEEDS
+        for edge in DELTA_RULE_EDGES:
+            assert_chunked_delta_contract(packed, edge, taken, seeds)
 
-    def held(start: int, stop: int) -> int:
-        with _cells_whole():
-            for packed, taken in CHUNKED_UNITS[start:stop]:
-                for edge in DELTA_RULE_EDGES:
-                    assert_chunked_delta_contract(packed, edge, taken, _chunked_delta_seeds(packed, taken))
-        return stop - start
-
-    sharded("the chunked delta rule's units", held, len(CHUNKED_UNITS))
+    _order_cells("the chunked delta rule's units", DELTA_UNITS, check)
 
 
 def assert_chunked_delta_contract(packed: bool, edge: str, taken: str, seeds: int) -> None:
@@ -342,17 +316,9 @@ exceed a task's budget (row 9776)."""
 
 @pytest.mark.parametrize("taken", list(TEMPLATE_ORDER_SETS))
 def test_the_template_rule_holds_its_orders(taken):
-    """`assert_template_contract` near float32's least normal over an order set (`TEMPLATE_ORDER_SETS`)."""
-    assert_template_contract("near the least normal", taken)
+    """Train a bounded bf16 delta rule on the template at the least normal edge."""
+    edge = "near the least normal"
 
-
-def assert_template_contract(edge: str, taken: str, seeds: int | None = None) -> None:
-    """The recurrence template's chunked rule (`template.mosaic_rule`, a custom VJP over the
-    mainloop's launches, interpreted off a GPU) as every caller reaches it: the delta rule's op with the
-    template named, whose products' wrapper takes every order through the portable math (`_per_product`, row
-    2655), a 16-bit call with its chunk inverse's declared bound (keys of unit norm, write gates at most one:
-    its domain), from a zero memory: each order of `taken`'s set finite wherever float64 is a normal float32
-    and the delta rule a token at a time is (`plain_delta_rule`), at `edge`'s queries and values (`EDGES`)."""
     def draw(seed, scale):
         (query, key, value, g, beta, _), direction, _ = delta_rule_draw(
             2664, seed, scale, key_heads=1, value_heads=1, width=64, length=64, per_key=False,
@@ -363,28 +329,24 @@ def assert_template_contract(edge: str, taken: str, seeds: int | None = None) ->
                           for along, operand in zip(direction, primals, strict=False))
         return primals, direction, normal_draw(draw_stream(2664, seed, 3, fixture=2665), value.shape)[0]
 
-    rule, recurrent = _template_arms()
+    rule, recurrent = _delta_arms("mosaic_gpu")
     assert_drawn_contract(rule, draw, SCALES[edge], f"the template rule {edge}",
                           truth_fn=recurrent, plain_fn=recurrent,
                           taking=order_set(taken, INTERPRETED_REMAT, TEMPLATE_ORDER_SETS),
-                          without=INTERPRETED_REMAT, seeds=seeds)
+                          without=INTERPRETED_REMAT)
 
 
-@pytest.mark.parametrize("taken", normal_order_cases("test_the_selective_scan_holds_its_orders", ORDER_SETS))
+def _selective_order(taken):
+    ident = taken.replace(",", "").replace(" ", "-")
+    site = f"test_the_selective_scan_holds_its_orders[{ident}]"
+    return pytest.param(taken, id=ident, marks=pytest.mark.check1_shards(**CHECK1_SHARDS[site]))
+
+
+@pytest.mark.parametrize("taken", [_selective_order(taken) for taken in ORDER_SETS])
 def test_the_selective_scan_holds_its_orders(taken, request):
-    """`assert_selective_contract` in the normal domain over an order set (`ORDER_SETS`), check 1 over its
-    declared draws (`CHECK1_SHARDS`); the remat orders, which an interpreted kernel takes none of
-    (`INTERPRETED_REMAT`, `order_set`: their sets skip there), beside the nested one."""
-    assert_selective_contract("normal", order_set(taken, INTERPRETED_REMAT), seeds=marked_seeds(request))
+    """Mamba's selective scan and the portable scan from the same empty state."""
+    edge = "normal"
 
-
-def assert_selective_contract(edge: str, taken: tuple[str, ...], seeds: int | None = None) -> None:
-    """Mamba's selective scan on the recurrence template (`selective.selective_scan`, a custom VJP over its
-    forward and backward launches, interpreted off a GPU) as every caller reaches it: the scan's route with
-    the template named (`recurrence_chunk.selective_scan`), whose products' wrapper takes every order through
-    the portable scan (`_per_product`, row 2655), fp32 over one block of 128 channels and 16 states from no
-    state: each order of `taken` finite wherever float64 is a normal float32 and the portable scan is
-    (`dew.nn.mixers.mamba.selective_scan`, in float64 the truth), at inputs and skips scaled to the edge."""
     def draw(seed, scale):
         x, dt, a, b, c, skip = normal_draw(2977 + 4096 * seed, (1, 64, 128), (1, 64, 128), (128, 16),
                                            (1, 64, 16), (1, 64, 16), (128,))
@@ -395,28 +357,36 @@ def assert_selective_contract(edge: str, taken: tuple[str, ...], seeds: int | No
     scanned, plain = _selective_arms()
     assert_drawn_contract(scanned, draw, SCALES[edge], f"the selective scan {edge}",
                           truth_fn=plain, plain_fn=plain,
-                          taking=taken, without=INTERPRETED_REMAT, seeds=seeds)
+                          taking=order_set(taken, INTERPRETED_REMAT), without=INTERPRETED_REMAT,
+                          seeds=marked_seeds(request))
 
 
 @functools.cache
-def _template_arms() -> tuple:
-    """`assert_template_contract`'s arms, `(rule, recurrent)`, each jitted once a process, so the order
-    programs `contract_support` makes once a function (`_mesh_program`) serve every edge and order set."""
-    def rule(*operands):
-        with generation.chosen(gated_delta_rule="mosaic_gpu"):
-            return recurrence_chunk.chunk_gated_delta_rule(*operands, write_bound=1.0)[0]
+def _delta_arms(kernel: str):
+    """The bounded template and the two ports share a token oracle. The ports take a zero seed,
+    the template exercises the call without one."""
+    template = kernel == "mosaic_gpu"
+    state = None if template else jnp.zeros((1, 2, 64, 64), jnp.float32)
+
+    def run(*operands):
+        with generation.chosen(gated_delta_rule=kernel):
+            return recurrence_chunk.chunk_gated_delta_rule(
+                *operands, state, write_bound=1.0 if template else None)[0]
 
     def recurrent(*operands):
-        operands = tuple(x.astype(jnp.promote_types(x.dtype, jnp.float32)) for x in operands)
-        return plain_delta_rule(*operands, jnp.zeros((1, 1, 64, 64), operands[0].dtype), 64 ** -0.5)[0]
+        if template:
+            operands = tuple(x.astype(jnp.promote_types(x.dtype, jnp.float32)) for x in operands)
+        query = operands[0]
+        memory = (jnp.zeros((1, query.shape[2], 64, 64), query.dtype) if state is None
+                  else state.astype(query.dtype))
+        return plain_delta_rule(*operands, memory, 64 ** -0.5)[0]
 
-    return jax.jit(rule), jax.jit(recurrent)
+    return jax.jit(run), jax.jit(recurrent)
 
 
 @functools.cache
 def _selective_arms() -> tuple:
-    """`assert_selective_contract`'s arms, `(scanned, plain)`, each jitted once a process, so the order
-    programs `contract_support` makes once a function (`_mesh_program`) serve every edge and order set."""
+    """Reuse the scan and its reference across order sets."""
     from dew.nn.mixers.mamba import selective_scan as portable
 
     def scanned(*operands):
@@ -484,14 +454,7 @@ def _short_conv_plain(x, taps, bias):
 @pytest.mark.parametrize("taken", list(ORDER_SETS))
 @pytest.mark.parametrize("edge", EDGES)
 def test_the_diagonal_scan_holds_its_orders(edge, taken):
-    """The diagonal scan on the template's kernels (`templates.recurrence.diagonal`, a custom VJP over its
-    launches, interpreted off a GPU) as every caller reaches it (`kernels.diagonal.diagonal_scan` with the
-    kernels named, whose products' wrapper takes every order through the portable math, `_per_product`),
-    over two spans of 64 tokens at an interpreted H100's facts from a state: each token's output and the
-    final state finite at every order of the set `taken` (`ORDER_SETS`) wherever float64 is a normal
-    float32 and the recurrence a token at a time is, at writes and states scaled to the edge, the log forget
-    gates HGRN's. A case an order set: every order in one, each compiled interpreted, exceeds a task's budget
-    at the normal edge (row 12779)."""
+    """Two spans of HGRN, with each token and the final state checked against a token walk."""
     def draw(seed, scale):
         x, g, state = normal_draw(1453 + 4096 * seed, (2, 70, 128), (2, 70, 128), (2, 128))
         primals = (x * scale, -jax.nn.softplus(-(g + 2.0)), state * scale)
@@ -499,33 +462,10 @@ def test_the_diagonal_scan_holds_its_orders(edge, taken):
         direction = (drawn[0] * scale, drawn[1], drawn[2] * scale)
         return primals, direction, normal_draw(1455 + 4096 * seed, (2, 71, 128))[0]
 
-    assert_drawn_contract(_diagonal_kernel, draw, SCALES[edge], f"the diagonal scan {edge}",
-                          truth_fn=_diagonal_plain, plain_fn=_diagonal_plain,
-                          taking=order_set(taken, INTERPRETED_REMAT), without=INTERPRETED_REMAT,
-                          seeds=SIZED_SEEDS)
-
-
-def _diagonal_joined(out, final):
-    """The diagonal scan's outputs and final state as one array, its last token the state."""
-    return jnp.concatenate([out, final[:, None].astype(out.dtype)], axis=1)
-
-
-def _diagonal_kernel(x, g, state):
-    """The diagonal scan on the template's kernels, a module function so the order programs
-    `contract_support` makes once a function (`_mesh_program`) serve every edge and order set."""
-    with (generation.assumed("sm90" if INTERPRETED else None, interpreted=INTERPRETED),
-          generation.chosen(diagonal_scan="mosaic_gpu")):
-        return _diagonal_joined(*diagonal.diagonal_scan(x, g, state))
-
-
-def _diagonal_plain(x, g, state):
-    """The diagonal recurrence a token at a time (`_diagonal_kernel`'s plain arm and truth)."""
-    def step(h, token):
-        h = jnp.exp(token[1]) * h + token[0]
-        return h, h
-
-    final, out = jax.lax.scan(step, state, (jnp.moveaxis(x, 1, 0), jnp.moveaxis(g, 1, 0)))
-    return _diagonal_joined(jnp.moveaxis(out, 0, 1), final)
+    kernel, plain = _channel_arms(diagonal.diagonal_scan, diagonal.DIAGONAL_SCAN.choice)
+    assert_drawn_contract(kernel, draw, SCALES[edge], f"the diagonal scan {edge}", truth_fn=plain,
+                          plain_fn=plain, taking=order_set(taken, INTERPRETED_REMAT),
+                          without=INTERPRETED_REMAT, seeds=SIZED_SEEDS)
 
 
 WKV4_SEEDS = {"jvp of grad": 256, "jvp of grad, nested jit": 256, "jvp of grad, scanned": 256}
@@ -535,20 +475,7 @@ sized 256 on the mesh."""
 
 @pytest.mark.parametrize("taken", list(ORDER_SETS))
 def test_the_wkv4_scan_holds_its_orders(taken):
-    """`assert_wkv4_contract` in the normal domain over an order set (`ORDER_SETS`), check 1 over its
-    declared draws (`WKV4_SEEDS`, else `SIZED_SEEDS`); the remat orders, which an interpreted kernel takes
-    none of (`INTERPRETED_REMAT`), beside the nested one."""
-    assert_wkv4_contract("normal", order_set(taken, INTERPRETED_REMAT), WKV4_SEEDS.get(taken, SIZED_SEEDS))
-
-
-def assert_wkv4_contract(edge: str, taking: tuple[str, ...] | None = None, seeds: int | None = None) -> None:
-    """RWKV4's WKV on the template's channel walk (`templates.recurrence.wkv4`, a custom VJP over its
-    launches, interpreted off a GPU) as every caller reaches it (`kernels.rwkv4.wkv4` with the kernels named,
-    whose products' wrapper takes every order through the portable scan, `_per_product`), over one span of
-    nine tokens from a carry (the spans' joins held by check 1, tests/walk_matrix.py; over two spans its four
-    interpreted launches ran past the suite's limit): each token's output and the final carry finite
-    at every order wherever float64 is a normal float32 and fla's recurrence a token at a time is
-    (`rwkv4.recurrent_wkv4`), at values and numerators scaled to the edge, the keys a few units apart."""
+    """RWKV4's WKV from a given carry. The matrix also checks the joins across spans."""
     def draw(seed, scale):
         decay, bonus, key, value, numerator, beta, top = normal_draw(
             1455 + 4096 * seed, (128,), (128,), (2, 9, 128), (2, 9, 128), (2, 128), (2, 128), (2, 128))
@@ -558,27 +485,31 @@ def assert_wkv4_contract(edge: str, taking: tuple[str, ...] | None = None, seeds
         direction = (*drawn[:3], drawn[3] * scale, drawn[4])
         return primals, direction, normal_draw(1457 + 4096 * seed, (2, 12, 128))[0]
 
-    assert_drawn_contract(_wkv4_kernel, draw, SCALES[edge], f"the wkv4 scan {edge}", truth_fn=_wkv4_plain,
-                          plain_fn=_wkv4_plain, taking=taking, without=INTERPRETED_REMAT, seeds=seeds)
+    kernel, plain = _channel_arms(rwkv4.wkv4, rwkv4.WKV4.choice)
+    assert_drawn_contract(kernel, draw, SCALES["normal"], "the wkv4 scan normal", truth_fn=plain,
+                          plain_fn=plain, taking=order_set(taken, INTERPRETED_REMAT),
+                          without=INTERPRETED_REMAT, seeds=WKV4_SEEDS.get(taken, SIZED_SEEDS))
 
 
-def _wkv4_joined(out, final):
-    """The wkv4 scan's outputs and final carry as one array, the carry its last tokens."""
-    return jnp.concatenate([out, final.astype(out.dtype)], axis=1)
+@functools.cache
+def _channel_arms(scan_fn, choice):
+    """The channel walks share the native matrix's token oracles. Include each final state
+    in the same loss as the outputs, one token per field of the carry."""
+    from walk_matrix import TRUTHS
 
+    def joined(out, final):
+        carry = final.reshape(out.shape[0], -1, out.shape[-1]).astype(out.dtype)
+        return jnp.concatenate([out, carry], axis=1)
 
-def _wkv4_kernel(*operands):
-    """RWKV4's WKV on the template's channel walk, interpreted off a GPU at an H100's facts: a module
-    function, so the order programs `contract_support` makes once a function (`_mesh_program`) serve every
-    edge and order set."""
-    with (generation.assumed("sm90" if INTERPRETED else None, interpreted=INTERPRETED),
-          generation.chosen(wkv4="mosaic_gpu")):
-        return _wkv4_joined(*rwkv4.wkv4(*operands))
+    def kernel(*operands):
+        with (generation.assumed("sm90" if INTERPRETED else None, interpreted=INTERPRETED),
+              generation.chosen(**{choice: "mosaic_gpu"})):
+            return joined(*scan_fn(*operands))
 
+    def plain(*operands):
+        return joined(*TRUTHS[choice](*operands, None))
 
-def _wkv4_plain(*operands):
-    """fla's recurrence a token at a time (`_wkv4_kernel`'s plain arm and truth)."""
-    return _wkv4_joined(*rwkv4.recurrent_wkv4(*operands))
+    return kernel, plain
 
 
 def _gated(h, q, k, v, g, beta):
@@ -679,25 +610,10 @@ def _derived_delta_arms(per_key: bool) -> tuple:
     return jax.jit(derived), jax.jit(tokenwise)
 
 
-DERIVED_ADJOINT_UNITS = tuple((edge, taken) for taken in ORDER_SETS for edge in EDGES)
-"""The derived chunk adjoint's contract cells, an order set (`ORDER_SETS`, every order among them) and an edge
-(`EDGES`) each: the units of `test_the_derived_delta_rules_chunk_adjoint_holds_its_orders`."""
-
-
 @pytest.mark.shards(units=8, per_task=1)
 def test_the_derived_delta_rules_chunk_adjoint_holds_its_orders():
-    """`assert_derived_adjoint_contract` at each order set and edge (`DERIVED_ADJOINT_UNITS`), a set a map
-    task (`map_judge.sharded`), its programs compiled once for it (`_derived_adjoint_arms`):
-    cold, every order's in one task, each program a second order of its three chunks' walks, took past a
-    task's deadline. Run whole, every unit in turn."""
-    assert len(DERIVED_ADJOINT_UNITS) == 8, "the shards mark counts each unit"
-
-    def held(start: int, stop: int) -> int:
-        for edge, taken in DERIVED_ADJOINT_UNITS[start:stop]:
-            assert_derived_adjoint_contract(edge, taken)
-        return stop - start
-
-    sharded("the derived delta rule's chunk adjoint", held, len(DERIVED_ADJOINT_UNITS))
+    _order_cells("the derived delta rule's chunk adjoint",
+                 tuple(itertools.product(EDGES, ORDER_SETS)), assert_derived_adjoint_contract)
 
 
 def assert_derived_adjoint_contract(edge: str, taken: str) -> None:
@@ -1132,29 +1048,13 @@ def test_a_convs_bias_holds_every_order(edge):
                           plain_fn=lambda bias: jnp.broadcast_to(bias, (2, 5, 8)), seeds=SIZED_SEEDS)
 
 
-PORT_UNITS = tuple((per_key, taken) for per_key in (False, True) for taken in ORDER_SETS)
-"""The delta rule ports' cells, a form (the gated delta rule's, then Kimi's) and an order set each, in the
-normal domain and near float32's least normal: the units of `test_the_delta_rule_ports_hold_their_orders`."""
-
-
 @pytest.mark.shards(units=16, per_task=4)
 def test_the_delta_rule_ports_hold_their_orders():
-    """`assert_delta_rule_port_contract` in the normal domain, each cell's check 1 judged over its declared
-    draws within its unit, then near float32's least normal at the same order programs, compiled once a unit
-    (as cells of their own, the edge's compiled them again in the file's tasks); a form and an order set a
-    unit (`PORT_UNITS`), four of a form's units a map task through its cached arms (`map_judge.sharded`): an
-    order set a task, each cold task set its arms up again; a form's sets in one file task ran past its
-    deadline. Run whole, every unit in turn."""
-    assert len(PORT_UNITS) == 16, "the shards mark counts each unit"
+    def check(per_key, taken):
+        for edge in ("normal", "near the least normal"):
+            assert_delta_rule_port_contract(per_key, edge, taken, SIZED_SEEDS)
 
-    def held(start: int, stop: int) -> int:
-        with _cells_whole():
-            for per_key, taken in PORT_UNITS[start:stop]:
-                for edge in ("normal", "near the least normal"):
-                    assert_delta_rule_port_contract(per_key, edge, taken, SIZED_SEEDS)
-        return stop - start
-
-    sharded("the delta rule ports' units", held, len(PORT_UNITS))
+    _order_cells("the delta rule ports' units", DELTA_UNITS, check)
 
 
 def assert_delta_rule_port_contract(per_key: bool, edge: str, taken: str, seeds: int) -> None:
@@ -1173,26 +1073,9 @@ def assert_delta_rule_port_contract(per_key: bool, edge: str, taken: str, seeds:
         cotangent = normal_draw(draw_stream(2661 + per_key, seed, 3, fixture=2663), value.shape)[0]
         return (query, key, value, g, beta), direction[:5], cotangent
 
-    ported, recurrent = _delta_rule_port_arms()
+    ported, recurrent = _delta_arms("fla")
     assert_drawn_contract(ported, draw, SCALES[edge], f"the {'kda' if per_key else 'gdn'} port {edge}",
                           truth_fn=recurrent, plain_fn=recurrent, taking=ORDER_SETS[taken], seeds=seeds)
-
-
-@functools.cache
-def _delta_rule_port_arms() -> tuple:
-    """`test_the_delta_rule_ports_hold_their_orders`' arms, `(ported, recurrent)`, from a zero memory of two
-    heads 64 wide, each jitted once a process, so the order programs `contract_support` makes once a
-    function (`_mesh_program`) serve every edge and order set, the per-key ports' shapes their own traces."""
-    memory = jnp.zeros((1, 2, 64, 64), jnp.float32)
-
-    def ported(*operands):
-        with generation.chosen(gated_delta_rule="fla"):
-            return recurrence_chunk.chunk_gated_delta_rule(*operands, memory)[0]
-
-    def recurrent(*operands):
-        return plain_delta_rule(*operands, memory.astype(operands[0].dtype), 64 ** -0.5)[0]
-
-    return jax.jit(ported), jax.jit(recurrent)
 
 
 @pytest.mark.check1_shards(seeds=8, per_task=8)
@@ -1248,15 +1131,13 @@ def test_the_decode_step_holds_every_order():
 
 
 @pytest.mark.parametrize("taken", list(ORDER_SETS))
-@pytest.mark.parametrize("edge", [edge for edge in EDGES if edge != "near the largest"])
+@pytest.mark.parametrize("edge", EDGES)
 def test_the_ssd_port_holds_its_orders(edge, taken):
     """Mamba2's chunked scan on the port of mamba_ssm's kernels (`mamba_ssd.ssd_scan`, a custom VJP over
     Triton kernels, interpreted off a GPU) as every caller reaches it: Mamba-2's scan with the port named
     (`mamba2.chunk_ssd`), whose products' wrapper takes every order through the portable math
     (`_per_product`, row 2655): each order of `taken`'s set finite wherever float64 is a normal float32 and
-    the recurrence a token at a time is (`plain_ssd`), at inputs, gates and states whose products near
-    float32's least normal. One head of one chunk: the orders' route is the call's whatever its heads, and
-    two interpreted each cell's ported kernels twice (262 recorded s over the 16 cells)."""
+    the recurrence a token at a time is (`plain_ssd`)."""
     def draw(seed, scale):
         return ssd_draw(2674 + 4096 * seed, scale, heads=1)
 
@@ -1276,7 +1157,7 @@ def _ssd_port_arms() -> tuple:
     return jax.jit(ported), jax.jit(plain_ssd)
 
 
-@pytest.mark.parametrize("edge", [edge for edge in EDGES if edge != "near the largest"])
+@pytest.mark.parametrize("edge", EDGES)
 def test_the_tpu_ssd_scan_holds_its_orders(edge):
     """Mamba2's chunked scan on a TPU's Pallas kernel (`ssd._chunk_scan`, a custom VJP, interpreted off a
     TPU), its operands the inputs scaled by their steps, each head's gates and each step's decay `A dt`: its

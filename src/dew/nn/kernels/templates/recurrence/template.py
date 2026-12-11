@@ -16,7 +16,6 @@ import contextlib
 import dataclasses
 import functools
 import math
-import threading
 from collections.abc import Hashable, Iterable, Iterator, Sequence, Set
 from typing import ClassVar, Literal
 
@@ -27,7 +26,7 @@ import tokamax
 from jax.ad_checkpoint import checkpoint_name
 
 from dew import _cache
-from dew.nn import derivative_kinds, derivatives, norms
+from dew.nn import derivative_kinds, derivatives, norms, programs
 from dew.nn.kernels import chunked_launch, generation, targets
 from dew.nn.kernels.launches import priced_trace
 from dew.nn.kernels.templates import base, bundles, cost, mosaic, report, resources, sass
@@ -41,10 +40,9 @@ def _widths(ba: tokamax.BoundArguments, family: mosaic.Family, *, training: bool
     training call's values as its fast backward reads them, and the dtype its tiles hold (the operands',
     fp32 in an fp32 call)."""
     arguments = ba.arguments
-    dtype = jnp.result_type(*(arguments[name].dtype for name in ("query", "key", "value")))
     widths = mainloop.padded_widths(family, arguments["key"].shape[-1], arguments["value"].shape[-1],
                                     kept=training, per_key=arguments["g"].ndim == 4)
-    return (*widths, jnp.dtype(dtype))
+    return (*widths, _dtype(ba))
 
 
 def _rate_schedule(ba, training) -> tuple[Literal['both', 'keys'], bool]:
@@ -210,7 +208,6 @@ geometry a derivation ever tried (row 4390)."""
 _PLANS: collections.OrderedDict = collections.OrderedDict()
 """`_planned`'s plans by their call, tiles, bundle and target's facts, the most recently read last: each the
 call's launches by the depth they were planned at, its trace's at one stage."""
-_PLANNING = threading.Lock()
 
 _SPILLED: collections.OrderedDict = collections.OrderedDict()
 """`Mosaic._spilled`'s launches by what a derivation reads (`report.derivation_inputs`), the most recently
@@ -237,30 +234,28 @@ def _planned(shapes: tuple, tiles: mainloop.Tiles, family: mosaic.Family, target
     facts = (target.generation, target.device_kind, target.shared_limit, target.multiprocessors)
     # A backward's plan holds the training call's forward: one key for it.
     training_forward = training_forward and not backward
-    traced = dataclasses.replace(tiles, stages=1)
+    # A plan is for one product. Its caller has already selected that product's tiles.
+    traced = dataclasses.replace(tiles, stages=1, forward=None)
     key = (shapes, traced, family, facts, max_segments, delta, backward, training_forward, rounded, apart,
            values_gated, unit_pairs, decay_bound, wide, ranged, skip, forked, reads, normed, gate, weight,
            decayed, unit_write)
-    with _PLANNING:
-        depths = _PLANS.get(key)
-        if depths is not None:
-            _PLANS.move_to_end(key)
-            if (found := depths.get(tiles.stages)) is not None:
-                return found
-    if depths is None:
+
+    def make():
         *operands, starts = shapes
-        depths = {1: planned(*operands, tiles=traced, family=family, starts=starts, max_segments=max_segments,
-                             delta=delta, backward=backward, training_forward=training_forward, target=target,
-                             rounded=rounded, apart=apart, values_gated=values_gated, unit_pairs=unit_pairs,
-                             decay_bound=decay_bound, wide=wide, ranged=ranged, skip=skip, forked=forked,
-                             reads=reads, normed=normed, gate=gate, weight=weight, decayed=decayed,
-                             unit_write=unit_write)}
-    found = tuple(launch.deepened(tiles.stages, target) for launch in depths[1])
-    with _PLANNING:
-        _PLANS[key] = {**_PLANS.get(key, depths), tiles.stages: found}
-        while len(_PLANS) > PLANS_KEPT:
-            _PLANS.popitem(last=False)
-    return found
+        launches = planned(*operands, tiles=traced, family=family, starts=starts, max_segments=max_segments,
+                           delta=delta, backward=backward, training_forward=training_forward, target=target,
+                           rounded=rounded, apart=apart, values_gated=values_gated, unit_pairs=unit_pairs,
+                           decay_bound=decay_bound, wide=wide, ranged=ranged, skip=skip, forked=forked,
+                           reads=reads, normed=normed, gate=gate, weight=weight, decayed=decayed,
+                           unit_write=unit_write)
+
+        @functools.cache
+        def at_depth(stages):
+            return tuple(launch.deepened(stages, target) for launch in launches)
+
+        return at_depth
+
+    return _cache.holding(_PLANS, key, make, PLANS_KEPT)(tiles.stages)
 
 
 def _shaped(forked: chunk_forward.ForkedTable | None) -> chunk_forward.ForkedTable | None:
@@ -552,8 +547,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
         priced. Once a derivation for each tiles and product (`quoted`): a forward alone's longer chunk is a
         candidate at each training chunk below it, and a forward alone's quote is of the tiles it runs
         (`Tiles.forward`, the training call's where None), whatever joined tiles carry them."""
-        if not training:
-            tiles = dataclasses.replace(tiles.forward or tiles, forward=None)
+        tiles = tiles.product(training)
         if (tiles, training) not in quoted:
             seconds = self.priced_seconds(ba, tiles, target, training=training)
             quoted[tiles, training] = math.inf if seconds is None else seconds
@@ -575,32 +569,24 @@ class Mosaic(base.Template[mainloop.Tiles]):
         decays' and write gates'. None where its emission counts a launch's work in none."""
         from dew.nn.kernels.templates import emission
 
-        joined = tiles if training else dataclasses.replace(tiles.forward or tiles, forward=None)
-        found, tree = jax.tree_util.tree_flatten_with_path(dict(ba.arguments))
-        leaves = [leaf for _, leaf in found]
-        arrays = [index for index, leaf in enumerate(leaves) if isinstance(leaf, _ARRAYS)]
-        trained_at = [arrays.index(index) for index, (path, _) in enumerate(found)
-                      if path in {(jax.tree_util.DictKey(name),) for name in _TRAINED}]
+        joined = tiles.product(training)
+        arrays, fill = programs.holes(dict(ba.arguments), lambda leaf: isinstance(leaf, _ARRAYS))
 
-        def forward(*operands):
-            given = list(leaves)
-            for index, operand in zip(arrays, operands, strict=True):
-                given[index] = operand
-            return self._fwd(**jax.tree.unflatten(tree, given), config=joined)[0]
+        def product(*operands):
+            given = fill(operands)
+            moving = {name: given.pop(name) for name in _TRAINED}
 
-        def trained(*operands):
-            def taken(*differentiated):
-                given = list(operands)
-                for at, operand in zip(trained_at, differentiated, strict=True):
-                    given[at] = operand
-                return forward(*given)
+            def forward(inputs):
+                return self._fwd(**inputs, **given, config=joined)[0]
 
-            out, pull = jax.vjp(taken, *(operands[at] for at in trained_at))
+            if not training:
+                return forward(moving)
+            out, pull = jax.vjp(forward, moving)
             return pull(out)
 
-        shapes = [jax.ShapeDtypeStruct(leaves[index].shape, leaves[index].dtype) for index in arrays]
+        shapes = [jax.ShapeDtypeStruct(x.shape, x.dtype) for x in arrays]
         with generation.assumed(target), report.launching(self, ba, joined):
-            traced = priced_trace(trained if training else forward, *shapes)
+            traced = priced_trace(product, *shapes)
         if not (counted := emission.launched_kernels(traced.jaxpr)):
             return None
 
@@ -633,7 +619,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
         names = ("query", "key", "value", "g", "beta", "state", "starts")
         given = [arguments.get(name) for name in names]
         shapes = tuple(None if x is None else jax.ShapeDtypeStruct(x.shape, x.dtype) for x in given)
-        dtype = jnp.result_type(*(arguments[name].dtype for name in names[:3]))
+        dtype = _dtype(ba)
         family = bundle(target, dtype)
         assert family is not None, f"no bundle of the mainloop claims {target.generation}"
         delta = arguments.get("delta", True)
@@ -722,8 +708,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
         assert family is not None
         if launches is None:
             launches = self._product_launches(ba, tiles, target, training=training)
-        return (max(launch.shared for launch in launches) <= self.program_shared(tiles, target)
-                and _launches_held(launches, family))
+        return holds(launches, family, self.program_shared(tiles, target))
 
     def _refused(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles, target: targets.GpuTarget,
                  *, training: bool) -> bool:
@@ -814,7 +799,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
         """The call's tiles on `target`, from its shape and the device's and its bundle's facts
         (docs/design/kernel-templates.md §7; no candidate space, no ranking: each rule gives way from the
         widest value block to the next narrower where it does not hold), each rule naming the fact it reads:
-        - chunk, of each from the longest the call's tokens take (`longest_chunk`) down to a role's rows at
+        - chunk, of each from a role's rows up to the longest the call's tokens take (`longest_chunk`) at
           which the rules below find tiles and the fast backward holds, the one whose launches price least
           (`priced_seconds`: the training call's, else the forward alone's), the role's rows where the
           device's multiprocessors are unknown (`Tiles.chunk`);
@@ -861,12 +846,15 @@ class Mosaic(base.Template[mainloop.Tiles]):
         # takes its form, else its forward alone, whose gradient another kernel trains (`trains`: an fp16
         # SSD's, the port's) or which runs none (a gated norm in its output launch).
         held, quoted, chunk, shortest = [], {}, family.role_rows, None
+        # A longer forward can serve several training chunks. Each product asks the same resource
+        # question at each length until a compiler refusal changes its set of available tiles.
+        derive = functools.cache(functools.partial(self._derive, ba, target))
         while chunk <= longest:
-            tiles = self._chunked(ba, target, chunk, max(alone, chunk), quoted)
+            tiles = self._chunked(ba, target, chunk, max(alone, chunk), quoted, derive)
             shortest = tiles if chunk == family.role_rows else shortest
             if tiles is not None and self._backward_holds(ba, tiles, target):
                 held.append(tiles)
-            elif tiles is not None or not self._holds_at(ba, target, chunk, training=True):
+            elif tiles is not None or derive(chunk, training=True, refused=frozenset()) is None:
                 break
             chunk *= 2
         if len(held) < 2:
@@ -874,14 +862,8 @@ class Mosaic(base.Template[mainloop.Tiles]):
         training = _trains_form(ba)
         return min(held, key=lambda tiles: self._priced(ba, tiles, target, training=training, quoted=quoted))
 
-    def _holds_at(self, ba: tokamax.BoundArguments, target: targets.GpuTarget, chunk: int, *,
-                  training: bool) -> bool:
-        """Whether a product's tiles hold at `chunk` by the device's resources alone, whatever a compile
-        refused (`_derive` refusing none): where none do, none do at any longer chunk."""
-        return self._derive(ba, target, chunk, training=training, refused=set()) is not None
-
     def _chunked(self, ba: tokamax.BoundArguments, target: targets.GpuTarget, chunk: int, alone_chunk: int,
-                 quoted: dict[tuple[mainloop.Tiles, bool], float]) -> mainloop.Tiles | None:
+                 quoted: dict[tuple[mainloop.Tiles, bool], float], derive) -> mainloop.Tiles | None:
         """`derived`'s tiles at `chunk`, a forward alone's the least priced (`priced_seconds`) of those it
         runs at `chunk` and its own at each doubling of `chunk` up to `alone_chunk` where tiles there hold
         (the longest where the device's multiprocessors are unknown), past each product's tiles a compile
@@ -891,7 +873,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
         # A forward alone may pad its values narrower than a training call does (`_widths`): its own tiles.
         narrower = family is not None and _widths(ba, family, training=False)[1] < _widths(ba, family)[1]
         while True:
-            trained = self._derive(ba, target, chunk, training=True, refused=refused[True])
+            trained = derive(chunk, training=True, refused=frozenset(refused[True]))
             if trained is None:
                 return None
             # The training call's tiles serve a forward alone only where no compile refused them for it.
@@ -900,7 +882,8 @@ class Mosaic(base.Template[mainloop.Tiles]):
             # The forward alone runs at `chunk` on its own tiles, else on the training call's where they serve
             # it: where none of its own hold, or where its own run the states launch past one wave and the
             # training call's run theirs in one (or both past it).
-            here = self._derive(ba, target, chunk, training=False, refused=refused[False])
+            unavailable = frozenset(refused[False])
+            here = derive(chunk, training=False, refused=unavailable)
             if here is None or (target.multiprocessors is not None and not narrower and serves and (
                     not self._one_wave(ba, here, target)
                     or self._one_wave(ba, trained, target, training=True))):
@@ -908,10 +891,10 @@ class Mosaic(base.Template[mainloop.Tiles]):
             # Its own longer chunks up to the first whose resources hold none (a longer one stages more).
             longer, size = [], 2 * chunk
             while size <= alone_chunk:
-                found = self._derive(ba, target, size, training=False, refused=refused[False])
+                found = derive(size, training=False, refused=unavailable)
                 if found is not None:
                     longer.append(found)
-                elif not self._holds_at(ba, target, size, training=False):
+                elif not unavailable or derive(size, training=False, refused=frozenset()) is None:
                     break
                 size *= 2
             # Each priced as it runs, the forward at `chunk` on the tiles the call runs it on there, so the
@@ -1015,8 +998,6 @@ class Mosaic(base.Template[mainloop.Tiles]):
         training launch, most of its time."""
         if not self._typed(config):
             return config
-        # The tiles its launch is given (`Tiles.at`), its cap and residents by its name, which the launch
-        # passes to `report.named` and reads of `Call.producers` and `Call.residents` alike.
         return config.at((kernel,))
 
     def rungs(self, ba: tokamax.BoundArguments, config: Hashable) -> Iterator[mainloop.Tiles]:
@@ -1196,17 +1177,16 @@ class Mosaic(base.Template[mainloop.Tiles]):
         split's programs are more than the whole head's (a call the split takes) and either still run in one
         wave or run on a family whose consumers hide their latency by resident warps (mma.sync, no producer:
         `resources.hidden`), and no compile `refused` the split (each `_chunked` round's, which then takes
-        the unsplit tiles its derivation allowed rather than offering the split again, row 15746); `tiles`
-        else. Past one wave on a family with a producer, the unsplit walk holds its loads in flight across its
-        whole head (row 15695). A forward alone on a family of resident warps takes no split: an A100's
-        Nemotron-H SSD forwards ran their states launch slower split, at 128 tokens 30B's 176 us against
-        150 unsplit, 4B's 318 against 307 (M-JS-353)."""
-        split = dataclasses.replace(tiles, split_keys=True)
-        more = (self._programs(ba, split, target, training=training)
-                > self._programs(ba, tiles, target, training=training))
+        the unsplit tiles its derivation allowed). Past one wave on a family with a producer, the
+        unsplit walk holds its loads in flight across its whole head. A forward alone on a family of
+        resident warps keeps the whole key head so its blocks share their value loads."""
         family = bundle(target, _dtype(ba))
         resident = family is not None and family.warpgroups(1) == 1
-        if not more or split in refused or (resident and not training):
+        if resident and not training:
+            return tiles
+        split = dataclasses.replace(tiles, split_keys=True)
+        if split in refused or (self._programs(ba, split, target, training=training)
+                                <= self._programs(ba, tiles, target, training=training)):
             return tiles
         return split if resident or self._one_wave(ba, split, target, training=training) else tiles
 

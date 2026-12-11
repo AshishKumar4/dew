@@ -14,23 +14,18 @@ over the sequence, segmented at packed documents' first tokens."""
 
 from __future__ import annotations
 
-import dataclasses
 from collections.abc import Callable
 from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 from jax.sharding import PartitionSpec as P
 
 from dew.nn.precision import at_least_fp32
-from dew.nn.sharding import grouped_heads, manual_map, varying
+from dew.nn.sharding import grouped_heads, manual_map
 
-from . import generation, targets
-from .generation import INHERENT, Choice
-from .recurrence_chunk import _VARYING, _per_product
-from .selection import Kernel, Op, Requirement, select
-from .templates import scan as block_scan
+from .generation import Choice
+from .recurrence_chunk import ChannelCase, _per_product
 
 EMPTY = -jnp.inf
 """An empty past's running maximum: a span that holds no token, so it never stands for a token's (a finite
@@ -94,55 +89,12 @@ def _operands(time_decay, time_first, key, value, state):
             jnp.asarray(state, work), dtype)
 
 
-@dataclasses.dataclass(frozen=True)
-class WkvCase:
-    """A WKV (`wkv4`) as its selector reads it (`WKV4`): whether a shard_map that checks varying axes holds
-    its operands, its keys' and values' dtype, its channels, and its device's instruction family (None off a
-    GPU)."""
-
-    varying: bool
-    dtype: np.dtype
-    channels: int
-    family: str | None = None
-
-
-WKV4_SUPPORTS: tuple[Requirement[WkvCase], ...] = (
-    Requirement('varying', lambda case: not case.varying, _VARYING, row='ledger 822'),
-    Requirement('gpu', lambda case: case.family is not None,
-                "no GPU of an instruction family the template's bundles cover: off one the template "
-                "interprets, as the CPU suite runs it where a call names it", row=INHERENT, kind='measured'),
-    Requirement('dtype', lambda case: case.dtype in (jnp.bfloat16, jnp.float16, jnp.float32),
-                lambda case: f"{case.dtype} keys and values; the kernels take 16-bit and fp32 ones",
-                row=INHERENT),
-    Requirement('channels', lambda case: case.channels % block_scan.THREADS == 0,
-                lambda case: f"{case.channels} channels, no whole number of a warpgroup's "
-                             f"{block_scan.THREADS}", row='ledger 1455'),
-)
-"""What the template's WKV (`templates.recurrence.wkv4`) needs of a call: no caller's `shard_map` that
-checks varying axes, a GPU of a family its bundles cover, 16-bit or fp32 keys and values, and whole
-warpgroups of channels."""
-
-WKV4: Op[WkvCase] = Op(Choice.WKV4, (Kernel('mosaic_gpu', WKV4_SUPPORTS), Kernel('xla', (), generic=True)))
-"""The WKV's selector: the recurrence template's channel walk (`templates.recurrence.wkv4`) where it takes
-the call, else the portable scan (`scanned`)."""
+WKV4 = ChannelCase.selector(Choice.WKV4, 'keys and values', 'ledger 1455')
 
 
 def wkv4_kernel(key, value, *operands) -> str:
-    """The kernel the WKV's selector (`WKV4`) gives a call over `key` and `value` `[B, S, C]` and its other
-    launch operands (`operands`) on the target, reported as its route: of the dtype the kernels run them in,
-    their common one (a call's keys alone in bf16 beside fp64 values under x64 took the kernels, which ran
-    them in fp32, ReviewRecurrenceBatch)."""
-    from .templates import bundles
-
-    dtype = jnp.dtype(jnp.result_type(key, value))
-    on_gpu = generation.backend() == 'gpu'
-    bundled = on_gpu and bundles.of(generation.device_generation(), dtype) is not None
-    family = targets.family(generation.device_generation()) if bundled else None
-    # Any launch operand a checked `shard_map` varies refuses the kernels (`sharding.varying`; replicated
-    # keys beside row-varying values among them, ReviewRecurrenceBatch).
-    case = WkvCase(varying=bool(varying(key, value, *operands)), dtype=dtype, channels=key.shape[-1],
-                   family=family)
-    return select(WKV4, case).kernel
+    """Both input dtypes determine the launch's output and the arithmetic it must support."""
+    return ChannelCase.kernel(WKV4, jnp.result_type(key, value), key, value, *operands)
 
 
 def wkv4(time_decay, time_first, key, value, state=None, starts=None):
@@ -168,11 +120,11 @@ def wkv4(time_decay, time_first, key, value, state=None, starts=None):
     def run(kernel, time_decay, time_first, key, value, state):
         if kernel != 'mosaic_gpu':
             return scanned(time_decay, time_first, key, value, state, starts)
-        decay, bonus, _, _, carry, dtype = _operands(time_decay, time_first, key, value, state)
+        decay, bonus, _, _, carry, _ = _operands(time_decay, time_first, key, value, state)
         rows, _ = grouped_heads((*key.shape[:2], 1, key.shape[-1]), 1)
         three, one = P(rows, None, None), P(None)
-        operands = (decay, bonus, jnp.asarray(key, dtype), jnp.asarray(value, dtype), carry,
-                    *([] if starts is None else [starts]))
+        # Each channel widens at the load. A mixed pair keeps its storage dtypes until then.
+        operands = (decay, bonus, key, value, carry, *(() if starts is None else (starts,)))
         specs = (one, one, three, three, three, P(rows, None))[:len(operands)]
         return manual_map(template, specs, (three, three))(*operands)
 

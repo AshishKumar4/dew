@@ -50,6 +50,10 @@ class Walk:
         """Each span's tokens in the row, the last span's those short of its end."""
         return [min(self.span, self.length - first) for first in range(0, self.length, self.span)]
 
+    def checkpoints(self, fields: int):
+        """One carry per turn, with a channel vector for each field."""
+        return plgpu.SMEM((self.span // TURN, fields, self.lanes), jnp.float32)
+
 
 def walk(rows: int, length: int, channels: int, lanes: int, most: int, family: mosaic.Family,
          interpret: bool) -> Walk:
@@ -114,6 +118,35 @@ class Program:
             return body(at, [first + u for u in range(TURN)], carried)
 
         return lax.fori_loop(0, count, turn, carried)
+
+    def replay(self, kept, entering, later, dy, inputs: Callable, advance: Callable, adjoint: Callable):
+        """Checkpoint a span's forward by turn, then reconstruct each token's read for its adjoint.
+        Each turn loads its operands together before the serial updates."""
+        layout = scan.blocked(self.shape.lanes)
+
+        def forward(turn, tokens, carry):
+            for slot, value in enumerate(carry):
+                plgpu.store(kept.at[turn, slot], value, optimized=False)
+            for token, *args in inputs(tokens):
+                _, carry = advance(token, carry, *args)
+            return carry
+
+        self.turns(forward, entering)
+
+        def back(turn, tokens, grad):
+            rows = inputs(tokens)
+            dys = [self.channels(dy, token) for token in tokens]
+            carry = tuple(plgpu.load(kept.at[turn, slot], layout=layout, optimized=False)
+                          for slot in range(len(entering)))
+            reads = []
+            for (token, *args), along in zip(rows, dys, strict=True):
+                read, carry = advance(token, carry, *args)
+                reads.append((token, read, along, *args))
+            for row in reversed(reads):
+                grad = adjoint(grad, *row)
+            return grad
+
+        return self.turns(back, later, reverse=True)
 
 
 def cut(first, value, replaced):

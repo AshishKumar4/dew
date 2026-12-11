@@ -41,6 +41,7 @@ from dew.nn.kernels import launches
 from dew.nn.precision import accurate_exp, vanishing
 
 from . import generation
+from .templates.recurrence.table import TURN_LOAD_SCALE
 
 MIN_WIDTH = 8
 """The narrowest chunk, head width or state width the kernel is chosen for.
@@ -136,14 +137,6 @@ def ssd_kernel_platform(chunk_size: int, head_dim: int, state_size: int, *,
                                       tables=tables, rotations=rotations) else None
 
 
-def _triangles(size: int):
-    """`below[i, k] = i >= k` and `above[k, j] = k > j`, the two triangles a
-    chunk's segment sums are a product of."""
-    rows = jax.lax.broadcasted_iota(jnp.int32, (size, size), 0)
-    cols = jax.lax.broadcasted_iota(jnp.int32, (size, size), 1)
-    return rows >= cols, rows > cols
-
-
 def _segment_sums(a, below, above):
     """`out[i, j] = sum_{j < k <= i} a[k]`, `segment_sum` (the XLA path's
     spelling) as the matmul `(below * a) @ above`.
@@ -154,14 +147,10 @@ def _segment_sums(a, below, above):
     relative error on every decay. Measured over tests/fixtures/mamba2, the
     difference form sits 3.3e-05 from the XLA path where this sits 1.9e-06.
     """
-    from dew.algebra.error import mosaic_tpu_fp32_precision
-
     # Segment sums multiply `A dt` by a 0/1 matrix: a bf16 or tf32 pass would round the exponent itself,
     # which `exp` then carries into every decay the chunk applies.
     spread = jnp.where(below, a[None, :], 0.0)
-    return spread, jax.lax.dot_general(spread, above.astype(spread.dtype),
-                                       (((1,), (0,)), ((), ())),
-                                       precision=mosaic_tpu_fp32_precision())
+    return spread, _mm(spread, above.astype(spread.dtype))
 
 
 def _bottom(size: int):
@@ -186,17 +175,6 @@ def _mm(lhs, rhs):
 
     return jnp.matmul(lhs, rhs, precision=mosaic_tpu_fp32_precision())
 
-def _read_mask(size: int, apart: int, below, above):
-    """Intra-chunk read mask `[C, C]`: `below` (`i >= j`) when `apart == 0`, `above` (`i > j`) when
-    `apart == 1`, or strictly earlier `apart`-token groups `(i // apart) > (j // apart)` (Mamba-3 MIMO)."""
-    if apart == 0:
-        return below
-    if apart == 1:
-        return above
-    rows = jax.lax.broadcasted_iota(jnp.int32, (size, size), 0)
-    cols = jax.lax.broadcasted_iota(jnp.int32, (size, size), 1)
-    return (rows // apart) > (cols // apart)
-
 
 def _swap_matrix(width: int):
     """Bit-exact `[N, N]` skew-symmetric pair-swap matrix taking `(a, b) -> (-b, a)` along axis `-1` so
@@ -216,10 +194,6 @@ def _rotate_memory(mem, cos_row, sin_row):
     base = mem * cos_row
     return jnp.where(jnp.broadcast_to(sin_row, mem.shape) == 0.0, base, base + swapped * sin_row)
 
-
-TURN_LOAD_SCALE = 4.0
-"""Power-of-two scale carried out of a turned forked load (`_opened`) until `_chunk_forward` /
-`_chunk_backward` applies the decay so rotating large summed slots (`<= FLT_MAX`) stays finite first."""
 
 _SPLIT_FLOOR = -65.0
 """Per-factor log-decay floor for 3-factor carry decays: `exp(-65) ~= 5.9e-29` keeps query/state scales well
@@ -244,8 +218,11 @@ def _chunk_weights(a, *, apart: int):
     """A chunk's cut-aware segment decays, active pair mask, and 3-factor split carry decays (`entered`,
     `leaving`, `alpha`) with their float32 live flags (`1.0` where no reset/vanishing token cuts the span
     and the cumulative exponent stays above `2 * vanishing(fp32)`)."""
-    below, above = _triangles(a.shape[0])
-    mask = _read_mask(a.shape[0], apart, below, above)
+    from dew.nn.kernels.recurrence_algebra import tile_indices
+
+    rows, cols = tile_indices((a.shape[0], a.shape[0]))
+    below, above = rows >= cols, rows > cols
+    mask = below if not apart else above if apart == 1 else rows // apart > cols // apart
     vanish = jnp.asarray(vanishing(a.dtype), a.dtype)
     walk_floor = jnp.asarray(2.0 * vanishing(a.dtype), a.dtype)
     is_cut = a <= vanish
@@ -351,22 +328,23 @@ def _chunk_backward(x, b, c, a, state, dy, dnext, *, apart: int = 0,
     # walk takes them (`recurrence_algebra.reverse_carried`): seeded with the carry, reads cancelling at
     # +-2^127 overflowed against it (row 15306).
     last = dy_f1.shape[0] - step
-    reads = _mm(dy_f1[last:].T, wc[last:])
-    for k in range(last - step, -1, -step):
-        reads = reads + _mm(dy_f1[k:k + step].T, wc[k:k + step])
+
+    def reads(rows):
+        total = _mm(rows[last:].T, wc[last:])
+        for k in range(last - step, -1, -step):
+            total = total + _mm(rows[k:k + step].T, wc[k:k + step])
+        return total
+
     dnext_live = _gate_matrix(alpha_live, dnext)
     carry = ((dnext_live * af1) * af2) * af3
-    dstate = reads + carry
+    dstate = reads(dy_f1) + carry
 
     def rescued():
         # Past fp32's range, the reads and the carry summed at half (exact for all but subnormals) and
         # doubled after: reads of one sign past 2^128 that the carry brings back in range stay finite (row
         # 15306); a second read walk, behind the tile's branch (row 15321).
         halved = jnp.float32(0.5)
-        half_reads = _mm(dy_f1[last:].T * halved, wc[last:])
-        for k in range(last - step, -1, -step):
-            half_reads = half_reads + _mm(dy_f1[k:k + step].T * halved, wc[k:k + step])
-        return jnp.where(jnp.isfinite(dstate), dstate, (half_reads + carry * halved) * 2)
+        return jnp.where(jnp.isfinite(dstate), dstate, (reads(dy_f1 * halved) + carry * halved) * 2)
 
     dstate = jax.lax.cond(jnp.all(jnp.isfinite(dstate)), lambda: dstate, rescued)
 
@@ -438,7 +416,8 @@ def _windowed(x, b, c, a, origin, through):
     steps = jax.lax.broadcasted_iota(jnp.int32, a.shape, a.ndim - 1)
     inside = (rows >= origin) & (rows <= through)
     held = inside.astype(x.dtype)
-    return (x * held, b * held, c * held, jnp.where((steps >= origin) & (steps <= through), a, 0.0)), inside
+    within = (steps >= origin) & (steps <= through)
+    return (x * held, b * held, c * held, jnp.where(within, a, 0.0)), inside, within
 
 
 def _slot(given_ref, table, at, zero):
@@ -466,11 +445,12 @@ def _entry_writes(entry: tuple[jax.Array, jax.Array, jax.Array]) -> jax.Array:
     return entry_write(key, value, weight, values_first=True)
 
 
-def _opened(given_ref, table, entries_ref, turning, load, add, document, zero):
+def _opened(given_ref, table, entries_ref, turning, load, add, document, carried):
     """The memory a document opening at a token enters: its one-based table slot's (`_slot`) and the slot
     it adds (`add`, `Chunk.adds`: zero, none), rotated by `turning` where given (scaled by
     `1 / TURN_LOAD_SCALE` so rotating large slots stays finite before the first decay), and its precomputed
     entry write added where the call gives one (`entries_ref`: `[D, P, N]`, `_entry_writes`)."""
+    zero = jnp.zeros_like(carried)
     first, second = _slot(given_ref, table, load, zero), _slot(given_ref, table, add, zero)
     inv = jnp.float32(1.0 / TURN_LOAD_SCALE) if turning is not None else 1.0
     # Each scaled slot rounded on its own before their sum: Mosaic TPU issues no fused multiply-add.
@@ -478,10 +458,13 @@ def _opened(given_ref, table, entries_ref, turning, load, add, document, zero):
     if turning is not None:
         cos_ref, sin_ref = turning
         taken = _rotate_memory(taken, cos_ref[document], sin_ref[document])
-    if entries_ref is None:
-        return taken
-    written = entries_ref[document]
-    return taken + (written * inv if turning is not None else written)
+    if entries_ref is not None:
+        written = entries_ref[document]
+        taken = taken + (written * inv if turning is not None else written)
+    continuing = load < jnp.int32(0)
+    scale = (jnp.where(continuing, jnp.float32(1.0), jnp.float32(TURN_LOAD_SCALE))
+             if turning is not None else 1.0)
+    return jnp.where(continuing, carried, taken), scale
 
 
 def _tpu_forked_forward(loads_ref, stores_ref, begun_ref, adds_ref, x_ref, b_ref, c_ref, a_ref, state_ref,
@@ -517,12 +500,9 @@ def _tpu_forked_forward(loads_ref, stores_ref, begun_ref, adds_ref, x_ref, b_ref
         after = _segment_after(loads_ref, origin, count)
         through = after - jnp.int32(1)
         load = loads_ref[0, origin]
-        memory = jnp.where(load < jnp.int32(0), carried,
-                           _opened(given_ref, table, entries, turning, load, adds_ref[0, origin],
-                                   begun_ref[0, origin], jnp.zeros_like(carried)))
-        load_scale = (jnp.where(load < jnp.int32(0), jnp.float32(1.0), jnp.float32(TURN_LOAD_SCALE))
-                      if turned else 1.0)
-        operands, inside = _windowed(x, b, c, a, origin, through)
+        memory, load_scale = _opened(given_ref, table, entries, turning, load, adds_ref[0, origin],
+                                     begun_ref[0, origin], carried)
+        operands, inside, _ = _windowed(x, b, c, a, origin, through)
         out, left = _chunk_forward(*operands, memory, apart=apart, load_scale=load_scale)
         if table is not None:
             store = stores_ref[0, through]
@@ -565,26 +545,16 @@ def _tpu_forked_backward(loads_ref, stores_ref, begun_ref, adds_ref, x_ref, b_re
     x, b, c, a, dy, start = x_ref[...], b_ref[...], c_ref[...], a_ref[...], dy_ref[...], entered_ref[...]
     segments = _segment_count(loads_ref, count)
 
-    def origin_of(k):
-        def counted(t, state):
-            seen, origin = state
-            marked = _marked(loads_ref, t)
-            return seen + marked.astype(jnp.int32), jnp.where(marked & (seen == k), t, origin)
-
-        return jax.lax.fori_loop(jnp.int32(0), jnp.int32(count), counted, (jnp.int32(0), jnp.int32(0)))[1]
-
-    def segment(i, state):
-        dx, db, dc, da, dprev = state
-        k = segments - jnp.int32(1) - i
-        origin = origin_of(k)
-        through = _segment_after(loads_ref, origin, count) - jnp.int32(1)
+    def segment(_, state):
+        dx, db, dc, da, dprev, after = state
+        # The next segment in reverse ends just before the one we finished. Only its opening
+        # remains to be found, the last mark in the unvisited prefix.
+        through = after - jnp.int32(1)
+        origin = jax.lax.fori_loop(jnp.int32(0), after,
+                                   lambda t, at: jnp.where(_marked(loads_ref, t), t, at), jnp.int32(0))
         load, add = loads_ref[0, origin], adds_ref[0, origin]
         document = begun_ref[0, origin]
-        memory = jnp.where(load < jnp.int32(0), start,
-                           _opened(given_ref, table, entries, turning, load, add, document,
-                                   jnp.zeros_like(start)))
-        load_scale = (jnp.where(load < jnp.int32(0), jnp.float32(1.0), jnp.float32(TURN_LOAD_SCALE))
-                      if turned else 1.0)
+        memory, load_scale = _opened(given_ref, table, entries, turning, load, add, document, start)
         dleft = jnp.where(through == jnp.int32(count - 1), dnext, 0.0)
         if dtable is not None:
             store = stores_ref[0, through]
@@ -592,9 +562,7 @@ def _tpu_forked_backward(loads_ref, stores_ref, begun_ref, adds_ref, x_ref, b_re
                 stored = store == jnp.int32(slot + 1)
                 dleft = dleft + jnp.where(stored, dtable[slot], 0.0)
                 dtable[slot] = jnp.where(stored, 0.0, dtable[slot])
-        operands, inside = _windowed(x, b, c, a, origin, through)
-        steps = jax.lax.broadcasted_iota(jnp.int32, a.shape, a.ndim - 1)
-        within = (steps >= origin) & (steps <= through)
+        operands, inside, within = _windowed(x, b, c, a, origin, through)
         wx, wb, wc, wa, dmemory = _chunk_backward(*operands, memory, jnp.where(inside, dy, 0.0), dleft,
                                                   apart=apart, load_scale=load_scale)
         dslot = (_rotate_memory(dmemory, turning[0][document], -turning[1][document])
@@ -617,12 +585,12 @@ def _tpu_forked_backward(loads_ref, stores_ref, begun_ref, adds_ref, x_ref, b_re
                 entries_grad[document] = entries_grad[document] + dmemory
         return (jnp.where(inside, dx + wx, dx), jnp.where(inside, db + wb, db),
                 jnp.where(inside, dc + wc, dc), jnp.where(within, da + wa, da),
-                jnp.where(load < jnp.int32(0), dmemory, dprev))
+                jnp.where(load < jnp.int32(0), dmemory, dprev), origin)
     zero = jnp.zeros
-    dx, db, dc, da, dprev = jax.lax.fori_loop(
+    dx, db, dc, da, dprev, _ = jax.lax.fori_loop(
         jnp.int32(0), segments, segment,
         (zero(x.shape, jnp.float32), zero(b.shape, jnp.float32), zero(c.shape, jnp.float32),
-         zero(a.shape, jnp.float32), zero(start.shape, jnp.float32)))
+         zero(a.shape, jnp.float32), zero(start.shape, jnp.float32), jnp.int32(count)))
     dx_ref[...], db_ref[...], dc_ref[...], da_ref[...], dstate_ref[...] = dx, db, dc, da, dprev
 
 

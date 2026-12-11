@@ -34,7 +34,6 @@ import jax.numpy as jnp
 from jax.ad_checkpoint import checkpoint_name
 from jax.experimental import pallas as pl
 
-from dew.nn import derivative_kinds, derivatives
 from dew.nn.kernels import fla_gdn, launches, recurrence, recurrence_algebra as algebra, tables
 from dew.nn.kernels.chunked_launch import (
     _CHUNK,
@@ -906,28 +905,10 @@ def bwd_intra(q, k, g, beta, daqk, dakk, dq, dk, db, last, *, g_lo, chunk: int =
                       interpret=interpret)
 
 
-def _rule(q, k, v, g, beta, h0, cu_seqlens, scale: float, chunk: int, interpret: bool, keep: bool = True,
-          wide: bool = False):
-    return _rule_fwd(q, k, v, g, beta, h0, cu_seqlens, scale, chunk, interpret, keep, wide)[0]
-
-
-def _rule_fwd(q, k, v, g, beta, h0, cu_seqlens, scale: float, chunk: int, interpret: bool, keep: bool = True,
-              wide: bool = False):
-    """fla's `chunk_kda_fwd` (fla/ops/kda/chunk_fwd.py:20-134): the decay cumulated in base 2, the
-    intra-chunk scores and inverse, `w`, `u` and the gated keys, the memory across chunks
-    (`fla_gdn.chunk_fwd_h`'s USE_GK branch), then the output. Saves what fla saves, and where `keep`
-    its memory: `w`, the gated queries and keys, the memory each chunk enters and the corrected
-    values, which fla recomputes in its backward ('delta_memory', as `fla_gdn._rule_fwd` keeps it)."""
-    return fla_gdn.prefixed_fwd(cumulated_fwd, q, k, v, g, beta, h0, cu_seqlens, scale, chunk, interpret,
-                                keep, wide)
-
-
 def cumulated_fwd(q, k, v, g, beta, h0, spans: Sequences, scale: float, chunk: int, interpret: bool,
                   keep: bool = True, wide: bool = False):
-    """`_rule_fwd` from the decay cumulated in base 2 within each chunk (`recurrence.cumulated`), its
-    `(hi, lo)` halves `g`, which is all the rest of the rule reads of it, as `fla_gdn.cumulated_fwd`: a
-    node of the port's graph and the port's arithmetic on it. Every decay takes both halves: its pairs'
-    (`intra_rows`), its ranges' and its absolute ones (`_w_u_kernel`, `_o_kernel`, the memory's)."""
+    """FLA's per-key decay schedule (kda/chunk_fwd.py). The intra-chunk solve forms scores and
+    the inverse together. The state walk uses the gated keys, the reverse walk both gated operands."""
     kernels = {"chunk": chunk, "spans": spans, "interpret": interpret}
     g, g_lo = g
     aqk, akk = intra_solve(q, k, g, beta, scale=scale, g_lo=g_lo, **kernels)
@@ -986,10 +967,7 @@ def _rule_bwd(scale: float, chunk: int, interpret: bool, keep: bool, wide: bool,
     return (dq.astype(q.dtype), dk.astype(k.dtype), dv.astype(v.dtype), dg, db.astype(beta.dtype), dh0, None)
 
 
-chunk_kda = derivatives.bind(
-    derivatives.Statement("test_the_delta_rule_ports_hold_their_orders",
-                          law=derivatives.Reverse(_rule_fwd, _rule_bwd), nondiff_argnums=(7, 8, 9, 10, 11)),
-    derivatives.Realization(_rule, kind=derivative_kinds.KernelGlue()))
+chunk_kda = fla_gdn.bind_port(cumulated_fwd, _rule_bwd)
 """fla's chunked Kimi delta attention on the ported kernels: `(o, final)` for `q`, `k` `[B, T, H, K]`
 (normalised as the caller wants them), `v` `[B, T, HV, V]`, the per-token natural log decay `g` `[B,
 T, HV, K]` fp32, `beta` `[B, T, HV]` and each row's initial memory `h0` `[B, HV, K, V]` fp32, the

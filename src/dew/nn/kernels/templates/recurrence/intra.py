@@ -75,9 +75,9 @@ def inverse_form(call: Call) -> Operand:
 
 
 @building(lambda launch: ("recurrence_intra", "recurrence_intra_scores"))
-def _intra(q, k, prefix: tuple, beta, taken, own: tuple, call: Call, *, scale: float, solves: bool,
+def _intra(q, k, prefix: tuple, beta, taken, own: tuple, call: Call, *, scale: float, products: tuple,
            reads=None):
-    """`(Aqk [R, HV * C], (I + A)^-1 less its unit diagonal [R, HV * C] where the call `solves`)` of each
+    """`(Aqk [R, HV * C], (I + A)^-1 less its unit diagonal [R, HV * C] for a system)` of each
     chunk and value head under a decay a key dimension, as `call.held`, from the decay's `prefix` (`_prefix`'s
     limbs) and each sub-chunk's own blocks `own` (`own_pairs.intra_own`'s, compact: the scores' and the
     system's inverted), in one walk sharing every factor (`_sub_chunk_walk`): each pair of sub-chunks' decay
@@ -86,7 +86,6 @@ def _intra(q, k, prefix: tuple, beta, taken, own: tuple, call: Call, *, scale: f
     chunk_kda_fwd_kernel_inter_solve_fused (fla-core 0.5.2 ops/kda/chunk_intra.py). The system's rows are
     `reads`' `[R, H * Dk]` where given (`recurrence.Hooks.erase` 'read', `intra_rows`), its columns the
     keys'."""
-    products = ("scores", "system") if solves else ("scores",)
     return _sub_chunk_walk(q, k, prefix, beta, taken, own, sub_chunked(call), scale=scale, products=products,
                            reads=reads)
 

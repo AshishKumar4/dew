@@ -931,13 +931,17 @@ def test_documents_entering_memories_of_their_own_are_as_exact_as_each_alone(hoo
                          f'xla {hooks} a forked call\'s documents', seeds=80)
 
 
+def _bf16(operands, *extra):
+    return dataclasses.replace(operands, **{name: getattr(operands, name).astype(jnp.bfloat16)
+                                            for name in ('query', 'key', 'value', *extra)
+                                            if getattr(operands, name) is not None})
+
+
 def narrowed_draw(hooks, seed: int):
     """`entered_draw`'s operands with their queries, keys, values and write gate in bf16, a 16-bit call as the
     recurrence template's fast backward trains it (`mainloop_backward.fast_backward_form`)."""
     operands, seeded = entered_draw(hooks, seed)
-    return dataclasses.replace(operands, **{name: getattr(operands, name).astype(jnp.bfloat16)
-                                            for name in ('query', 'key', 'value', 'beta')
-                                            if getattr(operands, name) is not None}), seeded
+    return _bf16(operands, 'beta'), seeded
 
 
 FORKED_TEMPLATE_FORMS = (
@@ -985,6 +989,20 @@ left a site unresolved at 512 draws, eight at 64 (`seeds_for`, paired)."""
 # reading the output, whose gradient is fp32, the template refuses (`mainloop_backward.fast_backward_form`).
 # A site's setup (its arms' interpreted programs compiled) is most of a cold map task, a draw little of it,
 # so each takes its first wave in one or a few tasks: eight draws in one, 64 or 128 sixteen a task.
+def _gradient_arms(hooks, starts, **shape):
+    """Each draw changes only the differentiable operands. Both routes and the token oracle see
+    the same fixed document starts."""
+    def drawn(seed):
+        operands, = draw(hooks, packed=False, seed=seed, **shape)
+        operands = _bf16(operands)
+        return operands, cotangents(operands, seed)
+
+    def restarted(fn):
+        return jax.jit(with_gradients(lambda operands: fn(dataclasses.replace(operands, starts=starts))))
+
+    return drawn, restarted, restarted(functools.partial(token_by_token, hooks))
+
+
 @pytest.mark.parametrize(('hooks', 'packed', 'seeds'), [
     pytest.param(HOOKS[2], False, 8, id='write-one',
                  marks=pytest.mark.check1_shards(seeds=8, per_task=8)),
@@ -1017,22 +1035,9 @@ def test_the_templates_gradient_without_the_delta_rule_is_as_exact_as_the_portab
     (`chunk_forward.prepared`'s `held`): its output, final memory and every operand's gradient on par from
     float64 with the portable math's (check 1; the bar `recurrence_chunk.chunk_rounding` states for a form
     with no port), the truth the recurrence a token at a time in float64."""
-    starts = draw(hooks, packed, 0, value_heads=UNDELTA_HEADS)[0].starts
-
-    def drawn(seed):
-        (operands,) = draw(hooks, packed, seed, value_heads=UNDELTA_HEADS)
-        # The documents' starts are the call's structure, which every arm closes over: no gradient.
-        operands = dataclasses.replace(operands, starts=None, **{
-            name: getattr(operands, name).astype(jnp.bfloat16) for name in ('query', 'key', 'value')})
-        return operands, cotangents(operands, seed)
-
-    def restarted(fn):
-        return jax.jit(with_gradients(lambda operands: fn(dataclasses.replace(operands, starts=starts))))
-
-    # The many-draw packed sites bounded as a layer bounds its batch (`max_segments`, the draw's most
-    # documents a row): unbounded, the template laid a slot a token, the interpreter walking each dead one
-    # (2 x 71 slots for at most 3 documents a row, a CPU profile). The 8-draw packed sites stay
-    # unbounded, that layout's witnesses.
+    starts = jnp.asarray(marked(PACKED_DOCUMENTS, LENGTH))[:ROWS] if packed else None
+    drawn, restarted, truth = _gradient_arms(hooks, starts, value_heads=UNDELTA_HEADS)
+    # Eight-draw sites exercise the unbounded layout. Larger sites use the layer's document bound.
     bound = {'max_segments': MOST_DOCUMENTS} if packed and seeds > 8 else {}
 
     def on(kernel):
@@ -1040,7 +1045,7 @@ def test_the_templates_gradient_without_the_delta_rule_is_as_exact_as_the_portab
 
     with generation.run_precision(dataclasses.replace(generation.numerics(), forms='accurate')):
         assert_as_exact(on('mosaic_gpu'), on('xla'), drawn, f'{hooks} packed={packed} on the template',
-                        seeds=seeds, truth_fn=restarted(functools.partial(token_by_token, hooks)))
+                        seeds=seeds, truth_fn=truth)
 
 
 ALIGNED_DOCUMENTS = ((0, 23, 24, 40), (9, 48))
@@ -1096,16 +1101,8 @@ def test_a_packed_call_of_whole_chunks_runs_on_its_rows_own_chunks_interpreted(h
     write does, its launches the same."""
     from dew.nn.kernels.templates.recurrence import chunk_forward
 
-    starts = marked(ALIGNED_DOCUMENTS, ALIGNED_LENGTH)
-
-    def drawn(seed):
-        (operands,) = draw(hooks, packed=False, seed=seed, length=ALIGNED_LENGTH)
-        operands = dataclasses.replace(operands, **{
-            name: getattr(operands, name).astype(jnp.bfloat16) for name in ('query', 'key', 'value')})
-        return operands, cotangents(operands, seed)
-
-    def restarted(fn):
-        return jax.jit(with_gradients(lambda operands: fn(dataclasses.replace(operands, starts=starts))))
+    drawn, restarted, truth = _gradient_arms(hooks, marked(ALIGNED_DOCUMENTS, ALIGNED_LENGTH),
+                                             length=ALIGNED_LENGTH)
 
     # The output in the call's 16 bits, as a layer takes it: a write without the delta rule whose output is
     # wider takes no fast backward on a GPU (`mainloop_backward.fast_backward_form`'s `wide`).
@@ -1117,7 +1114,7 @@ def test_a_packed_call_of_whole_chunks_runs_on_its_rows_own_chunks_interpreted(h
     assert calls and all(call.runs and call.rows == 2 * ALIGNED_LENGTH for call in calls), calls
     assert_as_exact(aligned, restarted(documents_alone(hooks, 'mosaic_gpu', ALIGNED_DOCUMENTS)), drawn,
                     f'{hooks} over whole-chunk packed rows, against each document alone', seeds=seeds,
-                    truth_fn=restarted(functools.partial(token_by_token, hooks)))
+                    truth_fn=truth)
 
 
 RATED = recurrence.Hooks(decay='scalar', rated=True, delta=False, skip=True)
