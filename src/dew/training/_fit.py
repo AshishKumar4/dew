@@ -84,6 +84,8 @@ from dew.training.runtime import PreemptionNotice
 from dew.training.selection import Best, HeldBest
 
 if TYPE_CHECKING:
+    from concurrent.futures import Future
+
     from dew.nn.kernels.options import Compiling
     from dew.objectives.base import Objective
     from dew.training._candidates import RunShape
@@ -530,7 +532,7 @@ class FitRun:
     same position (`Trainer._source_opened`) and any other start closes."""
     resumed: Resumed | None = None
     """The checkpoint step a fresh fit resumes and its data position, read once for its start
-    (`Trainer._resumed`)."""
+    (`Trainer._fit`)."""
     stages: tuple[tuple[Stage, ...], tuple[Stage, ...]] = ((), ())
     """The stages that stream reads in and those of them a ramp's (`stages_of`), read as it opened, its
     first batch read or none: what the layout choice plans its first step over (`staged`)."""
@@ -1207,12 +1209,8 @@ def data_resumed(loader: Loader, partition: DataPartition, position: Callable[[]
     """`resumed_on` the training stream `loader` opens for `partition`'s share, closed after: a run's data
     resume decided before anything is written over the run it resumes (`dew.training.startup
     .resume_admitted`)."""
-    stream = loader.train(partition)
-    try:
+    with _opened_at(loader, partition, None) as stream:
         return resumed_on(stream, position, resume=resume, step=step)
-    finally:
-        if isinstance(stream, Closeable):
-            stream.close()
 
 
 def resumed_first(loader: Loader, partition: DataPartition, position: Callable[[], bytes | None], *,
@@ -1503,11 +1501,11 @@ def committed_resume(loader: Loader, partition: DataPartition, resumed: Resumed,
     stage its step stands in, past the phases its saved position finished; refused where it resumes
     `exact`), with the phases `committed` tokens, its checkpoint's, reached ended (`committed_place`), as the
     loop ends them before its next read: one transition, before the start reads, checks or compiles
-    anything (`Trainer._resumed`)."""
+    anything (`Trainer._starting`)."""
     position, differs = resumed.position, resumed.differs
     if position is not None:
         try:
-            with _opened_stream(loader, partition) as stream:
+            with _opened_at(loader, partition, None) as stream:
                 restore_position(_positioned(stream), position)
             return dataclasses.replace(resumed,
                                        position=committed_place(loader, partition, position, committed))
@@ -1517,49 +1515,29 @@ def committed_resume(loader: Loader, partition: DataPartition, resumed: Resumed,
             differs = tuple(changed.differs)
     if not differs:
         return resumed
-    with _opened_stream(loader, partition) as stream:
+    with _opened_at(loader, partition, None) as stream:
         start = restarted(stream, None, position, resumed.step or 0, differs)
     return dataclasses.replace(resumed, position=committed_place(loader, partition, start, committed),
                                differs=differs)
 
 
-@contextlib.contextmanager
-def _opened_stream(loader: Loader, partition: DataPartition) -> Iterator[Iterator[Batch]]:
-    """`loader`'s training read of `partition`, closed after."""
-    stream = loader.train(partition)
-    try:
-        yield stream
-    finally:
-        if isinstance(stream, Closeable):
-            stream.close()
-
-
 @dataclasses.dataclass(frozen=True)
 class Resumed:
-    """What a fit resumes, read once for its start (`Trainer._resumed`; row 9663: each part of the start
-    listed the checkpoints and read the position again): the step every process agrees it continues
+    """What a fit resumes, read once for its start. The step every process agrees it continues
     (`dew.training.startup.resumed_step`), None for a fresh run, and the saved data position this process's
     share reads on from, None where it saved none or its plan changed under a relaxed resume, which starts
     the data again (`differs`, what changed). A configured run hands its fit (`Trainer._fit`) the step it
     chose and admitted before it replaced its record, its data's position read and its numerics compared
-    among what it admitted (`numerics_admitted`; `RunConfig.train`, row 13708), which its start then neither
+    among what it admitted (`RunConfig.train`, row 13708), which its start then neither
     chooses, reads nor checks again."""
 
     step: int | None
     position: bytes | None = None
     differs: tuple[str, ...] = ()
-    numerics_admitted: bool = False
-    read: bool = True
-    """Whether its data's position was read (`position`, `differs`); where not (a configured run holding no
-    record of the run it resumes reads none before its fit), its fit reads it (`Trainer._resumed`)."""
     training: JSON = None
     """The training record its run admitted the step by (`RunConfig._trained_record`: a checkpoint's own,
     the passes of a checkpoint's phases that records none its run's), which its restore takes the phases
     it trained from (`PhasePasses.resumed`); None for the checkpoint's own, read at its restore."""
-    committed: bool = False
-    """Whether its position has the phases its checkpoint's committed tokens reached ended
-    (`Trainer._resumed`, `committed_place`), once for its start: the position it restores, or the one it
-    starts its data again at where its plan changed (`differs`, `restarted`)."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1584,12 +1562,8 @@ class Start:
     kept: bool = False
     """Whether its build is the one its process keeps for the trainer's refits (`traced_draw`'s, under the
     trainer's step key): only such a build's program a refit reads again (`start_build`)."""
-    numerics_admitted: bool = False
-    """Whether its run admitted the numerics of the step it resumes already (`Resumed.numerics_admitted`),
-    which its placing then holds to the rest of the computation alone (`refuse_other_computation`)."""
-    training: JSON = None
-    """The training record its run admitted the step it resumes by (`Resumed.training`), None for the
-    checkpoint's own."""
+    restoring: Future[tuple[TrainState, bytes | None]] | None = None
+    """A resumed start's array read. Its data position has already been admitted on the caller."""
 
     @property
     def placed_variables(self) -> Variables:

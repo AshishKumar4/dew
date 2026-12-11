@@ -316,21 +316,13 @@ def _spread_orthogonalized(updates, *, numbers, coeffs, steps: int, eps: float,
                                       ns_operands(parts[0].dtype, preconditioning, algorithm)))
         apart = math.prod(mesh.shape[axis] for axis in lying)
         starts = np.cumsum([0, *(part.shape[0] // apart for part in parts)])
-        if apart == 1:
-            # One replica's stacks joined along their first axis, as a stack of layers is read row by row
-            # (a stage-local run's update, `dew.training.stages`), and cut back along it.
-            whole = parts[0] if len(parts) == 1 else jnp.concatenate(parts)
-            orthogonal = iterated(whole.reshape(1, *whole.shape), lying, over).reshape(whole.shape)
-            taken = [orthogonal[start:end] for start, end in itertools.pairwise(starts)]
-        else:
-            # Each replica's own matrices joined beside each other (`[replicas, matrices]`), so the join
-            # moves none across replicas.
-            mine = [part.reshape(apart, -1, *part.shape[1:]) for part in parts]
-            orthogonal = iterated(jnp.concatenate(mine, axis=1), lying, over)
-            taken = [orthogonal[:, start:end].reshape(part.shape)
-                     for part, start, end in zip(parts, starts[:-1], starts[1:], strict=True)]
-        for index, matrices in zip(members, taken, strict=True):
-            done[index] = stacks[index][1](matrices)
+        # Keep a replica axis even for one replica. Joining and slicing along the matrix axis
+        # leaves every replica's matrices in place.
+        mine = [part.reshape(apart, -1, *part.shape[1:]) for part in parts]
+        whole = mine[0] if len(mine) == 1 else jnp.concatenate(mine, axis=1)
+        orthogonal = iterated(whole, lying, over)
+        for index, part, (start, end) in zip(members, parts, itertools.pairwise(starts), strict=True):
+            done[index] = stacks[index][1](orthogonal[:, start:end].reshape(part.shape))
     if joined is not None and sizes:
         joined.append(sum(sizes))
     return jax.tree.unflatten(structure, done)

@@ -3,16 +3,15 @@
 import dataclasses
 import functools
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
 import pytest
-from affine_run import Counting
 from diffusion_support import images_of
 
 from dew import registry
@@ -70,43 +69,6 @@ def _data(records=48, batch=8):
     """A Loader value with nothing behind it: the intervals read only its
     record count and its batch."""
     return Loader(train=lambda partition: iter(()), val=None, records=records, batch=batch)
-
-
-class StaleRevision(ValueError):
-    """`RevisionedRun`'s refusal of a resume across its data's revisions."""
-
-
-@dataclasses.dataclass(frozen=True)
-class RevisionedRun(RunConfig):
-    """An outside project's run (docs/key-concepts.md: a `RunConfig` subclass `dew train` runs) whose data an
-    outside store keeps by revision, outside Dew's record: its own resume check refuses a resume across
-    revisions (`check_resume` overridden, its base's check kept), the revision read here (`moved`)."""
-
-    moved: ClassVar[list[bool]] = [False]
-
-    def check_resume(self, saved: Mapping[str, object], *, numerics_stated: bool = False) -> None:
-        super().check_resume(saved, numerics_stated=numerics_stated)
-        if self.moved[0]:
-            raise StaleRevision("the run's data moved to another revision since it was saved")
-
-
-class Tagged(Counting):
-    """A stream whose saved position carries `tag` beside its count, each restored one's tag kept in
-    `restored`, and `on_restore` taken at the first restore."""
-
-    tag = "A"
-    restored: ClassVar[list[str]] = []
-    on_restore: ClassVar[list[Callable[[], None]]] = []
-
-    def get_state(self):
-        return json.dumps({"index": self.index, "tag": Tagged.tag}).encode()
-
-    def set_state(self, state):
-        held = json.loads(state)
-        Tagged.restored.append(held["tag"])
-        while Tagged.on_restore:
-            Tagged.on_restore.pop()()
-        super().set_state(state)
 
 
 class _Bucket:

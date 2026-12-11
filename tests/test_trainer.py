@@ -100,14 +100,16 @@ def test_a_run_records_where_its_optimizers_split_sent_each_parameter():
     assert started(None)[0] is None
 
 
-def test_a_runs_start_reports_each_phase_it_took_once(caplog):
+def test_a_runs_start_reports_each_phase_it_took_once(caplog, monkeypatch, tmp_path):
     """A run's start reports each phase's seconds (data, state's start, first read, fit check, compile,
     placement, evaluations' warming) and the rest to its first step (`startup/other_seconds`) once, beside
     its first logged step's scalars, with its work (JAX's traces, lowerings and compiles, the algebra's
     passes); a fresh start that took the lowering begun beside its compile says so
     (`startup/start_overlapped`): its algebra passed once (row 6847). Its evaluations warm once its first
-    step's result has come, off its start's path, which its timeline logs before them."""
+    step's result has come, off its start's path, which its timeline logs before them. Its model, the
+    user's own, keeps its step's rung record (row 16106: code nothing of Dew's reads kept none)."""
     caplog.set_level(logging.INFO, logger="dew.training.startup")
+    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "rungs"))
     tracker = RecordingTracker()
     trainer = make_trainer(objective=Features(), tracker=tracker)
     trainer.fit(dataset(val=val_batches(3)), steps=3, log_every=1, eval_every=2)
@@ -116,7 +118,7 @@ def test_a_runs_start_reports_each_phase_it_took_once(caplog):
     [first] = [phases for phases in reported if phases]
     seconds = {f"startup/{name}_seconds" for name in (
         "data", "start", "read", "check", "compile", "place", "warm", "other", "traced", "lowered",
-        "compiled", "algebra")}
+        "compiled", "algebra", "dispatch", "wait")}
     work = seconds | {f"startup/{name}" for name in ("compiled_programs", "loaded_programs",
                                                      "algebra_passes")}
     assert set(first) == work | {"startup/start_overlapped"} and first["startup/start_overlapped"] == 1
@@ -125,6 +127,7 @@ def test_a_runs_start_reports_each_phase_it_took_once(caplog):
     came, warmed = (next(index for index, message in enumerate(said) if message.startswith(begun))
                     for begun in ("the first step's result came", "warming the evaluations"))
     assert came < warmed, said
+    assert len(list((tmp_path / "rungs").glob("*.json"))) == 1
     # A run that logs no step reports its start with its outcome, once.
     quiet = RecordingTracker()
     make_trainer(objective=Features(), tracker=quiet).fit(dataset(), steps=2, log_every=100)
@@ -165,6 +168,13 @@ def test_native_frozen_variables_train_save_and_resume_as_plain_ones(tmp_path):
         trainer.checkpoints.wait()
         return trainer, state
 
+    # A resumed source supplies only the shapes of its stored weights during validation.
+    def source(weights):
+        return jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16), weights)
+
+    shaped, _, _ = held_lm_trainer(lambda weights: jax.eval_shape(source, weights))
+    concrete, _, _ = held_lm_trainer(source)
+    assert shaped.validate(batch).device_bytes == concrete.validate(batch).device_bytes
     _, frozen = trained(FrozenDict, tmp_path / "frozen", 2)
     assert type(frozen.variables) is dict and type(frozen.variables["params"]) is dict
     _, resumed = trained(FrozenDict, tmp_path / "frozen", 2)

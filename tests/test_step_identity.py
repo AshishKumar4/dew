@@ -105,8 +105,7 @@ def test_an_exact_resume_refuses_an_external_step_whose_code_changed(tmp_path, m
         step = {"function": shift.shifted, "configured": Configured(shift.shifting, needs=()),
                 "callable": shift.Shifting(), "held": Calling(shift.Shifting()),
                 "class": Applying(shift.Shifting)}[kind]
-        pipeline = Pipeline(ROWS).map(step).shuffle(0).repeat().batch(2)
-        return compile(pipeline, read=read, loading=READ, resume=resume).train(DataPartition())
+        return read_step(step, read=read, resume=resume)
 
     state = saved_after_one(reader)
     assert resumed_changes(reader(), state) == ()
@@ -152,8 +151,7 @@ def test_an_exact_resume_holds_a_child_steps_own_code_beside_its_bases(tmp_path,
     loaded = importlib.import_module(child.stem)
 
     def reader():
-        pipeline = Pipeline(ROWS).map(loaded.Step()).shuffle(0).repeat().batch(2)
-        return compile(pipeline, read="indexed", loading=READ, resume="exact").train(DataPartition())
+        return read_step(loaded.Step())
 
     state = saved_after_one(reader)
     assert resumed_changes(reader(), state) == ()
@@ -191,8 +189,7 @@ def test_a_scripts_class_step_is_held_by_its_own_code_not_the_scripts_other_line
 
     def reader():
         monkeypatch.setattr(loaded.Adding, "__module__", "__main__")
-        pipeline = Pipeline(ROWS).map(loaded.Adding(1)).shuffle(0).repeat().batch(2)
-        return compile(pipeline, read="indexed", loading=READ, resume="exact").train(DataPartition())
+        return read_step(loaded.Adding(1))
 
     state = saved_after_one(reader)
     script.write_text(SCRIPT.format(rate=2, times=1))
@@ -258,8 +255,7 @@ def test_a_step_reading_a_container_that_holds_itself_resumes_exactly_until_it_c
     cyclic = importlib.import_module(module.stem)
 
     def reader(resume="exact"):
-        pipeline = Pipeline(ROWS).map(cyclic.shifted).shuffle(0).repeat().batch(2)
-        return compile(pipeline, read=read, loading=READ, resume=resume).train(DataPartition())
+        return read_step(cyclic.shifted, read=read, resume=resume)
 
     state = saved_after_one(reader)
     assert resumed_changes(reader(), state) == ()
@@ -421,8 +417,7 @@ GENERATED_AT = {"by": 1, "scale": 1, "over": 20, "value": 3, "slots": "", "span"
 
 def shifting_reader(generated, resume="exact"):
     """A read of `ROWS` through the step of `generated`'s `Shifting`, resuming as `resume` says."""
-    pipeline = Pipeline(ROWS).map(generated.Shifting()).shuffle(0).repeat().batch(2)
-    return compile(pipeline, read="indexed", loading=READ, resume=resume).train(DataPartition())
+    return read_step(generated.Shifting(), resume=resume)
 
 
 @pytest.mark.parametrize(("edit", "assigned"), [
@@ -443,27 +438,8 @@ def shifting_reader(generated, resume="exact"):
          "an attrs field part named nowhere (its alias)", "attrs annotation's generic form"])
 def test_an_exact_resume_refuses_a_step_whose_generated_classs_default_or_factory_changed(
         tmp_path, monkeypatch, edit, assigned):
-    """A step of a class of the user's file, stated by its members, whose code builds classes of the file
-    that a generator made (`GENERATED`) reads their defaults and factories as its code: each edited in the
-    file, or a plain dataclass's default or class variable set on the class at run time, refuses an exact
-    resume, the change named in code; unchanged, the step resumes exactly. A slot's descriptor skipped its
-    default (train 942's review), a slotted child's override and every factory went unstated (train 947's),
-    and so did a value set at run time, a class variable and an attrs class's fields (train 950's), and an
-    attrs field's converter, which its generated `__init__` alone holds (train 951's), and its setter hook
-    and eq and order keys, which its generated methods hold; its validators of attrs' own (`instance_of`,
-    `and_`) made the step inexact, refusing an unchanged exact resume (train 953's); a class-level setter
-    hook and a field's eq flag went unstated, and an unset field of an attrs instance the step reads crashed
-    its statement (train 955's); a dataclass's eq option and a field's compare flag, which decide what its
-    comparisons read, went unstated, the resume reading other rows (the base review of 67fd128db); a
-    converter nested in `pipe` left the step inexact, and so did an attrs instance the step's dataclass
-    holds (train 957's). A dataclass field's keyword-only flag, which its
-    generated `__init__` and `__match_args__` read, an attrs factory's `takes_self` and an annotation a
-    converter reads went unstated, each a part of a field no hand list named (the evening audit of
-    2026-11-16); every part is stated now, an attrs field's alias among them, which no code of Dew names. A
-    field whose setter attrs leaves as it is (`attrs.setters.NO_OP`, a bare sentinel) left the step inexact,
-    refusing an unchanged exact resume (train 974's review). A field annotated with `Annotated` metadata in
-    a union crashed the step's statement, and its generic form (`list[...]` or `typing.List[...]`, which the
-    converter tells apart) went unstated (the base review of 25b3f299c)."""
+    """Changing a generated class's defaults, factories, slots, comparison rules, converters,
+    validators or annotations changes the step's identity, including changes made at runtime."""
     module = tmp_path / f"generated_{uuid4().hex}.py"
     # Saved and edited under the same slotting, so an edit changes the factory alone.
     start = {**GENERATED_AT, **{name: value for name, value in edit.items() if name == "slots"}}
@@ -584,8 +560,7 @@ def test_a_scripts_step_resumes_exactly_until_its_classes_factory_or_metaclass_c
         for held in (scripted.Meta, scripted.Scaled, scripted.Settings, scripted.Stepping):
             monkeypatch.setattr(held, "__module__", "__main__")
         monkeypatch.setitem(sys.modules, "__main__", scripted)
-        pipeline = Pipeline(ROWS).map(scripted.Stepping()).shuffle(0).repeat().batch(2)
-        return compile(pipeline, read="indexed", loading=READ, resume="exact").train(DataPartition())
+        return read_step(scripted.Stepping())
 
     state = saved_after_one(reader)
     assert resumed_changes(reader(), state) == ()
@@ -662,8 +637,7 @@ def test_a_position_saved_before_reached_code_is_held_to_what_it_saved(tmp_path,
     shift = importlib.import_module(module.stem)
 
     def reader(resume="exact"):
-        pipeline = Pipeline(ROWS).map(Calling(shift.Shifting())).shuffle(0).repeat().batch(2)
-        return compile(pipeline, read="indexed", loading=READ, resume=resume).train(DataPartition())
+        return read_step(Calling(shift.Shifting()), resume=resume)
 
     place = json.loads(saved_after_one(reader))[_position.ENVELOPE]
     plan = {name: value for name, value in place["plan"].items() if name != "reached"}
@@ -746,8 +720,7 @@ def test_an_exact_resume_holds_the_code_a_steps_methods_reach(tmp_path, monkeypa
                  "an inherited method": lambda: callers.Child(), "a function step": lambda: callers.shifted,
                  "a Grain transform": lambda: callers.Shifting()}
         step = steps[kind]()
-        pipeline = Pipeline(ROWS).map(step).shuffle(0).repeat().batch(2)
-        return compile(pipeline, read="indexed", loading=READ, resume=resume).train(DataPartition())
+        return read_step(step, resume=resume)
 
     state = saved_after_one(reader)
     module.write_text(REACHING.format(by=1, other=10))
@@ -805,8 +778,7 @@ def test_an_exact_resume_refuses_an_attrs_step_whose_long_array_changed(tmp_path
     remapped = importlib.import_module(module.stem)
 
     def reader(changed=False):
-        pipeline = Pipeline(ROWS).map(remapped.step(changed, held)).shuffle(0).repeat().batch(2)
-        return compile(pipeline, read="indexed", loading=READ, resume="exact").train(DataPartition())
+        return read_step(remapped.step(changed, held))
 
     state = saved_after_one(reader)
     assert resumed_changes(reader(), state) == ()
@@ -892,8 +864,7 @@ def test_an_exact_resume_refuses_a_steps_hidden_field_that_changed_and_holds_one
     credentials) changes nothing it reads, and the run resumes exactly (train 966's review, F3); a subclass
     no decorator made holds its base's fields, which state it too (train 1013's review, F2)."""
     def reader(**settings):
-        pipeline = Pipeline(ROWS).map(hidden.remap(kind, **settings)).shuffle(0).repeat().batch(2)
-        return compile(pipeline, read="indexed", loading=READ, resume="exact").train(DataPartition())
+        return read_step(hidden.remap(kind, **settings))
 
     state = saved_after_one(reader)
     assert resumed_changes(reader(note="another"), state) == ()
@@ -907,8 +878,7 @@ def test_a_step_whose_fields_lead_back_to_it_compiles_and_resumes_exactly(hidden
     and its pipeline compiles, reads and resumes exactly; describing it recursed past Python's limit and
     crashed the compile (train 966's review, F2)."""
     def reader():
-        pipeline = Pipeline(ROWS).map(hidden.route(kind)).shuffle(0).repeat().batch(2)
-        return compile(pipeline, read="indexed", loading=READ, resume="exact").train(DataPartition())
+        return read_step(hidden.route(kind))
 
     state = saved_after_one(reader)
     assert resumed_changes(reader(), state) == ()
@@ -922,10 +892,9 @@ BUMPED = jax.jit(_bumped)
 """A jitted function of this module's own, which a step's code reads."""
 
 
-def read_exactly(step):
-    """`ROWS` read through `step`, shuffled and batched by two, resumed exactly."""
+def read_step(step, *, read="indexed", resume="exact"):
     pipeline = Pipeline(ROWS).map(step).shuffle(0).repeat().batch(2)
-    return compile(pipeline, read="indexed", loading=READ, resume="exact").train(DataPartition())
+    return compile(pipeline, read=read, loading=READ, resume=resume).train(DataPartition())
 
 
 def shifted_by(seed: int):
@@ -952,7 +921,7 @@ def library_scaled_by(factor: int):
 
 @pytest.mark.parametrize(("made", "same", "other"), [
     (shifted_by, 0, 1), (library_scaled_by, 3, 4)], ids=["own", "library"])
-def test_a_step_made_inside_a_function_resumes_exactly_only_with_its_closure(made, same, other):
+def test_a_step_made_inside_a_function_resumes_exactly_only_with_its_closure(made, same, other, monkeypatch):
     """A step made inside a function is stated by its code and what it reads, its closure among it
     (`dew._stated.stated`), whosever module made it: one of the user's own, which reads a jitted function
     of the user's and closes over a typed PRNG key, and one a library's module made (`library_scaled_by`).
@@ -962,12 +931,17 @@ def test_a_step_made_inside_a_function_resumes_exactly_only_with_its_closure(mad
     and F3), and a library's held by its module's version alone shared one identity over any closure
     (train 1022's review)."""
     def reader(value):
-        return read_exactly(made(value))
+        return read_step(made(value))
 
     state = saved_after_one(lambda: reader(same))
     assert resumed_changes(reader(same), state) == ()
     with pytest.raises(ValueError):
         resumed_changes(reader(other), state)
+    if made is shifted_by:
+        # The same source code wrapped under a different jit policy has a different trace identity.
+        monkeypatch.setattr(sys.modules[__name__], "BUMPED", jax.jit(_bumped, inline=True))
+        with pytest.raises(ValueError):
+            resumed_changes(reader(same), state)
 
 
 def shifted_where_weak(value):
@@ -1014,10 +988,10 @@ def test_a_captured_array_differing_only_in_what_its_bytes_do_not_hold_refuses_e
         assert str(saved.dtype) == str(other.dtype)
         step = shifted_by_key
 
-    state = saved_after_one(lambda: read_exactly(step(saved)))
-    assert resumed_changes(read_exactly(step(saved)), state) == ()
+    state = saved_after_one(lambda: read_step(step(saved)))
+    assert resumed_changes(read_step(step(saved)), state) == ()
     with pytest.raises(ValueError):
-        resumed_changes(read_exactly(step(other)), state)
+        resumed_changes(read_step(step(other)), state)
 
 
 @dataclasses.dataclass(frozen=True)

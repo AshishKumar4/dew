@@ -136,22 +136,29 @@ def test_a_step_whose_admission_refuses_every_candidate_is_refused_by_its_search
 
 
 @pytest.mark.compiles_at_run(reason=AT_RUN)
-@pytest.mark.parametrize("fetched", [False, True], ids=["called", "fetched"])
-def test_a_program_whose_keywords_are_named_as_its_own_call_runs(fetched):
-    """A function whose keyword arguments are named `args`, `kwargs` and `executable`, run through Dew's
-    compile point, called or its executable fetched and called (`OuterProgram.invoked`), takes them as its
-    own, never as the call's (review of row 12131's P0: `invoked`'s named parameters took them, a
-    TypeError before dispatch)."""
+def test_a_program_whose_keywords_are_named_as_its_own_call_runs():
+    """Both call paths pass keywords through to a locally defined program after warming it."""
+    from typing import NamedTuple
+
     from dew.nn.kernels import options
 
+    class Loss(NamedTuple):
+        value: jax.Array
+
     def named(x, *, args, kwargs, executable):
-        return x * args + kwargs - executable
+        return Loss(x * args + kwargs - executable)
 
     compiled = options.program(named)
     given = {"args": jnp.float32(2.0), "kwargs": jnp.float32(3.0), "executable": jnp.float32(1.0)}
     x = jnp.arange(3.0)
-    ran = options.Fetched(compiled)(x, **given) if fetched else compiled(x, **given)
-    assert jax.device_get(ran).tolist() == jax.device_get(x * 2.0 + 3.0 - 1.0).tolist()
+    with options.collecting() as warm:
+        compiled(x, **given)
+    # Its local result class cannot be exported, but a warm pass still admits the executable it runs.
+    executable, *_ = compiled.resolved(x, **given)
+    assert not warm and warm.live[id(executable)] is executable
+    for call in (compiled, options.Fetched(compiled)):
+        ran = call(x, **given)
+        assert jax.device_get(ran.value).tolist() == [2., 4., 6.]
 
 
 @pytest.mark.gpu(reason="a program's admission charges a GPU's room outside XLA's pool alone")
@@ -291,9 +298,7 @@ def test_an_inspected_runs_sampled_step_is_taken_as_run_once_it_completes():
 
 
 def test_the_sized_pool_is_recorded_with_what_it_left_room_for(monkeypatch):
-    """A pool Dew sized states the run's bound, the share it took, each GPU's bytes its communicators need
-    and the room it left them, which the fit check's record carries into the run record; the pool's share
-    goes to XLA through the environment."""
+    """Budget every group once, including the cross-rank group already created by the join."""
     monkeypatch.setenv("XLA_PYTHON_CLIENT_MEM_FRACTION", "0.97")
     monkeypatch.delenv("XLA_PYTHON_CLIENT_PREALLOCATE", raising=False)
     sized = communicators.sized_pool(measure=lambda: NEEDS, memories=lambda: MEMORY, cuda=True, opened=False)
@@ -302,6 +307,20 @@ def test_the_sized_pool_is_recorded_with_what_it_left_room_for(monkeypatch):
     assert sized.needed == NEEDS.needed(EVERY, MEMORY, runtime=True)
     assert sized.room == {gpu: free - int(sized.share * total) for gpu, (free, total) in MEMORY.items()}
     assert sized.record()["room"] == {str(gpu): room for gpu, room in sized.room.items()}
+    joined = communicators.sized_pool(measure=lambda: NEEDS, memories=lambda: MEMORY, cuda=True,
+                                      opened=False, processes=2)
+    assert joined is not None and joined.share < sized.share
+    assert joined.needed == {gpu: taken + NEEDS.collective[2] for gpu, taken in sized.needed.items()}
+    one = communicators.sized_pool(measure=lambda: None, memories=lambda: {0: MEMORY[0]}, cuda=True,
+                                   opened=False, processes=2)
+    assert one is not None and one.room[0] == MEMORY[0][0] - int(one.share * MEMORY[0][1])
+    # Simulate rank one. The barrier consumed 1 GiB and the allocator grew by 1 GiB.
+    resident = communicators.Resident()
+    used = resident.joined(one, (-1, 0), 2, ({0: 2 * GIB}, {0: 0}), ({0: 0}, {0: GIB}))
+    assert used.needed == {0: GIB}
+    resident.admit(Collectives(frozenset({(-1, 0)})), used.needs, used.room, lambda _: 0)
+    with pytest.raises(CommunicatorRoom):
+        resident.admit(Collectives(frozenset({(0, -1)})), used.needs, used.room, lambda _: 0)
 
 
 def a_program_on_this_gpu_is_admitted_against_the_room_its_pool_left(tmp_path):

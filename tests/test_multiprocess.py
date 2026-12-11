@@ -457,6 +457,7 @@ def test_four_processes_build_the_same_mesh_as_two(tmp_path):
     reports = run_pool("topology", tmp_path, 4, fsdp_size=2, start=zoned)
     for index, report in enumerate(reports):
         assert not report["cached"] and report["run_timestamp"] == reports[0]["run_timestamp"]
+        assert report["fits"] == [True, False, True] and report["refusals"] == 1
         assert report["process_index"] == index
         assert report["local_device_count"] == MESH_DEVICES // 4
         assert report["mesh_shape"] == {"diloco": 1, "data": MESH_DEVICES // 2, "expert": 1, "fsdp": 2,
@@ -1424,15 +1425,16 @@ def persistent_bytes(checkpoints: Path) -> dict[str, bytes]:
 
 
 @pytest.mark.distributed
-def test_every_process_writes_its_own_local_checkpoint_every_n_steps(tmp_path):
+@pytest.mark.shared_setup("whole_local_pool")
+def test_every_process_writes_its_own_local_checkpoint_every_n_steps(tmp_path, whole_local_pool):
     """A pool run to the end: every process holds exactly the newest local
     step under a directory of its own, the persistent directory holds the
     persistent cadence and nothing of the local one. A run whose last step
     no cadence saves, its processes killed inside its final evaluation (each
     ends at once, as a kill ends it, no cleanup run), wrote that step whole
     before the evaluation ran, and a fresh pool restores it."""
-    directory = tmp_path
-    reports = run_pool("fit", directory / "out", 2, **local_flags(directory))
+    out, reports = whole_local_pool
+    directory = out.parent
     for index, report in enumerate(reports):
         assert report["step"] == STEPS
         assert report["local_path"] == str(directory / "local" / f"process{index}")
@@ -1442,12 +1444,12 @@ def test_every_process_writes_its_own_local_checkpoint_every_n_steps(tmp_path):
         assert report["written_steps"] == [SAVE_EVERY, 2 * SAVE_EVERY, STEPS]
     assert committed_steps(worker.checkpoint_dir(directory / "run", "local")) == [
         SAVE_EVERY, 2 * SAVE_EVERY, STEPS]
-    ended = {"name": "ended", "run_dir": directory / "ended", "fsdp_size": 2, "steps": STEPS - 1,
+    ended = {"name": "ended", "run_dir": tmp_path / "ended", "fsdp_size": 2, "steps": STEPS - 1,
              "save_every": SAVE_EVERY, "records": RECORDS}
     with pytest.raises(AssertionError):
-        run_pool("fit", directory / "killed", 2, exit_in_evaluation=True, **ended)
+        run_pool("fit", tmp_path / "killed", 2, exit_in_evaluation=True, **ended)
     assert all(report["restored_step"] == STEPS - 1
-               for report in run_pool("fit", directory / "restored", 2, **ended))
+               for report in run_pool("fit", tmp_path / "restored", 2, **ended))
 
 
 @pytest.mark.distributed
@@ -1459,7 +1461,7 @@ def test_a_pools_local_step_restores_into_a_template_holding_an_array_it_never_w
                        local_dir=tmp_path / "local")
     for report in reports:
         assert report == {"refused": None, "made": [0.0, 1.0, 2.0], "as_written": True,
-                          "control": {"consumed_examples": worker.BATCH, "patience": 3}}, report
+                          "control": {"consumed_examples": worker.BATCH, "patience": 3}, "window": 1}, report
 
 
 @pytest.mark.distributed
@@ -1487,6 +1489,7 @@ def test_a_local_save_that_fails_in_the_background_ends_the_pool(tmp_path):
 
 
 @pytest.mark.distributed
+@pytest.mark.shared_setup("whole_local_pool")
 def test_a_killed_pool_resumes_from_the_newer_local_checkpoint(tmp_path, killed_local_pool,
                                                                 whole_local_pool):
     """The resume reads local step eight on every process, not persistent
@@ -1523,6 +1526,7 @@ def test_a_killed_pool_resumes_from_the_newer_local_checkpoint(tmp_path, killed_
 
 
 @pytest.mark.distributed
+@pytest.mark.shared_setup("whole_local_pool")
 def test_a_process_that_lost_its_local_copy_recovers_it_from_a_replica(tmp_path, killed_local_pool,
                                                                        whole_local_pool):
     """Process 1's local directory is gone, as a replaced host's is. Its shards each have a copy on

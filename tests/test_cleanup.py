@@ -419,6 +419,6 @@ def test_a_run_unwinding_with_its_own_failure_keeps_it_and_notes_its_rollouts_fa
             raise OSError("the engine")
 
     primary = RuntimeError("the run's own")
-    _closed(None, None, primary, Rollout())
+    _closed(None, primary, Rollout())
     notes = " ".join(primary.__notes__)
     assert "closing the rollout failed" in notes and "OSError('the engine')" in notes
