@@ -288,7 +288,9 @@ def _hooks() -> list:
 
 def test_two_hooks_share_an_identity_only_where_they_lower_to_one_program():
     """The identity's invariant (`tuning.KernelOp.identified`): two hooks of one launch's identity lower to
-    one program, the same equations and constants, over every pair of hooks of every kind (`_hooks`)."""
+    one program, the same equations and constants, over every pair of hooks of every kind (`_hooks`); and
+    where two do at the tile their identity is read and differ at the tile their kernel calls them (row
+    14179), the kernel's trace calling the second is refused."""
     op = _HookedKernel()
     tile = jnp.ones((8, 16), jnp.float32)
     hooks = _hooks()
@@ -302,6 +304,29 @@ def test_two_hooks_share_an_identity_only_where_they_lower_to_one_program():
         if first == second:
             assert lowered(one) == lowered(other), f"{one} and {other} share {first}"
             assert_computes_the_oracle(one(tile), other(tile), f"{one} and {other}", roundings=0)
+
+    # Row 14179: two hooks alike at the square their identity is read at, apart at the rectangle the
+    # kernel calls them at, share the identity; the kernel's trace calling the second through the tuner
+    # (`tuning.called`) is refused, never named, certified or refused as the first's.
+    def doubled(value):
+        return value * 2.0
+
+    def squares_doubled(value):
+        return value * (2.0 if value.shape[0] == value.shape[1] else 3.0)
+
+    square = jax.ShapeDtypeStruct((16, 16), jnp.float32)
+    assert tuning.program(doubled, square) == tuning.program(squares_doubled, square)
+    arguments = op.bind(TILE, _Hooks(None, ()))
+
+    def kernel_called(hook):
+        with generation.assumed("sm90"), report.launching(op, arguments, 1):
+            report.named("hooked_kernel")
+            jax.make_jaxpr(lambda value: tuning.called(hook, value))(jnp.ones((2, 16), jnp.float32))
+
+    kernel_called(doubled)
+    kernel_called(doubled)
+    with pytest.raises(NotImplementedError, match="calls its hooks at programs"):
+        kernel_called(squares_doubled)
 
 
 def _traced(block: compiles.Compiles) -> int:
