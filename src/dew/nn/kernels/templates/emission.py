@@ -512,7 +512,7 @@ def _product(equation) -> Work:
     `wgmma.mma_async` shapes), each of its warpgroup's warps issuing each (`Work.control`);
     a `tcgen05.mma`'s, one thread's."""
     m, n, k = _shape(equation)
-    dtype = equation.invars[1].aval.dtype
+    dtype = _left_dtype(equation)
     work = _tensor(dtype, 2 * m * n * k)
     if equation.primitive is not gpu.wgmma_ref_p:
         return work
@@ -537,7 +537,7 @@ def _columns(equation) -> float:
     """A product's columns as a waited one's latency counts them (`cost.Chain.columns`): its `n` columns, each
     a step of 128 bytes of its depth (a 16-bit operand 64 deep)."""
     _, n, k = _shape(equation)
-    return n * k * jnp.dtype(equation.invars[1].aval.dtype).itemsize / 128
+    return n * k * jnp.dtype(_left_dtype(equation)).itemsize / 128
 
 
 def _shape(equation) -> tuple[int, int, int]:
@@ -552,6 +552,13 @@ def _shape(equation) -> tuple[int, int, int]:
     m, n = _logical(avals[0], trees.get("acc_transforms_tree"), leaves("acc_transforms_tree"))[-2:]
     k = _logical(avals[1], trees.get("a_transforms_tree"), leaves("a_transforms_tree"))[-1]
     return m, n, k
+
+
+def _left_dtype(equation):
+    """A tensor-core product's left operand's dtype as its transforms read it (a ref union's member's)."""
+    trees, split = _transforms(equation)
+    left = [atom.aval for atom in split.get("a_transforms_tree", ())]
+    return _transformed(equation.invars[1].aval, trees.get("a_transforms_tree"), left).dtype
 
 
 def _transforms(equation) -> tuple[dict, dict]:
@@ -579,7 +586,7 @@ def _called(equation, control: multiprocessor.Control, picked: Callable[[Sequenc
     formed once, outside its loop); a call 256 columns wide its assembler's no-ops (`Control.wide`)."""
     _, n, k = _shape(equation)
     _, split = _transforms(equation)
-    dtype = equation.invars[1].aval.dtype
+    dtype = _left_dtype(equation)
     instructions = -(-n // 256) * -(-k * jnp.dtype(dtype).itemsize // 32)
     issued = control.wide * -(-n // 256) if n >= 256 else 0.0
     operands = ((equation.invars[1], "a_transforms_tree"), (equation.invars[2], "b_transforms_tree"))
