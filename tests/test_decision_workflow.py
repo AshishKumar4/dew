@@ -19,7 +19,7 @@ import jax
 import numpy as np
 import pytest
 from model_support import attending
-from real_tokenizers import backbone_reading, real_tokenizer
+from real_tokenizers import backbone_reading
 from reference_error import assert_fp32_reduction_bound
 from run_kinds import cli_settings, saved_record, scalars
 from scenario_contract import (
@@ -34,6 +34,7 @@ import dew
 from dew.config import ObjectiveConfig
 from dew.data import Files
 from dew.data.dataset import Loading
+from dew.data.text import HFTokenizer
 from dew.decision import Choice, Example, decisions
 from dew.decision.config import DecisionRunConfig, JointShape, Letters, RowBudgets
 from dew.decision.data import Group
@@ -158,9 +159,10 @@ def backbone(tmp_path_factory) -> Path:
 
 
 @functools.cache
-def window(head: str) -> int:
+def window(head: str, backbone: Path) -> int:
     """Room for the largest admitted question group. No scenario axis asks for unused attention padding."""
-    encoder = real_tokenizer("gpt2")
+    # The run uses the assembled checkpoint's chat template as well as its vocabulary.
+    encoder = HFTokenizer(str(backbone), local_files_only=True)
     specials = Specials.of(encoder)
     if head == "joint":
         layout = SegmentLayout.joint_row(max_len=1 << 16)
@@ -168,9 +170,10 @@ def window(head: str) -> int:
         labels = Labels().spelled(encoder, len(INTENTS)) if head == "letters" else None
         layout = SegmentLayout.state_first_row(max_len=1 << 16, option_text="described", labels=labels,
                                                option_tokens=OPTION_TOKENS, shared_state=1)
+    admitted = (Example.of(line(each)) for examples, planted in (TRAIN, HELD) for each in examples
+                if planted.get(each.state) != "unfit")
     lengths = (sum(len(row.tokens) for row in layout.rows(encoder, specials, each.state, each.questions))
-               for examples, planted in (TRAIN, HELD) for each in examples
-               if planted.get(each.state) != "unfit")
+               for each in admitted)
     return 32 * math.ceil(max(lengths) / 32)
 
 
@@ -189,7 +192,7 @@ def run_of(cell: Cell, backbone: Path, root: Path) -> DecisionRunConfig:
         head=HEADS[cell.head],
         # A question head's rows a question each, as Laya's release lays them; a letter readout's as its
         # layout derives them, a request's questions over one copy of its state.
-        rows=RowBudgets(max_len=window(cell.head), shared_state=1 if cell.head == "question" else None,
+        rows=RowBudgets(max_len=window(cell.head, backbone), shared_state=1 if cell.head == "question" else None,
                         option_tokens=None if cell.joint else OPTION_TOKENS),
         objective=ObjectiveConfig(functools.partial(DecisionObjective,
                                                     consistency=cell.consistency)), calibrate=False,
