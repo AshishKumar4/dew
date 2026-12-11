@@ -37,8 +37,10 @@ compiled = [program(lambda rows: rows @ rows.T, step={"xla_gpu_enable_triton_gem
                                                       "xla_gpu_enable_cublaslt": False}).compiled(wide),
             program(lambda image, kernel: jax.lax.conv(image, kernel, (1, 1), "SAME")).compiled(
                 image, kernel)]
-calls = sorted({call for each in compiled for call in ("__cublas$gemm", "__cublas$lt$matmul", "__cudnn$conv")
-                 if call in each.as_text()})
+from dew.telemetry.hlo import instructions
+targets = {instruction.custom_call_target for each in compiled
+           for module in each.runtime_executable().hlo_modules() for instruction in instructions(module)}
+calls = sorted(targets & {"__cublas$gemm", "__cublas$lt$matmul", "__cudnn$conv"})
 before = gpu_free_bytes(device.local_hardware_id)
 jax.block_until_ready([compiled[0](rows), compiled[1](rows), compiled[2](wide), compiled[3](image, kernel)])
 print(json.dumps({"calls": calls, "before": before, "after": gpu_free_bytes(device.local_hardware_id)}))
