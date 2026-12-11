@@ -18,31 +18,23 @@ from dew.checkpoints import Checkpoints, Ranking
 from dew.training import DiLoCo, MeshSpec, TrainerAdvanced
 
 
-@pytest.mark.parametrize("scaled", [False, True], ids=["unscaled", "scaled"])
-def test_an_optimizer_given_an_infinite_bound_trains_and_saves(tmp_path, scaled):
+@pytest.mark.parametrize(("nested", "scaled"), [(False, False), (False, True), (True, False)],
+                         ids=["unscaled", "scaled", "nested"])
+def test_an_optimizer_given_an_infinite_bound_trains_and_saves(tmp_path, nested, scaled):
     """An optimizer handed a hyperparameter of infinity, a clip's bound injected beside its state
     (`optax.inject_hyperparams`), trains finite values and saves them: the bound is a control value no step's
     gradient writes, which neither a step's acceptance under a loss scale nor a save's refusal reads as a
     non-finite state (the base review of 2026-11-15: such a run crashed at its first save, and under a loss
-    scale every step was rejected)."""
-    unbounded = optax.chain(optax.inject_hyperparams(optax.clip)(max_delta=math.inf), optax.sgd(0.1))
-    state = make_trainer(tmp_path, optimizer=unbounded, advanced=TrainerAdvanced(dynamic_scale=scaled)).fit(
-        dataset(), steps=3, log_every=100, checkpoint_every=1)
-    assert int(state.updates) == 3
-    assert Checkpoints(str(tmp_path / "run")).latest == 3
-
-
-def test_an_optimizer_injecting_an_infinite_bound_inside_another_injection_trains_and_saves(tmp_path):
-    """A clip's bound of infinity injected inside an injected rate's chain (`optax.inject_hyperparams` of a
-    factory whose chain injects its own) is a control value at any depth: the run trains, its updates
-    counted, and saves. It was read as a state that is not finite, and its first save refused it."""
+    scale every step was rejected). So at any depth (`nested`): a bound injected inside an injected rate's
+    chain, which was read as a state that is not finite, its first save refusing it."""
     def chained(learning_rate):
         return optax.chain(optax.inject_hyperparams(optax.clip_by_global_norm)(max_norm=math.inf),
                            optax.sgd(learning_rate))
 
-    nested = optax.inject_hyperparams(chained)(learning_rate=0.1)
-    state = make_trainer(tmp_path, optimizer=nested).fit(dataset(), steps=3, log_every=100,
-                                                         checkpoint_every=1)
+    unbounded = (optax.inject_hyperparams(chained)(learning_rate=0.1) if nested else
+                 optax.chain(optax.inject_hyperparams(optax.clip)(max_delta=math.inf), optax.sgd(0.1)))
+    state = make_trainer(tmp_path, optimizer=unbounded, advanced=TrainerAdvanced(dynamic_scale=scaled)).fit(
+        dataset(), steps=3, log_every=100, checkpoint_every=1)
     assert int(state.updates) == 3
     assert Checkpoints(str(tmp_path / "run")).latest == 3
 

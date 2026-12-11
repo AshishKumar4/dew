@@ -13,6 +13,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import hashlib
+import os
 import shutil
 import threading
 import time
@@ -33,7 +34,7 @@ from pool_records import (
     online_pipeline,
     replicated_loader,
 )
-from process_support import grid_refusals, refusal, serve_mode, worker_parser
+from process_support import compiled_while, grid_refusals, refusal, serve_mode, worker_parser
 from rl_support import pooled_rollout, rollout_prompts
 
 from dew.data import Loading, Phase, Tokens, phases
@@ -626,6 +627,24 @@ def mode_fit(args) -> dict:
             loader = BlockUntilKilled(loader, args.block_after)
         def open_train(partition):
             return iter(loader)
+    trained: list[int] = []
+    if args.exit_in_evaluation:
+        # A validation split whose read past the run's last batch ends the process at once, as a kill does,
+        # no cleanup run: inside the run's final evaluation, its only read but the one its start declares by.
+        reading = open_train
+
+        def open_train(partition):
+            for index, batch in enumerate(reading(partition), start=1):
+                trained.append(index)
+                yield batch
+
+    def open_validation(partition):
+        if len(trained) >= args.steps:
+            os._exit(9)
+        yield next(iter(indexed_loader(args.records, rows)))
+
+    from diffusion_support import RowsRead
+
     from dew.training import Observe
     # The variables, split over the processes by fsdp, which an observation gathers whole on each.
     observe = None if args.observe_every is None else Observe(args.observe_every,
@@ -640,8 +659,10 @@ def mode_fit(args) -> dict:
         observe = Observe(1, blocked(checkpoints, loader, (restored_step or 0) + args.block_after,
                                      Path(args.notify)))
     try:
-        state = trainer.fit(Loader(open_train, val=None, batch=BATCH, records=args.records),
-                            steps=args.steps, log_every=1, checkpoint_every=args.save_every, observe=observe)
+        state = trainer.fit(Loader(open_train, val=open_validation if args.exit_in_evaluation else None,
+                                   batch=BATCH, records=args.records),
+                            steps=args.steps, log_every=1, checkpoint_every=args.save_every, observe=observe,
+                            metrics=(RowsRead(),) if args.exit_in_evaluation else ())
     except ValueError as refusal:
         if not args.refusal:
             raise
@@ -2245,13 +2266,20 @@ def mode_whole_validation(args) -> dict:
     from objective_data import corpus_windows
     from test_whole_validation import POOLED, evaluated, perplexity
 
+    from dew.training import evaluation
+
     index = int(args.part)
     root = Path(args.run_dir) / f"process{jax.process_index()}"
     windows = corpus_windows(root / "corpus")
-    passes = {name: evaluated(name, windows, root / name) for name in POOLED[index]}
+    # The programs compiled while a pass scores its batches, which it compiles on every process before
+    # (`evaluation.compiled_on_every_process`).
+    with compiled_while(evaluation, "_score_split") as compiled:
+        passes = {name: evaluated(name, windows, root / name) for name in POOLED[index]}
+    scored = sorted(set(compiled))
     if index:
-        return {"passes": passes}
-    return {"passes": passes, "perplexity": perplexity(windows), "one": perplexity(windows, 1)}
+        return {"passes": passes, "compiled_while_scoring": scored}
+    return {"passes": passes, "perplexity": perplexity(windows), "one": perplexity(windows, 1),
+            "compiled_while_scoring": scored}
 
 
 def mode_host_fields(args) -> dict:
@@ -2429,6 +2457,8 @@ def parse_args(argv=None):
     parser.add_argument("--local-dir", help="every process's local checkpoint directory")
     parser.add_argument("--local-every", type=int)
     parser.add_argument("--records", type=int, default=BATCH * 16)
+    parser.add_argument("--exit-in-evaluation", action="store_true",
+                        help="the process exits at once inside the run's final evaluation")
     parser.add_argument("--block-after", type=int,
                         help="batches to hand out before waiting to be killed")
     parser.add_argument("--notify", help="the FIFO told once the source blocks with its checkpoints landed")
@@ -2461,7 +2491,7 @@ def parse_args(argv=None):
     return parser.parse_args(argv)
 
 def main(argv=None) -> None:
-    serve_mode(MODES, parse_args(argv), parse_args)
+    serve_mode(MODES, parse_args(argv))
 
 
 if __name__ == "__main__":

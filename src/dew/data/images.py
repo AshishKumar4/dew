@@ -24,7 +24,6 @@ from dew.data.plan import reader_name
 
 if TYPE_CHECKING:
     import jax
-    import torch
 
     from dew.data.sources.urls import Fetch
 
@@ -476,9 +475,6 @@ class Processor(grain.MapTransform):
         return {**element, self.to: np.asarray(processed["pixel_values"][0])}
 
 
-_torch_rng = threading.Lock()
-
-
 class _ThreadCopy(threading.local):
     """A thread's own copy of a stage's pipeline, made when the thread first runs the stage."""
 
@@ -518,29 +514,6 @@ class Albumentations(grain.RandomMapTransform):
         # A worker makes its own copies.
         self.__dict__.update(state)
         object.__setattr__(self, "_copy", _ThreadCopy())
-
-
-@dataclasses.dataclass(frozen=True, eq=False)
-class Torchvision(grain.RandomMapTransform):
-    """A torchvision v2 transform on the image in `field` (HWC uint8 in and
-    out), seeded from the record's generator. torch draws from one generator a
-    process, so the transform runs one record at a time in each process, the
-    generator seeded inside that turn and restored after it."""
-
-    transform: Callable[[torch.Tensor], torch.Tensor]
-    _: dataclasses.KW_ONLY
-    field: str = "image"
-
-    def random_map(self, element: Batch, rng: np.random.Generator) -> Batch:
-        import torch
-
-        seed = int(rng.integers(0, 2**63 - 1))
-        pixels = torch.from_numpy(np.ascontiguousarray(element[self.field])).permute(2, 0, 1)
-        with _torch_rng, torch.random.fork_rng(devices=[]):
-            # The CPU generator alone, the one fork_rng restores; an accelerator's stays as it was.
-            torch.default_generator.manual_seed(seed)
-            transformed = self.transform(pixels)
-        return {**element, self.field: np.ascontiguousarray(np.asarray(transformed).transpose(1, 2, 0))}
 
 
 CAPTION_COLUMNS = ("caption", "text")

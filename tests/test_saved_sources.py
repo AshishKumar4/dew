@@ -133,7 +133,22 @@ def test_a_decision_run_started_from_a_native_release_trains_records_it_and_answ
     assert answer.probabilities.shape == (3,) and np.all(answer.probabilities > 0)
 
 
-def test_a_run_started_from_a_saved_run_resumes_with_its_source_and_its_release_gone(tmp_path, monkeypatch):
+@pytest.fixture(scope="module")
+def saved_decision_run(tmp_path_factory):
+    """A decision run trained a step and saved, its config and its directory: the source the cells below
+    start a run from, trained once for them, which their mark keeps in one group (`shared_setup`), each
+    copying it under its own root, as a host moves a run."""
+    root = tmp_path_factory.mktemp("saved-decision")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("XDG_CACHE_HOME", str(root / "cache"))
+        first = decision(root, drawn=False)
+        trained(first, root, "first", trainer={"checkpoint_final": True})
+    return first, root / "runs" / "first"
+
+
+@pytest.mark.shared_setup("saved_decision_run")
+def test_a_run_started_from_a_saved_run_resumes_with_its_source_and_its_release_gone(tmp_path, monkeypatch,
+                                                                                    saved_decision_run):
     """A decision run started from a saved decision run (`--pretrained <run>`) resumes on a host that lacks
     both the saved run and its release, and trains its second step: its resume builds the model and task
     its own step declares, its tokenizer the copy it holds, the saved run it started from neither pinned,
@@ -146,9 +161,9 @@ def test_a_run_started_from_a_saved_run_resumes_with_its_source_and_its_release_
     from dew.interop.saved_sources import RELEASES
 
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "training_host"))
-    first = decision(tmp_path, drawn=False)
-    trained(first, tmp_path, "first", trainer={"checkpoint_final": True})
+    first, saved = saved_decision_run
     source = tmp_path / "runs" / "first"
+    shutil.copytree(saved, source)
     run = DecisionRunConfig.cli(["--pretrained", str(source), "--source.step", "latest"], default=first)
     tiers = {"name": "second", "remat": "full", "local_directory": str(tmp_path / "local"), "local_every": 1}
     trained(run, tmp_path, "second", trainer=tiers)
@@ -161,8 +176,9 @@ def test_a_run_started_from_a_saved_run_resumes_with_its_source_and_its_release_
     assert not released.exists() or not any(released.iterdir())
 
 
+@pytest.mark.shared_setup("saved_decision_run")
 def test_a_run_started_from_a_saved_run_resumes_and_serves_on_hosts_lacking_its_releases_and_its_source(
-        tmp_path, monkeypatch):
+        tmp_path, monkeypatch, saved_decision_run):
     """A decision run started from a saved decision run (`--pretrained <run>`) reads its tokenizer within its
     source's release, a key under its training host's Dew cache, and holds that tokenizer's copy itself
     (`tokenizer_files`, `hold_tokenizer`), so its steps list no release (`RELEASE_SOURCES`): resumed on
@@ -184,9 +200,9 @@ def test_a_run_started_from_a_saved_run_resumes_and_serves_on_hosts_lacking_its_
         return tmp_path / name / "dew" / RELEASES
 
     trained_on = cache("training_host")
-    first = decision(tmp_path, drawn=False)
-    trained(first, tmp_path, "first", trainer={"checkpoint_final": True})
+    first, saved = saved_decision_run
     source = tmp_path / "runs" / "first"
+    shutil.copytree(saved, source)
     run = DecisionRunConfig.cli(["--pretrained", str(source), "--source.step", "latest"], default=first)
     trained(run, tmp_path, "second", trainer={"checkpoint_final": True})
     second = str(tmp_path / "runs" / "second")
