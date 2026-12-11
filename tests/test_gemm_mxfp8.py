@@ -41,10 +41,10 @@ def test_a_block_scaled_products_receipt_cell_runs_the_template_unnamed():
     op = gemm._block_scaled_op(generation.Choice.MXFP8, "an MX product", {("sm100", timed): "a receipt"})
     tile = tiling.Tiles(128, 128, 64, 4, 1, family="tcgen05")
     with generation.assumed("sm100"):
-        kernels = [selection.select(op, gemm.ScaledCase(planned, cell)).kernel
+        kernels = [selection.select(op, gemm.ScaledCase(lambda planned=planned: planned, cell)).kernel
                    for planned, cell in ((tile, timed), *((tile, other) for other in others), (None, timed))]
     with generation.assumed("sm103"):
-        kernels.append(selection.select(op, gemm.ScaledCase(tile, timed)).kernel)
+        kernels.append(selection.select(op, gemm.ScaledCase(lambda: tile, timed)).kernel)
     assert kernels == ["mosaic", "xla", "xla", "xla", "xla", "xla", "xla"]
 
 

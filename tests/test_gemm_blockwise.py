@@ -389,13 +389,22 @@ def test_a_dense_step_scaled_kernel_gradient_reads_no_group_sizes():
     flat = programs.flattened(program.jaxpr)[0]
     sizes = flat.invars[2]
     assert not [eqn.primitive.name for eqn in flat.eqns if sizes in eqn.invars]
-    # Unnamed, a kernel gradient no receipt timed takes XLA's arm, a forward the template's walk (row 16214).
+    # Unnamed, a kernel gradient or a finished epilogue no receipt timed takes XLA's arm, deriving no tile, and
+    # a forward the template's walk at the tile it derives (rows 16214, 16247).
+    from dew.nn.kernels.templates import base
+
     back = (fp8((128, 256)), fp8((128, 256)), np.asarray([2], np.int32), scales((2, 128)), scales((2, 128)))
     ahead = (fp8((256, 256)), fp8((1, 256, 256)), np.asarray([256], np.int32), scales((2, 256)),
              scales((1, 2, 2)))
+    calls = ((functools.partial(gemm.blockwise_fp8_kernel_gradient, out_dtype=jnp.float32), back),
+             (functools.partial(gemm.blockwise_fp8_finished, epilogue=Hook(jax.nn.silu),
+                                out_dtypes=(jnp.bfloat16,)), ahead),
+             (functools.partial(gemm.blockwise_fp8_product, out_dtype=jnp.float32), ahead))
     unnamed = []
-    for call, operands in ((gemm.blockwise_fp8_kernel_gradient, back), (gemm.blockwise_fp8_product, ahead)):
+    for call, operands in calls:
+        base._DERIVED.clear()
         with generation.assumed("sm90"), generation.routes() as routes:
-            jax.eval_shape(functools.partial(call, out_dtype=jnp.float32), *operands)
-        unnamed.append({route.kernel for route in routes if route.choice == "blockwise_fp8"})
-    assert unnamed == [{"xla"}, {"mosaic"}], unnamed
+            jax.eval_shape(call, *operands)
+        kernels = {route.kernel for route in routes if route.choice == "blockwise_fp8"}
+        unnamed.append((kernels, len(base._DERIVED) > 0))
+    assert unnamed == [({"xla"}, False), ({"xla"}, False), ({"mosaic"}, True)], unnamed

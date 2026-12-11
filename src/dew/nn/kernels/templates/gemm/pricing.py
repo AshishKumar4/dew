@@ -24,6 +24,7 @@ from dew.nn.kernels.templates import (
     product as product_of,
     tail as tail_of,
 )
+from dew.nn.kernels.templates.gemm.boundaries import zeroed_atoms
 from dew.nn.kernels.templates.gemm.tiling import Tiles, TilesTemplate as TilesTemplate
 
 
@@ -87,21 +88,25 @@ def walked_shares(tiles: "Tiles", walked: int) -> int:
     return walked * tiles.cluster * tiles.sharing
 
 
-def alike(tiles: "Tiles", family: mosaic.Family, *, rewriting: int, tail: bool, uneven: bool = False
+def alike(tiles: "Tiles", family: mosaic.Family, *, rewriting: int, tail: bool, gradient=None
           ) -> tuple[tuple[int, ...], ...] | None:
     """Dew: the classes of a launch's places that count alike (`cost.Stated.alike`: each CTA's warpgroups in
     turn, its consumers then its producer). On warpgroup MMA's producer-fed rings (`mosaic_sm90.Wgmma`) each
     consumer issues and stores its own share and each CTA of a cluster loads its share of a multicast block,
     so the consumers across the cluster are one class and the producers another: one count each (row 16062).
-    Consumers whose shares differ (`uneven`: a kernel gradient's last consumer short of its stage's atoms,
-    `boundaries.zeroed_atoms`) count each in its own class across the cluster. None, every place counted,
-    where a place's work is its own: ping-pong's consumers waiting apart on alternate tiles, a role rewriting
-    the stage beside them, a balanced tail, consumer-fed rings (one consumer loads), and every other family
-    (tcgen05's leader CTA issues a pair's products)."""
+    A kernel gradient's (`gradient`: its cotangent's dtype) consumers dividing its stage's zeroed atoms
+    unevenly (`boundaries.zeroed_atoms`: 128 x 192's three 64-column atoms two and one, row 16238) count each
+    in its own class across the cluster. None, every place counted, where a place's work is its own:
+    ping-pong's consumers waiting apart on alternate tiles, a role rewriting the stage beside them, a balanced
+    tail, consumer-fed rings (one consumer loads), and every other family (tcgen05's leader CTA issues a
+    pair's products)."""
     if (not isinstance(family, mosaic_sm90.Wgmma) or isinstance(family, fed.ConsumerFed) or tiles.pingpong
             or rewriting or tail or family.pairs_product):
         return None
     roles, ctas, consumers = tiles.warpgroups + 1, range(tiles.cluster), range(tiles.warpgroups)
+    atom, atoms_each = zeroed_atoms(family, jnp.bfloat16 if gradient is None else gradient, tiles.block_n,
+                                    tiles.warpgroups)
+    uneven = gradient is not None and atoms_each * tiles.warpgroups > tiles.block_n // atom
     shares = ((tuple(cta * roles + wg for cta in ctas) for wg in consumers) if uneven
               else (tuple(cta * roles + wg for cta in ctas for wg in consumers),))
     classes = (*shares, tuple(cta * roles + tiles.warpgroups for cta in ctas))
