@@ -19,14 +19,11 @@ loss reads once through its cast (`narrow.program_reads`), none where no weight 
 
 import functools
 
-import generation_support
 import jax
 import jax.numpy as jnp
 import optax
-import pytest
-from gpu_flow import cell
 from interop_support import token_draw
-from kernel_matrix import AXES
+from kernel_matrix import AXES, matrix_cell
 from reference_error import as_given, assert_as_exact
 
 from dew.batch import TEXT_KEY
@@ -141,9 +138,7 @@ _drawn = token_draw(2184, VOCAB, (ROWS, LENGTH), low=1)
 """A seed's batch of tokens, clear of the pad id."""
 
 
-@cell("narrow_copies", covers=lambda case: dict(zip(AXES["narrow_copies"], case, strict=True)))
-@pytest.mark.parametrize("case", [pytest.param(case, marks=generation_support.pinned(case[0]))
-    for case in CASES], ids="-".join)
+@matrix_cell("narrow_copies", CASES)
 def a_narrow_copy_training_run_is_on_par(case: tuple[str, ...]) -> None:
     """The case's training run on its GPU through the narrow copies on par with the forward's own casts
     (check 1): the losses and every parameter after two AdamW updates, from the decoder in float64 on the

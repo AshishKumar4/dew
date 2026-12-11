@@ -18,11 +18,7 @@ import functools
 import jax
 import jax.numpy as jnp
 import numpy as np
-import pytest
-from generation_support import pinned
-from gpu_flow import cell
-from jax.sharding import Mesh
-from kernel_matrix import AXES
+from kernel_matrix import AXES, matrix_cell, ran_alone, traced_routes
 from reference_error import assert_as_exact
 
 from dew import newton_schulz as ns
@@ -58,13 +54,11 @@ def supported(case: dict[str, str]) -> bool:
     """Whether the route serves `case` (tests/kernel_matrix.py): its product traced for its shapes as its
     generation within an abstract mesh of one of its devices, the template named, reports the template for
     `syrk` (a refusal, a call it does not serve)."""
-    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), case["generation"])
-    with (generation.assumed(case["generation"]), jax.sharding.use_abstract_mesh(mesh),
-          generation.chosen(syrk="mosaic"), generation.routes() as routes):
-        try:
-            jax.eval_shape(_product(case["form"]), jax.ShapeDtypeStruct(_shape(case["form"]), jnp.bfloat16))
-        except selection.KernelRefused:
-            return False
+    try:
+        routes = traced_routes(case["generation"], _product(case["form"]),
+                               jax.ShapeDtypeStruct(_shape(case["form"]), jnp.bfloat16), syrk="mosaic")
+    except selection.KernelRefused:
+        return False
     return [route.kernel for route in routes if route.choice == "syrk"] == ["mosaic"]
 
 
@@ -80,8 +74,7 @@ CASES = (
 (`kernel_matrix.covering("syrk")`'s pairs)."""
 
 
-@cell("syrk", covers=lambda case: dict(zip(AXES["syrk"], case, strict=True)))
-@pytest.mark.parametrize("case", [pytest.param(case, marks=pinned(case[0])) for case in CASES], ids="-".join)
+@matrix_cell("syrk", CASES)
 def a_symmetric_product_is_on_par(case: tuple[str, ...]) -> None:
     """The symmetric product of `case` on its GPU through the template, forward and backward, on par with
     XLA's dot_general at production widths (check 1) from float64 truth (rows 11941, 5972). The routes it
@@ -119,6 +112,4 @@ def a_symmetric_product_is_on_par(case: tuple[str, ...]) -> None:
     with generation.routes() as routes:
         assert_as_exact(jax.jit(run), jax.jit(plain), draw, f"native syrk {form}", seeds=8,
                         truth_fn=functools.partial(plain, dtype=jnp.float64, out_dtype=jnp.float64))
-    recorded = {(found.choice, found.kernel) for found in routes}
-    unnamed = sorted(pair for pair in recorded if pair[0] not in CHOICES and pair[1] != "xla")
-    assert ("syrk", "mosaic") in recorded and not unnamed, (sorted(recorded), unnamed)
+    ran_alone(routes, ("syrk", "mosaic"), CHOICES)

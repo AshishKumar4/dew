@@ -21,11 +21,8 @@ import itertools
 import jax
 import jax.numpy as jnp
 import numpy as np
-import pytest
-from generation_support import cublas_compiled, pinned
-from gpu_flow import cell
-from jax.sharding import Mesh
-from kernel_matrix import AXES
+from generation_support import cublas_compiled
+from kernel_matrix import AXES, matrix_cell, ran_alone, traced_routes
 from reference_error import assert_as_exact
 
 from dew.nn.kernels import gemm, generation, projections
@@ -64,12 +61,9 @@ def supported(case: dict[str, str]) -> bool:
     `blockwise_fp8`."""
     rows, matrices, row_scales, column_scales = (jax.ShapeDtypeStruct(array.shape, array.dtype)
                                                  for array in _operands(case, 0))
-    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), case["generation"])
-    with (generation.assumed(case["generation"]), jax.sharding.use_abstract_mesh(mesh),
-          generation.chosen(blockwise_fp8="mosaic"), generation.routes() as routes):
-        jax.eval_shape(lambda *operands: gemm.blockwise_fp8_product(
-            *operands[:2], _sizes(int(case["groups"])), *operands[2:], out_dtype=case["out_dtype"]),
-            rows, matrices, row_scales, column_scales)
+    routes = traced_routes(case["generation"], lambda *operands: gemm.blockwise_fp8_product(
+        *operands[:2], _sizes(int(case["groups"])), *operands[2:], out_dtype=case["out_dtype"]),
+        rows, matrices, row_scales, column_scales, blockwise_fp8="mosaic")
     return [route.kernel for route in routes if route.choice == "blockwise_fp8"] == ["mosaic"]
 
 
@@ -181,9 +175,7 @@ def truth(sizes) -> callable:
     return run
 
 
-@cell("blockwise_fp8", covers=lambda case: dict(zip(AXES["blockwise_fp8"], case, strict=True)))
-@pytest.mark.parametrize("case", [pytest.param(case, marks=pinned(case[0]))
-    for case in CASES], ids="-".join)
+@matrix_cell("blockwise_fp8", CASES)
 def a_blockwise_fp8_product_is_on_par(case: tuple[str, ...]) -> None:
     """The blockwise-scaled FP8 product of `case` on its GPU through the template on par with cuBLASLt's FP8
     GEMM on the same codes a block at a time (check 1, `cublaslt`: block-scaled FP8 on Hopper is held at
@@ -196,9 +188,7 @@ def a_blockwise_fp8_product_is_on_par(case: tuple[str, ...]) -> None:
     with generation.routes() as routes:
         assert_as_exact(jax.jit(_product(groups, out_dtype, "mosaic")), reference, draw, "-".join(case),
                         seeds=SEEDS, truth_fn=truth(_sizes(groups)))
-    recorded = {(found.choice, found.kernel) for found in routes}
-    unnamed = sorted(pair for pair in recorded if pair[0] not in CHOICES and pair[1] != "xla")
-    assert ("blockwise_fp8", "mosaic") in recorded and not unnamed, (sorted(recorded), unnamed)
+    ran_alone(routes, ("blockwise_fp8", "mosaic"), CHOICES)
 
 def assert_bitwise_leaves(names, fused, separate, *, finite: bool = False) -> None:
     """A recipe chain's outputs (`with_gradients`' value and gradients, `names` each) bit for bit its

@@ -18,10 +18,8 @@ import generation_support
 import jax
 import jax.numpy as jnp
 import numpy as np
-import pytest
 import selection_margins
-from gpu_flow import cell
-from kernel_matrix import AXES
+from kernel_matrix import AXES, matrix_cell
 from reference_error import FEWEST_SEEDS, assert_as_exact
 from scipy.special import softmax
 
@@ -152,9 +150,7 @@ DEW_CHECK1_QUALIFY over the GPU tier's own test: the input gradient's ratio, 384
 there only over these (row 14618); every other cell its `FEWEST_SEEDS`."""
 
 
-@cell("router", covers=lambda case: dict(zip(AXES["router"], case, strict=True)))
-@pytest.mark.parametrize("case", [pytest.param(case, marks=generation_support.pinned(case[0]))
-    for case in CASES], ids="-".join)
+@matrix_cell("router", CASES)
 def a_routers_choice_is_on_par(case: tuple[str, ...]) -> None:
     """`on_par` of a GPU's case."""
     on_par(case)

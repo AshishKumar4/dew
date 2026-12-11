@@ -13,15 +13,10 @@ The matrix reads support from the layer's route at its actual case and named for
 """
 
 
-import generation_support
 import jax
 import jax.numpy as jnp
-import numpy as np
-import pytest
 from contract_support import normal_draw
-from gpu_flow import cell
-from jax.sharding import Mesh
-from kernel_matrix import AXES
+from kernel_matrix import AXES, matrix_cell, traced_routes
 from reference_error import assert_as_exact, with_gradients
 
 from dew.nn.kernels import generation
@@ -55,11 +50,9 @@ def _input(case: dict[str, str]):
 def supported(case: dict[str, str]) -> bool:
     """Whether the named form serves `case` after tracing the layer on a mesh of its generation."""
     layer = _layer(case)
-    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), case["generation"])
     params = jax.eval_shape(layer.init, jax.random.key(0), _input(case))
-    with (generation.assumed(case["generation"]), jax.sharding.use_abstract_mesh(mesh),
-          generation.chosen(**NAMED, gated_mlp=case["kernel"]), generation.routes() as routes):
-        jax.eval_shape(layer.apply, params, _input(case))
+    routes = traced_routes(case["generation"], layer.apply, params, _input(case), **NAMED,
+                           gated_mlp=case["kernel"])
     return [route.kernel for route in routes if route.choice == "gated_mlp"] == [case["kernel"]]
 
 
@@ -94,9 +87,7 @@ def _case_name(case: tuple[str, ...]) -> str:
     return "-".join(case[:-1] if case[-1] == "fused" else case)
 
 
-@cell("gated_mlp", covers=lambda case: dict(zip(AXES["gated_mlp"], case, strict=True)))
-@pytest.mark.parametrize("case", [pytest.param(case, marks=generation_support.pinned(case[0]))
-    for case in CASES], ids=_case_name)
+@matrix_cell("gated_mlp", CASES, ids=_case_name)
 def a_fused_mlps_training_step_is_on_par(case: tuple[str, ...]) -> None:
     """The layer's training step of `case` on its GPU with its products fused on par with the products apart
     (check 1): the output and the gradients of the input and every parameter, from the layer apart in

@@ -16,11 +16,7 @@ import functools
 import jax
 import jax.numpy as jnp
 import numpy as np
-import pytest
-from generation_support import pinned
-from gpu_flow import cell
-from jax.sharding import Mesh
-from kernel_matrix import AXES
+from kernel_matrix import AXES, matrix_cell, traced_routes
 from reference_error import assert_as_exact
 
 from dew.nn.kernels import generation, selection
@@ -67,13 +63,10 @@ def supported(case: dict[str, str]) -> bool:
         return None if array is None else jax.ShapeDtypeStruct(array.shape, array.dtype)
 
     hidden, head, targets, bias, *_ = map(spec, _operands(case, 0))
-    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), case["generation"])
-    with (generation.assumed(case["generation"]), jax.sharding.use_abstract_mesh(mesh),
-          generation.chosen(linear_ce="mosaic"), generation.routes() as routes):
-        try:
-            jax.eval_shape(_loss, hidden, head, targets, bias)
-        except selection.KernelRefused:
-            return False
+    try:
+        routes = traced_routes(case["generation"], _loss, hidden, head, targets, bias, linear_ce="mosaic")
+    except selection.KernelRefused:
+        return False
     return [route.kernel for route in routes if route.choice == "linear_ce"] == ["mosaic"]
 
 
@@ -123,8 +116,7 @@ def _truth(hidden, head, targets, bias, cotangent, partition):
     return loss, log_z, pull((jnp.asarray(cotangent, jnp.float64), jnp.asarray(partition, jnp.float64)))
 
 
-@cell("linear_ce", covers=lambda case: dict(zip(AXES["linear_ce"], case, strict=True)))
-@pytest.mark.parametrize("case", [pytest.param(case, marks=pinned(case[0])) for case in CASES], ids="-".join)
+@matrix_cell("linear_ce", CASES)
 def a_linear_ce_loss_is_on_par(case: tuple[str, ...]) -> None:
     """The LM loss of `case` on its GPU through the template's fused linear cross-entropy, its losses, log
     partitions and gradients (a z-loss's cotangent on every other row) on par with the chunked XLA

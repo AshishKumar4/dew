@@ -22,15 +22,12 @@ cell of this matrix).
 import contextlib
 from typing import get_args
 
-import generation_support
 import jax
 import jax.numpy as jnp
 import numpy as np
-import pytest
 from attention_matrix import DOCUMENTS, HEADS, LENGTH, SEEDS, _masked, operands, terms_of
-from gpu_flow import cell
 from jax.sharding import Mesh
-from kernel_matrix import AXES, head_shapes
+from kernel_matrix import AXES, head_shapes, matrix_cell
 from reference_error import assert_as_exact
 
 from dew.nn import attention, attention_kernels
@@ -164,9 +161,7 @@ CASES = (
 (`kernel_matrix.covering("attention_kernels")`, regenerated where the axes or the op's support change)."""
 
 
-@cell("attention_kernels", covers=lambda case: dict(zip(AXES["attention_kernels"], case, strict=True)))
-@pytest.mark.parametrize("case", [pytest.param(case, marks=generation_support.pinned(case[0]))
-    for case in CASES], ids="-".join)
+@matrix_cell("attention_kernels", CASES)
 def a_kernels_training_step_is_on_par(case: tuple[str, ...]) -> None:
     """The op's training step of `case` on its kernel, on its device, on par with the reference path's (check
     1), from the float64 terms. Its routes take the kernel named and the reference path alone."""

@@ -17,16 +17,11 @@ What the route serves is read from the adapter's own selector: the projection tr
 case's generation with `fused` named, the route its choice reports for the site the `fused` kernel.
 """
 
-import generation_support
 import jax
 import jax.numpy as jnp
-import numpy as np
-import pytest
 from arm_arithmetic import drawn_on_the_host
 from flax import linen as nn
-from gpu_flow import cell
-from jax.sharding import Mesh
-from kernel_matrix import AXES
+from kernel_matrix import AXES, matrix_cell, ran_alone, traced_routes
 from reference_error import assert_as_exact, with_gradients
 
 from dew.lora import LoRA
@@ -88,11 +83,8 @@ def supported(case: dict[str, str]) -> bool:
     as its generation within an abstract mesh of one of its devices, `fused` named and the product at XLA,
     reports the `fused` kernel for `low_rank`."""
     model, variables = _adapted(case)
-    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), case["generation"])
     x = jax.ShapeDtypeStruct((ROWS, FEATURES), jnp.dtype(case["dtype"]))
-    with (generation.assumed(case["generation"]), jax.sharding.use_abstract_mesh(mesh),
-          generation.chosen(**XLA, low_rank="fused"), generation.routes() as routes):
-        jax.eval_shape(model.apply, variables, x)
+    routes = traced_routes(case["generation"], model.apply, variables, x, **XLA, low_rank="fused")
     return [route.kernel for route in routes if route.choice == "low_rank"] == ["fused"]
 
 
@@ -154,9 +146,7 @@ def _drawn(case: dict[str, str], variables):
     return draw
 
 
-@cell("low_rank", covers=lambda case: dict(zip(AXES["low_rank"], case, strict=True)))
-@pytest.mark.parametrize("case", [pytest.param(case, marks=generation_support.pinned(case[0]))
-    for case in CASES], ids="-".join)
+@matrix_cell("low_rank", CASES)
 def an_adapted_projections_training_step_is_on_par(case: tuple[str, ...]) -> None:
     """The adapted projection's training step of `case` on its GPU with its base product and update fused
     on par with them apart (check 1): the output and the gradients of the factors and the input, from the
@@ -171,9 +161,7 @@ def an_adapted_projections_training_step_is_on_par(case: tuple[str, ...]) -> Non
         assert_as_exact(jax.jit(_step(combination, variables, "fused")),
                         jax.jit(_step(combination, variables, "xla")), draw, "-".join(case), seeds=SEEDS,
                         truth_fn=truth)
-    recorded = {(found.choice, found.kernel) for found in routes}
-    unnamed = sorted(pair for pair in recorded if pair[0] not in CHOICES and pair[1] != "xla")
-    assert ("low_rank", "fused") in recorded and not unnamed, (sorted(recorded), unnamed)
+    ran_alone(routes, ("low_rank", "fused"), CHOICES)
 
 
 def per_shard(choice: str, kernel: str) -> dict:

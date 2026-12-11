@@ -3,12 +3,9 @@ kernel on par with the blocked XLA reference (`sparse_selection.blocked_context`
 
 import functools
 
-import generation_support
 import jax
 import jax.numpy as jnp
-import pytest
-from gpu_flow import cell
-from kernel_matrix import AXES
+from kernel_matrix import AXES, matrix_cell
 from reference_error import assert_as_exact
 
 from dew.nn import sparse_selection
@@ -62,9 +59,7 @@ def _draw(dtype, seed: int):
     return absorbed, query_rot, latent, rot, indices
 
 
-@cell("sparse_attention", covers=lambda case: dict(zip(AXES["sparse_attention"], case, strict=True)))
-@pytest.mark.parametrize("case", [pytest.param(case, marks=generation_support.pinned(case[0]))
-                                  for case in CASES], ids="-".join)
+@matrix_cell("sparse_attention", CASES)
 def a_sparse_attention_step_is_on_par(case: tuple[str, ...]) -> None:
     """`sparse_selection.templated_context` on `case`'s GPU on par with `blocked_context` (check 1)."""
     combination = dict(zip(AXES["sparse_attention"], case, strict=True))

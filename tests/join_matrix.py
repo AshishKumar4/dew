@@ -30,14 +30,9 @@ gate multiplier) takes its one value that says so, `none` or `plain`, and no oth
 import dataclasses
 import functools
 
-import generation_support
 import jax
 import jax.numpy as jnp
-import numpy as np
-import pytest
-from gpu_flow import cell
-from jax.sharding import Mesh
-from kernel_matrix import AXES
+from kernel_matrix import AXES, matrix_cell, traced_routes
 from reference_error import with_gradients
 from test_joined import assert_joined_as_exact, drawing, row_joins
 
@@ -120,13 +115,10 @@ def supported(case: dict[str, str]) -> bool:
     if not _applies(case):
         return False
     layer = _layer(case)
-    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), case["generation"])
     params = jax.eval_shape(layer.init, jax.random.key(0), _input(case))
     try:
-        with (generation.assumed(case["generation"]), jax.sharding.use_abstract_mesh(mesh),
-              generation.chosen(**_unfused(case["join"]), **{case["join"]: "joined"}),
-              generation.routes() as routes):
-            jax.eval_shape(layer.apply, params, _input(case))
+        routes = traced_routes(case["generation"], layer.apply, params, _input(case),
+                               **_unfused(case["join"]), **{case["join"]: "joined"})
     except selection.KernelRefused:
         # A kernel the case names refusing it (the side-by-side join's template, `_unfused`, on a GPU or
         # dtype it takes no product of): the route does not serve it.
@@ -150,9 +142,7 @@ CASES = (
 (`kernel_matrix.covering("join")`, regenerated where the axes or the route's support change)."""
 
 
-@cell("join", covers=lambda case: dict(zip(AXES["join"], case, strict=True)))
-@pytest.mark.parametrize("case", [pytest.param(case, marks=generation_support.pinned(case[0]))
-    for case in CASES], ids="-".join)
+@matrix_cell("join", CASES)
 def a_joined_layers_training_step_is_on_par(case: tuple[str, ...]) -> None:
     """The layer's training step of `case` on its GPU with its two projections joined on par with the
     projections apart (check 1): the output and the gradients of the input and every parameter, from the layer
