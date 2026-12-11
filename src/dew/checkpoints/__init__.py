@@ -1508,8 +1508,8 @@ class Checkpoints:
 
     def scored(self, step: int, metrics: Mapping[str, float], ranking: Sequence[Ranking] = (),
                control: Mapping[str, object] | None = None) -> None:
-        """Publish `metrics`, their rankings and the run's `control` as their evaluation left it, for `step`,
-        saved without them, beside its state, which stays as it was (`_published.published_scores`)."""
+        """Publish the evaluation's metrics, rankings and updated control fields for this save. A resume
+        reads those updates without changing the progress counters of the saved training state."""
         published_scores(self, step, metrics, tuple(ranking), control)
 
     def _ranked(self, rankings: Sequence[Ranking], scores: dict[str, float]) -> dict[str, dict]:

@@ -26,6 +26,12 @@ import jax.numpy as jnp
 import numpy as np
 
 from dew.batch import CONSUMED_COUNT, Batch, ConsumedCount
+from dew.checkpoints._step_records import (
+    COMMITTED_TOKENS,
+    CONSUMED_COMMITTED,
+    CONSUMED_EXAMPLES,
+    DISPATCHED_MICROBATCHES,
+)
 from dew.data.dataset import rows_of
 from dew.nn.kernels.options import program
 from dew.nn.precision import at_least_fp32
@@ -45,22 +51,6 @@ from dew.training.transaction import Committed
 
 # Consecutive non-finite losses that stop a run.
 BAD_LOSS_STEPS = 5
-
-
-COMMITTED_TOKENS = "committed_tokens"
-"""The checkpoint control field that holds a run's tokens, those its committed updates trained on."""
-
-CONSUMED_COMMITTED = "consumed_committed"
-"""The checkpoint control field that holds the examples consumed at the run's last update boundary
-(`Interval.consumed_committed`), which a cooldown point of examples is crossed from."""
-
-CONSUMED_EXAMPLES = "consumed_examples"
-"""The checkpoint control field that holds the examples a run's dispatched batches consumed, as its host
-counted them (`Interval.consumed`), where it counts them."""
-
-DISPATCHED_MICROBATCHES = "dispatched_microbatches"
-"""The checkpoint control field that holds the microbatches a run dispatched, as its host counted them
-(`Interval.microbatches`), where it draws a pass count per microbatch."""
 
 
 def committed_tokens(control: dict) -> int:
