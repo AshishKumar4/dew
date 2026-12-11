@@ -909,6 +909,42 @@ def test_a_multiwave_cluster_products_last_wave_splits_alike_by_its_own_wave_cou
         assert pricing._split_alike(1, 66, 1, gradient=False, plain=True) is None
 
 
+def test_a_wgmma_launchs_places_stated_alike_count_as_every_place_does():
+    """`pricing.alike`: a wgmma launch's consumers across its cluster, and its producers, each counted at one
+    place, count as every place does, each launch at the tile it derives: at a walk of no whole tile in rows
+    or columns, a grouped call, a paired one, and a grouped call's kernel gradient (row 16062)."""
+    from dew.nn.kernels.templates import emission
+
+    bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
+    x, sizes, stack = bf16((4000, 2560)), jax.ShapeDtypeStruct((4,), jnp.int32), bf16((4, 2560, 9728))
+
+    def grouped(x, w, sizes):
+        return gemm.gemm(x, w, sizes, out_dtype=jnp.bfloat16)
+
+    calls = ((lambda x, w: gemm.gemm(x, w, None, out_dtype=jnp.bfloat16), (x, bf16((2560, 9700)))),
+             (grouped, (x, stack, sizes)),
+             (lambda x, gate, up: gemm.gemm(x, gate, None, paired=up, out_dtype=jnp.bfloat16,
+                                            out_dtypes=(jnp.bfloat16,) * 2), (x, *[bf16((2560, 4864))] * 2)),
+             (lambda x, w, sizes, cotangent: jax.vjp(lambda w: grouped(x, w, sizes), w)[1](cotangent),
+              (x, stack, sizes, bf16((4000, 9728)))))
+    classed = []
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        for call, operands in calls:
+            with tuning.seen() as found:
+                traced = jax.make_jaxpr(call)(*operands)
+            tiles = {getattr(observed.op, "KERNEL", None): observed.config for observed in found}
+            for kernel in programs.equations(traced.jaxpr):
+                if kernel.primitive in programs.NATIVE_KERNELS:
+                    tile = tiles[kernel.params["name"].split("__")[0]]
+                    assert isinstance(tile, tiling.Tiles), tile
+                    alike = pricing.alike(tile, pricing.family_of(tile, x.dtype), rewriting=0, tail=False)
+                    stated = cost.Stated(steps=4, alike=alike)
+                    assert alike is not None and emission.emitted_of(kernel, stated) == emission.emitted_of(
+                        kernel, dataclasses.replace(stated, alike=None)), (kernel.params["name"], tile)
+                    classed.append((kernel.params["name"].split("__")[0], tile.cluster))
+    assert {tiling.GMM, tiling.TGMM} <= {name for name, _ in classed} and (tiling.GMM, 2) in classed, classed
+
+
 def test_a_v5e_tiles_statement_is_the_v5es_wherever_it_is_priced():
     """`staged_bytes` states the target's `GpuTarget.deep_left_copy`, the v5e's copy of its left block:
     one bundle serves every TPU, and a v6e's holds no such copy (row 10152)."""

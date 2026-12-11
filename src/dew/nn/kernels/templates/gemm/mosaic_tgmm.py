@@ -72,7 +72,7 @@ from dew.nn.kernels.templates.gemm.mosaic_gpu import (
     rewrites,
     tgmm_prefetches,
 )
-from dew.nn.kernels.templates.gemm.pricing import Walk, family_of, tgmm_walk, tile_columns, tile_rows
+from dew.nn.kernels.templates.gemm.pricing import Walk, alike, family_of, tgmm_walk, tile_columns, tile_rows
 from dew.nn.kernels.templates.gemm.row_tiles import TMA_ROWS, row_unit
 from dew.nn.kernels.templates.gemm.tiling import TGMM, Tiles
 from dew.nn.kernels.templates.product import SCALE_DEPTH
@@ -484,7 +484,8 @@ def _tgmm_streamed(operands: tuple, groups: tuple, shape: tuple, *, tiles: Tiles
                            approx_math=APPROX_MATH, name=TGMM, cluster=pair, registers=registers,
                            producer=tiles.producers.of(TGMM), shared=shared, moves=MOVES,
                            resident=tiles.programs, scalars=len(groups), model_flops=2 * rows * m * n,
-                           cost=walk.stated(*called, *partials_out, *out_type))
+                           cost=walk.stated(*called, *partials_out, *out_type, alike=alike(
+                               tiles, family, rewriting=rewritten, tail=tail is not None)))
     return kernel(*called)[len(partials_out):] if beside_operands else kernel(*called)[-1]
 
 
