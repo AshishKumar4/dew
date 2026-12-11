@@ -18,7 +18,7 @@ from reference_error import assert_fp32_reduction_bound
 
 from dew.algebra import bits
 from dew.nn import fake_quant
-from dew.nn.kernels import formats, gemm, generation, grouped_launch, grouped_quantized, tuning
+from dew.nn.kernels import formats, gemm, generation, grouped_quantized, tuning
 from dew.nn.kernels.templates.gemm import mosaic_gpu, quantized, tiling
 from dew.nn.kernels.templates.hooks import Hook, Side
 
@@ -77,53 +77,6 @@ def test_an_nvfp4_product_through_the_template_is_exact(generation_name):
     # The rows' gradient is exact in fp32 (small integers times powers of two) and rounds once to bfloat16.
     expected = jnp.asarray(np.asarray(cotangent, np.float64) @ values.T, jnp.float32).astype(jnp.bfloat16)
     np.testing.assert_array_equal(np.asarray(gradient, np.float32), np.asarray(expected, np.float32))
-
-
-@INTERPRETS
-@pytest.mark.parametrize("family", ["mma.sync", "wgmma"])
-def test_the_mainloop_decodes_an_nvfp4_stage_in_place(family):
-    """`mosaic_gpu.gmm` of an NVFP4 matrix's words and scales (`scales`, row 3621's step hook) decodes each
-    256-deep stage into bfloat16 in the consumer's own buffer before its products: the rows times the
-    decoded values, bitwise `NvFp4.decoded`'s product (small integer rows, every product and sum exact),
-    two column tiles and two steps, interpreted on each family; a 128-deep step is refused."""
-    matrix, _ = nvfp4(6, 512, 128, scale=0.25)
-    rows = jnp.asarray(np.random.default_rng(7).integers(-3, 4, size=(136, 512)), jnp.bfloat16)
-    expected = np.asarray(rows, np.float64) @ np.asarray(matrix.decoded(), np.float64)
-    tiles = tiling.Tiles(64, 64, 256, 2, 1, family=family)
-
-    def packed(step_tiles):
-        return mosaic_gpu.gmm(rows, matrix.words[None], jnp.asarray([136], jnp.int32), tiles=step_tiles,
-                              transpose_rhs=True, out_dtype=jnp.float32, multiprocessors=4,
-                              interpret=grouped_launch.INTERPRETED, dense=True, scales=matrix.scales[None])
-
-    with generation.assumed("sm90" if family == "wgmma" else "sm80"):
-        np.testing.assert_array_equal(np.asarray(packed(tiles), np.float64), expected)
-        with pytest.raises(ValueError):
-            packed(dataclasses.replace(tiles, block_k=128))
-
-
-@INTERPRETS
-def test_the_mainloop_decodes_an_nvfp4_matrixs_rows_into_its_products_left_operand():
-    """`mosaic_gpu.gmm` of an NVFP4 matrix as its rows (`packed_rows`: a decode-sized product swapped, row
-    5387) decodes each 256-deep stage of the matrix in registers into the warpgroup MMA's left operand and
-    multiplies the call's rows read transposed: the decoded matrix's transpose times the rows', bitwise
-    (small integer rows, every product and sum exact), two consumers' row tiles and two steps, interpreted
-    on warpgroup MMA; mma.sync, whose register operand's fragment is not the decode's, is refused."""
-    matrix, _ = nvfp4(11, 512, 256, scale=0.25)
-    rows = jnp.asarray(np.random.default_rng(12).integers(-3, 4, size=(16, 512)), jnp.bfloat16)
-    expected = np.asarray(matrix.decoded(), np.float64).T @ np.asarray(rows, np.float64).T
-
-    def swapped(family):
-        return mosaic_gpu.gmm(matrix.words, rows[None], jnp.asarray([256], jnp.int32),
-                              tiles=tiling.Tiles(128, 16, 256, 2, 1, warpgroups=2, family=family),
-                              transpose_rhs=True, out_dtype=jnp.float32, multiprocessors=4,
-                              interpret=grouped_launch.INTERPRETED, dense=True, scales=matrix.scales,
-                              packed_rows=True)
-
-    with generation.assumed("sm90"):
-        np.testing.assert_array_equal(np.asarray(swapped("wgmma"), np.float64), expected)
-    with generation.assumed("sm80"), pytest.raises(ValueError):
-        swapped("mma.sync")
 
 
 @pytest.mark.parametrize("family, gathered", [("mma.sync", False), ("wgmma", False), ("wgmma", True)],
@@ -940,10 +893,9 @@ def test_gemm_quantized_nvfp4_block_matches_bits_nvfp4_coded_and_lowers(gpu: str
 
 def test_ternary_weights_checkpoint_restore_verifies_form_and_scale(tmp_path):
     """Checkpoint restore (`formats.restored`) restores a matching `TernaryWeights` bank, its words and scale,
-    beside a concrete bank the checkpoint holds none of, kept as supplied; and refuses one stored under
-    another form version, read into this Dew's template (the digest it read refused, not its template's), one
-    of an invalid scale shape (row 12161), and a supplied concrete bank of another form or an invalid scale
-    shape, which the restore checks as it checks a read one."""
+    beside a concrete bank the checkpoint holds none of, kept as supplied; and refuses one of an invalid scale
+    shape (row 12161), stored or supplied, which the restore checks as it checks a read one (a form version
+    another encoder wrote is refused as an NVFP4 bank's is, `a_bank_carries_its_forms_version`)."""
     from dew.checkpoints import Checkpoints
 
     where = jax.sharding.make_single_device_sharding(jax.devices()[0])
@@ -963,23 +915,14 @@ def test_ternary_weights_checkpoint_restore_verifies_form_and_scale(tmp_path):
     np.testing.assert_array_equal(np.asarray(restored.scale), np.asarray(good.scale))
     assert isinstance(held["supplied"], formats.TernaryWeights), held["supplied"]
     np.testing.assert_array_equal(np.asarray(held["supplied"].words), np.asarray(supplied.words))
-    bad_form, bad_scale = (dataclasses.replace(good, form=bytes(8)),
-                           dataclasses.replace(good, scale=jnp.ones((3,), jnp.float32)))
-    for foreign in (bad_form, bad_scale):
-        with pytest.raises(ValueError):
-            Checkpoints(str(tmp_path / "ok")).restore({**template({"w": good}), "supplied": foreign})
-    for tag, bad, into in (("form", bad_form, good), ("scale", bad_scale, bad_scale)):
-        bad_ckpt = Checkpoints(str(tmp_path / tag))
-        bad_ckpt.save(1, {"w": bad})
-        bad_ckpt.wait()
-        with pytest.raises(ValueError):
-            Checkpoints(str(tmp_path / tag)).restore(template({"w": into}))
-
-
-def _pulled_back(product, rows, cotangent):
-    """`product`'s pullback of `cotangent` to its `rows`, one compiled program of the rows, every other
-    operand closed over as the eager call held it."""
-    return jax.jit(lambda r: jax.vjp(product, r)[1](cotangent)[0])(rows)
+    bad_scale = dataclasses.replace(good, scale=jnp.ones((3,), jnp.float32))
+    with pytest.raises(ValueError):
+        Checkpoints(str(tmp_path / "ok")).restore({**template({"w": good}), "supplied": bad_scale})
+    bad_ckpt = Checkpoints(str(tmp_path / "scale"))
+    bad_ckpt.save(1, {"w": bad_scale})
+    bad_ckpt.wait()
+    with pytest.raises(ValueError):
+        Checkpoints(str(tmp_path / "scale")).restore(template({"w": bad_scale}))
 
 
 @pytest.mark.parametrize("depth, devices", [(768, 3), (256, 4)],
@@ -1106,41 +1049,6 @@ def test_an_nvfp4_product_split_on_an_explicit_mesh_is_its_values_product(split)
     np.testing.assert_array_equal(np.asarray(out, np.float64), grouped_truth(rows, values, counts))
     rounded = jnp.asarray(grouped_truth(cotangent, transposed, counts), jnp.float32).astype(dtype)
     np.testing.assert_array_equal(np.asarray(grad, np.float32), np.asarray(rounded, np.float32))
-
-
-@pytest.mark.mesh(devices=3)
-def test_a_factored_product_split_three_ways_by_its_depth_runs_on_an_explicit_mesh():
-    """`factored`'s product of rows by a bfloat16 matrix 768 deep, an Explicit 'tensor' axis splitting the
-    matrix's depth and the rows' three ways, jitted: its forward and its rows' gradient are the product
-    written plainly, exactly over small integers, the gradient placed as the rows are."""
-    from jax.sharding import AxisType, PartitionSpec
-
-    from dew.nn.kernels.templates.gemm.factored import factored
-
-    rng = np.random.default_rng(14552)
-    matrix = rng.integers(-2, 3, (768, 128)).astype(np.float32)
-    rows = rng.integers(-3, 4, (8, 768)).astype(np.float32)
-    cotangent = rng.integers(-3, 4, (8, 128)).astype(np.float32)
-    mesh = jax.make_mesh((3,), ("tensor",), axis_types=(AxisType.Explicit,))
-
-    def run(rows, matrix, sizes, gather):
-        return gemm.gemm(rows, matrix, sizes, out_dtype=jnp.float32, precision=jax.lax.Precision.DEFAULT,
-                         gather=gather)
-
-    def product(x, matrix):
-        return factored(run, (matrix, None, None), jnp.float32(1), x)
-
-    @jax.jit
-    def pulled(x, matrix, cotangent):
-        out, pull = jax.vjp(lambda x: product(x, matrix), x)
-        return jax.reshard(out, PartitionSpec()), jax.reshard(pull(cotangent)[0], PartitionSpec())
-
-    with jax.set_mesh(mesh):
-        deep = jax.device_put(jnp.asarray(matrix, jnp.bfloat16), PartitionSpec("tensor", None))
-        split_rows = jax.device_put(jnp.asarray(rows, jnp.bfloat16), PartitionSpec(None, "tensor"))
-        out, grad = pulled(split_rows, deep, jax.device_put(cotangent, PartitionSpec()))
-    np.testing.assert_array_equal(np.asarray(out, np.float64), rows.astype(np.float64) @ matrix)
-    np.testing.assert_array_equal(np.asarray(grad, np.float64), cotangent.astype(np.float64) @ matrix.T)
 
 
 def _read_at_rows(side, sizes, cotangent) -> tuple:

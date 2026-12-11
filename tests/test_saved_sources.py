@@ -33,8 +33,41 @@ from dew.registry import ModelConfig
 from dew.sampling.solvers import Euler
 
 
+def saved(run, root: Path, name: str):
+    """`run` trained a step under `name` and saved, its config and its directory: a source several cells
+    start their runs from, trained once for them, which their mark keeps in one group (`shared_setup`),
+    each copying it under its own root (`copied`), as a host moves a run, and resuming it under its name."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("XDG_CACHE_HOME", str(root / "cache"))
+        trained(run, root, name, trainer={"name": name, "checkpoint_final": True})
+    return run, root / "runs" / name
+
+
+@pytest.fixture(scope="module")
+def saved_decision_run(tmp_path_factory):
+    """`decision`'s run, saved (`saved`)."""
+    root = tmp_path_factory.mktemp("saved-decision")
+    return saved(decision(root, drawn=False), root, "first")
+
+
+@pytest.fixture(scope="module")
+def saved_diffusion_run(tmp_path_factory):
+    """`diffusion`'s run, saved (`saved`)."""
+    root = tmp_path_factory.mktemp("saved-diffusion")
+    return saved(diffusion(root, drawn=False), root, "first")
+
+
+def copied(held, tmp_path: Path):
+    """A saved run (`saved`) copied under `tmp_path`'s runs, its config and its directory there."""
+    run, directory = held
+    shutil.copytree(directory, tmp_path / "runs" / directory.name)
+    return run, tmp_path / "runs" / directory.name
+
+
 @pytest.mark.mesh(devices=8)
-def test_a_decision_run_starts_from_a_saved_decision_run_as_from_its_export(tmp_path, monkeypatch):
+@pytest.mark.shared_setup("saved_decision_run")
+def test_a_decision_run_starts_from_a_saved_decision_run_as_from_its_export(tmp_path, monkeypatch,
+                                                                             saved_decision_run):
     """A decision run named on the command line by a saved decision run (`--pretrained <run>`,
     `--source.step latest`) starts from the weights its export does (`dew export`):
     one step from each, alike in every other option, lands every leaf bit for bit alike, and its record
@@ -42,9 +75,7 @@ def test_a_decision_run_starts_from_a_saved_decision_run_as_from_its_export(tmp_
     the export (another node's, ledger 2774). A step beside a source that is no run is refused. A run
     naming a head of its own over the run draws it over the run's backbone and trains."""
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
-    first = decision(tmp_path, drawn=False)
-    trained(first, tmp_path, "first", trainer={"checkpoint_final": True})
-    source = tmp_path / "runs" / "first"
+    first, source = copied(saved_decision_run, tmp_path)
     exported = tmp_path / "exported"
     export_run(SavedRun.pinned(str(source)), exported)
 
@@ -133,19 +164,6 @@ def test_a_decision_run_started_from_a_native_release_trains_records_it_and_answ
     assert answer.probabilities.shape == (3,) and np.all(answer.probabilities > 0)
 
 
-@pytest.fixture(scope="module")
-def saved_decision_run(tmp_path_factory):
-    """A decision run trained a step and saved, its config and its directory: the source the cells below
-    start a run from, trained once for them, which their mark keeps in one group (`shared_setup`), each
-    copying it under its own root, as a host moves a run."""
-    root = tmp_path_factory.mktemp("saved-decision")
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setenv("XDG_CACHE_HOME", str(root / "cache"))
-        first = decision(root, drawn=False)
-        trained(first, root, "first", trainer={"checkpoint_final": True})
-    return first, root / "runs" / "first"
-
-
 @pytest.mark.shared_setup("saved_decision_run")
 def test_a_run_started_from_a_saved_run_resumes_with_its_source_and_its_release_gone(tmp_path, monkeypatch,
                                                                                     saved_decision_run):
@@ -161,9 +179,7 @@ def test_a_run_started_from_a_saved_run_resumes_with_its_source_and_its_release_
     from dew.interop.saved_sources import RELEASES
 
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "training_host"))
-    first, saved = saved_decision_run
-    source = tmp_path / "runs" / "first"
-    shutil.copytree(saved, source)
+    first, source = copied(saved_decision_run, tmp_path)
     run = DecisionRunConfig.cli(["--pretrained", str(source), "--source.step", "latest"], default=first)
     tiers = {"name": "second", "remat": "full", "local_directory": str(tmp_path / "local"), "local_every": 1}
     trained(run, tmp_path, "second", trainer=tiers)
@@ -200,9 +216,7 @@ def test_a_run_started_from_a_saved_run_resumes_and_serves_on_hosts_lacking_its_
         return tmp_path / name / "dew" / RELEASES
 
     trained_on = cache("training_host")
-    first, saved = saved_decision_run
-    source = tmp_path / "runs" / "first"
-    shutil.copytree(saved, source)
+    first, source = copied(saved_decision_run, tmp_path)
     run = DecisionRunConfig.cli(["--pretrained", str(source), "--source.step", "latest"], default=first)
     trained(run, tmp_path, "second", trainer={"checkpoint_final": True})
     second = str(tmp_path / "runs" / "second")
@@ -693,7 +707,9 @@ def test_a_lettered_run_over_a_qwen35_backbone_exports_a_release_a_run_starts_fr
 
 
 @pytest.mark.mesh(devices=8)
-def test_a_run_started_from_a_saved_run_resumes_its_step_after_that_run_trains_on(tmp_path):
+@pytest.mark.shared_setup("saved_diffusion_run")
+def test_a_run_started_from_a_saved_run_resumes_its_step_after_that_run_trains_on(tmp_path,
+                                                                                  saved_diffusion_run):
     """A named run started from a saved Dew run (`--pretrained <run>`) at the step its selection names by
     default (a diffusion run's, its latest) records that step; when the saved run has trained on, so that
     its selection names a later one, the same command resuming takes the step it read before it pins
@@ -702,9 +718,7 @@ def test_a_run_started_from_a_saved_run_resumes_its_step_after_that_run_trains_o
     the later step keeps it, and its resume is refused."""
     from dew.config import earlier_run
 
-    first = diffusion(tmp_path, drawn=False)
-    trained(first, tmp_path, "first", trainer={"name": "first", "checkpoint_final": True})
-    source = tmp_path / "runs" / "first"
+    first, source = copied(saved_diffusion_run, tmp_path)
     read = SavedRun.pinned(str(source)).step
     command = dataclasses.replace(first, pretrained=str(source), text=None,
                                   model=ModelConfig(
@@ -764,7 +778,9 @@ def test_a_run_resumes_under_another_kernel_choice_and_refuses_its_experts_packe
 
 
 @pytest.mark.mesh(devices=8)
-def test_a_saved_decision_runs_step_reads_the_calibration_fitted_on_it_after_a_later_one_is(tmp_path):
+@pytest.mark.shared_setup("saved_decision_run")
+def test_a_saved_decision_runs_step_reads_the_calibration_fitted_on_it_after_a_later_one_is(
+        tmp_path, saved_decision_run):
     """A decision run calibrated at its first step and trained on, calibrated again at its second, reads
     each step with the calibration fitted on it (`Decide.save` keeps each, `CALIBRATIONS`, and a latest an
     earlier Dew kept alone by its own weights before replacing it): a reader pinned to the first step, a
@@ -776,9 +792,7 @@ def test_a_saved_decision_runs_step_reads_the_calibration_fitted_on_it_after_a_l
     from dew.decision.task import Decide
     from dew.registry import from_record
 
-    first = decision(tmp_path, drawn=False)
-    trained(first, tmp_path, "first", trainer={"name": "first", "checkpoint_final": True})
-    source = tmp_path / "runs" / "first"
+    first, source = copied(saved_decision_run, tmp_path)
     read = SavedRun.pinned(str(source)).step
     # The run as a Dew that kept no calibration by step left it: its latest alone, which the next fit
     # keeps by its own weights before it replaces it (row 3877).
@@ -822,7 +836,8 @@ def named_leaves(tree) -> dict[str, np.ndarray]:
 
 
 @pytest.mark.mesh(devices=8)
-def test_a_diffusion_run_starts_from_a_saved_diffusion_run_as_from_its_task(tmp_path):
+@pytest.mark.shared_setup("saved_diffusion_run")
+def test_a_diffusion_run_starts_from_a_saved_diffusion_run_as_from_its_task(tmp_path, saved_diffusion_run):
     """A diffusion run that starts from a saved diffusion run (`--pretrained <run>`, `--source.step latest`)
     starts from the weights the run's own task restores (`TextToImage.from_run`), bit for bit, and samples
     by that task's policy where it states none. It trains a step, and its record names the run it started
@@ -832,9 +847,7 @@ def test_a_diffusion_run_starts_from_a_saved_diffusion_run_as_from_its_task(tmp_
     no release. A run that trained an adapter starts another with its base frozen
     (`test_a_diffusion_run_starts_from_an_adapted_run_with_its_base_frozen`; the two took 135 s as one
     test, ledger 3899)."""
-    first = diffusion(tmp_path, drawn=False)
-    trained(first, tmp_path, "first", trainer={"checkpoint_final": True})
-    source = tmp_path / "runs" / "first"
+    first, source = copied(saved_diffusion_run, tmp_path)
     run = dataclasses.replace(first, pretrained=str(source), source=SourceOptions(step="latest"), text=None,
                               model=ModelConfig(
                                   functools.partial(Unet, **dict(DEFAULT_MODEL_CONFIG))),

@@ -13,7 +13,6 @@ import numpy as np
 import pytest
 
 from dew.data.dataset import Loading
-from dew.data.sinks import export
 from dew.data.sources import Memory
 
 
@@ -65,17 +64,6 @@ def test_a_fetch_from_a_server_that_trickles_its_response_ends_at_its_timeout(tr
     # early; row 2091).
     assert sent_by_then <= 2 * 10
     assert waited >= 1_000_000_000 - math.ceil(time.get_clock_info("monotonic").resolution * 1_000_000_000)
-
-
-@pytest.fixture
-def token_span_store(tmp_path):
-    """A token export of six documents, three of them empty, two to a shard, each ended by EOS (0)."""
-    documents = [[], [], [1, 2, 0], [], [3, 0], [4, 5, 6, 0]]
-    metadata = {"token_store": True, "dtype": "int32", "tokenizer": "byte",
-                "vocab_size": 256, "eos_id": 0}
-    export([{"text": np.asarray(document, np.int32)} for document in documents], str(tmp_path),
-           format="array_record", rows_per_shard=2, length_field="text", metadata=metadata)
-    return tmp_path
 
 
 def test_cli_exports_the_chain_of_the_file_it_names_and_no_other(tmp_path, monkeypatch):

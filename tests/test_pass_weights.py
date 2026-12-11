@@ -60,18 +60,6 @@ def looped(implicit: bool = False, steps: int = STEPS) -> CausalTransformer:
                              loop=Loop(steps, layers=(1, 2), implicit=implicit, step_norm=not implicit))
 
 
-def lm_loss(model, weights, tokens):
-    """The loss and gradient of the LM objective over `model` with `weights`, `tokens` its one batch."""
-    objective = LMObjective(model, tokens.shape[1] - 1, pass_weights=weights)
-
-    def run(variables):
-        def loss(params):
-            return objective.scalar_loss({**variables, "params": params}, {"text": tokens},
-                                         Step(jnp.asarray(0), jax.random.key(0), None))[0]
-        return jax.value_and_grad(loss)(variables["params"])
-    return run
-
-
 SPECIALS = Specials(begin=None, separator=10, marker=0, marker_text="\x00", pad=255)
 
 

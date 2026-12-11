@@ -178,11 +178,6 @@ def exact_products(x, forward, forward_scale, dgrad, dgrad_scale, cotangent):
     return product(x, forward, forward_scale), product(cotangent, dgrad, dgrad_scale)
 
 
-TANGENT_SEEDS = 16
-"""The forward-mode product's declared draws (check 1, `assert_as_exact`), sized by `seeds_for` (on
-armada): the fewest for which the float32 reference compared with itself resolves the factor."""
-
-
 def tangents(x, forward, forward_scale, dgrad, dgrad_scale, direction):
     """Dew's frozen product in forward mode (`jax.jvp`): its value and its tangent along `direction`."""
     return jax.jvp(lambda x: frozen_fp8_product(x, forward, forward_scale, dgrad, dgrad_scale), (x,),

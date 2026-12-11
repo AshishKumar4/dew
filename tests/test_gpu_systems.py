@@ -8,6 +8,9 @@ own:
   keeps its autotuner's picks where the policy puts them (test_instrumentation).
 - A compilation counts the memory kept alive outside its state, in a fresh 2 GiB allocator; two checkouts
   share one compiled kernel (tests/systems_cells.py).
+- A benchmark case's measured peak holds at least the bytes XLA planned (test_benchmark_step).
+- On two GPUs, a pool whose rank stalls between collectives ends at its bound on one execution, and a gather
+  held by the first process copies none of its tree to another's host (test_distribution).
 
 The tuner's and the benchmark tools' cells are tests/test_gpu_tuning.py's.
 """
@@ -16,6 +19,8 @@ import functools
 
 import pytest
 import systems_cells
+import test_benchmark_step as benchmark
+import test_distribution as distribution
 import test_instrumentation as instrumentation
 import test_profile as profile
 from gpu_flow import Cell, isolated, run_cells
@@ -45,4 +50,11 @@ def test_a_runs_systems_read_this_gpu(tmp_path_factory):
              in_own(systems_cells.compilation_counts_memory_kept_alive_outside_its_state, "remat")),
         Cell("two checkouts share one compiled kernel",
              in_own(systems_cells.two_checkouts_share_one_compiled_kernel, "checkouts")),
+        Cell("a case's measured peak holds at least the bytes XLA planned",
+             in_own(benchmark.a_cases_measured_peak_holds_at_least_the_bytes_xla_planned, "peak")),
+        Cell("a rank that stalls between collectives ends the pool",
+             in_own(distribution.a_rank_that_stalls_between_collectives_ends_the_pool, "stall", devices=2)),
+        Cell("a rank that holds nothing copies none of the tree to its host",
+             in_own(distribution.a_rank_that_holds_nothing_copies_none_of_the_tree_to_its_host, "held",
+                    devices=2)),
     ])

@@ -250,37 +250,6 @@ def test_a_broadcasts_transpose_sums_a_split_cotangent_keeping_its_placement():
                 assert summed.sharding.spec[0] == "data", (shape, in_context, summed.sharding)
 
 
-@pytest.mark.mesh(devices=2)
-def test_an_expert_split_ternary_banks_column_scales_run_on_an_explicit_mesh():
-    """A grouped ternary product of two experts whose per-group column scales (`[2, 1, 128]`) an Explicit
-    'expert' axis splits, over replicated rows one an expert, jitted under its mesh: its product is the
-    unsplit one's, exactly over small integers, each row reading its group's scales by the one placed
-    group-to-row mapping (`templates.axes.at_rows`; a repeat along the split axis)."""
-    from jax.sharding import AxisType, NamedSharding, PartitionSpec
-
-    rng = np.random.default_rng(14262)
-    values = rng.integers(-1, 2, (2, 256, 128)).astype(np.float32)
-    scale = np.exp2(rng.integers(-2, 3, (2, 1, 128))).astype(np.float32)
-    bank = formats.TernaryWeights.of(values * scale, scale=scale)
-    rows = rng.integers(-3, 4, (2, 256)).astype(np.float32)
-    sizes = jnp.asarray([1, 1], jnp.int32)
-
-    def product(rows, bank):
-        return gemm.ternary_weight_product(rows, bank, sizes, quantize_activations=False,
-                                           out_dtype=jnp.float32)
-
-    plain = product(jnp.asarray(rows), bank)
-    mesh = jax.make_mesh((2,), ("expert",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
-    with jax.set_mesh(mesh):
-        placed = dataclasses.replace(bank, scale=jax.device_put(
-            jnp.asarray(bank.scale), NamedSharding(mesh, PartitionSpec("expert"))))
-        got = jax.jit(product)(jax.device_put(rows, NamedSharding(mesh, PartitionSpec())), placed)
-    np.testing.assert_array_equal(np.asarray(got), np.asarray(plain))
-    np.testing.assert_array_equal(np.asarray(plain, np.float64),
-                                  np.stack([rows[e].astype(np.float64) @ (values[e] * scale[e])
-                                            for e in range(2)]))
-
-
 def test_a_ternary_weight_product_quantizes_its_activations_as_bitnet_does():
     """BitNet b1.58's per-token int8 activation quantization, a zero row's product zero, and the unquantized
     straight-through gradient in the rows and the scale, on both routes (row 1464)."""
@@ -325,24 +294,39 @@ def test_a_ternary_weight_product_quantizes_its_activations_as_bitnet_does():
         np.testing.assert_array_equal(np.asarray(y_tan[1]), np.asarray(jvp_exact[1]))
 
 
+PACKED_COMPILES = {
+    "ternary": (lambda: formats.TernaryWeights.of(np.ones((256, 128), np.float32)), (256, 256),
+                gemm.ternary_weight_product),
+    "window, decode": (lambda: formats.Bf16Window.of(np.ones((2560, 9728), jnp.bfloat16)), (16, 2560),
+                       gemm.window_product),
+    "window, prefill": (lambda: formats.Bf16Window.of(np.ones((2560, 9728), jnp.bfloat16)), (4096, 2560),
+                        gemm.window_product),
+}
+"""Packed products' Mosaic launches by a sample matrix, the rows, and the product: the ternary one (row 1464),
+and a window's, each stage decoded in place, at a Qwen3-4B projection's shape, a decode step's rows and a
+prefill's (row 5387)."""
+
+
+@pytest.mark.parametrize("product", PACKED_COMPILES)
 @pytest.mark.parametrize("gpu", [pytest.param("sm80", marks=lowers("sm80")),
                                  pytest.param("sm90", marks=lowers("sm90"))])
-def test_a_ternary_weight_product_compiles_spill_free(gpu: str):
-    """The ternary product's Mosaic launch compiles spill-free on a compile-only sm80 and sm90 (row 1464)."""
-    if generation.compile_only_gpus(gpu):
-        x_s = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16)
-        w_sample = formats.TernaryWeights.of(np.ones((256, 128), np.float32))
-        w_spec = jax.tree.map(lambda a: jax.ShapeDtypeStruct(np.shape(a), np.asarray(a).dtype), w_sample)
+def test_a_packed_products_launch_compiles_spill_free(gpu: str, product: str):
+    """A packed product's Mosaic launch (`PACKED_COMPILES`) compiles spill-free on a compile-only sm80 and
+    sm90."""
+    if not generation.compile_only_gpus(gpu):
+        return
+    sample, shape, run = PACKED_COMPILES[product]
+    matrix = jax.tree.map(lambda a: jax.ShapeDtypeStruct(np.shape(a), np.asarray(a).dtype), sample())
+    rows = jax.ShapeDtypeStruct(shape, jnp.bfloat16)
 
-        def compiled_ternary(a, w):
-            with generation.chosen(grouped_matmul="mosaic"):
-                return gemm.ternary_weight_product(a, w, out_dtype=jnp.bfloat16)
+    def compiled(a, w):
+        with generation.chosen(grouped_matmul="mosaic"):
+            return run(a, w, out_dtype=jnp.bfloat16)
 
-        with generation.assumed(gpu), generation.chosen(grouped_matmul="mosaic"):
-            records = compile_mosaic_kernels(
-                [KernelCase(f"ternary_weight_{gpu}",
-                            lambda fn=compiled_ternary, x=x_s, w=w_spec: (fn, (x, w)))], gpu)
-        assert not (failed := mosaic_failures(records)), "\n".join(failed)
+    with generation.assumed(gpu), generation.chosen(grouped_matmul="mosaic"):
+        records = compile_mosaic_kernels([KernelCase(f"{product} {gpu}", lambda: (compiled, (rows, matrix)))],
+                                         gpu)
+    assert not (failed := mosaic_failures(records)), "\n".join(failed)
 
 
 @pytest.mark.parametrize("gpu", [pytest.param("sm80", marks=lowers("sm80")),

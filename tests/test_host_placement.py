@@ -276,26 +276,6 @@ def test_a_host_resident_bank_decodes_through_the_cache_it_allocates(shape):
     assert {leaf.shape[row_axis(path)] for path, leaf in jax.tree_util.tree_leaves_with_path(cache)} == {2}
 
 
-def placements_agree(model, placed, resident, tokens, label: str):
-    """`model`'s logits from the `placed` store on par from float64 over drawn prompts shaped as `tokens`
-    (check 1) with its logits from the `resident` one, the resident store in float64 the truth: the two
-    compile two programs, so no common bits are promised."""
-    with jax.enable_x64(new_val=True):
-        wide = jax.tree.map(lambda leaf: jnp.asarray(leaf, jnp.float64), jax.device_get(resident))
-        truth = jax.jit(float64_twin(model).apply)
-
-    def draw(seed):
-        return (np.random.default_rng([4405, seed]).integers(1, VOCAB, size=tokens.shape).astype(np.int32),)
-
-    def wide_logits(drawn):
-        with jax.enable_x64(new_val=True):
-            return truth(wide, jnp.asarray(drawn))
-
-    assert_as_exact(lambda drawn: model.apply(placed, jnp.asarray(drawn)),
-                    lambda drawn: model.apply(resident, jnp.asarray(drawn)), draw, label,
-                    seeds=HOST_SCAN_SEEDS, truth_fn=wide_logits)
-
-
 # --------------------------------------------------------------------------
 # A real pool: sharded banks, in host memory, on more than one process
 # --------------------------------------------------------------------------

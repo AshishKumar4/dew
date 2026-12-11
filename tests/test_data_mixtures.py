@@ -115,38 +115,23 @@ def mixed(corpora, batch=4, seed=0):
     return compile(corpora.batch(batch), read="memory", seed=seed, loading=READ).train
 
 
-def test_every_batch_of_a_mixture_holds_each_corpus_share_of_it():
-    """The interleave is proportional per prefix, so the weights hold inside
-    a batch and not only over the run: a step of four at 3:1 is three wiki
-    records and one code record, every step."""
-    stream = mixed(two_corpora())(DataPartition())
-
-    batches = taken(stream, 8)
-
+def test_a_mixtures_batches_hold_each_corpus_share_its_small_corpus_coming_round_in_its_seeds_order():
+    """The interleave is proportional per prefix, so the weights hold inside a batch and not only over the
+    run: a step of four at 3:1 is three wiki records and one code record, every step. Weights are shares of
+    a step, not of the data: the corpora are cycled before they are mixed, so eight code records at a
+    quarter of the batch are read again long before the forty wiki records are through. The same seed
+    reads the same order, another another."""
+    batches = taken(mixed(two_corpora())(DataPartition()), 10)
     for step in batches:
         assert sum(value // 1000 == 2 for value in step) == 1, step
         assert sum(value // 1000 == 1 for value in step) == 3, step
-
-
-def test_a_small_corpus_of_a_mixture_comes_round_while_a_large_one_is_read_once():
-    """Weights are shares of a step, not of the data: the corpora are cycled
-    before they are mixed, so eight code records at a quarter of the batch
-    are read again long before the forty wiki records are through."""
-    stream = mixed(two_corpora())(DataPartition())
-
-    seen = [value for step in taken(stream, 10) for value in step]
-
+    seen = [value for step in batches for value in step]
     code = [value for value in seen if value // 1000 == 2]
     wiki = [value for value in seen if value // 1000 == 1]
     assert len(code) == 10 and len(set(code)) == 8, "the small corpus never repeated"
     assert len(wiki) == 30 and len(set(wiki)) == 30, "the large corpus repeated a record"
-
-
-def test_a_mixture_is_the_same_order_from_the_same_seed_and_another_from_another():
-    first = taken(mixed(two_corpora())(DataPartition()), 5)
-
-    assert taken(mixed(two_corpora())(DataPartition()), 5) == first
-    assert taken(mixed(two_corpora(seed=1), seed=1)(DataPartition()), 5) != first
+    assert taken(mixed(two_corpora())(DataPartition()), 5) == batches[:5]
+    assert taken(mixed(two_corpora(seed=1), seed=1)(DataPartition()), 5) != batches[:5]
 
 
 @pytest.mark.parametrize("read", ["memory", "indexed", "streamed"])
@@ -417,31 +402,20 @@ def packed_rows(stream, batches: int) -> list[list[tuple[int, ...]]]:
     return windows_of(itertools.islice(stream, batches))
 
 
-def test_a_packed_step_is_the_same_windows_at_every_process_count(tmp_path):
-    """The packing is planned over the whole corpus ahead of the shard, so
-    global batch k holds the same windows in the same places however many
-    processes read it. Packed behind the shard, as the loader once was, each
-    process packed its own documents and no two counts agreed."""
-    open_stream = trained(ordered(packed(packed_corpus(tmp_path / "corpus")))).train
-
-    whole = pooled(open_stream, 1, 5, rows=windows_of)
-
-    assert whole[0], "the chain produced no windows"
-    assert pooled(open_stream, 2, 5, rows=windows_of) == whole
-    assert pooled(open_stream, 4, 5, rows=windows_of) == whole
-
-
-def test_a_packed_position_written_by_two_processes_resumes_on_one(tmp_path):
-    """The packed stream's position is a global window count, so the two
-    processes that stopped at step two hand one process, or four, the steps
-    the run would have taken next."""
+def test_a_packed_step_is_the_same_windows_at_every_process_count_and_resumes_on_any(tmp_path):
+    """The packing is planned over the whole corpus ahead of the shard, so global batch k holds the same
+    windows in the same places however many processes read it. Packed behind the shard, as the loader once
+    was, each process packed its own documents and no two counts agreed. The packed stream's position is a
+    global window count, so the two processes that stopped at step two hand one process, or four, the
+    steps the run would have taken next."""
     open_stream = trained(ordered(packed(packed_corpus(tmp_path / "corpus")))).train
     whole = pooled(open_stream, 1, 6, rows=windows_of)
-
+    assert whole[0], "the chain produced no windows"
+    assert pooled(open_stream, 2, 6, rows=windows_of) == whole
+    assert pooled(open_stream, 4, 6, rows=windows_of) == whole
     stopped = open_stream(DataPartition(1, 2))
     packed_rows(stopped, 2)
     state = stopped.get_state()
-
     assert json.loads(state)["dew_global_position"]["records"] == 8
     for processes in (1, 2, 4):
         assert pooled(open_stream, processes, 4, state, rows=windows_of) == whole[2:]
@@ -1015,21 +989,6 @@ def stitched_data(records: int, batch: int, seed: int) -> Loader:
     return Loader(train=train, val=None, records=records, batch=batch)
 
 
-def test_a_ramped_stream_reads_the_records_the_flat_stream_reads():
-    """The ramp cuts the same order into different steps, so the records it
-    hands over are the flat stream's records in the flat stream's order: a
-    stage change neither skips one nor reads one twice."""
-    flat = [value for step in taken(indexed_data(64, 4).train(DataPartition()), 24) for value in step]
-
-    stream = ramped(indexed_data(64, 4), Ramp(start=2, increment=1, samples=6)).train(DataPartition())
-    ramp = taken(stream, 24)
-
-    # Two steps of two, one of three, then the run's own four.
-    assert [len(step) for step in ramp] == [2, 2, 3] + [4] * 21
-    assert [value for step in ramp for value in step] == flat[:sum(
-        len(step) for step in ramp)]
-
-
 def batch_shuffled_data(records: int, batch: int) -> Loader:
     """A dataset whose records say which they are, batched in order and its batches shuffled after
     the batch, so a record count inside a batch names rows of a batch the order moved."""
@@ -1038,36 +997,29 @@ def batch_shuffled_data(records: int, batch: int) -> Loader:
 
 
 @pytest.mark.parametrize("data", [indexed_data, batch_shuffled_data])
-def test_a_ramped_stream_resumes_on_the_records_it_had_not_read(data):
-    """The rolling buffer holds records the run has not trained on, so they
-    are not in the position: a resume reads them, and reads them once, in
-    the batches the order put them in, a shuffle after the batch's too."""
+def test_a_ramped_stream_reads_the_flat_streams_records_and_resumes_on_those_it_had_not_read(data):
+    """The ramp cuts the same order into different steps, so the records it hands over are the flat
+    stream's records in the flat stream's order: a stage change neither skips one nor reads one twice.
+    The rolling buffer holds records the run has not trained on, so they are not in the position: a
+    resume reads them, and reads them once, in the batches the order put them in, a shuffle after the
+    batch's too; a restore into a stream that is already reading, as the prefetch worker restores the
+    stream it opened, hands over the records at the saved count and none it had buffered past it."""
     schedule = Ramp(start=2, increment=1, samples=6)
+    flat = [value for step in taken(data(64, 4).train(DataPartition()), 24) for value in step]
     stream = ramped(data(64, 4), schedule).train(DataPartition())
-    taken(stream, 4)
+    first = taken(stream, 4)
     state = stream.get_state()
     rest = taken(stream, 6)
-
+    stream.set_state(state)
+    assert taken(stream, 6) == rest
+    ramp = first + rest + taken(stream, 14)
+    # Two steps of two, one of three, then the run's own four.
+    assert [len(step) for step in ramp] == [2, 2, 3] + [4] * 21
+    assert [value for step in ramp for value in step] == flat[:sum(len(step) for step in ramp)]
     resumed = ramped(data(64, 4), schedule).train(DataPartition())
     resumed.set_state(state)
-
     assert json.loads(state)["dew_global_position"]["records"] == 11
     assert taken(resumed, 6) == rest
-
-
-def test_a_ramped_stream_put_back_mid_read_forgets_its_buffer():
-    """A restore into a stream that is already reading, as the prefetch
-    worker restores the stream it opened, hands over the records at the
-    saved count and none it had buffered past it."""
-    schedule = Ramp(start=2, increment=1, samples=6)
-    stream = ramped(indexed_data(64, 4), schedule).train(DataPartition())
-    taken(stream, 1)
-    state = stream.get_state()
-    rest = taken(stream, 6)
-
-    stream.set_state(state)
-
-    assert taken(stream, 6) == rest
 
 
 @pytest.mark.parametrize("data", [indexed_data, batch_shuffled_data])
