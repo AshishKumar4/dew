@@ -23,6 +23,7 @@ def mode_served_refusals(args) -> dict:
 
     from dew.batch import unboxed
     from dew.decision import Budget, ConfidenceExit
+    from dew.decision.task import PassTokens
     from dew.inference import Engine
     from dew.inference.scoring import ScoringServer
     from dew.nn.kernels.options import keeping
@@ -38,7 +39,7 @@ def mode_served_refusals(args) -> dict:
         task, _ = _tasks(arm, weights)
         task = replace(task, budget=Budget(lengths=1, counts=(1, 5)))
         wire, held = task.scoring(confidence_exit=ConfidenceExit(threshold))
-        return ScoringServer(wire, held), wire.passes
+        return task, ScoringServer(wire, held), wire.passes
 
     def score(server, state, count, depth):
         replies = [server.submit({"state": state, "questions": {"team": TEAM.wire()}}) for _ in range(count)]
@@ -49,7 +50,7 @@ def mode_served_refusals(args) -> dict:
         assert not live, live
         assert all(reply.result()["answers"]["team"]["exit_pass"] == depth for reply in replies)
 
-    server, _ = server_for("labels", 1e-6)
+    _, server, _ = server_for("labels", 1e-6)
     with Compiles(None) as compiled:
         try:
             Engine(server)
@@ -57,9 +58,17 @@ def mode_served_refusals(args) -> dict:
         except ValueError as error:
             scoring = str(error)
     score(server, "refund", 1, 1)
-    context, counts = server_for("context", 1.0)
+    task, context, counts = server_for("context", 1.0)
     score(context, "refund " * 128, 3, STEPS)
     assert list(counts.widths.values()) == [{jax.device_count(): STEPS - 1}]
+    # Uneven local workloads leave one or more trailing partitions empty on this rank.
+    row, = task.rows([("refund " * 128, {"team": TEAM})])[0]
+    plan = task._planned([row] * (3 if jax.process_index() == 0 else 4))
+    tokens = PassTokens()
+    for _, windows in plan.parts(1):
+        task._pass(windows, context.variables, counted=tokens, confidence_exit=ConfidenceExit(1.0))
+    assert sum(usage.real for usage in tokens.shapes.values()) == len(plan) * len(row.tokens)
+    assert sum(counts[0] for counts in tokens.widths.values()) == STEPS - 1
     return {"scoring": scoring, "compiled": compiled.count}
 
 

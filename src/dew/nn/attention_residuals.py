@@ -54,8 +54,7 @@ import functools
 
 import jax
 import jax.numpy as jnp
-from flax import struct
-from flax import linen as nn
+from flax import linen as nn, struct
 
 from .dense import watched_or_owned
 from .derivatives import Realization, Statement, bind

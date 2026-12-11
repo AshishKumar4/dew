@@ -607,6 +607,7 @@ class _Lowering:
 _TOGETHER: contextvars.ContextVar[dict[tuple[int, Hashable], _Lowering] | None] = _cache.untraced(
     contextvars.ContextVar("dew_programs_compiled_together", default=None))
 
+
 class CompiledCall(NamedTuple):
     """One warmed invocation, with the objects its neighbouring calls receive as inputs."""
     executable: jax.stages.Compiled
@@ -618,7 +619,7 @@ _REQUESTED: contextvars.ContextVar[list[Callable[[], CompiledCall]] | None] = _c
     contextvars.ContextVar("dew_request_executables", default=None))
 
 
-def compiled_passes(passes: Sequence[Callable[[], object]]) -> list[list[CompiledCall]]:
+def compiled_passes[Output](passes: Sequence[Callable[[], Output]]) -> list[list[CompiledCall]]:
     """Warm several passes as one batch. Resolve each call in order only once this batch has
     published every lowering, using the ordinary dispatch lookup for cached and shared programs."""
     if compiling_together():
@@ -1052,13 +1053,23 @@ class OuterProgram:
             return _outputs(executable.out_info, kept.weak_types)
         if (together := _TOGETHER.get()) is not None:
             abstract, dynamic, named = self._keyed(args, kwargs, _abstract_signature)
-            outputs = self._together(together, (_Shapes(abstract), refusals), args, kwargs)
+            outputs, pending = self._together(together, (_Shapes(abstract), refusals), args, kwargs)
             inferred = None if self.arguments.get("out_shardings") is not None else _single_device(
                 (dynamic, named))
             values = shapes_of(outputs, inferred=inferred)
             if (requested := _REQUESTED.get()) is not None:
-                requested.append(lambda: CompiledCall(self.resolved(*args, **kwargs)[0], (dynamic, named),
-                                                       values))
+                context = contextvars.copy_context()
+                context.run(_TOGETHER.set, None)
+                context.run(_REQUESTED.set, None)
+
+                def resolved():
+                    try:
+                        executable = pending.result().executable
+                    except _Resettled:
+                        executable = context.run(self.resolved, *args, **kwargs)[0]
+                    return CompiledCall(executable, (dynamic, named), values)
+
+                requested.append(resolved)
             return values
         key, dynamic, named = self.key_of(args, kwargs)
         return self.invoked(self._resolved(key, args, kwargs, refusals), args, kwargs, *dynamic, **named)
@@ -1236,7 +1247,7 @@ class OuterProgram:
         if (lowering := together.get((id(self), key))) is not None:
             if _holds(lowering.reads, key[1]):
                 _facts.replay(lowering.reads)
-                return lowering.lowered.out_info
+                return lowering.lowered.out_info, lowering.pending
             # A fact its lowering's trace read answers otherwise now: the call lowered afresh, the lowering
             # the block compiles under its reservation.
             traced, refused, reads = self._snapshot_trace(args, kwargs)
@@ -1244,7 +1255,7 @@ class OuterProgram:
             together[id(self), key] = dataclasses.replace(
                 lowering, lowered=lowered, args=args, kwargs=kwargs, refused=refused, reads=reads,
                 relowered=[], kept_from=[])
-            return lowered.out_info
+            return lowered.out_info, lowering.pending
         pending, owner = self._reserved(key)
         if not owner:
             # Another's compile, done or not: its shapes as the call traces, none waited for; a done one's
@@ -1252,8 +1263,8 @@ class OuterProgram:
             if pending.done() and pending.exception() is None and _holds((kept := pending.result()).reads,
                                                                           key[1]):
                 _facts.replay(kept.reads)
-                return kept.outputs
-            return self.trace(*args, **kwargs).out_info
+                return kept.outputs, pending
+            return self.trace(*args, **kwargs).out_info, pending
         try:
             traced, refused, reads = self._snapshot_trace(args, kwargs)
             lowered = traced.lower()
@@ -1266,7 +1277,7 @@ class OuterProgram:
             self._settle(key, pending, ahead(), accepted, args, kwargs)
         else:
             together[id(self), key] = _Lowering(self, key, pending, lowered, args, kwargs, refused, reads)
-        return lowered.out_info
+        return lowered.out_info, pending
 
     def _settle(self, reserved: tuple[Hashable, tuple], pending: Future[_Kept],
                 executable: jax.stages.Compiled, settled: _Accepted,

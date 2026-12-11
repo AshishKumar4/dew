@@ -62,23 +62,28 @@ IDS = (2, 8)
 """A drawn batch's rows and tokens."""
 
 
-def assert_view(view, model, variables, reference, label, *, draw=None):
-    """`view(ids)`, a view of `model`'s logits over `variables` (a JAX function, which the gate compiles;
-    `as_given` where it runs outside one program), held by check 1 to its plain loop over drawn ids (of the
-    reference's shape, or `draw`'s), the truth the plain loop's own float64 forward (`float64_forward`)."""
+def assert_view(model, variables, reference, label, *, prepared=None, draw=None, staged=None):
+    """Pass scales as operands to both arms so quantization runs inside the program, as when
+    the model is called with the checkpoint tree."""
     draw = draw or token_draw(0xF4, int(reference["ids"].max()) + 1, reference["ids"].shape)
-    # The whole model widened, a wrapper's decoder with it (`ModelConfig.with_dtype`).
     wide = ModelConfig.from_model(model).with_dtype("float64").build()
-    # The plain loop is one of Dew's own paths: each view's claim is invariance.
-    assert_as_exact(view, dew_path(lambda ids: model.apply(variables, ids)), draw, label, seeds=VIEW_SEEDS,
-                    truth_fn=as_given(lambda ids: np.asarray(float64_forward(wide, variables, ids)[0])))
+    trees = (variables,) if prepared is None else (variables, prepared)
+
+    def plain(weights, ids):
+        return model.apply(weights[0], ids)
+
+    def packed(weights, ids):
+        return model.apply(weights[1], ids)
+
+    view = staged or (scanning(plain) if prepared is None else packed)
+    assert_as_exact(view, dew_path(plain), lambda seed: (trees, *draw(seed)), label, seeds=VIEW_SEEDS,
+                    truth_fn=as_given(lambda weights, ids: np.asarray(float64_forward(
+                        wide, weights[0], ids)[0])))
 
 
-def assert_stored_view(view, loaded, label):
-    """`assert_view` of a codec's checkpoint (`stored`) over ids drawn below its vocabulary, its selections
-    cleared where it routes (`clearing_selections`)."""
+def assert_stored_view(loaded, label, *, staged=None):
     draw = clearing_selections(loaded, token_draw(0xF5, loaded.model.vocab_size, IDS), label)
-    assert_view(view, loaded.model, loaded.variables, None, label, draw=draw)
+    assert_view(loaded.model, loaded.variables, None, label, draw=draw, staged=staged)
 
 
 @attending("reference")
@@ -88,8 +93,7 @@ def test_without_its_scales_the_model_fails_the_rule_every_view_is_held_to(case)
     _, loaded, reference = case
     bare = {name: tree for name, tree in loaded.variables.items() if name != QUANTIZATION}
     with pytest.raises(GateFailure) as failed:
-        assert_view(lambda ids: loaded.model.apply(bare, ids), loaded.model, loaded.variables, reference,
-                    "without its scales")
+        assert_view(loaded.model, loaded.variables, reference, "without its scales", prepared=bare)
     assert not isinstance(failed.value, Inconclusive)
 
 
@@ -97,7 +101,7 @@ def test_without_its_scales_the_model_fails_the_rule_every_view_is_held_to(case)
 def test_the_scanned_stack_quantizes_each_layer_with_its_own_scales(stored):
     """A scanned run stacks every collection on the layer axis, the scales
     with the kernels, so each layer reads its own."""
-    assert_stored_view(scanning(lambda ids: stored.model.apply(stored.variables, ids)), stored, "scanned")
+    assert_stored_view(stored, "scanned")
 
 
 def quantized_apart(case):
@@ -113,16 +117,10 @@ def quantized_apart(case):
 
 @attending("reference")
 def test_layers_quantized_apart_run_as_scanned_runs_of_their_own(case):
-    """A checkpoint that quantizes two otherwise like layers differently, here
-    one with a projection left unquantized, gives them different scale trees,
-    which one scanned body cannot read: the scan runs them as runs of their
-    own, each layer with its own scales, and its logits are held to the rule
-    the plain loop of the same weights is, against their own float64
-    forward. The stored tree stays one subtree per layer, so the scanned and
-    the plain model read and init the same tree."""
+    """Layers with different scale trees need separate runs. Their forward agrees with the plain
+    loop and both forms initialize the same per-layer checkpoint tree."""
     loaded, ids, variables = quantized_apart(case)
-    assert_view(scanning(lambda ids: loaded.model.apply(variables, ids)), loaded.model, variables, case[2],
-                "layers quantized apart, scanned")
+    assert_view(loaded.model, variables, case[2], "layers quantized apart, scanned")
     initialized = [scanning(jax.eval_shape)(loaded.model.init, jax.random.key(0), ids),
                    jax.eval_shape(loaded.model.init, jax.random.key(0), ids)]
     assert jax.tree.structure(initialized[0]) == jax.tree.structure(initialized[1])
@@ -159,20 +157,20 @@ def test_the_pipeline_stages_quantize_each_layer_with_its_own_scales(stored):
 
     # Placed on a mesh and run in microbatches by its own program: as given.
     @as_given
-    def view(ids):
+    def view(weights, ids):
         with jax.set_mesh(mesh), pipeline_microbatches(2):
             return staged(placed, jnp.asarray(ids, jnp.int32))
 
     loop = stored.model.loop if isinstance(stored.model, Looped) else None
     if loop is not None and loop.layers is not None:
         with pytest.raises(LayoutRefused) as refused:
-            view(np.zeros((2, 8), np.int32))
+            view((stored.variables,), np.zeros((2, 8), np.int32))
         # The stack's first span the loop runs: its prelude's, before the block, where it has one.
         first = loop.layers[0]
         assert f"a loop over layers {(0, first) if first else loop.layers} runs part of the stack" in str(
             refused.value)
         return
-    assert_stored_view(view, stored, "two stages")
+    assert_stored_view(stored, "two stages", staged=view)
 
 
 @attending("reference")
@@ -183,8 +181,7 @@ def test_packed_projections_carry_their_members_shared_scale(case):
     _, loaded, reference = case
     assert projection_groups(loaded.model, loaded.variables)
     packed = inference_projections(loaded.model, loaded.variables)
-    assert_view(lambda ids: loaded.model.apply(packed, ids), loaded.model, loaded.variables, reference,
-                "packed")
+    assert_view(loaded.model, loaded.variables, reference, "packed", prepared=packed)
 
 
 def scaled_apart(loaded):
@@ -203,11 +200,8 @@ def scaled_apart(loaded):
 
 @attending("reference")
 def test_a_generation_over_the_loaded_tree_packs_under_its_one_scale_in_the_call(case):
-    """A task over the loaded model's own tree, its query, key and value apart, packs them inside
-    its compiled generation, under the one input scale `pending` finds on the loaded scales before
-    the call: it draws, bit for bit, what a task over the tree packed beforehand draws. The
-    pipeline's task, packed at its load, generates too. Members whose input scales differ compute
-    each its own input's quantization, served or generating, as the loaded tree computes them apart."""
+    """Pack during generation or at load. Projections sharing a scale may use one quantized input.
+    After changing one scale they must compute separate inputs in both forms."""
     directory, loaded, reference = case
     ids = reference["ids"].astype(np.int32)[:1, :4]
     borrowed = loaded.text_generation()
@@ -225,8 +219,7 @@ def test_a_generation_over_the_loaded_tree_packs_under_its_one_scale_in_the_call
     # programs), and a generation over the loaded tree draws what one over the prepared tree draws.
     apart = scaled_apart(loaded)
     prepared = inference_projections(loaded.model, apart)
-    assert_view(lambda ids: loaded.model.apply(prepared, ids), loaded.model, apart, reference,
-                "the prepared tree of members scaled apart")
+    assert_view(loaded.model, apart, reference, "members scaled apart", prepared=prepared)
     drawn, expected = (task(ids, 3, key=0).host() for task in (borrowed.bind(apart), borrowed.bind(prepared)))
     assert_same_draws(drawn, expected)
     assert np.isfinite(drawn.raw_log_probs).all()

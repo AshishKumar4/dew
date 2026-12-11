@@ -12,6 +12,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import itertools
+import logging
 import math
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, NamedTuple
@@ -45,24 +46,23 @@ def _footprints(calls: Sequence[CompiledCall], answers) -> list[tuple[jax.stages
     from dew.distributed.placement import allocated_bytes
     from dew.telemetry.instrumentation import compiled_memory
 
-    def shapes(tree):
-        return {id(leaf): leaf for leaf in jax.tree.leaves(tree) if isinstance(leaf, jax.ShapeDtypeStruct)}
+    def charges(tree):
+        # Weights and other resident arrays already count against the allocator. During staging,
+        # host inputs and earlier outputs arrive as shapes. Aliased leaves cost one allocation.
+        return {id(leaf): allocated_bytes(leaf) if leaf.sharding is not None
+                else math.prod(leaf.shape) * leaf.dtype.itemsize
+                for leaf in jax.tree.leaves(tree) if isinstance(leaf, jax.ShapeDtypeStruct)}
 
-    live = shapes(answers)
+    live = charges(answers)
     held = []
     for executable, inputs, outputs in reversed(calls):
-        for key in shapes(outputs):
-            live.pop(key, None)
-        given = shapes(inputs)
+        for output in jax.tree.leaves(outputs):
+            live.pop(id(output), None)
+        given = charges(inputs)
         live.update(given)
-        # Device memory is known for a concrete sharding. Without one use the whole array.
-        def size(arrays):
-            return sum(allocated_bytes(leaf) if leaf.sharding is not None
-                       else math.prod(leaf.shape) * leaf.dtype.itemsize for leaf in arrays.values())
-
         stats = compiled_memory(executable)
-        built = min(size(given), stats.argument) if stats else 0
-        held.append((executable, size(live), built))
+        built = min(sum(given.values()), stats.argument) if stats else 0
+        held.append((executable, sum(live.values()), built))
     return held
 
 
@@ -78,14 +78,18 @@ def admitted_passes(mesh: jax.sharding.Mesh, attempts: Sequence[Callable]) -> li
         replies = []
         try:
             pieces = compiled_passes([lambda call=call: replies.append(call()[0]) for call in attempts])
-        except CommunicatorRoom:
+        except CommunicatorRoom as error:
+            logging.getLogger(__name__).info("scoring communicators do not fit: %s", error)
             return None
         except jax.errors.JaxRuntimeError as failure:
             if not refused_for_memory(failure.error_code_string, str(failure)):
                 raise
+            logging.getLogger(__name__).info("scoring compile exceeded device memory: %s", failure)
             return None
         return [_footprints(calls, answers) for calls, answers in zip(pieces, replies, strict=True)]
 
+    if not attempts:
+        return []
     plans, ready = agreed_count("scoring warm-up", measured, lambda plans: plans is not None)
     if ready < jax.process_count() or plans is None:
         if len(attempts) == 1:
@@ -94,6 +98,7 @@ def admitted_passes(mesh: jax.sharding.Mesh, attempts: Sequence[Callable]) -> li
         return admitted_passes(mesh, attempts[:half]) + admitted_passes(mesh, attempts[half:])
     return [all(step_fits(piece, mesh, held=held, built=built)[0] for piece, held, built in calls)
             for calls in plans]
+
 
 type Window = tuple[Batch, tuple[int, ...]]
 """A window's fields by name and the rows it holds, in the order its packer laid them, which its segment
@@ -518,8 +523,14 @@ def _placing(sharding: jax.sharding.NamedSharding | None):
     after = jax.sharding.NamedSharding(sharding.mesh, jax.sharding.PartitionSpec(None, *sharding.spec))
 
     def placed(to):
-        return lambda leaf: (leaf.update(sharding=to) if isinstance(leaf, jax.ShapeDtypeStruct)
-                             else jax.device_put(leaf, to))
+        def put(leaf):
+            if leaf.sharding == to:
+                return leaf
+            if isinstance(leaf, jax.ShapeDtypeStruct):
+                return leaf.update(sharding=to)
+            return jax.device_put(leaf, to)
+
+        return put
     return placed(sharding), placed(after)
 
 

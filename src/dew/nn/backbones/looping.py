@@ -1203,9 +1203,7 @@ class _Passes:
 
     @property
     def last_apart(self) -> bool:
-        """Whether the last pass (an evaluation's last, `sampled`) runs apart after the scan of the passes
-        before it (`fixed`): as the first runs, under a shared cache; where the coda reads the block's
-        publications, the last pass's, which it leaves traced unrolled (`_coda_reads_block`)."""
+        """Keep the final pass outside the scan when its cache or publications feed the coda."""
         return self.shared is not None or _coda_reads_block(self.model, self.span)
 
     @property
@@ -1245,10 +1243,7 @@ class _Passes:
         return self.gates_block
 
     def sown(self, module, output, gated, leaving=None):
-        """An unrolled exit's gate logit (`gate_logit`, of `gated` where the gate reads the block, else of
-        `output`), sown into `exits` with the states a head reads of `output`, as a scan's are
-        (`_sown_exits`); None without a gate. A gated exit's state `leaving` joins the exits a threshold's
-        choice weighs (`exited`, `_exited`)."""
+        """Publish the selected exit and, when requested, the detached refinement estimates."""
         logit = (gate_logit(module, output if gated is None else gated, self.valid)
                  if self.loop.exit_gate else None)
         if not module.is_initializing():
@@ -1430,9 +1425,7 @@ class _Passes:
                        **inputs)
 
     def coda(self, module, x, inputs: dict, store):
-        """A pass's exit state from its output `x`: the coda run on it over the call's `inputs`, under the
-        step's view, its layers reading the prelude's publications `store` (a scan's pass, whose own a coda
-        reading them unrolls: `_coda_reads_block`)."""
+        """Run the layers after the repeated block over this pass's output and publications."""
         _, end = self.span
         layers = self.model.num_layers
         if end == layers:
@@ -1441,15 +1434,13 @@ class _Passes:
                             kv_store=None if store is None else dict(store), **inputs)
 
     def given(self, inputs: dict, store) -> dict:
-        """A driven pass's stack keywords (`Loop.drive`): the call's, and a copy of `store`'s publications it
-        writes its own into, where the decoder's layers publish any."""
+        """Each pass receives the same inputs and a private copy of any shared publications."""
         return {**inputs, "train": self.train, "decode": self.decode,
                 **({} if store is None else {"kv_store": dict(store)})}
 
     def fixed(self, x, bank):
-        """Every later pass, the cut static: the passes before it scanned, the one it cuts, alone, and
-        those after it scanned; under a shared cache the last after the scan, as the first runs. A loop
-        that may stop at its threshold (`stops`) runs `stopping` instead."""
+        """Run later passes with a static gradient cut. Split at the cut and isolate the last pass
+        when it owns the shared cache or publishes values to the coda."""
         if self.stops and (not self.decode or x.shape[1] == 1):
             # A cached call of several tokens runs every pass (`Loop`'s doc); a capture of any method keeps
             # what no switch returns (a method's non-array return), each pass unrolled, where no cache keeps
@@ -1517,16 +1508,7 @@ class _Passes:
         return "scanned"
 
     def stopping(self, x, bank):
-        """Every later pass of an inference whose passes stop (`stops`), under its stop (`halt`: the call's
-        own, or its gate's under a threshold): after each pass the stop reads, the tokens its rule stops keep
-        that pass's exit state (`Stopping`), and each later pass runs only where some real token has not
-        stopped, skipped where none (`sown_switch`): the loop computes no pass its output does not read, its
-        output the passes' run whole (row 12924). The passes after the first read run under one scan
-        (`stop_scanned`), the program one pass's whatever their count, else each traced alone (`passes`). A
-        skipped exit's logit never exits
-        (`NEVER_EXITS`). A row-wise stop in scoring runs each pass over the rows still looping alone
-        (`compacted`, row 12927); a cached call's rows keep their exiting passes' cache writes
-        (`_kept_exits`, row 12928)."""
+        """Use the stopping rule to finish a row, retaining its state and cache at that exit."""
         model, loop, halt = self.model, self.loop, self.halt
         assert halt is not None, "a loop stops by a stop (`stops`)"
         _, end = self.span
@@ -1768,12 +1750,8 @@ class _Passes:
         return stack, (*WRITTEN, *sorted(appended))
 
     def once(self, x, bank, steps: range, *, exit_stop: bool, enter_stop: bool):
-        """The later passes `steps` of a training step, each its own call of one nested program traced once
-        for them all (`_traced_once`): each pass the scan's own body (`stepped`) over its collections mapped
-        alone (`pass_stack`, unstacked) and its own θ row, so no pass's residuals are stacked, as a scan's
-        are, nor the block traced once a pass (train 1656: a seven-pass step traced it six times). What
-        each exits is sown after them in pass order, each pass's apart, as an unrolled pass sows it
-        (`sown`)."""
+        """Trace one later pass and reuse it without stacking the backward residuals. Each call
+        appends its own router and diagnostic output in pass order."""
         model, loop = self.model, self.loop
         rows = _theta(model, loop, steps, rows=True)
         program = _traced_once(self, exit_stop=exit_stop, enter_stop=enter_stop)
@@ -1795,13 +1773,8 @@ class _Passes:
         return x, bank
 
     def scanned(self, x, bank, steps: range, *, exit_stop: bool, enter_stop: bool, passes=None, walk=None):
-        """The later passes `steps` under one scan over their collections (`PassStack`): each pass's what
-        it writes stacked under its block's own layer names, and where every pass exits, the exit before
-        it under its coda's (`ExitingPass`). With `passes`, a pass runs where its step is below it
-        (`_counted_step`). With `walk`, a residual-read loop's evaluations (`sampled`): `(first, rows,
-        latest, slope)`, the first pass's offsets, the plan's `Steps` and the walk so far, each pass reading
-        its point of the walk at its row (`walked_point`) by its row's weights and moving the walk by its
-        offsets (`walked_moved`); `bank` is then the walk `(latest, slope)` it ends at."""
+        """Apply the later passes under one lifted scan, collecting the detached history only when
+        refinement needs it. Cached passes and early exits preserve their own carry."""
         model, loop, shared = self.model, self.loop, self.shared
         # Each shared pass reads the step's entering cache, else, where the step enters none, the cache
         # the first pass just opened, whose later writes the scan's dropped carry takes.
@@ -1870,12 +1843,8 @@ class _Passes:
                                 trans_out_fn=view.outside, mutable=True)(self.model, carry, xs)
 
     def counted_step(self, module, carry, theta, step, passes):
-        """A later pass of a count given per call (`ran`): skipped at or past `passes`, its state and
-        bank carried as they are, its exit's state zero; before the cut the last `backprop_steps` passes
-        leave (`passes - backprop_steps`), run passing no gradient back, the state at the cut stopped, as
-        the static cut's passes are (`fixed`); else run. Each branch of `lax.cond`/`lax.switch` runs alone
-        and its transpose alone, so a skipped pass or one before the cut costs nothing backward, and the
-        block's program is traced once a branch."""
+        """Execute this pass only below the requested count. The switch also cuts gradients before
+        the requested backpropagation span."""
         # The pass checkpointed whole, its branch among them, not its block within the branch: the scan
         # saves each step's entering carry alone, as a loop of every pass saves its block's. The pass the
         # cut stops exits and enters stopped, where a static cut stops them (`fixed`).

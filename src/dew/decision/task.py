@@ -344,11 +344,13 @@ class PlannedPass[RowT](Sequence[RowT]):
         for indices in parts:
             # Ranks must enter every collective. A process without rows in a part computes one
             # padding row, exactly as for a short batch, and returns none of its answers.
-            if indices or jax.process_count() > 1:
-                yield indices, PlannedPass(tuple(self.rows[i] for i in indices) or self.rows[:1], shape,
+            if indices:
+                yield indices, PlannedPass(tuple(self.rows[i] for i in indices), shape,
                                            self.options, self.questions,
-                                           tuple(self.windows[i] % width for i in indices) or (0,),
-                                           padding=not indices)
+                                           tuple(self.windows[i] % width for i in indices))
+            elif jax.process_count() > 1:
+                yield indices, PlannedPass(self.rows[:1], shape, self.options, self.questions, (0,),
+                                           padding=True)
 
     def over[OtherT](self, rows: Sequence[OtherT]) -> "PlannedPass[OtherT]":
         """The same pass over `rows`, its rows as another holds them (a wire row's layout, `_Row.encoded`)."""
@@ -2126,8 +2128,8 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
         text = planned.over([row.encoded for row in planned.rows])
         width, = self._admitted(variables, [text])
         found = {}
-        for indices, part in text.parts(width):
-            scores = self.decide._pass(part, variables, counted=self.passes,
+        for indices, windows in text.parts(width):
+            scores = self.decide._pass(windows, variables, counted=self.passes,
                                        confidence_exit=self.confidence_exit, depths=self.depths)
             if indices:
                 found.update(zip(indices, scores, strict=True))

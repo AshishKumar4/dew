@@ -1381,9 +1381,10 @@ def collective_overlap(source: str | Iterable[str] | jax.stages.Compiled) -> tup
     async pair identifies its operation and result buffers. Native pairs report sizes at completion."""
     from dew.telemetry.benchmark import _opcodes
 
-    module = hlo_module(source)
-    if module is None:
+    parsed = hlo_module(source)
+    if parsed is None:
         return ()
+    module = parsed.as_serialized_hlo_module_proto()
     instructions = list(hlo.instructions(module))
     ops = _opcodes(instructions)
     roots = {op.computation: op.name for op in instructions if op.root}
