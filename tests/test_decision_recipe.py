@@ -95,8 +95,6 @@ def test_a_decision_run_over_a_mixture_resumes_from_its_record_and_its_changed_c
                                                        "checkpoint_final": True, **options})
 
     train(original, 1)
-    train(RunConfig.load(str(directory)), 2)
-    assert (directory / "2").is_dir()
     record = saved.read_bytes()
     for reproducible in (True, False):
         if not reproducible:
@@ -105,15 +103,15 @@ def test_a_decision_run_over_a_mixture_resumes_from_its_record_and_its_changed_c
             saved.write_text(json.dumps(unrebuilt))
         before, written = saved.read_bytes(), saved.stat()
         with pytest.raises(PlanOrderChanged) as refused:
-            train(changed, 3, data_resume="exact")
+            train(changed, 2, resume="require", data_resume="exact")
         assert (RECORD in refused.value.routes) == reproducible
         if reproducible:
             assert tuple(refused.value.routes) == (RECORD, DecisionRunConfig.UNSEEDED, REBUILD)
         assert saved.read_bytes() == before and saved.stat().st_ino == written.st_ino
         assert saved.stat().st_mtime_ns == written.st_mtime_ns
     saved.write_bytes(record)
-    train(RunConfig.load(str(directory)), 3)
-    assert (directory / "3").is_dir()
+    train(RunConfig.load(str(directory)), 2, resume="require", data_resume="exact")
+    assert (directory / "2").is_dir()
 
 
 class Fitted(DecisionRunConfig):
