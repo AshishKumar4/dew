@@ -147,6 +147,16 @@ def _epilogue_registers(family: mosaic.Family, carried: list, block_q: int, valu
     return max(fin, live(family, [], [(block_q, value_width, ed)] * 2) + r) if masked else fin
 
 
+def _trained_value_copies(family: mosaic.Family) -> int:
+    """The copies of a training step's values a register-operand family holds beside its anchored step
+    (`forward_registers`): half its row warps' (`Family.rhs_copies`), at least one, as ptxas assigns them
+    (JAX 0.12.2.post17, training forwards of 4,096 causal tokens): an A100's 64 x 64 at width 64 held 184
+    registers a thread where every copy priced it at 228, 64 x 128 at width 64 234 against 292; an RTX PRO
+    6000's consumer-fed 64 x 128 246 against 312. Half still bounds every config that spilled: an A100's
+    128 x 64 at width 128 (12 bytes) and an RTX PRO 6000's (32) price past their 255."""
+    return max(family.rhs_copies // 2, 1)
+
+
 def forward_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dtype, residuals: bool, *,
                       natural: bool = False, params: tuple = (), width: int | None = None, parts: int = 1,
                       scaled: bool = False, codes: bool = False, positions: int = 0, per_span: int = 1,
@@ -197,7 +207,7 @@ def forward_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dty
     if residuals:
         step.append((block_q // 2, block_k, jnp.int32))
         if family.operands_in_registers:
-            step.append((block_k, value_width * family.rhs_copies, dtype))
+            step.append((block_k, value_width * _trained_value_copies(family), dtype))
     if runs >= 1:
         step.append((block_q, block_k, jnp.int8))
     if runs == 2:
