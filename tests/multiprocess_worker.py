@@ -677,6 +677,7 @@ def mode_local_made(args, *, lost: bool = False) -> dict:
     """Reopen a scored save on both tiers. A lost local copy reads rank zero's replica."""
     import jax
     import jax.numpy as jnp
+    import pytest
     from jax.experimental import multihost_utils
 
     from dew.checkpoints import Checkpoints
@@ -720,11 +721,8 @@ def mode_local_made(args, *, lost: bool = False) -> dict:
     with config.checkpoints(args.name) as writer:
         writer.save_local(2, dataclasses.replace(newer, microstep=newer.microstep + 1), None,
                           control=progress)
-    try:
-        with config._reading(args.name, prepared):
-            raise AssertionError("reopened a replaced local checkpoint")
-    except ValueError:
-        pass
+    with pytest.raises(ValueError), config._reading(args.name, prepared):
+        pytest.fail("reopened a replaced local checkpoint")
 
     def own(tree) -> list[np.ndarray]:
         return [np.asarray(shard.data) for leaf in jax.tree.leaves(tree) for shard in leaf.addressable_shards]

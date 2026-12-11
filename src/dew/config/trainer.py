@@ -425,12 +425,10 @@ class TrainerConfig:
             read = None
             checkpoints = self.checkpoints(name)
         with checkpoints:
+            selected = Selected.of(checkpoints, None if read is None else read.selected)
             if read is None:
-                read = ResumeRead(checkpoints, Selected.of(checkpoints))
-            elif read.selected.step is None and Selected.of(checkpoints).step is not None:
-                raise ValueError(f"a checkpoint appeared in {checkpoints.directory} after preparation; "
-                                 "prepare the run again to resume it")
-            with selecting(checkpoints, read.selected) as scope:
+                read = ResumeRead(checkpoints, selected)
+            with selecting(checkpoints, selected) as scope:
                 scope.callback(_READING.reset, _READING.set(read))
                 yield read
 

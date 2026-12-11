@@ -44,28 +44,37 @@ class Selected:
     custom: Mapping[str, object]
 
     @classmethod
-    def of(cls, checkpoints: Checkpoints) -> Selected:
-        """Choose once, before building the model or reading the data cursor."""
+    def of(cls, checkpoints: Checkpoints, prepared: Selected | None = None) -> Selected:
+        """Choose a resume at build time. On reopen read the same step and tier from storage before
+        touching the run record or the data, even if a newer step exists beside it."""
+        from dew.checkpoints import _step_custom
         from dew.checkpoints._payloads import RESUME
 
-        local = checkpoints._local_latest()
-
-        def newest() -> int | None:
-            return checkpoints._newest(RESUME, local)
-
-        # A configuration may ask before JAX opens a backend. A lone reader needs no pool rounds.
         alone = pool_size() == 1
-        step = newest() if alone else agreed_same("resume checkpoint", newest)
-        if step is None:
-            return cls(None, local, {})
+        local = checkpoints._local_latest() if prepared is None or prepared.step == prepared.local else None
+        if prepared is None or prepared.step is None:
+            def newest() -> int | None:
+                return checkpoints._newest(RESUME, local)
+
+            step = newest() if alone else agreed_same("resume checkpoint", newest)
+            if prepared is not None and step is not None:
+                raise ValueError(f"a checkpoint appeared in {checkpoints.directory} after preparation")
+            if step is None:
+                return cls(None, local, {})
+        else:
+            step = prepared.step
+            if step == prepared.local and step != local:
+                raise ValueError(f"local checkpoint {step} is no longer available in {checkpoints.directory}")
 
         def metadata(step: int = step) -> Mapping[str, object]:
-            if step == local:
-                return checkpoints._step_metadata(step, local=True).custom_metadata or {}
-            return checkpoints._custom(step)
+            custom = (checkpoints._step_metadata(step, local=True).custom_metadata
+                      if local == step else _step_custom(checkpoints.path(step)))
+            if custom is None or (prepared is not None and prepared.custom.get("save") != custom.get("save")):
+                raise ValueError(f"checkpoint {step} in {checkpoints.directory} was replaced during resume")
+            return custom
 
         custom = metadata() if alone else agreed("resume metadata", metadata)
-        if not alone and step != local:
+        if not alone:
             agreed_same("checkpoint generation", lambda: custom.get("save"))
         return cls(step, local, custom)
 
