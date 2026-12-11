@@ -29,6 +29,7 @@ from jax.ad_checkpoint import checkpoint_name
 from dew import _cache
 from dew.nn import derivative_kinds, derivatives, norms
 from dew.nn.kernels import chunked_launch, generation, targets
+from dew.nn.kernels.launches import priced_trace
 from dew.nn.kernels.templates import base, bundles, cost, mosaic, report, resources, sass
 from dew.nn.kernels.templates.recurrence import chunk_forward, mainloop, mainloop_backward
 from dew.nn.residuals import Residual
@@ -580,7 +581,10 @@ class Mosaic(base.Template[mainloop.Tiles]):
                 training: bool, quoted: dict[tuple[mainloop.Tiles, bool], float]) -> float:
         """`priced_seconds`, infinite where its emission counts some launch's work in none: last of those
         priced. Once a derivation for each tiles and product (`quoted`): a forward alone's longer chunk is a
-        candidate at each training chunk below it."""
+        candidate at each training chunk below it, and a forward alone's quote is of the tiles it runs
+        (`Tiles.forward`, the training call's where None), whatever joined tiles carry them."""
+        if not training:
+            tiles = dataclasses.replace(tiles.forward or tiles, forward=None)
         if (tiles, training) not in quoted:
             seconds = self.priced_seconds(ba, tiles, target, training=training)
             quoted[tiles, training] = math.inf if seconds is None else seconds
@@ -627,7 +631,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
 
         shapes = [jax.ShapeDtypeStruct(leaves[index].shape, leaves[index].dtype) for index in arrays]
         with generation.assumed(target), report.launching(self, ba, joined):
-            traced = jax.make_jaxpr(trained if training else forward)(*shapes)
+            traced = priced_trace(trained if training else forward, *shapes)
         if not (counted := emission.launched_kernels(traced.jaxpr)):
             return None
 

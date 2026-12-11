@@ -252,12 +252,11 @@ def dump_params(path: Path, params) -> None:
 def mode_topology(args) -> dict:
     import jax
 
-    from dew._cache import persist_compilations
     from dew.distributed.batches import shard_batch
     from dew.distributed.placement import MeshSpec
     from dew.training import runtime
 
-    persist_compilations()
+    runtime.ready_process()  # A fit readies the process again after prepare_process joined the pool.
     mesh = MeshSpec(fsdp=args.fsdp_size).build()
     rows = BATCH // args.processes
     local = row_marked_batch()[args.process_id * rows:(args.process_id + 1) * rows]
@@ -290,7 +289,6 @@ def mode_topology(args) -> dict:
         "preserved_rows": sorted({int(value) for shard in owned.addressable_shards
                                   for value in np.asarray(shard.data)[:, 0]}),
         "run_timestamp": runtime.run_timestamp(), "cached": jax.config.jax_enable_compilation_cache,
-        # This process's own wall clock, in the time zone its environment names (TZ).
         "own_clock": datetime.now().strftime("%Y-%m-%d_%H:%M:%S"),
         "grid_refusals": grid_refusals(mesh),
     }

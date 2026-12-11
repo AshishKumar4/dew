@@ -868,9 +868,12 @@ def test_the_forward_is_on_par_dropping_interpreted():
     """The forward and the training forward under probability dropout, its draw the reference's bit for bit
     (`template.Draw`), over bf16 or fp16 operands, the kept weights narrowed exact (fp16's in two parts,
     `algebra.kept_parts`) and summed in place, the draw's multiplier the output's (`attention.kept`,
-    `Forward.dropped`), under the interpreter on both families sharing one reference per draw."""
+    `Forward.dropped`), under the interpreter on both families sharing one reference per draw; and an H100's
+    forward over key tiles of 80, two of the call's 160 keys, stepped at wgmma's own depth
+    (`attention_mosaic_program.steps_at_depth`, row 15735)."""
     arms = [(gen, kept, None) for gen in INTERPRETED_ON
             for kept in (template.Kept.NONE, template.Kept.SPLIT)]
+    arms.append(("sm90", template.Kept.NONE, attention_mosaic.Tiles(64, 80, 2, 2, family=WGMMA)))
     for call, dtype in DROPPING_FORWARDS:
         _check_forward_each(call, dtype, SHAPES["interpreted"], arms, natural=False, interpret=True,
                             drop=True)

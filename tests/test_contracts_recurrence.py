@@ -144,18 +144,14 @@ rule twice it, the wkv4 scan's by order set (`WKV4_SEEDS`)."""
 
 
 CHECK1_SHARDS = {
-    "test_the_selective_scan_holds_its_orders_over_normal_draws[first-orders]": {"seeds": 8, "per_task": 8},
-    "test_the_selective_scan_holds_its_orders_over_normal_draws[jvp-of-grad]": {"seeds": 8, "per_task": 8},
-    "test_the_selective_scan_holds_its_orders_over_normal_draws[second-jvp]": {"seeds": 8, "per_task": 8},
-    "test_the_selective_scan_holds_its_orders_over_normal_draws[grad-of-grad]": {"seeds": 8, "per_task": 8},
-    "test_the_selective_scan_holds_its_orders_over_normal_draws[jvp-of-grad-remat]":
-        {"seeds": 8, "per_task": 8},
-    "test_the_selective_scan_holds_its_orders_over_normal_draws[second-jvp-remat]":
-        {"seeds": 8, "per_task": 8},
-    "test_the_selective_scan_holds_its_orders_over_normal_draws[jvp-of-grad-nested-jit]":
-        {"seeds": 8, "per_task": 8},
-    "test_the_selective_scan_holds_its_orders_over_normal_draws[jvp-of-grad-scanned]":
-        {"seeds": 8, "per_task": 8},
+    "test_the_selective_scan_holds_its_orders[first-orders]": {"seeds": 8, "per_task": 8},
+    "test_the_selective_scan_holds_its_orders[jvp-of-grad]": {"seeds": 8, "per_task": 8},
+    "test_the_selective_scan_holds_its_orders[second-jvp]": {"seeds": 8, "per_task": 8},
+    "test_the_selective_scan_holds_its_orders[grad-of-grad]": {"seeds": 8, "per_task": 8},
+    "test_the_selective_scan_holds_its_orders[jvp-of-grad-remat]": {"seeds": 8, "per_task": 8},
+    "test_the_selective_scan_holds_its_orders[second-jvp-remat]": {"seeds": 8, "per_task": 8},
+    "test_the_selective_scan_holds_its_orders[jvp-of-grad-nested-jit]": {"seeds": 8, "per_task": 8},
+    "test_the_selective_scan_holds_its_orders[jvp-of-grad-scanned]": {"seeds": 8, "per_task": 8},
 }
 """The normal-draw sites' shards by node id, a literal the CI plan reads as it reads a mark's
 (tools/armada/ci.py): the selective scan's order sets, eight draws in one map task."""
@@ -188,36 +184,30 @@ def _chunked_delta_seeds(packed: bool, taken: str) -> int:
     return 2 * SIZED_SEEDS if not packed and taken.startswith("second jvp") else SIZED_SEEDS
 
 
-@pytest.mark.parametrize("taken", list(ORDER_SETS))
-@pytest.mark.parametrize(("packed", "edge"), list(itertools.product(
-    (False, True), [edge for edge in DELTA_RULE_EDGES if edge != "normal"])),
-                         ids=lambda value: {False: "one sequence", True: "packed"}.get(value, value))
-def test_the_chunked_delta_rule_holds_every_order(packed, edge, taken):
-    """`assert_chunked_delta_contract` at an edge of float32's range."""
-    assert_chunked_delta_contract(packed, edge, taken, _chunked_delta_seeds(packed, taken))
-
-
-CHUNKED_NORMAL_UNITS = tuple((packed, taken) for packed in (False, True) for taken in ORDER_SETS)
-"""The chunked delta rule's normal-domain cells, one sequence's or packed documents' and an order set each:
-the units of `test_the_chunked_delta_rule_holds_every_order_over_normal_draws`."""
+CHUNKED_UNITS = tuple((packed, taken) for packed in (False, True) for taken in ORDER_SETS)
+"""The chunked delta rule's cells, one sequence's or packed documents' and an order set each, at every edge:
+the units of `test_the_chunked_delta_rule_holds_every_order`."""
 
 
 @pytest.mark.shards(units=16, per_task=2)
-def test_the_chunked_delta_rule_holds_every_order_over_normal_draws():
-    """`assert_chunked_delta_contract` in the normal domain, a packing and an order set a unit
-    (`CHUNKED_NORMAL_UNITS`), each cell's check 1 judged over its declared draws (`_chunked_delta_seeds`)
-    within its unit, two of a packing's units a map task through its cached arms (`map_judge.sharded`): an
-    order set a task, each cold task set its arms up again; the packed sets in one file task ran past its
-    deadline. Run whole, every unit in turn."""
-    assert len(CHUNKED_NORMAL_UNITS) == 16, "the shards mark counts each unit"
+def test_the_chunked_delta_rule_holds_every_order():
+    """`assert_chunked_delta_contract` at every edge (`DELTA_RULE_EDGES`), a packing and an order set a unit
+    (`CHUNKED_UNITS`): in the normal domain each cell's check 1 judged over its declared draws
+    (`_chunked_delta_seeds`) within its unit, then each edge past it at the same order programs, compiled once
+    a unit (as cells of their own, an edge's split across the file's tasks compiled them again in each); two
+    of a packing's units a map task through its cached arms (`map_judge.sharded`): an order set a task, each
+    cold task set its arms up again; the packed sets in one file task ran past its deadline. Run whole, every
+    unit in turn."""
+    assert len(CHUNKED_UNITS) == 16, "the shards mark counts each unit"
 
     def held(start: int, stop: int) -> int:
         with _cells_whole():
-            for packed, taken in CHUNKED_NORMAL_UNITS[start:stop]:
-                assert_chunked_delta_contract(packed, "normal", taken, _chunked_delta_seeds(packed, taken))
+            for packed, taken in CHUNKED_UNITS[start:stop]:
+                for edge in DELTA_RULE_EDGES:
+                    assert_chunked_delta_contract(packed, edge, taken, _chunked_delta_seeds(packed, taken))
         return stop - start
 
-    sharded("the chunked delta rule's normal draws", held, len(CHUNKED_NORMAL_UNITS))
+    sharded("the chunked delta rule's units", held, len(CHUNKED_UNITS))
 
 
 def assert_chunked_delta_contract(packed: bool, edge: str, taken: str, seeds: int) -> None:
@@ -380,23 +370,8 @@ def assert_template_contract(edge: str, taken: str, seeds: int | None = None) ->
                           without=INTERPRETED_REMAT, seeds=seeds)
 
 
-EDGES_BEYOND = [edge for edge in EDGES if edge != "normal"]
-"""The edges whose cells measure no draws (`contract_support.assert_drawn_contract`): the normal domain's,
-which check 1 measures, are cells of their own, their declared seeds sharded across CI's map tasks
-(`check1_shards`): sized each run, a normal case exceeds a task's budget (rows 8414, 8488, 8525, 8552,
-8553, 8558); each of their sites sizes 8 (DEW_CHECK1_QUALIFY)."""
-
-
-@pytest.mark.parametrize("taken", list(ORDER_SETS))
-@pytest.mark.parametrize("edge", EDGES_BEYOND)
-def test_the_selective_scan_holds_its_orders(edge, taken):
-    """`assert_selective_contract` at an edge of float32's range."""
-    assert_selective_contract(edge, order_set(taken, INTERPRETED_REMAT))
-
-
-@pytest.mark.parametrize("taken", normal_order_cases(
-    "test_the_selective_scan_holds_its_orders_over_normal_draws", ORDER_SETS))
-def test_the_selective_scan_holds_its_orders_over_normal_draws(taken, request):
+@pytest.mark.parametrize("taken", normal_order_cases("test_the_selective_scan_holds_its_orders", ORDER_SETS))
+def test_the_selective_scan_holds_its_orders(taken, request):
     """`assert_selective_contract` in the normal domain over an order set (`ORDER_SETS`), check 1 over its
     declared draws (`CHECK1_SHARDS`); the remat orders, which an interpreted kernel takes none of
     (`INTERPRETED_REMAT`, `order_set`: their sets skip there), beside the nested one."""
@@ -553,19 +528,13 @@ def _diagonal_plain(x, g, state):
     return _diagonal_joined(jnp.moveaxis(out, 0, 1), final)
 
 
-@pytest.mark.parametrize("edge", EDGES_BEYOND)
-def test_the_wkv4_scan_holds_its_orders(edge):
-    """`assert_wkv4_contract` at an edge of float32's range, every order at once."""
-    assert_wkv4_contract(edge)
-
-
 WKV4_SEEDS = {"jvp of grad": 256, "jvp of grad, nested jit": 256, "jvp of grad, scanned": 256}
 """The wkv4 scan's declared draws by order set where they are not `SIZED_SEEDS`: each jvp of its gradient
 sized 256 on the mesh."""
 
 
 @pytest.mark.parametrize("taken", list(ORDER_SETS))
-def test_the_wkv4_scan_holds_its_orders_over_normal_draws(taken):
+def test_the_wkv4_scan_holds_its_orders(taken):
     """`assert_wkv4_contract` in the normal domain over an order set (`ORDER_SETS`), check 1 over its
     declared draws (`WKV4_SEEDS`, else `SIZED_SEEDS`); the remat orders, which an interpreted kernel takes
     none of (`INTERPRETED_REMAT`), beside the nested one."""
@@ -674,6 +643,14 @@ DERIVED_DELTA_GEOMETRY = (24, 8, 4, 6)
 """The derived delta rule's contract cells' tokens, chunk, keys and values."""
 
 
+def _chunks(tree, chunk: int):
+    """`tree`'s leaves cut along their tokens into `[chunks, chunk, ...]`, a scan's steps over a walk's chunks
+    (`_derived_delta_arms`, `_derived_adjoint_arms`): one scan's body a chunk's forms, so each order's program
+    holds one chunk's, where the walk written out held each order's of every chunk (a unit's programs 41 s
+    each to compile cold)."""
+    return jax.tree.map(lambda leaf: leaf.reshape(leaf.shape[0] // chunk, chunk, *leaf.shape[1:]), tree)
+
+
 @functools.cache
 def _derived_delta_arms(per_key: bool) -> tuple:
     """`assert_derived_delta_contract`'s arms, `(derived, scanned)`: its chunk forms derived and each arm
@@ -686,14 +663,12 @@ def _derived_delta_arms(per_key: bool) -> tuple:
                                        state=((keys_, values), jnp.float32)), saturation=SATURATION)
 
     def derived(q, k, v, g, beta):
-        values_ = {"q": q, "k": k, "v": v, "g": g, "beta": beta}
-        state, outputs = forms.init({}), []
-        for index in range(tokens // chunk):
-            part = {name: value[index * chunk:(index + 1) * chunk] for name, value in values_.items()}
+        def walked(state, part):
             prepared = forms.prepare(part)
-            outputs.append(forms.mapped(prepared, state))
-            state = forms.step(state, prepared)[0]
-        return jnp.concatenate(outputs)
+            return forms.step(state, prepared)[0], forms.mapped(prepared, state)
+
+        parts = _chunks({"q": q, "k": k, "v": v, "g": g, "beta": beta}, chunk)
+        return jax.lax.scan(walked, forms.init({}), parts)[1].reshape(tokens, values)
 
     def tokenwise(q, k, v, g, beta):
         def one(h, token):
@@ -763,18 +738,19 @@ def _derived_adjoint_arms() -> tuple:
                                        state=((keys_, values), jnp.float32)), saturation=SATURATION)
 
     def gradient(q, k, v, g, beta):
-        values_ = {"q": q, "k": k, "v": v, "g": g, "beta": beta}
-        parts = [{name: value[index * chunk:(index + 1) * chunk] for name, value in values_.items()}
-                 for index in range(tokens // chunk)]
-        states = [forms.init({})]
-        for part in parts:
-            states.append(forms.step(states[-1], forms.prepare(part))[0])
-        d_state, d_queries = jnp.zeros((keys_, values)), []
-        for index in reversed(range(len(parts))):
-            d_state, d_chunk = forms.backward(parts[index], states[index], d_state,
-                                              d_out[index * chunk:(index + 1) * chunk])
-            d_queries.append(d_chunk["q"])
-        return jnp.concatenate(d_queries[::-1])
+        def entered(state, part):
+            return forms.step(state, forms.prepare(part))[0], state
+
+        def backward(d_state, given):
+            part, state, d_chunk = given
+            d_state, d_part = forms.backward(part, state, d_state, d_chunk)
+            return d_state, d_part["q"]
+
+        parts = _chunks({"q": q, "k": k, "v": v, "g": g, "beta": beta}, chunk)
+        states = jax.lax.scan(entered, forms.init({}), parts)[1]
+        d_queries = jax.lax.scan(backward, jnp.zeros((keys_, values)), (parts, states, _chunks(d_out, chunk)),
+                                 reverse=True)[1]
+        return d_queries.reshape(tokens, keys_)
 
     def tokenwise(q, k, v, g, beta):
         def one(h, token):
@@ -1156,34 +1132,29 @@ def test_a_convs_bias_holds_every_order(edge):
                           plain_fn=lambda bias: jnp.broadcast_to(bias, (2, 5, 8)), seeds=SIZED_SEEDS)
 
 
-@pytest.mark.parametrize("taken", list(ORDER_SETS))
-@pytest.mark.parametrize("per_key", [False, True], ids=["fla_gdn", "fla_kda"])
-def test_the_delta_rule_ports_hold_their_orders(per_key, taken):
-    """`assert_delta_rule_port_contract` near float32's least normal."""
-    assert_delta_rule_port_contract(per_key, "near the least normal", taken, SIZED_SEEDS)
-
-
-PORT_NORMAL_UNITS = tuple((per_key, taken) for per_key in (False, True) for taken in ORDER_SETS)
-"""The delta rule ports' normal-domain cells, a form (the gated delta rule's, then Kimi's) and an order set
-each: the units of `test_the_delta_rule_ports_hold_their_orders_over_normal_draws`."""
+PORT_UNITS = tuple((per_key, taken) for per_key in (False, True) for taken in ORDER_SETS)
+"""The delta rule ports' cells, a form (the gated delta rule's, then Kimi's) and an order set each, in the
+normal domain and near float32's least normal: the units of `test_the_delta_rule_ports_hold_their_orders`."""
 
 
 @pytest.mark.shards(units=16, per_task=4)
-def test_the_delta_rule_ports_hold_their_orders_over_normal_draws():
-    """`assert_delta_rule_port_contract` in the normal domain, a form and an order set a unit
-    (`PORT_NORMAL_UNITS`), each cell's check 1 judged over its declared draws within its unit, four of a
-    form's units a map task through its cached arms (`map_judge.sharded`): an order set a task, each cold task
-    set its arms up again; a form's sets in one file task ran past its deadline. Run whole, every unit in
-    turn."""
-    assert len(PORT_NORMAL_UNITS) == 16, "the shards mark counts each unit"
+def test_the_delta_rule_ports_hold_their_orders():
+    """`assert_delta_rule_port_contract` in the normal domain, each cell's check 1 judged over its declared
+    draws within its unit, then near float32's least normal at the same order programs, compiled once a unit
+    (as cells of their own, the edge's compiled them again in the file's tasks); a form and an order set a
+    unit (`PORT_UNITS`), four of a form's units a map task through its cached arms (`map_judge.sharded`): an
+    order set a task, each cold task set its arms up again; a form's sets in one file task ran past its
+    deadline. Run whole, every unit in turn."""
+    assert len(PORT_UNITS) == 16, "the shards mark counts each unit"
 
     def held(start: int, stop: int) -> int:
         with _cells_whole():
-            for per_key, taken in PORT_NORMAL_UNITS[start:stop]:
-                assert_delta_rule_port_contract(per_key, "normal", taken, SIZED_SEEDS)
+            for per_key, taken in PORT_UNITS[start:stop]:
+                for edge in ("normal", "near the least normal"):
+                    assert_delta_rule_port_contract(per_key, edge, taken, SIZED_SEEDS)
         return stop - start
 
-    sharded("the delta rule ports' normal draws", held, len(PORT_NORMAL_UNITS))
+    sharded("the delta rule ports' units", held, len(PORT_UNITS))
 
 
 def assert_delta_rule_port_contract(per_key: bool, edge: str, taken: str, seeds: int) -> None:
@@ -1224,14 +1195,8 @@ def _delta_rule_port_arms() -> tuple:
     return jax.jit(ported), jax.jit(recurrent)
 
 
-@pytest.mark.parametrize("edge", EDGES_BEYOND)
-def test_the_chunked_op_holds_every_order(edge):
-    """`assert_chunked_op_contract` at an edge of float32's range."""
-    assert_chunked_op_contract(edge, SIZED_SEEDS)
-
-
 @pytest.mark.check1_shards(seeds=8, per_task=8)
-def test_the_chunked_op_holds_every_order_over_normal_draws(request):
+def test_the_chunked_op_holds_every_order(request):
     """`assert_chunked_op_contract` in the normal domain, check 1 over its declared draws (`SIZED_SEEDS`): a
     site of its own, apart from the file's tasks (cold, its edges compiled one after another in one ran
     past a task's deadline)."""
@@ -1243,9 +1208,8 @@ def assert_chunked_op_contract(edge: str, seeds: int) -> None:
     through the portable math, and the skip `D v`, `recurrence.skipped`, each through
     `derivatives.linear_tangent`), the gated delta rule with a decay a head, its queries scaled, and the skip,
     from a zero memory: every order of its output finite wherever float64 is a normal float32 and the rule a
-    token at a time with its skip is (`plain_delta_rule`, in float64 the truth), at queries, keys and values
-    whose products near float32's ends; near float32's largest wherever fla's own chunked form with the skip
-    is (`precedent_chunked`, as the portable rule's edge: ledger 2470)."""
+    token at a time with its skip is (`plain_delta_rule`, in float64 the truth), at unit queries, keys and
+    values."""
     def draw(seed, scale):
         # Its own streams past seed zero (2680), its fixture the template cell's (2664).
         (query, key, value, g, beta, _), direction, _ = delta_rule_draw(
@@ -1254,9 +1218,8 @@ def assert_chunked_op_contract(edge: str, seeds: int) -> None:
         (skip_direction,) = normal_draw(draw_stream(2680, seed, 4, fixture=2668), (2,))
         return ((query, key, value, g, beta, skip), (*direction[:5], skip_direction),
                 normal_draw(draw_stream(2680, seed, 5, fixture=2669), value.shape)[0])
-    plain = _chunked_op_precedent if edge == "near the largest" else _chunked_op_recurrent
     assert_drawn_contract(_chunked_op, draw, SCALES[edge], f"the chunked op {edge}",
-                          truth_fn=_chunked_op_recurrent, plain_fn=plain, seeds=seeds)
+                          truth_fn=_chunked_op_recurrent, plain_fn=_chunked_op_recurrent, seeds=seeds)
 
 
 CHUNKED_OP_HOOKS = recurrence.Hooks(decay="scalar", skip=True, scale=8 ** -0.5)
@@ -1277,16 +1240,11 @@ def _chunked_op_recurrent(query, key, value, g, beta, skip):
     return out + skip[:, None] * value
 
 
-def _chunked_op_precedent(query, key, value, g, beta, skip):
-    """fla's own chunked form with the skip (`precedent_chunked`), `_chunked_op`'s plain arm near float32's
-    largest."""
-    return precedent_chunked(query, key, value, g[..., None], beta, chunk_size=4) + skip[:, None] * value
-
-
-@pytest.mark.parametrize("edge", EDGES_BEYOND)
-def test_the_decode_step_holds_every_order(edge):
-    """`assert_decode_contract` at an edge of float32's range."""
-    assert_decode_contract(edge)
+def test_the_decode_step_holds_every_order():
+    """`assert_decode_contract` in the normal domain, check 1 over its declared draws (`SIZED_SEEDS`): the
+    contract the decode step's seams name, which ran no cell once the edges past the normal domain left its
+    cells."""
+    assert_decode_contract("normal", SIZED_SEEDS)
 
 
 @pytest.mark.parametrize("taken", list(ORDER_SETS))

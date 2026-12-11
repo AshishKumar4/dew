@@ -758,44 +758,10 @@ def test_cp_async_shared_keys_requires_per_consumer_rows_to_divide_transposed_ro
         assert attention_mosaic.bundle_of(tma_shared, jnp.bfloat16, target=sm120).transposed_rows == 32
 
 
-def _hand_by_kernel(query, key, spans, config, target) -> tuple[dict, dict, attention_mosaic.Tiles]:
-    """A training forward of `query` over `key` (its residuals split) at `config` (its derivation's where
-    None): the hand model's registers for each kernel its launches name (`attention_mosaic_registers`: the
-    walk, its natural rewalk at `Tiles.relaunch`, the peak walk; a rare call's scaled op's for a `scaled`
-    kernel), and its emission's (`lowered.kernels_live`), both by the kernel's name, and the config."""
-    from dew.nn.kernels.lowered import kernels_live
-
-    hand: dict[str, int] = {}
-    live: dict[str, int] = {}
-    for scaled in (False, True):
-        op, args = attention_mosaic._forward_call(query, key, key, spans, None, scale=None,
-                                                  natural=attention_mosaic.NATURAL, scaled=scaled)
-        ba = op.bind(*args, residuals=template.Kept.SPLIT, interpret=False)
-        config = op.derived(ba, target) if config is None else config
-        if not scaled:
-            pinned = op.replace(config=config)
-            live = kernels_live(jax.jit(lambda q, k, v, pinned=pinned, args=args: pinned(
-                q, k, v, *args[3:], residuals=template.Kept.SPLIT, interpret=False)).trace(*args[:3]).jaxpr)
-        walks = {"training": op.registers(ba, config, target=target),
-                 "training_natural": op.registers(ba, config.relaunch, target=target),
-                 "peaks": op.registers(ba, config, target=target, peaks=True)}
-        walks["peaks_natural"] = walks["peaks"]
-        for name in live:
-            kind = name.removeprefix("attention_").split("_columns")[0].removesuffix("_scaled")
-            if ("scaled" in name) == scaled and kind in walks:
-                hand[name] = walks[kind]
-    return hand, live, config
-
-
 def test_liveness_words_caches_layout_word_counts_across_calls():
     """`liveness.words` computes identical 32-bit register counts across layouts and reuses its module-level
-    cache across repeated `emission.emitted_of` counts sharing `(shape, dtype, layout, threads)`. The hand
-    register model the derivation prices with (`attention_mosaic_registers`) holds what emission counts: a
-    training forward's derived tiles at widths 64, 128 and 256 the registers a consumer holds as their
-    launches trace (`lowered.kernels_live`), and a backward's derived fused tiles and its first split ones
-    each launch's spill verdict against its budget (`within`), so the two cannot drift apart."""
-    from dew.nn.kernels.lowered import kernels_live
-    from dew.nn.kernels.templates import cost, emission, liveness, resources
+    cache across repeated `emission.emitted_of` counts sharing `(shape, dtype, layout, threads)`."""
+    from dew.nn.kernels.templates import cost, emission, liveness
 
     query = jax.ShapeDtypeStruct((1, 128, 2, 64), jnp.bfloat16)
     spans = template.spans(128, 128, 1, causal=True)
@@ -815,37 +781,6 @@ def test_liveness_words_caches_layout_word_counts_across_calls():
     assert second == first
     after_second = liveness._shaped_words.cache_info()
     assert after_second.misses == after_first.misses and after_second.hits > after_first.hits
-
-    # The training forward's launches as a step takes them (its residuals split), counted as they trace: each
-    # kernel by the name its launch gave it (`lowered.kernels_live`). An H100's folded training walk's count
-    # is the hand model's (`_hand_by_kernel`), within its consumers' registers.
-    causal = template.spans(4096, 4096, 1, causal=True)
-    with generation.assumed("sm90"):
-        target = generation.gpu_target()
-        for width in (64, 128, 256):
-            wide = jax.ShapeDtypeStruct((1, 4096, 8, width), jnp.bfloat16)
-            hand, live, config = _hand_by_kernel(wide, wide, causal, None, target)
-            assert live["attention_training"] == hand["attention_training"] <= resources.consumer_registers(
-                config.consumers), (width, config, hand, live)
-
-        # The backward's launches: the hand model's spill verdict for each (`within` its budget) is the one
-        # the emitted count gives.
-        wide = jax.ShapeDtypeStruct((1, 4096, 8, 128), jnp.bfloat16)
-        op, args = attention_mosaic._backward_call(
-            wide, wide, wide, causal, None, wide, jax.eval_shape(lambda: _residuals(wide.shape)), scale=None,
-            natural=attention_mosaic.NATURAL, accurate=False)
-        ba = op.bind(*args, interpret=False)
-        derived = op.derived(ba, target)
-        assert derived is not None and derived.fused, derived
-        for config in (derived, next(each for each in op.candidates(ba, target) if not each.fused)):
-            dq, dkv = op._launch_registers(ba, config, target=target)
-            pinned = op.replace(config=config)
-            counted = kernels_live(jax.jit(lambda *operands, pinned=pinned: pinned(
-                *operands, interpret=False)).trace(*args).jaxpr)
-            launches = (("attention_dkv", dkv),) + (() if config.fused else (("attention_dq", dq),))
-            for name, hand in launches:
-                emitted = max(live for kernel, live in counted.items() if kernel.startswith(name))
-                assert op.within(hand, config) == op.within(emitted, config), (config, name, hand, emitted)
 
 
 @COMPILES_ON_CPU

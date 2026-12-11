@@ -88,12 +88,19 @@ def test_a_refused_keys_split_derives_its_unsplit_tiles():
 
     The same call in fp16, whose forward the template takes and whose gradient the port trains
     (`recurrence_chunk.SCAN`, `Mosaic.trains`), derives its tiles at its forward's price, tracing no backward
-    the template refuses (row 16126's review: its derivation raised `mosaic_rule`'s refusal)."""
+    the template refuses (row 16126's review: its derivation raised `mosaic_rule`'s refusal).
+
+    Its chunks, 64 and 128 both legal, are priced by their launches under the caller's FSDP mesh, its axis
+    automatic: traced as each device's launch runs inside its `manual_map` (`launches.priced_trace`), never
+    under that mesh, whose automatic axes a launch refuses (`sharding.per_shard`: a gated delta net's step
+    over eight compile-only H100s raised there)."""
     sm80 = generation.gpu_target("sm80")
     bound = _ssd_bound(1, 4096, 96, 80, 8, 128, dtype=jnp.bfloat16, documents=False)
     fast = dataclasses.replace(generation.numerics(), forms="fast")
+    fsdp = jax.sharding.AbstractMesh((2,), ("fsdp",), axis_types=(jax.sharding.AxisType.Auto,))
     with report.refusals(), generation.assumed(sm80), generation.run_precision(fast):
-        split = template.MOSAIC.derived(bound, sm80)
+        with jax.sharding.use_abstract_mesh(fsdp):
+            split = template.MOSAIC.derived(bound, sm80)
         assert split is not None and split.split_keys, split
         half = _ssd_bound(1, 4096, 96, 80, 8, 128, dtype=jnp.float16, documents=False)
         assert template.MOSAIC.derived(half, sm80) is not None and not template.MOSAIC.trains(half, sm80)

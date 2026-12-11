@@ -15,6 +15,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.experimental.xla_metadata import set_xla_metadata
 
+from dew.nn import programs
 from dew.nn.kernels.templates import outputs
 from dew.nn.sharding import checked, computed_from, per_shard
 
@@ -213,6 +214,16 @@ def _traced(body: Callable, interpret) -> Callable:
             return body(*refs, **options)
 
     return traced
+
+
+def priced_trace(function: Callable, *operands, **keywords) -> jax_core.Jaxpr:
+    """`function` traced at `operands`, one device's own, to price the launches it takes (a derivation's
+    candidates, `emission.launched_kernels`), with no mesh in context (`programs.meshless`): each launch
+    traces as inside the `manual_map` that runs it, never at the caller's mesh, whose automatic axes it
+    refuses (`per_shard`: a derivation pricing a gated delta net's chunks under an eight-device FSDP mesh
+    raised there)."""
+    with programs.meshless():
+        return jax.make_jaxpr(function)(*operands, **keywords)
 
 
 def _held(launch: Callable, name: str) -> Callable:

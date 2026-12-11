@@ -410,10 +410,10 @@ processes on one machine read nearly the same second."""
 
 
 def zoned(mode, out, *, process_id: int, **flags):
-    """`spawn`, the rank's wall clock in its own time zone (`ZONES`), the second's cache one it names, the
-    first's none."""
-    named = {"JAX_COMPILATION_CACHE_DIR": str(out.with_name("named-cache")) if process_id else ""}
-    return spawn(mode, out, process_id=process_id, environment={"TZ": ZONES[process_id], **named}, **flags)
+    """Each rank has its own time zone. The first leaves its cache unnamed and the fourth disables it."""
+    environment = {"TZ": ZONES[process_id], "JAX_ENABLE_COMPILATION_CACHE": str(process_id != 3),
+                   "JAX_COMPILATION_CACHE_DIR": str(out.with_name("named-cache")) if process_id else ""}
+    return spawn(mode, out, process_id=process_id, environment=environment, **flags)
 
 
 @pytest.fixture(scope="module")
@@ -456,6 +456,7 @@ def test_four_processes_build_the_same_mesh_as_two(tmp_path):
     """Two devices per process, four processes, one mesh over all eight."""
     reports = run_pool("topology", tmp_path, 4, fsdp_size=2, start=zoned)
     for index, report in enumerate(reports):
+        assert not report["cached"] and report["run_timestamp"] == reports[0]["run_timestamp"]
         assert report["process_index"] == index
         assert report["local_device_count"] == MESH_DEVICES // 4
         assert report["mesh_shape"] == {"diloco": 1, "data": MESH_DEVICES // 2, "expert": 1, "fsdp": 2,
