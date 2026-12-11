@@ -186,13 +186,7 @@ from dew.training.planning import Candidate, Planned, Trials, read_whole, releas
 from dew.training.policy import FitPolicy, Remat, UpdateBatch
 from dew.training.profiling import ProfileWindow, owned_capture, pgle_runs, waited_export
 from dew.training.reading import UNTIMED, reopenable, retimed
-from dew.training.restoring import (
-    admit_checkpoint,
-    array_read,
-    cursor,
-    refuse_lost_waiting,
-    restoring,
-)
+from dew.training.restoring import admit_checkpoint, array_read, cursor, refuse_lost_waiting, restoring
 from dew.training.rollout import Rollout, _branched, _reported, _rollout_metrics
 from dew.training.runtime import Preempted, PreemptionNotice, ready_process, signal_wake
 from dew.training.selection import Best, rankings

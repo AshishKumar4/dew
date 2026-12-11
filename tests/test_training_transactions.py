@@ -11,7 +11,6 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 import pytest
-from affine_run import Counting
 from flax import linen as nn, struct
 from flax.training import dynamic_scale as dynamic_scale_lib
 from placement_parity import layouts_agree, widened_start, x64
@@ -73,20 +72,8 @@ class Tiny(Objective[Ratio | Terms, None]):
         auxiliary = .2 * 3 * jnp.vdot(jax.lax.stop_gradient(stats.counts), stats.scores) / positions ** 2
         return main + .1 * row + auxiliary, a | b | (stats.positions > 0)
 
-def batches():
-    return [{"y": jnp.tile(jnp.array([1., 2.]), jax.device_count()),
-                 "mask": jnp.tile(jnp.array(mask), jax.device_count()),
-                 "bad": jnp.array(bad), "active": jnp.array(1)}
-            for mask, bad in [([1., 0.], False), ([1., 1.], True), ([.5, 1.], False), ([1., 1.], False)]]
-
 SHORT_SCALE = dynamic_scale_lib.DynamicScale(growth_interval=1)
 """A dynamic loss scale that grows after every finite step, so a few steps reach its growth."""
-
-
-def trainer(composite=False, k=2, checkpoints=None):
-    return Trainer(Tiny(composite), optax.adamw(.03, weight_decay=.1), key=jax.random.PRNGKey(9),
-                   accumulation=k, advanced=TrainerAdvanced(dynamic_scale=SHORT_SCALE),
-                   checkpoints=checkpoints)
 
 
 def _maxima(tree):
@@ -275,25 +262,3 @@ def test_a_window_spanning_steps_commits_apart_once_it_fills(split, accumulation
                             steps=2 * accumulation)
     label = f"a window of {accumulation} steps at {split} microbatches committed in a program of its own"
     layouts_agree(run, lambda seed: (np.int32(seed),), label, layout=False, reference=True)
-
-
-class Matrix(Objective[Ratio, None]):
-    """A least-squares fit of a 4 x 8 matrix, its rows split over a mesh's fsdp axis (`embed`'s)."""
-
-    def fresh_variables(self, key, held):
-        return {"params": {"w": nn.LogicallyPartitioned(jnp.arange(32, dtype=jnp.float32).reshape(4, 8) / 32,
-                                                        ("embed", None))}}
-
-    def loss(self, variables, batch, step):
-        errors = (variables["params"]["w"].sum() - batch["y"]) ** 2
-        return Ratio(jnp.sum(errors), jnp.asarray(errors.size, jnp.float32)), Aux({})
-
-
-class Inputs(Counting):
-    """`Counting`'s batches, every input `value`."""
-
-    value = 1e20
-
-    def __next__(self):
-        batch = super().__next__()
-        return {**batch, "x": np.full_like(batch["x"], self.value)}

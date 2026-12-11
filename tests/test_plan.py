@@ -49,7 +49,6 @@ from dew.training.memory import (
     first_run,
     local_devices,
     memory_record,
-    recompute_more,
     step_fits,
 )
 from dew.training.planning import SEARCHED, Companion, PlanRefused, Trials
@@ -1324,47 +1323,6 @@ def a_step_under_its_room_without_recomputation_plans_a_step_that_fits_there(mon
 LONG = 64
 """Rows of 64 tokens: a four-layer decoder's activations, which recomputation frees, outweigh its state."""
 LONG_BATCH = {"text": jnp.asarray((np.arange(ROWS * (LONG + 1)).reshape(ROWS, LONG + 1) * 7) % 64, jnp.int32)}
-
-
-H100 = 2 ** 40
-"""The allocator limit of the compile-only H100 a census shape's need at each rung is read on: past any."""
-
-
-def _census_planned(monkeypatch, target: str, fields: dict, batch: dict, room: int, moves: int = 0):
-    """A census shape's step at four microbatches planned in `room` on `target` ('cpu', its devices' memory
-    stated through `free`; 'h100', a compile-only H100 compiled ahead, what a GPU start plans for), its
-    objective `moves` rungs up the fit ladder (`recompute_more`)."""
-
-    if target == "cpu":
-        free(monkeypatch, room)
-    trainer = lm(split=4, **fields)
-    for _ in range(moves):
-        assert recompute_more(trainer.objective)
-    if target == "cpu":
-        state, _, _ = trainer.place()
-        trainer.compile(state, batch, Trials(state, batch))
-        return trainer
-    from model_support import memory_limited_to
-
-    from dew.nn.kernels.generation import compile_only_gpus
-    from dew.training.ahead import compile_ahead
-
-    trainer.device_mesh = MeshSpec().build(compile_only_gpus("sm90", 1, memory_limited_to(room)))
-    compile_ahead(trainer, batch)
-    return trainer
-
-
-CENSUS = {
-    # Four attention layers over 64 tokens, room between what 'minimal' and no rung need: past the start's
-    # need where its split step pools its scanned gradient in its backward (10.94 MB on main to 4.85 MB on
-    # a CPU, 'minimal' 5.08 MB), which then settles at its own rung.
-    "decoder": ({"seq": LONG, "width": 32, "layers": 4}, LONG_BATCH,
-                lambda need: (need(None) + need("minimal")) // 2),
-    # Two scanned gated delta net layers over 256 tokens, room for what 'minimal' needs.
-    "delta-scanned": ({**HALVED}, HALVED_BATCH, lambda need: need("minimal")),
-}
-"""The census shapes: their decoders' fields, batches, and the room each start is given of their needs by
-remat at their own head (`_census_planned`)."""
 
 
 KEY = """
