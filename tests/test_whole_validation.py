@@ -115,18 +115,16 @@ def evaluated(name: str, windows, tmp_path) -> dict:
         # objective's frozen reference.
         scored = variables if objective.ema_is_reference else averaged
 
-        def statistics(rows, key: int):
-            def loss(drawn):
-                return objective._loss(scored, rows, Step(jnp.asarray(0), drawn, averaged))[0]
-            return jax.jit(loss)(jax.random.key(key))
+        def statistics(rows):
+            return jax.jit(lambda key: objective._loss(scored, rows, Step(jnp.asarray(0), key, averaged))[0])
 
-        # Whether the loss draws anything, on a batch the objective takes
-        # whatever its own batch constraints (LADD's virtual batch of 8).
-        first = [statistics(stacked(records[:ROWS]), key) for key in (1, 2)]
+        # Both draws run the same batch and program, at the objective's own batch constraints.
+        on_batch = statistics(stacked(records[:ROWS]))
+        first = [on_batch(jax.random.key(key)) for key in (1, 2)]
         if all(np.array_equal(left, right) for left, right in zip(
                 jax.tree.leaves(first[0]), jax.tree.leaves(first[1]), strict=True)):
             whole = stacked(records)
-            unbatched, _ = objective.reduce_loss(statistics(whole, 1))
+            unbatched, _ = objective.reduce_loss(statistics(whole)(jax.random.key(1)))
             report["unbatched"] = float(unbatched)
             report["roundings"] = chain_roundings(jax.make_jaxpr(lambda tree: objective._loss(
                 tree, whole, Step(jnp.asarray(0), jax.random.key(1), averaged))[0])(scored))
@@ -166,8 +164,9 @@ def test_a_dpo_accuracy_is_the_real_rows_whatever_the_repeats_hold(windows):
     swapped = [{**record, HALVES_KEY: np.where(record[HALVES_KEY] > 0, 3 - record[HALVES_KEY], 0)}
                for record in records[:ROWS - 5]]
     with jax.enable_x64(new_val=True):
-        variables = moved(objective.init(jax.random.key(0)), 3)
-        step = Step(jnp.asarray(0), jax.random.key(1), moved(objective.init(jax.random.key(0)), 13))
+        initial = objective.init(jax.random.key(0))
+        variables = moved(initial, 3)
+        step = Step(jnp.asarray(0), jax.random.key(1), moved(initial, 13))
         alone = float(objective._loss(variables, stacked(records), step)[1].metrics["accuracy"])
         padded = {**stacked(records + swapped), VALID_ROWS: np.arange(ROWS) < 5}
         reported = float(objective._loss(variables, padded, step)[1].metrics["accuracy"])

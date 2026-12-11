@@ -435,29 +435,28 @@ def a_bf16_joint_head_on_flash_reads_each_packed_row_alone(without_deterministic
                               PACKING_SEEDS["flash"], "flash", kernel="flash")
 
 
-def asked(batch, logits) -> np.ndarray:
-    """A packed batch's logits at each row's questions' options, in the order `apart` lays the rows."""
-    order = [owners(batch)[window] == row for window, row in rows_of(batch)]
-    return np.concatenate([np.asarray(logits)[window][slots][batch["options"][window][slots]]
-                           for (window, _), slots in zip(rows_of(batch), order, strict=True)])
-
-
-def rows_alone(decide, batch):
-    """The logits and gradients of `batch`'s rows, each alone where its window packed it in a batch of
-    the packed batch's shapes (`in_place`), by `decide(batch)`, the logits at their questions' options
-    and the gradients summed over the rows: the packed run's own arithmetic, its products' shapes, the
-    rule's chunks and attention's row length the window's, so the two differ only where another row
-    enters, and in how the rows' gradients add. Each call holds one row of every window that has one
-    left, the windows' `k`th rows together, as no window reads another."""
+def row_runs(batch):
+    """The fixed packed logit positions and the batches that put each row back at its own offset."""
     every = rows_of(batch)
-    rounds = [[(window, row) for window, row in every if row == index]
-              for index in range(1, max(row for _, row in every) + 1)]
+    options, by = batch["options"], owners(batch)
+    positions = np.concatenate([window * options[window].size + np.flatnonzero(
+        (by[window] == row)[:, None] & options[window]) for window, row in every])
+    runs = []
+    for number in range(1, max(row for _, row in every) + 1):
+        places = [place for place in every if place[1] == number]
+        one = in_place(batch, places)
+        runs.append((one, [(place, one["options"][place[0]]) for place in places]))
+    return positions, every, runs
+
+
+def rows_alone(decide, every, runs):
+    """Each row's real logits and the sum of the isolated rows' gradients with the packed kernel shapes."""
     logits, grads = {}, None
-    for placed in rounds:
-        one = in_place(batch, placed)
-        row_logits, row_grads = decide(one)
-        for window, row in placed:
-            logits[window, row] = np.asarray(row_logits)[window][one["options"][window]]
+    for one, picks in runs:
+        held, row_grads = decide(one)
+        scores = np.asarray(held)
+        for place, options in picks:
+            logits[place] = scores[place[0]][options]
         grads = row_grads if grads is None else jax.tree.map(jnp.add, grads, row_grads)
     return np.concatenate([logits[place] for place in every]), grads
 
@@ -510,6 +509,7 @@ def assert_rows_decided_alone(objective, wide_modules, seeds: int, arm: str, cou
         declared = batch["tokens_bound"].max_segments
         assert int(np.max(laid.segments)) <= laid.max_segments == declared <= segments
         rows = apart(batch)
+        positions, every, runs = row_runs(batch)
     wide = copy.copy(objective)
     wide.substitute(wide_modules)
     decide = jax.jit(lambda variables, batch: decided(objective, variables, batch, segments))
@@ -521,14 +521,14 @@ def assert_rows_decided_alone(objective, wide_modules, seeds: int, arm: str, cou
     def packed(variables):
         with chosen():
             logits, grads = decide(variables, batch)
-        return asked(batch, logits), grads
+        return np.asarray(logits).ravel()[positions], grads
 
     # One of Dew's own paths: packing invariance, both arms one `decide` under one rewrite, one program.
     @dew_path
     @as_given
     def alone(variables):
         with chosen():
-            return rows_alone(lambda one: decide(variables, one), batch)
+            return rows_alone(lambda one: decide(variables, one), every, runs)
 
     # The rows' float fields (the targets a smoothed label reads) in float64, as the truth computes.
     wide_rows = jax.tree.map(lambda leaf: np.asarray(leaf, np.float64)

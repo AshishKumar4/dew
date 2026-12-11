@@ -216,7 +216,7 @@ def test_a_decision_heads_cap_program_whose_backbone_encodes_its_context_runs_bo
         return counted_gradient(objective(fixed), batch)(variables)
 
     def own_in_float64(variables, _):
-        # The backbone in float64 as a decision's truth reads it (`test_decision_context.in_float64`).
+        # The fixed-count backbone in the truth's own precision.
         return counted_gradient(objective(fixed.clone(dtype=jnp.float64)), batch)(variables)
 
     # Each count's own model is Dew's (`dew_path`): an invariance claim, held against it compiled alike.
