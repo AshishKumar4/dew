@@ -16,7 +16,9 @@ from dew.nn.attention_residuals import anchored_departure
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.backbones.dit import SimpleDiT
+from dew.nn.attention_blocks import Stage
 from dew.nn.backbones.looping import refined_point
+from dew.nn.backbones.unet import Unet
 from dew.nn.backbones.unet_condition import UNet2DCondition, UNetStage
 from dew.nn.inputs import DenoisingCondition
 from dew.nn.pass_rules import (
@@ -156,7 +158,8 @@ def test_a_residual_read_loop_refuses_what_moves_or_skips_its_evaluations():
     """A loop of residual reads refuses an implicit step, a shared cache, more passes than its reads by pass
     hold, a sampler other than `fixed` without reads by time, an even count under Heun, and sub-blocks that
     do not cut its block evenly; a forward's refined query (`loop_refining`) of reads by pass, which answer
-    none, or of a call that opens no `REFINEMENT` to sow it in."""
+    none, or of a call that opens no `REFINEMENT` to sow it in; a U-Net's loop across the channels its
+    middle stage's first residual block changes."""
     by_pass, by_time = ResidualReads(1, PassReads(3)), ResidualReads(1, TimeReads(3))
     with pytest.raises(ValueError):
         Loop(3, step_norm=False, implicit=True, rule=by_pass)
@@ -174,6 +177,9 @@ def test_a_residual_read_loop_refuses_what_moves_or_skips_its_evaluations():
         model, tokens = decoder(Loop(3, step_norm=False, rule=rule)), ids()
         with pytest.raises(ValueError):
             model.apply(model.init(jax.random.key(0), tokens), tokens, loop_refining=0.5, mutable=mutable)
+    widened = _middle(Loop(2, step_norm=False, rule=by_time), depths=(16, 32))
+    with pytest.raises(ValueError):
+        widened.init(jax.random.key(0), jnp.zeros((1, 8, 8, 4)), jnp.zeros((1,)))
 
 
 def test_a_residual_read_loop_of_one_pass_is_its_decoder_whatever_its_reads():
@@ -299,16 +305,25 @@ def _dit(loop: Loop | None) -> SimpleDiT:
                      output_channels=4, loop=loop)
 
 
-def test_a_looped_dit_is_its_dit_at_one_pass_and_its_refined_query_reads_its_walk():
-    """A DiT whose blocks loop by residual reads computes at one pass what the DiT computes unlooped, bit for
-    bit, its reads moved; at two passes its second evaluation, at τ = 0 from the first pass's offsets under
-    the noise time's conditioning, is what `refined` evaluates there, the noise time apart from the loop's."""
+def _middle(loop: Loop | None, depths: tuple[int, int] = (32, 32)) -> Unet:
+    """A FlaxDiff U-Net whose middle stage (res, attention, res at the bottleneck) loops by `loop`."""
+    return Unet(output_channels=4, emb_features=32, feature_depths=depths,
+                attention_configs=(None, Stage(heads=2)), num_res_blocks=1, num_middle_res_blocks=1,
+                norm_groups=4, loop=loop)
+
+
+@pytest.mark.parametrize("looped", [_dit, _middle], ids=["dit", "u-net middle stage"])
+def test_a_looped_stack_is_its_stack_at_one_pass_and_its_refined_query_reads_its_walk(looped):
+    """A DiT whose blocks, or a U-Net whose shape-stable middle stage, loop by residual reads computes at one
+    pass what the model computes unlooped, bit for bit, its reads moved; at two passes its second evaluation,
+    at τ = 0 from the first pass's offsets under the noise time's conditioning, is what `refined` evaluates
+    there, the noise time apart from the loop's."""
     images, noise = jax.random.normal(jax.random.key(1), (2, 8, 8, 4)), jnp.array([0.3, 0.7])
-    once = _dit(Loop(1, step_norm=False, rule=ResidualReads(1, TimeReads(3))))
+    once = looped(Loop(1, step_norm=False, rule=ResidualReads(1, TimeReads(3))))
     variables = moved_reads(once.init(jax.random.key(0), images, noise), 3)
     np.testing.assert_array_equal(once.apply(variables, images, noise),
-                                  _dit(None).apply(without_reads(variables), images, noise))
-    twice = _dit(Loop(2, step_norm=False, rule=ResidualReads(1, TimeReads(3))))
+                                  looped(None).apply(without_reads(variables), images, noise))
+    twice = looped(Loop(2, step_norm=False, rule=ResidualReads(1, TimeReads(3))))
     variables = moved_reads(twice.init(jax.random.key(0), images, noise), 4)
     _, state = twice.apply(variables, images, noise, mutable=[REFINEMENT])
     anchor, first, last = (jnp.asarray(state[REFINEMENT][name][0]) for name in ("anchor", "first", "last"))
