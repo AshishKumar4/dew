@@ -1344,17 +1344,8 @@ def stated_limit(devices: Sequence) -> int | None:
 
 def first_step_batch[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], loader: Loader, steps: int | None,
                                       examples: int | None = None, resume: Resume = "auto") -> Batch:
-    """The batch `trainer`'s first step takes from `loader`, as `fit` would start the run: the loader read
-    through its device steps, each phase's, and the run's clock (its `steps`, or the `examples` it is
-    bounded to, `Trainer._reading`), the first batch of the stream of this process's share fit opens
-    (`Trainer._stream_partition`, its ramp's stages beginning where updates do) from the position its
-    checkpoint left a run resumed under `resume` at (`Checkpoints.position`), under the layout's rules,
-    or started again where its plan changed and the run resumes its data relaxed, as the run's resume
-    reads it (`dew.training.startup.resume_admitted`, row 3917), an input its objective names alone
-    declared from it, through its phase's device steps (`Trainer._declare_input`), and the run checked
-    (`Trainer.validate`). A run its checkpoint completes has no step to take, and is refused. What a step
-    compiled ahead (`AheadTarget.compiled`) and an offline view of a run (`dew.config.RunConfig.viewed`)
-    start from."""
+    """Read the first batch as fit would, including a relaxed restart and any phase skipped
+    by committed tokens. Declare the objective's input and validate it before building the step."""
     from dew.data.dataset import DataPartition
     from dew.mesh import bound_rules
     from dew.training._fit import committed_place, first_batch, resumed_first

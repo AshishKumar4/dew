@@ -300,9 +300,12 @@ def everything(gpus: Iterable[int], processes: int = 1) -> Collectives:
     every = tuple(sorted(gpus))
     # sync_global_devices gathers one value per process on the process axis. Each local device
     # therefore participates in one additional group, distinct from the local collective.
-    groups = {every}
+    groups: set[tuple[int, ...]] = set()
     if processes > 1:
         groups.update((gpu, *range(-1, -processes, -1)) for gpu in every)
+    if len(every) < 2:
+        return Collectives(frozenset(groups))
+    groups.add(every)
     return Collectives(frozenset(groups), frozenset({every}),
                        {every: frozenset((source, target) for source in every for target in every
                                          if source != target)})
@@ -333,6 +336,11 @@ def assigned(devices: Iterable) -> tuple[int, ...]:
     """The `devices` a program loaded on this process runs on (its loaded runtime's, `admit`), as ordinals
     in the order of its device assignment, which its collectives' groups count positions in."""
     return tuple(ordinal(device) for device in devices)
+
+
+def _assignment(devices: Iterable) -> tuple[int, ...]:
+    rank = jax.process_index()
+    return tuple(ordinal(device) if device.process_index == rank else -1 - device.id for device in devices)
 
 
 def collectives_of(program: str | jax.stages.Compiled, gpus: tuple[int, ...]) -> Collectives:
@@ -466,22 +474,10 @@ class Resident:
 
     def admit(self, made: Collectives, needs: Needs, room: Mapping[int, int],
               free: Callable[[int], int | None], loaded: Loaded | None = None) -> None:
-        """Admit a compiled program's communicators (`made`), refusing it, naming the bytes, before it runs,
-        where they and the process's earlier ones, each counted once, with the runtime's need more than the
-        room Dew left outside XLA's pool (`room`, by ordinal, as `sized_pool` left it), or where those it
-        adds (`Needs.needed`) need more than its GPUs have free there now (`free`, by ordinal; a GPU of no
-        answer is held to the room alone). What is free now is read after the runtime started and after
-        the earlier programs that ran made their communicators, so neither is charged again. NCCL takes a
-        communicator's buffers as its program first runs, which no process can see, so free memory cannot
-        tell an earlier program not yet run from one that ran: the room holds every program's together,
-        and what is free now refuses a program whose own communicators cannot fit even beside the earlier
-        ones all made. A program (`loaded`) loads as it first runs, which free memory then counts; its code as
-        XLA states it is no measure of what that takes (a GPU step's states its host code alone, 2 to 4 KB,
-        row 12131's probe), so a program not yet run is charged what a first run measured loading one took,
-        beside the communicators and load of every other admitted on its GPUs that has not run (`ahead`),
-        which what is free now has not counted either; a program of no `loaded` is charged its communicators
-        alone. Each refusal names the comparison that failed, before
-        the program runs on any of its GPUs."""
+        """Check both budgets before adding the executable. The fixed reserve covers every distinct
+        communicator and runtime. Free memory already excludes the communicators that ran, but must
+        still cover pending groups and outstanding code loads. Release drops a pending charge if a
+        program is discarded before dispatch."""
         with self.lock:
             self._forget_released()
             gpus = () if loaded is None else loaded.gpus
@@ -625,6 +621,13 @@ def joined(barrier: Callable[[], None]) -> None:
     prior = sizing.needs
     collective = {**prior.collective, count: max(_at(prior.collective, count), measured)}
     needs = dataclasses.replace(prior, collective=collective)
+    # sync_global_devices gathers down each column of [processes, local devices]. The free-memory
+    # reading already excludes those communicators. Keep charging their bytes to the total reserve.
+    all_devices = jax.devices()
+    made = Collectives(groups=frozenset(_assignment(all_devices[index::len(devices)])
+                                        for index in range(len(devices))))
+    with _RESIDENT.lock:
+        _RESIDENT.held |= made
     hold(dataclasses.replace(sizing, needs=needs,
                              needed=needs.needed(everything(sizing.room, count), sizing.room, runtime=True)))
 
@@ -735,10 +738,7 @@ def admit_pool_program(executable: jax.stages.Compiled, mesh: Mesh) -> None:
     program = loaded_program(executable)
     if program is None or not program.devices or program.devices[0].platform != "gpu":
         return
-    rank = jax.process_index()
-    assignment = tuple(ordinal(device) if device.process_index == rank else -1 - device.id
-                       for device in mesh.devices.flat)
-    _admit(executable, program, _HELD, assignment, gpu_free_bytes)
+    _admit(executable, program, _HELD, _assignment(mesh.devices.flat), gpu_free_bytes)
 
 
 def _admit(executable: jax.stages.Compiled, program: LoadedProgram, sizing: Sizing,
