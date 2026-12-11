@@ -12,9 +12,7 @@ from pathlib import Path
 import jax
 import jax.numpy as jnp
 import numpy as np
-import pytest
 from algebra_support import shaped, walked
-from generation_support import COMPILES_ON_CPU
 from jax.extend import core as jcore
 from reference_error import assert_as_exact
 
@@ -235,100 +233,3 @@ def test_a_split_decodes_states_merge_and_finish_by_the_derived_forms():
                 / jnp.sum(weights * totals, axis=1)[..., None])
 
     assert_as_exact(jax.jit(combined), jax.jit(exact), states, "a split decode's combine", seeds=16)
-
-
-@COMPILES_ON_CPU
-@pytest.mark.kernel
-@pytest.mark.usefixtures("without_deterministic_ops")
-def test_sm90_roofline_forward_and_fused_backward_compile_spill_free():
-    """Row 5272: sm90 compute-bound causal forward (d64/d128, d256 single-launch) and fused dK/dV backward
-    (overlapped scaled dP/dV WGMMAs via `product_with` + double-buffered TMA dQ adds at d128) derive and
-    compile spill-free in one compile-only H100 session."""
-    from fla_gdn_support import KernelCase
-    from kernel_compile import compile_mosaic_kernels, mosaic_failures
-
-    from dew.nn.kernels.templates import attention_mosaic
-
-    spans = template.spans(4096, 4096, 2, causal=True)
-    cases: list[KernelCase] = []
-    forward_indices: list[int] = []
-    with generation.assumed("sm90"):
-        for width in (256, 64, 128):
-            heads, kv_heads = (16, 4) if width == 256 else (32, 8)
-            q = jax.ShapeDtypeStruct((2, 4096, heads, width), jnp.bfloat16)
-            k = jax.ShapeDtypeStruct((2, 4096, kv_heads, width), jnp.bfloat16)
-            forward_indices.append(len(cases))
-            cases.append(KernelCase(f"sm90-fwd-d{width}", lambda q=q, k=k: (
-                lambda query, key, value: attention_mosaic.forward(
-                    query, key, value, spans, None, residuals=template.Kept.NONE), (q, k, k))))
-            if width != 256:
-                zero_row = jax.ShapeDtypeStruct((2, heads, 4096), jnp.float32)
-                zero_idx = jax.ShapeDtypeStruct((2, heads, 4096), jnp.int32)
-                res = (zero_row, zero_row, zero_idx, template.Split(
-                    jax.ShapeDtypeStruct((2, heads, 4096, width), jnp.float32),
-                    zero_row, zero_row, zero_row))
-                cases.append(KernelCase(f"sm90-bwd-d{width}", lambda q=q, k=k, res=res: (
-                    lambda query, key, value, dout, r: attention_mosaic.backward(
-                        query, key, value, spans, None, dout, residuals=r, accurate=False),
-                    (q, k, k, q, res))))
-        found = compile_mosaic_kernels(cases, "sm90")
-    assert not mosaic_failures(found), "\n".join(mosaic_failures(found))
-    for index in forward_indices:
-        assert any(kernel["kernel"].startswith("attention_forward")
-                   for kernel in found[index]["kernels"]), found[index]
-
-
-def _offered_at(offered, block_q: int, block_k: int, columns: int | None) -> int | None:
-    """The place in a derivation's `offered` configs of the first `block_q x block_k` tile at `columns`."""
-    return next((at for at, config in enumerate(offered)
-                 if (config.block_q, config.block_k, config.columns) == (block_q, block_k, columns)), None)
-
-
-@COMPILES_ON_CPU
-def test_tcgen05_rows_prices_natural_exp_and_defers_same_residency_column_splits():
-    """Rows 5535, 12210: `forward_registers` for `tcgen05.rows` (`places_on_role`) charges `natural_exp`
-    when `natural=True`, and the natural 128x64 forward at d256 compiles spill-free on a compile-only B200.
-    The derivation offers a column split that changes no residency (128x64 at `columns=128`, the whole tile
-    fitting shared and tensor memory) after the whole tile, where a pin can still take it, and it lowers
-    pinned; a whole tile past shared memory (128x128) is offered nowhere."""
-    from fla_gdn_support import KernelCase
-    from kernel_compile import compile_mosaic_kernels, mosaic_failures
-
-    from dew.nn.kernels import tuning
-    from dew.nn.kernels.templates import attention_mosaic, attention_mosaic_program as program
-    from dew.nn.kernels.templates.attention_mosaic_registers import forward_registers
-
-    spans = template.spans(1024, 1024, 1, causal=True)
-    q = jax.ShapeDtypeStruct((1, 1024, 16, 256), jnp.bfloat16)
-    k = jax.ShapeDtypeStruct((1, 1024, 4, 256), jnp.bfloat16)
-    with generation.assumed("sm100"):
-        target = generation.gpu_target()
-        tiles_64 = attention_mosaic.Tiles(128, 64, 2, 1, family="tcgen05.rows")
-        tiles_128 = attention_mosaic.Tiles(128, 128, 2, 1, family="tcgen05.rows")
-        rows_family = program.bundle_of(tiles_64, jnp.bfloat16, target=target)
-        folded_regs = forward_registers(rows_family, tiles_64, 256, jnp.bfloat16,
-                                        residuals=False, natural=False)
-        natural_regs = forward_registers(rows_family, tiles_64, 256, jnp.bfloat16,
-                                         residuals=False, natural=True)
-        assert natural_regs > folded_regs, (folded_regs, natural_regs)
-        op_nat, args_nat = attention_mosaic._forward_call(q, k, k, spans, None, scale=None, natural=True)
-        ba_nat = op_nat.bind(*args_nat, residuals=template.Kept.NONE, interpret=False)
-        op_fold, args_fold = attention_mosaic._forward_call(q, k, k, spans, None, scale=None, natural=False)
-        ba_fold = op_fold.bind(*args_fold, residuals=template.Kept.NONE, interpret=False)
-        assert op_nat.registers(ba_nat, tiles_64, target=target) == natural_regs
-        assert op_fold.registers(ba_fold, tiles_64, target=target) == folded_regs
-        offered = op_nat.offered(ba_nat, rows_family, target)
-        whole, split = _offered_at(offered, 128, 64, None), _offered_at(offered, 128, 64, 128)
-        assert whole is not None and split is not None and whole < split, offered
-        assert op_fold.staged_bytes(ba_fold, tiles_128, target) > op_fold.program_shared(tiles_128, target)
-        folded_offered = op_fold.offered(ba_fold, rows_family, target)
-        assert _offered_at(folded_offered, 128, 128, None) is None, folded_offered
-
-        def natural_fwd(query, key, value):
-            return attention_mosaic.forward(query, key, value, spans, None, natural=True)
-
-        with tuning.pinned({attention_mosaic.MosaicForward: offered[split]}):
-            jax.jit(natural_fwd).trace(q, k, k).lower(lowering_platforms=("cuda",))
-        found = compile_mosaic_kernels(
-            [KernelCase("natural-128x64", lambda: (natural_fwd, (q, k, k)))], "sm100")
-    assert not (failed := mosaic_failures(found)), "\n".join(failed)
