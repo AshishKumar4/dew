@@ -653,25 +653,33 @@ def a_run_handed_its_step_compiled_ahead_trains_from_it_on_its_gpu(tmp_path):
     """A step compiled ahead for one compile-only GPU of this GPU's own target (`this_gpus`), saved and handed
     to the run (`TrainerAdvanced(ahead=...)`), is the program the run lowers its first step to, and the run
     trains from it, its plan's first compile the step compiled ahead: its steps advance and its parameters
-    move (row 1915). A wider model's step for this GPU is another program, refused. The model's attention
-    takes XLA's path, which a step compiled with no GPU attached traces too."""
+    move (row 1915). Its update accumulated over two microbatches, it compiles no program of its own past its
+    start's through its first step, its optimizer's commit the file's (row 16172: no commit compiled apart).
+    A wider model's step for this GPU is another program, refused. The model's attention takes XLA's path,
+    which a step compiled with no GPU attached traces too."""
     from dew.nn.kernels.generation import chosen
+    from dew.telemetry.compiles import Compiles
     from dew.training.ahead import AheadOfTime, compile_ahead
 
     batch = token_rows(VOCAB, BATCH, SEQ_LEN + 1)
     with chosen(narrow_copies="off"):
         for name, width in (("step", None), ("wide", 48)):
-            compile_ahead(fine_tune(MeshSpec().build(this_gpus()),
-                                    width=width), batch).save(tmp_path / f"{name}.dew-aot")
+            compile_ahead(fine_tune(MeshSpec().build(this_gpus()), width=width, split=2),
+                          batch).save(tmp_path / f"{name}.dew-aot")
         here = MeshSpec().build(jax.devices()[:1])
-        run = fine_tune(here, ahead=AheadOfTime.load(tmp_path / "step.dew-aot"))
+        run = fine_tune(here, ahead=AheadOfTime.load(tmp_path / "step.dew-aot"), split=2)
         initial = jax.tree.leaves(run.initial_state().variables["params"])
-        state = run.fit(batch, steps=2, log_every=1)
-        other = fine_tune(here, ahead=AheadOfTime.load(tmp_path / "wide.dew-aot"))
+        with Compiles(None) as compiles:
+            state = run.fit(batch, steps=2, log_every=1)
+        other = fine_tune(here, ahead=AheadOfTime.load(tmp_path / "wide.dew-aot"), split=2)
         with pytest.raises(ValueError):
             other.fit(batch, steps=1, log_every=1)
     first, *_ = listed(record(run.plan, "plan")["probes"], "probes", read=record, what="probes")
     assert int(state.step) == 2 and first["ahead"] is True
+    # Its start's own programs (its state's initializer, its data's draws) aside, no step and no commit
+    # (`_candidates.commit_program`'s `committing`) compiles: the file's step holds its commit.
+    compiled = [program.called for program in compiles.programs if program.kind == "compiled"]
+    assert not [name for name in compiled if "step" in name or "committing" in name], compiled
     assert any(not np.array_equal(np.asarray(new), np.asarray(old))
                for new, old in zip(jax.tree.leaves(state.variables["params"]), initial, strict=True))
 
