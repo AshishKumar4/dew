@@ -19,7 +19,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from map_judge import sharded
 
 from dew.algebra import SATURATION, derive, walks
 from dew.nn.kernels import decode_attention, recurrence_algebra
@@ -238,60 +237,45 @@ def decode_tiles(dtype) -> set[tuple[int, int, int]]:
     return tiles
 
 
-FORWARD_CASES = tuple(itertools.product((False, True), (False, True), FACTORS, DTYPES))
-"""The forward's cases (`test_every_structure_of_the_forward_is_certified`): its base, its order, its
-logits' factor and its operands' dtype, the dtypes of one declaration together: their forms compute the same
-reals, so a map task of them proves each law once (`algebra_laws._PROVEN`)."""
+FORWARD_LAWS = tuple(itertools.product((False, True), (False, True), FACTORS))
+"""The forward's declarations (`test_every_structure_of_the_forward_is_certified`, a case each): its base, its
+order and its logits' factor, each at every dtype (`DTYPES`), whose forms compute the same reals, so a case
+proves each of its laws once (`algebra_laws._PROVEN`)."""
 
-BACKWARD_CASES = tuple(itertools.product(("keys", "rows"), (False, True), (False, True), WIDTHS, DTYPES))
-"""The backward's cases (`test_every_structure_of_the_backward_is_certified`): its walked axis, whether it
-is hooked and dropping, its head width and its operands' dtype, the dtypes of one declaration together, as
-the forward's are."""
-
-
-def _certified_in_shards(label: str, cases: tuple, units: int, certify) -> None:
-    """Each of `cases` certified (`certify`), the cases the units of armada's map tasks (the test's `shards`
-    mark, `units` of them): each map task certifies its cases and records how many (`map_judge`), failing on
-    the first that is not lawful, and the judge holds that every case was; run whole, every case in turn. A
-    case certifies its structures at their witnesses whatever task it runs in."""
-    assert len(cases) == units, "the shards mark counts each case"
-
-    def certified(start: int, stop: int) -> int:
-        for case in cases[start:stop]:
-            certify(*case)
-        return stop - start
-
-    sharded(label, certified, units)
+BACKWARD_LAWS = tuple(itertools.product(("keys", "rows"), (False, True), (False, True)))
+"""The backward's laws (`test_every_structure_of_the_backward_is_certified`, a case each): its walked axis and
+whether it is hooked and dropping, each at every head width's scale (`WIDTHS`) and every dtype."""
 
 
-@pytest.mark.shards(units=48, per_task=3)
-def test_every_structure_of_the_forward_is_certified():
-    """The forward's softmax walk (`attention_algebra.declaration`), in either base, queries or keys first,
-    over its formed logits or its raw products and each regime of their factor, at every dtype, each case a
-    unit: its structures over the kernel tiles found once, each certified at every walked extent (`WALKED`),
-    one declaration's three dtypes a map task, which proves its shared laws once (every device's tiles, the
-    decode loop's among them, a task's most of its seconds)."""
-    def certify(base2, keys_first, factor, dtype):
+@pytest.mark.parametrize(("base2", "keys_first", "factor"), FORWARD_LAWS,
+                         ids=[f"{'2' if base2 else 'e'}-{'keys' if keys_first else 'rows'}-{factor}"
+                              for base2, keys_first, factor in FORWARD_LAWS])
+def test_every_structure_of_the_forward_is_certified(base2, keys_first, factor):
+    """The forward's softmax walk (`attention_algebra.declaration`) in base `base2`, queries or keys first,
+    over its formed logits or its raw products at `factor`, at every dtype: its structures over the kernel
+    tiles found once a dtype, each certified at every walked extent (`WALKED`), the dtypes' shared laws
+    proven once (every device's tiles, the decode loop's among them, most of a case's seconds). A case a
+    declaration, each well inside a task's bound cold, where the forward whole was not."""
+    for dtype in DTYPES:
         _certify_every_structure(*_forward(base2, keys_first, dtype, factor), emitted(dtype))
 
-    _certified_in_shards("the forward's structures", FORWARD_CASES, 48, certify)
 
-
-@pytest.mark.shards(units=120, per_task=12)
-def test_every_structure_of_the_backward_is_certified():
-    """The backward (`attention_backward_algebra.backward_declaration`) at the scale of each head width,
-    walked over keys or queries, hooked and dropping or not, at every dtype: four widths' three dtypes a map
-    task, a task's start paid once for twelve units. At the tiles the mainloops that take its forms
-    (`derived_backward`, through `attention_program`'s sums) walk: the Pallas-Triton mainloop's extents along
-    its queries and its keys (`attention_triton.EXTENTS`), the plain-JAX mainloop's `BLOCK` among them; the
-    Mosaic backward issues its own sums (`attention_mosaic_dq`)."""
-    def certify(walked, hooked, dropped, width, dtype):
+@pytest.mark.parametrize(("walked", "hooked", "dropped"), BACKWARD_LAWS,
+                         ids=[f"{walked}-{'hooked' if hooked else 'plain'}-{'dropped' if dropped else 'kept'}"
+                              for walked, hooked, dropped in BACKWARD_LAWS])
+def test_every_structure_of_the_backward_is_certified(walked, hooked, dropped):
+    """The backward (`attention_backward_algebra.backward_declaration`) walked over keys or queries, hooked
+    and dropping or not, at the scale of each head width and at every dtype, at the tiles the mainloops that
+    take its forms (`derived_backward`, through `attention_program`'s sums) walk: the Pallas-Triton
+    mainloop's extents along its queries and its keys (`attention_triton.EXTENTS`), the plain-JAX mainloop's
+    `BLOCK` among them; the Mosaic backward issues its own sums (`attention_mosaic_dq`). A case a law, each
+    well inside a task's bound cold (its derivations keyed by the derivation's code, so a change to the
+    binder derives every one again), where the backward whole took past it."""
+    extents = attention_triton.EXTENTS
+    for width, dtype in itertools.product(WIDTHS, DTYPES):
         declaration, shapes = _backward(walked, hooked, dropped, dtype, width)
-        extents = attention_triton.EXTENTS
         tiles = tuple((rows, keys, width) for rows, keys in itertools.product(extents, extents))
         _certify_every_structure(declaration, shapes, tiles)
-
-    _certified_in_shards("the backward's structures", BACKWARD_CASES, 120, certify)
 
 
 @pytest.mark.parametrize(("keys_first", "dropped", "masked"),

@@ -135,7 +135,9 @@ def test_every_derived_tangent_holds_its_bound_orders(name):
     bound = tangents.derived(meaning, name, layout=form.layout, axes=reduced)
     drawn = normal_draw(6201, *shapes)
     along = normal_draw(6202, *shapes)
-    (cotangent,) = normal_draw(6203, jax.eval_shape(meaning, *drawn).shape)
+    produced = jax.tree.leaves(jax.eval_shape(meaning, *drawn))
+    cotangents = normal_draw(6203, *(leaf.shape for leaf in produced))
+    cotangent = cotangents[0] if len(produced) == 1 else cotangents
     for edge, scale in SCALES.items():
         assert_contract(bound, tuple(x * scale for x in drawn), tuple(along), cotangent,
                         f"the derived {name} {edge}", plain_fn=meaning, taking=BOUND_ORDERS)

@@ -70,9 +70,21 @@ def squash(r):
     return r / (1.0 + jnp.abs(r))
 
 
+def unit_rows(x):
+    """A row over its L2 length and the row's inverse length: `w rsqrt(sum(w^2) + eps)` of the row `w` in at
+    least float32 and `rsqrt(sum(w^2) + eps)`, eps under the root (`precision.L2NORM_EPS`):
+    `precision.l2norm`'s meaning, its inverse length an output of its own, so an order above the first reads
+    it through the derived rule, never `rsqrt`'s own derivative."""
+    from dew.nn.precision import L2NORM_EPS
+
+    wide = _wide(x)
+    inverse = jax.lax.rsqrt(jnp.sum(jnp.square(wide), axis=_reduced(x), keepdims=True) + L2NORM_EPS)
+    return wide * inverse, jnp.squeeze(inverse, _reduced(x))
+
+
 MEANINGS = {"compensated_sum": compensated_sum, "compensated_pair_sum": compensated_pair_sum,
             "largest_peak": largest_peak, "exp": exp, "exp2": exp2, "softplus": softplus,
-            "logistic": logistic, "gelu_exact": gelu_exact, "squash": squash}
+            "logistic": logistic, "gelu_exact": gelu_exact, "squash": squash, "unit_rows": unit_rows}
 """Each derived tangent's meaning, by its declaration's name."""
 
 
