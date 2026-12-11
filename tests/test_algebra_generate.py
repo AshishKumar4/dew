@@ -187,9 +187,12 @@ def _assert_tangent_case_in_range(name: str, form: generate.TangentForm, policy:
     held = generate._TangentCase.of(name, form, primals, {})
     count = len(primals)
 
+    axes = None if form.layout == "elementwise" else tuple(range(1, len(primals[0].shape)))
+
     def tangent(*found):
+        held = found[2 * count:]
         return tangents.tangent(name.rsplit(".", 1)[1], form.layout, found[:count], found[count:2 * count],
-                                found[2 * count], chosen=policy)
+                                held[0] if len(held) == 1 else held, axes=axes, chosen=policy)
 
     with generate._generating(policy, tangents.TARGET):
         assert held.strict(tangent), f"{name} ({policy}): not in range where its float64 truth is"
