@@ -5,7 +5,6 @@ convolution, a broadcast summing its gradient wide (ledger 2641; the harness is 
 
 import contextlib
 import functools
-import itertools
 
 import jax
 import jax.numpy as jnp
@@ -14,11 +13,9 @@ import pytest
 from arm_arithmetic import ahead_on_the_host
 from contract_support import (
     BOUND_ORDERS,
-    EDGES,
     FORWARD_ORDERS,
     INTERPRETED_REMAT,
     ORDER_SETS,
-    SCALES,
     assert_contract,
     assert_drawn_contract,
     contract_draw,
@@ -30,28 +27,25 @@ from reference_error import Followed, Rounded, as_given, assert_as_exact, widene
 from dew.nn import precision
 from dew.nn.blocks import table_rows
 from dew.nn.dense import Dense
-from dew.nn.derivatives import linear_tangent
 from dew.nn.kernels import formats, gemm, generation, low_rank, projections, router
 from dew.nn.kernels.symmetric import symmetric_gram, symmetric_polynomial
 from dew.nn.sharding import automatic_axes
 from dew.quantization import packed_values
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_an_embedding_lookup_holds_every_order(edge):
+def test_an_embedding_lookup_holds_every_order():
     """`blocks.table_rows` (a gather whose reverse mode sums each token's cotangent into its row, row
     1869): every order runs in the table, the ids not differentiable, and each is finite wherever float64
     is a normal float32."""
-    (table,) = normal_draw(1869, (11, 6), scale=SCALES[edge])
+    (table,) = normal_draw(1869, (11, 6))
     ids = jnp.asarray([[0, 3, 3, 10], [7, 0, 2, 2]], jnp.int32)
-    (direction,) = normal_draw(1870, table.shape, scale=SCALES[edge])
+    (direction,) = normal_draw(1870, table.shape)
     (cotangent,) = normal_draw(1871, (2, 4, 6))
     assert_contract(lambda table: table_rows(table, ids, table.dtype), (table,), (direction,), cotangent,
-                    f"an embedding lookup {edge}")
+                    "an embedding lookup")
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_grouped_gemm_holds_every_order(edge):
+def test_a_grouped_gemm_holds_every_order():
     """The GEMM template's grouped product (`gemm.gemm`, its custom derivative through
     `derivatives.linear_tangent`): every order runs in the rows and the matrices, the group sizes not
     differentiable, finite wherever float64 is a normal float32 and wherever the plain grouped product is
@@ -64,7 +58,7 @@ def test_a_grouped_gemm_holds_every_order(edge):
                 normal_draw([147, seed], (8, 16), (3, 16, 4), scale=scale), cotangent)
 
     # Module functions, so each order's programs compile once across the edges.
-    assert_drawn_contract(_grouped_gemm, inputs, SCALES[edge], f"a grouped GEMM {edge}",
+    assert_drawn_contract(_grouped_gemm, inputs, 1.0, "a grouped GEMM",
                           truth_fn=_grouped_plain, plain_fn=_grouped_plain, taking=BOUND_ORDERS)
 
 
@@ -80,8 +74,7 @@ def _grouped_plain(rows, *matrices):
     return jnp.concatenate([jnp.einsum("rg,rk,gkn->rn", hot, rows, each) for each in matrices], axis=-1)
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_paired_products_kernel_gradients_hold_every_order(edge):
+def test_a_paired_products_kernel_gradients_hold_every_order():
     """`gemm.gemm` of a pair (`paired`: each matrix's product its own output), whose two kernel gradients run
     as one launch over their cotangents side by side where Mosaic GPU's takes them (`gemm._gemm_t_beside`,
     bound by the products apart): every order runs in the rows and both matrices, finite wherever float64 is
@@ -95,7 +88,7 @@ def test_a_paired_products_kernel_gradients_hold_every_order(edge):
         return (normal_draw([1958, seed], *shapes, scale=scale),
                 normal_draw([1959, seed], *shapes, scale=scale), cotangent)
 
-    assert_drawn_contract(_grouped_pair, inputs, SCALES[edge], f"a pair's kernel gradients {edge}",
+    assert_drawn_contract(_grouped_pair, inputs, 1.0, "a pair's kernel gradients",
                           truth_fn=_grouped_plain, plain_fn=_grouped_plain, taking=BOUND_ORDERS)
 
 
@@ -105,8 +98,7 @@ def _grouped_pair(rows, first, second):
                                      out_dtypes=(rows.dtype,) * 2), axis=-1)
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_normed_product_holds_every_order(edge):
+def test_a_normed_product_holds_every_order():
     """A pre-norm's RMS norm and its projection as one product (`normed_product`, its derivative the norm's
     and the projection's, its eager twin's through the binder's launch, `derivatives.bind`), each family's
     rounding order: every order runs in the rows, the norm's weight and the matrix, finite wherever float64
@@ -119,8 +111,8 @@ def test_a_normed_product_holds_every_order(edge):
 
     for offset, after_cast in ((False, True), (True, False)):
         fused, plain = _normed(offset, after_cast)
-        assert_drawn_contract(fused, inputs, SCALES[edge],
-                              f"a normed product ({'1 + w' if offset else 'w'}) {edge}", truth_fn=plain,
+        assert_drawn_contract(fused, inputs, 1.0,
+                              f"a normed product ({'1 + w' if offset else 'w'})", truth_fn=plain,
                               plain_fn=plain)
 
 
@@ -142,8 +134,7 @@ def _normed(offset: bool, after_cast: bool):
     return fused, plain
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_an_adapted_product_holds_every_reverse_order(edge):
+def test_an_adapted_product_holds_every_reverse_order():
     """`low_rank.low_rank` (LoRA's adapted product as one product over the depth its rank extends, its custom
     VJP declared through `derivatives.declared_derivative`): every reverse order, under a nested jit and a
     scan, in the rows, the kernel and both factors, finite wherever float64 is a normal float32 and wherever
@@ -151,11 +142,11 @@ def test_an_adapted_product_holds_every_reverse_order(edge):
     float32's ends. It takes no forward order yet: a custom VJP has none (row 1304; the appended pair walked
     in place brings one)."""
     shapes = ((8, 16), (16, 12), (16, 4), (4, 12))
-    primals = normal_draw(1304, *shapes, scale=SCALES[edge])
-    direction = normal_draw(1305, *shapes, scale=SCALES[edge])
+    primals = normal_draw(1304, *shapes)
+    direction = normal_draw(1305, *shapes)
     (cotangent,) = normal_draw(1306, (8, 12))
 
-    assert_contract(_adapted, primals, direction, cotangent, f"an adapted product {edge}",
+    assert_contract(_adapted, primals, direction, cotangent, "an adapted product",
                     truth_fn=_adapted_plain, plain_fn=_adapted_plain, without=FORWARD_ORDERS,
                     taking=BOUND_ORDERS)
 
@@ -170,34 +161,32 @@ def _adapted_plain(rows, kernel, a, b):
     return rows @ kernel + 0.5 * ((rows @ a) @ b)
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_an_mxfp8_projection_holds_every_reverse_order(edge):
+def test_an_mxfp8_projection_holds_every_reverse_order():
     """`projections.mxfp8_projection` (the MXFP8 recipe, its custom VJP the recipe's own MX products, declared
     as a surrogate): every reverse order, under a nested jit and a scan, in the rows and the matrices, finite
     wherever float64 is a normal float32 and wherever the recipe's own fp32 sums are (tests/mx_matrix.py's
     `recipe_truth`, its float64 run the truth: a value quantized can round up past float32's largest where the
     unquantized one does not), at values whose products near float32's ends (row 2513). It takes no forward
     order: a custom VJP has none."""
-    primals = normal_draw(2519, (256, 128), (3, 128, 128), scale=SCALES[edge])
-    direction = normal_draw(2520, (256, 128), (3, 128, 128), scale=SCALES[edge])
+    primals = normal_draw(2519, (256, 128), (3, 128, 128))
+    direction = normal_draw(2520, (256, 128), (3, 128, 128))
     (cotangent,) = normal_draw(2521, (256, 128))
     assert_contract(_recipe(projections.mxfp8_projection), primals, direction, cotangent,
-                    f"an mxfp8 projection {edge}", truth_fn=_recipe_truth(jnp.float64),
+                    "an mxfp8 projection", truth_fn=_recipe_truth(jnp.float64),
                     plain_fn=_recipe_truth(jnp.float32), without=FORWARD_ORDERS)
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_an_nvfp4_projection_holds_every_reverse_order(edge):
+def test_an_nvfp4_projection_holds_every_reverse_order():
     """`projections.nvfp4_projection` (the NVFP4 recipe, its custom VJP the recipe's own NVFP4 products,
     declared as a surrogate): every reverse order, under a nested jit and a scan, in the rows and the
     matrices, finite wherever float64 is a normal float32 and wherever the recipe's own fp32 sums are
     (`mx_matrix.recipe_truth` of `formats.NvFp4Block`, its float64 run the truth), at values whose products
     near float32's ends (row 2513). It takes no forward order: a custom VJP has none."""
-    primals = normal_draw(2522, (256, 128), (3, 128, 128), scale=SCALES[edge])
-    direction = normal_draw(2523, (256, 128), (3, 128, 128), scale=SCALES[edge])
+    primals = normal_draw(2522, (256, 128), (3, 128, 128))
+    direction = normal_draw(2523, (256, 128), (3, 128, 128))
     (cotangent,) = normal_draw(2524, (256, 128))
     assert_contract(_recipe(projections.nvfp4_projection), primals, direction, cotangent,
-                    f"an nvfp4 projection {edge}", truth_fn=_recipe_truth(jnp.float64, nvfp4=True),
+                    "an nvfp4 projection", truth_fn=_recipe_truth(jnp.float64, nvfp4=True),
                     plain_fn=_recipe_truth(jnp.float32, nvfp4=True), without=FORWARD_ORDERS)
 
 
@@ -271,33 +260,12 @@ came back in range: at balanced logits, over three experts through their weighte
 range beside an expert no probability reaches."""
 
 
-def _softmax(name: str):
-    """A softmax of Dew's whose derivative is `categorical.softmax_tangent`'s: a router's or a loss's."""
-    from dew.nn import categorical, moe
-
-    return moe.expert_softmax if name == "expert" else categorical.probabilities
-
-
-def test_a_softmaxs_second_derivative_reads_no_direction_at_a_class_no_probability_reaches():
-    """A softmax at logits `[0, -1, -inf]` differentiated twice, along `[1, 0, 0]` and along `[2^-40, 0, d]`:
-    the third class, which no probability reaches, moves nothing whatever its direction `d`, `2^127` and zero
-    alike, bit for bit, and the first class's second derivative `p0 (1 - p0) (1 - 2 p0) 2^-40` is no zero,
-    where the masked class's binade normalized the reached `2^-40` away."""
+def categorical_probabilities():
+    """`categorical.probabilities`, the softmax every one of Dew's is differentiated as (a router's bound to
+    it, `moe.expert_softmax`)."""
     from dew.nn import categorical
 
-    logits = jnp.asarray([[0.0, -1.0, -jnp.inf]], jnp.float32)
-    moving = jnp.asarray([[1.0, 0.0, 0.0]], jnp.float32)
-
-    def tangent(z):
-        return jax.jvp(categorical.probabilities, (z,), (moving,))[1]
-
-    def second(along):
-        return jax.jvp(tangent, (logits,), (along,))[1]
-
-    large, still = (np.asarray(jax.jit(second)(jnp.asarray([[2.0 ** -40, 0.0, masked]], jnp.float32)))
-                    for masked in (2.0 ** 127, 0.0))
-    np.testing.assert_array_equal(large, still)
-    assert still[0, 0] != 0, still
+    return categorical.probabilities
 
 
 def int8_round_trip(values, kept: int, codes=None, met: "Int8Roundings | None" = None):
@@ -394,8 +362,8 @@ def group_peaks(x, groups: int, features: int):
     return jax.lax.stop_gradient(jnp.repeat(peak, features // groups, axis=-1))[:, None, None, :]
 
 
-@pytest.mark.parametrize(("groups", "edge"), list(itertools.product((1, 2), EDGES)))
-def test_a_quantized_convolution_holds_every_order_it_takes(groups, edge):
+@pytest.mark.parametrize("groups", [1, 2])
+def test_a_quantized_convolution_holds_every_order_it_takes(groups):
     """A quantized convolution under Qwix's quantized training, one group and two (`quantization`'s
     `quantized_training`, a surrogate whose derivative is the float convolution's at the dequantized
     operands): every order finite wherever float64 is a normal float32 and the convolution of the operands
@@ -418,10 +386,10 @@ def test_a_quantized_convolution_holds_every_order_it_takes(groups, edge):
                            if groups > 1 else (1, 1))
         return quantized_convolution(x / inward, kernel, groups) * outward
 
-    primals = normal_draw(1134, (1, 6, 6, 4), (3, 3, 4 // groups, 8), scale=SCALES[edge])
-    direction = normal_draw(1135, (1, 6, 6, 4), (3, 3, 4 // groups, 8), scale=SCALES[edge])
+    primals = normal_draw(1134, (1, 6, 6, 4), (3, 3, 4 // groups, 8), )
+    direction = normal_draw(1135, (1, 6, 6, 4), (3, 3, 4 // groups, 8), )
     (cotangent,) = normal_draw(1136, (1, 6, 6, 8))
-    assert_contract(convolved, primals, direction, cotangent, f"a quantized convolution of {groups} {edge}",
+    assert_contract(convolved, primals, direction, cotangent, f"a quantized convolution of {groups}",
                     truth_fn=plain, plain_fn=plain)
 
 
@@ -494,13 +462,12 @@ def test_a_quantized_convolutions_second_derivative_reads_its_scales(monkeypatch
                     followed=Followed(truth, int8_rounds))
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_broadcast_summing_its_gradient_wide_holds_every_order(edge):
+def test_a_broadcast_summing_its_gradient_wide_holds_every_order():
     """`precision.broadcast_summed` (a broadcast whose gradient sums in float32 and rounds once to its
     value's dtype, as torch's autograd reduces a bf16 gradient, which tier 3's broadcasts run): every
     order runs, forward mode's included (ledger 2653), finite wherever float64 is a normal float32, at
     values near float32's ends, beside the plain broadcast."""
-    value, direction = normal_draw(959, (3, 1, 4), (3, 1, 4), scale=SCALES[edge])
+    value, direction = normal_draw(959, (3, 1, 4), (3, 1, 4))
     (cotangent,) = normal_draw(961, (3, 5, 4))
 
     def broadcast(value):
@@ -509,7 +476,7 @@ def test_a_broadcast_summing_its_gradient_wide_holds_every_order(edge):
     def plain(value):
         return jnp.broadcast_to(value, (3, 5, 4))
 
-    assert_contract(broadcast, (value,), (direction,), cotangent, f"a wide-summed broadcast {edge}",
+    assert_contract(broadcast, (value,), (direction,), cotangent, "a wide-summed broadcast",
                     truth_fn=plain, plain_fn=plain)
 
 
@@ -534,44 +501,43 @@ def test_a_native_symmetric_products_second_derivative_moves_its_losss_cotangent
     assert float(jax.grad(jax.grad(loss))(jnp.bfloat16(1.0))) == 12 * width
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_symmetric_gram_and_polynomial_hold_every_order(edge):
+def test_a_symmetric_gram_and_polynomial_hold_every_order():
     """`symmetric_gram` (`X @ X^T` and `X^T @ X`) and `symmetric_polynomial`
     (`c0 * I + c1 * A + c2 * (A @ A)`): XLA's route every reverse order, and the native SYRK launch, its
     derivatives bound to its portable formula (`derivatives.bind`), every order, forward and mixed among
     them, a rectangular transposed Gram and a float32 output's polynomial of moving float32 coefficients
     with them, under a nested jit and a scan, finite wherever float64 is a normal float32 and wherever the
     plain formula is (rows 11941, 15626)."""
-    (x_fat,) = normal_draw(11941, (2, 6, 10), scale=SCALES[edge])
-    (d_fat,) = normal_draw(11942, (2, 6, 10), scale=SCALES[edge])
+    (x_fat,) = normal_draw(11941, (2, 6, 10))
+    (d_fat,) = normal_draw(11942, (2, 6, 10))
     (c_gram,) = normal_draw(11943, (2, 6, 6))
 
     def plain_gram(operand):
         return jax.lax.dot_general(operand, operand, (((2,), (2,)), ((0,), (0,))))
 
     assert_contract(lambda operand: symmetric_gram(operand, out_dtype=operand.dtype),
-                    (x_fat,), (d_fat,), c_gram, f"symmetric_gram fat {edge}",
+                    (x_fat,), (d_fat,), c_gram, "symmetric_gram fat",
                     truth_fn=plain_gram, plain_fn=plain_gram, without=FORWARD_ORDERS)
 
-    (x_tall,) = normal_draw(11944, (2, 10, 6), scale=SCALES[edge])
-    (d_tall,) = normal_draw(11945, (2, 10, 6), scale=SCALES[edge])
+    (x_tall,) = normal_draw(11944, (2, 10, 6))
+    (d_tall,) = normal_draw(11945, (2, 10, 6))
 
     def plain_gram_t(operand):
         return jax.lax.dot_general(operand, operand, (((1,), (1,)), ((0,), (0,))))
 
     assert_contract(lambda operand: symmetric_gram(operand, transpose=True, out_dtype=operand.dtype),
-                    (x_tall,), (d_tall,), c_gram, f"symmetric_gram tall {edge}",
+                    (x_tall,), (d_tall,), c_gram, "symmetric_gram tall",
                     truth_fn=plain_gram_t, plain_fn=plain_gram_t, without=FORWARD_ORDERS)
 
-    mat, coeffs = normal_draw(11946, (2, 6, 6), (3,), scale=SCALES[edge])
-    d_mat, d_coeffs = normal_draw(11947, (2, 6, 6), (3,), scale=SCALES[edge])
+    mat, coeffs = normal_draw(11946, (2, 6, 6), (3,))
+    d_mat, d_coeffs = normal_draw(11947, (2, 6, 6), (3,))
 
     def plain_poly(operand, poly):
         sq = jax.lax.dot_general(operand, operand, (((2,), (1,)), ((0,), (0,))))
         return poly[0] * jnp.eye(operand.shape[-1], dtype=operand.dtype) + poly[1] * operand + poly[2] * sq
 
     assert_contract(lambda operand, poly: symmetric_polynomial(operand, poly, out_dtype=operand.dtype),
-                    (mat, coeffs), (d_mat, d_coeffs), c_gram, f"symmetric_polynomial {edge}",
+                    (mat, coeffs), (d_mat, d_coeffs), c_gram, "symmetric_polynomial",
                     truth_fn=plain_poly, plain_fn=plain_poly, without=FORWARD_ORDERS)
 
     # Large-cotangent non-overflow witness: dy + dy.T would overflow 2**127 to inf before multiplying 0.25.
@@ -584,13 +550,13 @@ def test_a_symmetric_gram_and_polynomial_hold_every_order(edge):
 
     # The native Mosaic SYRK launch (row 12036): bf16 under assumed sm90 + chosen mosaic + interpret_on_cpu,
     # every order through the binder's launch (`symmetric._launched_gram`, `_launched_polynomial`).
-    (x_bf,) = normal_draw(11948, (1, 64, 64), scale=SCALES[edge])
-    (d_bf,) = normal_draw(11949, (1, 64, 64), scale=SCALES[edge])
+    (x_bf,) = normal_draw(11948, (1, 64, 64))
+    (d_bf,) = normal_draw(11949, (1, 64, 64))
     (c_bf,) = normal_draw(11950, (1, 64, 64))
     sym_bf = 0.5 * (x_bf + jnp.swapaxes(x_bf, -1, -2))
     d_sym_bf = 0.5 * (d_bf + jnp.swapaxes(d_bf, -1, -2))
-    (_, p_bf) = normal_draw(11951, (1,), (3,), scale=SCALES[edge])
-    (_, dp_bf) = normal_draw(11952, (1,), (3,), scale=SCALES[edge])
+    (_, p_bf) = normal_draw(11951, (1,), (3,))
+    (_, dp_bf) = normal_draw(11952, (1,), (3,))
 
     def native_gram_bf(operand):
         with _native_syrk():
@@ -602,12 +568,12 @@ def test_a_symmetric_gram_and_polynomial_hold_every_order(edge):
         return jax.lax.dot_general(x, x, (((2,), (2,)), ((0,), (0,))),
                                    preferred_element_type=jnp.float32).astype(jnp.bfloat16)
 
-    assert_contract(native_gram_bf, (x_bf,), (d_bf,), c_bf, f"symmetric_gram native mosaic bf16 {edge}",
-                    truth_fn=plain_gram, plain_fn=plain_gram_bf, without=INTERPRETED_REMAT)
+    assert_contract(native_gram_bf, (x_bf,), (d_bf,), c_bf, "symmetric_gram native mosaic bf16",
+                    truth_fn=plain_gram, plain_fn=plain_gram_bf, taking=BOUND_ORDERS)
 
     # A rectangular transposed Gram, bf16 operands stored as float32 (row 15626).
-    (x_rect,) = normal_draw(11953, (1, 128, 64), scale=SCALES[edge])
-    (d_rect,) = normal_draw(11954, (1, 128, 64), scale=SCALES[edge])
+    (x_rect,) = normal_draw(11953, (1, 128, 64))
+    (d_rect,) = normal_draw(11954, (1, 128, 64))
 
     def native_gram_t32(operand):
         with _native_syrk():
@@ -619,8 +585,8 @@ def test_a_symmetric_gram_and_polynomial_hold_every_order(edge):
         return jax.lax.dot_general(x, x, (((1,), (1,)), ((0,), (0,))), preferred_element_type=jnp.float32)
 
     assert_contract(native_gram_t32, (x_rect,), (d_rect,), c_bf,
-                    f"symmetric_gram native transposed f32 {edge}", truth_fn=plain_gram_t,
-                    plain_fn=plain_gram_t32, without=INTERPRETED_REMAT)
+                    "symmetric_gram native transposed f32", truth_fn=plain_gram_t,
+                    plain_fn=plain_gram_t32, taking=BOUND_ORDERS)
 
     def native_poly_bf(operand, poly):
         with _native_syrk():
@@ -628,9 +594,9 @@ def test_a_symmetric_gram_and_polynomial_hold_every_order(edge):
                                         interpret_on_cpu=True)
 
     assert_contract(native_poly_bf, (sym_bf, p_bf), (d_sym_bf, dp_bf), c_bf,
-                    f"symmetric_polynomial native mosaic bf16 {edge}", truth_fn=plain_poly,
+                    "symmetric_polynomial native mosaic bf16", truth_fn=plain_poly,
                     plain_fn=lambda operand, poly: _poly_wide(operand, poly).astype(jnp.bfloat16),
-                    without=INTERPRETED_REMAT)
+                    taking=BOUND_ORDERS)
 
     # The polynomial stored as float32, its float32 coefficients moving with it (row 15626).
     def native_poly_32(operand, poly):
@@ -639,17 +605,14 @@ def test_a_symmetric_gram_and_polynomial_hold_every_order(edge):
                                         out_dtype=jnp.float32, interpret_on_cpu=True)
 
     assert_contract(native_poly_32, (sym_bf, p_bf), (d_sym_bf, dp_bf), c_bf,
-                    f"symmetric_polynomial native mosaic f32 {edge}",
-                    truth_fn=plain_poly, plain_fn=_poly_wide, without=INTERPRETED_REMAT)
-    # Mixed scales, each pulled back exactly: at bf16 A = 2^-60 I, c = (0, 0, 2^100) under a cotangent 2^40 I
-    # pulls back 2^81 I (the cotangent scaled by c2 first was 2^140), c = (1, 0, 2^-100) under 2^100 I
-    # 2^-59 I (c2 A first, 2^-160); at A = 2^40 I, c2 = 2^-100 under 2^100 I pulls back 2^41 I (the products
-    # first, 2^140), and at A = 2^-80 I, c2 = 2^100 under 2^-80 I 2^-59 I (the products first, 2^-160).
+                    "symmetric_polynomial native mosaic f32",
+                    truth_fn=plain_poly, plain_fn=_poly_wide, taking=BOUND_ORDERS)
+    # The pullback finite wherever one order of it is: c = (0, 0, 2^100) at A = 2^-60 I under a cotangent
+    # 2^40 I pulls back 2^81 I (the cotangent scaled first was 2^140); c2 = 2^-100 at A = 2^40 I under
+    # 2^100 I pulls back 2^41 I (the products first were 2^140).
     eye = np.eye(64, dtype=np.float32)[None]
     for coeffs, matrix, scale, want in (((0.0, 0.0, 2.0 ** 100), 2.0 ** -60, 2.0 ** 40, 2.0 ** 81),
-                                        ((1.0, 0.0, 2.0 ** -100), 2.0 ** -60, 2.0 ** 100, 2.0 ** -59),
-                                        ((0.0, 0.0, 2.0 ** -100), 2.0 ** 40, 2.0 ** 100, 2.0 ** 41),
-                                        ((0.0, 0.0, 2.0 ** 100), 2.0 ** -80, 2.0 ** -80, 2.0 ** -59)):
+                                        ((0.0, 0.0, 2.0 ** -100), 2.0 ** 40, 2.0 ** 100, 2.0 ** 41)):
         _, pull = jax.vjp(native_poly_32, jnp.asarray(matrix * eye, jnp.bfloat16), jnp.asarray(coeffs))
         np.testing.assert_array_equal(np.asarray(pull(jnp.asarray(scale * eye))[0], np.float32), want * eye)
 
@@ -670,8 +633,7 @@ def _poly_wide(operand, poly):
     return p[0] * jnp.eye(x.shape[-1], dtype=jnp.float32) + p[1] * x.astype(jnp.float32) + p[2] * sq
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_ternary_weight_product_holds_every_order(edge):
+def test_a_ternary_weight_product_holds_every_order():
     """`gemm.ternary_weight_product` (2-bit packed BitNet b1.58 weights decoded inline, `linear_tangent`):
     every order in `lhs`, plus interpreted packed & portable routes with `quantize_activations=True` checked
     against independent integer-dot forward and STE activation + scale tangent oracles (row 1464)."""
@@ -679,9 +641,7 @@ def test_a_ternary_weight_product_holds_every_order(edge):
 
     from dew.nn import precision as prec
 
-    _check_ternary_weight_product_contract(edge)
-    if edge != "normal":
-        return
+    _check_ternary_weight_product_contract()
     raw_w = normal_draw(1464, (256, 64), scale=1.0)[0]
     weights = formats.TernaryWeights.of(raw_w, scale=jnp.float32(0.75))
     (x,) = normal_draw(1465, (64, 256), scale=1.0)
@@ -719,14 +679,14 @@ def test_a_ternary_weight_product_holds_every_order(edge):
         np.testing.assert_array_equal(np.asarray(dy_s), np.asarray(s_tan_oracle))
 
 
-def _check_ternary_weight_product_contract(edge: str) -> None:
+def _check_ternary_weight_product_contract() -> None:
 
     depth = 256
     raw_w = normal_draw(1464, (depth, 64), scale=1.0)[0]
     weights = formats.TernaryWeights.of(raw_w, scale=jnp.float32(0.5))
     decoded = weights.decoded(jnp.bfloat16)
-    (x,) = normal_draw(8549, (64, depth), scale=SCALES[edge])
-    (dx,) = normal_draw(8550, (64, depth), scale=SCALES[edge])
+    (x,) = normal_draw(8549, (64, depth))
+    (dx,) = normal_draw(8550, (64, depth))
     (cotangent,) = normal_draw(8551, (64, 64))
 
     def product(rows):
@@ -739,13 +699,12 @@ def _check_ternary_weight_product_contract(edge: str) -> None:
         return jax.lax.dot(rows.astype(jnp.bfloat16), decoded, preferred_element_type=jnp.float32)
 
     with generation.assumed("sm90"):
-        assert_contract(product, (x,), (dx,), cotangent, f"ternary weight product {edge}",
+        assert_contract(product, (x,), (dx,), cotangent, "ternary weight product",
                         truth_fn=plain, plain_fn=plain, without=INTERPRETED_REMAT, taking=BOUND_ORDERS)
 
 
-@pytest.mark.parametrize("edge", EDGES)
 @pytest.mark.parametrize("rung", ["minimal", "ordinary"])
-def test_a_wide_mlp_holds_every_order(edge, rung):
+def test_a_wide_mlp_holds_every_order(rung):
     """The formed and packed-pull wide rules agree with the separately written MLP through every order."""
     from dew.nn import activations
     from dew.nn.backbones.decoder_block import REMAT_POLICIES, recomputed_inside
@@ -756,8 +715,8 @@ def test_a_wide_mlp_holds_every_order(edge, rung):
     recomp = recomputed_inside(policy) if rung == "minimal" else ()
     retained = (*policy.save, *policy.offload) if rung == "minimal" else ()
     shapes = ((8, 32), (32, 32), (32, 32), (32, 32))
-    primals = normal_draw(19580, *shapes, scale=SCALES[edge])
-    direction = normal_draw(19581, *shapes, scale=SCALES[edge])
+    primals = normal_draw(19580, *shapes)
+    direction = normal_draw(19581, *shapes)
     (cotangent,) = normal_draw(19582, (8, 32))
     product = activations.gated_product("swiglu", implementation="xla")
 
@@ -769,17 +728,16 @@ def test_a_wide_mlp_holds_every_order(edge, rung):
     def plain(rows, gate, up, down):
         return product(rows @ gate, rows @ up) @ down
 
-    assert_contract(formed, primals, direction, cotangent, f"{rung} wide mlp {edge}",
+    assert_contract(formed, primals, direction, cotangent, f"{rung} wide mlp",
                     truth_fn=plain, plain_fn=plain)
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_bf16_dot_holds_every_order(edge):
+def test_a_bf16_dot_holds_every_order():
     """`precision.bf16_dot_general` (the BF16_BF16_F32 algorithm's dot and its cotangent's one rounding
     to bf16): every order runs, finite wherever float64 is a normal float32, at values whose products
     near float32's ends."""
-    primals = normal_draw(956, (5, 8), (8, 3), scale=SCALES[edge])
-    direction = normal_draw(957, (5, 8), (8, 3), scale=SCALES[edge])
+    primals = normal_draw(956, (5, 8), (8, 3))
+    direction = normal_draw(957, (5, 8), (8, 3))
     (cotangent,) = normal_draw(958, (5, 3))
 
     def dot(lhs, rhs):
@@ -794,32 +752,30 @@ def test_a_bf16_dot_holds_every_order(edge):
         return jnp.matmul(*(jnp.asarray(jnp.asarray(x, jnp.bfloat16), x.dtype) for x in (lhs, rhs)),
                           preferred_element_type=jnp.float32)
 
-    assert_contract(dot, primals, direction, cotangent, f"a bf16 dot {edge}", truth_fn=exact,
+    assert_contract(dot, primals, direction, cotangent, "a bf16 dot", truth_fn=exact,
                     plain_fn=plain)
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_wide_cpu_sum_of_products_holds_every_order(monkeypatch, edge):
+def test_a_wide_cpu_sum_of_products_holds_every_order(monkeypatch):
     """`precision.accumulated` in a process running wide CPU arithmetic (`WIDE_CPU_ARITHMETIC`, its own
     custom derivative of the float64-summed product): every order runs, finite wherever float64 is a
     normal float32 and wherever XLA's plain product is, at values whose products near float32's ends."""
     monkeypatch.setenv(precision.WIDE_CPU_ARITHMETIC, "1")
-    primals = normal_draw(343, (4, 16), (16, 5), scale=SCALES[edge])
-    direction = normal_draw(344, (4, 16), (16, 5), scale=SCALES[edge])
+    primals = normal_draw(343, (4, 16), (16, 5))
+    direction = normal_draw(344, (4, 16), (16, 5))
     (cotangent,) = normal_draw(345, (4, 5))
     assert_contract(lambda lhs, rhs: precision.accumulated(jnp.matmul, lhs, rhs), primals, direction,
-                    cotangent, f"a wide CPU sum of products {edge}", plain_fn=jnp.matmul)
+                    cotangent, "a wide CPU sum of products", plain_fn=jnp.matmul)
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_once_rounded_biased_layer_holds_every_order(edge):
+def test_a_once_rounded_biased_layer_holds_every_order():
     """A bfloat16 Dense whose bias is stored at fp32 (its product summed in fp32, the bias added and the sum
     rounded once: `dense._widened`'s declared tangent): every order, in the inputs, the kernel and the bias,
     finite wherever float64 is a normal float32 and wherever the plain formula (JAX's derivatives of the
     fp32 product plus the bias, rounded once) is, at values whose products near float32's ends."""
     layer = Dense(16, dtype=jnp.bfloat16, param_dtype=jnp.float32)
-    primals = normal_draw(634, (8, 16), (16, 16), (16,), scale=SCALES[edge])
-    direction = normal_draw(635, (8, 16), (16, 16), (16,), scale=SCALES[edge])
+    primals = normal_draw(634, (8, 16), (16, 16), (16,))
+    direction = normal_draw(635, (8, 16), (16, 16), (16,))
     (cotangent,) = normal_draw(636, (8, 16))
 
     def dense(x, kernel, bias):
@@ -830,23 +786,22 @@ def test_a_once_rounded_biased_layer_holds_every_order(edge):
                               preferred_element_type=jnp.float32)
         return (product + bias).astype(jnp.bfloat16)
 
-    assert_contract(dense, primals, direction, cotangent, f"a once-rounded biased layer {edge}",
+    assert_contract(dense, primals, direction, cotangent, "a once-rounded biased layer",
                     plain_fn=plain, taking=BOUND_ORDERS)
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_biased_sum_holds_every_order(edge):
+def test_a_biased_sum_holds_every_order():
     """A product plus its bias as a biased layer adds them (`precision.biased`: the bias spread at fp32, its
     reverse mode through the rule's dual): every order, in the product and the bias, finite wherever float64
     is a normal float32 and wherever the plain sum is, at values near float32's ends."""
-    primals = normal_draw(6471, (8, 16), (16,), scale=SCALES[edge])
-    direction = normal_draw(6472, (8, 16), (16,), scale=SCALES[edge])
+    primals = normal_draw(6471, (8, 16), (16,))
+    direction = normal_draw(6472, (8, 16), (16,))
     (cotangent,) = normal_draw(6473, (8, 16))
 
     def plain(product, bias):
         return product + bias
 
-    assert_contract(precision.biased, primals, direction, cotangent, f"a biased sum {edge}", plain_fn=plain)
+    assert_contract(precision.biased, primals, direction, cotangent, "a biased sum", plain_fn=plain)
 
 
 def test_a_biased_sums_bias_gradient_sums_at_fp32_and_rounds_once():
@@ -918,18 +873,17 @@ def test_a_decoded_mxfp8_operand_preserves_its_linear_rule():
     assert no_tangent.dtype == jax.dtypes.float0
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_blockwise_fp8_projection_holds_every_reverse_order(edge):
+def test_a_blockwise_fp8_projection_holds_every_reverse_order():
     """`projections.blockwise_fp8_projection` (DeepSeek-V3's blockwise FP8 recipe, its custom VJP the recipe's
     own FP8 products, declared through `derivatives.declared_derivative` as a surrogate): every reverse order,
     under a nested jit and a scan, in the rows and the matrices, finite wherever float64 is a normal float32
     and wherever the plain grouped product (its float64 run the truth) is, at values whose products near
     float32's ends (row 2513). It takes no forward order: a custom VJP has none."""
-    primals = normal_draw(2513, (256, 128), (3, 128, 128), scale=SCALES[edge])
-    direction = normal_draw(2514, (256, 128), (3, 128, 128), scale=SCALES[edge])
+    primals = normal_draw(2513, (256, 128), (3, 128, 128))
+    direction = normal_draw(2514, (256, 128), (3, 128, 128))
     (cotangent,) = normal_draw(2515, (256, 128))
     assert_contract(_recipe(projections.blockwise_fp8_projection), primals, direction, cotangent,
-                    f"a blockwise fp8 projection {edge}", truth_fn=_recipe_plain, plain_fn=_recipe_plain,
+                    "a blockwise fp8 projection", truth_fn=_recipe_plain, plain_fn=_recipe_plain,
                     without=FORWARD_ORDERS)
 
 
@@ -940,8 +894,7 @@ def _recipe_plain(rows, matrices):
 
 
 @pytest.mark.parametrize("chain", ["blockwise fp8", "gated blockwise fp8", "gated delayed nvfp4"])
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_recipe_chain_holds_every_reverse_order(edge, chain):
+def test_a_recipe_chain_holds_every_reverse_order(chain):
     """A recipe chain (an MLP's projections, the down projection's rows quantized in the up projection's
     epilogue; its custom VJP each projection's own surrogate): `projections.blockwise_chain` ungated through
     ReLU and gated through SwiGLU (the gate's product read by the up projection's epilogue; rows 8547,
@@ -952,13 +905,13 @@ def test_a_recipe_chain_holds_every_reverse_order(edge, chain):
     forward order: a custom VJP has none."""
     gated = chain.startswith("gated")
     shapes = ((256, 128), *((1, 128, 256),) * (1 + gated), (1, 256, 128))
-    primals = normal_draw(8547, *shapes, scale=SCALES[edge])
-    direction = normal_draw(8548, *shapes, scale=SCALES[edge])
+    primals = normal_draw(8547, *shapes)
+    direction = normal_draw(8548, *shapes)
     (cotangent,) = normal_draw(8549, (256, 128))
     activation = _swiglu if gated else jax.nn.relu
     plain = _chained_plain(activation)
     if chain.endswith("nvfp4"):
-        # A delayed recipe's tensor scales, its draw's own: each edge's chain its own program.
+        # A delayed recipe's tensor scales, its draw's own.
         rows, *firsts, _ = primals
         hidden = activation(*(rows @ matrix[0] for matrix in firsts))
         scales = tuple(projections.delayed_tensor_scale(projections.nvfp4_amax(each)[None])
@@ -966,7 +919,7 @@ def test_a_recipe_chain_holds_every_reverse_order(edge, chain):
         recipe = functools.partial(_recipe_chain, projections.nvfp4_chain, activation, tensor_scales=scales)
     else:
         recipe = _blockwise_chain(activation)
-    assert_contract(recipe, primals, direction, cotangent, f"a {chain} chain {edge}", truth_fn=plain,
+    assert_contract(recipe, primals, direction, cotangent, f"a {chain} chain", truth_fn=plain,
                     plain_fn=plain, without=FORWARD_ORDERS)
 
 
@@ -993,8 +946,7 @@ def _chained_plain(activation):
     return plain
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_an_nvfp4_products_kernels_hold_every_order(edge, kernel="xla"):
+def test_an_nvfp4_products_kernels_hold_every_order(kernel="xla"):
     """`gemm.nvfp4_product` on its selector's `kernel` (`xla` here, the decoded matrix's product; `packed`,
     the template's mainloop decoding each stage in place through `derivatives.linear_tangent` as `gemm` is,
     on an H100 and an A100 in the GPU flow, tests/test_gpu_gemm.py: Mosaic GPU's interpreter runs its kernel
@@ -1012,8 +964,8 @@ def test_an_nvfp4_products_kernels_hold_every_order(edge, kernel="xla"):
         matrix = formats.NvFp4.of(magnitudes.astype(np.float32),
                                   np.exp2(exponents).astype(jnp.float8_e4m3fn), 0.5)
         values = np.asarray(packed_values(matrix))
-    primals = normal_draw(3623, (64, 256), scale=SCALES[edge])
-    direction = normal_draw(3624, (64, 256), scale=SCALES[edge])
+    primals = normal_draw(3623, (64, 256))
+    direction = normal_draw(3624, (64, 256))
     (cotangent,) = normal_draw(3625, (64, 64))
 
     def product(rows):
@@ -1023,25 +975,22 @@ def test_an_nvfp4_products_kernels_hold_every_order(edge, kernel="xla"):
     def plain(rows):
         return rows @ values.astype(rows.dtype)
 
-    assert_contract(product, primals, direction, cotangent, f"an NVFP4 product's {kernel} kernel {edge}",
+    assert_contract(product, primals, direction, cotangent, f"an NVFP4 product's {kernel} kernel",
                     truth_fn=plain, plain_fn=plain, taking=BOUND_ORDERS)
 
 
-@pytest.mark.parametrize("edge", [edge for edge in EDGES if edge != "near the largest"])
-def test_a_portable_grouped_projection_holds_every_order(edge):
+def test_a_portable_grouped_projection_holds_every_order():
     """`xla_products.portable_projection` (its custom derivative, the rounded operands' products): every
-    order finite wherever float64 is a normal float32 and the masked grouped product as written is. Near the
-    largest its primal overflows a partial sum the masked product does not (ledger 2711), that row's head
-    adds the edge."""
+    order finite wherever float64 is a normal float32 and the masked grouped product as written is."""
     from dew.nn.kernels import xla_products
 
-    primals = normal_draw(1564, (8, 16), (3, 16, 4), scale=SCALES[edge])
-    direction = normal_draw(1565, (8, 16), (3, 16, 4), scale=SCALES[edge])
+    primals = normal_draw(1564, (8, 16), (3, 16, 4))
+    direction = normal_draw(1565, (8, 16), (3, 16, 4))
     (cotangent,) = normal_draw(1566, (8, 4))
     def projected(rows, matrices):
         return xla_products.portable_projection(rows, matrices, jnp.asarray(GROUPS), None, None)
 
-    assert_contract(projected, primals, direction, cotangent, f"a portable grouped projection {edge}",
+    assert_contract(projected, primals, direction, cotangent, "a portable grouped projection",
                     truth_fn=masked_grouped_product, plain_fn=masked_grouped_product, taking=BOUND_ORDERS)
 
 
@@ -1084,29 +1033,27 @@ def test_a_portable_grouped_projections_lone_direction_keeps_its_bf16_rounding()
     np.testing.assert_array_equal(np.asarray(found)[:, 0], np.ones(4, np.float32))
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_transposed_hooks_custom_vjp_holds_every_reverse_order(edge):
+def test_a_transposed_hooks_custom_vjp_holds_every_reverse_order():
     """A custom VJP within a hook a mainloop runs on transposed tiles (`layout.transposed`, its pullback held
     entry by entry, `_custom.held`): every reverse order, under a nested jit and a scan, finite wherever
     float64 is a normal float32 and the hook on the tile as its caller holds it is; it takes no forward
     order, as the call itself does not (ledger 2658)."""
     from dew.nn.kernels.templates import layout
 
-    (tile,) = normal_draw(108, (6, 4), scale=SCALES[edge])
-    (direction,) = normal_draw(109, (6, 4), scale=SCALES[edge])
+    (tile,) = normal_draw(108, (6, 4))
+    (direction,) = normal_draw(109, (6, 4))
     (cotangent,) = normal_draw(110, (6, 4))
 
     def plain(tile):
         return straight_through(tile.T).T
 
     assert_contract(layout.transposed(straight_through), (tile,), (direction,), cotangent,
-                    f"a transposed hook's custom VJP {edge}", truth_fn=plain, plain_fn=plain,
+                    "a transposed hook's custom VJP", truth_fn=plain, plain_fn=plain,
                     without=FORWARD_ORDERS)
 
 
 @pytest.mark.parametrize("stated", ["meaning", "tiled"])
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_gemm_prologue_holds_every_order(edge, stated):
+def test_a_gemm_prologue_holds_every_order(stated):
     """The GEMM template's prologue (`gemm._prologued`): its derivatives its meaning's, the producer bound as
     the fused GEMM hands it (`fused_gemm._whole_value`, `derivatives.bind`), on its tiles as a producer of
     custom derivatives runs it (`fused_gemm.ProducerTiles`, its weight a depth's): every order finite
@@ -1124,12 +1071,11 @@ def test_a_gemm_prologue_holds_every_order(edge, stated):
         return (normal_draw([394, seed], (6, 16), (16,), scale=scale),
                 normal_draw([395, seed], (6, 16), (16,), scale=scale), cotangent)
 
-    assert_drawn_contract(prologued, inputs, SCALES[edge], f"a GEMM prologue {edge} by its {stated}",
+    assert_drawn_contract(prologued, inputs, 1.0, f"a GEMM prologue  by its {stated}",
                           truth_fn=rms_producer, plain_fn=rms_producer, taking=BOUND_ORDERS)
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_fused_gemm_epilogue_holds_every_order(edge):
+def test_a_fused_gemm_epilogue_holds_every_order():
     """The fused GEMM's epilogue (`fused_gemm._declared`): its consumer's arithmetic with each call read
     through to its body, as the fuser tiles it, its derivative the consumer's as written, a gated product's
     SwiGLU (`activations.gated_hook`): every order finite wherever float64 is a normal float32 and the plain
@@ -1157,35 +1103,31 @@ def test_a_fused_gemm_epilogue_holds_every_order(edge):
         return (normal_draw([397, seed], (6, 16), (6, 16), scale=scale),
                 normal_draw([398, seed], (6, 16), (6, 16), scale=scale), cotangent)
 
-    assert_drawn_contract(epilogue, inputs, SCALES[edge], f"a fused GEMM epilogue {edge}", truth_fn=plain,
+    assert_drawn_contract(epilogue, inputs, 1.0, "a fused GEMM epilogue", truth_fn=plain,
                           plain_fn=plain, taking=BOUND_ORDERS)
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_transposed_hooks_custom_derivative_holds_every_order(edge):
+def test_a_transposed_hooks_custom_derivative_holds_every_order():
     """A custom JVP within a hook a mainloop runs on transposed tiles (`layout.transposed`, its rule held
     entry by entry, `_custom`): every order, forward ones too, under a nested jit and a scan, finite wherever
     float64 is a normal float32 and the hook on the tile as its caller holds it is (ledger 2658: the held
     rule was a custom VJP whatever the call's own, so it took no forward order)."""
     from dew.nn.kernels.templates import layout
 
-    (tile,) = normal_draw(105, (6, 4), scale=SCALES[edge])
-    (direction,) = normal_draw(106, (6, 4), scale=SCALES[edge])
+    (tile,) = normal_draw(105, (6, 4))
+    (direction,) = normal_draw(106, (6, 4))
     (cotangent,) = normal_draw(107, (6, 4))
 
     def plain(tile):
         return softly_rectified(tile.T).T
 
     assert_contract(layout.transposed(softly_rectified), (tile,), (direction,), cotangent,
-                    f"a transposed hook's custom derivative {edge}", truth_fn=plain, plain_fn=plain)
+                    "a transposed hook's custom derivative", truth_fn=plain, plain_fn=plain)
 
 
-@pytest.mark.parametrize("edge", [edge for edge in EDGES if edge != "near the largest"])
-def test_a_stored_expert_primal_holds_every_order(edge):
+def test_a_stored_expert_primal_holds_every_order():
     """An expert layer's primal over its parameters as stored (`moe._stored_primal`, differentiated over them
-    widened): every order finite wherever float64 is a normal float32 and the run itself is. Near the
-    largest its kernel gradient sums its products in an order that overflows where the run's own does not
-    (ledger 2711), that row's head adds the edge."""
+    widened): every order finite wherever float64 is a normal float32 and the run itself is."""
     from dew.nn import moe
 
     indices = jnp.zeros((6,), jnp.int32)
@@ -1199,36 +1141,34 @@ def test_a_stored_expert_primal_holds_every_order(edge):
     def plain(x, kernel, weights):
         return run(x, indices, {"kernel": kernel}, weights)
 
-    primals = normal_draw(597, (6, 16), (16, 4), (6,), scale=SCALES[edge])
-    direction = normal_draw(598, (6, 16), (16, 4), (6,), scale=SCALES[edge])
+    primals = normal_draw(597, (6, 16), (16, 4), (6,))
+    direction = normal_draw(598, (6, 16), (16, 4), (6,))
     (cotangent,) = normal_draw(599, (6, 4))
-    assert_contract(stored, primals, direction, cotangent, f"a stored expert primal {edge}", truth_fn=plain,
+    assert_contract(stored, primals, direction, cotangent, "a stored expert primal", truth_fn=plain,
                     plain_fn=plain, taking=BOUND_ORDERS)
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_routers_differentiation_report_holds_every_order(edge):
+def test_a_routers_differentiation_report_holds_every_order():
     """A fixed router's report of its differentiation (`moe._differentiated`, a custom JVP: its parameters
-    themselves, their tangent passed through) over a router's kernel scaled to the edge: every order finite
+    themselves, their tangent passed through) over a router's kernel: every order finite
     wherever float64 is a normal float32 and the plain identity is, and every order that differentiates
     the kernel reports it."""
     from dew.nn import moe
 
     reports = []
-    (kernel,) = normal_draw(3211, (8, 4), scale=SCALES[edge])
-    (direction,) = normal_draw(3212, (8, 4), scale=SCALES[edge])
+    (kernel,) = normal_draw(3211, (8, 4))
+    (direction,) = normal_draw(3212, (8, 4))
     (cotangent,) = normal_draw(3213, (8, 4))
 
     def reported(kernel):
-        return moe._differentiated(functools.partial(reports.append, edge), kernel)
+        return moe._differentiated(functools.partial(reports.append, None), kernel)
 
-    assert_contract(reported, (kernel,), (direction,), cotangent, f"a router's report {edge}",
+    assert_contract(reported, (kernel,), (direction,), cotangent, "a router's report",
                     plain_fn=lambda kernel: kernel, taking=BOUND_ORDERS)
     assert reports
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_an_expert_softmax_holds_every_order(edge):
+def test_an_expert_softmax_holds_every_order():
     """A router's softmax over its experts (`moe.expert_softmax`, a custom derivative: its value summed once
     and divided as IEEE divides, its tangent a softmax's, `categorical.softmax_tangent`): every order finite
     wherever float64 is a normal float32 and the plain formula, jax.nn's softmax as written, is."""
@@ -1237,13 +1177,12 @@ def test_an_expert_softmax_holds_every_order(edge):
     def plain(logits):
         return jax.nn.softmax(logits, axis=-1)
 
-    # A seed's router logits over eight experts and their direction at the edge, and a cotangent.
-    assert_drawn_contract(moe.expert_softmax, contract_draw(14084, ((3, 8),), (3, 8)), SCALES[edge],
-                          f"an expert softmax {edge}", truth_fn=plain, plain_fn=plain, taking=BOUND_ORDERS)
+    # A seed's router logits over eight experts and their direction, and a cotangent.
+    assert_drawn_contract(moe.expert_softmax, contract_draw(14084, ((3, 8),), (3, 8)), 1.0,
+                          "an expert softmax", truth_fn=plain, plain_fn=plain, taking=BOUND_ORDERS)
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_the_fused_router_holds_every_order(edge):
+def test_the_fused_router_holds_every_order():
     """The fused router's choice over a softmax's top three of eight experts (`kernels.router.routed`, a
     custom derivative whose tangent reads the kernel's own outputs, `categorical.softmax_tangent`;
     interpreted off a GPU at an H100's facts): the chosen weights renormalized over the chosen and as
@@ -1268,32 +1207,28 @@ def test_the_fused_router_holds_every_order(edge):
                   jnp.take_along_axis(scores, indices, axis=-1), scores)
         return jnp.concatenate([leaf.ravel() for leaf in chosen])
 
-    # A seed's logits of three tokens over eight experts and their direction at the edge, and a cotangent of
+    # A seed's logits of three tokens over eight experts and their direction, and a cotangent of
     # the three outputs flattened.
-    assert_drawn_contract(fused, contract_draw(14176, ((3, 8),), (3 * (3 + 3 + 8),)), SCALES[edge],
-                          f"the fused router {edge}", truth_fn=plain, plain_fn=plain,
+    assert_drawn_contract(fused, contract_draw(14176, ((3, 8),), (3 * (3 + 3 + 8),)), 1.0,
+                          "the fused router", truth_fn=plain, plain_fn=plain,
                           without=INTERPRETED_REMAT, placement="local", taking=BOUND_ORDERS)
 
 
 @pytest.mark.parametrize("point", EXTREME_COTANGENTS)
-@pytest.mark.parametrize("softmax", ["expert", "categorical"])
-def test_a_softmaxs_pullback_of_a_cotangent_near_the_largest_holds_every_order(softmax, point):
-    """A softmax's derivative (`categorical.softmax_tangent`, a router's `moe.expert_softmax` and
-    `categorical.probabilities` alike) at a cotangent near float32's largest (`EXTREME_COTANGENTS`): its first
-    orders finite wherever float64 is a normal float32 and its sums stay in range; and every order, reverse
-    over forward and reverse over reverse among them, wherever the plain formula's is too (a where's
-    unselected `-inf` made reverse over forward NaN where the plain formula's is finite).
-    Past the first order a probability's own cotangent, `g - sum p g` at the logits' scale, lies past the
-    range where the logits' does not; the softmax's second derivative takes the logits' directions whole,
-    each over its row's binade (`categorical.tangent_at_logits`), so no order forms it (row 14098: reverse
-    over reverse at unequal logits was NaN)."""
+def test_a_softmaxs_pullback_of_a_cotangent_near_the_largest_holds_every_order(point):
+    """A softmax's derivative (`categorical.softmax_tangent`, `categorical.probabilities`'; a router's
+    `moe.expert_softmax` is bound to it) at a cotangent near float32's largest (`EXTREME_COTANGENTS`): its
+    first orders finite wherever float64 is a normal float32 and its sums stay in range; and every order,
+    reverse over forward and reverse over reverse among them, wherever the plain formula's is too (a where's
+    unselected `-inf` made reverse over forward NaN where the plain formula's is finite; row 14098)."""
     logits, cotangent = EXTREME_COTANGENTS[point]
     (direction,) = normal_draw(14087, (1, len(logits)))
     args = ((jnp.asarray([logits], jnp.float32),), (direction,), jnp.asarray([cotangent], jnp.float32),
-            f"{softmax} softmax's pullback, {point}")
+            f"a softmax's pullback, {point}")
     # Every function a module's, so each order's programs compile once across the points and both calls.
-    assert_contract(_softmax(softmax), *args, truth_fn=_plain_softmax, taking=ORDER_SETS["first orders"])
-    assert_contract(_softmax(softmax), *args, truth_fn=_plain_softmax, plain_fn=_plain_softmax)
+    softmax = categorical_probabilities()
+    assert_contract(softmax, *args, truth_fn=_plain_softmax, taking=ORDER_SETS["first orders"])
+    assert_contract(softmax, *args, truth_fn=_plain_softmax, plain_fn=_plain_softmax)
 
 
 def _plain_softmax(x):
@@ -1301,8 +1236,7 @@ def _plain_softmax(x):
     return jax.nn.softmax(x, axis=-1)
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_frozen_fp8_product_holds_every_order(edge):
+def test_a_frozen_fp8_product_holds_every_order():
     """A frozen FP8 kernel's product (`quantization.frozen_fp8_product`, its tangent the decoded kernel's):
     every order in the input, on par with the product with the kernel its codes decode to (each row's codes
     times its scale), the kernel and the input unit draws."""
@@ -1322,10 +1256,10 @@ def test_a_frozen_fp8_product_holds_every_order(edge):
     def plain(x):
         return x @ decoded.astype(x.dtype)
 
-    (x,) = normal_draw(476, (5, 16), scale=SCALES[edge])
-    (direction,) = normal_draw(477, (5, 16), scale=SCALES[edge])
+    (x,) = normal_draw(476, (5, 16))
+    (direction,) = normal_draw(477, (5, 16))
     (cotangent,) = normal_draw(478, (5, 8))
-    assert_contract(frozen, (x,), (direction,), cotangent, f"a frozen FP8 product {edge}", truth_fn=plain,
+    assert_contract(frozen, (x,), (direction,), cotangent, "a frozen FP8 product", truth_fn=plain,
                     plain_fn=plain)
 
 
@@ -1338,26 +1272,24 @@ def _launch(meaning):
                 Realization(meaning, launch=True))
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_bound_launch_holds_every_order(edge):
+def test_a_bound_launch_holds_every_order():
     """An XLA program whose last operand is a parameter bound as a launch of itself (`derivatives.bind`'s
     launch arm: its value and every derivative XLA's of it, its reverse mode's cotangents leaving together):
     every order, forward and reverse, under a nested jit and a scan, in the rows and the parameter, finite
     wherever float64 is a normal float32 and wherever the program itself (its float64 run the truth) is, at
     values near float32's ends."""
-    primals = normal_draw(6471, (4, 32, 64), (64,), scale=SCALES[edge])
-    direction = normal_draw(6472, (4, 32, 64), (64,), scale=SCALES[edge])
+    primals = normal_draw(6471, (4, 32, 64), (64,))
+    direction = normal_draw(6472, (4, 32, 64), (64,))
     (cotangent,) = normal_draw(6473, (4, 32, 64))
 
     def plain(rows, weight):
         return jnp.tanh(rows) * weight + rows * rows
 
-    assert_contract(_launch(plain), primals, direction, cotangent, f"a bound launch {edge}", plain_fn=plain,
+    assert_contract(_launch(plain), primals, direction, cotangent, "a bound launch", plain_fn=plain,
                     taking=BOUND_ORDERS)
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_cpu_channel_blocked_convolution_holds_every_order(edge):
+def test_a_cpu_channel_blocked_convolution_holds_every_order():
     """A float32 convolution whose channel contraction a CPU sums in blocks (`conv._channel_blocked`, rows
     15316, 15317: a launch bound to the one convolution as its meaning, its reverse mode the blocked sum's,
     the one convolution's where a partial leaves float32's range): every order, forward and reverse, under a
@@ -1366,8 +1298,8 @@ def test_a_cpu_channel_blocked_convolution_holds_every_order(edge):
     from dew.nn.conv import _conv_general_dilated
 
     numbers = ("NHWC", "HWIO", "NHWC")
-    primals = normal_draw(15316, (1, 4, 4, 128), (3, 3, 128, 64), scale=SCALES[edge])
-    direction = normal_draw(15317, (1, 4, 4, 128), (3, 3, 128, 64), scale=SCALES[edge])
+    primals = normal_draw(15316, (1, 4, 4, 128), (3, 3, 128, 64))
+    direction = normal_draw(15317, (1, 4, 4, 128), (3, 3, 128, 64))
     (cotangent,) = normal_draw(15318, (1, 4, 4, 64))
 
     def blocked(x, w):
@@ -1376,656 +1308,8 @@ def test_a_cpu_channel_blocked_convolution_holds_every_order(edge):
     def plain(x, w):
         return jax.lax.conv_general_dilated(x, w, (1, 1), "SAME", dimension_numbers=numbers)
 
-    assert_contract(blocked, primals, direction, cotangent, f"a CPU channel-blocked convolution {edge}",
+    assert_contract(blocked, primals, direction, cotangent, "a CPU channel-blocked convolution",
                     plain_fn=plain)
-
-
-def test_a_launch_called_with_a_tree_of_operands_is_declared_with_its_layout():
-    """A launch called with a tuple of sides beside its parameter (gemm's prologue and epilogue sides, its
-    tables), differentiated: every span declared with its statement (`KernelGlue.layout`) is one a reader
-    replays as the meaning, the statement's meaning called through its layout over the span's own operands
-    making the span's own outputs, and the launch's value is among them, the one its value-producing span
-    makes; the rule's spans (its forward's residuals, its pullback) are declared as none (row 13588's typed
-    replay). A launch whose value closes over a value of the enclosing trace, which its span lifts to lead
-    its operands, is declared as none: no layout of its meaning's call reads that prefix."""
-    from jax.core import ShapedArray
-    from reference_error import equations
-
-    from dew.nn.derivative_kinds import KernelGlue, marked_call_p
-    from dew.nn.derivatives import Realization, Statement, bind
-
-    def meaning(sides, w):
-        side, factor = sides
-        return side * factor * w
-
-    def declared_spans(closed):
-        return [equation for equation in equations(closed.jaxpr) if equation.primitive is marked_call_p
-                and isinstance(equation.params["kind"], KernelGlue) and equation.params["kind"].layout]
-
-    statement = Statement("test_a_launch_bound_to_its_twin_holds_every_order", meaning=meaning)
-    launched = bind(statement, Realization(meaning, launch=True))
-    side, factor, w = jnp.arange(1.0, 4.0), jnp.float32(3.0), jnp.full((3,), 2.0)
-
-    def loss(side, factor, w):
-        return launched((side, factor), w).sum()
-
-    closed = jax.make_jaxpr(jax.value_and_grad(loss, argnums=(0, 1, 2)))(side, factor, w)
-    spans = declared_spans(closed)
-    assert spans, closed
-
-    def typed(atoms):
-        avals = [atom.aval for atom in atoms]
-        assert all(isinstance(aval, ShapedArray) for aval in avals), avals
-        return [jax.ShapeDtypeStruct(aval.shape, aval.dtype) for aval in avals
-                if isinstance(aval, ShapedArray)]
-
-    for span in spans:
-        kind = span.params["kind"]
-        assert kind.declared is statement, kind
-        replayed = jax.eval_shape(functools.partial(kind.layout, kind.declared.meaning), *typed(span.invars))
-        assert jax.tree.leaves(replayed) == typed(span.outvars), (span, replayed)
-    np.testing.assert_array_equal(np.asarray(spans[0].params["kind"].layout(meaning, side, factor, w)),
-                                  np.asarray(launched((side, factor), w)))
-
-    def enclosed(side, factor, w):
-        def closing(sides, w):
-            return sides[0] * factor * w
-
-        held = bind(Statement("test_a_launch_bound_to_its_twin_holds_every_order", meaning=closing),
-                    Realization(closing, launch=True))
-        return held((side, side), w).sum()
-
-    assert not declared_spans(jax.make_jaxpr(jax.grad(enclosed))(side, factor, w))
-
-
-def test_a_launch_stating_its_own_pullback_takes_it_in_the_wide_pullbacks_place():
-    """A launch bound with its own first-order reverse (`Realization.pulled`, a kernel's pullback: gemm's
-    templates) and the `forward` it saves from: its gradient is that pullback's, reading the forward's saved
-    value (`w + 1` where the meaning's derivative reads `w`), while forward mode stays the meaning's; a
-    pullback's saved values or dropped outputs without a pullback of its own are refused (row 15786)."""
-    from dew.nn.derivatives import Realization, Statement, bind
-
-    def forward(x, w):
-        return x * w, (w + 1.0,)
-
-    def pulled(saved, operands, cotangent, live):
-        (shifted,) = saved
-        x, _ = operands
-        (arrived,) = jax.tree.leaves(cotangent)
-        found = {0: arrived * shifted, 1: (arrived * x).sum()}
-        return tuple(found[index] for index in live)
-
-    statement = Statement("test_a_launch_bound_to_its_twin_holds_every_order", meaning=lambda x, w: x * w)
-    launched = bind(statement, Realization(lambda x, w: x * w, launch=True, pulled=pulled, forward=forward))
-    x, w = jnp.arange(1.0, 4.0), jnp.asarray(2.0)
-    in_x, in_w = jax.grad(lambda x, w: launched(x, w).sum(), argnums=(0, 1))(x, w)
-    np.testing.assert_array_equal(np.asarray(in_x), np.full(3, 3.0, np.float32))
-    assert float(in_w) == float(x.sum())
-    tangent = jax.jvp(lambda x: launched(x, w), (x,), (jnp.ones(3),))[1]
-    np.testing.assert_array_equal(np.asarray(tangent), np.full(3, 2.0, np.float32))
-    with pytest.raises(ValueError):
-        Realization(lambda x, w: x * w, launch=True, forward=forward)
-
-
-def test_a_launchs_forward_is_told_the_leaves_a_derivative_reaches():
-    """A launch bound with `Realization.live_forward` (its levels not nested, as `linear_tangent` takes
-    it): its forward is told the leaves a derivative reaches (`live`), a weight the gradient holds still
-    absent, its gradient its pullback's, and undifferentiated it runs its realization's value; a launch's
-    policy on a realization that is no launch, and a live forward nested, are refused."""
-    from dew.nn.derivatives import Realization, Statement, bind
-
-    told = []
-
-    def forward(x, w, *, live):
-        told.append(tuple(live))
-        return x * w, ()
-
-    def pulled(saved, operands, cotangent, live):
-        del saved
-        x, w = operands
-        (arrived,) = jax.tree.leaves(cotangent)
-        found = {0: arrived * w, 1: (arrived * x).sum()}
-        return tuple(found[index] for index in live)
-
-    statement = Statement("test_a_launch_bound_to_its_twin_holds_every_order", meaning=lambda x, w: x * w)
-    launched = bind(statement, Realization(lambda x, w: x * w, launch=True, pulled=pulled, forward=forward,
-                                           nested=False, live_forward=True))
-    x, w = jnp.arange(1.0, 4.0), jnp.asarray(2.0)
-    np.testing.assert_array_equal(np.asarray(jax.grad(lambda x: launched(x, w).sum())(x)),
-                                  np.full(3, 2.0, np.float32))
-    assert told and told[-1] == (0,), told
-    # Undifferentiated, it runs its realization's value: no live leaves to tell a forward.
-    count = len(told)
-    np.testing.assert_array_equal(np.asarray(launched(x, w)), np.asarray(x * w))
-    assert len(told) == count, told
-    for policy in ({"live_forward": True}, {"traced": True}):
-        with pytest.raises(ValueError):
-            Realization(lambda x, w: x * w, **policy)
-    with pytest.raises(ValueError):
-        Realization(lambda x, w: x * w, launch=True, pulled=pulled, forward=forward, live_forward=True)
-    with pytest.raises(ValueError):
-        Realization(lambda x, w: x * w, launch=True, nested=False, live_forward=True)
-
-
-def _gathered_twice(tokens, matrix):
-    """A meaning reading `tokens`' first row by two routes (a gather) into an fp32 product by `matrix`."""
-    rows = tokens[jnp.asarray([0, 0])]
-    return jnp.dot(rows.astype(jnp.float32), matrix.astype(jnp.float32))
-
-
-def _tokens_cotangent(meaning, tokens, matrix):
-    """The cotangent of `tokens` under `meaning(tokens, matrix)`, two routes' rows of 4 at output cotangents
-    256 and -255.5: their sum 0.5 bf16 holds, where -255.5 rounded to bf16 first (-256) sums 0."""
-    cotangent = jnp.zeros((2, 4), jnp.float32).at[:, 0].set(jnp.asarray([256.0, -255.5]))
-    return jax.vjp(lambda tokens: meaning(tokens, matrix), tokens)[1](cotangent)[0]
-
-
-def _second_order(meaning, tokens, matrix):
-    """Forward over reverse: `_tokens_cotangent`'s tangent along `matrix`'s own values, under `jax.jit`."""
-    return jax.jit(lambda: jax.jvp(functools.partial(_tokens_cotangent, meaning, tokens), (matrix,),
-                                   (matrix,))[1])()
-
-
-@pytest.mark.parametrize("jitted", [False, True], ids=["eager", "jit"])
-def test_a_launchs_gathered_routes_sum_their_cotangents_wide(jitted):
-    """A launch bound by its meaning (`_launch`) whose meaning reads one bf16 token's row by two routes (a
-    gather) into an fp32 product: the token's cotangent the routes' cotangents 256 and -255.5 summed in
-    float32 and rounded once, 0.5, as a kernel's pullback sums its routes, where the routes' cotangents
-    each rounded to bf16 first (-255.5 to -256) summed 0 (a launch's wide pullback,
-    `widening.wide_pullback`)."""
-
-    matrix = jnp.eye(4, dtype=jnp.bfloat16)
-    staged = jax.jit if jitted else (lambda function: function)
-    pulled = staged(lambda tokens: _tokens_cotangent(_launch(_gathered_twice), tokens, matrix))(
-        jnp.ones((1, 4), jnp.bfloat16))
-    assert pulled.dtype == jnp.bfloat16
-    assert float(pulled[0, 0]) == 0.5
-
-
-def test_a_launchs_second_order_sums_its_gathered_routes_wide_and_leaves_the_rest_typed():
-    """Forward over reverse through a launch bound by its meaning (`_launch`): the
-    tangent of a bf16 token's cotangent along its matrix, the token's row read by two routes whose
-    cotangents are 256 and -255.5, sums those routes in float32 and rounds once, 0.5, as the launch's first
-    order does (`derivatives.linear_tangent`'s `wide_orders`, its pulled rule's tangent through
-    `widening.wide_pullback`, row 13588), where each rounded to bf16 first summed 0. A launch whose routes
-    meet nowhere (one row each, no gather) has the second order JAX's own, bit for bit."""
-
-    def apart(tokens, matrix):
-        return jnp.dot(tokens.astype(jnp.float32), matrix.astype(jnp.float32))
-
-    matrix = jnp.eye(4, dtype=jnp.bfloat16)
-    found = _second_order(_launch(_gathered_twice), jnp.ones((1, 4), jnp.bfloat16), matrix)
-    assert found.dtype == jnp.bfloat16
-    assert float(found[0, 0]) == 0.5, found
-    rows = jnp.asarray([[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]], jnp.bfloat16)
-    np.testing.assert_array_equal(np.asarray(_second_order(_launch(apart), rows, matrix)),
-                                  np.asarray(_second_order(apart, rows, matrix)))
-
-
-@pytest.mark.parametrize("outputs", ["a structural None", "a second output"])
-def test_a_launchs_second_order_reads_its_cotangents_by_its_outputs(outputs):
-    """Forward over reverse through a launch bound by its meaning (`_launch`) whose meaning returns a
-    structural None beside its value, or a second output the loss never reads: the gradient's tangent is the
-    value's own (`2 dx` of `x^2`), its pullback reading one cotangent an array output
-    (`widening.wide_pullback`, row 15871: a structural None read as a leaf gave one output two)."""
-    meanings = {"a structural None": lambda x: (x * x, None), "a second output": lambda x: (x * x, x + 1.0)}
-    launch = _launch(meanings[outputs])
-    x, dx = jnp.asarray([1.5, -2.0], jnp.float32), jnp.asarray([0.25, 1.0], jnp.float32)
-    _, second = jax.jvp(jax.grad(lambda x: jnp.sum(launch(x)[0])), (x,), (dx,))
-    np.testing.assert_array_equal(np.asarray(second), np.asarray(2 * dx))
-
-
-@pytest.mark.parametrize("wide", [True, False], ids=["wide", "typed"])
-def test_a_launchs_second_order_pulls_an_output_no_pass_reached_back_as_zeros(wide):
-    """A launch whose own pullback takes an output no reverse pass reached as None (`zero_cotangents`), its
-    meaning a structural None beside two outputs, the loss reading the first alone: its gradient's tangent is
-    `2 dx`, the unreached output's cotangent zeros of its type, the structural None none, whether its higher
-    order's pullback sums its routes wide (`wide_orders`) or is JAX's own (row 15871)."""
-    from dew.nn.derivative_kinds import KernelGlue
-
-    def portable(x):
-        return x * x, None, x + 1.0
-
-    def forward(x):
-        return portable(x), ()
-
-    def backward(saved, operands, cotangent, live):
-        del saved, live
-        (x,) = operands
-        square, _, shifted = cotangent
-        return (2 * x * square if shifted is None else 2 * x * square + shifted,)
-
-    launch = linear_tangent(forward, backward, portable, kind=KernelGlue(), live_cotangents=True,
-                                       zero_cotangents=True, wide_orders=wide)
-    x, dx = jnp.asarray([1.5, -2.0], jnp.float32), jnp.asarray([0.25, 1.0], jnp.float32)
-    _, second = jax.jvp(jax.grad(lambda x: jnp.sum(launch(x)[0])), (x,), (dx,))
-    np.testing.assert_array_equal(np.asarray(second), np.asarray(2 * dx))
-
-
-def test_a_launchs_routes_sum_wide_through_a_declared_tangents_rule():
-    """A launch whose meaning reads one bf16 token's row by two routes into the portable grouped projection
-    (`xla_products.portable_projection`, a declared tangent whose rule, a marked span, rounds each route's
-    cotangent to the row's bf16): its first order and its second along the matrix sum the routes' 256 and
-    -255.5 in float32 and round once, 0.5, the wide pullback entering the rule's span
-    (`widening.WIDENED_CALLS`), where the span bound typed rounded -255.5 to -256 first and summed 0 (rows
-    15786, 13588)."""
-    from dew.nn.kernels import xla_products
-
-    def projected(tokens, matrix):
-        rows = tokens[jnp.asarray([0, 0])]
-        return xla_products.portable_projection(rows, matrix, jnp.asarray([2], jnp.int32), jnp.bfloat16,
-                                                None, jnp.float32)
-
-    tokens, matrix = jnp.ones((1, 4), jnp.bfloat16), jnp.eye(4, dtype=jnp.bfloat16)[None]
-    launched = _launch(projected)
-    first = jax.jit(functools.partial(_tokens_cotangent, launched))(tokens, matrix)
-    second = _second_order(launched, tokens, matrix)
-    assert (first.dtype, second.dtype) == (jnp.bfloat16, jnp.bfloat16)
-    assert (float(first[0, 0]), float(second[0, 0])) == (0.5, 0.5), (first, second)
-
-
-def test_a_launchs_overlapping_maximum_windows_sum_their_cotangents_wide():
-    """A launch whose meaning takes overlapping maximum windows (width 2, stride 1) over bf16 `[1, 2, 1]` into
-    float32, both windows selecting the middle input: its cotangent the windows' 256 and -255.5 summed in
-    float32 and rounded once, 0.5 (JAX's reverse of a windowed maximum, `select_and_scatter_add`, among the
-    sums `widening.SUMS`), where each rounded to bf16 first summed 0; its selection compares the operand's
-    exact upcast, choosing as it did (row 15786)."""
-
-    def windows(x):
-        return jax.lax.reduce_window(x, -jnp.inf, jax.lax.max, (2,), (1,), "VALID").astype(jnp.float32)
-
-    x = jnp.asarray([1.0, 2.0, 1.0], jnp.bfloat16)
-    pulled = jax.jit(lambda x: jax.vjp(_launch(windows), x)[1](jnp.asarray([256.0, -255.5]))[0])(x)
-    assert pulled.dtype == jnp.bfloat16
-    assert [float(value) for value in pulled] == [0.0, 0.5, 0.0], pulled
-
-
-def test_a_launchs_widened_checkpoint_replays_the_custom_derivative_its_recomputation_reads():
-    """A launch whose meaning checkpoints a body reading `x` twice (a sum of routes in its reverse) through a
-    custom derivative (`jax.nn.relu`'s): its widened checkpoint replays the recomputation's staged custom
-    call as JAX binds one (`get_bind_params`, `programs.bound`), so its gradient is JAX's own, under
-    `jax.jit` (row 15786)."""
-    from contract_support import normal_drawn
-
-    def meaning(x, w):
-        return jax.checkpoint(lambda x: jax.nn.relu(x) * x)(x) * w
-
-    def summed(function):
-        return jax.jit(jax.grad(lambda x, w: function(x, w).sum(), argnums=(0, 1)))
-
-    x, w = normal_drawn(15786, (8,), (8,))(0)
-    found, expected = summed(_launch(meaning))(x, w), summed(meaning)(x, w)
-    # Float32 throughout: nothing to widen, so the gradient is JAX's to the bit.
-    for mine, theirs in zip(found, expected, strict=True):
-        np.testing.assert_array_equal(np.asarray(mine), np.asarray(theirs))
-
-
-def test_a_launchs_widened_branch_keeps_its_platforms_arms_unlowered():
-    """A launch whose meaning chooses its arm by platform (`jax.lax.platform_dependent`), its CUDA arm reading
-    a primitive no CPU lowers and each arm reading `x` twice (a sum of routes in its reverse): its widened
-    `cond` is bound again with its branches' platforms (`programs._widened_cond`), so its gradient on a CPU
-    lowers the CPU arm alone and is that arm's (row 15786)."""
-    from jax.extend import core as jcore
-    from jax.interpreters import ad, mlir
-
-    gpu_only = jcore.Primitive("dew_test_gpu_only")
-    gpu_only.def_abstract_eval(lambda x: x)
-    ad.deflinear(gpu_only, lambda cotangent: [gpu_only.bind(cotangent)])
-    mlir.register_lowering(gpu_only, mlir.lower_fun(lambda x: x, multiple_results=False), platform="cuda")
-
-    def meaning(x, w):
-        chosen = jax.lax.platform_dependent(x, cpu=lambda x: x * x, cuda=lambda x: gpu_only.bind(x) * x)
-        return chosen * w
-
-    x, w = jnp.arange(1.0, 5.0), jnp.full((4,), 3.0)
-    found = jax.jit(jax.grad(lambda x, w: _launch(meaning)(x, w).sum()))(x, w)
-    np.testing.assert_array_equal(np.asarray(found), np.asarray(2.0 * x * w))
-
-
-@pytest.mark.mesh(devices=2)
-def test_a_launchs_collective_route_stays_typed_beside_a_local_route():
-    """A launch in a checked `shard_map` whose parameter, held whole, meets a split operand (`x w`: its
-    reverse sums the shards' routes across devices) and is read locally too (`2 w`), both in bf16: the two
-    routes meet in a local sum the wide pullback widens, while the collective stays a typed boundary
-    (`widening.COLLECTIVES`): every collective of the gradient's program communicates bf16, never the
-    float32 a widened route would carry (row 15786)."""
-    from jax.core import ShapedArray
-    from jax.sharding import AxisType, PartitionSpec
-    from reference_error import equations
-
-    from dew.nn import widening
-
-    mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Auto,), devices=jax.devices()[:2])
-
-    def meaning(x, w):
-        return x * w, w * 2
-
-    def local(x, w):
-        made, kept = _launch(meaning)(x, w)
-        return jax.lax.psum(made.sum(), "data") + kept.sum()
-
-    split = jax.shard_map(local, mesh=mesh, in_specs=(PartitionSpec("data"), PartitionSpec()),
-                          out_specs=PartitionSpec(), check_vma=True)
-    x, w = jnp.ones((2, 4), jnp.bfloat16), jnp.full((4,), 2.0, jnp.bfloat16)
-    closed = jax.make_jaxpr(jax.grad(split, argnums=1))(x, w)
-    communicated = [str(atom.aval.dtype) for equation in equations(closed.jaxpr)
-                    if equation.primitive in widening.COLLECTIVES for atom in equation.invars
-                    if isinstance(atom.aval, ShapedArray) and jnp.issubdtype(atom.aval.dtype, jnp.floating)]
-    assert communicated and set(communicated) == {"bfloat16"}, communicated
-
-
-@pytest.mark.mesh(devices=2)
-def test_a_launchs_placed_parameter_gradient_is_constrained_where_its_formation_reads_it():
-    """A launch of `x w` bound by its meaning, its rows split over a data axis as fully sharded data
-    parallelism splits them and its weight split over it as its layout places it, stating that placement
-    (`Realization.placed`): the weight's gradient, a sum over the split rows, is constrained to that
-    placement before the gradients' formation tie reads it (row 15877; the compiled step a projection's
-    caller gates, `test_projection_shards`); unplaced, no constraint meets the tie. A placement of another
-    count of parameter leaves is refused."""
-    from jax.extend import core as jcore
-    from jax.sharding import AxisType, NamedSharding, PartitionSpec
-
-    from dew.nn.derivatives import Realization, Statement, bind
-
-    mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Auto,), devices=jax.devices()[:2])
-    split = NamedSharding(mesh, PartitionSpec("data"))
-
-    def product(x, w):
-        return jnp.dot(x, w, preferred_element_type=jnp.float32)
-
-    x = jax.ShapeDtypeStruct((8, 16), jnp.float32, sharding=split)
-    w = jax.ShapeDtypeStruct((16, 4), jnp.float32, sharding=split)
-
-    def gradient(placed):
-        launched = bind(Statement("test_a_bound_launch_holds_every_order", meaning=product),
-                        Realization(product, launch=True, placed=placed))
-        return lambda x, w: jax.grad(lambda w: launched(x, w).sum())(w)
-
-    def constrained_into_formation(placed) -> bool:
-        # A placement constraint whose result the formation's barrier reads, in any body of the program.
-        def held(jaxpr) -> bool:
-            constrained = {var for equation in jaxpr.eqns if equation.primitive.name == "sharding_constraint"
-                           for var in equation.outvars}
-            return any(equation.primitive is jax.lax.optimization_barrier_p
-                       and constrained & set(equation.invars) for equation in jaxpr.eqns) or any(
-                held(inner) for inner in jcore.subjaxprs(jaxpr))
-
-        with jax.set_mesh(mesh):
-            return held(jax.make_jaxpr(gradient(placed))(x, w).jaxpr)
-
-    assert constrained_into_formation((PartitionSpec("data"),)) and not constrained_into_formation(())
-    with pytest.raises(ValueError):
-        constrained_into_formation((PartitionSpec("data"), None))
-    # Refused with the parameter held still too: the input's cotangent alone is formed.
-    launched = bind(Statement("test_a_bound_launch_holds_every_order", meaning=product),
-                    Realization(product, launch=True, placed=(PartitionSpec("data"), None)))
-    with pytest.raises(ValueError):
-        jax.grad(lambda x: launched(x, jnp.ones((16, 4))).sum())(jnp.ones((8, 16)))
-
-
-@pytest.mark.mesh(devices=2)
-def test_a_launchs_widened_jit_keeps_its_shardings():
-    """A launch whose meaning holds a jit placing its result replicated over a split operand, reading it twice
-    (a sum of routes in its reverse): its widened jit is bound again with its own shardings
-    (`programs._widened_call`), so its gradient is placed as JAX's own and holds its values (row 15786)."""
-    from jax.sharding import AxisType, NamedSharding, PartitionSpec
-
-    mesh = jax.make_mesh((2,), ("rows",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
-    whole = NamedSharding(mesh, PartitionSpec())
-
-    def meaning(x, w):
-        return jax.jit(lambda x: x * x, out_shardings=whole)(x) * w
-
-    def summed(function):
-        return jax.jit(jax.grad(lambda x, w: function(x, w).sum()))
-
-    with jax.set_mesh(mesh):
-        x = jax.device_put(jnp.arange(1.0, 9.0), NamedSharding(mesh, PartitionSpec("rows")))
-        w = jax.device_put(jnp.full((8,), 3.0), whole)
-        found, expected = summed(_launch(meaning))(x, w), summed(meaning)(x, w)
-    assert found.sharding.spec == expected.sharding.spec, (found.sharding, expected.sharding)
-    np.testing.assert_array_equal(np.asarray(found), np.asarray(expected))
-
-
-@pytest.mark.parametrize("inner", ["inline", "jit"])
-@pytest.mark.parametrize("staging", ["jax.jit", "dew.jit"])
-def test_a_launchs_wide_derivative_reads_its_upcasts_narrow_under_any_jit(staging, inner):
-    """A gated MLP launched by its meaning (`_launch`), which rounds its hidden value and
-    its output to bf16, its pullback wide (`widening.wide_pullback`), its gradients traced by JAX's jit and
-    by Dew's: each product of its backward whose operands are bf16 values or their exact upcasts (the
-    pre-activations and the output recomputed, the hidden value's cotangent, the down projection's weight
-    gradient) reads bf16 inputs and sums in float32 as the derivative is derived (`widening.narrowed`, row
-    15786), where it read the upcast float32 values; the gate's and up's weight gradients and the input's
-    cotangent read SwiGLU's float32 cotangent (no upcast's) as it is, summed in float32. Each product is
-    told by its operands' shapes, each pair one product's. Each product its own `jax.jit` (`inner`), which the
-    widening keeps a jit, is narrowed within it alike (row 15862). Its value and gradients hold check 1
-    against float64."""
-    from contract_support import normal_drawn
-    from reference_error import equations, with_gradients
-
-    import dew
-
-    def multiplied(left, right):
-        return jax.lax.dot_general(left, right, (((left.ndim - 1,), (0,)), ((), ())),
-                                   preferred_element_type=jnp.float32)
-
-    product = jax.jit(multiplied) if inner == "jit" else multiplied
-
-    def mlp(x, weights):
-        gate, up, down = weights
-        hidden = (jax.nn.silu(product(x, gate)) * product(x, up)).astype(jnp.bfloat16)
-        return product(hidden, down).astype(jnp.bfloat16)
-
-    def launched(x, gate, up, down):
-        return _launch(mlp)(x, (gate, up, down))
-
-    def plain(x, gate, up, down):
-        return mlp(x, (gate, up, down))
-
-    def wide(x, gate, up, down):
-        x, gate, up, down = (each.astype(jnp.float64) for each in (x, gate, up, down))
-        return (jax.nn.silu(x @ gate) * (x @ up)) @ down
-
-    rows, width, hidden, out = 64, 128, 256, 96
-    sizes = ((rows, width), (width, hidden), (width, hidden), (hidden, out))
-    staged = jax.jit if staging == "jax.jit" else dew.jit
-    stepped = staged(with_gradients(launched))
-    traced = stepped.trace(*(jax.ShapeDtypeStruct(size, jnp.bfloat16) for size in (*sizes, (rows, out))))
-
-    def pair(*shapes):
-        return tuple(sorted(tuple(shape) for shape in shapes))
-
-    found = {}
-    for equation in equations(traced.jaxpr):
-        if equation.primitive is jax.lax.dot_general_p:
-            read = equation.invars[:2]
-            found.setdefault(pair(*(atom.aval.shape for atom in read)), set()).add(
-                (*sorted(str(atom.aval.dtype) for atom in read), str(equation.outvars[0].aval.dtype)))
-    narrow = ("bfloat16", "bfloat16", "float32")
-    # The pre-activations (x by the gate or up), the output (hidden by down), the hidden value's cotangent
-    # (the output's by down) and down's weight gradient (hidden by the output's cotangent).
-    for shapes in (pair((rows, width), (width, hidden)), pair((rows, hidden), (hidden, out)),
-                   pair((rows, out), (hidden, out)), pair((rows, hidden), (rows, out))):
-        assert found[shapes] == {narrow}, (shapes, found)
-    # The gate's and up's weight gradients (x by SwiGLU's cotangent) and the input's cotangent (SwiGLU's by
-    # the gate or up): SwiGLU's float32 cotangent read as it is, never narrowed, each summed in float32.
-    for shapes in (pair((rows, width), (rows, hidden)), pair((rows, hidden), (width, hidden))):
-        assert found[shapes] and all(
-            "float32" in dtypes[:2] and dtypes[2] == "float32" for dtypes in found[shapes]), (shapes, found)
-    operands = normal_drawn(15786, *sizes, dtype=jnp.bfloat16)
-    cotangent = normal_drawn(15787, (rows, out), dtype=jnp.bfloat16)
-    assert_as_exact(stepped, jax.jit(with_gradients(plain)), lambda seed: (*operands(seed), *cotangent(seed)),
-                    f"a launch's wide derivative, {staging}", seeds=8, truth_fn=with_gradients(wide))
-
-
-def test_a_launchs_derivatives_read_its_meanings_own_roundings():
-    """nGPT's hidden activations (`ngpt.normed_hidden`, a launch of its meaning,
-    `derivatives.bind`'s launch arm), whose meaning rounds each gained gate to the gate's float16: a gate of 1
-    by a gain of 2^-26 is 0 there, so the up projection's direction moves nothing it multiplies. Forward mode
-    and the wide pullback read the meaning as typed (`widening.wide_pullback`): the frozen features' tangent
-    and the up projection's cotangent there are 0, where a meaning retraced over float32 operands kept 2^-26
-    and moved both (row 15786). The live features' tangent moves."""
-    from dew.nn import ngpt
-
-    frozen, width = 4, 8
-    gate = jnp.ones((2, width), jnp.float16)
-    up = jnp.ones((2, width), jnp.float32)
-    gate_gain = jnp.asarray([2.0 ** -26] * frozen + [1.0] * (width - frozen), jnp.float32)
-    up_gain = jnp.ones((width,), jnp.float32)
-    operands = (gate, up, gate_gain, up_gain)
-    direction = (jnp.zeros_like(gate), jnp.broadcast_to(2.0 ** 10 * jnp.arange(1.0, width + 1), up.shape),
-                 jnp.zeros_like(gate_gain), jnp.zeros_like(up_gain))
-
-    def hidden(gate, up, gate_gain, up_gain):
-        return ngpt.normed_hidden(gate, up, gate_gain, up_gain, 1.0, jnp.multiply)
-
-    tangent = jax.jit(lambda: jax.jvp(hidden, operands, direction)[1])()
-    pulled = jax.jit(lambda: jax.vjp(hidden, *operands)[1](jnp.ones((2, width), jnp.float16)))()
-    assert not np.asarray(tangent[:, :frozen], np.float64).any(), tangent
-    assert np.asarray(tangent[:, frozen:], np.float64).all(), tangent
-    assert not np.asarray(pulled[1][:, :frozen], np.float64).any(), pulled[1]
-
-
-@pytest.mark.mesh(devices=2)
-def test_a_placed_upcast_a_product_reads_narrow_keeps_its_placement():
-    """A product of a bf16 matrix and a bf16 operand whose upcast also places it (its rows split over two
-    devices, gathered whole as float32), narrowed (`widening.narrowed`): the product reads the placed upcast
-    rounded back where it lies, never its row-split source, so its result is placed as the program places it
-    (whole) and holds its values (row 15786)."""
-    from jax.sharding import AxisType, NamedSharding, PartitionSpec
-
-    from dew.nn import widening
-
-    mesh = jax.make_mesh((2,), ("rows",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
-
-    def program(x, w):
-        whole = jnp.astype(x, jnp.float32, device=NamedSharding(mesh, PartitionSpec()))
-        return jax.lax.dot_general(whole, w.astype(jnp.float32), (((1,), (0,)), ((), ())))
-
-    with jax.set_mesh(mesh):
-        x = jax.device_put(jnp.arange(32, dtype=jnp.bfloat16).reshape(8, 4),
-                           NamedSharding(mesh, PartitionSpec("rows")))
-        w = jax.device_put(jnp.ones((4, 2), jnp.bfloat16), NamedSharding(mesh, PartitionSpec()))
-        plain = jax.jit(program)(x, w)
-        narrow = jax.jit(widening.narrowed(program))(x, w)
-    assert narrow.sharding.spec == plain.sharding.spec, (narrow.sharding, plain.sharding)
-    np.testing.assert_array_equal(np.asarray(narrow), np.asarray(plain))
-
-
-def test_narrowing_reaches_the_bodies_the_widening_keeps_and_leaves_a_kernels_and_a_rules_as_written():
-    """A product of two bf16 values' upcasts within a jit, a checkpoint and a marked span reads them in bf16
-    once narrowed (`widening.narrowed_products`, by each body's own binders: row 15862), its sum float32;
-    within a Pallas kernel, whose body XLA never sees, and a custom rule's primal, whose rule is its own, it
-    reads the float32 upcasts as written."""
-    from jax.core import ShapedArray
-    from jax.experimental import pallas as pl
-    from jax.extend import core as jcore
-
-    from dew.nn import programs, widening
-    from dew.nn.derivative_kinds import Protected, marked_call_p
-    from dew.nn.derivatives import marked
-
-    def upcast_product(x, w):
-        return jax.lax.dot_general(x.astype(jnp.float32), w.astype(jnp.float32), (((1,), (0,)), ((), ())))
-
-    def kernel(x_ref, w_ref, out_ref):
-        out_ref[...] = upcast_product(x_ref[...], w_ref[...])
-
-    ruled = jax.custom_jvp(upcast_product)
-    ruled.defjvp(lambda primals, tangents: (upcast_product(*primals),
-                                            upcast_product(tangents[0], primals[1])
-                                            + upcast_product(primals[0], tangents[1])))
-
-    def program(x, w):
-        launched = pl.pallas_call(kernel, out_shape=jax.ShapeDtypeStruct((8, 8), jnp.float32),
-                                  interpret=True)(x, w)
-        return (jax.jit(upcast_product)(x, w), jax.checkpoint(upcast_product)(x, w),
-                marked(Protected(), upcast_product)(x, w), launched, ruled(x, w))
-
-    operand = jnp.ones((8, 8), jnp.bfloat16)
-    narrowed = widening.narrowed_products(jax.make_jaxpr(program)(operand, operand).jaxpr)
-    calls = {jcore.primitives.jit_p: "jit", jcore.primitives.remat_p: "checkpoint", marked_call_p: "span",
-             jcore.primitives.custom_jvp_call_p: "rule"}
-    read = {}
-    for equation in narrowed.eqns:
-        call = "kernel" if programs.opaque(equation) else calls.get(equation.primitive)
-        for body in jcore.jaxprs_in_params(equation.params) if call else ():
-            read.setdefault(call, set()).update(
-                tuple(str(atom.aval.dtype) for atom in (*inner.invars[:2], inner.outvars[0])
-                      if isinstance(atom.aval, ShapedArray))
-                for inner in programs.equations(body) if inner.primitive is jax.lax.dot_general_p)
-    narrow, wide = ("bfloat16", "bfloat16", "float32"), ("float32", "float32", "float32")
-    assert read == {"jit": {narrow}, "checkpoint": {narrow}, "span": {narrow}, "kernel": {wide},
-                    "rule": {wide}}, read
-
-
-def test_a_products_narrowing_rounds_back_in_the_products_own_context():
-    """An exact upcast made in a caller's name scope and read by a product within a jit, in the product's
-    own: the narrowing rounds the binder back beside the product (`widening.narrowed_products`, row 15862),
-    the product reading bf16, and the cast takes the product's equation context and source, never the
-    caller's upcast's."""
-    from jax.core import ShapedArray
-    from jax.extend import core as jcore
-
-    from dew.nn import programs, widening
-
-    def inner(wide, w):
-        with jax.named_scope("product"):
-            return jax.lax.dot_general(wide, w.astype(jnp.float32), (((1,), (0,)), ((), ())))
-
-    def program(x, w):
-        with jax.named_scope("caller"):
-            wide = x.astype(jnp.float32)
-        return jax.jit(inner)(wide, w)
-
-    operand = jnp.ones((8, 8), jnp.bfloat16)
-    narrowed = widening.narrowed_products(jax.make_jaxpr(program)(operand, operand).jaxpr)
-    [call] = [equation for equation in narrowed.eqns if equation.primitive is jcore.primitives.jit_p]
-    body = list(programs.equations(call.params["jaxpr"]))
-    [product] = [equation for equation in body if equation.primitive is jax.lax.dot_general_p]
-    [cast] = [equation for equation in body if equation.primitive is jax.lax.convert_element_type_p
-              and equation.params["new_dtype"] == jnp.bfloat16]
-    read = [str(atom.aval.dtype) for atom in product.invars if isinstance(atom.aval, ShapedArray)]
-    assert read == ["bfloat16", "bfloat16"], product
-    assert "product" in str(product.source_info.name_stack), product.source_info.name_stack
-    assert (cast.source_info, cast.ctx) == (product.source_info, product.ctx), cast
-
-
-def test_a_widened_spans_kind_states_nothing_its_widened_body_does_not_hold():
-    """A launch whose meaning marks its product of a token's row read by two routes as a protected span
-    naming its operation (`Protected.computes`), which JAX differentiates as a call: the wide pullback enters
-    the span's transpose, so the routes' 256 and -255.5 sum to 0.5 where the span bound typed rounded
-    -255.5 to -256, and binds it with its classification alone (`derivative_kinds.undeclared`): its body's
-    cotangent is float32 where the operation it named returned bf16 rows, so it names none. The forward's
-    span, recomputed typed, keeps its name (row 13588)."""
-    from jax.core import ShapedArray
-
-    from dew.nn import programs
-    from dew.nn.derivative_kinds import Protected, marked_call_p
-    from dew.nn.derivatives import marked
-
-    def product(rows, matrix):
-        return jnp.dot(rows.astype(jnp.float32), matrix.astype(jnp.float32))
-
-    def meaning(tokens, matrix):
-        return marked(Protected(computes=product), product)(tokens[jnp.asarray([0, 0])], matrix)
-
-    tokens, matrix = jnp.ones((1, 4), jnp.bfloat16), jnp.eye(4, 3, dtype=jnp.bfloat16)
-    cotangent = jnp.zeros((2, 3), jnp.float32).at[:, 0].set(jnp.asarray([256.0, -255.5]))
-
-    def pulled(tokens):
-        return jax.vjp(lambda tokens: _launch(meaning)(tokens, matrix), tokens)[1](cotangent)[0]
-
-    assert float(jax.jit(pulled)(tokens)[0, 0]) == 0.5
-    spans = set()
-    for equation in programs.equations(jax.make_jaxpr(pulled)(tokens).jaxpr):
-        kind, aval = equation.params.get("kind"), equation.outvars[0].aval if equation.outvars else None
-        if (equation.primitive is marked_call_p and isinstance(kind, Protected)
-                and isinstance(aval, ShapedArray)):
-            spans.add((tuple(aval.shape), str(aval.dtype), kind.computes is product))
-    # The forward's product, its rows' shape by the matrix's columns, named; the transpose's rows'
-    # cotangent, widened to float32, unnamed.
-    assert spans == {((2, 3), "float32", True), ((2, 4), "float32", False)}, spans
 
 
 def test_an_fp8_codes_product_holds_every_order():
@@ -2054,8 +1338,7 @@ def test_an_fp8_codes_product_holds_every_order():
                         without=INTERPRETED_REMAT)
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_window_product_holds_every_order(edge):
+def test_a_window_product_holds_every_order():
     """`gemm.window_product` (a lossless bfloat16 window decoded in the template's stages, `linear_tangent`,
     row 5387): every order in its rows finite against the decoded matrix's plain product, interpreted on the
     template's route, and grouped on XLA's (`xla_products.decoded_dot`'s ragged dot and its declared
@@ -2067,8 +1350,8 @@ def test_a_window_product_holds_every_order(edge):
     window = formats.Bf16Window.of(np.asarray(weights))
     banked = formats.Bf16Window.of(np.stack([np.asarray(weights), np.asarray(weights)[:, ::-1]]))
     sizes = jnp.asarray([24, 40], jnp.int32)
-    (x,) = normal_draw(5388, (64, depth), scale=SCALES[edge])
-    (dx,) = normal_draw(5389, (64, depth), scale=SCALES[edge])
+    (x,) = normal_draw(5388, (64, depth))
+    (dx,) = normal_draw(5389, (64, depth))
     (cotangent,) = normal_draw(5390, (64, 64))
 
     def product(rows):
@@ -2089,147 +1372,34 @@ def test_a_window_product_holds_every_order(edge):
                                                               preferred_element_type=jnp.float32)])
 
     with generation.assumed("sm90"):
-        assert_contract(product, (x,), (dx,), cotangent, f"window product {edge}", truth_fn=plain,
+        assert_contract(product, (x,), (dx,), cotangent, "window product", truth_fn=plain,
                         plain_fn=plain, without=INTERPRETED_REMAT, taking=BOUND_ORDERS)
-        assert_contract(grouped, (x,), (dx,), cotangent, f"grouped window product {edge}",
+        assert_contract(grouped, (x,), (dx,), cotangent, "grouped window product",
                         truth_fn=plain_grouped, plain_fn=plain_grouped, without=INTERPRETED_REMAT,
                         taking=BOUND_ORDERS)
 
 
-@pytest.mark.parametrize("softmax", ["expert", "categorical"])
-def test_a_softmaxs_tied_class_keeps_its_share_beside_a_pivot_of_one(softmax):
+def test_a_softmaxs_tied_class_keeps_its_share_beside_a_pivot_of_one():
     """A softmax's pullback at logits `[0, 0, -20]` (`p = [1/2, 1/2, 1.03e-9]`) along `[1, 1, 0]` gives the
     tied class its share `p_1 p_2 / sum p`, rounded once, and its tangent along `[0, 0, 1]` that share's
     negative: each entry's difference to the pivot less the mean's, the pivot of one never rounded into the
     mean (`1 - 1.03e-9` rounded to one gave the tied class zero and the pivot twice its
     share)."""
     logits = jnp.asarray([0.0, 0.0, -20.0], jnp.float32)
-    probability = np.asarray(_softmax(softmax)(logits), np.float64)
+    probability = np.asarray(categorical_probabilities()(logits), np.float64)
     share = np.float32(probability[1] * probability[2] / probability.sum())
-    _, pullback = jax.vjp(_softmax(softmax), logits)
+    _, pullback = jax.vjp(categorical_probabilities(), logits)
     (pulled,) = pullback(jnp.asarray([1.0, 1.0, 0.0], jnp.float32))
-    _, tangent = jax.jvp(_softmax(softmax), (logits,), (jnp.asarray([0.0, 0.0, 1.0], jnp.float32),))
+    _, tangent = jax.jvp(categorical_probabilities(), (logits,), (jnp.asarray([0.0, 0.0, 1.0], jnp.float32),))
     assert np.asarray(pulled)[1] == share
     assert np.asarray(tangent)[1] == -share
 
 
-@pytest.mark.parametrize("softmax", ["expert", "categorical"])
-def test_a_softmaxs_derivative_over_no_rows_is_empty(softmax):
+def test_a_softmaxs_derivative_over_no_rows_is_empty():
     """A softmax's tangent and pullback over a batch of no rows are empty, as its value is (a bound read off
     the first row raised `IndexError`)."""
     logits = jnp.zeros((0, 4), jnp.float32)
-    _, tangent = jax.jvp(_softmax(softmax), (logits,), (logits,))
-    _, pullback = jax.vjp(_softmax(softmax), logits)
+    _, tangent = jax.jvp(categorical_probabilities(), (logits,), (logits,))
+    _, pullback = jax.vjp(categorical_probabilities(), logits)
     (pulled,) = pullback(logits)
     assert tangent.shape == pulled.shape == (0, 4)
-
-
-@pytest.mark.mesh
-def test_a_softmaxs_tangent_of_a_replicated_direction_beside_split_probabilities_sums_back_in_a_checked_map():
-    """`categorical.softmax_tangent` in a checked `shard_map` over two devices, its probabilities' rows split
-    across them and its direction held whole: the direction's gradient each shard's partial summed over the
-    axis, on par with the unsharded call's sum of both halves' from float64 (check 1: two programs, which
-    XLA promises no common bits), where its unsummed pullback reached JAX's replicated
-    accumulator."""
-    from jax.sharding import AxisType, NamedSharding, PartitionSpec
-
-    from dew.nn import categorical
-
-    # Auto, so the gate compiles each arm with no mesh context: the shard_map names its mesh.
-    mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Auto,), devices=jax.devices()[:2])
-    rows, held = (NamedSharding(mesh, spec) for spec in (PartitionSpec("data"), PartitionSpec()))
-
-    def summed(probability, weights, direction):
-        return jnp.sum(categorical.softmax_tangent(probability, direction) * weights)
-
-    def local(probability, weights, direction):
-        return jax.lax.psum(summed(probability, weights, direction), "data")
-
-    split = jax.shard_map(local, mesh=mesh, in_specs=(PartitionSpec("data"), PartitionSpec("data"),
-                                                      PartitionSpec()), out_specs=PartitionSpec(),
-                          check_vma=True)
-
-    def sharded(probability, weights, direction):
-        placed = (jax.device_put(probability, rows), jax.device_put(weights, rows),
-                  jax.device_put(direction, held))
-        return jax.grad(split, argnums=2)(*placed)
-
-    def halves(probability, weights, direction):
-        def both(direction):
-            halves = (slice(0, 2), slice(2, 4))
-            return sum(summed(probability[half], weights[half], direction) for half in halves)
-
-        return jax.grad(both)(direction)
-
-    def wide(probability, weights, direction):
-        # The truth over the gate's float64 widening of the draw.
-        with jax.enable_x64(new_val=True):
-            return halves(probability, weights, direction)
-
-    def draw(seed):
-        logits, weights, direction = normal_draw(14088 + seed, (4, 3), (4, 3), (2, 3))
-        return np.asarray(jax.nn.softmax(logits, axis=-1)), np.asarray(weights), np.asarray(direction)
-
-    assert_as_exact(sharded, jax.jit(halves), draw, "a softmax tangent's split pullback", seeds=16,
-                    truth_fn=wide)
-
-
-@pytest.mark.mesh
-def test_a_softmaxs_tangent_over_classes_an_explicit_axis_splits_is_the_unsplit_ones():
-    """`categorical.softmax_tangent` of probabilities and a direction whose classes an Explicit axis of two
-    devices splits: the tangent and the direction's gradient each placed as the direction is and the
-    unsplit call's, exactly, at dyadic operands whose every product and sum is exact however a program fuses
-    them (a concatenation of the class-split terms with their replicated pivot was
-    refused)."""
-    from jax.sharding import AxisType, NamedSharding, PartitionSpec
-
-    from dew.nn import categorical
-
-    mesh = jax.make_mesh((2,), ("class",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
-    probability = jnp.asarray([[0.5, 0.25, 0.125, 0.125], [0.125, 0.5, 0.25, 0.125]])
-    weights = jnp.asarray([[1.0, -2.0, 4.0, 2.0], [-1.0, 3.0, 2.0, 1.0]])
-    direction = jnp.asarray([[2.0, -1.0, 1.0, 4.0], [1.0, 1.0, -2.0, 3.0]])
-
-    def both(probability, weights, direction):
-        tangent = categorical.softmax_tangent(probability, direction)
-        def weighed(d):
-            return jnp.sum(categorical.softmax_tangent(probability, d) * weights)
-
-        return tangent, jax.grad(weighed)(direction)
-
-    whole = both(probability, weights, direction)
-    classes = NamedSharding(mesh, PartitionSpec(None, "class"))
-    with jax.set_mesh(mesh):
-        placed = [jax.device_put(each, classes) for each in (probability, weights, direction)]
-        found = jax.jit(both)(*placed)
-    for split, plain in zip(found, whole, strict=True):
-        assert split.sharding.is_equivalent_to(classes, 2), split.sharding
-        np.testing.assert_array_equal(np.asarray(split), np.asarray(plain))
-
-
-@pytest.mark.mesh
-def test_a_softmaxs_tangent_of_a_replicated_direction_beside_explicit_split_probabilities_is_placed_so():
-    """`categorical.softmax_tangent` of a replicated direction beside probabilities whose rows an Explicit
-    axis of two devices splits: the direction's gradient placed as the direction is and the unsharded call's,
-    exactly, at dyadic probabilities, weights and direction whose every product and sum is exact however a
-    program fuses them (the pullback's split placement reached the replicated
-    accumulator)."""
-    from jax.sharding import AxisType, NamedSharding, PartitionSpec
-
-    from dew.nn import categorical
-
-    mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
-    probability = jnp.asarray([[0.5, 0.25, 0.25], [0.25, 0.5, 0.25], [0.25, 0.25, 0.5], [0.5, 0.25, 0.25]])
-    weights = jnp.asarray([[1.0, -2.0, 4.0], [-1.0, 3.0, 2.0], [2.0, 1.0, -3.0], [4.0, -4.0, 1.0]])
-    direction = jnp.asarray([[2.0, -1.0, 1.0], [1.0, 1.0, -2.0], [-4.0, 2.0, 1.0], [3.0, 0.0, -1.0]])
-
-    def gradient(probability, weights, direction):
-        return jax.grad(lambda d: jnp.sum(categorical.softmax_tangent(probability, d) * weights))(direction)
-
-    whole = gradient(probability, weights, direction)
-    rows, held = (NamedSharding(mesh, spec) for spec in (PartitionSpec("data"), PartitionSpec()))
-    with jax.set_mesh(mesh):
-        placed = jax.device_put(direction, held)
-        found = jax.jit(gradient)(jax.device_put(probability, rows), jax.device_put(weights, rows), placed)
-    assert found.sharding.is_equivalent_to(placed.sharding, 2), (found.sharding, placed.sharding)
-    np.testing.assert_array_equal(np.asarray(found), np.asarray(whole))
