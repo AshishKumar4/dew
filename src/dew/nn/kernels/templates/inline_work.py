@@ -68,9 +68,9 @@ indices and synchronization. A shuffle (`nvvm.shfl.sync`) issues on every lane o
 
 _FREE = frozenset({
     "arith.constant", "arith.index_cast", "arith.index_castui", "arith.extsi", "arith.extui", "arith.trunci",
-    "arith.bitcast", "scf.yield", "func.return", "gpu.barrier", "llvm.getelementptr", "llvm.ptrtoint",
-    "llvm.inttoptr", "llvm.addrspacecast", "llvm.extractvalue", "llvm.insertvalue", "llvm.bitcast",
-    "llvm.mul", "llvm.add", "memref.subview", "memref.cast", "memref.reinterpret_cast",
+    "arith.bitcast", "scf.yield", "scf.condition", "func.return", "gpu.barrier", "llvm.getelementptr",
+    "llvm.ptrtoint", "llvm.inttoptr", "llvm.addrspacecast", "llvm.extractvalue", "llvm.insertvalue",
+    "llvm.bitcast", "llvm.mul", "llvm.add", "memref.subview", "memref.cast", "memref.reinterpret_cast",
     "memref.collapse_shape", "memref.expand_shape", "llvm.insertelement", "llvm.extractelement",
     "llvm.shufflevector", "llvm.mlir.undef", "llvm.mlir.poison", "llvm.mlir.constant",
     # A vector's registers regrouped: its elements taken, put, broadcast or reshaped, none computed.
@@ -340,6 +340,10 @@ class _Lanes:
             if len(op.regions) > 1 and op.regions[1].blocks:
                 work = work + self.region(op.regions[1], active & ~surely)
             return work
+        if name == "scf.while" and _spins_at_barrier(op):
+            # A spin wait at a barrier (Mosaic GPU's `wait_parity` of JAX 0.12.2.post17, its try-wait retried
+            # until the phase completes): one trip's issue, the wait itself the barrier's (`emission`'s).
+            return sum((self.region(region, active) for region in op.regions), Work())
         if op.regions:
             raise Uncounted(f"{name}'s regions")
         self.evaluate(op)
@@ -952,6 +956,18 @@ def _thread(name: str) -> bool:
     """Whether `name` reads a thread's place: its index, its lane."""
     return name in ("gpu.thread_id", "gpu.lane_id") or name.startswith("nvvm.read.ptx.sreg.tid") or (
         name == "nvvm.read.ptx.sreg.laneid")
+
+
+def _spins_at_barrier(op) -> bool:
+    """Whether a loop's regions try a barrier's wait (an `nvvm.mbarrier` op, or inline PTX's `mbarrier.`)."""
+    for region in op.regions:
+        for block in region.blocks:
+            for inner in block.operations:
+                held = inner.operation
+                asm = str(held.attributes["asm_string"]) if "asm_string" in held.attributes else ""
+                if held.name.startswith("nvvm.mbarrier") or "mbarrier." in asm:
+                    return True
+    return False
 
 
 def _yielded(op) -> list:

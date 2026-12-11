@@ -13,6 +13,7 @@ have to be the reference's.
 import functools
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -159,11 +160,77 @@ def truth(tmp_path_factory) -> Draws:
     return Draws(tmp_path_factory.mktemp("truth"), {"fsdp": 8}, processes=1, float64=True)
 
 
+VARIANTS = """
+import functools, json, os, sys
+from pathlib import Path
+mode, base = sys.argv[1], Path(sys.argv[2])
+os.environ['XDG_CACHE_HOME'] = str(base / 'home')
+from dew.training.runtime import prepare_process
+prepare_process()
+import jax, jax.numpy as jnp
+from jax.sharding import NamedSharding, PartitionSpec as P
+from dew import _cache
+from dew.nn.kernels.templates import report
+rank, mesh = jax.process_index(), jax.make_mesh((jax.device_count(),), ('data',))
+ROWS = {'a': 2, 'b': 3}
+
+def step(x):
+    return (x * 2.0).sum()
+
+def lowered(name):
+    shape, placed = (ROWS[name] * jax.device_count(), 8), NamedSharding(mesh, P('data'))
+    return jax.jit(step).lower(jax.ShapeDtypeStruct(shape, jnp.float32, sharding=placed))
+
+def compiled(names):
+    programs = [(lowered(n), None, functools.partial(lowered, n)) for n in names]
+    return dict(zip(names, report.compiled_at_once(programs)))
+
+def files(directory):
+    return {path.name for path in directory.iterdir() if path.is_file()}
+
+if mode == 'warm':
+    cache = base / 'shared'
+    _cache.enable_compilation_cache(str(cache), implicit=True)
+    jax.config.update('jax_agree_cache_reads_between_hosts', False)
+    written = {}
+    for name in ROWS:
+        before = files(cache)
+        compiled([name])
+        written[name] = sorted(files(cache) - before)
+    (base / f'warm{rank}.json').write_text(json.dumps(written))
+else:
+    # One CPU: `compiled_at_once` compiles one program at a time, in each process's order (`compile_threads`).
+    os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
+    _cache.enable_compilation_cache(str(base / f'own{rank}'), implicit=True)
+    hits = []
+    jax.monitoring.register_event_listener(
+        lambda event, **_: hits.append(event) if event == '/jax/compilation_cache/cache_hits' else None)
+    held = compiled(['a', 'b'] if rank == 0 else ['b', 'a'])
+    values = {}
+    for name in ROWS:
+        x = jax.device_put(jnp.ones((ROWS[name] * jax.device_count(), 8)), NamedSharding(mesh, P('data')))
+        values[name] = float(held[name](x))
+    (base / f'run{rank}.json').write_text(json.dumps({
+        'agreed': jax.config.jax_agree_cache_reads_between_hosts, 'hits': len(hits), 'values': values}))
+"""
+"""Two specializations of one program, `jit_step` at two shapes, compiled at once through Dew's compile
+point (`report.compiled_at_once`) on each process of a pool: warmed into one cache (`warm`, every process
+compiling both, process 0 writing them), then run from caches of their own (`run`), a held by both and b
+by process 1 alone, process 0 asking a then b and process 1 b then a, each compiling one at a time."""
+
+
 @pytest.mark.parametrize("shared", [True, False], ids=["shared", "apart"])
 def test_a_pool_caches_by_default_only_where_its_processes_share_the_directory(tmp_path, monkeypatch, shared):
     """A pool of two processes caches its compilations under the user's cache directory where both
     read it as one, and leaves the cache off where each has its own: JAX writes entries from process
-    0 alone, so caches apart would find a step on one process and compile it on the other."""
+    0 alone, so caches apart would find a step on one process and compile it on the other. Wherever a
+    pool's processes hold different programs in their caches, they agree program by program whether every
+    one reads it (`jax_agree_cache_reads_between_hosts`, Dew's for every pool): of two variants of one step,
+    named alike and asked for in opposite orders, the one both hold is read on both, the one one holds is
+    compiled on both, and both processes step them (row 16011: one process read its step from its cache
+    while the other compiled it, its autotuning spread over the hosts, and the pool stood with every GPU
+    idle). Each compiling one at a time, a pool's processes take their programs in one order
+    (`report._pool_order`): in orders of their own each would wait on a program the other had not begun."""
     program = (
         "import json, os, sys\n"
         "from pathlib import Path\n"
@@ -194,6 +261,22 @@ def test_a_pool_caches_by_default_only_where_its_processes_share_the_directory(t
     held = Path(directories[0])
     assert directories == [str(held)] * 2
     assert held.parent == tmp_path / "home" / "dew" / "xla" and held.name.startswith(minor)
+    variants = tmp_path / "variants"
+    variants.mkdir()
+    for mode in ("warm", "run"):
+        if mode == "run":
+            written = json.loads((variants / "warm0.json").read_text())
+            for rank, names in enumerate((("a",), ("a", "b"))):
+                (variants / f"own{rank}").mkdir()
+                for file in (file for name in names for file in written[name]):
+                    shutil.copy(variants / "shared" / file, variants / f"own{rank}" / file)
+        done = launch("--processes-per-host", "2", "--", sys.executable, "-c", VARIANTS, mode, str(variants),
+                      devices=1, timeout=300)
+        assert done.returncode == 0, done.stdout + done.stderr
+    runs = [json.loads((variants / f"run{rank}.json").read_text()) for rank in range(2)]
+    assert [(run["agreed"], run["hits"]) for run in runs] == [(True, 1)] * 2, runs
+    # Each variant's ones, two rows a device of two (a) or three (b), eight wide, doubled and summed.
+    assert runs[0]["values"] == runs[1]["values"] == {"a": 64.0, "b": 96.0}, runs
 
 
 def test_hybrid_sharding_groups_hosts_into_replicas_and_trains_like_fsdp(tmp_path, reference, truth):

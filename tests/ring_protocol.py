@@ -68,7 +68,15 @@ from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.extend import core as jcore
 
 from dew.nn import derivative_kinds
-from dew.nn.kernels.templates import across, after_walk, gathered, inline_forms, mosaic, mosaic_sm80
+from dew.nn.kernels.templates import (
+    across,
+    after_walk,
+    block_reads,
+    gathered,
+    inline_forms,
+    mosaic,
+    mosaic_sm80,
+)
 from dew.nn.programs import called
 
 THREAD_AXIS = "wg"
@@ -146,9 +154,8 @@ class _Interpreter:
 
     def equation(self, equation, values) -> list:
         name, params = equation.primitive.name, equation.params
-        if name in ("axis_index", "fresh_axis_index"):
-            # A grid, thread or warp axis's index, read once or afresh where it is used
-            # (`plgpu.fresh_axis_index`).
+        if name == "axis_index":
+            # A grid, thread or warp axis's index.
             axis = params["axis_name"]
             if self.warp is not None and axis is self.warp[0]:
                 return [np.int32(self.warp[1])]
@@ -236,6 +243,9 @@ class _Interpreter:
         for a body of a type there is none for, whose waits or arrivals the checker would not see."""
         params = equation.params
         body = params["mgpu_fn"]
+        if isinstance(body, block_reads.BlockRead):
+            # A grid axis's index read afresh where it is used (`block_reads.fresh_index`): `axis_index`'s.
+            return [np.int32(0)]
         read = INLINED.get(type(body))
         if read is None:
             raise ValueError(f"an inlined body the checker reads no events of ({body!r}): state them, or "
@@ -262,16 +272,17 @@ class _Interpreter:
         jaxpr = params["jaxpr"]
         allocated = []
         for var, layout in zip(jaxpr.invars[len(values):], params["ref_transforms"], strict=True):
-            aval = var.aval
-            inner = aval.inner_aval
-            barrier = hasattr(inner.dtype, "num_arrivals")
+            inner = var.aval.inner_aval
             self.refs += 1
             # A `RefUnion`'s are each member's, a tuple a member (`RefUnion.get_ref_transforms`), which its
-            # members' views select by their aliasing transform: its own memory is laid out by none.
+            # members' views select by their aliasing transform: its own memory is laid out by none, and
+            # holds no value of its own (JAX 0.12.2.post17's union, no dtype or shape) and no barrier.
             union = any(isinstance(each, tuple) for each in layout)
+            barrier = not union and hasattr(inner.dtype, "num_arrivals")
             allocated.append(Ref(f"{'barrier' if barrier else 'smem'}{self.refs}", barrier=barrier,
                                  num_arrivals=inner.dtype.num_arrivals if barrier else 0,
-                                 shape=tuple(inner.shape), layout=() if union else tuple(layout)))
+                                 shape=() if union else tuple(inner.shape),
+                                 layout=() if union else tuple(layout)))
         self.allocated += allocated
         before = len(self.events)
         found = self.run(jaxpr, [], [*values, *allocated])

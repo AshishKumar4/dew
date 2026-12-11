@@ -130,25 +130,27 @@ SCALAR_PREDICATES = [
     # int8's -1.
     (lambda wg: lax.max((wg * 254).astype(jnp.int16) + jnp.int16(1), jnp.int16(1)).astype(jnp.int8) == -1,
      [0, 128]),
-    # A clamp of a product stated unsigned of signed operands, between unsigned bounds: its product unknown,
-    # both branches (Lane's own typing takes the upper bound at both warpgroups, base review 117cc9088 F1).
+    # A clamp of a minimum stated unsigned of signed operands, between unsigned bounds: its minimum unknown,
+    # both branches (Lane's own typing takes the upper bound at both warpgroups, base review 117cc9088 F1;
+    # a product so stated Mosaic GPU no longer lowers).
     (lambda wg: lax.clamp((wg - 5).astype(jnp.uint32),
-                          lax.mul_p.bind(wg - 2, jnp.int32(1), out_dtype=jnp.dtype(jnp.uint32)),
+                          lax.min_p.bind(wg - 2, jnp.int32(2 ** 30), out_dtype=jnp.dtype(jnp.uint32)),
                           (wg - 4).astype(jnp.uint32)) == (wg - 4).astype(jnp.uint32),
      [128, 128]),
     # A weak literal beside an int16 operand: Lane materializes it at int16, XLA's fold at int32. Unknown,
     # both branches (base review 7e470364e F1).
     (lambda wg: lax.mul_p.bind(256, (wg + 256).astype(jnp.int16), out_dtype=jnp.dtype(jnp.int16))
      == jnp.int16(0), [128, 128]),
-    # A select of a known arm and a product stated unsigned of signed operands: the product unknown, so the
+    # A select of a known arm and a minimum stated unsigned of signed operands: the minimum unknown, so the
     # select is too, and both warpgroups take the exponential, as Lane's does (base review 7e470364e F2).
     (lambda wg: lax.select_n(wg != 0, jnp.uint32(3),
-                             lax.mul_p.bind(wg - 1, jnp.int32(1), out_dtype=jnp.dtype(jnp.uint32)))
+                             lax.min_p.bind(wg - 1, jnp.int32(2 ** 30), out_dtype=jnp.dtype(jnp.uint32)))
      >= jnp.uint32(2), [128, 128]),
-    # Products stated boolean of integer operands are integers to Lane (2 and 3 times wg + 1, never equal),
-    # not booleans: unknown, both branches, as the GPU's inequality takes it (base review 7e470364e F3).
-    (lambda wg: lax.ne(lax.mul_p.bind(wg + 1, jnp.int32(2), out_dtype=jnp.dtype(jnp.bool_)),
-                       lax.mul_p.bind(wg + 1, jnp.int32(3), out_dtype=jnp.dtype(jnp.bool_))), [128, 128]),
+    # Maxima stated boolean of integer operands are integers to Lane (wg + 1's with 2 and with 3, never
+    # equal), not booleans: unknown, both branches, as the GPU's inequality takes it (base review 7e470364e
+    # F3).
+    (lambda wg: lax.ne(lax.max_p.bind(wg + 1, jnp.int32(2), out_dtype=jnp.dtype(jnp.bool_)),
+                       lax.max_p.bind(wg + 1, jnp.int32(3), out_dtype=jnp.dtype(jnp.bool_))), [128, 128]),
 ]
 """Integer and boolean predicates on a warpgroup's index, each with the exponentials each of two warpgroups'
 programs prices where its row is exponentiated as it holds (`emission.emitted`)."""
@@ -160,8 +162,8 @@ SCALAR_IDS = ["truncated-quotient", "negative-divisor", "remainder-sign", "int8-
         "remainder-by-zero-unknown", "unsigned-quotient-by-zero-unknown",
         "least-quotient-by-minus-one-unknown", "least-remainder-by-minus-one-unknown",
         "min-at-another-signedness", "max-at-its-own-dtype", "max-converted-narrower",
-        "clamp-of-a-signed-product", "weak-literal-product", "select-of-a-stated-product",
-        "stated-boolean-products"]
+        "clamp-of-a-signed-minimum", "weak-literal-product", "select-of-a-stated-minimum",
+        "stated-boolean-maxima"]
 
 UNDEFINED = frozenset({"shift-past-width", "arithmetic-shift-past-width", "quotient-by-zero-unknown",
                        "remainder-by-zero-unknown", "unsigned-quotient-by-zero-unknown",
@@ -247,15 +249,15 @@ def test_a_folds_known_predicates_are_those_each_warpgroup_computes(semantics):
 
 
 @pytest.mark.parametrize("predicate, exponentials", [
-    # A product stated unsigned of signed operands is one Mosaic GPU types by rules of its own: unknown, both
+    # A minimum stated unsigned of signed operands is one Mosaic GPU types by rules of its own: unknown, both
     # branches at both warpgroups (Lane keeps its -1 signed, base review 68aa03836 F2).
-    (lambda wg: lax.ge(lax.mul_p.bind(wg - 1, jnp.int32(1), out_dtype=jnp.dtype(jnp.uint32)), jnp.uint32(2)),
-     256),
+    (lambda wg: lax.ge(lax.min_p.bind(wg - 1, jnp.int32(2 ** 30), out_dtype=jnp.dtype(jnp.uint32)),
+                       jnp.uint32(2)), 256),
     # The second warpgroup's 10 wraps to int4's -6.
     (lambda wg: (wg * 10).astype(jnp.int4) == -6, 128),
     # A float predicate counts both branches at both warpgroups.
     (lambda wg: wg.astype(jnp.float32) == jnp.float32(2.0 ** -140), 256),
-], ids=["product-at-another-signedness", "int4-wrap", "float-unknown"])
+], ids=["minimum-at-another-signedness", "int4-wrap", "float-unknown"])
 def test_a_launchs_cost_counts_a_scalar_predicate_as_the_gpu_computes_it(predicate, exponentials):
     """A kernel of two warpgroups exponentiating its row where a predicate on the warpgroup's index holds:
     its launch's cost (`emission.costed`, the estimate XLA and Dew's FLOP count read) states the
@@ -923,45 +925,10 @@ estimates = sorted(str(equation.params.get("cost_estimate")) for equation in pro
                    if equation.primitive in programs.NATIVE_KERNELS)
 kept = {"counted": list(counted), "estimates": estimates}
 
-import dataclasses, tempfile
+import tempfile
 from jax.experimental import pallas as pl
-from jax.experimental.mosaic.gpu import utils as mgpu_utils
-from jax.experimental.pallas import mosaic_gpu as plgpu, triton as plgpu_triton
-from jax.extend.mlir import ir
-from jax.extend.mlir.dialects import arith, memref
-from dew.nn.kernels.templates import report
+from jax.experimental.pallas import triton as plgpu_triton
 from dew.nn.kernels.templates.cost import Stated
-
-@dataclasses.dataclass(frozen=True)
-class Scaled:
-    times: int = dataclasses.field(repr=False)
-
-    def __call__(self, ctx, ref):
-        del ctx
-        word = memref.load(ref, [arith.index_cast(ir.IndexType.get(), mgpu_utils.thread_idx())])
-        for _ in range(self.times):
-            word = arith.mulf(word, arith.constant(ir.F32Type.get(), 2.0))
-        memref.store(word, ref, [arith.index_cast(ir.IndexType.get(), mgpu_utils.thread_idx())])
-
-def kernel(times):
-    def body(out, staged):
-        del out
-        plgpu.inline_mgpu(arg_types=(plgpu.RefType(),))(Scaled(times))(staged)
-    launch = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((128,), jnp.float32), num_threads=1,
-                          thread_name="wg", kernel_name="alike",
-                          scratch_types=[plgpu.SMEM((128,), jnp.float32)])
-    (found,) = [equation for equation in programs.equations(jax.make_jaxpr(launch)().jaxpr)
-                if equation.primitive in programs.NATIVE_KERNELS]
-    return found
-
-report.named_here = lambda name: True
-works = {}
-with tuning.verdicts_kept_in(sys.argv[1]), generation.assumed("sm90"):
-    bodies = {times: kernel(times) for times in (1, 3)}
-    assert len({str(found) for found in bodies.values()}) == 1
-    for times, found in bodies.items():
-        emission._COUNTED.clear()
-        works[times] = tuning.encoded(emission._counted_once(found, Stated(steps=0, bytes_accessed=0)).work)
 
 row = jax.ShapeDtypeStruct((128,), jnp.float32)
 def doubled(x_ref, o_ref):
@@ -974,58 +941,24 @@ with tempfile.TemporaryDirectory() as apart, tuning.verdicts_kept_in(apart), gen
     warps = [only(pl.pallas_call(doubled, out_shape=row, grid=(1,), name="warped",
                                  compiler_params=plgpu_triton.CompilerParams(num_warps=warps))).warps
              for warps in (1, 8)]
-print(json.dumps({**kept, "alike": works, "warps": warps}))
+print(json.dumps({**kept, "warps": warps}))
 """
 """Counted in a fresh process over a tuning store held in the directory argv[1]: an H100's attention forward
-traced, the kernels it counted (`emission._launched`, by name) and the estimates its kernels carry; then two
-kernels of one name and one printed body, each inlining a Mosaic GPU function whose hidden state (a field no
-text shows) multiplies its word once or three times, each a first count in its process: the work each
-counted (`alike`); and one Pallas Triton body of one name at one warp and at eight, the warps each count
-issues over (`warps`)."""
+traced, the kernels it counted (`emission._launched`, by name) and the estimates its kernels carry; then one
+Pallas Triton body of one name at one warp and at eight, the warps each count issues over (`warps`)."""
 
 
-def test_a_counted_kernels_body_is_encoded_where_its_lowering_reads_it(tmp_path):
-    """An H100's attention forward traced, its template kernel counted as it is and its count kept by its
-    body's encoding (`emission._encoded_body`): the Pallas lowering cache then holds the placed encoding of
-    the body itself, the one a lowering of a kernel that reads its mesh keys on (`lowering_cache._key`), so
-    such a body is encoded once (a copy renamed apart for its count was encoded, and the body again by its
-    lowering)."""
-    from jax._src.pallas.mosaic_gpu import lowering_cache
-
-    from dew.nn.attention import scaled_dot_product_attention
-    from dew.nn.kernels import tuning
-    from dew.nn.kernels.templates import attention_mosaic
-
-    def forward(q, k, v):
-        tiles = attention_mosaic.Tiles(64, 128, 2, 2, family="wgmma")
-        with tuning.pinned({attention_mosaic.MosaicForward: tiles}):
-            return scaled_dot_product_attention(q, k, v, causal=False, implementation="template")
-
-    operand = jax.ShapeDtypeStruct((1, 1024, 4, 64), jnp.bfloat16)
-    with tuning.verdicts_kept_in(str(tmp_path)), generation.assumed("sm90"):
-        emission._COUNTED.clear()
-        traced = jax.make_jaxpr(forward)(operand, operand, operand)
-    bodies = [emission._body(equation) for equation in programs.equations(traced.jaxpr)
-              if equation.primitive in programs.NATIVE_KERNELS]
-    assert any(True in lowering_cache._ENCODED_JAXPRS.get(body, {}) for body in bodies), len(bodies)
-
-
-def test_a_launchs_count_is_kept_for_the_next_start_by_its_bodys_structure(tmp_path):
+def test_a_launchs_count_is_kept_for_the_next_start_by_its_kernels_identity(tmp_path):
     """The kernels an H100's attention forward names and counts as it traces are kept in the tuning store for
     what decides each count: a next start, a process of its own over the same store, traces the forward
     again and reads each count from the store, counting none, its kernels' estimates those the first start
-    counted (row 15557: a GEMM-heavy model's start counted its kernels afresh). Its kernels' bodies hold the
-    Mosaic GPU functions their stores inline, which a count runs. Two kernels whose names and printed bodies
-    agree but whose inlined Mosaic GPU function emits other instructions (a hidden field multiplies its word
-    once or three times) each count their own work, and the next start reads each its own: a kept count is
-    keyed on the body's structure and every callable it runs (`emission._kept_key`), never on the body's
-    text, which keyed the second kernel on the first's count. A Triton launch's warps, its parameters' and no
-    part of its body, keep two counts of one name and body apart. One process pair holds them all."""
+    counted (row 15557: a GEMM-heavy model's start counted its kernels afresh), keyed on each kernel's
+    identity (`report.kernel_identity`: its launch, all its body is traced from and Dew's code it runs). A
+    Triton launch's warps, its parameters' and no part of its body, keep two counts of one name and body
+    apart. One process pair holds them all."""
     from process_support import fresh
 
     first, second = fresh(KEPT_COUNTS, str(tmp_path)), fresh(KEPT_COUNTS, str(tmp_path))
     assert first["counted"] and first["estimates"], first
     assert (second["counted"], second["estimates"]) == ([], first["estimates"]), second
-    assert first["alike"]["1"] != first["alike"]["3"], first
-    assert second["alike"] == first["alike"], (first, second)
     assert first["warps"] == second["warps"] == [1, 8], (first, second)
