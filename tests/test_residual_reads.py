@@ -339,7 +339,11 @@ def test_a_looped_spatial_attention_block_is_its_block_at_one_pass_and_refined_r
     """A U-Net level whose spatial attention blocks loop their transformers by residual reads computes at one
     pass what the unlooped U-Net computes, bit for bit, its transformers stored as they are; at two passes
     each looped block sows its walk's ends under its own path (`refined_sites`), and the model's `refined`
-    evaluates each block's second evaluation there from its own variables, the noise time apart."""
+    evaluates each block's second evaluation there from its own variables, the noise time apart, calling its
+    transformers at exactly the paths the forward calls them at under the block's site (`module.path`), which
+    an interception of the model's calls dispatches by (an adapter's factors, a quantization's scales)."""
+    from dew.nn.attention_blocks import BasicTransformerBlock
+
     images, noise = jax.random.normal(jax.random.key(1), (1, 8, 8, 4)), jnp.array([0.4])
     condition = DenoisingCondition(context=jax.random.normal(jax.random.key(2), (1, 3, 16)))
     once = _unet(Loop(1, step_norm=False, rule=ResidualReads(1, TimeReads(3))))
@@ -349,7 +353,16 @@ def test_a_looped_spatial_attention_block_is_its_block_at_one_pass_and_refined_r
                                                     conditioning=condition))
     twice = _unet(Loop(2, step_norm=False, rule=ResidualReads(1, TimeReads(3))))
     variables = twice.init(jax.random.key(0), images, noise, conditioning=condition)
-    _, state = twice.apply(variables, images, noise, conditioning=condition, mutable=[REFINEMENT])
+    called = []
+
+    def recorded(next_fn, args, kwargs, context):
+        if isinstance(context.module, BasicTransformerBlock) and context.method_name == "__call__":
+            called.append(tuple(context.module.path))
+        return next_fn(*args, **kwargs)
+
+    with nn.intercept_methods(recorded):
+        _, state = twice.apply(variables, images, noise, conditioning=condition, mutable=[REFINEMENT])
+    forward = set(called)
     sites = twice.refined_sites()
     assert set(sites) == {"down_0/attention_0", "middle_attention", "up_0/attention_0", "up_0/attention_1"}
     for site in sites:
@@ -357,8 +370,12 @@ def test_a_looped_spatial_attention_block_is_its_block_at_one_pass_and_refined_r
         for key in site.split("/"):
             sown = sown[key]
         anchor, first, last = (jnp.asarray(sown[name][0]) for name in ("anchor", "first", "last"))
-        np.testing.assert_array_equal(
-            twice.apply(variables, anchor, first, 0.0, condition.context, site=site, method="refined"), last)
+        called.clear()
+        with nn.intercept_methods(recorded):
+            refined = twice.apply(variables, anchor, first, 0.0, condition.context, site=site, method="refined")
+        np.testing.assert_array_equal(refined, last)
+        steps = tuple(site.split("/"))
+        assert set(called) == {path for path in forward if path[:len(steps)] == steps}
 
 
 def test_a_u_net_looping_by_pass_lists_no_refined_site_and_counts_no_query():
@@ -372,36 +389,3 @@ def test_a_u_net_looping_by_pass_lists_no_refined_site_and_counts_no_query():
     out, sown = by_pass.apply(variables, images, noise, conditioning=condition, mutable=[REFINEMENT])
     assert out.shape == images.shape and sown.get(REFINEMENT, {}) == {}
     assert by_pass.refined_sites() == {}
-
-
-def test_a_looped_spatial_attention_blocks_refined_query_calls_each_transformer_at_its_forward_path():
-    """Each looped spatial attention block's `refined` query calls its transformers at the paths the forward
-    calls them at (`module.path`, `down_0/attention_0/layer_0` and on), which an interception of the model's
-    calls dispatches by (an adapter's factors, a quantization's scales): the query's paths are exactly the
-    forward's under the block's site."""
-    from dew.nn.attention_blocks import BasicTransformerBlock
-
-    images, noise = jax.random.normal(jax.random.key(1), (1, 8, 8, 4)), jnp.array([0.4])
-    condition = DenoisingCondition(context=jax.random.normal(jax.random.key(2), (1, 3, 16)))
-    twice = _unet(Loop(2, step_norm=False, rule=ResidualReads(1, TimeReads(3))))
-    variables = twice.init(jax.random.key(0), images, noise, conditioning=condition)
-    called = []
-
-    def recorded(next_fn, args, kwargs, context):
-        if isinstance(context.module, BasicTransformerBlock) and context.method_name == "__call__":
-            called.append(tuple(context.module.path))
-        return next_fn(*args, **kwargs)
-
-    with nn.intercept_methods(recorded):
-        _, state = twice.apply(variables, images, noise, conditioning=condition, mutable=[REFINEMENT])
-    forward = set(called)
-    for site in twice.refined_sites():
-        sown = state[REFINEMENT]
-        for key in site.split("/"):
-            sown = sown[key]
-        anchor, first = (jnp.asarray(sown[name][0]) for name in ("anchor", "first"))
-        called.clear()
-        with nn.intercept_methods(recorded):
-            twice.apply(variables, anchor, first, 0.0, condition.context, site=site, method="refined")
-        steps = tuple(site.split("/"))
-        assert set(called) == {path for path in forward if path[:len(steps)] == steps}
