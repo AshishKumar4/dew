@@ -273,9 +273,8 @@ class QuestionField:
     when: Literal["always", "labelled", "trained", "grouped"] = "always"
 
     def __post_init__(self):
-        from dew.data.plan import normalize_dtype
-
-        normalize_dtype(self)
+        if self.dtype is not None:
+            object.__setattr__(self, "dtype", np.dtype(self.dtype))
 
     def empty(self, questions: int, width: int) -> np.ndarray:
         """The field over `questions` slots of `width` options each, every slot at its fill."""

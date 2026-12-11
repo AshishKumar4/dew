@@ -158,9 +158,8 @@ class Head(nn.Module):
 
 class _TypedHead(Head):
     def __post_init__(self):
-        from dew.data.plan import normalize_dtype
-
-        normalize_dtype(self)
+        if self.dtype is not None:
+            object.__setattr__(self, "dtype", np.dtype(self.dtype))
         super().__post_init__()
 
 
