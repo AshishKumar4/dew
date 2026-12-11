@@ -67,6 +67,16 @@ def restarted(fn, shape: dict):
     return lambda drawn: fn(dataclasses.replace(drawn, starts=operands.starts))
 
 
+def recurred(hooks: recurrence.Hooks) -> Callable:
+    """`hooks`' truth over a call's operands and documents: the recurrence a token at a time
+    (`token_by_token`), a form of two ranks a token, which no decode step takes, the portable math."""
+    def truth(operands: Chunk, starts=None):
+        operands = dataclasses.replace(operands, starts=starts)
+        return chunk_on("xla", hooks, operands) if hooks.ranks > 1 else token_by_token(hooks, operands)
+
+    return truth
+
+
 def interpreted_gradient(case: str, dtype: str, remat: str) -> Callable:
     """An interpreted gradient case's test, its one declaration: the case among `INTERPRETED_GRADIENT` and
     its check 1 (`the_mosaic_gradient_is_as_exact_as_its_reference`) run by the test it decorates, a check-1
@@ -451,7 +461,7 @@ def test_an_fp32_call_on_the_template_trains_as_the_portable_math_under_the_accu
     seeds: 128, 12 a task (32 a task exceeded its budget, row 14410). The turned form's packed eight seeds
     two tasks: whole, they exceed a task's budget (row 10885)."""
     from map_judge import marked_seeds
-    from test_recurrence_chunk import assert_packed_on_par, marked, token_by_token
+    from test_recurrence_chunk import assert_packed_on_par, marked
     from test_recurrence_mosaic import LENGTH, REFUSED, TURNED, hooked_draw, taken
     from test_recurrence_stability import SITES
 
@@ -468,11 +478,6 @@ def test_an_fp32_call_on_the_template_trains_as_the_portable_math_under_the_accu
     def on(operands, starts=None):
         return chunk_on("mosaic_gpu", hooks, dataclasses.replace(operands, starts=starts), **bound)
 
-    def recurred(operands, starts=None):
-        if hooks.ranks > 1:
-            return chunk_on("xla", hooks, dataclasses.replace(operands, starts=starts))
-        return token_by_token(hooks, dataclasses.replace(operands, starts=starts))
-
     def drawn(seed):
         (operands,) = hooked_draw(hooks, packed=False, seed=seed)
         return operands, cotangents(operands, seed)
@@ -484,7 +489,7 @@ def test_an_fp32_call_on_the_template_trains_as_the_portable_math_under_the_accu
             jax.eval_shape(with_gradients(functools.partial(rule, starts=starts)), sample, cotangent)
         return
     shards = request.node.get_closest_marker("check1_shards")
-    assert_packed_on_par(rule, recurred, drawn, f"{form} fp32 on the template", packed=packed,
+    assert_packed_on_par(rule, recurred(hooks), drawn, f"{form} fp32 on the template", packed=packed,
                          documents=documents, length=LENGTH, seeds=marked_seeds(request) if shards else 8)
 
 
@@ -497,7 +502,7 @@ def test_an_fp32_calls_scores_cancelling_in_their_leading_parts_train_as_the_rec
     each order's terms in one accumulator (`Family.apart`'s `grouped`, row 15347), carry the result. Output,
     final memory and every operand's gradient on par with the recurrence a token at a time from float64
     (check 1), as the drawn calls are (the test above)."""
-    from test_recurrence_chunk import assert_packed_on_par, token_by_token
+    from test_recurrence_chunk import assert_packed_on_par
     from test_recurrence_mosaic import LENGTH, TURNED, hooked_draw
     from test_recurrence_stability import SITES
 
@@ -505,11 +510,6 @@ def test_an_fp32_calls_scores_cancelling_in_their_leading_parts_train_as_the_rec
 
     def on(operands, starts=None):
         return chunk_on("mosaic_gpu", hooks, dataclasses.replace(operands, starts=starts))
-
-    def recurred(operands, starts=None):
-        if hooks.ranks > 1:
-            return chunk_on("xla", hooks, dataclasses.replace(operands, starts=starts))
-        return token_by_token(hooks, dataclasses.replace(operands, starts=starts))
 
     def drawn(seed):
         (operands,) = hooked_draw(hooks, packed=False, seed=seed)
@@ -523,7 +523,7 @@ def test_an_fp32_calls_scores_cancelling_in_their_leading_parts_train_as_the_rec
         operands = dataclasses.replace(operands, query=query, key=(key - along * direction).astype(key.dtype))
         return operands, cotangents(operands, seed)
 
-    assert_packed_on_par(formed("accurate", on), recurred, drawn, f"{form} fp32 cancelling scores",
+    assert_packed_on_par(formed("accurate", on), recurred(hooks), drawn, f"{form} fp32 cancelling scores",
                          packed=False, documents=(), length=LENGTH, seeds=8)
 
 

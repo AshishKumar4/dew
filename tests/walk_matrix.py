@@ -12,8 +12,7 @@ import functools
 
 import jax
 import jax.numpy as jnp
-import test_diagonal_scan
-import test_wkv4
+import numpy as np
 from kernel_matrix import AXES, matrix_cell
 from reference_error import assert_as_exact
 
@@ -41,17 +40,84 @@ SEEDS = 8
 """A cell's declared draws against the portable math (check 1)."""
 
 
-def _differentiated(choice: str):
-    """The test module's `differentiated` and its truth, the op's recurrence a token at a time."""
-    if choice == "diagonal_scan":
-        return test_diagonal_scan.differentiated, test_diagonal_scan.token_by_token
-    return test_wkv4.differentiated, rwkv4.recurrent_wkv4
+ROWS = 2
+"""A draw's rows."""
+
+WIDE = 128
+"""An RWKV4 draw's channels: a warpgroup's, a channel a thread (`templates.recurrence.wkv4`)."""
+
+CHANNELS = 256
+"""An HGRN draw's channels."""
+
+
+def differentiated(fn):
+    """`fn(*operands, starts)` as `run(*operands, starts, cotangents)`, which returns its output and final
+    state and the gradients of every operand under the cotangents (`starts` is no input of a gradient)."""
+    def run(*given):
+        *operands, starts, cotangents = given
+        out, pull = jax.vjp(lambda *operands: fn(*operands, starts), *operands)
+        return out, *pull(cotangents)
+
+    return run
+
+
+def token_by_token(x, g, state, starts):
+    """HGRN's diagonal recurrence a token at a time, as fla's naive HGRN writes it (fla/ops/hgrn/naive.py):
+    each token's state `exp(g_t) h_{t-1} + x_t` its output, the last the final state; a document's first
+    token (`starts`) its own write alone."""
+    def step(h, token):
+        x_t, g_t, first = token
+        h = jnp.where(first[:, None], x_t, jnp.exp(g_t) * h + x_t)
+        return h, h
+
+    final, out = jax.lax.scan(step, state, (jnp.moveaxis(x, 1, 0), jnp.moveaxis(g, 1, 0), starts.T))
+    return jnp.moveaxis(out, 0, 1), final
+
+
+TRUTHS = {"diagonal_scan": token_by_token, "wkv4": rwkv4.recurrent_wkv4}
+"""Each op's recurrence a token at a time, its cells' truth in float64: fla's naive HGRN and its RWKV4."""
+
+
+def _starts(rng: np.random.Generator, length: int, packed: bool) -> np.ndarray:
+    """Each row's documents' first tokens where `packed` (a row's first among them, three more at random),
+    else none."""
+    starts = np.zeros((ROWS, length), bool)
+    if packed:
+        starts[:, 0] = [True, False]
+        starts[:, rng.integers(1, length, size=3)] = True
+    return starts
+
+
+def _diagonal_draw(seed: int, length: int, dtype, packed: bool):
+    """HGRN's operands: writes normal in `dtype`, log forget gates `log sigmoid(n + 2)` (HGRN's forget gate a
+    sigmoid, most near one), a state entering, fp32, the documents (`_starts`) and the cotangents last."""
+    rng = np.random.default_rng([1453, seed, length])
+    x = rng.standard_normal((ROWS, length, CHANNELS))
+    g = -np.logaddexp(0.0, -(rng.standard_normal((ROWS, length, CHANNELS)) + 2.0))
+    state = rng.standard_normal((ROWS, CHANNELS))
+    starts = _starts(rng, length, packed)
+    cotangents = (rng.standard_normal(x.shape).astype(dtype),
+                  rng.standard_normal(state.shape).astype(np.float32))
+    return x.astype(dtype), g.astype(np.float32), state.astype(np.float32), starts, cotangents
+
+
+def _wkv4_draw(seed: int, length: int, dtype, packed: bool):
+    """RWKV4's operands: a channel's decay and bonus, keys spread over a few units (the running maximum's
+    range) and values in `dtype`, a carry entering whose denominator is positive and numerator its values'
+    mean's scale, fp32, the documents (`_starts`) and the cotangents last."""
+    normal = np.random.default_rng([1455, seed, length]).standard_normal
+    time_decay, time_first = normal((WIDE,)), normal((WIDE,))
+    key, value = 2.0 * normal((ROWS, length, WIDE)), normal((ROWS, length, WIDE))
+    beta = np.exp(normal((ROWS, WIDE)))
+    state = np.stack([beta * normal((ROWS, WIDE)), beta, normal((ROWS, WIDE))], axis=1)
+    starts = _starts(np.random.default_rng([1455, seed]), length, packed)
+    cotangents = (normal(key.shape).astype(dtype), normal(state.shape).astype(np.float32))
+    return (time_decay.astype(np.float32), time_first.astype(np.float32), key.astype(dtype),
+            value.astype(dtype), state.astype(np.float32), starts, cotangents)
 
 
 def _step(choice: str, kernel: str):
     """`choice`'s op on `kernel` (`generation.chosen`): its outputs and gradients."""
-    differentiated, _ = _differentiated(choice)
-
     def run(*operands):
         with generation.chosen(**{choice: kernel}):
             if choice == "diagonal_scan":
@@ -62,11 +128,10 @@ def _step(choice: str, kernel: str):
 
 
 def _drawn(case: dict[str, str]):
-    """A draw of `case`'s two rows by seed (its test module's)."""
+    """A draw of `case`'s rows by seed (`_diagonal_draw`, `_wkv4_draw`)."""
     dtype, packed = jnp.dtype(case["dtype"]), case["documents"] == "packed"
-    if case["op"] == "diagonal_scan":
-        return test_diagonal_scan.draws(LENGTH, dtype, packed)
-    return test_wkv4.wide_draws(LENGTH, dtype, packed)
+    draw = _diagonal_draw if case["op"] == "diagonal_scan" else _wkv4_draw
+    return lambda seed: draw(seed, LENGTH, dtype, packed)
 
 
 @functools.cache
@@ -104,8 +169,7 @@ def a_channel_walks_training_step_is_on_par(case: tuple[str, ...]) -> None:
     time in float64 the truth): its outputs and final state and every operand's gradient. Its routes are its
     family's (`CHOICES`)."""
     named = dict(zip(AXES["channel_walk"], case, strict=True))
-    differentiated, truth = _differentiated(named["op"])
     with generation.routes() as found:
         assert_as_exact(_step(named["op"], KERNEL), _step(named["op"], "xla"), _drawn(named), "-".join(case),
-                        seeds=SEEDS, truth_fn=jax.jit(differentiated(truth)))
+                        seeds=SEEDS, truth_fn=jax.jit(differentiated(TRUTHS[named["op"]])))
     assert {route.choice for route in found} <= CHOICES

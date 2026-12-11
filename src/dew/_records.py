@@ -546,7 +546,7 @@ def earlier_fields(value: JSON) -> JSON:
     return class_records(value, without_removed)
 
 
-def earlier_described_fields(value: JSON, rewrite: Callable[[Mapping], dict | None] | None = None) -> JSON:
+def earlier_described_fields(value: JSON) -> JSON:
     """`value`, a data plan an earlier Dew saved, with each step description's fields its class lost since
     (`REMOVED_FIELDS`) left out: a description names its class by its dotted path beside its fields
     (`dew.data.plan.structured`), wherever it nests, a plan's step's configuration (`StepIdentity.config`,
@@ -559,8 +559,6 @@ def earlier_described_fields(value: JSON, rewrite: Callable[[Mapping], dict | No
     named = {field for fields in removed.values() for field in fields}
 
     def kept(held: Mapping) -> dict:
-        if rewrite is not None and (updated := rewrite(held)) is not None:
-            return updated
         named_class = held.get("class")
         dropped = removed.get(named_class, frozenset()) if isinstance(named_class, str) else frozenset()
         return {key: entry for key, entry in held.items() if key not in dropped}
@@ -592,8 +590,7 @@ def earlier_described_fields(value: JSON, rewrite: Callable[[Mapping], dict | No
         # A declared identity (`StepIdentity.declared`, which a step's configuration then is too) is opaque,
         # whatever it spells (the API02 review: an identity naming a retired field read as JSON raised).
         if (not (isinstance(config, str) and config.startswith("{")
-                 and (rewrite is not None or any(f'"{field}"' in config for field in named)))
-                or config == step.get("declared")):
+                 and any(f'"{field}"' in config for field in named)) or config == step.get("declared")):
             return planned(step)
         return {key: json.dumps(described(json.loads(config)), sort_keys=True) if key == "config"
                 else planned(entry) for key, entry in kept(step).items()}
