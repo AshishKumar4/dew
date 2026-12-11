@@ -112,17 +112,28 @@ def walked(decide: Decide, variables: Variables, inputs: DecisionInputs, media: 
     # The media's token fields alone after the first piece, which fuses its images once
     # (`ScoringCarry.fused`): no later piece holds their payloads.
     fields = None if media is None else dataclasses.replace(media, conditioning={})
+    offsets = looping.residual_reads(loop) is not None
+    # Auto partitioning chooses each piece's output layout only at compile time. Give the next
+    # piece the row plan's placement in both warm-up and execution, including after compaction.
+    sharding = inputs.tokens.sharding
+    put, put_offsets = _placing(sharding if isinstance(sharding, jax.sharding.NamedSharding) else None)
 
     def onward(held, inputs, start: int, end: int, block: int):
+        def placed(held):
+            if not isinstance(sharding, jax.sharding.NamedSharding):
+                return held
+            return _by_rows(held, put, put_offsets, reads_offsets=offsets)
+
+        held = placed(held)
         # A host scalar each step, one program for every step (`abstract_signature`), no device touched.
         for step in range(start, end):
-            held = later(model, variables, held, inputs, np.int32(step), media=fields, block=block)
+            held = placed(later(model, variables, held, inputs, np.int32(step), media=fields, block=block))
         return held
 
     def ran(held, inputs, start: int, end: int):
         # The last block's passes from `start`, then the head's read.
         held = onward(held, inputs, start, end, last)
-        return held, answered(model, variables, held, inputs, media=fields)
+        return held, put(answered(model, variables, held, inputs, media=fields))
     # Every block before the last walked whole, each later one opened from the walk the one before left.
     held = opened(model, variables, inputs, media=media)
     for block in range(1, last + 1):
@@ -132,7 +143,6 @@ def walked(decide: Decide, variables: Variables, inputs: DecisionInputs, media: 
     staging = compiling_together()
     if confidence_exit is None:
         return logits, None, None
-    offsets = looping.residual_reads(backbone.loop) is not None
     # The pass's windows where its rows not yet sure move on whole (`_movable`), else None.
     moving = (laid if laid is not None and media is None and after < steps
               and _movable(held, inputs, laid.plan, offsets) else None)
@@ -141,6 +151,7 @@ def walked(decide: Decide, variables: Variables, inputs: DecisionInputs, media: 
     repeats = None if laid is None else laid.repeats
     sure, order, going, passes = program(_unsure_first, static_argnames=("after", "steps"))(
         logits, inputs, table, repeats, confidence_exit.rest_bound, after=after, steps=steps)
+    sure = put(sure)
     merged = program(_merged, static_argnames="count")
 
     def whole():
@@ -159,9 +170,7 @@ def walked(decide: Decide, variables: Variables, inputs: DecisionInputs, media: 
         # The windows running on, placed as a pass of that many is, so its programs are that pass's.
         kept, held_inputs = program(_taken, static_argnames=("count", "reads_offsets"))(
             (held, inputs), order, count=plan.global_rows, reads_offsets=offsets)
-        put, put_offsets = _placing(plan)
-        walk = _by_rows(kept, put, put_offsets, reads_offsets=offsets)
-        gone = ran(walk, _mapped(put, held_inputs), after, steps)[1]
+        gone = ran(kept, _mapped(put, held_inputs), after, steps)[1]
         return merged(logits, gone, sure, order, count=plan.global_rows)
 
     width, length = inputs.tokens.shape
@@ -444,18 +453,17 @@ def _taken(tree, order: jax.Array, *, count: int, reads_offsets: bool):
     return taken, _mapped(take, inputs)
 
 
-def _placing(plan: RowPlan):
-    """How a pass of `plan`'s windows places a row-led array and a residual read's offsets (`_by_rows`):
+def _placing(sharding: jax.sharding.NamedSharding | None):
+    """How a pass places a row-led array and a residual read's offsets (`_by_rows`):
     split by row over the mesh's request axes (`RowPlan.sharding`), a shape a block compiling at once states
     so typed, as it is, without a mesh."""
-    sharding = plan.sharding
     if sharding is None:
         return (lambda leaf: leaf), (lambda leaf: leaf)
     after = jax.sharding.NamedSharding(sharding.mesh, jax.sharding.PartitionSpec(None, *sharding.spec))
 
     def placed(to):
-        return lambda leaf: (jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=to)
-                             if isinstance(leaf, jax.ShapeDtypeStruct) else jax.device_put(leaf, to))
+        return lambda leaf: (leaf.update(sharding=to) if isinstance(leaf, jax.ShapeDtypeStruct)
+                             else jax.device_put(leaf, to))
     return placed(sharding), placed(after)
 
 
