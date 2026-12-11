@@ -87,5 +87,3 @@ def test_a_vocabulary_whose_merges_join_byte_tokens_counts_no_more_tokens_than_i
     assert spent == 300
     of = least_tokens(encoder)
     assert of is None or of(text)(0, len(text)) <= spent
-
-

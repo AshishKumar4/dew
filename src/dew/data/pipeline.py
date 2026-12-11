@@ -1125,7 +1125,7 @@ def allocation(count: int, weights: tuple[float, ...], capacities: tuple[int | N
                 held[max(drawn, key=held.__getitem__)] -= 1
                 held[i] = 1
     spare = 0
-    for i, cap in zip(range(len(held)), capacities):
+    for i, cap in zip(range(len(held)), capacities, strict=False):
         if cap is not None and held[i] > cap:
             spare += held[i] - cap
             held[i] = cap

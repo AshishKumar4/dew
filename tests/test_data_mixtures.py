@@ -168,9 +168,8 @@ def test_a_named_chains_order_is_its_names_and_a_position_of_another_name_is_ref
         taken(saving, 1)
         saved = saving.get_state()
         expected = taken(saving, 1)
-    with contextlib.closing(opened("code")) as other:
-        with pytest.raises(ValueError):
-            other.set_state(saved)
+    with contextlib.closing(opened("code")) as other, pytest.raises(ValueError):
+        other.set_state(saved)
     with contextlib.closing(opened("wiki")) as same:
         same.set_state(saved)
         assert taken(same, 1) == expected

@@ -186,8 +186,8 @@ def _sampling_key(key: int | jax.Array | RowKeys, solver: Solver, rows: int) -> 
     return RowKeys(keys)
 
 
-def _stepped(solver: Solver, key: jax.Array | RowKeys, index: jax.Array, x, t, t_next, denoised, eps,
-             state, process, denoise):
+def _stepped[StateT](solver: Solver[StateT], key: jax.Array | RowKeys, index: jax.Array, x, t, t_next,
+                     denoised, eps, state: StateT, process, denoise) -> tuple[jax.Array, StateT]:
     """Run the same solver arithmetic for a batch key and for folded per-row keys. A model called by
     a corrector keeps the prediction's own rounding, not its solver's arithmetic marks."""
     if isinstance(key, RowKeys):

@@ -353,5 +353,3 @@ ONCE = next(cell for cell in CELLS if cell.head == "letters" and not cell.contex
 """The workflow's cell where it holds the claims a run of their own shows: a letter readout's, one row an
 example over one copy of its state, the workflow's shortest rows, whose runs two side by side fit a task's
 memory (a joint row's `dew train` holds nearly 8 GB)."""
-
-

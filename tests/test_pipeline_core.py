@@ -419,9 +419,8 @@ def test_an_edit_to_a_configured_factorys_module_alone_is_environment(tmp_path, 
         edited.set_state(state)
         assert edited.manifest_changes == ()
         assert listed(edited, 2) == expected
-    with contextlib.closing(reader(2)) as other:
-        with pytest.raises(ValueError):
-            other.set_state(state)
+    with contextlib.closing(reader(2)) as other, pytest.raises(ValueError):
+        other.set_state(state)
 
 
 @dataclasses.dataclass(frozen=True)

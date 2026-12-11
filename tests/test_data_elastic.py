@@ -786,4 +786,3 @@ def test_an_elastic_read_of_a_volatile_source_over_several_shares_is_refused(kin
     with pytest.raises(ValueError):
         reader(chain, 0, 2)
     assert len(listed(reader(chain, 0, 1), 2)) == 2
-

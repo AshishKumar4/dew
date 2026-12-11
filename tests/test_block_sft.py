@@ -200,5 +200,3 @@ def test_real_trainer_update_and_checkpoint_resume(source, tmp_path):
                           data, steps=2, checkpoint_every=1, log_every=1)
     assert_tree_equal(resumed.variables, direct.variables)
     assert int(resumed.updates) == 2
-
-

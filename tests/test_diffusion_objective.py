@@ -13,7 +13,6 @@ import optax
 import pytest
 from diffusion_stubs import RES, StubText
 from diffusion_support import applied, float64_gradient, moved_weights
-from flax import linen as nn
 from model_support import attending
 from reference_error import as_given
 
@@ -194,5 +193,3 @@ def test_a_host_master_step_draws_each_examples_noise_as_the_resident_step_does(
     assert_as_exact(host, resident, moved_weights(template.variables), "host-master update",
                     seeds=HOST_MASTER_SEEDS,
                     truth_fn=as_given(lambda variables: truth(variables, float64_pixels(batch))))
-
-

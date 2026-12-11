@@ -152,5 +152,3 @@ def test_an_image_a_record_names_by_path_is_read_past_the_automatic_cache(tmp_pa
     drawn(200)
     assert pixels() == [200] * RECORDS
     assert len(step.calls) == calls, "the costly map before the decode is read back"
-
-

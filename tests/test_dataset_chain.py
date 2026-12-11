@@ -1,7 +1,7 @@
 """The chain surface: stores carry the verbs, mix reads members of every kind, holdout splits by identity."""
 
-import contextlib
 import collections
+import contextlib
 import dataclasses
 from dataclasses import dataclass
 

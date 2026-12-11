@@ -570,4 +570,3 @@ def _memory_order(
         ),
         stages=pipeline.stages[consumed:],
     )
-

@@ -122,12 +122,12 @@ def identified(document: Batch, field: str) -> Batch:
         raise ValueError("a numbered pack names each document by its id, and this one carries none: stamp "
                          "its documents with map_with_index(document_ids) before the pack, as "
                          "presets.lm(numbered=True) does")
-    result = dict(document)
-    result[DOCUMENT_INDEX] = np.full(len(document[field]), int(result.pop(DOCUMENT_ID)) + 1, np.int64)
-    return result
+    marked = dict(document)
+    marked[DOCUMENT_INDEX] = np.full(len(document[field]), int(marked.pop(DOCUMENT_ID)) + 1, np.int64)
+    return marked
 
 
-def numbering[Layout: (Pack, Windows)](stage: Layout) -> tuple[Layout, Callable[[Batch], Batch] | None,
+def numbering[Layout: Pack | Windows](stage: Layout) -> tuple[Layout, Callable[[Batch], Batch] | None,
                                                                Callable[[Batch], Batch] | None]:
     """The stage, document transform and window transform for a numbered pack in either read mode."""
     if isinstance(stage, Pack) and stage.numbered:

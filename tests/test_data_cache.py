@@ -237,5 +237,3 @@ def test_a_stream_into_a_root_with_room_for_one_shard_seals_it_and_writes_no_mor
     assert len(list(tmp_path.rglob("segments/*/seal.json"))) == 1
     assert len(list(tmp_path.rglob("shards/*/*.array_record"))) == 1
     assert len([record for record in caplog.records if record.levelno >= logging.WARNING]) == 1
-
-

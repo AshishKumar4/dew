@@ -1,6 +1,7 @@
 """Conditional publication, transport bounds and URL credentials."""
 
 import contextlib
+import functools
 import json
 import os
 import subprocess
@@ -149,13 +150,20 @@ for url, options in (("gs://bucket/value", {"token": "anon", "endpoint_url": sys
         assert [payload for _, payload in versions[key]] == [b"first", b"second"], key
 
 
+def _observe(row, *, directory):
+    from dew.data.storage import Mirrored
+
+    (directory / f"{os.getpid()}.json").write_text(json.dumps(Mirrored().metrics()))
+    return row
+
+
 COUNTED = ("data/mirror/hits", "data/mirror/misses", "data/mirror/downloaded_bytes")
 """The mirror counters a run's statistics hold to the processes' own, each counted exactly."""
 
 
 def _mirrored_store(tmp_path):
     """Forty records in twenty ArrayRecord shards, read through a fresh Dew mirror, each row's process's
-    counters observed (`_Observed`) in `tmp_path / "observed"`."""
+    counters observed by `_observe` in `tmp_path / "observed"`."""
     import numpy as np
 
     from dew.data import Memory
@@ -168,7 +176,7 @@ def _mirrored_store(tmp_path):
     # An ArrayRecord shard's physical size is far past its two small records: room for every reader's pin.
     source = Files(f"dewcache::file://{root}", storage_options={
         "dewcache": {"cache_storage": str(tmp_path / "mirror"), "max_bytes": 64 << 20}})
-    return Pipeline(source).map(_Observed(tmp_path / "observed"))
+    return Pipeline(source).map(functools.partial(_observe, directory=tmp_path / "observed"))
 
 
 def _workers_counters(observed) -> dict[str, float]:
@@ -176,8 +184,9 @@ def _workers_counters(observed) -> dict[str, float]:
     summed = dict.fromkeys(COUNTED, 0.0)
     for path in observed.glob("*.json"):
         if path.stem != str(os.getpid()):
+            counters = json.loads(path.read_text())
             for name in COUNTED:
-                summed[name] += json.loads(path.read_text()).get(name, 0.0)
+                summed[name] += counters.get(name, 0.0)
     return summed
 
 
@@ -216,5 +225,3 @@ def test_a_runs_mirror_metrics_count_its_loading_workers_reads(tmp_path, workers
     own = since.metrics()
     assert {name: statistics[name] for name in COUNTED} == {name: own.get(name, 0.0) + workers_did[name]
                                                             for name in COUNTED}
-
-

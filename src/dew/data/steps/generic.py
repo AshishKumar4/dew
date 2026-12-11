@@ -54,15 +54,16 @@ class Fields(grain.MapTransform):
         return projected
 
     def map(self, element: Batch) -> Batch:
-        result = self._project(element)
+        projected = self._project(element)
         if self.bookkeeping:
             from dew.data.steps.text import rebound
 
-            result.update((k, v) for k, v in element.items() if k.startswith("_dew_") and k not in result)
+            projected.update((k, v) for k, v in element.items() if k.startswith("_dew_")
+                             and k not in projected)
             names = element.keys() if self.names is None else self.names
             kept = {key for key in names if key not in self.remove}
-            result.update(rebound(element, kept, dict(self.rename)))
-        return result
+            projected.update(rebound(element, kept, dict(self.rename)))
+        return projected
 
 
 @dataclasses.dataclass(frozen=True)
