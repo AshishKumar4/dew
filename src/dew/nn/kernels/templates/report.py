@@ -2124,7 +2124,7 @@ def compiled_at_once(programs: Sequence[tuple[jax.stages.Lowered, jax.stages.Com
     in turn. `kept_from` given, each program's kept lowering is appended to its own list. A pool's processes
     take theirs in one order (`_pool_order`): each multi-process program's cache read is agreed, and its
     autotuning spans the hosts, so orders of their own would wait on programs the others have not begun."""
-    order = _pool_order([lowered for lowered, _, _ in programs])
+    order = _pool_order([(lowered, options) for lowered, options, _ in programs])
     taken = [programs[index] for index in order]
     firsts = compiling.attempts([(lowered, options) for lowered, options, _ in taken])
     held = refusal_snapshot()
@@ -2140,12 +2140,31 @@ def compiled_at_once(programs: Sequence[tuple[jax.stages.Lowered, jax.stages.Com
     return [program for program in kept_programs if program is not None]
 
 
-def _pool_order(lowerings: Sequence[jax.stages.Lowered]) -> list[int]:
-    """The order a process takes `lowerings` in: as given alone, in a pool by their modules' digests."""
+def _pool_order(programs: Sequence[tuple[jax.stages.Lowered, jax.stages.CompilerOptions | None]]
+                ) -> list[int]:
+    """The order a process takes `programs`, each a lowering and its options, in: as given alone; in a pool
+    by the identity its processes agree each one's cache read under (`_program_identity`), then its options,
+    so every process asks its votes in one order (a program under two sets of options votes on each under
+    its own cache key, an order apart costing a compile, never a wait)."""
     if jax.process_count() == 1:
-        return list(range(len(lowerings)))
-    digests = [hashlib.sha256(lowered.as_text().encode()).hexdigest() for lowered in lowerings]
-    return sorted(range(len(lowerings)), key=lambda index: (digests[index], index))
+        return list(range(len(programs)))
+    keys = [(_program_identity(lowered), repr(sorted((options or {}).items())))
+            for lowered, options in programs]
+    return sorted(range(len(programs)), key=lambda index: (*keys[index], index))
+
+
+def _program_identity(lowered: jax.stages.Lowered) -> str:
+    """The identity a pool's processes agree `lowered`'s cache read under (`jax._src.compiler._program`, the
+    one `jax_agree_cache_reads_between_hosts` votes under): its IR as its cache key hashes it, with no debug
+    information or partitioning pointers, and its devices' ids, its placement and the processes taking
+    part. Empty for a lowering holding no devices of its own (not a jit's), which no vote reads."""
+    from jax._src import compiler
+    from jax._src.interpreters import pxla
+
+    lowering = lowered._lowering
+    if not isinstance(lowering, pxla.MeshComputation) or lowering._device_list is None:
+        return ""
+    return compiler._program(lowering.stablehlo(), lowering._device_list)
 
 
 def reads_binaries(lowered: jax.stages.Lowered) -> bool:
