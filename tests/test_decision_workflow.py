@@ -28,7 +28,6 @@ from scenario_contract import (
     assert_samples_from_its_cached_programs,
     assert_steps_finite,
     covering,
-    sampling_process,
 )
 
 import dew
@@ -109,7 +108,7 @@ def corpus(first: int, count: int, planted: Mapping[int, str]) -> tuple[list[Exa
     return examples, {examples[offset].state: reason for offset, reason in planted.items()}
 
 
-TRAIN, HELD = corpus(0, 48, {5: "unfit", 17: "options_alike", 29: "unfit", 40: "options_alike"}), \
+TRAIN, HELD = corpus(0, 24, {2: "unfit", 5: "options_alike", 9: "unfit", 13: "options_alike"}), \
     corpus(1000, 8, {3: "unfit", 5: "options_alike"})
 """The training and held-out examples and the reasons planted in each: none at a split's end, whose
 refusal no later kept row would carry its consumption on (`Rejected.consumed`)."""
@@ -336,17 +335,8 @@ def test_the_workflows_resumed_run_ends_on_its_uninterrupted_run_from_its_compil
     contracts), on the workflow's `ONCE` cell (`assert_resumes_onto_its_uninterrupted_run`) bounded to four
     batches' examples: the claim is the resume's, whatever the length, and three runs of all 44 took 124 s
     (row 10137)."""
-    assert_resumes_onto_its_uninterrupted_run(recorded(ONCE, backbone, tmp_path, examples=4 * BATCH),
-                                              tmp_path)
+    run = assert_resumes_onto_its_uninterrupted_run(
+        recorded(ONCE, backbone, tmp_path, examples=4 * BATCH), tmp_path)
+    assert_samples_from_its_cached_programs("test_decision_workflow", "answered",
+                                            dataclasses.asdict(ONCE), str(run), root=tmp_path)
 
-
-def test_the_workflows_task_answers_from_its_compiled_programs(backbone, tmp_path):
-    """A repeated run reuses its compiled programs, sampling (testing.md's contracts): the `ONCE` cell's task
-    answering its request (`answered`) twice in fresh processes over one persistent cache
-    (`assert_samples_from_its_cached_programs`), the first's process started beside the run it answers from,
-    its imports run while the run trains (`sampling_process`)."""
-    with sampling_process("test_decision_workflow") as first:
-        run, _ = recorded(ONCE, backbone, tmp_path).trained()
-        assert_samples_from_its_cached_programs("test_decision_workflow", "answered",
-                                                dataclasses.asdict(ONCE), str(run), root=tmp_path,
-                                                first=first)

@@ -20,6 +20,7 @@ import pytest
 from arm_arithmetic import float64_held
 from model_support import attending, float64_twin
 from reference_error import assert_as_exact, widened
+from scenario_contract import kept_until
 
 from dew.checkpoints import Checkpoints
 from dew.data import ByteTokenizer
@@ -63,13 +64,13 @@ def test_masked_training_resume_publish_and_run_pipeline(masked_source, tmp_path
     batch = {"text": np.full((rows, 8), 7, np.int32)}
     stream = grain.MapDataset.source([batch]).repeat().to_iter_dataset()
     data = Loader(train=lambda partition: iter(stream), val=None, records=rows, batch=rows)
-    checkpoints = Checkpoints(str(tmp_path / "run"))
     key = jax.random.key(19)
-    Trainer(objective, optax.sgd(0.05), key=key, checkpoints=checkpoints).fit(
-        data, steps=1, checkpoint_every=1, log_every=1)
-    resumed = Trainer(objective, optax.sgd(0.05), key=key,
-        checkpoints=Checkpoints(str(tmp_path / "run"))).fit(data, steps=2, checkpoint_every=1, log_every=1)
-    direct = Trainer(objective, optax.sgd(0.05), key=key).fit(data, steps=2, log_every=1)
+    uninterrupted = tmp_path / "uninterrupted"
+    def fit(directory):
+        return Trainer(objective, optax.sgd(0.05), key=key, checkpoints=Checkpoints(str(directory))).fit(
+            data, steps=2, checkpoint_every=1, log_every=1)
+    direct = fit(uninterrupted)
+    resumed = fit(kept_until(uninterrupted, "run"))
     for left, right in zip(jax.tree.leaves(resumed.variables), jax.tree.leaves(direct.variables),
                            strict=True):
         np.testing.assert_array_equal(left, right)
@@ -124,9 +125,7 @@ def test_masked_training_resume_publish_and_run_pipeline(masked_source, tmp_path
     # kernels' roundings part a near tie of sampled scores (a template's against the reference's on CPU),
     # which check 1 qualifies across kernels, never a token (testing.md).
     piped = pipeline(str(tmp_path / "published"), dtype="bfloat16")
-    routed = replace(live, solver=published.solver, block=published.block, steps=published.steps)
-    np.testing.assert_array_equal(piped(prompt, 8, key=7).host().tokens,
-                                  routed(prompt, 8, key=7).host().tokens)
+    np.testing.assert_array_equal(piped(prompt, 8, key=7).host().tokens, expected)
     raw = restored(["a", "bc"], 3, key=7, steps=3)
     assert raw.text == restored.decode(raw)
 

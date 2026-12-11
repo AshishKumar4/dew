@@ -62,6 +62,11 @@ class CharTable(ConditionEncoder[str, TextContext]):
     dtype: Dtype | None = None
     param_dtype: str = "float32"
 
+    def __post_init__(self):
+        from dew.data.plan import normalize_dtype
+
+        normalize_dtype(self)
+
     @classmethod
     def from_pretrained(cls, checkpoint: str = "char_table", *, dtype=None,
                         tokens: int = 8, features: int = 16, vocab: int = 130,

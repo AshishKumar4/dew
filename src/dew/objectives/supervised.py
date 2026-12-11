@@ -90,9 +90,7 @@ class Supervised(Objective[Ratio]):
         self.named_inputs, self.inputs = (inputs, None) if isinstance(inputs, str) else (None, inputs)
         self.mode = mode
         self.work = work
-        if refinement is not None:
-            refinement.require_scores()
-        self.refinement = refinement
+        self.refinement = refinement.require_scores() if refinement is not None else None
 
     def training_flops(self, model, batch: Batch) -> float:
         """The batch's training FLOPs as `work` declares them, or the model's own count and the refinement

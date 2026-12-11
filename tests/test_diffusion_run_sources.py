@@ -382,6 +382,7 @@ def test_flow_grpo_over_a_loaded_pipeline_samples_on_the_pipelines_grid(pipeline
         plain = DiffusionObjective(source, solver=Euler(), guidance=None, steps=2, **grid)
         return grpo, plain
 
+    @functools.cache
     def started(objective):
         return Trainer(objective, optax.sgd(1e-2), key=jax.random.PRNGKey(3)).initial_state()
 

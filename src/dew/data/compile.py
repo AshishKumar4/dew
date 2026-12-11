@@ -108,7 +108,7 @@ from dew.data.lowering import (
     worker_stage,
 )
 from dew.data.materialize import _materialize, _Memory
-from dew.data.mixing import CorpusCounts, Proportions, _weights, mixed_indexed, warn_rejections
+from dew.data.mixing import CorpusCounts, Proportions, mixed_indexed, warn_rejections
 from dew.data.ordering import Places, place_of
 from dew.data.phase_corpora import (
     _alone_mixed,
@@ -1043,7 +1043,7 @@ def _pass_examples(train: Pipeline, read: Read, build: _Build | None, *, passes:
         known = [size for size in sizes if size is not None]
         if len(known) != len(sizes):
             return None
-        count = Proportions.of(_weights(source), source.seed).covering(known)
+        count = Proportions.of(source.weights, source.seed).covering(known)
     elif isinstance(source, Concatenated):
         # Its members' passes one after another, each read once; one a member repeats is no pass of its own.
         sizes = [None if any(isinstance(stage, Repeat) for stage in _steps(child))
@@ -1515,7 +1515,7 @@ def _drawn_records(build: _Build, pipeline: Pipeline) -> pygrain.MapDataset:
     source = pipeline.source
     if isinstance(source, Mixture):
         members = [_drawn_records(build.child(index), child) for index, child in enumerate(source.pipelines)]
-        return _drawn_after(build, mixed_indexed(members, source), pipeline, 0)
+        return _drawn_after(build, mixed_indexed(members, build.lowering.draws, source.seed), pipeline, 0)
     repeat = place_of(pipeline)
     placed = len(pipeline.stages) if repeat is None else repeat + 1
     if build.lowering.cache is not None and build.lowering.cache >= placed:

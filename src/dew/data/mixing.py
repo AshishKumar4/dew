@@ -1473,31 +1473,15 @@ def _added(counted: dict[str, CorpusCounts], counts: CorpusCounts) -> None:
     counted[counts.name].add(counts)
 
 
-def mixed_indexed(members: Sequence[pygrain.MapDataset], mixture: Mixture) -> pygrain.MapDataset:
-    """`members`, `mixture`'s indexed corpora, drawn from as its weights and seed say
-    (`ProportionalSelection`): its read's mix, and its twin of draws' (`dew.data.compile`)."""
-    return pygrain.MapDataset.select_from_datasets(members, _selection([len(member) for member in members],
-                                                                       mixture))
+def mixed_indexed(members: Sequence[pygrain.MapDataset], weights: Sequence[float],
+                  seed: int | None) -> pygrain.MapDataset:
+    """Draw indexed members with the weights the plan derived for this mix."""
+    return pygrain.MapDataset.select_from_datasets(
+        members, ProportionalSelection([len(member) for member in members], weights, seed))
 
 
-def mix_end(lengths: Sequence[int], mixture: Mixture) -> int:
-    """The positions `mixture` reads over corpora of `lengths` records before it ends, the position after
-    its first member's last record, as Grain's map mix ends (data.md §3): the one end every read of a mix
-    whose members' lengths are known reads, an indexed one by its selection's length and a streamed one
-    by this (`KeyedMix`), so its rows do not depend on how it is read."""
-    return len(_selection(lengths, mixture))
-
-
-def _selection(lengths: Sequence[int], mixture: Mixture) -> ProportionalSelection:
-    return ProportionalSelection(lengths, _weights(mixture), mixture.seed)
-
-
-def _weights(mixture: Mixture) -> Sequence[float]:
-    """A mixture's weights, as shares of its corpora's stated valid target
-    tokens when it mixes by tokens, from the rows and valid targets each
-    corpus states as it is read."""
-    if mixture.tokens is None:
-        return mixture.weights
+def stated_weights(mixture: Mixture) -> tuple[float, ...]:
+    """Window shares for a token mixture whose members state their rows and valid targets."""
     from dew.data.analysis import _name
 
     leaves = [child.source for child in mixture.pipelines if not isinstance(child.source, Combined)]

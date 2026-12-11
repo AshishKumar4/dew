@@ -218,7 +218,7 @@ class DecisionObjective(Objective[Ratio | Weighted]):
     def reads_pass_counts(self) -> bool:
         """Its loss runs its backbone at a microbatch's count: its option scoring, its exits and its rows'
         own next-token term (`loop_passes_given`)."""
-        return True
+        return self.refinement is None or not self.refinement.targeted
 
     def counted_forward(self, module: nn.Module) -> str | None:
         """The method its loss reads its backbone by (`HeadedModel.states_method`); its head runs no loop."""
@@ -532,7 +532,7 @@ class DecisionObjective(Objective[Ratio | Weighted]):
         self.pass_weights = self._passes_weighed(PassWeights.of(pass_weights))
         self.exit_entropy = self._exit_weighed(exit_entropy)
         if refinement is not None and refinement.target == "best":
-            refinement.require_scores(self._exits(self.model) is not self.model)
+            refinement.require_scores(self._exits(self.model) is not self.model, self.model.backbone.loop)
 
     def program_key(self) -> tuple[ProgramModule, ...]:
         """The backbone, then the head, both trained."""

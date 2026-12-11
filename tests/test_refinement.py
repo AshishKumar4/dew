@@ -465,21 +465,11 @@ def dit_diffusion(refinement: RefinementLoss | None):
                               ema_decay=None, refinement=refinement)
 
 
-def dit_query(objective, batch) -> float:
-    return objective.model.refined_flops(objective.model.image_lengths(objective.latent_shape, 2))
-
-
-def images() -> dict:
-    return {"image": jax.random.uniform(jax.random.key(13), (2, 8, 8, 3))}
-
-
 FAMILIES = {
-    # A masked diffusion counts no training work (no real_lengths), its query's none either.
-    "masked diffusion": (masked_diffusion, lambda: {TEXT_KEY: ids(2, 12, seed=12)}, None),
-    "transformer diffusion": (dit_diffusion, images, dit_query),
+    "masked diffusion": (masked_diffusion, lambda: {TEXT_KEY: ids(2, 12, seed=12)}),
+    "transformer diffusion": (dit_diffusion,
+                              lambda: {"image": jax.random.uniform(jax.random.key(13), (2, 8, 8, 3))}),
 }
-"""Each family's objective, with or without the term, a batch of its own, and its one query's work (None
-where the family counts none)."""
 
 
 @pytest.mark.parametrize("family", sorted(FAMILIES))
@@ -487,8 +477,8 @@ def test_a_diffusion_objectives_term_joins_its_loss_at_its_tasks_mass_for_one_qu
     """A masked diffusion's term, each document's weighed by its real tokens, and a transformer denoiser's,
     each example's by its row, joins the training loss at the task's own mass: the loss's numerator is the
     task's plus the weight times the documents' mass-weighted term, over the task's mass; and its work is
-    one query of the field beside the task's (`refined_flops` thrice)."""
-    build, batch_of, one_query = FAMILIES[family]
+    one trained query and one detached evaluation to extend the teacher."""
+    build, batch_of = FAMILIES[family]
     refined, plain = build(RefinementLoss(0.25, target_passes=3)), build(None)
     variables = moved_reads(plain.init(jax.random.key(0)), 14)
     batch, at = batch_of(), step(2)
@@ -498,9 +488,9 @@ def test_a_diffusion_objectives_term_joins_its_loss_at_its_tasks_mass_for_one_qu
     assert float(term.total) > 0 and float(term.mass) > 0
     np.testing.assert_array_equal(joined.total, task.total + (0.25 * term.total).astype(task.total.dtype))
     np.testing.assert_array_equal(joined.mass, task.mass)
-    if one_query is not None:
+    if family == "transformer diffusion":
         host = jax.tree.map(np.asarray, batch)
-        query = 4 * one_query(plain, host)
+        query = 4 * plain.model.refined_flops(plain.model.image_lengths(plain.latent_shape, 2))
         assert refined.training_flops(None, host) == plain.training_flops(None, host) + query
 
 
@@ -620,16 +610,15 @@ def test_a_decision_objectives_rows_each_take_their_term_at_their_questions_mass
     numerator its own plus the weight times the rows' question-weighted term."""
     from dew.data import Memory
     from dew.data.pipeline import mix
-    from dew.decision import Choice, Example, decisions
+    from dew.decision import decisions
     from dew.objectives.refinement import times
 
-    team = Choice("Which team?", ["billing", "technical"])
-    examples = [Example(text, {"team": team}, {"team": label})
-                for text, label in (("charged twice", 0), ("site down", 1), ("refund me", 0))] * 2
+    examples = [{"text": f"ticket {i}", "label": i % 2} for i in range(16)]
     refined = decision_objective(RefinementLoss(0.5, target_passes=3, target="best"), scored=True)
     plain = decision_objective(None, scored=True)
-    members = [Memory([{"example": example} for example in examples], identity=name, shard_rows=2)
-               .pipe(decisions).named(name).repeat() for name in ("first", "second")]
+    members = [Memory(examples, identity=name, shard_rows=4).pipe(
+        decisions, options=("billing", "technical"), instructions="Team?").named(name).repeat()
+               for name in ("first", "second")]
     data = compile(mix(members, seed=3).batch(4), read="streamed", loading=READ,
                    objective=refined.data(), resume="exact")
     names = []
@@ -642,12 +631,12 @@ def test_a_decision_objectives_rows_each_take_their_term_at_their_questions_mass
         batch, again = next(reader), next(resumed)
         docs = np.asarray(batch[DOCUMENTS_FIELD])
         np.testing.assert_array_equal(again[DOCUMENTS_FIELD], docs)
-        np.testing.assert_array_equal(times(step(2), 2, docs)[1], times(step(2), 2, again[DOCUMENTS_FIELD])[1])
-        names.append({tuple(pair) for window in docs for pair in window if pair[0] >= 0})
+        at = step(2)
+        np.testing.assert_array_equal(times(at, 2, docs)[1], times(at, 2, again[DOCUMENTS_FIELD])[1])
+        present = [tuple(pair) for window in docs for pair in window if pair[0] >= 0]
+        assert len(set(present)) == len(present)
+        names.append(set(present))
     assert names[0] and names[1] and names[0].isdisjoint(names[1])
-    named = np.asarray(batch[DOCUMENTS_FIELD])
-    held = [tuple(row) for window in named for row in window if row[0] >= 0]
-    assert held and len(set(held)) == len(held), named
     variables = moved_reads(plain.init(jax.random.key(0)), 15)
     stats, aux = refined.loss(variables, batch, step(2))
     term = reported(aux)

@@ -77,10 +77,15 @@ class RefinementLoss:
             raise ValueError(f"target_passes={self.target_passes} is shorter than the walk of {steps} passes")
         return self.target_passes - steps
 
-    def require_scores(self, every_pass: bool = False) -> None:
-        if self.target == "best" and not every_pass:
+    def require_scores(self, every_pass: bool = False, loop=None) -> RefinementLoss:
+        if self.target != "best":
+            return self
+        from dew.nn.pass_rules import LATEST, answers_refined
+
+        if not every_pass or not answers_refined(loop) or loop.steps < 2 or loop.sampler not in LATEST:
             raise ValueError("the best refinement target needs an objective that scores every pass; "
                              "use pass_weights on a decision or language model")
+        return self
 
     def check_count(self, batch) -> None:
         if self.targeted and LOOP_PASSES in batch:

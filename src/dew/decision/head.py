@@ -156,7 +156,15 @@ class Head(nn.Module):
         return from_record(head, {**fields, head.width_field: width})
 
 
-class DecisionHead(Head):
+class _TypedHead(Head):
+    def __post_init__(self):
+        from dew.data.plan import normalize_dtype
+
+        normalize_dtype(self)
+        super().__post_init__()
+
+
+class DecisionHead(_TypedHead):
     """Scores each option of a question at its marker in the backbone's states.
 
     This is Laya's head (laya/common.py `DecisionModel` at NandhaKishorM/laya
@@ -347,7 +355,7 @@ def _laid_back(values: jax.Array, inputs: DecisionInputs) -> jax.Array:
     return laid.reshape(batch, count, width, *values.shape[2:])
 
 
-class JointSchemaHead(Head):
+class JointSchemaHead(_TypedHead):
     """The joint schema head: decides every question of a row together.
 
     Over the backbone's normed states it pools each question's
@@ -536,7 +544,7 @@ def answer_states(states: jax.Array, inputs: DecisionInputs) -> jax.Array:
     return gather_positions(states, inputs.readout)
 
 
-class LabelReadout(Head):
+class LabelReadout(_TypedHead):
     """Dew's readout of labels: each option slot's logit is the backbone's own logit for its label at
     the question's answer cue (`dew.decision.layout.Labels`), through the output table's input QDQ,
     scale, bias and softcap, computed in fp32 (`DecisionModel.readout_logits`, `OutputTable.columns`).
@@ -620,7 +628,7 @@ class LabelReadout(Head):
         return _past_labels(jax.nn.logsumexp(capped, axis=-1), width)
 
 
-class CodeReadout(Head):
+class CodeReadout(_TypedHead):
     """A release's own readout of codes: option slot k's score is its row's product with the question's
     answer state, the backbone's final state at its row's answer cue (`DecisionInputs.readout`), no bias,
     in at least fp32 (fastino GLiDE's `readout`, a bias-free `Linear(hidden, codes)` over the last token's
@@ -663,7 +671,7 @@ class CodeReadout(Head):
         return _past_labels(scores, width)
 
 
-class SlotReadout(Head):
+class SlotReadout(_TypedHead):
     """A published slot release's head, its law as the release's runtime computes it: slot i's score
     is `<slot_i, h> + <q(h), k(m_i)> / sqrt(head_dim)`, `h` the question's answer state
     (`DecisionInputs.readout`), `m_i` the mean of the final states over option i's whole rendered line

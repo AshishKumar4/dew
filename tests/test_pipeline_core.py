@@ -350,18 +350,20 @@ def test_a_saved_plan_naming_an_encoder_by_its_earlier_path_resumes_as_one_namin
     with pytest.raises(ValueError):
         plan.check(saved("dew.interop.encoders:T5Text"))
 
+    from dew.decision.head import DecisionHead
+
     @dataclasses.dataclass(frozen=True)
     class Cast:
-        dtype: object
+        head: DecisionHead
 
         def __call__(self, row):
-            return {"id": np.asarray(row["id"], dtype=self.dtype)}
+            return {"id": np.asarray(row["id"], dtype=self.head.dtype)}
 
-    def opened(dtype):
-        chain = Pipeline(source()).map(Cast(dtype), identity="cast@1").repeat().batch(2)
+    def opened(step):
+        chain = Pipeline(source()).map(step, identity="typed-step@1").repeat().batch(2)
         return compile(chain, read="indexed", loading=READ, resume="exact").train(DataPartition())
 
-    with contextlib.closing(opened(np.dtype("bfloat16"))) as reader:
+    with contextlib.closing(opened(Cast(DecisionHead(64, dtype=np.dtype("bfloat16"))))) as reader:
         next(reader)
         state = reader.get_state()
         expected = next(reader)["id"]
@@ -373,26 +375,22 @@ def test_a_saved_plan_naming_an_encoder_by_its_earlier_path_resumes_as_one_namin
     position["order"] = earlier(position["order"])
     for identity in position["plan"]["manifest"]["steps"]:
         identity["config"] = earlier(identity["config"])
-    with contextlib.closing(opened(jax.numpy.bfloat16)) as resumed:
+    with contextlib.closing(opened(Cast(DecisionHead(64, dtype=jax.numpy.bfloat16)))) as resumed:
         for saved_state in (state, json.dumps(legacy).encode()):
             resumed.set_state(saved_state)
             np.testing.assert_array_equal(next(resumed)["id"], expected)
-    with contextlib.closing(opened(jax.numpy.float32)) as changed, pytest.raises(ValueError):
+    with contextlib.closing(opened(Cast(DecisionHead(64, dtype=jax.numpy.float32)))) as changed, pytest.raises(ValueError):
         changed.set_state(state)
 
     @dataclasses.dataclass(frozen=True)
     class Convert:
-        convert: type
+        dtype: type
 
         def __call__(self, row):
-            return {"id": self.convert(row["id"])}
+            return {"id": self.dtype(row["id"])}
 
-    def converting(scalar):
-        chain = Pipeline(source()).map(Convert(scalar), identity="convert@1").repeat().batch(2)
-        return compile(chain, read="indexed", loading=READ, resume="exact").train(DataPartition())
-
-    with contextlib.closing(converting(np.float64)) as original, contextlib.closing(
-            converting(jax.numpy.float64)) as other:
+    with contextlib.closing(opened(Convert(np.float64))) as original, contextlib.closing(
+            opened(Convert(jax.numpy.float64))) as other:
         next(original)
         with pytest.raises(ValueError):
             other.set_state(original.get_state())

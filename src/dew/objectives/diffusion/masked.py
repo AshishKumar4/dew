@@ -183,9 +183,7 @@ class MaskedDiffusionObjective(HeadedObjective[Ratio | RoutedStatistics, Variabl
         self.process = process
         self.seq_len = seq_len
         self.balance = balance
-        if refinement is not None:
-            refinement.require_scores()
-        self.refinement = refinement
+        self.refinement = refinement.require_scores() if refinement is not None else None
         self.use_head(head_chunks, head_tile)
         self.solver = solver
         self.steps = steps
@@ -257,7 +255,7 @@ class MaskedDiffusionObjective(HeadedObjective[Ratio | RoutedStatistics, Variabl
     @property
     def reads_pass_counts(self) -> bool:
         """Its loss runs its model at a microbatch's count (`counted_passes`), as a language model's does."""
-        return True
+        return self.refinement is None or not self.refinement.targeted
 
     def counted_forward(self, module: nn.Module) -> str | None:
         """The method its loss reads its model by (`chunked.read_method`), which takes a call's count."""

@@ -710,7 +710,8 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
         """Its loss runs its model at a microbatch's count (`token_scores`' `loop_passes`), but where an
         adaptation steps the decoder's own layers chunk by chunk (`ChunkAdaptation.layers`) through its decode
         cache, whose loop runs no count given per call (row 12300)."""
-        return self.adaptation is None or not self.adaptation.layers
+        return ((self.adaptation is None or not self.adaptation.layers)
+                and not (self.refinement is not None and self.refinement.targeted))
 
     def counted_forward(self, module: nn.Module) -> str | None:
         """The method its loss reads `module` by (`chunked.read_method`), which takes a call's count."""
@@ -1637,7 +1638,7 @@ class LMObjective(TokenScorer):
             raise ValueError("a refinement term reads the walk the decoder's own block runs, and adaptation "
                              "steps its blocks chunk by chunk through its cache; state one")
         if refinement is not None and refinement.target == "best":
-            refinement.require_scores(self._reads_exits(self.model))
+            refinement.require_scores(self._reads_exits(self.model), self._looped().loop)
         self.refinement = refinement
         self.loss_role = loss_role
         if samples is not None and self._undrawn() is not None:
@@ -1865,8 +1866,6 @@ class LMObjective(TokenScorer):
         rows = (self.row_weights(batch, jnp.shape(prepared.tokens)[0]) if VALID_ROWS in batch else None)
         exits = self._reads_exits(self.model)
         refining = refine and self.refinement is not None
-        if refine and self.refinement is not None:
-            self.refinement.check_count(batch)
         drawn, refined_at = self._query_times(prepared, batch, step) if refining else (None, None)
         scores = self.token_scores(
             params, prepared, train=train, rngs=model_rngs(step.key, training=train),
@@ -1928,11 +1927,9 @@ class LMObjective(TokenScorer):
                 shares(depth_losses, depth_weights) for depth_losses, depth_weights, _ in depths)
             reported["mtp_ce"] = Ratio(mtp_total, mass)
             prediction = Ratio(prediction.total + self.mtp_weight * mtp_total, mass)
-        if refining:
-            assert scores.refinement is not None
-            prediction, units, refined = self._refined(
-                params, prepared, scores.refinement, drawn, weights, step, prediction, units,
-                None if passes is None else passes[0])
+        if scores.refinement is not None:
+            prediction, units, refined = self._refined(params, prepared, scores.refinement, drawn, weights,
+                                                       step, prediction, units, passes and passes[0])
             reported.update(refined)
         indexed = None
         if self.indexer is not None:
@@ -1972,6 +1969,8 @@ class LMObjective(TokenScorer):
         and each token's segment; and the times the forward asks its query at, under the block's copy its
         passes read, no second call reading the block again: a row's `[B]`, a packed token's `[B, S]` by its
         segment (`query_at`)."""
+        assert self.refinement is not None
+        self.refinement.check_count(batch)
         inputs = self._rows(prepared)[0]
         documents, segments = token_documents(batch.get(DOCUMENTS_FIELD),
                                               field_coordinates(_inputs(prepared).token_fields, inputs.shape))

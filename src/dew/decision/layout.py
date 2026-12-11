@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, Protocol, TypeGuard, get_args
 
 import numpy as np
+from numpy.typing import DTypeLike
 from typing_extensions import get_protocol_members
 
 from dew import _records
@@ -267,9 +268,14 @@ class QuestionField:
 
     name: str
     shape: tuple[int | Literal["options"], ...]
-    dtype: type
+    dtype: DTypeLike
     fill: int = 0
     when: Literal["always", "labelled", "trained", "grouped"] = "always"
+
+    def __post_init__(self):
+        from dew.data.plan import normalize_dtype
+
+        normalize_dtype(self)
 
     def empty(self, questions: int, width: int) -> np.ndarray:
         """The field over `questions` slots of `width` options each, every slot at its fill."""

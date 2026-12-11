@@ -1128,9 +1128,9 @@ def _draws(source: Source | Combined, order: Mapping[str, object]) -> tuple[floa
     if not isinstance(source, Mixture):
         return ()
     if order.get("shares") == STATED_SHARES:
-        from dew.data.mixing import _weights
+        from dew.data.mixing import stated_weights
 
-        return tuple(_weights(source))
+        return stated_weights(source)
     return tuple(source.weights)
 
 
@@ -1284,7 +1284,7 @@ def _checked(
                 "which run inside each shard"
             )
         layout = isinstance(stage, (Pack, Windows, BatchStage, TokenBudget))
-        combined = combined or (type(stage).__name__ if layout else None)
+        combined = combined or (type(stage).__name__ if layout or isinstance(stage, Native) else None)
         finite = finite and not isinstance(stage, Repeat)
         if _random(stage):
             random = _identity(stage).name
