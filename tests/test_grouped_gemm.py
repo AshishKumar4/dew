@@ -16,7 +16,7 @@ from generation_support import INTERPRETS, here, lowers, on_the_host
 from jax.sharding import Mesh
 from native_certificates import forward_products, kernel_gradient_products, native_dot_ends
 from op_certificates import BFLOAT16, FLOAT16, FLOAT32
-from reference_error import assert_as_exact, equations, with_gradients
+from reference_error import assert_as_exact, with_gradients
 
 from dew.nn.kernels import (
     gemm,
