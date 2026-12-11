@@ -46,11 +46,12 @@ class Beside(Partition):
     def taken(cls, matrices: tuple, tiles: Tiles, family: mosaic.Family, *, transpose_rhs: bool,
               parts: tuple) -> "Beside | None":
         """`matrices` (`rhs` and `gmm`'s `beside`) side by side where there are more than one, refused as
-        `refusal` says; None for one."""
+        `refusal` says (a pair's products among them: `gmm`'s pair views read each step's block from the
+        column tile's matrix); None for one."""
         if len(matrices) == 1:
             return None
         widths = tuple(matrix.shape[1 if transpose_rhs else 2] for matrix in matrices)
-        refused = refusal(tiles, family, widths, parts=parts)
+        refused = refusal(tiles, family, widths, parts=parts, pairs=True)
         if refused is not None:
             raise ValueError(refused)
         block_n = tile_columns(tiles, family)
@@ -149,21 +150,23 @@ def stored(finished: Callable, tile: tuple, out: tuple, beside: Beside | None) -
 
 
 def refusal(tiles: Tiles, family: mosaic.Family, widths: tuple[int, ...], *,
-                   parts: tuple) -> str | None:
+            parts: tuple, pairs: bool = False) -> str | None:
     """Dew: why a launch at `tiles` on `family` cannot run matrices of `widths` side by side (`Beside`), None
     where it can: one would read or store a column tile as more than its own matrix's with hooks, a pair,
     scales, tables, transposed or packed rows or a swapped launch (`parts`, None where the call has none), a
-    depth split, on a family whose products span a pair (each CTA its half of the pair's columns, which may
-    lie in two matrices), or one whose transport selects no step's source among arrays
+    depth split, on a family whose products span a pair where the launch's views take no pair's block among
+    them (`pairs`: `gmm`'s do, each CTA's half of a pair's column tile within the one matrix the whole tile
+    lies in; `tgmm`'s do not), or one whose transport selects no step's source among arrays
     (`Transport.selects_sources`: cp.async's pipeline takes each stream's one array, `mosaic_sm80`); and each
-    width whole column tiles, one at least (a matrix of no columns is no column tile of the launch, its
-    products apart). Exact sums are a tile's accumulation alone, whichever matrix it reads, so they are taken.
-    The launch's refusal (`gmm`, `tgmm`) and the router's eligibility read it alike."""
+    width whole column tiles (a pair's both CTAs' columns), one at least (a matrix of no columns is no column
+    tile of the launch, its products apart). Exact sums are a tile's accumulation alone, whichever matrix it
+    reads, so they are taken. The launch's refusal (`gmm`, `tgmm`) and the router's eligibility read it
+    alike."""
     if any(part is not None for part in parts):
         return ("matrices side by side take no hooks, pair, scales, tables, transposed or packed rows, "
                 "swapped launch")
-    if tiles.splits > 1 or family.pairs_product or not family.selects_sources:
-        return "matrices side by side take no depth split, a pair's products or a pipeline's walk"
+    if tiles.splits > 1 or (family.pairs_product and not pairs) or not family.selects_sources:
+        return "matrices side by side take no depth split, a kernel gradient's pair or a pipeline's walk"
     columns = tile_columns(tiles, family)
     if any(width % columns or not width for width in widths):
         return f"matrices side by side are whole tiles of {columns} columns each, one at least: {widths}"

@@ -154,10 +154,13 @@ COMPILED = {
     "balanced tail, B200": ("sm100", lambda: _tail_product("sm100", 4096, 4096, 4096)),
     "balanced tail, B300": ("sm103", lambda: _tail_product("sm103", 4096, 4096, 4096)),
     "delayed nvfp4 up projection": ("sm100", lambda: _nvfp4_chain_up()),
+    "qkv side by side, pair": ("sm103", lambda: _side_by_side(PAIRED)),
 }
 """tcgen05 on compile-only Blackwell: the paired gated MLP (once falling to mma.sync at 128 x 64);
 `pricing.hook_staging` (64 columns spilled under JAX 0.12.1.post4); `pricing.dense_tail` (M-HS-60);
-delayed NVFP4 up projection: codes two a byte (row 12743), scales stored transposed (row 12721)."""
+delayed NVFP4 up projection: codes two a byte (row 12743), scales stored transposed (row 12721); the 9B
+attention's q, k and v side by side on the pair, each step's block the column tile's own matrix's
+(`PairedRing.load` of a chosen source; one CTA's 128 x 256 before, row 15424)."""
 
 
 @COMPILES_ON_CPU
@@ -340,6 +343,17 @@ def _gated(gate, up):
     return jax.nn.silu(gate) * up
 
 
+def _side_by_side(tile):
+    """The 9B attention's q, k and v projections side by side (`gemm.gemm`'s `beside`: 4096 rows of 4096
+    into 8192, 1024 and 1024), pinned at `tile`."""
+    def product(x, q, k, v):
+        with generation.chosen(grouped_matmul="mosaic"), tuning.pinned({grouped_matmul.MosaicGmm: tile}):
+            return gemm.gemm(x, q, None, beside=(k, v), out_dtype=jnp.bfloat16)
+
+    return product, (jax.ShapeDtypeStruct((4096, 4096), jnp.bfloat16),
+                     *(jax.ShapeDtypeStruct((4096, width), jnp.bfloat16) for width in (8192, 1024, 1024)))
+
+
 def _gated_product(tile, hook=_gated):
     """The 4B's gated MLP as one paired product (gate and up over 12,288 rows of 2560, 9216 wide, SwiGLU in
     the epilogue, `hook`, bf16 out), pinned at `tile`."""
@@ -417,3 +431,6 @@ def test_a_qkv_input_gradient_chains_its_products_on_tcgen05(target):
     chained = [observed.config for observed in launches
                if observed.arguments.arguments.get("chained") and isinstance(observed.config, tiling.Tiles)]
     assert [config.family for config in chained] == ["tcgen05"], chained
+    # Its forward, q, k and v side by side, on the pair (`beside.refusal`'s `pairs`, row 15424).
+    side_by_side = [observed.config for observed in launches if observed.arguments.arguments.get("beside")]
+    assert [config.family for config in side_by_side] == ["tcgen05.pair"], side_by_side

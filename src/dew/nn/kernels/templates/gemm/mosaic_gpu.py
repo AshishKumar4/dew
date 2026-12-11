@@ -1448,11 +1448,17 @@ def _gmm_views(lhs_gmem, matrix_gmems: dict, prologue_gmems, group, row_start, c
         pair_rows = pl.ds(group.block_start, tiles.block_m * tiles.cluster)
         columns = tile_columns(tiles, family)
         rows_of = {'rows': lhs_gmem, **({} if joined is None else {JOINED: joined})}
+
+        def paired(j):
+            return rings.Paired(matrix_index(first + j), 0 if transpose_rhs else 1)
+
+        # Matrices side by side (`BesideRefs`): the column tile's own matrix's block of the pair's columns,
+        # chosen as the pair's rings load it (`rings.Among`), each CTA its half of the chosen block.
         return {**{name: (gmem.at[pair_rows], lambda j: rings.Paired((0, first + j), 0))
                    for name, gmem in rows_of.items()},
-                **{name: (matrix_columns(gmem.at[group.matrix], column_tile, block_n=columns,
-                                          transpose_rhs=transpose_rhs),
-                          lambda j: rings.Paired(matrix_index(first + j), 0 if transpose_rhs else 1))
+                **{name: (gmem.columns(group.matrix, column_tile, paired) if isinstance(gmem, BesideRefs)
+                          else (matrix_columns(gmem.at[group.matrix], column_tile, block_n=columns,
+                                               transpose_rhs=transpose_rhs), paired))
                    for name, gmem in matrix_gmems.items()}}
     # A product's rows and matrix: each its block of a ref and its step's index, ordinary or chained.
     row_block, row_step = (lambda gmem: gmem.at[rows]), (lambda j: (0, first + j))
