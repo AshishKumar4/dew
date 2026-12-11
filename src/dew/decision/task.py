@@ -1081,8 +1081,8 @@ class Decide(SavedRunTask, InItsForm):
         return held
 
     def request_rows(self, state: JSON, questions: Mapping[str, Question], images: Sequence[Image.Image] = (),
-              context: JSON | None = None, *, request: Mapping[str, Question] | None = None,
-              tokens: Sequence[int] | None = None) -> list["_Row"]:
+                     context: JSON | None = None, *, request: Mapping[str, Question] | None = None,
+                     tokens: Sequence[int] | None = None) -> list["_Row"]:
         """A request's rows as one server scores them (`_Row`): its one row with its images laid out before
         its state (`_shown`), or its text rows (`_encoded`)."""
         if images:

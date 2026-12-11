@@ -47,9 +47,8 @@ def test_a_tensor_parallel_step_at_its_rooms_edge_gathers_what_it_gathers_with_r
 
     gathered = transfers(executable)
     assert gathered == transfers(spared)
-    text = executable.as_text()
-    assert text is not None
-    assert transfers(iter(text.splitlines(True))) == gathered
+    dumped = iter((executable.as_text() or "").splitlines())
+    assert transfers(dumped) == gathered
 
 
 def test_a_gpu_steps_dots_run_apart_where_measured_faster_or_unmeasured():

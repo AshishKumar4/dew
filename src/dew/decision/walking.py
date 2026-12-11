@@ -9,10 +9,11 @@ A confidence exit's rows not yet sure run on moved whole into the fewest windows
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import dataclasses
 import functools
 import itertools
-import logging
 import math
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, NamedTuple
@@ -29,7 +30,7 @@ from dew.distributed.placement import explicit_axes
 from dew.mesh import SEQUENCE_AXIS
 from dew.nn.backbones import looping
 from dew.nn.inputs import ModelInputs, RowPlan, mesh_of, request_axes
-from dew.nn.kernels.options import compiling_together, program
+from dew.nn.kernels.options import calls_staged, compiling_together, program
 from dew.nn.protocols import Looped, WalksInPieces
 
 if TYPE_CHECKING:
@@ -39,63 +40,116 @@ if TYPE_CHECKING:
     from dew.nn.kernels.options import CompiledCall
 
 
-def _footprints(calls: Sequence[CompiledCall], answers) -> list[tuple[jax.stages.Compiled, int, int]]:
-    """Input and retained buffers at each call, beside its output and workspace. The same array
-    used as a carry and a head input is one allocation. A weight is already resident. Values
-    produced by an earlier call stay live until their last use, returned scores to the end."""
+@dataclasses.dataclass
+class _Walk:
+    """Each possible execution of a warmed pass shares the prefix before its exit decision."""
+    answers: tuple = ()
+    branches: list[int] = dataclasses.field(default_factory=list)
+    placements: list[tuple[int, jax.ShapeDtypeStruct, jax.ShapeDtypeStruct]] = dataclasses.field(
+        default_factory=list)
+
+    def measure(self, call):
+        token = _MEASURING.set(self)
+        try:
+            self.answers = call()[0]
+        finally:
+            _MEASURING.reset(token)
+
+    def footprints(self, calls: Sequence[CompiledCall]):
+        """Charge each call its largest live set over the continuations it can reach. During a
+        reshard the source stays until the destination is ready. No alternative is held beside it."""
+        from dew.telemetry.instrumentation import compiled_memory
+
+        costs = [(0, 0)] * len(calls)
+        origins = {}
+        for call in calls:
+            produced = jax.tree.leaves(call.outputs)
+            shardings = jax.tree.leaves(call.executable.output_shardings)
+            origins.update((id(leaf), sharding) for leaf, sharding in zip(produced, shardings, strict=True))
+        shared = self.branches[0] if self.branches else 0
+        for start, end in itertools.pairwise([*(self.branches or [0]), len(calls)]):
+            live = _charges(self.answers)
+            indices = [*range(shared), *range(start, end)]
+            for index in reversed(indices):
+                executable, inputs, outputs = calls[index]
+                for leaf in jax.tree.leaves(outputs):
+                    live.pop(id(leaf), None)
+                given = _charges(inputs)
+                live.update(given)
+                peak = sum(live.values())
+                for at, source, placed in reversed(self.placements):
+                    if at == index and id(placed) in live:
+                        live.update(_charges(source))
+                        original = origins.get(id(source), source.sharding)
+                        if original is not None and not original.is_equivalent_to(
+                                placed.sharding, len(source.shape)):
+                            peak = max(peak, sum(live.values()))
+                        del live[id(placed)]
+                stats = compiled_memory(executable)
+                built = min(sum(given.values()), stats.argument) if stats else 0
+                costs[index] = max(costs[index], (peak, built))
+        return [(call.executable, *cost) for call, cost in zip(calls, costs, strict=True)]
+
+
+_MEASURING: contextvars.ContextVar[_Walk | None] = contextvars.ContextVar("scoring_walk", default=None)
+
+
+def _charges(tree) -> dict[int, int]:
+    """Weights are resident. Each host input and staged output is one allocation per shard."""
     from dew.distributed.placement import allocated_bytes
-    from dew.telemetry.instrumentation import compiled_memory
 
-    def charges(tree):
-        # Weights and other resident arrays already count against the allocator. During staging,
-        # host inputs and earlier outputs arrive as shapes. Aliased leaves cost one allocation.
-        return {id(leaf): allocated_bytes(leaf) if leaf.sharding is not None
-                else math.prod(leaf.shape) * leaf.dtype.itemsize
-                for leaf in jax.tree.leaves(tree) if isinstance(leaf, jax.ShapeDtypeStruct)}
+    return {id(leaf): allocated_bytes(leaf) if leaf.sharding is not None
+            else math.prod(leaf.shape) * leaf.dtype.itemsize
+            for leaf in jax.tree.leaves(tree) if isinstance(leaf, jax.ShapeDtypeStruct)}
 
-    live = charges(answers)
-    held = []
-    for executable, inputs, outputs in reversed(calls):
-        for output in jax.tree.leaves(outputs):
-            live.pop(id(output), None)
-        given = charges(inputs)
-        live.update(given)
-        stats = compiled_memory(executable)
-        built = min(sum(given.values()), stats.argument) if stats else 0
-        held.append((executable, sum(live.values()), built))
-    return held
+
+class _NoRoom(MemoryError):
+    """At least one process lacked memory for a scoring compile."""
+
+
+@contextlib.contextmanager
+def _publishing():
+    """Agree before settling any reservation. A rejected batch leaves no rank holding its keys."""
+    from dew._coordination import agreed_count
+    from dew.communicators import CommunicatorRoom
+    from dew.training.memory import refused_for_memory
+
+    error: BaseException | None = None
+    try:
+        yield
+    except BaseException as failure:
+        error = failure
+    def ready_here() -> bool:
+        if error is None:
+            return True
+        if isinstance(error, CommunicatorRoom) or (
+                isinstance(error, jax.errors.JaxRuntimeError)
+                and refused_for_memory(error.error_code_string, str(error))):
+            return False
+        raise error
+
+    _, ready = agreed_count("scoring warm-up", ready_here, bool)
+    if ready < jax.process_count():
+        raise _NoRoom("scoring programs exceed device memory") from error
 
 
 def admitted_passes(mesh: jax.sharding.Mesh, attempts: Sequence[Callable]) -> list[bool]:
-    """Compile the candidate shapes in one block. An allocator refusal isolates the offending
-    candidates. All other failures propagate across ranks before any step fit collective."""
-    from dew._coordination import agreed_count
-    from dew.communicators import CommunicatorRoom
+    """Compile all candidates together. Split a refused group to find which pass needs less room."""
+    from dew._coordination import agreed
     from dew.nn.kernels.options import compiled_passes
-    from dew.training.memory import refused_for_memory, step_fits
+    from dew.training.memory import step_fits
 
-    def measured():
-        replies = []
-        try:
-            pieces = compiled_passes([lambda call=call: replies.append(call()[0]) for call in attempts])
-        except CommunicatorRoom as error:
-            logging.getLogger(__name__).info("scoring communicators do not fit: %s", error)
-            return None
-        except jax.errors.JaxRuntimeError as failure:
-            if not refused_for_memory(failure.error_code_string, str(failure)):
-                raise
-            logging.getLogger(__name__).info("scoring compile exceeded device memory: %s", failure)
-            return None
-        return [_footprints(calls, answers) for calls, answers in zip(pieces, replies, strict=True)]
-
-    if not attempts:
-        return []
-    plans, ready = agreed_count("scoring warm-up", measured, lambda plans: plans is not None)
-    if ready < jax.process_count() or plans is None:
+    walks = [_Walk() for _ in attempts]
+    pending = [functools.partial(walk.measure, call) for walk, call in zip(walks, attempts, strict=True)]
+    try:
+        pieces = compiled_passes(pending, publishing=_publishing)
+    except _NoRoom:
         if len(attempts) == 1:
             return [False]
         half = len(attempts) // 2
         return admitted_passes(mesh, attempts[:half]) + admitted_passes(mesh, attempts[half:])
+    plans = agreed("scoring live buffers", lambda: [walk.footprints(calls)
+                                                     for walk, calls in zip(walks, pieces, strict=True)])
     return [all(step_fits(piece, mesh, held=held, built=built)[0] for piece, held, built in calls)
             for calls in plans]
 
@@ -248,7 +302,7 @@ def walked(decide: Decide, variables: Variables, inputs: DecisionInputs, media: 
     if staging:
         if after < steps:
             _staged(whole, moved, taken, holding, moving, media is not None, width)
-        return logits, None, None
+        return logits, passes, None
     widths = [width] * (after - 1)
     documents = None if moving is None else _documents(moving, sure)
     if moving is not None and documents is not None:
@@ -271,18 +325,26 @@ def _staged(whole: Callable[[], jax.Array], moved: Callable[[PackedPass, list[li
             moving: PackedPass | None, seen: bool, width: int) -> None:
     """Warm each continuation. Text windows move by device, schema windows by declared count,
     and image windows stay together."""
+    def branch():
+        if (walk := _MEASURING.get()) is not None:
+            walk.branches.append(calls_staged())
+
     if moving is not None:
-        whole()
         (per, *sizes), devices = _halvings(moving), _devices(moving.plan)
         _agreed(moving.plan, per)
+        branch()
+        whole()
         for size in sizes:
+            branch()
             moved(moving, [[_whole(moving, device * per + index) for index in range(size)]
                            for device in range(devices)])
         return
     plans = {None} if seen else {holding(count) for count in range(1, width + 1)}
     for plan in sorted((plan for plan in plans if plan is not None), key=lambda plan: plan.global_rows):
+        branch()
         taken(plan)
     if None in plans:
+        branch()
         whole()
 
 
@@ -527,7 +589,10 @@ def _placing(sharding: jax.sharding.NamedSharding | None):
             if leaf.sharding == to:
                 return leaf
             if isinstance(leaf, jax.ShapeDtypeStruct):
-                return leaf.update(sharding=to)
+                updated = leaf.update(sharding=to)
+                if (walk := _MEASURING.get()) is not None:
+                    walk.placements.append((calls_staged(), leaf, updated))
+                return updated
             return jax.device_put(leaf, to)
 
         return put

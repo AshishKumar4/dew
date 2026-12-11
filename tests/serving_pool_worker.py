@@ -22,11 +22,13 @@ def mode_served_refusals(args) -> dict:
     from test_confidence_exit import STEPS, TEAM, _tasks, _variables
 
     from dew.batch import unboxed
+    from dew.communicators import CommunicatorRoom
     from dew.decision import Budget, ConfidenceExit
     from dew.decision.task import PassTokens
+    from dew.decision.walking import admitted_passes
     from dew.inference import Engine
     from dew.inference.scoring import ScoringServer
-    from dew.nn.kernels.options import keeping
+    from dew.nn.kernels.options import keeping, program
     from dew.telemetry.compiles import Compiles
     from dew.training import MeshSpec
 
@@ -69,6 +71,22 @@ def mode_served_refusals(args) -> dict:
         task._pass(windows, context.variables, counted=tokens, confidence_exit=ConfidenceExit(1.0))
     assert sum(usage.real for usage in tokens.shapes.values()) == len(plan) * len(row.tokens)
     assert sum(counts[0] for counts in tokens.widths.values()) == STEPS - 1
+
+    # A refusal after both ranks have staged the same operation must leave neither holding
+    # the program. The next plan shares that shape on both ranks.
+    project = program(lambda x: x * x)
+    request = jax.ShapeDtypeStruct((3,), np.float32, sharding=pooled)
+
+    def attempted():
+        fixed = project(request)
+        if jax.process_index() == 0:
+            raise CommunicatorRoom("no capacity", {0: 1}, {0: 0})
+        return (fixed,)
+
+    assert admitted_passes(mesh, [attempted]) == [False]
+    assert not project.keeps()
+    assert admitted_passes(mesh, [lambda: (project(request),)]) == [True]
+    assert project.keeps()
     return {"scoring": scoring, "compiled": compiled.count}
 
 
