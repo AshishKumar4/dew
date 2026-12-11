@@ -637,7 +637,8 @@ def test_a_triton_launch_issues_over_its_warps_and_is_held_by_them():
     its threads leave room for. So one program's chain of work prices slower at one warp than at eight,
     and a multiprocessor holds fewer programs of eight warps than of one, on an H100, whose warps' issue
     interval is measured (the fused norm launches' price against XLA's, row 15429). Counted as no backend's,
-    its warps were none and its residency unknown."""
+    its warps were none and its residency unknown. Where its registers peak (`emission.live_points`) its
+    program holds its row, at twice the registers in a row twice as long (`liveness.Held.at`)."""
     from jax.experimental.pallas import triton as pltriton
 
     from dew.nn.kernels.templates import cost
@@ -669,8 +670,14 @@ def test_a_triton_launch_issues_over_its_warps_and_is_held_by_them():
     with generation.assumed("sm90"):
         target = generation.gpu_target()
         (one, held_one), (eight, held_eight) = priced(1), priced(8)
+        kernel = launched(1)
+        [points] = emission.live_points(kernel)
     assert one > eight, (one, eight)
     assert held_eight < held_one, (held_one, held_eight)
+    peak = max(points, key=lambda point: point.words)
+    assert peak.words == max(emission.launched_of(kernel).live), peak
+    rows = [each for each in peak.held if each.aval.shape == row.shape and each.aval.dtype == row.dtype]
+    assert rows and all(each.at((2 * row.shape[0],)) == 2 * each.words for each in rows), peak
 
 
 def test_a_barriered_tiles_atomic_add_counts_as_the_tiles_own():
