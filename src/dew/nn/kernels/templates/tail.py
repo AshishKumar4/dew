@@ -76,10 +76,10 @@ class Tail:
         # The workspace's slots no partial fills, which this segment zeroes (so the launch declares the
         # workspace an output it writes whole): the program's own at its first tail segment, where
         # its range leaves none there (`leaves`), and the slot of a tail tile one program walks whole.
-        # Each `not` an equality with False: a warp's lowering (tcgen05's load and product warps walk the
+        # Each `not` stated as its complement: a warp's lowering (tcgen05's load and product warps walk the
         # segments too) takes no `not`, nor a negation.
-        cleared = ((segment == self.waves) & jnp.equal(self.leaves(program), False),
-                   jnp.equal(whole, False) & (end > start) & (gathered - first == 1))
+        cleared = ((segment == self.waves) & self.leaves_none(program),
+                   (segment >= self.waves) & (end > start) & (gathered - first == 1))
         # A whole wave's tile is its program's alone, whatever the tail's partitions: a program past them
         # (idle in the tail, `_partitions`' split) still stores its whole waves' tiles.
         return (jnp.minimum(tile, tiles - 1), start, jnp.maximum(end - start, 0),
@@ -105,6 +105,11 @@ class Tail:
         first; a range starting at a tile's edge leaves its partial in the tile's slot (`firsts`) or none."""
         lo, hi = self.range(program)
         return (lo < hi) & (lo % self.steps != 0)
+
+    def leaves_none(self, program):
+        """Whether `program` leaves no partial in its own slot (`leaves`' complement, no `not`)."""
+        lo, hi = self.range(program)
+        return (lo >= hi) | (lo % self.steps == 0)
 
 
 @dataclasses.dataclass(frozen=True)
