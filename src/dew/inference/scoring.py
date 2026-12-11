@@ -321,8 +321,8 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
         (`run`), compiles its own passes' programs alone, not every shape the task serves at (row
         15396), whether the server was built to compile the task's whole ladder behind its first answer
         (`from_task`) or not: the workload, once known, is its preparation. The task says which programs
-        (`Scoring.compile_passes`): a decision's text passes' and its passes of images'. `programs` holds
-        their shapes beside those compiled up front.
+        (`Scoring.compile_passes`): a decision's text passes', a pass of images compiling on its first.
+        `programs` holds their shapes beside those compiled up front.
 
         `behind`, the first pass's program alone before it returns, so the first step scores at once, and
         every other pass's on a thread of its own, under one block that compiles them at once

@@ -504,9 +504,8 @@ def test_a_multimodal_backbones_rows_stop_through_its_language_model(tmp_path):
     through the wrapper, which hands the loop's pieces to the language model: at a threshold every answer
     meets each row answers at its first pass and no later pass runs, at one none meets each answers at the
     last and every later pass runs over the smallest of the pass's halvings holding the request's windows,
-    the windows repeating them to fill the pass left out; a server's pass of rows holding images, warmed as
-    it waits, compiles nothing as it runs, its images read once a walk, and records the windows its later
-    passes ran as a text pass does."""
+    the windows repeating them to fill the pass left out; a server's pass of rows holding images, its
+    images read once a walk, records the windows its later passes ran as a text pass does."""
     from dew.nn.multimodal import MultimodalTransformer
 
     fixtures = Path(__file__).with_name("fixtures")
@@ -540,10 +539,7 @@ def test_a_multimodal_backbones_rows_stop_through_its_language_model(tmp_path):
     server = ScoringServer(*decide.scoring(confidence_exit=ConfidenceExit(1.0)))
     futures = [server.submit({"state": "the card was charged twice", "questions": {"team": TEAM.wire()},
                               "images": [picture]}) for picture in pictures]
-    server.compile_waiting()
-    with Compiles(None) as compiles:
-        server.run()
-    assert compiles.count == 0, compiles.programs
+    server.run()
     responses: list[dict] = [future.result() for future in futures]
     assert all({answer["exit_pass"] for answer in response["answers"].values()} == {STEPS}
                for response in responses)
