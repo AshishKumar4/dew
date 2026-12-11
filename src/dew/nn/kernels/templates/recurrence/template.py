@@ -577,11 +577,14 @@ class Mosaic(base.Template[mainloop.Tiles]):
                            forked=forked, reads=reads, normed=normed, gate=gate, weight=weight), None
 
     def _priced(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles, target: targets.GpuTarget, *,
-                training: bool) -> float:
+                training: bool, quoted: dict[tuple[mainloop.Tiles, bool], float]) -> float:
         """`priced_seconds`, infinite where its emission counts some launch's work in none: last of those
-        priced."""
-        seconds = self.priced_seconds(ba, tiles, target, training=training)
-        return math.inf if seconds is None else seconds
+        priced. Once a derivation for each tiles and product (`quoted`): a forward alone's longer chunk is a
+        candidate at each training chunk below it."""
+        if (tiles, training) not in quoted:
+            seconds = self.priced_seconds(ba, tiles, target, training=training)
+            quoted[tiles, training] = math.inf if seconds is None else seconds
+        return quoted[tiles, training]
 
     def priced_seconds(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles, target: targets.GpuTarget, *,
                        training: bool) -> float | None:
@@ -883,9 +886,9 @@ class Mosaic(base.Template[mainloop.Tiles]):
         # launch holding one program a multiprocessor leaves unhidden. Priced as the call runs: its training
         # call where the fast backward takes its form, else its forward alone, whose gradient another kernel
         # trains (`trains`: an fp16 SSD's, the port's) or which runs none (a gated norm in its output launch).
-        held = []
+        held, quoted = [], {}
         while True:
-            tiles = self._chunked(ba, target, chunk, max(alone, chunk))
+            tiles = self._chunked(ba, target, chunk, max(alone, chunk), quoted)
             if tiles is not None and self._backward_holds(ba, tiles, target):
                 held.append(tiles)
                 if target.multiprocessors is None:
@@ -896,10 +899,10 @@ class Mosaic(base.Template[mainloop.Tiles]):
         if len(held) < 2:
             return held[0] if held else tiles
         training = _trains_form(ba)
-        return min(held, key=lambda tiles: self._priced(ba, tiles, target, training=training))
+        return min(held, key=lambda tiles: self._priced(ba, tiles, target, training=training, quoted=quoted))
 
-    def _chunked(self, ba: tokamax.BoundArguments, target: targets.GpuTarget, chunk: int, alone_chunk: int
-                 ) -> mainloop.Tiles | None:
+    def _chunked(self, ba: tokamax.BoundArguments, target: targets.GpuTarget, chunk: int, alone_chunk: int,
+                 quoted: dict[tuple[mainloop.Tiles, bool], float]) -> mainloop.Tiles | None:
         """`derived`'s tiles at `chunk`, a forward alone's the least priced (`priced_seconds`) of those it
         runs at `chunk` and its own at each halving of `alone_chunk` past `chunk` where tiles there hold (the
         longest where the device's multiprocessors are unknown), past each product's tiles a compile refused,
@@ -936,7 +939,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
             elif longer:
                 priced = longer if here is None else [*longer, here]
                 forward = priced[0] if len(priced) == 1 else min(
-                    priced, key=lambda tiles: self._priced(ba, tiles, target, training=False))
+                    priced, key=lambda tiles: self._priced(ba, tiles, target, training=False, quoted=quoted))
             if forward is None:
                 # No tiles hold a forward alone, the training call's neither: none serve the call.
                 return None
