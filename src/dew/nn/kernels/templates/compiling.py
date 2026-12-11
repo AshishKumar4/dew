@@ -423,11 +423,6 @@ class Said:
         return json.dumps(sorted((self.options or {}).items()), default=str)
 
 
-CUB_NO_FALLBACK = 3
-"""`xla_gpu_deviceless_cub_mode`'s DEVICELESS_CUB_NO_FALLBACK: a deviceless compile's CUB sort reads its
-scratch from XLA's table or fails (NOT_FOUND), never keeping another sort under the device compile's key; a
-device compile returns before it reads the mode (sort_rewriter.cc), so every GPU compile takes it and the
-keys stay equal."""
 AUTOTUNE_CACHE_READ = 2
 """`xla_gpu_experimental_autotune_cache_mode`'s READ: a deviceless compile takes each tuned choice from the
 autotune cache beside the persistent cache (`--xla_gpu_per_fusion_autotune_cache_dir`), which device compiles
@@ -502,8 +497,7 @@ def autotuned(devices: Sequence) -> bool:
 
 def targeted(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None
              ) -> jax.stages.CompilerOptions | None:
-    """`options` for the target `lowered` compiles for. A program a device runs, compiled on it or for it,
-    keeps a CUB sort's choice off its key (`CUB_NO_FALLBACK`), the same on both sides. On compile-only GPUs
+    """`options` for the target `lowered` compiles for. On compile-only GPUs
     (`deviceless`) nothing runs to autotune a product on: a program a device will run (`for_devices`) takes
     each tuned choice the device's runs left in the autotune cache, every one required
     (`xla_gpu_require_complete_aot_autotune_results`; a miss fails as `Untuned`), the executable a device
@@ -532,8 +526,6 @@ def targeted(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | 
     if offline(devices):
         return options if xla_flag("xla_gpu_autotune_level") is not None else {
             **(options or {}), "xla_gpu_autotune_level": 0}
-    if xla_flag("xla_gpu_deviceless_cub_mode") is None:
-        options = {**(options or {}), "xla_gpu_deviceless_cub_mode": CUB_NO_FALLBACK}
     if deviceless(device) and xla_flag("xla_gpu_autotune_level") is None:
         return {**(options or {}), "xla_gpu_experimental_autotune_cache_mode": AUTOTUNE_CACHE_READ,
                 "xla_gpu_require_complete_aot_autotune_results": True}
