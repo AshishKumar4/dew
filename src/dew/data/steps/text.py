@@ -125,7 +125,7 @@ def targets_changed(given: Batch, output: Batch) -> bool:
     still holds could give again."""
     changed = False
     for before, after in zip(_bound(given), _bound(output), strict=True):
-        if not after or before in given and after not in output:
+        if not after or (before in given and after not in output):
             return False
         if after in output and (before not in given or output[after] is not given[before]):
             changed = True

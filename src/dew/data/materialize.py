@@ -344,13 +344,7 @@ def _memory_pack(stage: Pack, rows: list[tuple[tuple[int, ...], Record]], source
                  ) -> tuple[list[tuple[tuple[int, ...], Record]], Mapping[str, int] | None, int]:
     """A memory read's windows of `rows` as `stage`, the `at`-th stage the chain wrote, packs them, their
     targets' counts, and the most documents a window holds; the plan's facts go into `derived`."""
-    from dew.data.packing import (
-        _Held,
-        _PackedRows,
-        numbering,
-        packed_documents,
-        refuse_overlong,
-    )
+    from dew.data.packing import _Held, _PackedRows, numbering, packed_documents, refuse_overlong
 
     derived[f"accepted_before_pack_{at}"] = fingerprint([list(identifier) for identifier, _ in rows])
     rule = LayoutRule.of(record(value, "layout document") for _, value in rows)

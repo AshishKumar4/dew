@@ -11,16 +11,7 @@ from flax import struct
 
 from dew.nn.precision import at_least_fp32
 
-from .common import (
-    _apart,
-    _check_endpoint_domain,
-    _moved,
-    _push,
-    _shifted,
-    _solved_levels,
-    _split,
-    _weighted,
-)
+from .common import _apart, _check_endpoint_domain, _moved, _push, _shifted, _solved_levels, _split, _weighted
 
 
 class UniPCState(NamedTuple):

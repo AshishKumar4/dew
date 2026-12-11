@@ -138,10 +138,9 @@ def test_a_position_saved_under_plan_16_of_a_store_stating_lengths_resumes_under
         return [int(value) for batch in itertools.islice(stream, count) for value in batch["x"]]
 
     # Its plan described as plan 16 describes it, every store's lengths among its facts, and saved as 16's.
-    with described_under(DECIDED):
-        with contextlib.closing(loader().train(DataPartition())) as saving:
-            assert read(saving, 2) == [0, 1, 2, 3]
-            position = json.loads(saving.get_state())
+    with described_under(DECIDED), contextlib.closing(loader().train(DataPartition())) as saving:
+        assert read(saving, 2) == [0, 1, 2, 3]
+        position = json.loads(saving.get_state())
     position["dew_data_plan"]["version"] = DECIDED
     saved = json.dumps(position).encode()
     with contextlib.closing(loader().train(DataPartition())) as resumed:

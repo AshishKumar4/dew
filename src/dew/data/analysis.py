@@ -1067,8 +1067,9 @@ def _analyzed(
                          sealing=sealing)
     if read != "streamed":
         _regrouped(pipeline, read, eager)
-    if isinstance(source, Mixture) and source.tokens is not None:
-        per_share = per_share or not all(_states_its_targets(child) for child in nested)
+    by_tokens = isinstance(source, Mixture) and source.tokens is not None
+    stated = by_tokens and all(_states_its_targets(child) for child in nested)
+    per_share = per_share or (by_tokens and not stated)
     per_share = per_share or any(child.per_share for child in lowered)
     lowered = tuple(_cut(child, per_share, validation) for child in lowered)
     if joined:
@@ -1105,7 +1106,7 @@ def _analyzed(
         None if absorbed is None else absorbed[0],
         epochs,
         tuple(at for at, stage in enumerate(stages) if at >= eager and isinstance(stage, TokenSplit)),
-        order := _order(source, lowered, stages, streamed=per_share and read != "memory"),
+        order := _order(source, lowered, stages, stated=stated),
         parts_unending,
         unending,
         records_unending,
@@ -1142,7 +1143,7 @@ indexed read's do, where one whose counts are not stated keeps a deficit of each
 
 
 def _order(source: Source | Combined, lowered: Sequence[_Lowering], stages: Sequence[Stage], *,
-           streamed: bool = False) -> Mapping[str, object]:
+           stated: bool) -> Mapping[str, object]:
     """The canonical order a resume must find unchanged (`_Lowering.order`): what `source` reads, a store by
     its description, phases, a mixture or a concatenation by its members' orders (`lowered`) and the names
     they go by (`_members`), then the stages that order its rows, a memory read's own among them
@@ -1160,8 +1161,7 @@ def _order(source: Source | Combined, lowered: Sequence[_Lowering], stages: Sequ
             "corpora": [child.order for child in lowered],
             "members": _members(source.pipelines),
             "weights": list(source.weights),
-            "shares": ("accepted rows" if source.tokens is None else STATED_SHARES if streamed and all(
-                _states_its_targets(child) for child in source.pipelines) else "tokens"),
+            "shares": "accepted rows" if source.tokens is None else STATED_SHARES if stated else "tokens",
             # The seed of the mix's corpus order where it has one, which another plan's is not.
             **({} if source.seed is None else {"selection_seed": source.seed}),
         }
