@@ -842,29 +842,19 @@ def test_an_arm_a_site_builds_again_for_each_label_compiles_once():
     back from the cache again (the attention hook site's map task: 30 of its 40 reference compiles, 39% of
     the HLO it lowered). An arm that reads what sets two labels apart (its scale here, a hook or a direction
     at a site) compiles for each."""
-    from jax._src import dispatch, monitoring
-
-    traced: list[str] = []
-
-    def listen(event: str, seconds: float, **kwargs) -> None:
-        # A trace JAX runs where its caches hold none of the function's (a lowering of one it traced is
-        # served from its lowering cache).
-        if event == dispatch.JAXPR_TRACE_EVENT and str(kwargs.get("fun_name")) in ("ours", "reference"):
-            traced.append(str(kwargs.get("fun_name")))
+    from dew.telemetry.compiles import Compiles
 
     def draw(seed):
         return (np.random.default_rng([0x5EED, seed]).standard_normal(32).astype(np.float32),)
 
     counts = []
-    monitoring.register_event_duration_secs_listener(listen)
-    try:
-        for label, scale in (("default", 2.0), ("accurate", 2.0), ("thrice", 3.0)):
-            before = len(traced)
+    for label, scale in (("default", 2.0), ("accurate", 2.0), ("thrice", 3.0)):
+        # Each trace JAX runs where its caches hold none of the arm's.
+        with Compiles(None) as compiles:
             assert_as_exact(labelled_ours(scale, label), labelled_reference(scale, label), draw,
                             f"a labelled site, {label}", seeds=8)
-            counts.append(sorted(set(traced[before:])))
-    finally:
-        monitoring.unregister_event_duration_listener(listen)
+        counts.append(sorted({program.name for program in compiles.programs
+                              if program.kind == "traced" and program.name in ("ours", "reference")}))
     assert counts == [["ours", "reference"], [], ["ours", "reference"]], counts
 
 

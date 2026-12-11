@@ -323,15 +323,15 @@ def _set(name: str, value: Setting) -> None:
 
 def keep_lowerings(path: str) -> None:
     """Keep each Pallas Mosaic GPU lowering of Dew's kernels beside the compiled programs in `path`, in
-    `<path>/pallas`, by its full key (`report.MosaicLowerings`: the kernel's launch and all its body is
-    traced from, Dew's code it runs, what its lowering is given and reads, and the installed JAX), so
+    `<path>/pallas`, by its full key (`kept_lowerings.MosaicLowerings`: the kernel's launch and all its body
+    is traced from, Dew's code it runs, what its lowering is given and reads, and the installed JAX), so
     another program or process reads it back rather than lowering it again, where every process lowered
     its kernels afresh."""
     from jax._src.pallas.mosaic_gpu import lowering_provider
 
-    from dew.nn.kernels.templates import report
+    from dew.nn.kernels.templates import kept_lowerings
 
-    lowering_provider.set_provider(report.MosaicLowerings(os.path.join(path, 'pallas')))
+    lowering_provider.set_provider(kept_lowerings.MosaicLowerings(os.path.join(path, 'pallas')))
 
 
 UNCACHED = ("jax_enable_compilation_cache",)

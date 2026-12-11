@@ -21,6 +21,7 @@ from etils import epath
 from dew._coordination import agreed
 from dew._files import write_atomically
 from dew._records import record
+from dew.checkpoints._step_records import PROGRESS_FIELDS
 
 if TYPE_CHECKING:
     from dew.checkpoints import Checkpoints, Ranking
@@ -146,11 +147,13 @@ def merged(metrics: Mapping[str, float], custom: Mapping[str, object],
     """A step's metrics and custom metadata as its save recorded them, with the scores published for that
     save after it (`scores`; none of another save of its step): their metrics beside its own, their
     rankings' rules beside its own, the first of them its primary ranking where its save named none, and the
-    run's control as their evaluation left it in place of the one it was saved with (row 16173)."""
+    control updated by their evaluation. The step's progress always belongs to the saved state."""
     if scores is None or custom.get("save") is None or scores.get("save") != custom.get("save"):
         return dict(metrics), dict(custom)
     rankings = {**record(custom.get("rankings") or {}, "rankings"), **record(scores["rankings"], "rankings")}
-    control = {"control": scores["control"]} if "control" in scores else {}
-    return ({**metrics, **record(scores["metrics"], "metrics")},
-            {**custom, "rankings": rankings, "primary": custom.get("primary") or scores.get("primary"),
-             **control})
+    merged = {**custom, "rankings": rankings, "primary": custom.get("primary") or scores.get("primary")}
+    if "control" in scores:
+        updates = record(scores["control"], "evaluation control")
+        merged["control"] = {**record(custom.get("control", {}), "checkpoint control"),
+                             **{k: v for k, v in updates.items() if k not in PROGRESS_FIELDS}}
+    return {**metrics, **record(scores["metrics"], "metrics")}, merged

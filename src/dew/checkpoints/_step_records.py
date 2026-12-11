@@ -25,6 +25,16 @@ if TYPE_CHECKING:
     from dew.data.dataset import DataPartition
 
 
+# These counters identify the progress of the saved arrays. A later evaluation can change its stop
+# controls, but cannot make that saved step consume another example, token or microbatch.
+COMMITTED_TOKENS = "committed_tokens"
+CONSUMED_COMMITTED = "consumed_committed"
+CONSUMED_EXAMPLES = "consumed_examples"
+DISPATCHED_MICROBATCHES = "dispatched_microbatches"
+PROGRESS_FIELDS = frozenset((COMMITTED_TOKENS, CONSUMED_COMMITTED, CONSUMED_EXAMPLES,
+                             DISPATCHED_MICROBATCHES))
+
+
 @dataclasses.dataclass(frozen=True)
 class Selected:
     """The step and tier a resume chose, including a fresh start when neither tier has a step."""

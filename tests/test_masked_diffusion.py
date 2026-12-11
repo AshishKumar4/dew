@@ -58,8 +58,9 @@ def masked_source(request):
 def test_masked_training_resume_publish_and_run_pipeline(masked_source, tmp_path):
     source, prompt = masked_source
     model = source.model.clone(dtype=jnp.bfloat16)
-    objective = MaskedDiffusionObjective(model, MDLM(mask_id=120)(), 8,
-        variables=source.variables, ema_decay=0.5, processor=RunProcessor(ByteTokenizer()))
+    # A nondefault walk must survive the run record. The published source's own default is checked below.
+    objective = MaskedDiffusionObjective(model, MDLM(mask_id=120)(), 8, steps=4, variables=source.variables,
+                                        ema_decay=0.5, processor=RunProcessor(ByteTokenizer()))
     rows = jax.device_count()
     batch = {"text": np.full((rows, 8), 7, np.int32)}
     stream = grain.MapDataset.source([batch]).repeat().to_iter_dataset()
@@ -85,7 +86,8 @@ def test_masked_training_resume_publish_and_run_pipeline(masked_source, tmp_path
         np.testing.assert_array_equal(actual(prompt, key=7).host().tokens,
                                       expected(prompt, 8, key=7).host().tokens)
     masked = jnp.full((1, 8), 120, jnp.int32)
-    assert not np.array_equal(model.apply(live.variables, masked), model.apply(averaged.variables, masked))
+    logits = jax.jit(model.apply)
+    assert not np.array_equal(logits(live.variables, masked), logits(averaged.variables, masked))
     assert restored.model.dtype == jnp.bfloat16
     assert all(leaf.dtype == jnp.float32 for leaf in jax.tree.leaves(restored.variables))
     converted = pipeline(str(tmp_path / "run"), ema=False, dtype="float32", param_dtype="bfloat16")

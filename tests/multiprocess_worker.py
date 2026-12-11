@@ -689,34 +689,33 @@ def mode_fit(args) -> dict:
 
 
 def mode_local_made(args, *, lost: bool = False) -> dict:
-    """A pool's local step restored into a template that holds, beside the step's leaves, an array the
-    step never wrote, made where none of them lies, as a restore's template makes a scheduled solver's
-    horizons that a step written before a state held them lacks: whether its own shards of every written
-    leaf restore as written, and the made array as made, or the refusal it was refused with. Where `lost`,
-    process 1's local copy is gone before the restore, as a replaced host's is: its written leaves come
-    from process 0's replica."""
+    """Reopen a scored save on both tiers. A lost local copy reads rank zero's replica."""
     import shutil
 
     import jax
     import jax.numpy as jnp
     from jax.experimental import multihost_utils
 
+    from dew.checkpoints import Checkpoints
+
     trainer = build_trainer(args.name, args.run_dir, args.fsdp_size, local_dir=args.local_dir, local_every=1)
     checkpoints = trainer.checkpoints
     assert checkpoints is not None
-    # The state on the mesh, each process holding its own shards, as a pool's run holds it.
     placed, _, _ = trainer.place()
-    # The state a first step left, which the step it is saved under names (`_filled`).
     state = dataclasses.replace(placed, step=placed.step + 1)
-    checkpoints.save_local(1, state, None)
-    checkpoints.wait()
+    progress = {"consumed_examples": BATCH}
+    with checkpoints:
+        checkpoints.save(1, state, control=progress)
+        checkpoints.save_local(1, state, None, control=progress)
+        checkpoints.scored(1, {"val/loss": 0.5}, control={"patience": 3})
     if lost:
         if jax.process_index() == 1:
             shutil.rmtree(Path(args.local_dir) / "process1")
         multihost_utils.sync_global_devices("local copy lost")
-        checkpoints = build_trainer(args.name, args.run_dir, args.fsdp_size, local_dir=args.local_dir,
-                                    local_every=1).checkpoints
-        assert checkpoints is not None
+    with Checkpoints(checkpoints.directory) as persistent:
+        expected = persistent.control(1)
+    assert expected == {**progress, "patience": 3}
+    checkpoints = Checkpoints(checkpoints.directory, local_directory=args.local_dir, local_every=1)
     made = jax.device_put(jnp.arange(3.0), jax.local_devices()[0])
     shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=leaf.sharding),
                           state)
@@ -733,7 +732,8 @@ def mode_local_made(args, *, lost: bool = False) -> dict:
     written = own((state.variables, state.opt_state, state.ema))
     kept = {name: tree for name, tree in restored.variables.items() if name != "made"}
     read = own((kept, restored.opt_state, restored.ema))
-    return {"refused": None, "made": np.asarray(restored.variables["made"]["leaf"]).tolist(),
+    return {"refused": None, "control": checkpoints.control(1),
+            "made": np.asarray(restored.variables["made"]["leaf"]).tolist(),
             "as_written": len(written) == len(read) and all(
                 np.array_equal(left, right) for left, right in zip(written, read, strict=True))}
 

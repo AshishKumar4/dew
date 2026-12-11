@@ -29,13 +29,6 @@ TILES = (tiling.Tiles(128, 128, 64, 2, 1, family='tcgen05'),
 a B200's shared memory beside two outputs' staging (four stages asked past it, row 4449)."""
 
 
-DEEP = (tiling.Tiles(128, 128, 64, 6, 1, family='tcgen05'),
-        tiling.Tiles(128, 64, 64, 8, 1, family='tcgen05'))
-"""Compile-ahead step's spilling pins (row 5358): the deepest ring a 128-column tile's shared memory
-holds, spilled while its epilogue read every tensor-memory chunk at once; the eight-slot ring's
-kernel gradient spilled the predicate file (P2R, STL), a predicate a slot past a thread's seven."""
-
-
 PAIRED = tiling.Tiles(128, 128, 64, 4, 1, cluster=2, family='tcgen05.pair')
 """`mosaic_sm100.PAIR`'s tile, each CTA accumulating its 128 rows by the pair's 256 columns.
 Mosaic GPU's interpreter models no collective tcgen05 product; B200 or nvgpu-lean's simulator only."""
@@ -433,14 +426,20 @@ def test_a_qkv_input_gradient_chains_its_products_on_tcgen05(target):
     cotangents = [jax.ShapeDtypeStruct((rows, width), jnp.bfloat16) for width in widths]
 
     def gradient(x, wq, wk, wv, dq, dk, dv):
-        return jax.vjp(lambda x: gemm.gemm(x, wq, beside=(wk, wv), out_dtype=x.dtype), x)[1]((dq, dk, dv))[0]
+        def projected(x, wq, wk, wv):
+            return gemm.gemm(x, wq, beside=(wk, wv), out_dtype=x.dtype)
+
+        return jax.vjp(projected, x, wq, wk, wv)[1]((dq, dk, dv))
 
     with generation.assumed(target), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as launches:
         jax.eval_shape(gradient, x, *matrices, *cotangents)
     chained = [observed.config for observed in launches
                if observed.arguments.arguments.get("chained") and isinstance(observed.config, tiling.Tiles)]
     assert [config.family for config in chained] == ["tcgen05"], chained
-    # Its forward, q, k and v side by side, on the pair (`beside.refusal`'s `pairs`, row 15424).
-    side_by_side = [config for observed in launches if observed.arguments.arguments.get("beside")
-                    and isinstance(config := observed.config, tiling.Tiles)]
-    assert [config.family for config in side_by_side] == ["tcgen05.pair"], side_by_side
+    # Its forward, q, k and v side by side, on the pair (`beside.refusal`'s `pairs`, row 15424); its kernel
+    # gradients, the cotangents side by side, on no pair (`Beside.gradients` refuses it, row 16213).
+    side_by_side = {(type(observed.op), config.family) for observed in launches
+                    if observed.arguments.arguments.get("beside") and isinstance(config := observed.config,
+                                                                                tiling.Tiles)}
+    assert (grouped_matmul.MosaicGmm, "tcgen05.pair") in side_by_side, side_by_side
+    assert (grouped_matmul.MosaicTgmm, "tcgen05.pair") not in side_by_side, side_by_side

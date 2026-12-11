@@ -6,7 +6,6 @@ import threading
 from collections.abc import Callable
 
 import numpy as np
-from flax import linen as nn
 from multiprocess_worker import TINY
 from process_support import serve_mode, worker_parser
 from rl_support import pooled_rollout
@@ -15,48 +14,56 @@ from dew.training import TrainerAdvanced
 
 
 def mode_served_refusals(args) -> dict:
-    """What a pool refuses to serve from one process's engine, on every process and before any program
-    compiles: an engine over a scoring server whose weights span the pool (`ScoringServer.pooled`). The
-    outcome is the error's text, or None for one that served, and the programs compiled meanwhile."""
-    import jax
-    import jax.numpy as jnp
+    """Refuse a single-process engine, then score together. Exercise both a full stop and a
+    continuation into a smaller bucket with the schema read as context."""
+    from dataclasses import replace
 
+    import jax
+    from test_confidence_exit import STEPS, TEAM, _tasks, _variables
+
+    from dew.batch import unboxed
+    from dew.decision import Budget, ConfidenceExit
     from dew.inference import Engine
     from dew.inference.scoring import ScoringServer
-    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.kernels.options import keeping
+    from dew.telemetry.compiles import Compiles
     from dew.training import MeshSpec
 
-    model = CausalTransformer(vocab_size=13, emb_features=16, num_layers=1, num_heads=2,
-                              head_dim=8, mlp_features=32, max_seq_len=12,
-                              dtype="float32")
-    params = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, 2), jnp.int32)))
     mesh = MeshSpec(fsdp=jax.device_count()).build()
     pooled = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
-    weights = jax.tree.map(lambda leaf: jax.make_array_from_callback(
-        leaf.shape, pooled, lambda index: np.asarray(leaf)[index]), params)
-    compiled = []
 
-    def counted(event: str, duration: float, **_) -> None:
-        if event.endswith("backend_compile_duration"):
-            compiled.append(duration)
+    def server_for(arm, threshold):
+        weights = jax.tree.map(lambda leaf: jax.make_array_from_callback(
+            leaf.shape, pooled, lambda index: np.asarray(leaf)[index]), unboxed(_variables(arm, 0)))
+        task, _ = _tasks(arm, weights)
+        task = replace(task, budget=Budget(lengths=1, counts=(1, 5)))
+        wire, held = task.scoring(confidence_exit=ConfidenceExit(threshold))
+        return ScoringServer(wire, held), wire.passes
 
-    jax.monitoring.register_event_duration_secs_listener(counted)
+    def score(server, state, count, depth):
+        replies = [server.submit({"state": state, "questions": {"team": TEAM.wire()}}) for _ in range(count)]
+        server.compile_waiting()
+        live = []
+        with keeping(lambda program, *_: live.append(program.called)):
+            server.run()
+        assert not live, live
+        assert all(reply.result()["answers"]["team"]["exit_pass"] == depth for reply in replies)
 
-    class Unscored:
-        """A scoring task whose passes none reaches: the engine refuses its server first."""
-
-    try:
-        Engine(ScoringServer(Unscored(), weights))
-        scoring = None
-    except ValueError as error:
-        scoring = str(error)
-    return {"scoring": scoring, "compiled": len(compiled)}
+    server, _ = server_for("labels", 1e-6)
+    with Compiles(None) as compiled:
+        try:
+            Engine(server)
+            scoring = None
+        except ValueError as error:
+            scoring = str(error)
+    score(server, "refund", 1, 1)
+    context, counts = server_for("context", 1.0)
+    score(context, "refund " * 128, 3, STEPS)
+    assert list(counts.widths.values()) == [{jax.device_count(): STEPS - 1}]
+    return {"scoring": scoring, "compiled": compiled.count}
 
 
 def served_run(records: list) -> tuple:
-    """A GRPO run over the pool whose rollouts one server over every process's devices draws ahead of the
-    trainer (`RolloutScheduler.served`), its weights pushed every second update: the rollout, the trainer
-    and each process's prompt stream, its call records logged into `records`."""
     import jax
     import optax
 
@@ -81,11 +88,7 @@ def served_run(records: list) -> tuple:
 
 
 def mode_served_rollout(args) -> dict:
-    """A served GRPO run over the pool (`served_run`) whose server every process steps together as each
-    call admits its groups and reloads at each push (`NativeRolloutServer.waited`, row 4279): three
-    updates, so a batch submitted a step ahead trails the trainer. Each process's report: the steps
-    trained, whether its server spans the pool, the engine threads left (a pooled server has none), and
-    each call's admitted groups and lag."""
+    """Three updates exercise the lag of a batch submitted a step ahead across a weight push."""
     from dew.inference.rollouts import NativeRolloutServer
 
     records = []
