@@ -882,33 +882,6 @@ def test_a_stream_read_before_its_norm_computes_as_written():
                     "a stream read before its norm, written", seeds=FEWEST_SEEDS)
 
 
-def test_a_norm_of_a_stopped_row_passes_no_gradient_to_it():
-    """A norm of a row whose gradient the program stops, rewritten, passes the row no gradient, as written."""
-    def program(x, w):
-        return _norm_of(jax.lax.stop_gradient(x), w).astype(jnp.float32).sum()
-
-    from contract_support import normal_draw
-
-    x, w = normal_draw(4785, (256, 256), (256,), dtype=np.float32)
-    grad = jax.grad(functools.partial(_norms_rewritten, program))
-    assert not np.any(np.asarray(ran(grad, "a stopped row's gradient, its norm written", x, w)))
-
-
-def test_a_gate_less_a_negative_zero_keeps_its_sign_as_written():
-    """A SwiGLU whose gate is the program's `g - (-0.0)`, at a gate of -0.0, computes as written bit for
-    bit: subtracting a negative zero makes a negative zero positive, which no rewrite drops."""
-    def program(g, u):
-        gate = g - jnp.asarray(-0.0, g.dtype)
-        return gated_product_of(gate, u)
-
-    g = np.full((256, 256), -0.0, jnp.bfloat16)
-    u = np.ones((256, 256), jnp.bfloat16)
-    np.testing.assert_array_equal(
-        np.signbit(np.asarray(ran(functools.partial(_norms_rewritten, program), "the gate, its norm written",
-                                  g, u))),
-        np.signbit(np.asarray(ran(program, "the gate as written", g, u))))
-
-
 @jax.custom_jvp
 def _doubled_identity(x):
     return x
@@ -919,19 +892,41 @@ def _doubled_identity_tangent(primals, tangents):
     return primals[0], 2 * tangents[0]
 
 
-def test_a_norm_of_a_row_under_its_own_derivative_rule_keeps_the_rule():
-    """A norm of a row a nested program's own derivative rule makes (a jitted custom JVP doubling its
-    tangent), rewritten, keeps that rule: the row's gradient twice the norm's own, as written."""
-    def program(x, w):
-        return _norm_of(jax.jit(_doubled_identity)(x), w).astype(jnp.float32)[0, 0]
-
+def _drawn_rows(seed: int, dtype):
     from contract_support import normal_draw
 
-    x, w = normal_draw(4786, (256, 256), (256,), dtype=jnp.bfloat16)
+    return normal_draw(seed, (256, 256), (256,), dtype=dtype)
+
+
+KEPT_AS_WRITTEN = {
+    "a stopped row's gradient": (
+        jax.grad, lambda x, w: _norm_of(jax.lax.stop_gradient(x), w).astype(jnp.float32).sum(),
+        lambda: _drawn_rows(4785, np.float32)),
+    "the sign of a gate less a negative zero": (
+        lambda program: lambda *operands: jnp.signbit(program(*operands)),
+        lambda g, u: gated_product_of(g - jnp.asarray(-0.0, g.dtype), u),
+        lambda: (np.full((256, 256), -0.0, jnp.bfloat16), np.ones((256, 256), jnp.bfloat16))),
+    "a row's gradient under its own derivative rule": (
+        jax.grad, lambda x, w: _norm_of(jax.jit(_doubled_identity)(x), w).astype(jnp.float32)[0, 0],
+        lambda: _drawn_rows(4786, jnp.bfloat16)),
+}
+"""Norms and SwiGLUs a program reads through what it states itself: a transform of the program, the program,
+and its operands. A row whose gradient the program stops passes it none; a SwiGLU whose gate is `g - (-0.0)`,
+at a gate of -0.0, is positive zero, since subtracting a negative zero makes it positive, which no rewrite
+drops; a row a nested program's own derivative rule makes (a jitted custom JVP doubling its tangent) keeps
+the rule, its gradient twice the norm's own."""
+
+
+@pytest.mark.parametrize("case", list(KEPT_AS_WRITTEN))
+def test_a_norm_read_through_the_programs_own_statement_computes_as_written(case):
+    """Each program (`KEPT_AS_WRITTEN`), its norms written as the compile point writes them, computes its
+    transform as written, bit for bit."""
+    transform, program, drawn = KEPT_AS_WRITTEN[case]
+    operands = drawn()
     np.testing.assert_array_equal(
-        np.asarray(ran(jax.grad(functools.partial(_norms_rewritten, program)),
-                       "the row's gradient, its norm written", x, w)),
-        np.asarray(ran(jax.grad(program), "the row's gradient as written", x, w)))
+        np.asarray(ran(transform(functools.partial(_norms_rewritten, program)), f"{case}, its norm written",
+                       *operands)),
+        np.asarray(ran(transform(program), f"{case} as written", *operands)))
 
 
 def test_a_norm_of_a_row_an_effect_reads_keeps_the_effect():

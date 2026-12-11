@@ -209,71 +209,47 @@ tree beside main's, each computing what the function it stands for computes, and
 no source to read (`_solved_unsourced`)."""
 
 
-def test_an_exact_extraction_is_one_program_and_one_choice_in_every_process(tmp_path):
-    """The exact extractor (`extract.extracted`, the oracle's solver) states one integer program for one
-    e-graph in every process, and so takes one of its equal-priced forms in every one: its rows read each
-    node's child classes in the order the node reads them, where a set's order, its members' hashes', moved
-    with the process's (`PYTHONHASHSEED`) and HiGHS's choice among a tie with it. Each process keeps a store
-    of its own, so each solves."""
-    found = [_extracted_in_a_process(tmp_path / seed, seed=seed) for seed in ("1", "2", "3")]
-    assert found[0][0], "the extraction solved no program"
-    assert found[1] == found[0] and found[2] == found[0], found
-
-
-def test_an_exact_extractions_verdict_is_read_by_another_process_never_across_its_solves_options(tmp_path):
-    """The oracle's verdict on an integer program (`extract._Program._least`) is kept in the derived store
-    and read by another process keeping the store in the same place, which solves no program and takes the
-    first's form at its price; a process whose solves set another option (a time limit) solves the programs
-    again (`extract.oracle`), and one keeping its store elsewhere solves them again too. Row 15743: models'
-    tests under the oracle solved the same programs again in every test, most of a session's time."""
-    programs, form, price = _extracted_in_a_process(tmp_path / "shared")
-    assert programs, "the extraction solved no program"
-    assert _extracted_in_a_process(tmp_path / "shared") == [[], form, price]
-    assert _extracted_in_a_process(tmp_path / "shared", "1e6")[0] == programs
-    assert _extracted_in_a_process(tmp_path / "elsewhere")[0] == programs
-
-
-def test_an_exact_extractions_verdict_is_read_only_by_the_code_that_writes_it(tmp_path):
-    """The oracle's verdict is named by the code that solves and keeps it (`extract._solved`, the store's
-    verdict codec: `stored.verdict_code`) beside its program: a process whose verdict writer's code differs
-    (a lane's tree sharing the store with main's) solves every program again rather than read the verdicts
-    another writer kept, while one whose code only states the program differently (`_Program._least`), the
-    same arrays, reads them and solves none (row 15797)."""
-    programs, form, price = _extracted_in_a_process(tmp_path / "shared")
-    assert programs, "the extraction solved no program"
-    assert _extracted_in_a_process(tmp_path / "shared", changed=("_solved", tmp_path))[0] == programs
-    assert _extracted_in_a_process(tmp_path / "shared", changed=("_Program._least", tmp_path)) == [
-        [], form, price]
-
-
-def test_an_exact_extraction_whose_verdict_code_has_no_source_solves_and_keeps_none(tmp_path):
-    """A process whose verdict writer's source cannot be read (a sourceless import, a checkout whose file is
-    gone: `stored.verdict_code` None) names no verdict: it reads none of the verdicts kept beside it, solving
-    every program, and keeps none, taking the same form at the same price (row 15797's review)."""
-    programs, form, price = _extracted_in_a_process(tmp_path / "shared")
-    kept = sorted((tmp_path / "shared" / "verdicts").iterdir())
-    assert programs and kept, "the extraction solved and kept no program"
-    found = _extracted_in_a_process(tmp_path / "shared", changed=("_solved", tmp_path),
-                                    changed_as="_solved_unsourced")
-    assert found == [programs, form, price]
-    assert sorted((tmp_path / "shared" / "verdicts").iterdir()) == kept
-
-
-def test_an_exact_extractions_solves_are_counted_by_their_verdicts_outcome(tmp_path):
-    """One extraction's integer programs, each solve recorded by its verdict's outcome
-    (`records.verdicts`, a session's receipt's): solved cold over an empty store, held warm over the store
-    it kept, solved again past verdicts the store holds but refuses (their text not their own), and
-    unkeyable where the writer's source is unread; never a solve uncounted (row 15830: a fallback to the
-    solver no receipt told from reuse)."""
+def test_an_exact_extractions_verdict_is_read_only_where_its_solve_would_be_the_same(tmp_path):
+    """The exact extractor (`extract.extracted`, the oracle's solver), each run a process of its own:
+    - it states one integer program for one e-graph in every process, and so takes one of its equal-priced
+      forms in every one: its rows read each node's child classes in the order the node reads them, where a
+      set's order, its members' hashes', moved with the process's (`PYTHONHASHSEED`) and HiGHS's choice among
+      a tie with it;
+    - its verdict on an integer program (`extract._Program._least`) is kept in the derived store and read by
+      another process keeping the store in the same place, which solves no program and takes the first's
+      form at its price; a process whose solves set another option (a time limit) solves the programs again
+      (`extract.oracle`), and one keeping its store elsewhere solves them again too (row 15743: models' tests
+      under the oracle solved the same programs again in every test, most of a session's time);
+    - the verdict is named by the code that solves and keeps it (`extract._solved`, the store's verdict codec:
+      `stored.verdict_code`): a process whose verdict writer's code differs (a lane's tree sharing the store
+      with main's) solves every program again, while one whose code only states the program differently
+      (`_Program._least`), the same arrays, reads them and solves none (row 15797);
+    - a process whose verdict writer's source cannot be read (a sourceless import, a checkout whose file is
+      gone: `stored.verdict_code` None) reads none of the verdicts kept, solving every program, and keeps
+      none, taking the same form at the same price (row 15797's review);
+    - each solve is recorded by its verdict's outcome (`records.verdicts`, a session's receipt's): solved cold
+      over an empty store, held warm over the store it kept, unkeyable where the writer's source is unread,
+      and solved again past verdicts the store holds but refuses (their text not their own); never a solve
+      uncounted (row 15830: a fallback to the solver no receipt told from reuse)."""
     store = tmp_path / "shared"
-    cold = _verdicts_in_a_process(store)
+    *made, cold = _ran_in_a_process(store)
+    programs, form, price = made
+    assert programs, "the extraction solved no program"
     assert set(cold) == {"solved"} and cold["solved"] >= 1, cold
-    assert _verdicts_in_a_process(store) == {"held": cold["solved"]}
-    for kept in (store / "verdicts").iterdir():
-        kept.write_text("not a verdict's own text")
+    for seed in ("2", "3"):
+        assert _extracted_in_a_process(tmp_path / seed, seed=seed) == made
+    assert _ran_in_a_process(store) == [[], form, price, {"held": cold["solved"]}]
+    assert _extracted_in_a_process(store, "1e6")[0] == programs
+    assert _extracted_in_a_process(tmp_path / "elsewhere")[0] == programs
+    assert _extracted_in_a_process(store, changed=("_solved", tmp_path))[0] == programs
+    assert _extracted_in_a_process(store, changed=("_Program._least", tmp_path)) == [[], form, price]
+    kept = sorted((store / "verdicts").iterdir())
+    unsourced = _ran_in_a_process(store, changed=("_solved", tmp_path), changed_as="_solved_unsourced")
+    assert unsourced == [*made, {"unkeyable": cold["solved"]}]
+    assert sorted((store / "verdicts").iterdir()) == kept
+    for each in kept:
+        each.write_text("not a verdict's own text")
     assert _verdicts_in_a_process(store) == {"refused": cold["solved"]}
-    unsourced = _verdicts_in_a_process(store, changed=("_solved", tmp_path), changed_as="_solved_unsourced")
-    assert unsourced == {"unkeyable": cold["solved"]}
 
 
 def test_a_verdict_kept_by_another_process_after_a_miss_counts_the_solve_as_cold(tmp_path, monkeypatch):

@@ -19,7 +19,7 @@ import numpy as np
 from numpy.lib.array_utils import normalize_axis_tuple
 
 from dew.nn.derivative_kinds import Protected
-from dew.nn.derivatives import contracted, declared_tangent
+from dew.nn.derivatives import Multilinear, Realization, Statement, bind
 from dew.nn.float_bits import (
     exact_power2,
     float_bits,
@@ -125,7 +125,7 @@ def _aligned_terms(terms: Sequence[Sequence[jax.Array]], spec: tuple, pooled: tu
     `pooled` manual axes, its digits summed over them too before its one rounding (`_segmented`'s axes: a
     replicated factor's cotangent, `_factor_cotangents`); with `varies` manual axes, the sum made to vary over
     them as well (a split factor's cotangent of terms that do not vary there). Every order differentiates it
-    by its declared rule (`_aligned_tangent`), the pooled sum's and the varied one's among them, so a
+    by its multilinear law (`_aligned`), the pooled sum's and the varied one's among them, so a
     transpose pools exact products before its one rounding (a pooled sum
     taken bare had no tangent; a cast to vary outside the rule transposed to a float `psum` that
     overflowed). `powers` and `compensated` as `aligned_sum` takes them."""
@@ -763,25 +763,6 @@ def _written(lead, kept, sticky, negative, lowest: int, digit: int, limits) -> j
     return jax.lax.bitcast_convert_type(signed, jnp.dtype(limits.dtype))
 
 
-def _aligned_tangent(shape: tuple[tuple[int, ...], ...], spec: tuple, pooled: tuple[str, ...],
-                     varies: tuple[str, ...], compensated: bool, exponents: tuple[int | None, ...], primals,
-                     tangents):
-    """`_aligned_terms`' value (`_aligned`'s) and tangent in the factors it reaches (no power: an integer has
-    none), over its `pooled` manual axes and varying over its `varies` ones as its value is, its derivative
-    maps `compensated` as it is (`aligned_sum`)."""
-    from jax.custom_derivatives import SymbolicZero
-
-    value = _aligned(shape, spec, pooled, varies, compensated, exponents, *primals)
-    powers = set(exponents)
-    live = tuple(index for index, direction in enumerate(tangents)
-                 if index not in powers and not isinstance(direction, SymbolicZero))
-    if not live:
-        return value, jnp.zeros_like(value)
-    directions = [tangents[index] for index in live]
-    return value, _aligned_directions(shape, spec, pooled, varies, compensated, exponents,
-                                      primals, directions, jax.typeof(value), live)
-
-
 def _transposed_term(term: Sequence[jax.Array], spot: int, axis, cotangent: jax.Array,
                      power: jax.Array | None = None) -> tuple:
     """`aligned_sum`'s cotangent of one term's factor at `spot` as products and that factor's shape in their
@@ -863,35 +844,38 @@ def _factor_cotangents(shape: tuple[tuple[int, ...], ...], spec: tuple, factors,
 
 def _aligned_directions(shape: tuple[tuple[int, ...], ...], spec: tuple, pooled: tuple[str, ...],
                         varies: tuple[str, ...], compensated: bool, exponents: tuple[int | None, ...],
-                        primals,
-                        tangents, value, live: tuple[int, ...]):
-    """`aligned_sum`'s tangent in its `live` factors' `tangents` (`value` the sum's type alone, row 8757),
-    over its `pooled` manual axes as its value is, each moved term under its term's power, its value and its
-    transpose `compensated` as `aligned_sum` takes it."""
-    from dew.nn.kernels import generation
+                        factors, directions, live: tuple[int, ...], value) -> jax.Array:
+    """`aligned_sum`'s tangent in its `live` factors' `directions` (`value` the sum's type alone, row 8757):
+    every term with one live factor replaced by its direction, a place's terms side by side, in one aligned
+    sum over its `pooled` manual axes as its value is, each moved term under its term's power, `compensated`
+    as `aligned_sum` takes it (`Multilinear.expanded`)."""
     from dew.nn.sharding import placed_like
 
-    def applied(factors, directions):
-        # A place's terms side by side, the first factor's direction in every term, then the second's...
-        moving = dict(zip(live, directions, strict=True))
-        placed = [(spot, index) for spot in range(max(map(len, shape)))
-                  for index, term in enumerate(shape) if spot < len(term) and term[spot] in moving]
-        moved = [(*(factors[at] for at in shape[index][:spot]), moving[shape[index][spot]],
-                  *(factors[at] for at in shape[index][spot + 1:])) for spot, index in placed]
-        # In the value's layout inside the sum, which reverse mode then sums inside it too (row 8757).
-        laid = tuple((axis, (value.shape, value.shape) if held is None else held)
-                     for axis, held in (spec[index] for _, index in placed))
-        powers = _powered(tuple(exponents[index] if exponents else None for _, index in placed), factors)
-        summed = _aligned_terms(moved, laid, pooled, varies, powers=powers, compensated=compensated)
-        return placed_like(summed, value)
-
-    def pulled(factors, cotangent):
-        return _factor_cotangents(shape, spec, factors, cotangent, live, compensated, exponents)
-
-    return generation.linear_map(applied, pulled, list(primals), list(tangents),
-                                 out_aval=value.to_tangent_aval(), traced_tangent=True)
+    moving = dict(zip(live, directions, strict=True))
+    placed = [(spot, index) for spot in range(max(map(len, shape)))
+              for index, term in enumerate(shape) if spot < len(term) and term[spot] in moving]
+    moved = [(*(factors[at] for at in shape[index][:spot]), moving[shape[index][spot]],
+              *(factors[at] for at in shape[index][spot + 1:])) for spot, index in placed]
+    # In the value's layout inside the sum, which reverse mode then sums inside it too (row 8757).
+    laid = tuple((axis, (value.shape, value.shape) if held is None else held)
+                 for axis, held in (spec[index] for _, index in placed))
+    powers = _powered(tuple(exponents[index] if exponents else None for _, index in placed), factors)
+    summed = _aligned_terms(moved, laid, pooled, varies, powers=powers, compensated=compensated)
+    return placed_like(summed, value)
 
 
-_aligned = contracted("test_an_aligned_sum_holds_every_order")(
-    declared_tangent(Protected(), _aligned_value, _aligned_tangent, nondiff_argnums=(0, 1, 2, 3, 4, 5),
-                     symbolic_zeros=True))
+def _aligned_cotangents(shape: tuple[tuple[int, ...], ...], spec: tuple, pooled: tuple[str, ...],
+                        varies: tuple[str, ...], compensated: bool, exponents: tuple[int | None, ...],
+                        factors, cotangent: jax.Array, live: tuple[int, ...]) -> list[jax.Array]:
+    """`_factor_cotangents` as the multilinear law's pullback takes it (`Multilinear.pulled`)."""
+    del pooled, varies
+    return _factor_cotangents(shape, spec, factors, cotangent, live, compensated, exponents)
+
+
+_aligned = bind(
+    Statement("test_an_aligned_sum_holds_every_order", nondiff_argnums=(0, 1, 2, 3, 4, 5), law=Multilinear(
+        _aligned_directions, _aligned_cotangents,
+        held=lambda *static: tuple(index for index in static[5] if index is not None))),
+    Realization(_aligned_value, kind=Protected()))
+"""The aligned sum's value (`_aligned_value`) bound under its multilinear law: its tangent in its factors
+(no power: an integer has none) every term's with one factor's direction, in one aligned sum."""

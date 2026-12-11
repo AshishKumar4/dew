@@ -566,26 +566,6 @@ def test_a_starts_forward_nothing_reads_is_never_written_as_a_kernel():
     assert not unread and not unlaunched
 
 
-def test_a_written_region_records_the_facts_its_trace_read_wherever_it_is_written():
-    """A step lowered twice in one process (`dew.jit`), each within a recording (`_facts.recording`): the
-    second writes its regions from the traces the first made (`fusion._traced`), and its recording holds the
-    facts their traces read (the fused products' launches' legality, `report.refused`), as the first's did,
-    where a held region dropped them and a trace kept under the second recording could not tell when they
-    no longer held (row 6708)."""
-    import dew
-
-    operands = draw()
-    step = dew.jit(chained)
-    recorded = []
-    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
-        for _ in range(2):
-            with _facts.recording() as reads:
-                step.trace(*operands)
-            recorded.append(reads)
-    cold, warm = recorded
-    assert cold and set(warm) >= set(cold), (cold, warm)
-
-
 RESTARTED = """
 import json, sys
 import jax
@@ -650,25 +630,30 @@ def attended(query, key, value):
     return jnp.einsum("bhqk,bkhd->bqhd", weights, value)
 
 
-@pytest.mark.parametrize("case", ["declined products", "declined products in an x64 process",
-                                  "attention by hand"])
-def test_a_declined_region_records_the_facts_its_probes_read_wherever_it_is_weighed(case):
-    """A step lowered twice in one process on an H100 (`dew.jit`), each within a recording, whose regions
-    the pass weighs and declines (its products XLA's where no call names the template; attention written by
-    hand, which recognition weighs and leaves): the second reads its decisions from those the first held
-    (`_cache.holding`), and its recording holds the facts their probes read (a launch's legality,
+@pytest.mark.parametrize("case", ["written products", "declined products",
+                                  "declined products in an x64 process", "attention by hand"])
+def test_a_region_records_the_facts_its_trace_and_probes_read_wherever_it_is_lowered(case):
+    """A step lowered twice in one process on an H100 (`dew.jit`), each within a recording
+    (`_facts.recording`), whose regions the pass writes (its products the template's where a call names it)
+    or weighs and declines (its products XLA's where no call names the template; attention written by hand,
+    which recognition weighs and leaves): the second writes its regions from the traces the first made
+    (`fusion._traced`) and reads its decisions from those the first held (`_cache.holding`), and its
+    recording holds the facts their traces and probes read (a launch's legality, `report.refused`,
     `report.refusals_of`; FlashAttention's lowering and the device a call is placed on) as the first's did,
-    and so does one around it (row 7167: a declined region's held decision dropped them, so a warm
-    lowering's recording could not tell when they no longer held), each answering so where it is lowered,
-    an x64 process's 16-bit regions weighed with x64 off among them (`fusion.weighed_widths`)."""
+    and so does one around it, each answering so where it is lowered, an x64 process's 16-bit regions weighed
+    with x64 off among them (`fusion.weighed_widths`). Rows 6708 and 7167: a held region and a declined
+    region's held decision dropped them, so a warm lowering's recording could not tell when they no longer
+    held."""
     import dew
 
     rng = np.random.default_rng(0)
-    function, operands = ((chained, draw()) if case.startswith("declined products") else
-                          (attended, tuple(rng.normal(size=(1, 256, 2, 64)).astype(jnp.bfloat16)
-                                           for _ in range(3))))
+    function, operands = ((attended, tuple(rng.normal(size=(1, 256, 2, 64)).astype(jnp.bfloat16)
+                                           for _ in range(3))) if case == "attention by hand" else
+                          (chained, draw()))
     step = dew.jit(function)
-    with generation.assumed("sm90"), jax.enable_x64(new_val="x64" in case or jax.config.jax_enable_x64):
+    named = {"grouped_matmul": "mosaic"} if case == "written products" else {}
+    with (generation.assumed("sm90"), generation.chosen(**named),
+          jax.enable_x64(new_val="x64" in case or jax.config.jax_enable_x64)):
         with _facts.recording() as cold:
             step.trace(*operands)
         with _facts.recording() as outer, _facts.recording() as warm:

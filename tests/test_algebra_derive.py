@@ -213,6 +213,32 @@ def compensated_rescale(carried, now, scale=1.0):
     return jnp.where(jnp.isfinite(error), factor * (1.0 + error * scale), factor)
 
 
+def row_scaled_attention(q, k, v, rows, keys):
+    """Softmax of a contraction with a bounded scale along its kept query axis."""
+    del keys
+    scale = jnp.tanh(rows.astype(q.dtype)) * 0.125
+    scores = (jnp.tanh(q) * scale[:, None]) @ jnp.tanh(k).T
+    weights = jnp.exp(scores - jnp.max(scores, axis=-1, keepdims=True))
+    return (weights @ v) / jnp.sum(weights, axis=-1)[:, None]
+
+
+def test_the_engine_rewrites_a_derived_walk_and_it_computes_the_declared_function():
+    """The derivation joined to the engine (docs/design/algebra.md §6.9): attention's walk derived in one
+    e-graph with the engine's rule sets, a bounded row-scaled contraction admitting a linear rewrite inside
+    the softmax walk, and the derived walk on par with the written whole-operand function against float64
+    (check 1)."""
+    from dew.nn.kernels.templates import report
+
+    derived = walks.derive(declared(row_scaled_attention), accurate=False, saturation=SATURATION)
+    q, k, v = draw(0)
+    with report.refusals():
+        jax.make_jaxpr(walked_whole(derived))(q, k, v)
+        fired = [made.fired for made in report.rewrites()]
+    assert any(counts.get("linear", 0) > 0 for counts in fired), fired
+    assert_as_exact(jax.jit(walked_whole(derived)), jax.jit(whole(row_scaled_attention)), draw,
+                    "row-scaled contraction rewritten", seeds=8)
+
+
 @pytest.mark.parametrize("stated", ["held", "held floored", "declared numerics", "raw"])
 def test_an_accurate_declarations_own_forms_walk_as_its_function(stated):
     """A declaration under the accurate numerics whose weights hold the largest to 1 by a select (against its

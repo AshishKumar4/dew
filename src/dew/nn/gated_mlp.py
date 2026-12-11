@@ -26,7 +26,7 @@ from jax.ad_checkpoint import checkpoint_name
 
 from dew.nn import activations
 from dew.nn.derivative_kinds import KernelGlue
-from dew.nn.derivatives import Realization, Statement, bind, contracted, declared_tangent, symbolic_tangent
+from dew.nn.derivatives import Realization, Staged, Statement, bind
 from dew.nn.joined import Projections, projection_requirements, projections_of
 from dew.nn.kernels import gemm, projections
 from dew.nn.kernels.generation import INHERENT, Choice, chosen, device_generation, gpu_target
@@ -585,31 +585,38 @@ def _wide_packed_primal(spec, rows, kernel):
                                   interpret_on_cpu=spec.interpret_on_cpu)
 
 
-def _wide_packed_jvp(spec, primals, tangents):
-    """Read the wide producer's rounded residual in its native [run, 2, GROUP] order. The production
-    packed SwiGLU pull writes its cotangent in that same order; plain dense products consume it."""
+def _wide_packed_kept(spec, rows, kernel):
+    """The wide producer's value and its rounded product in its native `[run, 2, GROUP]` order, which the
+    staged law's tangent reads as the kernel wrote it (`Staged`): the packed SwiGLU pull writes its
+    cotangent in that same order, and plain dense products consume it."""
+    rounded, hidden = spec.projections(rows, kernel)
+    return hidden, rounded
+
+
+def _wide_packed_product(spec, rows, kernel):
+    """The wide producer's inner stage: its gate and up products as one dense product in the operands' dtype,
+    as a 16-bit layer's (`dense._sixteen_bit_widened`): reverse mode transposes it into that dtype's
+    products of the cotangent, where one summed in fp32 and rounded transposed into fp32 products behind
+    upcasts (an A100's wide training, two fp32 GEMMs of 6.8 and 7.2 ms against the apart form's 16-bit 3.3 ms
+    ones, row 1958)."""
     from dew.nn.kernels.xla_products import xla_dot
 
-    rounded, hidden = spec.projections(*primals)
+    return xla_dot(rows, kernel.astype(rows.dtype), precision=spec.precision).astype(spec.dtype)
+
+
+def _wide_packed_activated(spec, rounded):
+    """The wide producer's outer stage: SwiGLU of its rounded product read in its packed layout."""
     packed = activations.packed_gated_product("swiglu")
-
-    def activate(value):
-        return packed(value.reshape(*value.shape[:-1], -1, 2, wide.GROUP)).reshape(hidden.shape)
-
-    def dense(lhs, rhs):
-        # The direction's product in the operands' dtype, as a 16-bit layer's (`dense._sixteen_bit_widened`):
-        # reverse mode transposes it into that dtype's products of the cotangent, where one summed in fp32
-        # and rounded transposed into fp32 products behind upcasts (an A100's wide training, two fp32
-        # GEMMs of 6.8 and 7.2 ms against the apart form's 16-bit 3.3 ms ones, row 1958).
-        return xla_dot(lhs, rhs.astype(lhs.dtype), precision=spec.precision).astype(spec.dtype)
-
-    direction = symbolic_tangent(dense, primals, tangents, rounded)
-    return hidden, symbolic_tangent(activate, (rounded,), (direction,), hidden)
+    shape = (*rounded.shape[:-1], rounded.shape[-1] // 2)
+    return packed(rounded.reshape(*rounded.shape[:-1], -1, 2, wide.GROUP)).reshape(shape)
 
 
-_wide_packed_rule = contracted("test_a_wide_mlp_holds_every_order")(
-    declared_tangent(KernelGlue(), _wide_packed_primal, _wide_packed_jvp, nondiff_argnums=(0,),
-                     symbolic_zeros=True))
+_wide_packed_rule = bind(
+    Statement("test_a_wide_mlp_holds_every_order", nondiff_argnums=(0,),
+              law=Staged(_wide_packed_kept, _wide_packed_product, _wide_packed_activated)),
+    Realization(_wide_packed_primal, kind=KernelGlue()))
+"""The wide producer bound under its staged law: its tangent the dense product's direction through the
+SwiGLU at the rounded product the kernel wrote, never formed again."""
 
 
 def wide_products(rows: jax.Array, kernels: tuple[jax.Array, jax.Array, jax.Array], activation: str, *,

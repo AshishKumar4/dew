@@ -14,92 +14,135 @@ from reference_error import assert_as_exact
 from dew.nn.aligned import aligned_segment_sum, aligned_sum
 from dew.telemetry.instrumentation import hlo_instructions
 
-ALIGNED_CASES = {
-    "cancelling": ([(2.0 ** 100, 2.0 ** -20, 2.0 ** 60), (2.0 ** 100, 2.0 ** -20, -(2.0 ** 60))], 0.0),
+_EXACT = {}
+
+
+def _in_both_forms(name: str, terms: list, total: float, **options) -> dict:
+    """`SUMS`' case `name`, exact and compensated alike."""
+    return {f"{name}, {form}": (terms, total, {**options, "compensated": form == "compensated"})
+            for form in ("exact", "compensated")}
+
+
+SUMS = {
+    "cancelling": ([(2.0 ** 100, 2.0 ** -20, 2.0 ** 60), (2.0 ** 100, 2.0 ** -20, -(2.0 ** 60))], 0.0,
+                   _EXACT),
     "in range though its terms are not": ([(1 + 2.0 ** -20, 2.0 ** 70, 2.0 ** 70),
-                                           (-1.0, 2.0 ** 70, 2.0 ** 70)], 2.0 ** 120),
-    "past the largest": ([(1.0, 2.0 ** 70, 2.0 ** 70), (1.0, 2.0 ** 70, 2.0 ** 70)], float("inf")),
+                                           (-1.0, 2.0 ** 70, 2.0 ** 70)], 2.0 ** 120, _EXACT),
+    "past the largest": ([(1.0, 2.0 ** 70, 2.0 ** 70), (1.0, 2.0 ** 70, 2.0 ** 70)], float("inf"), _EXACT),
     "a unit below cancelling terms": ([(2.0 ** 100, 2.0 ** 27, 1.0), (2.0 ** 100, -(2.0 ** 27), 1.0),
-                                       (1.0, 1.0, 1.0)], 1.0),
+                                       (1.0, 1.0, 1.0)], 1.0, _EXACT),
     "a term past the normals below cancelling terms": ([(2.0 ** 100, 2.0 ** 60, 2.0 ** 60),
                                                         (-(2.0 ** 100), 2.0 ** 60, 2.0 ** 60),
-                                                        (2.0 ** -50, 2.0 ** -50, 2.0 ** -20)], 2.0 ** -120),
+                                                        (2.0 ** -50, 2.0 ** -50, 2.0 ** -20)],
+                                                       2.0 ** -120, _EXACT),
     "a tie below cancelling terms": ([(2.0 ** 100, 2.0 ** 27, 1.0), (2.0 ** 100, -(2.0 ** 27), 1.0),
                                       (2.0 ** 25, 1.0, 1.0), (-(2.0 ** 24), 1.0, 1.0),
-                                      (-(2.0 ** 24), 1.0, 1.0), (-2.0, 1.0, 1.0)], -2.0),
+                                      (-(2.0 ** 24), 1.0, 1.0), (-2.0, 1.0, 1.0)], -2.0, _EXACT),
     "a band below two that cancel": ([(2.0 ** 100, 2.0 ** 27, 1.0), (2.0 ** 100, -(2.0 ** 27), 1.0),
                                       (2.0 ** 25, 1.0, 1.0), (-(2.0 ** 24), 1.0, 1.0),
-                                      (-(2.0 ** 24), 1.0, 1.0), (2.0 ** -50, 2.0 ** -50, 1.0)], 2.0 ** -100),
+                                      (-(2.0 ** 24), 1.0, 1.0), (2.0 ** -50, 2.0 ** -50, 1.0)],
+                                     2.0 ** -100, _EXACT),
     "three levels cancelling beside the largest": ([(key, value, 1.0) for key, value in CANCELLING_LEVELS],
-                                                   MOST),
+                                                   MOST, _EXACT),
     "cancelling past twice the precision": ([(2.0 ** 80, 1.0, 1.0), (2.0 ** 50, 1.0, 1.0), (1.0, 1.0, 1.0),
                                              (-(2.0 ** 50), 1.0, 1.0), (-1.0, 1.0, 1.0),
-                                             (-(2.0 ** 80), 1.0, 1.0)], 0.0),
+                                             (-(2.0 ** 80), 1.0, 1.0)], 0.0, _EXACT),
+    "a tie to even": ([(1.0,), (2.0 ** -24,)], 1.0, _EXACT),
+    "past a tie by a sticky bit": ([(1.0,), (2.0 ** -24,), (2.0 ** -60,)], 1 + 2.0 ** -23, _EXACT),
+    "below a tie by a sticky bit": ([(1.0,), (2.0 ** -24,), (-(2.0 ** -60),)], 1.0, _EXACT),
+    "the largest past by half its unit": ([(float(np.finfo(np.float32).max),), (2.0 ** 103,)],
+                                          float("inf"), _EXACT),
+    "a cancelled zero": ([(1.0,), (-1.0,)], 0.0, _EXACT),
+    "negative zeros": ([(-0.0,), (-0.0,)], -0.0, _EXACT),
+    "infinities of both signs": ([(float("inf"),), (float("-inf"),)], float("nan"), _EXACT),
+    "an infinity beside a finite term": ([(float("inf"),), (1.0,)], float("inf"), _EXACT),
+    "a NaN": ([(float("nan"),), (1.0,)], float("nan"), _EXACT),
+    "an infinity beside a product that underflows": ([(2.0 ** -75, 2.0 ** -75, float("inf"))],
+                                                     float("inf"), _EXACT),
+    "an infinity times zero": ([(0.0, float("inf"), 1.0)], float("nan"), _EXACT),
+    "two products a subnormal": ([(2.0 ** -75, 2.0 ** -75)] * 2, 2.0 ** -149, _EXACT),
+    "a product half the least subnormal": ([(2.0 ** -75, 2.0 ** -75)], 0.0, _EXACT),
+    "three such halves": ([(2.0 ** -75, 2.0 ** -75)] * 3, 2.0 ** -148, _EXACT),
+    "a product's bit below its rounding": ([(1 + 2.0 ** -12, 1 + 2.0 ** -12), (-(1 + 2.0 ** -11), 1.0)],
+                                           2.0 ** -24, _EXACT),
+    "one zero term": ([(0.0, 0.5, 0.5)], 0.0, _EXACT),
+    "zero terms past fp32's range": ([(0.0, 0.0, 0.0), (0.0, 2.0 ** 100, 2.0 ** 100)], 0.0, _EXACT),
+    "a subnormal factor of a product in range": ([(2.0 ** -140, 2.0 ** 100, 1.0)], 2.0 ** -40, _EXACT),
+    "150 unit factors, compensated": ([(1.0,) * 150], 1.0, {"compensated": True}),
+    **_in_both_forms("levels merging past a near one's cancelling",
+                     [(2.0 ** 127, 1.0), (-(2.0 ** 127), 1.0),
+                      (1 + 2.0 ** -23, (1 - 2.0 ** -23) * 2.0 ** -73), (-(2.0 ** -73), 1.0),
+                      (2.0 ** -126, 1.0)], -(2.0 ** -119) + 2.0 ** -126),
+    **_in_both_forms("five factors of 2^-120 under a power of 600", [(2.0 ** -120,) * 5], 1.0, power=600),
+    **_in_both_forms("a weight's two parts under one power past the range",
+                     [(0.5, 2.0 ** -100), (0.5, -(2.0 ** -100) * (1 + 2.0 ** -23))], -(2.0 ** 18), power=142),
+    **_in_both_forms("a zero difference under a power past the range",
+                     [(0.5, 2.0 ** -100), (0.5, -(2.0 ** -100))], 0.0, power=142),
 }
-"""`aligned_sum`'s cases: three-factor terms whose products leave fp32's range, and their sum, exact in any
-order of summing (their sum a float32): a term more than float32's exponent range below the largest kept,
-where the largest cancel (base review 224fcf53a F1), and a lower band's rounding, -2^25 - 2 a tie, kept
-where its rounded sum cancels a higher band's (base review 644ef5535 F1), a third band's 2^-100 kept
-where the two above it cancel (base review f5e6e678d F1), and three levels of cancelling terms beside the
-largest (`contract_support.CANCELLING_LEVELS`) the largest, not inf, and
-`2^80 + 2^50 + 1 - 2^50 - 1 - 2^80` zero, which floats summed in some order lose (row 8757)."""
+"""`aligned_sum`'s cases: fp32 terms (each a tuple of factors), the float their exact sum rounds to, and the
+form summing them (`compensated`, and one power of two every term shares, `power`). Products past fp32's
+range whose sum is in it or past it, exact in any order of summing: a term more than float32's exponent
+range below the largest kept where the largest cancel (base review 224fcf53a F1), a lower band's rounding,
+-2^25 - 2 a tie, kept where its rounded sum cancels a higher band's (base review 644ef5535 F1), a third
+band's 2^-100 kept where the two above it cancel (base review f5e6e678d F1), three levels of cancelling
+terms beside the largest (`contract_support.CANCELLING_LEVELS`) the largest, not inf, and `2^80 + 2^50 + 1 -
+2^50 - 1 - 2^80` zero (row 8757); summed as formed, two terms of +-2^140 were inf - inf, NaN (base review
+ead11c83a F1). One rounding to nearest, ties to even, every bit below the rounding place sticky, a cancelled
+sum positive zero and negative zeros' negative, infinities and NaNs as IEEE sums them (row 8757); an
+infinity beside a product that underflows infinite, where the finite factors' rounded product, zero, met
+it, NaN (base review 6c68b90ad F3). Products rounded in fp32 or subnormal summed exactly, where they were
+rounded first and subnormals flushed (row 8757); a factor subnormal in fp32 normalized by its bits, where
+lifted by a multiply XLA:CPU flushed it (base review 675f2c056 F2); zero products beside factors past the
+range zero, where the largest binade's sentinel wrapped a zero term to -inf (base review 820eaf429 F1).
+The compensated form: 150 unit factors' significands brought back to [1/2, 1) after each, where they
+underflowed, and a near level's rest and the level below merged under their own binades, where the level
+below was scaled past the normals (row 14380's review). Under a power: a weight of 2^141 carried as a half
+under 142, its two parts sharing it, their exact difference times it, a zero difference zero, not an
+infinite weight's NaN (train 1490's P-F1); and a power reaching as far as five factors' span, where twice
+one format's span clipped it (row 14380's review)."""
 
 
-@pytest.mark.parametrize("case", list(ALIGNED_CASES))
-def test_an_aligned_sum_is_exact_where_its_terms_leave_fp32s_range(case):
-    """`aligned_sum` of fp32 terms each past fp32's range where their sum is in it or past it: exactly the
-    sum, as a float32 holds it (a subnormal sum is no case: XLA:CPU flushes subnormals to zero). Summed as
-    formed, two terms of +-2^140 were inf - inf, NaN (base review ead11c83a F1)."""
-    terms, total = ALIGNED_CASES[case]
-    found = aligned_sum([tuple(jnp.float32(factor) for factor in term) for term in terms])
-    assert float(found) == total
-
-
-ROUNDED_CASES = {
-    "a tie to even": ([1.0, 2.0 ** -24], 1.0),
-    "past a tie by a sticky bit": ([1.0, 2.0 ** -24, 2.0 ** -60], 1 + 2.0 ** -23),
-    "below a tie by a sticky bit": ([1.0, 2.0 ** -24, -(2.0 ** -60)], 1.0),
-    "the largest past by half its unit": ([float(np.finfo(np.float32).max), 2.0 ** 103], float("inf")),
-    "a cancelled zero": ([1.0, -1.0], 0.0),
-    "negative zeros": ([-0.0, -0.0], -0.0),
-    "infinities of both signs": ([float("inf"), float("-inf")], float("nan")),
-    "an infinity beside a finite term": ([float("inf"), 1.0], float("inf")),
-    "a NaN": ([float("nan"), 1.0], float("nan")),
-}
-"""`aligned_sum`'s rounding cases: terms of one factor and the float their sum rounds to, nearest and ties
-to even, every bit below the rounding place sticky, its zeros' and non-finite terms' as IEEE's."""
-
-
-@pytest.mark.parametrize("case", list(ROUNDED_CASES))
-def test_an_aligned_sum_rounds_its_exact_sum_once_to_nearest_ties_to_even(case):
-    """`aligned_sum` of one-factor fp32 terms (`ROUNDED_CASES`): the float their exact sum rounds to, to
-    nearest, ties to even, a bit far below the tie deciding it, past the largest infinite, a cancelled sum
-    positive zero and negative zeros' negative, infinities' and NaNs' as IEEE sums them (row 8757)."""
-    terms, total = ROUNDED_CASES[case]
-    found = np.asarray(aligned_sum([(jnp.float32(term),) for term in terms]))
+@pytest.mark.parametrize("case", list(SUMS))
+def test_an_aligned_sum_is_its_exact_sum_rounded_once(case):
+    """`aligned_sum` of each case's fp32 terms (`SUMS`), exact or compensated, under the one power its terms
+    share where it has one (a weight's parts read as one power, `_laid_out`): the float their exact sum rounds
+    to, bit for bit, a zero's sign IEEE's (a NaN states none)."""
+    terms, total, options = SUMS[case]
+    powers = {} if "power" not in options else {"powers": [jnp.int32(options["power"])] * len(terms)}
+    found = np.asarray(aligned_sum([tuple(map(jnp.float32, term)) for term in terms], **powers,
+                                   compensated=options.get("compensated", False)))
     np.testing.assert_array_equal(found, np.float32(total))
-    # A zero's sign is IEEE's; a NaN's is none it states (base review 6c68b90ad F5).
     assert total != 0 or np.signbit(found) == np.signbit(np.float32(total))
 
 
-def test_an_aligned_sum_of_fp32_terms_under_x64_keeps_fp32():
-    """`aligned_sum` of three fp32 ones with x64 on: fp32 3, where its integer digits' sums widened to int64
-    and their bits read as fp32 pairs (base review 6c68b90ad F1)."""
-    with jax.enable_x64(new_val=True):
-        found = aligned_sum([(jnp.ones((3,), jnp.float32),)], axis=0)
-    assert found.dtype == jnp.float32
-    np.testing.assert_array_equal(np.asarray(found), [3.0])
+WIDE_SUMS = {
+    "fp32 terms keep fp32": (lambda: [(jnp.ones((3,), jnp.float32),)], {"axis": 0}, jnp.float32, [3.0]),
+    "float64 terms keep float64": (lambda: [(jnp.float64(1 + 2.0 ** -30), jnp.float64(1.0),
+                                             jnp.float64(1.0))], {}, jnp.float64, 1 + 2.0 ** -30),
+    "a weak float64 factor keeps float32": (lambda: [(jnp.asarray(1.0),)], {}, jnp.float32, 1.0),
+    "an fp32 subnormal times a float64 factor": (
+        lambda: [(jnp.asarray(np.asarray([1, 0x807FFFFF], np.uint32).view(np.float32)),
+                  jnp.full((2,), 2.0 ** 149, jnp.float64))], {}, jnp.float64, [1.0, -(2.0 ** 23 - 1)]),
+}
+"""`aligned_sum`'s cases with x64 on: terms made under it, the arguments, the sum's type and its value. Three
+fp32 ones are fp32 3, where their integer digits' sums widened to int64 and their bits were read as fp32
+pairs (base review 6c68b90ad F1); float64 terms sum in float64, an entry weight of `1 + 2^-30` at unit key
+and value itself, where cast to fp32 it was 1 (base review 820eaf429 F2); one weakly typed float64 factor
+(`jnp.asarray(1.0)`) is float32's 1, narrowed as promotion narrows it, where its exact widening read
+float64's bits as float32's (base review ed11c8e4e F2); and `2^-149 2^149` is float64's 1 and `-(0x007fffff)
+2^-149 2^149` its `-(2^23 - 1)`, each factor widened from its bits, where cast to fp64 first XLA:CPU flushed
+the subnormal and the sum was 0 (row 8966)."""
 
 
-def test_an_aligned_sum_of_mixed_factors_reads_a_subnormal_from_its_bits():
-    """`aligned_sum` of an fp32 subnormal times an fp64 factor, with x64 on: `2^-149 2^149` is fp64's 1 and
-    `-(0x007fffff) 2^-149 2^149` its `-(2^23 - 1)`, each factor widened from its bits, where cast to fp64
-    first XLA:CPU flushed the subnormal and the sum was 0 (row 8966)."""
+@pytest.mark.parametrize("case", list(WIDE_SUMS))
+def test_an_aligned_sum_under_x64_takes_its_factors_type(case):
+    """`aligned_sum` of each case's terms with x64 on (`WIDE_SUMS`): its value, exactly, in the type the
+    factors promote to."""
+    made, options, dtype, total = WIDE_SUMS[case]
     with jax.enable_x64(new_val=True):
-        subnormal = jnp.asarray(np.asarray([1, 0x807FFFFF], np.uint32).view(np.float32))
-        found = aligned_sum([(subnormal, jnp.full((2,), 2.0 ** 149, jnp.float64))])
-    assert found.dtype == jnp.float64
-    np.testing.assert_array_equal(np.asarray(found), [1.0, -(2.0 ** 23 - 1)])
+        found = aligned_sum(made(), **options)
+    assert found.dtype == dtype
+    np.testing.assert_array_equal(np.asarray(found), total)
 
 
 def test_an_aligned_sum_of_mixed_factors_differentiates_each_factor():
@@ -127,16 +170,6 @@ def test_an_aligned_sums_tangent_keeps_its_float64_sum_where_no_direction_moves_
                                  (jnp.float32(0.0),), (big,))
     assert value.dtype == tangent.dtype == jnp.float64
     assert float(tangent) == 2.0 ** 140 and float(value) == 1.0
-
-
-def test_an_aligned_sum_of_a_weak_float64_factor_keeps_float32():
-    """`aligned_sum` of one weakly typed float64 factor (`jnp.asarray(1.0)` with x64 on) is float32's 1, the
-    factor narrowed as promotion narrows it, where its exact widening read float64's bits as float32's and
-    shifted by a negative count (base review ed11c8e4e F2)."""
-    with jax.enable_x64(new_val=True):
-        found = aligned_sum([(jnp.asarray(1.0),)])
-    assert found.dtype == jnp.float32
-    np.testing.assert_array_equal(np.asarray(found), 1.0)
 
 
 def test_an_aligned_sums_subnormal_direction_widens_exactly():
@@ -175,17 +208,6 @@ def test_an_aligned_sum_of_three_factors_over_a_long_axis_is_its_exact_sum():
     np.testing.assert_array_equal(np.asarray(aligned_sum([(x, x, x)], axis=0)), [2.0 ** 20])
 
 
-@pytest.mark.parametrize(("term", "total"), [((2.0 ** -75, 2.0 ** -75, float("inf")), float("inf")),
-                                             ((0.0, float("inf"), 1.0), float("nan"))],
-                         ids=["an infinity beside a product that underflows", "an infinity times zero"])
-def test_an_aligned_sums_non_finite_product_is_ieees(term, total):
-    """`aligned_sum` of one three-factor fp32 term with an infinite factor: `2^-75 2^-75 inf` infinite, where
-    the finite factors' rounded product, zero, met the infinity, NaN; and `0 inf` NaN (base review 6c68b90ad
-    F3)."""
-    found = aligned_sum([tuple(jnp.float32(factor) for factor in term)])
-    np.testing.assert_array_equal(np.asarray(found), np.float32(total))
-
-
 @pytest.mark.parametrize("x64", [False, True], ids=["x32", "x64"])
 def test_an_aligned_sum_in_a_tpu_kernel_lowers_for_a_tpu(x64):
     """A Pallas launch summing a `[16, 16]` tile's rows aligned (as the forked SSD's entry-write gradient
@@ -216,17 +238,29 @@ def test_an_aligned_sum_in_a_tpu_kernel_lowers_for_a_tpu(x64):
     assert any(found.target == "tpu_custom_call" for found in custom_calls(lowered))
 
 
-def test_an_aligned_sums_tangent_over_four_factors_and_2_28_terms_traces():
-    """The tangent of `aligned_sum([(x, x, x, x)], axis=0)` along `x` for fp32 `x` of 2^28 terms, lowered:
-    its four terms' 2^30 products take digits the integers hold beside their carries, each term carried as
-    it is added, where one sum of all 2^30 was refused (base review 5a5cb5c98 F2, row 8757)."""
-    x = jax.ShapeDtypeStruct((2 ** 28,), jnp.float32)
+LOWERED = {
+    "a tangent over four factors of 2^28 terms": (
+        lambda x: jax.jvp(lambda x: aligned_sum([(x, x, x, x)], axis=0), (x,), (x,))[1], (2 ** 28,)),
+    "two terms of 2^30 and 2^30 - 1": (lambda x, y: aligned_sum([(x,), (y,)], axis=0),
+                                       (2 ** 30, 2 ** 30 - 1)),
+    **{f"one term of {name}": (lambda x: aligned_sum([(x,)], axis=0), (length,))
+       for name, length in (("2^30", 2 ** 30), ("2^31 - 2", 2 ** 31 - 2), ("2^31 - 1", 2 ** 31 - 1))},
+}
+"""`aligned_sum`s over one long fp32 axis, their programs and their terms' lengths. A tangent of four
+factors of 2^28 terms forms 2^30 products a term, digits the integers hold beside their carries, each term
+carried as it is added, where one sum of all 2^30 was refused (base review 5a5cb5c98 F2); two terms of 2^30
+and 2^30 - 1 take one-bit digits whose partial sums and carry, in `[-n, n - 1]`, int32 holds, where a looser
+carry bound refused them (base review c439a41f3 F2); one term up to its cap of `2^31 - 1` products a value,
+its quotient carried before its remainder adds, where it was refused (base reviews ee7d1e761 F2, 0c6ef9c11
+F3, 43f8e75e7 F3; row 8757)."""
 
-    def tangent(x):
-        return jax.jvp(lambda x: aligned_sum([(x, x, x, x)], axis=0), (x,), (x,))[1]
 
-    lowered = jax.jit(tangent).trace(x).lower()
-    assert lowered.out_info.shape == (1,)
+@pytest.mark.parametrize("case", list(LOWERED))
+def test_an_aligned_sum_over_a_long_axis_lowers(case):
+    """Each long sum (`LOWERED`) lowers, its value one element."""
+    program, lengths = LOWERED[case]
+    shapes = [jax.ShapeDtypeStruct((length,), jnp.float32) for length in lengths]
+    assert jax.jit(program).trace(*shapes).lower().out_info.shape == (1,)
 
 
 def test_an_aligned_sums_tangent_moves_only_the_factors_it_reaches():
@@ -273,15 +307,6 @@ def test_an_aligned_sums_tangent_keeps_the_values_placement():
         tangent = jax.jvp(lambda x: aligned_sum([(x,), (v,)]), (jnp.float32(1.0),), (jnp.float32(1.0),))[1]
     np.testing.assert_array_equal(np.asarray(tangent), [1.0, 1.0])
     assert tangent.sharding.is_equivalent_to(split, tangent.ndim)
-
-
-def test_an_aligned_sum_over_two_terms_of_2_30_lowers():
-    """`aligned_sum([(x,), (y,)], axis=0)` of fp32 `x` of 2^30 terms and `y` of `2^30 - 1`, lowered: one-bit
-    digits whose partial sums and carry, in `[-n, n - 1]`, int32 holds, where a looser carry bound refused
-    them (base review c439a41f3 F2, row 8757)."""
-    x, y = (jax.ShapeDtypeStruct((length,), jnp.float32) for length in (2 ** 30, 2 ** 30 - 1))
-    lowered = jax.jit(lambda x, y: aligned_sum([(x,), (y,)], axis=0)).trace(x, y).lower()
-    assert lowered.out_info.shape == (1,)
 
 
 def test_an_aligned_sums_second_order_holds_a_constant_direction_still():
@@ -388,17 +413,6 @@ def test_an_aligned_sum_in_an_interpreted_kernel_keeps_its_derivative():
     np.testing.assert_array_equal(np.asarray(tangent), np.asarray(direction).sum(0, keepdims=True))
 
 
-@pytest.mark.parametrize("length", [2 ** 30, 2 ** 31 - 2, 2 ** 31 - 1], ids=["2^30", "2^31 - 2", "2^31 - 1"])
-def test_an_aligned_sum_over_one_long_axis_lowers(length):
-    """`aligned_sum([(x,)], axis=0)` over `length` fp32 terms, up to its cap of `2^31 - 1` products a value,
-    lowered: one-bit digits whose one term's sum int32 holds, its quotient carried before its remainder
-    adds and the carry in `[-n, n - 1]`, where they were refused (base reviews ee7d1e761 F2, 0c6ef9c11 F3,
-    43f8e75e7 F3, row 8757)."""
-    lowered = jax.jit(lambda x: aligned_sum([(x,)], axis=0)).trace(
-        jax.ShapeDtypeStruct((length,), jnp.float32)).lower()
-    assert lowered.out_info.shape == (1,)
-
-
 def test_an_aligned_sums_tangent_leaks_no_tracer():
     """The tangent and the gradient of `aligned_sum([(a, b)])` under `jax.checking_leaks`: no tracer kept,
     where its tangent's map, a primitive's static parameter, closed over its traced value (row 8757)."""
@@ -423,26 +437,14 @@ def test_an_aligned_sum_refuses_an_axis_its_term_has_not(axis):
 def test_an_aligned_sum_over_an_empty_axis_is_positive_zero(compensated):
     """`aligned_sum` over an empty fp32 axis, exact and compensated: positive zero, IEEE's sum of no terms,
     where a sum of none counted as of negative zeros alone, negative zero (base review 6c68b90ad F4), and
-    the compensated form's largest binade over no element raised."""
-    found = np.asarray(aligned_sum([(jnp.zeros((0,), jnp.float32),)], axis=0, compensated=compensated))
-    np.testing.assert_array_equal(found, [0.0])
+    the largest binade over no element raised (base review 9e56c760b F2, and the compensated form's); and
+    of a scalar `x` beside an empty `y`, an empty value whose pullback gives `x` a zero cotangent."""
+    found = np.asarray(aligned_sum([(jnp.zeros((0, 3), jnp.float32),)], axis=0, compensated=compensated))
+    np.testing.assert_array_equal(found, np.zeros((1, 3)))
     assert not np.signbit(found).any()
-
-
-@pytest.mark.parametrize(("terms", "total"), [
-    ([(2.0 ** -75, 2.0 ** -75)] * 2, 2.0 ** -149),
-    ([(2.0 ** -75, 2.0 ** -75)], 0.0),
-    ([(2.0 ** -75, 2.0 ** -75)] * 3, 2.0 ** -148),
-    ([(1 + 2.0 ** -12, 1 + 2.0 ** -12), (-(1 + 2.0 ** -11), 1.0)], 2.0 ** -24),
-], ids=["two products a subnormal", "a product half the least subnormal", "three such halves",
-        "a product's bit below its rounding"])
-def test_an_aligned_sum_sums_its_products_every_bit(terms, total):
-    """`aligned_sum` of two-factor fp32 terms whose products round in fp32 or are subnormal: their exact sum
-    rounded once, `2^-150` twice the least subnormal, once a tie to zero, three times `2^-148`, and `(1 +
-    2^-12)^2 - (1 + 2^-11)` its `2^-24`, where its products were rounded first and subnormals flushed (row
-    8757)."""
-    found = aligned_sum([tuple(jnp.float32(factor) for factor in term) for term in terms])
-    np.testing.assert_array_equal(np.asarray(found), np.float32(total))
+    value, pulled = jax.vjp(lambda x, y: aligned_sum([(x, y)]), jnp.float32(2.0),
+                            jnp.zeros((0,), jnp.float32))
+    assert value.shape == (0,) and float(pulled(jnp.zeros_like(value))[0]) == 0.0
 
 
 def test_an_aligned_sum_over_a_long_axis_is_its_exact_sum():
@@ -450,24 +452,6 @@ def test_an_aligned_sum_over_a_long_axis_is_its_exact_sum():
     sums within their integers however many terms an axis holds (row 8757)."""
     x = jnp.ones((65536, 2), jnp.float32).at[0].set(2.0 ** 100).at[1].set(-(2.0 ** 100))
     np.testing.assert_array_equal(np.asarray(aligned_sum([(x,)], axis=0)), [[65534.0, 65534.0]])
-
-
-@pytest.mark.parametrize("terms", [[(0.0, 0.5, 0.5)], [(0.0, 0.0, 0.0), (0.0, 2.0 ** 100, 2.0 ** 100)]],
-                         ids=["one zero term", "zero terms past fp32's range"])
-def test_an_aligned_sum_of_zero_terms_is_zero(terms):
-    """`aligned_sum` of terms whose products are all zero, one beside factors past fp32's range: zero, where
-    its largest binade's sentinel aligned a zero term by 2^896 and wrapped it to -inf, its sum NaN (base
-    review 820eaf429 F1)."""
-    found = aligned_sum([tuple(jnp.float32(factor) for factor in term) for term in terms])
-    assert float(found) == 0.0
-
-
-def test_an_aligned_sum_of_float64_terms_keeps_float64():
-    """`aligned_sum` of float64 terms sums in float64: an entry weight of `1 + 2^-30` written at unit key and
-    value is itself, where cast to fp32 it was 1 (base review 820eaf429 F2)."""
-    with jax.enable_x64(new_val=True):
-        found = aligned_sum([(jnp.float64(1 + 2.0 ** -30), jnp.float64(1.0), jnp.float64(1.0))])
-        assert found.dtype == jnp.float64 and float(found) == 1 + 2.0 ** -30
 
 
 def test_an_aligned_sums_derivative_reduces_each_term_before_it_adds():
@@ -671,17 +655,6 @@ def test_an_elementwise_aligned_sum_split_over_a_mesh_is_computed_shard_by_shard
     assert value.sharding.is_equivalent_to(rows, value.ndim)
 
 
-def test_an_aligned_sum_over_an_empty_axis_is_zero():
-    """`aligned_sum([(x, y)])` of a scalar `x` beside an empty `y`: an empty value whose pullback gives `x` a
-    zero cotangent, and a sum over an empty axis zero, where the largest binade over no element raised
-    (base review 9e56c760b F2)."""
-    x, y = jnp.float32(2.0), jnp.zeros((0,), jnp.float32)
-    value, pulled = jax.vjp(lambda x, y: aligned_sum([(x, y)]), x, y)
-    assert value.shape == (0,) and float(pulled(jnp.zeros_like(value))[0]) == 0.0
-    np.testing.assert_array_equal(np.asarray(aligned_sum([(jnp.zeros((0, 3), jnp.float32),)], axis=0)),
-                                  np.zeros((1, 3)))
-
-
 def test_an_aligned_sums_gradient_scales_a_cotangent_before_its_broadcast_sum():
     """`aligned_sum([(x, y), (z,)])` of one-element `x` 2^-20 and `y` 2^-100 beside `z` of two, under a
     cotangent of 1.5 2^127 on each: `x`'s gradient 3 2^27 and `y`'s 3 2^107, float64's, where the cotangent's
@@ -695,14 +668,6 @@ def test_an_aligned_sums_gradient_scales_a_cotangent_before_its_broadcast_sum():
     gradients = jax.grad(loss, argnums=(0, 1))(x, y, z)
     np.testing.assert_array_equal(np.asarray(gradients[0], np.float64), [3.0 * 2.0 ** 27])
     np.testing.assert_array_equal(np.asarray(gradients[1], np.float64), [3.0 * 2.0 ** 107])
-
-
-def test_an_aligned_sum_of_a_subnormal_factor_raises_it_by_its_bits():
-    """`aligned_sum` of a term whose factor is fp32-subnormal (`2^-140`) and whose product is in range
-    (`2^-140 2^100`): `2^-40` exactly, the factor normalized by its bits, where lifted by a multiply XLA:CPU
-    flushes it to zero (base review 675f2c056 F2)."""
-    found = aligned_sum([(jnp.float32(2.0 ** -140), jnp.float32(2.0 ** 100), jnp.float32(1.0))])
-    assert float(found) == 2.0 ** -40
 
 
 def test_an_aligned_segment_sum_sums_each_segments_rows_exactly():
@@ -841,20 +806,6 @@ def test_a_split_factors_varied_cotangent_pulls_back_to_a_replicated_weight_exac
     np.testing.assert_array_equal(np.asarray(found), np.asarray(0.0, np.float32))
 
 
-@pytest.mark.parametrize("compensated", [False, True], ids=["exact", "compensated"])
-def test_an_aligned_sum_scales_each_term_by_its_power(compensated):
-    """`aligned_sum` with `powers`: a weight of `2^141` past float32's range carried as a half under a power
-    of `142` over terms of `2^-100` and `-2^-100 (1 + 2^-23)` is `-2^18` (their exact difference times the
-    weight), its two parts sharing one power; and over a zero difference zero, not the NaN of an infinite
-    weight times zero (train 1490's P-F1)."""
-    half, power = jnp.float32(0.5), jnp.int32(142)
-    x, y = jnp.float32(2.0 ** -100), jnp.float32(-(2.0 ** -100) * (1 + 2.0 ** -23))
-    found = aligned_sum([(half, x), (half, y)], powers=[power, power], compensated=compensated)
-    np.testing.assert_array_equal(np.asarray(found), np.float32(-(2.0 ** 18)))
-    zero = aligned_sum([(half, x), (half, -x)], powers=[power, power], compensated=compensated)
-    np.testing.assert_array_equal(np.asarray(zero), np.float32(0.0))
-
-
 @pytest.mark.mesh(devices=2)
 def test_a_compensated_aligned_sum_pools_its_devices_partials_in_range():
     """`aligned_sum(compensated=True, pooled=...)` in a checked `shard_map` over two devices, each device's
@@ -885,24 +836,6 @@ def test_a_powered_scalar_factor_sums_and_pulls_back_at_its_powers_shape(compens
     np.testing.assert_array_equal(np.asarray(pulled(jnp.ones((2,), jnp.float32))[0]), 3.0)
 
 
-def test_a_compensated_sum_of_many_unit_factors_is_one():
-    """`aligned_sum(compensated=True)` of one fp32 term of 150 factors of one is 1: its significands' product
-    brought back to [1/2, 1) after each factor, where 150 halves underflowed it to zero (row 14380's
-    review)."""
-    term = tuple(jnp.float32(1.0) for _ in range(150))
-    np.testing.assert_array_equal(np.asarray(aligned_sum([term], compensated=True)), np.float32(1.0))
-
-
-@pytest.mark.parametrize("compensated", [False, True], ids=["exact", "compensated"])
-def test_a_power_reaches_as_far_as_its_terms_factors_do(compensated):
-    """`aligned_sum` of five fp32 factors of `2^-120` under a power of 600 is 1, exact and compensated: the
-    power's reach a product of five factors' span, where twice one format's span clipped it to `2^-46`
-    (row 14380's review)."""
-    term = tuple(jnp.float32(2.0 ** -120) for _ in range(5))
-    found = aligned_sum([term], powers=[jnp.int32(600)], compensated=compensated)
-    np.testing.assert_array_equal(np.asarray(found), np.float32(1.0))
-
-
 @pytest.mark.mesh(devices=2)
 def test_a_compensated_sum_pools_a_replicated_value_under_a_power_each_device_states():
     """In a checked `shard_map` over two devices, `aligned_sum([(x,), (x,)], powers=[p, None],
@@ -924,18 +857,5 @@ def test_a_compensated_sum_pools_a_replicated_value_under_a_power_each_device_st
     value, gradient = jax.jit(run)(jnp.float32(1.5), jnp.asarray([0, 1], jnp.int32))
     np.testing.assert_array_equal(np.asarray(value), np.float32(6.0))
     np.testing.assert_array_equal(np.asarray(gradient), np.float32(4.0))
-
-
-def test_a_compensated_sums_levels_merge_where_the_near_one_cancels_to_a_small_rest():
-    """`aligned_sum(compensated=True)` of fp32 `2^127`, `-2^127`, `(1 + 2^-23)(1 - 2^-23) 2^-73`, `-2^-73`
-    and `2^-126` is `-2^-119 + 2^-126`, the exact sum's: the near level's rest and the level below merged
-    under their own binades, where the merge scaled the level below by a power of two past the normals,
-    zero, and read `-2^-119` (row 14380's review)."""
-    terms = [(2.0 ** 127, 1.0), (-(2.0 ** 127), 1.0), (1 + 2.0 ** -23, (1 - 2.0 ** -23) * 2.0 ** -73),
-             (-(2.0 ** -73), 1.0), (2.0 ** -126, 1.0)]
-    factors = [tuple(jnp.float32(factor) for factor in term) for term in terms]
-    found = np.asarray(aligned_sum(factors, compensated=True))
-    np.testing.assert_array_equal(found, np.asarray(aligned_sum(factors)))
-    np.testing.assert_array_equal(found, np.float32(-(2.0 ** -119) + 2.0 ** -126))
 
 
