@@ -16,7 +16,7 @@ import math
 import operator
 import threading
 import weakref
-from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Mapping, Sequence
 from types import MappingProxyType
 from typing import NamedTuple
 
@@ -330,16 +330,6 @@ _EIGHT_BIT = frozenset({jnp.dtype(jnp.float8_e4m3fn), jnp.dtype(jnp.float8_e5m2)
 
 def _bytes(aval) -> int:
     return elements_of(aval) * jnp.dtype(aval.dtype).itemsize
-
-
-def _holding(around: tuple, described: Callable, held: Iterable, handed: Iterable = (),
-             outputs: Sequence = (), last: Mapping = MappingProxyType({})) -> tuple:
-    """What a count holds where asked (`live_points`): `around`, its enclosing bodies' values, beside its own
-    `held` but those `handed` to the body running (`_Counting.handed`), and the `outputs` of an equation read
-    past it (`last`), as `described` describes them (`liveness.described`)."""
-    handed = set(handed)
-    return (*around, *described(value for value in held if value not in handed),
-            *described(value for value in outputs if value in last))
 
 
 def _in_place(equation, dying: set, words: Callable, laid: Mapping) -> int:
@@ -828,12 +818,11 @@ class _Counting:
                 viewed = viewed.inner_aval
             self.grouped(transfer_work.slot_ring(slot, transforms or ()), _bytes(viewed))
 
-    def rose(self, words: int, held: Callable[[], tuple]) -> None:
-        """A program point holding `words`: its `peak` past them where it is less, and the point, what it
-        holds there (`held()`), where asked (`live_points`)."""
+    def rose(self, words: int, held: tuple | None) -> None:
+        """Count the peak and retain individual points only for a liveness report."""
         self.peak = max(self.peak, words)
-        if _LIVE_POINTS.get():
-            self.points.append(liveness.Point(words, held()))
+        if held is not None:
+            self.points.append(liveness.Point(words, held))
 
     def took(self, count: "_Counting") -> None:
         """The count of a body it runs (a trip's, a warp's, an arm's): its peak (`rose`) and its points."""
@@ -869,10 +858,8 @@ class _Counting:
         words = functools.cache(functools.partial(liveness.words, laid=self.scope, threads=self.threads,
                                                   indexed=self.shared.indexed))
         around, enclosing, around_held = self.around, self.scope, self.around_held
-        held_values = functools.partial(liveness.described, laid=self.scope, threads=self.threads,
-                                        indexed=self.shared.indexed,
-                                        defining=functools.cache(functools.partial(liveness.definitions,
-                                                                                   equations)))
+        describe = (liveness.descriptions(equations, enclosing, self.threads, self.shared.indexed, words)
+                    if _LIVE_POINTS.get() else None)
         # The values it holds itself (its own refs, its equations' outputs, the inputs its caller hands it,
         # `owned`): its other inputs are its caller's, held there, which no reading of them here frees. An
         # accumulator its scope allocates holds registers from its first store (`liveness.first_stored`).
@@ -880,7 +867,7 @@ class _Counting:
         unwritten = {ref for refs in stored.values() for ref in refs}
         kept = {variable for variable in own if variable in last and variable not in unwritten}
         holding = sum(map(words, kept))
-        self.rose(around + holding, functools.partial(_holding, around_held, held_values, kept))
+        self.rose(around + holding, None if describe is None else around_held + describe(kept))
         products: set = set()
         views = liveness.Views()
         # Each reduction's outputs by what it computes (`_computes`): one repeating it computes nothing, as
@@ -910,8 +897,9 @@ class _Counting:
             self.handing, handed = self.handed(equation, freed, owner)
             handed_words = sum(map(words, handed))
             self.around = around + holding - handed_words
-            if _LIVE_POINTS.get():
-                self.around_held = _holding(around_held, held_values, kept, handed)
+            if describe is not None:
+                self.around_held = around_held + describe(var for var in kept if var not in handed)
+            enclosing_values = self.around_held
             if enclosing.regions:
                 self.scope = enclosing.regions.get(id(equation), enclosing)
             try:
@@ -932,8 +920,8 @@ class _Counting:
             self.rose(around + holding + made - handed_words
                       - _in_place(equation, {atom for atom in operands if owner(atom) in freed}, words,
                                   self.scope),
-                      functools.partial(_holding, around_held, held_values, kept, handed, equation.outvars,
-                                        last))
+                      None if describe is None else enclosing_values + describe(
+                          var for var in equation.outvars if var in last))
             made_here = {variable for variable in (*equation.outvars, *stored.get(at, ()))
                          if last.get(variable, -1) > at and variable not in root and variable not in views}
             made_here |= views.released(dying, last, at)
@@ -2122,7 +2110,7 @@ def _count_key(kernel, stated: Stated, forms: Mapping | None, buffers: Mapping) 
         name, threads = mesh.kernel_name, (mesh.num_threads, mesh.thread_name)
     else:
         name, threads = kernel.params["name"], triton_warps(kernel)
-    if not isinstance(name, str) or not report.named_here(name):
+    if not isinstance(name, str) or not report.named_here(name := report.called_name(name)):
         return None
     if any(isinstance(leaf, jax_core.Tracer) for leaf in jax.tree.leaves(dataclasses.astuple(stated))):
         # A statement a trace holds (a ragged walk's steps) is its trace's own.

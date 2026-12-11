@@ -773,81 +773,97 @@ def test_each_gemm_mainloop_compiles_at_its_picks_within_each_gpus_resources(gen
     assert not failed, "\n".join(failed)
 
 
-ALIKE_BUILDS = """
+def _gate_run(program: str, *arguments: str, flags: str = ""):
+    """Run a compile gate with fresh JAX and Mosaic caches and read its final record."""
+    environment = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}
+    if flags:
+        environment["XLA_FLAGS"] = f"{os.environ.get('XLA_FLAGS', '')} {flags}".strip()
+    run = subprocess.run([sys.executable, "-c", program, *arguments], capture_output=True, text=True,
+                         env=environment, timeout=1500)
+    assert run.returncode == 0, run.stderr[-3000:]
+    return json.loads(run.stdout.splitlines()[-1])
+
+
+GATE_CASE = """
 import dataclasses, json, sys
 import kernel_compile as kc
 import test_kernel_configs as configs
 from dew.nn.kernels.templates import report
 
-traced, lowered_for = [], kc.lowered_for
+def forward():
+    return configs._gate_cases("sm90", "forward")[0].case
 
+def resources(run):
+    return [[k["kernel"], k["registers"], k["spilled"], k["cap"]] for k in run["kernels"]]
+"""
+
+BUILD_VERDICTS = GATE_CASE + """
+mode, calls, refused = sys.argv[1], [], set()
+lowered_for, remade, read_kernels = kc.lowered_for, kc._Rebuilt.__call__, kc._read_kernels
 
 def counting(*args, **kwargs):
-    traced.append(True)
+    calls.append(True)
     return lowered_for(*args, **kwargs)
 
+def judging(self, kernels):
+    found = remade(self, kernels)
+    if plant:
+        for name, (module, binary) in found.items():
+            if binary.kind == "mosaic_gpu" and module is not None and (not refused or module in refused):
+                refused.add(module)
+                found[name] = module, dataclasses.replace(binary, spilled=64)
+    return found
 
-def second(found):
-    [(build, run)] = found[0]["builds"].items()
-    kernels = [[kernel["kernel"], kernel["registers"], kernel["spilled"], kernel["cap"]]
-               for kernel in run["kernels"]]
-    return {"build": build, "lowered": run["lowered"], "first": found[0]["lowered"], "same": "same" in run,
-            "certifications": run["certifications"], "kernels": kernels, "models": run["stated_models"],
-            "traced": len(traced)}
+def reading(run, *args, **kwargs):
+    read_kernels(run, *args, **kwargs)
+    if mode == "first spills" and not records and run["kernels"]:
+        run["kernels"][0]["spilled"] = 64
 
+def verdict(build, run):
+    return {"build": build, "lowered": run["lowered"], "same": "same" in run, "traced": len(calls),
+            "certifications": run["certifications"], "kernels": resources(run)}
 
-kc.lowered_for, alike, remade = counting, kc._judged_alike, kc._Rebuilt._assembled
-out = {}
-with report.refusals():
-    [case] = [each.case for each in configs._gate_cases("sm90", "forward")[:1]]
-    # Every build traced, as before the shortcut; then the shortcut's.
-    kc._judged_alike = lambda *_: None
-    out["traced"] = second(kc._compiled_here([case], "sm90"))
-    kc._judged_alike = alike
-    traced.clear()
-    out["alike"] = second(kc._compiled_here([case], "sm90"))
-    # The second build's assembler planted to refuse the first kernel it judges (its first certification's).
-    planted = set()
-
-    def refusing(self, module, binary):
-        made = remade(self, module, binary)
-        if made.kind == "mosaic_gpu" and module is not None and module in (planted or {module}):
-            planted.add(module)
-            return dataclasses.replace(made, spilled=64)
-        return made
-
-    kc._Rebuilt._assembled = refusing
-    traced.clear()
-    out["planted"] = second(kc._compiled_here([case], "sm90"))
-print(json.dumps(out))
+kc.lowered_for, kc._Rebuilt.__call__, kc._read_kernels = counting, judging, reading
+records = []
+if mode == "together":
+    with report.refusals():
+        case, alike = forward(), kc._judged_alike
+        for arm in ("traced", "alike", "planted"):
+            calls.clear()
+            plant = arm == "planted"
+            kc._judged_alike = (lambda *_: None) if arm == "traced" else alike
+            [first] = kc._compiled_here([case], "sm90")
+            [(build, run)] = first["builds"].items()
+            records.append(dict(verdict(build, run), first=first["lowered"], models=run["stated_models"]))
+else:
+    case = forward()
+    for build in kc.each_build("sm90"):
+        for _ in range(2):
+            calls.clear()
+            plant = mode == "planted" and len(records) == 2
+            [run] = kc._compiled_here([case], "sm90", (build,), test="paired")
+            records.append(verdict(build, run))
+print(json.dumps(records))
 """
-"""One of the H100 gate's forward cases compiled in a fresh process three ways
-(`kernel_compile._compiled_here`, its second CUDA build's record and how many times the case was traced):
-with every build tracing, with the shortcut (`_judged_alike`), and with the second build's assembler planted
-to refuse the first kernel it judges."""
+
+
+def _refused_launches(run):
+    return [certified for certified in run["certifications"]
+            if any(verdict for *_, verdict in certified["kernels"].values())]
+
 
 
 @COMPILES_ON_CPU
 @lowers("sm90")
 def test_a_build_holding_the_first_builds_verdicts_selects_its_program_untraced():
-    """A case's second CUDA build, its assembler holding every verdict the first build's certifications held,
-    selects the first build's program traced once (`kernel_compile._judged_alike`): its record, its program,
-    its certifications' verdicts and each kernel's registers, spills and cap, is the one tracing it again
-    makes, whose program the first build's lowering digest already named (no build-dependent input but
-    its verdicts reaches a derivation: `_judged_alike`'s audit). Where that assembler refuses a kernel the
-    first's held, the build traces again and steps: its certifications hold the refusal and its program is
-    another (the gate traced each case once a build)."""
-    run = subprocess.run([sys.executable, "-c", ALIKE_BUILDS], capture_output=True, text=True,
-                         env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}, timeout=1500)
-    assert run.returncode == 0, run.stderr[-3000:]
-    out = json.loads(run.stdout.splitlines()[-1])
-    traced, alike, planted = out["traced"], out["alike"], out["planted"]
+    """Compare both builds with and without trace reuse, then force a different verdict on the second."""
+    out = _gate_run(BUILD_VERDICTS, "together")
+    traced, alike, planted = out
     assert (traced["traced"], alike["traced"], planted["traced"]) == (2, 1, 2), out
     assert traced["same"] and traced["lowered"] == traced["first"], traced
     assert {key: value for key, value in alike.items() if key != "traced"} == {
         key: value for key, value in traced.items() if key != "traced"}, (alike, traced)
-    refused = [certified for certified in planted["certifications"]
-               if any(verdict for *_, verdict in certified["kernels"].values())]
+    refused = _refused_launches(planted)
     assert refused and not planted["same"] and planted["lowered"] != planted["first"], planted
 
 
@@ -907,45 +923,35 @@ def test_a_nonagent_store_keeps_healthy_writes_even_after_one_write_failed(tmp_p
     assert (writer.queued, writer.skipped) == (128, 1)
 
 
-KEPT_COMPILES = """
-import json, os, sys
-import compile_evidence, compile_records
-import kernel_compile as kc
-import test_kernel_configs as configs
-from dew.nn.kernels.templates import report
+STORED_COMPILE = GATE_CASE + """
+import compile_evidence, compile_records, functools, hashlib, os
 
-mode, path = sys.argv[1], sys.argv[2]
+mode, path = sys.argv[1:]
 store = json.load(open(path)) if os.path.exists(path) else {}
 compile_records.STORE[:] = [store.get, store.__setitem__]
-made = {"launches": 0, "programs": 0}
-kept = compile_records.kept
-
+made, kept = {"launches": 0, "programs": 0}, compile_records.kept
 
 def counted(stated_key, compile, **printing):
     def compiled():
-        found = compile()
-        made["programs" if found.get("program") else "launches"] += 1
-        return found
+        result = compile()
+        made["programs" if result.get("program") else "launches"] += 1
+        return result
     return kept(stated_key, compiled, **printing)
 
-
 compile_records.kept = counted
+"""
+
+KEPT_COMPILES = STORED_COMPILE + """
 if mode == "ptxas":
     stated = compile_evidence.version
     compile_evidence.version = lambda tool: stated(tool) + " (another build)"
 with report.refusals():
-    [case] = [each.case for each in configs._gate_cases("sm90", "forward")[:1]]
-    [found] = kc._compiled_here([case], "sm90")
+    [found] = kc._compiled_here([forward()], "sm90")
 json.dump(store, open(path, "w"))
-kernels = [[kernel["kernel"], kernel["registers"], kernel["spilled"], kernel["cap"]]
-           for kernel in found["kernels"]]
-print(json.dumps({"made": made, "lowered": found["lowered"], "binaries": found["binaries"],
-                  "thunks": found["thunks"], "certifications": found["certifications"], "kernels": kernels}))
+print(json.dumps({"made": made, "kernels": resources(found),
+                  **{key: found[key] for key in ("lowered", "binaries", "thunks", "certifications")}}))
 """
-"""One of the H100 gate's forward cases compiled in a fresh process (`kernel_compile._compiled_here`, its
-first build's record) over a compile record store held in the file argv[2] (`compile_records.STORE`): `fill`
-and `hit` as they are, `ptxas` with the ptxas version every key reads changed, `flag` under another XLA flag
-(XLA_FLAGS, set by the caller): how many launches and programs it compiled, and its record."""
+
 
 
 @COMPILES_ON_CPU
@@ -960,12 +966,7 @@ def test_a_kept_compile_record_serves_the_compile_its_toolchain_makes_and_anothe
     store = tmp_path / "store.json"
 
     def ran(mode: str, flags: str = "") -> dict:
-        environment = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path),
-                       "XLA_FLAGS": f"{os.environ.get('XLA_FLAGS', '')} {flags}".strip()}
-        run = subprocess.run([sys.executable, "-c", KEPT_COMPILES, mode, str(store)], capture_output=True,
-                             text=True, env=environment, timeout=1500)
-        assert run.returncode == 0, run.stderr[-3000:]
-        return json.loads(run.stdout.splitlines()[-1])
+        return _gate_run(KEPT_COMPILES, mode, str(store), flags=flags)
 
     fill, hit = ran("fill"), ran("hit")
     assert fill["made"]["launches"] and fill["made"]["programs"], fill["made"]
@@ -1013,23 +1014,8 @@ def test_a_kept_compile_record_serves_the_compile_its_toolchain_makes_and_anothe
     assert compiles == [False, True, True], compiles
 
 
-ROUTED_KEPT = """
-import functools, hashlib, json, os, sys
-import compile_records
-import kernel_compile as kc
-import test_kernel_configs as configs
-
-mode, path = sys.argv[1], sys.argv[2]
-store = json.load(open(path)) if os.path.exists(path) else {}
-compile_records.STORE[:] = [store.get, store.__setitem__]
-made, read, kept, reader = [], [], compile_records.kept, kc.collective_axes
-
-
-def counted(stated_key, compile, **printing):
-    def compiled():
-        made.append(stated_key)
-        return compile()
-    return kept(stated_key, compiled, **printing)
+ROUTED_KEPT = STORED_COMPILE + """
+read, reader = [], kc.collective_axes
 
 
 def collectives(module, mesh):
@@ -1039,18 +1025,15 @@ def collectives(module, mesh):
     return found | {("all-reduce", frozenset({"data"}))} if mode == "reread" else found
 
 
-compile_records.kept, kc.collective_axes = counted, collectives
+kc.collective_axes = collectives
 expected = kc.Expected(axes=(("data", 1),), specs=(None,), launches=frozenset({"dew_gmm"}))
 case = configs.support.KernelCase("nvfp4 16 rows", functools.partial(configs._nvfp4_projected, 16, None),
                                   expected=expected)
 [found] = kc.compile_mosaic_kernels([case], "sm80")
 json.dump(store, open(path, "w"))
-print(json.dumps({"route": found["route"], "made": len(made), "read": read}))
+print(json.dumps({"route": found["route"], "made": sum(made.values()), "read": read}))
 """
-"""A routed case (an NVFP4 projection on a compile-only A100) compiled in a fresh process over a compile
-record store held in the file argv[2]: `fill` as it is, `reread` with its collectives' reader changed
-(`kernel_compile.collective_axes` reading one more, as an edit of it would): its route, how many compiles it
-made, and the digests of the modules its reader was handed."""
+
 
 
 @COMPILES_ON_CPU
@@ -1062,74 +1045,11 @@ def test_a_kept_compiles_route_is_read_by_the_readers_of_its_run(tmp_path):
     is handed the module the filling run compiled, byte for byte (row 15661)."""
     store = tmp_path / "store.json"
 
-    def ran(mode: str) -> dict:
-        environment = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}
-        run = subprocess.run([sys.executable, "-c", ROUTED_KEPT, mode, str(store)], capture_output=True,
-                             text=True, env=environment, timeout=1500)
-        assert run.returncode == 0, run.stderr[-3000:]
-        return json.loads(run.stdout.splitlines()[-1])
-
-    filled, reread = ran("fill"), ran("reread")
+    filled, reread = (_gate_run(ROUTED_KEPT, mode, str(store)) for mode in ("fill", "reread"))
     assert filled["made"] and filled["read"], filled
     assert filled["route"]["collectives"] == [] and filled["route"]["launches"] == ["dew_gmm"], filled
     assert reread["made"] == 0 and reread["read"] == filled["read"], reread
     assert reread["route"]["collectives"] == [["all-reduce", ["data"]]], reread
-
-
-PAIRED_BUILDS = """
-import dataclasses, json, sys
-import kernel_compile as kc
-import test_kernel_configs as configs
-from dew.nn.kernels.templates import report
-
-traced, lowered_for, remade, read_kernels = [], kc.lowered_for, kc._Rebuilt._assembled, kc._read_kernels
-planted, first_spills = sys.argv[1] == "planted", sys.argv[1] == "first spills"
-
-
-def counting(*args, **kwargs):
-    traced.append(True)
-    return lowered_for(*args, **kwargs)
-
-
-refusing = set()
-
-
-def assembling(self, module, binary):
-    made = remade(self, module, binary)
-    # The second build's first call alone (the third call).
-    if planted and len(calls) == 3 and made.kind == "mosaic_gpu" and module in (refusing or {module}):
-        refusing.add(module)
-        return dataclasses.replace(made, spilled=64)
-    return made
-
-
-def reading(record, *args, **kwargs):
-    read_kernels(record, *args, **kwargs)
-    # The first build's first call's program spilling, as that build's assembler alone would read it.
-    if first_spills and len(calls) == 1 and record["kernels"]:
-        record["kernels"][0]["spilled"] = 64
-
-
-kc.lowered_for, kc._Rebuilt._assembled, kc._read_kernels = counting, assembling, reading
-calls = []
-[case] = [each.case for each in configs._gate_cases("sm90", "forward")[:1]]
-for build in kc.each_build("sm90"):
-    for _ in range(2):
-        traced.clear()
-        calls.append(build)
-        [found] = kc._compiled_here([case], "sm90", (build,), test="paired")
-        calls_made = len(traced)
-        kernels = [[kernel["kernel"], kernel["registers"], kernel["spilled"], kernel["cap"]]
-                   for kernel in found["kernels"]]
-        print(json.dumps({"build": build, "traced": calls_made, "same": "same" in found,
-                          "lowered": found["lowered"], "certifications": found["certifications"],
-                          "kernels": kernels}))
-"""
-"""One of the H100 gate's forward cases compiled in a fresh process as a gate stepping each build alone
-compiles it (`kernel_compile.each_build`, `_compiled_here(builds=(build,), test=...)`), twice a build:
-`plain`; `planted` with the second build's assembler refusing its first kernel in its first call alone; or
-`first spills` with the first build's first call's program spilling a kernel the second build's does not.
-Each call's build, how many times it traced the case, whether it took its pair's program and its record."""
 
 
 @COMPILES_ON_CPU
@@ -1139,10 +1059,7 @@ def test_a_build_compiled_alone_takes_its_pairs_program_while_every_call_before_
     """A gate's second-build calls each take their first-build pair's program untraced while every verdict
     before held; once a call's verdicts differ from its pair's (a refusal its pair held, or a spill the second
     build's program lacks), that call and every one after it traces."""
-    run = subprocess.run([sys.executable, "-c", PAIRED_BUILDS, mode], capture_output=True, text=True,
-                         env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}, timeout=1500)
-    assert run.returncode == 0, run.stderr[-3000:]
-    first0, first1, second0, second1 = (json.loads(line) for line in run.stdout.splitlines()[-4:])
+    first0, first1, second0, second1 = _gate_run(BUILD_VERDICTS, mode)
     assert (first0["traced"], first1["traced"]) == (1, 1), (first0, first1)
     if mode == "plain":
         assert (second0["traced"], second1["traced"]) == (0, 0) and second0["same"] and second1["same"]
@@ -1150,8 +1067,7 @@ def test_a_build_compiled_alone_takes_its_pairs_program_while_every_call_before_
             assert {key: second[key] for key in ("lowered", "kernels")} == {
                 key: first0[key] for key in ("lowered", "kernels")}, (second, first0)
     elif mode == "planted":
-        refused = [certified for certified in second0["certifications"]
-                   if any(verdict for *_, verdict in certified["kernels"].values())]
+        refused = _refused_launches(second0)
         assert second0["traced"] == 1 and refused and second0["lowered"] != first0["lowered"], second0
         assert second1["traced"] == 1 and not second1["same"], second1
     else:

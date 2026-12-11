@@ -582,20 +582,15 @@ def _executable_binaries(thunks: list[tuple[str, bytes]], modules: Mapping[str, 
     `decoded` says."""
     entries = assembled.carried_entries(thunks)
     if isinstance(judge, _Rebuilt):
-        supplied: list[assembled.Binary] = []
-        for item, _ in entries:
-            if item.kind != "mosaic_gpu":
-                break
-            module = modules.get(assembled.launch_name(item.kernel, item.launch))
-            if module is None or module not in PTX:
-                break
-            if (rebuilt := _assembly(module, judge.generation, judge.build).binary) is None:
-                break
-            supplied.append(dataclasses.replace(
-                rebuilt, kernel=item.kernel, launch=item.launch, caller=item.caller,
-                shared=item.shared, index=item.index))
-        if len(supplied) == len(entries):
-            return [dataclasses.asdict(item) for item in supplied]
+        mapped = [modules.get(assembled.launch_name(item.kernel, item.launch)) for item, _ in entries
+                  if item.kind == "mosaic_gpu"]
+        if len(mapped) == len(entries) and all(module in PTX for module in mapped):
+            binaries = _assemblies(mapped, judge.generation, judge.build)
+            supplied = [_rebuilt(item, binary)
+                        for (item, _), module in zip(entries, mapped, strict=True)
+                        if module is not None and (binary := binaries[module].binary) is not None]
+            if len(supplied) == len(entries):
+                return [dataclasses.asdict(item) for item in supplied]
     if not decoded:
         return [dataclasses.asdict(item) for item, _ in entries]
     return [dataclasses.asdict(assembled.decoded_entry(item, elf)) for item, elf in entries]
@@ -999,11 +994,10 @@ def _compiled_reports(modules: Mapping[str, str], generation: str, build: str) -
     builds already disassemble their executable cubins in `_executable_binaries`, so their report pass skips
     `nvdisasm` (`decoded=False`); non-native builds reuse `_Rebuilt`'s decoded cache entry."""
     found = {}
-    decoded = build not in cuda_builds()
+    binaries = _assemblies(modules.values(), generation, build, decoded=build not in cuda_builds())
     for name, module in modules.items():
-        if module not in PTX:
+        if (made := binaries.get(module)) is None:
             continue
-        made = _assembly(module, generation, build, decoded=decoded)
         found[name] = ({"unassembled": made.text[-400:]} if made.binary is None else
                        {"registers": made.read.registers, "spilled": made.read.spilled,
                         "losses": made.read.losses, "ptxas": f"{build}'s compile of its PTX"})
@@ -1369,23 +1363,29 @@ class _Rebuilt(_Bound):
     def __call__(self, kernels: dict[str, tuple[str | None, assembled.Binary]]
                  ) -> dict[str, tuple[str | None, assembled.Binary]]:
         self._bind(kernels)
-        return {name: (module, self._assembled(module, binary)) for name, (module, binary) in kernels.items()}
+        binaries = _assemblies((module for module, binary in kernels.values() if binary.kind == "mosaic_gpu"),
+                               self.generation, self.build)
+        return {name: (module, self._assembled(binaries.get(module) if module else None, binary))
+                for name, (module, binary) in kernels.items()}
 
-    def _assembled(self, module: str | None, binary: assembled.Binary) -> assembled.Binary:
+    def _assembled(self, made: "Assembly | None", binary: assembled.Binary) -> assembled.Binary:
         name = assembled.launch_name(binary.kernel, binary.launch)
         if binary.kind != "mosaic_gpu":
             # A Triton kernel: no print of its PTX is read, its compiling build's verdict alone.
             self.unqualified.append(name)
             return binary
-        if module not in PTX:
+        if made is None:
             self.unjudged.append(name)
             return binary
-        made = _assembly(module, self.generation, self.build)
         if (rebuilt := made.binary) is None:
             self.rejected[name] = made.text[-400:]
             return binary
-        return dataclasses.replace(rebuilt, kernel=binary.kernel, launch=binary.launch, caller=binary.caller,
-                                   shared=binary.shared, index=binary.index)
+        return _rebuilt(binary, rebuilt)
+
+
+def _rebuilt(original: assembled.Binary, binary: assembled.Binary) -> assembled.Binary:
+    return dataclasses.replace(binary, kernel=original.kernel, launch=original.launch, caller=original.caller,
+                               shared=original.shared, index=original.index)
 
 
 class Assembly(NamedTuple):
@@ -1397,8 +1397,16 @@ class Assembly(NamedTuple):
     text: str
 
 
+def _assemblies(modules: Iterable[str | None], generation: str, build: str, *,
+                decoded: bool = True) -> dict[str, Assembly]:
+    """Assemble each distinct dump once. Report and certification readers use identical cache keys."""
+    printed = list(dict.fromkeys(module for module in modules if module is not None and module in PTX))
+    made = compiling.independent(printed, lambda module: _assembly(module, generation, build, decoded))
+    return dict(zip(printed, made, strict=True))
+
+
 @functools.cache
-def _assembly(module: str, generation: str, build: str, *, decoded: bool = True) -> Assembly:
+def _assembly(module: str, generation: str, build: str, decoded: bool) -> Assembly:
     """The PTX printed of `module` (`PTX`) as JAX's CUDA `build`'s ptxas (`ptxas_of`) compiles it for
     `generation` as the GPU does (`RELOCATABLE`), once a process: its report, read (`ptxas_read`), and its
     cubin's binary (`assembled.binary_of`, decoded when `decoded`, its notes of a loss ptxas's), None where

@@ -55,24 +55,23 @@ class Point(NamedTuple):
     held: tuple[Held, ...]
 
 
-def described(variables: Iterable, *, laid: Mapping, threads: int, indexed: frozenset,
-              defining: Callable[[], Mapping]) -> tuple[Held, ...]:
-    """Each of `variables` holding registers (`words`) as a count reads it (`Held`), its defining equation's
-    primitive and line among its body's (`defining()`, `definitions`), the most registers first."""
-    found = []
-    for variable in variables:
-        if count := words(variable, laid, threads, indexed):
-            primitive, traced = defining().get(variable, ("input", ""))
-            found.append(Held(variable.aval, laid_out(variable, laid), count, threads, variable in indexed,
-                              primitive, traced))
-    return tuple(sorted(found, key=lambda held: -held.words))
+def descriptions(equations: Sequence, laid: Mapping, threads: int, indexed: frozenset,
+                 counted: Callable) -> Callable[[Iterable], tuple[Held, ...]]:
+    """Describe a body's live variables at each point, largest first. A value spanning many points
+    shares its layout, register count and source location across them."""
+    defined = {var: eqn for eqn in equations for var in eqn.outvars}
 
+    @functools.cache
+    def held(var) -> Held:
+        equation = defined.get(var)
+        return Held(var.aval, laid_out(var, laid), counted(var), threads, var in indexed,
+                    "input" if equation is None else str(equation.primitive),
+                    "" if equation is None else _traced(equation))
 
-def definitions(defined: Sequence) -> dict:
-    """Each value a body's equations (`defined`) output, by its defining equation's primitive and the line
-    of Dew's that traced it (`_traced`): read once a body's count (`described`)."""
-    return {variable: (str(equation.primitive), _traced(equation))
-            for equation in defined for variable in equation.outvars}
+    def described(variables: Iterable) -> tuple[Held, ...]:
+        return tuple(sorted((held(var) for var in variables if counted(var)), key=lambda item: -item.words))
+
+    return described
 
 
 def _traced(equation) -> str:
