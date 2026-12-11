@@ -437,6 +437,20 @@ def _read_pass(module, x, bank, *, block: tuple[int, int] | None, train: bool, d
     return state, offsets, store
 
 
+def _scan_reads(module, stack) -> bool:
+    """Only resident banks with no stochastic layer or intercepted read can scan the same body."""
+    from dew.nn.kernels import generation
+
+    from ..host_memory import on_host
+
+    return (stack.keywords["train"] and not stack.keywords["decode"]
+            and not module.is_initializing()
+            and not module.provides and not module.drops_masks and not adapter_dropout()
+            and generation.kernel_named(generation.Choice.LAYER_SCAN) != "plain"
+            and not on_host(module.variables.get("params", {}))
+            and not any(watched_or_owned(site) for site in module.loop_reads))
+
+
 def _evaluated(module, reads: ResidualReads, a, point, weights, span: tuple[int, int], stack):
     """One later evaluation of the block `span` from its input `a` at the point `point` (`[blocks, B, S, D]`,
     a pass's offsets) under the reads' row `weights`: the stream starts at the anchor (`a`, moved by its
@@ -455,18 +469,8 @@ def _evaluated(module, reads: ResidualReads, a, point, weights, span: tuple[int,
     held = jnp.asarray(np.asarray(reads.previous_weight, stream), stream)
     last = tuple(point[index].astype(stream) for index in range(point.shape[0]))
     entered = shifted_anchor + held * jnp.sum(point, axis=0).astype(stream)
-    from dew.nn.kernels import generation
-
-    from ..host_memory import on_host
-
-    # Only the first layer of a sub-block lacks a partial offset. Subsequent decoder layers can
-    # share a scanned body. A captured read and a layer drawing randomness keep their Flax scopes.
-    grouped = (reads.block_size > 2 and isinstance(module, BankedStacks)
-               and stack.keywords["train"] and not stack.keywords["decode"] and not module.is_initializing()
-               and not module.provides and not module.drops_masks and not adapter_dropout()
-               and generation.kernel_named(generation.Choice.LAYER_SCAN) != "plain"
-               and not on_host(module.variables.get("params", {}))
-               and not any(watched_or_owned(site) for site in module.loop_reads))
+    layers = module.loop_reads
+    grouped = reads.block_size > 2 and isinstance(module, BankedStacks) and _scan_reads(module, stack)
     state = entered
     finished, written = [], []
     for start, end in reads.sub_blocks(span):
@@ -474,15 +478,12 @@ def _evaluated(module, reads: ResidualReads, a, point, weights, span: tuple[int,
         sources = (shifted_anchor, *last, *finished)
         for layer in range(start, start + 1 if grouped else end):
             values = sources if layer == start else (*sources, state - opened)
-            departed = module.loop_reads[layer - first](values, weights)
+            departed = layers[layer - first](values, weights)
             shifted, applied = shifted_input(state, departed)
             state = unshifted_output(stack(shifted, span=(layer, layer + 1)), applied)
         if grouped:
-            sites = module.loop_reads[start + 1 - first:end - first]
-            tables = jax.tree.map(lambda *values: jnp.stack(values),
-                                  *(site.read_parameters() for site in sites))
-            bank = ReadBank(sources, opened, jnp.asarray(weights, jnp.float32), tables, start + 1,
-                            read_starts(reads, reads.sources(span, start + 1)), sites[0].norm_eps)
+            sites = layers[start + 1 - first:end - first]
+            bank = ReadBank.over(sources, opened, weights, start + 1, sites)
             state = stack(state, span=(start + 1, end), prior_bank=bank)
         finished.append(state - opened)
         written.append(_offset(state, opened))

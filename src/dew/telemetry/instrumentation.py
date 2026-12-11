@@ -1389,7 +1389,7 @@ def collective_overlap(source: str | Iterable[str] | jax.stages.Compiled) -> tup
     roots = {op.computation: op.name for op in instructions if op.root}
     wrapped = {op.name: roots[body] for op in instructions if op.opcode == "async-start"
                for body in op.called}
-    described = hlo_instructions(source)
+    described = hlo_instructions(module)
     found = []
     for computation, order in hlo.scheduled(module).items():
         if roots.get(computation) in wrapped.values():

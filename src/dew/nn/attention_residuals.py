@@ -54,8 +54,8 @@ import functools
 
 import jax
 import jax.numpy as jnp
-from flax import linen as nn
 from flax import struct
+from flax import linen as nn
 
 from .dense import watched_or_owned
 from .derivatives import Realization, Statement, bind
@@ -344,6 +344,13 @@ class ReadBank:
     first: int = struct.field(pytree_node=False)
     starts: tuple[float, ...] = struct.field(pytree_node=False)
     eps: float = struct.field(pytree_node=False)
+
+    @classmethod
+    def over(cls, sources, opened, weights, first, sites):
+        """Stack the sub-block after its first read, which has no partial offset yet."""
+        tables = jax.tree.map(lambda *values: jnp.stack(values), *(site.read_parameters() for site in sites))
+        return cls(sources, opened, jnp.asarray(weights, jnp.float32), tables, first,
+                   sites[0].anchored, sites[0].norm_eps)
 
     def rows(self, first: int, count: int):
         start = first - self.first

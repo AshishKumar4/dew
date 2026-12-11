@@ -317,6 +317,7 @@ class PlannedPass[RowT](Sequence[RowT]):
     options: int
     questions: int | None
     windows: tuple[int, ...]
+    padding: bool = False
 
     @overload
     def __getitem__(self, index: int) -> RowT: ...
@@ -346,11 +347,12 @@ class PlannedPass[RowT](Sequence[RowT]):
             if indices or jax.process_count() > 1:
                 yield indices, PlannedPass(tuple(self.rows[i] for i in indices) or self.rows[:1], shape,
                                            self.options, self.questions,
-                                           tuple(self.windows[i] % width for i in indices) or (0,))
+                                           tuple(self.windows[i] % width for i in indices) or (0,),
+                                           padding=not indices)
 
     def over[OtherT](self, rows: Sequence[OtherT]) -> "PlannedPass[OtherT]":
         """The same pass over `rows`, its rows as another holds them (a wire row's layout, `_Row.encoded`)."""
-        return PlannedPass(tuple(rows), self.shape, self.options, self.questions, self.windows)
+        return PlannedPass(tuple(rows), self.shape, self.options, self.questions, self.windows, self.padding)
 
 
 @dataclass(frozen=True)
@@ -1364,7 +1366,8 @@ class Decide(SavedRunTask, InItsForm):
             planned, variables, confidence_exit=confidence_exit, depths=depths)
         logits, exits = _host_logits(scores, plan), None if exits is None else plan.host(exits)
         if counted is not None:
-            counted.add(shape, plan.count, rows, None if widths is None else np.asarray(widths))
+            counted.add(shape, plan.count, () if planned.padding else rows,
+                        None if widths is None else np.asarray(widths))
         found: list[RowScores] = [RowScores(np.empty(0))] * len(rows)
         for window, (_, standing) in enumerate(windows):
             owners = np.asarray(batch["question_rows"][window])
@@ -1401,9 +1404,8 @@ class Decide(SavedRunTask, InItsForm):
         # run's (`DecisionObjective.data`).
         compact = (-(-bounds.options // OPTION_TILE) * OPTION_TILE
                    if self.layout.joint and bounds.options is not None else None)
-        read = PackedRows(shape.length, compact, in_context,
-                          documents=forked_documents(self.layout, replace(bounds, questions=max(
-                              bounds.questions, *(len(row.questions) for row in rows)))))
+        widened = replace(bounds, questions=max(bounds.questions, planned.questions or 0))
+        read = PackedRows(shape.length, compact, in_context, documents=forked_documents(self.layout, widened))
 
         def laid(placed: Sequence[Window]) -> tuple[Batch, DecisionInputs]:
             fields = [read.map(window) for window, _ in placed]
@@ -1419,7 +1421,7 @@ class Decide(SavedRunTask, InItsForm):
         batch, inputs = laid(windows)
         padded = RowPlan(None, len(windows), shape.rows, 0, 1).pad(inputs)
         again = None if confidence_exit is None else PackedPass(documents, pack, windows, laid, batch,
-                                                                shape.rows, plan)
+                                                                shape.rows, plan, planned.padding)
         # Within a block compiling at once, the pass's shapes placed alone, which its programs lower over: no
         # row reaches a device, so the passes compile ahead on devices a process need not reach (a
         # compile-only node's, `dew.nn.kernels.generation.compile_only_gpus`).
@@ -2122,10 +2124,7 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
             return self.decide._seen_pass(planned, variables, counted=self.passes,
                                           confidence_exit=self.confidence_exit, depths=self.depths)
         text = planned.over([row.encoded for row in planned.rows])
-        width = self._width(variables, text)
-        if width == text.shape.rows:
-            return self.decide._pass(text, variables, counted=self.passes,
-                                     confidence_exit=self.confidence_exit, depths=self.depths)
+        width, = self._admitted(variables, [text])
         found = {}
         for indices, part in text.parts(width):
             scores = self.decide._pass(part, variables, counted=self.passes,
@@ -2134,38 +2133,39 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
                 found.update(zip(indices, scores, strict=True))
         return [found[i] for i in range(len(text))]
 
-    def _width(self, variables: Variables, text: PlannedPass[Encoded]) -> int:
-        """Try the declared shapes from widest to narrowest. Admit the pass against its actual
-        executables and the pool they run on before placing the windows, once per program."""
-        from dew.nn.kernels.options import compiled_pass, compiling_together
-        from dew.training.memory import step_fits
+    def _admitted(self, variables: Variables, texts: Sequence[PlannedPass[Encoded]]) -> list[int]:
+        """Measure the queue's distinct programs together. A rejected shape can only shrink to
+        another declared window count of its length, keeping the plan's question and option widths."""
+        from dew.decision.walking import admitted_passes
+        from dew.nn.kernels.options import compiling_together
 
-        width = text.shape.rows
-        if compiling_together():
-            return width
         mesh = mesh_of(variables)
         if mesh is None:
-            device = next((leaf.device for leaf in jax.tree.leaves(variables) if isinstance(leaf, jax.Array)),
-                          None)
-            if not isinstance(device, jax.Device) or device.platform != "gpu":
-                return width
-            mesh = jax.sharding.Mesh(np.asarray([device]), ("data",))
-        if not any(device.platform == "gpu" for device in mesh.local_devices):
-            return width
-        key = (mesh, text.shape, text.options, text.questions)
-        if key in self._widths:
-            return self._widths[key]
-        counts = [shape.rows for shape in self.decide.pass_shapes
-                  if shape.length == text.shape.length and shape.rows <= width]
-        for width in reversed(counts):
-            _, part = next(text.parts(width))
-            with compiled_pass() as pieces:
-                self.decide._forwarded(part, variables, confidence_exit=self.confidence_exit,
-                                       depths=self.depths)
-            if all(step_fits(piece, mesh)[0] for piece in pieces):
-                self._widths[key] = width
-                return width
-        raise MemoryError(f"no declared scoring pass of {text.shape.length} tokens fits device memory")
+            local = next((leaf.device for leaf in jax.tree.leaves(variables) if isinstance(leaf, jax.Array)),
+                         None)
+            if isinstance(local, jax.Device):
+                mesh = jax.sharding.Mesh(np.asarray([local]), ("data",))
+        if compiling_together() or mesh is None or mesh.local_devices[0].platform != "gpu":
+            return [text.shape.rows for text in texts]
+        keys = [(mesh, text.shape, text.options, text.questions) for text in texts]
+        pending = {key: text for key, text in zip(keys, texts, strict=True) if key not in self._widths}
+        while pending:
+            attempts = [functools.partial(self.decide._forwarded, text, variables,
+                                          confidence_exit=self.confidence_exit, depths=self.depths)
+                        for text in pending.values()]
+            fits = admitted_passes(mesh, attempts)
+            for (key, text), fits_here in zip(list(pending.items()), fits, strict=True):
+                shape = text.shape
+                if fits_here:
+                    self._widths[key] = shape.rows
+                    del pending[key]
+                    continue
+                smaller = [s.rows for s in self.decide.pass_shapes
+                           if s.length == shape.length and s.rows < shape.rows]
+                if not smaller:
+                    raise MemoryError(f"no declared scoring pass of {shape.length} tokens fits device memory")
+                pending[key] = next(text.parts(max(smaller)))[1]
+        return [self._widths[key] for key in keys]
 
     def _placed(self, rows: Sequence[_Row]) -> PlannedPass[_Row]:
         """`rows` as a pass placed once: as a server's plan placed them (`_WirePlan.final`), or placed
@@ -2191,7 +2191,8 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
         return self._warm(variables, texts, images)
 
     def _warm(self, variables, texts, images):
-        planned = [next(text.parts(self._width(variables, text)))[1] for text in texts]
+        widths = self._admitted(variables, texts)
+        planned = [next(text.parts(width))[1] for text, width in zip(texts, widths, strict=True)]
         return self.decide._compiled(variables, planned, self.confidence_exit, images=images,
                                      depths=self.depths)
 

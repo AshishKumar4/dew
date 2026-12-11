@@ -314,6 +314,16 @@ def _ratios(errors: jax.Array, travels: jax.Array) -> jax.Array:
     return jnp.where(moved, errors / jnp.where(moved, travels, 1), 0)
 
 
+def _chosen_endpoint(chosen: jax.Array, first: jax.Array, estimates: jax.Array,
+                     endpoint: jax.Array) -> jax.Array:
+    """Index by pass without building a stack that duplicates the whole history."""
+    def select(index, current):
+        return jnp.where(chosen == index, estimates[index - 1], current)
+
+    start = jnp.where(chosen == 0, first, endpoint)
+    return jax.lax.fori_loop(1, len(estimates), select, start) if len(estimates) > 1 else start
+
+
 def refinement_sums(query: Query | None, ends: Mapping[str, Ends], step: Step, *, rows: int,
                     documents: jax.Array | None = None, segments: jax.Array | None = None,
                     real: jax.Array | None = None, query_times: jax.Array | None = None,
@@ -358,12 +368,7 @@ def refinement_sums(query: Query | None, ends: Mapping[str, Ends], step: Step, *
                 choices = best if documents is None else jnp.pad(best.reshape(rows, -1), ((0, 0), (1, 0)))
                 chosen = query_at(choices, rows, tokens, documents, segments)
                 chosen = jnp.where(owned >= 0, chosen, len(walk.estimates))[None, ..., None]
-                target = jnp.where(chosen == 0, walk.first, reach)
-                if len(walk.estimates) > 1:
-                    def select(i, current, estimates=walk.estimates, chosen=chosen) -> jax.Array:
-                        return jnp.where(chosen == i, estimates[i - 1], current)
-
-                    target = jax.lax.fori_loop(1, len(walk.estimates), select, target)
+                target = _chosen_endpoint(chosen, walk.first, walk.estimates, reach)
         if walk.estimate is not None and not targeted:
             estimate = walk.estimate
         elif query is not None:

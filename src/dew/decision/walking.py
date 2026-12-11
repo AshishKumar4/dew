@@ -35,6 +35,65 @@ if TYPE_CHECKING:
     from dew.batch import Batch, Variables
     from dew.data.pipeline import Pack
     from dew.decision.task import ConfidenceExit, Decide
+    from dew.nn.kernels.options import CompiledCall
+
+
+def _footprints(calls: Sequence[CompiledCall], answers) -> list[tuple[jax.stages.Compiled, int, int]]:
+    """Input and retained buffers at each call, beside its output and workspace. The same array
+    used as a carry and a head input is one allocation. A weight is already resident. Values
+    produced by an earlier call stay live until their last use, returned scores to the end."""
+    from dew.distributed.placement import allocated_bytes
+    from dew.telemetry.instrumentation import compiled_memory
+
+    def shapes(tree):
+        return {id(leaf): leaf for leaf in jax.tree.leaves(tree) if isinstance(leaf, jax.ShapeDtypeStruct)}
+
+    live = shapes(answers)
+    held = []
+    for executable, inputs, outputs in reversed(calls):
+        for key in shapes(outputs):
+            live.pop(key, None)
+        given = shapes(inputs)
+        live.update(given)
+        # Device memory is known for a concrete sharding. Without one use the whole array.
+        def size(arrays):
+            return sum(allocated_bytes(leaf) if leaf.sharding is not None
+                       else math.prod(leaf.shape) * leaf.dtype.itemsize for leaf in arrays.values())
+
+        stats = compiled_memory(executable)
+        built = min(size(given), stats.argument) if stats else 0
+        held.append((executable, size(live), built))
+    return held
+
+
+def admitted_passes(mesh: jax.sharding.Mesh, attempts: Sequence[Callable]) -> list[bool]:
+    """Compile the candidate shapes in one block. An allocator refusal isolates the offending
+    candidates. All other failures propagate across ranks before any step fit collective."""
+    from dew._coordination import agreed_count
+    from dew.communicators import CommunicatorRoom
+    from dew.nn.kernels.options import compiled_passes
+    from dew.training.memory import refused_for_memory, step_fits
+
+    def measured():
+        replies = []
+        try:
+            pieces = compiled_passes([lambda call=call: replies.append(call()[0]) for call in attempts])
+        except CommunicatorRoom:
+            return None
+        except jax.errors.JaxRuntimeError as failure:
+            if not refused_for_memory(failure.error_code_string, str(failure)):
+                raise
+            return None
+        return [_footprints(calls, answers) for calls, answers in zip(pieces, replies, strict=True)]
+
+    plans, ready = agreed_count("scoring warm-up", measured, lambda plans: plans is not None)
+    if ready < jax.process_count() or plans is None:
+        if len(attempts) == 1:
+            return [False]
+        half = len(attempts) // 2
+        return admitted_passes(mesh, attempts[:half]) + admitted_passes(mesh, attempts[half:])
+    return [all(step_fits(piece, mesh, held=held, built=built)[0] for piece, held, built in calls)
+            for calls in plans]
 
 type Window = tuple[Batch, tuple[int, ...]]
 """A window's fields by name and the rows it holds, in the order its packer laid them, which its segment
@@ -56,6 +115,7 @@ class PackedPass:
     batch: Mapping[str, np.ndarray]
     rows: int
     plan: RowPlan
+    padding: bool = False
 
     @functools.cached_property
     def placed(self) -> np.ndarray:
@@ -69,7 +129,8 @@ class PackedPass:
         """Whether each placed window repeats another `[count]`, whose rows the walk stops as it stops a sure
         row: their answers are read by none."""
         plan = self.plan
-        return plan.place(staged(plan.pad(np.arange(self.rows) >= len(self.windows)) | plan.padding))
+        real = 0 if self.padding else len(self.windows)
+        return plan.place(staged(plan.pad(np.arange(self.rows) >= real) | plan.padding))
 
 
 class _Moved(NamedTuple):

@@ -820,7 +820,8 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
 
         read_rows = prior_bank.rows(first, count) if isinstance(prior_bank, ReadBank) else None
         if periodic and read_rows is not None:
-            read_rows = jax.tree.map(lambda leaf, width=len(run.specs): leaf.reshape(
+            period = len(run.specs)
+            read_rows = jax.tree.map(lambda leaf, width=period: leaf.reshape(
                 -1, width, *leaf.shape[1:]), read_rows)
 
         def step(layer, carry, per_layer_input, store, *, row=None, bank=prior_bank):
