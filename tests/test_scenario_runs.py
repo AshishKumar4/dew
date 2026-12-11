@@ -753,18 +753,25 @@ def test_a_scenarios_cell_holds_the_contracts_its_flow_touches(name, cell, tmp_p
     SCENARIOS[name].held(cell, tmp_path)
 
 
-def first_cells(held: Callable[[Scenario], object]) -> list:
-    """The first cells of every scenario `held` holds (`Scenario.firsts`), as a test's parameters: the
+def first_cells(held: Callable[[Scenario, Mapping], object]) -> list:
+    """The first cells `held` holds of every scenario (`Scenario.firsts`), as a test's parameters: the
     scenario's name and the cell, named by the scenario and the values of its axes apart."""
     def named(name: str, cell: dict) -> str:
         apart = {axis: cell[axis] for axis in SCENARIOS[name].apart}
         return f"{name}-{_named(apart)}" if apart else name
 
     return [pytest.param(name, cell, id=named(name, cell))
-            for name, scenario in SCENARIOS.items() if held(scenario) for cell in scenario.firsts()]
+            for name, scenario in SCENARIOS.items() for cell in scenario.firsts() if held(scenario, cell)]
 
 
-@pytest.mark.parametrize(("name", "cell"), first_cells(lambda scenario: scenario.trained))
+SAMPLED_FROM_RUN = {scenario.sampled: name for name, scenario in reversed(SCENARIOS.items())
+                    if scenario.sampled is not None and scenario.sampled_from == "run"}
+"""Each sampler that samples a trained run, by the first scenario whose resume claim samples with it: its
+programs' reuse is the sampler's, whatever model it samples (the dense, pretrained and distributed runs'
+`generated` alike)."""
+
+
+@pytest.mark.parametrize(("name", "cell"), first_cells(lambda scenario, cell: scenario.resumes(cell)))
 def test_a_scenarios_run_resumed_ends_on_its_uninterrupted_run_from_its_compiled_programs(name, cell,
                                                                                           tmp_path):
     """Resume equals the uninterrupted run, and a resumed run reuses its compiled programs (testing.md's
@@ -774,9 +781,11 @@ def test_a_scenarios_run_resumed_ends_on_its_uninterrupted_run_from_its_compiled
     run again first (row 10137's cut). The sampling's first process starts beside the runs, its imports run
     while they train (`sampling_process`). Where the cell's run is its training (`Scenario.trains_alone`),
     the uninterrupted run is the cell's, held to its claims here (`Scenario.claims`), its cell trained no
-    second time apart (each first cell's run, 14 to 31 s, trained once more by the cell test)."""
+    second time apart (each first cell's run, 14 to 31 s, trained once more by the cell test). The claim
+    holds one first cell of each kind of state a resume restores (`Scenario.resumes`), and one scenario's
+    sampling of each sampler (`SAMPLED_FROM_RUN`)."""
     scenario = SCENARIOS[name]
-    samples = scenario.sampled is not None and scenario.sampled_from == "run"
+    samples = SAMPLED_FROM_RUN.get(scenario.sampled) == name
     with sampling_process(MODULE) if samples else contextlib.nullcontext() as sampling:
         whole = assert_resumes_onto_its_uninterrupted_run(scenario.trained(cell, tmp_path), tmp_path,
                                                           pauses=scenario.pauses)
@@ -797,7 +806,7 @@ def samples_from_its_cached_programs(name: str, cell: Mapping, source: Path, roo
 
 
 @pytest.mark.parametrize(("name", "cell"), first_cells(
-    lambda scenario: scenario.sampled and (scenario.sampled_from == "root" or not scenario.trained)))
+    lambda scenario, _: scenario.sampled and (scenario.sampled_from == "root" or not scenario.trained)))
 def test_a_scenarios_sampling_reruns_from_its_compiled_programs(name, cell, tmp_path):
     """A repeated run reuses its compiled programs, sampling, of what a scenario's first cell writes under its
     root (`samples_from_its_cached_programs`); a scenario that samples its trained run holds it beside its
