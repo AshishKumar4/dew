@@ -88,9 +88,12 @@ def _held_registers(family: mosaic.Family, block_q: int, params: tuple, *, resid
                     natural: bool = False) -> int:
     """The registers a forward walk holds across its steps in the accumulator's row layout: its query tile's
     score-hook parameters (`held_params`, a QUERY's vector in the dtype its kernel loads it) and its per-query
-    rows, a training walk's (`residuals`, `TRAINING_ROWS`) or an inference fold walk's (`INFERENCE_ROWS`)."""
+    rows, a training walk's (`residuals`, `TRAINING_ROWS`, and its anchor keys' int32 row, the anchored step's
+    known argmax) or an inference fold walk's (`INFERENCE_ROWS`)."""
     count = TRAINING_ROWS if residuals else 0 if natural or family.scalars_whole else INFERENCE_ROWS
     rows = count * family.row_registers(block_q, jnp.float32)
+    if residuals:
+        rows += family.row_registers(block_q, jnp.int32)
     return rows + sum(family.row_registers(block_q, dtype) for kind, dtype in params if kind is Kind.QUERY)
 
 
