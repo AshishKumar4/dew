@@ -16,6 +16,7 @@ from dew.nn.kernels.templates import (
     mosaic_sm100,
     outputs,
     placed,
+    resources,
     stores,
     swizzling,
 )
@@ -252,12 +253,8 @@ def _dq_launch(query, key, value, dout, peak, prior, anchor, delta, key_index, s
 def _dq_columns(query, key, value, dout, peak, prior, anchor, delta, key_index, spans: _Spans | None,
                 score_params: tuple, drop: Dropout | None, *, walk: _Backward, share: tuple[int, int],
                 name: str):
-    """The dQ program's sums over its key tiles (`gradient.dq_issued`), unfinished: dQ's and, in the accurate
-    form, the keys' product with the weights (`DqSums.keyed`), `[B, Qp, H, D]` fp32 each; and its rows
-    (`DQ_ROWS`, `walk.summed`'s parameters after them), `[rows, B, H, Qp]` fp32, which `dq_finish` takes past
-    the launch. Each query block of a pair is a consumer's, the key and value tiles
-    streamed through a ring each. Its sums are its `share` of their columns (`(first, count)`). Returns dQ,
-    the keyed sums (None in the fast form) and the rows."""
+    """Unfinished dQ sums over key tiles (`gradient.dq_issued`), optional accurate `DqSums.keyed`, and rows
+    for `dq_finish`, over column `share` `(first, count)`."""
     batch, queries, heads, width = query.shape
     kv_heads, value_width = key.shape[2], value.shape[-1]
     program, consumers, kinds, family = walk.program, walk.consumers, walk.kinds, walk.program.family
@@ -279,7 +276,6 @@ def _dq_columns(query, key, value, dout, peak, prior, anchor, delta, key_index, 
         dq_ref, refs = refs[0], refs[1:]
         keyed_ref, refs = (refs[0], refs[1:]) if walk.accurate else (None, refs)
         rows_ref, (q_smem, do_smem, *refs) = refs[0], refs[1:]
-        # Its output stage the program's where no scope after the walks holds it (`stages_after_walks`).
         out_smem, refs = (None, refs) if after is not None else (refs[0], refs[1:])
         row_smem, refs = (refs[0], refs[1:]) if family.stages_vectors else (None, refs)
         q_loaded, do_loaded, *relay = refs
@@ -296,12 +292,9 @@ def _dq_columns(query, key, value, dout, peak, prior, anchor, delta, key_index, 
             lo, hi, whole = program.reach(first, spans_of, row)
             nothing = family.zeros((block_q,))
             operands = family.held(q_smem.at[index]), family.held(do_smem.at[index])
-            # The tile's places formed a step, not held across the walk beside its sums (`_coords`).
             base_coords = functools.partial(
                 _coords, family, spans_of, row, first,
                 draw=None if drop_of is None else drop_of.draw(row, head))
-            # The query tile's parameters held across the walk, read once (`held_params`), each tile's of the
-            # keys' stream its step's (`_score_params`).
             params_of = functools.partial(
                 _score_params, family, score_refs, kinds, row, head, first,
                 held=held_params(family, score_refs, kinds, row, head, first, block_q),
@@ -315,7 +308,6 @@ def _dq_columns(query, key, value, dout, peak, prior, anchor, delta, key_index, 
             start = (nothing, nothing, (nothing,) * len(kinds), (nothing,) * len(kinds), nothing,
                      nothing + gradient.NO_SHIFT)
             run = program.forward_whole_run(first, spans_of) if not family.budgets_registers else None
-            # The tiles its partner reads around its own (`Family.walk_own`).
             (residual, mass, grads, weighed, keyed_mass, keyed_shift), accumulated = family.walk_own(
                 streams, views, (lo, hi), streamed, index,
                 lambda streams, lo, hi, counted: walk_held(
@@ -328,7 +320,6 @@ def _dq_columns(query, key, value, dout, peak, prior, anchor, delta, key_index, 
                        *([] if keyed_ref is None else [(keyed[0], keyed_ref.at[rows])])]
             staged_after(after, out_smem, index,
                          lambda stage: family.stored(*zip(*written, strict=True), smem=stage))
-            # Each row in a row's layout whatever its own (a call without a hook's keyed mass is a constant).
             parts = dq_rows({"residual": residual, "mass": mass, "keyed_mass": keyed_mass,
                              "keyed_shift": keyed_shift}, grads, weighed, summed, mass_only=mass_only)
             family.stored(tuple(family.as_row(part) for part in parts),
@@ -348,7 +339,6 @@ def _dq_columns(query, key, value, dout, peak, prior, anchor, delta, key_index, 
     def entry(*refs):
         family.scoped(functools.partial(body, *refs), *scoped, streams=rings, after_walks=tuple(after),
                       **products)
-    # Its outputs as its query's axes (`outputs.Output`): dQ's share of the columns, and its rows' statistics.
     rows, positions, heads_of = (outputs.axis(query, index) for index in range(3))
     sums = outputs.output(jnp.float32, *head_slice(family, rows, heads_of, positions, jnp.float32),
                           column_share(query, share[1]))
@@ -357,9 +347,8 @@ def _dq_columns(query, key, value, dout, peak, prior, anchor, delta, key_index, 
     launch = family.kernel(
         entry, out_type=out_type, grid=grid, grid_names=grid_names, consumers=consumers,
         interpret=walk.interpret, approx_math=walk.approx_math, name=name,
-        reducing_warpgroups=reducing(family, consumers, walk.reduces), registers=walk.registers(dq=True),
-        # Its walk's statement, its work its emission's (`stated`); its share of dQ's product the model's it
-        # owns (`modelled`).
+        reducing_warpgroups=reducing(family, consumers, walk.reduces),
+        registers=resources.Counted(walk.registers(dq=True)),
         cost=stated(walk.spec, batch, heads,
                     tile_walk=TileWalk((queries, key.shape[1]), (block_q, block_k), consumers,
                                        common=family.feeds_itself)),

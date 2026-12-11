@@ -519,7 +519,7 @@ def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra
         key, value = head_layout(family, key), head_layout(family, value)
     return family.kernel(entry, out_type=out_type, grid=grid, grid_names=grid_names, consumers=consumers,
                          interpret=interpret, approx_math=spec.approximate, name=name, cost=cost,
-                         model_flops=model, registers=registers, shared=shared, tmem=tmem,
+                         model_flops=model, registers=resources.Counted(registers), shared=shared, tmem=tmem,
                          reducing_warpgroups=reduced, reduces=reduces, joined=joined)(
                              query_in, key, value, *leaves)
 

@@ -502,11 +502,8 @@ def test_backward_derivation_caches_and_dkv_properties_match_fresh():
 
 
 def test_sm80_full_forward_prices_turns_and_warps_to_pick_two_resident_64x64():
-    """On an A100 (`sm80`), `MosaicForward` prices non-overlapping `mma.sync` launches with `serial=True`
-    (overlapping turns) and `issued=True` (warp issue-interval hiding), so full-attention `d128` and `d256`
-    derive non-narrow 8-warp `64x64` launches (`consumers * resident >= 2`, `consumers == 2` sharing K/V at
-    `stages=2` for `d128` and `stages=1` for `d256` inference and training) instead of 1-resident `64x128
-    narrow=True` or single-consumer `64x64`, while `d64` keeps at least 8 active warps per SM."""
+    """On sm80, non-overlapping `mma.sync` pricing picks 2-resident 8-warp `64x64` (`d128`/`d256`) and keeps
+    at least 8 active warps per SM on `d64`."""
     spans = template.spans(4096, 4096, 1, causal=False)
     with generation.assumed("sm80"):
         sm80 = generation.gpu_target()
@@ -759,8 +756,7 @@ def test_cp_async_shared_keys_requires_per_consumer_rows_to_divide_transposed_ro
 
 
 def test_liveness_words_caches_layout_word_counts_across_calls():
-    """`liveness.words` computes identical 32-bit register counts across layouts and reuses its module-level
-    cache across repeated `emission.emitted_of` counts sharing `(shape, dtype, layout, threads)`."""
+    """`liveness.words` reuses its layout-word cache across repeated `emission.emitted_of` calls."""
     from dew.nn.kernels.templates import cost, emission, liveness
 
     query = jax.ShapeDtypeStruct((1, 128, 2, 64), jnp.bfloat16)
@@ -785,9 +781,7 @@ def test_liveness_words_caches_layout_word_counts_across_calls():
 
 @COMPILES_ON_CPU
 def test_sass_listing_skips_dataflow_with_identical_rules_and_memoizes_cubins():
-    """`sass.sass_listing` passes `--no-dataflow` to `nvdisasm` while preserving labels, instructions, and
-    every SASS rule reader (`reconfigured`, `spilled_roles`, `uses_tmem`, `sass_findings_of`), and memoizes
-    repeated cubins in-process without invoking `nvdisasm` twice."""
+    """`sass.sass_listing` uses `--no-dataflow`, preserves every SASS rule reader, and memoizes cubins."""
     import subprocess
     import tempfile
 
@@ -877,15 +871,14 @@ def test_sass_listing_skips_dataflow_with_identical_rules_and_memoizes_cubins():
 
 @COMPILES_ON_CPU
 def test_compiled_reports_skips_redundant_native_sass_disassembly(monkeypatch):
-    """`kernel_compile._compiled_reports` passes `decoded=False` to `_assembly` for the host's native CUDA
-    build (whose executable cubin is already disassembled in `_executable_binaries`), avoiding a discarded
-    second `nvdisasm` pass while preserving every `Report` field (`registers`, `spilled`, `sass`, `cap`)."""
+    """`_compiled_reports` skips redundant native SASS disassembly and `stated_models` records `Counted`
+    emission registers (`Launched.live + scalars`)."""
     import compile_evidence
     import kernel_compile as kc
     from fla_gdn_support import KernelCase
 
     from dew._devices import cuda_builds
-    from dew.nn.kernels.templates import assembled, sass
+    from dew.nn.kernels.templates import assembled, attention_mosaic_program, emission, sass
 
     native = tuple(cuda_builds())
     assert native
@@ -899,10 +892,17 @@ def test_compiled_reports_skips_redundant_native_sass_disassembly(monkeypatch):
         [record] = kc._compiled_here(
             [KernelCase("native-single-disasm", lambda: (forward, (query, query, query)))],
             "sm90", builds=(native[0],))
+        traced = jax.make_jaxpr(forward)(query, query, query)
+        family = attention_mosaic_program.bundle(WGMMA, query.dtype, target=generation.gpu_target())
     assert not kc.mosaic_failures([record]), kc.mosaic_failures([record])
     kernels = record["kernels"]
     assert kernels and all(k["registers"] and k["cap"] is not None for k in kernels), kernels
-
+    emitted = [emission.launched_of(eq) for eq in programs.equations(traced.jaxpr)
+               if eq.primitive in programs.NATIVE_KERNELS]
+    assert len(emitted) == len(kernels) == 1, (emitted, kernels)
+    stated = record["stated_models"][assembled.launch_name(kernels[0]["kernel"], kernels[0]["launch"])]
+    assert stated["emitted"] and stated["registers"] == (
+        max(emitted[0].live[:stated["consumers"]], default=0) + family.scalar_registers()), (stated, emitted)
     assert sass.disassembler() is not None
     sass._LISTINGS.clear()
     kc._assembly.cache_clear()

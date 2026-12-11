@@ -773,7 +773,7 @@ def _fused_kernel(walk: _Backward, entry: Callable, operands: tuple, reduced: in
         entry, out_type=out_type, grid=grid,
         grid_names=grid_names, consumers=consumers, interpret=walk.interpret,
         approx_math=walk.approx_math, name="attention_dkv_fused", reducing_warpgroups=reduced,
-        reduces=fused_reduces(family, reduced), registers=walk.registers(dq=False),
+        reduces=fused_reduces(family, reduced), registers=resources.Counted(walk.registers(dq=False)),
         # (`modelled`): dQ's, dK's, dV's and dP's.
         cost=stated(walk.spec, batch, heads,
                     tile_walk=TileWalk((queries, keys_padded), (block_q, block_k), consumers, keyed=True,

@@ -98,13 +98,8 @@ def _held_registers(family: mosaic.Family, block_q: int, params: tuple, *, resid
     return rows + sum(family.row_registers(block_q, dtype) for kind, dtype in params if kind is Kind.QUERY)
 
 
-PREDICATE_REGISTERS = 7
-"""The predicate registers a GPU thread holds (P0 to P6): a step's predicates past them ptxas saves to
-general registers (P2R) until the selects that read them (`_dq_registers`)."""
-
 READ_BACK_COLUMNS = 32
-"""The columns of a tensor-memory product a walk carrying its sums in registers holds at once as it adds the
-product in (`_scoped_phases`): its loads land a block of columns at a time, each added as it lands."""
+"""Columns of a tensor-memory product added back at once into register-carried sums (`forward_registers`)."""
 
 
 def _mask_places(family: mosaic.Family, block_q: int, block_k: int) -> list:
@@ -147,16 +142,6 @@ def _epilogue_registers(family: mosaic.Family, carried: list, block_q: int, valu
     return max(fin, live(family, [], [(block_q, value_width, ed)] * 2) + r) if masked else fin
 
 
-def _trained_value_copies(family: mosaic.Family) -> int:
-    """The copies of a training step's values a register-operand family holds beside its anchored step
-    (`forward_registers`): half its row warps' (`Family.rhs_copies`), at least one, as ptxas assigns them
-    (JAX 0.12.2.post17, training forwards of 4,096 causal tokens): an A100's 64 x 64 at width 64 held 184
-    registers a thread where every copy priced it at 228, 64 x 128 at width 64 234 against 292; an RTX PRO
-    6000's consumer-fed 64 x 128 246 against 312. Half still bounds every config that spilled: an A100's
-    128 x 64 at width 128 (12 bytes) and an RTX PRO 6000's (32) price past their 255."""
-    return max(family.rhs_copies // 2, 1)
-
-
 def forward_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dtype, residuals: bool, *,
                       natural: bool = False, params: tuple = (), width: int | None = None, parts: int = 1,
                       scaled: bool = False, codes: bool = False, positions: int = 0, per_span: int = 1,
@@ -164,28 +149,16 @@ def forward_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dty
                       merged: bool = False, started: bool = False, dropped: bool = False,
                       weight_parts: int = 1, scaled_products: bool = False,
                       block_plan: BlockPlan | None = None, masked: bool = False, ahead: bool = False) -> int:
-    """The registers a forward consumer holds at `tiles` (`resources.live_registers`): its weighted values'
-    sums `[bq, Dv]` fp32 carried, and a step's logits fp32 beside its weights in the operands' dtype. A
-    training forward (`_trained`, at its anchor known) also holds the non-anchor weights and half-height
-    int32 key indices for the anchor compare. The `natural` form's exponential (`algebra.natural_exp`) holds
-    the rounded product and residual (`two_product`) beside the int32 bit split (and two int32 tiles for a
-    training walk's integral power). Score-hook key and tile parameters are priced in their own phase
-    (`_hook_live`), while query vectors are held across every phase (`_held_registers`). Register-operand
-    families add product fragments (`_products`), unfolded mask places (`_mask_places`), and per-warp left
-    copies; fp32 `parts` walks hold weights and remainder fp32 beside the narrowed part; `scaled` walks hold
-    scaled weights, raised small weights, their parts, and a part-product accumulator; register families
-    deferring weighted values (`ahead`) carry the previous step's 16-bit weights."""
+    """Structural register proposal for forward tile selection, residency, and register-move planning
+    (`resources.Counted` records emission's count at launch; ptxas certifies)."""
+    del codes, merged
     block_q, block_k = tiles.block_q, tiles.block_k
     logits, weights = (block_q, block_k, jnp.float32), (block_q, block_k, dtype)
     bits = (block_q, block_k, jnp.int32)
     if family.places_on_role:
-        # Placed consumer runs its step beside `placed.stored`'s epilogue (reading one swizzle tile of
-        # columns from TMEM, scaling under `algebra.quotient`, and narrowing to `ed`), plus held row state.
         ed = dtype if block_plan is None or block_plan.out_dtype is None else block_plan.out_dtype
         read = min(value_width, swizzling.swizzle_columns(ed, swizzling.swizzle_for(ed, value_width)))
         role_step = [logits, weights] + ([(block_q, block_k, jnp.int8)] if runs >= 1 else [])
-        if runs == 2:
-            role_step.append(logits)
         role_phases = [role_step, [(block_q, read, jnp.float32)] * 2 + [(block_q, read, ed)]]
         if natural:
             role_phases.append([logits] * 2 + [bits])
@@ -198,52 +171,24 @@ def forward_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dty
     hooked, vectors = _hook_live(family, block_q, block_k, params, held=True)
     drop_tiles = ([bits, logits] if weight_parts > 1 else [bits]) if dropped else []
     masks = _mask_places(family, block_q, block_k)
-    # Register-operand inference narrows weights one fragment depth at a time beside the logits.
-    sliced = (family.operands_in_registers and not (residuals or scaled or dropped)
-              and parts == weight_parts == 1)
-    held = (block_q, family.fragment_depth(block_k) * family.lhs_copies, dtype) if sliced else weights
+    sums = (block_q, value_width, jnp.float32)
     step = ([logits] * (3 if parts > 1 else 1)
-            + [held] * ((2 if residuals else 1) + weight_parts - 1) + drop_tiles + masks)
-    if residuals:
-        step.append((block_q // 2, block_k, jnp.int32))
-        if family.operands_in_registers:
-            step.append((block_k, value_width * _trained_value_copies(family), dtype))
+            + [weights] * ((2 if residuals else 1) + weight_parts - 1) + drop_tiles + masks)
     if runs >= 1:
         step.append((block_q, block_k, jnp.int8))
-    if runs == 2:
-        step.append(logits)
-    core = (list(step) if residuals else [logits, weights, *masks]) if parts == 1 else [logits]
-    sums = (block_q, value_width, jnp.float32)
-    scaled_terms = []
     if scaled:
-        scaled_terms = [logits] if parts > 1 and scopes_products(family) else [logits, logits]
-        step += [*scaled_terms, sums]
-        if parts == 1:
-            step += [weights] * (3 if jnp.dtype(dtype).itemsize == 2 else 1)
-            if family.operands_in_registers and not residuals:
-                step.append((block_k, value_width * family.rhs_copies, dtype))
-        elif parts > 1 and scopes_products(family):
-            step += [sums] * 3
+        step += [logits, sums] + ([weights] * 2 if parts == 1 and jnp.dtype(dtype).itemsize == 2 else [])
     phases = [step + ([sums] if scaled_products and not scaled else [])]
-    if family.operands_in_registers:
-        phases.append([logits, held if sliced else (block_q, block_k * family.lhs_copies, dtype)])
     if natural:
-        # TMEM-scoped families (`scopes_products`) read logits back and convert layout into `natural_exp`;
-        # `scaled` already carries `core`'s logits beside the exponential tiles. A family whose products read
-        # shared operands into accumulator registers (wgmma's) holds a third score tile through the
-        # exponential's index arithmetic, scaled or not: an H100's natural forward at 64 x 128 on two
-        # consumers needs about 245 registers a thread where two priced it at 224, its scaled walk about
-        # 289 against 240 (ptxas's spills on JAX 0.12.2.post17, row 15735's pin).
-        shared_operands = not (scopes_products(family) or family.operands_in_registers)
-        nat_logits = 3 if shared_operands or (scopes_products(family) and not scaled) else 2
-        phases.append([logits] * nat_logits + [bits] + ([*core, *scaled_terms] if scaled else []))
-        if residuals:
-            phases.append([logits, weights, weights, bits, bits, *drop_tiles])
+        # `natural_exp` holds split product/residual/bounded score tiles live simultaneously.
+        nat_logits = 2 if family.operands_in_registers else 3
+        phases.append([logits] * nat_logits + [bits])
     kept = residuals and family.keeps_sums(value_width)
     if scopes_products(family):
-        phases = _scoped_phases(
-            phases, logits, weights, sums, kept=kept, rescaled=scaled, parted=parts > 1 and not scaled,
-            added=scaled or scaled_products or jnp.dtype(dtype) == jnp.dtype(jnp.float16), merged=merged)
+        added = scaled or scaled_products or jnp.dtype(dtype) == jnp.dtype(jnp.float16)
+        phases[0] = [*phases[0], logits]
+        phases.append([sums if kept or added else (block_q, min(value_width, READ_BACK_COLUMNS),
+                                                   jnp.float32)])
     depth = value_width if width is None else width
     products = _products(
         family, dtype,
@@ -255,10 +200,6 @@ def forward_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dty
     if ahead:
         carried.append((block_q, block_k, dtype))
     scored = resources.live_registers(family, carried, [logits, *hooked]) + vectors
-    if codes:
-        limit = swizzling.swizzle_columns(jnp.int8, swizzling.SWIZZLE_BYTES)
-        phases += [[(block_k, chunk, jnp.int32), (block_k, chunk, jnp.float32)]
-                   for chunk in dict.fromkeys(min(w, limit) for w in (depth, value_width))]
     epilogue = _epilogue_registers(family, carried, block_q, value_width, dtype, residuals=residuals,
                                    plan=block_plan, masked=masked)
     held_regs = (_held_registers(family, block_q, params, residuals=residuals, natural=natural)
@@ -268,37 +209,7 @@ def forward_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dty
                  epilogue)
     if not positions:
         return walked
-    # Packed-spans reach loads two 64-bit bound addresses per position held in the query tile.
     return max(walked, family.scalar_registers() + 4 * min(positions, block_q // per_span + 1))
-
-
-def _scoped_phases(phases: list[list[tuple]], logits: tuple, weights: tuple, sums: tuple, *, kept: bool,
-                   rescaled: bool, parted: bool, added: bool, merged: bool) -> list[list[tuple]]:
-    """A forward's `phases` on a family that scopes its products in tensor memory (`scopes_products`): logits
-    read back from TMEM and converted (`Tcgen05ChunksIssuer.taken`, `summed`), both live in the first phase
-    while later phases hold the converted tile alone; sums kept in TMEM (`kept`: `Issuer.keeps_sums`) enter
-    registers only on finish, rescaling (`rescaled_products`), or part accumulation (`added_into`);
-    register-carried fp32 `parted` walks hold fresh part accumulators beside the step; an initial-state
-    `merged` phase holds both sums during `algebra.merge`."""
-    phases = [[*phases[0], logits], *phases[1:]]
-    if kept:
-        if rescaled:
-            phases.append([sums, weights])
-        if added:
-            phases.append([sums] * 2)
-    elif parted:
-        phases[0] += [sums] * 2
-    # Carried in registers (`not kept`), `Tcgen05ChunksIssuer._summed` writes the carry into TMEM and
-    # accumulates onto it (`onto=True`), so plain read-back never holds two full tiles (`READ_BACK_COLUMNS`,
-    # row 15423); fresh `added` products (`scaled`, `scaled_products`, fp16) read a whole transient beside
-    # the live carry.
-    # Read back whole (`kept` or `added`), the sums convert out of the load's layout a chunk at a time
-    # (`mosaic_sm100._read`'s `layout_cast`) beside the read: a B200's 256-wide training rewalk at 64 x 64 on
-    # three consumers spilled 72 bytes at its 160 registers where the read alone priced it at 146 (JAX
-    # 0.12.2.post17's ptxas).
-    chunk = (sums[0], min(sums[1], READ_BACK_COLUMNS), sums[2])
-    phases.append([sums, chunk] if kept or added else [chunk])
-    return [*phases, [sums] * 2] if merged else phases
 
 
 def peaks_registers(family: mosaic.Family, tiles: Tiles, dtype, *, params: tuple, width: int) -> int:
@@ -562,30 +473,15 @@ families whose scalars are a measured whole (`Family.scalars_whole`)."""
 
 def _dq_registers(family: mosaic.Family, config: BackwardTiles, width: int, value_width: int, dtype,
                   products: list, held: list, vectors: int, *, accurate: bool, slopes: int) -> int:
-    """`backward_registers`' dQ consumer's: its dQ sums (and the accurate form's keyed sums) carried, its
-    per-query rows, a step's two products, then its score cotangents, one part of them at a time, its
-    hook's parameters beside its pullback (`held`) and its products' fragments where they read registers."""
+    """Structural dQ consumer register proposal: carried dQ (and accurate keyed) sums, step products and
+    cotangents, hook parameters/slopes, hardware product fragments, and per-query rows."""
     block_q, block_k = config.block_q, config.block_k
     logits = (block_q, block_k, jnp.float32)
-    # dQ's anchor select packed as predicates and saved general registers past `PREDICATE_REGISTERS`,
-    # within the family's held scalars where they are a measured whole (`Family.scalars_whole`).
-    if family.scalars_whole:
-        anchor = 0
-    else:
-        entries = block_q * block_k // resources.THREADS
-        pending = max(0, family.role_rows * block_k // resources.THREADS - PREDICATE_REGISTERS)
-        places = family.column_registers(block_k, jnp.int32) + family.row_registers(block_q, jnp.int32)
-        anchor = -(-entries // 32) + pending + places
     products = products[:2]
-    pullback = products[1:] + [(block_q, block_k, jnp.float32)] * slopes + held
+    pullback = products[1:] + [logits] * slopes + held
     carried = [(block_q, width // config.columns, jnp.float32)] * (2 if accurate else 1)
-    cotangents = [(block_q, block_k, jnp.float32), (block_q, block_k, dtype)]
-    # Its per-query rows in the accumulator's row layout (`Family.row_registers`), live across the walk:
-    # the maximum, the prior total, the anchor, D, the anchor key and the residual and mass sums.
+    cotangents = [logits, (block_q, block_k, dtype)]
     rows = DQ_ROWS * family.row_registers(block_q, jnp.float32)
-    # Its products' fragments where they read registers (`_products`): the logits', the output
-    # cotangents' beside them, and dQ's of the score cotangents in registers. The keys are read by the
-    # logits and dQ, so stay live while the intervening product reads the values.
     fragments = _products(
         family, dtype,
         resources.Product(block_q, width, block_k, beside=[logits], transposed=True, source="keys"),
@@ -594,25 +490,8 @@ def _dq_registers(family: mosaic.Family, config: BackwardTiles, width: int, valu
         resources.Product(block_q, block_k, width // config.columns,
                           beside=cotangents[1:], held=True, source="keys"),
         narrow=config.narrow)
-    # A score hook's slopes and parameters live until its pullback takes them (`gradient.pulled`).
-    hooked = [logits] * slopes + held
-    if accurate and family.operands_in_registers:
-        # Accurate parts (`algebra.formed_parts`) retain key fragments across parts beside cotangents,
-        # keyed-sum weights, the active part, and any hook pullback.
-        right = resources.operand_fragments(family, block_q, block_k, width // config.columns,
-                                            resources.OperandRead(dtype, parts=0),
-                                            resources.OperandRead(dtype, retained=True))
-        fragments.append([cotangents[0], (block_q, block_k, jnp.float32), cotangents[1], *right, *hooked])
-    if jnp.dtype(dtype) == jnp.dtype(jnp.float16):
-        # fp16's parts scaled (`product.Scaled`): each part's product its own accumulator, restored and
-        # added into dQ's (`operands.Issuer.summed`), beside the cotangents and both parts, formed first.
-        fragments.append([cotangents[0], cotangents[1], cotangents[1],
-                          (block_q, width // config.columns, jnp.float32)])
-    if accurate and hooked:
-        # Accurate cotangents fp32 live beside keyed-sum weights fp32 (`softmax_cotangents`) and hook slopes.
-        fragments.append([cotangents[0], logits, *hooked])
-    phases = resources.live_registers(family, carried, products, pullback, cotangents, *fragments)
-    return phases + anchor + rows + vectors
+    return (resources.live_registers(family, carried, products, pullback, cotangents, *fragments)
+            + rows + vectors)
 
 
 def backward_registers(family: mosaic.Family, config: BackwardTiles, width: int, value_width: int, dtype, *,
@@ -620,27 +499,11 @@ def backward_registers(family: mosaic.Family, config: BackwardTiles, width: int,
                         slopes: int = 0, dropped: bool = False,
                         hooked: tuple[bool, bool] = (False, False), keys: int | None = None,
                         head: int | None = None) -> int:
-    """The registers a backward launch's consumer holds at `config` (`resources.live_registers`): a dQ
-    consumer's dQ sums `[bq, D]` fp32 carried (and the accurate form's keyed sums) and its per-query rows,
-    beside a step's logits and output cotangents' products fp32, then its score cotangents fp32 and one part
-    of them in the operands' dtype at a time (`algebra.formed_parts`); a dK/dV consumer's dK and dV sums
-    `[bk, D]`, `[bk, Dv]` fp32 carried, beside a step's two products (a fused launch's queries first, its dQ
-    tile `[bq, D]` fp32 too) and its per-query statistics, each of a consumer's share of a slot's queries
-    where its consumers `split` them (`split_queries`), else of the slot's; every sum its share of the
-    `columns`. A queries-first step's masked tile holds its predicates beside its products (`algebra.seen`,
-    `_coords`, a byte an entry); a keys-first step's places are vectors broadcast at each use. A score hook's
-    parameters and their gradients are live beside its products (`_hook_live`), the places it reads as values
-    (`hooked`, `score_places`) in a keys-first launch, and its pullback's `slopes` fp32 (`varying_slopes`)
-    beside output cotangents once logits are spent. A fused launch's dQ tile takes its column share where
-    `dq_shared` admits sharing."""
+    """Structural register proposal for backward tile selection, residency, and register-move planning
+    (`resources.Counted` records emission's count at launch; ptxas certifies)."""
+    del dropped
     block_q, block_k = config.block_q, config.block_k
     if family.places_on_role:
-        # A compute warpgroup of a walk whose products a role issues (`placed.Tcgen05Walked`): its resident
-        # side's row a thread (keys first a key, queries first a query), a part of a step's walked tile at
-        # once (`attention_mosaic_scores.PART`), its scores and their cotangents
-        # read from tensor memory fp32 beside their statistics (keys first every thread the part's whole, a
-        # column's layout; queries first its row's, carried with its rows' sums) and its weights and score
-        # cotangents formed fp32 (its kept sums in tensor memory, not its registers).
         part, held = 16, (block_q if dq else block_k)
         carried = [(held, 1, jnp.float32)] * 8 if dq else [(held, part, jnp.float32)] * 2
         return resources.live_registers(family, carried, [(held, part, jnp.float32)] * 4)
@@ -652,36 +515,21 @@ def backward_registers(family: mosaic.Family, config: BackwardTiles, width: int,
         return _dq_registers(family, config, width, value_width, dtype, products, held, vectors,
                              accurate=accurate, slopes=slopes)
     if config.shared_keys:
-        # Shared keys (`attention_mosaic_coop`): a consumer's share of the head's columns of dK and dV
-        # carried, beside a step's two products over its share of the keys and its share of the dQ tile,
-        # its statistics row vectors.
         share = config.consumers
         carried = [(block_k, width // share, jnp.float32), (block_k, value_width // share, jnp.float32)]
         products = [(block_q, block_k // share, jnp.float32)] * 2 + [(block_q, block_k // share, jnp.int8)]
-        if jnp.dtype(dtype) == jnp.dtype(jnp.float16):
-            # fp16's operands as two parts at the running scale (`attention_mosaic_coop._sixteen_step`): an
-            # operand's scaled tile and both its parts beside the products.
-            products += [(block_q, block_k // share, jnp.float32), *[(block_q, block_k // share, dtype)] * 2]
         statistics = len(STATISTICS) * family.row_registers(block_q, jnp.float32)
-        # A score hook's slopes held beside both products to its pullback (as the fused launch's below).
         slope_tiles = [(block_q, block_k // share, jnp.float32)] * slopes
         dq_width = dq_strip_width(family, width // share, dtype)
         return resources.live_registers(family, carried, products + slope_tiles,
                                         [(block_q, dq_width, jnp.float32)]) + statistics
-    carried = [(block_k, width // config.columns, jnp.float32), (block_k, value_width // config.columns,
-                                                                 jnp.float32)]
+    carried = [(block_k, width // config.columns, jnp.float32),
+               (block_k, value_width // config.columns, jnp.float32)]
     if config.fused and not split:
-        # Queries first (`attention_mosaic_fused._fused_launch`), on either layout: its statistics row
-        # vectors.
         statistics = len(STATISTICS) * family.row_registers(block_q, jnp.float32)
-        # Its dQ tile: its share of the columns over every consumer's keys where its program's consumers
-        # share it (`dq_shared`), or one column strip (`dq_strip_width`) on element-wise global-add register
-        # families where `_fused_step` computes and adds dQ strip by strip.
         sharers = config.consumers if dq_shared(family, config, width, dtype, head=head, keys=keys) else 1
         dq_width = width // sharers if sharers > 1 else dq_strip_width(family, width, dtype)
         dq_tile = [(block_q, dq_width, jnp.float32)]
-        # Its products' fragments where they read registers (`_products`): the logits' and the output
-        # cotangents', then dV's, dK's and dQ's of the weights and score cotangents it stages.
         fragments = _products(
             family, dtype,
             resources.Product(block_q, width, block_k, beside=[logits], transposed=True),
@@ -690,42 +538,25 @@ def backward_registers(family: mosaic.Family, config: BackwardTiles, width: int,
             resources.Product(block_k, block_q, width, beside=[logits]),
             resources.Product(block_q, sharers * block_k, dq_width, beside=dq_tile),
             narrow=config.narrow)
-        if not family.operands_in_registers:
-            # Shared-memory operand families keep narrowed weights live beside the pullback until staged.
-            fragments.append([*pullback, (block_q, block_k, dtype)])
-        # Fused steps additionally hold dropout multipliers and fp16 running-scale part temporaries.
-        fused_extra = (([logits] if dropped else [])
-                       + ([logits] * 3 if jnp.dtype(dtype) == jnp.dtype(jnp.float16) else []))
-        return resources.live_registers(family, carried, products + fused_extra, pullback + fused_extra,
-                                        dq_tile, *fragments) + statistics
+        return resources.live_registers(family, carried, products, pullback, dq_tile, *fragments) + statistics
     return _keys_first_registers(family, config, width, value_width, dtype, carried,
-                                 block_q // config.consumers if split else block_q, accurate=accurate,
+                                 block_q // config.consumers if split else block_q,
                                  params=params, slopes=slopes, hooked=hooked)
 
 
 def _keys_first_registers(family: mosaic.Family, config: BackwardTiles, width: int, value_width: int, dtype,
-                          carried: list, queries: int, *, accurate: bool, params: tuple, slopes: int,
+                          carried: list, queries: int, *, params: tuple, slopes: int,
                           hooked: tuple[bool, bool]) -> int:
-    """`backward_registers`' keys-first dK/dV consumer at `config`, its `queries` a slot's or its share's:
-    its `carried` sums beside a step's two products and its hook's live values and places, its statistics in
-    its tiles' column layout, and its products' fragments."""
+    """Structural keys-first dK/dV consumer register proposal."""
     block_k = config.block_k
     held, vectors = _hook_live(family, queries, block_k, params, grads="keys", keys_first=True)
-    # Places a score hook reads as values (`score_places`), held as vectors beside products until read.
     vectors += (family.column_registers(queries, jnp.int32) if hooked[0] else 0)
     vectors += (family.row_registers(block_k, jnp.int32) if hooked[1] else 0)
-    # Pipelined families (`Family.in_flight`) overlap the next step's products in standalone dK/dV launches;
-    # fused launches wait on dQ adds between steps.
     ahead = 0 if config.fused else family.in_flight
     step = [(queries, block_k, jnp.float32)] * (2 * (1 + ahead)) + held
     pullback = step[1:] + [(queries, block_k, jnp.float32)] * slopes
-    # Keys-first statistics are loaded from global memory as used, keeping one column vector live at a time.
     statistics = family.column_registers(queries, jnp.float32)
     added = [[step[0], (queries, width, jnp.float32)]] if config.fused else []
-    # Its products' fragments where they read registers (`_products`), keys first: the logits' and the
-    # output cotangents' of the keys against the queries over the whole head, which every column share
-    # recomputes (`attention_mosaic_dkv`'s products read the slots whole), then dV's and dK's of the weights
-    # and the score cotangents in registers, its share of their columns.
     weights = (block_k, queries, dtype)
     columns = config.columns
     dq_product = (resources.Product(queries, block_k, width,
@@ -738,19 +569,8 @@ def _keys_first_registers(family: mosaic.Family, config: BackwardTiles, width: i
         resources.Product(block_k, queries, width // columns, beside=[weights], held=True),
         *dq_product,
         narrow=config.narrow)
-    if accurate and family.operands_in_registers:
-        # Accurate dK parts hold query fragments across parts beside cotangents, dV weights, the active part,
-        # and score-hook key gradients.
-        right = (queries, width // columns * family.rhs_copies, dtype)
-        fragments.append([step[0], weights, weights, right, *held])
-    if jnp.dtype(dtype) == jnp.dtype(jnp.float16):
-        # fp16's dV and dK parts scaled (`product.Scaled`): each product its own accumulator, restored and
-        # added into dV's or dK's (`operands.Issuer.summed`), beside the cotangents and both parts, formed
-        # first.
-        restore = (block_k, max(width, value_width) // columns, jnp.float32)
-        fragments.append([step[0], weights, weights, restore])
-    phases = resources.live_registers(family, carried, step, pullback, *added, *fragments)
-    return phases + statistics + vectors
+    return (resources.live_registers(family, carried, step, pullback, *added, *fragments)
+            + statistics + vectors)
 
 
 def _backward_registers_for(spec: "BackwardRegisters", tiles: BackwardTiles, dq: bool,

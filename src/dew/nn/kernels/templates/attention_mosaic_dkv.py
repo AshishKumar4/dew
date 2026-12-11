@@ -23,6 +23,7 @@ from dew.nn.kernels.templates import (
     mosaic_sm100,
     outputs,
     placed,
+    resources,
     rings,
     stacked,
     stores,
@@ -639,7 +640,7 @@ def _dkv_kernel(walk: _Backward, entry, query, key, value, dout, shares: tuple, 
         approx_math=walk.approx_math,
         name=name,
         reducing_warpgroups=reducing(family, consumers, walk.reduces),
-        registers=walk.registers(dq=False),
+        registers=resources.Counted(walk.registers(dq=False)),
         # Its walk's statement, its work and bytes its emission's (`stated`); a grouped GQA launch walks
         # `heads // kv_heads` query heads serially per program (`longest`), keeping per-head total `steps`.
         cost=launch_cost,
