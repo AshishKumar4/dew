@@ -82,7 +82,6 @@ from dew.objectives.refinement import (
     Query,
     RefinementLoss,
     estimate,
-    query_flops,
     query_rngs,
     rows_refined,
     walks,
@@ -362,7 +361,7 @@ class DiffusionObjective(Objective[Ratio]):
         """The denoiser trains, and the refinement term's one query where the objective states one
         (`refinement`); the frozen condition encoder executes only forward."""
         denoiser, encoder = self._forward_flops(model, batch)
-        return 3 * denoiser + encoder + 3 * self._query_flops(model, batch)
+        return 3 * denoiser + encoder + self._query_flops(model, batch)
 
     def _query_flops(self, model, batch: Batch) -> float:
         """The refinement term's query's forward work (`refinement`), none without the term: a spatial
@@ -372,9 +371,13 @@ class DiffusionObjective(Objective[Ratio]):
         model = self.model if model is None else model
         rows, context, work, _ = self._geometry(model, batch)
         if isinstance(model, QueriesSites):
-            return model.refined_flops(self.latent_shape, rows, context_lengths=context,
-                                       text_features=None if work is None else work.features)
-        return query_flops(model).refined_flops(model.image_lengths(self.latent_shape, rows))
+            given = {"context_lengths": context, "text_features": None if work is None else work.features}
+            once = model.refined_flops(self.latent_shape, rows, **given)
+            if self.refinement.target_passes is None:
+                return 3 * once
+            return 2 * once + model.refined_flops(self.latent_shape, rows, **given,
+                                                  target_passes=self.refinement.target_passes)
+        return self.refinement.work(model, model.image_lengths(self.latent_shape, rows))
 
     def _forward_flops(self, model, batch: Batch) -> tuple[float, float]:
         model = self.model if model is None else model
@@ -917,7 +920,7 @@ class DiffusionObjective(Objective[Ratio]):
             # elements.
             denoising, metrics["refinement"] = rows_refined(
                 denoising, self._query(self.model_variables(variables), conditions, t, step), walks(walked),
-                step, self.row_weights(batch, count) * math.prod(losses.shape[1:]), self.refinement.weight)
+                step, self.row_weights(batch, count) * math.prod(losses.shape[1:]), self.refinement, self.model)
         total, mass = denoising.total, denoising.mass
         if self.alignment is not None and aligned is not None:
             # REPA adds proj_coeff times its mean to the denoising mean; the

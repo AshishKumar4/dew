@@ -180,22 +180,30 @@ def namespaced(rows, corpus: tuple[int, ...]):
     return rows if not corpus else rows.map(functools.partial(_namespaced_row, corpus=corpus))
 
 
+POSITION = "_dew_position"
+
+
+def _member_position(corpus: tuple[int, ...], position: int) -> int:
+    key = hashlib.blake2b(repr((corpus, position)).encode(), digest_size=8).digest()
+    return int.from_bytes(key, "big") >> 2
+
+
 def _keyed(ids: np.ndarray, corpus: tuple[int, ...]) -> np.ndarray:
     """Each of `ids` hashed with `corpus` below 2**62."""
-    return np.asarray([int.from_bytes(hashlib.blake2b(repr((corpus, int(ident))).encode(), digest_size=8)
-                                      .digest(), "big") >> 2 for ident in ids.reshape(-1)],
-                      np.int64).reshape(ids.shape)
+    return np.asarray([_member_position(corpus, int(ident)) for ident in ids.flat], np.int64).reshape(ids.shape)
 
 
 def _namespaced_row(row, corpus: tuple[int, ...]):
     """`row` with its document's id (`DOCUMENT_ID`) and the documents it names (`DOCUMENTS_FIELD`, a slot of
     none staying none) under `corpus` (`_keyed`); a row of neither, or no mapping (a raw record a step
     decodes after the mix), as it is."""
-    if not isinstance(row, Mapping) or not (DOCUMENT_ID in row or DOCUMENTS_FIELD in row):
+    if not isinstance(row, Mapping) or not (DOCUMENT_ID in row or DOCUMENTS_FIELD in row or POSITION in row):
         return row
     row = dict(row)
     if DOCUMENT_ID in row:
-        row[DOCUMENT_ID] = int(_keyed(np.asarray([row[DOCUMENT_ID]], np.int64), corpus)[0])
+        row[DOCUMENT_ID] = _member_position(corpus, int(row[DOCUMENT_ID]))
+    if POSITION in row:
+        row[POSITION] = _member_position(corpus, int(row[POSITION]))
     if DOCUMENTS_FIELD in row:
         halves = np.asarray(row[DOCUMENTS_FIELD])
         ids = (halves[..., 0].astype(np.int64) << 32) | halves[..., 1].view(np.uint32).astype(np.int64)
@@ -1545,8 +1553,9 @@ class Dataset:
         flat_map's outputs share their input's, and shuffles, repeats and
         slices carry it with the row, so it is the same in every read, under
         a cache, on resume and at any share or worker count. A row built from
-        several (after pack, windows, group or batch) or a mixture of corpora
-        has no single position, so the step is refused there. A step that
+        several (after pack, windows, group or batch) has no single source
+        position. A mix or concatenation names each member's positions in its
+        own namespace, including a member's windows by their place. A step that
         drops rows says so with `rejects = True` and returns `Rejected(reason)`.
         """
         return self._then(MapWithIndex(step, identity, _declares_rejects(step)))

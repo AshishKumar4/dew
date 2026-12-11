@@ -22,12 +22,13 @@ from __future__ import annotations
 import dataclasses
 import functools
 import math
-from collections.abc import Callable, Mapping
-from typing import NamedTuple, Protocol, runtime_checkable
+from collections.abc import Callable, Mapping, Sequence
+from typing import Literal, NamedTuple, Protocol, runtime_checkable
 
 import jax
 import jax.numpy as jnp
 
+from dew._records import ADDED
 from dew.batch import Coordinates, Variables
 from dew.nn.backbones.looping import refined_point
 from dew.nn.precision import at_least_fp32
@@ -44,14 +45,51 @@ REFINEMENT_RNG = stream("refinement query")
 @dataclasses.dataclass(frozen=True)
 class RefinementLoss:
     """An objective's refinement term (the module's), at `weight` beside its task's prediction: one query of
-    the loop's field at a drawn point of the walk its forward ran, in training alone."""
+    the loop's field at a drawn point of the walk its forward ran, in training alone. `target_passes`
+    continues its detached endpoint at time one to that pass count. With `target="best"`, regress each
+    document toward its earliest least-loss pass (the continued endpoint if the last won), still
+    normalizing by travel to the endpoint. This requires scores and residual estimates for every pass."""
 
     weight: float
+    target_passes: int | None = dataclasses.field(default=None, metadata={ADDED: True})
+    target: Literal["last", "best"] = dataclasses.field(default="last", metadata={ADDED: True})
 
     def __post_init__(self):
+        if self.target not in ("last", "best"):
+            raise ValueError(f"unknown refinement target: {self.target!r}")
+        if self.target_passes is not None and (type(self.target_passes) is not int or self.target_passes < 2):
+            raise ValueError("a refinement target needs at least two passes")
         if not (math.isfinite(self.weight) and self.weight > 0):
             raise ValueError(f"a refinement term's weight is a positive finite number, not {self.weight!r}; "
                              "leave the term out (refinement=None) for none")
+
+
+    @property
+    def targeted(self) -> bool:
+        return self.target_passes is not None or self.target == "best"
+
+    def continued(self, model) -> int:
+        """How many forward-only evaluations follow this site's last pass."""
+        if self.target_passes is None:
+            return 0
+        steps = model.loop.steps
+        if self.target_passes < steps:
+            raise ValueError(f"target_passes={self.target_passes} is shorter than the walk of {steps} passes")
+        return self.target_passes - steps
+
+    def work(self, model, lengths) -> float:
+        return (3 + self.continued(model)) * query_flops(model).refined_flops(lengths)
+
+    def best(self, losses: Sequence[jax.Array] | None, weights: jax.Array, owned: jax.Array,
+             masses: jax.Array) -> jax.Array | None:
+        """Each scored document's earliest minimum task loss; the last pass for an unscored document."""
+        if self.target != "best":
+            return None
+        if losses is None or len(losses) < 2:
+            raise ValueError("the best refinement target needs task scores from every pass")
+        costs = jnp.stack([owned_masses(jnp.where(weights > 0, loss, 0) * weights, owned, masses.size)
+                           for loss in losses])
+        return jnp.where(masses > 0, jnp.argmin(costs, axis=0), len(losses) - 1)
 
 
 class Ends(NamedTuple):
@@ -64,6 +102,7 @@ class Ends(NamedTuple):
     first: jax.Array
     last: jax.Array
     estimate: jax.Array | None = None
+    estimates: jax.Array | None = None
 
 
 @runtime_checkable
@@ -81,7 +120,7 @@ class QueriesSites(Protocol):
     def refined_sites(self) -> Mapping[str, object]: ...
 
     def refined_flops(self, sample_shape: tuple[int, ...], rows: int, context_lengths=None,
-                      text_features: int | None = None) -> float: ...
+                      text_features: int | None = None, target_passes: int | None = None) -> float: ...
 
 
 def query_flops(model) -> CountsRefinedQuery:
@@ -112,7 +151,9 @@ def walks(sown: Variables) -> dict[str, Ends]:
             # Flax keeps a sown value in a tuple, one an application.
             found["/".join(path)] = Ends(*(jax.lax.stop_gradient(node[name][0])
                                            for name in ("anchor", "first", "last")),
-                                         estimate=node["estimate"][0] if "estimate" in node else None)
+                                         estimate=node["estimate"][0] if "estimate" in node else None,
+                                         estimates=(jax.lax.stop_gradient(node["estimates"][0])
+                                                    if "estimates" in node else None))
             return
         for name, child in node.items():
             if isinstance(child, Mapping):
@@ -209,14 +250,14 @@ def with_term(prediction: Ratio, term: Ratio, weight: float) -> Ratio:
 
 
 def rows_refined(prediction: Ratio, query: Query | None, ends: Mapping[str, Ends], step: Step,
-                 masses: jax.Array, weight: float) -> tuple[Ratio, Ratio]:
+                 masses: jax.Array, term: RefinementLoss, model) -> tuple[Ratio, Ratio]:
     """`prediction` with each row's refinement term (`refinement_terms`, a row each document) joined at
     `weight` (`with_term`), each weighed by its row's share of the prediction's mass (`masses`, one a row:
     its losses' or elements' count, a filled row's none; `mass_weighted`), and that term, the step's
     report: a task whose rows are its documents (`Supervised`, an image denoiser's). A task of packed
     documents weighs each by its own (`owned_masses`)."""
-    refined = mass_weighted(refinement_terms(query, ends, step, rows=masses.shape[0]), masses)
-    return with_term(prediction, refined, weight), refined
+    refined = mass_weighted(refinement_terms(query, ends, step, rows=masses.shape[0], term=term, model=model), masses)
+    return with_term(prediction, refined, term.weight), refined
 
 
 class Sums(NamedTuple):
@@ -231,13 +272,14 @@ class Sums(NamedTuple):
 
 def refinement_terms(query: Query | None, ends: Mapping[str, Ends], step: Step, *, rows: int,
                      documents: jax.Array | None = None, segments: jax.Array | None = None,
-                     real: jax.Array | None = None, query_times: jax.Array | None = None) -> jax.Array:
+                     real: jax.Array | None = None, query_times: jax.Array | None = None,
+                     term: RefinementLoss | None = None, model=None, best: jax.Array | None = None) -> jax.Array:
     """Each document's term (`terms_of` its `refinement_sums`): a numbered pack's `[rows * slots]`, a row's
     slot k - 1 its segment k (`documents` `[rows, slots, 2]`, `segments` `[rows, S]` each token's, from 1, 0
     at none), or one a row, `[rows]`, over the places the primary forward read as real alone (`real`,
     `[rows, *tokens]`; every place where None)."""
     return terms_of(refinement_sums(query, ends, step, rows=rows, documents=documents, segments=segments,
-                                    real=real, query_times=query_times))
+                                    real=real, query_times=query_times, term=term, model=model, best=best))
 
 
 def terms_of(sums: Sums) -> jax.Array:
@@ -254,7 +296,8 @@ def _ratios(errors: jax.Array, travels: jax.Array) -> jax.Array:
 
 def refinement_sums(query: Query | None, ends: Mapping[str, Ends], step: Step, *, rows: int,
                     documents: jax.Array | None = None, segments: jax.Array | None = None,
-                    real: jax.Array | None = None, query_times: jax.Array | None = None) -> Sums:
+                    real: jax.Array | None = None, query_times: jax.Array | None = None,
+                    term: RefinementLoss | None = None, model=None, best: jax.Array | None = None) -> Sums:
     """`Sums` over every site's walk (`walks`), a padding place in none (`refinement_terms`' places). One
     query a site, at one time a document (`times`: drawn here, or `query_times` its caller drew before the
     forward that asked its query at them, `query_at`), its point between the site's first and last offsets
@@ -262,6 +305,10 @@ def refinement_sums(query: Query | None, ends: Mapping[str, Ends], step: Step, *
     `query`'s; a site with neither is refused."""
     query_times = times(step, rows, documents)[0] if query_times is None else query_times
     count = rows if documents is None else rows * documents.shape[1]
+    targeted = term is not None and term.targeted
+    if term is not None and term.target == "best" and best is None:
+        raise ValueError("the best refinement target needs task scores from every pass")
+    sites = model.refined_sites() if targeted and isinstance(model, QueriesSites) else {}
     sums: list[Sums] = []
     for site, walk in ends.items():
         tokens = walk.anchor.shape[1:-1]
@@ -274,16 +321,31 @@ def refinement_sums(query: Query | None, ends: Mapping[str, Ends], step: Step, *
         if real is not None:
             owned = jnp.where(real, owned, -1)
         flat = (walk.first.shape[0], rows, -1, walk.first.shape[-1])
-        first, last = walk.first.reshape(flat), walk.last.reshape(flat)
-        if walk.estimate is not None:
+        reach = target = walk.last
+        if targeted:
+            assert term is not None and query is not None
+            for _ in range(term.continued(sites.get(site, model))):
+                reach = jax.lax.stop_gradient(query(site, walk.anchor, reach, jnp.float32(1)))
+            target = reach
+            if best is not None:
+                if walk.estimates is None:
+                    raise ValueError("the best refinement target requires a walk exposing each pass's estimate")
+                # The final pass selects the continued endpoint; ties belong to their earliest pass.
+                last_pass = len(walk.estimates)
+                chosen = jnp.where(owned >= 0, best[jnp.maximum(owned, 0)], last_pass)[None, ..., None]
+                for i, state in enumerate((walk.first, *walk.estimates[:-1])):
+                    target = jnp.where(chosen == i, state, target)
+        if walk.estimate is not None and not targeted:
             estimate = walk.estimate
         elif query is not None:
-            estimate = query(site, walk.anchor, refined_point(walk.first, walk.last, at), query_times)
+            estimate = query(site, walk.anchor, refined_point(walk.first, target, at), query_times)
         else:
             raise ValueError(f"a refinement term reads each site's query, and the forward asked none at "
                              f"{site or 'the model'}: ask it at the documents' times (`query_at`)")
+        last = reach.reshape(flat)
         wide = at_least_fp32(last.dtype)
-        errors, travels = document_sums(estimate.reshape(flat), first, last, owned.reshape(rows, -1), count)
+        errors, travels = document_sums(estimate.reshape(flat), walk.first.reshape(flat), target.reshape(flat),
+                                        owned.reshape(rows, -1), count, reach=last)
         stream = jnp.sum(jnp.where(owned.reshape(rows, -1) >= 0, jnp.sum(jnp.square(
             walk.anchor.reshape(flat[1:]).astype(wide) + jnp.sum(last.astype(wide), axis=0)), axis=-1), 0))
         sums.append(Sums(errors, travels, stream))
@@ -335,7 +397,7 @@ def document_terms(estimate: jax.Array, first: jax.Array, last: jax.Array, docum
 
 
 def document_sums(estimate: jax.Array, first: jax.Array, last: jax.Array, documents: jax.Array,
-                  count: int) -> tuple[jax.Array, jax.Array]:
+                  count: int, *, reach: jax.Array | None = None) -> tuple[jax.Array, jax.Array]:
     """Each of `count` documents' errors ‖G - Y‖² and travel ‖Y - X‖², each summed over the blocks and the
     document's own tokens and features, of the query's `estimate` (G), the first offsets `first` (X) and the
     last `last` (Y), each `[blocks, B, S, D]`. `documents` (`[B, S]` int32) gives each token's document, from
@@ -344,7 +406,8 @@ def document_sums(estimate: jax.Array, first: jax.Array, last: jax.Array, docume
     wide = at_least_fp32(estimate.dtype)
     teacher = jax.lax.stop_gradient(last).astype(wide)
     error = jnp.sum(jnp.square(estimate.astype(wide) - teacher), axis=(0, -1))
-    travel = jax.lax.stop_gradient(jnp.sum(jnp.square(teacher - first.astype(wide)), axis=(0, -1)))
+    end = teacher if reach is None else reach.astype(wide)
+    travel = jax.lax.stop_gradient(jnp.sum(jnp.square(end - first.astype(wide)), axis=(0, -1)))
     # A token of no document is summed into a bucket past the documents', which no sum reads.
     ids = jnp.where(documents >= 0, documents, count).reshape(-1)
 

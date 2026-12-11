@@ -73,7 +73,6 @@ from dew.objectives.refinement import (
     mass_weighted,
     owned_masses,
     owners,
-    query_flops,
     query_rngs,
     refinement_terms,
     token_documents,
@@ -233,7 +232,7 @@ class MaskedDiffusionObjective(HeadedObjective[Ratio | RoutedStatistics, Variabl
         objective states one (`refinement`)."""
         model = self.model if model is None else model
         lengths = self.real_lengths(batch)
-        query = 0.0 if self.refinement is None else 3 * query_flops(model).refined_flops(lengths)
+        query = 0.0 if self.refinement is None else self.refinement.work(model, lengths)
         return super().training_flops(model, batch) + query
 
     def _evaluation_scores(self, params, batch, step) -> TokenScores:
@@ -386,7 +385,7 @@ class MaskedDiffusionObjective(HeadedObjective[Ratio | RoutedStatistics, Variabl
 
         rows = masked.shape[0]
         terms = refinement_terms(query, walks(sown), step, rows=rows, documents=documents, segments=segments,
-                                 real=real)
+                                 real=real, term=self.refinement, model=self.model)
         counted = real.astype(jnp.float32) * self.row_weights(batch, rows)[:, None]
         owned = owners(rows, documents, counted if segments is None else segments)
         return mass_weighted(terms, owned_masses(counted, owned, terms.shape[0]))

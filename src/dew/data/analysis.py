@@ -1235,8 +1235,6 @@ def _checked(
     finite = not any(isinstance(stage, Repeat) for stage in ancestry)
     source = pipeline.source
     combined = None
-    if isinstance(source, Combined):
-        combined = "concat" if isinstance(source, Concatenated) else "mix"
     per_share = read == "streamed"
     prefix = list(ancestry)
     # Where a memory read's share lays the examples a bound counts across windows (`_drawn_cut`), it holds
