@@ -83,8 +83,8 @@ def published_scores(checkpoints: Checkpoints, step: int, metrics: Mapping[str, 
     held for the run's retention (`Checkpoints._ranked`), and the run's `control` as their evaluation left
     it (its stop rule's count), naming the committed save they score, written by
     process 0 once `step`'s save has landed, agreed by every process; then the run's retention decided
-    again with them (`_RankedSteps.roles`, over the steps Orbax last handed it) before any step is cut
-    to it, the step no longer held whole for them (`Checkpoints.save`'s `provisional`). With no
+    again with them (`_RankedSteps.roles`, over the steps Orbax last handed it) and the run cut to it, the
+    step no longer held whole for them (`Checkpoints.save`'s `provisional`). With no
     `metrics`, the step's provisional hold alone ends, where it is held so."""
     from dew.checkpoints import _RankedSteps
 
@@ -109,9 +109,14 @@ def published_scores(checkpoints: Checkpoints, step: int, metrics: Mapping[str, 
         # Written before any process goes on, so each reads the step's record with them from here on.
         agreed("published scores", write)
     checkpoints._provisional = None
-    if checkpoints._plan is not None and checkpoints._planned is not None:
+    # Its retention settled with its scores, whether or not the wait that made its save durable before they
+    # came cut the run to the plan its save left (row 16177: that plan, taken by the wait, held the step
+    # whole, and its optimizer and resume items stayed though no rule asked for them).
+    if checkpoints._planned is not None:
         steps, context = checkpoints._planned
-        checkpoints._plan = checkpoints._plan[0], _RankedSteps(checkpoints).roles(steps, context)
+        newest = max((checkpoint.step for checkpoint in steps), default=None)
+        roles = _RankedSteps(checkpoints).roles(steps, context)
+        checkpoints._plan = None if newest is None else (newest, roles)
     checkpoints._metadata = None
     checkpoints.wait()
 
