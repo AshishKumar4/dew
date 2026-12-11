@@ -2703,6 +2703,7 @@
 "tests/test_checkpoint_banks.py::test_a_cpu_owned_run_reads_its_frozen_banks_into_rows_again_on_the_programs_it_compiled": [4.759, 9.533, 753455104],
 "tests/test_checkpoint_banks.py::test_a_run_places_bank_by_bank_and_again_on_the_programs_it_compiled": [8.61, 11.666, 753455104],
 "tests/test_checkpoint_banks.py::test_a_trees_banks_spread_back_into_its_rows": [1.391, 5.887, 753455104],
+"tests/test_checkpoint_ranking.py::test_a_save_its_evaluation_scores_once_landed_resumes_with_the_count_that_evaluation_left": [6.0, null, 553332736],
 "tests/test_checkpoint_ranking.py::test_named_config_selector_roundtrips_and_refuses_callable": [0.891, null, 384253952],
 "tests/test_checkpoint_saves.py::test_a_run_that_meets_a_non_finite_state_keeps_its_good_checkpoints[diloco]": [1.286, null, 542236672],
 "tests/test_checkpoint_saves.py::test_a_run_that_meets_a_non_finite_state_keeps_its_good_checkpoints[local]": [0.429, null, 542236672],
