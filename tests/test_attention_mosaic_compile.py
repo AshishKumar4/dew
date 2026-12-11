@@ -1088,11 +1088,7 @@ def _prologue_rows() -> list[Row]:
       `sliced_columns=32`): 32-wide heads decline the 16-column prologue's fusion before certification
       (`MosaicForward._launch_legal`) and compile through the public route; 64-wide heads fuse the 32-column
       rotation and stage the query tile through `Family.staged` with no optimized store from split-column
-      accumulator warps (`attention_mosaic_forward._prologued`, row 5264);
-    - row 6766: a causal forward over 1, 2 and 3 key runs a query (eight heads 64 wide over 2 x 2,048 tokens,
-      runs a call's operand) on an H100, no kernel its derivation certifies spilled or refused: its runs'
-      union counted, one select an entry (`attention_algebra.seen`), each run's bounds priced as the rows its
-      walk holds (`attention_mosaic_registers._runs_bounds`)."""
+      accumulator warps (`attention_mosaic_forward._prologued`, row 5264)."""
     from test_attention_prologues import PROLOGUES, hooks, qwen3_hooks
 
     from dew.nn.rope import rotation_prologue
@@ -1163,6 +1159,16 @@ def _prologue_rows() -> list[Row]:
 
         found.append(Row("sm86", f"short-rot-{width}", rotated))
 
+    return found
+
+
+def _runs_rows() -> list[Row]:
+    """Forwards over key runs: row 6766, a causal forward over 1, 2 and 3 key runs a query (eight heads 64
+    wide over 2 x 2,048 tokens, runs a call's operand) on an H100, no kernel its derivation certifies spilled
+    or refused (its runs' union counted, one select an entry, `attention_algebra.seen`; each run's bounds
+    priced as the rows its walk holds, `attention_mosaic_registers._runs_bounds`); and an interpreted test's
+    runs call in training on an H100's fed rings at 64 x 32 on one consumer."""
+    found = []
     q_runs = jax.ShapeDtypeStruct((2, 2048, 8, 64), jnp.bfloat16)
 
     def over_runs(q, k, v, runs):
@@ -1481,7 +1487,7 @@ def _short_rows() -> list[Row]:
 COMPILE_ROWS: list[Row] = [*_forward_rows(), *_backward_rows(), *_decode_rows(), *_edge_decode_rows(),
                    *_d256_rows(), *_prescaled_rows(), *_training_tile_rows(), *_qwen_forward_rows(),
                    *_shared_forward_rows(), *_gated_rows(), *_ultra_rows(), *_deferring_rows(),
-                   *_roofline_rows(), *_prologue_rows(),
+                   *_roofline_rows(), *_prologue_rows(), *_runs_rows(),
                    *_deepened_rows(), *_walked_rows(), *_fed_rows(), *_shared_keys_rows(),
                    *_unit_axis_rows(), *_wide_output_rows(), *_short_rows()]
 """Every row of the compile flow (`Row`), built as the flow compiles it: one list, so a program two rows
