@@ -929,12 +929,6 @@ def test_ternary_weights_checkpoint_restore_verifies_form_and_scale(tmp_path):
             Checkpoints(str(tmp_path / tag)).restore(template({"w": into}))
 
 
-def _pulled_back(product, rows, cotangent):
-    """`product`'s pullback of `cotangent` to its `rows`, one compiled program of the rows, every other
-    operand closed over as the eager call held it."""
-    return jax.jit(lambda r: jax.vjp(product, r)[1](cotangent)[0])(rows)
-
-
 @pytest.mark.parametrize("depth, devices", [(768, 3), (256, 4)],
                          ids=["whole groups a device", "groups cut by the devices"])
 @pytest.mark.mesh(devices=4)
