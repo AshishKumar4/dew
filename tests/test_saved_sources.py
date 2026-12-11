@@ -64,50 +64,6 @@ def copied(held, tmp_path: Path):
     return run, tmp_path / "runs" / directory.name
 
 
-@pytest.mark.mesh(devices=8)
-@pytest.mark.shared_setup("saved_decision_run")
-def test_a_decision_run_starts_from_a_saved_decision_run_as_from_its_export(tmp_path, monkeypatch,
-                                                                             saved_decision_run):
-    """A decision run named on the command line by a saved decision run (`--pretrained <run>`,
-    `--source.step latest`) starts from the weights its export does (`dew export`):
-    one step from each, alike in every other option, lands every leaf bit for bit alike, and its record
-    names the run it started from and the step it read. Its record resumes on a host whose cache lacks
-    the export (another node's, ledger 2774). A step beside a source that is no run is refused. A run
-    naming a head of its own over the run draws it over the run's backbone and trains."""
-    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
-    first, source = copied(saved_decision_run, tmp_path)
-    exported = tmp_path / "exported"
-    export_run(SavedRun.pinned(str(source)), exported)
-
-    def started(pretrained, name: str, *flags: str):
-        run = DecisionRunConfig.cli(["--pretrained", str(pretrained), *flags], default=first)
-        return trained(run, tmp_path, name, trainer={"checkpoint_final": True})[0]
-
-    from_run = started(source, "from_run", "--source.step", "latest")
-    from_export = started(exported, "from_export")
-    leaves_alike(from_run.variables, from_export.variables)
-    recorded = DecisionRunConfig.load(str(tmp_path / "runs" / "from_run"))
-    assert recorded.pretrained == str(source)
-    assert recorded.source.step == SavedRun.pinned(str(source)).step
-    # Named, the run resumes from its own checkpoint (`TrainerConfig.resumes`), reading its source without
-    # weights, on a host whose cache holds no release.
-    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "another_cache"))
-    trained(recorded, tmp_path, "from_run",
-            trainer={"name": "from_run", "steps": 2, "checkpoint_final": True})
-    assert "2" in {path.name for path in (tmp_path / "runs" / "from_run").iterdir()}
-    assert released_run(source, step="latest") == released_run(source)
-    with pytest.raises(ValueError):
-        released_run(exported, step="latest")
-    with pytest.raises(ValueError):
-        load_diffusion_source(str(source))
-    # A run naming a head of its own over the Laya release draws it over the release's backbone, its rows
-    # laid out by the release's own tokenizer, which the backbone alone does not hold, and trains.
-    joint = ["head:joint-shape", "--head.width", "16", "--head.routing-layers", "1", "--head.layers", "1",
-             "--head.heads", "2", "--head.feedforward", "32", "--rows.max-len", "768"]
-    drawn = started(source, "fresh_head", "--source.step", "latest", *joint)
-    assert int(drawn.step) == 1
-
-
 @pytest.fixture(scope="module")
 def native_release_run(tmp_path_factory):
     """A decision run whose head's format holds no backbone of its own family (Laya's fresh head, whose
@@ -155,6 +111,7 @@ def test_a_decision_run_whose_head_holds_no_backbone_of_its_family_exports_as_it
     assert answer.probabilities.shape == (3,) and np.all(answer.probabilities > 0)
 
 
+@pytest.mark.mesh(devices=8)
 @pytest.mark.shared_setup("saved_decision_run")
 def test_a_run_started_from_a_saved_run_resumes_and_serves_on_hosts_lacking_its_releases_and_its_source(
         tmp_path, monkeypatch, saved_decision_run):
@@ -182,8 +139,24 @@ def test_a_run_started_from_a_saved_run_resumes_and_serves_on_hosts_lacking_its_
     first, source = copied(saved_decision_run, tmp_path)
     run = DecisionRunConfig.cli(["--pretrained", str(source), "--source.step", "latest"], default=first)
     tiers = {"name": "second", "remat": "full", "local_directory": str(tmp_path / "local"), "local_every": 1}
-    trained(run, tmp_path, "second", trainer={**tiers, "checkpoint_final": True})
+    from_run, _ = trained(run, tmp_path, "second", trainer={**tiers, "checkpoint_final": True})
     second = str(tmp_path / "runs" / "second")
+    exported = tmp_path / "exported"
+    export_run(SavedRun.pinned(str(source)), exported)
+    from_export = DecisionRunConfig.cli(["--pretrained", str(exported)], default=first)
+    other, _ = trained(from_export, tmp_path, "export", trainer={"remat": "full"})
+    leaves_alike(from_run.variables, other.variables)
+    recorded = DecisionRunConfig.load(second)
+    assert recorded.pretrained == str(source) and recorded.source.step == SavedRun.pinned(str(source)).step
+    assert released_run(source, step="latest") == released_run(source)
+    with pytest.raises(ValueError):
+        released_run(exported, step="latest")
+    with pytest.raises(ValueError):
+        load_diffusion_source(str(source))
+    joint = DecisionRunConfig.cli(["--pretrained", str(source), "--source.step", "latest",
+                                   *joint_flags()[2:]], default=first)
+    drawn, _ = trained(joint, tmp_path, "fresh_head")
+    assert int(drawn.step) == 1
     held = {"run": str(source), "step": SavedRun.pinned(str(source)).step, "ema": None}
     record = SavedRun.at(second, 1).record
     # Its tokenizer within the source's release, which the run holds a copy of, so it lists no release.
@@ -208,7 +181,8 @@ def test_a_run_started_from_a_saved_run_resumes_and_serves_on_hosts_lacking_its_
     shutil.move(tmp_path / "persistent-step", Path(second) / "1")
     assert RELEASE_SOURCES not in SavedRun.at(second, 2).record
     stepped = answered(Decide.from_run(second, step=2))
-    # A third host, lacking both releases: each step serves as it did, by each reader.
+    # A third host can reach the source but lacks both releases; each reader still serves its own step.
+    shutil.move(tmp_path / "moved", source)
     cache("serving_host")
     np.testing.assert_array_equal(answered(Decide.from_run(second, step=1)), served)
     np.testing.assert_array_equal(answered(pipeline(second, step=2)), stepped)
@@ -221,8 +195,11 @@ def test_a_run_started_from_a_saved_run_resumes_and_serves_on_hosts_lacking_its_
     with pytest.raises(ValueError):
         main(["export", second, "memory://refused-export"])
     assert not exporting.exists() or not any(exporting.iterdir())
-    # A step listing the release resolves without the saved run, and a weights-only reader works too.
+    # The readers, including an earlier save listing the release, work with the source gone as well.
+    shutil.move(source, tmp_path / "moved")
     bare = cache("bare_host")
+    np.testing.assert_array_equal(answered(Decide.from_run(second, step=1)), served)
+    np.testing.assert_array_equal(answered(pipeline(second, step=2)), stepped)
     resolved = releases_here(listed, run=second)
     assert resolved["tokenizer"] == record["tokenizer"]
     tokenizer = tokenizer_for(str(resolved["tokenizer"]), files=resolved["tokenizer_files"], held=second)

@@ -689,20 +689,25 @@ def diffusers_walked(name: str, grid):
     solver = DIFFUSERS_CASES[name]
     process, model = reference_process(name)
     case = REFERENCE["cases"][name]
+    grid = np.asarray(grid, np.float32)
 
     @jax.jit
-    def walked_over(x_T, cotangent, times, initial):
-        return trajectory_vjp(lambda x: walk(solver, process, model, x, times, initial=initial),
+    def walked_over(x_T, cotangent, times=None, initial=None):
+        # When this case keeps its grid, sample builds the fixed table once during tracing.
+        held = grid if times is None else times
+        return trajectory_vjp(lambda x: walk(solver, process, model, x, held, initial=initial),
                               x_T, cotangent, "grad")
 
     @dew_programs
     def walked(inputs):
         times = seeded_schedule(case["scheduler"], case["convention"], grid, np.asarray(inputs["jitter"]),
                                 betas=BETAS, karras=REFERENCE["karras"], edm=REFERENCE["edm"]).times
-        x_T = jnp.asarray(inputs["x_T"])
+        x_T, cotangent = jnp.asarray(inputs["x_T"]), jnp.asarray(inputs["cotangent"])
+        if np.array_equal(times, grid):
+            return walked_over(x_T, cotangent)
         with on_host():
             initial = solver.init(x_T, jnp.asarray(times), process, key=request_key(0))
-        return walked_over(x_T, jnp.asarray(inputs["cotangent"]), jnp.asarray(times), initial)
+        return walked_over(x_T, cotangent, jnp.asarray(times), initial)
 
     return walked
 

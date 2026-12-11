@@ -205,7 +205,7 @@ def test_a_run_fine_tunes_a_published_pipeline_and_rebinds_it_without_weights(
 
 def assert_tuned_autoencoder(config, before, trained, tmp_path):
     """Resuming trains the posterior and its alignment, and the held autoencoder publishes as trained."""
-    objective = config.build(variables=trained.variables)
+    objective = config.build()
     for name in (AUTOENCODER, "proj_out"):
         assert any(not np.array_equal(start, end) for start, end in zip(
             jax.tree.leaves(before.variables["params"][name]),
