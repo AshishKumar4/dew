@@ -458,7 +458,7 @@ _COLLECTED: contextvars.ContextVar[dict[str, jax.stages.Compiled] | None] = _cac
     contextvars.ContextVar("dew_collected_programs", default=None))
 
 
-def shapes_of(tree):
+def shapes_of(tree, *, inferred: Sharding | None = None):
     """`tree`'s arrays or shapes as their shapes, dtypes, shardings and weak types, as a call over arrays of
     those shardings lowers (`collecting`): an uncommitted array as an unplaced shape, which jit places as it
     places the array (JAX's `pjit` lowers an uncommitted array's sharding as unspecified); a committed
@@ -467,7 +467,8 @@ def shapes_of(tree):
     refuses the array, JAX's `check_array_xla_sharding_layout_match`), the default left unstated as an
     array's own."""
     def placed(leaf, layout):
-        return leaf.sharding if layout is None else Format(layout, leaf.sharding)
+        sharding = inferred if leaf.sharding is None else leaf.sharding
+        return sharding if layout is None else Format(layout, sharding)
 
     def shaped(leaf):
         if not isinstance(leaf, jax.Array):
@@ -484,6 +485,19 @@ def shapes_of(tree):
                                     weak_type=leaf.aval.weak_type)
 
     return jax.tree.map(shaped, tree)
+
+
+def _single_device(inputs) -> Sharding | None:
+    """A call over committed single-device inputs commits its inferred results to that same device.
+    The trace and lowering can omit this placement, which a later program reading the results needs."""
+    placed = {leaf.sharding for leaf in jax.tree.leaves(inputs)
+              if (isinstance(leaf, jax.Array) and leaf.committed
+                  or isinstance(leaf, jax.ShapeDtypeStruct) and leaf.sharding is not None)}
+    if len(placed) == 1:
+        sharding, = placed
+        if not isinstance(sharding, NamedSharding) and sharding.num_devices == 1:
+            return sharding
+    return None
 
 
 def _stated_layout(layout, sharding, shape, dtype):
@@ -701,11 +715,11 @@ def _holding(kept: Sequence[_Kept], refusals: tuple) -> _Kept | None:
 
 @dataclasses.dataclass(frozen=True)
 class _Shapes:
-    """The key a compile within `collecting` is kept by beside a call's (`OuterProgram._kept`): its call's
-    abstract signature (`OuterProgram.abstract_of`), which a later call over arrays alike in it reaches,
-    tracing nothing (`OuterProgram._shaped_for`)."""
+    """An abstract call signature shared by a warm-up over shapes and its live calls. A collection
+    also needs the executable's digest and weak types, which only its own compiles record."""
 
     abstract: Hashable
+    collected: bool = False
 
 
 class _Resettled(Exception):
@@ -980,7 +994,7 @@ class OuterProgram:
         # The launches refused, read once a call: the executable it runs is found holding under one snapshot.
         refusals = report.refusal_snapshot()
         if (collected := _COLLECTED.get()) is not None:
-            shapes = _Shapes(self.abstract_of(args, kwargs))
+            shapes = _Shapes(self.abstract_of(args, kwargs), collected=True)
             # Compiled once over these shapes: a later pass over them takes the one kept where its trace's
             # facts hold (`_holding`), and its collection records it as the compile recorded it in the first.
             kept = _holding(self._kept.get(shapes, ()), refusals)
@@ -1001,9 +1015,14 @@ class OuterProgram:
             # Each result with the weak type its compile's own trace gave it, never a trace again:
             # a trace after a settle's own misses JAX's cache.
             return _outputs(executable.out_info, kept.weak_types)
-        key, dynamic, named = self.key_of(args, kwargs)
         if (together := _TOGETHER.get()) is not None:
-            return self._together(together, (key, refusals), args, kwargs)
+            abstract, dynamic, named = self._keyed(args, kwargs, _abstract_signature)
+            self._collected = True
+            outputs = self._together(together, (_Shapes(abstract), refusals), args, kwargs)
+            inferred = None if self.arguments.get("out_shardings") is not None else _single_device(
+                (dynamic, named))
+            return shapes_of(outputs, inferred=inferred)
+        key, dynamic, named = self.key_of(args, kwargs)
         return self.invoked(self._resolved(key, args, kwargs, refusals), args, kwargs, *dynamic, **named)
 
     def resolved(self, *args, **kwargs) -> tuple[jax.stages.Compiled, tuple, dict]:
@@ -1039,8 +1058,16 @@ class OuterProgram:
         its second step)."""
         if not self._collected:
             return None
-        shapes = _Shapes(self.abstract_of(args, kwargs))
+        abstract = self.abstract_of(args, kwargs)
+        shapes = _Shapes(abstract, collected=True)
         kept = _holding(self._kept.get(shapes, ()), refusals)
+        if kept is None:
+            shapes = _Shapes(abstract)
+            kept = _holding(self._kept.get(shapes, ()), refusals)
+            if kept is None and (shapes, refusals) in self._compiles:
+                # A background warm-up may still own the reservation. Join it through the same
+                # fact and refusal checks a concurrent live call makes.
+                kept = self._kept_for(shapes, args, kwargs, refusals)
         if kept is None:
             return None
         with self._compiling:
@@ -1195,7 +1222,7 @@ class OuterProgram:
         if (lowering := together.get((id(self), key))) is not None:
             if _holds(lowering.reads, key[1]):
                 _facts.replay(lowering.reads)
-                return shapes_of(lowering.lowered.out_info)
+                return lowering.lowered.out_info
             # A fact its lowering's trace read answers otherwise now: the call lowered afresh, the lowering
             # the block compiles under its reservation.
             traced, refused, reads = self._snapshot_trace(args, kwargs)
@@ -1203,7 +1230,7 @@ class OuterProgram:
             together[id(self), key] = dataclasses.replace(
                 lowering, lowered=lowered, args=args, kwargs=kwargs, refused=refused, reads=reads,
                 relowered=[], kept_from=[])
-            return shapes_of(lowered.out_info)
+            return lowered.out_info
         pending, owner = self._reserved(key)
         if not owner:
             # Another's compile, done or not: its shapes as the call traces, none waited for; a done one's
@@ -1211,8 +1238,8 @@ class OuterProgram:
             if pending.done() and pending.exception() is None and _holds((kept := pending.result()).reads,
                                                                           key[1]):
                 _facts.replay(kept.reads)
-                return shapes_of(kept.executable.out_info)
-            return shapes_of(self.trace(*args, **kwargs).out_info)
+                return kept.executable.out_info
+            return self.trace(*args, **kwargs).out_info
         try:
             traced, refused, reads = self._snapshot_trace(args, kwargs)
             lowered = traced.lower()
@@ -1224,7 +1251,7 @@ class OuterProgram:
             self._settle(key, pending, ahead(), (None, refused, reads), args, kwargs)
         else:
             together[id(self), key] = _Lowering(self, key, pending, lowered, args, kwargs, refused, reads)
-        return shapes_of(lowered.out_info)
+        return lowered.out_info
 
     def _settle(self, reserved: tuple[Hashable, tuple], pending: Future[_Kept],
                 executable: jax.stages.Compiled, settled: tuple[jax.stages.Wrapped | None, tuple, Facts],
