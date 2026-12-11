@@ -108,7 +108,7 @@ def corpus(first: int, count: int, planted: Mapping[int, str]) -> tuple[list[Exa
     return examples, {examples[offset].state: reason for offset, reason in planted.items()}
 
 
-TRAIN, HELD = corpus(0, 24, {2: "unfit", 5: "options_alike", 9: "unfit", 13: "options_alike"}), \
+TRAIN, HELD = corpus(0, 20, {2: "unfit", 5: "options_alike", 9: "unfit", 13: "options_alike"}), \
     corpus(1000, 8, {3: "unfit", 5: "options_alike"})
 """The training and held-out examples and the reasons planted in each: none at a split's end, whose
 refusal no later kept row would carry its consumption on (`Rejected.consumed`)."""
@@ -195,12 +195,12 @@ def kept(cell: Cell) -> int:
     return len(TRAIN[0]) - sum(refused_in(cell, TRAIN[1]).values())
 
 
-def recorded(cell: Cell, backbone: Path, root: Path, examples: int | None = None) -> Recorded:
+def recorded(cell: Cell, backbone: Path, root: Path) -> Recorded:
     """The cell's run as `dew train` replays it (`Recorded`), bounded to every training example its layout
-    keeps, or to `examples` of them where given (`examples`), or to a share of those (`stop`), its context
+    keeps or to a share of those (`stop`), its context
     read through cross-attention where the cell reads one, each step logged."""
     given = {"trainer.log_every": "1", "trainer.steps": "None",
-             "trainer.examples": str(kept(cell) if examples is None else examples),
+             "trainer.examples": str(kept(cell)),
              **({"trainer.stop": {"class": "dew.training.budget:Pause", "fields": {"fraction": SHARE}}}
                 if cell.bound == "share" else {}),
              **({"context": {"layers": CONTEXT_LAYERS}} if cell.context else {})}
@@ -224,7 +224,13 @@ def answered(cell: Mapping, run: str) -> np.ndarray:
 @attending("xla")
 @pytest.mark.parametrize("cell", CELLS, ids=lambda cell: cell.name)
 def test_a_cell_of_the_workflow_holds_the_conservation_contract(cell, backbone, tmp_path):
-    run, _ = recorded(cell, backbone, tmp_path).trained()
+    prepared = recorded(cell, backbone, tmp_path)
+    if cell == ONCE:
+        run = assert_resumes_onto_its_uninterrupted_run(prepared, tmp_path)
+        assert_samples_from_its_cached_programs("test_decision_workflow", "answered",
+                                                dataclasses.asdict(cell), str(run), root=tmp_path)
+    else:
+        run, _ = prepared.trained()
     task = dew.pipeline(str(run))
     logged = scalars(run)
     assert_steps_finite(logged.items(), cell.name)
@@ -329,14 +335,4 @@ ONCE = next(cell for cell in CELLS if cell.head == "letters" and not cell.contex
 example over one copy of its state, the workflow's shortest rows, whose runs two side by side fit a task's
 memory (a joint row's `dew train` holds nearly 8 GB)."""
 
-def test_the_workflows_resumed_run_ends_on_its_uninterrupted_run_from_its_compiled_programs(backbone,
-                                                                                            tmp_path):
-    """Resume equals the uninterrupted run, and a resumed run reuses its compiled programs (testing.md's
-    contracts), on the workflow's `ONCE` cell (`assert_resumes_onto_its_uninterrupted_run`) bounded to four
-    batches' examples: the claim is the resume's, whatever the length, and three runs of all 44 took 124 s
-    (row 10137)."""
-    run = assert_resumes_onto_its_uninterrupted_run(
-        recorded(ONCE, backbone, tmp_path, examples=4 * BATCH), tmp_path)
-    assert_samples_from_its_cached_programs("test_decision_workflow", "answered",
-                                            dataclasses.asdict(ONCE), str(run), root=tmp_path)
 

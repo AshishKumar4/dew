@@ -190,21 +190,23 @@ def test_a_text_sft_trainers_gradient_is_the_objectives(source):
 
 @attending("xla")
 def test_real_trainer_update_and_checkpoint_resume(source, tmp_path):
+    from scenario_contract import kept_until
+
     loaded = source[0]
     obj, _, data, run_key, _ = text_run(source)
-    trainer = Trainer(obj, optax.sgd(0.001), key=run_key, checkpoints=Checkpoints(str(tmp_path / "run")))
-    updated = trainer.fit(data, steps=1, checkpoint_every=1, log_every=1)
+    whole = tmp_path / "whole"
+    direct = Trainer(obj, optax.sgd(0.001), key=run_key, checkpoints=Checkpoints(str(whole))).fit(
+        data, steps=2, checkpoint_every=1, log_every=1)
     # Google's dense text-only model: transformers' DiffusionGemmaForBlockDiffusion
     # builds experts and a vision tower, so no published implementation reads
     # this layout, and the export is refused rather than written.
     with pytest.raises(ValueError):
-        replace(loaded, model=obj.model).save(tmp_path / "published", variables=updated.variables)
+        replace(loaded, model=obj.model).save(tmp_path / "published", variables=direct.variables)
     assert not (tmp_path / "published").exists()
 
     resumed = Trainer(obj, optax.sgd(0.001), key=run_key,
-                      checkpoints=Checkpoints(str(tmp_path / "run"))).fit(
+                      checkpoints=Checkpoints(str(kept_until(whole, "run")))).fit(
                           data, steps=2, checkpoint_every=1, log_every=1)
-    direct = Trainer(obj, optax.sgd(0.001), key=run_key).fit(data, steps=2, log_every=1)
     assert_tree_equal(resumed.variables, direct.variables)
     assert int(resumed.updates) == 2
 
