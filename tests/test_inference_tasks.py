@@ -1,5 +1,6 @@
 """Generation tasks bind a model, its weights and its host processing."""
 
+import gc
 from pathlib import Path
 
 import jax
@@ -54,8 +55,18 @@ SAMPLING = Sampling(temperature=0.8, top_k=5, eos_token_ids=(3, 9))
 def test_decoding_fp32_masters_draws_what_a_bf16_storage_load_draws(family):
     """A bf16 model over fp32 masters decodes at bf16 storage: the weights it
     casts once are those a load at bf16 storage reads, and its generation
-    draws what that load's draws, autoregressive or block by block."""
+    draws what that load's draws, autoregressive or block by block; so does a
+    task bound to the masters split for training (each policy snapshot an RL
+    step binds), which reads them where they lie, holding no device buffer
+    beside them (row 14411: it held a bf16 copy of every leaf)."""
     from test_interop import assert_parameter_storage
+
+    from dew.batch import freeze
+
+    def buffers() -> set:
+        gc.collect()
+        return {(shard.device, shard.data.unsafe_buffer_pointer())
+                for array in jax.live_arrays() for shard in array.addressable_shards}
 
     masters, native = (Pretrained.load(FIXTURES / family, dtype="bfloat16",
                                        max_seq_len=32, **storage)
@@ -67,15 +78,22 @@ def test_decoding_fp32_masters_draws_what_a_bf16_storage_load_draws(family):
         np.testing.assert_array_equal(cast, loaded)
     if family == "llama-tiny":
         prompts = jnp.asarray([[1, 2, 3], [4, 5, 6]], jnp.int32)
-        wide, narrow = (generate(source.model, source.variables, prompts, 5, key=3, sampling=SAMPLING)
-                        for source in (masters, native))
+        split = freeze(masters.variables, lambda path: "mlp" in path)
+        before = buffers()
+        placed = TextGeneration(masters.model, split, None).placed
+        assert buffers() <= before
+        wide, borrowed, narrow = (
+            generate(model, variables, prompts, 5, key=3, sampling=SAMPLING) for model, variables in
+            ((masters.model, masters.variables), (masters.model, placed), (native.model, native.variables)))
         fields = ("tokens", "lengths", "terminated", "behavior_log_probs", "raw_log_probs")
     else:
         prompts = ["<bos> t5 t7 t9 t11", "<bos> t6 t8 t10 t12"]
         wide, narrow = (source.block_generation()(prompts, 7, key=11) for source in (masters, native))
+        borrowed = wide
         fields = ("tokens", "lengths", "terminated", "decoder_steps")
     for field in fields:
         np.testing.assert_array_equal(getattr(wide, field), getattr(narrow, field))
+        np.testing.assert_array_equal(getattr(borrowed, field), getattr(narrow, field))
 
 
 @attending("xla")

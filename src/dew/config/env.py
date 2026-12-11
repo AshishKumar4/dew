@@ -15,7 +15,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import itertools
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from typing import Annotated, Any, ClassVar, Self
 
 import jax
@@ -83,11 +83,8 @@ class EnvConfig(Bound):
     action_repeat: int = 1
 
     _recorded: ClassVar[bool] = False
-    _aliases: ClassVar = envs
-
-    @staticmethod
-    def _member(name: str) -> type | Callable[..., Configured]:
-        return envs[name]
+    _kind: ClassVar = envs
+    _flagged: ClassVar[bool] = True
 
     def build(self) -> Environment:
         """The environment the record names, wrapped as it says (`dew.objectives.rl.run.built`)."""
@@ -107,11 +104,8 @@ class RolloutConfig(Bound):
     bound: functools.partial[Any] = dataclasses.field(
         default_factory=lambda: functools.partial(DreamerRollout))
 
-    _aliases: ClassVar = rollouts
-
-    @staticmethod
-    def _member(name: str) -> type:
-        return rollouts[name]
+    _kind: ClassVar = rollouts
+    _flagged: ClassVar[bool] = True
 
     def build(self, objective: Agent, env: Environment, taught: Taught) -> Rollout:
         """The rollout of `objective` in `env`, with the teacher and demonstrator `taught` names. Refuses a

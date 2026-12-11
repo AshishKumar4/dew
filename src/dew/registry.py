@@ -50,7 +50,7 @@ import os
 import sys
 import types
 import typing
-from abc import ABC, abstractmethod
+from abc import ABC
 from collections.abc import Callable, Collection, Iterator, Mapping, MutableMapping, MutableSequence, Sequence
 from enum import Enum
 from pathlib import Path
@@ -2096,7 +2096,7 @@ class Bound(ABC):
     them when the run was first recorded, so the record builds the same thing after a default changes
     (`arguments`). What a caller derives from its data (a vocabulary's size, the model an objective is
     built around) it passes at `build`. Each kind names its registry (`_member`), which the bound member
-    must be one of, and whether its arguments must be ones a record can carry (`_recorded`).
+    must be one of (`_kind`), and whether its arguments must be ones a record can carry (`_recorded`).
 
     A record writes it as `{"name": <import path>, "fields": {...}, "defaults": {...}}` and its other
     settings beside, each by its field (`record`, `read`), the shape every record of it has held, so a run,
@@ -2109,18 +2109,19 @@ class Bound(ABC):
     one a record lacks, as an argument the member has since gained, takes the member's default now."""
 
     _recorded: ClassVar[bool] = True
-    _aliases: ClassVar[Aliases | None] = None
-    """The kind's aliases (`envs`), which name its command line's subcommands (`flagged`); None for a kind
-    no command line chooses."""
+    _kind: ClassVar[Aliases]
+    """The kind's registry (`models`, `objectives`, `envs`), whose members a record names (`_member`)."""
+    _flagged: ClassVar[bool] = False
+    """Whether a command line chooses the kind's member, its aliases naming its subcommands (`flagged`)."""
     _flags: ClassVar[Mapping[str, Annotation]] = {}
     """A command line's subcommand's flags (`record_flags`), each by its flat annotation (`_flat`); none on
     a record of no subcommand."""
 
-    @staticmethod
-    @abstractmethod
-    def _member(name: str) -> type | Callable[..., Configured]:
-        """The class `name` names, from the kind's aliases (`models`, `objectives`, `metrics`), or a
-        function or classmethod that builds one (`envs`)."""
+    @classmethod
+    def _member(cls, name: str) -> type | Callable[..., Configured]:
+        """The class `name` names, an alias of the kind's registry or an import path (`_kind`), or a function
+        or classmethod that builds one (`envs`)."""
+        return cls._kind[name]
 
     def __post_init__(self) -> None:
         if not isinstance(self.bound, functools.partial):
@@ -2240,7 +2241,7 @@ class Bound(ABC):
         argument a plain flag holds as that flag, the rest kept as they are, its other settings as they
         are; itself where its kind names no aliases or none names its member (a command line chooses none
         such), or where it is already such a subcommand's."""
-        aliases = self._aliases
+        aliases = self._kind if self._flagged else None
         named = {} if aliases is None else {aliases.paths[alias]: alias for alias in reversed(list(aliases))}
         if self.name not in named or "_alias" in vars(type(self)):
             return self
@@ -2287,6 +2288,7 @@ class ModelConfig(Bound):
     stored with the checkpoint variables), the quantized training a run
     wrapped it in."""
 
+    _kind: ClassVar[Aliases] = models
     _recorded: ClassVar[bool] = False
 
     def __post_init__(self) -> None:
@@ -2295,9 +2297,6 @@ class ModelConfig(Bound):
         if stray:
             raise TypeError(f"a model record's wrappers are dew.registry.Wrapper records, not {stray}")
 
-    @staticmethod
-    def _member(name: str) -> type:
-        return models[name]
 
     @classmethod
     def from_dict(cls, values: Mapping[str, object]) -> Self:

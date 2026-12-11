@@ -1179,6 +1179,13 @@ class _Passes:
                                               or (self.exit_states and not self.gates_block))
 
     @property
+    def last_apart(self) -> bool:
+        """Whether the last pass (an evaluation's last, `sampled`) runs apart after the scan of the passes
+        before it (`fixed`): as the first runs, under a shared cache; where the coda reads the block's
+        publications, the last pass's, which it leaves traced unrolled (`_coda_reads_block`)."""
+        return self.shared is not None or _coda_reads_block(self.model, self.span)
+
+    @property
     def loop(self) -> Loop:
         return self.model.loop
 
@@ -1349,8 +1356,7 @@ class _Passes:
                              "which no evaluation of the block published: a coda reading what the block's "
                              "layers publish runs under the fixed or rising sampler")
         rows = plan_steps(plan, first.dtype)
-        last_apart = self.shared is not None or _coda_reads_block(module, self.span)
-        scanned = range(1, len(plan) + 1 - last_apart)
+        scanned = range(1, len(plan) + 1 - self.last_apart)
         latest = slope = first
         if not self.train and self.form(scanned) == "scanned":
             x, (latest, slope) = self.scanned(x, None, scanned, exit_stop=False, enter_stop=False,
@@ -1421,13 +1427,9 @@ class _Passes:
                 raise ValueError("a cached call keeps each row's exiting pass's cache by switches, which "
                                  "return no method's non-array: capture the modules' calls "
                                  "(capture_intermediates=True)")
-        loop, shared = self.loop, self.shared
-        # A coda reading the block's publications reads the last pass's, which it leaves traced unrolled, and
-        # an exiting pass's coda its own pass's: each pass unrolled (`_coda_reads_block`).
-        reads = _coda_reads_block(self.model, self.span)
-        last_apart = shared is not None or reads
+        loop, last_apart = self.loop, self.last_apart
         cut = None if loop.backprop_steps is None else loop.steps - loop.backprop_steps
-        scanned = range(1, loop.steps - 1 if last_apart else loop.steps)
+        scanned = range(1, loop.steps - last_apart)
         segments = ((scanned,) if cut is None or cut not in scanned else
                     (range(scanned.start, cut), range(cut, cut + 1), range(cut + 1, scanned.stop)))
         for steps in segments:
