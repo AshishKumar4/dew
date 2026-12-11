@@ -348,7 +348,9 @@ def flag_subcommands(config: type, prefix: str = "", held: Configured = None) ->
         if implied is None and len(own) == 1:
             implied = own[0]
         if marked and len(marked) == len(given) < len(options):
-            found[path] = marked[0][1]
+            # The held default's own choice where it has one (row 16198: a recipe's Plateau, whose flags
+            # chose the field's first member, Pause), else the field's first.
+            found[path] = marked[0][1] if implied is None else implied
             nested = [kind for kind, _ in marked]
         else:
             if implied is not None:
@@ -850,19 +852,13 @@ class RunConfig:
     @classmethod
     def from_dict(cls, values: Mapping[str, object]) -> Self:
         """Read back what `to_dict` wrote, for subclasses too. A field the
-        record lacks takes its default; an unknown field raises. A chain
+        record lacks takes its default; an unknown field raises, a field a model's component lost since
+        among them, which a saved run's record alone reads without (`_from_saved`). A chain
         recorded as unrecorded, or a recipe's record written before runs
-        recorded chains, is refused by name. A model recorded with an earlier
-        main's fields reads as its checkpoint's record does."""
-        from dew.inference.tasks import earlier_model
-
+        recorded chains, is refused by name."""
         # A `stop` naming no class reads through the registry's one rule (`registry._unnamed`): a record
         # written while it held a Pause alone (ledger 1552) a Pause, a plateau's fields a Plateau (row 12115).
         rest = {name: value for name, value in values.items() if name not in CHAINS}
-        # A model recorded before its components' fields changed reads as today's, as its checkpoint's
-        # record does (`earlier_model`, ledger 2423).
-        if isinstance(rest.get("model"), Mapping):
-            rest["model"] = earlier_model({"model": rest["model"]})["model"]
         chains = {name: _read_chain(name, values[name]) for name in CHAINS if name in values}
         return dataclasses.replace(from_record(cls, rest, dtypes=False), **chains)
 
@@ -1169,7 +1165,13 @@ class RunConfig:
     def _from_saved(cls, fields: Mapping[str, object]) -> Self:
         """The run a saved record's `fields` state, as every reader of a saved run reads them (`load`,
         `_saved_as`): a field a class it holds lost since, at any depth, read without
-        (`_records.reading_saved`, `_records.DECODED_REMOVED`)."""
+        (`_records.reading_saved`, `_records.DECODED_REMOVED`), its model recorded before its components'
+        fields changed read as today's, as its checkpoint's record is (`earlier_model`, ledger 2423). A
+        live record is read as it is (row 16200: a decoder's retired pin was dropped from one unsaid)."""
+        from dew.inference.tasks import earlier_model
+
+        if isinstance(fields.get("model"), Mapping):
+            fields = {**fields, "model": earlier_model({"model": fields["model"]})["model"]}
         with _records.reading_saved():
             return cls.from_dict(fields)
 
