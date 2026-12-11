@@ -336,12 +336,20 @@ def program_shared(block: int, programs: int) -> int:
 
 def tensor_memory_columns(allocations: Sequence["MemoryRef"]) -> int:
     """The columns of tensor memory a launch's `allocations` take where one scope holds them (its scratch's
-    `plgpu.TMEM`s), as Pallas counts them for the kernel's one allocation (`_ref_group_tmem_col_size`): each
-    its layout's columns for its shape (16-bit elements two to a column, 4-bit eight, a block-scale ring's
-    rows past 128 its own columns), its leading axes laid side by side, aligned to `TMEM_COL_ALIGNMENT`."""
+    `plgpu.TMEM`s), as Pallas counts them for the kernel's one allocation (its lowering's
+    `_tmem_cols_for_ref`, each aligned): each its layout's columns for its shape (16-bit elements two to a
+    column, 4-bit eight, a block-scale ring's rows past 128 its own columns), its leading axes laid side by
+    side, aligned to `TMEM_COL_ALIGNMENT`."""
     from jax._src.pallas.mosaic_gpu import core as plgpu_core
 
-    return plgpu_core._ref_group_tmem_col_size(allocations)
+    columns = 0
+    for ref in jax.tree.leaves(allocations):
+        shape = tuple(ref.shape)
+        if len(shape) > 2:
+            shape = (shape[-2], math.prod(shape[:-2]) * shape[-1])
+        held = ref.layout.cols_in_shape(shape, itemsize_bits(ref.dtype))
+        columns += plgpu_core.align_to(held, plgpu_core.TMEM_COL_ALIGNMENT)
+    return columns
 
 
 def tensor_memory_allocated(columns: int) -> int:

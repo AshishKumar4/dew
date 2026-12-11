@@ -200,7 +200,7 @@ def staging_of(ref) -> tuple[state_types.Transform, ...]:
     return (*head, *(views if views[:len(staging)] == staging else (*staging, *views)))
 
 
-def _decomposed(ref) -> tuple[jax_core.Tracer, plgpu_core.ExtractAliasedRef | None,
+def _decomposed(ref) -> tuple[jax_core.Tracer, pallas_core.ExtractAliasedRef | None,
                               tuple[state_types.Transform, ...]]:
     """`ref` as its base ref (the one a body's allocation handed it, under every view), the member of a ref
     union it selects (`ExtractAliasedRef`, its first transform; None for a ref of its own) and the
@@ -209,16 +209,16 @@ def _decomposed(ref) -> tuple[jax_core.Tracer, plgpu_core.ExtractAliasedRef | No
     base, transforms = ref, ()
     while isinstance(base, state_types.TransformedRef):
         base, transforms = base.ref, (*base.transforms, *transforms)
-    if transforms and isinstance(transforms[0], plgpu_core.ExtractAliasedRef):
+    if transforms and isinstance(transforms[0], pallas_core.ExtractAliasedRef):
         return base, transforms[0], transforms[1:]
     return base, None, transforms
 
 
-def _key(base: jax_core.Tracer, selected: plgpu_core.ExtractAliasedRef | None
+def _key(base: jax_core.Tracer, selected: pallas_core.ExtractAliasedRef | None
          ) -> tuple[int, tuple[int, int] | None]:
-    """A noted ref's key (`_STAGING`): its base's identity and the union member it is (its group and byte
-    offset), None for a ref of its own."""
-    return id(base), None if selected is None else (selected.alias_group_idx, selected.offset)
+    """A noted ref's key (`_STAGING`): its base's identity and the union member it is (its group and its
+    index among the union's members), None for a ref of its own."""
+    return id(base), None if selected is None else (selected.alias_group_idx, selected.idx)
 
 
 _STAGING: contextvars.ContextVar[Mapping[tuple[int, tuple[int, int] | None],

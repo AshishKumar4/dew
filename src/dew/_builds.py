@@ -5,6 +5,7 @@ file by its path to choose a checkout's lock before any environment exists to
 import Dew from, and `dew._devices` asks it at `import dew`.
 """
 
+import contextlib
 import functools
 import os
 import re

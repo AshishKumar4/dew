@@ -29,9 +29,9 @@ import numpy as np
 from jax.core import ShapedArray
 
 from dew import _builds, _cache, _facts, _files, communicators
-from dew._records import JSON
 from dew._code import op_provenance, provenance_code
 from dew._devices import deterministic_ops_requested
+from dew._records import JSON
 from dew.algebra import records
 from dew.algebra.records import RECORDS_HELD
 from dew.nn.kernels import generation, targets
@@ -51,9 +51,8 @@ if TYPE_CHECKING:
     import tokamax
     from jax.extend import core as jax_core
 
-    from dew.nn.kernels.options import PriceContext
-
     from dew.nn.kernels.lowered import KernelCall
+    from dew.nn.kernels.options import PriceContext
     from dew.nn.kernels.templates.resources import RegisterModel
     from dew.nn.kernels.tuning import KernelOp
 
@@ -1613,16 +1612,21 @@ def _typed(value) -> JSON:
         return [_typed(part) for part in value]
     if isinstance(value, ShapedArray):
         manual = value.manual_axis_type
-        axes = [sorted(map(str, each)) for each in (manual.varying, manual.unreduced, manual.reduced)]
-        return {"aval": [[*value.shape], str(value.dtype), value.weak_type, repr(value.sharding),
-                         [*axes, repr(manual.unreduced_kind)], repr(value.memory_space)]}
-    if isinstance(value, jax.sharding.Mesh):
-        return {"mesh": [[*value.shape.items()], [*map(str, value.axis_types)], value.device_ids.tolist()]}
-    if isinstance(value, jax.sharding.AbstractMesh):
+        axes: list[JSON] = [[str(axis) for axis in sorted(map(str, each))]
+                            for each in (manual.varying, manual.unreduced, manual.reduced)]
+        axes.append(repr(manual.unreduced_kind))
+        aval: list[JSON] = [[int(size) for size in value.shape], str(value.dtype), bool(value.weak_type),
+                            repr(value.sharding), axes, repr(value.memory_space)]
+        return {"aval": aval}
+    if isinstance(value, jax.sharding.Mesh | jax.sharding.AbstractMesh):
+        shape: list[JSON] = [[str(name), int(size)] for name, size in value.shape.items()]
+        types: list[JSON] = [str(each) for each in value.axis_types]
+        if isinstance(value, jax.sharding.Mesh):
+            return {"mesh": [shape, types, value.device_ids.tolist()]}
         device = value.abstract_device
-        held = None if device is None else [device.platform, device.device_kind, device.num_cores,
-                                            device.compute_capability]
-        return {"abstract mesh": [[*value.shape.items()], [*map(str, value.axis_types)], held]}
+        held: JSON = None if device is None else [device.platform, device.device_kind, device.num_cores,
+                                                  device.compute_capability]
+        return {"abstract mesh": [shape, types, held]}
     return tuning.encoded(value)
 
 
