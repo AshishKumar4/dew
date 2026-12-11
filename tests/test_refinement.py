@@ -655,6 +655,7 @@ def test_a_decision_objectives_rows_each_take_their_term_at_their_questions_mass
         choice = np.argmax(gap) if i % 2 == 0 else np.argmin(gap)
         gold[row, question, slots[choice]] = 1
         wins[row, batch["question_rows"][row, question]] = gap[choice] >= 0
+    stats, aux = refined.loss(variables, {**batch, "targets": gold, "labels": gold.argmax(-1)}, at)
     winners = wins[asks[:, 0], np.asarray(batch["question_rows"])[tuple(asks.T)]]
     assert winners.any() and not winners.all()
     reach = query(walk.last, jnp.float32(1))
@@ -667,7 +668,6 @@ def test_a_decision_objectives_rows_each_take_their_term_at_their_questions_mass
     travel = np.sum(np.square(np.asarray(reach, np.float64) - np.asarray(walk.first)), axis=(0, -1))
     reference = sum(error[row, mask].sum() / travel[row, mask].sum() for row, question in asks
                     if (mask := segment[row] == batch["question_rows"][row, question]).any())
-    stats, aux = refined.loss(variables, {**batch, "targets": gold, "labels": gold.argmax(-1)}, at)
     term = reported(aux)
     assert_fp32_reduction_bound(float(term.total), reference, reference, int(np.prod(walk.first.shape)))
     label = stats.terms[0] if isinstance(stats, Weighted) else stats
