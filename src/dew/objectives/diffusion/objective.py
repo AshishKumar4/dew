@@ -918,7 +918,7 @@ class DiffusionObjective(Objective[Ratio]):
             assert walked is not None and self.refinement is not None
             # Each example its own document, weighed by its row's share of the denoising mean's mass: its
             # elements.
-            denoising, metrics["refinement"] = rows_refined(
+            denoising, metrics["refinement"], _ = rows_refined(
                 denoising, self._query(self.model_variables(variables), conditions, t, step), walks(walked),
                 step, self.row_weights(batch, count) * math.prod(losses.shape[1:]),
                 self.refinement, self.model)
