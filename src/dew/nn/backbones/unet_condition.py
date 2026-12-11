@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 from flax import linen as nn
@@ -233,7 +234,9 @@ class _LoopedLayers(nn.Module):
         return x
 
     def __call__(self, x, context):
-        return run_loop(self, x, train=False, decode=False, context=context)
+        state = run_loop(self, x, train=False, decode=False, context=context)
+        assert isinstance(state, jax.Array), "a whole spatial loop returns its state"
+        return state
 
     def refined(self, anchor, offsets, tau, context, *, segments=None):
         """One evaluation of the loop's block by its residual reads by time (`looping.refined`) at the point

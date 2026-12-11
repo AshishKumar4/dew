@@ -207,7 +207,8 @@ def test_a_mixtures_position_resumes_on_another_process_count():
     stopped = build(DataPartition(0, 2))
     positions(itertools.islice(stopped, 2))
     state = stopped.get_state()
-    stopped.close()
+    if isinstance(stopped, Closeable):
+        stopped.close()
     for processes in (1, 4):
         assert pooled(build, processes, 4, state, rows=positions) == whole[2:]
 
@@ -1436,9 +1437,7 @@ def test_a_configured_run_on_a_schedule_ends_where_its_data_does(tmp_path):
     fitted = token_trainer(tmp_path / "fitted").fit(data)
     config = RunConfig(optim=OptimConfig(optimizer=AdamW(), lr=1e-3),
                        trainer=TrainerConfig(checkpoint_dir=str(tmp_path / "configured"),
-                                                                                                       log_every=1,
-                                                                                                       eval_every=None,
-                                                                                                       checkpoint_every=None))
+                                             log_every=1, eval_every=None, checkpoint_every=None))
     configured = config.train(TokenCounted(), data, name="scheduled")
     assert 1 < int(configured.step) == int(fitted.step)
 

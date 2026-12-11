@@ -1636,6 +1636,8 @@ class LMObjective(TokenScorer):
         if refinement is not None and adaptation is not None and adaptation.layers:
             raise ValueError("a refinement term reads the walk the decoder's own block runs, and adaptation "
                              "steps its blocks chunk by chunk through its cache; state one")
+        if refinement is not None and refinement.target == "best":
+            refinement.require_scores(self._reads_exits(self.model))
         self.refinement = refinement
         self.loss_role = loss_role
         if samples is not None and self._undrawn() is not None:
@@ -1863,6 +1865,8 @@ class LMObjective(TokenScorer):
         rows = (self.row_weights(batch, jnp.shape(prepared.tokens)[0]) if VALID_ROWS in batch else None)
         exits = self._reads_exits(self.model)
         refining = refine and self.refinement is not None
+        if refine and self.refinement is not None:
+            self.refinement.check_count(batch)
         drawn, refined_at = self._query_times(prepared, batch, step) if refining else (None, None)
         scores = self.token_scores(
             params, prepared, train=train, rngs=model_rngs(step.key, training=train),
@@ -1873,7 +1877,7 @@ class LMObjective(TokenScorer):
             watched=step.watched is not None,
             z_loss=self.z_loss if summed and not exits else None, logits=logits,
             predict=predict, rows=rows, exits=exits, loop_passes=loop_passes_given(batch), amax=step.amax,
-            refinement=refining, refined_at=refined_at if not refining or not self.refinement.targeted else None)
+            refinement=refining, refined_at=refined_at)
         losses, weights, log_z, correct, _, _, routing, depths, qk, kls, sums, _, _, _, passes, _, _ = scores
         width, length = at_least_fp32(losses.dtype), losses.shape[1]
 
@@ -1926,8 +1930,9 @@ class LMObjective(TokenScorer):
             prediction = Ratio(prediction.total + self.mtp_weight * mtp_total, mass)
         if refining:
             assert scores.refinement is not None
-            prediction, units, refined = self._refined(params, prepared, scores.refinement, drawn, weights, step,
-                                                       prediction, units, None if passes is None else passes[0])
+            prediction, units, refined = self._refined(
+                params, prepared, scores.refinement, drawn, weights, step, prediction, units,
+                None if passes is None else passes[0])
             reported.update(refined)
         indexed = None
         if self.indexer is not None:
@@ -1961,7 +1966,7 @@ class LMObjective(TokenScorer):
         return _Scored(statistics, Aux(reported, qk_stats=qk, effects=effects, inspected=scores.inspected,
                                        amax=scores.amax), scores, units)
 
-    def _query_times(self, prepared: ModelInputs, batch: Batch, step: Step) -> tuple[tuple, jax.Array]:
+    def _query_times(self, prepared: ModelInputs, batch: Batch, step: Step) -> tuple[tuple, jax.Array | None]:
         """The refinement query's times, drawn once a document (`dew.objectives.refinement.times`), with the
         documents a batch's token rows hold (`token_documents`, a numbered pack's by its `DOCUMENTS_FIELD`)
         and each token's segment; and the times the forward asks its query at, under the block's copy its
@@ -1971,12 +1976,14 @@ class LMObjective(TokenScorer):
         documents, segments = token_documents(batch.get(DOCUMENTS_FIELD),
                                               field_coordinates(_inputs(prepared).token_fields, inputs.shape))
         query_times = times(step, inputs.shape[0], documents)[0]
-        at = query_times if documents is None else query_at(query_times, inputs.shape[0], inputs.shape[1:],
-                                                             documents, segments)
+        at = None if self.refinement is not None and self.refinement.targeted else (
+            query_times if documents is None else query_at(query_times, inputs.shape[0], inputs.shape[1:],
+                                                          documents, segments))
         return (query_times, documents, segments), at
 
-    def _refined(self, params, prepared: ModelInputs, walked, drawn: tuple | None, weights: jax.Array, step: Step,
-                 prediction: Ratio, units: jax.Array, losses) -> tuple[Ratio, jax.Array, dict[str, Ratio]]:
+    def _refined(self, params, prepared: ModelInputs, walked, drawn: tuple | None, weights: jax.Array,
+                 step: Step, prediction: Ratio, units: jax.Array, losses
+                 ) -> tuple[Ratio, jax.Array, dict[str, Ratio]]:
         """`prediction` with the refinement term joined (`dew.objectives.refinement`), its tokens' `units`
         with each document's term weighed at its targets' `weights`, and the term's own report: the
         documents' target-weighted mean term, of the estimate the forward's own refined query sowed
@@ -1998,8 +2005,9 @@ class LMObjective(TokenScorer):
                                     rngs=query_rngs(step.key), method="refined", **inputs.kwargs(),
                                     **progressed(self.model, self.progress(step)))
 
-        sums = refinement_sums(query if term.targeted else None, walks(walked), step, rows=rows, documents=documents,
-                               segments=segments, real=real_slots(inputs.token_fields, weights.shape),
+        sums = refinement_sums(query if term.targeted else None, walks(walked), step, rows=rows,
+                               documents=documents, segments=segments,
+                               real=real_slots(inputs.token_fields, weights.shape),
                                query_times=query_times, term=term, model=self.model,
                                best=term.best(losses, weights, owned, masses))
         terms = terms_of(sums)

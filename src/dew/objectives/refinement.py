@@ -29,7 +29,7 @@ import jax
 import jax.numpy as jnp
 
 from dew._records import ADDED
-from dew.batch import Coordinates, Variables
+from dew.batch import LOOP_PASSES, Coordinates, Variables
 from dew.nn.backbones.looping import refined_point
 from dew.nn.precision import at_least_fp32
 from dew.nn.protocols import REFINEMENT
@@ -51,8 +51,8 @@ class RefinementLoss:
     normalizing by travel to the endpoint. This requires scores and residual estimates for every pass."""
 
     weight: float
-    target_passes: int | None = dataclasses.field(default=None, metadata={ADDED: True})
-    target: Literal["last", "best"] = dataclasses.field(default="last", metadata={ADDED: True})
+    target_passes: int | None = dataclasses.field(default=None, repr=False, metadata={ADDED: True})
+    target: Literal["last", "best"] = dataclasses.field(default="last", repr=False, metadata={ADDED: True})
 
     def __post_init__(self):
         if self.target not in ("last", "best"):
@@ -76,6 +76,16 @@ class RefinementLoss:
         if self.target_passes < steps:
             raise ValueError(f"target_passes={self.target_passes} is shorter than the walk of {steps} passes")
         return self.target_passes - steps
+
+    def require_scores(self, every_pass: bool = False) -> None:
+        if self.target == "best" and not every_pass:
+            raise ValueError("the best refinement target needs an objective that scores every pass; "
+                             "use pass_weights on a decision or language model")
+
+    def check_count(self, batch) -> None:
+        if self.targeted and LOOP_PASSES in batch:
+            raise ValueError("a refinement teacher with a chosen endpoint needs a fixed pass count; "
+                             "do not sample its forward's pass count")
 
     def work(self, model, lengths) -> float:
         return (3 + self.continued(model)) * query_flops(model).refined_flops(lengths)
@@ -256,7 +266,8 @@ def rows_refined(prediction: Ratio, query: Query | None, ends: Mapping[str, Ends
     its losses' or elements' count, a filled row's none; `mass_weighted`), and that term, the step's
     report: a task whose rows are its documents (`Supervised`, an image denoiser's). A task of packed
     documents weighs each by its own (`owned_masses`)."""
-    refined = mass_weighted(refinement_terms(query, ends, step, rows=masses.shape[0], term=term, model=model), masses)
+    terms = refinement_terms(query, ends, step, rows=masses.shape[0], term=term, model=model)
+    refined = mass_weighted(terms, masses)
     return with_term(prediction, refined, term.weight), refined
 
 
@@ -273,7 +284,8 @@ class Sums(NamedTuple):
 def refinement_terms(query: Query | None, ends: Mapping[str, Ends], step: Step, *, rows: int,
                      documents: jax.Array | None = None, segments: jax.Array | None = None,
                      real: jax.Array | None = None, query_times: jax.Array | None = None,
-                     term: RefinementLoss | None = None, model=None, best: jax.Array | None = None) -> jax.Array:
+                     term: RefinementLoss | None = None, model=None,
+                     best: jax.Array | None = None) -> jax.Array:
     """Each document's term (`terms_of` its `refinement_sums`): a numbered pack's `[rows * slots]`, a row's
     slot k - 1 its segment k (`documents` `[rows, slots, 2]`, `segments` `[rows, S]` each token's, from 1, 0
     at none), or one a row, `[rows]`, over the places the primary forward read as real alone (`real`,
@@ -306,8 +318,6 @@ def refinement_sums(query: Query | None, ends: Mapping[str, Ends], step: Step, *
     query_times = times(step, rows, documents)[0] if query_times is None else query_times
     count = rows if documents is None else rows * documents.shape[1]
     targeted = term is not None and term.targeted
-    if term is not None and term.target == "best" and best is None:
-        raise ValueError("the best refinement target needs task scores from every pass")
     sites = model.refined_sites() if targeted and isinstance(model, QueriesSites) else {}
     sums: list[Sums] = []
     for site, walk in ends.items():
@@ -329,7 +339,7 @@ def refinement_sums(query: Query | None, ends: Mapping[str, Ends], step: Step, *
             target = reach
             if best is not None:
                 if walk.estimates is None:
-                    raise ValueError("the best refinement target requires a walk exposing each pass's estimate")
+                    raise ValueError("the best refinement target needs each pass's estimate")
                 # The final pass selects the continued endpoint; ties belong to their earliest pass.
                 last_pass = len(walk.estimates)
                 chosen = jnp.where(owned >= 0, best[jnp.maximum(owned, 0)], last_pass)[None, ..., None]
@@ -344,8 +354,8 @@ def refinement_sums(query: Query | None, ends: Mapping[str, Ends], step: Step, *
                              f"{site or 'the model'}: ask it at the documents' times (`query_at`)")
         last = reach.reshape(flat)
         wide = at_least_fp32(last.dtype)
-        errors, travels = document_sums(estimate.reshape(flat), walk.first.reshape(flat), target.reshape(flat),
-                                        owned.reshape(rows, -1), count, reach=last)
+        errors, travels = document_sums(estimate.reshape(flat), walk.first.reshape(flat),
+                                        target.reshape(flat), owned.reshape(rows, -1), count, reach=last)
         stream = jnp.sum(jnp.where(owned.reshape(rows, -1) >= 0, jnp.sum(jnp.square(
             walk.anchor.reshape(flat[1:]).astype(wide) + jnp.sum(last.astype(wide), axis=0)), axis=-1), 0))
         sums.append(Sums(errors, travels, stream))

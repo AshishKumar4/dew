@@ -380,6 +380,23 @@ def test_a_saved_plan_naming_an_encoder_by_its_earlier_path_resumes_as_one_namin
     with contextlib.closing(opened(jax.numpy.float32)) as changed, pytest.raises(ValueError):
         changed.set_state(state)
 
+    @dataclasses.dataclass(frozen=True)
+    class Convert:
+        convert: type
+
+        def __call__(self, row):
+            return {"id": self.convert(row["id"])}
+
+    def converting(scalar):
+        chain = Pipeline(source()).map(Convert(scalar), identity="convert@1").repeat().batch(2)
+        return compile(chain, read="indexed", loading=READ, resume="exact").train(DataPartition())
+
+    with contextlib.closing(converting(np.float64)) as original, contextlib.closing(
+            converting(jax.numpy.float64)) as other:
+        next(original)
+        with pytest.raises(ValueError):
+            other.set_state(original.get_state())
+
 
 SHIFTED = """import dataclasses
 

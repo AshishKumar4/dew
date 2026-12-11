@@ -183,6 +183,8 @@ class MaskedDiffusionObjective(HeadedObjective[Ratio | RoutedStatistics, Variabl
         self.process = process
         self.seq_len = seq_len
         self.balance = balance
+        if refinement is not None:
+            refinement.require_scores()
         self.refinement = refinement
         self.use_head(head_chunks, head_tile)
         self.solver = solver
@@ -224,6 +226,8 @@ class MaskedDiffusionObjective(HeadedObjective[Ratio | RoutedStatistics, Variabl
         return self.inputs.sample.held(batch)[-1] if self.inputs is not None else None
 
     def loss(self, variables, batch, step: Step):
+        if step.training and self.refinement is not None:
+            self.refinement.check_count(batch)
         nelbo, aux, _ = self._scored(variables, batch, step, train=step.training, refine=step.training)
         return nelbo, aux
 

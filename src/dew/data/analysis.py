@@ -456,6 +456,28 @@ def _leaves(pipeline: Pipeline) -> Iterator[tuple[Pipeline, Source]]:
             if not isinstance(chain.source, Combined))
 
 
+def position_span(stages: Sequence[Stage], carry: bool, *, global_layout: bool = True
+                  ) -> tuple[int, int, int]:
+    """Last indexed map, last composite row to number for a parent, and last consumer of root positions."""
+    last = max((i for i, stage in enumerate(stages) if isinstance(stage, MapWithIndex)), default=-1)
+    layout = max((i for i, stage in enumerate(stages) if isinstance(stage, (Pack, Windows, Batched, Native))),
+                 default=-1) if carry else -1
+    if layout >= 0 and not global_layout:
+        raise ValueError("indexed map over a member layout needs one global order; number the rows "
+                         "before the layout or form the member windows in memory")
+    return len(stages) if carry else last, layout, len(stages) if carry and layout < 0 else last
+
+
+def positioned_leaves(pipeline: Pipeline, carry: bool = False) -> Iterator[tuple[Pipeline, Source, bool]]:
+    """The source manifests a read uses, including positions read above a mix."""
+    positioned = position_span(pipeline.stages, carry)[2] >= 0
+    if isinstance(pipeline.source, Combined):
+        for child in children(pipeline):
+            yield from positioned_leaves(child, positioned)
+    else:
+        yield pipeline, pipeline.source, positioned
+
+
 def _steps(pipeline: Pipeline) -> Iterator[Stage]:
     """Every stage of a pipeline's tree, each corpus's before the chain that mixes them (`chains`)."""
     return (stage for chain in chains(pipeline) for stage in chain.stages)

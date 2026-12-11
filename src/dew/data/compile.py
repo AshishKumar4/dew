@@ -62,6 +62,7 @@ from dew.data.analysis import (
     _volatile,
     _written,
     draws,
+    positioned_leaves,
     reach,
     written,
 )
@@ -553,7 +554,7 @@ def _member_manifests(train: Pipeline, build: _Build, host: Sequence[HostStep]) 
 def _derived(pipeline: Pipeline, build: _Build) -> Mapping[str, str]:
     seed, read = build.seed, build.read
     arrays: dict[str, str] = {}
-    for index, (leaf, source) in enumerate(_leaves(pipeline)):
+    for index, (leaf, source, positioned) in enumerate(positioned_leaves(pipeline)):
         if isinstance(source, _Memory):
             arrays.update({f"{index}/{key}": value for key, value in source.derived.items()})
         # A store's lengths since `ASKED` where a step packs by them, its files opened for nothing else.
@@ -574,7 +575,7 @@ def _derived(pipeline: Pipeline, build: _Build) -> Mapping[str, str]:
             # The `shards` fact: the shards a stream reads in turn (`ShardManifest.digest`), of a store
             # that states its content (a store given no name names its shards by no content of its own).
             arrays[f"{index}/shards"] = stream_manifest(
-                source, positioned=any(isinstance(stage, MapWithIndex) for stage in leaf.stages)).digest
+                source, positioned=positioned).digest
         metadata = asked(source, ("valid_targets",))
         if "valid_targets" in metadata:
             arrays[f"{index}/valid_targets"] = fingerprint(

@@ -136,8 +136,9 @@ def test_documents_packed_together_take_the_terms_they_take_apart():
     np.testing.assert_array_equal(together[:2], apart[[0, 2]])
 
 
-def lm(refinement: RefinementLoss | None = None) -> LMObjective:
-    return LMObjective(decoder(LOOP), 12, pad_id=0, refinement=refinement, token_accuracy=False)
+def lm(refinement: RefinementLoss | None = None, *, scored=False) -> LMObjective:
+    return LMObjective(decoder(LOOP), 12, pad_id=0, refinement=refinement, token_accuracy=False,
+                       pass_weights="mean" if scored else None)
 
 
 def test_the_loss_takes_the_term_at_its_weight_and_the_walks_ends_train_nothing():
@@ -148,7 +149,7 @@ def test_the_loss_takes_the_term_at_its_weight_and_the_walks_ends_train_nothing(
     rows = ids(2, 13, seed=5)
     rows = rows.at[1, 9:].set(0)  # the second row's tail padding counts no target
     batch = {TEXT_KEY: rows}
-    refined, plain = lm(RefinementLoss(0.5)), lm()
+    refined, plain = lm(RefinementLoss(0.5, target="best"), scored=True), lm(scored=True)
     variables = moved_reads(plain.init(jax.random.key(0)), 9)
     at = step(2)
     stats, aux = refined.loss(variables, batch, at)
@@ -378,10 +379,27 @@ def test_a_mixtures_raw_records_pass_its_namespacing_unchanged():
     naming no document, pass the member's namespacing as they are."""
     import grain.python as pygrain
 
-    from dew.data.pipeline import namespaced
+    from dew.data.pipeline import Pipeline, namespaced
 
     rows = [b"\x01raw", {"text": [1, 2]}]
     assert list(namespaced(pygrain.MapDataset.source(rows), (3,))) == rows
+
+    from dew.data import from_grain
+    from dew.data.pipeline import mix
+
+    class Decode(pygrain.MapTransform):
+        def map(self, raw):
+            return {"byte": raw[0]}
+
+    def indexed(index, row):
+        return {"id": np.int64(index), **row}
+
+    parts = [Pipeline(from_grain(pygrain.MapDataset.source([b"x", b"x"]), identity=name), name=name)
+             for name in ("left", "right")]
+    chain = mix(parts).map(Decode(), identity="decode@1").map_with_index(indexed, identity="index@1")
+    batch = next(compile(chain.batch(4), read="indexed", loading=READ).train(DataPartition()))
+    np.testing.assert_array_equal(batch["byte"], [120] * 4)
+    assert len(set(batch["id"])) == 4
 
 
 def test_two_mixed_corpora_never_name_one_document_alike(tmp_path):
@@ -537,7 +555,7 @@ def test_a_decision_windows_rows_take_ids_their_units_give_them_however_packed()
     np.testing.assert_array_equal(alone[:2], halves(40, 2**40 + 1))
 
 
-def decision_objective(refinement: RefinementLoss | None):
+def decision_objective(refinement: RefinementLoss | None, *, scored=False):
     """A looped decision objective over byte tokens, its rows one question each, its options shuffled as a
     training read draws them (`DecisionObjective.shuffle_options`), refining at `refinement`."""
     from dew.data.text import ByteTokenizer
@@ -549,6 +567,7 @@ def decision_objective(refinement: RefinementLoss | None):
                                  max_seq_len=32, loop=LOOP)
     layout = SegmentLayout.state_first_row(max_len=32, head_max_len=24, option_tokens=6)
     return DecisionObjective(backbone, tokenizer=ByteTokenizer(), layout=layout, refinement=refinement,
+                             pass_weights="mean" if scored else None,
                              specials=Specials(None, 10, 0, "\x00", 255))
 
 
@@ -602,17 +621,30 @@ def test_a_decision_objectives_rows_each_take_their_term_at_their_questions_mass
     from dew.data import Memory
     from dew.data.pipeline import mix
     from dew.decision import Choice, Example, decisions
+    from dew.objectives.refinement import times
 
     team = Choice("Which team?", ["billing", "technical"])
     examples = [Example(text, {"team": team}, {"team": label})
                 for text, label in (("charged twice", 0), ("site down", 1), ("refund me", 0))] * 2
-    refined, plain = decision_objective(RefinementLoss(0.5)), decision_objective(None)
-    members = [Memory([{"example": example} for example in examples]).pipe(decisions) for _ in range(2)]
-    stream = compile(mix(members).batch(2), read="memory", loading=READ, objective=refined.data()).train(DataPartition())
-    try:
-        batch = next(stream)
-    finally:
-        stream.close()
+    refined = decision_objective(RefinementLoss(0.5, target_passes=3, target="best"), scored=True)
+    plain = decision_objective(None, scored=True)
+    members = [Memory([{"example": example} for example in examples], identity=name, shard_rows=2)
+               .pipe(decisions).named(name).repeat() for name in ("first", "second")]
+    data = compile(mix(members, seed=3).batch(4), read="streamed", loading=READ,
+                   objective=refined.data(), resume="exact")
+    names = []
+    for rank in range(2):
+        partition = DataPartition(rank, 2)
+        reader, resumed = (data.train(partition) for _ in range(2))
+        assert isinstance(reader, Checkpointable) and isinstance(resumed, Checkpointable)
+        next(reader)
+        resumed.set_state(reader.get_state())
+        batch, again = next(reader), next(resumed)
+        docs = np.asarray(batch[DOCUMENTS_FIELD])
+        np.testing.assert_array_equal(again[DOCUMENTS_FIELD], docs)
+        np.testing.assert_array_equal(times(step(2), 2, docs)[1], times(step(2), 2, again[DOCUMENTS_FIELD])[1])
+        names.append({tuple(pair) for window in docs for pair in window if pair[0] >= 0})
+    assert names[0] and names[1] and names[0].isdisjoint(names[1])
     named = np.asarray(batch[DOCUMENTS_FIELD])
     held = [tuple(row) for window in named for row in window if row[0] >= 0]
     assert held and len(set(held)) == len(held), named

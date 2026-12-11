@@ -59,6 +59,7 @@ from dew.data.analysis import (
     _written,
     groups_held,
     indexable,
+    position_span,
 )
 from dew.data.cache import _Mapped
 from dew.data.completion import Completed, Numbered, cuts, reach, released
@@ -350,7 +351,9 @@ def _counted(given: Record, output: Record) -> Record:
 
 
 def _placed(value: Record, position: int) -> Record:
-    return value if value is None or isinstance(value, (bytes, Rejected)) else {**value, POSITION: position}
+    if isinstance(value, bytes):
+        return {POSITION: position, "_dew_encoded": value}
+    return value if value is None or isinstance(value, Rejected) else {**value, POSITION: position}
 
 
 def _position(value: Record) -> int | None:
@@ -381,6 +384,8 @@ def _counts_rows(pipeline: Pipeline, at: int) -> bool:
 def _unplaced(value: Record) -> Record:
     if value is None or isinstance(value, (bytes, Rejected)) or POSITION not in value:
         return value
+    if "_dew_encoded" in value:
+        return value["_dew_encoded"]
     return {name: column for name, column in value.items() if name != POSITION}
 
 
@@ -395,11 +400,10 @@ class _Placed:
     start: int = 0
     identifiers: tuple[tuple[int, ...], ...] = ()
     rows: int | None = None
-    stride: int = 1
 
     def __call__(self, index: int, value: Record | tuple[Record, ...]) -> Record | tuple[Record, ...]:
         index = index if self.rows is None else index % self.rows
-        position = self.identifiers[index][0] if self.identifiers else self.start + index * self.stride
+        position = self.identifiers[index][0] if self.identifiers else self.start + index
         if isinstance(value, tuple):
             return tuple(_placed(output, position) for output in value)
         return _placed(value, position)
@@ -1458,7 +1462,8 @@ class _Build:
         key = (self.seed, *self.corpus, drawn, *share)
         return int(np.random.SeedSequence(key).generate_state(1, np.uint32)[0])
 
-    def members(self, pipeline: Pipeline, partition: DataPartition, positioned: bool) -> tuple[list[_Build], list[Rows]]:
+    def members(self, pipeline: Pipeline, partition: DataPartition, positioned: bool
+                ) -> tuple[list[_Build], list[Rows]]:
         """The build and the rows of each chain `pipeline` mixes or joins, each by its own analysis
         (`child`). They share its read budget, each reading with its share of the threads and the
         read-ahead: a mix of hundreds of corpora holds what a read of one does, and a corpus whose share
@@ -1768,14 +1773,8 @@ class _Build:
         as this share's stream of accepted rows."""
         pipeline = _for_read(pipeline, self.read)
         source = pipeline.source
-        stages = pipeline.stages
-        last = max((i for i, stage in enumerate(stages) if isinstance(stage, MapWithIndex)), default=-1)
-        # A composite member row is positioned in its layout's output, not at one of its input records.
-        layout = max((i for i, stage in enumerate(stages) if isinstance(stage, (Pack, Windows, TokenBudget))),
-                     default=-1) if carry else -1
-        root_last = len(stages) if carry and layout < 0 else last
-        if carry:
-            last = len(stages)
+        last, layout, root_last = position_span(pipeline.stages, carry,
+                                                global_layout=self.global_order or self.elastic)
         # This corpus's own workers, where they read its first steps (`pooled`): those steps keep
         # each record they drop as a marker, which the reading process drops after them.
         pool = self.owning(pipeline).pool
@@ -1885,8 +1884,8 @@ class _Build:
                     stage = Limit(quota)
                 rows = self.stage(rows, stage, pipeline, partition, index)
                 if index == layout:
-                    share = DataPartition() if self.global_order else partition
-                    rows = rows.map_with_index(_Placed(share.index, stride=share.count))
+                    rows = rows.map_with_index(_Placed(rows=len(rows) if isinstance(rows, pygrain.MapDataset)
+                                                       else None))
         if carried == len(pipeline.stages) and pool is not None:
             rows = self.handed_on(rows, pipeline, partition, pool, carried, spread,
                                   streak=self.barren_bound(pipeline, passes, carried, partition))

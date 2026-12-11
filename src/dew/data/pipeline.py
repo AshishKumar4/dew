@@ -190,7 +190,8 @@ def _member_position(corpus: tuple[int, ...], position: int) -> int:
 
 def _keyed(ids: np.ndarray, corpus: tuple[int, ...]) -> np.ndarray:
     """Each of `ids` hashed with `corpus` below 2**62."""
-    return np.asarray([_member_position(corpus, int(ident)) for ident in ids.flat], np.int64).reshape(ids.shape)
+    return np.fromiter((_member_position(corpus, int(ident)) for ident in ids.flat),
+                       dtype=np.int64, count=ids.size).reshape(ids.shape)
 
 
 def _namespaced_row(row, corpus: tuple[int, ...]):
@@ -1555,7 +1556,8 @@ class Dataset:
         a cache, on resume and at any share or worker count. A row built from
         several (after pack, windows, group or batch) has no single source
         position. A mix or concatenation names each member's positions in its
-        own namespace, including a member's windows by their place. A step that
+        own namespace. Member windows count by their place in a globally
+        formed layout; number source rows before a per-share layout. A step that
         drops rows says so with `rejects = True` and returns `Rejected(reason)`.
         """
         return self._then(MapWithIndex(step, identity, _declares_rejects(step)))

@@ -568,6 +568,8 @@ class DiffusionObjective(Objective[Ratio]):
         # A held tree enters plain: a draw's boxes (`nn.with_logical_partitioning`) are its table's.
         self.variables = dicts(unboxed(variables))
         self.uncertainty = None if uncertainty is None else Uncertainty(uncertainty)
+        if refinement is not None:
+            refinement.require_scores()
         self.refinement = refinement
         _check_end_to_end(end_to_end, alignment, autoencoder, inputs)
         check_solver(self.process, solver, steps, grid)
@@ -920,7 +922,8 @@ class DiffusionObjective(Objective[Ratio]):
             # elements.
             denoising, metrics["refinement"] = rows_refined(
                 denoising, self._query(self.model_variables(variables), conditions, t, step), walks(walked),
-                step, self.row_weights(batch, count) * math.prod(losses.shape[1:]), self.refinement, self.model)
+                step, self.row_weights(batch, count) * math.prod(losses.shape[1:]),
+                self.refinement, self.model)
         total, mass = denoising.total, denoising.mass
         if self.alignment is not None and aligned is not None:
             # REPA adds proj_coeff times its mean to the denoising mean; the

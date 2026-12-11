@@ -531,6 +531,8 @@ class DecisionObjective(Objective[Ratio | Weighted]):
                                 conditions=conditions)
         self.pass_weights = self._passes_weighed(PassWeights.of(pass_weights))
         self.exit_entropy = self._exit_weighed(exit_entropy)
+        if refinement is not None and refinement.target == "best":
+            refinement.require_scores(self._exits(self.model) is not self.model)
 
     def program_key(self) -> tuple[ProgramModule, ...]:
         """The backbone, then the head, both trained."""
@@ -634,6 +636,8 @@ class DecisionObjective(Objective[Ratio | Weighted]):
         inputs = self._laid_out(batch)
         counted = loop_passes_given(batch)
         refining = step.training and self.refinement is not None
+        if step.training and self.refinement is not None:
+            self.refinement.check_count(batch)
         passes, gates, ran, sown = self._pass_logits(
             variables, inputs, train=step.training, rngs=model_rngs(step.key, training=step.training),
             progress=self.progress(step), opened=step.sown(*((REFINEMENT,) if refining else ())),
@@ -674,9 +678,12 @@ class DecisionObjective(Objective[Ratio | Weighted]):
 
         rows = inputs.tokens.shape[0]
         scored = jnp.asarray(batch["scored"]) * self.row_weights(batch, rows)[:, None]
-        owned = owners(rows, documents, scored if documents is None else inputs.question_rows)
+        if documents is not None:
+            assert inputs.question_rows is not None, "packed questions name their owning documents"
+        owned = owners(rows, documents, scored if inputs.question_rows is None else inputs.question_rows)
         masses = owned_masses(scored, owned, rows if documents is None else rows * documents.shape[1])
-        best = term.best([loss for loss, _ in charged], scored, owned, masses) if term.target == "best" else None
+        best = (term.best([loss for loss, _ in charged], scored, owned, masses)
+                if term.target == "best" else None)
         terms = refinement_terms(query, walks(sown), step, rows=rows, documents=documents, segments=segments,
                                  real=inputs.segments > 0, term=term, model=self.model.backbone, best=best)
         refined = mass_weighted(terms, masses)
