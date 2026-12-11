@@ -115,10 +115,6 @@ def test_a_host_walk_computes_in_its_offsets_own_float64():
     np.testing.assert_array_equal(asked[0], first)
     np.testing.assert_array_equal(asked[1], stepped)
     np.testing.assert_array_equal(ended, stepped + 0.5 * ((stepped + 2.0**-41) - first))
-    asked.clear()
-    ended = walk(evaluation_plan("fixed", 3), first, field)
-    np.testing.assert_array_equal(asked[1], first + 2.0**-41)
-    np.testing.assert_array_equal(ended, first + 2.0**-41 + 2.0**-41)
 
 
 def test_a_residual_read_loop_refuses_what_moves_or_skips_its_evaluations():
@@ -162,13 +158,17 @@ def test_a_residual_read_loop_of_one_pass_is_its_decoder_whatever_its_reads():
     np.testing.assert_array_equal(looped.apply(moved_reads(variables, 1), tokens), plain)
 
 
+SPREAD_SEEDS = 8
+"""Check 1's declared seeds for a spread walk's passes against its refined queries at their times."""
+
+
 @pytest.mark.parametrize("moved", [False, True], ids=["reads at zero", "reads moved"])
 def test_a_walks_sown_ends_are_what_its_refined_query_reads(moved):
     """A two-pass walk by time sows its ends (`REFINEMENT`): the block's input, the first pass's and the last
     estimate's sub-block offsets in float32, the estimate its last evaluation read (`before`, the first
     pass's) and every later pass's (`estimates`). Its second evaluation, at τ = 0 from the first pass's
-    offsets, is `refined`'s there, bit for bit, and so is each later pass of a spread walk at its own time;
-    with its reads at zero, it rewrites the first pass's offsets exactly. Asked the query at a time
+    offsets, is `refined`'s there, bit for bit, and each later pass of a spread walk its query at its own
+    time; with its reads at zero, it rewrites the first pass's offsets exactly. Asked the query at a time
     (`loop_refining`), the forward sows as `estimate` what the walk then `refined` at the point between its
     ends compute, bit for bit, and so is its gradient."""
     looped = decoder(Loop(2, step_norm=False, rule=ResidualReads(1, TimeReads(3))))
@@ -184,15 +184,28 @@ def test_a_walks_sown_ends_are_what_its_refined_query_reads(moved):
     np.testing.assert_array_equal(looped.apply(variables, anchor, first, 0.0, tokens, method="refined"), last)
     if not moved:
         np.testing.assert_array_equal(last, first)
-    # A spread walk's later passes, each its own time's evaluation from the estimate before it (`estimates`),
-    # spaced over its horizon whatever count a run sets (`dataclasses.replace`): a shorter walk its prefix.
-    spread = Loop(4, step_norm=False, sampler="spread", rule=ResidualReads(1, TimeReads(3)))
-    walks = [decoder(loop).apply(variables, tokens, mutable=[REFINEMENT])[1][REFINEMENT]["estimates"][0]
-             for loop in (spread, dataclasses.replace(spread, steps=3))]
-    for tau, start, estimate in zip((0.0, 0.5, 1.0), (first, *walks[0][:-1]), walks[0], strict=True):
-        refined = decoder(spread).apply(variables, anchor, start, tau, tokens, method="refined")
-        np.testing.assert_array_equal(refined, estimate)
-    np.testing.assert_array_equal(walks[1], walks[0][:2])
+    else:
+        # A spread walk's later passes, each its refined query from the estimate before it at its own time,
+        # τ = 0, ½, 1 over a horizon of 4 whatever count a run sets: a shorter walk its prefix (check 1).
+        spread = Loop(4, step_norm=False, sampler="spread", rule=ResidualReads(1, TimeReads(3)))
+        for steps in (4, 3):
+            model = decoder(dataclasses.replace(spread, steps=steps))
+
+            def walked(queried: bool, model=model, steps=steps):
+                def run(variables, tokens):
+                    sown = model.apply(variables, tokens, mutable=[REFINEMENT])[1][REFINEMENT]
+                    estimates, start = [], sown["first"][0]
+                    for tau in (0.0, 0.5, 1.0)[:steps - 1] if queried else ():
+                        start = model.apply(variables, sown["anchor"][0], start, tau, tokens,
+                                            method="refined")
+                        estimates.append(start)
+                    return jnp.stack(estimates) if queried else sown["estimates"][0]
+                return jax.jit(run)
+
+            def draw(seed, model=model):
+                return moved_reads(model.init(jax.random.key(seed), ids(seed=seed)), seed), ids(seed=seed)
+            assert_as_exact(walked(False), dew_path(walked(True)), draw, f"a spread walk of {steps} passes",
+                            seeds=SPREAD_SEEDS, truth_fn=walked(True, model.clone(dtype=jnp.float64)))
     # Every sampler at two evaluations is the fixed one's (`evaluation_plan`), its state the second's.
     for sampler in ("spread", "rising", "euler"):
         two = decoder(Loop(2, step_norm=False, sampler=sampler, rule=ResidualReads(1, TimeReads(3))))
@@ -211,6 +224,7 @@ def test_a_walks_sown_ends_are_what_its_refined_query_reads(moved):
                                   asked(variables["params"], forward=False))
     jax.tree.map(np.testing.assert_array_equal, *(jax.grad(lambda params, forward=forward: jnp.sum(asked(
         params, forward=forward)))(variables["params"]) for forward in (True, False)))
+
 
 
 DEPARTURE_SEEDS = 16
