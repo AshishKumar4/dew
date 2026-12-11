@@ -66,14 +66,18 @@ def source_gradient_over_orders(final, initial, cotangent) -> None:
     reference's reduction roundings before the factor-two comparison. The
     measured RMS ratios are 0.90/0.60/0.90 on default/AVX/Ice Lake CPU codegen.
     """
-    gradient = jax.jit(lambda value, cot: jax.vjp(final, value)[1](cot)[0])
+    orders = SOURCE_ROUNDING["orders"]
+    def moved(value, order):
+        return value.reshape(initial.shape[0], -1)[:, order].reshape(initial.shape)
+
+    def gradient(order):
+        _, back = jax.vjp(final, moved(initial, order))
+        return back(moved(cotangent, order))[0]
+
+    # A sequential map executes each original reduction with its own pixel order, not a larger batch.
+    actual = np.asarray(jax.lax.map(gradient, jnp.asarray(orders)))
     truth = SOURCE_ARRAYS["cfg.epsilon.grad"]
-    distances = []
-    for order in SOURCE_ROUNDING["orders"]:
-        def moved(value, order=order):
-            return np.asarray(value).reshape(initial.shape[0], -1)[:, order].reshape(initial.shape)
-        actual = gradient(jnp.asarray(moved(initial)), jnp.asarray(moved(cotangent)))
-        distances.append(distance(actual, moved(truth)))
+    distances = [distance(result, moved(truth, order)) for result, order in zip(actual, orders, strict=True)]
     assert_as_exact_over_orders(distances, SOURCE_ROUNDING["cfg.epsilon.distances"], "cfg.epsilon")
 
 

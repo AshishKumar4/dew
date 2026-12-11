@@ -97,7 +97,10 @@ def test_two_requests_of_alike_images_join_one_pass_each_scored_as_alone(tmp_pat
         """One pass over `rows` of images (`Images.joined`), its model compiled without YNNPACK's fusions:
         both arms are Dew's."""
         decide = reading.decide
-        forward = forwards.setdefault(id(decide.model), without_ynn(decide.model.logits))
+        key = id(decide.model)
+        if key not in forwards:
+            forwards[key] = without_ynn(decide.model.logits)
+        forward = forwards[key]
         encoded = [row.encoded for row in rows]
         inputs = DecisionInputs.collate(encoded, decide.specials.pad)
         scores = np.asarray(forward(held, inputs, media=Images.joined(

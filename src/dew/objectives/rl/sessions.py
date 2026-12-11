@@ -884,6 +884,22 @@ def pack(sessions: Sequence[Session], width: int, *, rows: int | None = None,
     return packed
 
 
+def placed_advantages(packed: Mapping[str, np.ndarray], values: Sequence[np.ndarray]) -> np.ndarray:
+    """`packed`'s advantage column (`pack`'s) at `values`, each session's advantage at each of its calls
+    (`advantages`): each sampled id its call's, found where the pack placed it (`SESSION_INDEX_KEY`,
+    `CALL_INDEX_KEY`, as `reference_penalties` reads them), every other id as the pack left it, which no loss
+    reads. A column priced after the pack (a reward's reference penalty, `GRPOObjective.reward_kl`) is
+    written into the rows laid, none laid again."""
+    sampled = np.asarray(packed[RESPONSE_MASK_KEY]) > 0
+    owners = np.asarray(packed[SESSION_INDEX_KEY])[sampled], np.asarray(packed[CALL_INDEX_KEY])[sampled]
+    table = np.zeros((len(values), max((len(value) for value in values), default=1)), np.float32)
+    for index, value in enumerate(values):
+        table[index, :len(value)] = value
+    column = np.array(packed[ADVANTAGES_KEY], np.float32, copy=True)
+    column[sampled] = table[owners]
+    return column
+
+
 def _chain_slots(laid: ForkedRows, built: Sequence[_Chain], width: int) -> list[tuple[int, np.ndarray]]:
     """Each chain's row and the columns its ids stand at there (`ForkedRows.index`), its prompt's in its
     group's shared document."""

@@ -31,6 +31,7 @@ from diffusion_support import (
     karras_raw,
     scheduler_draw,
     seeded_schedule,
+    trajectory_vjp,
     ve_epsilon,
     vp_epsilon,
     walk,
@@ -164,9 +165,7 @@ LAW_DRAWS = 8
 """How many times a walk's draws its float64 twin takes to state a stochastic walk's law: the law's spread
 then errs by about 1/sqrt(2 x 8 x 49152), 0.11%, a fourteenth of the narrowing the gate resolves at one
 seed's draws; its cutoffs, shared by every seed the gate pools, add about 0.36 to the gate's expected
-Pearson statistic. The twin is most of a stochastic walk's check, a hundred float64 steps over its rows
-(row 14231: sixteen times the draws took a registered solver's cases 174 s); a deterministic walk's law
-takes one walk's draws (`law_spread`)."""
+Pearson statistic. A deterministic walk's linear response needs no sampled estimate."""
 
 REACH = 0.05
 """How far a walk's law may spread from its data's (`DATA_STD`): a walk over a finite grid takes the
@@ -240,25 +239,31 @@ def _wide(walk: Walk, walking: Callable[[jax.Array, jax.Array], jax.Array], coun
 
 def assert_walks_its_law(walk: Walk, count: int = 256):
     """`walk`'s samples, each entry a draw of the law the walk takes its prior to (`law_spread`), drawn at
-    that law's deciles as a fair draw would (the sampling gate, over LAW_SEEDS seeds), and that law near its
-    data's. Its law is read off its float64 twin's walks at seeds of its own: one where its walk of no prior
-    draw is zero, exactly, so it draws no innovation, else LAW_DRAWS. Each walk's innovations are its key's,
-    as every registered solver's at its defaults are, so the draws are independent (a path a solver's own
-    seed pins, `DPMSolverSDE.seed`, is the same under every key, whose pinning its own test holds,
-    tests/test_source_schedulers.py). Its walks run side by side (`WALKERS`), each program's first alone, so
-    it compiles once: the float32 walk's and the twin's at once, then the gate's walks and the twin's."""
+    that law's deciles as a fair draw would, and that law near its data's. The Gaussian oracle's
+    deterministic reverse map is linear in each independent input entry: its wide response to one
+    prior standard deviation is its spread. A zero input in the same probe detects innovations; then
+    independent wide walks estimate their variance as well. Neither arm uses the gate's draws to set
+    its cutoffs, and the distribution check still uses every sample from each of its own seeds."""
     walking = walk.walking()
+    with jax.enable_x64():
+        scale = float(walk.process.sampler_schedule.prior_scale())
+        entries = (2, *walk.shape)
+        probe = jnp.zeros(entries, jnp.float64).at[1].set(scale)
+        zero, moved = np.asarray(walking(probe, walk.innovations(LAW_SEEDS + 1)))
     with concurrent.futures.ThreadPoolExecutor(max_workers=WALKERS) as pool:
-        still = pool.submit(walking, jnp.zeros((count, *walk.shape), jnp.float32),
-                            walk.innovations(LAW_SEEDS + 1))
-        first = pool.submit(_wide, walk, walking, count, LAW_SEEDS + 1)
-        innovated = bool(np.any(np.asarray(still.result())))
-        narrow = [pool.submit(lambda seed: np.asarray(walking(*walk.drawn(count, seed)), np.float64).ravel(),
-                              seed) for seed in range(LAW_SEEDS)]
-        more = range(LAW_SEEDS + 2, LAW_SEEDS + 1 + LAW_DRAWS) if innovated else ()
-        twin = [first.result(), *pool.map(functools.partial(_wide, walk, walking, count), more)]
-        samples = [future.result() for future in narrow]
-    spread = law_spread(walk, twin)
+        def draw(seed):
+            return np.asarray(walking(*walk.drawn(count, seed)), np.float64).ravel()
+
+        first = draw(0)
+        narrow = [pool.submit(draw, seed) for seed in range(1, LAW_SEEDS)]
+        if np.any(zero):
+            seeds = range(LAW_SEEDS + 1, LAW_SEEDS + 1 + LAW_DRAWS)
+            wide = functools.partial(_wide, walk, walking, count)
+            draws = [wide(seeds[0]), *pool.map(wide, seeds[1:])]
+            spread = law_spread(walk, draws)
+        else:
+            spread = float(np.sqrt(np.mean(np.square(moved))))
+        samples = [first, *(future.result() for future in narrow)]
     assert abs(spread - DATA_STD) < REACH, spread
     edges = np.asarray([statistics.NormalDist(0.0, spread).inv_cdf(decile / 10) for decile in range(1, 10)])
 
@@ -498,14 +503,16 @@ def flaxdiff_walk(solver, x_T, times):
     times = jnp.asarray(times, x_T.dtype)
     denoise = StandIn(process)
 
-    x, state = x_T, flaxdiff_start(solver, x_T)
-    latents = []
-    for i in range(times.shape[0] - 1):
-        t, t_next = jnp.full((x.shape[0],), times[i]), jnp.full((x.shape[0],), times[i + 1])
+    def interval(carry, pair):
+        x, state = carry
+        t, t_next, i = pair
+        t, t_next = jnp.full((x.shape[0],), t), jnp.full((x.shape[0],), t_next)
         denoised, eps = denoise(x, t)
         x, state = solver.step(x, t, t_next, denoised, eps, state, jax.random.PRNGKey(i), process, denoise)
-        latents.append(x)
-    return jnp.stack(latents)
+        return (x, state), x
+
+    return jax.lax.scan(interval, (x_T, flaxdiff_start(solver, x_T)),
+                        (times[:-1], times[1:], jnp.arange(len(times) - 1)))[1]
 
 
 def flaxdiff_walked(solver):
@@ -515,9 +522,7 @@ def flaxdiff_walked(solver):
     def walked(inputs):
         x_T = jnp.asarray(inputs["x_T"])
         times = inputs["times"]
-        latents, pullback = jax.vjp(lambda x: flaxdiff_walk(solver, x, times), x_T)
-        (gradient,) = pullback(jnp.zeros_like(latents).at[-1].set(inputs["cotangent"]))
-        return {**{f"after {index}": latent for index, latent in enumerate(latents)}, "gradient": gradient}
+        return trajectory_vjp(lambda x: flaxdiff_walk(solver, x, times), x_T, inputs["cotangent"], "gradient")
 
     return walked
 
@@ -684,22 +689,25 @@ def diffusers_walked(name: str, grid):
     solver = DIFFUSERS_CASES[name]
     process, model = reference_process(name)
     case = REFERENCE["cases"][name]
+    grid = np.asarray(grid, np.float32)
 
     @jax.jit
-    def walked_over(x_T, cotangent, times, initial):
-        latents, pullback = jax.vjp(lambda value: walk(solver, process, model, value, times, initial=initial),
-                                    x_T)
-        (gradient,) = pullback(jnp.zeros_like(latents).at[-1].set(cotangent.astype(latents.dtype)))
-        return {**{f"after {index}": latent for index, latent in enumerate(latents)}, "grad": gradient}
+    def walked_over(x_T, cotangent, times=None, initial=None):
+        # When this case keeps its grid, sample builds the fixed table once during tracing.
+        held = grid if times is None else times
+        return trajectory_vjp(lambda x: walk(solver, process, model, x, held, initial=initial),
+                              x_T, cotangent, "grad")
 
     @dew_programs
     def walked(inputs):
         times = seeded_schedule(case["scheduler"], case["convention"], grid, np.asarray(inputs["jitter"]),
                                 betas=BETAS, karras=REFERENCE["karras"], edm=REFERENCE["edm"]).times
-        x_T = jnp.asarray(inputs["x_T"])
+        x_T, cotangent = jnp.asarray(inputs["x_T"]), jnp.asarray(inputs["cotangent"])
+        if np.array_equal(times, grid):
+            return walked_over(x_T, cotangent)
         with on_host():
             initial = solver.init(x_T, jnp.asarray(times), process, key=request_key(0))
-        return walked_over(x_T, jnp.asarray(inputs["cotangent"]), jnp.asarray(times), initial)
+        return walked_over(x_T, cotangent, jnp.asarray(times), initial)
 
     return walked
 

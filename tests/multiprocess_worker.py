@@ -70,12 +70,7 @@ def checkpoint_dir(base: str | Path, name: str) -> Path:
 
 
 def make_objective():
-    """Squared error against the input through the real DiT, no randomness.
-
-    dew is imported here, not at module scope, because a JAX backend opened
-    before jax.distributed.initialize() would pin the process to its own
-    devices, and this module is imported before the pool is joined.
-    """
+    """A deterministic DiT. Import it only after joining the pool, before any JAX device query."""
     import jax.numpy as jnp
     from diffusion_support import DeterministicObjective
 
@@ -252,12 +247,11 @@ def dump_params(path: Path, params) -> None:
 def mode_topology(args) -> dict:
     import jax
 
-    from dew._cache import persist_compilations
     from dew.distributed.batches import shard_batch
     from dew.distributed.placement import MeshSpec
     from dew.training import runtime
 
-    persist_compilations()
+    runtime.ready_process()  # A fit readies the process again after prepare_process joined the pool.
     mesh = MeshSpec(fsdp=args.fsdp_size).build()
     rows = BATCH // args.processes
     local = row_marked_batch()[args.process_id * rows:(args.process_id + 1) * rows]
@@ -290,7 +284,6 @@ def mode_topology(args) -> dict:
         "preserved_rows": sorted({int(value) for shard in owned.addressable_shards
                                   for value in np.asarray(shard.data)[:, 0]}),
         "run_timestamp": runtime.run_timestamp(), "cached": jax.config.jax_enable_compilation_cache,
-        # This process's own wall clock, in the time zone its environment names (TZ).
         "own_clock": datetime.now().strftime("%Y-%m-%d_%H:%M:%S"),
         "grid_refusals": grid_refusals(mesh),
     }
@@ -669,7 +662,9 @@ def mode_fit(args) -> dict:
         # A refusal the run expects: what it refused with, and the steps it observed and saved first.
         return {"refused": type(refusal).__name__, "written_steps": checkpoints.committed(),
                 "observed": [] if observe is None else [step for step, _ in observe.values]}
-    dump_params(args.out.with_suffix(".npz"), state.variables)
+    # Compare recovered averages bit for bit beside their live weights, including after a lost copy.
+    dump_params(args.out.with_suffix(".npz"),
+                (state.variables, state.ema) if args.local_dir else state.variables)
     if observe is not None:
         # Each observation is already whole on this host: written as it is, gathered by nothing.
         np.savez(args.out.with_suffix(".observed.npz"), **{
@@ -694,34 +689,33 @@ def mode_fit(args) -> dict:
 
 
 def mode_local_made(args, *, lost: bool = False) -> dict:
-    """A pool's local step restored into a template that holds, beside the step's leaves, an array the
-    step never wrote, made where none of them lies, as a restore's template makes a scheduled solver's
-    horizons that a step written before a state held them lacks: whether its own shards of every written
-    leaf restore as written, and the made array as made, or the refusal it was refused with. Where `lost`,
-    process 1's local copy is gone before the restore, as a replaced host's is: its written leaves come
-    from process 0's replica."""
+    """Reopen a scored save on both tiers. A lost local copy reads rank zero's replica."""
     import shutil
 
     import jax
     import jax.numpy as jnp
     from jax.experimental import multihost_utils
 
+    from dew.checkpoints import Checkpoints
+
     trainer = build_trainer(args.name, args.run_dir, args.fsdp_size, local_dir=args.local_dir, local_every=1)
     checkpoints = trainer.checkpoints
     assert checkpoints is not None
-    # The state on the mesh, each process holding its own shards, as a pool's run holds it.
     placed, _, _ = trainer.place()
-    # The state a first step left, which the step it is saved under names (`_filled`).
     state = dataclasses.replace(placed, step=placed.step + 1)
-    checkpoints.save_local(1, state, None)
-    checkpoints.wait()
+    progress = {"consumed_examples": BATCH}
+    with checkpoints:
+        checkpoints.save(1, state, control=progress)
+        checkpoints.save_local(1, state, None, control=progress)
+        checkpoints.scored(1, {"val/loss": 0.5}, control={"patience": 3})
     if lost:
         if jax.process_index() == 1:
             shutil.rmtree(Path(args.local_dir) / "process1")
         multihost_utils.sync_global_devices("local copy lost")
-        checkpoints = build_trainer(args.name, args.run_dir, args.fsdp_size, local_dir=args.local_dir,
-                                    local_every=1).checkpoints
-        assert checkpoints is not None
+    with Checkpoints(checkpoints.directory) as persistent:
+        expected = persistent.control(1)
+    assert expected == {**progress, "patience": 3}
+    checkpoints = Checkpoints(checkpoints.directory, local_directory=args.local_dir, local_every=1)
     made = jax.device_put(jnp.arange(3.0), jax.local_devices()[0])
     shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=leaf.sharding),
                           state)
@@ -735,10 +729,11 @@ def mode_local_made(args, *, lost: bool = False) -> dict:
     def own(tree) -> list[np.ndarray]:
         return [np.asarray(shard.data) for leaf in jax.tree.leaves(tree) for shard in leaf.addressable_shards]
 
-    written = own((state.variables, state.opt_state))
+    written = own((state.variables, state.opt_state, state.ema))
     kept = {name: tree for name, tree in restored.variables.items() if name != "made"}
-    read = own((kept, restored.opt_state))
-    return {"refused": None, "made": np.asarray(restored.variables["made"]["leaf"]).tolist(),
+    read = own((kept, restored.opt_state, restored.ema))
+    return {"refused": None, "control": checkpoints.control(1),
+            "made": np.asarray(restored.variables["made"]["leaf"]).tolist(),
             "as_written": len(written) == len(read) and all(
                 np.array_equal(left, right) for left, right in zip(written, read, strict=True))}
 

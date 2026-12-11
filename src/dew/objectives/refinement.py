@@ -80,10 +80,10 @@ class RefinementLoss:
     def require_scores(self, every_pass: bool = False, loop=None) -> RefinementLoss:
         if self.target != "best":
             return self
-        from dew.nn.pass_rules import LATEST, answers_refined
+        from dew.nn.pass_rules import answers_refined
 
         if (not every_pass or loop is None or not answers_refined(loop)
-                or loop.steps < 2 or loop.sampler not in LATEST):
+                or loop.steps < 2 or not loop.walk.latest):
             raise ValueError("the best refinement target needs an objective that scores every pass; "
                              "use pass_weights on a decision or language model")
         return self
@@ -266,15 +266,15 @@ def with_term(prediction: Ratio, term: Ratio, weight: float) -> Ratio:
 
 
 def rows_refined(prediction: Ratio, query: Query | None, ends: Mapping[str, Ends], step: Step,
-                 masses: jax.Array, term: RefinementLoss, model) -> tuple[Ratio, Ratio]:
+                 masses: jax.Array, term: RefinementLoss, model) -> tuple[Ratio, Ratio, jax.Array]:
     """`prediction` with each row's refinement term (`refinement_terms`, a row each document) joined at
     `weight` (`with_term`), each weighed by its row's share of the prediction's mass (`masses`, one a row:
     its losses' or elements' count, a filled row's none; `mass_weighted`), and that term, the step's
-    report: a task whose rows are its documents (`Supervised`, an image denoiser's). A task of packed
+    report, and each row's term before its weight and mass are applied. A task of packed
     documents weighs each by its own (`owned_masses`)."""
     terms = refinement_terms(query, ends, step, rows=masses.shape[0], term=term, model=model)
     refined = mass_weighted(terms, masses)
-    return with_term(prediction, refined, term.weight), refined
+    return with_term(prediction, refined, term.weight), refined, terms
 
 
 class Sums(NamedTuple):
