@@ -53,16 +53,14 @@ from dew.training.transaction import Committed
 BAD_LOSS_STEPS = 5
 
 
-def committed_tokens(control: dict) -> int:
-    """The tokens a checkpoint's `control` says its run's committed updates trained on, taken out of
-    it, 0 where it counted none. A checkpoint whose control counts every step's tokens under
-    `tokens`, a field runs wrote before they counted commits, is refused by name: its count holds
-    rejected attempts and unfinished windows, and no count of this Dew's reads it."""
+def committed_tokens(control: Mapping) -> int:
+    """Read a phase boundary without consuming the interval's clock. Legacy `tokens` includes
+    rejected attempts and partial updates and cannot supply this value."""
     if "tokens" in control:
         raise ValueError("this checkpoint counts every step's tokens under 'tokens', a field runs wrote "
                          f"before they counted their committed updates' ({COMMITTED_TOKENS!r}); resume it "
                          "under the Dew release that wrote it, or train afresh from its weights")
-    return int(control.pop(COMMITTED_TOKENS, 0))
+    return int(control.get(COMMITTED_TOKENS, 0))
 
 
 class Streak(NamedTuple):
@@ -424,13 +422,13 @@ class Interval:
     @classmethod
     def resumed(cls, control: dict, *, last_saved: int | None, skips_nonfinite: bool = False,
                 kept_paths: tuple[str, ...] = (), window: int = 1) -> Interval:
-        """An interval from now on, its token clock and its consumed examples read off a checkpoint's
-        `control` (`committed_tokens`), which it takes the clocks' fields out of, of a run whose update pools
-        `window` steps."""
+        """Take the saved clocks, leaving the stop rule's state in `control`."""
+        tokens = committed_tokens(control)
+        control.pop(COMMITTED_TOKENS, None)
         consumed = int(control.pop(CONSUMED_EXAMPLES, 0))
         committed = int(control.pop(CONSUMED_COMMITTED, consumed))
         dispatched = control.pop(DISPATCHED_MICROBATCHES, None)
-        return cls(time.time(), last_saved=last_saved, tokens_before_log=committed_tokens(control),
+        return cls(time.time(), last_saved=last_saved, tokens_before_log=tokens,
                    resumable=last_saved, consumed=consumed, consumed_before=consumed,
                    consumed_committed=committed, skips_nonfinite=skips_nonfinite, kept_paths=kept_paths,
                    microbatches=None if dispatched is None else int(dispatched), window=window)
