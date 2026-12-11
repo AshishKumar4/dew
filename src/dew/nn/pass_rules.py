@@ -171,10 +171,15 @@ class AnchorShift(nn.Module):
 
 
 def knot_weights(tau, knots: int) -> jax.Array:
-    """Each of `knots` evenly spaced times' weight at `tau` (a scalar or any array, `[..., knots]`, float32):
-    linear between the two knots around it, a knot alone at itself (0 and 1 among them)."""
-    grid = jnp.arange(knots, dtype=jnp.float32)
-    return jnp.maximum(0.0, 1.0 - jnp.abs(jnp.asarray(tau, jnp.float32)[..., None] * (knots - 1) - grid))
+    """Each of `knots` evenly spaced times' weight at `tau` (a scalar or any array, `[..., knots]`, in at
+    least float32, a wider time's own, a float64 twin's): linear between the two knots around it, a knot
+    alone at itself (0 and 1 among them)."""
+    from .precision import at_least_fp32
+
+    held = jnp.asarray(tau)
+    dtype = at_least_fp32(held.dtype) if jnp.issubdtype(held.dtype, jnp.floating) else jnp.float32
+    grid = jnp.arange(knots, dtype=dtype)
+    return jnp.maximum(0.0, 1.0 - jnp.abs(held.astype(dtype)[..., None] * (knots - 1) - grid))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -235,8 +240,8 @@ class ResidualReads:
         return (1.0, *(float(self.previous_weight),) * blocks, *(1.0,) * (count - 1 - blocks))
 
     def row_weights(self, *, index=None, tau=None) -> jax.Array:
-        """An evaluation's weights over the reads' rows `[..., rows]`, float32: by pass, the one-hot of later
-        pass `index` (from 0, the second pass), static or traced; by time, `knot_weights` at `tau`."""
+        """An evaluation's weights over the reads' rows `[..., rows]`: by pass, the one-hot of later pass
+        `index` (from 0, the second pass), static or traced, float32; by time, `knot_weights` at `tau`."""
         if isinstance(self.read_at, PassReads):
             return jax.nn.one_hot(index, self.read_at.rows, dtype=jnp.float32)
         return knot_weights(tau, self.read_at.knots)
