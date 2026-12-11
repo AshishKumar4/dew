@@ -119,7 +119,7 @@ _GRID: contextvars.ContextVar[tuple[tuple[str, ...], tuple[int, ...]]] = context
 
 def grid() -> tuple[tuple[str, ...], tuple[int, ...]]:
     """The grid's axes by name and its cluster's extents, its first axes', of the Mosaic GPU launch whose
-    body is tracing (`kernel`): what a coordinate read afresh reads (`templates.mosaic.fresh_index`)."""
+    body is tracing (`kernel`): what a coordinate read afresh reads (`templates.block_reads.fresh_index`)."""
     return _GRID.get()
 
 

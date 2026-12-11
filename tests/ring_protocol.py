@@ -68,7 +68,15 @@ from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.extend import core as jcore
 
 from dew.nn import derivative_kinds
-from dew.nn.kernels.templates import across, after_walk, gathered, inline_forms, mosaic, mosaic_sm80
+from dew.nn.kernels.templates import (
+    across,
+    after_walk,
+    block_reads,
+    gathered,
+    inline_forms,
+    mosaic,
+    mosaic_sm80,
+)
 from dew.nn.programs import called
 
 THREAD_AXIS = "wg"
@@ -235,8 +243,8 @@ class _Interpreter:
         for a body of a type there is none for, whose waits or arrivals the checker would not see."""
         params = equation.params
         body = params["mgpu_fn"]
-        if isinstance(body, mosaic.BlockRead):
-            # A grid axis's index read afresh where it is used (`mosaic.fresh_index`): `axis_index`'s.
+        if isinstance(body, block_reads.BlockRead):
+            # A grid axis's index read afresh where it is used (`block_reads.fresh_index`): `axis_index`'s.
             return [np.int32(0)]
         read = INLINED.get(type(body))
         if read is None:
