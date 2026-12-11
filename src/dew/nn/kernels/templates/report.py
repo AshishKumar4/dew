@@ -12,6 +12,7 @@ import contextvars
 import dataclasses
 import functools
 import hashlib
+import inspect
 import json
 import logging
 import operator
@@ -219,6 +220,37 @@ def forming(form: Hashable, at: Hashable = None) -> Iterator[None]:
         yield
     finally:
         _FORM.reset(token)
+
+
+def unnamed(value) -> bool:
+    """Whether `value` reaches, as `tuning.holdable` walks it (a partial's parts, a function's defaults, a
+    tuple's or frozenset's items, an unchangeable mapping's, a dataclass's fields, a prepared hook's source),
+    a function its module and qualified name do not name alone: a local function or a lambda (`<` in its
+    name), which a form's structural key (`forming`, `terms.parameter_key`) reads by that name, where its
+    launch's identity reads it by what it computes (`tuning.KernelOp.identified`)."""
+    from dew.nn.kernels.tuning import Prepared
+
+    parts, seen = [value], set()
+    while parts:
+        part = parts.pop()
+        if id(part) in seen:
+            continue
+        seen.add(id(part))
+        if isinstance(part, functools.partial):
+            parts += [part.func, *part.args, *part.keywords.values()]
+        elif inspect.isfunction(part):
+            if "<" in part.__qualname__:
+                return True
+            parts += [*(part.__defaults__ or ()), *(part.__kwdefaults__ or {}).values()]
+        elif type(part) is targets.Frozen:
+            parts += [*part.keys(), *part.values()]
+        elif isinstance(part, (tuple, frozenset)):
+            parts += list(part)
+        elif isinstance(part, Prepared):
+            parts.append(part.source)
+        elif dataclasses.is_dataclass(part) and not isinstance(part, type):
+            parts += [getattr(part, field.name, None) for field in dataclasses.fields(part)]
+    return False
 
 
 _LAUNCHES: dict[str, Launch] = {}

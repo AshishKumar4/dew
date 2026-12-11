@@ -995,7 +995,10 @@ def test_a_hook_that_forms_a_unit_axis_compiles_for_an_h100():
     ledger 1428), the training forward and the backward lowered and compiled by ptxas for an H100 on this
     CPU (tests/kernel_compile.py), within its shared memory (`failures`: no lowering error, no block past
     it). Its registers at the derived tiles are the template's register model's (ledger 1617), hooked or
-    not."""
+    not. The two hooks, one function a loop defined apart from its `axis` default, and two lambdas begun on
+    one line apart from a constant, each compile as their own kernels: a held launch's kernels named by its
+    form read a local function by its name alone, so each pair took one name and the second was refused as
+    the first launch's (row 14179's check, a graded run on 1f1b804059)."""
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_mosaic_kernels, failures
 
@@ -1003,11 +1006,15 @@ def test_a_hook_that_forms_a_unit_axis_compiles_for_an_h100():
     spans = template.spans(queries, queries, 1, causal=True)
     query = jax.ShapeDtypeStruct((1, queries, 4, 128), jnp.bfloat16)
     key = jax.ShapeDtypeStruct((1, queries, 2, 128), jnp.bfloat16)
-    cases = []
+    mods = {}
     for axis in (0, 1):
         def score_mod(s, q_pos, k_pos, *, axis=axis):
             return s + 0.01 * (q_pos[:, :1] if axis == 0 else k_pos[:1, :]).astype(s.dtype)
 
+        mods[f"step-axis{axis}"] = score_mod
+    mods["near"], mods["far"] = lambda s, q, k: s + 0.01 * q[:, :1], lambda s, q, k: s + 0.02 * q[:, :1]
+    cases = []
+    for name, score_mod in mods.items():
         hooks = template.Hooks(score=Hook(score_mod))
 
         def backward(query, key, value, dout, *, hooks=hooks):
@@ -1016,8 +1023,7 @@ def test_a_hook_that_forms_a_unit_axis_compiles_for_an_h100():
             grads = attention_mosaic.backward(query, key, value, spans, hooks, dout, residuals=residuals)
             return grads.query, grads.key, grads.value
 
-        cases.append(KernelCase(f"step-axis{axis}", lambda backward=backward: (backward,
-                                                                               (query, key, key, query))))
+        cases.append(KernelCase(name, lambda backward=backward: (backward, (query, key, key, query))))
     found = compile_mosaic_kernels(cases, "sm90")
     assert not failures(found), "\n".join(failures(found))
 
