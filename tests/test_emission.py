@@ -130,25 +130,27 @@ SCALAR_PREDICATES = [
     # int8's -1.
     (lambda wg: lax.max((wg * 254).astype(jnp.int16) + jnp.int16(1), jnp.int16(1)).astype(jnp.int8) == -1,
      [0, 128]),
-    # A clamp of a product stated unsigned of signed operands, between unsigned bounds: its product unknown,
-    # both branches (Lane's own typing takes the upper bound at both warpgroups, base review 117cc9088 F1).
+    # A clamp of a minimum stated unsigned of signed operands, between unsigned bounds: its minimum unknown,
+    # both branches (Lane's own typing takes the upper bound at both warpgroups, base review 117cc9088 F1;
+    # a product so stated Mosaic GPU no longer lowers).
     (lambda wg: lax.clamp((wg - 5).astype(jnp.uint32),
-                          lax.mul_p.bind(wg - 2, jnp.int32(1), out_dtype=jnp.dtype(jnp.uint32)),
+                          lax.min_p.bind(wg - 2, jnp.int32(2 ** 30), out_dtype=jnp.dtype(jnp.uint32)),
                           (wg - 4).astype(jnp.uint32)) == (wg - 4).astype(jnp.uint32),
      [128, 128]),
     # A weak literal beside an int16 operand: Lane materializes it at int16, XLA's fold at int32. Unknown,
     # both branches (base review 7e470364e F1).
     (lambda wg: lax.mul_p.bind(256, (wg + 256).astype(jnp.int16), out_dtype=jnp.dtype(jnp.int16))
      == jnp.int16(0), [128, 128]),
-    # A select of a known arm and a product stated unsigned of signed operands: the product unknown, so the
+    # A select of a known arm and a minimum stated unsigned of signed operands: the minimum unknown, so the
     # select is too, and both warpgroups take the exponential, as Lane's does (base review 7e470364e F2).
     (lambda wg: lax.select_n(wg != 0, jnp.uint32(3),
-                             lax.mul_p.bind(wg - 1, jnp.int32(1), out_dtype=jnp.dtype(jnp.uint32)))
+                             lax.min_p.bind(wg - 1, jnp.int32(2 ** 30), out_dtype=jnp.dtype(jnp.uint32)))
      >= jnp.uint32(2), [128, 128]),
-    # Products stated boolean of integer operands are integers to Lane (2 and 3 times wg + 1, never equal),
-    # not booleans: unknown, both branches, as the GPU's inequality takes it (base review 7e470364e F3).
-    (lambda wg: lax.ne(lax.mul_p.bind(wg + 1, jnp.int32(2), out_dtype=jnp.dtype(jnp.bool_)),
-                       lax.mul_p.bind(wg + 1, jnp.int32(3), out_dtype=jnp.dtype(jnp.bool_))), [128, 128]),
+    # Maxima stated boolean of integer operands are integers to Lane (wg + 1's with 2 and with 3, never
+    # equal), not booleans: unknown, both branches, as the GPU's inequality takes it (base review 7e470364e
+    # F3).
+    (lambda wg: lax.ne(lax.max_p.bind(wg + 1, jnp.int32(2), out_dtype=jnp.dtype(jnp.bool_)),
+                       lax.max_p.bind(wg + 1, jnp.int32(3), out_dtype=jnp.dtype(jnp.bool_))), [128, 128]),
 ]
 """Integer and boolean predicates on a warpgroup's index, each with the exponentials each of two warpgroups'
 programs prices where its row is exponentiated as it holds (`emission.emitted`)."""
@@ -160,8 +162,8 @@ SCALAR_IDS = ["truncated-quotient", "negative-divisor", "remainder-sign", "int8-
         "remainder-by-zero-unknown", "unsigned-quotient-by-zero-unknown",
         "least-quotient-by-minus-one-unknown", "least-remainder-by-minus-one-unknown",
         "min-at-another-signedness", "max-at-its-own-dtype", "max-converted-narrower",
-        "clamp-of-a-signed-product", "weak-literal-product", "select-of-a-stated-product",
-        "stated-boolean-products"]
+        "clamp-of-a-signed-minimum", "weak-literal-product", "select-of-a-stated-minimum",
+        "stated-boolean-maxima"]
 
 UNDEFINED = frozenset({"shift-past-width", "arithmetic-shift-past-width", "quotient-by-zero-unknown",
                        "remainder-by-zero-unknown", "unsigned-quotient-by-zero-unknown",
@@ -247,15 +249,15 @@ def test_a_folds_known_predicates_are_those_each_warpgroup_computes(semantics):
 
 
 @pytest.mark.parametrize("predicate, exponentials", [
-    # A product stated unsigned of signed operands is one Mosaic GPU types by rules of its own: unknown, both
+    # A minimum stated unsigned of signed operands is one Mosaic GPU types by rules of its own: unknown, both
     # branches at both warpgroups (Lane keeps its -1 signed, base review 68aa03836 F2).
-    (lambda wg: lax.ge(lax.mul_p.bind(wg - 1, jnp.int32(1), out_dtype=jnp.dtype(jnp.uint32)), jnp.uint32(2)),
-     256),
+    (lambda wg: lax.ge(lax.min_p.bind(wg - 1, jnp.int32(2 ** 30), out_dtype=jnp.dtype(jnp.uint32)),
+                       jnp.uint32(2)), 256),
     # The second warpgroup's 10 wraps to int4's -6.
     (lambda wg: (wg * 10).astype(jnp.int4) == -6, 128),
     # A float predicate counts both branches at both warpgroups.
     (lambda wg: wg.astype(jnp.float32) == jnp.float32(2.0 ** -140), 256),
-], ids=["product-at-another-signedness", "int4-wrap", "float-unknown"])
+], ids=["minimum-at-another-signedness", "int4-wrap", "float-unknown"])
 def test_a_launchs_cost_counts_a_scalar_predicate_as_the_gpu_computes_it(predicate, exponentials):
     """A kernel of two warpgroups exponentiating its row where a predicate on the warpgroup's index holds:
     its launch's cost (`emission.costed`, the estimate XLA and Dew's FLOP count read) states the

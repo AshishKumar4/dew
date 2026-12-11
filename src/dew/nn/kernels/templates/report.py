@@ -1946,6 +1946,13 @@ def price_settings() -> tuple[contextvars.ContextVar, ...]:
     return _CERTIFYING, _TARGETED, _PULLED, _FORM, *compiling.price_settings()
 
 
+def naming_settings() -> tuple[contextvars.ContextVar, ...]:
+    """The variables a held trace names its kernels within (`held_body`, `reading_launch`): traced, as a
+    kernel's name is its trace's, but no price's, the body naming its kernels held in their keys
+    (`_KERNELS`)."""
+    return _BODY, _READ
+
+
 def refusal_snapshot() -> tuple[tuple[str, Hashable, frozenset[Refused]], ...]:
     """Every (launch identity, config, spilled kernels with their roles, `Refused`) refused in this context (a
     `refusals` scope's, the process's, or the `reading` a trace reads), ordered, read as bookkeeping and no
