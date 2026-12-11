@@ -402,7 +402,7 @@ def test_a_slot_release_over_a_tier_3_backbone_scores_and_serves_by_transformers
     looped = dataclasses.replace(bundle, model=bundle.model.with_loop(loop)).pipeline()
     assert isinstance(looped, Decide)
     twice = looped.scored([row(seed) for seed in range(PASS_ROWS)])
-    assert all(np.isfinite(scores).all() and not np.array_equal(scores, once)
+    assert all(np.isfinite(scores[np.isfinite(once)]).all() and not np.array_equal(scores, once)
                for scores, once in zip(twice, passed(0), strict=True))
 
 

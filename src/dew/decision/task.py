@@ -1299,8 +1299,12 @@ class Decide(SavedRunTask, InItsForm):
                                         options=planned.options, context_length=self.context_length,
                                         width=shape.length, attention=self.layout.attention)
         held = self.variables if variables is None else variables
-        return encoded, self._forward(held, staged(inputs), media=staged(Images.joined(self.processor, seen)),
-                                      confidence_exit=confidence_exit)
+        # Under the weights' mesh, as a warm-up lowers it (`_compiled`): each program after the first reads
+        # the one before's results placed alike, whichever ran them.
+        mesh = mesh_of(held)
+        media = staged(Images.joined(self.processor, seen))
+        with contextlib.nullcontext() if mesh is None else jax.set_mesh(mesh):
+            return encoded, self._forward(held, staged(inputs), media=media, confidence_exit=confidence_exit)
 
     @property
     def context_length(self) -> int | None:
