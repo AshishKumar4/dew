@@ -2,11 +2,9 @@
 pretrained backbone: trained as an adapter, counted in its training work, and served, each request's
 answer read from its own context."""
 
-import copy
 import dataclasses
 import functools
 import itertools
-from collections.abc import Sequence
 from pathlib import Path
 
 import jax
@@ -23,8 +21,6 @@ from dew.data.dataset import DataPartition
 from dew.data.text import ByteTokenizer
 from dew.decision import Choice, Decide, Example
 from dew.decision.config import CrossContext
-from dew.decision.images import Images
-from dew.decision.inputs import DecisionInputs
 from dew.decision.layout import SegmentLayout, Specials
 from dew.decision.model import DecisionModel
 from dew.decision.objective import DecisionObjective
@@ -33,7 +29,6 @@ from dew.inputs import CharTable
 from dew.interop import Pretrained
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.cross_attention import CrossAttention
-from dew.nn.multimodal import MultimodalTransformer
 from dew.training import Trainer, TrainerAdvanced
 
 pytestmark = pytest.mark.mesh
@@ -55,9 +50,6 @@ SPECIALS = Specials(begin=None, separator=10, marker=0, marker_text="\x00", pad=
 
 QUESTION = {"pick": Choice("Which one?", ["a", "b", "c"])}
 
-WORDS = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "note", "first"]
-
-
 def conditioned(segments: int, max_len: int) -> DecisionObjective:
     """A decision over the tiny Llama with fresh cross-attention before its two layers, its context up to 32
     tokens read through the backbone's own pass, its rows laid out by bytes, at most `segments` rows a
@@ -74,54 +66,12 @@ def examples() -> list[Example]:
     return [Example(text, QUESTION, {"pick": label}, context=note) for text, label, note in ROWS]
 
 
-def in_float64(task: Decide) -> Decide:
-    """`task` computing in float64: its backbone, a multimodal one's language model too, and its head,
-    over its weights widened (`reference_error.widened`), for a truth under `jax.enable_x64`."""
-    backbone = task.model.backbone.clone(dtype=jnp.float64)
-    if isinstance(backbone, MultimodalTransformer):
-        backbone = backbone.clone(language_model=backbone.language_model.clone(dtype=jnp.float64))
-    model = DecisionModel(backbone, task.model.head.clone(dtype=jnp.float64))
-    return dataclasses.replace(task, model=model, variables=widened(task.variables))
-
-
-COMPILED = {}
-"""Each model's forward (`DecisionModel.logits`), compiled once without YNNPACK's fusions
-(`without_ynn`): the numerical checks here compare two Dew programs."""
-
-
-def scored(task: Decide, asked: Sequence[tuple[str, str | None]], images=()) -> np.ndarray:
-    """The real options' logits of `asked`'s requests, each a state and a context, laid out by `task`
-    and collated into one pass (each request's images beside it where given, one request a pass),
-    through its model compiled without YNNPACK's fusions."""
-    forward = COMPILED.setdefault(id(task.model), without_ynn(task.model.logits))
-    if images:
-        [(state, context)] = asked
-        assert task.processor is not None and task.layout.images
-        media = Images.of(task.processor, images, task.processor.image_text())
-        [row] = task._encoded(state, QUESTION, media.tokens, context=context)
-        inputs = DecisionInputs.collate([row], task.specials.pad, context_length=task.context_length)
-        logits = forward(task.variables, inputs, media=media.inputs(task.processor, row))
-    else:
-        # Laid out as a call over requests lays them out (`Decide.rows`).
-        rows = [row for own in task.rows([(state, QUESTION) for state, _ in asked],
-                                         contexts=[context for _, context in asked]) for row in own]
-        inputs = DecisionInputs.collate(rows, task.specials.pad, context_length=task.context_length)
-        logits = forward(task.variables, inputs)
-    return np.asarray(logits)[np.asarray(inputs.options)]
-
-
-def drawn(seed) -> tuple[str, str]:
-    """A seed's state and context, of the fixture's words."""
-    rng = np.random.default_rng([0xC0E8, int(seed)])
-    return " ".join(rng.choice(WORDS, 6)), " ".join(rng.choice(WORDS, int(rng.integers(1, 6))))
-
-
 def opened(variables, value: float = 1.0):
     """`variables` with every cross-attention gate at `value`, so the blocks' reading joins the stream."""
     tree = thaw(variables)
 
     def gate(path, leaf):
-        return np.full_like(np.asarray(leaf), value) if "alpha_" in str(path[-1]) else leaf
+        return jnp.full_like(leaf, value) if "alpha_" in str(path[-1]) else leaf
 
     return {**tree, "params": jax.tree_util.tree_map_with_path(gate, tree["params"])}
 
@@ -158,49 +108,57 @@ def packed_arms(packed: DecisionObjective, alone: DecisionObjective, rows):
                for name, objective in (("packed", packed), ("alone", alone))}
     assert max(int(np.max(window["segments"])) for window in windows["packed"]) > 1, "no window packed two"
 
-    def scored(objective, batches, variables) -> dict[str, np.ndarray]:
-        """Each row's real options' logits, keyed by its tokens' text."""
-        forward = COMPILED.setdefault((id(objective.model), "packed"), without_ynn(
-            lambda variables, inputs: objective.model.logits(variables, inputs)))
-        logits = {}
+    def plan(objective, batches):
+        """The inputs and output positions actually judged, independent of the drawn weights."""
+        seen, reads = set(), []
         for batch in batches:
-            inputs = laid_out(batch, objective.bounds.segments, spans_in_context=objective.spans_in_context,
-                              attention=objective.layout.attention)
-            held = np.asarray(forward(variables, inputs))
             options, owners = np.asarray(batch["options"]), np.asarray(batch["question_rows"])
-            # Rows that carry no context read none.
             contexts = np.asarray(batch.get("context_segments", np.zeros((len(owners), 0), np.int32)))
             context = np.asarray(batch.get("context", contexts))
+            picks = {}
             for window, segments in enumerate(np.asarray(batch["segments"])):
                 for row in range(1, int(segments.max()) + 1):
                     own = np.asarray(batch["tokens"])[window][segments == row]
-                    read = context[window][contexts[window] == row]
-                    asked = owners[window] == row
-                    key = b"\0".join(bytes(part.astype(np.uint8)) for part in (own, read))
-                    real = options[window][asked]
-                    logits.setdefault(key.decode(errors="replace"), held[window][asked][real])
-        return dict(sorted(logits.items()))
+                    note = context[window][contexts[window] == row]
+                    parts = (bytes(part.astype(np.uint8)) for part in (own, note))
+                    key = b"\0".join(parts).decode(errors="replace")
+                    if key not in seen:
+                        seen.add(key)
+                        mask = (owners[window] == row)[:, None] & options[window]
+                        picks[key] = window * options[window].size + np.flatnonzero(mask)
+            if picks:
+                inputs = laid_out(batch, objective.bounds.segments, spans_in_context=objective.spans_in_context,
+                                  attention=objective.layout.attention)
+                reads.append((inputs, picks))
+        return reads
 
-    def arm(objective, batches):
-        return as_given(lambda variables: scored(objective, batches, variables))
+    def arm(model, reads):
+        forward = without_ynn(model.logits)
+        @as_given
+        def score(variables):
+            result = {}
+            for inputs, picks in reads:
+                logits = np.asarray(forward(variables, inputs)).ravel()
+                result.update((key, logits[indices]) for key, indices in picks.items())
+            return dict(sorted(result.items()))
+        return score
 
-    # A draw of every parameter, the backbone's too: `init` alone takes the objective's held checkpoint
-    # as its tree, the same at every seed (`Objective.init`), which leaves check 1 one rounding draw; a
-    # draw's leaves are its arrays, unboxed of their axes, as a loaded tree's are.
-    initialized = jax.jit(lambda key: unboxed(packed.init(key, variables={})))
-    wide = copy.copy(alone)
-    wide.model = DecisionModel(alone.model.backbone.clone(dtype=jnp.float64),
-                               alone.model.head.clone(dtype=jnp.float64), alone.model.context_encoder)
+    # Draw every parameter (init with a held checkpoint would give one draw at every seed).
+    initialized = jax.jit(lambda key: opened(unboxed(packed.init(key, variables={}))))
+    wide = DecisionModel(alone.model.backbone.clone(dtype=jnp.float64),
+                         alone.model.head.clone(dtype=jnp.float64), alone.model.context_encoder)
+    isolated = plan(alone, windows["alone"])
+    wide_score = arm(wide, isolated)
 
     @as_given
     def truth(variables):
-        with jax.enable_x64(new_val=True):
-            return scored(wide, windows["alone"], widened(variables))
+        with jax.enable_x64():
+            return wide_score(widened(variables))
 
     def draw(seed):
-        return (opened(initialized(jax.random.key(seed))),)
+        return (initialized(jax.random.key(seed)),)
 
-    return arm(packed, windows["packed"]), arm(alone, windows["alone"]), draw, truth
+    return arm(packed.model, plan(packed, windows["packed"])), arm(alone.model, isolated), draw, truth
 
 
 def assert_packed_as_alone(packed: DecisionObjective, alone: DecisionObjective, rows, what: str, seeds: int):
