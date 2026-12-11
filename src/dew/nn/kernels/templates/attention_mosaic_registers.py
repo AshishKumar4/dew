@@ -219,8 +219,13 @@ def forward_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dty
         phases.append([logits, held if sliced else (block_q, block_k * family.lhs_copies, dtype)])
     if natural:
         # TMEM-scoped families (`scopes_products`) read logits back and convert layout into `natural_exp`;
-        # `scaled` already carries `core`'s logits beside the exponential tiles.
-        nat_logits = 3 if scopes_products(family) and not scaled else 2
+        # `scaled` already carries `core`'s logits beside the exponential tiles. A family whose products read
+        # shared operands into accumulator registers (wgmma's) holds a third score tile through the
+        # exponential's index arithmetic, scaled or not: an H100's natural forward at 64 x 128 on two
+        # consumers needs about 245 registers a thread where two priced it at 224, its scaled walk about
+        # 289 against 240 (ptxas's spills on JAX 0.12.2.post17, row 15735's pin).
+        shared_operands = not (scopes_products(family) or family.operands_in_registers)
+        nat_logits = 3 if shared_operands or (scopes_products(family) and not scaled) else 2
         phases.append([logits] * nat_logits + [bits] + ([*core, *scaled_terms] if scaled else []))
         if residuals:
             phases.append([logits, weights, weights, bits, bits, *drop_tiles])
