@@ -484,14 +484,14 @@ def _paired_output(call: Call, slots, loaded: tuple, staged: Sequence, beta_ref,
         for r in range(blocks):
             row_block(r, [(Parts(pairs(r, b), held.dtype), tile("values", held, b)) for b in range(r + 1)])
         return
-    width = tile("values", held, 0).shape[-1]
 
     def looped_block(r, carry):
         def one(b, acc):
             block = ("local", Parts(pairs(r, b), held.dtype), tile("values", held, b))
             return issue.summed([block], into=acc)
 
-        row_block(r, lambda: jax.lax.fori_loop(0, r + 1, one, family.as_tile(family.zeros((pair, width)))))
+        # Each block of pairs' products into the decayed memory's accumulator, one accumulator live.
+        row_block(r, lambda into: jax.lax.fori_loop(0, r + 1, one, family.as_tile(into)))
         return carry
 
     jax.lax.fori_loop(0, blocks, looped_block, None)

@@ -14,8 +14,7 @@ import pytest
 from generation_support import COMPILES_ON_CPU, INTERPRETS, here, on_a_v5e, on_the_host
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
-from jax.sharding import Mesh
-from kernel_compile import gate_generations, stated_outputs
+from kernel_compile import gate_generations, lowered_for, stated_outputs
 from reference_error import ahead_arm, equations
 
 from dew.nn.kernels import generation, targets
@@ -132,10 +131,7 @@ def test_a_ring_streams_tiles_of_their_own_trip_counts(consumers):
 def test_the_ring_lowers_for_an_h100(consumers):
     """The ring's kernel lowers for an H100 on any host, as the GPU gate runs it."""
     x = jax.ShapeDtypeStruct(_stream().shape, jnp.bfloat16)
-    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
-    with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(mesh):
-        jax.jit(functools.partial(_ring_sums, interpret=False, consumers=consumers)).trace(x).lower(
-            lowering_platforms=("cuda",))
+    lowered_for(functools.partial(_ring_sums, interpret=False, consumers=consumers), (x,), "sm90")
 
 
 @pytest.mark.parametrize("bundle", ["wgmma", "tcgen05", "tcgen05.pair"])
@@ -637,10 +633,8 @@ def test_a_kernels_outputs_stated_as_its_operands_axes_are_stated_on_its_call():
 
     family = mosaic_sm100.RINGS
     x, w = (jax.ShapeDtypeStruct(each.shape, each.dtype) for each in _persisted_operands(family.rows))
-    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm100")
-    with generation.assumed("sm100"), jax.sharding.use_abstract_mesh(mesh):
-        lowered = jax.jit(functools.partial(_persisted_products, family=family, interpret=False)).trace(
-            x, w).lower(lowering_platforms=("cuda",))
+    persisted = functools.partial(_persisted_products, family=family, interpret=False)
+    lowered = lowered_for(persisted, (x, w), "sm100")
     assert lowered.out_info.shape == (x.shape[0], w.shape[1])
     assert [dims for _, dims in stated_outputs(lowered) if dims is not None] == [[[[[0, 0]], [[1, 1]]]]]
 
@@ -671,13 +665,12 @@ def test_a_few_rows_lower_on_every_bundle_their_device_issues(generation_name, r
     mma.sync's on TMA rings, so neither leaves Mosaic, row 4727), its tile padded to the bundle's least rows
     and storing only its own."""
     x, w = (jax.ShapeDtypeStruct(each.shape, each.dtype) for each in _persisted_operands(64))
-    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), generation_name)
-    with generation.assumed(generation_name), jax.sharding.use_abstract_mesh(mesh):
-        for family in bundles.layouts(generation_name, jnp.bfloat16, rows=rows):
-            padded = (PERSISTED_TILES * _padded(rows, family), x.shape[1])
-            lhs = jax.ShapeDtypeStruct(padded, x.dtype)
-            jax.jit(functools.partial(_persisted_products, family=family, interpret=False, rows=rows)).trace(
-                lhs, w).lower(lowering_platforms=("cuda",))
+    with generation.assumed(generation_name):
+        families = bundles.layouts(generation_name, jnp.bfloat16, rows=rows)
+    for family in families:
+        lhs = jax.ShapeDtypeStruct((PERSISTED_TILES * _padded(rows, family), x.shape[1]), x.dtype)
+        persisted = functools.partial(_persisted_products, family=family, interpret=False, rows=rows)
+        lowered_for(persisted, (lhs, w), generation_name)
 
 
 def test_the_tcgen05_persistent_walk_lowers_for_a_b200():
@@ -685,10 +678,7 @@ def test_the_tcgen05_persistent_walk_lowers_for_a_b200():
     from dew.nn.kernels.templates import mosaic_sm100
     family = mosaic_sm100.RINGS
     x, w = (jax.ShapeDtypeStruct(each.shape, each.dtype) for each in _persisted_operands(family.rows))
-    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm100")
-    with generation.assumed("sm100"), jax.sharding.use_abstract_mesh(mesh):
-        jax.jit(functools.partial(_persisted_products, family=family, interpret=False)).trace(x, w).lower(
-            lowering_platforms=("cuda",))
+    lowered_for(functools.partial(_persisted_products, family=family, interpret=False), (x, w), "sm100")
 
 
 def _relayed_products(q, k, v, *, interpret, weighed=lambda scores, side: scores * 2, side=None):
@@ -788,14 +778,6 @@ def test_a_role_relays_scores_through_tensor_memory_into_a_product_that_reads_th
     np.testing.assert_array_equal(got, weights @ np.asarray(v, np.float32))
 
 
-def test_the_relay_through_tensor_memory_lowers_for_a_b200():
-    """The relay lowers for a B200 on any host, as the GPU gate runs it."""
-    q, k, v = (jax.ShapeDtypeStruct(each.shape, each.dtype) for each in _relayed_operands())
-    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm100")
-    with generation.assumed("sm100"), jax.sharding.use_abstract_mesh(mesh):
-        jax.jit(functools.partial(_relayed_products, interpret=False)).trace(q, k, v).lower(
-            lowering_platforms=("cuda",))
-
 
 def _keys_first_products(k, q_t, statistic, do, *, interpret):
     """A tcgen05 attention backward's keys-first relay (row 4839): `Sᵀ = k qᵀ` into tensor memory with keys as
@@ -824,13 +806,14 @@ def test_a_keys_first_role_takes_each_querys_statistic_from_its_column_into_a_pr
     np.testing.assert_array_equal(got, weights @ np.asarray(do, np.float32))
 
 
-def test_the_keys_first_relay_lowers_for_a_b200():
-    """The keys-first relay lowers for a B200 on any host, as the GPU gate runs it."""
-    operands = tuple(jax.ShapeDtypeStruct(each.shape, each.dtype) for each in _keys_first_operands())
-    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm100")
-    with generation.assumed("sm100"), jax.sharding.use_abstract_mesh(mesh):
-        jax.jit(functools.partial(_keys_first_products, interpret=False)).trace(*operands).lower(
-            lowering_platforms=("cuda",))
+@pytest.mark.parametrize("relay", ["scores", "keys_first"])
+def test_the_relays_through_tensor_memory_lower_for_a_b200(relay):
+    """Each relay, the scores' and the keys-first one, lowers for a B200 on any host, as the GPU gate runs
+    it."""
+    products, operands = {"scores": (_relayed_products, _relayed_operands),
+                          "keys_first": (_keys_first_products, _keys_first_operands)}[relay]
+    shapes = tuple(jax.ShapeDtypeStruct(each.shape, each.dtype) for each in operands())
+    lowered_for(functools.partial(products, interpret=False), shapes, "sm100")
 
 
 def test_a_tpu_core_walks_the_persistent_tiles_interpreted():
@@ -1023,11 +1006,8 @@ def test_an_accumulator_feeds_the_next_product_on_any_warp_split(rows, m_warps):
     if here() != "cpu":
         pytest.skip(f"lowers for an A100 on a CPU, not on this {here()}")
     a, b, c = _chained_operands(rows)
-    shapes = [jax.ShapeDtypeStruct(x.shape, x.dtype) for x in (a, b, c)]
-    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm80")
-    with generation.assumed("sm80"), jax.sharding.use_abstract_mesh(mesh):
-        jax.jit(functools.partial(_chained, m_warps=m_warps, interpret=False)).trace(*shapes).lower(
-            lowering_platforms=("cuda",))
+    shapes = tuple(jax.ShapeDtypeStruct(x.shape, x.dtype) for x in (a, b, c))
+    lowered_for(functools.partial(_chained, m_warps=m_warps, interpret=False), shapes, "sm80")
 
 
 def an_accumulator_feeds_the_next_product_on_a_gpu(rows, m_warps):
@@ -1108,10 +1088,8 @@ def test_mma_sync_products_within_a_row_bound_keep_the_accumulator_past_it(m_war
             found = run(a, b, c, np.asarray(bounds, np.int32), family=family.bounded(constant),
                         interpret=INTERPRETED)
         np.testing.assert_array_equal(np.asarray(found), held)
-    shapes = [jax.ShapeDtypeStruct(x.shape, x.dtype) for x in (a, b, c, np.zeros(2, np.int32))]
-    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm80")
-    with generation.assumed("sm80"), jax.sharding.use_abstract_mesh(mesh):
-        run.trace(*shapes, family=family, interpret=False).lower(lowering_platforms=("cuda",))
+    shapes = tuple(jax.ShapeDtypeStruct(x.shape, x.dtype) for x in (a, b, c, np.zeros(2, np.int32)))
+    lowered_for(functools.partial(run, family=family, interpret=False), shapes, "sm80")
 
 
 def mma_sync_products_within_a_row_bound_on_a_gpu(m_warps):
@@ -1603,9 +1581,13 @@ def test_a_uniform_read_gives_each_lane_its_warps_lane_zero_value():
     np.testing.assert_array_equal(np.asarray(each_own), threads + 7)
 
 
-ONCE_BUNDLES = [pytest.param("wgmma", marks=INTERPRETS), pytest.param("fed", marks=INTERPRETS), "mxu"]
-"""The ways a family walks a once stream: held beside a ring, held by a consumer-fed bundle's loader, and a
-TPU core's fold, its kernels interpreted on any host."""
+ONCE_WALKS = [pytest.param(bundle, variant, marks=() if bundle == "mxu" else INTERPRETS,
+                           id=f"{bundle}-{variant}")
+              for variant in ("once", "prologue", "all_once") for bundle in ("wgmma", "fed", "mxu")
+              if (bundle, variant) != ("mxu", "prologue")]
+"""The ways a family walks a once stream (held beside a ring, held by a consumer-fed bundle's loader, and a
+TPU core's fold, its kernels interpreted on any host) by the walk that reads it: alone, beside a prologue (a
+GPU's alone), and with every operand once."""
 
 
 def _adding_loaded(step):
@@ -1693,55 +1675,35 @@ def test_a_walks_prologue_loads_before_it_waits_on_its_once_streams(bundle):
     assert "get" in order and order.index("get") < order.index("barrier_wait"), order
 
 
-@pytest.mark.parametrize("bundle", ONCE_BUNDLES)
-def test_a_walks_once_stream_loads_once_and_every_step_reads_it(bundle):
-    """Interpreted: a plain walk whose left operand is a once stream (`Walk.once`), its index map moving with
-    the step, on each way a family holds one: warpgroup MMA's producer loading it beside the ring, its
-    consumer-fed bundle's loading consumer before the walk (`fed.ConsumerFed.taken_once`), and a TPU core
-    folding it into its walked streams (`folded`); every step reads its step-zero block with its own ringed
-    block, so the walk sums that block times every step's: exactly, small integers in fp32. (tcgen05's plain
-    walks' accumulators are their persist's or their launch's tensor memory, which this one scopes none of;
-    mma.sync's pipeline refuses a once stream, `test_a_cp_async_walk_refuses_a_once_stream`.) On the host's
-    CPU (`on_the_host`)."""
+@pytest.mark.parametrize(("bundle", "variant"), ONCE_WALKS)
+def test_a_walks_once_streams_are_read_by_every_step(bundle, variant):
+    """Interpreted on the host's CPU (`on_the_host`): a plain walk whose left operand is a once stream
+    (`Walk.once`), its index map moving with the step, on each way a family holds one: warpgroup MMA's
+    producer loading it beside the ring, its consumer-fed bundle's loading consumer before the walk
+    (`fed.ConsumerFed.taken_once`), and a TPU core folding it into its walked streams (`folded`); every step
+    reads its step-zero block with its own ringed block, so the walk sums that block times every step's:
+    exactly, small integers in fp32. `prologue`, on a GPU's two ways: its prologue reads `w`'s first row from
+    global memory before the walk waits on its once streams (row 6657; a TPU core's walk reads HBM only by a
+    copy, its prologue none), every step adding it to the walk's carry, which its read adds to every row
+    (base review 584d4776f F1: a prologue whose value no step read held only the emitted order). `all_once`,
+    both operands once streams and no ring to rotate (a consumer-fed bundle's loading consumer one step
+    deep, as a ring family's walk is): every step reads the two step-zero blocks. (tcgen05's plain walks'
+    accumulators are their persist's or their launch's tensor memory, which this one scopes none of;
+    mma.sync's pipeline refuses a once stream, `test_a_cp_async_walk_refuses_a_once_stream`.)"""
     family, target, interpret = _once_bundle(bundle)
     x, w = _persisted_operands(family.rows)
     x = x[:family.rows]
     with generation.assumed(target), on_the_host():
-        got = np.asarray(_walked_once(x, w, family=family, interpret=interpret))
-    blocks = np.asarray(w, np.float32).reshape(PERSISTED_STEPS, PERSISTED_DEPTH, -1).sum(axis=0)
-    np.testing.assert_array_equal(got, np.asarray(x, np.float32)[:, :PERSISTED_DEPTH] @ blocks)
-
-
-@pytest.mark.parametrize("bundle", ONCE_BUNDLES[:2])
-def test_a_walks_prologue_value_reaches_every_step_beside_its_once_stream(bundle):
-    """Interpreted: the once-stream walk with a prologue (`Walk.prologue`) on a GPU's two ways of holding
-    one, the prologue reading `w`'s first row from global memory before the walk waits on its once streams
-    (row 6657; a TPU core's walk reads HBM only by a copy, its prologue none): every step adds that row to
-    the walk's carry, which its read adds to every row of the sums, so the output is the once-stream walk's
-    plus `PERSISTED_STEPS` times that row, exactly in fp32 (base review 584d4776f F1: a prologue whose value
-    no step read held only the emitted order)."""
-    family, target, interpret = _once_bundle(bundle)
-    x, w = _persisted_operands(family.rows)
-    x = x[:family.rows]
-    with generation.assumed(target):
-        got = np.asarray(_walked_once(x, w, family=family, interpret=interpret, prologue=True))
-    blocks = np.asarray(w, np.float32).reshape(PERSISTED_STEPS, PERSISTED_DEPTH, -1).sum(axis=0)
-    expected = np.asarray(x, np.float32)[:, :PERSISTED_DEPTH] @ blocks
-    np.testing.assert_array_equal(got, expected + PERSISTED_STEPS * np.asarray(w, np.float32)[0])
-
-
-@pytest.mark.parametrize("bundle", ONCE_BUNDLES)
-def test_a_walk_whose_every_operand_is_a_once_stream_reads_them_at_each_step(bundle):
-    """Interpreted: a plain walk of two operands both once streams, no ring to rotate (a consumer-fed
-    bundle's loading consumer one step deep, as a ring family's walk is): every step reads the two step-zero
-    blocks, so the walk sums their product once a step, on the host's CPU (`on_the_host`)."""
-    family, target, interpret = _once_bundle(bundle)
-    x, w = _persisted_operands(family.rows)
-    x = x[:family.rows]
-    with generation.assumed(target), on_the_host():
-        got = np.asarray(_walked_once(x, w, family=family, interpret=interpret, all_once=True))
-    first = np.asarray(x, np.float32)[:, :PERSISTED_DEPTH] @ np.asarray(w, np.float32)[:PERSISTED_DEPTH]
-    np.testing.assert_array_equal(got, PERSISTED_STEPS * first)
+        got = np.asarray(_walked_once(x, w, family=family, interpret=interpret,
+                                      prologue=variant == "prologue", all_once=variant == "all_once"))
+    left, right = np.asarray(x, np.float32)[:, :PERSISTED_DEPTH], np.asarray(w, np.float32)
+    if variant == "all_once":
+        expected = PERSISTED_STEPS * (left @ right[:PERSISTED_DEPTH])
+    else:
+        expected = left @ right.reshape(PERSISTED_STEPS, PERSISTED_DEPTH, -1).sum(axis=0)
+    if variant == "prologue":
+        expected = expected + PERSISTED_STEPS * right[0]
+    np.testing.assert_array_equal(got, expected)
 
 
 def _once_bundle(bundle: str):

@@ -13,14 +13,11 @@ selector taking a paged kernel (`select(PAGED, case)`, as the layer asks it,
 import contextlib
 
 import flax.linen as nn
-import generation_support
 import jax
 import jax.numpy as jnp
 import numpy as np
-import pytest
 from attention_oracle import traced_attention_terms
-from gpu_flow import cell
-from kernel_matrix import AXES, head_shapes
+from kernel_matrix import AXES, head_shapes, matrix_cell, ran_alone
 from reference_error import assert_as_exact
 
 from dew.nn import attention_kernels
@@ -202,9 +199,7 @@ CASES = (
 regenerated where the axes or the selectors' support change)."""
 
 
-@cell("decode", covers=lambda case: dict(zip(AXES["decode"], case, strict=True)))
-@pytest.mark.parametrize("case", [pytest.param(case, marks=generation_support.pinned(case[0]))
-    for case in CASES], ids="-".join)
+@matrix_cell("decode", CASES)
 def a_decode_step_is_on_par(case: tuple[str, ...]) -> None:
     """A decode step of `case` on its device, through its choice's route at its kernel, on par with the
     reference path's (check 1); its routes its layout's choice at that kernel (`KERNELS`)."""
@@ -212,10 +207,7 @@ def a_decode_step_is_on_par(case: tuple[str, ...]) -> None:
     with _precision(named), generation.routes() as routes:
         assert_as_exact(jax.jit(_step(named, reference=False)), jax.jit(_step(named, reference=True)),
                         _drawn(named), "-".join(case), seeds=SEEDS, terms=_terms(named))
-    recorded = {(found.choice, found.kernel) for found in routes}
-    unnamed = sorted(pair for pair in recorded
-                     if pair[0] not in CHOICES and pair[1] not in ("xla", "reference"))
-    assert (_choice(named), named["kernel"]) in recorded and not unnamed, (sorted(recorded), unnamed)
+    ran_alone(routes, (_choice(named), named["kernel"]), CHOICES, ("xla", "reference"))
 
 
 def per_shard(choice: str, kernel: str) -> dict:

@@ -16,14 +16,11 @@ import contextlib
 import functools
 import multiprocessing
 
-import generation_support
 import jax
 import jax.numpy as jnp
 import numpy as np
-import pytest
 from attention_oracle import kept, traced_attention_terms
-from gpu_flow import cell
-from kernel_matrix import AXES
+from kernel_matrix import AXES, matrix_cell
 from reference_error import assert_as_exact
 from test_attention_mosaic import FED, WGMMA, _residuals
 
@@ -238,12 +235,19 @@ def _supported_launches(call: tuple[tuple[str, str], ...]) -> frozenset[str]:
         return frozenset({winner})
 
 
+CENSUS_CLASSES = {"heads": "mha"}
+"""Axis values the backward's derivation takes alike, each class read once by the census (`supported`) at its
+one value: its query and key heads, every one of the census's 1,296 calls deriving the same config under
+each (ATTN-OPUS-CENSUS, 52e635687)."""
+
+
 def supported(case: dict[str, str]) -> bool:
     """Whether the route's derivation offers `case` (tests/kernel_matrix.py's census): its backward on the
     Mosaic mainloop in the case's launch form (the one launch only where the derivation takes one,
     `pin_of`), or on another mainloop in two. The derivation's offer, not what a run takes: certification
-    steps a proposal that spills to the next, which may be another form (`served`)."""
-    call = tuple((axis, value) for axis, value in case.items() if axis != "launch")
+    steps a proposal that spills to the next, which may be another form (`served`); its call read at its
+    class's value of each axis the derivation takes alike (`CENSUS_CLASSES`)."""
+    call = tuple((axis, CENSUS_CLASSES.get(axis, value)) for axis, value in case.items() if axis != "launch")
     return case["launch"] in _supported_launches(call)
 
 
@@ -337,9 +341,7 @@ width-256 one-launch cell added; an A100's calls of documents, spans priced as t
 take the two launches, those cells two)."""
 
 
-@cell("attention", covers=lambda case: dict(zip(AXES["attention"], case, strict=True)))
-@pytest.mark.parametrize("case", [pytest.param(case, marks=generation_support.pinned(case[0]))
-    for case in CASES], ids="-".join)
+@matrix_cell("attention", CASES)
 def a_routes_training_step_is_on_par(case: tuple[str, ...]) -> None:
     """The route's training step of `case` on its GPU on par with the reference path's (check 1), its launch
     form pinned as a run takes it (`pin_of(certified=True)`, the form its cell is declared served in): its

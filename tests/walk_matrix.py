@@ -10,14 +10,11 @@ at a time in float64 the truth. What each serves is its selector's (`diagonal.DI
 
 import functools
 
-import generation_support
 import jax
 import jax.numpy as jnp
-import pytest
 import test_diagonal_scan
 import test_wkv4
-from gpu_flow import cell
-from kernel_matrix import AXES
+from kernel_matrix import AXES, matrix_cell
 from reference_error import assert_as_exact
 
 from dew.nn.kernels import diagonal, generation, rwkv4
@@ -101,9 +98,7 @@ CASES = (
 (`kernel_matrix.covering("channel_walk")`, regenerated where the axes or the selectors' support change)."""
 
 
-@cell("channel_walk", covers=lambda case: dict(zip(AXES["channel_walk"], case, strict=True)))
-@pytest.mark.parametrize("case", [pytest.param(case, marks=generation_support.pinned(case[0]))
-    for case in CASES], ids="-".join)
+@matrix_cell("channel_walk", CASES)
 def a_channel_walks_training_step_is_on_par(case: tuple[str, ...]) -> None:
     """`case`'s op on its GPU on the walk, on par with its portable math (check 1, its recurrence a token at a
     time in float64 the truth): its outputs and final state and every operand's gradient. Its routes are its

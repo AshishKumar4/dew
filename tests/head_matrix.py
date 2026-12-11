@@ -13,11 +13,7 @@ generation with the launch named, the route its choice reports the launch.
 import jax
 import jax.numpy as jnp
 import numpy as np
-import pytest
-from generation_support import pinned
-from gpu_flow import cell
-from jax.sharding import Mesh
-from kernel_matrix import AXES
+from kernel_matrix import AXES, matrix_cell, traced_routes
 from reference_error import assert_as_exact
 
 from dew.nn import precision
@@ -89,14 +85,11 @@ def supported(case: dict[str, str]) -> bool:
     generation within an abstract mesh of one of its devices, the launch named, reports `pallas` for
     `head`."""
     states_shape, table_shape = _shapes(case)
-    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), case["generation"])
-    with (generation.assumed(case["generation"]), jax.sharding.use_abstract_mesh(mesh),
-          generation.chosen(head="pallas"), generation.routes() as routes):
-        def head(states, table):
-            return precision.head_product(_subscripts(case), states, table, jax.lax.Precision.HIGHEST)
+    def head(states, table):
+        return precision.head_product(_subscripts(case), states, table, jax.lax.Precision.HIGHEST)
 
-        jax.eval_shape(head, jax.ShapeDtypeStruct(states_shape, jnp.float32),
-                       jax.ShapeDtypeStruct(table_shape, jnp.bfloat16))
+    routes = traced_routes(case["generation"], head, jax.ShapeDtypeStruct(states_shape, jnp.float32),
+                           jax.ShapeDtypeStruct(table_shape, jnp.bfloat16), head="pallas")
     return [route.kernel for route in routes if route.choice == "head"] == ["pallas"]
 
 
@@ -112,8 +105,7 @@ CASES = (
 (`kernel_matrix.covering("head")`, regenerated where the axes or the route's support change)."""
 
 
-@cell("head", covers=lambda case: dict(zip(AXES["head"], case, strict=True)))
-@pytest.mark.parametrize("case", [pytest.param(case, marks=pinned(case[0])) for case in CASES], ids="-".join)
+@matrix_cell("head", CASES)
 def a_heads_logits_are_on_par(case: tuple[str, ...]) -> None:
     """The head of `case` on its GPU with its launch on par with XLA's widened fp32 product (check 1): its
     logits and the states' and the table's cotangents, from the same product in float64. Each arm's routes

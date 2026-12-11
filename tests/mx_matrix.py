@@ -17,15 +17,11 @@ case's generation with the template named, the route its choice reports the temp
 
 import itertools
 
-import generation_support
 import jax
 import jax.numpy as jnp
 import numpy as np
-import pytest
 from blockwise_matrix import grouped
-from gpu_flow import cell
-from jax.sharding import Mesh
-from kernel_matrix import AXES
+from kernel_matrix import AXES, matrix_cell, ran_alone, traced_routes
 from low_precision_support import spread
 from reference_error import assert_as_exact
 
@@ -66,12 +62,9 @@ def supported(case: dict[str, str]) -> bool:
     generation within an abstract mesh of one of its devices, the template named, reports the template for
     its format's choice."""
     rows, matrices = (jax.ShapeDtypeStruct(array.shape, array.dtype) for array in _operands(case, 0))
-    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), case["generation"])
     choice = FORMATS[case["format"]][0]
-    with (generation.assumed(case["generation"]), jax.sharding.use_abstract_mesh(mesh),
-          generation.routes() as routes):
-        jax.eval_shape(_product(case["format"], int(case["groups"]), case["out_dtype"], "mosaic"), rows,
-                       matrices)
+    product = _product(case["format"], int(case["groups"]), case["out_dtype"], "mosaic")
+    routes = traced_routes(case["generation"], product, rows, matrices)
     return [route.kernel for route in routes if route.choice == choice] == ["mosaic"]
 
 
@@ -126,9 +119,7 @@ def values_product(values, sizes, wide=jnp.float32):
     return run
 
 
-@cell("mxfp8", covers=lambda case: dict(zip(AXES["mxfp8"], case, strict=True)))
-@pytest.mark.parametrize("case", [pytest.param(case, marks=generation_support.pinned(case[0]))
-    for case in CASES], ids="-".join)
+@matrix_cell("mxfp8", CASES)
 def an_mxfp8_product_is_on_par(case: tuple[str, ...]) -> None:
     """The block-scaled product of `case` on its GPU through the template on par with the decoded operands'
     product in XLA (check 1), from float64. The routes it records run its format's choice `mosaic_gpu` and
@@ -139,9 +130,7 @@ def an_mxfp8_product_is_on_par(case: tuple[str, ...]) -> None:
         assert_as_exact(jax.jit(_product(format_, groups, out_dtype, "mosaic")), jax.jit(_reference(case)),
                         lambda seed: _operands(combination, seed), "-".join(case), seeds=SEEDS,
                         truth_fn=_truth(format_, groups))
-    recorded = {(found.choice, found.kernel) for found in routes}
-    unnamed = sorted(pair for pair in recorded if pair[0] not in CHOICES and pair[1] != "xla")
-    assert (FORMATS[format_][0], "mosaic") in recorded and not unnamed, (sorted(recorded), unnamed)
+    ran_alone(routes, (FORMATS[format_][0], "mosaic"), CHOICES)
 
 
 def mx_values(x: jax.Array) -> jax.Array:

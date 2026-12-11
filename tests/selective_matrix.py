@@ -12,12 +12,9 @@ the selector's (`recurrence_chunk.SELECTIVE`: the template qualified on an H100 
 
 import functools
 
-import generation_support
 import jax
 import jax.numpy as jnp
-import pytest
-from gpu_flow import cell
-from kernel_matrix import AXES
+from kernel_matrix import AXES, matrix_cell
 from selective_support import SEEDED_CASES, selective_draw, selective_xla
 from test_selective_template import the_template_is_as_exact_as_mamba_ssm
 
@@ -73,9 +70,7 @@ CASES = (
 (`kernel_matrix.covering("selective_scan")`, regenerated where the axes or the selector's support change)."""
 
 
-@cell("selective_scan", covers=lambda case: dict(zip(AXES["selective_scan"], case, strict=True)))
-@pytest.mark.parametrize("case", [pytest.param(case, marks=generation_support.pinned(case[0]))
-    for case in CASES], ids="-".join)
+@matrix_cell("selective_scan", CASES)
 def a_selective_scan_is_as_exact_as_mamba_ssm(case: tuple[str, ...]) -> None:
     """`case`'s recorded call on its GPU on the template, on par with recorded mamba_ssm (check 1,
     `the_template_is_as_exact_as_mamba_ssm`). Its routes are its family's (`CHOICES`)."""

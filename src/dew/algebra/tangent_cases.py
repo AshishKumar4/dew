@@ -23,6 +23,7 @@ from dew.algebra.tangent_meanings import (
     logistic,
     softplus,
     squash,
+    unit_rows,
 )
 
 ELEMENTS = 4096
@@ -64,6 +65,20 @@ def squash_baseline(r, direction):
     nor the square past `|r|` of 2^64."""
     held = 1.0 + jnp.abs(r)
     return direction / held / held
+
+
+def normalize_baseline(x, direction):
+    """PyTorch's unit norm (`torch.nn.functional.normalize`: the row over `max(|x|, 1e-12)`) beside its
+    inverse length, differentiated as autograd differentiates them, the norm's derivative `x / |x|` and the
+    quotient's: the reference check 1 holds the unit norm's forms to (`TangentForm.baseline`), its error
+    against float64 the bar the default meets."""
+    axes = tuple(range(1, x.ndim))
+
+    def normalized(x):
+        length = jnp.maximum(jnp.sqrt(jnp.sum(x * x, axis=axes, keepdims=True)), 1e-12)
+        return x / length, jnp.squeeze(1 / length, axes)
+
+    return jax.jvp(normalized, (x,), (direction,))[1]
 
 
 def _uniform(low: float, high: float):
@@ -167,3 +182,9 @@ declare(__name__, "squash", _elementwise(squash, WIDE, (-8.0, 8.0), {
     "saturated in float64": _by_width((-2.0 ** 60, 2.0 ** 60), (-2.0 ** 30, 2.0 ** 30))},
     ranges={"past float32's squares": (-1e30, 1e30)},
     truth=squash_truth, baseline=squash_baseline))
+declare(__name__, "unit_rows", TangentForm(unit_rows, Cases(
+    ((jax.ShapeDtypeStruct((64, 48), jnp.float32),),), _normal(1.0), seeds=16, families={
+        # Rows near the root of the eps (2^-12 an entry, eps a share of the sum of squares), and past 2^42,
+        # where `r^3` leaves float32's normals.
+        "short rows": _normal(2.0 ** -12), "long rows": _normal(2.0 ** 48)}),
+    layout="rows", baseline=normalize_baseline))

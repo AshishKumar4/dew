@@ -569,12 +569,14 @@ def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Trai
 
     # The step's own traced program, the last traced: where a derivative rule's forward makes the
     # residuals it names, which its loss's forward alone never makes (`keeping.named_saves`, read off
-    # it by a jump alone).
+    # it by a jump alone). A copy of it, equal to it, which keys none of JAX's caches: the program it is
+    # keys its lowering (`partial_eval.lower_jaxpr`, and through it pjit's), and every executable compiled
+    # of that lowering lives while it does, the one a profile-guided compile replaces among them.
     programs: list[jcore.Jaxpr] = []
 
     def kept_trace(*arguments):
         made = jitted.trace(*arguments)
-        programs[:] = [made.jaxpr.jaxpr]
+        programs[:] = [made.jaxpr.jaxpr.replace()]
         return made
 
     lower = Routed(functools.partial(
