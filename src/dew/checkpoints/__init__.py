@@ -1484,7 +1484,8 @@ class Checkpoints:
                                 state_tree),
                   "profiles": profile_metadata, "rankings": rules,
                   "primary": primary or (rankings[0].metric if rankings else None),
-                  "weights_only": weights_only, "frozen": frozen, "tree": mapping, "save": generation()}
+                  "weights_only": weights_only, "frozen": frozen, "tree": mapping,
+                  "save": broadcast_from_process_zero(generation())}
         # The retention policy reads this step's record without waiting for its metadata to commit;
         # a save Orbax refuses leaves the step's committed record as it was, and one it takes replaces it.
         self._staged[step] = (copy.deepcopy(custom),
