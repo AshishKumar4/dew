@@ -804,7 +804,10 @@ def same_order(saved: str, current: str) -> bool:
     """Whether two orders, as a saved position and a stream state them in JSON, are one order:
     compared without their sources' descriptions, which name where a host mounted them, as a
     pool compares its processes' orders (`Plan.identity`)."""
-    return unplaced(moved_paths(json.loads(saved))) == unplaced(json.loads(current))
+    if saved == current:
+        return True
+    earlier = earlier_described_fields(moved_paths(json.loads(saved)))
+    return unplaced(earlier) == unplaced(json.loads(current))
 
 
 def described(order) -> JSON:

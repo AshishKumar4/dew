@@ -384,8 +384,7 @@ def test_a_saved_plan_naming_an_encoder_by_its_earlier_path_resumes_as_one_namin
         for step in cursor["plan"]["manifest"]["steps"]:
             if step["config"].startswith("{"):
                 step["config"] = earlier(step["config"])
-        position = json.dumps(state).encode()
-        resumed.set_state(position)
+        resumed.set_state(position := json.dumps(state).encode())
         np.testing.assert_array_equal(next(resumed)["id"], next(reader)["id"])
         for step in (Cast(DecisionHead(64, dtype=jax.numpy.float32)), Cast(head, jax.numpy.float64)):
             with opened(step) as different, pytest.raises(ValueError):
