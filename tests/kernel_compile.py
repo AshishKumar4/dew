@@ -46,7 +46,7 @@ from dew import _cache
 from dew._builds import generation_builds
 from dew._devices import cuda_builds, nvidia_gpus
 from dew.nn.kernels import grouped_matmul, tuning
-from dew.nn.kernels.generation import assumed, compile_only_gpus, gpu_target
+from dew.nn.kernels.generation import assumed, compile_only_gpus, gpu_mesh, gpu_target
 from dew.nn.kernels.lowered import kernel_calls, triton_kernels, unsynced_commits
 from dew.nn.kernels.targets import TARGETS, capability
 from dew.nn.kernels.templates import assembled, compiling, report, resources, sass
@@ -324,8 +324,11 @@ def compiling_for(generation: str, mesh: Mesh) -> Iterator[None]:
     # cache keys both), where an abstract mesh alone left certification a mesh of its own and the program
     # lowered every kernel again (a GEMM gate node's lowerings 33 missed and 1 hit, now 20 and 14; 118.9 s
     # to 111.0 s). Many devices' certification lowers on a mesh of its own whatever the program's.
+    # Within both, the abstract mesh of the generation's compile-only devices (`gpu_mesh`), whose device states
+    # its compute capability: Pallas's Triton lowering reads its GPU from the abstract mesh alone (JAX
+    # 0.12.2.post17's `gpu_info.get_gpu_info`), which a compile-only device's concrete mesh leaves it none of.
     placing = jax.set_mesh(mesh) if mesh.size == 1 else jax.sharding.use_abstract_mesh(mesh.abstract_mesh)
-    with (assumed(generation), placing,
+    with (assumed(generation), placing, jax.sharding.use_abstract_mesh(gpu_mesh(mesh, generation)),
           mgpu_core.artificial_shared_memory_limit(gpu_target(generation).shared_limit)):
         yield
 
