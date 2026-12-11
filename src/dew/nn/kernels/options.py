@@ -1231,7 +1231,8 @@ class OuterProgram:
             raise
         # A program compiled ahead or kept for this target runs as it was compiled (`taking`).
         if (ahead := taken(lowered, self.options)) is not None:
-            self._settle(key, pending, ahead(), _Accepted(None, refused, reads, lowered.out_info), args, kwargs)
+            accepted = _Accepted(None, refused, reads, lowered.out_info)
+            self._settle(key, pending, ahead(), accepted, args, kwargs)
         else:
             together[id(self), key] = _Lowering(self, key, pending, lowered, args, kwargs, refused, reads)
         return lowered.out_info
