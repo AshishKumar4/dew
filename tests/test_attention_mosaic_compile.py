@@ -1407,10 +1407,13 @@ def _wide_output_rows() -> list[Row]:
         def build():
             small = jax.ShapeDtypeStruct((1, 64, 1, 256), jnp.bfloat16)
             for hooked in (False, True) if exponentials else ():
-                side = (Side(small, template.Kind.OUTPUT),)
-                hooks = template.Hooks(output=Hook(lambda out, scale: out * scale, side)) if hooked else None
-                traced = jax.make_jaxpr(lambda q, k, v, hooks=hooks: attention_mosaic.forward(
-                    q, k, v, template.spans(64, 64, 1), hooks))(small, small, small).jaxpr
+                def forward(q, k, v, *side, hooked=hooked):
+                    hooks = (template.Hooks(output=Hook(lambda out, scale: out * scale,
+                                                        (Side(side[0], template.Kind.OUTPUT),)))
+                             if hooked else None)
+                    return attention_mosaic.forward(q, k, v, template.spans(64, 64, 1), hooks)
+
+                traced = jax.make_jaxpr(forward)(small, small, small, *(small,) * hooked).jaxpr
                 work = next(w for eq in programs.equations(traced) if eq.primitive in programs.NATIVE_KERNELS
                             and (w := emission.work_of(eq)) is not None)
                 assert work.exponentials < 64 * 256, (hooked, work.exponentials)
