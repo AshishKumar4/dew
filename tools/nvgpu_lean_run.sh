@@ -1,0 +1,29 @@
+#!/bin/bash
+# CMD... on emulated GPUs (nvgpu-lean, the bundle tools/nvgpu_lean.json pins), the lifted kernels run on this
+# machine's own GPU (its accelerated mode): the main tier's "emulated" kind runs its tier runner so.
+#   NVGPU_LEAN_CACHE  the emulator's kept cache (the pinned bundle, modules, lifted and compiled kernels)
+#   NVGPU_LEAN_TOOLS  the CUDA compiler tools the bundle's cuda-install.sh puts there (at first use)
+#   NVGPU_LEAN_HOME   an unpacked bundle's nvgpu-lean/ (the pinned one, unpacked into the cache, unless set)
+#   NVGPU_LEAN_GPU    the emulated parts (h100x2 unless set)
+set -euo pipefail
+: "${NVGPU_LEAN_CACHE:?}" "${NVGPU_LEAN_TOOLS:?}"
+mkdir -p "$NVGPU_LEAN_CACHE"
+if [ -z "${NVGPU_LEAN_HOME:-}" ]; then
+  pin=$(dirname "$(readlink -f "$0")")/nvgpu_lean.json
+  read -r url sha < <(python3 -c 'import json, sys; p = json.load(open(sys.argv[1])); print(p["url"], p["sha256"])' "$pin")
+  NVGPU_LEAN_HOME=$NVGPU_LEAN_CACHE/bundle-${sha:0:12}/nvgpu-lean
+  if [ ! -f "$NVGPU_LEAN_HOME/env.sh" ]; then
+    tmp=$(mktemp -d "$NVGPU_LEAN_CACHE/.bundle.XXXXXX")
+    curl -fsSL -o "$tmp/b.tgz" "$url"
+    echo "$sha  $tmp/b.tgz" | sha256sum -c --quiet
+    tar xzf "$tmp/b.tgz" -C "$tmp" && rm "$tmp/b.tgz"
+    mv -T "$tmp" "$NVGPU_LEAN_CACHE/bundle-${sha:0:12}"
+  fi
+fi
+# This GPU's accelerated mode first: accel.sh asks the host's nvidia-smi, which env.sh then shadows.
+. "$NVGPU_LEAN_HOME/accel.sh" "$NVGPU_LEAN_TOOLS"
+. "$NVGPU_LEAN_HOME/env.sh"
+export NVGPU_LEAN_GPU=${NVGPU_LEAN_GPU:-h100x2} JAX_PLATFORMS=cuda,cpu NVGPU_LEAN_CACHE
+# A lifted kernel that does not finish fails its launch, naming it, rather than holding the part.
+export NVGPU_LEAN_ACCEL_TIMEOUT=${NVGPU_LEAN_ACCEL_TIMEOUT:-300}
+exec "$@"
