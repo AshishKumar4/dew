@@ -94,9 +94,11 @@ def test_a_triton_template_binary_in_compile_mosaic_kernels_reports_shared_regis
     mixed_rec = {"name": "decode", "limit": 166912, "tmem_limit": 0,
                  "kernels": [mosaic_item, triton_item],
                  "models": {"attention_forward": {"shared": 1024, "producer": 40, "moves": True}},
-                 "stated_models": {"attention_forward__l0123456789": {"shared": 1024, "producer": 40,
-                                                                       "moves": True}}}
+                 "stated_models": {"attention_forward__l0123456789": [{"shared": 1024, "producer": 40,
+                                                                       "moves": True}]}}
     assert kc.mosaic_failures([mixed_rec]) == []
+    mixed_rec["stated_models"]["attention_forward__l0123456789"].insert(0, {"shared": 1024, "producer": 32})
+    assert len(kc.producer_failures([mixed_rec])) == 1
 
 
 @lowers("sm80")

@@ -287,11 +287,8 @@ def _hooks() -> list:
 
 
 def test_two_hooks_share_an_identity_only_where_they_lower_to_one_program():
-    """The identity's invariant (`tuning.KernelOp.identified`): two hooks of one launch's identity lower to
-    one program, the same equations and constants, over every pair of hooks of every kind (`_hooks`); and
-    where two do at the tile their identity is read and differ at the tile their kernel calls them (rows
-    14179, 16065), the kernel calling the second takes a name of its own (`report.call_renames`), never
-    certified or refused as the first's, and one calling the first more often takes the first's."""
+    """Compare colliding identities on every pair of hooks, then lower hooks that agree only on
+    their identity tile. Both the emitted names and the call's own trace must distinguish them."""
     op = _HookedKernel()
     tile = jnp.ones((8, 16), jnp.float32)
     hooks = _hooks()
@@ -306,9 +303,9 @@ def test_two_hooks_share_an_identity_only_where_they_lower_to_one_program():
             assert lowered(one) == lowered(other), f"{one} and {other} share {first}"
             assert_computes_the_oracle(one(tile), other(tile), f"{one} and {other}", roundings=0)
 
-    # Row 14179: two hooks alike at the square their identity is read at, apart at the rectangle the
-    # kernel calls them at, share the identity; the kernel calling them through the tuner (`tuning.called`)
-    # is named by what each ran there.
+    from kernel_compile import triton_kernel
+    from dew.nn import programs
+
     def doubled(value):
         return value * 2.0
 
@@ -317,16 +314,23 @@ def test_two_hooks_share_an_identity_only_where_they_lower_to_one_program():
 
     square = jax.ShapeDtypeStruct((16, 16), jnp.float32)
     assert tuning.program(doubled, square) == tuning.program(squares_doubled, square)
-    arguments = op.bind(TILE, _Hooks(None, ()))
 
-    def kernel_named(hook, calls=1):
+    def kernel_names(hook, calls):
+        # Trace repeated calls to one kernel. The hook is called inside its body, bypassing any
+        # wrapper a staged query or a differentiated score could skip.
+        arguments = op.bind(TILE, _Hooks(hook, ()))
         with generation.assumed("sm90"), report.launching(op, arguments, 1):
-            own = report.kernel_of(report.named("hooked_kernel"))[1]
-            jax.make_jaxpr(lambda value: [tuning.called(hook, value) for _ in range(calls)])(
-                jnp.ones((2, 16), jnp.float32))
-            return report.call_renames()[own]
+            kernel = triton_kernel(hook, TILE, report.named("hooked_kernel"))
+            traced = jax.make_jaxpr(lambda x: tuple(kernel(x) for _ in range(calls)))(TILE)
+            named = report.kernels_renamed(traced.jaxpr)
+            return [eqn.params["name"] for eqn in programs.equations(named)
+                    if eqn.primitive in programs.NATIVE_KERNELS]
 
-    assert kernel_named(doubled) == kernel_named(doubled, calls=2) != kernel_named(squares_doubled)
+    [first] = kernel_names(doubled, 1)
+    assert kernel_names(doubled, 2) == [first, first]
+    [second] = kernel_names(squares_doubled, 1)
+    assert first != second
+
 
 
 def _traced(block: compiles.Compiles) -> int:

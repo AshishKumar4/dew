@@ -2110,7 +2110,7 @@ def _count_key(kernel, stated: Stated, forms: Mapping | None, buffers: Mapping) 
         name, threads = mesh.kernel_name, (mesh.num_threads, mesh.thread_name)
     else:
         name, threads = kernel.params["name"], triton_warps(kernel)
-    if not isinstance(name, str) or not report.named_here(name := report.called_name(name)):
+    if not isinstance(name, str) or not report.named_here(name := report.called_name(name, kernel)):
         return None
     if any(isinstance(leaf, jax_core.Tracer) for leaf in jax.tree.leaves(dataclasses.astuple(stated))):
         # A statement a trace holds (a ragged walk's steps) is its trace's own.

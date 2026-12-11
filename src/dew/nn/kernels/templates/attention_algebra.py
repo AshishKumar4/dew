@@ -1991,7 +1991,7 @@ def finish(spec: Forward, state: Partial, *, initial: bool, output_mod: Callable
     else:
         out = finished_quotient(spec, state, held=held, hooked=output_mod is not None)
     if output_mod is not None:
-        out = tuning.called(output_mod, out, *map(kept_value, output_params))
+        out = output_mod(out, *map(kept_value, output_params))
     return out, m, denominator
 
 
@@ -2071,9 +2071,8 @@ def hooked(score_mod: Callable, logits: jax.Array, q_pos, k_pos, params) -> jax.
     """`score_mod` on a tile, rewritten by the algebra pass before the tile places it (docs/design/algebra.md
     §2, `tuning.prepared`: once, a launch's own prepared hook as it is; the hook as written where the pass is
     off), each window's derivation held across a launch's tiles (`program._derived`); a custom-derivative
-    call in it lowers as its primal function (Dew's JAX build, constraints.txt). Called through the tuner,
-    its program at this tile is the launch's own (`tuning.called`, row 14179)."""
-    return tuning.called(tuning.prepared(score_mod), logits, q_pos, k_pos, *params)
+    call in it lowers as its primal function (Dew's JAX build, constraints.txt)."""
+    return tuning.prepared(score_mod)(logits, q_pos, k_pos, *params)
 
 
 def _scaled(x: jax.Array, rows: bool = False) -> tuple[jax.Array, jax.Array]:

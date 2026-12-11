@@ -698,7 +698,7 @@ class KernelOp(tokamax.Op):
         # The launch runs on its bound arguments (the facts a template's `bind` states from its operands, as
         # its key reads them); its kernels carry it in their names, so a compile's reports name it
         # (`report.launching`).
-        with report.launching(self, ba, config):
+        with report.launching(self, ba, config) as hooks:
             if collected is not None and keyed is not None:
                 # Recorded whole once its config resolves: its key, its config and the launch as its kernels
                 # name it, which `tune` joins to the calls a run may make.
@@ -706,7 +706,7 @@ class KernelOp(tokamax.Op):
                 collected.found.append(Observed(self, keyed, knobs, ba, report.launch_digest(),
                                                 Placement.current(), admission))
             awaiting = report.awaiting()
-            if awaiting is None and not report.hooked(self, ba):
+            if awaiting is None and not hooks:
                 return self._fwd(*ba.args, config=config, **ba.kwargs)[0]
             walk = None if awaiting is None else self.certified_walk(ba, config)
             return self._captured(ba, config, ba.args, ba.kwargs, walk, awaiting)
@@ -737,7 +737,7 @@ class KernelOp(tokamax.Op):
                 return self._fwd(*args, config=config, **kwargs)[0]
 
             closed, shapes = jax.make_jaxpr(call, return_shape=True)(*arrays)
-            return closed.replace(jaxpr=report.kernels_renamed(closed.jaxpr, report.call_renames())), shapes
+            return closed.replace(jaxpr=report.kernels_renamed(closed.jaxpr)), shapes
 
         closed, shapes = renamed(walk)
         if awaiting is not None:
@@ -1047,8 +1047,8 @@ class KernelOp(tokamax.Op):
                 return self(*args, **kwargs)
             # Traced as a call of it is (`__call__`): its kernels carry the launch's digest and state the
             # launch's register models (`report.Launch.kernels`).
-            with report.launching(self, ba, config):
-                if report.hooked(self, ba):
+            with report.launching(self, ba, config) as hooks:
+                if hooks:
                     return self._captured(ba, config, args, kwargs, walk)
                 if walk is not None:
                     return walk(args, kwargs)
@@ -1081,8 +1081,6 @@ class _Held:
     named: tuple
     caller: str | None = None
     identity: bytes | None = None
-    ran: Mapping[str, frozenset[str]] = dataclasses.field(default_factory=dict)
-    """Its kernels' hooks' programs (`report.calls_of`), which a replay hands its launch."""
     called: collections.OrderedDict[str | None, Held[Callable]] = dataclasses.field(
         default_factory=collections.OrderedDict)
 
@@ -1181,9 +1179,8 @@ def lowered_once(static: tuple[str, ...], *, configured: tuple[str, ...] = (), a
                         # program takes ahead of them: no function of its key, so none is held and each call
                         # runs the launch itself.
                         return None
-                    digests = [own for *_, took in named if took and (own := assembled.kernel_of(took)[1])]
                     made.append(_Held(program.jaxpr, (jax.tree.structure(program.out_info),), tuple(named),
-                                      caller, identity if read else None, report.calls_of(digests)))
+                                      caller, identity if read else None))
                     return made[-1]
 
                 with report.held_body(body):
@@ -1201,8 +1198,6 @@ def lowered_once(static: tuple[str, ...], *, configured: tuple[str, ...] = (), a
                 if found is None or found.identity is not None:
                     # Run itself, or its launch's own trace: a trace holding it reads this launch.
                     report.read_launch()
-                if found is not None and not made:
-                    report.replayed_calls(found.ran)
                 return calling(given) if found is None else found.bound(caller)(*leaves)
 
         return called
@@ -1283,34 +1278,6 @@ def program(function: Callable, *arguments: jax.ShapeDtypeStruct) -> str:
     with programs.meshless():
         closed = jax.make_jaxpr(lambda *values: traced(*values))(*arguments)
     return tuning_evidence.fingerprint(closed)
-
-
-def called(function: Callable, *operands):
-    """`function` applied to `operands` inside a launch's body: traced alone at the operands' abstract values
-    (its array operands; any other operand a static it closes over), that program evaluated into the body,
-    so its body holds the equations it digests, and its digest recorded on the launch tracing
-    (`report.hook_called`): a hook's identity at the tile its kernel calls it (row 14179), where its launch's
-    identity reads it at one tile of its own (`KernelOp.identified`). A hook taking a custom derivative keeps
-    it: its program binds the custom call, whose rule a transformation around the body takes. Outside a
-    launch's trace, `function(*operands)`."""
-    from dew.nn.kernels.templates import report
-
-    if report.launch_digest() is None:
-        return function(*operands)
-    leaves, tree = jax.tree.flatten(operands)
-    traced = [index for index, leaf in enumerate(leaves) if isinstance(leaf, (jax.Array, jax.core.Tracer))]
-
-    def applied(*values):
-        filled = list(leaves)
-        for index, value in zip(traced, values, strict=True):
-            filled[index] = value
-        return function(*jax.tree.unflatten(tree, filled))
-
-    with programs.meshless():
-        closed, shape = jax.make_jaxpr(applied, return_shape=True)(*(leaves[index] for index in traced))
-    report.hook_called(tuning_evidence.fingerprint(closed))
-    return jax.tree.unflatten(jax.tree.structure(shape),
-                              jax_core.jaxpr_as_fun(closed)(*(leaves[index] for index in traced)))
 
 
 def _identity(op: tokamax.Op) -> tokamax.Op:

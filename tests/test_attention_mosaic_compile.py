@@ -1374,7 +1374,7 @@ def _unit_axis_rows() -> list[Row]:
     function by its name alone, so the axis pair took one name and the second was refused as the first
     launch's (row 14179's check, a graded run on 1f1b804059); the lambdas are one program at the identity's
     square tile and two at the rectangle the kernel calls them at, which that check refused: a kernel's name
-    reads what its hooks ran there (row 16065, `report.call_renames`)."""
+    reads what its hooks ran there (`report.kernels_renamed`)."""
     spans256 = template.spans(256, 256, 1, causal=True)
     q256 = jax.ShapeDtypeStruct((1, 256, 4, 128), jnp.bfloat16)
     k256 = jax.ShapeDtypeStruct((1, 256, 2, 128), jnp.bfloat16)

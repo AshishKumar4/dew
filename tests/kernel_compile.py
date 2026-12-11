@@ -464,8 +464,13 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
         record["error"] = "its tensor-core commits pass another warp's wait: " + "; ".join(unsynced)
         return None
     modules = report.kernel_modules(calls)
-    record["callers"] = {assembled.launch_name(call.name, call.launch): call.caller
-                         for call in calls if call.caller is not None}
+    callers: dict[str, list[str]] = {}
+    for call in calls:
+        if call.kind == "mosaic_gpu" and call.caller is not None:
+            owners = callers.setdefault(assembled.launch_name(call.name, call.launch), [])
+            if call.caller not in owners:
+                owners.append(call.caller)
+    record["callers"] = callers
     record["modules"] = modules
     # Each kernel certification compiled alone in this process, by name and launch: its module.
     record["certified"] = _certified_modules()
@@ -1201,10 +1206,14 @@ def _read_kernels(record: dict, generation: str, build: str, judge: report.Judge
     for kernel in kernels:
         if kernel["planned"]:
             name = assembled.launch_name(kernel["kernel"], kernel["launch"])
-            caller = kernel["launched"] = record.get("callers", {}).get(name, kernel["launched"])
-            launch = report.traced(caller) if caller else None
-            if launch is not None and (stated := launch.kernels.get(kernel["kernel"])) is not None:
-                stated_models[name] = stated.record()
+            callers = record.get("callers", {}).get(name, [kernel["launched"]])
+            kernel["launched"] = callers[0] if len(callers) == 1 else None
+            models = []
+            for caller in callers:
+                launch = report.traced(caller) if caller else None
+                stated = None if launch is None else launch.kernels.get(kernel["kernel"])
+                models.append(None if stated is None else stated.record())
+            stated_models[name] = models
     record["stated_models"] = stated_models
     compiled = _compiled_reports(record.get("modules") or {}, generation, build)
     record["kernels"] = [inherited(kernel, compiled, generation) for kernel in kernels]
@@ -1491,19 +1500,18 @@ def _run_failures(record: dict, *, traced_models: bool = False) -> list[str]:
             found_kernel = _report(kernel)
             if (why := found_kernel.failure(record["limit"], record["tmem_limit"])) is not None:
                 failed.append(f"{record['name']} {found_kernel.kernel}: {why}")
+            if not found_kernel.planned:
+                continue
             cased = record.get("models", {}).get(found_kernel.kernel)
-            stated = (None if not found_kernel.planned
-                      else cased if cased is not None or not traced_models
-                      else record.get("stated_models", {}).get(found_kernel.traced))
-            unplanned = stated is None or stated["shared"] is None
-            if traced_models and found_kernel.planned and unplanned:
-                # A settled case plans its shared bytes by its launch's traced model alone: none, or one
-                # stating no shared bytes, is no evidence its allocation is the plan's.
-                failed.append(f"{record['name']}: {found_kernel.kernel} states no traced model's shared "
-                              f"bytes, its allocation unchecked against its plan")
-            if stated is not None and stated["shared"] not in (None, found_kernel.shared):
-                failed.append(f"{record['name']} {found_kernel.kernel}: its planner sized {stated['shared']} "
-                              f"bytes of shared memory, the kernel asks for {found_kernel.shared}")
+            plans = record.get("stated_models", {}).get(found_kernel.traced, [None]) if traced_models else []
+            for stated in ([cased] if cased is not None else plans):
+                shared = None if stated is None else stated["shared"]
+                if traced_models and shared is None:
+                    failed.append(f"{record['name']}: {found_kernel.kernel} states no traced model's shared "
+                                  "bytes, its allocation unchecked against its plan")
+                elif shared not in (None, found_kernel.shared):
+                    failed.append(f"{record['name']} {found_kernel.kernel}: its planner sized {shared} "
+                                  f"bytes of shared memory, the kernel asks for {found_kernel.shared}")
     return failed + producer_failures([record])
 
 
@@ -1528,14 +1536,14 @@ def producer_failures(found: list[dict]) -> list[str]:
             found_kernel = _report(kernel)
             if not found_kernel.planned:
                 continue
-            stated = record.get("stated_models", {}).get(found_kernel.traced,
-                                                          record.get("models", {}).get(found_kernel.kernel))
-            if stated is None or not stated["producer"]:
-                continue
-            lowered = stated["producer"] if stated.get("moves", True) else None
-            if kernel.get("decreased") != lowered:
-                failed.append(f"{record['name']} {found_kernel.kernel}: its schedule lowers its producer to "
-                              f"{kernel.get('decreased')} registers, its model {lowered}")
+            cased = record.get("models", {}).get(found_kernel.kernel)
+            for stated in record.get("stated_models", {}).get(found_kernel.traced, [cased]):
+                stated = stated or cased
+                if stated is not None and stated["producer"]:
+                    lowered = stated["producer"] if stated.get("moves", True) else None
+                    if kernel.get("decreased") != lowered:
+                        failed.append(f"{record['name']} {found_kernel.kernel}: its schedule lowers its "
+                                      f"producer to {kernel.get('decreased')} registers, its model {lowered}")
     return failed
 
 

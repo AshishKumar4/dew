@@ -109,10 +109,9 @@ class _Pending:
     provenance: Callable[[], frozenset[str] | None] = lambda: None
     identified: str | None = None
     """Its identity once asked (`_identity_of`), held for the launch's other askers."""
-    called: dict[str, set[str]] = dataclasses.field(default_factory=dict)
-    """Distinct hook programs at each kernel's call tiles."""
-    kernel: str | None = None
-    """The kernel whose body is tracing."""
+    hooked: bool = False
+    provisional: set[str] = dataclasses.field(default_factory=set)
+    """Kernels whose names still need the actual body (`called_name`)."""
     provenanced: tuple[frozenset[str] | None] | None = None
     """Its provenance once asked (`_provenance_of`), held as `identified` is."""
     stated: bool = True
@@ -250,12 +249,17 @@ for it (`relaunching`) no store serves."""
 def hooked(op, ba: "tokamax.BoundArguments") -> bool:
     """Whether a hook field of the op or its arguments reaches a function, including through a
     tuple, frozen mapping or dataclass."""
+    seen = set()
+
     def reaches(value) -> bool:
+        if id(value) in seen:
+            return False
+        seen.add(id(value))
         if callable(value) and not isinstance(value, type):
             return True
-        if isinstance(value, (tuple, frozenset)):
+        if isinstance(value, (tuple, frozenset, list)):
             return any(map(reaches, value))
-        if type(value) is targets.Frozen:
+        if isinstance(value, Mapping):
             return any(map(reaches, value.values()))
         return (dataclasses.is_dataclass(value) and not isinstance(value, type)
                 and any(reaches(getattr(value, field.name, None)) for field in dataclasses.fields(value)))
@@ -298,9 +302,6 @@ _LAUNCHES: dict[str, Launch] = {}
 """Each launch this process traced, by its digest, for the process's life: a program's compile (`compiled`)
 and a pullback's trace (`relaunched`) read launches whenever they come, and JAX hands a cached trace back
 without tracing it again, so no trace states when its launches are read last."""
-_CALLED: dict[str, list[frozenset[str]]] = {}
-"""The sets of programs the hooks of each kernel named alike ran at their call tiles (`hook_called`), by its
-name's digest, each a set a trace of it ran (`call_renames`): its name now, its final name one a set."""
 Refused = tuple[str, tuple[str, ...] | None]
 """A kernel a compile refused, by its name, and the roles its spill stood in where the compile read them
 (`Binary.spilled_in`: `()` read and spilling none, its warpgroup MMAs serialized alone; None unread): one
@@ -466,104 +467,73 @@ def _digest(text: str) -> str:
 
 
 @contextlib.contextmanager
-def launching(op, arguments: "tokamax.BoundArguments", config: Hashable) -> Iterator[None]:
+def launching(op, arguments: "tokamax.BoundArguments", config: Hashable) -> Iterator[bool]:
     """Within the block, the kernels a template's launch traces carry its digest in their names (`named`),
     the same in every process, and their binaries name the launch (`Binary.launched`, `traced`)."""
+    hooks = hooked(op, arguments)
     token = _TRACING.set(_Pending(lambda: _identity(op, arguments, generation.gpu_target()),
                                   type(op).__name__, config,
                                   lambda: op.padded(arguments, config), op.emitted,
-                                  reverse=_reversed(op),
+                                  reverse=_reversed(op), hooked=hooks,
                                   provenance=lambda: op_provenance(op, arguments.arguments)))
     body, read = _BODY.set(None), _READ.set(None)
     try:
-        yield
+        yield hooks
     finally:
         _READ.reset(read)
         _BODY.reset(body)
         _TRACING.reset(token)
 
 
-def hook_called(digest: str) -> None:
-    """The program of a hook a launch's body called, at the operands it called it with (`tuning.called`), on
-    the launch tracing (`launching`), for the kernel it last named, whose body traces after its name (Pallas
-    takes a kernel's name before its body traces); nothing outside a launch, or before its first kernel."""
-    if (pending := _TRACING.get()) is not None and pending.kernel is not None:
-        pending.called.setdefault(pending.kernel, set()).add(digest)
+def called_name(name: str, equation) -> str:
+    """Finish a hooked kernel's provisional name with the body Pallas actually traced. This also
+    covers staged hooks and their pullbacks, which need not call the original Python function."""
+    from dew.algebra.terms import opaque, parameter_key
 
-
-def call_renames() -> dict[str, str]:
-    """Name a kernel by its hooks at the tiles its body used. JAX may reuse an inner trace on a
-    later call, so a subset of the first trace's programs keeps the same name."""
     pending = _TRACING.get()
-    if pending is None or not pending.called:
-        return {}
-    renames = {}
-    with _GUARD:
-        for own, calls in pending.called.items():
-            ran = frozenset(calls)
-            sets = _CALLED.setdefault(own, [])
-            if (held := next((each for each in sets if ran <= each), None)) is None:
-                sets.append(held := ran)
-            renames[own] = final = _digest(f"{own}|{sorted(held)!r}")
-            _LAUNCHES.setdefault(final, _LAUNCHES[own])
-    return renames
-
-
-def replayed_calls(called: Mapping[str, frozenset[str]]) -> None:
-    """A replay skips the hooks themselves. Reuse the programs the held body called."""
-    if (pending := _TRACING.get()) is not None:
-        for own, calls in called.items():
-            pending.called.setdefault(own, set()).update(calls)
-
-
-def calls_of(digests: Collection[str]) -> dict[str, frozenset[str]]:
-    """Freeze the calls for a held trace to replay."""
-    pending = _TRACING.get()
-    return {} if pending is None else {own: frozenset(pending.called[own]) for own in digests
-                                       if own in pending.called}
-
-
-def called_name(name: str, renames: Mapping[str, str] | None = None) -> str:
-    """Name the body by the programs its hooks ran. Its emission may ask for this name before the
-    enclosing program is bound, so a count and a lowering use the same identity."""
-    if renames is None:
-        pending = _TRACING.get()
-        if pending is None or not pending.called:
-            return name
-        renames = call_renames()
-    kernel, digest, index = kernel_of(name)
-    if digest is None or digest not in renames:
+    if pending is None or name not in pending.provisional:
         return name
-    final = renames[digest]
+    kernel, digest, index = kernel_of(name)
+    if digest is None:
+        return name
+    bodies = equation.params.get("jaxprs")
+    body = equation.params["jaxpr"] if bodies is None else bodies[0]
+    key = parameter_key(body)
+    program = opaque(key)
+    final = _digest(f"{digest}|{program!r}")
+    took = launch_name(kernel, final, index)
     with _GUARD:
-        if (first := launch_name(kernel, digest)) in _KERNELS:
-            stated = _KERNELS[first]
-            held = None if stated is None else (
-                hashlib.sha256(f"{stated[0]}|{final}".encode()).hexdigest(), stated[1])
-            took = launch_name(kernel, final)
-            _KERNELS[took] = held if _KERNELS.get(took, held) == held else None
-    return launch_name(kernel, final, index)
+        first = _KERNELS.get(name)
+        # An identity-only parameter cannot be kept across processes. Keep its canonical label
+        # but let JAX lower it in the context where it was traced.
+        held = None if first is None or program != key else (
+            hashlib.sha256(f"{first[0]}|{program!r}".encode()).hexdigest(), first[1])
+        _KERNELS[took] = held if _KERNELS.get(took, held) == held else None
+        _LAUNCHES.setdefault(final, _LAUNCHES[digest])
+    return took
 
 
-def kernels_renamed(jaxpr: "jax_core.Jaxpr", renames: Mapping[str, str]) -> "jax_core.Jaxpr":
-    """`jaxpr`, each of its kernels whose name's digest `renames` holds (`call_renames`) named by its rename,
-    within a call's or a loop's program too (`programs.with_bodies`): a Mosaic GPU kernel's mesh's name, a
-    Pallas call's own; itself where none is renamed."""
+def kernels_renamed(jaxpr: "jax_core.Jaxpr") -> "jax_core.Jaxpr":
+    """Finish kernel names after tracing a launch and before either lowering or replaying it."""
     from dew.nn import programs
 
-    def renamed(name):
-        return called_name(name, renames) if isinstance(name, str) else name
+    pending = _TRACING.get()
+    if pending is None or not pending.provisional:
+        return jaxpr
 
     def kernel(eqn):
         if eqn.primitive not in programs.NATIVE_KERNELS:
             return None
         if "meshes" in eqn.params:
-            meshes = tuple(dataclasses.replace(mesh, kernel_name=renamed(mesh.kernel_name))
+            meshes = tuple(dataclasses.replace(mesh, kernel_name=called_name(mesh.kernel_name, eqn))
                            for mesh in eqn.params["meshes"])
             return eqn.replace(params={**eqn.params, "meshes": meshes})
-        return eqn.replace(params={**eqn.params, "name": renamed(eqn.params.get("name"))})
+        if isinstance(name := eqn.params.get("name"), str):
+            return eqn.replace(params={**eqn.params, "name": called_name(name, eqn)})
+        return None
 
-    return _rewritten(jaxpr, kernel) if renames else jaxpr
+    return _rewritten(jaxpr, kernel)
+
 
 
 @contextlib.contextmanager
@@ -639,7 +609,8 @@ def _named(name: str | None, model: "RegisterModel | None", carried: bool) -> st
         launch = _LAUNCHES[digest]
         if model is not None:
             launch.kernels[kernel] = model
-        pending.kernel = own
+        if pending.hooked:
+            pending.provisional.add(took)
         _KERNELS[took] = stated if _KERNELS.get(took, stated) == stated else None
         # The kernel's identity names its launch too (`traced`), for a reader holding its name alone, in the
         # mode it traced in; a body's name its body (`held_body`), one identity whichever launch named it.
