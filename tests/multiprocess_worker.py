@@ -280,9 +280,7 @@ def mode_topology(args) -> dict:
 
 
 def token_data(args, *, packed: bool, loading: Loading) -> Loader:
-    """`--tokens` as a run reads it, shuffled and repeated, and `--held-tokens` where given, each cut
-    into windows of `--seq-len` (packed first-fit where `packed`, by the documents' ends the store
-    states) and read in memory in batches of BATCH."""
+    """Build training and held-out windows over the same committed token store."""
     from dew.data import presets
     from dew.data.compile import compile
     from dew.data.sources.tokens import TokenFiles
@@ -675,6 +673,8 @@ def mode_fit(args) -> dict:
 
 def mode_local_made(args, *, lost: bool = False) -> dict:
     """Reopen a scored save on both tiers. A lost local copy reads rank zero's replica."""
+    import json
+
     import jax
     import jax.numpy as jnp
     import pytest
@@ -711,16 +711,26 @@ def mode_local_made(args, *, lost: bool = False) -> dict:
         report = {"control": checkpoints.control(1), "window": checkpoints.window_size(1)}
     # A local-only step is replaced under the same number between preparation and reopening.
     newer = dataclasses.replace(state, step=state.step + 1)
-    with config.checkpoints(args.name) as writer:
-        writer.save_local(2, newer, None)
-    if lost and jax.process_index() == 1:
-        shutil.rmtree(Path(checkpoints.local_path))
-    multihost_utils.sync_global_devices("before selection")
+    def write(value):
+        with config.checkpoints(args.name) as writer:
+            writer.save_local(2, dataclasses.replace(newer, microstep=newer.microstep + value), None,
+                              control={"committed_tokens": value})
+        if lost:
+            # Earlier local writers recorded no save identifier.
+            path = Path(writer.local_path) / "2" / "_CHECKPOINT_METADATA"
+            metadata = json.loads(path.read_text())
+            metadata["custom_metadata"].pop("save")
+            path.write_text(json.dumps(metadata))
+            if jax.process_index() == 1:
+                shutil.rmtree(Path(writer.local_path))
+        multihost_utils.sync_global_devices("local step replaced")
+
+    write(0)
     with config._reading(args.name) as prepared:
         assert prepared.selected.step == 2
-    with config.checkpoints(args.name) as writer:
-        writer.save_local(2, dataclasses.replace(newer, microstep=newer.microstep + 1), None,
-                          control=progress)
+    with config._reading(args.name, prepared) as unchanged:
+        assert unchanged.checkpoints.control(2)["committed_tokens"] == 0
+    write(1)
     with pytest.raises(ValueError), config._reading(args.name, prepared):
         pytest.fail("reopened a replaced local checkpoint")
 
@@ -737,16 +747,8 @@ def mode_local_made(args, *, lost: bool = False) -> dict:
 
 
 def mode_pool_refusals(args) -> dict:
-    """What a pool refuses on every process before any trains on it, each a
-    fit of the affine regression over a stream that differs on process 1
-    only: other records of the same length, the same with one name for both
-    copies, another length, a first read that fails there, a stream that
-    runs out after one batch there, and a batch without a field. A resume
-    from a newest checkpoint the processes list differently is refused as
-    well, and streams that run out after one batch on both end the fit
-    there. Each outcome is what the fit ended in: the refusal it was refused with (its type, the agreement
-    and the process it names: `refusal`) and the steps it took first, or None and its steps for a fit that
-    trained; then every process passes one more agreement, which a rank left behind would block."""
+    """Report each inconsistent input or checkpoint selection on every rank and verify that the pool
+    can still take an agreement after the refusal."""
     import jax
     import optax
     from affine_run import FEATURES, Regression
