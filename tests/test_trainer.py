@@ -168,6 +168,11 @@ def test_native_frozen_variables_train_save_and_resume_as_plain_ones(tmp_path):
         trainer.checkpoints.wait()
         return trainer, state
 
+    # A resumed source supplies only the shapes of its stored weights during validation.
+    shaped, _, _ = held_lm_trainer(lambda weights: jax.eval_shape(lambda: weights),
+                                   TrainerAdvanced(param_dtype="float32"))
+    concrete, _, _ = held_lm_trainer(advanced=TrainerAdvanced(param_dtype="float32"))
+    assert shaped.validate(batch).device_bytes == concrete.validate(batch).device_bytes
     _, frozen = trained(FrozenDict, tmp_path / "frozen", 2)
     assert type(frozen.variables) is dict and type(frozen.variables["params"]) is dict
     _, resumed = trained(FrozenDict, tmp_path / "frozen", 2)

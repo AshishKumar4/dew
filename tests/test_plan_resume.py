@@ -1,77 +1,76 @@
 """A run resumed from its checkpoint: the microbatches, the plan and the rung its checkpoint trained on,
 and the climb past that rung where the resumed devices need more (`StepCompiler.resume_rung`)."""
 
+import dataclasses
+import threading
+
 import jax
+import pytest
 from placement_parity import assert_same_leaf
 from test_plan import LIMIT, free, token_files, windowed, windows
 
+from dew.data.dataset import DataPartition
+
 
 def test_a_checkpoint_whose_step_climbed_to_recompute_its_layers_resumes_at_that_rung(tmp_path, monkeypatch):
-    """A run whose devices hold its step only recomputing its layers (`remat`) climbs to that rung and
-    checkpoints there, its model's record stating the recompute; a run resuming that checkpoint on devices
-    that hold either computes the same step, a recompute saying how layers execute and not what they compute
-    (`dew._records.RUNS`), so it resumes, at the rung its checkpoint holds (`Trainer.plan`'s first probe;
-    a resume was refused as another computation, `model.fields.remat`)."""
-    corpus = token_files(tmp_path)
+    """Resume the saved rung with room to spare, then climb past it on a smaller device. The state load and
+    first data read meet while both are in flight. The second step and cursor match an uninterrupted run."""
+    data = windows(token_files(tmp_path), seq_len=32)
 
-    # Four layers over 32-token windows, where saved residuals outweigh a scanned block's recompute scratch
-    # and the state's bytes.
-    shape = {"seq_len": 32, "num_layers": 4}
+    def run(name, room, remat=None):
+        free(monkeypatch, room)
+        return windowed(tmp_path / name, 1, remat=remat, seq_len=32, num_layers=4)
 
-    def run():
-        return windowed(tmp_path / "climbed", 1, **shape)
+    def fitted(trainer):
+        trainer.fit(data, steps=1, log_every=100, checkpoint_every=1)
+        return trainer.plan
 
-    def fitted(trainer, steps):
-        trainer.fit(windows(corpus, seq_len=32), steps=steps, log_every=100, checkpoint_every=1)
-        return trainer
+    own = LIMIT - fitted(run("own", LIMIT))["probes"][0]["headroom"]
+    full = LIMIT - fitted(run("full", LIMIT, "full"))["probes"][0]["headroom"]
+    assert full < own
+    room = (own + full) // 2
+    climbed = fitted(run("climbed", room))
+    assert climbed["remat"] is not None
+    whole = run("whole", room)
+    expected = whole.fit(data, steps=2, log_every=100, checkpoint_every=1)
+    resumed = run("climbed", LIMIT)
+    together = threading.Barrier(2, timeout=60)
+    read = resumed.checkpoints.restore
 
-    free(monkeypatch, LIMIT)
-    own = LIMIT - fitted(windowed(tmp_path / "own", 1, **shape), 1).plan["probes"][0]["headroom"]
-    free(monkeypatch, LIMIT)
-    full = LIMIT - fitted(windowed(tmp_path / "full", 1, remat="full", **shape),
-                          1).plan["probes"][0]["headroom"]
-    assert full < own, (full, own)
-    free(monkeypatch, (own + full) // 2)
-    climbed = fitted(run(), 1)
-    assert climbed.plan["remat"] is not None, climbed.plan
-    free(monkeypatch, LIMIT)
-    resumed = fitted(run(), 2)
+    def load(*args, **kwargs):
+        together.wait()
+        return read(*args, **kwargs)
+
+    def training(partition):
+        together.wait()
+        return data.train(partition)
+
+    monkeypatch.setattr(resumed.checkpoints, "restore", load)
+    actual = resumed.fit(dataclasses.replace(data, train=training), steps=2, log_every=100, checkpoint_every=1)
     first = resumed.plan["probes"][0]
-    assert first["remat"] == climbed.plan["remat"] and first["fits"], (first, climbed.plan)
+    assert first["remat"] == climbed["remat"] and first["fits"]
+    for left, right in zip(jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True):
+        assert_same_leaf(left, right)
+    cursor = resumed.checkpoints.position(2, DataPartition())
+    assert cursor is not None and cursor == whole.checkpoints.position(2, DataPartition())
 
+    failed = run("climbed", LIMIT)
 
-def test_a_resumed_run_climbs_past_its_checkpoints_rung_where_its_step_needs_more(tmp_path, monkeypatch):
-    """A run whose planner settled a recomputation of its own (no remat stated) checkpoints at that rung; a
-    run resuming that checkpoint on devices that hold its step only past that rung climbs on, as a first start
-    does, and trains: the checkpoint's rung is Dew's own choice, not the run's pin (row 14435: a resume from a
-    checkpoint at `minimal_with_scan_and_conv` asked no rung above it and was refused, where its first start
-    had climbed three)."""
-    corpus = token_files(tmp_path)
-    shape = {"seq_len": 32, "num_layers": 4}
+    def broken(*args, **kwargs):
+        raise OSError("unreadable checkpoint")
 
-    def run():
-        return windowed(tmp_path / "climbed", 1, **shape)
+    monkeypatch.setattr(failed.checkpoints, "restore", broken)
+    with pytest.raises(OSError):
+        failed.fit(data, steps=3)
+    assert failed.checkpoints.latest == 2
 
-    def fitted(trainer, steps):
-        trainer.fit(windows(corpus, seq_len=32), steps=steps, log_every=100, checkpoint_every=1)
-        return trainer
-
-    free(monkeypatch, LIMIT)
-    own = LIMIT - fitted(windowed(tmp_path / "own", 1, **shape), 1).plan["probes"][0]["headroom"]
-    free(monkeypatch, LIMIT)
-    full = LIMIT - fitted(windowed(tmp_path / "full", 1, remat="full", **shape),
-                          1).plan["probes"][0]["headroom"]
-    # Just short of its own rung: the first start climbs to the first rung that fits, below the top.
-    free(monkeypatch, own - 1)
-    climbed = fitted(run(), 1)
-    settled = next(probe for probe in climbed.plan["probes"] if probe["fits"])
-    rung_need = own - 1 - settled["headroom"]
-    assert climbed.plan["remat"] is not None and full < rung_need, (climbed.plan, full, rung_need)
-    # The resume's devices hold the step only past the checkpoint's rung.
-    free(monkeypatch, (full + rung_need) // 2)
-    resumed = fitted(run(), 2)
-    assert resumed.plan["remat"] != climbed.plan["remat"], (resumed.plan, climbed.plan)
-    assert any(probe["fits"] for probe in resumed.plan["probes"]), resumed.plan
+    # The first start just misses. The resumed devices hold the step only past the rung it saved.
+    plan = fitted(run("tight", own - 1))
+    need = own - 1 - next(probe for probe in plan["probes"] if probe["fits"])["headroom"]
+    assert plan["remat"] is not None and full < need
+    tighter = run("tight", (full + need) // 2)
+    tighter.fit(data, steps=2, log_every=100, checkpoint_every=1)
+    assert tighter.plan["remat"] != plan["remat"] and any(p["fits"] for p in tighter.plan["probes"])
 
 
 def test_a_checkpoint_an_earlier_ladder_climbed_to_save_dot_except_mlp_resumes_at_that_rung(tmp_path):

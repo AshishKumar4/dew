@@ -153,10 +153,15 @@ def test_the_command_that_started_a_run_naming_a_fresh_group_resumes_it(tmp_path
     fresh, and its groups claim what its start drew as the record holds it (`OptimConfig.resuming`, row
     15973). Groups of another partition are refused."""
     run = dataclasses.replace(context_run(tmp_path), validation=None)
-    launched(run, tmp_path, "named", (FRESH, BASE), 1)
+    from dew.config import RunConfig
+
+    original = launched(run, tmp_path, "named", (FRESH, BASE), 1)
     recorded = groups(tmp_path, "named")
+    # A newer save between preparation and training cannot move a prepared resume.
+    prepared = RunConfig.load(str(tmp_path / "runs" / "named")).prepare()
     assert int(launched(run, tmp_path, "named", (FRESH, BASE), 2).step) == 2
     assert groups(tmp_path, "named") == recorded
+    assert int(prepared.train("named").step) == int(original.step) == 1
     renamed = ParamGroup("rest", ("*",), decay_norms_and_biases=False)
     with pytest.raises(ValueError):
         launched(run, tmp_path, "named", (FRESH, renamed), 3)
