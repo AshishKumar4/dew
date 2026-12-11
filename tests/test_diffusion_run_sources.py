@@ -197,8 +197,9 @@ def test_a_run_fine_tunes_a_published_pipeline_and_rebinds_it_without_weights(
     for name in published.retained_tensors:
         component, _, stored = name.partition("/")
         if component not in retained:
-            retained[component] = [read_weights(root / component) for root in (tmp_path / "export", directory)]
-        written, source = (weights[stored] for weights in retained[component])
+            retained[component] = (read_weights(directory / component),
+                                   read_weights(tmp_path / "export" / component))
+        source, written = (weights[stored] for weights in retained[component])
         assert written.dtype == source.dtype and written.tobytes() == source.tobytes(), name
 
 

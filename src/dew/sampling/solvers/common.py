@@ -371,7 +371,7 @@ def _weighted(row: jax.Array, terms: Sequence[Term], timed: jax.Array | None = N
     # With a local step, no sum is taken twice merely to discard the expanded value. A global
     # predicate on a distributed latent would introduce a collective on every solver step.
     mesh = jax.sharding.get_abstract_mesh()
-    local = math.prod(mesh.axis_sizes) == 1 and math.prod(jax.typeof(total).sharding.mesh.axis_sizes) == 1
+    local = mesh.size <= 1 and jax.typeof(total).sharding.mesh.size <= 1
     stepped = jax.lax.cond(jnp.any(repair), recovered, lambda: total) if local else recovered()
     # Its derivatives the step's on its operands as the row weighs them, each shifted difference unshifted (a
     # difference's tangent formed before it is weighed passes the float's range where the step's does not:

@@ -503,14 +503,16 @@ def flaxdiff_walk(solver, x_T, times):
     times = jnp.asarray(times, x_T.dtype)
     denoise = StandIn(process)
 
-    x, state = x_T, flaxdiff_start(solver, x_T)
-    latents = []
-    for i in range(times.shape[0] - 1):
-        t, t_next = jnp.full((x.shape[0],), times[i]), jnp.full((x.shape[0],), times[i + 1])
+    def interval(carry, pair):
+        x, state = carry
+        t, t_next, i = pair
+        t, t_next = jnp.full((x.shape[0],), t), jnp.full((x.shape[0],), t_next)
         denoised, eps = denoise(x, t)
         x, state = solver.step(x, t, t_next, denoised, eps, state, jax.random.PRNGKey(i), process, denoise)
-        latents.append(x)
-    return jnp.stack(latents)
+        return (x, state), x
+
+    return jax.lax.scan(interval, (x_T, flaxdiff_start(solver, x_T)),
+                        (times[:-1], times[1:], jnp.arange(len(times) - 1)))[1]
 
 
 def flaxdiff_walked(solver):
