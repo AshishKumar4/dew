@@ -272,16 +272,17 @@ class _Interpreter:
         jaxpr = params["jaxpr"]
         allocated = []
         for var, layout in zip(jaxpr.invars[len(values):], params["ref_transforms"], strict=True):
-            aval = var.aval
-            inner = aval.inner_aval
-            barrier = hasattr(inner.dtype, "num_arrivals")
+            inner = var.aval.inner_aval
             self.refs += 1
             # A `RefUnion`'s are each member's, a tuple a member (`RefUnion.get_ref_transforms`), which its
-            # members' views select by their aliasing transform: its own memory is laid out by none.
+            # members' views select by their aliasing transform: its own memory is laid out by none, and
+            # holds no value of its own (JAX 0.12.2.post17's union, no dtype or shape) and no barrier.
             union = any(isinstance(each, tuple) for each in layout)
+            barrier = not union and hasattr(inner.dtype, "num_arrivals")
             allocated.append(Ref(f"{'barrier' if barrier else 'smem'}{self.refs}", barrier=barrier,
                                  num_arrivals=inner.dtype.num_arrivals if barrier else 0,
-                                 shape=tuple(inner.shape), layout=() if union else tuple(layout)))
+                                 shape=() if union else tuple(inner.shape),
+                                 layout=() if union else tuple(layout)))
         self.allocated += allocated
         before = len(self.events)
         found = self.run(jaxpr, [], [*values, *allocated])
