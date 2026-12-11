@@ -305,17 +305,20 @@ class _Mainloop[Config: (Tiles, BackwardTiles)](AttentionLaunch, Template[Config
     WALKED: ClassVar[str] = "block_k"
     """The config's field naming the tile its consumers walk (a forward's keys, a backward's queries)."""
 
+    def _walked(self, family: mosaic.Family, dtype, extent: int) -> tuple[int, ...]:
+        """The walked tile extents along `self.WALKED` on `family` (`extents`; forward overrides for keys)."""
+        return extents(family, dtype, extent)
+
     def neighbours(self, ba: tokamax.BoundArguments, config: Config) -> Sequence[Config]:
         """The configs next to the derived `config` an opt-in tuning run times beside it (`variants`): the
-        walked tile one unit size either side (`extents`), a stage fewer and more, a consumer fewer and
+        walked tile one unit size either side (`_walked`), a stage fewer and more, a consumer fewer and
         more, each alone; `variants` keeps the legal ones."""
         query = ba.arguments["query"]
         family = bundle_of(config, query.dtype)
         walked = getattr(config, self.WALKED)
         reach = max(walked * 2, query.shape[1], _keys(ba))
-        walks = (functools.partial(walked_extents, parts=self.parts)
-                 if isinstance(self, MosaicForward) else extents)
-        sizes = [size for size in walks(family, query.dtype, reach) if size in (walked // 2, walked * 2)]
+        sizes = [size for size in self._walked(family, query.dtype, reach)
+                 if size in (walked // 2, walked * 2)]
         changes = [*({self.WALKED: size} for size in sizes),
                    {"stages": config.stages - 1}, {"stages": config.stages + 1},
                    {"consumers": config.consumers - 1}, {"consumers": config.consumers + 1}]
@@ -971,13 +974,15 @@ class MosaicForward(_Mainloop[Tiles]):
         self._searched(ba, family, fits)
         return tuple({**preferred, **deferred})
 
+    def _walked(self, family: mosaic.Family, dtype, extent: int) -> tuple[int, ...]:
+        return walked_extents(family, dtype, extent, parts=self.parts, keys=True)
+
     def _searched(self, ba: tokamax.BoundArguments, family: mosaic.Family, fits: Callable[[Tiles], bool], *,
                   choose: Callable[[list[Tiles]], Tiles] | None = None) -> Tiles | None:
         """The derivation's search of `family`'s configs for the call of `ba` (`_derived`, over the value
         columns whole and then in blocks, `_column_blocks_of`): the first `fits` takes, or None."""
         query = ba.arguments["query"]
         shared_single = family.walks_scoped and family.shared_consumers > 1
-        walks = functools.partial(walked_extents, parts=self.parts, keys=True)
         for columns in _column_blocks_of(family, query.dtype, ba.arguments["value"].shape[3]):
             def tiles(rows: int, walked: int, consumers: int, narrow: bool, columns=columns,
                       stages: int = 2) -> Tiles:
@@ -988,7 +993,7 @@ class MosaicForward(_Mainloop[Tiles]):
                 return WARPGROUP_WARPS * 16 if rows < family.role_rows else 1
 
             search = functools.partial(_derived, family, query.dtype, query.shape[1], _keys(ba),
-                                       overlapped=True, walks=walks, least_walked=least_keys)
+                                       overlapped=True, walks=self._walked, least_walked=least_keys)
             if not shared_single:
                 if (config := search(tiles, fits, choose=choose)) is not None:
                     return config
@@ -1065,8 +1070,7 @@ class MosaicForward(_Mainloop[Tiles]):
         family = bundle_of(config, ba.arguments["query"].dtype, target=target)
         return [launched for launched in (
             self._launchable(ba, dataclasses.replace(config, block_k=extent), target)
-            for extent in reversed(walked_extents(family, ba.arguments["query"].dtype, config.block_k,
-                                                  parts=self.parts))
+            for extent in reversed(self._walked(family, ba.arguments["query"].dtype, config.block_k))
             if self.keys % extent == 0)
                 if launched is not None]
 
@@ -1133,7 +1137,7 @@ class MosaicForward(_Mainloop[Tiles]):
                                           columns=columns, ahead=None, turns=None)
                       for columns in col_blocks
                       for consumers in range(config.consumers, 0, -1)
-                      for block in walked_extents(family, query.dtype, config.block_k, parts=self.parts)
+                      for block in self._walked(family, query.dtype, config.block_k)
                       if config.block_k % block == 0)
         in_place = self.rewalks_in_place(family, config, query, value, target)
         for tiles in relaunches:
