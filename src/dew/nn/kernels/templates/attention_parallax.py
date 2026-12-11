@@ -79,7 +79,7 @@ from jax.custom_derivatives import zero_from_primal
 from dew.algebra import means
 from dew.algebra.windows import Units
 from dew.nn.derivative_kinds import Protected
-from dew.nn.derivatives import Realization, Statement, bind, contracted, declared_tangent, surrogate
+from dew.nn.derivatives import Realization, Statement, bind, contracted, surrogate
 from dew.nn.float_bits import raised_exactly
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates.attention import REFERENCE_PRECISION, KeySpans, dense, logit_scale, prescaled
@@ -145,7 +145,7 @@ def exp_scaled(z: jax.Array, exponent: jax.Array, power) -> jax.Array:
     `2^254`, `2^-115`, where applying the power after the decay read 0. Its value takes a tiny fp32 `z` from
     its bits (`raised_exactly`), so a subnormal is no operand a flushing multiply reads (XLA's CPU), and
     halves only `|z| >= 1` against `e^f`'s overflow: halving `2^-149` first read it 0, which `2^149` then
-    raised to 0, not 1. Its derivative the halved form's (`_exp_scaled_tangent`), the value the exact one's
+    raised to 0, not 1. Its derivative the halved form's (`_halved`), the value the exact one's
     (`_exact`)."""
     exponent = jnp.broadcast_to(exponent, jnp.shape(z))
     return _exp_scaled(z, exponent, jnp.broadcast_to(jnp.asarray(power, jnp.float32), jnp.shape(z)))
@@ -181,49 +181,10 @@ def _halved(z: jax.Array, exponent: jax.Array, power: jax.Array) -> jax.Array:
     return _decay_scale(z * 0.5, exponent, power, 1.0)
 
 
-def _tiny(z: jax.Array) -> jax.Array:
-    """Whether `z` is nonzero and its half below fp32's least normal (`|z| < 2^-125`), which `z / 2`
-    flushes: an fp32 `z`'s zero read from its bits, as a flushing backend (XLA's CPU) reads a subnormal
-    equal to 0. A larger `z`'s half is normal, its directions the halved form's, met jointly."""
-    nonzero = (z != 0) if jnp.dtype(z.dtype) != jnp.float32 else (
-        jax.lax.bitcast_convert_type(z, jnp.uint32) & 0x7FFFFFFF) != 0
-    return nonzero & (jnp.abs(z) < 2.0 ** -125)
-
-
-def _raised(z: jax.Array, exponent: jax.Array, power: jax.Array) -> jax.Array:
-    """`exp_scaled` of a tiny nonzero `z` (`_tiny`) raised by `2^64` from its bits (`raised_exactly`, which no
-    flushing multiply reads), its power among the powers, every power applied at once; zero for any other
-    `z`: its derivative along the exponent, which JAX takes of it, where `z / 2` flushed the direction, its
-    derivative along `z` `2^64`."""
-    held = jax.lax.stop_gradient(z)
-    tiny = _tiny(held)
-    lifted = jnp.where(tiny, z, 0.0) * 2.0 ** 64
-    if jnp.dtype(z.dtype) == jnp.float32:
-        exact = jnp.where(tiny, raised_exactly(held, jnp.int32(64)), 0.0)
-        lifted = lifted + jax.lax.stop_gradient(exact - lifted)
-    return _decay_scale(lifted, exponent, power, -64.0)
-
-
-def _exp_scaled_tangent(primals, tangents):
-    """`exp_scaled`'s tangent beside the rule's own value, so a higher order meets the rule again: the halved
-    form's, JAX's own derivative of it (`_halved`), but along the exponent of a tiny nonzero `z` the raised
-    form's (`_raised`): `2^-149 · 2^149` along its exponent is 1, where `z / 2` flushed it 0, a tiny `z`'s
-    two directions meeting the powers apart. Its order is fixed, as JAX transposes it: a
-    direction meets `z / 2` before the powers and a cotangent the powers first, so `2^120 · 2^-120` along
-    `2^100` overflows where the reverse of `3 · 2^124` at `2^126 · 2^-124` does not, and a tiny `z`'s joint
-    directions at fp32's extremes overflow before they cancel; a declared transpose (`generation.linear_map`)
-    read NaN past the second order of `attend`."""
-    z, exponent, power = primals
-    along_z, along_exponent, along_power = tangents
-    tiny = _tiny(jax.lax.stop_gradient(z))
-    _, halved = jax.jvp(_halved, primals, (along_z, jnp.where(tiny, 0.0, along_exponent), along_power))
-    _, raised = jax.jvp(lambda exponent: _raised(z, exponent, power), (exponent,),
-                        (jnp.where(tiny, along_exponent, 0.0),))
-    return _exp_scaled(*primals), halved + raised
-
-
-_exp_scaled = contracted("test_parallax_holds_every_order")(
-    declared_tangent(Protected(), _exact, _exp_scaled_tangent))
+# Its derivatives the halved form's, as JAX takes them of it (`_halved`), every order; its value the exact
+# form's (`_exact`), which the halved form's rounding would move.
+_exp_scaled = bind(Statement("test_parallax_holds_every_order", meaning=_halved),
+                   Realization(_exact, kind=Protected()))
 
 
 def _pair_bound(left: jax.Array, right: jax.Array) -> jax.Array:

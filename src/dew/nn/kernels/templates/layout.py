@@ -3,7 +3,8 @@ tiles in: a function written over `[rows, columns]` tiles run on tiles held the 
 taken axis for axis (`transposed`), so a score hook keeps its canonical query and key axes whichever way a
 program's products lay a tile out (the attention dK/dV program's keys-first `[bk, bq]`)."""
 
-import itertools
+import contextvars
+import dataclasses
 from collections.abc import Callable
 from typing import Any
 
@@ -12,7 +13,7 @@ import jax.extend.core as jax_core
 
 from dew.nn import programs
 from dew.nn.derivative_kinds import KernelGlue
-from dew.nn.derivatives import Realization, Reverse, Statement, bind, contracted, declared_tangent
+from dew.nn.derivatives import Realization, Reverse, Statement, bind
 from dew.nn.kernels.templates.placements import PLACEMENTS
 from dew.nn.programs import (
     called,
@@ -172,8 +173,8 @@ def _call(eqn, *operands, **params):
 def _custom(eqn, *operands, **params):
     # A custom derivative whose program and rule act one entry at a time (`_axis_free`): its program and its
     # rule, both traced at its own shapes, run entry for entry on the held tiles (`_run`), the rule kept the
-    # call's own kind, so no tile is reshaped (Mosaic GPU lowers none): a custom JVP's tangent program, which
-    # reverse mode transposes and a higher order differentiates (`_held_jvp`), a custom VJP's pullback.
+    # call's own kind, so no tile is reshaped (Mosaic GPU lowers none): a custom JVP bound by its meaning on
+    # the held tiles (`HeldTiles`, every order its rule's), a custom VJP's pullback.
     traced = [var.aval for var in eqn.invars]
     cotangents = [var.aval for var in eqn.outvars]
 
@@ -184,7 +185,15 @@ def _custom(eqn, *operands, **params):
     floating = [jax.numpy.issubdtype(aval.dtype, jax.numpy.inexact) for aval in traced]
     primal = _program(eqn)
     if eqn.primitive is jax_core.primitives.custom_jvp_call_p:
-        return _held_jvp(primal, call, traced, floating)(*operands)
+        if _HELD.get():
+            # Within a held evaluation (`HeldTiles`): its program alone, its derivative the binder's.
+            return _run(primal.jaxpr, primal.consts, operands)
+        shapes = {aval.shape for aval in traced} - {()}
+        if len(shapes) > 1 or not (_axis_free(primal.jaxpr, *shapes) and not _tiles_in(primal)):
+            raise Untransposable("a custom_jvp_call whose program reads an axis or a constant tile")
+        held = bind(Statement("test_a_transposed_hooks_custom_derivative_holds_every_order", meaning=call),
+                    Realization(call, kind=KernelGlue(), tile=HeldTiles(tuple(traced))))
+        return held(*operands)
 
     def pulled(*values_and_cotangents):
         values, given = values_and_cotangents[:len(traced)], values_and_cotangents[len(traced):]
@@ -216,33 +225,34 @@ def _custom(eqn, *operands, **params):
     return held(*operands)
 
 
-def _held_jvp(primal, call, traced: list, floating: list[bool]) -> Callable:
-    """A custom JVP call (`call`, at `traced` avals, its inexact operands where `floating`) held entry for
-    entry: its program and its JVP's, both traced at its own shapes, run on the held tiles (`_run`); the JVP
-    is the call's own rule, so forward mode, its transpose and every higher order meet that rule as on the
-    call."""
-    def tangent(*values_and_tangents):
-        values, tangents = values_and_tangents[:len(traced)], values_and_tangents[len(traced):]
-        picked, fill = programs.holes(values, floating)
-        outputs, output_tangents = jax.jvp(lambda *chosen: call(*fill(chosen)), tuple(picked),
-                                           tuple(tangents))
-        return [*outputs, *output_tangents]
+_HELD = contextvars.ContextVar("held", default=False)
+"""Whether `_run` evaluates a held program for the binder (`HeldTiles`): a custom JVP call there runs its
+program alone, its derivative the binder's own."""
 
-    tangents = jax.make_jaxpr(tangent)(*traced, *itertools.compress(traced, floating))
-    shapes = {aval.shape for aval in traced} - {()}
-    if len(shapes) > 1 or not all(_axis_free(program.jaxpr, *shapes) and not _tiles_in(program)
-                                  for program in (primal, tangents)):
-        raise Untransposable("a custom_jvp_call whose program or derivative reads an axis or a constant tile")
 
-    def holding(*values):
-        return _run(primal.jaxpr, primal.consts, values)
+@dataclasses.dataclass(frozen=True)
+class HeldTiles:
+    """A custom JVP call's tiles held transposed (`Realization.tile`, `derivatives.Tiling`): a function of
+    the call's operands traced once at their own types (`avals`) and run entry for entry on the held tiles
+    (`_run`), so its value and every order of its derivative are the call's own rule's, applied as JAX
+    traces its JVP at the call's shapes, none reshaping a tile (Mosaic GPU lowers none)."""
 
-    def held_tangent(values, directions):
-        both = _run(tangents.jaxpr, tangents.consts, [*values, *itertools.compress(directions, floating)])
-        return both[:len(both) // 2], both[len(both) // 2:]
+    avals: tuple
 
-    return contracted("test_a_transposed_hooks_custom_derivative_holds_every_order")(
-        declared_tangent(KernelGlue(), holding, held_tangent))
+    def evaluate(self, function: Callable, *tiles):
+        closed, shapes = jax.make_jaxpr(function, return_shape=True)(*self.avals)
+        token = _HELD.set(True)
+        try:
+            made = _run(closed.jaxpr, closed.consts, tiles)
+        finally:
+            _HELD.reset(token)
+        return jax.tree.unflatten(jax.tree.structure(shapes), made)
+
+    def doubled(self) -> "HeldTiles":
+        # Each tangent held as its operand is, a non-floating operand's of `float0`.
+        return HeldTiles((*self.avals, *(aval if jax.numpy.issubdtype(aval.dtype, jax.numpy.inexact)
+                                         else jax.ShapeDtypeStruct(aval.shape, jax.dtypes.float0)
+                                         for aval in self.avals)))
 
 
 def _tiles_in(closed) -> bool:
