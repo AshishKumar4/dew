@@ -1175,6 +1175,25 @@ def _prologue_rows() -> list[Row]:
                    if kernel[1] or kernel[2]}
         assert forwards and not spilled, (record["name"], forwards)
 
+    # An interpreted test's runs call (`test_attention_template.RUN_CASES['runs-causal']`) in training on an
+    # H100's register-fed rings at 64 x 32 on one consumer, 32 columns, where its scaled natural rewalk holds
+    # 255 registers a thread by the hand model (`_held_registers`): every launch compiled spilling nothing.
+    from test_attention_template import RUN_CASES
+
+    runs_call = RUN_CASES["runs-causal"]
+    run_queries, run_keys = core_geometry(runs_call)
+    run_spans = template.spans(run_queries, run_keys, ROWS, **arguments(runs_call))
+    run_q = jax.ShapeDtypeStruct((ROWS, run_queries, 2, 64), jnp.bfloat16)
+    run_k = jax.ShapeDtypeStruct((ROWS, run_keys, 1, 64), jnp.bfloat16)
+    fed = attention_mosaic.Tiles(64, 32, 2, 1, family="mma.sync.fed", relaunch_k=32, relaunch_consumers=1,
+                                 relaunch_columns=32, columns=32)
+
+    def fed_runs(query, key, value):
+        with _pinned(forward=fed):
+            return attention_mosaic.forward(query, key, value, run_spans, None, residuals=template.Kept.SPLIT)
+
+    found.append(_row("sm90", "fed-runs-64x32", lambda: (fed_runs, (run_q, run_k, run_k)),
+                      _spill_free_binaries))
     found.extend(_row("sm90", f"{count}-runs", lambda count=count: (
         over_runs, (q_runs, q_runs, q_runs, jax.ShapeDtypeStruct((2, 2048, count, 2), jnp.int32))),
         certifies_none_spilled, ops="without") for count in (1, 2, 3))
