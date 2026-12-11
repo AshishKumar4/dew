@@ -139,7 +139,7 @@ def prepare_process(wandb: Wandb | None = None,
         # This barrier compiles a multi-process program. Agree the cache policy first, even if a
         # rank already enabled read votes through its own compilation_cache_dir. Meet while ranks
         # are together, before model and tracker setup can put them past Gloo's rendezvous deadline.
-        multihost_utils.sync_global_devices("dew process pool joined")
+        communicators.joined(lambda: multihost_utils.sync_global_devices("dew process pool joined"))
     _log.info("Number of devices: %s", jax.device_count())
 
 

@@ -454,7 +454,20 @@ def attempting(begun: Compiling | None) -> Iterator[None]:
         _ATTEMPTING.reset(token)
 
 
-_COLLECTED: contextvars.ContextVar[dict[str, jax.stages.Compiled] | None] = _cache.untraced(
+class _Collection(dict[str, jax.stages.Compiled]):
+    """Executables used by this pass and the subset a file can name."""
+
+    def __init__(self):
+        super().__init__()
+        self.live: dict[int, jax.stages.Compiled] = {}
+
+    def add(self, digest: str | None, executable: jax.stages.Compiled) -> None:
+        self.live[id(executable)] = executable
+        if digest is not None:
+            self[digest] = executable
+
+
+_COLLECTED: contextvars.ContextVar[_Collection | None] = _cache.untraced(
     contextvars.ContextVar("dew_collected_programs", default=None))
 
 
@@ -496,13 +509,13 @@ def _stated_layout(layout, sharding, shape, dtype):
 
 
 @contextlib.contextmanager
-def collecting() -> Iterator[dict[str, jax.stages.Compiled]]:
+def collecting() -> Iterator[_Collection]:
     """Within the block, a call of a program through Dew's compile point (`OuterProgram`) compiles it over
     its arguments (shapes where a caller hands `jax.ShapeDtypeStruct`) and answers with its results' shapes
     (`shapes_of`), running nothing: the yielded mapping holds each executable by its program's digest
     (`program_digest`). A run compiled ahead compiles the programs it runs on its step's results by calling
     the code that runs them as the run calls it (`dew.training.ahead.started`)."""
-    collected: dict[str, jax.stages.Compiled] = {}
+    collected = _Collection()
     token = _COLLECTED.set(collected)
     try:
         yield collected
@@ -996,8 +1009,7 @@ class OuterProgram:
                     self._bounded()
             _facts.replay(kept.reads)
             executable = kept.executable
-            if kept.digest is not None:
-                collected[kept.digest] = executable
+            collected.add(kept.digest, executable)
             # Each result with the weak type its compile's own trace gave it, never a trace again:
             # a trace after a settle's own misses JAX's cache.
             return _outputs(executable.out_info, kept.weak_types)
@@ -1363,9 +1375,9 @@ class OuterProgram:
         # A program no file can hold (its trees hold a node no process names) is collected by no digest;
         # a call over arrays alike still runs it (`_Shapes`).
         digest = None
-        if (collected := _COLLECTED.get()) is not None and (
-                digest := stated_digest(lowered, self.options)) is not None:
-            collected[digest] = executable
+        if (collected := _COLLECTED.get()) is not None:
+            digest = stated_digest(lowered, self.options)
+            collected.add(digest, executable)
         _heard(self, lowered, executable)
         return executable, digest, weak_types, settled
 

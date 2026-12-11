@@ -1170,6 +1170,8 @@ class FitSearch[LossT, EffectsT]:
     holding: set[ExecutableKey] = dataclasses.field(default_factory=set)
     """The keys of the executables it put among `executables`: each a plan may step on, until the search
     settles and drops every one but its plan's (`released_unplanned`)."""
+    initial: tuple[dict[str, float], report.Recorded] | None = None
+    """Work the first candidate owes to the cold trace used to choose it."""
     kernels: dict[str, JSON] = dataclasses.field(default_factory=dict)
     """What the templates' reports found where the search compiled (`admitted`): each kernel its compiles
     found spilling (`report.misses`, `spill_record`), each launch config they refused
@@ -1193,34 +1195,23 @@ class FitSearch[LossT, EffectsT]:
         self.required = compiler_options() or None
 
     def released_unplanned(self, planned: Planned | None, *, settled: bool = False) -> None:
-        """Drop what the search kept of every program it compiled but the plan's, now it settled on `planned`:
-        each executable it held but the plan's step's and its sampled step's (`executables`), and each traced
-        step it kept for a refit but the plan's (`dew.training._candidates.forget_unplanned`), every losing
-        rung's and every frontier rung's (`above`, `below`) among them. A loaded executable holds its device
-        code and, over several GPUs, its collectives' room outside XLA's pool for as long as it lives (row
-        12131). A provisional search keeps them, for the plan made on the devices as they stand to take
-        (`provisional`), until a plan is taken in its place (`settled`): its own, or the one a search on the
-        placed devices made, whose programs it then keeps where it compiled them too; none (`planned` None),
-        every one dropped (a later phase's search its run abandoned, `dew.training.ahead.LaterPlans`)."""
+        """Once a provisional plan settles, release executable and trace entries for the losing
+        candidates. A live executable reserves communication space even before its first dispatch."""
         if self.provisional and not settled:
             return
         from dew.training._candidates import forget_unplanned
 
-        if planned is None:
-            for key in self.holding:
-                self.executables.pop(key, None)
-            self.holding.clear()
-            forget_unplanned([candidate.lowered for candidate in self.lowered.values()], None)
-            return
-        sampled = planned.sampled
-        lowered = [planned.candidate.lowered, *([] if sampled is None or sampled.lowered is None
-                                                 else [sampled.lowered])]
-        stepped = {self.compiled_key(program, planned.options) for program in lowered}
+        winner = None
+        stepped = set()
+        if planned is not None:
+            winner = planned.candidate.lowered
+            stepped.add(self.compiled_key(winner, planned.options))
+            if planned.sampled is not None and planned.sampled.lowered is not None:
+                stepped.add(self.compiled_key(planned.sampled.lowered, planned.options))
         for key in self.holding - stepped:
             self.executables.pop(key, None)
         self.holding &= stepped
-        forget_unplanned([candidate.lowered for candidate in self.lowered.values()],
-                         planned.candidate.lowered)
+        forget_unplanned([candidate.lowered for candidate in self.lowered.values()], winner)
 
     def past_selective(self) -> bool:
         """Whether a "selective" run's climb has put a module at the top of its ladder (`remat_topped`), its
@@ -1329,16 +1320,8 @@ class FitSearch[LossT, EffectsT]:
         return self.forecast(candidates, index)[0]
 
     def forecast(self, candidates: Sequence[int], index: int) -> tuple[int | None, bool]:
-        """The index into `candidates` of the split asked after the compile of `candidates[index]` at the
-        objective's rung missed: the first above it that compile computes fits (`MemoryMiss.fits_at`), the
-        latest any process computes so every process asks the same; the next above it where the compile read
-        no memory (an executable XLA refused for memory as it compiled, or one whose memory this process
-        states none of); the last where none is computed to fit, XLA's compile the judge of the finest before
-        the rung is left: the figures take every temporary as scaled by a microbatch's rows, and a split's
-        temporaries can fall faster than its rows (`walked`), so they rule no split out; None past the last.
-        Every process gathers at every miss, whatever its own compile read, so their rounds stay in step;
-        beside it, whether every process's compile computes a split above it as fitting, read in the same
-        round."""
+        """Each rank forecasts the next fitting split. Use the finest of those, or try the finest
+        available split if no forecast fits. A forecast never rules out a coarser split."""
         if index + 1 >= len(candidates):
             return None, False
         miss = self.misses.get((self.rung(), candidates[index]))
@@ -1393,14 +1376,8 @@ class FitSearch[LossT, EffectsT]:
     def measured(self, split: int, candidate: Candidate) -> tuple[
             jax.stages.CompilerOptions | None, Candidate, jax.stages.Compiled | None, Probe,
             jax.stages.Compiled | None]:
-        """`candidate`, the step at `split` at the objective's rung, compiled under the rung's options where
-        it fits the devices, or for the search's first compile the step compiled ahead (`ahead`); the
-        candidate its executable compiled from, lowered afresh where a kernel spilled (`compiled_if_it_fits`,
-        `Relowered`); and the measure of its fit (`Probe`), the search's state else untouched. A run that
-        inspects compiles the candidate's sampled step too (`Candidate.sampled`): at once with the step
-        (`compiling.attempts`) until the search has missed, after which only once the step fits; or takes the
-        one compiled ahead with the step (`AheadOfTime.sampled`), which must fit as the step must, so a rung
-        fits only where both do; it is `sampled` until the next measure."""
+        """Compile or load a candidate. Admission includes its sampled step and any separate commit.
+        Return the actual lowering and executable after spill handling, along with the measured program."""
         options = self.compiled_options(candidate)
         taken, ahead = self.ahead is not None, self.ahead
         began = time.perf_counter()
@@ -1527,6 +1504,14 @@ class FitSearch[LossT, EffectsT]:
                     self.lowered[key] = self.lowering(split)
             refused = len(self.refusals)
             self.chosen, candidate, executable, probe, judged = self.measured(split, self.lowered[key])
+        if self.initial is not None:
+            work_before, algebra = self.initial
+            self.initial = None
+            for kind, seconds in work_before.items():
+                spent[kind] = spent.get(kind, 0.) + seconds
+            recorded.passes.extend(algebra.passes)
+            recorded.stored.update(algebra.stored)
+            recorded.verdicts.update(algebra.verdicts)
         failure = self.refusals[-1] if len(self.refusals) > refused else None
         refused_by = (None if probe.fits or (failure is None and judged is not None)
                       else "no executable" if failure is None else f"{type(failure).__name__}: {failure}")
@@ -1659,10 +1644,10 @@ class FitSearch[LossT, EffectsT]:
         if self.mesh.devices.flat[0].platform != "gpu":
             return None
         split = candidates[0]
-        with spending() as spent:
+        with report.recording() as algebra, spending() as spent:
             candidate = self.lowering(split)
         self.lowered[split, self.rung()] = candidate
-        self.kernels["initial_lowering"] = dict(spent)
+        self.initial = spent, algebra
         limits = [device_memory(device).get("bytes_limit") for device in devices]
         named = ({} if candidate.traced is None or None in limits else
                  keeping.named_saves(candidate.traced, candidate.share))

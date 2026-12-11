@@ -810,7 +810,7 @@ def _compiled_alike(objective: Objective[Loss, Effects], variables: Variables, b
             if reduced:
                 for sums in (loss_sums, *(held for _, held in passes)):
                     sums.reduction(objective, mesh)
-            for executable in programs.values():
+            for executable in programs.live.values():
                 admit_pool_program(executable, mesh)
 
         agreed(f"{split} evaluation's programs compiled at batch {index}", admit)

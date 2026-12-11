@@ -571,9 +571,15 @@ def sized_pool(*, measure: Callable[[], Needs | None] = needs_of,
     if (bound := pool_bound(cuda=cuda)) is None:
         return None
     needs = measure()
-    if needs is None:
+    if needs is None and processes == 1:
         return None
     memory = memories()
+    if needs is None:
+        if len(memory) != 1:
+            return None
+        # A single local device has no peer for the measurement child. Charge the live pool's
+        # first cross-process all-gather at the join barrier below.
+        needs = Needs({}, {}, {}, {}, {}, 0.)
     # Every communicator a program over this host's GPUs may make, as a program's are known only once it
     # compiles; each compiled program's own are held to the room left (`admit`).
     held = everything(memory, processes)
@@ -600,6 +606,27 @@ def hold(sizing: Sizing | None) -> None:
 def held() -> Sizing | None:
     """The sizing this process holds (`hold`), None where its pool was not sized."""
     return _HELD
+
+
+def joined(barrier: Callable[[], None]) -> None:
+    """Measure the process group's first collective, excluding allocator growth. Its devices
+    are ordered by rank, one from each host at each local index (sync_global_devices)."""
+    sizing = _HELD
+    if sizing is None:
+        barrier()
+        return
+    devices = jax.local_devices()
+    before, pools = _free(devices)
+    barrier()
+    after, grown = _free(devices)
+    measured = max((before[gpu] - after[gpu] - (grown[gpu] - pools[gpu])
+                    for gpu in before.keys() & after.keys() & pools.keys() & grown.keys()), default=0)
+    count = jax.process_count()
+    prior = sizing.needs
+    collective = {**prior.collective, count: max(_at(prior.collective, count), measured)}
+    needs = dataclasses.replace(prior, collective=collective)
+    hold(dataclasses.replace(sizing, needs=needs,
+                             needed=needs.needed(everything(sizing.room, count), sizing.room, runtime=True)))
 
 
 def collectives_kept(fingerprint: bytes, gpus: tuple[int, ...],
@@ -724,6 +751,14 @@ def _admit(executable: jax.stages.Compiled, program: LoadedProgram, sizing: Sizi
     _RESIDENT.admit(made, sizing.needs, sizing.room, free, Loaded(assigned(program.devices), id(executable)))
 
 
+def _free(devices: Sequence) -> tuple[dict[int, int], dict[int, int]]:
+    """Current free memory and reserved allocator bytes, by GPU ordinal."""
+    return ({ordinal(device): answered for device in devices
+             if (answered := gpu_free_bytes(device.local_hardware_id)) is not None},
+            {ordinal(device): pool for device in devices
+             if isinstance(pool := (device.memory_stats() or {}).get("pool_bytes"), int)})
+
+
 def called[T](executable: jax.stages.Compiled, call: Callable[[], T]) -> T:
     """`call()`, a call of `executable`, its first run taken as run once it is seen to complete
     (`Resident.ran`), never at its dispatch, which an asynchronous one returns before the run loads the
@@ -740,19 +775,12 @@ def called[T](executable: jax.stages.Compiled, call: Callable[[], T]) -> T:
     devices = () if program is None else tuple(device for device in program.devices
                                                if device.platform == "gpu")
 
-    def read() -> tuple[dict[int, int], dict[int, int]]:
-        free = {ordinal(device): answered for device in devices
-                if (answered := gpu_free_bytes(device.local_hardware_id)) is not None}
-        pools = {ordinal(device): pool for device in devices
-                 if isinstance(pool := (device.memory_stats() or {}).get("pool_bytes"), int)}
-        return free, pools
-
-    before, pooled = read()
+    before, pooled = _free(devices)
     outputs = call()
     # A run that fails on its devices raises here, its program charged as not run, its caller naming it
     # (a step's first run, `dew.training.memory.first_run_failed`).
     jax.block_until_ready(outputs)
-    after, grown = read()
+    after, grown = _free(devices)
     _RESIDENT.ran(id(executable), before, after,
                   {gpu: grown[gpu] - pooled[gpu] for gpu in grown if gpu in pooled})
     return outputs

@@ -1355,10 +1355,11 @@ def first_step_batch[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], loader:
     (`Trainer.validate`). A run its checkpoint completes has no step to take, and is refused. What a step
     compiled ahead (`AheadTarget.compiled`) and an offline view of a run (`dew.config.RunConfig.viewed`)
     start from."""
+    from dew.data.dataset import DataPartition
     from dew.mesh import bound_rules
     from dew.training._fit import committed_place, first_batch, resumed_first
     from dew.training.interval import committed_tokens
-    from dew.training.restoring import admit_checkpoint, cursor
+    from dew.training.restoring import admit_checkpoint
     from dew.training.startup import resumed_step
 
     checkpoints = trainer.checkpoints
@@ -1368,9 +1369,6 @@ def first_step_batch[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], loader:
                          "step to take")
     if resumed is not None:
         admit_checkpoint(trainer, resumed)
-        position, _ = cursor(trainer, resumed)
-    else:
-        position = None
     trainer._reading(loader, examples=examples, steps=steps)
     with bound_rules(trainer.layout.axis_rules):
         partition = trainer._stream_partition(loader)
@@ -1382,7 +1380,8 @@ def first_step_batch[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], loader:
                 return committed_place(loader, partition, position,
                                        committed_tokens(checkpoints.control(resumed)))
 
-            batch = resumed_first(loader, partition, lambda: position,
+            saved = DataPartition.of(trainer.device_mesh)
+            batch = resumed_first(loader, partition, lambda: checkpoints.position(resumed, saved),
                                   resume=trainer.data_resume, step=resumed, placed=placed)
     trainer._declare_input(lambda: batch)
     trainer.validate(steps=steps)

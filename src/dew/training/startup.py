@@ -204,12 +204,8 @@ def run_data(objective: DataObjective, dataset: Dataset | Loader | Handed,
              horizon: Horizon, update: UpdateBatch, startup: Startup, resume: DataResume = "relaxed",
              ) -> tuple[Loader, Mapping[str, Split | EvalSuite] | None, int | None, int | None, int | None,
                         int]:
-    """A fit's data and its length (`horizon`, named once): the process readied, the data and
-    its validation compiled with the objective's steps for a resume of `resume` (`fitted`), its token budget,
-    its microsteps and its bound in examples, `epochs` of a read with no record count read as passes over its
-    source examples among them (`Loader.pass_examples`) (`run_tokens`, `run_steps`), each long phase reported
-    (`Startup`); and the steps an update pools, `update`'s batches or its tokens' over the data's token
-    batches (`UpdateBatch.of_tokens`)."""
+    """Prepare the training and validation reads. Resolve the run's bounds and the update window
+    using the batch size, token count and epoch length the loader supplies."""
     examples = horizon.examples
     with startup.phase("data", "preparing the data"):
         loader, validation = fitted(dataset, validation, objective=objective.data(), examples=examples,

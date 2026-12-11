@@ -1149,13 +1149,8 @@ class Trainer(Generic[Loss, Effects]):
 
     @ruled
     def _planned_unplaced(self, run: FitRun, start: Start, batch: Batch) -> None:
-        """A fresh run's first step planned and compiled over its state's shapes (`start`'s) before the
-        state is placed, held for the run's first compile over `batch` (`StepCompiler.planned_unplaced`),
-        which takes it where the devices hold it once the state is placed and otherwise plans from the held
-        plan's rung and split (`StepCompiler._plans`): built at the pass count of the phase its batch was
-        read in (`PhasePasses.scoped`), as `compile` builds it, its admission counting the bytes the start
-        will place in a device's own memory beside it (`Start.unplaced`), its layers' gathers sized over the
-        variables as placed (`Start.placed_variables`). The fit `run` keeps what it searched over."""
+        """Compile against abstract state while initialization or restoration runs. Check the chosen
+        plan again after placement and search from that rung if the real allocator is tighter."""
         with self.phase_passes.scoped(self, self._compiler):
             pending = (start.restoring.result if start.restoring is not None
                        else start.unplaced(self.device_mesh))

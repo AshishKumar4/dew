@@ -118,7 +118,7 @@ def test_a_runs_start_reports_each_phase_it_took_once(caplog, monkeypatch, tmp_p
     [first] = [phases for phases in reported if phases]
     seconds = {f"startup/{name}_seconds" for name in (
         "data", "start", "read", "check", "compile", "place", "warm", "other", "traced", "lowered",
-        "compiled", "algebra")}
+        "compiled", "algebra", "dispatch", "wait")}
     work = seconds | {f"startup/{name}" for name in ("compiled_programs", "loaded_programs",
                                                      "algebra_passes")}
     assert set(first) == work | {"startup/start_overlapped"} and first["startup/start_overlapped"] == 1
