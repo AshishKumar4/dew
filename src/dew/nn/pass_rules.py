@@ -20,6 +20,7 @@ import dataclasses
 import math
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
+from types import MappingProxyType
 from typing import Literal, NamedTuple
 
 import jax
@@ -94,20 +95,39 @@ def theta_moved(theta: jax.Array, moved: jax.Array) -> jax.Array:
                      (theta.astype(wide) * moved.astype(wide)).astype(moved.dtype))
 
 
-SAMPLERS = ("fixed", "spread", "rising", "euler", "heun")
-"""How a residual-read loop walks its later evaluations (`Loop.sampler`, `evaluation_plan`)."""
+@dataclasses.dataclass(frozen=True)
+class Walk:
+    """How a residual-read loop walks its later evaluations (`Loop.sampler`, `evaluation_plan`), its law
+    declared once with what it lets a driver do: whether each later evaluation is a pass from the last
+    estimate, one a pass at its own time (`latest`: the walk a training step, a count of passes given per
+    call, a refined query, an exit gate and a scoring call's pieces drive as they drive the plain loop's
+    passes; any other walk runs by its plan, `looping._Passes.sampled`), whether its times space over a
+    horizon (`spaced`, `latest_time`), whether its evaluations are steps of an integration of the offsets'
+    flow (`integrates`: no estimate, so the coda reads the block's input plus its endpoint and only its last
+    evaluation exits), and whether each step takes two evaluations (`paired`: an odd count, the first pass
+    among them). A loop's damped passes (`Loop.euler`) move its state, not its offsets: another law."""
 
-LATEST = ("fixed", "spread")
-"""The samplers whose every later evaluation is a pass from the last estimate, one a pass, read at its own
-time (`latest_time`): the walks that train, gate and drive in pieces as the plain loop does
-(`Loop.sampler`)."""
+    latest: bool
+    spaced: bool = False
+    integrates: bool = False
+    paired: bool = False
+
+
+WALKS: Mapping[str, Walk] = MappingProxyType({
+    "fixed": Walk(latest=True), "spread": Walk(latest=True, spaced=True), "rising": Walk(latest=False),
+    "euler": Walk(latest=False, integrates=True), "heun": Walk(latest=False, integrates=True, paired=True)})
+"""Each sampler's walk (`Loop.sampler`, `Loop.walk`)."""
+
+SAMPLERS = tuple(WALKS)
+"""How a residual-read loop walks its later evaluations (`Loop.sampler`, `evaluation_plan`)."""
 
 
 def latest_time(sampler: str, step: int, horizon: int) -> float:
-    """The time later pass `step` (1 the second) reads at, from the last estimate, under a `LATEST` sampler:
-    `fixed`, 0 at the second pass and 1 after it; `spread`, `(step - 1) / (horizon - 2)` up to 1, the passes
-    of a walk of `horizon` evaluations spaced from 0 to 1, so a shorter count's walk is a prefix of it."""
-    if sampler == "fixed":
+    """The time later pass `step` (1 the second) reads at, from the last estimate, under a sampler walking
+    from it (`Walk.latest`): `fixed`, 0 at the second pass and 1 after it; `spread` (`Walk.spaced`),
+    `(step - 1) / (horizon - 2)` up to 1, the passes of a walk of `horizon` evaluations spaced from 0 to 1,
+    so a shorter count's walk is a prefix of it."""
+    if not WALKS[sampler].spaced:
         return 0.0 if step == 1 else 1.0
     return min(1.0, (step - 1) / max(1, horizon - 2))
 
@@ -360,14 +380,14 @@ def evaluation_plan(sampler: str, steps: int, horizon: int | None = None) -> tup
     evaluations each. Every sampler at one evaluation is the first pass, and at two `fixed`'s."""
     if sampler not in SAMPLERS:
         raise ValueError(f"a sampler is one of {SAMPLERS}, got {sampler!r}")
-    later = steps - 1
-    if sampler == "heun" and later % 2:
+    later, walked = steps - 1, WALKS[sampler]
+    if walked.paired and later % 2:
         raise ValueError(f"Heun's steps take two evaluations each after the first pass, an odd count of "
                          f"evaluations, got {steps}")
     if later < 1:
         return ()
-    if sampler in LATEST or later == 1:
-        timed = sampler if sampler in LATEST else "fixed"
+    if walked.latest or later == 1:
+        timed = sampler if walked.latest else "fixed"
         return tuple(Evaluation(latest_time(timed, index + 1, horizon or steps), "latest", "estimate")
                      for index in range(later))
     if sampler == "rising":

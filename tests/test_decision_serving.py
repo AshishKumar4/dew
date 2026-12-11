@@ -192,11 +192,14 @@ def test_a_release_stating_no_sharing_serves_its_questions_over_one_copy_of_its_
 def test_a_server_of_a_known_workload_compiles_the_shapes_its_passes_take_alone(decide):
     """A scoring server of a known offline workload, its bodies submitted whole, compiles the programs of the
     shapes its passes take as its own steps would take them (`ScoringServer.compile_waiting`), none of the
-    rest of the default ladder, which a server of unknown traffic compiles whole (`pass_shapes`); it answers
-    each body as that server does (row 15396)."""
+    rest of the default ladder, which a server of unknown traffic compiles whole (`pass_shapes`), and none
+    behind its steps though built as that server is (`from_task`); it answers each body as that server does
+    (row 15396). The task's pass of those rows alone (`Decide.compile_passes`, before a plan placed it) is
+    the program the pass its plan places runs, which then compiles nothing (row 15905)."""
     from dataclasses import replace
 
     from dew.decision import Question
+    from dew.telemetry.compiles import Compiles
 
     bodies = [REQUEST, {**REQUEST, "state": "Is the site down?"}]
     asked = [(body["state"], {name: Question.from_wire(wire) for name, wire in body["questions"].items()})
@@ -204,12 +207,17 @@ def test_a_server_of_a_known_workload_compiles_the_shapes_its_passes_take_alone(
     options = max(len(question.options) for _, questions in asked for question in questions.values())
     task = replace(decide, budget=replace(decide.budget, options=options))
     online = ScoringServer.from_task(*task.scoring(), ahead=True)
-    known = ScoringServer(*task.scoring())
+    known = ScoringServer.from_task(*task.scoring())
     futures = [[server.submit(body) for body in bodies] for server in (online, known)]
     known.compile_waiting()
     assert known.programs and set(known.programs) < set(online.programs)
-    for server in (online, known):
-        server.run()
+    rows = [row for laid in task.rows(asked) for row in laid]
+    task.compile_passes(None, [rows])
+    with Compiles(None) as compiles:
+        for server in (online, known):
+            server.run()
+        task._pass(task._planned(rows))
+    assert compiles.count == 0, compiles.programs
     for each, again in zip(*futures, strict=True):
         assert each.result() == again.result()
 
@@ -323,21 +331,6 @@ def test_a_row_its_pass_refuses_leaves_the_rows_it_took_to_run_as_placed(decide)
         each.run()
     expected = [answer.result() for answer in answers]
     assert [[future.result() for future in each] for each in futures] == [expected, expected]
-
-
-@attending("xla")
-def test_a_pass_of_rows_alone_compiles_as_the_pass_its_plan_places(decide):
-    """`Decide.compile_passes` handed a pass of encoded rows alone (its public form, before a server's plan
-    placed a pass) places it as a plan places those rows (`_planned`) and compiles the program that pass
-    runs: the shape a pass its plan placed compiles, and the same once compiled (row 15905: a pass of rows
-    alone failed on its placement)."""
-    from dew.decision import Question
-
-    asked = {name: Question.from_wire(wire) for name, wire in REQUEST["questions"].items()}
-    rows = decide.rows([(REQUEST["state"], asked)])[0]
-    placed = decide._planned(rows)
-    assert decide.compile_passes(None, [rows]) == decide.compile_passes(None, [placed])
-    assert decide.compile_passes(None, [rows]) and placed.shape in decide.pass_shapes
 
 
 @attending("xla")

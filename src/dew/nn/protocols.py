@@ -841,6 +841,16 @@ class Looped(Protocol):
 
 
 @runtime_checkable
+class WalksInPieces(Protocol):
+    """A looped decoder whose inference call runs its loop a piece at a time (`looping.LoopPiece`, its
+    forward's `loop_piece`), a scorer driving the passes between pieces (`dew.decision.walking`): Dew's own
+    stack, whose loop walks fixed. A decoder that only describes its loop (a tier-3 source's, `Looped`)
+    runs it whole."""
+
+    def walks_in_pieces(self) -> bool: ...
+
+
+@runtime_checkable
 class MixesDepth(Protocol):
     """A decoder whose residual may be Kimi K3's depth mixture of its blocks (`AttentionResiduals`), None
     where it is the plain stream."""

@@ -54,7 +54,7 @@ from dew.interop.generation_config import (
     source_decoding,
     written_part,
 )
-from dew.interop.layouts import SourceLayout, Unwritable, unwritten_extension, unwritten_loop
+from dew.interop.layouts import SourceLayout, Unwritable, rebased_config, unwritten_extension, unwritten_loop
 from dew.interop.pipeline_assembly import (
     SourceTask,
     assemble_pipeline,
@@ -700,7 +700,9 @@ class Pretrained(decoders.ReleaseRecord):
         it (`bound`): the one boundary a model changed under its wrappers crosses (`dew.lora.rewrapped`). A
         parameter it declares that the source holds none of is drawn under `key`, named fresh (`fresh`), but
         a mixer input site's norm, its layer's (`site_norms_started`); the source is read as training reads
-        it (`projections.unpacked`). One reading none of a parameter the source holds is refused."""
+        it (`projections.unpacked`). One reading none of a parameter the source holds is refused. Its config
+        describes `model`: each field its family writes otherwise is rewritten (`rebased_config`), so a save
+        publishes the model it holds (a loop rebound to another count of passes)."""
         from dew.batch import merge, thaw
         from dew.nn.cross_pass import MERGE_PREFIX
         from dew.nn.projections import unpacked
@@ -729,15 +731,17 @@ class Pretrained(decoders.ReleaseRecord):
         if reshaped:
             raise ValueError(f"this {type(model).__name__} declares {reshaped[:6]}, drawn fresh beside the "
                              "loaded weights, at shapes other than the source holds: draw it without them")
+        # The source's config describing `model` in its place, each field it writes otherwise rewritten.
+        config = rebased_config(self.config, self.model, model)
         if not named - held:
-            return replace(self, model=model, variables=variables).bound(model, variables)
+            return replace(self, model=model, variables=variables, config=config).bound(model, variables)
         shaped = any(isinstance(leaf, jax.ShapeDtypeStruct) for leaf in jax.tree.leaves(variables))
         drawn_fresh = extension_drawn(model, lambda path: tuple(path) in named - held, key, shaped=shaped)
         added = site_norms_started(drawn_fresh, variables)
         drawn = {parameter_name(path) for path, _ in jax.tree_util.tree_leaves_with_path(added["params"])}
         kept = merge(variables, added)
-        return replace(self, model=model, variables=kept, fresh=tuple(sorted({*self.fresh, *drawn}))).bound(
-            model, kept)
+        return replace(self, model=model, variables=kept, config=config,
+                       fresh=tuple(sorted({*self.fresh, *drawn}))).bound(model, kept)
 
     def with_cross_attention(self, cross: CrossBlocks, *, key: int | jax.Array,
                              frozen: bool = True) -> Self:
