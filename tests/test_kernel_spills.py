@@ -731,16 +731,35 @@ def test_a_programs_spilling_triton_launch_is_recorded_with_no_mosaic_kernel_bes
     """A program of one Pallas-Triton launch, no Mosaic GPU kernel in it, compiled for a compile-only H100:
     its launch's spill (a row softmax of a 64 x 512 block at one warp, 1024 values a thread) is read from its
     binary and recorded as any template launch's is (`report.misses`), whatever kernels share its program
-    (row 3960: the compile read binaries only beside a Mosaic kernel)."""
+    (row 3960: the compile read binaries only beside a Mosaic kernel). The 9B's residual stream's norm, 4096
+    wide, and its reverse, at the configs their derivations take, spill nothing a compile refuses (row
+    16057: its reverse's four warps spilled, stepped past on every program)."""
+    from jax.sharding import NamedSharding, PartitionSpec
+
+    from dew.nn.norms import stream_rms_normalized
+
     def softmax(x_ref, o_ref):
         x = x_ref[...]
         exponentials = jnp.exp(x - jnp.max(x, axis=1, keepdims=True))
         o_ref[...] = exponentials / jnp.sum(exponentials, axis=1, keepdims=True)
 
+    def normed(x, branch, scale):
+        summed, out = stream_rms_normalized(x, branch, scale, 1e-6, jnp.bfloat16, scale_offset=False,
+                                            scale_after_cast=False, fp32_statistics=True,
+                                            implementation="pallas")
+        return jnp.sum(summed.astype(jnp.float32)) + jnp.sum(out.astype(jnp.float32))
+
     lowered, devices = _triton_launch(softmax, (64, 512), "dew_softmax__l0123456789", warps=1)
+    rows, scale = (jax.ShapeDtypeStruct(shape, jnp.bfloat16, sharding=NamedSharding(devices, PartitionSpec()))
+                   for shape in ((4128, 4096), (4096,)))
+
+    def norm():
+        return jax.jit(jax.grad(normed, argnums=(0, 1, 2))).trace(rows, rows, scale).lower()
+
     with (report.refusals(), generation.assumed("sm90"),
           jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90"))):
         report.compiled(lowered(), relower=lowered)
+        report.compiled(norm(), relower=norm)
         missed = [(miss.kernel, miss.spilled > 0) for miss in report.misses()]
     assert missed == [("dew_softmax", True)]
 
