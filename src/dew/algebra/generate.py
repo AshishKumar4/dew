@@ -857,7 +857,9 @@ class _TangentCase:
             return self.transposable(candidate, policy, label)
 
         def gate(candidate: Callable, reference: Callable) -> bool:
-            return transposes(candidate) and checked(both(candidate), both(reference))
+            # A float64 case is held in range alone (`own`): check 1 judges no float64 form, its truth of
+            # its own precision, where a ratio of two forms' roundings decides nothing.
+            return transposes(candidate) and (wide or checked(both(candidate), both(reference)))
 
         def own(candidate: Callable, held: Callable) -> bool:
             # A candidate reading the site it derives (a logistic's tangent through Dew's logistic)

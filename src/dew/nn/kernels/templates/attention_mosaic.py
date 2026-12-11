@@ -977,7 +977,7 @@ class MosaicForward(_Mainloop[Tiles]):
         columns whole and then in blocks, `_column_blocks_of`): the first `fits` takes, or None."""
         query = ba.arguments["query"]
         shared_single = family.walks_scoped and family.shared_consumers > 1
-        walks = functools.partial(walked_extents, parts=self.parts)
+        walks = functools.partial(walked_extents, parts=self.parts, keys=True)
         for columns in _column_blocks_of(family, query.dtype, ba.arguments["value"].shape[3]):
             def tiles(rows: int, walked: int, consumers: int, narrow: bool, columns=columns,
                       stages: int = 2) -> Tiles:

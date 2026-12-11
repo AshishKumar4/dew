@@ -149,11 +149,7 @@ def test_a_bfloat16_decoders_step_compiles_ahead_for_an_a100():
     'Unhashable'")."""
     from dew.training.ahead import compile_ahead
 
-    model = models.build("causal_transformer", vocab_size=VOCAB, **TINY_DECODER, num_kv_heads=2,
-                         dtype="bfloat16")
-    trainer = Trainer(LMObjective(model, SEQ_LEN), optax.adam(1e-3), key=jax.random.key(0),
-                      mesh=MeshSpec().build(gpus("sm80")),
-                      advanced=TrainerAdvanced(layout=Layout(min_shard=TINY_SHARD)))
+    trainer = fine_tune(MeshSpec().build(gpus("sm80")), dtype="bfloat16")
     assert compile_ahead(trainer, token_rows(VOCAB, BATCH, SEQ_LEN + 1)).starts
 
 
@@ -440,14 +436,10 @@ def test_a_step_compiled_ahead_with_no_gpu_attached_runs_the_attention_its_gpu_r
     where named), lowered here, where a kernel this host could not lower would refuse the step
     (`selection.Unlowerable`; row 4616: every compile ahead's attention once ran as XLA's, and each GPU job
     compiled its own step at run time)."""
+    from dew.nn.kernels.generation import routes
     from dew.training.ahead import compile_ahead
 
-    model = models.build("causal_transformer", vocab_size=VOCAB, **TINY_DECODER, num_kv_heads=2)
-    trainer = Trainer(LMObjective(model, SEQ_LEN), optax.adam(1e-3), key=jax.random.key(0),
-                      mesh=MeshSpec().build(gpus(generation)),
-                      advanced=TrainerAdvanced(layout=Layout(min_shard=TINY_SHARD)))
-    from dew.nn.kernels.generation import routes
-
+    trainer = fine_tune(MeshSpec().build(gpus(generation)))
     named = contextlib.nullcontext() if implementation == "auto" else attended(attention=implementation)
     with routes() as taken, named:
         compile_ahead(trainer, token_rows(VOCAB, BATCH, SEQ_LEN + 1))

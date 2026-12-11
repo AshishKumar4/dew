@@ -137,10 +137,10 @@ def test_softplus_holds_every_order(edge):
 
 @pytest.mark.parametrize("edge", EDGES)
 def test_the_precision_seams_hold_every_order(edge):
-    """`precision`'s correctly rounded division (a primitive of its own), compensated sum, rounded operand
-    and sum of products rounded once (each a custom derivative): every order finite wherever float64 is a
-    normal float32 and the plain formula, the division, the sum, the identity and the sum of products as JAX
-    writes them, is."""
+    """`precision`'s correctly rounded division (a primitive of its own), compensated sum, rounded operand,
+    sum of products rounded once and unit norm at an eps of its caller's, over rows of four and of one
+    (each a custom derivative): every order finite wherever float64 is a normal float32 and the plain
+    formula, the division, the sum, the identity, the sum of products and the norm as JAX writes them, is."""
     numerator, denominator = normal_draw(2648, (5, 4), (5, 4), scale=SCALES[edge])
     numerator_direction, denominator_direction = normal_draw(2649, (5, 4), (5, 4), scale=SCALES[edge])
     (cotangent,) = normal_draw(2650, (5, 4))
@@ -168,6 +168,17 @@ def test_the_precision_seams_hold_every_order(edge):
     assert_contract(lambda x: precision.rounded_operand(x, jnp.bfloat16), (numerator,),
                     (numerator_direction,), cotangent, f"a rounded operand {edge}",
                     plain_fn=lambda x: x.astype(jnp.bfloat16).astype(x.dtype))
+
+    def plain_unit(x):
+        # A unit norm at an eps of its caller's, its value's static: its derivative the one derivation's.
+        return x * jax.lax.rsqrt(jnp.sum(jnp.square(x), axis=-1, keepdims=True) + 1e-3)
+
+    # Rows of one element too, whose unit row and inverse length are alike in shape, each laid by its role.
+    for width in (4, 1):
+        assert_contract(lambda x: precision.l2norm(x, 1e-3), (numerator[:, :width],),
+                        (numerator_direction[:, :width],), cotangent[:, :width],
+                        f"a unit norm of {width} at another eps {edge}", truth_fn=plain_unit,
+                        plain_fn=plain_unit)
 
     def plain_terms(x, eps, dt, slope):
         return x + eps * dt + slope * dt ** 2

@@ -289,7 +289,7 @@ def mode_topology(args) -> dict:
         "aliases_reader": aliases_reader,
         "preserved_rows": sorted({int(value) for shard in owned.addressable_shards
                                   for value in np.asarray(shard.data)[:, 0]}),
-        "run_timestamp": runtime.run_timestamp(),
+        "run_timestamp": runtime.run_timestamp(), "cached": jax.config.jax_enable_compilation_cache,
         # This process's own wall clock, in the time zone its environment names (TZ).
         "own_clock": datetime.now().strftime("%Y-%m-%d_%H:%M:%S"),
         "grid_refusals": grid_refusals(mesh),

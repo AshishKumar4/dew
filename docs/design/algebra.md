@@ -111,9 +111,10 @@ and two more since, retired again: nGPT's join and normed hidden (`ngpt.stepped`
 differentiates `ngpt.stepped` and `ngpt.normed_hidden` as written, and neither declares a derivative rule, so no
 hand-written algebra derivative is left in `src/dew`. Both call `precision.l2_normed`, whose derivative the engine
 derives (`tangent_cases.unit_rows`): the unit norm's law (`dew.algebra.unit_norm`) proposes `r (t - y <y, t>)` and
-`-r (r <y, t>)` through the norm's two outputs beside the engine's own extractions, and the gate, held to PyTorch's
-`F.normalize` through autograd, takes it, the cheapest form proposed and within that reference on rows past 2^42,
-where JAX's own derivative reads `r^3`, which float32 flushes, and misses it. Their contract
+`-r (r <y, t>)` through the norm's two outputs beside the engine's own extractions, and the gate, held to the same
+function as PyTorch writes it (`x / sqrt(sum(x^2) + eps)`) through autograd, takes the cheapest form within that
+reference, where JAX's own derivative of `x rsqrt(sum(x^2) + eps)` reads `r^3`, which float32 flushes past rows
+of 2^42. The eps is the value's static, which the law's form never reads. Their contract
 (`test_ngpts_join_and_normed_hidden_hold_every_order`) checks every order finite at the normal, least-normal and
 largest input scales wherever the float64 reference is a normal float32, the plain formula is finite and no sum
 overflows (`tests/contract_support.py`).

@@ -2268,6 +2268,12 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
         """The depths a step may take for operands of `dtype`, widest first: the swizzles its products
         read a block's rows at."""
 
+    def walked_depth(self, dtype) -> int:
+        """The rows a product steps its depth by for operands of `dtype` where its shared operand holds the
+        depth in rows, its columns contiguous (an attention's values, its key tile the depth): its depths'
+        narrowest, unless its instructions read such an operand at their own depth."""
+        return self.depths(dtype)[-1]
+
     def _store_staged(self, value: jax.Array, buffer) -> None:
         # Mosaic GPU brackets an optimized store with the warpgroup's barriers itself.
         buffer[...] = value.astype(buffer.dtype)

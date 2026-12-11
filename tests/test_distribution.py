@@ -354,18 +354,22 @@ ONE_SLURM_TASK = {"SLURM_JOB_ID": "4242", "SLURM_NTASKS": "1", "SLURM_PROCID": "
 
 
 @pytest.mark.mesh(devices=0)
-def test_one_slurm_task_joins_no_pool():
-    """srun with one task sets SLURM_JOB_ID, and JAX's Slurm detection then
-    starts a one-process pool whose coordinator is the node's name. A
-    container on the node need not resolve that name (the box's did not):
-    the process waited 300 s to register and aborted. One task is no pool,
-    so the process starts on its own."""
+@pytest.mark.parametrize("mpirun", [False, True], ids=["alone", "mpirun"])
+def test_one_slurm_task_joins_no_pool_unless_an_mpirun_inside_it_forms_one(mpirun):
+    """srun with one task sets SLURM_JOB_ID, and JAX's Slurm detection then starts a one-process pool whose
+    coordinator is the node's name. A container on the node need not resolve that name (the box's did not):
+    the process waited 300 s to register and aborted. One task is no pool, so the process starts on its own.
+    mpirun started inside it sets Open MPI's rank variables beside Slurm's, which JAX's detection reads first:
+    the one-task rule leaves the process to the pool mpirun started, here of one rank."""
+    started = {"OMPI_MCA_orte_hnp_uri": "1531576320.0;tcp://127.0.0.1:34911", "OMPI_COMM_WORLD_SIZE": "1",
+               "OMPI_COMM_WORLD_RANK": "0", "OMPI_COMM_WORLD_LOCAL_RANK": "0",
+               "JAX_COORDINATOR_PORT": str(coordinator_port())} if mpirun else {}
     env = {**outside_any_cluster(os.environ), **ONE_SLURM_TASK, "PYTHONPATH": str(REPO_ROOT / "src"),
-           "JAX_PLATFORMS": "cpu"}
+           "JAX_PLATFORMS": "cpu", **started}
     done = subprocess.run([sys.executable, "-c", JOINED], cwd=REPO_ROOT, env=env,
                           capture_output=True, text=True, timeout=120)
     assert done.returncode == 0, done.stdout + done.stderr
-    assert joined(done.stdout) == {"initialized": False, "processes": 1, "rank": 0}, done.stdout
+    assert joined(done.stdout) == {"initialized": mpirun, "processes": 1, "rank": 0}, done.stdout
 
 
 JOINED = ("import json\n"
@@ -382,24 +386,6 @@ def joined(stdout: str) -> dict:
     """The pool a `JOINED` program reported."""
     (line,) = [line for line in stdout.splitlines() if line.startswith("JOINED ")]
     return json.loads(line.removeprefix("JOINED "))
-
-
-@pytest.mark.mesh(devices=0)
-def test_an_mpirun_inside_one_slurm_task_forms_its_pool():
-    """mpirun started inside a one-task allocation sets Open MPI's rank
-    variables beside Slurm's. JAX's detection reads Open MPI's first and
-    forms the pool mpirun started, so the one-task rule has to leave the
-    process to it, here a pool of one rank."""
-    port = coordinator_port()
-    env = {**outside_any_cluster(os.environ), **ONE_SLURM_TASK, "PYTHONPATH": str(REPO_ROOT / "src"),
-           "JAX_PLATFORMS": "cpu",
-           "OMPI_MCA_orte_hnp_uri": "1531576320.0;tcp://127.0.0.1:34911",
-           "OMPI_COMM_WORLD_SIZE": "1", "OMPI_COMM_WORLD_RANK": "0",
-           "OMPI_COMM_WORLD_LOCAL_RANK": "0", "JAX_COORDINATOR_PORT": str(port)}
-    done = subprocess.run([sys.executable, "-c", JOINED], cwd=REPO_ROOT, env=env,
-                          capture_output=True, text=True, timeout=120)
-    assert done.returncode == 0, done.stdout + done.stderr
-    assert joined(done.stdout) == {"initialized": True, "processes": 1, "rank": 0}, done.stdout
 
 
 def a_rank_that_stalls_between_collectives_ends_the_pool():

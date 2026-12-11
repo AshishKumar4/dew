@@ -252,7 +252,7 @@ _logistic_forms = _generated.Forms(single=True, cases={
     ('default', 'sm90', (*('float64[1]',) * 3,)):
         _logistic_0,
     ('accurate', 'sm90', (*('float64[1]',) * 3,)):
-        _logistic_1,
+        _logistic_0,
 }, shaped=False)
 
 
@@ -295,6 +295,10 @@ _unit_rows_forms = _generated.Forms(single=False, cases={
     ('default', 'sm90', (*('float32',) * 4,)):
         _unit_rows_0,
     ('accurate', 'sm90', (*('float32',) * 4,)):
+        _unit_rows_0,
+    ('default', 'sm90', (*('float64',) * 4,)):
+        _unit_rows_0,
+    ('accurate', 'sm90', (*('float64',) * 4,)):
         _unit_rows_0,
 }, shaped=False, ranked=False)
 
