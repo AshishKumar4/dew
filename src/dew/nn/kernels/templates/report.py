@@ -26,8 +26,10 @@ from typing import TYPE_CHECKING, Protocol, overload
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax.core import ShapedArray
 
 from dew import _builds, _cache, _facts, _files, communicators
+from dew._records import JSON
 from dew._code import op_provenance, provenance_code
 from dew._devices import deterministic_ops_requested
 from dew.algebra import records
@@ -48,6 +50,8 @@ from dew.nn.kernels.templates.assembled import (
 if TYPE_CHECKING:
     import tokamax
     from jax.extend import core as jax_core
+
+    from dew.nn.kernels.options import PriceContext
 
     from dew.nn.kernels.lowered import KernelCall
     from dew.nn.kernels.templates.resources import RegisterModel
@@ -119,7 +123,7 @@ class _Pending:
     entered: contextvars.Context = dataclasses.field(default_factory=contextvars.copy_context)
     """The context its caller entered it in: the state its kernels' bodies are traced from beside its
     identity, without what the launch sets as it traces them (`_context_of`)."""
-    context: tuple[object] | None = None
+    context: "tuple[PriceContext | None] | None" = None
     """Its portable trace state once asked (`_context_of`), held as `identified` is."""
 
 
@@ -504,8 +508,7 @@ def relaunched(digest: str | None) -> Iterator[None]:
     a launch's derivative traced after its forward's scope ended (a custom VJP's backward, which JAX traces
     on its pullback) is named for that launch and a compile's report of its kernels refuses it (`refused_at`).
     A digest this process traced no launch under, or None, names nothing."""
-    launch = None if digest is None else _LAUNCHES.get(digest)
-    if launch is None:
+    if digest is None or (launch := _LAUNCHES.get(digest)) is None:
         yield
         return
     assert launch.emitted is not None
@@ -602,7 +605,7 @@ def kernel_identity(name: str) -> str | None:
     return hashlib.sha256(json.dumps([traced, provenance_code(__name__, provenance)]).encode()).hexdigest()
 
 
-def _context_of(pending: _Pending) -> object:
+def _context_of(pending: _Pending) -> "PriceContext | None":
     """`pending`'s portable trace state (`options.price_context`) in the context its caller entered it in,
     evaluated once a launch; None where it holds a state no process can state."""
     # The options module imports this one: read at a call.
@@ -1599,24 +1602,26 @@ def lowering_key(request) -> str | None:
     return hashlib.sha256(json.dumps(keyed, sort_keys=True).encode()).hexdigest()
 
 
-def _typed(value) -> object:
+def _typed(value) -> JSON:
     """`value`, given to or read by a Mosaic GPU lowering, as JSON states it exactly (`tuning.encoded`): an
-    abstract value by its shape, dtype, weak type, sharding, varying axes and memory space, a mesh by its
-    axes, their types and its devices. Raises TypeError for a value of no exact form."""
+    abstract value by its shape, dtype, weak type, sharding, manual axes (those it varies, is unreduced and
+    reduced over, each sorted, and the kind of its unreduced) and memory space, a mesh by its axes, their
+    types and its devices. Raises TypeError for a value of no exact form."""
     from dew.nn.kernels import tuning
 
     if isinstance(value, tuple | list):
         return [_typed(part) for part in value]
-    if isinstance(value, jax.core.ShapedArray):
-        varying = sorted(map(str, getattr(value, "vma", ())))
-        return {"aval": [[*value.shape], str(value.dtype), value.weak_type, repr(value.sharding), varying,
-                         repr(getattr(value, "memory_space", None))]}
+    if isinstance(value, ShapedArray):
+        manual = value.manual_axis_type
+        axes = [sorted(map(str, each)) for each in (manual.varying, manual.unreduced, manual.reduced)]
+        return {"aval": [[*value.shape], str(value.dtype), value.weak_type, repr(value.sharding),
+                         [*axes, repr(manual.unreduced_kind)], repr(value.memory_space)]}
     if isinstance(value, jax.sharding.Mesh):
         return {"mesh": [[*value.shape.items()], [*map(str, value.axis_types)], value.device_ids.tolist()]}
     if isinstance(value, jax.sharding.AbstractMesh):
         device = value.abstract_device
         held = None if device is None else [device.platform, device.device_kind, device.num_cores,
-                                            getattr(device, "compute_capability", None)]
+                                            device.compute_capability]
         return {"abstract mesh": [[*value.shape.items()], [*map(str, value.axis_types)], held]}
     return tuning.encoded(value)
 

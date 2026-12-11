@@ -21,6 +21,7 @@ from dew.nn import programs
 from dew.nn.kernels import generation, launches, targets
 from dew.nn.kernels.templates import (
     across,
+    block_reads,
     bundles,
     handoffs,
     mosaic,
@@ -131,11 +132,11 @@ def test_a_ring_streams_tiles_of_their_own_trip_counts(consumers):
 @pytest.mark.parametrize("consumers", [1, 2])
 def test_the_ring_lowers_for_an_h100(consumers):
     """The ring's kernel lowers for an H100 on any host, as the GPU gate runs it; so does a clustered grid's
-    coordinate read afresh at each use (`mosaic.fresh_index`), a move of side effects each, of the block's
-    coordinate Mosaic GPU maps its axis to, divided by its cluster's extent there."""
+    coordinate read afresh at each use (`block_reads.fresh_index`), a move of side effects each, of the
+    block's coordinate Mosaic GPU maps its axis to, divided by its cluster's extent there."""
     def fresh(o_ref):
-        with launches.tracing_body(False):
-            read = functools.partial(mosaic.fresh_index, grid_names=("a", "b", "c"), cluster=(2,))
+        with launches.tracing_body(interpret=False):
+            read = functools.partial(block_reads.fresh_index, grid_names=("a", "b", "c"), cluster=(2,))
             total = sum(read("a") for _ in range(consumers + 1)) + read("b") + read("c")
             o_ref[...] = jax.lax.broadcast(total, (128,))
 
@@ -148,7 +149,8 @@ def test_the_ring_lowers_for_an_h100(consumers):
     reads = [equation.params["mgpu_fn"] for equation in programs.equations(kept[0].jaxpr.jaxpr)
              if equation.primitive.name == "inline_mgpu"]
     # Mosaic GPU reverses a grid (its last axis the block's x) and its cluster's extents alike.
-    expected = [mosaic.BlockRead(2, 1)] * (consumers + 1) + [mosaic.BlockRead(1, 1), mosaic.BlockRead(0, 2)]
+    block = block_reads.BlockRead
+    expected = [block(2, 1)] * (consumers + 1) + [block(1, 1), block(0, 2)]
     assert reads == expected, reads
 
 
@@ -872,13 +874,13 @@ def test_a_consumer_launched_at_each_residency_its_family_admits_raises_to_the_g
         family = bundles.of("sm90", jnp.bfloat16)
         model = resources.register_model(family, 1, None, target=generation.gpu_target())
     x, w = (jax.ShapeDtypeStruct(each.shape, each.dtype) for each in _persisted_operands(family.rows))
-    for programs in range(1, model.most + 1):
-        call = functools.partial(_persisted_products, family=family, interpret=False, resident=programs)
+    for resident in range(1, model.most + 1):
+        call = functools.partial(_persisted_products, family=family, interpret=False, resident=resident)
         case = KernelCase("persisted", lambda call=call: (call, (x, w)))
         [record] = kernel_compile.compile_mosaic_kernels([case], "sm90")
         [kernel] = record["kernels"]
-        cap = model.cap(programs, honored=True)
-        assert (kernel["raised"], kernel["cap"], kernel["spilled"]) == (cap, cap, 0), (programs, kernel)
+        cap = model.cap(resident, honored=True)
+        assert (kernel["raised"], kernel["cap"], kernel["spilled"]) == (cap, cap, 0), (resident, kernel)
         assert kernel["registers"] <= cap
 
 

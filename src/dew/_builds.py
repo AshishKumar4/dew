@@ -147,12 +147,12 @@ def installation() -> str | None:
                 continue
             if file.hash.mode != "sha256":
                 return None
-            listed[os.path.realpath(distribution.locate_file(file))] = file.hash.value
+            listed[os.path.realpath(str(distribution.locate_file(file)))] = file.hash.value
     if any(os.path.realpath(package.__file__ or "") not in listed for package in (jax, jaxlib)):
         return None
     identity = digest.hexdigest()
     # One file of states per environment holding the installation: two environments hold other paths.
-    place = hashlib.sha256(os.path.realpath(found["jax"].locate_file("")).encode()).hexdigest()[:16]
+    place = hashlib.sha256(os.path.realpath(str(found["jax"].locate_file(""))).encode()).hexdigest()[:16]
     remembered = os.path.join(dew_cache_dir(), "installations", f"{identity}-{place}")
     return identity if _verified(listed, remembered, time.time_ns() - int(SETTLED_SECONDS * 1e9)) else None
 
@@ -200,12 +200,11 @@ def _verified(listed: dict[str, str], remembered: str, settled: int) -> bool:
     if states != known:
         temporary = f"{remembered}.{os.getpid()}.tmp"
         try:
-            os.makedirs(os.path.dirname(remembered), exist_ok=True)
-            with open(temporary, "w") as file:
-                json.dump(states, file)
-            os.replace(temporary, remembered)
-        except OSError:
-            pass
+            with contextlib.suppress(OSError):
+                os.makedirs(os.path.dirname(remembered), exist_ok=True)
+                with open(temporary, "w") as file:
+                    json.dump(states, file)
+                os.replace(temporary, remembered)
         finally:
             if os.path.exists(temporary):
                 os.unlink(temporary)
