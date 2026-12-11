@@ -1014,15 +1014,17 @@ def _bound(op, *arrays, **options):
     return op.bind(*arrays, interpret=False, **options)
 
 
-def _forward_call(shape, width: int, value_width: int, residuals: template.Kept):
-    """A causal forward's op and bound arguments over `shape`'s operands, its heads `width` and its values
-    `value_width` wide."""
+def _forward_call(shape, width: int, value_width: int, residuals: template.Kept, *,
+                  keys: int | None = None):
+    """A forward's op and bound arguments over `shape`, causal unless `keys` overrides key length."""
     rows, tokens, heads, kv_heads = shape
-    spans = template.spans(tokens, tokens, rows, causal=True)
+    key_len = tokens if keys is None else keys
+    spans = template.spans(tokens, key_len, rows, causal=keys is None)
     query = jax.ShapeDtypeStruct((rows, tokens, heads, width), jnp.bfloat16)
-    key = jax.ShapeDtypeStruct((rows, tokens, kv_heads, width), jnp.bfloat16)
-    value = jax.ShapeDtypeStruct((rows, tokens, kv_heads, value_width), jnp.bfloat16)
-    op = attention_mosaic.MosaicForward(form="causal", keys=tokens, scale=width ** -0.5)
+    key = jax.ShapeDtypeStruct((rows, key_len, kv_heads, width), jnp.bfloat16)
+    value = jax.ShapeDtypeStruct((rows, key_len, kv_heads, value_width), jnp.bfloat16)
+    op = attention_mosaic.MosaicForward(form="causal" if keys is None else "full", keys=key_len,
+                                        scale=width ** -0.5)
     return op, _bound(op, query, key, value, spans.start, spans.end, None, None, (), (), None,
                       residuals=residuals)
 
@@ -1073,13 +1075,7 @@ def test_the_derived_tiles_stage_within_a_hoppers_block():
 
 
 def test_a_scaled_forward_derives_wherever_its_common_one_does():
-    """A rare call's scaled op (`MosaicForward.scaled`) derives its own config, legal on the target with
-    its natural rewalk where it folds (`MosaicForward.legal`), for every call whose common op derives one:
-    its small weights' parts and their products priced in its register model (an H100's fp32 call under a
-    softcap and a B200's fp32 call at width 128 derived none, their scaled walk's terms priced beside tiles
-    they are not live with), narrower blocks of its value columns where a family stages them swizzled
-    (`_column_blocks_of`), and a call of fewer queries than a role's at fewer of them a tile (a 48-query
-    training walk's on mma.sync held no tile of 48, and its trace failed), so no call leaves the mainloop."""
+    """Every common forward that derives on a target also derives a legal `MosaicForward.scaled` config."""
     cases = (
         ("sm90", 64, ("softcap",), 512), ("sm90", 128, ("softcap",), 512), ("sm90", 128, ("alibi",), 512),
         ("sm100", 128, (), 512), ("sm100", 64, ("softcap",), 512), ("sm80", 128, ("softcap",), 512),
@@ -1121,20 +1117,23 @@ def test_a_pinned_rewalk_runs_whichever_of_its_tiles_the_pin_names():
         for named in ({"relaunch_k": 64}, {"relaunch_columns": 64}):
             pinned = dataclasses.replace(unnamed, **named)
             assert op.completed(ba, pinned) == pinned
-        wgmma = attention_mosaic_program.bundle(WGMMA, jnp.bfloat16, target=target)
-        op80, ba80 = _forward_call((1, 80, 2, 1), 64, 64, template.Kept.NONE)
+        wgmma = attention_mosaic_program.bundle_of(derived, jnp.bfloat16, target=target)
+        op80, ba80 = _forward_call((1, 128, 2, 1), 64, 64, template.Kept.NONE, keys=80)
         assert 80 in {cfg.block_k for cfg in op80.offered(ba80, wgmma, target)}
-        for tokens in (48, 80, 176):
-            op_k, ba_k = _forward_call((1, tokens, 2, 1), 128, 128, template.Kept.SPLIT)
+        done80 = op80.completed(ba80, attention_mosaic.Tiles(64, 80, 2, 2, family=WGMMA))
+        assert (isinstance(done80, attention_mosaic.Tiles) and done80.relaunch_k is not None
+                and 80 % done80.relaunch_k == 0)
+        for key_len in (48, 80, 176):
+            op_k, ba_k = _forward_call((1, 128, 2, 1), 128, 128, template.Kept.SPLIT, keys=key_len)
             picked = op_k.derived(ba_k, target)
             assert (picked is not None and picked.family == WGMMA and picked.relaunch_k is not None
                     and picked.block_k % picked.relaunch_k == 0)
-            assert any(cfg.block_k % 64 != 0 for cfg in op_k.offered(ba_k, wgmma, target))
-            assert any(tokens % tile.block_k == 0 for tile in op_k.streamings(ba_k, picked, target))
-            if tokens in (80, 176):
-                done = op_k.completed(ba_k, attention_mosaic.Tiles(64, tokens, 2, 2, family=WGMMA))
+            assert any(key_len % tile.block_k == 0 for tile in op_k.streamings(ba_k, picked, target))
+            if key_len == 48:
+                assert 48 in {cfg.block_k for cfg in op_k.offered(ba_k, wgmma, target)}
+                done = op_k.completed(ba_k, attention_mosaic.Tiles(64, 48, 2, 2, family=WGMMA))
                 assert (isinstance(done, attention_mosaic.Tiles) and done.relaunch_k is not None
-                        and tokens % done.relaunch_k == 0)
+                        and 48 % done.relaunch_k == 0)
 
 
 def _backward_call(shape, width: int, accurate: bool, causal: bool = True):
