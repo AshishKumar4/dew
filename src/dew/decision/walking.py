@@ -68,7 +68,7 @@ class PackedPass:
         """Whether each placed window repeats another `[count]`, whose rows the walk stops as it stops a sure
         row: their answers are read by none."""
         plan = self.plan
-        return plan.place(_staged(plan.pad(np.arange(self.rows) >= len(self.windows)) | plan.padding))
+        return plan.place(staged(plan.pad(np.arange(self.rows) >= len(self.windows)) | plan.padding))
 
 
 class _Moved(NamedTuple):
@@ -332,10 +332,10 @@ def _relaid(laid: PackedPass, windows: Sequence[Sequence[_Moved]]
                 own = laid.batch["question_rows"][held] == was
                 back[place, own] = (index - device * size) * questions + asked
     moved = RowPlan.over(plan.mesh, len(flat))
-    return moved.place(inputs), moved.place(_staged(source)), plan.place(_staged(back)), moved
+    return moved.place(staged(inputs)), moved.place(staged(source)), plan.place(staged(back)), moved
 
 
-def _staged(tree):
+def staged(tree):
     """`tree`'s host arrays, or within a block compiling at once their shapes alone (`compiled_together`): a
     program lowers over shapes, no host array reaching a device (a compile-only node's) it need not."""
     if not compiling_together():

@@ -91,7 +91,7 @@ from dew.interop.sources import SourceReference
 from dew.mesh import batch_axes
 from dew.nn.cross_attention import ContextEncoder
 from dew.nn.inputs import ModelInputs, RowPlan, mesh_of
-from dew.nn.kernels.options import compiled_together, compiling_together, program
+from dew.nn.kernels.options import compiled_together, program
 from dew.nn.protocols import Looped
 from dew.objectives.base import Metric, Objective, joined
 
@@ -1385,7 +1385,7 @@ class Decide(SavedRunTask, InItsForm):
         `walking.striped`), the windows' fields and their plan."""
         from dew.data.packing import placed_windows
         from dew.decision.rows import PackedRows, forked_documents, model_row
-        from dew.decision.walking import PackedPass, Window, striped
+        from dew.decision.walking import PackedPass, Window, staged, striped
 
         shape, rows, options, questions = planned.shape, planned.rows, planned.options, planned.questions
         pack = self.packing(shape, questions)
@@ -1413,19 +1413,18 @@ class Decide(SavedRunTask, InItsForm):
         def laid(placed: Sequence[Window]) -> tuple[Batch, DecisionInputs]:
             fields = [read.map(window) for window, _ in placed]
             batch = {name: np.stack([window[name] for window in fields]) for name in fields[0]}
-            inputs = functools.partial(laid_out, batch, bounds.segments, spans_in_context=in_context,
-                                       whole_blocks=whole_blocks_of(self.layout),
-                                       attention=self.layout.attention, fork_depth=fork_depth(self.layout),
-                                       joint_forks=joint(self.layout))
-            # Within a block compiling at once, the inputs' shapes alone, which its programs lower over: no
-            # row reaches a device, so the passes compile ahead on devices a process need not reach (a
-            # compile-only node's, `dew.nn.kernels.generation.compile_only_gpus`).
-            return batch, jax.eval_shape(inputs) if compiling_together() else inputs()
+            return batch, laid_out(batch, bounds.segments, spans_in_context=in_context,
+                                   whole_blocks=whole_blocks_of(self.layout),
+                                   attention=self.layout.attention, fork_depth=fork_depth(self.layout),
+                                   joint_forks=joint(self.layout))
         batch, inputs = laid(windows)
         padded = RowPlan(None, len(windows), shape.rows, 0, 1).pad(inputs)
         again = None if confidence_exit is None else PackedPass(documents, pack, windows, laid, batch,
                                                                 shape.rows, plan)
-        forwarded = self._forward(held, plan.place(plan.pad(padded)), confidence_exit=confidence_exit,
+        # Within a block compiling at once, the pass's shapes placed alone, which its programs lower over: no
+        # row reaches a device, so the passes compile ahead on devices a process need not reach (a
+        # compile-only node's, `dew.nn.kernels.generation.compile_only_gpus`).
+        forwarded = self._forward(held, plan.place(staged(plan.pad(padded))), confidence_exit=confidence_exit,
                                   laid=again)
         return forwarded, windows, batch, plan
 

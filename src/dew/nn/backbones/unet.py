@@ -6,6 +6,7 @@ from collections.abc import Callable, Sequence
 from functools import partial
 from typing import NamedTuple
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 from flax import linen as nn
@@ -332,6 +333,7 @@ class _LoopedMiddle(nn.Module):
                              f"(Loop(layers=(1, {self.num_layers})))")
         tokens = x.reshape(x.shape[0], -1, x.shape[-1])
         looped = run_loop(self, tokens, train=False, decode=False, temb=temb, text=text, height=x.shape[1])
+        assert isinstance(looped, jax.Array), "an undriven loop hands on its final states"
         return looped.reshape(*x.shape[:-1], looped.shape[-1])
 
     def refined(self, anchor, offsets, tau, temb, text, height: int, segments=None):
