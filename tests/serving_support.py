@@ -166,7 +166,7 @@ def drawn_until(count: int) -> int:
     from check1_wire import DRAWS
 
     span = os.environ.get(DRAWS)
-    return min(int(span.split(":")[1]), count) if span else count
+    return int(span.split(":")[1]) if span else count
 
 
 class Ahead:
