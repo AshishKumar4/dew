@@ -54,7 +54,8 @@ def test_the_written_modules_are_what_generation_writes(on_its_platform):
         made = generate.generate(check=True)
     assert {name for found in made for name in found.declarations} == set(generate.DECLARATIONS)
     if (kept := generate._kept()) is not None and (record := generate._read_kept(kept)) is not None:
-        writes = [(generate._SOURCE / path, text, tuple(declared)) for path, text, declared in record["writes"]]
+        writes = [(generate._SOURCE / path, text, tuple(declared))
+                  for path, text, declared in record["writes"]]
         writes[0] = (writes[0][0], writes[0][1] + "\n", writes[0][2])
         with pytest.raises(ValueError):
             generate._compared(writes, record["rules"])
