@@ -161,7 +161,7 @@ class Tcgen05Placed(Tcgen05Rings):
             ((q_width, q_dtype),) = query_left
             scratch[QUERY] = tuple(self.tensor_memory((rows, q_width), q_dtype) for _ in range(consumers))
         held = tuple(scratch[name] for name in (LOGITS, SUMS, QUERY) if name in scratch)
-        cols = resources.tensor_memory_columns(jax.tree.leaves(held))
+        cols = resources.tensor_memory_columns(held)
         limit = (tmem_limit if tmem_limit is not None else generation.gpu_target().tmem_columns) or 0
         if self.corrects(consumers, cols, limit):
             scratch["factor_ready"] = self.signals(2).scratch()
@@ -173,7 +173,7 @@ class Tcgen05Placed(Tcgen05Rings):
             return 0
         scratch = self.product_scratch(*products)
         held = tuple(scratch[name] for name in (LOGITS, SUMS, QUERY) if name in scratch)
-        return resources.tensor_memory_columns(jax.tree.leaves(held))
+        return resources.tensor_memory_columns(held)
 
     def product_shared(self, scratch) -> tuple:
         # Its accumulators and tiles are tensor memory; its hand-offs' barriers and factor staging shared
@@ -688,7 +688,7 @@ class Tcgen05Walked(Tcgen05Placed):
             return 0
         scratch = self.product_scratch(*products)
         held = (scratch[SCORES], scratch[COTANGENTS], *(scratch[name] for name in self.kept_sums))
-        return resources.tensor_memory_columns(jax.tree.leaves(held))
+        return resources.tensor_memory_columns(held)
 
     def product_shared(self, scratch) -> tuple:
         return tuple(scratch[name] for name in ("scored", "formed", "finished", "dq_ready", "freed")

@@ -694,11 +694,17 @@ def test_a_few_rows_lower_on_every_bundle_their_device_issues(generation_name, r
 
 
 def test_the_tcgen05_persistent_walk_lowers_for_a_b200():
-    """The persistent walk on tcgen05's bundle lowers for a B200 on any host, as the GPU gate runs it."""
+    """The persistent walk on tcgen05's bundle lowers for a B200 on any host, as the GPU gate runs it. Tensor
+    memory counts as Pallas allocates it (`resources.tensor_memory_columns`): a union of refs its widest
+    group, beside each ref it does not alias, its tree's leaf (JAX 0.12.2.post17 flattens no union, whose
+    count read it as a ref, and every tcgen05 rows config refused its derivation)."""
     from dew.nn.kernels.templates import mosaic_sm100
     family = mosaic_sm100.RINGS
     x, w = (jax.ShapeDtypeStruct(each.shape, each.dtype) for each in _persisted_operands(family.rows))
     lowered_for(functools.partial(_persisted_products, family=family, interpret=False), (x, w), "sm100")
+    wide, narrow, apart = (plgpu.TMEM((128, width), jnp.float32) for width in (128, 64, 32))
+    columns = resources.tensor_memory_columns
+    assert columns((plgpu.RefUnion(narrow, wide), apart)) == columns(wide) + columns(apart) == 160
 
 
 def _relayed_products(q, k, v, *, interpret, weighed=lambda scores, side: scores * 2, side=None):

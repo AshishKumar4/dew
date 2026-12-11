@@ -1184,7 +1184,7 @@ class Tcgen05ChunksIssuer(mosaic_sm90.WgmmaLayout, mosaic.Issuer[Accumulator | j
         scratch = self.product_scratch(*products)
         held = (scratch["tmem"], scratch.get("ahead", {}), scratch.get("sums", ()),
                 scratch.get("together", {}))
-        return resources.tensor_memory_columns(jax.tree.leaves(held))
+        return resources.tensor_memory_columns(held)
 
     def _ahead(self, width: int, buffer):
         """The building role's two accumulators `width` columns wide (`PADDED` at least) of a product it
