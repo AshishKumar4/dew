@@ -852,6 +852,12 @@ def persist_compilations() -> None:
     # pool's round where its own setting differs, a cache it was named or turned off, left every later
     # agreement of the run a round out of step, each process reading another's word for its own.
     refused = _implicit_refused(directory, enabled, named or None)
+    if refused is _MIXED:
+        # Every process alike reads no cache, its own named one too: one reading a step its peer compiles,
+        # or voting on a read its peer never asks, waits on that peer for ever (16011's review).
+        if enabled:
+            _set('jax_enable_compilation_cache', value=False)
+        return
     if not enabled:
         return
     if named:
@@ -866,17 +872,22 @@ def persist_compilations() -> None:
         enable_compilation_cache(directory, implicit=True)
 
 
+_MIXED = "mixed"
+"""`_implicit_refused`'s word for a pool whose processes' own cache settings differ, every one of which then
+reads no cache (`persist_compilations`)."""
+
+
 @functools.cache
-def _implicit_refused(directory: str, enabled: bool, named: str | None) -> bool:
+def _implicit_refused(directory: str, enabled: bool, named: str | None) -> bool | str:
     """Whether the pool keeps no executables in the cache it was named none (`directory`,
     `persist_compilations`), asked once a process, agreed by the pool and said once where it keeps none: a
     process that cannot keep a file where the cache keeps them (a read-only home, row 15388: its error stopped
     a run's load and a task's; `_unwritable`), each probing apart before any of JAX's settings move,
     processes reading it as directories of their own (`seen_by_every_process`), or processes whose own
-    settings differ (one `named` a directory, or its cache not `enabled`), whose caches would hold a step on
-    some and not others. Every process of a pool takes its rounds whatever its own settings, each deciding
-    from what all stated. A directory a run or a caller names is theirs, and its error stops them
-    (`enable_compilation_cache`)."""
+    settings differ (one `named` a directory, or its cache not `enabled`: `_MIXED`, said on each that caches),
+    whose caches would hold a step on some and not others. Every process of a pool takes its rounds whatever
+    its own settings, each deciding from what all stated. A directory a run or a caller names is theirs, and
+    its error stops them (`enable_compilation_cache`)."""
     from dew._coordination import from_every_process, pool_size, seen_by_every_process
 
     # A process alone probes for itself, its backend unopened: XLA reads the flags `enable_compilation_cache`
@@ -884,12 +895,14 @@ def _implicit_refused(directory: str, enabled: bool, named: str | None) -> bool:
     alone = pool_size() == 1
     stated = (enabled, named, None if named or not enabled else _unwritable(directory))
     statements = [stated] if alone else [tuple(each) for each in from_every_process(list(stated))]
-    if any(each[:2] != (True, None) for each in statements):
-        if any(each[:2] == (True, None) for each in statements) and stated[:2] == (True, None):
+    if len({(each[0], each[1] is not None) for each in statements}) > 1:
+        if enabled:
             _log.warning("compiling with no persistent cache, so a restart compiles again: the processes' "
                          "caches differ (%s), which would hold a step on some and compile it on others; "
-                         "name one directory every process writes (JAX_COMPILATION_CACHE_DIR, "
+                         "name a directory on every process or on none (JAX_COMPILATION_CACHE_DIR, "
                          "--trainer.compilation-cache-dir)", [each[:2] for each in statements])
+        return _MIXED
+    if any(each[:2] != (True, None) for each in statements):
         return True
     failed = next(((rank, each[2]) for rank, each in enumerate(statements) if each[2] is not None), None)
     if failed is not None:

@@ -437,6 +437,8 @@ def test_the_mesh_covers_every_process_in_the_pool(two_processes):
     first, second = two_processes
     assert first["own_clock"] != second["own_clock"]
     assert first["run_timestamp"] == second["run_timestamp"]
+    # Their caches named apart, neither reads one, nor votes on a read the other never asks (16011's review).
+    assert [report["cached"] for report in two_processes] == [False, False], two_processes
     for index, report in enumerate(two_processes):
         assert report["process_index"] == index
         assert report["process_count"] == 2
