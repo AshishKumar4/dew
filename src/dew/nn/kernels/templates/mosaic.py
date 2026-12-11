@@ -73,11 +73,9 @@ def compiler_params(*, approx_math: bool = False, reduction_scratch: int = 0,
     slices) an equal share of `reduction_scratch` bytes, which Mosaic GPU splits between the block's
     warpgroups; with none, such a reduction fails to lower rather than share one. `resident`, the programs a
     multiprocessor holds at once, caps each thread's registers so that many fit its register file
-    (`min_blocks_per_sm`, nvvm.minctasm); at one, ptxas takes up to 255. The launch tracing it travels as the
-    call's metadata (`report.launch_metadata`), beside the kernel's name."""
+    (`min_blocks_per_sm`, nvvm.minctasm); at one, ptxas takes up to 255."""
     return plgpu.CompilerParams(lowering_semantics=plgpu.LoweringSemantics.Warpgroup, approx_math=approx_math,
-                                reduction_scratch_bytes=reduction_scratch, min_blocks_per_sm=resident,
-                                metadata=report.launch_metadata())
+                                reduction_scratch_bytes=reduction_scratch, min_blocks_per_sm=resident)
 
 
 def cluster_index(cluster: int) -> jax.Array | int:
@@ -105,7 +103,7 @@ def kernel(entry, *, out_type, grid: tuple, grid_names: tuple, warpgroups: int,
     estimate, and every price a derivation reads counts its native launch."""
     clustered = {'cluster': (cluster,), 'cluster_names': (CLUSTER,)} if cluster > 1 else {}
     launched = bodies.dependent(entry, interpret, prefetched=prefetched, roles=roles)
-    took = report.named(name, model=model, carried=bool(compiled.metadata))
+    took = report.named(name, model=model, carried=report.launch_tracing())
     built = launches.kernel(launched, name=name or family, out_type=outputs.structs(out_type), grid=grid,
                             grid_names=grid_names, num_threads=warpgroups, thread_name="wg",
                             scratch_types=scratch, interpret=bodies.interpreted(interpret),
@@ -131,13 +129,14 @@ def checked(built: Callable, kernel: str, resident: int = 1, model_flops: int | 
     facts checks each call's own; refused at its trace where two of the refs it adds into in place share a
     shape and a dtype, which `stacked.zeros` makes one ref (row 3180). Its call declares `model_flops`, the
     model's share of the work its cost states, where given, as its custom call's frontend attribute
-    (`instrumentation.MODEL_FLOPS`, which Dew's FLOP count reads), and, where its `out_type` states its
-    outputs as its operands' axes (`outputs.Output`), the dimensions each descends from
-    (`outputs.OUTPUT_DIMS`), which a compile's live buffers read."""
+    (`instrumentation.MODEL_FLOPS`, which Dew's FLOP count reads), the launch tracing it
+    (`report.launch_declared`), and, where its `out_type` states its outputs as its operands' axes
+    (`outputs.Output`), the dimensions each descends from (`outputs.OUTPUT_DIMS`), which a compile's live
+    buffers read."""
     declared = model_declared(model_flops)
 
     def launch(*operands):
-        stated = {**declared, **outputs.declared(out_type, operands)}
+        stated = {**declared, **report.launch_declared(), **outputs.declared(out_type, operands)}
         with set_xla_metadata(**stated) if stated else contextlib.nullcontext():
             return checked_launch(*operands)
 

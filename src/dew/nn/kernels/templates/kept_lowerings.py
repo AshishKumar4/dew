@@ -67,23 +67,23 @@ class MosaicLowerings:
 def lowering_key(request) -> str | None:
     """The full key of the Mosaic GPU lowering `request` asks for (`MosaicLowerings`): its kernel's identity
     (`report.kernel_identity`: the launch that named it, all its body is traced from and Dew's code it
-    runs), what the lowering is given (its operands' and results' types, its compiler parameters and meshes)
-    and reads of the process (`request.inputs`: the GPU it targets, its shared memory, topology and
-    NVSHMEM), and the installed JAX, jaxlib and CUDA plugins (`dew._builds.installation`). None where no
-    process may serve it: a kernel no launch named alone, an installation of no identity, a value given of
-    no exact form (`_typed`)."""
+    runs), what the lowering is given (each field of the request but its body, which the identity holds: its
+    operands' and results' types, its compiler parameters and meshes, the serialization mode JAX
+    0.12.2.post18 states) and reads of the process (`request.inputs`: the GPU it targets, its shared memory,
+    topology and NVSHMEM), and the installed JAX, jaxlib and CUDA plugins (`dew._builds.installation`). None
+    where no process may serve it: a kernel no launch named alone, an installation of no identity, a value
+    given of no exact form (`_typed`)."""
     identity, installed = report.kernel_identity(request.name), _builds.installation()
     if identity is None or installed is None:
         return None
     try:
-        given = [_typed(value) for value in (request.in_shapes, request.out_shapes, request.params,
-                                              request.gpu_mesh, request.jax_mesh)]
-        read = {field.name: _typed(getattr(request.inputs, field.name))
-                for field in dataclasses.fields(request.inputs)}
+        given, read = ({field.name: _typed(getattr(stated, field.name))
+                        for field in dataclasses.fields(stated) if field.name not in ("jaxpr", "inputs")}
+                       for stated in (request, request.inputs))
     except TypeError as unstated:
         _log.debug("the lowering of %s is kept by no process: %s", request.name, unstated)
         return None
-    keyed = ["mosaic gpu lowering", installed, identity, request.name, given, read]
+    keyed = ["mosaic gpu lowering", installed, identity, given, read]
     return hashlib.sha256(json.dumps(keyed, sort_keys=True).encode()).hexdigest()
 
 

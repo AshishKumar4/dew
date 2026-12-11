@@ -1412,10 +1412,9 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
         del reducing_warpgroups, scalars, producer, tmem, moves  # consumers alone: no roles to move registers
         _most(self, consumers, clustered=cluster > 1)
         threads = {} if consumers == 1 else {"num_threads": consumers, "thread_name": "wg"}
-        metadata = report.launch_metadata()
         model = None if registers is None else resources.register_model(
             self, consumers, registers, shared=shared, target=generation.gpu_target())
-        took = report.named(name, model=model, carried=bool(metadata))
+        took = report.named(name, model=model, carried=report.launch_tracing())
         built = launches.kernel(bodies.dependent(entry, interpret, prefetched=prefetched),
                                 name=name or self.name,
                                 out_type=outputs.structs(out_type), grid=grid, grid_names=grid_names,
@@ -1423,7 +1422,7 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
                                 compiler_params=dataclasses.replace(
                                     self.compiled_with(approx_math=approx_math),
                                     reduction_scratch_bytes=self.reduction_scratch if reduces else 0,
-                                    min_blocks_per_sm=resident, metadata=metadata),
+                                    min_blocks_per_sm=resident),
                                 interpret=bodies.interpreted(interpret),
                                 kernel_name=took, cost_estimate=emission.built_with(cost))
         # An interpreted launch's cost is counted by none, as `mosaic.kernel`'s.

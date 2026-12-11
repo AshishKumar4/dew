@@ -29,10 +29,10 @@ from jax._src.lax import control_flow
 from jax._src.pallas import core as pallas_core, mpmd, primitives as pallas
 from jax._src.pallas.mosaic import primitives as tpu
 from jax._src.pallas.mosaic_gpu import core as gpu_core, primitives as gpu
-from jax._src.pallas.triton import core as triton_core
 from jax._src.state import indexing, primitives as state, types as state_types
 from jax.experimental import pallas as pl
 from jax.experimental.mosaic.gpu import fragmented_array as fragments
+from jax.experimental.pallas import triton as pltriton
 from jax.experimental.xla_metadata import set_xla_metadata
 
 from dew.nn import derivative_kinds, programs
@@ -2361,7 +2361,7 @@ def forms_of(compiler_params) -> Mapping | None:
     held = compiler_params
     if isinstance(compiler_params, Mapping):
         held = compiler_params.get("mosaic_gpu") or compiler_params.get("triton")
-    if isinstance(held, triton_core.CompilerParams):
+    if isinstance(held, pltriton.CompilerParams):
         return TRITON_FORMS
     if not isinstance(held, gpu_core.CompilerParams):
         return None
@@ -2411,7 +2411,7 @@ def triton_warps(kernel) -> int | None:
     backend's launch."""
     params = None if kernel.primitive is mpmd.mpmd_map_p else kernel.params.get("compiler_params")
     held = params.get("triton") if isinstance(params, Mapping) else params
-    if not isinstance(held, triton_core.CompilerParams):
+    if not isinstance(held, pltriton.CompilerParams):
         return None
     return TRITON_WARPS if held.num_warps is None else held.num_warps
 

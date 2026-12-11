@@ -44,6 +44,7 @@ from dew.nn.kernels.templates.assembled import (
     kernel_of,
     launch_name,
 )
+from dew.telemetry.instrumentation import LAUNCH
 
 if TYPE_CHECKING:
     import tokamax
@@ -153,11 +154,11 @@ def naming() -> Iterator[list[tuple[str | None, "RegisterModel | None", bool, st
 @contextlib.contextmanager
 def held_body(body: str) -> Iterator[None]:
     """Within the block, a kernel whose call carries its launch (`named`'s `carried`: a Mosaic GPU call's
-    metadata, `launch_metadata`) is named by `body` and the capacities of the target it is for, in place of
-    its launch's identity: what a held trace's kernels read (`tuning.lowered_once`'s function and operand
-    types), so launches whose kernels read alike name them alike and share one held trace, each call carrying
-    its own launch (`recalled`) and each binary read back to it (`Binary.launched`). A launch tracing within
-    it names its own kernels (`launching`)."""
+    frontend attribute, `launch_declared`) is named by `body` and the capacities of the target it is for, in
+    place of its launch's identity: what a held trace's kernels read (`tuning.lowered_once`'s function and
+    operand types), so launches whose kernels read alike name them alike and share one held trace, each call
+    carrying its own launch (`recalled`) and each binary read back to it (`Binary.launched`). A launch tracing
+    within it names its own kernels (`launching`)."""
     token = _BODY.set(f"{_hardware(generation.gpu_target())!r}|{body}")
     try:
         yield
@@ -597,7 +598,7 @@ def named(name: str | None, *, model: "RegisterModel | None" = None, carried: bo
     """A kernel's name carrying its identity within the launch tracing it (`launching`; `kernel` for an
     unnamed one), as is where none is: the digest of the launch's identity, the config its emission reads
     (`tuning.KernelOp.emitted`) and its form (`forming`), so a kernel a launch change leaves alone keeps its
-    name, module and compiles. A Mosaic GPU call carries the launch as metadata (`launch_metadata`,
+    name, module and compiles. A Mosaic GPU call carries the launch as an attribute (`launch_declared`,
     `carried`): within a held trace (`held_body`) its kernel is named by the trace's body in place of its
     launch's identity, launches alike sharing it; a kernel whose call carries none is read back to its launch
     by name alone, the launch's digest wherever it reads the whole config in no form. A given register `model`
@@ -710,38 +711,40 @@ def launch_identity() -> bytes:
     return _digest(f"{_identity_of(pending)}{'|reverse' if pending.reverse else ''}").encode()
 
 
-def recalled(jaxpr: "jax_core.Jaxpr", caller: bytes, launched: bytes) -> "jax_core.Jaxpr":
-    """`jaxpr`, a held trace a launch of digest `caller` made (`launch_metadata`), its Mosaic GPU calls
-    carrying the launch `launched` instead (`plgpu.CompilerParams.metadata`, which their binaries name their
-    launch by, `Binary.caller`): a held trace bound for another launch whose kernels read alike (`renamed`),
-    so a kernel of it refused refuses that launch; itself where they are one launch. Its calls within a
-    call's or a loop's program are recalled too; a kernel's own body holds no call."""
-    from jax.experimental.pallas import mosaic_gpu as plgpu
+def recalled(jaxpr: "jax_core.Jaxpr", caller: str | None, launched: str | None) -> "jax_core.Jaxpr":
+    """`jaxpr`, a held trace a launch of digest `caller` made (`launch_declared`), its Mosaic GPU calls
+    carrying the launch `launched` instead (`instrumentation.LAUNCH`, which a program's calls name their
+    launch by, `KernelCall.caller`): a held trace bound for another launch whose kernels read alike
+    (`renamed`), so a kernel of it refused refuses that launch; itself where they are one launch. Its calls
+    within a call's or a loop's program are recalled too; a kernel's own body holds no call."""
+    from jax._src import core
 
     if caller == launched:
         return jaxpr
 
     def call(eqn):
-        compiler = eqn.params.get("compiler_params")
-        if not isinstance(compiler, plgpu.CompilerParams):
+        held = eqn.ctx.xla_metadata or {}
+        if held.get(LAUNCH) is None or held[LAUNCH] != caller:
             return None
-        if compiler.metadata != caller:
-            return eqn
-        recalled_params = dataclasses.replace(compiler, metadata=launched)
-        return eqn.replace(params={**eqn.params, "compiler_params": recalled_params})
+        carried = {key: value for key, value in held.items() if key != LAUNCH}
+        carried.update({} if launched is None else {LAUNCH: launched})
+        # JAX constructs an equation's context from the trace's alone: its own made with the launch's.
+        return eqn.replace(ctx=core.JaxprEqnContext._create(tuple(sorted(carried.items())) or None,
+                                                            eqn.ctx.configs))
 
     return _rewritten(jaxpr, call)
 
 
 def _rewritten(jaxpr: "jax_core.Jaxpr", rewrite: Callable) -> "jax_core.Jaxpr":
-    """`jaxpr`, each equation `rewrite` answers (its rewrite, or itself it leaves) replaced by that answer,
-    any other's calls' and loops' programs rewritten alike (`programs.with_bodies`); each program and call
-    rebuilt only where an equation within it is, so the rest stay the trace's own."""
+    """`jaxpr`, each equation `rewrite` answers (its rewrite) replaced by that answer, and every program a
+    call or loop runs rewritten alike (`programs.with_bodies`), a kernel's body (`programs.opaque`) none;
+    each program and call rebuilt only where an equation within it is, so the rest stay the trace's own."""
     from dew.nn import programs
 
     def equation(eqn):
-        if (answered := rewrite(eqn)) is not None:
-            return answered
+        eqn = rewrite(eqn) or eqn
+        if programs.opaque(eqn):
+            return eqn
         params = programs.with_bodies(eqn.params, program)
         same = all(params[name] is value for name, value in eqn.params.items())
         return eqn if same else programs.with_bodies_of(eqn, params)
@@ -753,13 +756,12 @@ def _rewritten(jaxpr: "jax_core.Jaxpr", rewrite: Callable) -> "jax_core.Jaxpr":
     return program(jaxpr)
 
 
-def launch_metadata() -> bytes:
+def launch_declared() -> dict[str, str]:
     """The launch tracing (`launching`) as its kernels' calls carry it beside their names (`named`): its
-    digest as a Mosaic GPU call's caller metadata (`plgpu.CompilerParams.metadata`), kept in its compiled
-    call's serialization (`Binary.caller`), not its module's, so no lowering or compile of the kernel reads
-    it; none where no launch traces."""
+    digest as a Mosaic GPU call's frontend attribute (`instrumentation.LAUNCH`, `KernelCall.caller`), which
+    no lowering or compile of the kernel reads; none where no launch traces."""
     digest = _tracing_digest()
-    return b"" if digest is None else digest.encode()
+    return {} if digest is None else {LAUNCH: digest}
 
 
 def kernel_modules(calls: Iterable["KernelCall"]) -> dict[str, str]:
@@ -787,7 +789,7 @@ def launch_tracing() -> bool:
 def launch_digest() -> str | None:
     """The digest of the launch tracing (`launching`), its identity, config and mode (`Launch.reverse`: a
     gradient's product or a call's own), which its calls carry beside their kernels' names
-    (`launch_metadata`), or None where none is. The mode is the launch's alone: a kernel's name reads its
+    (`launch_declared`), or None where none is. The mode is the launch's alone: a kernel's name reads its
     launch's identity and config (`named`), the body both modes share, so a kernel whose call carries no
     caller names its launch's forward. Asked within a held trace, the trace reads its launch
     (`reading_launch`)."""
@@ -1973,10 +1975,9 @@ def refusals_held(begun: tuple, read: Reading, program: "jax_core.Jaxpr"
 
 def _launched_in(program: "jax_core.Jaxpr") -> set[tuple[str, Hashable]]:
     """A traced program's `_launches`, each launch its kernels name, its identity and config (`traced`): a
-    Mosaic GPU call's by the launch its call carries (`launch_metadata`), any other's by its kernel's name
+    Mosaic GPU call's by the launch its call carries (`launch_declared`), any other's by its kernel's name
     (`named`); none within a kernel's body."""
     from jax._src.pallas.mosaic_gpu import core as gpu_core
-    from jax.experimental.pallas import mosaic_gpu as plgpu
 
     from dew.nn import programs
 
@@ -1989,11 +1990,7 @@ def _launched_in(program: "jax_core.Jaxpr") -> set[tuple[str, Hashable]]:
                     walked(body)
                 continue
             params = equation.params
-            compiler = params.get("compiler_params")
-            if isinstance(compiler, plgpu.CompilerParams) and compiler.metadata:
-                # Any call's bytes, Dew's launch digests among them: those naming none traced here none.
-                digest = compiler.metadata.decode(errors="replace")
-            else:
+            if (digest := (equation.ctx.xla_metadata or {}).get(LAUNCH)) is None:
                 # A Mosaic GPU core map's name its mesh's (`plgpu.kernel`), any other call's its own, where
                 # either holds one (a TPU core map's mesh holds none).
                 meshes = params.get("meshes", ())
@@ -2235,16 +2232,19 @@ def _pool_order(programs: Sequence[tuple]) -> list[int]:
 
 
 def _program_identity(lowered: jax.stages.Lowered) -> str:
-    """The identity a pool's processes agree `lowered`'s cache read under (`jax._src.compiler._program`,
-    `jax_agree_cache_reads_between_hosts`'): its IR as its cache key hashes it, its devices' ids, placement
-    and the processes taking part; empty for a lowering of no devices of its own, which no vote reads."""
+    """The identity a pool's processes agree `lowered`'s cache read under (the vote of
+    `jax_agree_cache_reads_between_hosts`, `jax._src.compiler.program_identity`, `_program` before JAX
+    0.12.2.post18): its IR as its cache key hashes it, its devices' ids, placement and the processes taking
+    part; empty for a lowering of no devices of its own, which no vote reads. A boundary with JAX's private
+    compiler, read in either release Dew pins."""
     from jax._src import compiler
     from jax._src.interpreters import pxla
 
     lowering = lowered._lowering
     if not isinstance(lowering, pxla.MeshComputation) or lowering._device_list is None:
         return ""
-    return compiler._program(lowering.stablehlo(), lowering._device_list)
+    identity = getattr(compiler, "program_identity", None) or compiler._program
+    return identity(lowering.stablehlo(), lowering._device_list)
 
 
 def reads_binaries(lowered: jax.stages.Lowered) -> bool:

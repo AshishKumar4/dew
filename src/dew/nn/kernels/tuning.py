@@ -64,6 +64,7 @@ from dew.algebra.terms import opaque, parameter_key
 from dew.nn import programs
 from dew.nn.kernels import options
 from dew.nn.kernels.options import UNGRAPHED_OPTIONS, owned_program
+from dew.telemetry.instrumentation import LAUNCH
 
 from . import generation, targets, tuning_evidence
 from .templates import assembled, compiling, report
@@ -1073,23 +1074,22 @@ inside another (`dew.nn.kernels.options._Structure`)."""
 
 @dataclasses.dataclass(eq=False)
 class _Held:
-    """A launch's held trace (`lowered_once`): its program, its outputs' structure and the kernels it named
-    (`report.naming`); the facts it read are its holder's (`_cache.holding`). `identity`, the launch that
-    traced it where the trace read it past its carried kernels (`report.reading_launch`: a kernel named for
-    it, its digest asked), whose trace it is alone; None where it read none, any launch of its key taking
-    it."""
+    """A launch's held trace (`lowered_once`): its program, its outputs' structure, the kernels it named
+    (`report.naming`) and the launch whose trace made it (`caller`); the facts it read are its holder's
+    (`_cache.holding`). `identity`, the launch whose trace it is alone, where the trace read its launch past
+    its carried kernels (`report.reading_launch`); None where it read none, any launch taking it."""
 
     jaxpr: jax_core.Jaxpr
     outputs: _Structure
     named: tuple
-    caller: bytes = b""
+    caller: str | None = None
     identity: bytes | None = None
     ran: Mapping[str, tuple[str, ...]] = dataclasses.field(default_factory=dict)
     """Its kernels' hooks' programs (`report.calls_of`), which a replay hands its launch."""
-    called: collections.OrderedDict[bytes, Held[Callable]] = dataclasses.field(
+    called: collections.OrderedDict[str | None, Held[Callable]] = dataclasses.field(
         default_factory=collections.OrderedDict)
 
-    def bound(self, launched: bytes) -> Callable:
+    def bound(self, launched: str | None) -> Callable:
         """Its jit for the launch `launched`, its kernels' calls carrying it (`report.recalled`); those of the
         `LAUNCHES_BOUND` launches that took it last kept (`_cache.holding`)."""
         def made() -> Callable:
@@ -1159,7 +1159,7 @@ def lowered_once(static: tuple[str, ...], *, configured: tuple[str, ...] = (), a
                 with report.replayed():
                     state = options.trace_context()
                 # Its statics its config's part: a launch apart in another kernel's alone takes it, rebound.
-                metadata, identity = report.launch_metadata(), report.launch_identity()
+                caller, identity = report.launch_declared().get(LAUNCH), report.launch_identity()
                 types = tuple(map(jax.typeof, leaves))
                 key = (tuple(statics.items()), operands, types, state)
                 # What the trace's kernels read but their launch: its function and its operands' types, its
@@ -1186,7 +1186,7 @@ def lowered_once(static: tuple[str, ...], *, configured: tuple[str, ...] = (), a
                         return None
                     digests = [own for *_, took in named if took and (own := assembled.kernel_of(took)[1])]
                     made.append(_Held(program.jaxpr, (jax.tree.structure(program.out_info),), tuple(named),
-                                      metadata, identity if read else None, report.calls_of(digests)))
+                                      caller, identity if read else None, report.calls_of(digests)))
                     return made[-1]
 
                 with report.held_body(body):
@@ -1206,7 +1206,7 @@ def lowered_once(static: tuple[str, ...], *, configured: tuple[str, ...] = (), a
                     report.read_launch()
                 if found is not None and not made:
                     report.replayed_calls(found.ran)
-                return calling(given) if found is None else found.bound(metadata)(*leaves)
+                return calling(given) if found is None else found.bound(caller)(*leaves)
 
         return called
 

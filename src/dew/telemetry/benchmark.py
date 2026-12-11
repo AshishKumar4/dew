@@ -251,6 +251,7 @@ def evicting_read(evicting: jax.Array) -> jax.Array:
     """Every element of `evicting` read by one kernel of its own name (`EVICTION_KERNEL`), each of its
     programs summing its block into its element of the result."""
     from jax.experimental import pallas as pl
+    from jax.experimental.pallas import triton as pltriton
 
     from dew.nn.kernels.launches import pallas_call
 
@@ -260,7 +261,8 @@ def evicting_read(evicting: jax.Array) -> jax.Array:
     blocks = evicting.size // EVICTION_BLOCK
     return pallas_call(summed, out_shape=jax.ShapeDtypeStruct((blocks,), jnp.float32), grid=(blocks,),
                        in_specs=[pl.BlockSpec((EVICTION_BLOCK,), lambda i: (i,))],
-                       out_specs=pl.BlockSpec((1,), lambda i: (i,)), name=EVICTION_KERNEL)(evicting)
+                       out_specs=pl.BlockSpec((1,), lambda i: (i,)), name=EVICTION_KERNEL,
+                       compiler_params=pltriton.CompilerParams())(evicting)
 
 
 def behind(call: Callable) -> Callable:
