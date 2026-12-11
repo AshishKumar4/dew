@@ -1503,13 +1503,14 @@ class _Build:
         tagged = bool(self.counted_members(pipeline))
         # A mix whose members later phases read on draws each by its own read, whose positions it saves by
         # key and whose draws it stamps (`Stamping`).
-        if not self.stamped and all(isinstance(parent, pygrain.MapDataset) for parent in parents):
+        stated = self.lowering.order.get("shares") == STATED_SHARES
+        if (not self.stamped and (source.tokens is None or stated)
+                and all(isinstance(parent, pygrain.MapDataset) for parent in parents)):
             mapped = [parent.map(functools.partial(member_record, member=key)) if tagged else parent
                       for key, parent in zip(keys, parents, strict=True)
                       if isinstance(parent, pygrain.MapDataset)]
             return mixed_indexed(mapped, self.lowering.draws, source.seed)
-        # Each member's position under its key (`Plan.check`); its targets weighed as accepted (row 10784).
-        stated = self.lowering.order.get("shares") == STATED_SHARES
+        # Each member's position under its key; its targets weighed as accepted.
         weighed: _Counter = {"tokens": source.tokens} if source.tokens is not None and stated else {}
         streams = [build.accepted(_as_iter(parent, build.loading), _name(child), _label(child), **weighed)
                    for parent, build, child in zip(parents, builds, source.pipelines, strict=True)]

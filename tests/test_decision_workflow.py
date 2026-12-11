@@ -47,8 +47,8 @@ from dew.interop.layouts import Unwritable
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.registry import ModelConfig
 
-INTENTS = tuple(str(index) for index in range(64))
-"""64 distinct options without repeating a shared token prefix in every question."""
+INTENTS = tuple(f"intent_{index}" for index in range(64))
+"""64 options distinguished after a shared token prefix, including in the reversed label order."""
 
 ASKED = Choice("Which intent does the customer's message express?", list(INTENTS))
 AGAIN = Choice("Which of these does the message ask for?", list(reversed(INTENTS)))

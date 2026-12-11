@@ -62,6 +62,7 @@ from dew.data.analysis import (
     _written,
     draws,
     positioned_leaves,
+    priced,
     reach,
     written,
 )
@@ -780,6 +781,7 @@ def _build(branch: Pipeline, read: Read, loading: Loading, *, batch: int, traini
         # cached steps (a process pool there is refused as the read is analyzed) reads with that many.
         threads = max(loading.threads, pooled.size)
         loading = dataclasses.replace(loading, threads=threads, read_buffer=max(loading.read_buffer, threads))
+    lowered = priced(branch, lowered, training=training)
     return _Build(read, loading, seed, batch, lowered, training=training, elastic=branch._elastic,
                   named=_own_key(branch))
 
@@ -1133,7 +1135,8 @@ def _validation_build(build: _Build, validation: Pipeline, read: Read) -> _Build
     not as training resolved it, sized for its own pass (`_Build.tuned` over `pass_batches`): a reader opens
     each pass afresh and starts its workers again, so a pass whose Python pays for no start reads in the
     process, where training's count started up to a worker a batch of every pass."""
-    held = dataclasses.replace(build, lowering=_analyzed(validation, read, validation=True), training=False,
+    lowered = priced(validation, _analyzed(validation, read, validation=True), training=False)
+    held = dataclasses.replace(build, lowering=lowered, training=False,
                                batch=_output_batch(validation), named=_own_key(validation))
     passed = held.pass_batches(validation) if held.loading.workers == "auto" else None
     return held.tuned(validation, batches=passed)

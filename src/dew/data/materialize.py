@@ -20,7 +20,7 @@ import dataclasses
 import functools
 import itertools
 import logging
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import ClassVar
 
 import grain.python as pygrain
@@ -327,7 +327,7 @@ def _memory_stages(
     if counting and not (consumed > 0 and isinstance(pipeline.stages[consumed - 1], (Pack, Windows))
                          and targets is not None):
         valid = ValidTargets()
-        targets = {"valid_targets": sum(valid(record(value, "counted row")) for _, value in rows)}
+        targets = _target_totals(valid(record(value, "counted row")) for _, value in rows)
     if targets is not None and targets["valid_targets"] == 0 and training:
         raise ValueError(f"corpus {_name(pipeline)} has zero valid target tokens")
     inputs = source.inputs if isinstance(source, _Memory) else len(stored)
@@ -472,7 +472,15 @@ def _targeted(
     if owed.examples and kept:
         identifier, last = kept[-1]
         kept[-1] = (identifier, owed.paid(last))
-    return kept, {"valid_targets": total}
+    return kept, {"valid_targets": total, "zero_target_windows": 0}
+
+
+def _target_totals(counts: Iterable[int]) -> dict[str, int]:
+    total = empty = 0
+    for count in counts:
+        total += count
+        empty += count == 0
+    return {"valid_targets": total, "zero_target_windows": empty}
 
 
 def _measured_targets(child: Pipeline, mixture: Mixture) -> Pipeline:
@@ -485,9 +493,8 @@ def _measured_targets(child: Pipeline, mixture: Mixture) -> Pipeline:
     if (mixture.tokens is None or not isinstance(source, _Memory) or "valid_targets" in source.metadata()
             or any(isinstance(value, bytes) for value in source.held)):
         return child
-    counted = sum(mixture.tokens(record(value, "mixed row")) for value in source.held)
-    return dataclasses.replace(child, source=dataclasses.replace(source, facts={**source.facts,
-                                                                              "valid_targets": counted}))
+    totals = _target_totals(mixture.tokens(record(value, "mixed row")) for value in source.held)
+    return dataclasses.replace(child, source=dataclasses.replace(source, facts={**source.facts, **totals}))
 
 
 def _memory_mixture(
@@ -547,7 +554,9 @@ def _memory_order(
                            for row in held if not isinstance(row, bytes))
     if packed is not None:
         facts = {**facts, **packed}
-        derived["valid_targets"] = fingerprint(facts)
+        # The saved target digest predates the count of empty rows. Changes to the drawn schedule
+        # are identified by the mixture's order; unchanged saved orders retain their fingerprint.
+        derived["valid_targets"] = fingerprint({k: v for k, v in facts.items() if k != "zero_target_windows"})
     derived["accepted_ids"] = fingerprint([list(identifier) for identifier in identifiers])
     return dataclasses.replace(
         pipeline,

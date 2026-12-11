@@ -1106,7 +1106,7 @@ def _analyzed(
         None if absorbed is None else absorbed[0],
         epochs,
         tuple(at for at, stage in enumerate(stages) if at >= eager and isinstance(stage, TokenSplit)),
-        order := _order(source, lowered, stages, stated=stated),
+        _order(source, lowered, stages, stated=stated),
         parts_unending,
         unending,
         records_unending,
@@ -1114,7 +1114,6 @@ def _analyzed(
         not repeats and not any(ends(stage) for stage in steps),
         cache is not None and _indexed_cache(stages[:cache], read),
         tuple(stages),
-        _draws(source, order),
     )
     configured = any(isinstance(stage, Configured) for stage in steps)
     if per_share and lowering.split and not validation and not configured:
@@ -1122,17 +1121,28 @@ def _analyzed(
     return lowering
 
 
-def _draws(source: Source | Combined, order: Mapping[str, object]) -> tuple[float, ...]:
-    """`source`'s draw weights where it is a mixture (`_Lowering.draws`): by tokens of stated counts
-    (`STATED_SHARES`), the shares its members' stated rows and valid targets make
-    (`dew.data.mixing.token_weights`), as its read draws them; else its weights."""
-    if not isinstance(source, Mixture):
-        return ()
-    if order.get("shares") == STATED_SHARES:
-        from dew.data.mixing import stated_weights
+def priced(pipeline: Pipeline, lowering: _Lowering, *, training: bool) -> _Lowering:
+    """Bind mixture weights after materialization and inherited per-share cuts, not during capability
+    analysis. Only the actual read knows if a draw indexes all rows or asks for the next accepted one."""
+    source = pipeline.source
+    if not isinstance(source, Combined):
+        return lowering
+    nested = tuple(priced(child, held, training=training)
+                   for child, held in zip(source.pipelines, lowering.children, strict=True))
+    order = dict(lowering.order)
+    member_orders = ("corpora" if isinstance(source, Mixture) else
+                     "concat" if isinstance(source, Concatenated) else "phases")
+    order[member_orders] = [child.order for child in nested]
+    draws = ()
+    if isinstance(source, Mixture):
+        draws = source.weights
+        if order["shares"] == STATED_SHARES:
+            from dew.data.mixing import target_draws
 
-        return stated_weights(source)
-    return tuple(source.weights)
+            stated, draws = target_draws(source, accepted=lowering.per_share, training=training)
+            if not stated:
+                order["shares"] = "tokens"
+    return dataclasses.replace(lowering, children=nested, order=order, draws=tuple(draws))
 
 
 STATED_SHARES = "tokens, by stated counts"
