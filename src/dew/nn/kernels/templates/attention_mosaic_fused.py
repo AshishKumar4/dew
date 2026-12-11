@@ -459,11 +459,9 @@ def _fused_step(walk: _Backward, resident: tuple, rows_of, staged, share: DqShar
     coordinates (`coords_of(first query)`), a tile every query sees whole (`whole(index)`) unmasked, or
     each tile `masked` or not where the walk's segment says (a run of whole tiles, `whole_run`). Its
     weights staged in `staged` and its score cotangents in its `share` of the cotangents' tile, whose
-    transposes are dV's and dK's left operands (`algebra.value_weights`, `cotangent_product`'s `aᵀ @ b`)
-    issued into `accumulators` in place, and the cotangents' tile times the share's keys the tile's dQ (every
-    consumer's cotangents over its columns where its program shares dQ, `dq_shared`; in `dq_chunk`-column
-    strips where narrower than `share.columns`), added into dQ (`add_dq(first query, dQ)`). Where
-    `release_names` is non-empty (one-slot CpAsync walk), dV and dK release all streamed slots before dQ."""
+    transposes are dV's and dK's left operands, and the cotangents' tile times the share's keys the tile's dQ
+    (every consumer's cotangents over its columns where its program shares dQ, `dq_shared`), issued and
+    added as `staged_products` orders them."""
     family, tiles = walk.program.family, walk.program.tiles
     shape = (tiles.block_q, tiles.block_k)
     dk_acc, dv_acc = accumulators
@@ -498,20 +496,41 @@ def _fused_step(walk: _Backward, resident: tuple, rows_of, staged, share: DqShar
         family.staged(narrowed, staged.at[0])
         family.staged(part, cotangents)
     share.publish()
-    if dq_chunk < share.columns or release_names:
-        dv_acc = family.looped_products(dv_acc, staged.at[0].transpose((1, 0)), do_slot)
+    return carry, staged_products(walk, accumulators, (staged.at[0], cotangents), (q_slot, do_slot),
+                                  (share.tile, share.keys, share.columns, dq_chunk), add_dq, q_first,
+                                  slots, release_names, looped=True)
+
+
+def staged_products(walk: _Backward, accumulators: tuple, staged: tuple, operands: tuple, dq: tuple, add_dq,
+                    q_first, slots, release_names: tuple[str, ...], *, looped: bool,
+                    whole: pl.Slice | None = None) -> tuple:
+    """A keys-first step's products once its weights and score cotangents are `staged`: dV's and dK's into
+    `accumulators` (`aᵀ @ b` of the slots' queries and output cotangents, `operands`, at the consumer's
+    columns `whole` where its keys are shared), and its dQ (`dq`: the left operand, the keys, their columns
+    and its strips' width) added (`add_dq`). Where dQ's strips are narrower than its columns or
+    `release_names` names streamed slots (a one-slot CpAsync walk), dV and dK first, those slots released,
+    then dQ by strips (`add_dq_strips`); else the three issued together (`dq_and_dkv`, `looped` as the
+    step's products are). Returns dK's and dV's accumulators."""
+    family = walk.program.family
+    weights, cotangents = staged
+    q_slot, do_slot = (operand if whole is None else operand.at[:, whole] for operand in operands)
+    dq_lhs, keys, columns, dq_chunk = dq
+    dk_acc, dv_acc = accumulators
+    if dq_chunk < columns or release_names:
+        dv_acc = family.looped_products(dv_acc, weights.transpose((1, 0)), do_slot)
         dk_acc = family.looped_products(dk_acc, cotangents.transpose((1, 0)), q_slot)
         for name in release_names:
             slots.release(name)
         add_dq_strips(
-            share.keys, share.columns, dq_chunk,
-            lambda rhs, cols: family.looped_product(share.tile, rhs, (tiles.block_q, cols)),
-            add_dq, q_first)
-        return carry, (dk_acc, dv_acc)
-    dq, accumulators = dq_and_dkv(walk, (dk_acc, dv_acc), staged.at[0], cotangents,
-                                  q_slot, share.keys, do_slot, looped=True, dq_lhs=share.tile)
-    add_dq(q_first, dq)
-    return carry, accumulators
+            keys, columns, dq_chunk,
+            lambda rhs, cols: family.looped_product(dq_lhs, rhs, (walk.program.tiles.block_q, cols)),
+            add_dq, q_first, whole=whole)
+        return dk_acc, dv_acc
+    dq_tile, accumulators = dq_and_dkv(walk, (dk_acc, dv_acc), weights, cotangents, q_slot,
+                                       keys if whole is None else keys.at[:, whole], do_slot, looped=looped,
+                                       dq_lhs=dq_lhs)
+    add_dq(q_first, dq_tile)
+    return accumulators
 
 def _sixteen_step(walk: _Backward, k_smem, staged, add_dq, dq_chunk: int, release_names: tuple[str, ...],
                   slots, carry, accumulators, q_first, operands: tuple[jax.Array, jax.Array]):

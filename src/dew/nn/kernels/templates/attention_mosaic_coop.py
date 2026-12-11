@@ -26,10 +26,10 @@ from dew.nn.kernels.templates import (
 from dew.nn.kernels.templates.attention_mosaic_fused import (
     _statistics,
     add_dq_strips,
-    dq_and_dkv,
     fused_reduces,
     refill_names,
     staged_parts,
+    staged_products,
     stream_blocks,
     streamed_statistics,
     walked_sums,
@@ -138,10 +138,9 @@ def _coop_step(walk: _Backward, share: int | jax.Array, resident: tuple, exchang
     (`exchanged`) at its share of the keys once it claims the block (`mosaic.Exchange`: every consumer's
     reads of the last tile's done, awaited only past this tile's products and softmax), then, once every
     consumer's are published, its share of the head's columns of dV, dK and dQ over every key of the block
-    (`aᵀ @ b`, `a @ b`), dQ added into dQ (`add_dq`). Where `refill_names` is non-empty (one-slot CpAsync
-    walk), dV and dK finish first and release those streamed slots so the next step's copies overlap dQ;
-    where `overlap_douts` is set (dedicated-producer ring with 1-deep `douts`), dV -> dQ -> release `douts`
-    -> dK overlaps the producer's `douts` refill behind dK and dQ stores."""
+    (`staged_products`); where `overlap_douts` is set (dedicated-producer ring with 1-deep `douts`) and dQ
+    takes its columns whole, dV -> dQ -> release `douts` -> dK overlaps the producer's `douts` refill
+    behind dK and dQ stores."""
     k_smem = resident[0]
     family = walk.program.family
     dk_acc, dv_acc = accumulators
@@ -155,17 +154,7 @@ def _coop_step(walk: _Backward, share: int | jax.Array, resident: tuple, exchang
         family.staged(part, cotangents_ref.at[:, own])
     exchange.publish()
     dq_chunk = dq_strip_width(family, mine.size, q_slot.dtype)
-    if dq_chunk < mine.size or refill_names:
-        dv_acc = family.looped_products(dv_acc, weights_ref.transpose((1, 0)), do_slot.at[:, mine])
-        dk_acc = family.looped_products(dk_acc, cotangents_ref.transpose((1, 0)), q_slot.at[:, mine])
-        for name in refill_names:
-            slots.release(name)
-        add_dq_strips(
-            k_smem, mine.size, dq_chunk,
-            lambda rhs, cols: family.looped_product(cotangents_ref, rhs, (walk.program.tiles.block_q, cols)),
-            add_dq, q_first, whole=mine)
-        accumulators = (dk_acc, dv_acc)
-    elif overlap_douts:
+    if overlap_douts and not (dq_chunk < mine.size or refill_names):
         if family.products_overlap and not family.operands_in_registers and not walk.interpret:
             family.products(dv_acc, weights_ref.transpose((1, 0)), do_slot.at[:, mine])
 
@@ -184,9 +173,9 @@ def _coop_step(walk: _Backward, share: int | jax.Array, resident: tuple, exchang
             accumulators = (dk_acc, dv_acc)
         add_dq(q_first, dq)
     else:
-        dq, accumulators = dq_and_dkv(walk, (dk_acc, dv_acc), weights_ref, cotangents_ref,
-                                      q_slot.at[:, mine], k_smem.at[:, mine], do_slot.at[:, mine])
-        add_dq(q_first, dq)
+        accumulators = staged_products(walk, accumulators, (weights_ref, cotangents_ref), (q_slot, do_slot),
+                                       (cotangents_ref, k_smem, mine.size, dq_chunk), add_dq, q_first, slots,
+                                       refill_names, looped=False, whole=mine)
     family.settled(0)
     return carry, accumulators
 
