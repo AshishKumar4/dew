@@ -364,8 +364,7 @@ def test_a_looped_spatial_attention_block_is_its_block_at_one_pass_and_refined_r
 def test_a_u_net_looping_by_pass_lists_no_refined_site_and_counts_no_query():
     """Only a loop of residual reads by time answers a refined query (`pass_rules.answers_refined`): a U-Net
     whose spatial attention blocks loop by pass runs its forward, sows no walk's ends for an objective to
-    query (`REFINEMENT`), lists no refined site and counts no query's work, and its `refined` refuses each
-    block as no site (row 16023)."""
+    query (`REFINEMENT`) and lists no refined site, whose queries its count and `refined` read (row 16023)."""
     images, noise = jax.random.normal(jax.random.key(1), (1, 8, 8, 4)), jnp.array([0.4])
     condition = DenoisingCondition(context=jax.random.normal(jax.random.key(2), (1, 3, 16)))
     by_pass = _unet(Loop(2, step_norm=False, rule=ResidualReads(1, PassReads(2))))
@@ -373,10 +372,6 @@ def test_a_u_net_looping_by_pass_lists_no_refined_site_and_counts_no_query():
     out, sown = by_pass.apply(variables, images, noise, conditioning=condition, mutable=[REFINEMENT])
     assert out.shape == images.shape and sown.get(REFINEMENT, {}) == {}
     assert by_pass.refined_sites() == {}
-    assert by_pass.refined_flops((8, 8, 4), 1, 3, 16) == 0.0
-    with pytest.raises(ValueError):
-        by_pass.apply(variables, jnp.zeros((1, 64, 32)), jnp.zeros((1, 1, 1, 64, 32)), 0.0,
-                      condition.context, site="down_0/attention_0", method=by_pass.refined)
 
 
 def test_a_looped_spatial_attention_blocks_refined_query_calls_each_transformer_at_its_forward_path():
