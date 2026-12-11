@@ -86,6 +86,15 @@ def _on_tcgen05(*, interpret: bool) -> None:
                 interpret_on_cpu=interpret)[0])(), np.float32)
             expected = np.asarray(x[:rows], np.float32).T @ np.asarray(dy[:rows], np.float32)
             np.testing.assert_array_equal(got, expected, err_msg=f"dense kernel gradient into {out_dtype}")
+    # Matrices side by side on the pair: each step's block its column tile's own matrix's (`beside`).
+    rows = jnp.concatenate([x, x[:128]])
+    matrices = (ints(3, (256, 512)), ints(4, (256, 256)), ints(5, (256, 256)))
+    with generation.chosen(grouped_matmul="mosaic"), tuning.pinned({grouped_matmul.MosaicGmm: PAIRED}):
+        outs = jax.jit(lambda: summed(rows, matrices[0], None, beside=matrices[1:]))()
+    for out, matrix in zip(outs, matrices, strict=True):
+        np.testing.assert_array_equal(np.asarray(out, np.float32),
+                                      np.asarray(rows, np.float32) @ np.asarray(matrix, np.float32),
+                                      err_msg=f"side by side on the pair, {matrix.shape[1]} columns")
 
 
 TAIL_TILE = tiling.Tiles(128, 256, 64, 3, 2, family='tcgen05')
@@ -432,5 +441,6 @@ def test_a_qkv_input_gradient_chains_its_products_on_tcgen05(target):
                if observed.arguments.arguments.get("chained") and isinstance(observed.config, tiling.Tiles)]
     assert [config.family for config in chained] == ["tcgen05"], chained
     # Its forward, q, k and v side by side, on the pair (`beside.refusal`'s `pairs`, row 15424).
-    side_by_side = [observed.config for observed in launches if observed.arguments.arguments.get("beside")]
+    side_by_side = [observed.config for observed in launches
+                    if observed.arguments.arguments.get("beside") and isinstance(observed.config, tiling.Tiles)]
     assert [config.family for config in side_by_side] == ["tcgen05.pair"], side_by_side
