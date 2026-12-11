@@ -62,13 +62,11 @@ from dew.nn.kernels import generation, selection, targets, xla_products
 from dew.nn.kernels.formats import PACKED_FORMATS, Bf16Window, MxFp8, NvFp4, NvFp4Block, TernaryWeights
 from dew.nn.kernels.gemm_xla import XlaConfig, as_tuple, direct_dtype, xla_mainloop
 from dew.nn.kernels.grouped_cells import (
-    BLOCKWISE_CELLS,
     MX_CELLS,
     NVFP4_BLOCK_CELLS,
     NVFP4_CELLS,
     NVFP4_DECODE_ROWS,
     BlockScaled,
-    Blockwise,
     PackedRows,
 )
 from dew.nn.kernels.templates.axes import GROUPS
@@ -1194,16 +1192,15 @@ BLOCKWISE_ROW = 'ledger 4518'
 class ScaledCase:
     """A scaled product as its selector reads it (`BLOCKWISE_FP8`, `MXFP8`, `NVFP4_BLOCK_OP`): the tile the
     template's launch plans for it on the target (`mosaic_gpu.gmm`'s `step_scales` or `mx_scales`), None
-    where it plans none, and the product it is (a blockwise one's receipts' operands, a block-scaled one's
-    extents; None for another launch), its `cell` with the device's generation (`selection.Celled`,
-    `BLOCKWISE_CELLS`, `MX_CELLS`)."""
+    where it plans none, and the product it is (a block-scaled one's extents; None for another launch), its
+    `cell` with the device's generation (`selection.Celled`, `MX_CELLS`)."""
 
     tile: tiling.Tiles | None
-    product: Blockwise | BlockScaled | None = None
+    product: BlockScaled | None = None
     hook_handoff: bool = False
 
     @property
-    def cell(self) -> tuple[str, Blockwise | BlockScaled | None]:
+    def cell(self) -> tuple[str, BlockScaled | None]:
         return generation.device_generation(), self.product
 
 
@@ -1216,12 +1213,12 @@ STEP_SCALED = selection.Kernel[ScaledCase]('mosaic', (_WHOLE_HOOK, selection.Req
     "product on warpgroup MMA, its matrix K-major, a step 128 deep, its column scales each a column's or a "
     "multiple of its tile's columns", BLOCKWISE_ROW),))
 BLOCKWISE_FP8: selection.Op[ScaledCase] = selection.Op(generation.Choice.BLOCKWISE_FP8, (
-    STEP_SCALED, selection.Kernel('xla', (), generic=True)), lambda case: 'xla',
-    declared={cell: (STEP_SCALED, receipt) for cell, receipt in BLOCKWISE_CELLS.items()})
-"""A blockwise-scaled FP8 product's selector (`blockwise_fp8_product`): the scaled blocks summed in XLA
-(`xla_products.step_scaled`), but the template's walk (`STEP_SCALED`, `mosaic_gpu.gmm`'s `step_scales`)
-where a receipt timed that product faster (`grouped_cells.BLOCKWISE_CELLS`: a GH200's) or it is
-named (`generation.chosen(blockwise_fp8='mosaic')`), and it plans a tile."""
+    STEP_SCALED, selection.Kernel('xla', (), generic=True)))
+"""A blockwise-scaled FP8 product's selector (`blockwise_fp8_product`): the template's walk (`STEP_SCALED`,
+`mosaic_gpu.gmm`'s `step_scales`) where it plans a tile, else the scaled blocks summed in XLA
+(`xla_products.step_scaled`). XLA's arm runs a product a 128-deep block, each block's partial read and
+written whole: a GH200's template walk ran it at 0.020x to 0.037x XLA's arm at DeepSeek-V3's and
+Qwen3-30B-A3B's routed products, check 1 green against cuBLASLt's per-block FP8 GEMM."""
 
 
 def blockwise_fp8_product(lhs: jax.Array, kernel: jax.Array, group_sizes: jax.Array, row_scales: jax.Array,
@@ -1234,8 +1231,7 @@ def blockwise_fp8_product(lhs: jax.Array, kernel: jax.Array, group_sizes: jax.Ar
     weight block's, 1 a column's) before it is added, rounded once to `out_dtype`: DeepSeek-V3's
     blockwise FP8 product (1 x 128 activation tiles, 128 x 128 weight blocks; row 4518). Its forward alone:
     a recipe's gradients are their own FP8 products of requantized operands (row 2513). Its selector
-    (`BLOCKWISE_FP8`) runs the template's exactly summed walk where named or a receipt timed the product
-    (`BLOCKWISE_CELLS`), else XLA's."""
+    (`BLOCKWISE_FP8`) runs the template's exactly summed walk where it plans a tile, else XLA's."""
     (out,) = _blockwise_fp8(lhs, kernel, group_sizes, row_scales, column_scales,
                             dtypes=(jnp.dtype(out_dtype),), interpret=interpret_on_cpu)
     return out
@@ -1306,11 +1302,7 @@ def _blockwise_fp8(lhs, kernel, group_sizes, row_scales, column_scales, *, dtype
         return _finished(portable(lhs, kernel, sizes, row_scales, column_scales), sides, epilogue, dtypes,
                          out_forms)
 
-    # The product a receipt may have timed (`Blockwise.of`): its launch's alone, of E4M3 codes and fp32
-    # scales read whole, no epilogue's several outputs nor one matrix.
-    product = None if several or dense else Blockwise.of(lhs, kernel, group_sizes, row_scales, column_scales,
-                                                         per)
-    if selection.select(BLOCKWISE_FP8, _scaled_case(launch, tile, product, bound)).kernel == 'mosaic':
+    if selection.select(BLOCKWISE_FP8, _scaled_case(launch, tile, None, bound)).kernel == 'mosaic':
         assert tile is not None, "the selector names the template where it plans a tile"
         return xla_products.dispatched(mosaic, portable_finished, interpret, lhs, kernel, group_sizes,
                                        row_scales, column_scales, *sides)

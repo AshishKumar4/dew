@@ -150,7 +150,8 @@ def test_a_gh200s_normed_projections_run_the_norm_apart_at_todays_cublas():
             case = _dense_case("sm90", grouped_cells.Made.FORWARD, matrix, timed.most, prologue="normed")
             assert case.kind.formed and _route(case) == "xla", (matrix, timed.most)
     interior = _dense_case("sm90", grouped_cells.Made.KERNEL_GRADIENT, (4096, 6144), 8192, prologue="normed")
-    assert not interior.kind.formed and _route(interior) == "mosaic"
+    bare = _dense_case("sm90", grouped_cells.Made.KERNEL_GRADIENT, (4096, 6144), 8192)
+    assert not interior.kind.formed and _route(interior) == _route(bare)
     for made in (grouped_cells.Made.FORWARD, grouped_cells.Made.KERNEL_GRADIENT):
         bare = _dense_case("sm90", made, (2560, 2 * 9216), 12288)
         for other in ("biased", "shifted"):

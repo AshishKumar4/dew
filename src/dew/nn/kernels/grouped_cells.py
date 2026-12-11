@@ -828,10 +828,8 @@ registers (.thresh/thresh.cue)."""
 
 
 class Blockwise(NamedTuple):
-    """A blockwise-scaled FP8 product as a receipt timed it (`BLOCKWISE_CELLS`, `gemm.ScaledCase`): its
-    `rows`, the `depth` its blocks' steps walk, its `width`, its `groups`' matrices and the columns a column
-    scale covers (`per`: a weight block's 128, or one), its launch's one for every output dtype (it stores
-    fp32, which XLA rounds after it)."""
+    """A blockwise-scaled FP8 product's extents: its `rows`, the `depth` its blocks' steps walk, its `width`,
+    its `groups`' matrices and the columns a column scale covers (`per`: a weight block's 128, or one)."""
 
     rows: int
     depth: int
@@ -839,49 +837,11 @@ class Blockwise(NamedTuple):
     groups: int
     per: int
 
-    @classmethod
-    def of(cls, lhs, kernel, group_sizes, row_scales, column_scales, per: int) -> 'Blockwise | None':
-        """The product of these operands (`kernel` K-major, `[groups, width, depth]`, a column scale every
-        `per` columns) where the receipts' operands are theirs: E4M3 codes and fp32 scales, every one read
-        whole on every device as its launch reads it (`templates.gemm.launched_whole`); None for any other
-        (E5M2 codes, 16-bit scales, operands a mesh axis splits: a launch no receipt timed, or one that
-        cannot take them)."""
-        from dew.nn.kernels.templates.gemm import launched_whole
-
-        codes = lhs.dtype == kernel.dtype == jnp.float8_e4m3fn
-        scales = row_scales.dtype == column_scales.dtype == jnp.float32
-        if not (codes and scales and launched_whole(lhs, kernel, group_sizes, row_scales, column_scales)):
-            return None
-        return cls(lhs.shape[0], lhs.shape[1], kernel.shape[1], kernel.shape[0], per)
-
-
-BLOCKWISE_GH200 = ("a GH200, CUPTI medians, check 1 green against an independent float64 and per-block FP8 "
-                   "cuBLASLt in every cell, its native scale-edge cells passed: the template far ahead of "
-                   "XLA's arm of the same arithmetic (xla_products.step_scaled), bfloat16 and float32 out "
-                   "alike")
-"""The receipt behind the blockwise FP8 product's cells (`BLOCKWISE_CELLS`, row 4518)."""
 
 ROUTED_GATE = Blockwise(8192, 7168, 2048, 256, 128)
 """DeepSeek-V3's routed gate and up at 8192 rows over its 256 experts, a weight block's column scales."""
 ROUTED_DOWN = Blockwise(8192, 2048, 7168, 256, 128)
 """DeepSeek-V3's routed down at 8192 rows (the gate's input gradient's launch extents)."""
-
-BLOCKWISE_CELLS: dict[tuple[str, Blockwise], str] = {
-    ('sm90', ROUTED_GATE): f"{BLOCKWISE_GH200}: DeepSeek-V3's routed gate and up, 0.030x XLA's",
-    ('sm90', Blockwise(32768, 7168, 2048, 256, 128)):
-        f"{BLOCKWISE_GH200}: DeepSeek-V3's routed gate and up, 0.020x XLA's",
-    ('sm90', ROUTED_DOWN): f"{BLOCKWISE_GH200}: DeepSeek-V3's routed down, 0.034x XLA's",
-    ('sm90', Blockwise(32768, 2048, 7168, 256, 128)):
-        f"{BLOCKWISE_GH200}: DeepSeek-V3's routed down, 0.024x XLA's",
-    ('sm90', Blockwise(8192, 2048, 768, 128, 128)):
-        f"{BLOCKWISE_GH200}: Qwen3-30B-A3B's routed gate, 0.037x XLA's",
-}
-"""The blockwise FP8 products a receipt timed on a GH200, each its rows and matrices exactly (a product of
-others takes XLA's arm: kernel-templates.md §1, a cell over its timed rows), to the receipt by which the
-template's walk runs them (`gemm.BLOCKWISE_FP8`): the product's launch, whichever call makes it. The kernel
-gradient's walk (`gemm.blockwise_fp8_kernel_gradient`) and an epilogue's several outputs are other
-launches, untimed."""
-
 
 class BlockScaled(NamedTuple):
     """A block-scaled product as a receipt times it (`MX_CELLS`, `NVFP4_BLOCK_CELLS`, `gemm.ScaledCase`): the

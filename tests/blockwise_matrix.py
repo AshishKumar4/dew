@@ -8,8 +8,7 @@ FP8 products of their own requantized operands, row 2513). It is held to the pro
 kernel named, `xla` (`generation.chosen`, check 1), from the float64 sum of the dequantized blocks.
 
 The kernel under test is the template, named where the cells run it (its selector, `gemm.BLOCKWISE_FP8`,
-takes it unnamed only for the products a receipt timed, `grouped_cells.BLOCKWISE_CELLS`): the cells'
-`CHOICES` are `blockwise_fp8`.
+takes it unnamed wherever it plans a tile): the cells' `CHOICES` are `blockwise_fp8`.
 
 What the route serves is read from the product's own selector: the product traced for its shapes as the
 case's generation with the template named, the route its choice reports the template.
