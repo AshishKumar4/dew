@@ -285,24 +285,29 @@ class DecisionModel(HeadedModel):
         return conditioning, conditioning[CONTEXT] if inputs.spans_in_context else None
 
     def scoring_opened(self, variables: Variables, inputs: DecisionInputs, *,
-                       media: ModelInputs | None = None) -> ScoringCarry:
-        """The first piece of a scoring call over a looped backbone, a program of its own: the rows' context
-        read, then the layers before the loop's block and its first pass (`looping.LoopPiece`). The walk
-        so far (`ScoringCarry`), which `scoring_later` runs on and `scoring_answered` reads, so a call of
-        any count of passes, or one stopping some rows after a pass (a confidence exit), runs these three
-        programs alone."""
-        conditioned = self._context_read(variables, inputs, train=False, rngs=None, progress=END,
-                                         loop_passes=None)
+                       media: ModelInputs | None = None, held: ScoringCarry | None = None,
+                       block: int = 0) -> ScoringCarry:
+        """A block's first piece of a scoring call over a looped backbone, a program of its own: for the
+        loop's first block, the rows' context read, then the layers before it and its first pass; for a later
+        `block`, from the walk `held` the block before left, the layers between and its first pass
+        (`looping.LoopPiece`). The walk so far (`ScoringCarry`), which `scoring_later` runs on and
+        `scoring_answered` reads, so a call of any count of passes, or one stopping some rows after a pass (a
+        confidence exit), runs these programs alone, each a pass's size."""
+        conditioned = ((held.conditioning, held.spanned) if held is not None else
+                       self._context_read(variables, inputs, train=False, rngs=None, progress=END,
+                                          loop_passes=None))
+        piece = LoopPiece("opened", None if held is None else held.loop, block=block)
         carry, _, _ = self._read(variables, inputs, media=media, train=False, rngs=None, progress=END,
-                                 piece=LoopPiece("opened"), conditioned=conditioned)
+                                 piece=piece, conditioned=conditioned)
         assert isinstance(carry, PassCarry), "an opening piece's walk"
         return ScoringCarry(carry, *conditioned)
 
     def scoring_later(self, variables: Variables, held: ScoringCarry, inputs: DecisionInputs,
-                      step: jax.Array, *, media: ModelInputs | None = None) -> ScoringCarry:
-        """Later pass `step` (an int32, 1 the second) of a scoring call's walk `held` (`scoring_opened`)."""
+                      step: jax.Array, *, media: ModelInputs | None = None, block: int = 0) -> ScoringCarry:
+        """Later pass `step` (an int32, 1 the second) of block `block` of a scoring call's walk `held`
+        (`scoring_opened`)."""
         carry, _, _ = self._read(variables, inputs, media=media, train=False, rngs=None, progress=END,
-                                 piece=LoopPiece("later", held.loop, step),
+                                 piece=LoopPiece("later", held.loop, step, block),
                                  conditioned=(held.conditioning, held.spanned))
         assert isinstance(carry, PassCarry), "a later piece's walk"
         return held._replace(loop=carry)
@@ -310,8 +315,8 @@ class DecisionModel(HeadedModel):
     def scoring_answered(self, variables: Variables, held: ScoringCarry, inputs: DecisionInputs, *,
                          media: ModelInputs | None = None) -> jax.Array:
         """The option logits `[B, Q, K]` the head reads of a scoring call's walk `held` after its latest
-        pass, the layers after the block run on it (`scoring_opened`): a row stopping there answers so, as
-        does every row after the loop's last pass."""
+        pass, the layers after the loop's last block run on it (`scoring_opened`): a row stopping there
+        answers so, as does every row after the loop's last pass."""
         states, _, _ = self._read(variables, inputs, media=media, train=False, rngs=None, progress=END,
                                   piece=LoopPiece("closed", held.loop),
                                   conditioned=(held.conditioning, held.spanned))

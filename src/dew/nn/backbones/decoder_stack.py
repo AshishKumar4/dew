@@ -46,7 +46,7 @@ from ..inspection import counted, current_component, current_positions, watched_
 from ..kernels import generation
 from ..kv_cache import cache_at_layer, cache_from_layer, regrouped_rows
 from ..moe import BANKED_EXPERTS, ROUTER_COLLECTION, at_iteration, experts_apart, holds_experts
-from ..pass_rules import SAMPLERS, PassRule, ResidualReads, TimeReads
+from ..pass_rules import LATEST, SAMPLERS, PassRule, ResidualReads, TimeReads
 from ..residuals import RESIDUALS, with_gathered
 from ..sharding import (
     constrained,
@@ -414,18 +414,24 @@ class Loop:
     Its evaluations' caches are each their own (`PassView`), so a cached decode reads what its prefill
     wrote; it takes no step norm, reinjection, implicit step, messages, Euler pass, several blocks, shared
     cache or exit threshold, each of which moves the state some other way or skips an evaluation."""
-    sampler: Literal["fixed", "rising", "euler", "heun"] = "fixed"
+    sampler: Literal["fixed", "spread", "rising", "euler", "heun"] = "fixed"
     """How a residual-read loop (`ResidualReads`) walks its later evaluations (`pass_rules.evaluation_plan`):
     `fixed`, each later evaluation from the last estimate (by time, its second pass at τ = 0 and every later
-    one at τ = 1), the walk that trains; reading by time alone, `rising`, each estimate read on the chord from
+    one at τ = 1), the walk that trains; reading by time alone, `spread`, each from the last estimate at its
+    own time spaced from 0 to 1 over `horizon` (`pass_rules.latest_time`), walking, training, gating and
+    driving in pieces as `fixed` does; `rising`, each estimate read on the chord from
     the first pass's offsets toward it at a later time; `euler`, steps of the flow `z' = G(z, τ) - X` from the
     first pass's offsets, the coda reading the block's input plus its endpoint; `heun`, that flow's
     second-order steps, two evaluations each (an odd count of evaluations). `steps` counts every evaluation,
     the first pass among them, and the times follow from it. Under `euler` and `heun` an evaluation is a step
     of an integration, no estimate, so only the last exits."""
 
+    horizon: int | None = None
+    """The evaluations a `spread` walk spaces its times over, its `steps` where None, held when a run sets
+    another count (`dataclasses.replace`, `with_passes`), so a shorter walk is a prefix of the longest."""
+
     PASSED: ClassVar[tuple[str, ...]] = ("steps", "backprop_steps", "remat", "implicit", "exit_threshold",
-                                         "exits", "gathered", "sampler")
+                                         "exits", "gathered", "sampler", "horizon")
     """The fields a run sets as it runs the loop's passes over the same parameters, a phase of its data its
     own (`dew.nn.protocols.Looping.with_passes`, `dew.training.phase_passes`): how many passes run, train,
     recompute, are taken implicitly, exit and read their parameters gathered, none of which makes the
@@ -438,7 +444,7 @@ class Loop:
         chooses its passes itself (a shared cache, an exit threshold), moves its state by a share of its
         steps (`euler`) or repeats several blocks (`blocks`)."""
         return not (self.shared_cache or self.exit_threshold is not None or self.euler
-                    or self.blocks is not None or self.sampler != "fixed")
+                    or self.blocks is not None or self.sampler not in LATEST)
 
     def schedule(self, num_layers: int) -> tuple[tuple[int, int], ...]:
         """The blocks the loop repeats over a stack of `num_layers` layers, in order: its `blocks`, or its
@@ -514,6 +520,12 @@ class Loop:
     def __post_init__(self):
         if self.steps < 1:
             raise ValueError(f"a loop runs its stack at least once, got steps={self.steps}")
+        if self.horizon is not None and (self.sampler != "spread" or self.horizon < 2):
+            raise ValueError(f"a horizon spaces a spread walk's times over at least two evaluations, got "
+                             f"horizon={self.horizon} under the {self.sampler!r} sampler")
+        if self.sampler == "spread" and self.horizon is None:
+            # The walk's times fixed at the count it is made at, whatever count a run later sets.
+            object.__setattr__(self, "horizon", self.steps)
         if self.reinject and (not self.step_norm or self.exiting):
             raise ValueError("a reinjecting loop norms each pass's state (step_norm) and exits at "
                              "the last pass")
@@ -596,7 +608,7 @@ class Loop:
         if self.sampler == "heun" and self.steps % 2 == 0:
             raise ValueError(f"Heun's steps take two evaluations each after the first pass, an odd count, "
                              f"got steps={self.steps}")
-        if self.sampler != "fixed" and self.backprop_steps is not None:
+        if self.sampler not in LATEST and self.backprop_steps is not None:
             raise ValueError(f"the {self.sampler!r} sampler's evaluations are steps of one walk, each "
                              "reading the walk so far: it cuts no gradient between them (backprop_steps)")
         if self.sampler in ("euler", "heun") and self.exiting:
