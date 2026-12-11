@@ -389,7 +389,7 @@ def test_a_saved_plan_naming_an_encoder_by_its_earlier_path_resumes_as_one_namin
 
     host = Cast(DecisionHead(64, dtype=np.dtype("bfloat16")))
     chain = phases(Phase(Pipeline(source()).named("first"), Steps(1)),
-                   Phase(Pipeline(source()).named("rest")))
+                   Phase(Pipeline(source(17)).named("rest")))
     training = compile(chain.batch(2), read="streamed", host=(host,), loading=READ, resume="exact").train
     with contextlib.closing(training(DataPartition())) as active, (
             contextlib.closing(training(DataPartition()))) as restored:
