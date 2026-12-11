@@ -1373,13 +1373,10 @@ def test_a_recurrences_kernels_are_asked_apart_for_each_placement_of_its_operand
 
 @pytest.mark.mesh(devices=2)
 def test_a_norm_over_rows_split_on_an_explicit_axis_is_reported_where_unwritten():
-    """A plain program's RMSNorm over rows split on a mesh whose one axis is Explicit (a value's sharding its
-    type), through `dew.jit` on an H100, traces: its normal form types each value it erases or lifts by that
-    value's own sharding (`normal_form._erased`, `_lifted`: the whole result's spec on a value of another rank
-    raised). Its region's call is traced at its inputs as typed under their mesh (`fusion._held_trace`), so
-    it makes the region's own `bfloat16[256@data,1024]` and is written, its route reported (row 10691: a
-    region traced whole made `bfloat16[256,1024]`, refused `fusion.UNWRITTEN`, and was once dropped with no
-    report). A product region's replay still traces its operands unplaced."""
+    """A plain program's RMSNorm over rows split on an Explicit axis, through `dew.jit` on an H100, traces:
+    its normal form types each value it erases or lifts by its own sharding (`normal_form._erased`,
+    `_lifted`), and its region's call, traced at its inputs as typed (`fusion._held_trace`), makes the
+    region's own `bfloat16[256@data,1024]`: written, its route reported (row 10691: dropped unreported)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     import dew
@@ -1391,9 +1388,8 @@ def test_a_norm_over_rows_split_on_an_explicit_axis_is_reported_where_unwritten(
     with jax.set_mesh(mesh), generation.assumed("sm90"), generation.routes() as found:
         dew.jit(program).trace(jax.ShapeDtypeStruct(rows, jnp.bfloat16, sharding=split),
                                jax.ShapeDtypeStruct(weight, jnp.bfloat16, sharding=whole))
-    routes = [route for route in found if route.choice == "rms_norm"]
-    assert routes and not any(route.refusal is not None and route.refusal.code == fusion.UNWRITTEN
-                              for route in routes), routes
+    routes = [route.refusal for route in found if route.choice == "rms_norm"]
+    assert routes and not any(refusal and refusal.code == fusion.UNWRITTEN for refusal in routes), routes
 
 
 @pytest.mark.parametrize("taken", ["kernel", "xla"])

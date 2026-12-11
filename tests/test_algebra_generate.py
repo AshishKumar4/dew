@@ -45,20 +45,16 @@ def on_its_platform():
 
 
 def test_the_written_modules_are_what_generation_writes(on_its_platform):
-    """Every declaring module's generated module is what generation writes (`--check`): a changed rule,
-    declaration or chooser lands as a reviewed diff of generated code. Regenerated with no product precision
-    configured, as a bare `python -m dew.algebra.generate` runs it, or read where a process kept the texts
-    for the same inputs (`generate._kept`), which are held to the written modules as regenerated ones are:
-    a kept text that differs is refused."""
+    """Every generated module is what generation writes with no product precision configured (`--check`,
+    the texts a process kept for the same inputs, `generate._kept`, held as regenerated ones: one that
+    differs refused): a changed rule, declaration or chooser lands as a reviewed diff of generated code."""
     with jax.default_matmul_precision(None):
         made = generate.generate(check=True)
     assert {name for found in made for name in found.declarations} == set(generate.DECLARATIONS)
     if (kept := generate._kept()) is not None and (record := generate._read_kept(kept)) is not None:
-        writes = [(generate._SOURCE / path, text, tuple(declared))
-                  for path, text, declared in record["writes"]]
-        writes[0] = (writes[0][0], writes[0][1] + "\n", writes[0][2])
         with pytest.raises(ValueError):
-            generate._compared(writes, record["rules"])
+            generate._compared([(generate._SOURCE / path, text + "\n", ())
+                                for path, text, _ in record["writes"][:1]], record["rules"])
 
 
 def test_a_compiled_ftz_replay_flushes_each_equation_before_the_next_reads_it():
