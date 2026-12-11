@@ -1114,30 +1114,115 @@ def _trained(spans: template.KeySpans):
     return backward
 
 
-@COMPILES_ON_CPU
-@pytest.mark.parametrize("generation_name", ["sm120", "sm86"])
-def test_the_derived_launches_compile_within_a_99_kb_block(generation_name):
-    """The forward and a training step's backward (its forward kept) at the tiles they derive on a GPU of a
-    99 KB block (an RTX PRO 6000's, an A10's), causal, bf16, widths 64, 128 and 256, compiled by XLA's CUDA
-    backend for a compile-only device of it on this CPU (tests/kernel_compile.py): every Triton launch within
-    the block."""
-    from fla_gdn_support import KernelCase
-    from kernel_compile import compile_kernels, failures
-
-    spans = template.spans(512, 512, 1, causal=True)
-    trained = _trained(spans)
+def _pinned_step(spans, hooks=None, score=None, *, natural: bool = False, pins: bool = True):
+    """A training step on this mainloop (its forward keeping its residuals, then its backward under `score`,
+    `hooks`' own where None), at `PINNED[0]` where `pins`, else at the configs its launches take."""
+    chosen = ({attention_triton.TritonForward: PINNED[0], attention_triton.TritonBackward: joint(PINNED[0])}
+              if pins else {})
 
     def step(query, key, value, dout):
-        infer = attention_triton.forward(query, key, value, spans, None, natural=True)
+        with tuning.pinned(chosen):
+            out, *residuals = attention_triton.forward(query, key, value, spans, hooks, residuals=True,
+                                                       natural=natural)
+            grads = attention_triton.backward(query, key, value, spans, hooks if score is None else score,
+                                              dout, residuals=tuple(residuals), natural=natural)
+        return out, grads.query, grads.key, grads.value
+    return step
+
+
+def _triton_rows() -> dict[str, list[tuple]]:
+    """Each GPU's Triton programs of the compile flow (`test_each_triton_program_compiles_within_its_block`):
+    - a GPU of a 99 KB block (an RTX PRO 6000's, an A10's): the forward and a training step's backward (its
+      forward kept) at the tiles they derive, causal, bf16, widths 64, 128 and 256;
+    - on an A100 and an H100, three programs the interpreted suite never lowers, each pinned: the softcap
+      through a `jax.custom_vjp` whose forward rule calls the hook itself, as the score hook of the forward
+      (the output hook too) and the backward, as no Pallas Triton lowering takes a custom-derivative call
+      (each a Triton kernel launched with shared memory); a call's runs (`RUN_CASES`' decision row's), fp32,
+      each run's starts and ends loaded from their own column (`_intervals`), as no Pallas Triton lowering
+      slices a loaded value (row 4862); and the accurate form (`natural`), raw (`algebra.Forward.raw`) and
+      from sinks, in both 16-bit dtypes (their cotangent products' scaled forms,
+      `algebra.cotangent_product`), its raw form's constant scale reaching no bitcast Pallas Triton cannot
+      lower (`algebra.carried`, `precision.two_product`);
+    - on an A100 at the configs the launches take themselves: an fp32 training step 64 and 128 wide, whose
+      fp32 operands stage more than 16-bit ones in Triton's backward (CELLS-a100's template arm asked 182272
+      of 166912 bytes at 128-wide heads), and a bf16 forward 128 wide in its plain walk, the training walk
+      that keeps its output for D and the one of split sums (whose anchor value row holds 128 more registers
+      a thread)."""
+    from fla_gdn_support import KernelCase
+    from kernel_compile import failures
+
+    rows: dict[str, list] = {"sm80": [], "sm90": [], "sm86": [], "sm120": []}
+    causal512 = template.spans(512, 512, 1, causal=True)
+    trained = _trained(causal512)
+
+    def derived_step(query, key, value, dout):
+        infer = attention_triton.forward(query, key, value, causal512, None, natural=True)
         return infer, *trained(query, key, value, dout)
 
-    cases = []
-    for width in (64, 128, 256):
-        shape = jax.ShapeDtypeStruct((1, 512, 2, width), jnp.bfloat16)
-        cases.append(KernelCase(f"step-{width}", lambda shape=shape: (step, (shape,) * 4)))
-    found = compile_kernels(cases, generation_name)
-    assert len(found) == 3
+    for generation_name in ("sm120", "sm86"):
+        for width in (64, 128, 256):
+            shape = jax.ShapeDtypeStruct((1, 512, 2, width), jnp.bfloat16)
+            rows[generation_name].append(
+                (KernelCase(f"derived-step-{width}", lambda shape=shape: (derived_step, (shape,) * 4)), None))
+
+    causal256 = template.spans(256, 256, 1, causal=True)
+    score = template.Hooks(score=Hook(lambda s, q_pos, k_pos: custom_softcap(s)))
+    capped = _pinned_step(causal256, template.Hooks(score=score.score, output=Hook(custom_softcap)), score)
+    fp32_256 = jax.ShapeDtypeStruct((1, 256, 2, 64), jnp.float32)
+    queries, keys = core_geometry(RUN_CASES["runs"])
+    run_spans = template.spans(queries, keys, ROWS, **arguments(RUN_CASES["runs"]))
+    run_query = jax.ShapeDtypeStruct((ROWS, queries, 2, 32), jnp.float32)
+    run_key = jax.ShapeDtypeStruct((ROWS, keys, 1, 32), jnp.float32)
+    runs_step = _pinned_step(run_spans)
+
+    def launched_with_shared(record: dict) -> None:
+        assert not failures([record]) and record["shared"] > 0, record
+
+    for generation_name in ("sm80", "sm90"):
+        rows[generation_name] += [
+            (KernelCase("custom-vjp-softcap", lambda: (capped, (fp32_256,) * 4)), launched_with_shared),
+            (KernelCase("runs-step", lambda: (runs_step, (run_query, run_key, run_key, run_query))), None)]
+        for dtype in (jnp.bfloat16, jnp.float16):
+            for sinks in (False, True):
+                initial = template.sinks(jnp.asarray([0.5, -1.0], jnp.float32), 1, 256, 64) if sinks else None
+                accurate = _pinned_step(causal256, template.Hooks(initial=initial), natural=True)
+                shape = jax.ShapeDtypeStruct((1, 256, 2, 64), dtype)
+                rows[generation_name].append((KernelCase(
+                    f"accurate-{jnp.dtype(dtype).name}-{'sinks' if sinks else 'raw'}",
+                    lambda accurate=accurate, shape=shape: (accurate, (shape,) * 4)), None))
+
+    causal1k = template.spans(1024, 1024, 1, causal=True)
+    own = _pinned_step(causal1k, pins=False)
+    for width in (64, 128):
+        query = jax.ShapeDtypeStruct((1, 1024, 8, width), jnp.float32)
+        key = jax.ShapeDtypeStruct((1, 1024, 2, width), jnp.float32)
+        rows["sm80"].append(
+            (KernelCase(f"fp32-step-{width}", lambda ops=(query, key, key, query): (own, ops)), None))
+    query = jax.ShapeDtypeStruct((1, 1024, 4, 128), jnp.bfloat16)
+    key = jax.ShapeDtypeStruct((1, 1024, 2, 128), jnp.bfloat16)
+
+    def forward_all(query, key, value):
+        return tuple(attention_triton.forward(query, key, value, causal1k, residuals=kept)
+                     for kept in (template.Kept.NONE, template.Kept.OUTPUT, template.Kept.SPLIT))
+
+    rows["sm80"].append((KernelCase("forward-all-128", lambda: (forward_all, (query, key, key))), None))
+    return rows
+
+
+@COMPILES_ON_CPU
+@pytest.mark.parametrize("generation_name", ["sm80", "sm90", "sm86", "sm120"])
+def test_each_triton_program_compiles_within_its_block(generation_name):
+    """Each of a GPU's Triton programs (`_triton_rows`) lowered as on the GPU and compiled by XLA's CUDA
+    backend for a compile-only device of it on this CPU (tests/kernel_compile.py), in one compile session:
+    every launch compiled within the GPU's block, and each row's own judge where it states one."""
+    from kernel_compile import compile_kernels, failures
+
+    rows = _triton_rows()[generation_name]
+    found = compile_kernels([case for case, _ in rows], generation_name)
     assert not failures(found), "\n".join(failures(found))
+    for (_, judge), record in zip(rows, found, strict=True):
+        if judge is not None:
+            judge(record)
 
 
 @COMPILES_ON_CPU
@@ -1180,36 +1265,6 @@ def test_a_triton_launch_asking_past_its_block_steps_down_before_its_program_com
     assert shared and max(shared) <= limit, shared
 
 
-@COMPILES_ON_CPU
-@pytest.mark.parametrize("target", ["sm80", "sm90"])
-def test_a_hook_through_a_custom_vjp_lowers_and_compiles_on_tritons_compiler(target):
-    """The softcap through a `jax.custom_vjp`, whose forward rule calls the hook itself as JAX's
-    documented pattern does, as the score hook of the forward (the output hook too) and the backward,
-    lowered as on the GPU and compiled by XLA's CUDA backend for a compile-only device on this CPU
-    (tests/kernel_compile.py): no Pallas Triton lowering takes a custom-derivative call, which the
-    interpreted suite never lowers, so a hook's call must reach the kernels as its primal."""
-    from fla_gdn_support import KernelCase
-    from kernel_compile import compile_kernels, failures
-
-    spans = template.spans(256, 256, 1, causal=True)
-    score = template.Hooks(score=Hook(lambda s, q_pos, k_pos: custom_softcap(s)))
-    hooks = template.Hooks(score=score.score, output=Hook(custom_softcap))
-    shape = jax.ShapeDtypeStruct((1, 256, 2, 64), jnp.float32)
-    pins = {attention_triton.TritonForward: PINNED[0], attention_triton.TritonBackward: joint(PINNED[0])}
-
-    def step(query, key, value, dout):
-        with tuning.pinned(pins):
-            out, *residuals = attention_triton.forward(query, key, value, spans, hooks, residuals=True)
-            grads = attention_triton.backward(query, key, value, spans, score, dout,
-                                              residuals=tuple(residuals))
-        return out, grads.query, grads.key, grads.value
-
-    found = compile_kernels([KernelCase("step", lambda: (step, (shape,) * 4))], target)
-    assert len(found) == 1
-    assert not failures(found), "\n".join(failures(found))
-    assert all(record["shared"] > 0 for record in found), found
-
-
 @pytest.mark.gpu(reason="runs a Pallas Triton kernel's arithmetic on this GPU")
 @pytest.mark.compiles_at_run(reason="runs a Pallas Triton kernel's arithmetic, judged bit for bit, "
                                    "no check-1 site")
@@ -1244,98 +1299,6 @@ def test_tritons_compiler_rounds_a_product_and_the_sum_it_feeds_apart():
             compiler_params=plt.CompilerParams(num_warps=4, num_stages=1))(a, a, c)
         np.testing.assert_array_equal(np.asarray(total), np.zeros_like(a), err_msg=kernel.__name__)
         np.testing.assert_array_equal(np.asarray(error), np.zeros_like(a), err_msg=kernel.__name__)
-
-
-@COMPILES_ON_CPU
-@pytest.mark.parametrize("target", ["sm80", "sm90"])
-def test_a_calls_runs_lower_and_compile_on_tritons_compiler(target):
-    """A call's runs (`test_attention_template.RUN_CASES`' decision row's), fp32, its forward with residuals
-    and its backward, lowered as on the GPU and compiled by XLA's CUDA backend for a compile-only device on
-    this CPU (tests/kernel_compile.py): the interpreted suite lowers none, and each run's starts and ends
-    load from their own column (`_intervals`), as no Pallas Triton lowering slices a loaded value (row
-    4862)."""
-    from fla_gdn_support import KernelCase
-    from kernel_compile import compile_kernels, failures
-
-    queries, keys = core_geometry(RUN_CASES["runs"])
-    spans = template.spans(queries, keys, ROWS, **arguments(RUN_CASES["runs"]))
-    query = jax.ShapeDtypeStruct((ROWS, queries, 2, 32), jnp.float32)
-    key = jax.ShapeDtypeStruct((ROWS, keys, 1, 32), jnp.float32)
-    pins = {attention_triton.TritonForward: PINNED[0], attention_triton.TritonBackward: joint(PINNED[0])}
-
-    def step(query, key, value, dout):
-        with tuning.pinned(pins):
-            out, *residuals = attention_triton.forward(query, key, value, spans, residuals=True)
-            grads = attention_triton.backward(query, key, value, spans, None, dout,
-                                              residuals=tuple(residuals))
-        return out, grads.query, grads.key, grads.value
-
-    found = compile_kernels([KernelCase("step", lambda: (step, (query, key, key, query)))], target)
-    assert len(found) == 1
-    assert not failures(found), "\n".join(failures(found))
-
-
-@COMPILES_ON_CPU
-@pytest.mark.parametrize("target", ["sm80", "sm90"])
-def test_the_accurate_form_lowers_and_compiles_on_tritons_compiler(target):
-    """The accurate form (`natural`), raw (no initial state, `algebra.Forward.raw`) and from sinks: its
-    forward with residuals (the plain launch that flags overflowing rows, the one that walks them again,
-    the normalized pass) and its backward, lowered as on the GPU and compiled by XLA's CUDA backend for a
-    compile-only device on this CPU (tests/kernel_compile.py): the interpreted suite lowers none of them,
-    and the raw form's constant scale the algebra splits must reach no bitcast Pallas Triton cannot lower
-    (`algebra.carried`, `precision.two_product`). In both 16-bit dtypes, whose cotangent products take
-    their own scaled forms (`algebra.cotangent_product`)."""
-    from fla_gdn_support import KernelCase
-    from kernel_compile import compile_kernels, failures
-
-    spans = template.spans(256, 256, 1, causal=True)
-    pins = {attention_triton.TritonForward: PINNED[0], attention_triton.TritonBackward: joint(PINNED[0])}
-    cases = []
-    for dtype in (jnp.bfloat16, jnp.float16):
-        for sinks in (False, True):
-            initial = template.sinks(jnp.asarray([0.5, -1.0], jnp.float32), 1, 256, 64) if sinks else None
-            hooks = template.Hooks(initial=initial)
-            shape = jax.ShapeDtypeStruct((1, 256, 2, 64), dtype)
-            tag = f"{jnp.dtype(dtype).name}-{'sinks' if sinks else 'raw'}"
-
-            def step(query, key, value, dout, *, hooks=hooks):
-                with tuning.pinned(pins):
-                    out, *residuals = attention_triton.forward(query, key, value, spans, hooks,
-                                                               residuals=True, natural=True)
-                    grads = attention_triton.backward(query, key, value, spans, hooks, dout,
-                                                      residuals=tuple(residuals), natural=True)
-                return out, grads.query, grads.key, grads.value
-
-            cases.append(KernelCase(f"step-{tag}", lambda step=step, shape=shape: (step, (shape,) * 4)))
-    found = compile_kernels(cases, target)
-    assert len(found) == len(cases)
-    assert not failures(found), "\n".join(failures(found))
-
-
-@COMPILES_ON_CPU
-def test_an_fp32_training_step_at_its_own_configs_compiles_within_an_a100s_block():
-    """An fp32 call's forward and backward at widths 64 and 128 at the configs the launches take themselves
-    (no pin), compiled by XLA's CUDA backend for a compile-only A100 on this CPU (tests/kernel_compile.py),
-    within the 166912 bytes a block holds: fp32 operands stage more than 16-bit ones in Triton's backward
-    (CELLS-a100's template arm asked 182272 at 128-wide heads), which its model must count, or the call fails
-    to compile there."""
-    from fla_gdn_support import KernelCase
-    from kernel_compile import compile_kernels, failures
-
-    spans = template.spans(1024, 1024, 1, causal=True)
-
-    def step(query, key, value, dout):
-        out, *residuals = attention_triton.forward(query, key, value, spans, residuals=True)
-        grads = attention_triton.backward(query, key, value, spans, None, dout, residuals=tuple(residuals))
-        return out, grads.query, grads.key, grads.value
-
-    cases = []
-    for width in (64, 128):
-        query = jax.ShapeDtypeStruct((1, 1024, 8, width), jnp.float32)
-        key = jax.ShapeDtypeStruct((1, 1024, 2, width), jnp.float32)
-        cases.append(KernelCase(f"step-{width}", lambda ops=(query, key, key, query): (step, ops)))
-    found = compile_kernels(cases, "sm80")
-    assert not failures(found), "\n".join(failures(found))
 
 
 @COMPILES_ON_CPU
@@ -1376,26 +1339,6 @@ def test_a_float32_call_compiles_spill_free_for_an_h100():
         spilled = [(binary["kernel"], binary["registers"], binary["frame"]) for binary in record["binaries"]
                    if binary["frame"]]
         assert not spilled, (width, packed, spilled)
-
-
-@COMPILES_ON_CPU
-def test_a_forward_at_its_own_config_compiles_within_an_a100s_block():
-    """A bf16 call's forward 128 wide, its plain walk, the training walk that keeps its output for D and the
-    one of split sums (whose anchor value row holds 128 more registers a thread), each at the config the
-    launch derives itself (no pin), compiled by XLA's CUDA backend for a compile-only A100 on this CPU
-    (tests/kernel_compile.py): within the block, spilling nothing."""
-    from fla_gdn_support import KernelCase
-    from kernel_compile import compile_kernels, failures
-
-    spans = template.spans(1024, 1024, 1, causal=True)
-    query = jax.ShapeDtypeStruct((1, 1024, 4, 128), jnp.bfloat16)
-    key = jax.ShapeDtypeStruct((1, 1024, 2, 128), jnp.bfloat16)
-    def forward_all(query, key, value):
-        return tuple(attention_triton.forward(query, key, value, spans, residuals=kept)
-                     for kept in (template.Kept.NONE, template.Kept.OUTPUT, template.Kept.SPLIT))
-
-    found = compile_kernels([KernelCase("forward-all", lambda: (forward_all, (query, key, key)))], "sm80")
-    assert not failures(found), "\n".join(failures(found))
 
 
 @pytest.mark.gpu(reason="runs a Pallas Triton kernel's arithmetic on this GPU")
