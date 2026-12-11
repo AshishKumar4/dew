@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 from flax import linen as nn
@@ -233,7 +234,9 @@ class _LoopedLayers(nn.Module):
         return x
 
     def __call__(self, x, context):
-        return run_loop(self, x, train=False, decode=False, context=context)
+        state = run_loop(self, x, train=False, decode=False, context=context)
+        assert isinstance(state, jax.Array), "a whole spatial loop returns its state"
+        return state
 
     def refined(self, anchor, offsets, tau, context, *, segments=None):
         """One evaluation of the loop's block by its residual reads by time (`looping.refined`) at the point
@@ -266,13 +269,18 @@ class _RefinedCount(SpatialCount):
     """The U-Net's walk counting one `refined` query at each looped spatial attention block over its
     level's tokens (`UNet2DCondition.refined_flops`), every other module's work none of it."""
 
-    def __init__(self, context_lengths, text_features: int):
+    def __init__(self, context_lengths, text_features: int, target_passes: int | None):
         super().__init__(context_lengths, text_features)
         self.queries = 0.0
+        self.target_passes = target_passes
 
     def attention(self, module, x: SpatialShape, context) -> SpatialShape:
         if answers_refined(module.stage.loop):
-            self.queries += module.refined_flops(self.positions(x), self.context_lengths, self.text_features)
+            extra = 0 if self.target_passes is None else self.target_passes - module.stage.loop.steps
+            if extra < 0:
+                raise ValueError("the refinement target ends before a spatial stage's last pass")
+            self.queries += (1 + extra) * module.refined_flops(self.positions(x), self.context_lengths,
+                                                               self.text_features)
         return x
 
 
@@ -511,13 +519,13 @@ class UNet2DCondition(nn.Module):
 
     @nn.nowrap
     def refined_flops(self, sample_shape: tuple[int, ...], rows: int, context_lengths=None,
-                      text_features: int | None = None) -> float:
+                      text_features: int | None = None, *, target_passes: int | None = None) -> float:
         """One `refined` query at every looped site (`refined_sites`), each over its level's tokens: what a
         training objective querying each site once adds to the forward's work (`spatial_flops`)."""
         if len(sample_shape) != 3 or context_lengths is None or text_features is None:
             raise MissingFlopsCount("UNet2DCondition needs [height,width,channels] and text geometry")
         height, width, _ = sample_shape
-        operations = _RefinedCount(context_lengths, text_features)
+        operations = _RefinedCount(context_lengths, text_features, target_passes)
         self.spatial_walk(SpatialShape((rows, height, width, self.in_channels)),
                           SpatialShape((rows, self.time_features)), None, operations=operations)
         return operations.queries

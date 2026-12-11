@@ -123,9 +123,11 @@ def value(objective, params, batch) -> float:
     """The objective's loss on `batch` at a fixed key, one compiled program as a run's step compiles it:
     run op by op, a pipeline's loss compiled each of its thousand operations apart (row 3984). Two
     objectives that trace one program score alike, bit for bit."""
-    step = Step(jnp.asarray(0), jax.random.PRNGKey(5), None)
-    loss, _ = jax.jit(lambda tree: objective.loss(tree, batch, step))(params)
-    return float(loss.total / loss.mass)
+    def scored(tree, rows):
+        step = Step(jnp.asarray(0), jax.random.PRNGKey(5), None)
+        loss, _ = objective.loss(tree, rows, step)
+        return loss.total / loss.mass
+    return float(objective.program("source verification loss", scored)(params, batch))
 
 
 @attending("xla")
@@ -382,6 +384,7 @@ def test_flow_grpo_over_a_loaded_pipeline_samples_on_the_pipelines_grid(pipeline
         plain = DiffusionObjective(source, solver=Euler(), guidance=None, steps=2, **grid)
         return grpo, plain
 
+    @functools.cache
     def started(objective):
         return Trainer(objective, optax.sgd(1e-2), key=jax.random.PRNGKey(3)).initial_state()
 

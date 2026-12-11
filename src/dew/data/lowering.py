@@ -59,6 +59,7 @@ from dew.data.analysis import (
     _written,
     groups_held,
     indexable,
+    position_span,
 )
 from dew.data.cache import _Mapped
 from dew.data.completion import Completed, Numbered, cuts, reach, released
@@ -97,9 +98,9 @@ from dew.data.mixing import (
     Chunked,
     CorpusCounts,
     KeyedMix,
+    ProportionalSelection,
     Streak,
     TokenDeficit,
-    mix_end,
     mixed_indexed,
 )
 from dew.data.ordering import Places, Skipping, place_of
@@ -111,6 +112,7 @@ from dew.data.pipeline import (
     DRAWN,
     MEMBER,
     MEMBERS,
+    POSITION,
     Artifact,
     Batched,
     BatchedGroups,
@@ -348,17 +350,20 @@ def _counted(given: Record, output: Record) -> Record:
     return recounted(given, output)
 
 
-_POSITION = "_dew_position"
-
-
 def _placed(value: Record, position: int) -> Record:
-    return value if value is None or isinstance(value, (bytes, Rejected)) else {**value, _POSITION: position}
+    match value:
+        case bytes():
+            return {POSITION: position, "_dew_encoded": value}
+        case None | Rejected():
+            return value
+        case _:
+            return {**value, POSITION: position}
 
 
 def _position(value: Record) -> int | None:
-    if value is None or isinstance(value, (bytes, Rejected)) or _POSITION not in value:
+    if value is None or isinstance(value, (bytes, Rejected)) or POSITION not in value:
         return None
-    return int(value[_POSITION])
+    return int(value[POSITION])
 
 
 def _counts_own_rows(pipeline: Pipeline) -> bool:
@@ -381,9 +386,11 @@ def _counts_rows(pipeline: Pipeline, at: int) -> bool:
 
 
 def _unplaced(value: Record) -> Record:
-    if value is None or isinstance(value, (bytes, Rejected)) or _POSITION not in value:
+    if value is None or isinstance(value, (bytes, Rejected)) or POSITION not in value:
         return value
-    return {name: column for name, column in value.items() if name != _POSITION}
+    if "_dew_encoded" in value:
+        return value["_dew_encoded"]
+    return {name: column for name, column in value.items() if name != POSITION}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1203,9 +1210,7 @@ _UNPLACED = (Prefetch, Workers, MapBatch)
 batches, so a resume cuts the batches before them (`_Build.batched`)."""
 
 
-def _member_key(members: Sequence[str], index: int) -> int:
-    """A mixture member's key for its random draws (`_member_keys`), as a seed."""
-    key = _member_keys(members)[index]
+def _member_key(key: str) -> int:
     return int.from_bytes(hashlib.blake2b(key.encode(), digest_size=8).digest(), "big")
 
 
@@ -1333,32 +1338,29 @@ class _Build:
         return self._member(index, None if self.pool is None else self._shares[index])
 
     def member_builds(self, capacities: Sequence[int | None]) -> list[_Build]:
-        """Every member's build (`child`), the pool shared out once for them all within each member's
-        `capacities` (`dew.data.pipeline.allocation`, `capacities`)."""
+        """All members with their shares of the pool, capped by the shards they can read."""
         if self.pool is None or not capacities:
-            return [self.child(index) for index in range(len(self.lowering.children))]
+            return [self.child(index) for index in range(len(self.keys))]
         counts = allocation(self.pool.count, self._weights, tuple(capacities))
-        return [self._member(index, Workers(count, self.pool.buffer)) for index, count in enumerate(counts)]
+        return [self._member(i, Workers(count, self.pool.buffer)) for i, count in enumerate(counts)]
+
+    @functools.cached_property
+    def keys(self) -> tuple[str, ...]:
+        return _member_keys(strings(self.lowering.order["members"], "mixture members"))
 
     @functools.cached_property
     def _weights(self) -> tuple[float, ...]:
-        """A mixture's draw weights (`_Lowering.draws`), which its members share its workers by; phases' and
-        a concatenation's, each read in turn, equal."""
-        return tuple(self.lowering.draws) or (1.0,) * len(self.lowering.children)
+        return self.lowering.draws or (1.0,) * len(self.keys)
 
     @functools.cached_property
     def _shares(self) -> tuple[Workers, ...]:
-        """Each member's share of the pool (`allocation`), worked out once for the build: a member's build
-        asked of each of a thousand corpora worked it out whole for each."""
         assert self.pool is not None
         return tuple(Workers(count, self.pool.buffer) for count in allocation(self.pool.count, self._weights))
 
     def _member(self, index: int, pool: Workers | None) -> _Build:
-        members = strings(self.lowering.order["members"], "mixture members")
         loading = self.loading if pool is None else dataclasses.replace(self.loading, workers=pool.count)
-        # A member's own mixes stamp nothing: only the phase's mix draws what other phases read on.
         return dataclasses.replace(self, lowering=self.lowering.children[index], loading=loading, pool=pool,
-                                   corpus=(*self.corpus, _member_key(members, index)), stamped=frozenset())
+                                   corpus=(*self.corpus, _member_key(self.keys[index])), stamped=frozenset())
 
     def pooled(self, pipeline: Pipeline) -> _Build:
         """This build with its loading workers moved before the first step that can't carry what it
@@ -1459,7 +1461,8 @@ class _Build:
         key = (self.seed, *self.corpus, drawn, *share)
         return int(np.random.SeedSequence(key).generate_state(1, np.uint32)[0])
 
-    def members(self, pipeline: Pipeline, partition: DataPartition) -> tuple[list[_Build], list[Rows]]:
+    def members(self, pipeline: Pipeline, partition: DataPartition, positioned: bool
+                ) -> tuple[list[_Build], list[Rows]]:
         """The build and the rows of each chain `pipeline` mixes or joins, each by its own analysis
         (`child`). They share its read budget, each reading with its share of the threads and the
         read-ahead: a mix of hundreds of corpora holds what a read of one does, and a corpus whose share
@@ -1469,17 +1472,17 @@ class _Build:
         builds = [dataclasses.replace(build, loading=dataclasses.replace(
             build.loading, threads=build.loading.threads // len(nested),
             read_buffer=build.loading.read_buffer // len(nested))) for build in builds]
-        return builds, [namespaced(build.records(child, partition), build.corpus)
+        return builds, [namespaced(build.records(child, partition, carry=positioned), build.corpus)
                         for build, child in zip(builds, nested, strict=True)]
 
-    def concatenated(self, pipeline: Pipeline, partition: DataPartition) -> Rows:
+    def concatenated(self, pipeline: Pipeline, partition: DataPartition, positioned: bool) -> Rows:
         """The rows of the chains `pipeline` joins (`Concatenated`), one member after another: each as its
         own build reads it once through (`dew.data.analysis._once`), joined by index where every member's
         rows are indexed (Grain's concatenation) and read in turn on the reading thread where one is a
         stream (`dew.data.shards._Sequential`, whose position is the member it reads and that member's).
         The join is the read's root: a training read cut per share repeats it unless the pipeline does,
         as it repeats a store's share (`shared`)."""
-        builds, parents = self.members(pipeline, partition)
+        builds, parents = self.members(pipeline, partition, positioned)
         indexed = [parent for parent in parents if isinstance(parent, pygrain.MapDataset)]
         if len(indexed) == len(parents):
             rows: Rows = pygrain.MapDataset.concatenate(indexed)
@@ -1490,19 +1493,16 @@ class _Build:
             rows = _repeated(rows, None, _name(pipeline), self.loading)
         return rows
 
-    def combined(self, pipeline: Pipeline, partition: DataPartition) -> Rows:
-        """The rows of the chains `pipeline` combines: joined (`concatenated`) or mixed (`mixed`)."""
-        joined = isinstance(pipeline.source, Concatenated)
-        return self.concatenated(pipeline, partition) if joined else self.mixed(pipeline, partition)
-
-    def mixed(self, pipeline: Pipeline, partition: DataPartition) -> Rows:
+    def combined(self, pipeline: Pipeline, partition: DataPartition, positioned: bool) -> Rows:
         source = pipeline.source
+        if isinstance(source, Concatenated):
+            return self.concatenated(pipeline, partition, positioned)
         if not isinstance(source, Mixture):
             raise ValueError("phases need the global phased lowering")
-        builds, parents = self.members(pipeline, partition)
+        builds, parents = self.members(pipeline, partition, positioned)
         # A run bounded in examples counts each member's where its rows are delivered: each row says the
         # member it was drawn from (`MEMBER`, `counted_members`).
-        keys = _member_keys(strings(self.lowering.order["members"], "mixture members"))
+        keys = self.keys
         tagged = bool(self.counted_members(pipeline))
         # A mix whose members later phases read on draws each by its own read, whose positions it saves by
         # key and whose draws it stamps (`Stamping`).
@@ -1510,7 +1510,7 @@ class _Build:
             mapped = [parent.map(functools.partial(member_record, member=key)) if tagged else parent
                       for key, parent in zip(keys, parents, strict=True)
                       if isinstance(parent, pygrain.MapDataset)]
-            return mixed_indexed(mapped, source)
+            return mixed_indexed(mapped, self.lowering.draws, source.seed)
         # Each member's position under its key (`Plan.check`); its targets weighed as accepted (row 10784).
         stated = self.lowering.order.get("shares") == STATED_SHARES
         weighed: _Counter = {"tokens": source.tokens} if source.tokens is not None and stated else {}
@@ -1529,17 +1529,17 @@ class _Build:
                 labels=[_label(child) for child in source.pipelines],
                 stamped=self.stamped,
             )
-        # An unseeded mix's end is its members' share-spans (`mix_end`), which its indexed read ends at:
+        # An unseeded mix's end is its members' share-spans, which its indexed read ends at:
         # read as a stream, each member's length is counted at the start (data.md §3). A seeded mix ends
         # before a member is read past its records, where its read's failed pull ends it, so it counts none.
         lengths = ([self.member_records(child, index) for index, child in enumerate(children(pipeline))]
                    if source.seed is None and partition.count == 1 else [None])
         known = [length for length in lengths if length is not None]
-        end = mix_end(known, source) if len(known) == len(lengths) else None
+        weights = self.lowering.draws
+        end = len(ProportionalSelection(known, weights)) if len(known) == len(lengths) else None
         # A token mix whose members state their counts weighs each by them (`STATED_SHARES`), as its indexed
         # read does (`mixed_indexed`); a record mix by its weights: the draws its workers are shared by
         # (`_Lowering.draws`).
-        weights = self.lowering.draws
         return KeyedMix(streams, weights, keys, source.seed, stamped=self.stamped, end=end)
 
     def member_records(self, member: Pipeline, index: int) -> int | None:
@@ -1567,9 +1567,8 @@ class _Build:
         source = pipeline.source
         if self.global_order or not isinstance(source, Mixture) or not self.counting(pipeline):
             return ()
-        keys = _member_keys(strings(self.lowering.order["members"], "mixture members"))
         return tuple((key, _name(child), _label(child))
-                     for key, child in zip(keys, source.pipelines, strict=True))
+                     for key, child in zip(self.keys, source.pipelines, strict=True))
 
     def indexed(
         self, pipeline: Pipeline, source: Source, partition: DataPartition, last: int, *, marked: bool = False
@@ -1766,30 +1765,31 @@ class _Build:
             quota=quota,
         )
 
-    def records(self, pipeline: Pipeline, partition: DataPartition) -> Rows:
+    def root(self, pipeline: Pipeline, partition: DataPartition, last: int, pooled: bool
+             ) -> tuple[Rows, int, Share]:
+        source = pipeline.source
+        if isinstance(source, Combined):
+            return self.owning(pipeline).combined(pipeline, partition, last >= 0), 0, None
+        if self.read == "streamed":
+            return self.sharded(pipeline, source, partition, last, marked=pooled)
+        native = next((isinstance(stage, Native) for stage in pipeline.stages
+                       if not isinstance(stage, (Shuffle, Slice, Limit, Repeat))), False)
+        return self.indexed(pipeline, source, partition, last, marked=pooled and not native)
+
+    def records(self, pipeline: Pipeline, partition: DataPartition, *, carry: bool = False) -> Rows:
         """The rows before the batch. A global order comes back indexed,
         whole, for `batches` to cut into shares; a per-share order comes back
         as this share's stream of accepted rows."""
         pipeline = _for_read(pipeline, self.read)
         source = pipeline.source
-        placed = [index for index, stage in enumerate(pipeline.stages) if isinstance(stage, MapWithIndex)]
-        last = max(placed, default=-1)
+        last, layout, root_last = position_span(pipeline.stages, carry,
+                                                global_layout=self.global_order or self.elastic)
         # This corpus's own workers, where they read its first steps (`pooled`): those steps keep
         # each record they drop as a marker, which the reading process drops after them.
         pool = self.owning(pipeline).pool
         pooled = (pool is not None and (pool.count > 0 or self.in_order)
                   and not isinstance(source, Combined))
-        # A Grain step of the caller's reads its rows as Grain gives them, without a marker.
-        native = next((isinstance(stage, Native) for stage in pipeline.stages
-                       if not isinstance(stage, (Shuffle, Slice, Limit, Repeat))), False)
-        share: Share = None
-        if isinstance(source, Combined):
-            rows, consumed = self.owning(pipeline).combined(pipeline, partition), 0
-        elif self.read == "streamed":
-            rows, consumed, share = self.sharded(pipeline, source, partition, last, marked=pooled)
-        else:
-            rows, consumed, share = self.indexed(pipeline, source, partition, last,
-                                                 marked=pooled and not native)
+        rows, consumed, share = self.root(pipeline, partition, root_last, pooled)
         # This share's part of a run's bound in examples: as the root deals it where it can
         # (`dealt_examples`), else the examples themselves dealt every count-th. A share it deals none reads
         # none, and its pool steps it emptied (`dew.training._fit.pooled_read`).
@@ -1882,6 +1882,9 @@ class _Build:
                 if index == at and quota is not None:
                     stage = Limit(quota)
                 rows = self.stage(rows, stage, pipeline, partition, index)
+                if index == layout:
+                    rows = rows.map_with_index(_Placed(rows=len(rows) if isinstance(rows, pygrain.MapDataset)
+                                                       else None))
         if carried == len(pipeline.stages) and pool is not None:
             rows = self.handed_on(rows, pipeline, partition, pool, carried, spread,
                                   streak=self.barren_bound(pipeline, passes, carried, partition))

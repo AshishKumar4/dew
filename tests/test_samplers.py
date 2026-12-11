@@ -515,9 +515,8 @@ def flaxdiff_walked(solver):
     def walked(inputs):
         x_T = jnp.asarray(inputs["x_T"])
         times = inputs["times"]
-        latents = flaxdiff_walk(solver, x_T, times)
-        cotangent = jnp.asarray(inputs["cotangent"])
-        (gradient,) = jax.vjp(lambda x: flaxdiff_walk(solver, x, times)[-1], x_T)[1](cotangent)
+        latents, pullback = jax.vjp(lambda x: flaxdiff_walk(solver, x, times), x_T)
+        (gradient,) = pullback(jnp.zeros_like(latents).at[-1].set(inputs["cotangent"]))
         return {**{f"after {index}": latent for index, latent in enumerate(latents)}, "gradient": gradient}
 
     return walked
@@ -729,18 +728,6 @@ def test_solver_matches_diffusers_latents_and_gradient(name):
         stored, name, seeds, inputs_of=functools.partial(scheduler_draw, scale=stored[f"{name}.scale"]))
     assert_as_exact(dew_programs(lambda index, inputs: walked(inputs)), recorded, draw, name, seeds=seeds,
                     truth_fn=truth)
-
-
-############################################################################################################
-# Interval-limited classifier-free guidance (Kynkaanniemi et al. 2024)
-############################################################################################################
-
-
-############################################################################################################
-# EDM's own stochastic sampler
-############################################################################################################
-
-EDM = Path(__file__).resolve().parent / "fixtures" / "edm" / "heun.npz"
 
 
 @pytest.mark.parametrize("solver", [DPMSolverMultistep(order=1), DPMSolverSinglestep(order=1), DEIS(order=1)],

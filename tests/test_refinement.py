@@ -92,6 +92,13 @@ def test_a_documents_term_is_its_blocks_errors_over_their_travel_its_own_tokens_
     np.testing.assert_array_equal(point(x, y, jnp.zeros((2, 5))), first)
     np.testing.assert_array_equal(point(x, y, jnp.ones((2, 5))), last)
 
+    # Two documents prefer different exits. A tie goes to the first; unscored slots use the endpoint.
+    policy = RefinementLoss(1, target="best")
+    unit = jnp.ones(4)
+    scores = [jnp.array([0., 1., 2., 0.]), jnp.array([1., 1., 0., 0.])]
+    best = policy.best(scores, unit, jnp.arange(4), jnp.array([1., 1., 1., 0.]))
+    np.testing.assert_array_equal(best, [0, 0, 1, 1])
+
 
 def walked_terms(first: np.ndarray, last: np.ndarray, segments: np.ndarray,
                  documents: np.ndarray) -> np.ndarray:
@@ -129,8 +136,9 @@ def test_documents_packed_together_take_the_terms_they_take_apart():
     np.testing.assert_array_equal(together[:2], apart[[0, 2]])
 
 
-def lm(refinement: RefinementLoss | None = None) -> LMObjective:
-    return LMObjective(decoder(LOOP), 12, pad_id=0, refinement=refinement, token_accuracy=False)
+def lm(refinement: RefinementLoss | None = None, *, scored=False) -> LMObjective:
+    return LMObjective(decoder(LOOP), 12, pad_id=0, refinement=refinement, token_accuracy=False,
+                       pass_weights="mean" if scored else None)
 
 
 def test_the_loss_takes_the_term_at_its_weight_and_the_walks_ends_train_nothing():
@@ -141,7 +149,7 @@ def test_the_loss_takes_the_term_at_its_weight_and_the_walks_ends_train_nothing(
     rows = ids(2, 13, seed=5)
     rows = rows.at[1, 9:].set(0)  # the second row's tail padding counts no target
     batch = {TEXT_KEY: rows}
-    refined, plain = lm(RefinementLoss(0.5)), lm()
+    refined, plain = lm(RefinementLoss(0.5, target="best"), scored=True), lm(scored=True)
     variables = moved_reads(plain.init(jax.random.key(0)), 9)
     at = step(2)
     stats, aux = refined.loss(variables, batch, at)
@@ -330,13 +338,12 @@ def test_a_numbered_packs_documents_keep_their_ids_however_packed_and_resumed(tm
     assert all(idents == {value - 1} for value, idents in by_value.items()), by_value
     assert any(value % 5 == 0 for value in by_value), "no long document was read"
 
-    whole = named(itertools.islice(numbered_windows(url, 8, pack, read)(DataPartition()), 8))
     stopped = numbered_windows(url, 8, pack, read)(DataPartition())
     first = named(itertools.islice(stopped, 3))
     resumed = numbered_windows(url, 8, pack, read)(DataPartition())
     assert isinstance(stopped, Checkpointable) and isinstance(resumed, Checkpointable)
     resumed.set_state(stopped.get_state())
-    assert first + named(itertools.islice(resumed, 5)) == whole
+    assert first + named(itertools.islice(resumed, 5)) == narrow
 
 
 def test_pieces_reaching_a_numbered_pack_out_of_order_keep_their_documents_ids():
@@ -372,10 +379,27 @@ def test_a_mixtures_raw_records_pass_its_namespacing_unchanged():
     naming no document, pass the member's namespacing as they are."""
     import grain.python as pygrain
 
-    from dew.data.pipeline import namespaced
+    from dew.data.pipeline import Pipeline, namespaced
 
     rows = [b"\x01raw", {"text": [1, 2]}]
     assert list(namespaced(pygrain.MapDataset.source(rows), (3,))) == rows
+
+    from dew.data import from_grain
+    from dew.data.pipeline import mix
+
+    class Decode(pygrain.MapTransform):
+        def map(self, raw):
+            return {"byte": raw[0]}
+
+    def indexed(index, row):
+        return {"id": np.int64(index), **row}
+
+    parts = [Pipeline(from_grain(pygrain.MapDataset.source([b"x", b"x"]), identity=name), name=name)
+             for name in ("left", "right")]
+    chain = mix(parts).map(Decode(), identity="decode@1").map_with_index(indexed, identity="index@1")
+    batch = next(compile(chain.batch(4), read="indexed", loading=READ).train(DataPartition()))
+    np.testing.assert_array_equal(batch["byte"], [120] * 4)
+    assert len(set(batch["id"])) == 4
 
 
 def test_two_mixed_corpora_never_name_one_document_alike(tmp_path):
@@ -441,21 +465,11 @@ def dit_diffusion(refinement: RefinementLoss | None):
                               ema_decay=None, refinement=refinement)
 
 
-def dit_query(objective, batch) -> float:
-    return objective.model.refined_flops(objective.model.image_lengths(objective.latent_shape, 2))
-
-
-def images() -> dict:
-    return {"image": jax.random.uniform(jax.random.key(13), (2, 8, 8, 3))}
-
-
 FAMILIES = {
-    # A masked diffusion counts no training work (no real_lengths), its query's none either.
-    "masked diffusion": (masked_diffusion, lambda: {TEXT_KEY: ids(2, 12, seed=12)}, None),
-    "transformer diffusion": (dit_diffusion, images, dit_query),
+    "masked diffusion": (masked_diffusion, lambda: {TEXT_KEY: ids(2, 12, seed=12)}),
+    "transformer diffusion": (dit_diffusion,
+                              lambda: {"image": jax.random.uniform(jax.random.key(13), (2, 8, 8, 3))}),
 }
-"""Each family's objective, with or without the term, a batch of its own, and its one query's work (None
-where the family counts none)."""
 
 
 @pytest.mark.parametrize("family", sorted(FAMILIES))
@@ -463,9 +477,9 @@ def test_a_diffusion_objectives_term_joins_its_loss_at_its_tasks_mass_for_one_qu
     """A masked diffusion's term, each document's weighed by its real tokens, and a transformer denoiser's,
     each example's by its row, joins the training loss at the task's own mass: the loss's numerator is the
     task's plus the weight times the documents' mass-weighted term, over the task's mass; and its work is
-    one query of the field beside the task's (`refined_flops` thrice)."""
-    build, batch_of, one_query = FAMILIES[family]
-    refined, plain = build(RefinementLoss(0.25)), build(None)
+    one trained query and one detached evaluation to extend the teacher."""
+    build, batch_of = FAMILIES[family]
+    refined, plain = build(RefinementLoss(0.25, target_passes=3)), build(None)
     variables = moved_reads(plain.init(jax.random.key(0)), 14)
     batch, at = batch_of(), step(2)
     stats, aux = refined.loss(variables, batch, at)
@@ -474,9 +488,9 @@ def test_a_diffusion_objectives_term_joins_its_loss_at_its_tasks_mass_for_one_qu
     assert float(term.total) > 0 and float(term.mass) > 0
     np.testing.assert_array_equal(joined.total, task.total + (0.25 * term.total).astype(task.total.dtype))
     np.testing.assert_array_equal(joined.mass, task.mass)
-    if one_query is not None:
+    if family == "transformer diffusion":
         host = jax.tree.map(np.asarray, batch)
-        query = 3 * one_query(plain, host)
+        query = 4 * plain.model.refined_flops(plain.model.image_lengths(plain.latent_shape, 2))
         assert refined.training_flops(None, host) == plain.training_flops(None, host) + query
 
 
@@ -531,7 +545,7 @@ def test_a_decision_windows_rows_take_ids_their_units_give_them_however_packed()
     np.testing.assert_array_equal(alone[:2], halves(40, 2**40 + 1))
 
 
-def decision_objective(refinement: RefinementLoss | None):
+def decision_objective(refinement: RefinementLoss | None, *, scored=False):
     """A looped decision objective over byte tokens, its rows one question each, its options shuffled as a
     training read draws them (`DecisionObjective.shuffle_options`), refining at `refinement`."""
     from dew.data.text import ByteTokenizer
@@ -543,68 +557,61 @@ def decision_objective(refinement: RefinementLoss | None):
                                  max_seq_len=32, loop=LOOP)
     layout = SegmentLayout.state_first_row(max_len=32, head_max_len=24, option_tokens=6)
     return DecisionObjective(backbone, tokenizer=ByteTokenizer(), layout=layout, refinement=refinement,
+                             pass_weights="mean" if scored else None,
                              specials=Specials(None, 10, 0, "\x00", 255))
 
 
 def test_a_decision_rows_id_is_its_questions_however_its_options_are_drawn():
-    """A decision row's id names its source example and the questions it asks, stamped before its layout
-    draws its options' order (row 16030): one example read under eight seeds lays its options in more than
-    one order and names its row by one id under all of them, which ids hashed from the laid tokens would
-    not."""
-    from decision_support import decision_rows
-
-    from dew.decision import Choice, Example
-
-    team = Choice("Which team?", ["billing", "technical", "sales", "legal"])
-    refined = decision_objective(RefinementLoss(0.5))
-    field = refined.data().pack.fields[0]
-    read = [next(decision_rows([Example("charged twice", {"team": team}, {"team": 0})], 1,
-                               objective=refined.data(), seed=seed).train(DataPartition()))
-            for seed in range(8)]
-    assert len({np.asarray(batch[field]).tobytes() for batch in read}) > 1
-    assert int(np.asarray(read[0][DOCUMENTS_FIELD])[..., 0].max()) >= 0
-    assert len({np.asarray(batch[DOCUMENTS_FIELD]).tobytes() for batch in read}) == 1
-
-
-def test_grouped_siblings_trained_apart_take_ids_of_their_own_however_their_options_are_drawn():
-    """Two grouped examples that no consistency term ties train apart, each a row of its own at their
-    record's one source position, asking a question of one name (row 16030): each row's id names its example's
-    place among its siblings, so the two take two ids, and the same two under eight seeds that draw their
-    options in more than one order."""
+    """An ordinary example and two siblings from one record take distinct IDs before their options shuffle."""
     from decision_support import decision_rows
 
     from dew.decision import Choice, Example, GroupedExamples
 
     team = Choice("Which team?", ["billing", "technical", "sales", "legal"])
-    siblings = GroupedExamples((Example("charged twice", {"team": team}, {"team": 0}),
-                                Example("site down", {"team": team}, {"team": 1})))
-    refined = decision_objective(RefinementLoss(0.5))
-    field = refined.data().pack.fields[0]
-    read = [next(decision_rows([siblings], 2, objective=refined.data(), seed=seed).train(DataPartition()))
-            for seed in range(8)]
-    assert len({np.asarray(batch[field]).tobytes() for batch in read}) > 1
-    named = [sorted(tuple(int(half) for half in row) for window in np.asarray(batch[DOCUMENTS_FIELD])
-                    for row in window if row[0] >= 0) for batch in read]
-    assert len(named[0]) == 2 and named[0][0] != named[0][1], named[0]
-    assert all(ids == named[0] for ids in named), named
+    a = Example("charged twice", {"team": team}, {"team": 0})
+    b = Example("site down", {"team": team}, {"team": 1})
+    objective = decision_objective(RefinementLoss(0.5)).data()
+    batches = [next(decision_rows([a, GroupedExamples((a, b))], 3, objective=objective, seed=seed)
+                    .train(DataPartition())) for seed in range(8)]
+    assert len({np.asarray(batch[objective.pack.fields[0]]).tobytes() for batch in batches}) > 1
+    ids = [sorted(tuple(pair) for row in batch[DOCUMENTS_FIELD] for pair in row if pair[0] >= 0)
+           for batch in batches]
+    assert len(set(ids[0])) == 3 and all(named == ids[0] for named in ids)
 
 
 def test_a_decision_objectives_rows_each_take_their_term_at_their_questions_mass():
     """A decision objective that refines numbers its windows' rows (its pack and `PackedRows`), so each row
     draws its own time; its rows' terms join the label loss at the questions' mass, the label loss's
     numerator its own plus the weight times the rows' question-weighted term."""
-    from decision_support import decision_rows
+    from dew.data import Memory
+    from dew.data.pipeline import mix
+    from dew.decision import decisions
+    from dew.objectives.refinement import times
 
-    from dew.decision import Choice, Example
-
-    team = Choice("Which team?", ["billing", "technical"])
-    examples = [Example(text, {"team": team}, {"team": label})
-                for text, label in (("charged twice", 0), ("site down", 1), ("refund me", 0))] * 2
-    refined, plain = decision_objective(RefinementLoss(0.5)), decision_objective(None)
-    batch = next(decision_rows(examples, 2, objective=refined.data()).train(DataPartition()))
-    named = np.asarray(batch[DOCUMENTS_FIELD])
-    held = [tuple(row) for window in named for row in window if row[0] >= 0]
-    assert held and len(set(held)) == len(held), named
+    examples = [{"text": f"ticket {i}", "label": i % 2} for i in range(16)]
+    refined = decision_objective(RefinementLoss(0.5, target_passes=3, target="best"), scored=True)
+    plain = decision_objective(None, scored=True)
+    members = [Memory(examples, identity=name, shard_rows=4).pipe(
+        decisions, options=("billing", "technical"), instructions="Team?").named(name).repeat()
+               for name in ("first", "second")]
+    data = compile(mix(members, seed=3).batch(4), read="streamed", loading=READ,
+                   objective=refined.data(), resume="exact")
+    names = []
+    for rank in range(2):
+        partition = DataPartition(rank, 2)
+        reader, resumed = (data.train(partition) for _ in range(2))
+        assert isinstance(reader, Checkpointable) and isinstance(resumed, Checkpointable)
+        next(reader)
+        resumed.set_state(reader.get_state())
+        batch, again = next(reader), next(resumed)
+        docs = np.asarray(batch[DOCUMENTS_FIELD])
+        np.testing.assert_array_equal(again[DOCUMENTS_FIELD], docs)
+        at = step(2)
+        np.testing.assert_array_equal(times(at, 2, docs)[1], times(at, 2, again[DOCUMENTS_FIELD])[1])
+        present = [tuple(pair) for window in docs for pair in window if pair[0] >= 0]
+        assert len(set(present)) == len(present)
+        names.append(set(present))
+    assert names[0] and names[1] and names[0].isdisjoint(names[1])
     variables = moved_reads(plain.init(jax.random.key(0)), 15)
     stats, aux = refined.loss(variables, batch, step(2))
     term = reported(aux)

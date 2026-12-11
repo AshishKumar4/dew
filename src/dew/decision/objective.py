@@ -218,7 +218,7 @@ class DecisionObjective(Objective[Ratio | Weighted]):
     def reads_pass_counts(self) -> bool:
         """Its loss runs its backbone at a microbatch's count: its option scoring, its exits and its rows'
         own next-token term (`loop_passes_given`)."""
-        return True
+        return self.refinement is None or not self.refinement.targeted
 
     def counted_forward(self, module: nn.Module) -> str | None:
         """The method its loss reads its backbone by (`HeadedModel.states_method`); its head runs no loop."""
@@ -369,8 +369,8 @@ class DecisionObjective(Objective[Ratio | Weighted]):
         three passes of everything."""
         model = self.model if model is None else model
         lengths = self.real_lengths(batch)
-        return self._training_flops(model, batch, lengths) + (
-            0.0 if self.refinement is None else 3 * model.refined_flops(lengths))
+        query = 0.0 if self.refinement is None else self.refinement.work(model.backbone, lengths)
+        return self._training_flops(model, batch, lengths) + query
 
     def _training_flops(self, model, batch: Batch, lengths: np.ndarray) -> float:
         """`training_flops` but the refinement term's query."""
@@ -531,6 +531,8 @@ class DecisionObjective(Objective[Ratio | Weighted]):
                                 conditions=conditions)
         self.pass_weights = self._passes_weighed(PassWeights.of(pass_weights))
         self.exit_entropy = self._exit_weighed(exit_entropy)
+        if refinement is not None and refinement.target == "best":
+            refinement.require_scores(self._exits(self.model) is not self.model, self.model.backbone.loop)
 
     def program_key(self) -> tuple[ProgramModule, ...]:
         """The backbone, then the head, both trained."""
@@ -634,14 +636,17 @@ class DecisionObjective(Objective[Ratio | Weighted]):
         inputs = self._laid_out(batch)
         counted = loop_passes_given(batch)
         refining = step.training and self.refinement is not None
+        if step.training and self.refinement is not None:
+            self.refinement.check_count(batch)
         passes, gates, ran, sown = self._pass_logits(
             variables, inputs, train=step.training, rngs=model_rngs(step.key, training=step.training),
             progress=self.progress(step), opened=step.sown(*((REFINEMENT,) if refining else ())),
             loop_passes=counted)
         # Each earlier pass weighed where it ran, where the call gives its count.
-        loss, aux = self._charged(passes, inputs, batch, gates, () if counted is None else ran)
+        charged = [self._charge(logits, inputs, batch) for logits in passes]
+        loss, aux = self._charged(charged, inputs, batch, gates, () if counted is None else ran)
         if refining:
-            loss, aux = self._refined(variables, inputs, sown, batch, step, loss, aux)
+            loss, aux = self._refined(variables, inputs, sown, batch, step, loss, aux, charged)
         term = self.input_terms(variables, inputs, batch, step) if self.input_lm else None
         loss = self._with_input_term(loss, term)
         if term is not None:
@@ -650,7 +655,7 @@ class DecisionObjective(Objective[Ratio | Weighted]):
         return loss, replace(aux, qk_stats=qk, inspected=inspected, amax=amax)
 
     def _refined(self, variables: Variables, inputs: DecisionInputs, sown: Variables, batch: Batch,
-                 step: Step, loss: Ratio | Weighted, aux: Aux) -> tuple[Ratio | Weighted, Aux]:
+                 step: Step, loss: Ratio | Weighted, aux: Aux, charged) -> tuple[Ratio | Weighted, Aux]:
         """`loss` with the refinement term joined to its label loss (`dew.objectives.refinement`), each row's
         term weighed by its scored questions, and its own report beside the metrics: the rows'
         question-weighted mean term. A window's rows are its documents, each by its id
@@ -672,17 +677,16 @@ class DecisionObjective(Objective[Ratio | Weighted]):
                                       rngs=query_rngs(step.key), progress=self.progress(step))
 
         rows = inputs.tokens.shape[0]
-        # A window's tokens of no row (its padding, segment 0) are no row's.
+        scored = jnp.asarray(batch["scored"]) * self.row_weights(batch, rows)[:, None]
+        if documents is not None:
+            assert inputs.question_rows is not None, "packed questions name their owning documents"
+        owned = owners(rows, documents, scored if inputs.question_rows is None else inputs.question_rows)
+        masses = owned_masses(scored, owned, rows if documents is None else rows * documents.shape[1])
+        best = (term.best([loss for loss, _ in charged], scored, owned, masses)
+                if term.target == "best" else None)
         terms = refinement_terms(query, walks(sown), step, rows=rows, documents=documents, segments=segments,
-                                 real=inputs.segments > 0)
-        scored = jnp.asarray(batch["scored"]).astype(terms.dtype) * self.row_weights(batch, rows)[:, None]
-        # Each question weighs its own row (`question_rows`), a window of one row its window.
-        if documents is None:
-            owned = owners(rows, None, scored)
-        else:
-            assert inputs.question_rows is not None, "a window of rows says each question's row"
-            owned = owners(rows, documents, inputs.question_rows)
-        refined = mass_weighted(terms, owned_masses(scored, owned, terms.shape[0]))
+                                 real=inputs.segments > 0, term=term, model=self.model.backbone, best=best)
+        refined = mass_weighted(terms, masses)
         aux = replace(aux, metrics={**aux.metrics, "refinement": refined})
         if isinstance(loss, Weighted):
             return replace(loss, terms=(with_term(loss.terms[0], refined, term.weight), *loss.terms[1:])), aux
@@ -839,7 +843,7 @@ class DecisionObjective(Objective[Ratio | Weighted]):
                                       options, self.label_smoothing)
         return self.loss_rule.charge(logits, target, options, inputs.kinds == _SCORE), logits
 
-    def _charged(self, passes: tuple[jax.Array, ...], inputs: DecisionInputs, batch: Batch,
+    def _charged(self, charged: Sequence[tuple[jax.Array, jax.Array]], inputs: DecisionInputs, batch: Batch,
                  gates: tuple[jax.Array, ...] = (), ran: tuple[jax.Array | bool, ...] = ()
                  ) -> tuple[Ratio | Weighted, Aux]:
         """The loss and its accuracy report over the questions' option logits at each pass the loss weighs
@@ -851,9 +855,8 @@ class DecisionObjective(Objective[Ratio | Weighted]):
         loss. Where the call gives its pass count, `ran` says whether each pass before the last ran, a pass
         it left unrun weighing nothing (`_weighed`; its gate never exits, `never_exiting`)."""
         # The questions' mask in the logits' precision, so a float64 run's masses sum in float64.
-        scored = jnp.asarray(batch["scored"]).astype(at_least_fp32(passes[-1].dtype))
-        charged = [self._charge(logits, inputs, batch) for logits in passes]
         charges, passes = [charge for charge, _ in charged], tuple(logits for _, logits in charged)
+        scored = jnp.asarray(batch["scored"]).astype(at_least_fp32(passes[-1].dtype))
         logits = passes[-1]
         correct = (jnp.argmax(logits, axis=-1) == batch["labels"]).astype(jnp.float32)
         metrics: dict[str, jax.Array | Ratio] = {"accuracy": self.accuracy(correct, batch, scored)}
@@ -933,10 +936,11 @@ class DecisionObjective(Objective[Ratio | Weighted]):
         inputs = self._laid_out(batch)
         passes, gates, _, _ = self._pass_logits(params, inputs)
         term = self.input_terms(params, inputs, batch, step) if self.input_lm else None
-        loss = self._with_input_term(self._charged(passes, inputs, batch, gates)[0], term)
+        charged = [self._charge(logits, inputs, batch) for logits in passes]
+        loss = self._with_input_term(self._charged(charged, inputs, batch, gates)[0], term)
         # Each pass's own loss only where there are several, which a one-pass run reports none of.
         losses = None if len(passes) == 1 else [
-            self._with_input_term(self._charged((logits,), inputs, batch)[0], term) for logits in passes]
+            self._with_input_term(self._charged([one], inputs, batch)[0], term) for one in charged]
         return loss, self._reported(passes, inputs, batch, losses)
 
     def _decisions(self, logits: jax.Array, inputs: DecisionInputs, batch: Batch) -> Decisions:

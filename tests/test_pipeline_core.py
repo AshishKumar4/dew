@@ -1,5 +1,6 @@
 """The pipeline's observable order, branch scope and exact positions."""
 
+import contextlib
 import dataclasses
 import importlib
 import itertools
@@ -348,6 +349,74 @@ def test_a_saved_plan_naming_an_encoder_by_its_earlier_path_resumes_as_one_namin
     assert plan.check(saved("dew.inputs.encoders:CLIPText")) == ()
     with pytest.raises(ValueError):
         plan.check(saved("dew.interop.encoders:T5Text"))
+
+    from dew.decision.head import DecisionHead
+
+    @dataclasses.dataclass(frozen=True)
+    class Cast:
+        identity = "cast@1"
+        head: DecisionHead
+
+        def __call__(self, row):
+            return {"id": np.asarray(row["id"], dtype=self.head.dtype)}
+
+    def opened(step):
+        chain = Pipeline(source()).map(step, identity="typed-step@1").repeat().batch(2)
+        return compile(chain, read="indexed", loading=READ, resume="exact").train(DataPartition())
+
+    with contextlib.closing(opened(Cast(DecisionHead(64, dtype=np.dtype("bfloat16"))))) as reader:
+        next(reader)
+        state = reader.get_state()
+        expected = next(reader)["id"]
+    # A global position holds its order as JSON text and its step configurations as JSON text too.
+    legacy = json.loads(state)
+    position = legacy["dew_global_position"]
+    def earlier(text):
+        return text.replace(json.dumps({"dtype": "bfloat16"}), json.dumps({"class": "jax.numpy.bfloat16"}))
+    position["order"] = earlier(position["order"])
+    for identity in position["plan"]["manifest"]["steps"]:
+        identity["config"] = earlier(identity["config"])
+    with contextlib.closing(opened(Cast(DecisionHead(64, dtype=jax.numpy.bfloat16)))) as resumed:
+        for saved_state in (state, json.dumps(legacy).encode()):
+            resumed.set_state(saved_state)
+            np.testing.assert_array_equal(next(resumed)["id"], expected)
+    with contextlib.closing(opened(Cast(DecisionHead(64, dtype=jax.numpy.float32)))) as changed, (
+            pytest.raises(ValueError)):
+        changed.set_state(state)
+
+    # A finished phase keeps a digest of each host transform, not that transform in its order.
+    from dew.data import Phase, Steps, phases
+
+    host = Cast(DecisionHead(64, dtype=np.dtype("bfloat16")))
+    chain = phases(Phase(Pipeline(source()).named("first"), Steps(1)),
+                   Phase(Pipeline(source(17)).named("rest")))
+    training = compile(chain.batch(2), read="streamed", host=(host,), loading=READ, resume="exact").train
+    with contextlib.closing(training(DataPartition())) as active, (
+            contextlib.closing(training(DataPartition()))) as restored:
+        next(active)
+        next(active)
+        held = json.loads(active.get_state())
+        identities = held["dew_step_phases"]["identities"]
+        order, _, raw = identities[0].rpartition(" under plan ")
+        parts = json.loads(raw)
+        step = StepIdentity.of(host).semantic()
+        parts["manifest steps"][-1] = fingerprint({**step, "config": earlier(step["config"])})[:12]
+        identities[0] = f"{order} under plan {json.dumps(parts, sort_keys=True)}"
+        restored.set_state(json.dumps(held).encode())
+        np.testing.assert_array_equal(next(active)["id"], next(restored)["id"])
+
+    @dataclasses.dataclass(frozen=True)
+    class Convert:
+        dtype: type
+
+        def __call__(self, row):
+            return {"id": self.dtype(row["id"])}
+
+    with contextlib.closing(opened(Convert(np.float64))) as original, contextlib.closing(
+            opened(Convert(jax.numpy.float64))) as other:
+        next(original)
+        with pytest.raises(ValueError):
+            other.set_state(original.get_state())
 
 
 SHIFTED = """import dataclasses

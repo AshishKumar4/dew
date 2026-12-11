@@ -15,7 +15,7 @@ from collections.abc import Callable, Iterator, Mapping
 from dew._records import JSON, json_value
 from dew.data.analysis import _drops, _member_keys, _members, _name, _until, same_stage
 from dew.data.lowering import _member_key
-from dew.data.mixing import Proportions, _weights
+from dew.data.mixing import Proportions, stated_weights
 from dew.data.ordering import Places, place_of
 from dew.data.pipeline import (
     BatchStage,
@@ -363,9 +363,8 @@ def _placed(pipeline: Pipeline, place: tuple[int, ...] = ()) -> Iterator[tuple[t
     store's own name (`_name`) a promoted generation's or a pinned store's may."""
     source = pipeline.source
     if isinstance(source, Mixture | Phases):
-        members = _members(source.pipelines)
-        for index, child in enumerate(source.pipelines):
-            yield from _placed(child, (*place, _member_key(members, index)))
+        for key, child in zip(_member_keys(_members(source.pipelines)), source.pipelines, strict=True):
+            yield from _placed(child, (*place, _member_key(key)))
     else:
         yield place, pipeline
 
@@ -440,7 +439,8 @@ def _delivered(staged: Pipeline, pipeline: Pipeline, count: int, before: Mapping
         case Phases(), _:
             raise ValueError("nested phases have no single corpus share")
         case Mixture() as mix, Mixture() as written:
-            counts = Proportions.of(_weights(mix), mix.seed).counts(count)
+            weights = mix.weights if mix.tokens is None else stated_weights(mix)
+            counts = Proportions.of(weights, mix.seed).counts(count)
             for child, member, taken in zip(mix.pipelines, written.pipelines, counts, strict=True):
                 _delivered(child, member, taken, before, consumed, key)
         case (Mixture(), _) | (_, Mixture()):

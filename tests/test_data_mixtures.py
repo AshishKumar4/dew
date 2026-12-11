@@ -191,19 +191,26 @@ def test_a_mixtures_position_resumes_on_another_process_count():
     one process or four carry on."""
     # The global batch is eight whatever the count; each share reads its
     # part of it.
-    build = mixed(two_corpora(), batch=8)
-    whole = pooled(build, 1, 6)
+    def position(index, row):
+        return {"id": np.asarray([row["id"], index], np.int64)}
 
-    assert pooled(build, 2, 6) == whole
-    assert pooled(build, 4, 6) == whole
+    build = mixed(two_corpora().map_with_index(position, identity="source-position@1"), batch=8)
+    def positions(batches):
+        return [[tuple(map(int, pair)) for pair in batch["id"]] for batch in batches]
+
+    whole = pooled(build, 1, 6, rows=positions)
+    records = [pair for batch in whole for pair in batch]
+    assert len(set(records)) == len({ident for ident, _ in records}) == len({index for _, index in records})
+    for processes in (2, 4):
+        assert pooled(build, processes, 6, rows=positions) == whole
 
     stopped = build(DataPartition(0, 2))
-    taken(stopped, 2)
+    positions(itertools.islice(stopped, 2))
     state = stopped.get_state()
-
-    assert json.loads(state)["dew_global_position"]["records"] == 16
+    if isinstance(stopped, Closeable):
+        stopped.close()
     for processes in (1, 4):
-        assert pooled(build, processes, 4, state) == whole[2:]
+        assert pooled(build, processes, 4, state, rows=positions) == whole[2:]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1430,9 +1437,7 @@ def test_a_configured_run_on_a_schedule_ends_where_its_data_does(tmp_path):
     fitted = token_trainer(tmp_path / "fitted").fit(data)
     config = RunConfig(optim=OptimConfig(optimizer=AdamW(), lr=1e-3),
                        trainer=TrainerConfig(checkpoint_dir=str(tmp_path / "configured"),
-                                                                                                       log_every=1,
-                                                                                                       eval_every=None,
-                                                                                                       checkpoint_every=None))
+                                             log_every=1, eval_every=None, checkpoint_every=None))
     configured = config.train(TokenCounted(), data, name="scheduled")
     assert 1 < int(configured.step) == int(fitted.step)
 
@@ -2376,7 +2381,7 @@ def test_a_mix_ends_after_its_first_exhausted_members_last_record_whatever_its_r
 
 def test_a_streamed_training_read_of_a_mix_reads_each_member_on_without_end():
     """A training read of a streamed mix reads each of its members on without end, past the mix's one end
-    where a read that saves no position stops (`mix_end`): corpora of 100 rows and 1 at weights 2 and 1 read
+    where the indexed selection stops: corpora of 100 rows and 1 at weights 2 and 1 read
     A, A, B, A, A, B. So no position a training read saves meets that end, and one saved before it was
     made the mix's (spec alignment 2026-11-15) continues as it did (row 6702)."""
     many = Memory([{"id": index} for index in range(100)])

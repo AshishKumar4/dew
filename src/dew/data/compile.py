@@ -62,6 +62,7 @@ from dew.data.analysis import (
     _volatile,
     _written,
     draws,
+    positioned_leaves,
     reach,
     written,
 )
@@ -107,7 +108,7 @@ from dew.data.lowering import (
     worker_stage,
 )
 from dew.data.materialize import _materialize, _Memory
-from dew.data.mixing import CorpusCounts, Proportions, _weights, mixed_indexed, warn_rejections
+from dew.data.mixing import CorpusCounts, Proportions, mixed_indexed, warn_rejections
 from dew.data.ordering import Places, place_of
 from dew.data.phase_corpora import (
     _alone_mixed,
@@ -553,7 +554,7 @@ def _member_manifests(train: Pipeline, build: _Build, host: Sequence[HostStep]) 
 def _derived(pipeline: Pipeline, build: _Build) -> Mapping[str, str]:
     seed, read = build.seed, build.read
     arrays: dict[str, str] = {}
-    for index, (leaf, source) in enumerate(_leaves(pipeline)):
+    for index, (leaf, source, positioned) in enumerate(positioned_leaves(pipeline)):
         if isinstance(source, _Memory):
             arrays.update({f"{index}/{key}": value for key, value in source.derived.items()})
         # A store's lengths since `ASKED` where a step packs by them, its files opened for nothing else.
@@ -574,7 +575,7 @@ def _derived(pipeline: Pipeline, build: _Build) -> Mapping[str, str]:
             # The `shards` fact: the shards a stream reads in turn (`ShardManifest.digest`), of a store
             # that states its content (a store given no name names its shards by no content of its own).
             arrays[f"{index}/shards"] = stream_manifest(
-                source, positioned=any(isinstance(stage, MapWithIndex) for stage in leaf.stages)).digest
+                source, positioned=positioned).digest
         metadata = asked(source, ("valid_targets",))
         if "valid_targets" in metadata:
             arrays[f"{index}/valid_targets"] = fingerprint(
@@ -758,7 +759,7 @@ def _own_key(branch: Pipeline) -> int | None:
     """A named chain's own key, read outside any mixture: the key a mixture keys it by as its first member
     of that name (`_member_key`), which its shuffles draw by from plan version 9 (`_Build.ordered`), so it
     reads one order mixed and alone; None for a chain given no name."""
-    return None if branch.name is None else _member_key(_members([branch]), 0)
+    return None if branch.name is None else _member_key(_member_keys(_members([branch]))[0])
 
 
 def _build(branch: Pipeline, read: Read, loading: Loading, *, batch: int, training: bool, seed: int = 0,
@@ -1042,7 +1043,7 @@ def _pass_examples(train: Pipeline, read: Read, build: _Build | None, *, passes:
         known = [size for size in sizes if size is not None]
         if len(known) != len(sizes):
             return None
-        count = Proportions.of(_weights(source), source.seed).covering(known)
+        count = Proportions.of(source.weights, source.seed).covering(known)
     elif isinstance(source, Concatenated):
         # Its members' passes one after another, each read once; one a member repeats is no pass of its own.
         sizes = [None if any(isinstance(stage, Repeat) for stage in _steps(child))
@@ -1514,7 +1515,7 @@ def _drawn_records(build: _Build, pipeline: Pipeline) -> pygrain.MapDataset:
     source = pipeline.source
     if isinstance(source, Mixture):
         members = [_drawn_records(build.child(index), child) for index, child in enumerate(source.pipelines)]
-        return _drawn_after(build, mixed_indexed(members, source), pipeline, 0)
+        return _drawn_after(build, mixed_indexed(members, build.lowering.draws, source.seed), pipeline, 0)
     repeat = place_of(pipeline)
     placed = len(pipeline.stages) if repeat is None else repeat + 1
     if build.lowering.cache is not None and build.lowering.cache >= placed:

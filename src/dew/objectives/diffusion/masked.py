@@ -73,7 +73,6 @@ from dew.objectives.refinement import (
     mass_weighted,
     owned_masses,
     owners,
-    query_flops,
     query_rngs,
     refinement_terms,
     token_documents,
@@ -184,7 +183,7 @@ class MaskedDiffusionObjective(HeadedObjective[Ratio | RoutedStatistics, Variabl
         self.process = process
         self.seq_len = seq_len
         self.balance = balance
-        self.refinement = refinement
+        self.refinement = refinement.require_scores() if refinement is not None else None
         self.use_head(head_chunks, head_tile)
         self.solver = solver
         self.steps = steps
@@ -225,6 +224,8 @@ class MaskedDiffusionObjective(HeadedObjective[Ratio | RoutedStatistics, Variabl
         return self.inputs.sample.held(batch)[-1] if self.inputs is not None else None
 
     def loss(self, variables, batch, step: Step):
+        if step.training and self.refinement is not None:
+            self.refinement.check_count(batch)
         nelbo, aux, _ = self._scored(variables, batch, step, train=step.training, refine=step.training)
         return nelbo, aux
 
@@ -233,7 +234,7 @@ class MaskedDiffusionObjective(HeadedObjective[Ratio | RoutedStatistics, Variabl
         objective states one (`refinement`)."""
         model = self.model if model is None else model
         lengths = self.real_lengths(batch)
-        query = 0.0 if self.refinement is None else 3 * query_flops(model).refined_flops(lengths)
+        query = 0.0 if self.refinement is None else self.refinement.work(model, lengths)
         return super().training_flops(model, batch) + query
 
     def _evaluation_scores(self, params, batch, step) -> TokenScores:
@@ -254,7 +255,7 @@ class MaskedDiffusionObjective(HeadedObjective[Ratio | RoutedStatistics, Variabl
     @property
     def reads_pass_counts(self) -> bool:
         """Its loss runs its model at a microbatch's count (`counted_passes`), as a language model's does."""
-        return True
+        return self.refinement is None or not self.refinement.targeted
 
     def counted_forward(self, module: nn.Module) -> str | None:
         """The method its loss reads its model by (`chunked.read_method`), which takes a call's count."""
@@ -386,7 +387,7 @@ class MaskedDiffusionObjective(HeadedObjective[Ratio | RoutedStatistics, Variabl
 
         rows = masked.shape[0]
         terms = refinement_terms(query, walks(sown), step, rows=rows, documents=documents, segments=segments,
-                                 real=real)
+                                 real=real, term=self.refinement, model=self.model)
         counted = real.astype(jnp.float32) * self.row_weights(batch, rows)[:, None]
         owned = owners(rows, documents, counted if segments is None else segments)
         return mass_weighted(terms, owned_masses(counted, owned, terms.shape[0]))

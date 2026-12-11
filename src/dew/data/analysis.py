@@ -456,6 +456,28 @@ def _leaves(pipeline: Pipeline) -> Iterator[tuple[Pipeline, Source]]:
             if not isinstance(chain.source, Combined))
 
 
+def position_span(stages: Sequence[Stage], carry: bool, *, global_layout: bool = True
+                  ) -> tuple[int, int, int]:
+    """Last indexed map, last composite row to number for a parent, and last consumer of root positions."""
+    last = max((i for i, stage in enumerate(stages) if isinstance(stage, MapWithIndex)), default=-1)
+    layout = max((i for i, stage in enumerate(stages) if isinstance(stage, (Pack, Windows, Batched, Native))),
+                 default=-1) if carry else -1
+    if layout >= 0 and not global_layout:
+        raise ValueError("indexed map over a member layout needs one global order; number the rows "
+                         "before the layout or form the member windows in memory")
+    return len(stages) if carry else last, layout, len(stages) if carry and layout < 0 else last
+
+
+def positioned_leaves(pipeline: Pipeline, carry: bool = False) -> Iterator[tuple[Pipeline, Source, bool]]:
+    """The source manifests a read uses, including positions read above a mix."""
+    positioned = position_span(pipeline.stages, carry)[2] >= 0
+    if isinstance(pipeline.source, Combined):
+        for child in children(pipeline):
+            yield from positioned_leaves(child, positioned)
+    else:
+        yield pipeline, pipeline.source, positioned
+
+
 def _steps(pipeline: Pipeline) -> Iterator[Stage]:
     """Every stage of a pipeline's tree, each corpus's before the chain that mixes them (`chains`)."""
     return (stage for chain in chains(pipeline) for stage in chain.stages)
@@ -494,13 +516,13 @@ def _members(pipelines: Sequence[Pipeline]) -> list[str]:
             for pipeline in pipelines]
 
 
-def _member_keys(members: Sequence[str]) -> list[str]:
+def _member_keys(members: Sequence[str]) -> tuple[str, ...]:
     """Each mixture member's key: the name it goes by (`_members`), as the plan's order records it
     for every read alike, with its place among the members of that name, so two such members are
     apart. A member's draws and its saved position are keyed by it, so adding or removing another
     member leaves them as they were. Keyed once for a mixture's members (`_keys_of`): each member's read
     asks its own, so a mixture of a thousand members keyed them a million times (row 7840)."""
-    return list(_keys_of(tuple(members)))
+    return _keys_of(tuple(members))
 
 
 @functools.lru_cache(maxsize=64)
@@ -1106,9 +1128,9 @@ def _draws(source: Source | Combined, order: Mapping[str, object]) -> tuple[floa
     if not isinstance(source, Mixture):
         return ()
     if order.get("shares") == STATED_SHARES:
-        from dew.data.mixing import _weights
+        from dew.data.mixing import stated_weights
 
-        return tuple(_weights(source))
+        return stated_weights(source)
     return tuple(source.weights)
 
 
@@ -1235,8 +1257,6 @@ def _checked(
     finite = not any(isinstance(stage, Repeat) for stage in ancestry)
     source = pipeline.source
     combined = None
-    if isinstance(source, Combined):
-        combined = "concat" if isinstance(source, Concatenated) else "mix"
     per_share = read == "streamed"
     prefix = list(ancestry)
     # Where a memory read's share lays the examples a bound counts across windows (`_drawn_cut`), it holds
@@ -1264,7 +1284,7 @@ def _checked(
                 "which run inside each shard"
             )
         layout = isinstance(stage, (Pack, Windows, BatchStage, TokenBudget))
-        combined = combined or (type(stage).__name__ if layout else None)
+        combined = combined or (type(stage).__name__ if layout or isinstance(stage, Native) else None)
         finite = finite and not isinstance(stage, Repeat)
         if _random(stage):
             random = _identity(stage).name

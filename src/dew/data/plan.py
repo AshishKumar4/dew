@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import builtins
 import contextlib
 import contextvars
 import dataclasses
@@ -9,6 +10,7 @@ import functools
 import hashlib
 import importlib.metadata
 import inspect
+import itertools
 import json
 import logging
 import platform
@@ -98,13 +100,142 @@ def earlier_readers(stages: Sequence[Stage],
     return tuple(held.values())
 
 
+_DTYPE_OWNERS: set[str] = set()
+
+
+def normalize_dtype(owner) -> None:
+    """Canonicalize an explicitly dtype-valued field at its owner's construction, not a callable field."""
+    kind = type(owner)
+    _DTYPE_OWNERS.add(f"{kind.__module__}.{kind.__qualname__}")
+    if owner.dtype is not None and not isinstance(owner.dtype, np.dtype):
+        object.__setattr__(owner, "dtype", np.dtype(owner.dtype))
+
+
+@functools.cache
+def _scalar_dtype(path: str) -> str | None:
+    module, _, name = path.rpartition(".")
+    if module == "builtins" and name in ("bool", "int", "float", "complex"):
+        return str(np.dtype(getattr(builtins, name)))
+    if module in ("jax.numpy", "numpy", "ml_dtypes") and name in np.sctypeDict:
+        dtype = np.dtype(name)
+        scalar = getattr(jax.numpy, name, None) if module == "jax.numpy" else dtype.type
+        if isinstance(scalar, type) and path == f"{scalar.__module__}.{scalar.__qualname__}":
+            return str(dtype)
+    return None
+
+
+def _earlier_dtype(node: Mapping) -> dict | None:
+    # The record reader resolves the named dtype field, not arbitrary classes a step may call.
+    match node:
+        case {"class": str(kind), "dtype": {"class": str(path)} as scalar} if (
+                kind in _DTYPE_OWNERS and len(scalar) == 1):
+            if (dtype := _scalar_dtype(path)) is not None:
+                return {**node, "dtype": {"dtype": dtype}}
+    return None
+
+
+_SPELLINGS: contextvars.ContextVar[dict[str, JSON] | None] = contextvars.ContextVar(
+    "dtype_spellings", default=None)
+
+
+@contextlib.contextmanager
+def dtype_spellings(saved: JSON):
+    """Describe live steps as the equivalent descriptors in a saved order or manifest were spelled.
+
+    Member and phase fingerprints cannot be normalized after hashing. Rebuild them using only old
+    descriptors whose canonical form exactly equals the live one. Never interpret a user's text as code.
+    """
+    old: dict[str, JSON] = {}
+
+    def visit(value: JSON) -> JSON:
+        match value:
+            case list():
+                return [visit(entry) for entry in value]
+            case dict():
+                pass
+            case _:
+                return value
+        normalized = {key: visit(entry) for key, entry in value.items()}
+        normalized = _earlier_dtype(normalized) or normalized
+        if normalized != value and "class" in normalized:
+            old[json.dumps(normalized, sort_keys=True)] = value
+        return normalized
+
+    visit(saved)
+    match saved:
+        case {"manifest": {"steps": list(steps)}}:
+            for step in _identities(steps):
+                config = step.get("config")
+                if isinstance(config, str) and config.startswith("{") and config != step.get("declared"):
+                    visit(json.loads(config))
+    token = _SPELLINGS.set(old)
+    try:
+        yield bool(old)
+    finally:
+        _SPELLINGS.reset(token)
+
+
+_HISTORICAL_PARTS: contextvars.ContextVar[list[JSON] | None] = contextvars.ContextVar(
+    "phase_step_digests", default=None)
+
+
+@contextlib.contextmanager
+def phase_spellings(identity: str):
+    """A completed phase holds the spelled order and each step's digest (host steps included)."""
+    order, sep, parts = identity.rpartition(" under plan ")
+    hashes = json.loads(parts).get("manifest steps") if sep else None
+    token = _HISTORICAL_PARTS.set(hashes)
+    try:
+        with dtype_spellings(json.loads(order) if sep else None):
+            yield
+    finally:
+        _HISTORICAL_PARTS.reset(token)
+
+
+def _host_spelling(config: JSON) -> Iterator[JSON]:
+    """Possible older spellings of explicitly normalized dtype fields in a live step's description."""
+    match config:
+        case list(parts):
+            for variant in itertools.product(*map(_host_spelling, parts)):
+                yield list(variant)
+        case dict():
+            values = [list(_host_spelling(entry)) for entry in config.values()]
+            kind = config.get("class")
+            if isinstance(kind, str) and kind in _DTYPE_OWNERS:
+                match config.get("dtype"):
+                    case {"dtype": str(name)}:
+                        variants = values[list(config).index("dtype")]
+                        for cls in (getattr(jax.numpy, name, None), np.dtype(name).type):
+                            if isinstance(cls, type):
+                                named: JSON = {"class": f"{cls.__module__}.{cls.__qualname__}"}
+                                if named not in variants:
+                                    variants.append(named)
+            for variant in itertools.product(*values):
+                yield dict(zip(config, variant, strict=True))
+        case _:
+            yield config
+
+
+def _historical_steps(steps: Sequence[StepIdentity], hashes: Sequence[JSON], old: dict[str, JSON]) -> None:
+    for step, digest in zip(steps, hashes, strict=False):
+        config = step.config
+        semantic = step.semantic()
+        if not config.startswith("{") or config == step.declared or fingerprint(semantic)[:12] == digest:
+            continue
+        for variant in _host_spelling(json.loads(config)):
+            text = json.dumps(variant, sort_keys=True)
+            if fingerprint({**semantic, "config": text})[:12] == digest:
+                old[config] = variant
+                break
+
+
 def _read_saved(saved: Mapping[str, object],
                 earlier: Sequence[Callable[[JSON], JSON]] = ()) -> Mapping[str, object]:
     """A saved data plan in the shapes Dew describes now: its classes by the paths they have now
     (`moved_paths`, row 5996), their descriptions without the fields their classes lost since
     (`earlier_described_fields`, row 11938), and descriptions of classes the live steps' classes read as
     they are now (`earlier`, `ReadsEarlier`, row 6140)."""
-    read = record(earlier_described_fields(moved_paths(json_value(saved, "saved data plan"))),
+    read = record(earlier_described_fields(moved_paths(json_value(saved, "saved data plan")), _earlier_dtype),
                   "saved data plan")
     for reader in earlier:
         read = record(reader(json_value(read, "saved data plan")), "saved data plan")
@@ -456,7 +587,9 @@ def structured(value) -> JSON:
     identity records apart), another configured object by what it computes, a container entry by entry (a
     mapping's in its order), an array by its fingerprint, a callable by its own identity (`StepIdentity`), a
     scalar as JSON holds it, and anything else by its text, without addresses."""
-    return _described(value)[0]
+    described = _described(value)[0]
+    spellings = _SPELLINGS.get()
+    return spellings.get(json.dumps(described, sort_keys=True), described) if spellings else described
 
 
 _RULE: contextvars.ContextVar[int] = contextvars.ContextVar("dew.data.plan._RULE")
@@ -801,7 +934,8 @@ def same_order(saved: str, current: str) -> bool:
     """Whether two orders, as a saved position and a stream state them in JSON, are one order:
     compared without their sources' descriptions, which name where a host mounted them, as a
     pool compares its processes' orders (`Plan.identity`)."""
-    return unplaced(moved_paths(json.loads(saved))) == unplaced(json.loads(current))
+    return unplaced(earlier_described_fields(moved_paths(json.loads(saved)), _earlier_dtype)) == unplaced(
+        json.loads(current))
 
 
 def described(order) -> JSON:
@@ -1106,6 +1240,13 @@ class Plan:
         different paths read the same records. Under an earlier field rule (`described_under`), the plan
         as that rule describes it (`under`)."""
         earlier = self.under(rule_in_force())
+        old, hashes = _SPELLINGS.get(), _HISTORICAL_PARTS.get()
+        if old is not None and hashes and self.rebuilt is not None:
+            _historical_steps(earlier.manifest.steps, hashes, old)
+        if old and self.rebuilt is not None:
+            fresh = self.rebuilt()
+            earlier = dataclasses.replace(earlier, manifest=fresh.manifest, members=fresh.members,
+                                          cache=fresh.cache, rebuilt=None)
         if earlier is not self:
             return earlier.identity()
         order = unplaced(self.spelled_order())
@@ -1180,6 +1321,7 @@ class Plan:
                   ) -> tuple[str, ...]:
         """`check` of all but the version and the rules, the changed environment and members returned; the
         saved plan's classes by the paths they have now (`moved_paths`, row 5996)."""
+        original = saved
         saved = _read_saved(saved, self.earlier)
         if (not self.manifest.exact or not saved.get("exact", False)) and resume != "relaxed":
             raise PlanChanged(
@@ -1193,7 +1335,8 @@ class Plan:
         # The saved order described, as this plan's is (`spelled_order`), whichever version recorded it.
         saved_order = _resolved(json_value(saved.get("order"), "saved order"), saved_steps)
         order = self.spelled_order()
-        edited = self._edited_members(saved, saved_order)
+        members, current = self.compared_digests(original, saved, current)
+        edited = self._edited_members(saved, saved_order, members)
         # A mix whose members changed is compared member by member (`_edited_members`): each kept
         # member's order, sources, steps, facts and caches are its digest's, and the rest is the
         # mixture's.
@@ -1320,7 +1463,20 @@ class Plan:
                               f"the saved data position read by other rules ({read}), which decide other "
                               f"rows next (docs/design/data.md, the rules): {_RESUMED}")
 
-    def _edited_members(self, saved: Mapping[str, object], order: JSON) -> tuple[str, ...] | None:
+    def compared_digests(self, original: Mapping[str, object], saved: Mapping[str, object],
+                         current: Mapping[str, JSON]) -> tuple[Mapping[str, str], Mapping[str, JSON]]:
+        """Member and cache hashes as an old scalar-class description hashed the live plan."""
+        members = self.members
+        changed_digest = original.get("members") != members or original.get("cache") != current["cache"]
+        if self.rebuilt is not None and changed_digest and original != saved:
+            with dtype_spellings(json_value(original, "saved plan")) as changed:
+                if changed:
+                    old = self.rebuilt()
+                    return old.members, {**current, "cache": list(old.cache)}
+        return members, current
+
+    def _edited_members(self, saved: Mapping[str, object], order: JSON, current_members: Mapping[str, str]
+                        ) -> tuple[str, ...] | None:
         """How a streamed mix's members changed from `saved`'s, its order `order` (described), which a
         resume takes: members that
         joined, which start, members that left, which are dropped, and weights that changed; None
@@ -1330,18 +1486,18 @@ class Plan:
         compile's host steps or the rest of the order changed."""
         members = record(saved.get("members", {}), "saved members")
         before = {name: str(value) for name, value in members.items()}
-        if self.lowering != "per-share" or not before or not self.members:
+        if self.lowering != "per-share" or not before or not current_members:
             return None
         match order:
-            case dict() if before != dict(self.members) or order.get("weights") != self.order.get("weights"):
+            case {"weights": weights} if before != current_members or weights != self.order.get("weights"):
                 pass
             case _:
                 return None
-        if before.get("") != self.members.get(""):
+        if before.get("") != current_members.get(""):
             raise PlanChanged(("members",), "saved data plan mixture stages changed")
-        kept = (set(before) & set(self.members)) - {""}
+        kept = (set(before) & set(current_members)) - {""}
         for key in sorted(kept):
-            if before[key] != self.members[key]:
+            if before[key] != current_members[key]:
                 raise PlanChanged((f"members.{key}",),
                                   f"saved data plan member {key} changed what it reads or runs")
         mixture = ("corpora", "members", "weights")
@@ -1352,6 +1508,6 @@ class Plan:
         before_order = {name: value for name, value in order.items() if name not in mixture}
         if unplaced(before_order) != unplaced(current):
             raise PlanOrderChanged.between(before_order, current)
-        return (*(f"member {key} joined" for key in sorted(set(self.members) - set(before))),
-                *(f"member {key} left" for key in sorted(set(before) - set(self.members))),
+        return (*(f"member {key} joined" for key in sorted(set(current_members) - set(before))),
+                *(f"member {key} left" for key in sorted(set(before) - set(current_members))),
                 *(("weights changed",) if order.get("weights") != self.order.get("weights") else ()))

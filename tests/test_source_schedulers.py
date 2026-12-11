@@ -152,10 +152,6 @@ def test_source_grids_walk_repeated_initial_model_times(kind, extra):
     over drawn starting latents, each walked latent on par with the source's own float32 walk against
     the class's independent float64 oracle's walk (check 1, tools/float64_schedulers.py), at the float32
     walk's integer times."""
-    _check_repeated_walk(kind, extra)
-
-
-def _check_repeated_walk(kind, extra):
     import torch
     from diffusers.schedulers import (
         scheduling_dpmsolver_multistep,
@@ -184,11 +180,10 @@ def _check_repeated_walk(kind, extra):
     def draw(seed):
         return (np.random.default_rng([7, seed]).normal(size=(2, 3, 64)).astype(np.float32),)
 
-    @as_given
     def dew(initial):
-        _, walked = sample(denoise, jnp.asarray(initial), solver=schedule.solver, key=0,
-                           times=times, final_denoise=False, record=lambda x, state, denoised: x)
-        return {f"step {index}": np.asarray(latent) for index, latent in enumerate(walked)}
+        _, walked = sample(denoise, initial, solver=schedule.solver, key=0, times=times, final_denoise=False,
+                           record=lambda x, state, denoised: x)
+        return {f"step {index}": latent for index, latent in enumerate(walked)}
 
     oracles = scheduler_oracles()
 

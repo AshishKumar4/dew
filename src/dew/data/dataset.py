@@ -2266,10 +2266,16 @@ class StepPhases(Forwarding):
         """Whether the phases before `phase` read what the `saved` identities say, their steps described as
         the plan `version` its phase's reader recorded described them (`dew.data.plan.described_under`),
         this Dew's where it recorded none."""
-        from dew.data.plan import PLAN_VERSIONS, described_under
+        from dew.data.plan import PLAN_VERSIONS, described_under, phase_spellings
 
         with described_under(PLAN_VERSIONS[-1] if version is None else version):
-            return list(saved[:phase]) == [self._identity(index) for index in range(phase)]
+            for index, identity in enumerate(saved[:phase]):
+                if identity == self._identity(index):
+                    continue
+                with phase_spellings(identity):
+                    if identity != self._statements[index]()[0]:
+                        return False
+            return len(saved) >= phase
 
     def _identity(self, phase: int) -> str:
         """What phase `phase`'s reader reads, as the pool agrees it (`Identified.identity`): its plan as this

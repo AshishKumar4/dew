@@ -90,7 +90,7 @@ class TabulatedVP(DiscreteNoiseScheduler):
 
 def _interpolate(x, xp, fp):
     """`jnp.interp(x, xp, fp)` in its own arithmetic, with the interval found
-    by comparing x against every point of xp.
+    by comparing x against every point of xp, or directly for unit-spaced coordinates (xp=None).
 
     jnp.interp finds it by bisection, a loop of log2(len(xp)) steps. Inside
     `sample`'s scan with one row, XLA rewrites the table reads into dynamic
@@ -103,14 +103,23 @@ def _interpolate(x, xp, fp):
     nothing and leaves no loop.
     """
     x = jnp.asarray(x, jnp.float32)
-    i = jnp.clip(jnp.searchsorted(xp, x, side="right", method="compare_all"), 1, len(xp) - 1)
-    # Each example's time reads the replicated grid at its own shard (`rows_taken`).
-    left, right = rows_taken(fp, i - 1), rows_taken(fp, i)
-    low, high = rows_taken(xp, i - 1), rows_taken(xp, i)
-    dx = high - low
-    flat = jnp.abs(dx) <= np.spacing(np.finfo(np.float32).eps)
-    f = jnp.where(flat, left, left + (x - low) / jnp.where(flat, 1, dx) * (right - left))
-    return jnp.where(x > xp[-1], fp[-1], jnp.where(x < xp[0], fp[0], f))
+    if len(fp) == 1:
+        return jnp.broadcast_to(fp[0], x.shape)
+    if xp is None:
+        # A paired grid's coordinate is already its table index. Keep the endpoint's one-sided slope.
+        i = jnp.clip(jnp.floor(x).astype(jnp.int32), 0, len(fp) - 2)
+        fraction, flat, first, last = x - i.astype(x.dtype), None, 0, len(fp) - 1
+    else:
+        i = jnp.clip(jnp.searchsorted(xp, x, side="right", method="compare_all"), 1, len(fp) - 1) - 1
+        low, high = rows_taken(xp, i), rows_taken(xp, i + 1)
+        dx = high - low
+        flat = jnp.abs(dx) <= np.spacing(np.finfo(np.float32).eps)
+        fraction = (x - low) / jnp.where(flat, 1, dx)
+        first, last = xp[0], xp[-1]
+    left, right = rows_taken(fp, i), rows_taken(fp, i + 1)
+    value = left + fraction * (right - left)
+    return jnp.where(x > last, fp[-1], jnp.where(x < first, fp[0],
+                                                 value if flat is None else jnp.where(flat, left, value)))
 
 
 class _PairedGrid:
@@ -132,13 +141,13 @@ class _PairedGrid:
         self.T = float(len(sigmas) - 1)
 
     def sigmas(self, t):
-        return _interpolate(self.T - jnp.asarray(t, jnp.float32), self.rows, self.table)
+        return _interpolate(self.T - jnp.asarray(t, jnp.float32), None, self.table)
 
     def t_of_sigma(self, sigma):
         return self.T - _interpolate(sigma, self.table[::-1], self.rows[::-1])
 
     def model_time(self, t):
-        return _interpolate(self.T - jnp.asarray(t, jnp.float32), self.rows, self.times)
+        return _interpolate(self.T - jnp.asarray(t, jnp.float32), None, self.times)
 
     def prior_scale(self):
         return self.prior
