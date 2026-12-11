@@ -389,3 +389,13 @@ def test_a_dense_step_scaled_kernel_gradient_reads_no_group_sizes():
     flat = programs.flattened(program.jaxpr)[0]
     sizes = flat.invars[2]
     assert not [eqn.primitive.name for eqn in flat.eqns if sizes in eqn.invars]
+    # Unnamed, a kernel gradient no receipt timed takes XLA's arm, a forward the template's walk (row 16214).
+    back = (fp8((128, 256)), fp8((128, 256)), np.asarray([2], np.int32), scales((2, 128)), scales((2, 128)))
+    ahead = (fp8((256, 256)), fp8((1, 256, 256)), np.asarray([256], np.int32), scales((2, 256)),
+             scales((1, 2, 2)))
+    unnamed = []
+    for call, operands in ((gemm.blockwise_fp8_kernel_gradient, back), (gemm.blockwise_fp8_product, ahead)):
+        with generation.assumed("sm90"), generation.routes() as routes:
+            jax.eval_shape(functools.partial(call, out_dtype=jnp.float32), *operands)
+        unnamed.append({route.kernel for route in routes if route.choice == "blockwise_fp8"})
+    assert unnamed == [{"xla"}, {"mosaic"}], unnamed

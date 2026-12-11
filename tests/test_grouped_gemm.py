@@ -2,6 +2,7 @@
 contract (tests/native_certificates.py); the MoE dispatcher; `dew.nn.kernels.templates.cost`."""
 
 
+import contextlib
 import dataclasses
 import functools
 
@@ -143,14 +144,33 @@ def routed(got, group, admitted, label):
     held(got[group >= 0], admitted, label)
 
 
+@contextlib.contextmanager
+def _counted_as_every_place(monkeypatch):
+    """Within, each kernel counted (`emission._counted_once`) at its launch's statement; on leaving, its
+    places counted a class at a time (`Stated.alike`) count as every place does (row 16062)."""
+    from dew.nn.kernels.templates import emission
+
+    counted, seen = emission._counted_once, []
+    monkeypatch.setattr(emission, "_counted_once",
+                        lambda kernel, stated: seen.append((kernel, stated)) or counted(kernel, stated))
+    yield
+    monkeypatch.setattr(emission, "_counted_once", counted)
+    assert seen
+    for kernel, stated in seen:
+        assert emission.emitted_of(kernel, stated) == emission.emitted_of(
+            kernel, dataclasses.replace(stated, alike=None)), stated.alike
+
+
 @lowers("sm90")
 @pytest.mark.parametrize("launch,trans_rhs", [(grouped_matmul.MosaicGmm(), False),
                                               (grouped_matmul.MosaicGmm(), True),
                                               (grouped_matmul.MosaicTgmm(), None)],
                          ids=["MosaicGmm", "MosaicGmm-transposed", "MosaicTgmm"])
-def test_the_hopper_grouped_matmuls_lower_for_an_h100_at_their_tile_and_a_narrow_pin(launch, trans_rhs):
+def test_the_hopper_grouped_matmuls_lower_for_an_h100_at_their_tile_and_a_narrow_pin(launch, trans_rhs,
+                                                                                    monkeypatch):
     """`Template.derived`: the interpreter takes kernels Mosaic GPU's layout inference and TMA
-    descriptors refuse; the GPU's tile gate runs each one."""
+    descriptors refuse; the GPU's tile gate runs each one, counted as it states its places
+    (`_counted_as_every_place`)."""
     # Rows not a multiple of 8, which a TMA descriptor tiles by.
     rows, depth, width, groups = 2044, 768, 1536, 8
     bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
@@ -174,8 +194,9 @@ def test_the_hopper_grouped_matmuls_lower_for_an_h100_at_their_tile_and_a_narrow
         paired = dataclasses.replace(narrow, cluster=pairs)
         assert launch.legal(ba, paired, target)
         for config in {derived, narrow, paired}:
-            jax.jit(functools.partial(launch.replace(config=config), **options)).trace(*args).lower(
-                lowering_platforms=("cuda",))
+            with _counted_as_every_place(monkeypatch):
+                jax.jit(functools.partial(launch.replace(config=config), **options)).trace(*args).lower(
+                    lowering_platforms=("cuda",))
 
 
 def test_a_gh200_sums_exactly_only_the_grouped_forms_its_ab_qualified():
@@ -397,9 +418,10 @@ def test_an_amperes_gpt_oss_forward_takes_a_half_swizzle_width_beside_its_odd_wi
     assert even.block_n % 64 == 0, even
 
 
-def test_a_hoppers_gpt_oss_kernel_gradient_takes_a_cooperative_tile_its_depth_leaves_partial():
+def test_a_hoppers_gpt_oss_kernel_gradient_takes_a_cooperative_tile_its_depth_leaves_partial(monkeypatch):
     """`mosaic_tgmm.ragged_rows`: each partial share's rows past the depth stored nowhere (row 2295:
-    one consumer's 64 x 192 tile ran behind Triton's)."""
+    one consumer's 64 x 192 tile ran behind Triton's). Its three 64-column atoms split two and one, its
+    consumers count apart (`pricing.alike`'s `uneven`)."""
     bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
     sizes = jax.ShapeDtypeStruct((128,), jnp.int32)
     launch = grouped_matmul.MosaicTgmm()
@@ -418,7 +440,7 @@ def test_a_hoppers_gpt_oss_kernel_gradient_takes_a_cooperative_tile_its_depth_le
         # Lowered for an H100 whatever the lane's GPU: Mosaic reads the architecture from the abstract
         # device (an A100's default rejected the H100's barrier copy).
         mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
-        with jax.sharding.use_abstract_mesh(mesh):
+        with jax.sharding.use_abstract_mesh(mesh), _counted_as_every_place(monkeypatch):
             jax.jit(lowered).trace(bf16((4096, 2880)), bf16((4096, 2880)),
                                    jax.ShapeDtypeStruct((16,), jnp.int32)).lower(lowering_platforms=("cuda",))
         whole = launch.derived(launch.bind(bf16((32768, 2048)), bf16((32768, 2880)), sizes, (),
@@ -561,15 +583,6 @@ def ampere(generation_name: str = "sm80"):
     """The assumed device an mma.sync test runs on: the process's own Ampere-class GPU, else
     `generation_name`'s, which a CPU interprets."""
     return generation.assumed(generation_name if HERE == "cpu" else None)
-
-
-def halved(acc, bias):
-    return (acc + bias[None, :]).astype(jnp.bfloat16)
-
-
-def twice(acc, bias):
-    del bias
-    return (acc * 2).astype(jnp.bfloat16)
 
 
 @pytest.mark.mesh(devices=8)

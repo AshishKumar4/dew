@@ -1193,11 +1193,13 @@ class ScaledCase:
     """A scaled product as its selector reads it (`BLOCKWISE_FP8`, `MXFP8`, `NVFP4_BLOCK_OP`): the tile the
     template's launch plans for it on the target (`mosaic_gpu.gmm`'s `step_scales` or `mx_scales`), None
     where it plans none, and the product it is (a block-scaled one's extents; None for another launch), its
-    `cell` with the device's generation (`selection.Celled`, `MX_CELLS`)."""
+    `cell` with the device's generation (`selection.Celled`, `MX_CELLS`); and whether it is a blockwise
+    product's forward alone (`forward`: no kernel gradient nor epilogue's outputs), the launch timed."""
 
     tile: tiling.Tiles | None
     product: BlockScaled | None = None
     hook_handoff: bool = False
+    forward: bool = False
 
     @property
     def cell(self) -> tuple[str, BlockScaled | None]:
@@ -1213,12 +1215,13 @@ STEP_SCALED = selection.Kernel[ScaledCase]('mosaic', (_WHOLE_HOOK, selection.Req
     "product on warpgroup MMA, its matrix K-major, a step 128 deep, its column scales each a column's or a "
     "multiple of its tile's columns", BLOCKWISE_ROW),))
 BLOCKWISE_FP8: selection.Op[ScaledCase] = selection.Op(generation.Choice.BLOCKWISE_FP8, (
-    STEP_SCALED, selection.Kernel('xla', (), generic=True)))
-"""A blockwise-scaled FP8 product's selector (`blockwise_fp8_product`): the template's walk (`STEP_SCALED`,
-`mosaic_gpu.gmm`'s `step_scales`) where it plans a tile, else the scaled blocks summed in XLA
+    STEP_SCALED, selection.Kernel('xla', (), generic=True)), lambda case: None if case.forward else 'xla')
+"""A blockwise-scaled FP8 product's selector (`blockwise_fp8_product`): a forward's template walk
+(`STEP_SCALED`, `mosaic_gpu.gmm`'s `step_scales`) where it plans a tile, else the scaled blocks summed in XLA
 (`xla_products.step_scaled`). XLA's arm runs a product a 128-deep block, each block's partial read and
 written whole: a GH200's template walk ran it at 0.020x to 0.037x XLA's arm at DeepSeek-V3's and
-Qwen3-30B-A3B's routed products, check 1 green against cuBLASLt's per-block FP8 GEMM."""
+Qwen3-30B-A3B's routed products, check 1 green against cuBLASLt's per-block FP8 GEMM. The kernel gradient
+and an epilogue's several outputs, other launches no receipt timed, take XLA's unless named."""
 
 
 def blockwise_fp8_product(lhs: jax.Array, kernel: jax.Array, group_sizes: jax.Array, row_scales: jax.Array,
@@ -1302,7 +1305,8 @@ def _blockwise_fp8(lhs, kernel, group_sizes, row_scales, column_scales, *, dtype
         return _finished(portable(lhs, kernel, sizes, row_scales, column_scales), sides, epilogue, dtypes,
                          out_forms)
 
-    if selection.select(BLOCKWISE_FP8, _scaled_case(launch, tile, None, bound)).kernel == 'mosaic':
+    if selection.select(BLOCKWISE_FP8, _scaled_case(launch, tile, None, bound, forward=not several)
+                        ).kernel == 'mosaic':
         assert tile is not None, "the selector names the template where it plans a tile"
         return xla_products.dispatched(mosaic, portable_finished, interpret, lhs, kernel, group_sizes,
                                        row_scales, column_scales, *sides)
@@ -1369,12 +1373,12 @@ def _abstract(*arrays) -> tuple:
                  for array in arrays)
 
 
-def _scaled_case(launch, tile, product, bound):
+def _scaled_case(launch, tile, product, bound, *, forward: bool = False):
     # A scaled launch hands no epilogue off (`HANDED_EPILOGUE`): one no fragment computes runs on XLA's
     # sums (row 15323), as one the launch's fragment cannot span does (row 15063).
     handoff = bound is not None and (bound.arguments['hooks'].handed is not None or (
         tile is None and launch.lacks_hook_span(bound, generation.gpu_target())))
-    return ScaledCase(tile, product, handoff)
+    return ScaledCase(tile, product, handoff, forward)
 
 
 def _planned(launch, bound) -> tiling.Tiles | None:
