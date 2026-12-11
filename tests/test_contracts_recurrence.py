@@ -576,7 +576,7 @@ def assert_wkv4_contract(edge: str, taking: tuple[str, ...] | None = None, seeds
     """RWKV4's WKV on the template's channel walk (`templates.recurrence.wkv4`, a custom VJP over its
     launches, interpreted off a GPU) as every caller reaches it (`kernels.rwkv4.wkv4` with the kernels named,
     whose products' wrapper takes every order through the portable scan, `_per_product`), over one span of
-    nine tokens from a carry (the spans' joins held by check 1, tests/test_wkv4.py; over two spans its four
+    nine tokens from a carry (the spans' joins held by check 1, tests/walk_matrix.py; over two spans its four
     interpreted launches ran past the suite's limit): each token's output and the final carry finite
     at every order wherever float64 is a normal float32 and fla's recurrence a token at a time is
     (`rwkv4.recurrent_wkv4`), at values and numerators scaled to the edge, the keys a few units apart."""
