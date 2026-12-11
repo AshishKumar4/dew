@@ -549,7 +549,7 @@ def planned_over(batch: Batch, shape: RunShape) -> Hashable:
     return batch_signature(batch), shape
 
 
-def searched_from(recorded: JSON, source: object, record_path: Path | None) -> str:
+def searched_from(recorded: JSON, source: Path | str | None, record_path: Path | None) -> str:
     """Where a step's plan search starts, as its log says it: at the plan `recorded` from its `source` (a rung
     record at `record_path`, the ahead step's, this process's own search), or afresh, and why: no record at
     its path, a pool of processes, which keeps none (`recorded_rung`), or a step that keeps none."""
