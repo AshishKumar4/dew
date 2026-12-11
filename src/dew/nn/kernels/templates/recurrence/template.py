@@ -580,7 +580,10 @@ class Mosaic(base.Template[mainloop.Tiles]):
                 training: bool, quoted: dict[tuple[mainloop.Tiles, bool], float]) -> float:
         """`priced_seconds`, infinite where its emission counts some launch's work in none: last of those
         priced. Once a derivation for each tiles and product (`quoted`): a forward alone's longer chunk is a
-        candidate at each training chunk below it."""
+        candidate at each training chunk below it, and a forward alone's quote is of the tiles it runs
+        (`Tiles.forward`, the training call's where None), whatever joined tiles carry them."""
+        if not training:
+            tiles = dataclasses.replace(tiles.forward or tiles, forward=None)
         if (tiles, training) not in quoted:
             seconds = self.priced_seconds(ba, tiles, target, training=training)
             quoted[tiles, training] = math.inf if seconds is None else seconds
