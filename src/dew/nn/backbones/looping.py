@@ -3,12 +3,9 @@ scan, and the coda.
 
 The block's later passes are one body under flax's scan over the passes, so a step's program holds the
 first pass and one later pass whatever the loop's count: Dory's at four loops traces two passes, not four.
-A training step traces each later pass on its own, as the first: under the scan each pass's saved
-residuals were copied into a stack a pass long and back out in the backward, and the stacks zero-filled,
-copies and temporaries no pass of the step needs. Its program is a pass longer a pass, a longer one-time
-compile, cached after; an inference's and a decode's passes, which save no residuals, a count given per
-call (`counted_step`), whose one program serves every count, and a training step whose block draws dropout
-masks, whose keys the scan's split draws, keep the scan.
+Residual reads keep their walk under the scan in training too. A plain training loop instead calls
+one traced body per later pass to avoid stacking and copying each pass's saved residuals. A count given
+per call (`counted_step`) and a training step drawing dropout masks keep the scan and its split keys.
 The scan stacks what each later pass writes (`WRITTEN`) on a leading pass axis under the block's own layer
 names, and the stack holds them as each pass stores them (`PassStack`). Under `shared_cache` every later
 pass starts from the cache as the step entered it and only the last pass's writes stay
@@ -56,9 +53,9 @@ from flax.linen.transforms import lift_direct_transform
 from dew import _cache
 from dew.batch import sows_appended, unboxed
 from dew.mesh import FSDP_AXIS, LogicalAxisRules, mesh_axes, spec_axes
-from dew.nn.dense import captures_any_method
+from dew.nn.dense import captures_any_method, watched_or_owned
 
-from ..attention_residuals import DepthAttention
+from ..attention_residuals import DepthAttention, ReadBank, shifted_input, unshifted_output
 from ..dropout import adapter_dropout
 from ..kv_cache import row_axis
 from ..nested import nested
@@ -130,12 +127,13 @@ def _theta(model, loop: Loop, steps: range, *, rows: bool = False):
     rows `[len(steps), d]` (None where they read one θ); None where the loop is not implicit. Under a rule
     (`Loop.rule`), θ and the rule's own parameters (`model.loop_rule`), each rowed as θ is. Under residual
     reads (`ResidualReads`), the weights each pass's reads take over their rows in the walk that trains
-    (`_walked_weights`), a pass's own, or with `rows` the passes' `[len(steps), rows]`."""
+    (`latest_time`), a pass's own, or with `rows` the passes' `[len(steps), rows]`."""
     reads = residual_reads(loop)
     if reads is not None:
-        # A residual-read loop's reads' row weights for the walk that trains (`fixed`), each later pass's.
-        weights = [_walked_weights(loop, reads, step) for step in steps]
-        return jnp.stack(weights) if rows else weights[0]
+        sampler = loop.sampler if loop.walk.latest else "fixed"
+        times = [latest_time(sampler, step, loop.horizon or loop.steps) for step in steps]
+        indices = jnp.arange(steps.start - 1, steps.stop - 1) if rows else steps.start - 1
+        return reads.row_weights(index=indices, tau=jnp.asarray(times) if rows else times[0])
     if not loop.implicit or (rows and loop.theta_passes is None):
         return None
     held = model.loop_theta if loop.rule is None else (model.loop_theta, model.loop_rule)
@@ -401,15 +399,6 @@ def residual_reads(loop: Loop | None) -> ResidualReads | None:
     return loop.rule if loop is not None and isinstance(loop.rule, ResidualReads) else None
 
 
-def _walked_weights(loop: Loop, reads: ResidualReads, step: int) -> jax.Array:
-    """Later pass `step`'s (from 1) weights over its reads' rows in a walk from the last estimate
-    (`Walk.latest`): by pass, its own row; by time, its sampler's time (`latest_time`), a `fixed` walk's
-    0 at the second pass and 1 after it, the walk that trains, wherever another sampler's walk is
-    `sampled`."""
-    sampler = loop.sampler if loop.walk.latest else "fixed"
-    return reads.row_weights(index=step - 1, tau=latest_time(sampler, step, loop.horizon or loop.steps))
-
-
 def _forms_offsets(module) -> bool:
     """Whether a residual-read loop's first pass records its sub-blocks' offsets: where a later evaluation
     reads them, or a caller collects the walk's ends (`REFINEMENT`); a call of one pass forms none."""
@@ -466,23 +455,38 @@ def _evaluated(module, reads: ResidualReads, a, point, weights, span: tuple[int,
     held = jnp.asarray(np.asarray(reads.previous_weight, stream), stream)
     last = tuple(point[index].astype(stream) for index in range(point.shape[0]))
     entered = shifted_anchor + held * jnp.sum(point, axis=0).astype(stream)
-    state = opened = entered
+    from dew.nn.kernels import generation
+
+    from ..host_memory import on_host
+    from .causal_transformer import CausalTransformer
+
+    # Only the first layer of a sub-block lacks a partial offset. Subsequent decoder layers can
+    # share a scanned body. A captured read and a layer drawing randomness keep their Flax scopes.
+    grouped = (reads.block_size > 2 and isinstance(module, CausalTransformer)
+               and stack.keywords["train"] and not stack.keywords["decode"] and not module.is_initializing()
+               and not module.provides and not module.drops_masks and not adapter_dropout()
+               and generation.kernel_named(generation.Choice.LAYER_SCAN) != "plain"
+               and not on_host(module.variables.get("params", {}))
+               and not any(watched_or_owned(site) for site in module.loop_reads))
+    state = entered
     finished, written = [], []
-    for layer in range(first, span[1]):
-        place = (layer - first) % reads.block_size
-        if layer > first and not place:
-            finished.append(state - opened)
-            written.append(_offset(state, opened))
-            opened = state
-        sources = (shifted_anchor, *last, *finished, *((state - opened,) if place else ()))
-        departed = module.loop_reads[layer - first](sources, weights)
-        shifted = (state.astype(departed.dtype) + departed).astype(state.dtype)
-        # The shift the layer was handed, as its input's dtype kept it, is the one taken back off its output:
-        # a departure a narrow stream rounds away is no change the layer made.
-        applied = shifted.astype(departed.dtype) - state.astype(departed.dtype)
-        out = stack(shifted, span=(layer, layer + 1))
-        state = (out.astype(departed.dtype) - applied).astype(out.dtype)
-    written.append(_offset(state, opened))
+    for start, end in reads.sub_blocks(span):
+        opened = state
+        sources = (shifted_anchor, *last, *finished)
+        for layer in range(start, start + 1 if grouped else end):
+            values = sources if layer == start else (*sources, state - opened)
+            departed = module.loop_reads[layer - first](values, weights)
+            shifted, applied = shifted_input(state, departed)
+            state = unshifted_output(stack(shifted, span=(layer, layer + 1)), applied)
+        if grouped:
+            sites = module.loop_reads[start + 1 - first:end - first]
+            tables = jax.tree.map(lambda *values: jnp.stack(values),
+                                  *(site.read_parameters() for site in sites))
+            bank = ReadBank(sources, opened, jnp.asarray(weights, jnp.float32), tables, start + 1,
+                            sites[0].anchored, sites[0].norm_eps)
+            state = stack(state, span=(start + 1, end), prior_bank=bank)
+        finished.append(state - opened)
+        written.append(_offset(state, opened))
     return state + (anchor - entered).astype(state.dtype), jnp.stack(written)
 
 
@@ -1129,10 +1133,6 @@ class _Passes:
     refining: jax.Array | None = None
     """The times of the refined query the call asks after the walk (`run_loop`'s, `queried`), None where it
     asks none."""
-    before: jax.Array | None = None
-    """The fixed walk's estimate before its last, the offsets its last evaluation read, which the walk's ends
-    sow beside the last (`REFINEMENT`'s `before`) where they are sown; None where none is held (a count given
-    per call, another sampler, a stop's passes)."""
     estimates: list | None = None
     """Every later pass's estimate of a walk from the last estimate whose ends are sown, in pass order, each
     a chunk of passes `[n, ...]` cut from the gradient (`REFINEMENT`'s `estimates`); None where none is
@@ -1287,8 +1287,9 @@ class _Passes:
             # The walk's ends, cut from the gradient: what an objective reads of the forward it ran, sown
             # where a refined query answers it (`answers_refined`), a loop by pass sowing none; beside them
             # every later pass's estimate where a walk from the last estimate collects them.
-            before = self.before if loop.walk.latest and passes is None else None
             estimates = jnp.concatenate(self.estimates) if self.estimates else None
+            before = None if estimates is None else (
+                self.first_offsets if len(estimates) == 1 else estimates[-2])
             for name, value in (("anchor", self.injected), ("first", self.first_offsets), ("last", bank),
                                 *((("before", before),) if before is not None else ()),
                                 *((("estimates", estimates),) if estimates is not None else ())):
@@ -1511,7 +1512,9 @@ class _Passes:
         # Any other step whose block draws from a stream of the call's (`draws`, its first pass's: a memory
         # mixer's network's dropout, row 15800) keeps the scan too: one program's call draws from no stream
         # (`once`), which stacks no pass's residuals (the module's account), the block traced once for them.
-        return "once" if self.train and not dropped and not self.draws else "scanned"
+        if self.train and not dropped and not self.draws and residual_reads(loop) is None:
+            return "once"
+        return "scanned"
 
     def stopping(self, x, bank):
         """Every later pass of an inference whose passes stop (`stops`), under its stop (`halt`: the call's
@@ -1688,7 +1691,6 @@ class _Passes:
             selected, output, gated = self.exit_of(model, x, step - 1, stop=exit_stop)
             self.sown(model, output, gated, selected)
             normed = output if end == model.num_layers and model.normed_output else None
-        self.before = bank
         (x, bank), _, self.left = self.stepped(model, (x, bank), theta, step=step, view=view, normed=normed,
                                                enter_stop=enter_stop, exits=False)
         if self.estimates is not None:
@@ -1782,11 +1784,8 @@ class _Passes:
                      else jax.tree.map(lambda row, index=index: row[index], rows))
             run = nn.map_variables(program, mapped_collections=mapped, trans_in_fn=view.inside,
                                    trans_out_fn=view.outside, mutable=True)
-            self.before = bank
             (x, bank), exited = run(model, (x, bank), theta, (self.inputs, self.prelude, self.injected))
             exits.append(exited)
-            if self.estimates is not None:
-                self.estimates.append(jax.lax.stop_gradient(bank)[None])
         # Each pass's exit sown in pass order as an unrolled pass sows its own (`sown`), its gate reading
         # that pass's states alone: a stack of every pass's, as a scan's outputs are, sets a pass axis
         # before a batch split over a mesh, whose rows the gate's projection cannot merge with it.
@@ -1841,21 +1840,13 @@ class _Passes:
             thetas = reads.row_weights(index=jnp.arange(steps.start - 1, steps.stop - 1), tau=rows.tau)
             bank = (latest, slope)
         xs = (thetas, jnp.arange(steps.start, steps.stop, dtype=jnp.int32), rows)
-        if walk is None and passes is None and residual_reads(loop) is not None:
-            # The offsets each pass enters with carried beside the ones it leaves, cut from the gradient: the
-            # last pass's are the walk's estimate before its last (`before`), a buffer the carry holds and
-            # nothing computed.
-            collecting = self.estimates is not None
-
+        if self.estimates is not None:
+            # The estimate before the last is already in this history. Carry only the current offsets.
             def keeping(module, carry, step_inputs):
-                ran, exits = later(module, carry[0], step_inputs)
-                # Each pass's estimate stacked beside its exits where the walk collects them (`estimates`).
-                estimate = jax.lax.stop_gradient(ran[1]) if collecting else None
-                return (ran, jax.lax.stop_gradient(carry[0][1])), (exits, estimate)
-            ((x, bank), self.before), (exits, estimates) = self.scan(
-                keeping, steps, ((x, bank), jax.lax.stop_gradient(bank)), xs)
-            if self.estimates is not None:
-                self.estimates.append(estimates)
+                ran, exits = later(module, carry, step_inputs)
+                return ran, (exits, jax.lax.stop_gradient(ran[1]))
+            (x, bank), (exits, estimates) = self.scan(keeping, steps, (x, bank), xs)
+            self.estimates.append(estimates)
             leavings, outputs, gated = exits
         else:
             (x, bank), (leavings, outputs, gated) = self.scan(later, steps, (x, bank), xs)

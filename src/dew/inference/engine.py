@@ -65,57 +65,41 @@ def _thawed(tree: Variables) -> Variables:
     return jax.tree.map(thawed, tree, is_leaf=lambda node: isinstance(node, FrozenDict))
 
 
-def normalized(variables: Variables, served: Variables) -> Variables:
-    """`variables` checked against the served tree `served` (its leaves' shapes and dtypes): its nodes must
-    be the served tree's, a frozen and a plain mapping alike, so must every static field of a node (a packed
-    matrix's form, the encoder that packed its words, `dew.nn.kernels.formats.NvFp4`, which leaves rebuilt
-    into the served node would be read by), and its leaves the served leaves' shapes, a leaf that is not
-    floating point their dtype too, so the compiled programs keep running without a recompile; refused
-    before any leaf is cast or copied. Each leaf is cast to the served dtype where it is, a host leaf on the
-    host and a device array on its devices: nothing is placed here, `reloaded` placing each leaf once, on
-    the served placement (row 10799)."""
+def normalized(variables: Variables, served: Variables, *, place: bool = False) -> Variables:
+    """Check the entire tree before casting any leaf. Frozen and plain mappings are interchangeable.
+    Keep other static data, including packed matrix formats, exact. Cast before packing on the
+    source device, or place directly for a tree already in serving layout."""
     if jax.tree.structure(_thawed(variables)) != jax.tree.structure(_thawed(served)):
         raise ValueError("reloaded variables must have the served tree's nodes, their static fields (a "
                          "packed matrix's form) among them")
-    incoming, incoming_structure = jax.tree_util.tree_flatten_with_path(variables)
-    source = jax.tree_util.tree_flatten_with_path(served)[0]
-    for (_, new), (_, old) in zip(incoming, source, strict=True):
-        kind, served_kind = jnp.result_type(new), old.dtype
-        if np.shape(new) != np.shape(old) or (kind != served_kind and not (
-                jnp.issubdtype(kind, jnp.floating) and jnp.issubdtype(served_kind, jnp.floating))):
-            raise ValueError(
-                f"a reloaded leaf is {kind}{list(np.shape(new))}, "
-                f"the served leaf {served_kind}{list(np.shape(old))}")
-    return jax.tree.unflatten(
-        incoming_structure, [jnp.asarray(new, dtype=old.dtype) if isinstance(new, jax.Array)
-                             else np.asarray(new, dtype=old.dtype)
-                             for (_, new), (_, old) in zip(incoming, source, strict=True)])
+    incoming, given = jax.tree.flatten(variables)
+    source = jax.tree.leaves(served)
+    for new, old in zip(incoming, source, strict=True):
+        kind = jnp.result_type(new)
+        if np.shape(new) != old.shape or (kind != old.dtype and not (
+                jnp.issubdtype(kind, jnp.floating) and jnp.issubdtype(old.dtype, jnp.floating))):
+            raise ValueError(f"a reloaded leaf is {kind}{list(np.shape(new))}, "
+                             f"the served leaf {old.dtype}{list(old.shape)}")
+    if place:
+        return reloaded(variables, served)
+    return given.unflatten([(jnp if isinstance(new, jax.Array) else np).asarray(new, dtype=old.dtype)
+                            for new, old in zip(incoming, source, strict=True)])
+
+
+def _placed(new, old, borrowed: bool):
+    """Cast and take ownership in one allocation. A CPU placement may alias its host buffer."""
+    placement = old.sharding if isinstance(old, jax.Array | jax.ShapeDtypeStruct) else None
+    if not isinstance(new, jax.Array):
+        return jax.device_put(np.array(new, dtype=old.dtype, copy=None if borrowed else True), placement)
+    placed = jax.device_put(new, placement)
+    return jnp.asarray(placed, dtype=old.dtype) if borrowed else jnp.array(placed, dtype=old.dtype, copy=True)
 
 
 def reloaded(incoming: Variables, served: Variables, *, borrowed: bool = False) -> Variables:
-    """`incoming`, a tree of `served`'s leaves (`normalized`), copied onto `served`'s placement and
-    dtypes, so the caller may donate its buffers right after: `served` its arrays, or their shapes, dtypes
-    and placements alone (`jax.ShapeDtypeStruct`, a released server's, `Server.release`). `borrowed`, each
-    leaf is placed and cast with no copy of its own, an array already on that placement and in that dtype
-    taken as it is: the caller holds the tree unchanged while it is served (`Server.reload`)."""
-    leaves = []
-    incoming_leaves, _ = jax.tree_util.tree_flatten_with_path(incoming)
-    served_leaves, structure = jax.tree_util.tree_flatten_with_path(served)
-    for (_, new), (_, old) in zip(incoming_leaves, served_leaves, strict=True):
-        served_kind = old.dtype if isinstance(old, jax.ShapeDtypeStruct) else jnp.result_type(old)
-        placement = old.sharding if isinstance(old, (jax.Array, jax.ShapeDtypeStruct)) else None
-        if not isinstance(new, jax.Array):
-            # A host leaf placed once, from a buffer of its own unless borrowed: a placement on a CPU may
-            # alias the host array it is given, which the caller may change after the reload.
-            host = np.array(new, dtype=served_kind, copy=None if borrowed else True)
-            leaves.append(jax.device_put(host, placement))
-            continue
-        # A placement can alias a shard of the caller's array; the copy
-        # owns its buffer whatever the caller donates next, unless borrowed.
-        placed = jax.device_put(new, placement)
-        leaves.append(jnp.asarray(placed, dtype=served_kind) if borrowed
-                      else jnp.array(placed, dtype=served_kind, copy=True))
-    return jax.tree.unflatten(structure, leaves)
+    """Place a packed tree after its original layers were checked and cast by `normalized`."""
+    leaves, structure = jax.tree.flatten(served)
+    return structure.unflatten([_placed(new, old, borrowed)
+                                for new, old in zip(jax.tree.leaves(incoming), leaves, strict=True)])
 
 
 class Waiting[T]:

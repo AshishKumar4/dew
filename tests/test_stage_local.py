@@ -189,17 +189,11 @@ def on_host(tree):
 
 def stepped(model, optimizer, mesh: MeshSpec, devices: int, initial, *, variables=None, exact: bool = False,
             stage_local: bool = True, ema: float | None = 0.9, per_step: bool = False):
-    """`STEPS` steps of `model` from the seed's state (`initial`) on the batch a draw gives, over
-    `mesh`, its pipelined runs stage-local or whole on every stage (`stage_local`), its step compiled
-    once for every draw, returning the variables, optimizer state and EMA as a checkpoint holds them,
-    every layer its own (`StageLocal.saved`). `exact` runs in float64 from the state widened, under the
-    caller's float64, as given; else an arm of Dew's own programs (`dew_programs`), which the gate compiles
-    beside another under the same CPU compiler options. With `per_step`, each step's
-    loss (`losses`) and the optimizer state each step leaves (`moments`: an Adam step's first moment holds
-    its gradient), so a run is held step by step, not by its end alone."""
+    """Compile one step for every draw. Return the checkpoint tree, or the trainable factors,
+    step losses and Adam moments for a packed base whose codes are fixed."""
     built = []
 
-    @(as_given if exact else dew_programs)
+    @(as_given if exact or per_step else dew_programs)
     def run(tokens, seed):
         if not built:
             held = model.clone(dtype=jnp.float64) if exact else model
@@ -217,11 +211,13 @@ def stepped(model, optimizer, mesh: MeshSpec, devices: int, initial, *, variable
             state, loss, *_ = built[1](state, batch)
             if per_step:
                 # Read off the step before the next donates it.
-                losses.append(jax.device_get(loss))
-                moments.append(jax.device_get(steps.stored(state).opt_state))
+                loss, moment = jax.device_get((loss, steps.stored(state).opt_state))
+                losses.append(loss)
+                moments.append(moment)
         saved = steps.stored(state)
-        held = jax.device_get({name: getattr(saved, name) for name in ("variables", "opt_state", "ema")})
-        return {**held, "losses": losses, "moments": moments} if per_step else held
+        if per_step:
+            return {"params": jax.device_get(saved.variables["params"]), "losses": losses, "moments": moments}
+        return jax.device_get({name: getattr(saved, name) for name in ("variables", "opt_state", "ema")})
     return run
 
 
@@ -244,22 +240,24 @@ def assert_trains_as_replicated(model, optimizer, label: str, variables=None, *,
     holds on par, against one device's float64 (check 1). Bits are no contract: XLA fuses a stacked leaf's
     FP32 Nesterov direction apart from its layers', one ulp that Newton-Schulz's BF16 cast can round apart
     (row 861's MuonClip, seed 1)."""
-    given = None if variables is None else variables(0)
-    assert saving(functools.partial(trainer, model, optimizer, mesh, devices, variables=given)) > 0, \
-        "the decoder's run splits over its stages"
-    assert_trains_as_unstaged(model, optimizer, label, variables, mesh=mesh, devices=devices)
+    assert_trains_as_unstaged(model, optimizer, label, variables, mesh=mesh, devices=devices, split=True)
 
 
 def assert_trains_as_unstaged(model, optimizer, label: str, variables=None, *, mesh: MeshSpec | None = None,
-                              devices: int = 1):
+                              devices: int = 1, split=False, per_step=False):
     """`STEPS` steps over `mesh` with each run stage-local and with none (`Layout.stage_local`) leave the
     variables, optimizer state and EMA a checkpoint of each holds on par, against one device's float64
     (check 1), each seed's state its own (`initials`, `variables(seed)` where given)."""
+    variables = None if variables is None else functools.cache(variables)
     given, mesh = None if variables is None else variables(0), MeshSpec() if mesh is None else mesh
-    initial = initials(model, optimizer, variables)
-    local, whole = (stepped(model, optimizer, mesh, devices, initial, variables=given, stage_local=held)
-                    for held in (True, False))
-    truth = stepped(model, optimizer, MeshSpec(), 1, initial, variables=given, exact=True)
+    if split:
+        assert saving(functools.partial(trainer, model, optimizer, mesh, devices, variables=given)) > 0
+    ema = None if per_step else 0.9
+    initial = initials(model, optimizer, variables, ema=ema)
+    arm = functools.partial(stepped, model, optimizer, initial=initial, variables=given,
+                            ema=ema, per_step=per_step)
+    local, whole = (arm(mesh, devices, stage_local=held) for held in (True, False))
+    truth = arm(MeshSpec(), 1, exact=True, stage_local=not per_step)
     assert_as_exact(local, whole, draw, label, seeds=SEEDS, truth_fn=truth)
 
 

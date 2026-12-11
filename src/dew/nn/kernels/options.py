@@ -607,6 +607,29 @@ class _Lowering:
 _TOGETHER: contextvars.ContextVar[dict[tuple[int, Hashable], _Lowering] | None] = _cache.untraced(
     contextvars.ContextVar("dew_programs_compiled_together", default=None))
 
+_REQUESTED: contextvars.ContextVar[dict[Future["_Kept"], Callable[[], "_Kept"]] | None] = _cache.untraced(
+    contextvars.ContextVar("dew_request_executables", default=None))
+
+
+@contextlib.contextmanager
+def compiled_pass() -> Iterator[list[jax.stages.Compiled]]:
+    """The executables used by a warm-up, including cache hits in first-use order. Wait only
+    after publishing our own compiles, so a concurrently warmed shape cannot hold up its owner."""
+    requested: dict[Future[_Kept], Callable[[], _Kept]] = {}
+    token = _REQUESTED.set(requested)
+    try:
+        with compiled_together():
+            found = []
+            yield found
+    finally:
+        _REQUESTED.reset(token)
+    for reserved, resolved in requested.items():
+        try:
+            kept = reserved.result()
+        except _Resettled:
+            kept = resolved()
+        found.append(kept.executable)
+
 
 @contextlib.contextmanager
 def compiled_together() -> Iterator[None]:
@@ -1215,6 +1238,10 @@ class OuterProgram:
                 relowered=[], kept_from=[])
             return lowered.out_info
         pending, owner = self._reserved(key)
+        if (requested := _REQUESTED.get()) is not None:
+            from dew.nn.kernels.templates import report
+
+            requested[pending] = lambda: self._kept_for(key[0], args, kwargs, report.refusal_snapshot())
         if not owner:
             # Another's compile, done or not: its shapes as the call traces, none waited for; a done one's
             # where its trace's facts hold (`_holds`), read again.

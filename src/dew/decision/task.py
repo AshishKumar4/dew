@@ -117,19 +117,10 @@ class Budget:
     """How much one forward pass may hold, at most `tokens` tokens in at most `rows` windows, and the
     pass shapes a task compiles: windows of `lengths` lengths, each at the window `counts` it names.
 
-    Laya's `predict_items` uses 16384 and 256. A pass packs its rows into a
-    few windows of one of a few lengths, declared once (`Decide.pass_shapes`),
-    each window's question slots its bounds' (`Layout.bounds`), and its
-    options to `options` where it is declared, so every pass shares one of a
-    few programs, compiled up front (`Decide.compile_scoring`).
-
-    Each shape is a program, compiled before a server's first pass (`ScoringServer.from_task`), minutes
-    each for a large backbone. Fewer shapes compile fewer programs and pad passes differently: one length
-    (the layout's window) often wastes less than several, as first-fit packs many short rows into a long
-    window, whose attention costs about its rows where its route skips the masked blocks between them:
-    on a GH200 a 2,048-wide, 8-layer decoder's forward over 10 rows of 29,659 tokens took 540 ms in one
-    32,768-token window and in four of 8,192 alike (attention "auto"), where XLA's, which masks a window
-    whole, ran out of memory at 32,768 (TD-SCORE-window).
+    A server compiles its first pass before answering and can warm the remaining shapes in the
+    background. Fewer shapes mean fewer programs. A single long window can use less padding than
+    several short ones when attention skips the masked blocks between rows. Declare `options`
+    to share programs across workloads with different numbers of choices.
     """
 
     tokens: int = 16384
@@ -339,6 +330,24 @@ class PlannedPass[RowT](Sequence[RowT]):
     def __len__(self) -> int:
         return len(self.rows)
 
+    def parts(self, width: int):
+        """Split only between the windows already placed. First-fit can still place a late row
+        in an earlier window, so each part carries its original answer slots."""
+        if width == self.shape.rows:
+            yield range(len(self)), self
+            return
+        shape = replace(self.shape, rows=width)
+        parts = [[] for _ in range(-(-self.shape.rows // width))]
+        for index, window in enumerate(self.windows):
+            parts[window // width].append(index)
+        for indices in parts:
+            # Ranks must enter every collective. A process without rows in a part computes one
+            # padding row, exactly as for a short batch, and returns none of its answers.
+            if indices or jax.process_count() > 1:
+                yield indices, PlannedPass(tuple(self.rows[i] for i in indices) or self.rows[:1], shape,
+                                           self.options, self.questions,
+                                           tuple(self.windows[i] % width for i in indices) or (0,))
+
     def over[OtherT](self, rows: Sequence[OtherT]) -> "PlannedPass[OtherT]":
         """The same pass over `rows`, its rows as another holds them (a wire row's layout, `_Row.encoded`)."""
         return PlannedPass(tuple(rows), self.shape, self.options, self.questions, self.windows)
@@ -451,13 +460,24 @@ def _same_tokenizer(one: "Tokenizer | str | None", other: "Tokenizer | str | Non
 
 @dataclass(frozen=True)
 class RowScores:
-    """A row's scores from a pass: its raw `[Q, K]` logits, one row per question laid out in it, in slot
+    """A row's raw logits, `[Q, K]` or `[Q, depths, K]` for several depths, one row per question in slot
     order, and where its model reports them (`DecisionModel.reports_exits`) each question's 1-based exit
     pass `[Q]` at its answer cue, or where a confidence exit stopped its passes the row's (`ConfidenceExit`),
     else None."""
 
     logits: np.ndarray
     exit_passes: np.ndarray | None = None
+
+
+type _Forward = tuple[jax.Array | tuple[jax.Array, ...], jax.Array | None, jax.Array | None]
+
+
+def _host_logits(logits: jax.Array | tuple[jax.Array, ...], plan: RowPlan | None = None) -> np.ndarray:
+    """Read each head's local windows before joining the depths on the host."""
+    read = np.asarray if plan is None else plan.host
+    if isinstance(logits, tuple):
+        return np.stack([read(each) for each in logits], axis=2)
+    return read(logits)
 
 
 @dataclass(frozen=True)
@@ -1089,12 +1109,8 @@ class Decide(SavedRunTask, InItsForm):
 
     @functools.cached_property
     def pass_shapes(self) -> tuple[PassShape, ...]:
-        """The shapes a text pass packs its rows into, declared once by the budget (`Budget.lengths`,
-        `Budget.counts`): windows of the layout's length and its quarters
-        (`dew.inference.tasks.length_ladder`), each at its window counts, by default an eighth of the most
-        the budget's tokens and rows allow, and that most; each window's question slots a run's window's of
-        that length (`DecisionObjective.bounds`), its options the budget's (`Budget`). Where the budget
-        declares its options, each shape's programs are known, which `compile_scoring` compiles."""
+        """Declared window lengths and counts in ascending order. By default a length has two
+        counts, an eighth of its capacity and the full capacity, capped by both rows and tokens."""
         shapes = []
         for length, bounds in self._bounds.items():
             most = max(1, min(self.budget.rows, self.budget.tokens // length))
@@ -1111,10 +1127,7 @@ class Decide(SavedRunTask, InItsForm):
         return tuple(shapes)
 
     def _planned(self, rows: Sequence[Encoded], shape: PassShape | None = None) -> PlannedPass[Encoded]:
-        """The pass over `rows` placed once (`PlannedPass`): at its plan's shape (`PassPlan.shape`: of the
-        shortest length whose windows hold them all, the fewest such windows declared), or at `shape` where
-        given (a warm start's pass of the probe at each declared shape, `compile_scoring`). Rows no plan
-        holds are refused (ValueError): a plan says which rows a pass holds."""
+        """Place the rows once, or warm one declared shape with the probe."""
         plan = self.planned()
         if not all(plan.add(row) for row in rows) or (shape is not None and shape.length not in plan.placing):
             raise ValueError(f"{len(rows)} rows fit no pass of this task's shapes; a plan says which rows a "
@@ -1128,13 +1141,7 @@ class Decide(SavedRunTask, InItsForm):
         that many, for a row the bounds' probes undercount (a program of its own)."""
         if questions is None or questions <= (shape.questions or 0):
             return self._packs[shape.length, shape.rows]
-        from dew.decision.rows import packing
-
-        held = self.context_length
-        widened = replace(self._bounds[shape.length], questions=questions)
-        return replace(packing(replace(self.layout, max_len=shape.length), widened,
-                               None if held is None else max(shape.length, held), trained=False),
-                       bins=shape.rows)
+        return self._pack(shape, replace(self._bounds[shape.length], questions=questions))
 
     @functools.cached_property
     def _weightless(self) -> "Decide":
@@ -1166,68 +1173,60 @@ class Decide(SavedRunTask, InItsForm):
 
     @functools.cached_property
     def _packs(self) -> dict[tuple[int, int], Pack]:
-        """Each pass shape's packing (`packing`), by its length and windows."""
+        return {(shape.length, shape.rows): self._pack(shape, self._bounds[shape.length])
+                for shape in self.pass_shapes}
+
+    def _pack(self, shape: PassShape, bounds: Bounds) -> Pack:
         from dew.decision.rows import packing
 
         held = self.context_length
-        return {(shape.length, shape.rows): replace(
-            packing(replace(self.layout, max_len=shape.length), self._bounds[shape.length],
-                    None if held is None else max(shape.length, held), trained=False), bins=shape.rows)
-            for shape in self.pass_shapes}
+        return replace(packing(replace(self.layout, max_len=shape.length), bounds,
+                               None if held is None else max(shape.length, held), trained=False),
+                       bins=shape.rows)
 
     def compile_scoring(self, variables: Variables | None = None, *,
                         confidence_exit: ConfidenceExit | None = None) -> tuple[PassShape, ...]:
-        """Compile every text pass's program (`pass_shapes`) over `variables` (the task's own by
-        default), so a scorer compiles none while it serves; returns the shapes compiled. Each is a pass of
-        the layout's shortest row at its shape, its options the budget's where it declares them (`Budget`),
-        traced and lowered on the calling thread, under every context its caller holds (a mesh, JAX's and
-        Dew's own thread-local settings), which the program its serving calls read is keyed by, and compiled
-        by XLA at once with the others (`dew.nn.kernels.options.compiled_together`). Unknown traffic over a
-        budget declaring none has no program to know: a pass's own options decide its program, which it
-        compiles as it comes; a known workload's passes compile as a server plans them
-        (`dew.inference.scoring.ScoringServer.compile_waiting`, `compile_passes`). Under `confidence_exit`
-        each program stops its rows' passes (`ConfidenceExit`)."""
+        """Warm every text shape whose option width is known. A server of a known workload can
+        instead warm the exact passes its queue will run (`ScoringServer.compile_waiting`)."""
+        return self._compiled(variables, self._probes(), confidence_exit)
+
+    def _probes(self) -> tuple[PlannedPass[Encoded], ...]:
         if self.budget.options is None:
             return ()
         # A layout that keeps a schema whole lays the probe out past a window, or its schema past the
         # context, too small for it, and those shapes compile on their first pass.
         fits_context = self.context_length is None or all(
             len(row.context or ()) <= self.context_length for row in self._probe)
-        return self._compiled(variables, [self._planned(self._probe, shape) for shape in self.pass_shapes
-                                          if fits_context
-                                          and shape.length >= max(len(row.tokens) for row in self._probe)],
-                              confidence_exit)
+        return tuple(self._planned(self._probe, shape) for shape in self.pass_shapes
+                     if fits_context and shape.length >= max(len(row.tokens) for row in self._probe))
 
     def compile_passes(self, variables: Variables | None,
                        passes: Sequence[PlannedPass[Encoded] | Sequence[Encoded]], *,
                        confidence_exit: ConfidenceExit | None = None) -> tuple[PassShape, ...]:
-        """Compile the program each of `passes` runs over `variables`: a pass's text rows as a server's plan
-        placed them (`PlannedPass`, `dew.inference.scoring.ScoringServer.compile_waiting`), or its rows alone,
-        placed here as a plan places them (`_planned`); its shape and its own rows' options and question
-        slots, a pass widening them a program of its own (`_widths`), each program once, all at once
-        (`_compiled`), under `confidence_exit` where given; the shapes compiled."""
+        """Compile the text passes selected for a known workload. Keep a supplied plan’s placements."""
         return self._compiled(variables, [rows if isinstance(rows, PlannedPass) else self._planned(rows)
                                           for rows in passes], confidence_exit)
 
     def _compiled(self, variables: Variables | None, passes: Sequence[PlannedPass[Encoded]],
-                  confidence_exit: ConfidenceExit | None) -> tuple[PassShape, ...]:
-        """`passes`, each placed once: each program they run (its shape and widths, under `confidence_exit`
-        where given) compiled together, once, over one pass of it; each program's shape, its options and
-        question slots its own (two passes of one shape and other widths are two programs), in `pass_shapes`'
-        order."""
+                  confidence_exit: ConfidenceExit | None, *, images: Sequence["PlannedPass[_Row]"] = (),
+                  depths: tuple[int, ...] | None = None) -> tuple[PassShape, ...]:
+        """Warm distinct text shapes and image grids. Preserve the declared order of text shapes."""
         mesh = mesh_of(self.variables if variables is None else variables)
         programs: dict[tuple[PassShape, int, int | None], PlannedPass[Encoded]] = {}
         for planned in passes:
             programs.setdefault((planned.shape, planned.options, planned.questions), planned)
         with contextlib.nullcontext() if mesh is None else jax.set_mesh(mesh), compiled_together():
             for planned in programs.values():
-                self._forwarded(planned, variables, confidence_exit=confidence_exit)
+                self._forwarded(planned, variables, confidence_exit=confidence_exit, depths=depths)
+            # An image grid is part of the program's shape. Let the compile point deduplicate by all
+            # the prepared inputs, since a text window's shape alone cannot distinguish image grids.
+            for seen in images:
+                self._seen_forward(seen, variables, confidence_exit, depths)
         at = {shape: index for index, shape in enumerate(self.pass_shapes)}
-        held = sorted((key for key in programs if key[0] in at),
-                      key=lambda key: (at[key[0]], key[1], key[2] or 0))
-        return tuple(replace(shape, options=options,
-                             questions=shape.questions if questions is None else questions)
-                     for shape, options, questions in held)
+        held = sorted(programs, key=lambda key: (at[key[0]], key[1], key[2] or 0))
+        text = [replace(shape, options=options, questions=shape.questions if questions is None else questions)
+                for shape, options, questions in held]
+        return tuple(dict.fromkeys([*text, *(seen.shape for seen in images)]))
 
     def _widths(self, shape: PassShape, rows: Sequence[Encoded]) -> tuple[int, int | None]:
         """The options a pass of `shape` over `rows` pads its questions to and the question slots it widens
@@ -1259,12 +1258,23 @@ class Decide(SavedRunTask, InItsForm):
 
     def _seen_pass(self, planned: "PlannedPass[_Row]", variables: Variables | None = None,
                    counted: "PassTokens | None" = None, *,
-                   confidence_exit: ConfidenceExit | None = None) -> list[RowScores]:
-        """Each of `planned`'s rows' scores (`RowScores`) from one pass over rows that hold images, alike as
-        `Images.joined` takes them (`seen_together`), collated at its planned shape (a row a window, as
-        long as its rows, its question and option slots their widest: `_WirePlan.final`), under
-        `confidence_exit` where given. A server's pass counts its tokens in `counted` (`PassTokens`) at
-        that shape, and the windows each later pass of a stopping loop ran, as a text pass does."""
+                   confidence_exit: ConfidenceExit | None = None,
+                   depths: tuple[int, ...] | None = None) -> list[RowScores]:
+        """Run an image pass and return scores only for the questions each row asked."""
+        encoded, (scores, exits, widths) = self._seen_forward(planned, variables, confidence_exit, depths)
+        if counted is not None:
+            counted.add(planned.shape, len(encoded), encoded, None if widths is None else np.asarray(widths))
+        local, exits = _host_logits(scores), None if exits is None else np.asarray(exits)
+        return [RowScores(local[index, :len(row.questions)],
+                          None if exits is None else exits[index, :len(row.questions)])
+                for index, row in enumerate(encoded)]
+
+    def _seen_forward(self, planned: "PlannedPass[_Row]", variables: Variables | None,
+                      confidence_exit: ConfidenceExit | None, depths: tuple[int, ...] | None
+                      ) -> tuple[list[Encoded], _Forward]:
+        """Prepare the same image grid, token rows and question slots for warm-up and live scoring."""
+        from dew.decision.walking import staged
+
         assert self.processor is not None, "a row of images was laid out with the processor"
         shape = planned.shape
         encoded = [row.encoded for row in planned.rows]
@@ -1273,14 +1283,9 @@ class Decide(SavedRunTask, InItsForm):
                                         options=planned.options, context_length=self.context_length,
                                         width=shape.length, attention=self.layout.attention)
         held = self.variables if variables is None else variables
-        scores, exits, widths = self._forward(held, inputs, media=Images.joined(self.processor, seen),
-                                              confidence_exit=confidence_exit)
-        if counted is not None:
-            counted.add(shape, len(encoded), encoded, None if widths is None else np.asarray(widths))
-        scores, exits = np.asarray(scores), None if exits is None else np.asarray(exits)
-        return [RowScores(scores[index, :len(row.questions)],
-                          None if exits is None else exits[index, :len(row.questions)])
-                for index, row in enumerate(encoded)]
+        media = Images.joined(self.processor, seen)
+        return encoded, self._forward(held, staged(inputs), media=staged(media),
+                                      confidence_exit=confidence_exit, depths=depths)
 
     @property
     def context_length(self) -> int | None:
@@ -1350,19 +1355,14 @@ class Decide(SavedRunTask, InItsForm):
 
     def _pass(self, planned: PlannedPass[Encoded], variables: Variables | None = None,
               counted: "PassTokens | None" = None, *,
-              confidence_exit: ConfidenceExit | None = None) -> list[RowScores]:
-        """Each of `planned`'s rows' scores (`RowScores`) from one forward pass at its declared shape
-        (`pass_shapes`), its rows in the windows its plan placed them in (`PlannedPass`), packed as a run
-        packs its rows (`packing`), each window read as a run reads one
-        (`dew.decision.rows.PackedRows`, `laid_out`), so each row attends its own tokens alone and is
-        scored as it is alone, the windows placed on the weights' mesh (`RowPlan`), each row's passes
-        stopped on its own answers under `confidence_exit`. A server's pass counts its tokens in `counted`
-        (`PassTokens`), the windows the mesh computes among them, and the rows each later pass of a stopping
-        loop ran."""
+              confidence_exit: ConfidenceExit | None = None,
+              depths: tuple[int, ...] | None = None) -> list[RowScores]:
+        """Gather scores from the packed windows. `question_rows` maps each question back to its
+        request, in the order its row occupied in the window."""
         shape, rows = planned.shape, planned.rows
-        (logits, exits, widths), windows, batch, plan = self._forwarded(planned, variables,
-                                                                        confidence_exit=confidence_exit)
-        logits, exits = plan.host(logits), None if exits is None else plan.host(exits)
+        (scores, exits, widths), windows, batch, plan = self._forwarded(
+            planned, variables, confidence_exit=confidence_exit, depths=depths)
+        logits, exits = _host_logits(scores, plan), None if exits is None else plan.host(exits)
         if counted is not None:
             counted.add(shape, plan.count, rows, None if widths is None else np.asarray(widths))
         found: list[RowScores] = [RowScores(np.empty(0))] * len(rows)
@@ -1374,15 +1374,10 @@ class Decide(SavedRunTask, InItsForm):
         return found
 
     def _forwarded(self, planned: PlannedPass[Encoded], variables: Variables | None = None, *,
-                   confidence_exit: ConfidenceExit | None = None
-                   ) -> tuple[tuple[jax.Array, jax.Array | None, jax.Array | None],
-                              list[tuple[Batch, tuple[int, ...]]], Batch, RowPlan]:
-        """`_pass`'s forward over `rows`, before its logits are read: the logits on the weights' mesh with
-        the exit passes where the model reports them or `confidence_exit` stops its rows, and the rows each
-        later pass ran where it does (`_forward`), each window's rows (laid in the window its plan placed
-        them in, in the order the plan took them, one set of windows, `placed_windows`; under
-        `confidence_exit` a request's windows, side by side, spread over the mesh's devices,
-        `walking.striped`), the windows' fields and their plan."""
+                   confidence_exit: ConfidenceExit | None = None, depths: tuple[int, ...] | None = None
+                   ) -> tuple[_Forward, list[tuple[Batch, tuple[int, ...]]], Batch, RowPlan]:
+        """Pack each window once, place it on the weights’ mesh and return device outputs together
+        with the metadata needed to recover row order. Spread a gated request’s windows across devices."""
         from dew.data.packing import placed_windows
         from dew.decision.rows import PackedRows, forked_documents, model_row
         from dew.decision.walking import PackedPass, Window, staged, striped
@@ -1429,22 +1424,15 @@ class Decide(SavedRunTask, InItsForm):
         # row reaches a device, so the passes compile ahead on devices a process need not reach (a
         # compile-only node's, `dew.nn.kernels.generation.compile_only_gpus`).
         forwarded = self._forward(held, plan.place(staged(plan.pad(padded))), confidence_exit=confidence_exit,
-                                  laid=again)
+                                  laid=again, depths=depths)
         return forwarded, windows, batch, plan
 
     @traced_in_its_form
     def _forward(self, variables: Variables, inputs: DecisionInputs, *, media: ModelInputs | None = None,
-                 confidence_exit: ConfidenceExit | None = None, laid: "PackedPass | None" = None
-                 ) -> tuple[jax.Array, jax.Array | None, jax.Array | None]:
-        """`model.logits`, compiled through Dew's compile point (`program`), each GEMM's backend chosen from
-        the program's own dots (`dew.nn.kernels.templates.compiling.targeted`): a configured context
-        encoder's int8 products among them, whatever tower makes them; each question's exit pass `[B, Q]`
-        where the model reports them (`DecisionModel.reports_exits`, its one program then `exit_logits`,
-        which a warm start or `compile_scoring` compiles as it compiles the plain one) or `confidence_exit`
-        stops its rows (`dew.decision.walking`, a text pass's windows as `laid` laid them, which it lays its
-        rows not yet sure again from), else None; and where it does, the windows each later pass ran, else
-        None. A looped backbone's passes run by its pieces (`dew.decision.walking`), every reading sharing
-        their programs."""
+                 confidence_exit: ConfidenceExit | None = None, laid: "PackedPass | None" = None,
+                 depths: tuple[int, ...] | None = None) -> _Forward:
+        """Score a prepared pass through the compile point. A fixed gate reports its own exits, a
+        confidence exit stops on the served answer, and fixed depths share each prefix."""
         from dew.decision.walking import walked, walks_in_pieces
 
         model = self.model
@@ -1462,14 +1450,12 @@ class Decide(SavedRunTask, InItsForm):
             reported = program(type(model).exit_logits, static_argnums=(0,))
             return *reported(model, variables, inputs, media=media), None
         if walks_in_pieces(model):
-            return walked(self, variables, inputs, media, confidence_exit, laid)
+            return walked(self, variables, inputs, media, confidence_exit, laid, depths)
         logits = program(type(model).logits, static_argnums=(0,))(model, variables, inputs, media=media)
         return logits, None, None
 
     def _plan_holding(self, mesh: jax.sharding.Mesh | None, length: int, count: int) -> RowPlan | None:
-        """The plan of the fewest windows a pass shape of `length` declares (`pass_shapes`) whose places over
-        every process (`RowPlan.global_rows`) hold `count` windows, the unit a confidence exit counts its
-        unsure windows in (`walking._unsure_first`), where they run on; None where none does."""
+        """The smallest declared plan of `length` that holds `count` windows globally, if one fits."""
         plans = [RowPlan.over(mesh, shape.rows) for shape in self.pass_shapes if shape.length == length]
         return min((plan for plan in plans if plan.global_rows >= count), key=lambda plan: plan.global_rows,
                    default=None)
@@ -1734,7 +1720,8 @@ class Decide(SavedRunTask, InItsForm):
         return [answered[index] for index in range(len(requests))]
 
     def scoring(self, *, details: bool = False, strict: bool = False, whole: bool = False,
-                confidence_exit: ConfidenceExit | None = None) -> tuple["WireScoring", Variables]:
+                confidence_exit: ConfidenceExit | None = None, depths: Sequence[int] | None = None
+                ) -> tuple["WireScoring", Variables]:
         """This task as a scoring task of Jev request bodies (`dew.inference.scoring.Scoring`),
         answering each as `systemone` does with these options, and the weights it scores with. The
         scoring task holds none of them: a server holds them resident and hands them to each pass,
@@ -1744,14 +1731,28 @@ class Decide(SavedRunTask, InItsForm):
         reporting the pass it was read at (`exit_pass`), and the server's metrics the rows each later pass
         ran (`PassTokens`).
 
-        A server over it compiles every text pass's program up front (`ScoringServer.from_task`,
-        `pass_shapes`), as unknown online traffic may take any; one of a known offline workload, built
-        directly and its bodies submitted whole, compiles the programs their passes run alone, as its own
-        steps take them (`ScoringServer.compile_waiting`, row 15396), before it runs them."""
+        With `depths=(1, 2, 4)` each request gets three complete responses keyed by "1", "2" and "4".
+        The backbone runs four passes in all. Each requested depth reads the head and any layers after
+        the repeated block. Depths must increase, and the loop must share its earlier passes with
+        shorter walks. Choose fixed depths or a confidence exit.
+
+        `ScoringServer.compile_waiting` warms the passes of a known workload, including its images."""
         if strict and details:
             raise ValueError("strict answers hold Jev's fields alone, so they carry no details")
+        reads = None if depths is None else tuple(depths)
+        if reads is not None:
+            from dew.decision.walking import walks_in_pieces
+
+            backbone = self.model.backbone
+            loop = backbone.loop if isinstance(backbone, Looped) else None
+            if (confidence_exit is not None or loop is None or not loop.counted_per_call
+                    or not walks_in_pieces(self.model)):
+                raise ValueError("depths require a prefix-sharing loop without a confidence exit")
+            if (not reads or any(type(depth) is not int or not 1 <= depth <= loop.steps for depth in reads)
+                    or any(a >= b for a, b in itertools.pairwise(reads))):
+                raise ValueError(f"depths must increase from 1 through {loop.steps}, got {reads}")
         return WireScoring(self._weightless, details=details, strict=strict, whole=whole,
-                           confidence_exit=confidence_exit), self.variables
+                           confidence_exit=confidence_exit, depths=reads), self.variables
 
     def _read_wire(self, request: Mapping[str, object], *, strict: bool
                    ) -> tuple[JSON, dict[str, Question], list[Image.Image], JSON | None]:
@@ -2117,6 +2118,8 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
     """The tokens each pass shape's text passes computed and their rows held (`PassTokens.metrics`)."""
     confidence_exit: ConfidenceExit | None = None
     """Where given, every pass stops each row's passes on its own answers (`Decide.scoring`)."""
+    depths: tuple[int, ...] | None = None
+    _widths: dict = field(default_factory=dict, compare=False, repr=False)
 
     @property
     def model(self) -> DecisionModel:
@@ -2132,15 +2135,55 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
         return _WirePlan(self.decide)
 
     def forward(self, variables: Variables, rows: Sequence[_Row]) -> list[RowScores]:
-        # The server chose these rows as one pass and placed them once (`planned`, `_WirePlan.final`), so
-        # they run as placed, over the weights it hands the pass; the task's compiled forwards are kept
-        # across passes.
         planned = self._placed(rows)
-        if planned.rows[0].media is None:
-            return self.decide._pass(planned.over([row.encoded for row in planned.rows]), variables,
-                                     counted=self.passes, confidence_exit=self.confidence_exit)
-        return self.decide._seen_pass(planned, variables, counted=self.passes,
-                                      confidence_exit=self.confidence_exit)
+        if planned.rows[0].media is not None:
+            return self.decide._seen_pass(planned, variables, counted=self.passes,
+                                          confidence_exit=self.confidence_exit, depths=self.depths)
+        text = planned.over([row.encoded for row in planned.rows])
+        width = self._width(variables, text)
+        if width == text.shape.rows:
+            return self.decide._pass(text, variables, counted=self.passes,
+                                     confidence_exit=self.confidence_exit, depths=self.depths)
+        found = {}
+        for indices, part in text.parts(width):
+            scores = self.decide._pass(part, variables, counted=self.passes,
+                                       confidence_exit=self.confidence_exit, depths=self.depths)
+            if indices:
+                found.update(zip(indices, scores, strict=True))
+        return [found[i] for i in range(len(text))]
+
+    def _width(self, variables: Variables, text: PlannedPass[Encoded]) -> int:
+        """Try the declared shapes from widest to narrowest. Admit the pass against its actual
+        executables and the pool they run on before placing the windows, once per program."""
+        from dew.nn.kernels.options import compiled_pass, compiling_together
+        from dew.training.memory import step_fits
+
+        width = text.shape.rows
+        if compiling_together():
+            return width
+        mesh = mesh_of(variables)
+        if mesh is None:
+            device = next((leaf.device for leaf in jax.tree.leaves(variables) if isinstance(leaf, jax.Array)),
+                          None)
+            if not isinstance(device, jax.Device) or device.platform != "gpu":
+                return width
+            mesh = jax.sharding.Mesh(np.asarray([device]), ("data",))
+        if mesh.devices.flat[0].platform != "gpu":
+            return width
+        key = (mesh, text.shape, text.options, text.questions)
+        if key in self._widths:
+            return self._widths[key]
+        counts = [shape.rows for shape in self.decide.pass_shapes
+                  if shape.length == text.shape.length and shape.rows <= width]
+        for width in reversed(counts):
+            _, part = next(text.parts(width))
+            with compiled_pass() as pieces:
+                self.decide._forwarded(part, variables, confidence_exit=self.confidence_exit,
+                                       depths=self.depths)
+            if all(step_fits(piece, mesh)[0] for piece in pieces):
+                self._widths[key] = width
+                return width
+        raise MemoryError(f"no declared scoring pass of {text.shape.length} tokens fits device memory")
 
     def _placed(self, rows: Sequence[_Row]) -> PlannedPass[_Row]:
         """`rows` as a pass placed once: as a server's plan placed them (`_WirePlan.final`), or placed
@@ -2154,15 +2197,21 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
         return plan.final(rows)
 
     def compile(self, variables: Variables) -> tuple[PassShape, ...]:
-        # The text passes' programs (`Decide.pass_shapes`); a pass of images compiles on its first.
-        return self.decide.compile_scoring(variables, confidence_exit=self.confidence_exit)
+        return self._warm(variables, self.decide._probes(), ())
 
     def compile_passes(self, variables: Variables, passes: Sequence[Sequence[_Row]]) -> tuple[PassShape, ...]:
-        # Each text pass's program as its plan placed it (`Decide.compile_passes`); a pass of images compiles
-        # on its first.
-        texts = [planned.over([row.encoded for row in planned.rows])
-                 for planned in map(self._placed, passes) if planned.rows[0].media is None]
-        return self.decide.compile_passes(variables, texts, confidence_exit=self.confidence_exit)
+        texts, images = [], []
+        for planned in map(self._placed, passes):
+            if planned.rows[0].media is None:
+                texts.append(planned.over([row.encoded for row in planned.rows]))
+            else:
+                images.append(planned)
+        return self._warm(variables, texts, images)
+
+    def _warm(self, variables, texts, images):
+        planned = [next(text.parts(self._width(variables, text)))[1] for text in texts]
+        return self.decide._compiled(variables, planned, self.confidence_exit, images=images,
+                                     depths=self.depths)
 
 
 @dataclass(frozen=True)
@@ -2210,16 +2259,13 @@ class WireScoring(_DecideScoring[Mapping[str, object], _Admitted, dict[str, JSON
         decide = self.decide
         state, questions, images, context = decide._read_wire(request, strict=self.strict)
         try:
-            if images:
-                row, media = decide._shown(state, questions, images, context)
-                rows = (_Row(row, media),)
-            else:
-                rows = tuple(_Row(row) for row in decide._encoded(state, questions, context=context))
+            rows = tuple(decide._laid(state, questions, images, context))
         except Refused as refused:
             with self.counting:
                 self.counts.dropped(Rejected(refused.reason))
             raise
-        usage = usage_of([row.encoded for row in rows])
+        encoded = tuple(row.encoded for row in rows)
+        usage = usage_of(encoded)
         if self.whole and (usage.truncated or usage.trimmed or usage.context_cut):
             # Counted as a run counts a row it refused: its reason and the tokens its cut removed.
             removed = {kind: tokens for kind, (_, tokens) in usage.cut.items()}
@@ -2234,7 +2280,7 @@ class WireScoring(_DecideScoring[Mapping[str, object], _Admitted, dict[str, JSON
                                  f"{decide.layout.max_len} tokens, without cutting its {cut}")
         with self.counting:
             self.counts.delivered({"_dew_truncated": usage.truncated, "_dew_cut": usage.cut})
-        return scoring.ScoringRequest(rows, _Admitted(questions, tuple(row.encoded for row in rows)))
+        return scoring.ScoringRequest(rows, _Admitted(questions, encoded))
 
     def answer(self, payload: _Admitted, outputs: Sequence[RowScores]) -> dict[str, JSON]:
         # Each question's exit pass, where its model reports one, beside its answer outside strict Jev.
@@ -2242,10 +2288,16 @@ class WireScoring(_DecideScoring[Mapping[str, object], _Admitted, dict[str, JSON
             laid.name: int(scores.exit_passes[slot])
             for row, scores in zip(payload.rows, outputs, strict=True) if scores.exit_passes is not None
             for slot, laid in enumerate(row.questions)}
-        return self.decide._wire_response(
-            payload.questions, *self.decide._replied(payload.questions, payload.rows,
-                                                     [scores.logits for scores in outputs]),
-            details=self.details, exits=exits)
+
+        def response(slot: int | None) -> dict[str, JSON]:
+            logits = [row.logits if slot is None else row.logits[:, slot] for row in outputs]
+            return self.decide._wire_response(
+                payload.questions, *self.decide._replied(payload.questions, payload.rows, logits),
+                details=self.details, exits=exits)
+
+        if self.depths is None:
+            return response(None)
+        return {str(depth): response(slot) for slot, depth in enumerate(self.depths)}
 
 
 def _served(model: DecisionModel, variables: Variables, *, owned: bool = True) -> Variables:

@@ -953,10 +953,8 @@ class OpenAIRolloutServer(_RequestServer):
         assert isinstance(answer, openai.types.Completion)
         (choice,) = answer.choices
         matched = matched_stop(choice.to_dict())
-        terminated = _finished(completion.finish_reasons[0], matched, tokens, budget, self._sampling)
-        # A speculative block's ids past a string's completing one (the class docstring) are dropped.
-        return _drawn(prompt, tokens, probabilities, terminated, version, self._sampling,
-                      cut=self._decode if terminated and matched in self._sampling.stop else None,
+        return _drawn(prompt, tokens, probabilities, version, self._sampling, budget,
+                      completion.finish_reasons[0], matched, decode=self._decode,
                       routed=completion.routed_experts[0] if completion.routed_experts else None,
                       routing=self._routing)
 
@@ -1010,13 +1008,8 @@ class OpenAIRolloutServer(_RequestServer):
                     matched = matched if reported_stop is None else reported_stop
                 if ended is not None and len(probabilities) > ended:
                     break
-        if ended is not None:
-            tokens, probabilities = tokens[:ended + 1], probabilities[:ended + 1]
-        terminated = ended is not None or _finished(reason, matched, tokens, budget, self._sampling)
-        # SGLang returns a string's ids through the completing one (`_locate_str_stop_finished_len` at
-        # v0.5.20); the cut holds it to the one rule all servers keep.
-        return _drawn(prompt, tokens, probabilities, terminated, version, self._sampling,
-                      cut=self._decode if ended is None and terminated else None)
+        return _drawn(prompt, tokens, probabilities, version, self._sampling, budget, reason, matched,
+                      ended=ended, decode=self._decode)
 
 
 def _finished(reason: str | None, matched: str | int | None, tokens: Sequence[int], budget: int,
@@ -1032,18 +1025,21 @@ def _finished(reason: str | None, matched: str | int | None, tokens: Sequence[in
                      f"ids ending {list(tokens[-1:])} under a budget of {budget}")
 
 
-def _drawn(prompt: tuple[int, ...], tokens: Sequence[int], probabilities: Sequence[float], terminated: bool,
-           version: int, sampling: Sampling, *, cut: Callable[[Sequence[int]], str] | None = None,
+def _drawn(prompt: tuple[int, ...], tokens: Sequence[int], probabilities: Sequence[float],
+           version: int, sampling: Sampling, budget: int, reason: str | None, matched: str | int | None, *,
+           ended: int | None = None, decode: Callable[[Sequence[int]], str] | None = None,
            routed=None, routing: bool = False, support: tuple[tuple[int, ...], ...] | None = None) -> Draw:
-    """The draw an engine's adapter decoded, checked (`Draw.checked`): cut after a stop string's completing
-    id where `cut`, the served tokenizer's decode, is given (`through_stop`), with the ids' likelihoods and
-    routing; its routing kept where `routing` asks, which an engine returning none refuses."""
+    """Apply the engine stop or a streamed EOS to the entire action, including its replay data."""
+    terminated = ended is not None or _finished(reason, matched, tokens, budget, sampling)
     if routing and routed is None:
         raise ValueError("vLLM returned no routed_experts; start it with --enable-return-routed-experts")
-    if cut is not None:
-        kept = through_stop(tokens, cut, sampling.stop)
+    if ended is None and terminated and matched in sampling.stop and decode is not None:
+        ended = through_stop(tokens, decode, sampling.stop) - 1
+    if ended is not None:
+        kept = ended + 1
         tokens, probabilities = tokens[:kept], probabilities[:kept]
         routed = None if routed is None else routed[:len(prompt) + kept - 1]
+        support = None if support is None else support[:kept]
     return Draw(prompt, tuple(tokens), tuple(probabilities), "stop" if terminated else "length", version,
                 routed_experts=routed if routing else None, support=support).checked(sampling)
 
@@ -1112,7 +1108,7 @@ class VLLMGenerateServer(_RequestServer):
         if mask is None:
             raise ValueError("vLLM returned no sampling_mask; start it with --return-sampling-mask")
         routed = choice.get("routed_experts")
-        terminated = _finished(choice["finish_reason"], matched_stop(choice), tokens, budget, sampling)
-        return _drawn(prompt, tokens, probabilities, terminated, version, sampling,
+        return _drawn(prompt, tokens, probabilities, version, sampling, budget,
+                      choice["finish_reason"], matched_stop(choice),
                       routed=None if routed is None else decode_routed_experts(routed), routing=self._routing,
                       support=tuple(tuple(kept) for kept in mask))

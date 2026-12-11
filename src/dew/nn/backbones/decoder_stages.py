@@ -13,6 +13,7 @@ from flax import linen as nn
 
 from dew.mesh import LayoutRefused
 
+from ..attention_residuals import ReadBank
 from ..dense import QUANTIZATION, captures_any_method
 from ..host_memory import on_host
 from ..hyper_connections import Carried
@@ -38,12 +39,8 @@ if TYPE_CHECKING:
 
 
 def scanned() -> bool:
-    """Whether a decoder's stack runs its like and periodic runs under the scan
-    (`generation.chosen(layer_scan="scanned")`, `Choice.LAYER_SCAN`) or every layer unrolled, the default
-    until a scanned step holds and takes no more than its unrolled one (row 4074: a 4B decision fit over
-    two H100s ran 3.8% slower scanned and held 4.3 GiB more, XLA:GPU copying each saved residual into its
-    stack and out again where it reads a slice in place only for cuBLAS). How it compiles, by its structure
-    alone, never a model's field."""
+    """Ordinary stacks default to separate calls. A scan saves compilation work but can copy
+    residuals into the pass stack and back on GPUs that cannot fuse the slice."""
     from dew.nn.kernels.generation import Choice, chosen_kernel
 
     return chosen_kernel(Choice.LAYER_SCAN, "plain") == "scanned"
@@ -76,12 +73,18 @@ def _packed_rows(decoder: CausalTransformer, view: StackView) -> tuple[str, ...]
 
 
 def _one_stage(decoder: CausalTransformer, staged: tuple[str, ...], banked: tuple[str, ...], first: int,
-               end: int, span: tuple[int, int] | None, decode: bool) -> tuple[StackView, StageSplit] | None:
-    """One stage's view of the stack (`stack`) and its split: a stage-local state's runs as its scan reads
-    them (`stage_view`), else the scan's runs (`one_stage_runs`), a run whose every layer is frozen reading
-    them where they lie (`_frozen_staged`), each collection that holds the runs as the scan reads them left
-    as it is (`_formed`); None where every layer runs as the plain stack runs it."""
+               end: int, span: tuple[int, int] | None, decode: bool, *,
+               reading: bool = False) -> tuple[StackView, StageSplit] | None:
+    """Select a resident, banked or periodic run, or leave the span unrolled."""
     whole = StageSplit(0, decoder.num_layers, 0)
+    if reading:
+        # Only this span has like reads. Stored layers stay apart for the first pass and decode.
+        groups = tuple((first + start, count) for start, count in
+                       scan_groups(decoder.scan_keys[first:end], periodic=True))
+        if all(count == 1 for _, count in groups):
+            return None
+        periods = tuple(run_period(decoder.scan_keys, *group) for group in groups)
+        return StackView(groups, periods=periods), whole
     if staged:
         # A stage-local state on one stage holds each run as the scan reads it (`stage_view`), its packed
         # frozen weights read where they lie beside it (`_packed_rows`); a loop's part reads its own runs
@@ -118,17 +121,19 @@ def _one_stage(decoder: CausalTransformer, staged: tuple[str, ...], banked: tupl
 
 
 def _held_apart(decoder: CausalTransformer, span: tuple[int, int] | None):
-    """`stack` reading the collections held as the one-stage scan reads them (`_held_view`'s runs: a
-    one-stage state stacked by stage, `stored_by_stage`, or a decode cache opened so, `_formed`) on their
-    layers (`on_stored_layers`, the mapping a store off its mesh is read by, `off_stages`), for a call that
-    runs its layers unrolled: the plain stack (`scanned`), or a capture of any method (`_one_stage`) over
-    weights it reads in place. One store, held once, read by either. None where the call scans or no
-    collection is held so."""
+    """A plain call over stacked weights or cache reads the corresponding layers. Skip the
+    mapping when no collection needs it."""
     if (decoder.is_initializing() or pipeline_stages() > 1
             or (scanned() and not (captures_any_method(decoder) and not _fetched(decoder, span)))):
         return None
-    view = _held_view(decoder, 1)
     staged = stored_by_stage(decoder.variables)
+    # Ordinary per-layer weights and caches need no scan view. A residual walk can call this
+    # boundary for every layer, so avoid rebuilding the full decoder's grouping for them.
+    if not staged and not any((group := group_layers(name)) and len(group) > 1
+                              for tree in decoder.variables.values() if isinstance(tree, Mapping)
+                              for name in tree):
+        return None
+    view = _held_view(decoder, 1)
     formed = tuple(name for name in _formed(decoder, dataclasses.replace(view, staged=staged), decode=False)
                    if name not in staged)
     if not staged and not formed:
@@ -143,12 +148,8 @@ def _fetched(decoder: CausalTransformer, span: tuple[int, int] | None) -> bool:
 
 
 def _formed(decoder: CausalTransformer, view: StackView, decode: bool) -> tuple[str, ...]:
-    """The collections of `decoder`'s variables `view`'s scan reads as they are held (`StackView.banked`):
-    a store banked by run's, and every other that holds the view's runs as its scan reads them
-    (`StackView.formed`), a decode cache opened so (`decoder_cache.trunk_cache`), which the view would
-    otherwise cut onto its layers on the way out; and a decode's cache it opens, holding no entry of the
-    view's runs yet, over weights it reads where they lie and under no capture of any method (which runs
-    the layers unrolled, `_one_stage`), which it opens so as `init_cache` would."""
+    """Find collections already in scan layout. When opening a new cache in place, match the
+    scan the decoder will run, even if another span of the loop already opened entries."""
     formed = [name for name, tree in decoder.variables.items()
               if name not in view.banked and name not in view.staged and isinstance(tree, Mapping)
               and view.formed(tree)]
@@ -164,30 +165,10 @@ def _formed(decoder: CausalTransformer, view: StackView, decode: bool) -> tuple[
 
 def stack(decoder: CausalTransformer, x, *, train: bool, decode: bool, per_layer_input,
           attention_metadata=None, span: tuple[int, int] | None = None, prior_bank=None, kv_store=None):
-    """Run the layer stack over `x` as the plain loop, as scanned runs, or as a pipeline over the stages.
-
-    `span` runs layers [first, end) alone, as a `Loop` over a block runs its
-    prelude, its block and its coda; on one stage, with no banked store.
-    `prior_bank` is a looped pass's bank of its pass before's block summaries
-    (`dew.nn.cross_pass`), which every layer reads alike; a pipeline takes none.
-    `kv_store` is the store a span's layers read their providers' keys, values
-    and publications from and leave their own in, a loop's part's (prelude,
-    pass, coda: `dew.nn.backbones.looping`), filled in place; a fresh one
-    where None.
-
-    `init` draws like runs under the scan and then unstacks them, so the
-    tree is the plain loop's; under a stage mesh or with `decode`, init
-    runs the plain loop. Scanned (`scanned`) or over a stage axis, the stack runs
-    under a `StackView`, which stacks the leaves while the loops run. The
-    loops carry one residual dtype, so the stream enters in the dtype it
-    settles in (`residual_dtype`). A store built bank by bank
-    (`dew.inference.banks`) already holds one array per run, and the view
-    leaves it alone. A pipeline runs the layers its stages repeat
-    (`split_stages`) and the layers before and after them on every stage,
-    and raises `LayoutRefused` for `decode` and for a banked store. With
-    `residual_in_fp32` the stream enters widened, so every sublayer's output
-    adds to it in fp32 whichever loop runs.
-    """
+    """Run the decoder layers in `span`, using the same checkpoint tree for plain, scanned and
+    pipelined execution. Carry key and value publications in `kv_store` and write updates
+    back after a mapped call. A loop’s `prior_bank` supplies its cross-pass summaries or the
+    current sub-block’s anchored reads. Decode and stage initialization draw layers apart."""
     stored = (off_stages(decoder, type(decoder).stack, functools.partial(stage_view, decoder))
               or _held_apart(decoder, span))
     if stored is not None:
@@ -219,7 +200,8 @@ def stack(decoder: CausalTransformer, x, *, train: bool, decode: bool, per_layer
                                attention_metadata=attention_metadata, prior_bank=prior_bank, store=store)
         if drawn is not None:
             return drawn
-    if decoder.is_initializing() or (stages == 1 and not scanned()):
+    reading = isinstance(prior_bank, ReadBank)
+    if decoder.is_initializing() or (stages == 1 and not reading and not scanned()):
         return unrolled()
     staged = stored_by_stage(decoder.variables)
     banked = () if staged else decoder.banked_collections(span)
@@ -234,7 +216,7 @@ def stack(decoder: CausalTransformer, x, *, train: bool, decode: bool, per_layer
         # carries it; a cache handed in a layer at a time goes back so.
         banked = (*banked, 'cache')
     if stages == 1:
-        if (chosen := _one_stage(decoder, staged, banked, first, end, span, decode)) is None:
+        if (chosen := _one_stage(decoder, staged, banked, first, end, span, decode, reading=reading)) is None:
             return unrolled()
         view, split = chosen
     else:
@@ -242,7 +224,7 @@ def stack(decoder: CausalTransformer, x, *, train: bool, decode: bool, per_layer
             raise LayoutRefused("a looped pass reads the bank its pass before left in every layer, which "
                                 "a pipeline over the stage axis does not carry: run the loop on one stage")
         view, split = pipelined(decoder, x, stages, decode=decode, banked=banked, span=span)
-    dtype = decoder.residual_dtype(
+    dtype = x.dtype if reading else decoder.residual_dtype(
         x, train=train, decode=decode, per_layer_input=per_layer_input,
         attention_metadata=attention_metadata, first=first, kv_store=store)
     # A carried collapse stays fp32, as the reference keeps it.
@@ -291,10 +273,7 @@ def _drawn_in_runs(decoder: CausalTransformer, x, span: tuple[int, int], *, trai
 @nn.compact
 def stacked(decoder: CausalTransformer, view: StackView, x, train: bool, decode: bool, per_layer_input,
             attention_metadata=None, prior_bank=None, kv_store=None):
-    """The stack inside `view`: scanned runs, or the pipeline over stages; compact, so the stages it builds
-    are the decoder's own. With the publications its providers leave (`kv_store`, the store it read, which
-    leaves the transform mapping its view as an output: an argument passes in rebuilt, its writes its own),
-    None where none publishes."""
+    """Run the mapped stack. Return the publications the transform made in its rebuilt store."""
     if view.stages == 1:
         store = kv_store if kv_store is not None else ({} if decoder.provides else None)
         return run_stack(

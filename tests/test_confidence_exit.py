@@ -272,13 +272,9 @@ def test_a_confidence_exits_stopped_pass_traces_once_at_any_threshold():
 
 @attending("xla")
 def test_a_served_confidence_exit_reads_each_request_at_one_pass_and_the_unsure_at_every_pass():
-    """A server under a confidence exit reads each request at its first pass where every answer a server at
-    one pass gives it is at least the threshold sure (a choice's and a score's likeliest option, a yes or
-    no's likelier side, as the responses state them) and at its last pass where not, each answer reporting
-    that pass; its metrics count the windows each later pass of every pass it ran. Warmed on its waiting
-    requests (`compile_waiting`), every executable released before, serving its unsure ones compiles none of
-    the walk's programs."""
-    from dew.nn.kernels.options import release
+    """A fixed walk followed by a confidence exit shares its compiled pieces with a multi-depth
+    server. Only the unsure rows continue. Fixed depths answer as separate servers do."""
+    from dew.nn.kernels.options import keeping, release
 
     looped, once = _tasks("labels", _variables("labels", 0))
     bodies = [{"state": state, "questions": {name: question.wire() for name, question in questions.items()}}
@@ -288,14 +284,10 @@ def test_a_served_confidence_exit_reads_each_request_at_one_pass_and_the_unsure_
         server = ScoringServer(*task.scoring(**options))
         futures = [server.submit(body) for body in bodies]
         server.compile_waiting()
-        with Compiles(None) as compiles:
+        compiled = []
+        with keeping(lambda program, *_: compiled.append(program.called)):
             server.run()
-        # The walk's own programs (`walking.walked`), not the eager reads of its answers.
-        walk = ("scoring_", "_unsure_first", "_moved", "_returned", "_merged", "_taken")
-        compiled = collections.Counter(
-            program.name for program in compiles.programs
-            if program.kind == "compiled" and any(part in program.name for part in walk))
-        assert not compiled, " ".join(f"{name}x{count}" for name, count in compiled.items())
+        assert not compiled, compiled
         return [future.result() for future in futures], server
     release()
     jax.clear_caches()
@@ -306,13 +298,24 @@ def test_a_served_confidence_exit_reads_each_request_at_one_pass_and_the_unsure_
     alone, _ = served(once)
     least = np.asarray([least_sure(response) for response in alone])
     threshold = _candidates(least)[0]
-    served(looped)
+    every, _ = served(looped)
     stopped, server = served(looped, confidence_exit=ConfidenceExit(threshold))
     for response, sure in zip(stopped, least >= threshold, strict=True):
         assert {answer["exit_pass"] for answer in response["answers"].values()} == {1 if sure else STEPS}
     metrics = server.metrics()
     later = sum(value for name, value in metrics.items() if "/loop_width/" in name)
     assert later == (STEPS - 1) * sum(value for name, value in metrics.items() if name.endswith("/passes"))
+    second, _ = served(dataclasses.replace(looped, model=dataclasses.replace(
+        looped.model, backbone=looped.model.backbone.with_passes(2))))
+    reads = (1, 2, STEPS)
+    compiled = []
+    with keeping(lambda program, *_: compiled.append(program.called)):
+        answers, _ = served(looped, depths=reads)
+        bodies = [dict(body, state=body["state"][::-1]) for body in bodies]
+        served(looped, depths=(2, STEPS))
+    assert not compiled, compiled
+    assert answers == [dict(zip(map(str, reads), row, strict=True))
+                       for row in zip(alone, second, every, strict=True)]
 
 
 @attending("xla")
@@ -495,13 +498,9 @@ def test_a_servers_passes_alike_in_windows_and_length_are_counted_together():
 
 @attending("xla")
 def test_a_multimodal_backbones_rows_stop_through_its_language_model(tmp_path):
-    """A released decision task over a multimodal backbone (`MultimodalTransformer`: Qwen 3.8's tiny
-    release under a joint schema head), its language model looping its middle layers, stops its rows
-    through the wrapper, which hands the loop's pieces to the language model: at a threshold every answer
-    meets each row answers at its first pass and no later pass runs, at one none meets each answers at the
-    last and every later pass runs over the smallest of the pass's halvings holding the request's windows,
-    the windows repeating them to fill the pass left out; a server's pass of rows holding images, its
-    images read once a walk, records the windows its later passes ran as a text pass does."""
+    """Text rows stop independently. An image pass warms the tower and the rest of the walk,
+    then counts the windows each later pass read."""
+    from dew.nn.kernels.options import keeping
     from dew.nn.multimodal import MultimodalTransformer
 
     fixtures = Path(__file__).with_name("fixtures")
@@ -527,15 +526,16 @@ def test_a_multimodal_backbones_rows_stop_through_its_language_model(tmp_path):
         assert [held.exit_passes.tolist() for held in stopped] == [[passes] * len(held.logits)
                                                                    for held in stopped]
         assert list(counted.widths.values()) == [collections.Counter({width: STEPS - 1})]
-    # A server's pass of rows holding images (`Decide._seen_pass`) records its shape and the windows each
-    # later pass ran, as a text pass does (row 15802: an image pass's were dropped). Under a threshold no
-    # answer meets, every later pass runs over every row of the pass.
     pictures = [Image.fromarray(array) for array in np.load(fixtures / "hf" / "qwen38-dense-tiny" /
                                                             "images.npy")][:2]
     server = ScoringServer(*decide.scoring(confidence_exit=ConfidenceExit(1.0)))
     futures = [server.submit({"state": "the card was charged twice", "questions": {"team": TEAM.wire()},
                               "images": [picture]}) for picture in pictures]
-    server.run()
+    server.compile_waiting()
+    compiled = []
+    with keeping(lambda program, *_: compiled.append(program.called)):
+        server.run()
+    assert not compiled, compiled
     responses: list[dict] = [future.result() for future in futures]
     assert all({answer["exit_pass"] for answer in response["answers"].values()} == {STEPS}
                for response in responses)

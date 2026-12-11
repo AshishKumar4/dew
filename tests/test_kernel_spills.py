@@ -437,7 +437,7 @@ def test_calls_compiled_together_run_their_executables_after_and_compile_nothing
     so the same calls after it compile nothing and answer as a call compiled alone does; a call whose
     executable the program keeps lowers nothing again within a block, a call the block lowered already
     compiles once, and a block within another is the outer one's, waiting on nothing."""
-    from dew.nn.kernels.options import compiled_together, keeping, shapes_of
+    from dew.nn.kernels.options import compiled_pass, compiled_together, keeping, shapes_of
 
     run = program(lambda x: x * 2 + 1)
     other = program(lambda x: jnp.sin(x))
@@ -454,9 +454,10 @@ def test_calls_compiled_together_run_their_executables_after_and_compile_nothing
     repeated = []
     with Compiles(None) as again:
         outputs = [run(two), run(three), other(four)]
-        with keeping(lambda held, *_: repeated.append(held.called)), compiled_together():
+        with keeping(lambda held, *_: repeated.append(held.called)), compiled_pass() as executables:
             run(two)
             warmed = run(shapes_of(committed))
+    assert len(executables) == 2
     assert not repeated and not again.count and warmed.sharding == reference.sharding
     np.testing.assert_array_equal(outputs[1], jnp.full(3, 3.0))
     np.testing.assert_array_equal(outputs[2], jnp.sin(jnp.ones(4)))

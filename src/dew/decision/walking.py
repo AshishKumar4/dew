@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import itertools
 import math
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, NamedTuple
@@ -82,12 +83,14 @@ class _Moved(NamedTuple):
 
 
 def walked(decide: Decide, variables: Variables, inputs: DecisionInputs, media: ModelInputs | None,
-           confidence_exit: ConfidenceExit | None, laid: PackedPass | None
-           ) -> tuple[jax.Array, jax.Array | None, jax.Array | None]:
+           confidence_exit: ConfidenceExit | None, laid: PackedPass | None,
+           depths: tuple[int, ...] | None = None
+           ) -> tuple[jax.Array | tuple[jax.Array, ...], jax.Array | None, jax.Array | None]:
     """`Decide._forward` over a looped backbone (`walks_in_pieces`), its passes driven here between its
     programs, each a pass's size, compiled once a pass shape and shared by every reading
     (`DecisionModel.scoring_opened`, `scoring_later`, `scoring_answered`): each block opened from the one
-    before, its later passes, the head's read. Under
+    before, its later passes, the head's read. At fixed `depths` only the head and coda run again for
+    each answer. The walk continues from the state that produced it. Under
     `confidence_exit`, after pass `after` the head reads each row (`_unsure_first`, the rows of the windows
     `laid` repeats sure) and the rows not yet sure run on: each device's moved whole into the fewest windows
     of its own rows the pass's packer lays them in, the smallest of a device's halvings of its windows that
@@ -139,6 +142,12 @@ def walked(decide: Decide, variables: Variables, inputs: DecisionInputs, media: 
     for block in range(1, last + 1):
         held = opened(model, variables, inputs, media=fields, held=onward(held, inputs, 1, steps, block - 1),
                       block=block)
+    if depths is not None:
+        answers = []
+        for start, end in itertools.pairwise((1, *depths)):
+            held, answer = ran(held, inputs, start, end)
+            answers.append(answer)
+        return tuple(answers), None, None
     held, logits = ran(held, inputs, 1, after)
     staging = compiling_together()
     if confidence_exit is None:

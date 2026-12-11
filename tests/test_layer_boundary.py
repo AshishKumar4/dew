@@ -74,7 +74,7 @@ def test_a_layer_boundary_holds_the_inputs_cotangent_with_the_next_layers_gradie
 @pytest.mark.parametrize(("kind", "copies"), [("mamba3", False), ("qsa_attention", True)],
                          ids=["mamba3-no copies", "qsa_attention-copies"])
 def test_a_deeper_decoder_holds_no_more_unreduced_gradients_than_the_one_layer_in_flight(kind, copies):
-    """`step_memory.grows_by_depth`: the reduce-scatters bound a layer behind (row 15471) hold one layer of
+    """`step_memory.holds`: the reduce-scatters bound a layer behind (row 15471) hold one layer of
     unreduced weight gradients at any depth, so a decoder of six blocks holds no more of them than one of
     four, its growth what the forward saves and the added blocks' gradients alone (the two cases whose growth
     from two blocks to four the layer in flight took past that)."""
