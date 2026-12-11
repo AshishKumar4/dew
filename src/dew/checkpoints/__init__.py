@@ -109,7 +109,15 @@ from dew.checkpoints._payloads import (
     _refuse_whole_item,
     _StepFacts,
 )
-from dew.checkpoints._published import Retained, generation, published_records, published_scores, swept
+from dew.checkpoints._published import (
+    Retained,
+    generation,
+    merged,
+    published_for,
+    published_records,
+    published_scores,
+    swept,
+)
 from dew.checkpoints._replicas import Grid, _covered, _from_replicas, _zeros
 from dew.checkpoints._state_trees import (
     TreePath,
@@ -1025,9 +1033,8 @@ class Checkpoints:
         self._staged.pop(step, None)
 
     def _custom(self, step: int) -> dict:
-        """The custom metadata `step` was saved with: a save in flight's as staged, a committed step's
-        as this process read it, or else from its committed metadata, which Orbax reads opening no
-        manager."""
+        """The custom metadata `step` was saved with: a save in flight's as staged, a committed step's as this
+        process read it, or else from its committed metadata, which Orbax reads opening no manager."""
         if step in self._staged:
             return self._staged[step][0]
         if step in self._committed:
@@ -1087,9 +1094,8 @@ class Checkpoints:
         self._reasons = tuple(reasons)
 
     def _identify_run(self) -> None:
-        """Write `PYTHON_RUN`, with why the run is not rebuildable (`python_run`), at the run's root
-        unless a run record is already there (`RUN_FILE`), as a config's run writes its own before it
-        trains."""
+        """Write `PYTHON_RUN`, with why the run is not rebuildable (`python_run`), at the run's root unless a
+        run record is already there (`RUN_FILE`), as a config's run writes its own before it trains."""
         root = epath.Path(self.directory)
         if jax.process_index() == 0 and not (root / RUN_FILE).exists():
             root.mkdir(parents=True, exist_ok=True)
@@ -1131,12 +1137,11 @@ class Checkpoints:
         return json_value(self._custom_of(step).get('training'), 'training')
 
     def control(self, step: int) -> dict:
-        """The run's control `step` resumes with: its save's, or as the evaluation that scored the save once
-        it landed left it, published with its scores (`published_records`, row 16173)."""
-        custom = self._custom_of(step)
+        """The run's control `step` resumes with: its save's, or that save's published with its late scores,
+        read from their one file (`published_for`, `merged`'s generation check, its local copy's alike)."""
         if step != self._local_latest():
             self.kept()
-            custom = published_records(self, [step]).get(step, (None, custom))[1]
+        custom = merged({}, self._custom_of(step), published_for(self.directory, step))[1]
         return copy.deepcopy(dict(record(custom.get('control', {}), 'control')))
 
     def _custom_of(self, step: int) -> Mapping[str, object]:
@@ -1337,9 +1342,8 @@ class Checkpoints:
         """The newest committed step that holds what a reader of `reads` reads (`ROLES`), or any where None
         (`occupied`), local or persistent: a local step holds a whole state.
 
-        Asking opens and writes nothing: until this process writes, Orbax's
-        step format lists the committed steps read-only, and once it has, its
-        manager's view, which holds this process's own saves, does."""
+        Asking opens and writes nothing: until this process writes, Orbax's step format lists the committed
+        steps read-only, and once it has, its manager's view, which holds this process's own saves, does."""
         steps = (self._manager.all_steps() if self._manager is not None
                  else [found.step for found in ocp.step.standard_name_format().find_all(self.directory)])
         found = (step for step in sorted(steps, reverse=True)
@@ -1526,16 +1530,15 @@ class Checkpoints:
 
     def _project(self) -> None:
         """Cut each committed step to the items its readers read, as the retention that ran with the newest
-        save decided (`_RankedSteps.roles`, row 4311), once that save has landed: as Orbax deletes a step
-        no reader keeps only once the save that dropped it commits (its `_finalize`), so a save that fails
-        leaves every step as it was. Process 0 records a step's kept items beside them (`PROJECTED`),
-        then deletes the rest, and hands every process the steps it cut; a step whose deletion was cut
-        short reads as cut, and its leftovers go at the first projection of a later process. It runs where
-        every process of the pool does, in `save`, `wait` and `close`, before the store's collection
-        reads the steps' references (`_frozen`). Process 0 deletes behind the pool, which waits on it for
-        the cut alone: the next projection and `close` join it, raising what it failed on (`_deleted`),
-        and a save whose retention drops a step the deletion is still in waits for it to end there
-        (`_RankedSteps.should_preserve`)."""
+        save decided (`_RankedSteps.roles`, row 4311), once that save has landed: as Orbax deletes a step no
+        reader keeps only once the save that dropped it commits (its `_finalize`), so a save that fails leaves
+        every step as it was. Process 0 records a step's kept items beside them (`PROJECTED`), then deletes
+        the rest, and hands every process the steps it cut; a step whose deletion was cut short reads as cut,
+        and its leftovers go at the first projection of a later process. It runs where every process of the
+        pool does, in `save`, `wait` and `close`, before the store's collection reads the steps' references
+        (`_frozen`). Process 0 deletes behind the pool, which waits on it for the cut alone: the next
+        projection and `close` join it, raising what it failed on (`_deleted`), and a save whose retention
+        drops a step the deletion is still in waits for it to end there (`_RankedSteps.should_preserve`)."""
         persistent = self._manager
         if persistent is None:
             self._plan = None
@@ -1643,10 +1646,9 @@ class Checkpoints:
 
     def _with_frozen(self, restored: dict, frozen: Mapping[str, Mapping[str, str]],
                      held: Mapping[str, Mapping] | None, *, on_host: bool = False) -> dict:
-        """`restored` with each collection the step records in the store read
-        back into its tree, onto `held`'s templates (`_held_apart`) or, with
-        none, as host arrays; `on_host`, the parts `held`'s templates name, as
-        host arrays in their stored dtypes."""
+        """`restored` with each collection the step records in the store read back into its tree, onto
+        `held`'s templates (`_held_apart`) or, with none, as host arrays; `on_host`, the parts `held`'s
+        templates name, as host arrays in their stored dtypes."""
         for tree, names in frozen.items():
             path = tuple(tree.split('/'))
             templates = None if held is None else held.get(tree, {})
@@ -1661,10 +1663,9 @@ class Checkpoints:
 
     def _frozen_values(self, digests: Mapping[str, str], templates: Mapping | None, *,
                        on_host: bool = False) -> dict[str, Variables]:
-        """Read each collection a step records from the store, onto its
-        template's placement and dtype, or as host arrays in its stored dtypes
-        (no template, or `on_host`: the part its template names), refusing one
-        whose content no longer has the digest the step recorded."""
+        """Read each collection a step records from the store, onto its template's placement and dtype, or as
+        host arrays in its stored dtypes (no template, or `on_host`: the part its template names), refusing
+        one whose content no longer has the digest the step recorded."""
         values = {}
         # The store read as it was written (`_handler`): a stage's rows of a collection on its own devices.
         with ocp.Checkpointer(_handler()) as checkpointer:
@@ -1753,12 +1754,10 @@ class Checkpoints:
     def posthoc_ema(self, std: float, step: int | None = None) -> Variables:
         """Return the post-hoc EMA with relative standard deviation `std` at checkpoint `step`.
 
-        `step` defaults to the latest snapshot. The result is host arrays in
-        the params' structure and dtypes. It sums every snapshot up to `step`,
-        from every tracked profile, with the weights `coefficients` solves for,
-        reading one snapshot at a time and accumulating in fp32 or wider. Use
-        the result where the run's params go:
-        `merge(variables, {"params": checkpoints.posthoc_ema(...)})`.
+        `step` defaults to the latest snapshot. The result is host arrays in the params' structure and dtypes.
+        It sums every snapshot up to `step`, from every tracked profile, with the weights `coefficients`
+        solves for, reading one snapshot at a time and accumulating in fp32 or wider. Use the result where the
+        run's params go: `merge(variables, {"params": checkpoints.posthoc_ema(...)})`.
 
         Under DiLoCo the profiles are each group's, of the parameters its inner
         solver makes (`DiLoCo.started` moves the configured optimizer into the
@@ -1831,10 +1830,9 @@ class Checkpoints:
         rollout's tree where it holds one (`rollout`, replicated: every process writes it whole), laid out
         as `save` takes it (`_Laid`).
 
-        The new step replaces the previous local step. As with `save`, a state
-        with arrays in pinned host memory is written before this returns. The
-        placement is saved with the state, which a pool's resume is held to
-        (`_check_placement`). A non-finite state is refused before the previous local step is touched
+        The new step replaces the previous local step. As with `save`, a state with arrays in pinned host
+        memory is written before this returns. The placement is saved with the state, which a pool's resume is
+        held to (`_check_placement`). A non-finite state is refused before the previous local step is touched
         (`refuse_non_finite`): a local copy is the one a restarted node reads first."""
         refuse_non_finite(state, step, lambda: self.latest)
         state_tree = self._stage_item(state, saved, share, rollout, _laid)
@@ -1860,6 +1858,9 @@ class Checkpoints:
                 custom_metadata={
                     **step_record(deltas, control, _laid.rung, artifact, _laid.training, _laid.boxed,
                                   state_tree),
+                    # The persistent save's generation beside it, whose published scores it then takes.
+                    "save": self._custom(step).get("save") if step in {*self._staged, *self._committed}
+                    else None,
                     "processes": jax.process_count(),
                     "placement": written,
                     "grids": None if grids is None else [to_record(grid, Grid) for grid in grids],

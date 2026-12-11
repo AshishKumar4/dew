@@ -58,6 +58,12 @@ def _read(path: epath.Path) -> Mapping[str, object] | None:
     return None if text is None else record(json.loads(text), SCORES)
 
 
+def published_for(directory: str, step: int) -> Mapping[str, object] | None:
+    """The scores published for `step` in the run at `directory`, its one file read (`_read`); None where none
+    are."""
+    return _read(_path(directory, step))
+
+
 def published_records(checkpoints: Checkpoints, steps: Iterable[int]) -> dict[int, tuple[dict, dict]]:
     """The metrics and custom metadata of each of `steps` that has committed, as its save recorded them
     (`Checkpoints._committed`, read where it is not yet), with the scores published for that save merged in
