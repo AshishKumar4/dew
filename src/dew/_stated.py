@@ -173,7 +173,7 @@ def _walked(name: str | None) -> bool:
         return True
     if not _INSTALLED.get() or name is None or name not in sys.modules or name.partition(".")[0] == "dew":
         return False
-    candidates = _sources.packages().get(name.partition(".")[0])
+    candidates = _sources.owners(name.partition(".")[0])
     if not candidates:
         return False
     path = _sources.recorded(name)
