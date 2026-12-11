@@ -1480,8 +1480,11 @@ def test_a_training_forward_256_wide_past_the_folds_reach_is_on_par_interpreted(
     queries drawn 2^16 times larger) walks again in the natural form, whose launches take a block of the
     value columns each (`Tiles.relaunch_columns`, row 2526: no tile holds its whole sums), with attention
     sinks each block from its own columns of the initial state's sums (row 2671), its output on par
-    (check 1) with the reference's from float64 on both families, under the interpreter."""
+    (check 1) with the reference's from float64 on both families, under the interpreter; and an H100's
+    inference forward there at FlashAttention 3's 256-wide tiles, 64 queries a consumer on two over 80 keys
+    (two key tiles of the call's 160), its keys stepped at wgmma's own depth (`steps_at_depth`, row 15735)."""
     arms = [(gen, template.Kept.SPLIT, None) for gen in INTERPRETED_ON]
+    arms.append(("sm90", template.Kept.NONE, attention_mosaic.Tiles(64, 80, 2, 2, family=WGMMA)))
     for sinks in (False, True):
         _check_forward_each(call, jnp.bfloat16, SHAPES["interpreted"], arms, natural=False, interpret=True,
                             width=256, value_width=256, query_scale=2.0 ** 16, sinks=sinks)
