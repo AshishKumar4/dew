@@ -2,7 +2,6 @@
 contract (tests/native_certificates.py); the MoE dispatcher; `dew.nn.kernels.templates.cost`."""
 
 
-import contextlib
 import dataclasses
 import functools
 
@@ -28,7 +27,7 @@ from dew.nn.kernels import (
     targets,
     tuning,
 )
-from dew.nn.kernels.templates.gemm import mosaic_gpu, mosaic_tgmm, tiling
+from dew.nn.kernels.templates.gemm import mosaic_gpu, mosaic_tgmm, pricing, tiling
 from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.nn.moe import expert_projection
 
@@ -144,21 +143,19 @@ def routed(got, group, admitted, label):
     held(got[group >= 0], admitted, label)
 
 
-@contextlib.contextmanager
-def _counted_as_every_place(monkeypatch):
-    """Within, each kernel counted (`emission._counted_once`) at its launch's statement; on leaving, its
-    places counted a class at a time (`Stated.alike`) count as every place does (row 16062)."""
-    from dew.nn.kernels.templates import emission
+def _counted_alike(traced, config: tiling.Tiles, gradient=None) -> None:
+    """`traced`'s kernels at `config`, their places counted a class at a time as `pricing.alike` states them
+    (`gradient`: a kernel gradient's cotangent dtype), count as every place does (rows 16062, 16238)."""
+    from dew.nn import programs
+    from dew.nn.kernels.templates import cost, emission
 
-    counted, seen = emission._counted_once, []
-    monkeypatch.setattr(emission, "_counted_once",
-                        lambda kernel, stated: seen.append((kernel, stated)) or counted(kernel, stated))
-    yield
-    monkeypatch.setattr(emission, "_counted_once", counted)
-    assert seen
-    for kernel, stated in seen:
-        assert emission.emitted_of(kernel, stated) == emission.emitted_of(
-            kernel, dataclasses.replace(stated, alike=None)), stated.alike
+    alike = pricing.alike(config, pricing.family_of(config, jnp.bfloat16), rewriting=0, tail=False,
+                          gradient=gradient)
+    stated = cost.Stated(steps=4, alike=alike)
+    for kernel in programs.equations(traced.jaxpr.jaxpr):
+        if kernel.primitive in programs.NATIVE_KERNELS:
+            assert emission.emitted_of(kernel, stated) == emission.emitted_of(
+                kernel, dataclasses.replace(stated, alike=None)), alike
 
 
 @lowers("sm90")
@@ -166,11 +163,9 @@ def _counted_as_every_place(monkeypatch):
                                               (grouped_matmul.MosaicGmm(), True),
                                               (grouped_matmul.MosaicTgmm(), None)],
                          ids=["MosaicGmm", "MosaicGmm-transposed", "MosaicTgmm"])
-def test_the_hopper_grouped_matmuls_lower_for_an_h100_at_their_tile_and_a_narrow_pin(launch, trans_rhs,
-                                                                                    monkeypatch):
+def test_the_hopper_grouped_matmuls_lower_for_an_h100_at_their_tile_and_a_narrow_pin(launch, trans_rhs):
     """`Template.derived`: the interpreter takes kernels Mosaic GPU's layout inference and TMA
-    descriptors refuse; the GPU's tile gate runs each one, counted as it states its places
-    (`_counted_as_every_place`)."""
+    descriptors refuse; the GPU's tile gate runs each one, its places counted alike (`_counted_alike`)."""
     # Rows not a multiple of 8, which a TMA descriptor tiles by.
     rows, depth, width, groups = 2044, 768, 1536, 8
     bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
@@ -193,10 +188,11 @@ def test_the_hopper_grouped_matmuls_lower_for_an_h100_at_their_tile_and_a_narrow
         pairs = 1 if isinstance(launch, grouped_matmul.MosaicTgmm) else 2
         paired = dataclasses.replace(narrow, cluster=pairs)
         assert launch.legal(ba, paired, target)
+        gradient = jnp.bfloat16 if isinstance(launch, grouped_matmul.MosaicTgmm) else None
         for config in {derived, narrow, paired}:
-            with _counted_as_every_place(monkeypatch):
-                jax.jit(functools.partial(launch.replace(config=config), **options)).trace(*args).lower(
-                    lowering_platforms=("cuda",))
+            traced = jax.jit(functools.partial(launch.replace(config=config), **options)).trace(*args)
+            traced.lower(lowering_platforms=("cuda",))
+            _counted_alike(traced, config, gradient)
 
 
 def test_a_gh200_sums_exactly_only_the_grouped_forms_its_ab_qualified():
@@ -418,10 +414,10 @@ def test_an_amperes_gpt_oss_forward_takes_a_half_swizzle_width_beside_its_odd_wi
     assert even.block_n % 64 == 0, even
 
 
-def test_a_hoppers_gpt_oss_kernel_gradient_takes_a_cooperative_tile_its_depth_leaves_partial(monkeypatch):
+def test_a_hoppers_gpt_oss_kernel_gradient_takes_a_cooperative_tile_its_depth_leaves_partial():
     """`mosaic_tgmm.ragged_rows`: each partial share's rows past the depth stored nowhere (row 2295:
     one consumer's 64 x 192 tile ran behind Triton's). Its three 64-column atoms split two and one, its
-    consumers count apart (`pricing.alike`'s `uneven`)."""
+    consumers counted apart (`_counted_alike`)."""
     bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
     sizes = jax.ShapeDtypeStruct((128,), jnp.int32)
     launch = grouped_matmul.MosaicTgmm()
@@ -440,9 +436,11 @@ def test_a_hoppers_gpt_oss_kernel_gradient_takes_a_cooperative_tile_its_depth_le
         # Lowered for an H100 whatever the lane's GPU: Mosaic reads the architecture from the abstract
         # device (an A100's default rejected the H100's barrier copy).
         mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
-        with jax.sharding.use_abstract_mesh(mesh), _counted_as_every_place(monkeypatch):
-            jax.jit(lowered).trace(bf16((4096, 2880)), bf16((4096, 2880)),
-                                   jax.ShapeDtypeStruct((16,), jnp.int32)).lower(lowering_platforms=("cuda",))
+        with jax.sharding.use_abstract_mesh(mesh):
+            traced = jax.jit(lowered).trace(bf16((4096, 2880)), bf16((4096, 2880)),
+                                            jax.ShapeDtypeStruct((16,), jnp.int32))
+            traced.lower(lowering_platforms=("cuda",))
+            _counted_alike(traced, cooperative, jnp.bfloat16)
         whole = launch.derived(launch.bind(bf16((32768, 2048)), bf16((32768, 2880)), sizes, (),
                                            out_dtype="float32", interpret=False), target)
         assert whole is not None and 2048 % whole.block_m == 0, whole
