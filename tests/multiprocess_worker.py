@@ -709,8 +709,8 @@ def mode_local_made(args, *, lost: bool = False) -> dict:
     with checkpoints:
         restored, _ = checkpoints.restore(template, 1)
         report = {"control": checkpoints.control(1), "window": checkpoints.window_size(1)}
-    # A local-only step is replaced under the same number between preparation and reopening.
     newer = dataclasses.replace(state, step=state.step + 1)
+
     def write(value):
         with config.checkpoints(args.name) as writer:
             writer.save_local(2, dataclasses.replace(newer, microstep=newer.microstep + value), None,
@@ -747,8 +747,7 @@ def mode_local_made(args, *, lost: bool = False) -> dict:
 
 
 def mode_pool_refusals(args) -> dict:
-    """Report each inconsistent input or checkpoint selection on every rank and verify that the pool
-    can still take an agreement after the refusal."""
+    """Report inconsistent data shards on every process before training starts."""
     import jax
     import optax
     from affine_run import FEATURES, Regression

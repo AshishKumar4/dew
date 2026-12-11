@@ -326,30 +326,26 @@ def test_a_step_a_stream_ends_past_is_kept_as_its_published_ranking_keeps_it(tmp
 
 
 def test_a_reopened_run_keeps_every_winner_its_published_ranking_names(tmp_path):
-    """A checkpointer reopened over a run whose ranking reached its steps only as published scores keeps
-    as many of them as the ranking names (its `top`) as it saves on (row 15994): its limit and direction
-    read from the published scores as from a save's own."""
+    """Reopen the published ranking and keep its winners across the next save."""
     from dew.checkpoints import Keep, Ranking
     from dew.config import TrainerConfig
 
     directory = str(tmp_path / "run")
-    first = Checkpoints(directory, keep=Keep(latest=3))
     def clocks(step):
         return {"committed_tokens": step * 12, "consumed_examples": step * 3,
                 "consumed_committed": step * 2, "dispatched_microbatches": step * 4}
-    for step in (1, 2, 3):
-        first.save(step, {"w": np.full(2, float(step), np.float32)}, control=clocks(step))
-    first.wait()
-    for step, loss in ((1, 0.3), (2, 0.1), (3, 0.2)):
-        first.scored(step, {"val/loss": loss}, [Ranking("val/loss", loss, top=2)],
-                     {"best_loss": loss, "committed_tokens": 0, "consumed_examples": 1})
-    first.close()
-    second = Checkpoints(directory, keep=Keep(latest=1))
-    assert second.control(2) == {**clocks(2), "best_loss": 0.1}
-    second.save(4, {"w": np.full(2, 4.0, np.float32)})
-    second.wait()
-    assert [kept.step for kept in second.kept()] == [2, 3, 4]
-    second.close()
+
+    with Checkpoints(directory, keep=Keep(latest=3)) as first:
+        for step in (1, 2, 3):
+            first.save(step, {"w": np.full(2, float(step), np.float32)}, control=clocks(step))
+        for step, loss in ((1, 0.3), (2, 0.1), (3, 0.2)):
+            first.scored(step, {"val/loss": loss}, [Ranking("val/loss", loss, top=2)],
+                         {"best_loss": loss, "committed_tokens": 0, "consumed_examples": 1})
+    with Checkpoints(directory, keep=Keep(latest=1)) as second:
+        assert second.control(2) == {**clocks(2), "best_loss": 0.1}
+        second.save(4, {"w": np.full(2, 4.0, np.float32)})
+        second.wait()
+        assert [kept.step for kept in second.kept()] == [2, 3, 4]
     config = TrainerConfig(checkpoint_dir=str(tmp_path))
     with config._reading("run") as prepared:
         assert prepared.selected.step == 4
