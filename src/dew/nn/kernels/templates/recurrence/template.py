@@ -80,53 +80,22 @@ def _local_score_head(ba, training) -> bool:
             and a.get('forked') is None)
 
 
-def chunk_of(ba: tokamax.BoundArguments, family: mosaic.Family, target: targets.GpuTarget, *,
-             training: bool = True) -> int:
-    """The tokens a chunk (`Mosaic.derived`'s first rule): of the role's rows `R` (`Family.role_rows`) times
-    a power of two, the least priced by the work-span model, a token's tensor work at the device's tensor rate
-    and its share of the memory's traffic between launches at its memory rate (`cost.rates`); the role's rows
-    where the device states neither rate. A token's triangular work grows with its chunk `C`: with the delta
-    rule `C (2 (3 Dk + 2 Dv) + 4 R (log2 R - 1))` tensor FLOPs a head (its pairs against the keys, its system,
-    the inverse applied to its keys and values, its output, and its share of the doubling inverse); a call
-    whose launches walk its pairs a block of `R` rows at a time (`mainloop.paired`, the SSD's) `(C + R) / 2`
-    pairs of `2 (Dk + Dv)` (its scores and its output, the blocks past the diagonal none of their work), each
-    launch reading its chunk's operands once. Its memory's traffic shrinks with it, `2 Dk Dv` held words a
-    chunk (the states launch's store, the output launch's read), in `LIMBS` limbs where its boundaries pass
-    its memories so (`mainloop.Call.memories_limbed`). Without blocks and limbs the least price is the closed
-    form's optimum, `sqrt((traffic / memory rate) / (work / tensor rate))`, rounded in log2. A forward alone
-    (not `training`) prices its boundaries at one limb. The model's chunk is the most a derivation tries
-    (`Mosaic.derived`): it prices each legal chunk at or below it by its launches (`Mosaic.priced_seconds`),
-    whose residency and latency hiding the closed form does not see (a looped launch at a long chunk, one
-    program a multiprocessor at a thread's whole registers)."""
-    rows = family.role_rows
-    key_width, value_width, dtype = _widths(ba, family)
-    tensor, memory = cost.rates(target, device=True).tensor, target.memory_rate
-    if not tensor or not memory:
-        return rows
-    arguments = ba.arguments
-    delta, rounded = arguments.get("delta", True), arguments.get("rounded", False)
-    # Its values passed between launches as its operands are where the call runs the delta rule or rounds
-    # them, else in fp32's parts (`chunk_forward`'s `held`).
-    held_parts = mainloop._parts(dtype, family, rounded) if delta or rounded else 3
-    gated = mainloop.keys_gated(delta, held_parts, arguments.get("values_gated", False))
-    blocked = mainloop.paired(gated, arguments["g"].ndim == 4, arguments.get("apart", 0))
-    work = 2 * (3 * key_width + 2 * value_width) + 4 * rows * (math.log2(rows) - 1)
-    words = 2 * key_width * value_width * dtype.itemsize
-
-    # The memories' limbs (`mainloop.Call.memories_limbed`): two under a schedule that keeps them.
-    limbs = (mainloop.LIMBS if mainloop.limbed(gated, dtype, alone=not training)
-             and _rate_schedule(ba, training)[0] == 'both' else 1)
-
-    def price(chunk: int) -> float:
-        flops = (key_width + value_width) * (chunk + rows) if blocked else chunk * work
-        return flops / tensor + words * limbs / (chunk * memory)
-
-    return min((rows * 2 ** k for k in range(CHUNK_DOUBLINGS + 1)), key=price)
+def longest_chunk(ba: tokamax.BoundArguments, family: mosaic.Family) -> int:
+    """The longest chunk a derivation tries (`Mosaic.derived`): the role's rows `R` (`Family.role_rows`)
+    doubled while the chunk is shorter than the call's tokens, at most `CHUNK_DOUBLINGS` times (a chunk past
+    the call's tokens walks only its padding). Below it each chunk `R` times a power of two whose tiles and
+    fast backward hold is priced by its launches (`Mosaic.priced_seconds`), the call's geometry, not a
+    model of its work, bounding which enter."""
+    rows, tokens = family.role_rows, ba.arguments["query"].shape[1]
+    chunk = rows
+    while chunk < tokens and chunk < rows * 2 ** CHUNK_DOUBLINGS:
+        chunk *= 2
+    return chunk
 
 
 CHUNK_DOUBLINGS = 7
-"""The doublings of the role's rows `chunk_of` prices: 64 to 8192 tokens at a role's 64 rows, past any
-device's optimum."""
+"""The doublings of the role's rows a derivation tries at most (`longest_chunk`): 64 to 8192 tokens at a
+role's 64 rows, past any device's shared memory."""
 
 
 def _dtype(ba: tokamax.BoundArguments) -> jnp.dtype:
@@ -845,10 +814,10 @@ class Mosaic(base.Template[mainloop.Tiles]):
         """The call's tiles on `target`, from its shape and the device's and its bundle's facts
         (docs/design/kernel-templates.md §7; no candidate space, no ranking: each rule gives way from the
         widest value block to the next narrower where it does not hold), each rule naming the fact it reads:
-        - chunk, of each from the work-span model's optimum (`chunk_of`) down to a role's rows at which the
-          rules below find tiles and the fast backward holds, the one whose training call's launches price
-          least (`priced_seconds`), the model's where the device's multiprocessors are unknown
-          (`Tiles.chunk`);
+        - chunk, of each from the longest the call's tokens take (`longest_chunk`) down to a role's rows at
+          which the rules below find tiles and the fast backward holds, the one whose launches price least
+          (`priced_seconds`: the training call's, else the forward alone's), the role's rows where the
+          device's multiprocessors are unknown (`Tiles.chunk`);
         - value block, in steps of the narrowest a staged operand block takes (`Family.narrowest_columns`)
           dividing the padded values: the widest legal (`legal`: every launch's shared memory within a block
           of the device and its registers within a thread's, `registers`), then the widest at which the
@@ -880,37 +849,43 @@ class Mosaic(base.Template[mainloop.Tiles]):
         family = bundle(target, _dtype(ba))
         if family is None:
             return None
-        chunk = chunk_of(ba, family, target)
-        # A forward alone's own chunk where the model's differs from the training call's (`chunk_of`), but
-        # a forked call's, whose table lays its documents at the training call's.
-        alone = chunk_of(ba, family, target, training=False) if ba.arguments.get("forked") is None else chunk
-        # Each legal chunk from the model's down to a role's rows (its tiles hold and its fast backward holds
-        # at them), the least priced by its launches (`priced_seconds`) where the device states its
-        # multiprocessors, else the model's: the closed form prices work at its units' rates, not what a
-        # launch holding one program a multiprocessor leaves unhidden. Priced as the call runs: its training
-        # call where the fast backward takes its form, else its forward alone, whose gradient another kernel
-        # trains (`trains`: an fp16 SSD's, the port's) or which runs none (a gated norm in its output launch).
-        held, quoted = [], {}
-        while True:
+        # The role's rows where the device states no multiprocessors to price launches at (an interpreter's
+        # with no device assumed, its programs run one after another).
+        longest = longest_chunk(ba, family) if target.multiprocessors is not None else family.role_rows
+        # A forward alone's own chunks past the training call's, but a forked call's, whose table lays its
+        # documents at the training call's.
+        alone = longest if ba.arguments.get("forked") is None else family.role_rows
+        # Each legal chunk from a role's rows up (its tiles hold and its fast backward holds at them), the
+        # least priced by its launches (`priced_seconds`); none past the first whose resources hold neither,
+        # a longer chunk staging more. Priced as the call runs: its training call where the fast backward
+        # takes its form, else its forward alone, whose gradient another kernel trains (`trains`: an fp16
+        # SSD's, the port's) or which runs none (a gated norm in its output launch).
+        held, quoted, chunk, shortest = [], {}, family.role_rows, None
+        while chunk <= longest:
             tiles = self._chunked(ba, target, chunk, max(alone, chunk), quoted)
+            shortest = tiles if chunk == family.role_rows else shortest
             if tiles is not None and self._backward_holds(ba, tiles, target):
                 held.append(tiles)
-                if target.multiprocessors is None:
-                    break
-            if chunk == family.role_rows:
+            elif tiles is not None or not self._holds_at(ba, target, chunk, training=True):
                 break
-            chunk //= 2
+            chunk *= 2
         if len(held) < 2:
-            return held[0] if held else tiles
+            return held[0] if held else shortest
         training = _trains_form(ba)
         return min(held, key=lambda tiles: self._priced(ba, tiles, target, training=training, quoted=quoted))
+
+    def _holds_at(self, ba: tokamax.BoundArguments, target: targets.GpuTarget, chunk: int, *,
+                  training: bool) -> bool:
+        """Whether a product's tiles hold at `chunk` by the device's resources alone, whatever a compile
+        refused (`_derive` refusing none): where none do, none do at any longer chunk."""
+        return self._derive(ba, target, chunk, training=training, refused=set()) is not None
 
     def _chunked(self, ba: tokamax.BoundArguments, target: targets.GpuTarget, chunk: int, alone_chunk: int,
                  quoted: dict[tuple[mainloop.Tiles, bool], float]) -> mainloop.Tiles | None:
         """`derived`'s tiles at `chunk`, a forward alone's the least priced (`priced_seconds`) of those it
-        runs at `chunk` and its own at each halving of `alone_chunk` past `chunk` where tiles there hold (the
-        longest where the device's multiprocessors are unknown), past each product's tiles a compile refused,
-        its launches' producers raised where a compile found them spilling (`_raised`)."""
+        runs at `chunk` and its own at each doubling of `chunk` up to `alone_chunk` where tiles there hold
+        (the longest where the device's multiprocessors are unknown), past each product's tiles a compile
+        refused, its launches' producers raised where a compile found them spilling (`_raised`)."""
         refused: dict[bool, set[mainloop.Tiles]] = {True: set(), False: set()}
         family = bundle(target, _dtype(ba))
         # A forward alone may pad its values narrower than a training call does (`_widths`): its own tiles.
@@ -930,16 +905,20 @@ class Mosaic(base.Template[mainloop.Tiles]):
                     not self._one_wave(ba, here, target)
                     or self._one_wave(ba, trained, target, training=True))):
                 here = trained if serves else None
-            halvings = (alone_chunk >> step for step in range(alone_chunk.bit_length())
-                        if alone_chunk >> step > chunk)
-            longer = [found for size in halvings
-                      if (found := self._derive(ba, target, size, training=False, refused=refused[False]))
-                      is not None]
+            # Its own longer chunks up to the first whose resources hold none (a longer one stages more).
+            longer, size = [], 2 * chunk
+            while size <= alone_chunk:
+                found = self._derive(ba, target, size, training=False, refused=refused[False])
+                if found is not None:
+                    longer.append(found)
+                elif not self._holds_at(ba, target, size, training=False):
+                    break
+                size *= 2
             # Each priced as it runs, the forward at `chunk` on the tiles the call runs it on there, so the
             # price's choice is what runs and its count what the call's trace reads.
             forward = here
             if longer and target.multiprocessors is None:
-                forward = longer[0]
+                forward = longer[-1]
             elif longer:
                 priced = longer if here is None else [*longer, here]
                 forward = priced[0] if len(priced) == 1 else min(
@@ -1436,7 +1415,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
             return False
         # A readout apart from a group of tokens' writes (`mainloop.Call.apart`) the template forms where
         # every chunk it derives holds whole groups: its chunks are its role's rows times a power of two
-        # (`chunk_of`), so where the group divides the role's rows (a rank of three refused).
+        # (`longest_chunk`), so where the group divides the role's rows (a rank of three refused).
         if family.role_rows % max(arguments.get("apart", 0), 1):
             return False
         # A training call's launch, selected as reverse mode runs it (`recurrence_chunk._per_product`), holds
