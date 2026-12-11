@@ -358,11 +358,11 @@ def test_a_saved_plan_naming_an_encoder_by_its_earlier_path_resumes_as_one_namin
         head: DecisionHead
         dtype: type = np.float64  # A callable the step uses, not a declaration of the head's dtype.
 
-        def __call__(self, row):
-            return {"id": np.asarray(self.dtype(row["id"]), dtype=self.head.dtype)}
+        def __call__(self, rows):
+            return {"id": np.asarray([self.dtype(row["id"]) for row in rows], dtype=self.head.dtype)}
 
     def opened(step):
-        chain = Pipeline(source()).map(step, identity="typed-step@1").repeat().batch(2)
+        chain = Pipeline(source()).repeat().batch(2, batch_fn=step)
         data = compile(chain, read="indexed", loading=READ, resume="exact")
         return contextlib.closing(data.train(DataPartition()))
 
