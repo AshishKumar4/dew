@@ -1130,9 +1130,12 @@ def lowered_once(static: tuple[str, ...], *, configured: tuple[str, ...] = (), a
             if builds is not None:
                 given.update({name: given[name].at(builds) for name in configured
                               if given.get(name) is not None})
-            # Each static argument but those its config carries, keyed as a key kept beyond this process is.
-            form = opaque(parameter_key(tuple(
-                (name, given[name]) for name in names if name in given and name not in configured)))
+            # Each static argument but those its config carries, keyed as a key kept beyond this process is;
+            # where they reach a local function or lambda (`report.unnamed`), which that key reads by its name
+            # alone, with the launch's identity too, which reads each hook by what it computes.
+            stated = tuple((name, given[name]) for name in names if name in given and name not in configured)
+            identified = (stated, report.launch_identity().decode()) if report.unnamed(stated) else stated
+            form = opaque(parameter_key(identified))
             with report.forming(form, at=None if at is None else given.get(at)):
                 if unless() or not all(holdable(given[name]) for name in names if name in given):
                     # Run itself within a trace another launch may hold: that trace reads this launch.
