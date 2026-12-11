@@ -43,7 +43,7 @@ from dew import _records, registry, training
 from dew._cleanup import attempted
 from dew._coordination import agree_process_phase, agreed, agreed_same
 from dew._files import write_atomically
-from dew._flags import implied_subcommand
+from dew._flags import flag_selected, implied_subcommand
 from dew._records import JSON
 from dew.checkpoints import RUN_FILE, Checkpoints, location
 from dew.checkpoints._step_records import saved_under
@@ -362,18 +362,6 @@ def flag_subcommands(config: type, prefix: str = "", held: Configured = None) ->
                 found.update(flag_subcommands(kind, f"{path}.",
                                               default if isinstance(default, kind) else None))
     return found
-
-
-def flag_selected(given: Sequence[str], selected: Mapping[str, str]) -> list[str]:
-    """`given` command-line arguments with each optional setting of `selected`, a field's name and its
-    subcommand's, turned on by its own flags: `--lora.rank 16` stands for `lora:lora --lora.rank 16`,
-    where no `lora:` choice is given. A setting none of whose flags is given stays off."""
-    given = list(given)
-    for field, subcommand in selected.items():
-        flags = [index for index, arg in enumerate(given) if arg.startswith(f"--{field}.")]
-        if flags and not any(arg.startswith(f"{field}:") for arg in given):
-            given.insert(flags[0], f"{field}:{subcommand}")
-    return given
 
 
 def _chain_label(chain: Dataset | None) -> str:
@@ -2241,5 +2229,4 @@ def _theta_rows(variables, passes: int):
 
 
 __all__ = ["DecoderRunConfig", "Diagnostics", "LowerTarget", "MetricConfig", "ObjectiveConfig", "Prepared",
-           "Release", "RunConfig", "SourceOptions", "Suite", "TrainerConfig",
-           "flag_selected"]
+           "Release", "RunConfig", "SourceOptions", "Suite", "TrainerConfig"]
