@@ -1361,8 +1361,12 @@ def _gate_call(name: str, dtype, given: list, starts, tiles, family, *, training
 
 
 def _gate_bound(name: str, dtype, *, packed: bool, rows: int = 1, length: int = 256) -> tuple:
-    """Operand shapes, starts, and bound template call shared by `compiled_cases` and forced cases."""
+    """Operand shapes, starts, and bound template call shared by `compiled_cases` and forced cases: a rated
+    scan's from no entering memory, as Mamba-2's layer calls it (`mixers.mamba2.chunk_ssd`'s default), so
+    its training takes the schedule a layer's does (`template._rate_schedule`)."""
     args = resource_operands(name, dtype, rows, length)
+    if name in RATED:
+        args[-1] = None
     starts = jax.ShapeDtypeStruct((rows, length), jnp.bool_) if packed else None
     # A delta rule's layer declares unit keys and sigmoid write gates (`recurrence.Hooks.inverse_bound`).
     bound = template.MOSAIC.bind(*args, starts, max_segments=8 if packed else None,
