@@ -617,7 +617,8 @@ def test_a_decision_objectives_rows_each_take_their_term_at_their_questions_mass
     members = [Memory(examples, identity=name, shard_rows=4).map(ParseExample()).named(name).repeat()
                for name in ("first", "second")]
     data = compile(mix(members, seed=3).batch(4), read="streamed", loading=READ,
-                   objective=refined.data(), resume="exact")
+                   objective=refined.data(), widths={"slots": {"questions": len(questions), "options": 2}},
+                   resume="exact")
     names = []
     for rank in range(2):
         partition = DataPartition(rank, 2)
