@@ -255,7 +255,7 @@ _LAUNCHES: dict[str, Launch] = {}
 """Each launch this process traced, by its digest, for the process's life: a program's compile (`compiled`)
 and a pullback's trace (`relaunched`) read launches whenever they come, and JAX hands a cached trace back
 without tracing it again, so no trace states when its launches are read last."""
-_CALLED: dict[str, tuple[str, ...]] = {}
+_CALLED: dict[str, frozenset[str]] = {}
 """The programs of the hooks each kernel's body called, by the kernel's digest, as its first trace that
 called any recorded them (`_called_alike`; row 14179: a hook's identity at the tile its kernel calls it)."""
 Refused = tuple[str, tuple[str, ...] | None]
@@ -450,19 +450,23 @@ def hook_called(digest: str) -> None:
 
 
 def _called_alike(pending: "_Pending | None") -> None:
-    """Each kernel `pending` named whose body called hooks, their programs at their call tiles
+    """Each kernel `pending` named whose body called hooks, the programs they ran at their call tiles
     (`hook_called`) held by its name (`_CALLED`), a kernel another trace named alike refused where its own
-    body's hooks' programs there differ: two hooks alike at the tile their identity is read at
-    (`tuning.KernelOp.identified`) and apart at the tile the kernel calls them at, whose name, certification
-    and refusals would be one launch's (row 14179). Each kernel's own calls, never its launch's: two launches
-    sharing a kernel apart from their others (a config's rungs, a body two launches hold) were refused as
-    two hooks. A trace replaying a held body, which calls no hook again, holds what its first trace did."""
+    body called a program there that its first trace did not: two hooks alike at the tile their identity is
+    read at (`tuning.KernelOp.identified`) and apart at the tile the kernel calls them at, whose name,
+    certification and refusals would be one launch's (row 14179). Each kernel's own calls, never its
+    launch's: two launches sharing a kernel apart from their others (a config's rungs, a body two launches
+    hold) were refused as two hooks. Which programs, never how often: JAX holds a body's inner traces (a
+    loop's, a branch's) by their function and operands, so a later trace of one kernel calls a hook as
+    few times as it traces afresh (a scanned decoder's step after its plain one called one program twice,
+    then once, and was refused). A trace replaying a held body, which calls no hook again, holds what its
+    first trace did."""
     if pending is None:
         return
     with _GUARD:
         for own, calls in pending.called.items():
-            held = _CALLED.setdefault(own, tuple(calls))
-            if held != tuple(calls):
+            held = _CALLED.setdefault(own, frozenset(calls))
+            if not held.issuperset(calls):
                 raise NotImplementedError(
                     f"{pending.op}'s kernel {own} calls its hooks at programs another launch of the same "
                     "identity called apart: two hooks alike where their identity is read, unlike at the "
