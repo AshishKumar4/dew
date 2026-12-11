@@ -69,6 +69,7 @@ class MiddleStage(NamedTuple):
     def walked(self, operations, kind: str, name: str, x, temb, text, temporal=None):
         """Layer `name` over `x` as `operations` walk it (the forward's, a count's)."""
         if kind == "temporal":
+            assert temporal is not None, "a frame-mixing layer is a video U-Net's"
             return temporal(x, name)
         if kind == "residual":
             return operations.residual(self.module(kind, name), x, temb)
