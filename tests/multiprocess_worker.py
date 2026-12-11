@@ -13,7 +13,6 @@ from __future__ import annotations
 import dataclasses
 import functools
 import hashlib
-import logging
 import os
 import shutil
 import threading
@@ -35,7 +34,7 @@ from pool_records import (
     online_pipeline,
     replicated_loader,
 )
-from process_support import compiled_while, grid_refusals, refusal, serve_mode, worker_parser
+from process_support import Heard, compiled_while, grid_refusals, refusal, serve_mode, worker_parser
 from rl_support import pooled_rollout, rollout_prompts
 
 from dew.data import Loading, Phase, Tokens, phases
@@ -348,9 +347,8 @@ def mode_data(args) -> dict:
 
 
 def mode_online_data(args) -> dict:
-    """One pass of records fetched from the pool's server, each process fetching its share of the
-    shuffled catalog (`online_pipeline`) to its end: the records it read, by the image each url's bytes
-    hold."""
+    """One pass of records fetched from the pool's server, each process fetching its share of the shuffled
+    catalog (`online_pipeline`) to its end: the records it read, by the image each url's bytes hold."""
     import jax
 
     from dew.data.compile import compile
@@ -604,25 +602,10 @@ def failing_local_directory(checkpoints, directory: Path | None, step: int):
     return observed
 
 
-class Heard(logging.Handler):
-    """Each message Dew's compiler logs that begins `begun`, as it is logged (`said`)."""
-
-    def __init__(self, begun: str):
-        super().__init__(logging.INFO)
-        self.begun, self.said = begun, []
-        logging.getLogger("dew.training.compiler").setLevel(logging.INFO)
-        logging.getLogger("dew.training.compiler").addHandler(self)
-
-    def emit(self, record: logging.LogRecord) -> None:
-        if (message := record.getMessage()).startswith(self.begun):
-            self.said.append(message)
-
-
 def mode_fit(args) -> dict:
     import jax
 
-    # Where each plan's search started (`dew.training.compiler.searched_from`), as the run's log says it.
-    searched = Heard("the step's search starts")
+    searched = Heard("the step's search starts", "the step keeps no rung record")  # (`searched_from`)
     trainer = build_trainer(args.name, args.run_dir, args.fsdp_size,
                             local_dir=args.local_dir, local_every=args.local_every)
     checkpoints = trainer.checkpoints
@@ -2282,17 +2265,18 @@ def mode_whole_validation(args) -> dict:
     `Perplexity`'s, on this pool, as `tests/test_whole_validation.py` runs them on one process."""
     import jax
     from objective_data import corpus_windows
-    from test_whole_validation import POOLED, evaluated, perplexity
+    from test_whole_validation import POOLED, evaluated, grown, perplexity
 
     from dew.training import evaluation
 
     index = int(args.part)
     root = Path(args.run_dir) / f"process{jax.process_index()}"
     windows = corpus_windows(root / "corpus")
-    # The programs compiled while a pass scores its batches, which it compiles on every process before
-    # (`evaluation.compiled_on_every_process`).
-    with compiled_while(evaluation, "_score_split") as compiled:
+    # What compiles while a pass scores but its signatures' programs compiled alike first (`_compiled_alike`).
+    with compiled_while(evaluation, "_score_split", apart="_compiled_alike") as compiled:
         passes = {name: evaluated(name, windows, root / name) for name in POOLED[index]}
+        if not index:
+            grown(windows)
     scored = sorted(set(compiled))
     if index:
         return {"passes": passes, "compiled_while_scoring": scored}

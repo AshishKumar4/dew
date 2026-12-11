@@ -310,8 +310,8 @@ class Evaluation:
         pooled = (MeshSpec().build() if mesh is None else mesh) if jax.process_count() > 1 else None
         if pooled is not None and not key.committed:
             # On every device of the pass's mesh, as a run's state holds its key: the programs a pool compiles
-            # ahead over its folds (`compiled_on_every_process`) are then those it runs, where an uncommitted
-            # key's fold compiles ahead placed and runs unplaced. Its words placed from the host, as JAX
+            # alike over its folds (`_compiled_alike`) are then those it runs, where an uncommitted key's fold
+            # compiles placed and runs unplaced. Its words placed from the host, as JAX
             # places no device array on devices of other processes.
             words = jax.device_put(np.asarray(jax.random.key_data(key)), NamedSharding(pooled, P()))
             key = jax.random.wrap_key_data(words, impl=jax.random.key_impl(key))
@@ -327,14 +327,11 @@ class Evaluation:
         # runs the same collectives: root's ask is the pool's.
         kept = bool(broadcast_from_process_zero(root and written is not None))
         if batches is not None and (metrics or preview_enabled or loss or kept):
-            if pooled is not None:
-                compiled_on_every_process(objective, variables, batches, pooled, context, score_key=score_key,
-                                          split=split, metrics=metrics, loss=loss, kept=kept)
             scores, previews, scored, records, share = _score_split(
                 objective, variables, batches, context, mesh if pooled is None else pooled, metrics=metrics,
                 split=split, root=root, preview_enabled=preview_enabled, score_key=score_key,
                 preview_key=preview_key, loss=loss, warm=warm, written=written if root else None,
-                kept=kept)
+                kept=kept, alike=pooled is not None)
         scores.update(training_scores)
         elapsed = time.perf_counter() - started
         scores, elapsed = broadcast_from_process_zero((scores, elapsed))
@@ -554,7 +551,7 @@ def _score_split(objective: Objective[Loss, Effects], variables: Variables, batc
                  context: Step, mesh: Mesh | None, *, metrics: Sequence[Metric],
                  split: str, root: bool, preview_enabled: bool,
                  score_key: jax.Array, preview_key: jax.Array, loss: bool = False,
-                 warm: bool = False, written: Path | None = None, kept: bool = False
+                 warm: bool = False, written: Path | None = None, kept: bool = False, alike: bool = False
                  ) -> tuple[dict[str, float], tuple[Artifact, ...], int, int, float | None]:
     """Score every record of a validation split, or its first `WARM_BATCHES`
     batches unfinalized where `warm`.
@@ -570,7 +567,8 @@ def _score_split(objective: Objective[Loss, Effects], variables: Variables, batc
     (`kept`, root's ask), every rank scores each batch and root writes it
     to `written`. Where the objective reports each pass of a looped model
     (`PassReports`), every metric and the loss score each pass too, under
-    `<split>/pass_<k>/`.
+    `<split>/pass_<k>/`. A pool's processes compile each batch signature's programs alike, at the
+    signature's first batch on the pass's own stream, before any runs one (`alike`, `_compiled_alike`).
     """
     summaries = _Accumulators()
     loss_sums = _LossSums()
@@ -585,6 +583,7 @@ def _score_split(objective: Objective[Loss, Effects], variables: Variables, batc
     # scores, whose batches hold what it reads; None where undeclared.
     tokens: list[int] | None = [0, 0] if objective.counts_tokens and loss else None
     seen: set = set()
+    compiled: set = set()
     try:
         def open_source() -> None:
             # Each name is bound as it is built, so a failure part way
@@ -611,6 +610,10 @@ def _score_split(objective: Objective[Loss, Effects], variables: Variables, batc
             records += int(np.sum(held[VALID_ROWS]))
             tokens = _counted_tokens(objective, held, tokens)
             produced = None
+            if (evaluating or loss) and alike and (signature := batch_signature(batch)) not in compiled:
+                compiled.add(signature)
+                _compiled_alike(objective, variables, batch, context, scored, mesh, split=split, loss=loss,
+                                evaluate=evaluating, score_key=score_key, reduced=len(compiled) == 1)
             if evaluating or loss:
                 # The objective scores under the mesh, as the step trains
                 # under it: the model's placements and its sequence and stage
@@ -786,42 +789,27 @@ def warmed_ahead(objective: Objective[Loss, Effects], variables: Variables, batc
         _close_source(iterator)
 
 
-def compiled_on_every_process(objective: Objective[Loss, Effects], variables: Variables, batches: Reader,
-                              mesh: Mesh, context: Step, *, score_key: jax.Array, split: str,
-                              metrics: Sequence[Metric], loss: bool, kept: bool) -> None:
-    """The programs a pass over `batches` under its event's `context` and scoring key runs, compiled on every
-    process of the pool, running nothing (`dew.nn.kernels.options.collecting`), before any process runs one:
-    each process compiles its own, and the first to finish would otherwise start the program while another
-    still compiles it, its devices' first collectives waiting on the other's in XLA's thunk initialization
-    until its deadline ends the process (a two-node run's final evaluation, its first since mid-run evaluation
-    was off: 2 of 8 of rank 0's devices initialized in 30 s). Its first `WARM_BATCHES` batches are read,
-    covered and placed as `_score_split` reads them, each agreed with every process's, so each compiles what
-    every other runs (an empty share scores a copy of its last batch); their scoring, loss sums and the sums'
-    reduction compile over them, as `warmed_ahead` compiles a run's ahead. Each call of the pass then runs the
-    executable compiled here, and a later pass over the same shapes compiles nothing. A scoring that runs an
-    `evaluate` of the objective's own, which may read on the host what its programs give, compiles where the
-    pass runs it."""
-    evaluating = bool(metrics) or kept
-    if not (evaluating or loss) or not objective._reports_by_program(loss=loss, evaluate=evaluating):
-        return
-    loss_sums = _LossSums()
-    passes: list[tuple[_Accumulators, _LossSums]] = []
-    iterator, last = None, None
+def _compiled_alike(objective: Objective[Loss, Effects], variables: Variables, batch: Batch, context: Step,
+                    index: int, mesh: Mesh, *, split: str, loss: bool, evaluate: bool, score_key: jax.Array,
+                    reduced: bool) -> None:
+    """The programs scoring `batch` runs, the first of its signature on a pool's pass, compiled on every
+    process running nothing (`dew.nn.kernels.options.collecting`), and at the pass's first signature the loss
+    sums' reduction, one agreement closing them before any process runs one: each process compiles its own,
+    and the first done would otherwise start a program a peer still compiles, its devices' first collectives
+    waiting in XLA's thunk initialization until its deadline ends the process (a two-node run's final
+    evaluation: 2 of 8 of rank 0's devices initialized in 30 s, row 16125), at a pass's first batch as at a
+    later larger one (a native reader's). Its batch is the pass's own, covered and placed as it scores it, so
+    each process compiles what every other runs. A preview's generation, which reads its tokens on the host
+    as it decodes, compiles where it runs."""
     with collecting():
-        try:
-            iterator = agreed("iterator construction", lambda: iter(batches(DataPartition.of(mesh))))
-            for index in range(WARM_BATCHES):
-                held, available = _next_batch(iterator, index)
-                if not available:
-                    break
-                held, last, batch = _covered(mesh, held, last, index, objective.inputs)
-                with jax.set_mesh(mesh):
-                    _scored_batch(objective, variables, batch, context, index, loss=loss, evaluate=evaluating,
-                                  score_key=score_key, loss_sums=loss_sums, passes=passes)
-        finally:
-            _close_source(iterator)
-        agreed(f"{split} evaluation's programs compiled", lambda: [
-            sums.reduction(objective, mesh) for sums in (loss_sums, *(sums for _, sums in passes))])
+        loss_sums: _LossSums = _LossSums()
+        passes: list[tuple[_Accumulators, _LossSums]] = []
+        with jax.set_mesh(mesh):
+            _scored_batch(objective, variables, batch, context, index, loss=loss, evaluate=evaluate,
+                          score_key=score_key, loss_sums=loss_sums, passes=passes)
+        agreed(f"{split} evaluation's programs compiled at batch {index}", lambda: [
+            sums.reduction(objective, mesh) for sums in (loss_sums, *(held for _, held in passes))
+            if reduced])
 
 
 def _next_batch(iterator: Iterator, index: int) -> tuple[Batch | None, int]:
@@ -911,7 +899,7 @@ def _scored_batch(objective: Objective[Loss, Effects], variables: Variables, bat
     """What the objective produces of one placed batch, its scoring dispatched under one agreement
     (`_dispatched`), with its loss statistics added to `loss_sums` and each of its passes' to that pass's
     (`passes`, grown to as many as its report holds): `_score_split`'s batch before its metrics merge it,
-    and a pool's compiled ahead (`compiled_on_every_process`)."""
+    and a pool's compiled alike before it runs (`_compiled_alike`)."""
     statistics, produced = agreed(f"scoring batch {index}", lambda: _dispatched(
         objective, variables, batch, context, index, loss=loss, evaluate=evaluate, score_key=score_key))
     loss_sums.add(statistics)

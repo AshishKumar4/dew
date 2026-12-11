@@ -837,9 +837,10 @@ def test_a_pools_later_start_takes_the_rung_every_process_recorded(tmp_path):
     flags = {"name": "rungs", "fsdp_size": 2, "steps": 1, "records": RECORDS}
     cold, warm = (run_pool("fit", tmp_path / start, 2, run_dir=tmp_path / f"{start}-run", **flags)
                   for start in ("cold", "warm"))
-    assert [report["searched"][0].split(":")[0] for report in cold] == ["the step's search starts afresh"] * 2
-    assert all(report["searched"][0].startswith("the step's search starts at the plan from")
-               for report in warm), warm
+    began = [report["searched"][-1].split(":")[0] for report in cold]
+    assert began == ["the step's search starts afresh"] * 2, cold
+    assert all(report["searched"][-1].startswith("the step's search starts at the plan from")
+               for report in warm), (cold, warm)
 
 
 @pytest.mark.distributed

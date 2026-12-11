@@ -7,6 +7,7 @@ import functools
 import http.server
 import io
 import json
+import logging
 import os
 import re
 import shutil
@@ -729,9 +730,9 @@ def spawn(mode: str, out: Path, processes: int = 1, process_id: int = 0,
 
 
 @contextlib.contextmanager
-def compiled_while(owner: object, name: str) -> Iterator[list[str]]:
+def compiled_while(owner: object, name: str, apart: str | None = None) -> Iterator[list[str]]:
     """The programs XLA compiles, by name, while `owner`'s function `name` runs in this process, each call of
-    it the block makes."""
+    it the block makes, but within its calls of `owner`'s `apart`."""
     import jax
 
     compiled: list[str] = []
@@ -742,22 +743,45 @@ def compiled_while(owner: object, name: str) -> Iterator[list[str]]:
         if event == "/jax/core/compile/backend_compile_duration" and running[0]:
             compiled.append(str(named.get("fun_name")))
 
-    @functools.wraps(held)
-    def called(*args, **kwargs):
-        running[0] = True
-        try:
-            return held(*args, **kwargs)
-        finally:
-            running[0] = False
+    def counting(function: Callable, counted: bool) -> Callable:
+        @functools.wraps(function)
+        def called(*args, **kwargs):
+            before, running[0] = running[0], counted
+            try:
+                return function(*args, **kwargs)
+            finally:
+                running[0] = before
+        return called
 
+    aside = None if apart is None else (apart, getattr(owner, apart))
+    if aside is not None:
+        setattr(owner, aside[0], counting(aside[1], counted=False))
     jax.monitoring.register_event_duration_secs_listener(listened)
-    setattr(owner, name, called)
+    setattr(owner, name, counting(held, counted=True))
     try:
         yield compiled
     finally:
         # A shared pool's worker runs other tests' runs after this one.
         setattr(owner, name, held)
+        if aside is not None:
+            setattr(owner, *aside)
         jax.monitoring.unregister_event_duration_listener(listened)
+
+
+class Heard(logging.Handler):
+    """Each message Dew's compiler and its rung records log that begins with one of `begun`, as it is logged
+    (`said`): where each plan's search starts, and why a step keeps no rung record."""
+
+    def __init__(self, *begun: str):
+        super().__init__(logging.INFO)
+        self.begun, self.said = begun, []
+        for name in ("dew.training.compiler", "dew.training.rungs"):
+            logging.getLogger(name).setLevel(logging.INFO)
+            logging.getLogger(name).addHandler(self)
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if (message := record.getMessage()).startswith(self.begun):
+            self.said.append(message)
 
 
 def flag_arguments(flags: Mapping[str, object]) -> list[str]:
