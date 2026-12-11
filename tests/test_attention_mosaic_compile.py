@@ -14,7 +14,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-import tokamax
 from fla_gdn_support import KernelCase
 from generation_support import COMPILES_FOR_TPU, COMPILES_ON_CPU, lowers
 from jax.core import ShapedArray

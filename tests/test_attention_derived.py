@@ -18,7 +18,7 @@ from reference_error import assert_as_exact
 
 from dew.algebra import SATURATION, walks
 from dew.nn.kernels import decode_launch, generation
-from dew.nn.kernels.templates import attention as template, attention_algebra as algebra, attention_portable
+from dew.nn.kernels.templates import attention_algebra as algebra, attention_portable
 from dew.nn.precision import float32_einsum
 
 SOURCE = Path(__file__).resolve().parents[1] / "src"
