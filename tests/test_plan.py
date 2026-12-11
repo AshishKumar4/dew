@@ -949,18 +949,40 @@ def holding(modules: collections.Counter, depth: int = 8) -> dict[str, list[list
 
     gc.collect()
     found: dict[str, list[list[str]]] = {}
+    held: list = []
     for executable in get_backend().live_executables():
         name = executable.hlo_modules()[0].name
         if name in modules:
+            held.append(executable)
             found.setdefault(name, []).extend(_chains(executable, depth)[:4])
+    # Each cache that holds one of them in a key (`cache_keys`), by the name its module binds it under.
+    from jax._src.interpreters import partial_eval
+
+    caches = {id(cache): f"{module.__name__}.{name}" for module in (partial_eval, util)
+              for name, cache in vars(module).items() if hasattr(cache, "cache_keys")}
+    for executable in held:
+        for referrer in gc.get_referrers(executable):
+            if id(referrer) in caches:
+                found.setdefault("executable held by", []).append([caches[id(referrer)]])
     # A weakref LRU cache's key (jaxlib's `cache_keys`): its weakly held object, its context, the call's
     # arguments (pjit's lowering takes its program's name among them) and keyword arguments.
     names = {name.removeprefix("jit_"): name for name in modules}
     # The weakref LRU caches among JAX's registered caches, which state their keys (`functools`' state none).
     for cache in [cache for cache in list(util._caches) if hasattr(cache, "cache_keys")]:
-        for key in cache.cache_keys():
+        try:
+            keys = cache.cache_keys()
+        except SystemError as unread:
+            # jaxlib's `StrongKey::args` sizes a key's positional arguments as its arguments less its keyword
+            # names, unsigned: a multi-weakref cache's key whose keyword value holds only weak leaves holds
+            # its name and no argument, and the difference underflows (Python's `tuple_alloc` refuses it).
+            found.setdefault("cache keys unread", []).append([repr(cache), repr(unread)])
+            continue
+        for key in keys:
             if not (isinstance(key, tuple) and len(key) == 4 and isinstance(key[2], tuple)):
                 continue
+            parts = [*key[2], *dict(key[3] or {}).values()]
+            if any(part is executable for part in parts for executable in held):
+                found.setdefault("executable in a cache key", []).append([caches.get(id(cache), repr(cache))])
             named = next((names[part] for part in key[2] if isinstance(part, str) and part in names), None)
             weak = key[0]() if isinstance(key[0], weakref.ref) else key[0]
             if named is not None and weak is not None:
