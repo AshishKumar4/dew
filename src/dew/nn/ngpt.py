@@ -80,7 +80,7 @@ def stepped(residual: jax.Array, branch: jax.Array, alpha: jax.Array, scale: flo
     range-safe where JAX's of `rsqrt` flushes), its reverse's reductions the algebra pass's to arrange (row
     11940: no rule of its own written to restructure them); `alpha`'s gradient formed before the residual's
     cotangent leaves (a launch of its meaning, `derivatives.bind`), which XLA otherwise put off to the step's
-    end with each layer's rows it reduces (the attention-nGPT step of tests/test_step_memory_3.py: 12 MiB of
+    end with each layer's rows it reduces (the attention-nGPT step of tests/test_step_memory.py: 12 MiB of
     fp32 rows from two blocks to four)."""
     def portable(residual, branch, alpha):
         wide = at_least_fp32(jnp.result_type(residual, branch, alpha))
