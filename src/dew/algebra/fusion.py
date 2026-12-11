@@ -864,12 +864,22 @@ def analyzed(index: Index, region: Region):
         return fused_gemm.analysis(replay, *_shapes(region.inputs, region.laid))
 
 
-def weighed_widths(region: Region) -> contextlib.AbstractContextManager:
+@contextlib.contextmanager
+def weighed_widths(region: Region) -> Iterator[None]:
     """The x64 setting `region` is weighed under (`analyzed`), whatever the process's: on where any of its
     values is 64 bits wide, else off. A stored price's facts are re-asked under it (`fusion_prices.priced`),
-    as its weighing read them."""
-    return jax.enable_x64(new_val=any(isinstance(var.aval, ShapedArray) and var.aval.dtype.itemsize == 8
-                                      for var in (*region.inputs, *region.outputs)))
+    as its weighing read them. The facts read within reach every enclosing recording but the x64 setting
+    itself (`_facts.x64`), which the region's widths answer, not the process: recorded, a program weighing a
+    16-bit region within an x64 process held an answer its own context never gives, and compiled again at
+    every call."""
+    from dew import _facts
+
+    wide = any(isinstance(var.aval, ShapedArray) and var.aval.dtype.itemsize == 8
+               for var in (*region.inputs, *region.outputs))
+    with _facts.recording(alone=True) as reads, jax.enable_x64(new_val=wide):
+        yield
+    set_here = _facts.of(_facts.x64, reads)
+    _facts.replay({key: answered for key, answered in reads.items() if key not in set_here})
 
 
 def decided(index: Index, region: Region, *, _base: tuple[Hashable, Hashable] | None = None

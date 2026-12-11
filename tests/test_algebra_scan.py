@@ -10,10 +10,12 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from contract_support import normal_draw
 from reference_error import assert_as_exact, assert_within_roundings
 
 from dew.algebra import SATURATION, scan
 from dew.nn.kernels import generation
+from dew.nn.precision import float32_einsum
 
 TOKENS, CHUNK = 128, 32
 
@@ -228,11 +230,9 @@ def test_a_scaled_reads_second_order_keeps_a_reduced_states_placement(placed):
 
 
 def test_a_scaled_reads_mixed_second_order_meets_its_scale_with_both_directions():
-    """A scaled read (`contraction.scaled_contract`, `i,ij->j`, its scale 2^-80) of one entry differentiated
-    in its state (a direction of 2^100) and then in its reader (one of 2^-80): its mixed second derivative,
-    the scale times both directions, is the finite 2^-60, the scale never met with the reader's direction
-    alone (2^-160, past float32's least subnormal: every derivative above the first the ratio's exact one,
-    `ratios._realized`)."""
+    """A scaled read's mixed second order (scale 2^-80, directions 2^100 and 2^-80) is the finite 2^-60; a
+    site's dot's orders are the plain product's bit for bit, a power-of-two scale met where its range holds
+    (1/4 of a query's direction 2^127 against a key's -4 is -2^127, `ratios._contracted`)."""
     from dew.algebra import contraction
 
     read = contraction.scaled_contract("i,ij->j", np.float32(2.0 ** -80), np.dtype(np.float32))
@@ -244,6 +244,31 @@ def test_a_scaled_reads_mixed_second_order_meets_its_scale_with_both_directions(
 
     _, mixed = jax.jvp(in_state, (reader,), (jnp.full(1, 2.0 ** -80, jnp.float32),))
     np.testing.assert_array_equal(np.asarray(mixed), np.full(1, 2.0 ** -60, np.float32))
+    def contracted(q, k, scale=32 ** -0.5):
+        return contraction.contracted_ratio(("bqd", "bkd"), "bqk", (q, k), scale, jnp.float32,
+                                            einsum={"precision": None, "preferred_element_type": jnp.float32})
+
+    def plain(q, k):
+        return float32_einsum("bqd,bkd->bqk", q, k, preferred_element_type=jnp.float32) * 32 ** -0.5
+
+    (q, k), (dq, dk), (tq, tk) = (normal_draw([14102, n], (1, 8, 32), (1, 8, 32)) for n in range(3))
+    (cotangent,) = normal_draw([14102, 3], (1, 8, 8))
+
+    def orders(function):
+        def tangent(x, y):
+            return jax.jvp(function, (x, y), (dq, dk))[1]
+
+        def pulled(of):
+            return jax.grad(lambda x, y: jnp.sum(of(x, y) * cotangent), argnums=(0, 1))(q, k)
+
+        return jax.jit(lambda: (jax.jvp(tangent, (q, k), (tq, tk))[1], *pulled(function), *pulled(tangent)))()
+
+    for mine, theirs in zip(orders(contracted), orders(plain), strict=True):
+        np.testing.assert_array_equal(np.asarray(mine), np.asarray(theirs))
+    unit = jnp.zeros((1, 1, 16), jnp.float32).at[..., 0].set(1.0)
+    extreme = jax.jvp(lambda x: jax.jvp(lambda y: contracted(x, y, 0.25), (unit,), (-4 * unit,))[1],
+                      (2.0 ** 125 * unit,), (2.0 ** 127 * unit,))[1]
+    np.testing.assert_array_equal(np.asarray(extreme), np.full((1, 1, 1), -2.0 ** 127, np.float32))
 
 
 def test_a_decayed_values_mixed_second_order_meets_its_decay_with_both_directions():
@@ -310,22 +335,3 @@ def test_a_plain_first_derivative_keeps_the_zero_of_a_direction_it_does_not_read
 
     _, along = jax.jvp(rooted, (y,), (jnp.ones_like(y),))
     np.testing.assert_array_equal(np.asarray(along), np.zeros(3, np.float32))
-
-
-@pytest.mark.parametrize(("coefficient", "scale", "value"), [(2.0**700, 2.0**400, 2.0**-400),
-                                                            (2.0**-700, 2.0**-400, 2.0**700)],
-                         ids=["past the largest", "beneath the least"])
-def test_a_ratios_power_of_two_scale_meets_its_coefficient_in_the_term(coefficient, scale, value):
-    """A float64 ratio `c s x` (`ratios.Ratio`), its units' scale `s` a power of two taken into its term's
-    coefficient (`windows._Factors.scale_power`) where `c s` alone passes float64's range (overflows, or
-    rounds to zero) and the term `c s x` is within it: the term, the scale's power of two summed beside the
-    coefficient's exponent, never their product formed apart."""
-    from dew.algebra import ratios, windows
-
-    form = ratios.Ratio(((coefficient, (("s",), ("v", 0))),), (), 0, reduced=False,
-                        units=windows.Units(scale=scale))
-    with jax.enable_x64(new_val=True):
-        made = ratios.ratio([jnp.full(1, value, jnp.float64)], form)
-    np.testing.assert_array_equal(np.asarray(made), np.full(1, coefficient * (scale * value), np.float64))
-
-

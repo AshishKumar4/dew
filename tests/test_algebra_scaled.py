@@ -6,7 +6,6 @@ accuracy against float64 is held through the gate (check 1: the finished merge's
 tests/test_attention_algebra.py) and every order's finiteness by its contract
 (tests/test_contracts_algebra.py)."""
 
-import functools
 
 import jax
 import jax.numpy as jnp
@@ -119,14 +118,6 @@ def test_the_derivatives_of_the_merges_gradient_are_the_laws(case, way):
         outputs, totals, along_outputs, along_masses))
     assert along_o.tolist() == mixed.tolist()
     assert forward.tolist() == hessian.tolist() and reverse.tolist() == hessian.tolist()
-
-
-@functools.cache
-def _state(axis: int):
-    """The merged state of states along `axis` (`means.merged_state`), one function an axis, so a program of
-    it traced and compiled for one cell serves every other at its shapes (rows 9806 and on: the merged
-    state's cells compiled each draw's arms again)."""
-    return lambda outputs, totals, anchors: means.merged_state(outputs, totals, anchors, NATURAL, axis)
 
 
 @pytest.mark.parametrize("way", FLOAT64_WAYS)

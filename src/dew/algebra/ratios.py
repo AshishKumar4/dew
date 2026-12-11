@@ -84,6 +84,10 @@ class Ratio:
     """The derivative this form is of its site's ratio (`_ratio_jvp` counts it, a transpose keeps it): its
     first, a training step's forward tangent and its transpose, the one a plain evaluation's operations
     compute where one holds it (`_realized`, `_plain_tangent`)."""
+    transposed: bool = False
+    """A transpose's form (`_cotangent_of`): its terms' last factor the cotangent, which a site's dot's
+    coefficient other than a power of two weighs before the products, as JAX's transpose of a scaled
+    product takes it (`_contracted`)."""
     guarded: bool = False
     """Its plain first derivative one contraction of two factors whose zero factors annihilate their terms
     whatever the other (`guarded_product`: the finite parts' contraction, the non-finite terms counted by
@@ -471,8 +475,8 @@ def _realized(operands, form: Ratio) -> jax.Array | None:
     - owed (`Ratio.owed`): each term's product rounded once, its power of two owed (`_owed`).
     None elsewhere and every other order among them. Its operations are its own equations (`_plainly`),
     each held to its own contract, never a ratio's."""
-    if (form.order != 1 or form.denominator or form.products or form.reduced or form.power != 1
-            or form.track_directions or form.store_subnormal or not form.numerator):
+    if ((form.order != 1 and not _contraction(form)) or form.denominator or form.products or form.reduced
+            or form.power != 1 or form.track_directions or form.store_subnormal or not form.numerator):
         return None
     rank = max(operand.ndim for operand in operands)
     laid = [_laid_to(operand, rank) for operand in operands]
@@ -590,8 +594,13 @@ def _contracted(laid: list, form: Ratio, domain: tuple[int, ...]) -> jax.Array |
                                *[jnp.concatenate([part[..., None] for part in slot], axis=-1)
                                  for slot in slots])
 
+    def exact(coefficient) -> bool:
+        # A site's dot's coefficient met anywhere in range alike (a power of two), so met before the
+        # products, where its range holds: `(s tq) dk` finite where `(tq dk) s` passed float32's largest.
+        return bool(form.einsum) and math.frexp(abs(coefficient))[0] == 0.5
+
     shared = {coefficient for coefficient, _ in terms}
-    if len(terms) > 1 and len(shared) == 1 and shared != {1.0}:
+    if len(terms) > 1 and len(shared) == 1 and shared != {1.0} and not exact(*shared):
         # One coefficient every term shares: the terms summed in one contraction and scaled after (a scaled
         # product's derivative as JAX's of its value, `(dq k + q dk) s`, one sum rounded once).
         (coefficient,) = shared
@@ -600,9 +609,21 @@ def _contracted(laid: list, form: Ratio, domain: tuple[int, ...]) -> jax.Array |
     if len(terms) == 1:
         coefficient, indices = terms[0]
         parts = [squeezed(index) for index in indices]
-        parts[0] = weighed(coefficient, parts[0])
+        # As JAX's derivatives of a site's scaled dot take its scale where it rounds (no power of two): a
+        # transpose's on its cotangent (its last factor) before the products, a higher order's after them;
+        # a first derivative's on its first operand (the plain formula's scaled operand), as a power of
+        # two's at any order (`exact`); a state's above its first after its products (a scale of 2^-80
+        # never met with a direction of 2^-80 alone).
+        rounds = bool(form.einsum) and not exact(coefficient)
+        after = form.order != 1 and not exact(coefficient) and not (form.transposed and rounds)
+        if form.transposed and rounds:
+            parts[-1] = weighed(coefficient, parts[-1])
+        elif form.order == 1 or exact(coefficient):
+            parts[0] = weighed(coefficient, parts[0])
         subscripts = ",".join(map(labels, axes))
         found = portable_einsum(subscripts + "->" + labels(output), *parts)
+        if after:
+            found = weighed(coefficient, found)
     else:
         found = stacked(weigh=True)
     return found.reshape(tuple(domain[place] if place in output else 1 for place in range(rank)))
@@ -918,10 +939,23 @@ def _tangent(primals, tangents, form: Ratio) -> jax.Array | None:
     return ratio(operands, derived_form)
 
 
+def _contraction(form: Ratio) -> bool:
+    """Whether `form` is a site's own dot's (`contraction.contracted_ratio` with its `einsum`: operands
+    alone, IEEE or guarded products), whose every order a plain evaluation holds (`_realized`): its
+    derivatives contractions again, each the one einsum JAX's derivative of the site's dot is (a second
+    order's two cross terms summed in one, rounded once, as a wide sum's derivative sums them). A state's
+    contraction (no `einsum`) keeps its orders above the first the ratio's, whose range no product's
+    passes."""
+    return bool(form.einsum and (form.ieee_products or form.guarded) and form.numerator and not form.products
+                and not form.owed and all(factor[0] == "v" for _, factors in form.numerator
+                                          for factor in factors))
+
+
 def _plain_aval(operands, form: Ratio):
     """The type of `form`'s plain evaluation at `operands` (`_realized`, traced once, its sharding included),
-    None where none holds it: every order but the first, read off the form before any trace."""
-    if form.order != 1:
+    None where none holds it: every order but the first, but a contraction's (`_contraction`), read off the
+    form before any trace."""
+    if form.order != 1 and not _contraction(form):
         return None
     traced, shape = jax.make_jaxpr(lambda *values: _realized(values, form), return_shape=True)(*operands)
     return None if shape is None else traced.out_avals[0]
@@ -1133,6 +1167,7 @@ def _cotangent_of(index: int, aval, form: Ratio, full: list, held: int, rank: in
         return None
     transposed = _classic(dataclasses.replace(
         form, numerator=(), denominator=denominator_terms, products=products, reduced=False, over=within,
+        transposed=True,
         across=(*(axis for axis in broadcast if axis not in within), *fresh.values()),
         directions=tuple(direction for i in form.directions if i != index
                          for direction in ((i, moved[i]) if i in moved else (i,)))))
