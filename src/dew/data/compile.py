@@ -110,14 +110,13 @@ from dew.data.materialize import _materialize, _Memory
 from dew.data.mixing import CorpusCounts, Proportions, mixed_indexed, warn_rejections
 from dew.data.ordering import Places, place_of
 from dew.data.phase_corpora import (
-    _alone_mixed,
     _continued,
     _delivered,
     _order_keys,
     _OrderKeys,
     _placed,
     _reorders,
-    _shared,
+    _shared_streams,
     _Trained,
 )
 from dew.data.pipeline import (
@@ -924,6 +923,10 @@ class _Staged:
     mirrored: Mirrored = dataclasses.field(kw_only=True)
     """The mirror counters its run counts from (`_TrainingMeasured.mirrored`)."""
 
+    @functools.cached_property
+    def records(self) -> int | None:
+        return epoch_records(self.train, self.build)
+
 
 def _staged(
     train: Pipeline,
@@ -1152,7 +1155,7 @@ def _run_batches(staged: _Staged, *, steps: int | None, examples: int | None, ep
     if examples is not None:
         return -(-examples // batch)
     if epochs is not None:
-        records = staged.passes if staged.passes is not None else epoch_records(staged.train, staged.build)
+        records = staged.passes if staged.passes is not None else staged.records
         return None if records is None else epochs * -(-records // batch)
     if tokens is not None:
         row = _row_tokens(staged.train)
@@ -1227,7 +1230,7 @@ def _compiled(
     held_reader = None if validation is None else _Held(
         validation, _validation_build(staged.build, validation, read),
         _held_coordinated(validation, packed) + _held_steps(validation) + host)
-    records = epoch_records(train, build)
+    records = staged.records
     if records == 0:
         raise ValueError(f"corpus {_name(train)} has no accepted rows")
     ordered = order_records(train, build)
@@ -1603,10 +1606,11 @@ def _compile_phases(
     # Phases whose first reads per share (its order cut where each share reads it: a stream batched by its
     # tokens after steps that drop rows) read each its own stream (`StepPhases`), on either clock.
     per_share = not first.build.global_order
-    source = _alone_mixed(source) if per_share else source
-    shared = _shared(source) if per_share else tuple({} for _ in source.pipelines)
-    staged = (_own_streams(source, first, shared, staged_at) if per_share
-              else _in_one_order(source, first, staged_at, ordered))
+    if per_share:
+        source, shared = _shared_streams(source)
+        staged = _own_streams(source, first, shared, staged_at)
+    else:
+        staged = _in_one_order(source, first, staged_at, ordered)
     # Every phase declares the most documents a window of any phase holds, so the run steps one program.
     packed = _coordinated(*(phase.train for phase, _ in staged))
 
@@ -1633,8 +1637,9 @@ def _compile_phases(
         if not index or (not tokens and ends == tuple(end for _, end in staged[:index] if end is not None)):
             return staged[index][0]
         consumed = trained_before(index, ends)
-        if tokens and all(consumed.get(ordered(chain), _Trained()) == _Trained()
-                          for _, chain in _placed(source.pipelines[index])):
+        empty = _Trained()
+        if tokens and all(consumed.get(ordered(chain), empty) == empty
+                          for chain in _corpora(source.pipelines[index])):
             return staged[index][0]
         return staged_at(index, consumed)
 
@@ -1650,15 +1655,16 @@ def _compile_phases(
     stages = () if tokens or per_share else phase_stages(
         batches, (0, *(end for _, end in staged[:-1] if end is not None)))
     # A read of phases each on its own stream states its own (`StepPhases.stages`).
-    changed = _changed(batches, [loaded for loaded, _ in built])
+    loaders = tuple(loaded for loaded, _ in built)
+    changed = _changed(batches, loaders)
 
     def training(partition: DataPartition) -> Iterator[Batch]:
         # Refused before its first batch where a phase begins inside an update (`PhaseStaging.aligned`).
         staging = None if tokens else PhaseStaging.of(
             batches, source.ends, changed, window=partition.window, one_order=not per_share)
         if per_share:
-            readers = [functools.partial(loaded.train, partition) for loaded, _ in built]
-            stated = [functools.partial(_read_stated, loaded, partition) for loaded, _ in built]
+            readers = [functools.partial(loaded.train, partition) for loaded in loaders]
+            stated = [functools.partial(_read_stated, loaded, partition) for loaded in loaders]
             return StepPhases(readers, [None] * len(source.ends) if tokens else source.ends, batches=batches,
                               stated=stated,
                               opened=lambda index: counted(built[index][0]) and None, shared=shared,
@@ -1672,7 +1678,7 @@ def _compile_phases(
                             tokens=source.ends if tokens else None, steps=None if tokens else source.ends,
                             order_records=lambda ends: opened(len(built) - 1, ends).order_records)
 
-    return _phases_loader([loaded for loaded, _ in built], training, reading, batches, stages,
+    return _phases_loader(loaders, training, reading, batches, stages,
                           token_ends=source.ends if tokens else None)
 
 

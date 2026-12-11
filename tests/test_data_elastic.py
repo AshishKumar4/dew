@@ -8,6 +8,7 @@ pool's own resume is tests/test_multiprocess.py's
 
 import contextlib
 import dataclasses
+import functools
 import itertools
 import json
 import multiprocessing
@@ -130,9 +131,7 @@ def test_an_elastic_position_is_every_readers_and_resumes_on_another_count(saved
     whole = [rows(batch) for batch in itertools.islice(reader(stream(elastic=False), 0, 1), 5)]
     apart = [rows(next(reader(stream(elastic=False), i, saved))) for i in range(saved)]
     assert sorted(itertools.chain(*apart)) != sorted(whole[0])
-    def opened(i, n, w):
-        return worker_reader(stream(), i, n, w)
-    state = check_replay(opened, whole, (saved, 0), (resumed, 0))
+    state = check_replay(opener(stream()), whole, (saved, 0), (resumed, 0))
     assert _position.translates(state) and _position.decode(state) is None
 
 
@@ -151,9 +150,12 @@ def test_a_finite_elastic_read_ends_on_every_reader_at_once_its_last_batch_fille
     assert real[:3] == [17, 19, 21]
 
 
-def worker_reader(chain: Pipeline, index: int, count: int, workers: int):
-    loading = Loading(workers=workers, threads=2, read_buffer=2, worker_buffer=2)
-    return compile(chain, read="indexed", loading=loading, seed=3).train(DataPartition(index, count))
+def opener(chain):
+    """Compile once per worker budget; only the live reader belongs to an individual rank."""
+    @functools.cache
+    def train(workers):
+        return compile(chain, loading=dataclasses.replace(READ, workers=workers), seed=3).train
+    return lambda i, n, w: train(w)(DataPartition(i, n))
 
 
 @pytest.mark.parametrize(("saved", "resumed"), [((2, 3), (4, 2)), ((1, 2), (2, 0))],
@@ -165,7 +167,7 @@ def test_an_elastic_read_in_loading_workers_reads_one_readers_order_and_resumes_
     and the position readers of one count save in workers of one count resumes readers of another
     in another count of workers, in the batches one reader reads from there, without `.elastic()`."""
     whole = [rows(batch) for batch in itertools.islice(reader(stream(elastic=False), 0, 1), 5)]
-    check_replay(lambda i, n, w: worker_reader(stream(), i, n, w), whole, saved, resumed)
+    check_replay(opener(stream()), whole, saved, resumed)
 
 
 def jsonl_ids(tmp_path, *, elastic: bool = True) -> Pipeline:
@@ -210,12 +212,8 @@ def test_an_elastic_stream_in_loading_workers_reads_one_readers_order_and_resume
     def ids_of(batch):
         return np.asarray(batch["id"]).tolist()
 
-    chain = ids(elastic=True)
-    def opened(i, n, w):
-        data = compile(chain, loading=dataclasses.replace(READ, workers=w), seed=3)
-        return data.train(DataPartition(i, n))
     one = [ids_of(batch) for batch in itertools.islice(reader(ids(elastic=False), 0, 1), 5)]
-    check_replay(opened, one, saved, resumed, read=ids_of)
+    check_replay(opener(ids(elastic=True)), one, saved, resumed, read=ids_of)
 
 
 def test_an_elastic_stream_of_one_file_reads_one_order_whatever_its_workers(tmp_path):

@@ -93,11 +93,17 @@ def pooled(build, processes: int, batches: int, state: bytes | None = None,
     a share reads."""
     shards = []
     for index in range(processes):
-        stream = build(DataPartition(index, processes))
-        if state is not None:
-            stream.set_state(state)
-        shards.append(rows(itertools.islice(stream, batches)))
+        with contextlib.closing(build(DataPartition(index, processes))) as stream:
+            if state is not None:
+                stream.set_state(state)
+            shards.append(rows(itertools.islice(stream, batches)))
     return [[row for held in zip(*step, strict=True) for row in held] for step in zip(*shards, strict=True)]
+
+
+def cursor(build, batches: int, partition=DataPartition()) -> bytes:
+    with contextlib.closing(build(partition)) as stream:
+        collections.deque(itertools.islice(stream, batches), maxlen=0)
+        return stream.get_state()
 
 
 # --------------------------------------------------------------------------
@@ -194,11 +200,7 @@ def test_a_mixtures_position_resumes_on_another_process_count():
     for processes in (2, 4):
         assert pooled(build, processes, 6, rows=positions) == whole
 
-    stopped = build(DataPartition(0, 2))
-    positions(itertools.islice(stopped, 2))
-    state = stopped.get_state()
-    if isinstance(stopped, Closeable):
-        stopped.close()
+    state = cursor(build, 2, DataPartition(0, 2))
     for processes in (1, 4):
         assert pooled(build, processes, 4, state, rows=positions) == whole[2:]
 
@@ -401,9 +403,7 @@ def test_a_packed_step_is_the_same_windows_at_every_process_count_and_resumes_on
     assert whole[0], "the chain produced no windows"
     assert pooled(open_stream, 2, 6, rows=windows_of) == whole
     assert pooled(open_stream, 4, 6, rows=windows_of) == whole
-    stopped = open_stream(DataPartition(1, 2))
-    packed_rows(stopped, 2)
-    state = stopped.get_state()
+    state = cursor(open_stream, 2, DataPartition(1, 2))
     assert json.loads(state)["dew_global_position"]["records"] == 8
     for processes in (1, 2, 4):
         assert pooled(open_stream, processes, 4, state, rows=windows_of) == whole[2:]
@@ -424,13 +424,10 @@ def test_a_packed_pass_covers_every_document_once_at_every_process_count(tmp_pat
         assert sorted(row for shard in shards for row in shard) == sorted(whole)
 
 
-def weighted_packed(tmp_path, weights, *, tokenizer: str = "byte"):
-    """Two corpora told apart by their values: 1..40 in the first, 101..124
-    in the second, each document one value repeated three times."""
-    first = document_dir(tmp_path / "first", [[index + 1] * 3 for index in range(40)])
-    second = document_dir(tmp_path / "second", [[index + 101] * 3 for index in range(24)],
-                          tokenizer=tokenizer)
-    return {first: weights[0], second: weights[1]}, first, second
+@pytest.fixture(scope="module")
+def packed_pair(tmp_path_factory):
+    root = tmp_path_factory.mktemp("packed-pair")
+    return packed_corpus(root / "first"), document_dir(root / "second", [[101 + i] * 3 for i in range(24)])
 
 
 def grains_corpora(weights) -> pygrain.MapDataset:
@@ -447,32 +444,18 @@ def corpus_of(window: tuple[int, ...]) -> int:
     return corpora.pop()
 
 
-def test_weighted_packed_corpora_fill_every_step_at_their_shares(tmp_path):
-    """MaxText's weighted `grain_train_files`, over packed windows: every
-    window is one corpus's documents, and the stream's windows come from the
-    corpora Grain's own `MapDataset.mix` reads at each position, which holds
-    every prefix to each corpus's share of it within one. At 3:1 a batch of
-    four is three and one."""
-    weights = (3.0, 1.0)
-    stores, _, _ = weighted_packed(tmp_path, weights)
-    rows = [row for batch in packed_rows(trained(mixed_packed(stores)).train(DataPartition()), 12)
-            for row in batch]
-    drawn = [corpus_of(row) for row in rows]
-    grains = grains_corpora(weights)
-    assert drawn == [grains[position] for position in range(len(drawn))]
-    assert all(drawn[step * 4:step * 4 + 4].count(1) == 1 for step in range(12))
-
-
-def test_weighted_packed_corpora_resume_on_another_process_count(tmp_path):
-    stores, _, _ = weighted_packed(tmp_path, (1.0, 1.0))
-    open_stream = trained(mixed_packed(stores)).train
-    whole = pooled(open_stream, 1, 6, rows=windows_of)
-
-    stopped = open_stream(DataPartition(0, 2))
-    packed_rows(stopped, 2)
-    state = stopped.get_state()
+def test_weighted_packed_corpora_fill_every_step_at_their_shares(packed_pair):
+    """Whole windows follow Grain's member order, including when a differently sized pool resumes."""
+    weights = (3., 1.)
+    build = trained(mixed_packed(dict(zip(packed_pair, weights, strict=True)))).train
+    whole = pooled(build, 1, 12, rows=windows_of)
+    drawn = [corpus_of(row) for batch in whole for row in batch]
+    grain = grains_corpora(weights)
+    assert drawn == [grain[i] for i in range(len(drawn))]
+    assert all(batch.count(1) == 1 for batch in (drawn[i:i + 4] for i in range(0, len(drawn), 4)))
+    saved = cursor(build, 2, DataPartition(0, 2))
     for processes in (1, 4):
-        assert pooled(open_stream, processes, 4, state, rows=windows_of) == whole[2:]
+        assert pooled(build, processes, 10, saved, rows=windows_of) == whole[2:]
 
 
 class Asked(pygrain.IterDataset):
@@ -535,12 +518,12 @@ def test_a_packed_stream_asks_each_corpus_its_position_only_after_the_corpus_rea
         assert packed_rows(resumed, 4) == rest
 
 
-def test_a_weighted_packed_pass_counts_and_scores_every_corpus(tmp_path):
+def test_a_weighted_packed_pass_counts_and_scores_every_corpus(packed_pair):
     """The pass is the fewest windows in which every corpus has been read once, and
     the validation pass reads each held-out window at most once."""
-    stores, first, second = weighted_packed(tmp_path, (1.0, 1.0))
+    stores = dict.fromkeys(packed_pair, 1.)
     loaded = trained(mixed_packed(stores), batch=2)
-    alone = [trained(ordered(packed(url)), batch=2).records for url in (first, second)]
+    alone = [trained(ordered(packed(url)), batch=2).records for url in stores]
     # At even weights the mix reads its corpora in turn from the first, the larger, whose last
     # window is the mix's 2 * 20 - 1th.
     assert alone[0] == max(alone) and loaded.records == 2 * max(alone) - 1
@@ -552,7 +535,9 @@ def test_a_weighted_packed_pass_counts_and_scores_every_corpus(tmp_path):
 
 
 def test_corpora_from_different_tokenizers_are_not_mixed(tmp_path):
-    stores, _, _ = weighted_packed(tmp_path, (1.0, 1.0), tokenizer="gpt2")
+    first = packed_corpus(tmp_path / "first")
+    second = document_dir(tmp_path / "second", [[101, 102, 103]], tokenizer="gpt2")
+    stores = {first: 1., second: 1.}
     with pytest.raises(ValueError):
         trained(mixed_packed(stores))
 
@@ -572,10 +557,10 @@ def phased_packed(*entries: tuple[str | dict[str, float], int | None]) -> Loader
                             for stores, until in entries)))
 
 
-def test_phases_switch_the_mixture_at_a_step(tmp_path):
+def test_phases_switch_the_mixture_at_a_step(packed_pair):
     """Rigel's curriculum: three steps of the first corpus alone, then both
     at equal shares, every step of the second phase half of each."""
-    _, first, second = weighted_packed(tmp_path, (1.0, 1.0))
+    first, second = packed_pair
     both = {first: 1.0, second: 1.0}
 
     steps = packed_rows(phased_packed((first, 3), (both, None)).train(DataPartition()), 7)
@@ -691,11 +676,11 @@ def test_every_phase_declares_the_most_documents_a_window_of_any_phase_holds(tmp
     assert {batch["text_coordinates"].max_segments for batch in batches} == {4}
 
 
-def test_a_run_of_one_mixture_resumes_into_phases_that_begin_with_it(tmp_path):
+def test_a_run_of_one_mixture_resumes_into_phases_that_begin_with_it(packed_pair):
     """Resuming onto a changed mixture is refused, but resuming onto a phase
     list whose first phase is the run's mixture, with a boundary it has not
     passed, is the same run with a switch ahead of it, at any process count."""
-    _, first, second = weighted_packed(tmp_path, (1.0, 1.0))
+    first, second = packed_pair
     both = {first: 1.0, second: 1.0}
     stopped = trained(ordered(packed(first))).train(DataPartition())
     packed_rows(stopped, 2)
@@ -711,12 +696,12 @@ def test_a_run_of_one_mixture_resumes_into_phases_that_begin_with_it(tmp_path):
         phased_packed((first, 1), (both, None)).train(DataPartition()).set_state(state)
 
 
-def test_a_phased_run_resumes_past_a_switch_and_refuses_a_changed_history(tmp_path):
+def test_a_phased_run_resumes_past_a_switch_and_refuses_a_changed_history(packed_pair):
     """Two steps into the second phase, the position names the first phase
     and where it ended. The same list, or one with a phase appended, resumes
     on the next step; a list that moved the finished boundary or changed the
     finished mixture, or a run of one order, is refused."""
-    _, first, second = weighted_packed(tmp_path, (1.0, 1.0))
+    first, second = packed_pair
     both = {first: 1.0, second: 1.0}
     stream = phased_packed((first, 3), (both, None)).train(DataPartition())
     packed_rows(stream, 5)
@@ -736,12 +721,12 @@ def test_a_phased_run_resumes_past_a_switch_and_refuses_a_changed_history(tmp_pa
         trained(mixed_packed(both)).train(DataPartition()).set_state(state)
 
 
-def test_phases_are_a_list_of_ends_and_a_ramp_ends_none_on_the_token_clock(tmp_path):
+def test_phases_are_a_list_of_ends_and_a_ramp_ends_none_on_the_token_clock(packed_pair):
     """Phases end at rising steps, the last running on; a batch ramp cuts the steps of phases on the step
     clock (`test_step_phases.test_phases_under_a_ramp_end_after_the_ramps_steps`), and is refused phases on
     the committed-token clock, which end at the step whose commit reaches their tokens, as a token budget
     refuses one."""
-    _, first, second = weighted_packed(tmp_path, (1.0, 1.0))
+    first, second = packed_pair
     with pytest.raises(ValueError):
         phased_packed((first, 3), (second, 3), (first, None)).train(DataPartition())
     with pytest.raises(ValueError):
@@ -764,13 +749,13 @@ def token_phases(stages):
     return [Phase(data, None if tokens is None else Tokens(next(ends))) for data, tokens in stages]
 
 
-def test_a_schedule_reads_a_stage_until_the_run_ends_it_then_reads_as_its_phases_do(tmp_path):
+def test_a_schedule_reads_a_stage_until_the_run_ends_it_then_reads_as_its_phases_do(packed_pair):
     """A stage of a schedule reads on until the run ends it, where its commits reached its tokens
     (`PhasedStream.ending`). Ended after three steps, it reads what phases switching at that step
     read, the first stage's corpus continuing in the second where the stage left it, not where the
     rows read past the end did, on one process or two; its position holds where the stage ended, and a
     position past that resumes there."""
-    _, first, second = weighted_packed(tmp_path, (1.0, 1.0))
+    first, second = packed_pair
     both = {first: 1.0, second: 1.0}
     whole = pooled(phased_packed((first, 3), (both, None)).train, 1, 7, rows=windows_of)
     def open_stream(partition: DataPartition) -> PhasedStream:
@@ -797,12 +782,12 @@ def test_a_schedule_reads_a_stage_until_the_run_ends_it_then_reads_as_its_phases
     assert packed_rows(again, 2) == whole[5:7]
 
 
-def test_a_schedules_position_holds_the_tokens_its_finished_stages_ended_at(tmp_path):
+def test_a_schedules_position_holds_the_tokens_its_finished_stages_ended_at(packed_pair):
     """A schedule's saved position holds the committed tokens each stage it finished ended at, beside
     where in its records: the same schedule, or one whose later stages changed, resumes it, reading on
     alike, and one whose finished stage ends at other tokens is refused, which would have read on in its
     next stage at once, as though the run had committed the new tokens (row 1871)."""
-    _, first, second = weighted_packed(tmp_path, (1.0, 1.0))
+    first, second = packed_pair
     both = {first: 1.0, second: 1.0}
     stream = scheduled_packed((first, 1000), (both, None)).train(DataPartition())
     packed_rows(stream, 3)
@@ -820,11 +805,11 @@ def test_a_schedules_position_holds_the_tokens_its_finished_stages_ended_at(tmp_
         scheduled_packed((first, 5000), (both, None)).train(DataPartition()).set_state(ended)
 
 
-def test_a_schedule_counts_the_tokens_of_every_stage_but_its_last(tmp_path):
+def test_a_schedule_counts_the_tokens_of_every_stage_but_its_last(packed_pair):
     """Every stage but the last commits a count of tokens, at least one; the last runs on, or ends
     the data at its own. Only a stage on the token clock, and not the last, ends where the run
     stands, and phases on the step clock end at their steps."""
-    _, first, second = weighted_packed(tmp_path, (1.0, 1.0))
+    first, second = packed_pair
     for stages in ((), (Phase(ordered(packed(first))), Phase(ordered(packed(second)), Tokens(10))),
                    (Phase(ordered(packed(first)), Tokens(0.5)), Phase(ordered(packed(second))))):
         with pytest.raises(ValueError):
@@ -1013,10 +998,9 @@ def test_a_ramped_steps_position_counts_every_process(data):
     assert [len(step) for step in whole] == [2, 2, 2, 2, 4, 4]
     assert pooled(build, 2, 6) == whole
     for steps in (3, 4):
-        stopped = build(DataPartition(1, 2))
-        taken(stopped, steps)
-        assert json.loads(stopped.get_state())["dew_global_position"]["records"] == 2 * steps
-        assert pooled(build, 2, 6 - steps, stopped.get_state()) == whole[steps:]
+        state = cursor(build, steps, DataPartition(1, 2))
+        assert json.loads(state)["dew_global_position"]["records"] == 2 * steps
+        assert pooled(build, 2, 6 - steps, state) == whole[steps:]
 
 
 @pytest.mark.parametrize("data", [indexed_data, batch_shuffled_data])
@@ -1027,11 +1011,10 @@ def test_a_ramped_run_resumed_by_more_processes_inside_a_batch_reads_on_in_order
     steps are the one process's."""
     build = ramped(data(64, 4), Ramp(start=2, increment=2, samples=2)).train
     whole = pooled(build, 1, 5)
-    stopped = build(DataPartition())
-    taken(stopped, 1)
+    state = cursor(build, 1)
     assert [len(step) for step in whole] == [2, 4, 4, 4, 4]
-    assert json.loads(stopped.get_state())["dew_global_position"]["records"] == 2
-    assert pooled(build, 4, 4, stopped.get_state()) == whole[1:]
+    assert json.loads(state)["dew_global_position"]["records"] == 2
+    assert pooled(build, 4, 4, state) == whole[1:]
 
 
 def test_a_ramp_reads_through_a_captioned_datasets_tokenized_stream():
@@ -2241,12 +2224,12 @@ def test_an_unseeded_mix_reads_its_members_in_the_order_it_declares_them(read):
         assert ids(itertools.islice(first, 2)) == [[1000, 2000, 1001, 2001], [1002, 2002, 1003, 2003]]
 
 
-def test_a_phased_runs_statistics_count_each_phase_it_reached(tmp_path):
+def test_a_phased_runs_statistics_count_each_phase_it_reached(packed_pair):
     """A run's statistics count every phase it has opened: a corpus its second phase adds to the first's
     is counted beside it, where only the first phase's loader was counted, its corpus alone; the corpus
     both phases read is counted once, as a run of the first phase alone counts it, where each phase's
     loader measures the same prefix of it."""
-    _, first, second = weighted_packed(tmp_path, (1.0, 1.0))
+    first, second = packed_pair
     data = phased_packed((first, 3), ({first: 1.0, second: 1.0}, None))
     with contextlib.closing(data.train(DataPartition())) as stream:
         list(itertools.islice(stream, 4))
