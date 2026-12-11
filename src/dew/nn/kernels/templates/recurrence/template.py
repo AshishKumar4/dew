@@ -22,6 +22,7 @@ from typing import ClassVar, Literal
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import tokamax
 from jax.ad_checkpoint import checkpoint_name
 
@@ -303,6 +304,14 @@ def ranged(dtype, delta: bool, bound: float | None) -> bool:
     return delta and jnp.dtype(dtype) == jnp.float16 and bound is None
 
 
+_ARRAYS = (jax.Array, jax.ShapeDtypeStruct, np.ndarray)
+"""The bound call's leaves a price traces as its inputs (`Mosaic.priced_seconds`), every other leaf a
+constant of its trace."""
+
+_TRAINED = ("query", "key", "value", "g", "beta")
+"""The operands a training call's price takes its gradient of (`Mosaic.priced_seconds`): those whose gradients
+the fast backward forms (`mosaic_rule`'s), each a launch's."""
+
 _KEYED = ("starts", "firsts", "skip", "forked", "reads", "gate", "weight")
 """`mosaic_rule`'s operands past its first six, as `chunk_forward.kept_forward` takes them by name."""
 
@@ -319,6 +328,14 @@ def trained_form(delta: bool, rounded: bool, dtype, *, per_key: bool, wide: bool
     one norm pass a layer spared."""
     return normed is None and mainloop_backward.fast_backward_form(delta, rounded, dtype, per_key=per_key,
                                                                    wide=wide)
+
+
+def _trains_form(ba: tokamax.BoundArguments) -> bool:
+    """Whether the template trains the bound call's form (`trained_form`), as `mosaic_rule` reads it."""
+    arguments = ba.arguments
+    return trained_form(arguments.get("delta", True), arguments.get("rounded", False), _dtype(ba),
+                        per_key=arguments["g"].ndim == 4, wide=arguments.get("wide", False),
+                        normed=arguments.get("normed"))
 
 
 def _refused_backward(dtype, delta: bool, g) -> NotImplementedError:
@@ -568,48 +585,55 @@ class Mosaic(base.Template[mainloop.Tiles]):
 
     def priced_seconds(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles, target: targets.GpuTarget, *,
                        training: bool) -> float | None:
-        """The call at `tiles` priced on `target`: its forward alone's launches, or with `training` the
-        forward its fast backward keeps and that backward's, each by the work its emission counts from its
-        traced body (`emission.launched_kernels`, its loops' trips as its walks state them) at the programs a
-        multiprocessor runs of it at once (`cost.launch_seconds`: its residency, as its plan states it and
-        its compile holds it, `emission.resident_at`, and the latency its warps hide by it, Little's law at
-        a warp's issue interval, `cost.latency_bound`), as `selective.Selective` prices its forms. A launch
-        of one program a multiprocessor at a thread's whole registers (a looped launch at a long chunk) hides
-        no latency another program beside it would; its price says so where a rate of the tensor cores
-        does not. None where its emission counts a launch's work in none."""
+        """The call at `tiles` priced on `target`: its forward alone's launches (at `Tiles.forward` where it
+        takes its own), or with `training` the forward its fast backward keeps and that backward's, each by
+        the work its emission counts from its traced body (`emission.launched_kernels`, its loops' trips as
+        its walks state them) at the programs a multiprocessor runs of it at once (`cost.launch_seconds`:
+        its residency as its launch was built with it, `emission.resident_of`, as its compile holds it,
+        `emission.resident_at`, and the latency its warps hide by it, Little's law at a warp's issue
+        interval, `cost.latency_bound`), as `selective.Selective` prices its forms. A launch of one program a
+        multiprocessor at a thread's whole registers (a looped launch at a long chunk) hides no latency
+        another program beside it would; its price says so where a rate of the tensor cores does not. Every
+        array of the bound call (its reads, documents, skip, fork and norm operands among them) is an input
+        of the trace, as the call takes it; the training call's gradient is its queries', keys', values',
+        decays' and write gates'. None where its emission counts a launch's work in none."""
         from dew.nn.kernels.templates import emission
 
-        arguments = ba.arguments
-        names = ("query", "key", "value", "g", "beta", "state", "starts")
-        given = [arguments.get(name) for name in names]
-        shapes = [None if x is None else jax.ShapeDtypeStruct(x.shape, x.dtype) for x in given]
-        options = {name: value for name, value in arguments.items() if name not in names}
-        joined = tiles if training else dataclasses.replace(tiles, forward=None)
+        joined = tiles if training else dataclasses.replace(tiles.forward or tiles, forward=None)
+        found, tree = jax.tree_util.tree_flatten_with_path(dict(ba.arguments))
+        leaves = [leaf for _, leaf in found]
+        arrays = [index for index, leaf in enumerate(leaves) if isinstance(leaf, _ARRAYS)]
+        trained_at = [arrays.index(index) for index, (path, _) in enumerate(found)
+                      if path in {(jax.tree_util.DictKey(name),) for name in _TRAINED}]
 
         def forward(*operands):
-            return self._fwd(*operands, config=joined, **options)[0]
+            given = list(leaves)
+            for index, operand in zip(arrays, operands, strict=True):
+                given[index] = operand
+            return self._fwd(**jax.tree.unflatten(tree, given), config=joined)[0]
 
         def trained(*operands):
             def taken(*differentiated):
-                return forward(*differentiated, *operands[5:])
+                given = list(operands)
+                for at, operand in zip(trained_at, differentiated, strict=True):
+                    given[at] = operand
+                return forward(*given)
 
-            out, pull = jax.vjp(taken, *operands[:5])
+            out, pull = jax.vjp(taken, *(operands[at] for at in trained_at))
             return pull(out)
 
+        shapes = [jax.ShapeDtypeStruct(leaves[index].shape, leaves[index].dtype) for index in arrays]
         with generation.assumed(target), report.launching(self, ba, joined):
             traced = jax.make_jaxpr(trained if training else forward)(*shapes)
-        if not (found := emission.launched_kernels(traced.jaxpr)):
+        if not (counted := emission.launched_kernels(traced.jaxpr)):
             return None
-        planned = {launch.name.split("__")[0]: launch
-                   for launch in self.launches(ba, joined, target, backward=training)}
 
         def resident(kernel) -> int:
-            plan = planned.get(str(kernel.params.get("name", "")).split("__")[0])
-            return emission.resident_at(kernel, 1 if plan is None else plan.resident, target)
+            return emission.resident_at(kernel, emission.resident_of(kernel), target)
 
-        return sum(cost.launch_seconds(counted.work, emission.launch_programs(kernel), target,
-                                       resident=resident(kernel), warps=counted.warps)
-                   for kernel, counted in found)
+        return sum(cost.launch_seconds(launched.work, emission.launch_programs(kernel), target,
+                                       resident=resident(kernel), warps=launched.warps)
+                   for kernel, launched in counted)
 
     @staticmethod
     def launched() -> targets.GpuTarget:
@@ -856,7 +880,9 @@ class Mosaic(base.Template[mainloop.Tiles]):
         # Each legal chunk from the model's down to a role's rows (its tiles hold and its fast backward holds
         # at them), the least priced by its launches (`priced_seconds`) where the device states its
         # multiprocessors, else the model's: the closed form prices work at its units' rates, not what a
-        # launch holding one program a multiprocessor leaves unhidden.
+        # launch holding one program a multiprocessor leaves unhidden. Priced as the call runs: its training
+        # call where the fast backward takes its form, else its forward alone, whose gradient another kernel
+        # trains (`trains`: an fp16 SSD's, the port's) or which runs none (a gated norm in its output launch).
         held = []
         while True:
             tiles = self._chunked(ba, target, chunk, max(alone, chunk))
@@ -867,9 +893,10 @@ class Mosaic(base.Template[mainloop.Tiles]):
             if chunk == family.role_rows:
                 break
             chunk //= 2
-        if not held:
-            return tiles
-        return min(held, key=lambda tiles: self._priced(ba, tiles, target, training=True))
+        if len(held) < 2:
+            return held[0] if held else tiles
+        training = _trains_form(ba)
+        return min(held, key=lambda tiles: self._priced(ba, tiles, target, training=training))
 
     def _chunked(self, ba: tokamax.BoundArguments, target: targets.GpuTarget, chunk: int, alone_chunk: int
                  ) -> mainloop.Tiles | None:
@@ -908,7 +935,8 @@ class Mosaic(base.Template[mainloop.Tiles]):
                 forward = longer[0]
             elif longer:
                 priced = longer if here is None else [*longer, here]
-                forward = min(priced, key=lambda tiles: self._priced(ba, tiles, target, training=False))
+                forward = priced[0] if len(priced) == 1 else min(
+                    priced, key=lambda tiles: self._priced(ba, tiles, target, training=False))
             if forward is None:
                 # No tiles hold a forward alone, the training call's neither: none serve the call.
                 return None
@@ -1245,12 +1273,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
         (`_backward_holds`), the rule's gradient (`mosaic_rule`) refusing every other call."""
         if generation.backend() == "cpu" and bundle(target) is None:
             target = self.launch_target()
-        arguments = ba.arguments
-        dtype = jnp.result_type(*(arguments[name].dtype for name in ("query", "key", "value")))
-        forms = trained_form(arguments.get("delta", True), arguments.get("rounded", False), dtype,
-                             per_key=arguments["g"].ndim == 4, wide=arguments.get("wide", False),
-                             normed=arguments.get("normed"))
-        if not forms:
+        if not _trains_form(ba):
             return False
         fits = self.fits(ba, target)
         return bool(fits) and self._backward_holds(ba, fits[0], target)

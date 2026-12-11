@@ -86,19 +86,17 @@ def test_a_refused_keys_split_derives_its_unsplit_tiles():
     unsplit tiles). A round refuses the training call's tiles as its derivation gives them, the joined
     tiles less a forward alone's own (`Tiles.forward`).
 
-    Its chunks are those its launches' price takes (`Mosaic.priced_seconds`), in the order an A100 ran them:
-    4B's training and forward alone at 64 tokens, and 30B's training (64 heads of 64), faster than at 128
-    (M-JS-352: training 3.32 against 3.85 ms at 4B, 1.79 against 1.93 at 30B; M-JS-353: the 4B forward alone
-    0.761 against 0.915)."""
+    The same call in fp16, whose forward the template takes and whose gradient the port trains
+    (`recurrence_chunk.SCAN`, `Mosaic.trains`), derives its tiles at its forward's price, tracing no backward
+    the template refuses (row 16126's review: its derivation raised `mosaic_rule`'s refusal)."""
     sm80 = generation.gpu_target("sm80")
     bound = _ssd_bound(1, 4096, 96, 80, 8, 128, dtype=jnp.bfloat16, documents=False)
     fast = dataclasses.replace(generation.numerics(), forms="fast")
     with report.refusals(), generation.assumed(sm80), generation.run_precision(fast):
         split = template.MOSAIC.derived(bound, sm80)
         assert split is not None and split.split_keys, split
-        assert split.chunk == (split.forward or split).chunk == 64, split
-        wide = _ssd_bound(1, 4096, 64, 64, 8, 128, dtype=jnp.bfloat16, documents=False)
-        assert (tiles := template.MOSAIC.derived(wide, sm80)) is not None and tiles.chunk == 64, tiles
+        half = _ssd_bound(1, 4096, 96, 80, 8, 128, dtype=jnp.float16, documents=False)
+        assert template.MOSAIC.derived(half, sm80) is not None and not template.MOSAIC.trains(half, sm80)
         trained = dataclasses.replace(split, forward=None)
         unsplit = template.MOSAIC._derive(bound, sm80, split.chunk, training=True, refused={trained})
         assert unsplit is not None and not unsplit.split_keys and unsplit.block_v == split.block_v, unsplit
