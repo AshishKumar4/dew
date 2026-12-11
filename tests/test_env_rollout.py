@@ -13,7 +13,6 @@ import pytest
 from flax import struct
 from recording import bits
 
-from dew.objectives.base import Shown
 from dew.objectives.rl.control import ActorCritic, ControlPPOObjective, ControlRollout
 from dew.rl.env import Batched, TimeLimit, TimeStep
 from dew.training import TrainerAdvanced
@@ -175,11 +174,6 @@ class Seen(Walk):
     @staticmethod
     def seen(x, push):
         return {"position": x[None], "distance": jnp.abs(x)[None], "push": push}
-
-
-SHOWN = {"return": Shown(better="higher"), "steps": Shown(better="higher"),
-         "distance": Shown(better="lower"), "push": Shown()}
-"""How a walk's episode scores show: a longer and better-paid episode, nearer the origin, is better."""
 
 
 def test_a_pool_is_refused_a_rollout_that_checkpoints_its_state_as_its_run_starts(tmp_path):

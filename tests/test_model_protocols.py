@@ -96,8 +96,10 @@ def _cotangent(logits: jax.Array | jax.ShapeDtypeStruct) -> jax.Array:
 
 def gradient(model, variables, tokens, cotangent, **apply) -> dict:
     """The gradient of `<model's output, cotangent>` in every floating parameter, by path
-    (`floating_gradient`)."""
-    return floating_gradient(lambda held: model.apply(held, tokens, **apply), variables, cotangent)
+    (`floating_gradient`), compiled as one program: op by op its backward compiled 1,700 to 2,300 programs
+    of its own (row 7665)."""
+    return jax.jit(lambda variables, tokens, cotangent: floating_gradient(
+        lambda held: model.apply(held, tokens, **apply), variables, cotangent))(variables, tokens, cotangent)
 
 
 dtypes = pytest.mark.parametrize("dtype", DTYPES)
@@ -106,10 +108,11 @@ dtypes = pytest.mark.parametrize("dtype", DTYPES)
 @attending("reference")
 @pytest.mark.shared_setup("models", by=r"[a-z0-9_+]+(?:-[a-z0-9_+]+)*")
 @pytest.mark.parametrize("name", WITNESSED)
-def test_a_token_models_reads_and_cache_invariance_match_its_forward(name):
+def test_a_token_models_reads_cache_invariance_and_gradients_match_its_forward(name):
     """A token model's `logits`, `logits_from_hidden` and `output_table` contraction agree bit for bit
-    with its forward (at both checkpoint dtypes for decoders), and neither `logits` nor `hidden_states`
-    writes a `cache` or alters an allocated decode cache."""
+    with its forward (at both checkpoint dtypes for decoders), neither `logits` nor `hidden_states`
+    writes a `cache` or alters an allocated decode cache, and a decoder's gradients through `logits` are
+    its forward's, bit for bit, each one program (`gradient`)."""
     source, read = loaded(name, "float32"), reads(name, "float32")
     model, variables = source.model, source.variables
     if name in DECODERS:
@@ -130,19 +133,10 @@ def test_a_token_models_reads_and_cache_invariance_match_its_forward(name):
                                             method=method, mutable=True)
             same(written_c["cache"], cache)
             same(beside, without)
-
-@attending("reference")
-@pytest.mark.shared_setup("models", by=r"[a-z0-9_+]+(?:-[a-z0-9_+]+)*")
-@pytest.mark.parametrize("name", [name for name in WITNESSED if name in DECODERS])
-def test_a_decoders_gradients_through_its_logits_match_its_forwards(name):
-    """A decoder's gradients through `logits` match its forward's, bit for bit, each run eagerly as the
-    reads are: a test apart from its reads', so each runs its own eager programs (row 7665: together they
-    compiled 1,700 to 2,300 programs, 40 to 53 s of a cold run)."""
-    source, rows = loaded(name, "float32"), tokens(name, "float32")
-    model, variables = source.model, source.variables
-    cotangent = _cotangent(jax.eval_shape(lambda: model.apply(variables, rows, method="logits")))
-    same(gradient(model, variables, rows, cotangent, method="logits"),
-         gradient(model, variables, rows, cotangent))
+    if name in DECODERS:
+        cotangent = _cotangent(read.logits)
+        same(gradient(model, variables, read.tokens, cotangent, method="logits"),
+             gradient(model, variables, read.tokens, cotangent))
 
 
 # DiffusionGemma: the clean read is the causal encoder over the shared tree.

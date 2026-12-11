@@ -7,7 +7,6 @@ its run resumed and its sampling rerun; and its first step under other rows, onc
 import contextlib
 import dataclasses
 import functools
-import itertools
 import json
 import typing
 from collections.abc import Callable, Mapping
@@ -68,9 +67,7 @@ class Scenario:
     from: the cell's trained run, or the cell's root, where it samples what it writes there itself
     (`sampled_from`). Where an axis's values are flows of their own (an RL method, a diffusion LM's
     objective, a way of serving: programs and state none of the others runs), each value's first cell holds
-    the claims a run of its own shows (`apart`, `firsts`). Where its runs read the LM data path, the axes
-    over whose every value its first cell holds the rows claims (`laid`, none for its first cell alone;
-    `LAID`)."""
+    the claims a run of its own shows (`apart`, `firsts`)."""
 
     axes: Mapping[str, tuple]
     run: Callable[[Mapping, Path], None] | None = None
@@ -79,7 +76,6 @@ class Scenario:
     trained: Callable[[Mapping, Path], Recorded | Called] | None = None
     sampled: str | None = None
     sampled_from: str = "run"
-    laid: tuple[str, ...] | None = None
     admits: Callable[[dict], bool] | None = None
     apart: tuple[str, ...] = ()
     claims: Callable[[Mapping, Path], None] | None = None
@@ -88,6 +84,13 @@ class Scenario:
     trains: Callable[[Mapping], bool] | None = None
     """Where `run` trains some cells and does more for others, the cells whose run is their training alone
     (`trained`'s, held to nothing past it)."""
+    resumed: bool = True
+    """Whether the resume claim holds the scenario's first cells, False where another scenario's run holds the
+    state it restores (a hybrid's trainer state is a dense decoder's, its mixers keeping none across steps);
+    their claims are then the cell test's."""
+    resumed_by: Callable[[Mapping], object] | None = None
+    """Where its first cells' runs restore one kind of state, the key grouping them: the resume claim holds
+    each group's first alone (two language RL methods' rollouts, two diffusion LM objectives' noise draws)."""
     pauses: bool = False
     """Whether the resume claim pauses a run of its own, its stop's save the one its resumed run starts from,
     where every other scenario's starts from the checkpoint its uninterrupted run keeps there
@@ -115,6 +118,17 @@ class Scenario:
         """Whether `cell`'s run is its training (`run` None, or a cell `trains` names): a first cell's is the
         resume claim's uninterrupted run, held to `claims` there, never trained again apart."""
         return self.run is None or (self.trains is not None and self.trains(cell))
+
+    def resumes(self, cell: Mapping) -> bool:
+        """Whether the resume claim holds `cell`: a first cell of a trained scenario that resumes, the first
+        of its group (`resumed_by`)."""
+        firsts = self.firsts()
+        if self.trained is None or not self.resumed or cell not in firsts:
+            return False
+
+        def group(each: Mapping) -> object:
+            return None if self.resumed_by is None else self.resumed_by(each)
+        return cell == next(first for first in firsts if group(first) == group(cell))
 
     def firsts(self) -> list[dict]:
         """The cells where the scenario holds the claims a run of its own shows: its first cell at each value
@@ -701,21 +715,21 @@ PRECISIONS = ("32-true", "bf16-mixed")
 SCENARIOS: Mapping[str, Scenario] = {
     "Dense language-model pretraining": Scenario(
         {"precision": PRECISIONS, "rows": ("padded", "packed"), "memory": (None, "full"), "devices": (1, 2),
-         "read": ("memory", "indexed", "streamed")}, trained=dense_lm_trained, sampled="generated", laid=(),
+         "read": ("memory", "indexed", "streamed")}, trained=dense_lm_trained, sampled="generated",
         claims=dense_lm, pauses=True),
     "Pretrained fine-tuning": Scenario(
         {"precision": PRECISIONS, "adapter": ("full", "lora"), "quantization": (None, "qat", "ptq"),
-         "devices": (1, 2)}, trained=pretrained_trained, sampled="generated", laid=(), claims=pretrained),
+         "devices": (1, 2)}, trained=pretrained_trained, sampled="generated", claims=pretrained),
     "Diffusion language models": Scenario(
         {"objective": tuple(DIFFUSION_LMS), "precision": PRECISIONS, "rows": ("padded", "packed", "windows"),
          "devices": (1, 2)}, trained=diffusion_lm_trained, sampled="diffusion_sampled", admits=windowed,
-        apart=("objective",), claims=diffusion_lm),
+        apart=("objective",), claims=diffusion_lm, resumed_by=lambda cell: None),
     "Hybrid and state-space models": Scenario(
         {"mixer": recurrent(), "precision": PRECISIONS, "rows": ("padded", "packed"), "devices": (1, 2)},
-        trained=hybrid_trained, sampled="generated", laid=("mixer",), claims=hybrid),
+        trained=hybrid_trained, sampled="generated", claims=hybrid, resumed=False),
     "Distributed training": Scenario(
         {"model": ("dense", "moe"), "mesh": ("fsdp", "expert"), "precision": PRECISIONS},
-        trained=distributed_trained, sampled="generated", laid=(), claims=distributed),
+        trained=distributed_trained, sampled="generated", claims=distributed),
     "Diffusion training": Scenario(
         {"precision": PRECISIONS, "quantization": (None, "qat"), "memory": (False, "full"),
          "devices": (1, 2)}, trained=called("diffusion_trained"), sampled="imaged", claims=diffusion),
@@ -724,7 +738,8 @@ SCENARIOS: Mapping[str, Scenario] = {
         trained=called("jepa_trained"), pauses=True),
     "Online post-training": Scenario(
         {"method": (*LANGUAGE_RL, *DIFFUSION_RL), "precision": PRECISIONS, "devices": (1, 2)},
-        trained=online_rl_trained, apart=("method",), claims=online_rl),
+        trained=online_rl_trained, apart=("method",), claims=online_rl,
+        resumed_by=lambda cell: cell["method"] in LANGUAGE_RL),
     "Generation and serving": Scenario(
         {"serving": SERVING, "precision": PRECISIONS,
          "quantization": (None, *typing.get_args(QuantizedDtype)), "prompts": PROMPTS}, serving,
@@ -745,7 +760,7 @@ def _named(cell: Mapping) -> str:
 
 CELLS = [pytest.param(name, cell, id=f"{name}-{_named(cell)}")
          for name, scenario in SCENARIOS.items() for cell in scenario.cells()
-         if not (scenario.trains_alone(cell) and cell in scenario.firsts())]
+         if not (scenario.trains_alone(cell) and scenario.resumes(cell))]
 """Every scenario's cells but the first cells whose run is their training (`Scenario.trains_alone`): the
 resume claim's uninterrupted run is theirs, held to their claims there
 (`test_a_scenarios_run_resumed_ends_on_its_uninterrupted_run_from_its_compiled_programs`)."""
@@ -757,23 +772,25 @@ def test_a_scenarios_cell_holds_the_contracts_its_flow_touches(name, cell, tmp_p
     SCENARIOS[name].held(cell, tmp_path)
 
 
-def first(name: str) -> dict:
-    """A scenario's first cell, where it holds its rows claims (`LAID`)."""
-    return SCENARIOS[name].cells()[0]
-
-
-def first_cells(held: Callable[[Scenario], object]) -> list:
-    """The first cells of every scenario `held` holds (`Scenario.firsts`), as a test's parameters: the
+def first_cells(held: Callable[[Scenario, Mapping], object]) -> list:
+    """The first cells `held` holds of every scenario (`Scenario.firsts`), as a test's parameters: the
     scenario's name and the cell, named by the scenario and the values of its axes apart."""
     def named(name: str, cell: dict) -> str:
         apart = {axis: cell[axis] for axis in SCENARIOS[name].apart}
         return f"{name}-{_named(apart)}" if apart else name
 
     return [pytest.param(name, cell, id=named(name, cell))
-            for name, scenario in SCENARIOS.items() if held(scenario) for cell in scenario.firsts()]
+            for name, scenario in SCENARIOS.items() for cell in scenario.firsts() if held(scenario, cell)]
 
 
-@pytest.mark.parametrize(("name", "cell"), first_cells(lambda scenario: scenario.trained))
+SAMPLED_FROM_RUN = {scenario.sampled: name for name, scenario in reversed(SCENARIOS.items())
+                    if scenario.sampled is not None and scenario.sampled_from == "run"}
+"""Each sampler that samples a trained run, by the first scenario whose resume claim samples with it: its
+programs' reuse is the sampler's, whatever model it samples (the dense, pretrained and distributed runs'
+`generated` alike)."""
+
+
+@pytest.mark.parametrize(("name", "cell"), first_cells(lambda scenario, cell: scenario.resumes(cell)))
 def test_a_scenarios_run_resumed_ends_on_its_uninterrupted_run_from_its_compiled_programs(name, cell,
                                                                                           tmp_path):
     """Resume equals the uninterrupted run, and a resumed run reuses its compiled programs (testing.md's
@@ -783,9 +800,11 @@ def test_a_scenarios_run_resumed_ends_on_its_uninterrupted_run_from_its_compiled
     run again first (row 10137's cut). The sampling's first process starts beside the runs, its imports run
     while they train (`sampling_process`). Where the cell's run is its training (`Scenario.trains_alone`),
     the uninterrupted run is the cell's, held to its claims here (`Scenario.claims`), its cell trained no
-    second time apart (each first cell's run, 14 to 31 s, trained once more by the cell test)."""
+    second time apart (each first cell's run, 14 to 31 s, trained once more by the cell test). The claim
+    holds one first cell of each kind of state a resume restores (`Scenario.resumes`), and one scenario's
+    sampling of each sampler (`SAMPLED_FROM_RUN`)."""
     scenario = SCENARIOS[name]
-    samples = scenario.sampled is not None and scenario.sampled_from == "run"
+    samples = SAMPLED_FROM_RUN.get(scenario.sampled) == name
     with sampling_process(MODULE) if samples else contextlib.nullcontext() as sampling:
         whole = assert_resumes_onto_its_uninterrupted_run(scenario.trained(cell, tmp_path), tmp_path,
                                                           pauses=scenario.pauses)
@@ -806,7 +825,7 @@ def samples_from_its_cached_programs(name: str, cell: Mapping, source: Path, roo
 
 
 @pytest.mark.parametrize(("name", "cell"), first_cells(
-    lambda scenario: scenario.sampled and (scenario.sampled_from == "root" or not scenario.trained)))
+    lambda scenario, _: scenario.sampled and (scenario.sampled_from == "root" or not scenario.trained)))
 def test_a_scenarios_sampling_reruns_from_its_compiled_programs(name, cell, tmp_path):
     """A repeated run reuses its compiled programs, sampling, of what a scenario's first cell writes under its
     root (`samples_from_its_cached_programs`); a scenario that samples its trained run holds it beside its
@@ -852,55 +871,23 @@ def laid(rows: str, seed) -> dict:
     return first_batch(documents.pipe(presets.lm, None, seq_len=inputs, batch=count, **pack))
 
 
-LAID_CELLS = [pytest.param(name, {**first(name), **dict(zip(scenario.laid, values, strict=True))}, site,
-                           id=site)
-              for name, scenario in SCENARIOS.items() if scenario.laid is not None
-              for values in itertools.product(*(scenario.axes[axis] for axis in scenario.laid))
-              for site in ["-".join([name.split()[0].lower(), *map(str, values)])]]
-"""The scenarios whose runs read the LM data path, by their first cells (`Scenario.laid`): a hybrid's at
-each recurrent mixer, each of which resets its state at a document's start in its own arithmetic, a
-distributed run's its dense decoder's (a mixture's routing is a selection, which the rows claims' draws do not
-hold clear of its boundaries, `selection_margins`; the parallelism matrix holds its layouts). The masked
-diffusion LM draws one noise time a row, every document packed in it sharing it, where each run alone draws
-its own, and a mask over a row's every position, a row right-padded drawing other masks for its real tokens
-than its own length's: its rows are held over devices alone, by the parallelism matrix's sequence and fsdp
-cells (tests/test_parallelism_matrix.py, dense_mdlm)."""
-
-LAID_SEEDS = {"dense": {"packed": 8, "padded": 128, "split": 256},
-              "pretrained": {"padded": 32},
-              "distributed": {"split": 256},
-              "hybrid-gated_delta_net": {"packed": 128},
-              "hybrid-kimi_delta_attention": {"packed": 32},
-              "hybrid-lightning_attention": {"packed": 8},
-              "hybrid-mamba": {"packed": 8},
-              "hybrid-mamba2": {"packed": 8},
-              "hybrid-mamba3": {"packed": 256},
-              "hybrid-memory": {"packed": 256},
-              "hybrid-short_conv": {"packed": 8}}
-"""Each site's claims (`LAID`) and their declared check-1 seeds, sized by `seeds_for` paired on the CPU lane
-at 5b91fd892, pretrained's and distributed's at 88edfcc4a (armada, 2026-11-15); the pretrained run's, Kimi
-Delta Attention's, lightning attention's and Mamba-2's at what DEW_CHECK1_QUALIFY sized them at f96c2935a6,
-under the 64 draws sequential stopping reads. The dense decoder holds every
-claim; each recurrent mixer the packed one, where its state resets at a document's start in its own
-arithmetic (padding and a split read no state of a mixer's own: the dense site holds them); the pretrained
-run the padded claim and the distributed run the split one. Every site went red at once in two runs, one
-event, which these cases cover."""
+LAID_SEEDS = {"packed": 8, "padded": 128, "split": 256}
+"""Each claim's declared check-1 seeds (`LAID`), sized by `seeds_for` paired on the CPU lane at 5b91fd892
+(armada, 2026-11-15). The dense LM run holds them: the LM data path's packing, padding and split are each one
+mechanism whatever model reads them, and each recurrent mixer's own state reset at a document's start is held
+where its rows are packed alone (test_mixers' `assert_packs_as_alone`)."""
 
 
-def laid_sites() -> list:
-    """Each rows site's claims (`LAID_CELLS`, `LAID_SEEDS`), as parameters."""
-    return [pytest.param(*cell.values, claim, id=f"{cell.values[2]}-{claim}")
-            for cell in LAID_CELLS for claim in LAID_SEEDS[cell.values[2]]]
-
-
-@pytest.mark.parametrize(("name", "cell", "site", "claim"), laid_sites())
-def test_a_scenarios_first_step_is_the_same_however_its_rows_are_laid(name, cell, site, claim, tmp_path):
+@pytest.mark.parametrize("claim", sorted(LAID_SEEDS))
+def test_a_scenarios_first_step_is_the_same_however_its_rows_are_laid(claim, tmp_path):
     """Packed rows equal their documents run separately, right-padded rows equal unpadded ones on the real
     tokens, and rows split over devices equal one device's read in as many microbatches (testing.md's
-    contracts, `LAID`): the scenario's first step, its loss and the gradient it hands the optimizer, as its
-    own run builds its objective (`RunConfig.prepare`, at the cell's settings, its model in float64 for the
-    truth) over the LM data path's batches of drawn documents (`laid`), on par by check 1
-    (`placement_parity.layouts_agree`) over the site's declared seeds (`LAID_SEEDS`)."""
+    contracts, `LAID`): the dense LM run's first step, its loss and the gradient it hands the optimizer, as
+    its own run builds its objective (`RunConfig.prepare`, at its first cell's settings, its model in float64
+    for the truth) over the LM data path's batches of drawn documents (`laid`), on par by check 1
+    (`placement_parity.layouts_agree`) over the claim's declared seeds (`LAID_SEEDS`)."""
+    name = "Dense language-model pretraining"
+    cell = SCENARIOS[name].cells()[0]
     recorded = SCENARIOS[name].trained(cell, tmp_path)
     run = RunConfig.load(str(recorded.record))
     given = settled({**recorded.settings, **Phase().settings()})
@@ -910,4 +897,4 @@ def test_a_scenarios_first_step_is_the_same_however_its_rows_are_laid(name, cell
 
     stated, arm, reference = LAID[claim]
     layouts_agree(first_steps(objective_of, laid, 64, reference), lambda seed: (np.int32(seed),),
-                  f"{name}: {stated}", arm, reference, seeds=LAID_SEEDS[site][claim])
+                  f"{name}: {stated}", arm, reference, seeds=LAID_SEEDS[claim])

@@ -16,7 +16,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from flax import linen as nn
 from interop_support import extract_fixture
 from model_support import attending
 from reference_error import as_given, assert_as_exact
@@ -56,33 +55,6 @@ CASES = ("plain", "qknorm", "dual", "rect_cropped", "deep")
 
 CASE_SEEDS = {"plain": 64, "qknorm": 128, "dual": 128, "rect_cropped": 64, "deep": 256}
 """Each transformer's declared check-1 seeds, sized paired by `seeds_for` on armada (11-14)."""
-
-
-class Velocity(nn.Module):
-    """The closed-form velocity of the optimal transport path for Gaussian
-    data, which is the model both sides of the flow comparison run."""
-
-    std: float
-
-    @nn.compact
-    def __call__(self, x, temb):
-        sigma = temb.reshape((-1,) + (1,) * (x.ndim - 1)) / 1000.0
-        variance = (1 - sigma) ** 2 * self.std ** 2 + sigma ** 2
-        return x * sigma / variance - x * (1 - sigma) * self.std ** 2 / variance
-
-
-def flow_reference(source):
-    with np.load(source / "sd3_flow.npz") as arrays:
-        return {key: arrays[key] for key in arrays.files}
-
-
-FLOW_CASES = ("flow.plain", "flow.shift3", "flow.dynamic", "flow.linear_dynamic",
-              "flow.terminal", "flow.karras", "flow.exponential")
-
-
-FLOW_TOKENS = (256, 4096)
-"""The latent token counts a flow seed draws between: SD3's 256 patches at 512 pixels to Flux's 4096 packed
-positions at 1024."""
 
 
 # The tiny pipeline the reference tool saves and walks: two CLIP towers, a T5

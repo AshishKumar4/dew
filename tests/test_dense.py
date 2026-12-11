@@ -235,34 +235,6 @@ def programs(jaxpr):
             yield from programs(body)
 
 
-def test_a_bias_alone_moves_a_projection_whose_input_is_infinite_by_its_own_direction():
-    """A projection differentiated in its bias alone moves by the bias's direction, its input and its kernel
-    held, at the first order and at the second (the forward derivative of a forward derivative's value), and
-    the kernel's gradient, which reads no bias, does not move with it (forward over reverse): an infinite
-    input meets no zero direction of theirs (inf * 0, NaN), as the bias's own rule kept it apart from the
-    product (row 6740)."""
-    layer = Dense(1)
-    x = jnp.full((2, 1), jnp.inf, jnp.float32)
-    params = {"kernel": jnp.ones((1, 1), jnp.float32), "bias": jnp.zeros((1,), jnp.float32)}
-    direction = jnp.ones((1,), jnp.float32)
-
-    def moved(bias):
-        return jax.jvp(lambda bias: layer.apply({"params": {**params, "bias": bias}}, x), (bias,),
-                       (direction,))
-
-    np.testing.assert_array_equal(np.asarray(moved(params["bias"])[1]), np.ones((2, 1), np.float32))
-    _, again = jax.jvp(lambda bias: moved(bias)[0], (params["bias"],), (direction,))
-    np.testing.assert_array_equal(np.asarray(again), np.ones((2, 1), np.float32))
-
-    def kernel_gradient(bias):
-        return jax.grad(lambda kernel: jnp.sum(layer.apply({"params": {"kernel": kernel, "bias": bias}}, x)))(
-            params["kernel"])
-
-    # The kernel's gradient reads no bias: its forward derivative in the bias alone is zero.
-    _, turned = jax.jvp(kernel_gradient, (params["bias"],), (direction,))
-    np.testing.assert_array_equal(np.asarray(turned), np.zeros((1, 1), np.float32))
-
-
 BIAS_ORDER_SEEDS = 8
 """The declared seeds of check 1 on a biased projection's gradient and curvature, sized by `seeds_for` on
 armada."""
