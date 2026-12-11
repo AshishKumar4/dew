@@ -156,34 +156,6 @@ def test_a_decision_run_whose_head_holds_no_backbone_of_its_family_exports_as_it
 
 
 @pytest.mark.shared_setup("saved_decision_run")
-def test_a_run_started_from_a_saved_run_resumes_with_its_source_and_its_release_gone(tmp_path, monkeypatch,
-                                                                                    saved_decision_run):
-    """A decision run started from a saved decision run (`--pretrained <run>`) resumes on a host that lacks
-    both the saved run and its release, and trains its second step: its resume builds the model and task
-    its own step declares, its tokenizer the copy it holds, the saved run it started from neither pinned,
-    read nor exported again (row 15383: it refused, the saved run's record and step gone, and exported
-    that run whole on a cold cache). It resumes the step its trainer restores, one its local tier alone
-    holds (row 15504: its persistent tier's, which held none, was read), and its model recomputes as its run
-    states it, every layer whole (`remat="full"`), its plan's rung read back from its step (row 15515: the
-    model its step recorded, at the rung its planner put it, stated a remat of its own beside the run's,
-    and was refused)."""
-    from dew.interop.saved_sources import RELEASES
-
-    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "training_host"))
-    first, source = copied(saved_decision_run, tmp_path)
-    run = DecisionRunConfig.cli(["--pretrained", str(source), "--source.step", "latest"], default=first)
-    tiers = {"name": "second", "remat": "full", "local_directory": str(tmp_path / "local"), "local_every": 1}
-    trained(run, tmp_path, "second", trainer=tiers)
-    shutil.move(source, tmp_path / "moved")
-    resuming = tmp_path / "resuming_host"
-    monkeypatch.setenv("XDG_CACHE_HOME", str(resuming))
-    trained(run, tmp_path, "second", trainer={**tiers, "steps": 2, "checkpoint_final": True})
-    assert SavedRun.at(str(tmp_path / "runs" / "second")).step == 2
-    released = resuming / "dew" / RELEASES
-    assert not released.exists() or not any(released.iterdir())
-
-
-@pytest.mark.shared_setup("saved_decision_run")
 def test_a_run_started_from_a_saved_run_resumes_and_serves_on_hosts_lacking_its_releases_and_its_source(
         tmp_path, monkeypatch, saved_decision_run):
     """A decision run started from a saved decision run (`--pretrained <run>`) reads its tokenizer within its
@@ -209,7 +181,8 @@ def test_a_run_started_from_a_saved_run_resumes_and_serves_on_hosts_lacking_its_
     trained_on = cache("training_host")
     first, source = copied(saved_decision_run, tmp_path)
     run = DecisionRunConfig.cli(["--pretrained", str(source), "--source.step", "latest"], default=first)
-    trained(run, tmp_path, "second", trainer={"checkpoint_final": True})
+    tiers = {"name": "second", "remat": "full", "local_directory": str(tmp_path / "local"), "local_every": 1}
+    trained(run, tmp_path, "second", trainer={**tiers, "checkpoint_final": True})
     second = str(tmp_path / "runs" / "second")
     held = {"run": str(source), "step": SavedRun.pinned(str(source)).step, "ema": None}
     record = SavedRun.at(second, 1).record
@@ -225,10 +198,14 @@ def test_a_run_started_from_a_saved_run_resumes_and_serves_on_hosts_lacking_its_
         return np.asarray(task("charged twice", {"team": team})["team"].probabilities)
 
     served = answered(Decide.from_run(second, step=1))
-    # Another host, the training host's cache nowhere: the run resumes there and trains a second step.
+    # A cold host has only the local checkpoint: no saved source or release to read or export.
     shutil.move(trained_on.parent.parent, tmp_path / "kept")
+    shutil.move(source, tmp_path / "moved")
+    shutil.move(Path(second) / "1", tmp_path / "persistent-step")
     resumed_on = cache("resuming_host")
-    trained(run, tmp_path, "second", trainer={"steps": 2, "checkpoint_final": True})
+    trained(run, tmp_path, "second", trainer={**tiers, "steps": 2, "checkpoint_final": True})
+    assert not resumed_on.exists() or not any(resumed_on.iterdir())
+    shutil.move(tmp_path / "persistent-step", Path(second) / "1")
     assert RELEASE_SOURCES not in SavedRun.at(second, 2).record
     stepped = answered(Decide.from_run(second, step=2))
     # A third host, lacking both releases: each step serves as it did, by each reader.
@@ -240,17 +217,12 @@ def test_a_run_started_from_a_saved_run_resumes_and_serves_on_hosts_lacking_its_
     # cache (train 1478's review, P-F3).
     from dew._cli.main import main
 
-    shutil.move(resumed_on.parent.parent, tmp_path / "kept resumed")
     exporting = cache("exporting_host")
     with pytest.raises(ValueError):
         main(["export", second, "memory://refused-export"])
     assert not exporting.exists() or not any(exporting.iterdir())
-    # A host lacking the saved run too: each step serves from the tokenizer the run holds, a step listing
-    # the release resolves without the saved run, and a reader of the weights alone reads them.
-    shutil.move(source, tmp_path / "moved")
+    # A step listing the release resolves without the saved run, and a weights-only reader works too.
     bare = cache("bare_host")
-    np.testing.assert_array_equal(answered(Decide.from_run(second, step=1)), served)
-    np.testing.assert_array_equal(answered(pipeline(second, step=2)), stepped)
     resolved = releases_here(listed, run=second)
     assert resolved["tokenizer"] == record["tokenizer"]
     tokenizer = tokenizer_for(str(resolved["tokenizer"]), files=resolved["tokenizer_files"], held=second)
@@ -836,9 +808,7 @@ def test_a_diffusion_run_starts_from_a_saved_diffusion_run_as_from_its_task(tmp_
     from and the step it read; an adapter over it trains its factors over the run's frozen weights. The
     source binds at the run's own size and at another, from which a run over larger pictures trains (ledger
     2792, where another size was refused), and a language model's loader refuses a diffusion run, which has
-    no release. A run that trained an adapter starts another with its base frozen
-    (`test_a_diffusion_run_starts_from_an_adapted_run_with_its_base_frozen`; the two took 135 s as one
-    test, ledger 3899)."""
+    no release. Its adapted run starts another with the base frozen and the same factor count."""
     first, source = copied(saved_diffusion_run, tmp_path)
     run = dataclasses.replace(first, pretrained=str(source), source=SourceOptions(step="latest"), text=None,
                               model=ModelConfig(
@@ -853,10 +823,15 @@ def test_a_diffusion_run_starts_from_a_saved_diffusion_run_as_from_its_task(tmp_
     recorded = DiffusionRunConfig.load(str(tmp_path / "runs" / "from_run"))
     assert recorded.pretrained == str(source)
     assert recorded.source.step == SavedRun.pinned(str(source)).step
-    adapted, _ = trained(run, tmp_path, "adapted", lora=LoRA(rank=2, modules=("ada_proj",)))
+    adapted, _ = trained(run, tmp_path, "adapted", lora=LoRA(rank=2, modules=("ada_proj",)),
+                        trainer={"checkpoint_final": True})
     assert FROZEN in adapted.variables
     factors = sum(leaf.size for leaf in jax.tree.leaves(adapted.variables["params"]))
     assert 0 < factors < sum(leaf.size for leaf in jax.tree.leaves(task.variables["params"]))
+    continuation = dataclasses.replace(run, pretrained=str(tmp_path / "runs" / "adapted"))
+    continued, _ = trained(continuation, tmp_path, "from_adapted")
+    assert FROZEN in continued.variables
+    assert sum(leaf.size for leaf in jax.tree.leaves(continued.variables["params"])) == factors
 
     sized = load_diffusion_source(str(source), dtype="float32", size=task.inputs.sample.shape[:-1])
     assert sized.inputs.sample == task.inputs.sample
@@ -868,24 +843,6 @@ def test_a_diffusion_run_starts_from_a_saved_diffusion_run_as_from_its_task(tmp_
     assert int(state.step) == 1
     with pytest.raises(ValueError):
         released_run(source)
-
-
-@pytest.mark.mesh(devices=8)
-def test_a_diffusion_run_starts_from_an_adapted_run_with_its_base_frozen(tmp_path):
-    """A run that trained an adapter starts another (`--pretrained <run>`) with its base frozen and its
-    factors training: as many as the adapter it starts from trained."""
-    first = diffusion(tmp_path, drawn=False)
-    adapter, _ = trained(first, tmp_path, "adapted_first", trainer={"checkpoint_final": True},
-                         lora=LoRA(rank=2, modules=("ada_proj",)))
-    run = dataclasses.replace(first, pretrained=str(tmp_path / "runs" / "adapted_first"),
-                              source=SourceOptions(step="latest"), text=None,
-                              model=ModelConfig(
-                                  functools.partial(Unet, **dict(DEFAULT_MODEL_CONFIG))),
-                              objective=ObjectiveConfig(functools.partial(DiffusionObjective)))
-    from_adapted, _ = trained(run, tmp_path, "from_adapted")
-    assert FROZEN in from_adapted.variables
-    factors = sum(leaf.size for leaf in jax.tree.leaves(adapter.variables["params"]))
-    assert 0 < sum(leaf.size for leaf in jax.tree.leaves(from_adapted.variables["params"])) == factors
 
 
 def test_a_gated_runs_resume_keeps_the_exit_weight_its_record_states(tmp_path):

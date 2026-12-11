@@ -105,18 +105,18 @@ def test_a_resumed_pipeline_run_reads_none_of_the_pipelines_weights(tuned, pipel
     child = dataclasses.replace(config, pretrained=str(tmp_path / "runs" / "resumed"), objective=denoiser)
     if tuned:
         assert int(trained(1, child, "child").step) == 1
-    read = []
-
     def refused(path, *args, **kwargs):
-        read.append(str(path))
         raise AssertionError(f"a resumed run read {path}'s tensors")
 
-    for module in (safetensors_io, sources):
-        monkeypatch.setattr(module, "read_file", refused)
-    resumed = trained(2)
-    assert read == [] and int(resumed.step) == 2
+    with monkeypatch.context() as patch:
+        for module in (safetensors_io, sources):
+            patch.setattr(module, "read_file", refused)
+        resumed = trained(2)
+        assert int(resumed.step) == 2
+        if tuned:
+            assert int(trained(2, child, "child").step) == 2
     if tuned:
-        assert int(trained(2, child, "child").step) == 2
+        assert_tuned_autoencoder(config, first, resumed, tmp_path)
 
 
 def value(objective, params, batch) -> float:
@@ -193,47 +193,31 @@ def test_a_run_fine_tunes_a_published_pipeline_and_rebinds_it_without_weights(
                             strict=True):
         np.testing.assert_array_equal(np.asarray(ours), np.asarray(theirs))
     assert set(pipeline.retained_tensors) == set(published.retained_tensors)
+    retained = {}
     for name in published.retained_tensors:
         component, _, stored = name.partition("/")
-        written, source = (read_weights(root / component)[stored]
-                           for root in (tmp_path / "export", directory))
+        if component not in retained:
+            retained[component] = [read_weights(root / component) for root in (tmp_path / "export", directory)]
+        written, source = (weights[stored] for weights in retained[component])
         assert written.dtype == source.dtype and written.tobytes() == source.tobytes(), name
 
 
-@attending("xla")
-def test_a_pretrained_pipeline_trains_its_autoencoder_end_to_end(pipelines, tmp_path):
-    """A recipe trains the loaded KL posterior and denoiser and publishes the tuned autoencoder,
-    and the trained tree rebuilds over the pipeline's metadata alone, scoring as the run did."""
-    extract_fixture(FIXTURES / "rae.tar.xz", tmp_path / "representation")
-    alignment = Alignment("proj_out", source=str(tmp_path / "representation" / "dinov2_plain"),
-                          resolution=56, width=8)
-    config = DiffusionRunConfig(
-        pretrained=str(pipelines / "sd3" / "pipeline"), preset=None, model=precision(), val_metrics=(),
-        data=images_of("tfds://oxford_flowers102", 16),
-        objective=ObjectiveConfig(functools.partial(DiffusionObjective, solver=Euler(),
-                                                    guidance=None, steps=2, ema_decay=None,
-                                                    alignment=alignment,
-                                                    end_to_end=EndToEnd(
-                                                        perceptual_weight=0., discriminator_weight=0.))))
-    objective = config.build()
-    batch = batch_for(objective, 16)
-    trainer = Trainer(objective, optax.sgd(1e-3), key=jax.random.key(3))
-    initial = trainer.initial_state()
-    before = jax.tree.map(np.asarray, initial.variables)
-    trained, _, _, _, accepted, _ = trainer.compile(initial, batch)(initial, batch)
-    assert bool(accepted) and int(trained.updates) == 1
+def assert_tuned_autoencoder(config, before, trained, tmp_path):
+    """Resuming trains the posterior and its alignment, and the held autoencoder publishes as trained."""
+    objective = config.build(variables=trained.variables)
     for name in (AUTOENCODER, "proj_out"):
         assert any(not np.array_equal(start, end) for start, end in zip(
-            jax.tree.leaves(before["params"][name]),
+            jax.tree.leaves(before.variables["params"][name]),
             jax.tree.leaves(trained.variables["params"][name]), strict=True))
-    assert not np.array_equal(before[LATENT_STATS]["mean"], trained.variables[LATENT_STATS]["mean"])
+    assert not np.array_equal(before.variables[LATENT_STATS]["mean"], trained.variables[LATENT_STATS]["mean"])
     task = TextToImage.from_objective(objective, trained.variables)
     for actual, expected in zip(jax.tree.leaves(task.variables["autoencoder"][TUNED_WEIGHTS]),
                                  jax.tree.leaves(trained.variables["params"][AUTOENCODER]), strict=True):
         np.testing.assert_array_equal(actual, expected)
 
+    batch = batch_for(objective, 16)
     metadata = tmp_path / "metadata"
-    shutil.copytree(pipelines / "sd3" / "pipeline", metadata, ignore=shutil.ignore_patterns("*.safetensors"))
+    shutil.copytree(config.pretrained, metadata, ignore=shutil.ignore_patterns("*.safetensors"))
     rebuilt = dataclasses.replace(config, pretrained=str(metadata)).build(variables=trained.variables)
     assert value(rebuilt, trained.variables, batch) == value(objective, trained.variables, batch)
 

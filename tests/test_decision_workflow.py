@@ -19,7 +19,7 @@ import jax
 import numpy as np
 import pytest
 from model_support import attending
-from real_tokenizers import backbone_reading
+from real_tokenizers import backbone_reading, real_tokenizer
 from reference_error import assert_fp32_reduction_bound
 from run_kinds import cli_settings, saved_record, scalars
 from scenario_contract import (
@@ -38,6 +38,7 @@ from dew.decision import Choice, Example, decisions
 from dew.decision.config import DecisionRunConfig, JointShape, Letters, RowBudgets
 from dew.decision.data import Group
 from dew.decision.head import DecisionHead, JointSchemaHead, LabelReadout
+from dew.decision.layout import Labels, SegmentLayout, Specials
 from dew.decision.objective import DecisionObjective
 from dew.decision.sources import PretrainedDecision
 from dew.decision.task import Decide
@@ -60,15 +61,10 @@ past their fourteenth token."""
 
 LONG = Choice("Which intent does the customer's message express? " + "Read the message whole. " * 2000,
               list(INTENTS[:2]))
-"""A question that alone passes every head's `MAX_LEN`, which no row holds."""
-
-MAX_LEN = {"joint": 3072, "question": 2048, "letters": 2048}
-"""Each head's window: a joint row lays both questions' options out in one schema, a question row one."""
+"""A single question beyond every head's window, which no row holds."""
 
 OPTION_TOKENS, BATCH = 10, 4
-"""A question row's option budget, and the rows a step reads: four, whose joint cell over a context trains
-in a fresh process peaking at 5.7 GiB on CPU, its rows' attention scores dense over 3072 tokens, where eight
-peaked at 9.3 GiB and a CI task of 10 GiB was killed."""
+"""A question row's option budget and the rows a step reads."""
 CONTEXT_LAYERS = [0]
 SHARE = 0.5
 
@@ -161,6 +157,23 @@ def backbone(tmp_path_factory) -> Path:
     return backbone_reading("gpt2", tmp_path_factory.mktemp("gpt2") / "backbone")
 
 
+@functools.cache
+def window(head: str) -> int:
+    """Room for the largest admitted question group. No scenario axis asks for unused attention padding."""
+    encoder = real_tokenizer("gpt2")
+    specials = Specials.of(encoder)
+    if head == "joint":
+        layout = SegmentLayout.joint_row(max_len=1 << 16)
+    else:
+        labels = Labels().spelled(encoder, len(INTENTS)) if head == "letters" else None
+        layout = SegmentLayout.state_first_row(max_len=1 << 16, option_text="described", labels=labels,
+                                               option_tokens=OPTION_TOKENS, shared_state=1)
+    lengths = (sum(len(row.tokens) for row in layout.rows(encoder, specials, each.state, each.questions))
+               for examples, planted in (TRAIN, HELD) for each in examples
+               if planted.get(each.state) != "unfit")
+    return 32 * math.ceil(max(lengths) / 32)
+
+
 def run_of(cell: Cell, backbone: Path, root: Path) -> DecisionRunConfig:
     """The cell's run over the scenario's examples, written under `root` as JSONL decision sets, before its
     bound and its command line's trainer."""
@@ -176,7 +189,7 @@ def run_of(cell: Cell, backbone: Path, root: Path) -> DecisionRunConfig:
         head=HEADS[cell.head],
         # A question head's rows a question each, as Laya's release lays them; a letter readout's as its
         # layout derives them, a request's questions over one copy of its state.
-        rows=RowBudgets(max_len=MAX_LEN[cell.head], shared_state=1 if cell.head == "question" else None,
+        rows=RowBudgets(max_len=window(cell.head), shared_state=1 if cell.head == "question" else None,
                         option_tokens=None if cell.joint else OPTION_TOKENS),
         objective=ObjectiveConfig(functools.partial(DecisionObjective,
                                                     consistency=cell.consistency)), calibrate=False,
