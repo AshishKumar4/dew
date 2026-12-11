@@ -235,10 +235,6 @@ def a_chained_input_gradient_is_as_finite_as_its_products_sum(interpret: bool = 
     np.testing.assert_array_equal(np.asarray(got, np.float32), expected)
 
 
-WALKED = tiling.Tiles(128, 256, 64, 2, 1, warpgroups=2, family="wgmma")
-"""The chained launch's tile the protocol checker walks: 128 x 256 x 64 over a two-stage ring."""
-
-
 def test_a_ping_pong_chained_launch_flags_its_tiles():
     """`Tiles.pingpong` (each consumer a whole tile in turn): the one finishing consumer writes the tile's
     one flag (`Tiles.sharing`); flags written by consumer left a tile's other slot unwritten."""

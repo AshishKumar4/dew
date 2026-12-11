@@ -395,6 +395,7 @@ def _tgmm_streamed(operands: tuple, groups: tuple, shape: tuple, *, tiles: Tiles
     block_n, block_k = tiles.block_n, tiles.block_k
     consumers = tiles.warpgroups
     atom, atoms_each = zeroed_atoms(family, rhs.dtype, block_n, consumers)
+    short = atoms_each * consumers > block_n // atom  # the last consumer's share of its stage's atoms
     # A consumer's accumulators: its share of the rows by its columns (`tile_columns`); a cluster's tiles.
     grid = walk.grid  # `pricing.tgmm_walk`'s, which its planner prices too
     pair, pairs = tiles.cluster, multiprocessors // tiles.cluster
@@ -430,7 +431,7 @@ def _tgmm_streamed(operands: tuple, groups: tuple, shape: tuple, *, tiles: Tiles
                 if tail is not None and not active:
                     return None  # past its program's range: another program walks the tile
                 mine_depth = pl.ds(tiles.share_row(wg), tiles.share)
-                mine_columns = (wg * atoms_each, atoms_each, atoms_each * consumers > block_n // atom)
+                mine_columns = (wg * atoms_each, atoms_each, short)
                 fixed_refs = [smem.at[wg] for smem in fixed_smems]
                 # A dense call's one group: rows 0 to its rows, its steps, stated; a split's runs theirs.
                 group = ((0, 0, rows, stated, block_k) if stated and g == 1
@@ -446,9 +447,8 @@ def _tgmm_streamed(operands: tuple, groups: tuple, shape: tuple, *, tiles: Tiles
                             else (prologue, prologue_axes, stepped, fixed, fixed_refs, read_refs))
 
                 staged_at = functools.partial(
-                    _tgmm_staged, family=family, stages=names, start=start, group=group,
-                    mine=(mine_depth, mine_columns), staging=(rewritten, k_major, unstaged), hook_of=hook_of,
-                    halves=halves)
+                    _tgmm_staged, family=family, stages=names, start=start, group=group, halves=halves,
+                    mine=(mine_depth, mine_columns), staging=(rewritten, k_major, unstaged), hook_of=hook_of)
                 scaling = scales_of.scaling(step_scales is not None, 1, block_n, 0, mine_depth)
                 return _walked_gradient(family, walk, staged_at, allocations.held, exact_sums,
                                         bool(interpret), scaling, family.summed_window(tiles.block_k),
@@ -485,7 +485,7 @@ def _tgmm_streamed(operands: tuple, groups: tuple, shape: tuple, *, tiles: Tiles
                            producer=tiles.producers.of(TGMM), shared=shared, moves=MOVES,
                            resident=tiles.programs, scalars=len(groups), model_flops=2 * rows * m * n,
                            cost=walk.stated(*called, *partials_out, *out_type, alike=alike(
-                               tiles, family, rewriting=rewritten, tail=tail is not None)))
+                               tiles, family, rewriting=rewritten, tail=tail is not None, uneven=short)))
     return kernel(*called)[len(partials_out):] if beside_operands else kernel(*called)[-1]
 
 

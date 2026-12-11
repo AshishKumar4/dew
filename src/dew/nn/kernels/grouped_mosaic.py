@@ -2201,14 +2201,14 @@ class MosaicTgmm(_Mosaic):
     def _takes_beside(self, ba, config: tiling.Tiles, target=None) -> bool:
         """Whether `config` runs the call's cotangents side by side (`tgmm_call`'s `beside`), as the launch
         refuses them (`beside.refusal`: the parts `mosaic_tgmm.tgmm` reads besides, a prologue, tables and a
-        rows-contiguous layout's)."""
+        rows-contiguous layout's, and a pair's products, `Beside.gradients`)."""
         from .templates.gemm import beside, pricing
 
         arguments = ba.arguments
         widths = tuple(each.shape[1] for each in (arguments['cotangent'], *arguments['beside']))
         parts = (arguments['hooks'].prologue, arguments.get('gather'), self.K_MAJOR or None)
         family = pricing.family_of(config, arguments['tokens'].dtype, target)
-        return beside.refusal(config, family, widths, parts=parts, pairs=True) is None
+        return beside.refusal(config, family, widths, parts=parts) is None
 
     BLOCKS: ClassVar[dict[str, str]] = {'rows': 'block_k', 'depth': 'block_m'}
 

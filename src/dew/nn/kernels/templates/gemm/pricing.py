@@ -87,21 +87,24 @@ def walked_shares(tiles: "Tiles", walked: int) -> int:
     return walked * tiles.cluster * tiles.sharing
 
 
-def alike(tiles: "Tiles", family: mosaic.Family, *, rewriting: int, tail: bool
+def alike(tiles: "Tiles", family: mosaic.Family, *, rewriting: int, tail: bool, uneven: bool = False
           ) -> tuple[tuple[int, ...], ...] | None:
     """Dew: the classes of a launch's places that count alike (`cost.Stated.alike`: each CTA's warpgroups in
     turn, its consumers then its producer). On warpgroup MMA's producer-fed rings (`mosaic_sm90.Wgmma`) each
     consumer issues and stores its own share and each CTA of a cluster loads its share of a multicast block,
     so the consumers across the cluster are one class and the producers another: one count each (row 16062).
-    None, every place counted, where a place's work is its own: ping-pong's consumers waiting apart on
-    alternate tiles, a role rewriting the stage beside them, a balanced tail, consumer-fed rings (one
-    consumer loads), and every other family (tcgen05's leader CTA issues a pair's products)."""
+    Consumers whose shares differ (`uneven`: a kernel gradient's last consumer short of its stage's atoms,
+    `boundaries.zeroed_atoms`) count each in its own class across the cluster. None, every place counted,
+    where a place's work is its own: ping-pong's consumers waiting apart on alternate tiles, a role rewriting
+    the stage beside them, a balanced tail, consumer-fed rings (one consumer loads), and every other family
+    (tcgen05's leader CTA issues a pair's products)."""
     if (not isinstance(family, mosaic_sm90.Wgmma) or isinstance(family, fed.ConsumerFed) or tiles.pingpong
             or rewriting or tail or family.pairs_product):
         return None
-    roles, ctas = tiles.warpgroups + 1, range(tiles.cluster)
-    classes = (tuple(cta * roles + wg for cta in ctas for wg in range(tiles.warpgroups)),
-               tuple(cta * roles + tiles.warpgroups for cta in ctas))
+    roles, ctas, consumers = tiles.warpgroups + 1, range(tiles.cluster), range(tiles.warpgroups)
+    shares = ((tuple(cta * roles + wg for cta in ctas) for wg in consumers) if uneven
+              else (tuple(cta * roles + wg for cta in ctas for wg in consumers),))
+    classes = (*shares, tuple(cta * roles + tiles.warpgroups for cta in ctas))
     return classes if any(len(each) > 1 for each in classes) else None
 
 
