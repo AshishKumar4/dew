@@ -14,12 +14,15 @@ from dew.training import TrainerAdvanced
 
 
 def mode_served_refusals(args) -> dict:
-    """A pooled server refuses a single-process engine before compiling. Stepped together, its first
-    live pass agrees on the continuation width without compiling, even when every row stops."""
-    import jax
-    from test_confidence_exit import TEAM, _tasks, _variables
+    """Refuse a single-process engine, then score together. Exercise both a full stop and a
+    continuation into a smaller bucket with the schema read as context."""
+    from dataclasses import replace
 
-    from dew.decision import ConfidenceExit
+    import jax
+    from test_confidence_exit import STEPS, TEAM, _tasks, _variables
+
+    from dew.batch import unboxed
+    from dew.decision import Budget, ConfidenceExit
     from dew.inference import Engine
     from dew.inference.scoring import ScoringServer
     from dew.nn.kernels.options import keeping
@@ -28,29 +31,39 @@ def mode_served_refusals(args) -> dict:
 
     mesh = MeshSpec(fsdp=jax.device_count()).build()
     pooled = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
-    weights = jax.tree.map(lambda leaf: jax.make_array_from_callback(
-        leaf.shape, pooled, lambda index: np.asarray(leaf)[index]), _variables("labels", 0))
-    task, _ = _tasks("labels", weights)
+
+    def server_for(arm, threshold):
+        weights = jax.tree.map(lambda leaf: jax.make_array_from_callback(
+            leaf.shape, pooled, lambda index: np.asarray(leaf)[index]), unboxed(_variables(arm, 0)))
+        task, _ = _tasks(arm, weights)
+        return ScoringServer(*replace(task, budget=Budget(lengths=1, counts=(1, 5))).scoring(
+            confidence_exit=ConfidenceExit(threshold)))
+
+    def score(server, state, count, depth):
+        replies = [server.submit({"state": state, "questions": {"team": TEAM.wire()}}) for _ in range(count)]
+        server.compile_waiting()
+        live = []
+        with keeping(lambda program, *_: live.append(program.called)):
+            server.run()
+        assert not live, live
+        assert all(reply.result()["answers"]["team"]["exit_pass"] == depth for reply in replies)
+
+    server = server_for("labels", 1e-6)
     with Compiles(None) as compiled:
-        server = ScoringServer(*task.scoring(confidence_exit=ConfidenceExit(1e-6)))
         try:
             Engine(server)
             scoring = None
         except ValueError as error:
             scoring = str(error)
-    reply = server.submit({"state": "refund", "questions": {"team": TEAM.wire()}})
-    server.compile_waiting()
-    live = []
-    with keeping(lambda program, *_: live.append(program.called)):
-        server.run()
-    assert reply.result()["answers"]["team"]["exit_pass"] == 1 and not live, live
+    score(server, "refund", 1, 1)
+    context = server_for("context", 1.0)
+    score(context, "refund " * 128, 3, STEPS)
+    assert list(context.task.passes.widths.values()) == [{jax.device_count(): STEPS - 1}]
     return {"scoring": scoring, "compiled": compiled.count}
 
 
 def served_run(records: list) -> tuple:
-    """A GRPO run over the pool whose rollouts one server over every process's devices draws ahead of the
-    trainer (`RolloutScheduler.served`), its weights pushed every second update: the rollout, the trainer
-    and each process's prompt stream, its call records logged into `records`."""
+    """A shared rollout server drawing ahead of training with a weight push every second update."""
     import jax
     import optax
 
@@ -75,11 +88,7 @@ def served_run(records: list) -> tuple:
 
 
 def mode_served_rollout(args) -> dict:
-    """A served GRPO run over the pool (`served_run`) whose server every process steps together as each
-    call admits its groups and reloads at each push (`NativeRolloutServer.waited`, row 4279): three
-    updates, so a batch submitted a step ahead trails the trainer. Each process's report: the steps
-    trained, whether its server spans the pool, the engine threads left (a pooled server has none), and
-    each call's admitted groups and lag."""
+    """Three updates exercise the lag of a batch submitted a step ahead across a weight push."""
     from dew.inference.rollouts import NativeRolloutServer
 
     records = []
