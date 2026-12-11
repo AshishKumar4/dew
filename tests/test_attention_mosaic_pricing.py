@@ -823,8 +823,9 @@ def test_liveness_words_caches_layout_word_counts_across_calls():
         # The backward's launches: the hand model's spill verdict for each (`within` its budget) is the one
         # the emitted count gives.
         wide = jax.ShapeDtypeStruct((1, 4096, 8, 128), jnp.bfloat16)
-        op, args = attention_mosaic._backward_call(wide, wide, wide, causal, None, wide, _residuals(wide.shape),
-                                                   scale=None, natural=attention_mosaic.NATURAL, accurate=False)
+        op, args = attention_mosaic._backward_call(
+            wide, wide, wide, causal, None, wide, _residuals(wide.shape), scale=None,
+            natural=attention_mosaic.NATURAL, accurate=False)
         ba = op.bind(*args, interpret=False)
         derived = op.derived(ba, target)
         assert derived is not None and derived.fused, derived
