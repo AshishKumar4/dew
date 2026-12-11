@@ -5,8 +5,10 @@ admits chosen (`dew.algebra.error.choose`, §1.5) under each policy, priced for 
 written beside the declaring module as ordinary Python (`<module>_derived.py`, `printed.source`). The
 generated module uses only `dew.algebra._generated` for case dispatch, not the registry, rules or
 extractor. Its header names the declarations, rule sets, receipts and egglog version.
-`python -m dew.algebra.generate [--check]`; `--check` regenerates in memory and fails
-where a written module differs, which tests/test_algebra_generate.py runs on every train.
+`python -m dew.algebra.generate [--check]`; `--check` regenerates in memory, or reads the texts a process
+kept for the same inputs (the generator's code and the code it can import, the libraries' releases, the
+backend: `_kept`), and fails where a written module differs, which tests/test_algebra_generate.py runs on
+every train.
 
 A declaration's choice is the platform's that measures it: the draws are seeded and fixed, so generation is
 deterministic on one platform, and the module records the platform it was measured on."""
@@ -1313,10 +1315,81 @@ process's default. A product that states its own precision keeps it."""
 
 def generate(*, check: bool = False) -> tuple[Generated, ...]:
     """Every declaring module's declarations generated into its module, all together (their components share
-    one helper module, `_shared`), or, with `check`, regenerated in memory and compared: raises where a
-    written module is not what generation writes."""
+    one helper module, `_shared`), or, with `check`, compared with what generation writes: the texts kept
+    for the inputs it reads (`_kept`) where some process regenerated them, else regenerated in memory and
+    kept. Raises where a written module is not what generation writes."""
     for module in DECLARING:
         importlib.import_module(module)
+    kept = _kept() if check else None
+    if kept is not None and (record := _read_kept(kept)) is not None:
+        writes = [(_SOURCE / path, text, tuple(declared)) for path, text, declared in record["writes"]]
+        return _compared(writes, record["rules"])
+    return _generated_now(check, kept)
+
+
+_SOURCE = Path(__file__).resolve().parents[2]
+"""The directory holding Dew's package, the written modules' paths kept relative to it (`_kept`): a record
+kept on one checkout serves another."""
+
+
+def _inputs() -> list | None:
+    """What generation reads, the key of the texts it writes (`_kept`): the code of the generator and its
+    declaring modules and every module of Dew's they can import (`_code.code_digest`), the libraries that
+    compute and saturate (their releases), Python's and the backend measured on. None where no closure of
+    that code bounds it (`_code.Unscoped`)."""
+    from dew import _code
+
+    try:
+        digest = _code.scoped_digest(__name__, *DECLARING)
+    except _code.Unscoped as unscoped:
+        _log.info("generation's inputs hold no closure, its texts kept for none: %s", unscoped)
+        return None
+    releases = [(name, importlib.metadata.version(name)) for name in ("jax", "jaxlib", "numpy", "egglog")]
+    return [digest, releases, sys.version, jax.default_backend()]
+
+
+def _kept() -> Path | None:
+    """Where the texts generation writes for its inputs are kept (`_inputs`): in the derivations' store
+    (`stored.directory`, a directory processes on many machines may share), its record named by those
+    inputs; None where no closure bounds them."""
+    import hashlib
+    import json
+
+    from dew.algebra import stored
+
+    inputs = _inputs()
+    if inputs is None:
+        return None
+    name = hashlib.blake2b(json.dumps(inputs).encode(), digest_size=20).hexdigest()
+    return Path(stored.directory()) / "generated" / f"{name}.json"
+
+
+def _read_kept(path: Path) -> dict | None:
+    """The record kept at `path` (`_kept`), None where none is or it cannot be read (`_cache.read_kept`)."""
+    found = _cache.read_kept(path)
+    return found if isinstance(found, dict) else None
+
+
+def _compared(writes: Sequence[tuple[Path, str, tuple[str, ...]]], sets: Sequence[str]
+              ) -> tuple[Generated, ...]:
+    """Each written module compared with what generation writes (`writes`: its path, text and declarations):
+    raises naming each that differs, its first lines of difference."""
+    stale = []
+    for path, text, _ in writes:
+        written = path.read_text() if path.exists() else ""
+        if written != text:
+            stale.append("\n".join([str(path), *itertools.islice(difflib.unified_diff(
+                written.splitlines(), text.splitlines(), "written", "generated", lineterm=""), 40)]))
+    if stale:
+        raise ValueError("generated modules differ from what generation writes; run `python -m "
+                         "dew.algebra.generate`:\n" + "\n".join(stale))
+    return tuple(Generated(declared, str(path), TESTS, tuple(sets), importlib.metadata.version("egglog"))
+                 for path, _, declared in writes)
+
+
+def _generated_now(check: bool, kept: Path | None) -> tuple[Generated, ...]:
+    """`generate`'s generation proper: every declaration generated now, its texts written, or, with `check`,
+    compared (`_compared`) and kept at `kept` for every later check of the same inputs."""
     if not DECLARATIONS:
         raise ValueError(f"no declarations: none of {DECLARING} declared a stable form here (a registry "
                          f"other than the declaring modules' own reads none)")
@@ -1344,29 +1417,26 @@ def generate(*, check: bool = False) -> tuple[Generated, ...]:
                  for module in by_module}
         for module, (_, admitted) in texts.items():
             _admit_components(module, found[module], admitted)
-    made, stale = [], []
     writes = [(_path(module), text, tuple(by_module[module])) for module, (text, _) in texts.items()]
     package = _path(DECLARING[0]).parent
     writes.append((package / f"{_shared().rsplit('.', 1)[1]}.py", _helpers_written(factored), ()))
-    for path, text, declared in writes:
-        if check:
-            written = path.read_text() if path.exists() else ""
-            if written != text:
-                stale.append("\n".join([str(path), *itertools.islice(difflib.unified_diff(
-                    written.splitlines(), text.splitlines(), "written", "generated", lineterm=""), 40)]))
-        else:
-            path.write_text(text)
-        made.append(Generated(declared, str(path), TESTS, sets, importlib.metadata.version("egglog")))
-    if stale:
-        raise ValueError("generated modules differ from what generation writes; run `python -m "
-                         "dew.algebra.generate`:\n" + "\n".join(stale))
-    return tuple(made)
+    if check:
+        if kept is not None:
+            record = {"writes": [[str(path.resolve().relative_to(_SOURCE)), text, list(declared)]
+                                 for path, text, declared in writes], "rules": list(sets)}
+            _cache.keep(kept, record, "the texts generation writes", once=True)
+        return _compared(writes, sets)
+    for path, text, _ in writes:
+        path.write_text(text)
+    return tuple(Generated(declared, str(path), TESTS, sets, importlib.metadata.version("egglog"))
+                 for path, _, declared in writes)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """The generator's command: generate every declaration, or `--check`."""
     parser = argparse.ArgumentParser(prog="python -m dew.algebra.generate", description=__doc__)
-    parser.add_argument("--check", action="store_true", help="regenerate in memory and compare")
+    parser.add_argument("--check", action="store_true",
+                        help="regenerate in memory (or read the texts kept for the same inputs) and compare")
     arguments = parser.parse_args(argv)
     for found in generate(check=arguments.check):
         sys.stderr.write(f"{'checked' if arguments.check else 'wrote'} {found.module}\n")
