@@ -1151,6 +1151,8 @@ def test_a_sum_a_gathered_region_writes_out_is_placed_back_taken(sum_, placed):
 def test_a_looped_decoders_program_holds_one_pass_whatever_its_count(loop):
     """A gate's inference, an integration and a training walk each lower one body for the later passes.
     Doubling their count adds at most a few operations, including in the training walk's backward."""
+    from model_support import unrolled
+
     def lowered(steps):
         # The lowered module's operations, every region's walked (`compiler_ir`): their count and its loops'.
         model, ids = tiny(num_layers=4, loop=loop(steps)), jnp.zeros((2, 12), jnp.int32)
@@ -1170,5 +1172,8 @@ def test_a_looped_decoders_program_holds_one_pass_whatever_its_count(loop):
 
     (four, loops), (eight, _) = lowered(4), lowered(8)
     assert loops >= (4 if loop(4).sampler == "spread" else 1) and eight - four < four / 10
+    if loop(4).sampler == "spread":
+        _, plain_loops = unrolled(lowered)(4)
+        assert plain_loops < loops
 
 

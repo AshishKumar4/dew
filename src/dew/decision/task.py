@@ -189,19 +189,10 @@ class Finalists:
 
 @dataclass(frozen=True)
 class ConfidenceExit:
-    """A looped model's scoring that stops a row's passes on its own answers (`Decide.scoring`): after pass
-    `after` the head reads each row's exit, and a row whose every answer's top calibrated probability is at
-    least `threshold` (a choice's and a score's likeliest option, a yes or no's likelier side) answers there,
-    its tokens running no later pass; every other row answers at the loop's last pass
-    (`dew.decision.walking`, `sure_rows`). A row is a laid-out row, one document of its window: rows packed
-    into one window stop apart, and those still running move whole into the fewest windows of their device's
-    rows, a window's sure rows running no later pass (where a moved token would read what stayed behind, the
-    windows holding them run on whole). One pass, then the unsure rows again at every pass, answers
-    alike, each pass run once, but for a row at the threshold's boundary: a row stops only where a stated
-    rounding bound proves its served probabilities clear the threshold (`sure_rows`), so a row whose served
-    top lies within float32's rounding of the threshold runs its full passes, never answering early where
-    the served one would not. It reads probabilities unrounded, where a response's are rounded to 4
-    places."""
+    """After pass `after`, stop a row only when every answer's top calibrated probability clears
+    `threshold`. A rounding bound protects borderline rows. Use probabilities before display
+    rounding. Rows sharing a packed window can stop independently. Move the remaining rows into
+    fewer windows where their state can follow them, otherwise continue those windows whole."""
 
     threshold: float = 0.9
     after: int = 1
@@ -305,12 +296,9 @@ class PassShape:
 
 @dataclass(frozen=True)
 class PlannedPass[RowT](Sequence[RowT]):
-    """One pass placed once (`PassPlan.final`, `_WirePlan.final`, `Decide._planned`), run and warmed as
-    placed: its `rows` in the order its plan took them, the `shape` its program is with the `options` its
-    questions pad to and the `questions` slots it widens its windows to (None: the shape's own,
-    `Decide._widths`), and the window each row goes to (`windows`, a row a window for a pass of images).
-    A server hands it to the pass that runs it and to the warm-up that compiles its program
-    (`dew.inference.scoring.ScoringServer`), so neither places its rows again and both read one program."""
+    """A single placement shared by warm-up and live scoring. `windows` maps each request row to
+    its window, `options` and `questions` hold the actual slot widths. An empty rank in a split
+    pass runs a padded window and contributes no answer or real token."""
 
     rows: tuple[RowT, ...]
     shape: PassShape
@@ -2138,6 +2126,7 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
     def _admitted(self, variables: Variables, texts: Sequence[PlannedPass[Encoded]]) -> list[int]:
         """Measure the queue's distinct programs together. A rejected shape can only shrink to
         another declared window count of its length, keeping the plan's question and option widths."""
+        from dew._devices import stated_share
         from dew.decision.walking import admitted_passes
         from dew.nn.kernels.options import compiling_together
 
@@ -2147,7 +2136,8 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
                          None)
             if isinstance(local, jax.Device):
                 mesh = jax.sharding.Mesh(np.asarray([local]), ("data",))
-        if compiling_together() or mesh is None or mesh.local_devices[0].platform != "gpu":
+        if compiling_together() or mesh is None or not any(
+                d.platform == "gpu" or stated_share(d) is not None for d in mesh.local_devices):
             return [text.shape.rows for text in texts]
         keys = [(mesh, text.shape, text.options, text.questions) for text in texts]
         pending = {key: text for key, text in zip(keys, texts, strict=True) if key not in self._widths}

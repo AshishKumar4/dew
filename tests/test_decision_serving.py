@@ -229,8 +229,11 @@ def test_a_server_whose_rows_overrun_its_pass_answers_them_in_passes_it_warmed(d
     from dataclasses import replace
 
     from dew.decision import Question
-    from dew.nn.kernels.options import release
+    from dew.nn.kernels.options import keeping, release
     from dew.telemetry.compiles import Compiles
+    from dew.telemetry.instrumentation import compiled_memory
+    from dew.training.ahead import stand_in_gpus
+    from dew.training.memory import admission, least_limit
 
     task = replace(decide, budget=replace(decide.budget, lengths=1, counts=(1, 16), rows=16))
     (length,) = {shape.length for shape in task.pass_shapes}
@@ -244,21 +247,36 @@ def test_a_server_whose_rows_overrun_its_pass_answers_them_in_passes_it_warmed(d
     jax.clear_caches()
     narrow = ScoringServer(*replace(task, budget=replace(task.budget, rows=1)).scoring())
     futures = [narrow.submit(body) for body in bodies]
-    narrow.compile_waiting()
+    peaks = []
+
+    def measured(program, lowered, executable):
+        charged = compiled_memory(executable)
+        if charged is not None:
+            peaks.append(least_limit(jax.devices()[0], [admission(charged)]))
+
+    with keeping(measured):
+        narrow.compile_waiting()
     with Compiles(None) as compiles:
         narrow.run()
-    assert [program.name for program in compiles.programs if program.kind == "compiled"] == []
+    assert not compiles.count, compiles.programs
     passes = sum(value for name, value in narrow.metrics().items() if name.endswith("/passes"))
     assert passes == len(bodies), narrow.metrics()
     whole = ScoringServer(*task.scoring())
     again = [whole.submit(body) for body in bodies]
-    whole.run()
+    small = max(peaks)
+    peaks.clear()
+    with keeping(measured):
+        whole.run()
     assert [future.result() for future in futures] == [future.result() for future in again]
-    encoded = task._planned(rows)
-    scores = task.scored(rows)
-    for indices, part in encoded.parts(1):
-        for index, score in zip(indices, task._pass(part), strict=True):
-            np.testing.assert_array_equal(scores[index], score.logits)
+    # A device with room for the small executable must split at existing windows.
+    limited = ScoringServer(*task.scoring())
+    with stand_in_gpus(jax.devices(), (small + max(peaks)) // 2, share=1):
+        split = [limited.submit(body) for body in bodies]
+        limited.compile_waiting()
+        with Compiles(None) as warm:
+            limited.run()
+    assert warm.count == 0 and limited.metrics() == narrow.metrics()
+    assert [future.result() for future in futures] == [future.result() for future in split]
 
 
 @attending("xla")

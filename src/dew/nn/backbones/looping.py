@@ -437,15 +437,14 @@ def _read_pass(module, x, bank, *, block: tuple[int, int] | None, train: bool, d
     return state, offsets, store
 
 
-def _scan_reads(module, stack) -> bool:
+def _scan_reads(module) -> bool:
     """Only resident banks with no stochastic layer or intercepted read can scan the same body."""
     from dew.nn.kernels import generation
 
     from ..host_memory import on_host
 
-    return (stack.keywords["train"] and not stack.keywords["decode"]
-            and not module.is_initializing()
-            and not module.provides and not module.drops_masks and not adapter_dropout()
+    return (not module.is_initializing() and not module.provides and not module.drops_masks
+            and not adapter_dropout()
             and generation.kernel_named(generation.Choice.LAYER_SCAN) != "plain"
             and not on_host(module.variables.get("params", {}))
             and not any(watched_or_owned(site) for site in module.loop_reads))
@@ -470,7 +469,8 @@ def _evaluated(module, reads: ResidualReads, a, point, weights, span: tuple[int,
     last = tuple(point[index].astype(stream) for index in range(point.shape[0]))
     entered = shifted_anchor + held * jnp.sum(point, axis=0).astype(stream)
     layers = module.loop_reads
-    grouped = reads.block_size > 2 and isinstance(module, BankedStacks) and _scan_reads(module, stack)
+    grouped = (reads.block_size > 2 and stack.keywords["train"] and not stack.keywords["decode"]
+               and isinstance(module, BankedStacks) and _scan_reads(module))
     state = entered
     finished, written = [], []
     for start, end in reads.sub_blocks(span):
@@ -1503,7 +1503,9 @@ class _Passes:
         # Any other step whose block draws from a stream of the call's (`draws`, its first pass's: a memory
         # mixer's network's dropout, row 15800) keeps the scan too: one program's call draws from no stream
         # (`once`), which stacks no pass's residuals (the module's account), the block traced once for them.
-        if self.train and not dropped and not self.draws and residual_reads(loop) is None:
+        if (self.train and not dropped and not self.draws
+                and (residual_reads(loop) is None or not isinstance(model, BankedStacks)
+                     or not _scan_reads(model))):
             return "once"
         return "scanned"
 
@@ -1764,6 +1766,8 @@ class _Passes:
                                    trans_out_fn=view.outside, mutable=True)
             (x, bank), exited = run(model, (x, bank), theta, (self.inputs, self.prelude, self.injected))
             exits.append(exited)
+            if self.estimates is not None:
+                self.estimates.append(jax.lax.stop_gradient(bank)[None])
         # Each pass's exit sown in pass order as an unrolled pass sows its own (`sown`), its gate reading
         # that pass's states alone: a stack of every pass's, as a scan's outputs are, sets a pass axis
         # before a batch split over a mesh, whose rows the gate's projection cannot merge with it.
