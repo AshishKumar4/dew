@@ -26,12 +26,10 @@ from typing import TYPE_CHECKING, Protocol, overload
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax.core import ShapedArray
 
-from dew import _builds, _cache, _facts, _files, communicators
+from dew import _builds, _cache, _facts, communicators
 from dew._code import op_provenance, provenance_code
 from dew._devices import deterministic_ops_requested
-from dew._records import JSON
 from dew.algebra import records
 from dew.algebra.records import RECORDS_HELD
 from dew.nn.kernels import generation, targets
@@ -1533,103 +1531,6 @@ def _keyed_environment() -> dict[str, str]:
     return keyed
 
 
-_LOWERING_EVENTS = "/dew/mosaic_gpu/lowerings/"
-"""The prefix of the events `MosaicLowerings` records in JAX's monitoring: `hit`, `miss` and `unkeyed`."""
-
-
-class MosaicLowerings:
-    """The Mosaic GPU lowerings of Dew's kernels kept in `directory` for every process, as JAX's lowering
-    provider asks for and hands them (`jax._src.pallas.mosaic_gpu.lowering_provider`), each by its full key
-    (`lowering_key`). A kernel no launch named alone is lowered as it is with none kept. An entry holds its
-    artifact's digest, which a read checks: one of other bytes (torn, of another version) reads as none,
-    and the lowering then made is published over whatever holds its name by then (`_files.write_atomically`),
-    never removed, so a reader repairing it never removes another's repair."""
-
-    def __init__(self, directory: str) -> None:
-        self.directory = directory
-
-    def lookup(self, request) -> bytes | None:
-        if (key := lowering_key(request)) is None:
-            jax.monitoring.record_event(_LOWERING_EVENTS + "unkeyed")
-            return None
-        try:
-            with open(self._path(key), "rb") as entry:
-                held = entry.read()
-        except OSError:
-            held = b""
-        digest, artifact = held[:32], held[32:]
-        if len(digest) == 32 and hashlib.sha256(artifact).digest() == digest:
-            jax.monitoring.record_event(_LOWERING_EVENTS + "hit")
-            return artifact
-        jax.monitoring.record_event(_LOWERING_EVENTS + "miss")
-        return None
-
-    def store(self, request, artifact: bytes) -> None:
-        if (key := lowering_key(request)) is None:
-            return
-        path = self._path(key)
-        try:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            # Its digest checked as it is read: published with no flush to the disk (`_files.replacing`).
-            _files.write_atomically(path, hashlib.sha256(artifact).digest() + artifact, durable=False)
-        except OSError as unwritten:
-            _log.debug("the lowering of %s is kept by no process: %s", request.name, unwritten)
-
-    def _path(self, key: str) -> str:
-        return os.path.join(self.directory, key[:2], key)
-
-
-def lowering_key(request) -> str | None:
-    """The full key of the Mosaic GPU lowering `request` asks for (`MosaicLowerings`): its kernel's identity
-    (`kernel_identity`: the launch that named it, all its body is traced from and Dew's code it runs), what
-    the lowering is given (its operands' and results' types, its compiler parameters and meshes) and reads
-    of the process (`request.inputs`: the GPU it targets, its shared memory, topology and NVSHMEM), and the
-    installed JAX, jaxlib and CUDA plugins (`dew._builds.installation`). None where no process may serve it:
-    a kernel no launch named alone, an installation of no identity, a value given of no exact form
-    (`_typed`)."""
-    if (identity := kernel_identity(request.name)) is None or (installed := _builds.installation()) is None:
-        return None
-    try:
-        given = [_typed(value) for value in (request.in_shapes, request.out_shapes, request.params,
-                                              request.gpu_mesh, request.jax_mesh)]
-        read = {field.name: _typed(getattr(request.inputs, field.name))
-                for field in dataclasses.fields(request.inputs)}
-    except TypeError as unstated:
-        _log.debug("the lowering of %s is kept by no process: %s", request.name, unstated)
-        return None
-    keyed = ["mosaic gpu lowering", installed, identity, request.name, given, read]
-    return hashlib.sha256(json.dumps(keyed, sort_keys=True).encode()).hexdigest()
-
-
-def _typed(value) -> JSON:
-    """`value`, given to or read by a Mosaic GPU lowering, as JSON states it exactly (`tuning.encoded`): an
-    abstract value by its shape, dtype, weak type, sharding, manual axes (those it varies, is unreduced and
-    reduced over, each sorted, and the kind of its unreduced) and memory space, a mesh by its axes, their
-    types and its devices. Raises TypeError for a value of no exact form."""
-    from dew.nn.kernels import tuning
-
-    if isinstance(value, tuple | list):
-        return [_typed(part) for part in value]
-    if isinstance(value, ShapedArray):
-        manual = value.manual_axis_type
-        axes: list[JSON] = [[str(axis) for axis in sorted(map(str, each))]
-                            for each in (manual.varying, manual.unreduced, manual.reduced)]
-        axes.append(repr(manual.unreduced_kind))
-        aval: list[JSON] = [[int(size) for size in value.shape], str(value.dtype), bool(value.weak_type),
-                            repr(value.sharding), axes, repr(value.memory_space)]
-        return {"aval": aval}
-    if isinstance(value, jax.sharding.Mesh | jax.sharding.AbstractMesh):
-        shape: list[JSON] = [[str(name), int(size)] for name, size in value.shape.items()]
-        types: list[JSON] = [str(each) for each in value.axis_types]
-        if isinstance(value, jax.sharding.Mesh):
-            return {"mesh": [shape, types, value.device_ids.tolist()]}
-        device = value.abstract_device
-        held: JSON = None if device is None else [device.platform, device.device_kind, device.num_cores,
-                                                  device.compute_capability]
-        return {"abstract mesh": [shape, types, held]}
-    return tuning.encoded(value)
-
-
 def _verdict_key(identity: str, config: Hashable, reverse: bool, provenance: frozenset[str] | None,
                  target: str) -> str | None:
     """What decides a launch's certification for a compile target (`verdict_target`'s `target`,
@@ -1923,7 +1824,7 @@ def _certifying_placement(device) -> tuple[jax.sharding.Mesh, frozenset]:
     axes manual where the call is in a `sharding.manual_map` holding them) where that holds `device` and the
     call holds every axis of more than one device manual, as a kernel's launch needs (`sharding.per_shard`),
     so the launch lowers to the jaxpr and mesh its program's call does and the program reads its kernels'
-    lowerings back (`MosaicLowerings` keys both); else a mesh of its own on `device`."""
+    lowerings back (`kept_lowerings.MosaicLowerings` keys both); else a mesh of its own on `device`."""
     from jax._src import mesh as mesh_lib
 
     placed = mesh_lib.get_concrete_mesh()
@@ -2223,7 +2124,7 @@ def compiled_at_once(programs: Sequence[tuple[jax.stages.Lowered, jax.stages.Com
     in turn. `kept_from` given, each program's kept lowering is appended to its own list. A pool's processes
     take theirs in one order (`_pool_order`): each multi-process program's cache read is agreed, and its
     autotuning spans the hosts, so orders of their own would wait on programs the others have not begun."""
-    order = _pool_order([lowered for lowered, _, _ in programs])
+    order = _pool_order([(lowered, options) for lowered, options, _ in programs])
     taken = [programs[index] for index in order]
     firsts = compiling.attempts([(lowered, options) for lowered, options, _ in taken])
     held = refusal_snapshot()
@@ -2239,12 +2140,31 @@ def compiled_at_once(programs: Sequence[tuple[jax.stages.Lowered, jax.stages.Com
     return [program for program in kept_programs if program is not None]
 
 
-def _pool_order(lowerings: Sequence[jax.stages.Lowered]) -> list[int]:
-    """The order a process takes `lowerings` in: as given alone, in a pool by their modules' digests."""
+def _pool_order(programs: Sequence[tuple[jax.stages.Lowered, jax.stages.CompilerOptions | None]]
+                ) -> list[int]:
+    """The order a process takes `programs`, each a lowering and its options, in: as given alone; in a pool
+    by the identity its processes agree each one's cache read under (`_program_identity`), then its options,
+    so every process asks its votes in one order (a program under two sets of options votes on each under
+    its own cache key, an order apart costing a compile, never a wait)."""
     if jax.process_count() == 1:
-        return list(range(len(lowerings)))
-    digests = [hashlib.sha256(lowered.as_text().encode()).hexdigest() for lowered in lowerings]
-    return sorted(range(len(lowerings)), key=lambda index: (digests[index], index))
+        return list(range(len(programs)))
+    keys = [(_program_identity(lowered), repr(sorted((options or {}).items())))
+            for lowered, options in programs]
+    return sorted(range(len(programs)), key=lambda index: (*keys[index], index))
+
+
+def _program_identity(lowered: jax.stages.Lowered) -> str:
+    """The identity a pool's processes agree `lowered`'s cache read under (`jax._src.compiler._program`, the
+    one `jax_agree_cache_reads_between_hosts` votes under): its IR as its cache key hashes it, with no debug
+    information or partitioning pointers, and its devices' ids, its placement and the processes taking
+    part. Empty for a lowering holding no devices of its own (not a jit's), which no vote reads."""
+    from jax._src import compiler
+    from jax._src.interpreters import pxla
+
+    lowering = lowered._lowering
+    if not isinstance(lowering, pxla.MeshComputation) or lowering._device_list is None:
+        return ""
+    return compiler._program(lowering.stablehlo(), lowering._device_list)
 
 
 def reads_binaries(lowered: jax.stages.Lowered) -> bool:
