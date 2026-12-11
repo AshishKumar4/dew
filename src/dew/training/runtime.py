@@ -56,6 +56,7 @@ from dew._pool import (
     refuse_idle_gpus,
     runs_on_gpu,
     share_host,
+    share_host_once,
     slurm_node_gpus,
     slurm_tasks_here,
 )
@@ -217,6 +218,9 @@ def ready_process() -> None:
     persist_compilations()
     refuse_cpu_only_jax()
     refuse_unsafe_cublas()
+    # A pool's share of its hosts, whoever joined it: one JAX's own initialization joined records it here.
+    if jax.distributed.is_initialized():
+        share_host_once(from_every_process)
     # The runtime's handles made on each local GPU before any program is admitted on what its GPUs have
     # free outside XLA's pool (`dew._devices.runtime_started`), which then counts them; none under a trace,
     # each program's admission making those it calls then.
