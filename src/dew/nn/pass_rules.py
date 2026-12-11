@@ -94,8 +94,22 @@ def theta_moved(theta: jax.Array, moved: jax.Array) -> jax.Array:
                      (theta.astype(wide) * moved.astype(wide)).astype(moved.dtype))
 
 
-SAMPLERS = ("fixed", "rising", "euler", "heun")
+SAMPLERS = ("fixed", "spread", "rising", "euler", "heun")
 """How a residual-read loop walks its later evaluations (`Loop.sampler`, `evaluation_plan`)."""
+
+LATEST = ("fixed", "spread")
+"""The samplers whose every later evaluation is a pass from the last estimate, one a pass, read at its own
+time (`latest_time`): the walks that train, gate and drive in pieces as the plain loop does
+(`Loop.sampler`)."""
+
+
+def latest_time(sampler: str, step: int, horizon: int) -> float:
+    """The time later pass `step` (1 the second) reads at, from the last estimate, under a `LATEST` sampler:
+    `fixed`, 0 at the second pass and 1 after it; `spread`, `(step - 1) / (horizon - 2)` up to 1, the passes
+    of a walk of `horizon` evaluations spaced from 0 to 1, so a shorter count's walk is a prefix of it."""
+    if sampler == "fixed":
+        return 0.0 if step == 1 else 1.0
+    return min(1.0, (step - 1) / max(1, horizon - 2))
 
 
 def _refuse_under_two(count, why: str) -> None:
@@ -157,10 +171,15 @@ class AnchorShift(nn.Module):
 
 
 def knot_weights(tau, knots: int) -> jax.Array:
-    """Each of `knots` evenly spaced times' weight at `tau` (a scalar or any array, `[..., knots]`, float32):
-    linear between the two knots around it, a knot alone at itself (0 and 1 among them)."""
-    grid = jnp.arange(knots, dtype=jnp.float32)
-    return jnp.maximum(0.0, 1.0 - jnp.abs(jnp.asarray(tau, jnp.float32)[..., None] * (knots - 1) - grid))
+    """Each of `knots` evenly spaced times' weight at `tau` (a scalar or any array, `[..., knots]`, in at
+    least float32, a wider time's own, a float64 twin's): linear between the two knots around it, a knot
+    alone at itself (0 and 1 among them)."""
+    from .precision import at_least_fp32
+
+    held = jnp.asarray(tau)
+    dtype = at_least_fp32(held.dtype) if jnp.issubdtype(held.dtype, jnp.floating) else jnp.float32
+    grid = jnp.arange(knots, dtype=dtype)
+    return jnp.maximum(0.0, 1.0 - jnp.abs(held.astype(dtype)[..., None] * (knots - 1) - grid))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -221,8 +240,8 @@ class ResidualReads:
         return (1.0, *(float(self.previous_weight),) * blocks, *(1.0,) * (count - 1 - blocks))
 
     def row_weights(self, *, index=None, tau=None) -> jax.Array:
-        """An evaluation's weights over the reads' rows `[..., rows]`, float32: by pass, the one-hot of later
-        pass `index` (from 0, the second pass), static or traced; by time, `knot_weights` at `tau`."""
+        """An evaluation's weights over the reads' rows `[..., rows]`: by pass, the one-hot of later pass
+        `index` (from 0, the second pass), static or traced, float32; by time, `knot_weights` at `tau`."""
         if isinstance(self.read_at, PassReads):
             return jax.nn.one_hot(index, self.read_at.rows, dtype=jnp.float32)
         return knot_weights(tau, self.read_at.knots)
@@ -332,10 +351,11 @@ def walk(plan: tuple[Evaluation, ...], first, evaluate: Callable, *, start: int 
     return latest
 
 
-def evaluation_plan(sampler: str, steps: int) -> tuple[Evaluation, ...]:
+def evaluation_plan(sampler: str, steps: int, horizon: int | None = None) -> tuple[Evaluation, ...]:
     """The later evaluations a residual-read loop of `steps` evaluations (its first pass among them) runs
-    under `sampler`: `fixed`, `x_2 = G(X, 0)` then `x_k = G(x_{k-1}, 1)`; `rising`, `x_2 = G(X, 0)` then each
-    estimate read on the chord toward it at `t_k = (k - 2) / (K - 2)`; `euler`, `K - 1` steps of
+    under `sampler`: `fixed`, `x_2 = G(X, 0)` then `x_k = G(x_{k-1}, 1)`; `spread`, each from the last
+    estimate at its own time over `horizon` (`steps` where None, `latest_time`); `rising`, `x_2 = G(X, 0)`
+    then each estimate read on the chord toward it at `t_k = (k - 2) / (K - 2)`; `euler`, `K - 1` steps of
     `z <- z + h (G(z, t) - X)` from `z = X`; `heun`, `(K - 1) / 2` second-order steps of that flow, two
     evaluations each. Every sampler at one evaluation is the first pass, and at two `fixed`'s."""
     if sampler not in SAMPLERS:
@@ -346,8 +366,10 @@ def evaluation_plan(sampler: str, steps: int) -> tuple[Evaluation, ...]:
                          f"evaluations, got {steps}")
     if later < 1:
         return ()
-    if sampler == "fixed" or later == 1:
-        return tuple(Evaluation(0.0 if index == 0 else 1.0, "latest", "estimate") for index in range(later))
+    if sampler in LATEST or later == 1:
+        timed = sampler if sampler in LATEST else "fixed"
+        return tuple(Evaluation(latest_time(timed, index + 1, horizon or steps), "latest", "estimate")
+                     for index in range(later))
     if sampler == "rising":
         return (Evaluation(0.0, "latest", "estimate"),
                 *(Evaluation(index / (later - 1), "chord", "estimate") for index in range(1, later)))

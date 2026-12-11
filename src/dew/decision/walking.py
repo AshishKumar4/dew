@@ -1,7 +1,8 @@
-"""A looped decision model's scoring walked from the host between its loop's pieces (`walked`): the layers
-before the block and its first pass, each later pass, the head's read, three programs a pass shape whatever
-the reading (one pass, every pass, a confidence exit stopping rows between passes), so a cold start compiles
-those and no switch over the batch's buckets holds a copy of the block (`dew.nn.backbones.looping.LoopPiece`).
+"""A looped decision model's scoring walked from the host between its loop's pieces (`walked`): each block's
+first pass after the layers before it, each later pass, the head's read, a pass's size each, the same programs
+a pass shape whatever the reading (one pass, every pass, a confidence exit stopping rows between passes), so a
+cold start compiles those and no switch over the batch's buckets holds a copy of a block
+(`dew.nn.backbones.looping.LoopPiece`).
 A confidence exit's rows not yet sure run on moved whole into the fewest windows of their device's
 (`PackedPass`).
 """
@@ -67,7 +68,7 @@ class PackedPass:
         """Whether each placed window repeats another `[count]`, whose rows the walk stops as it stops a sure
         row: their answers are read by none."""
         plan = self.plan
-        return plan.place(plan.pad(np.arange(self.rows) >= len(self.windows)) | plan.padding)
+        return plan.place(staged(plan.pad(np.arange(self.rows) >= len(self.windows)) | plan.padding))
 
 
 class _Moved(NamedTuple):
@@ -83,9 +84,10 @@ class _Moved(NamedTuple):
 def walked(decide: Decide, variables: Variables, inputs: DecisionInputs, media: ModelInputs | None,
            confidence_exit: ConfidenceExit | None, laid: PackedPass | None
            ) -> tuple[jax.Array, jax.Array | None, jax.Array | None]:
-    """`Decide._forward` over a looped backbone (`walks_in_pieces`), its passes driven here between three
-    programs, each compiled once a pass shape and shared by every reading (`DecisionModel.scoring_opened`,
-    `scoring_later`, `scoring_answered`): the walk opened, its later passes, the head's read. Under
+    """`Decide._forward` over a looped backbone (`walks_in_pieces`), its passes driven here between its
+    programs, each a pass's size, compiled once a pass shape and shared by every reading
+    (`DecisionModel.scoring_opened`, `scoring_later`, `scoring_answered`): each block opened from the one
+    before, its later passes, the head's read. Under
     `confidence_exit`, after pass `after` the head reads each row (`_unsure_first`, the rows of the windows
     `laid` repeats sure) and the rows not yet sure run on: each device's moved whole into the fewest windows
     of its own rows the pass's packer lays them in, the smallest of a device's halvings of its windows that
@@ -99,17 +101,28 @@ def walked(decide: Decide, variables: Variables, inputs: DecisionInputs, media: 
     first unsure row nothing to compile."""
     model, backbone = decide.model, decide.model.backbone
     assert isinstance(backbone, Looped) and backbone.loop is not None, "a looped backbone's walk"
-    steps = backbone.loop.steps
+    steps, last = backbone.loop.steps, len(backbone.loop.schedule(backbone.num_layers)) - 1
     after = steps if confidence_exit is None else min(confidence_exit.after, steps)
-    opened = program(type(model).scoring_opened, static_argnums=(0,))
-    later = program(type(model).scoring_later, static_argnums=(0,))
+    opened = program(type(model).scoring_opened, static_argnums=(0,), static_argnames=("block",))
+    later = program(type(model).scoring_later, static_argnums=(0,), static_argnames=("block",))
     answered = program(type(model).scoring_answered, static_argnums=(0,))
 
-    def ran(held, inputs, start: int, end: int):
+    def onward(held, inputs, start: int, end: int, block: int):
+        # A host scalar each step, one program for every step (`abstract_signature`), no device touched.
         for step in range(start, end):
-            held = later(model, variables, held, inputs, jnp.int32(step), media=media)
+            held = later(model, variables, held, inputs, np.int32(step), media=media, block=block)
+        return held
+
+    def ran(held, inputs, start: int, end: int):
+        # The last block's passes from `start`, then the head's read.
+        held = onward(held, inputs, start, end, last)
         return held, answered(model, variables, held, inputs, media=media)
-    held, logits = ran(opened(model, variables, inputs, media=media), inputs, 1, after)
+    # Every block before the last walked whole, each later one opened from the walk the one before left.
+    held = opened(model, variables, inputs, media=media)
+    for block in range(1, last + 1):
+        held = opened(model, variables, inputs, media=media, held=onward(held, inputs, 1, steps, block - 1),
+                      block=block)
+    held, logits = ran(held, inputs, 1, after)
     staging = compiling_together()
     if confidence_exit is None:
         return logits, None, None
@@ -180,7 +193,7 @@ def walked(decide: Decide, variables: Variables, inputs: DecisionInputs, media: 
 
 
 def walks_in_pieces(model: DecisionModel) -> bool:
-    """Whether `model` scores by its looped backbone's pieces (`walked`): a backbone looping one block fixed,
+    """Whether `model` scores by its looped backbone's pieces (`walked`): a backbone looping its blocks fixed,
     every pass run, of two passes or more (`looping.walks_in_pieces`)."""
     backbone = model.backbone
     loop = backbone.loop if isinstance(backbone, Looped) else None
@@ -319,7 +332,18 @@ def _relaid(laid: PackedPass, windows: Sequence[Sequence[_Moved]]
                 own = laid.batch["question_rows"][held] == was
                 back[place, own] = (index - device * size) * questions + asked
     moved = RowPlan.over(plan.mesh, len(flat))
-    return moved.place(inputs), moved.place(source), plan.place(back), moved
+    return moved.place(staged(inputs)), moved.place(staged(source)), plan.place(staged(back)), moved
+
+
+def staged(tree):
+    """`tree`'s host arrays, or within a block compiling at once their shapes alone (`compiled_together`): a
+    program lowers over shapes, no host array reaching a device (a compile-only node's) it need not."""
+    if not compiling_together():
+        return tree
+    def shape(leaf):
+        held = leaf if hasattr(leaf, "dtype") else np.asarray(leaf)
+        return jax.ShapeDtypeStruct(held.shape, held.dtype)
+    return jax.tree.map(shape, tree)
 
 
 def _local(leaf: jax.Array, index: jax.Array, devices: int) -> jax.Array:

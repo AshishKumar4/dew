@@ -6,6 +6,7 @@ from collections.abc import Callable, Sequence
 from functools import partial
 from typing import NamedTuple
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 from flax import linen as nn
@@ -213,10 +214,16 @@ class Unet(nn.Module):
 
     @nn.nowrap
     def refined_flops(self, sample_shape: tuple[int, ...], rows: int, context_lengths=None,
-                      text_features: int | None = None) -> float:
+                      text_features: int | None = None, *, target_passes: int | None = None) -> float:
         """One later evaluation of the looped middle stage (`refined`) at its bottleneck: its block's layers'
-        work and their reads' (`decoder_counts.read_flops`)."""
+        work and their reads' (`decoder_counts.read_flops`); with `target_passes`, a walk continued past the
+        loop's own passes to that many, that query and one more a pass beyond them (a target's detached
+        forwards)."""
         assert self.loop is not None
+        if target_passes is not None and target_passes < self.loop.steps:
+            raise ValueError(f"a target walk of {target_passes} passes is shorter than the loop's own "
+                             f"{self.loop.steps}")
+        queries = 1 if target_passes is None else 1 + target_passes - self.loop.steps
         middle = MiddleStage.of(self)
         divisor = 2**(len(self.feature_depths) - 1)
         x = SpatialShape((rows, sample_shape[0] // divisor, sample_shape[1] // divisor, middle.features))
@@ -225,7 +232,7 @@ class Unet(nn.Module):
         for kind, name in middle.layers()[first:end]:
             x = middle.walked(operations, kind, name, x, SpatialShape((rows, self.emb_features)), None)
         looped = _LoopedMiddle(middle, self.loop, parent=None)
-        return operations.flops + read_flops(looped, operations.positions(x), 1)
+        return queries * (operations.flops + read_flops(looped, operations.positions(x), 1))
 
     def setup(self):
         if self.norm_groups > 0:
@@ -326,6 +333,7 @@ class _LoopedMiddle(nn.Module):
                              f"(Loop(layers=(1, {self.num_layers})))")
         tokens = x.reshape(x.shape[0], -1, x.shape[-1])
         looped = run_loop(self, tokens, train=False, decode=False, temb=temb, text=text, height=x.shape[1])
+        assert isinstance(looped, jax.Array), "an undriven loop hands on its final states"
         return looped.reshape(*x.shape[:-1], looped.shape[-1])
 
     def refined(self, anchor, offsets, tau, temb, text, height: int, segments=None):

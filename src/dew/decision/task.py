@@ -92,6 +92,7 @@ from dew.mesh import batch_axes
 from dew.nn.cross_attention import ContextEncoder
 from dew.nn.inputs import ModelInputs, RowPlan, mesh_of
 from dew.nn.kernels.options import compiled_together, program
+from dew.nn.protocols import Looped
 from dew.objectives.base import Metric, Objective, joined
 
 if TYPE_CHECKING:
@@ -1384,7 +1385,7 @@ class Decide(SavedRunTask, InItsForm):
         `walking.striped`), the windows' fields and their plan."""
         from dew.data.packing import placed_windows
         from dew.decision.rows import PackedRows, forked_documents, model_row
-        from dew.decision.walking import PackedPass, Window, striped
+        from dew.decision.walking import PackedPass, Window, staged, striped
 
         shape, rows, options, questions = planned.shape, planned.rows, planned.options, planned.questions
         pack = self.packing(shape, questions)
@@ -1420,7 +1421,10 @@ class Decide(SavedRunTask, InItsForm):
         padded = RowPlan(None, len(windows), shape.rows, 0, 1).pad(inputs)
         again = None if confidence_exit is None else PackedPass(documents, pack, windows, laid, batch,
                                                                 shape.rows, plan)
-        forwarded = self._forward(held, plan.place(plan.pad(padded)), confidence_exit=confidence_exit,
+        # Within a block compiling at once, the pass's shapes placed alone, which its programs lower over: no
+        # row reaches a device, so the passes compile ahead on devices a process need not reach (a
+        # compile-only node's, `dew.nn.kernels.generation.compile_only_gpus`).
+        forwarded = self._forward(held, plan.place(staged(plan.pad(padded))), confidence_exit=confidence_exit,
                                   laid=again)
         return forwarded, windows, batch, plan
 
@@ -1440,8 +1444,12 @@ class Decide(SavedRunTask, InItsForm):
         from dew.decision.walking import walked, walks_in_pieces
 
         model = self.model
-        if confidence_exit is not None and not walks_in_pieces(model):
-            # One rule stops a call's passes: an exit threshold's gate is a rule of its own.
+        backbone = model.backbone
+        loop = backbone.loop if isinstance(backbone, Looped) else None
+        blocks = None if loop is None else loop.blocks
+        if confidence_exit is not None and (not walks_in_pieces(model) or blocks is not None):
+            # One rule stops a call's passes: an exit threshold's gate is a rule of its own; and a row stops
+            # at a pass of one block, which a loop of several holds none of alone.
             raise ValueError(f"a confidence exit stops a looped backbone's passes by pieces of one block, "
                              f"every pass run: no exit threshold (its gate's own stop), several blocks, "
                              f"shared cache or other sampler, which this {type(model.backbone).__name__} "

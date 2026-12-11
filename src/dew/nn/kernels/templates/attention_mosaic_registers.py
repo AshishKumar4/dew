@@ -282,7 +282,12 @@ def _scoped_phases(phases: list[list[tuple]], logits: tuple, weights: tuple, sum
     # accumulates onto it (`onto=True`), so plain read-back never holds two full tiles (`READ_BACK_COLUMNS`,
     # row 15423); fresh `added` products (`scaled`, `scaled_products`, fp16) read a whole transient beside
     # the live carry.
-    phases.append([sums if kept or added else (sums[0], min(sums[1], READ_BACK_COLUMNS), sums[2])])
+    # Read back whole (`kept` or `added`), the sums convert out of the load's layout a chunk at a time
+    # (`mosaic_sm100._read`'s `layout_cast`) beside the read: a B200's 256-wide training rewalk at 64 x 64 on
+    # three consumers spilled 72 bytes at its 160 registers where the read alone priced it at 146 (JAX
+    # 0.12.2.post17's ptxas).
+    chunk = (sums[0], min(sums[1], READ_BACK_COLUMNS), sums[2])
+    phases.append([sums, chunk] if kept or added else [chunk])
     return [*phases, [sums] * 2] if merged else phases
 
 
