@@ -1126,13 +1126,15 @@ class Mosaic(base.Template[mainloop.Tiles]):
         `resources.hidden`), and no compile `refused` the split (each `_chunked` round's, which then takes
         the unsplit tiles its derivation allowed rather than offering the split again, row 15746); `tiles`
         else. Past one wave on a family with a producer, the unsplit walk holds its loads in flight across its
-        whole head (row 15695)."""
+        whole head (row 15695). A forward alone on a family of resident warps takes no split: an A100's
+        Nemotron-H SSD forwards ran their states launch slower split, at 128 tokens 30B's 176 us against
+        150 unsplit, 4B's 318 against 307 (M-JS-353)."""
         split = dataclasses.replace(tiles, split_keys=True)
         more = (self._programs(ba, split, target, training=training)
                 > self._programs(ba, tiles, target, training=training))
         family = bundle(target, _dtype(ba))
         resident = family is not None and family.warpgroups(1) == 1
-        if not more or split in refused:
+        if not more or split in refused or (resident and not training):
             return tiles
         return split if resident or self._one_wave(ba, split, target, training=training) else tiles
 
