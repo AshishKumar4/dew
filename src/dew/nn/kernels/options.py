@@ -663,6 +663,9 @@ class _Kept:
     reads: Facts
     under: tuple
     reserved: tuple[Hashable, tuple]
+    outputs: object
+    """The lowering's output tree before partitioning. A compiled executable states even an
+    uncommitted output's physical device, which would change the next call's input signature."""
     digest: str | None = None
     weak_types: tuple[bool, ...] = ()
     others: Facts = dataclasses.field(init=False, repr=False)
@@ -727,14 +730,23 @@ class _Resettled(Exception):
     its kept program traced under, which its waiters, joined on the reservation's, look past."""
 
 
+class _Accepted(NamedTuple):
+    fresh: jax.stages.Wrapped | None
+    refused: tuple
+    reads: Facts
+    outputs: object
+
+
 def _accepted(kept_from: list[jax.stages.Lowered], lowered: jax.stages.Lowered, relowered: Relowered,
-              refused: tuple, reads: Facts) -> tuple[jax.stages.Wrapped | None, tuple, Facts]:
+              refused: tuple, reads: Facts) -> _Accepted:
     """The jit, refusals and facts read of the lowering a compile kept (`kept_from`'s, else `lowered`): a
     relowering's, or None, `refused` and `reads`, those `lowered` traced under and read, where it kept
     `lowered` (a relowering it discarded is no program it runs)."""
     accepted = kept_from[-1] if kept_from else lowered
-    return next(((fresh, under, read) for fresh, relowering, under, read in relowered
-                 if relowering is accepted), (None, refused, reads))
+    for fresh, relowering, under, read in relowered:
+        if relowering is accepted:
+            return _Accepted(fresh, under, read, accepted.out_info)
+    return _Accepted(None, refused, reads, lowered.out_info)
 
 
 _PASSING: contextvars.ContextVar[bool] = contextvars.ContextVar("outer_program_passing", default=False)
@@ -995,8 +1007,9 @@ class OuterProgram:
             # facts hold (`_holding`), and its collection records it as the compile recorded it in the first.
             kept = _holding(self._kept.get(shapes, ()), refusals)
             if kept is None:
-                executable, digest, weak_types, (_, refused, reads) = self._compiled_digested(*args, **kwargs)
-                kept = _Kept(executable, reads, refused, (shapes, refused), digest, weak_types)
+                executable, digest, weak_types, accepted = self._compiled_digested(*args, **kwargs)
+                kept = _Kept(executable, accepted.reads, accepted.refused, (shapes, accepted.refused),
+                             accepted.outputs, digest, weak_types)
                 settled: Future[_Kept] = Future()
                 settled.set_result(kept)
                 with self._compiling:
@@ -1208,7 +1221,7 @@ class OuterProgram:
             if pending.done() and pending.exception() is None and _holds((kept := pending.result()).reads,
                                                                           key[1]):
                 _facts.replay(kept.reads)
-                return kept.executable.out_info
+                return kept.outputs
             return self.trace(*args, **kwargs).out_info
         try:
             traced, refused, reads = self._snapshot_trace(args, kwargs)
@@ -1218,13 +1231,13 @@ class OuterProgram:
             raise
         # A program compiled ahead or kept for this target runs as it was compiled (`taking`).
         if (ahead := taken(lowered, self.options)) is not None:
-            self._settle(key, pending, ahead(), (None, refused, reads), args, kwargs)
+            self._settle(key, pending, ahead(), _Accepted(None, refused, reads, lowered.out_info), args, kwargs)
         else:
             together[id(self), key] = _Lowering(self, key, pending, lowered, args, kwargs, refused, reads)
         return lowered.out_info
 
     def _settle(self, reserved: tuple[Hashable, tuple], pending: Future[_Kept],
-                executable: jax.stages.Compiled, settled: tuple[jax.stages.Wrapped | None, tuple, Facts],
+                executable: jax.stages.Compiled, settled: _Accepted,
                 args: tuple, kwargs: dict, weak_types: tuple[bool, ...] = ()) -> _Kept:
         """Settle the compile reserved under `reserved` (a call's key and the refusals it began under,
         `_reserved`) with `executable`, its waiters given it; keep it under the call's key with the facts its
@@ -1232,12 +1245,12 @@ class OuterProgram:
         them: the reservation's where they are its, else theirs alone; no call of the reservation's refusals
         runs a program traced past others. Its jit (`settled`'s, a relowering's) traces under its refusals
         from here on; every call it answers rereads those facts. What it kept (`_Kept`)."""
-        fresh, refused, reads = settled
+        fresh, refused, reads, outputs = settled
         if fresh is not None and (held := self._held_key(args, kwargs)) is not None:
             self._validated(held, fresh)
         key = reserved[0]
         accepted = (key, refused)
-        kept = _Kept(executable, reads, refused, accepted, weak_types=weak_types)
+        kept = _Kept(executable, reads, refused, accepted, outputs, weak_types=weak_types)
         answered: Future[_Kept] = Future()
         answered.set_result(kept)
         with self._compiling:
@@ -1306,12 +1319,12 @@ class OuterProgram:
         lowering what proves it the program: a caller that compiles a call itself is handed it as a call is;
         the facts its kept program's trace read read again, a compile begun aside (`compiling`) tracing
         none here."""
-        executable, _, _, (_, _, reads) = self._compiled_digested(*args, **kwargs)
-        _facts.replay(reads)
+        executable, _, _, accepted = self._compiled_digested(*args, **kwargs)
+        _facts.replay(accepted.reads)
         return executable
 
-    def _compiled_digested(self, *args, **kwargs) -> tuple[jax.stages.Compiled, str | None, tuple[bool, ...],
-                                                           tuple[jax.stages.Wrapped | None, tuple, Facts]]:
+    def _compiled_digested(self, *args, **kwargs
+                           ) -> tuple[jax.stages.Compiled, str | None, tuple[bool, ...], _Accepted]:
         """`compiled`, the digest its collection holds it by within `collecting` (None elsewhere, and for a
         program none can state), its trace's outputs' weak types, its kept program's jit, the launches
         refused as it traced (`_accepted`), which its reservation is kept under (`_settle`), and the facts
@@ -1324,8 +1337,7 @@ class OuterProgram:
         return executable, digest, weak_types, settled
 
     def _compiled_spanned(self, span: Span, args: tuple, kwargs: dict
-                          ) -> tuple[jax.stages.Compiled, str | None, tuple[bool, ...],
-                                     tuple[jax.stages.Wrapped | None, tuple, Facts]]:
+                          ) -> tuple[jax.stages.Compiled, str | None, tuple[bool, ...], _Accepted]:
         """`_compiled_digested`'s compile, its `span` told whether it built its executable."""
         from dew.nn.kernels.templates import report
 
