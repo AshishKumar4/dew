@@ -93,7 +93,9 @@ class Program:
     from the persistent compilation cache), its function's name, its seconds, where it was asked
     for, the innermost frame outside JAX's and this module's, the thread that made it, which a
     compile at once runs on its own (`report.compiled_at_once`), the compile through Dew's compile point it
-    was work of (`spanning`), and the block whose work it was (`owning`), None where none's."""
+    was work of (`spanning`), the block whose work it was (`owning`), None where none's, and a compiled
+    one's read of the persistent compilation cache (`CACHE_EVENTS`): `loaded` from it, `missed` there and
+    compiled, None where its compile read no cache (none configured, or a program JAX keeps none of)."""
 
     kind: str
     name: str
@@ -102,6 +104,7 @@ class Program:
     thread: str = ""
     span: Span | None = None
     owner: Owner | None = None
+    cache: str | None = None
 
     @property
     def called(self) -> str:
@@ -114,6 +117,12 @@ EVENTS: Mapping[str, str] = {"/jax/core/compile/jaxpr_trace_duration": "traced",
                               "/jax/core/compile/backend_compile_duration": "compiled"}
 """JAX's events of a trace, a lowering and a backend compile (`jax.monitoring`'s durations), by what each is.
 This module's one listener (`_heard`) hears them for every open `Compiles` and `executable_only` block."""
+
+CACHE_EVENTS: Mapping[str, str] = {"/jax/compilation_cache/compile_requests_use_cache": "missed",
+                                    "/jax/compilation_cache/cache_hits": "loaded"}
+"""JAX's events of a backend compile's read of the persistent compilation cache (`jax.monitoring`'s), by the
+outcome each states: a read asked, a miss unless a hit follows it, and a hit. Each comes on the compiling
+thread inside its backend compile's event (`EVENTS`), which takes the last (`_read`)."""
 
 _open: list["Compiles"] = []
 """The `Compiles` blocks open in this process, which `_heard` tells each event."""
@@ -133,6 +142,22 @@ class _Held(threading.local):
 _held = _Held()
 
 
+class _Read(threading.local):
+    """The persistent cache's outcome of the backend compile this thread runs (`CACHE_EVENTS`), until its
+    event takes it (`_heard`)."""
+
+    outcome: str | None = None
+
+
+_read = _Read()
+
+
+def _cache_heard(event: str, **_: str | int) -> None:
+    """`CACHE_EVENTS`' listener: the thread's compile's outcome so far."""
+    if (outcome := CACHE_EVENTS.get(event)) is not None:
+        _read.outcome = outcome
+
+
 def _heard(event: str, duration_secs: float, **metadata: str | int) -> None:
     """`EVENTS`' one listener: an event is told to every open `Compiles`, as JAX records it once the work is
     done, and then raises `ExecutableOnly` on a thread within `executable_only`. It is told under the lock a
@@ -140,9 +165,12 @@ def _heard(event: str, duration_secs: float, **metadata: str | int) -> None:
     kind = EVENTS.get(event)
     if kind is None:
         return
+    cache = None
+    if kind == "compiled":
+        cache, _read.outcome = _read.outcome, None
     with _open_lock:
         for compiles in _open:
-            compiles.heard(kind, duration_secs, metadata)
+            compiles.heard(kind, duration_secs, metadata, cache)
     if _held.depth:
         raise ExecutableOnly(f"{event} in a process held to loaded programs alone (executable_only): a "
                              "program compiled ahead was missing, or code traced around it")
@@ -157,6 +185,7 @@ def _listening() -> None:
     """`_heard` registered with JAX once a process, however many threads first open a block at once."""
     with _listener_lock:
         if not _listener:
+            jax.monitoring.register_event_listener(_cache_heard)
             jax.monitoring.register_event_duration_secs_listener(_heard)
             _listener.append(True)
 
@@ -215,8 +244,10 @@ class Compiles:
         with _open_lock:
             _open.remove(self)
 
-    def heard(self, kind: str, duration_secs: float, metadata: Mapping[str, str | int]) -> None:
-        """An event of kind `kind` (`EVENTS`') that took `duration_secs`, as JAX's metadata names it."""
+    def heard(self, kind: str, duration_secs: float, metadata: Mapping[str, str | int],
+              cache: str | None = None) -> None:
+        """An event of kind `kind` (`EVENTS`') that took `duration_secs`, as JAX's metadata names it, a
+        compile's read of the persistent cache `cache` (`Program.cache`)."""
         # A trace names its function bare, a backend compile `jit(<name>)`.
         named = self.name is None or metadata.get("fun_name") in (self.name, f"jit({self.name})")
         if kind in self.COUNTED and named:
@@ -230,7 +261,7 @@ class Compiles:
                 frame = frame.f_back
             where = "?" if frame is None else f"{frame.f_code.co_filename}:{frame.f_lineno}"
             self.programs.append(Program(kind, str(metadata.get("fun_name")), duration_secs, where,
-                                         threading.current_thread().name, _SPAN.get(), _OWNER.get()))
+                                         threading.current_thread().name, _SPAN.get(), _OWNER.get(), cache))
 
 
 class Ledger(Compiles):

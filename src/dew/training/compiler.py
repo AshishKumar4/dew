@@ -108,6 +108,8 @@ from dew.training.transaction import Transaction, outcome_of
 from dew.training.whole_step import whole_step_program
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from dew.nn.kernels.options import Compiling
     from dew.training.ahead import AheadOfTime
     from dew.training.interval import Interval
@@ -545,6 +547,19 @@ def planned_over(batch: Batch, shape: RunShape) -> Hashable:
     """What a step's plan is planned over beside the state: its batch's shapes and the run's shape (how its
     batches are cut and counted, which every compile of its step reads)."""
     return batch_signature(batch), shape
+
+
+def searched_from(recorded: JSON, source: Path | str | None, record_path: Path | None) -> str:
+    """Where a step's plan search starts, as its log says it: at the plan `recorded` from its `source` (a rung
+    record at `record_path`, the ahead step's, this process's own search), or afresh, and why: no record at
+    its path, a pool of processes, which keeps none (`recorded_rung`), or a step that keeps none."""
+    if recorded is not None:
+        return f"at the plan from {source}"
+    if record_path is not None:
+        return f"afresh: no rung record at {record_path}"
+    if jax.process_count() > 1:
+        return "afresh: a pool of processes keeps no rung record"
+    return "afresh: the step keeps no rung record (`rung_records`, `rung_key`)"
 
 
 class Unplaced(NamedTuple):
@@ -1489,6 +1504,7 @@ class StepCompiler[L, E]:
         elif (searched := self._plan_of(batch)) is not None and not searched.resumed:
             recorded = {**record(searched.rung, 'plan'), 'split': searched.split}
             source = "this process's search of the step"
+        _log.info("the step's search starts %s", searched_from(recorded, source, record_path))
         before = self.rung()
         # Where the run stands before this record moves it: the ladder a frontier reads below its plan.
         # Whether the run itself stated a remat policy is the configured run's (`remat_stated`), not one a

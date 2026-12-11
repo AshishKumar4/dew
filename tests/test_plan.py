@@ -969,15 +969,7 @@ def holding(modules: collections.Counter, depth: int = 8) -> dict[str, list[list
     names = {name.removeprefix("jit_"): name for name in modules}
     # The weakref LRU caches among JAX's registered caches, which state their keys (`functools`' state none).
     for cache in [cache for cache in list(util._caches) if hasattr(cache, "cache_keys")]:
-        try:
-            keys = cache.cache_keys()
-        except SystemError as unread:
-            # jaxlib's `StrongKey::args` sizes a key's positional arguments as its arguments less its keyword
-            # names, unsigned: a multi-weakref cache's key whose keyword value holds only weak leaves holds
-            # its name and no argument, and the difference underflows (Python's `tuple_alloc` refuses it).
-            found.setdefault("cache keys unread", []).append([repr(cache), repr(unread)])
-            continue
-        for key in keys:
+        for key in cache.cache_keys():
             if not (isinstance(key, tuple) and len(key) == 4 and isinstance(key[2], tuple)):
                 continue
             parts = [*key[2], *dict(key[3] or {}).values()]

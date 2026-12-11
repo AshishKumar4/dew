@@ -590,6 +590,15 @@ def first_run(loss: jax.Array, step: int, fitted: JSON, mesh: Mesh) -> dict[str,
     return observed
 
 
+def noted_outside(mesh: Mesh, after: str) -> None:
+    """Log each of this process's GPUs' bytes free outside XLA's pool (`outside_pool`) after `after`: what
+    the programs that ran first since took there, their collectives' communicators (NCCL) and their CUDA
+    graphs among it, which a pool of processes sizes no room for (`dew.communicators.sized_pool`)."""
+    free = {device.id: room for device in local_devices(mesh) if (room := outside_pool(device)) is not None}
+    if free:
+        _log.info("the GPUs' free bytes outside XLA's pool after %s: %s", after, free)
+
+
 def outside_pool(device) -> int | None:
     """The bytes free on a GPU of this process outside XLA's pool, as its CUDA driver reports them
     (`gpu_free_bytes`), every process's allocations counted; None for any other device."""

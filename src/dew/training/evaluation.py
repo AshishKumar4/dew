@@ -50,6 +50,7 @@ from dew.objectives.passes import PassReports
 from dew.scores import Summary, recorded_name
 from dew.telemetry.profile import region
 from dew.training.cadence import Counted
+from dew.training.memory import noted_outside
 from dew.training.staging import fetched_state
 from dew.training.tracker import Tracker, write_artifact
 from dew.training.transaction import with_ema
@@ -1149,25 +1150,29 @@ class Evaluator[L, E]:
     tracker: Tracker | None
     ranks: bool
 
+    def admitted(self, plan: FitPlan) -> None:
+        """Each suite's first batch read and checked against what the objective declares and the fields its
+        metrics read (`admit_split`), before the run's first step updates anything: a split it cannot score,
+        scored midway or at the end alone, is refused there, its programs compiled after (`warm`)."""
+        for split, suite in plan.suites.items():
+            admit_split(self.objective, suite.data, self.mesh, split, suite.metrics)
+
     def warm(self, plan: FitPlan, state: TrainState, shardings: Placement[TrainState],
-             links: Mapping[str, Link], *, first: bool) -> None:
-        """Compile the programs the run's evaluations run beside a step's compile, where any runs
-        between steps (`FitPlan.evaluates_midway`): each suite one of them can score warms
-        (`FitPlan.midway_suites`, `Evaluation.run`'s `warm`), its preview included, and nothing is reported.
+             links: Mapping[str, Link]) -> None:
+        """Compile the programs the run's evaluations run past a step's compile, where any runs between
+        steps (`FitPlan.evaluates_midway`): each suite one of them can score warms (`FitPlan.midway_suites`,
+        `Evaluation.run`'s `warm`), its preview included, and nothing is reported.
 
         An evaluation's programs compile at their first call, which would otherwise be an
         evaluation's inside the run, its seconds holding the compile (7.5 s at the first of 45
         records), counted against the run's goodput. A new training shape can change the modules
         the programs run (the fit ladder's rung), so each step compiled warms them again. The
         training values a ranking reads ride on the first evaluation that reads them, whose gather
-        of them compiles there. Where none runs between steps, the run's `first` compile reads each
-        split's first batch for its declaration alone (`admit_split`)."""
+        of them compiles there."""
         if plan.evaluates_midway:
             with region("evaluate"):
                 self.evaluation(plan, state, shardings, links, {}, plan.midway_suites(), warm=True)
-        elif first:
-            for split, suite in plan.suites.items():
-                admit_split(self.objective, suite.data, self.mesh, split, suite.metrics)
+            noted_outside(self.mesh, "the evaluations' programs warmed")
 
     def warmed_ahead(self, plan: FitPlan, state: TrainState, shardings: Placement[TrainState],
                      links: Mapping[str, Link]) -> None:
@@ -1248,6 +1253,8 @@ class Evaluator[L, E]:
         if formed:
             replace(evaluations[0], split=Summary.SPLIT, scores=formed, previews=(),
                     coordinated_batches=0)._report(self.display, self.tracker)
+        if not warm:
+            noted_outside(self.mesh, "the evaluation")
         return replace(evaluations[0], scores={**scores, **formed},
                        elapsed_seconds=sum(report.elapsed_seconds for report in evaluations))
 
