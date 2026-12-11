@@ -315,6 +315,9 @@ class Apart(NamedTuple):
     over: jax.Array
     finite: jax.Array
 
+    def flushed(self, weight: jax.Array) -> jax.Array:
+        return (self.whole == 0) & (self.a != self.b) & self.finite & (weight[0] != 0)
+
 
 Term = jax.Array | Moved | Apart
 """A term a solved step weighs (`_weighted`)."""
@@ -348,40 +351,28 @@ def _weighted(row: jax.Array, terms: Sequence[Term], timed: jax.Array | None = N
     # Each shifted difference's rounding weighed beside it, among the weights' residuals (`Moved.low`).
     total = _sum(row, [term if isinstance(term, jax.Array) else term.whole for term in terms],
                  [(index, term.low) for index, term in enumerate(terms) if isinstance(term, Moved)])
-    # The terms the row weighs: a history slot it weighs by zero is none of the step's (`_sum`).
-    special = [(term, row[index, 0] != 0) for index, term in enumerate(terms)
-               if not isinstance(term, jax.Array)]
     # The row's weights of the terms alone, its further columns (a shift, a kept weight) none of them. Every
     # product is formed exact from its factors' bits (`_sum`), so none flushes; a history's difference the
     # walk formed that flushed, a subnormal a device flushes to zero, is weighed apart (-0.11 times
     # -4 2^-126, a DEIS step's).
     partnered = _partnered(row, terms)
-    plain_row, plain, apart, weights = partnered, [], [], []
-    flushed = jnp.zeros(jnp.shape(total), bool)
+    repair = ~jnp.isfinite(total)
+    finite = jnp.ones((), bool)
     for index, term in enumerate(terms):
-        if isinstance(term, Moved):
-            # Unshifted where its row shifted (its partner's weight `_partnered`'s).
-            plain.append(jnp.where(term.shifted(row), term.x, term.whole))
-        elif isinstance(term, Apart):
-            # Apart where it alone is past the float's range, or the difference itself flushed; a finite
-            # difference whole elsewhere (a shifted term's overflow expands no difference that does
-            # not).
-            lost = (term.whole == 0) & (term.a != term.b) & term.finite & (row[index, 0] != 0)
-            flushed = flushed | lost
-            expanded = term.over | lost
-            plain.append(jnp.where(expanded, term.a, term.whole))
-            apart.append(jnp.where(expanded, term.b, jnp.zeros_like(term.b)))
-            weights.append(row[index].at[:2].multiply(-1))
-        else:
-            plain.append(term)
-    if apart:
-        plain_row = jnp.concatenate([plain_row, jnp.stack(weights)])
-    over = functools.reduce(jnp.logical_or, [term.over & active for term, active in special],
-                            jnp.zeros((), bool))
-    finite = functools.reduce(jnp.logical_and, [term.finite | ~active for term, active in special],
-                              jnp.ones((), bool))
-    stepped = jnp.where((over | flushed | ~jnp.isfinite(total)) & finite,
-                        _sum(plain_row, [*plain, *apart]), total)
+        if isinstance(term, (Moved, Apart)):
+            active = row[index, 0] != 0
+            repair |= (term.over & active) | (term.flushed(row[index]) if isinstance(term, Apart) else False)
+            finite &= term.finite | ~active
+    repair &= finite
+
+    def recovered():
+        return jnp.where(repair, _expanded(row, partnered, terms), total)
+
+    # With a local step, no sum is taken twice merely to discard the expanded value. A global
+    # predicate on a distributed latent would introduce a collective on every solver step.
+    mesh = jax.sharding.get_abstract_mesh()
+    local = math.prod(mesh.axis_sizes) == 1 and math.prod(jax.typeof(total).sharding.mesh.axis_sizes) == 1
+    stepped = jax.lax.cond(jnp.any(repair), recovered, lambda: total) if local else recovered()
     # Its derivatives the step's on its operands as the row weighs them, each shifted difference unshifted (a
     # difference's tangent formed before it is weighed passes the float's range where the step's does not:
     # x = m = 1, their tangents 2^127 and -2^127) and each history's difference as its two
@@ -416,6 +407,28 @@ def _moved_by(weights: jax.Array, terms: Sequence[jax.Array]) -> jax.Array:
     no length's: its review's F1)."""
     held = [jnp.where(jnp.isfinite(lax.stop_gradient(term)), term, 0).astype(weights.dtype) for term in terms]
     return functools.reduce(jnp.add, [weights[index] * term for index, term in enumerate(held)])
+
+
+def _expanded(row: jax.Array, partnered: jax.Array, terms: Sequence[Term]) -> jax.Array:
+    """The range-recovery form: moved samples unshifted, only overflowing or flushed histories apart."""
+    plain_row, plain, apart, weights = partnered, [], [], []
+    for index, term in enumerate(terms):
+        if isinstance(term, Moved):
+            # Unshifted where its row shifted (its partner's weight `_partnered`'s).
+            plain.append(jnp.where(term.shifted(row), term.x, term.whole))
+        elif isinstance(term, Apart):
+            # Apart where it alone is past the float's range, or the difference itself flushed; a finite
+            # difference whole elsewhere (a shifted term's overflow expands no difference that does
+            # not).
+            expanded = term.over | term.flushed(row[index])
+            plain.append(jnp.where(expanded, term.a, term.whole))
+            apart.append(jnp.where(expanded, term.b, jnp.zeros_like(term.b)))
+            weights.append(row[index].at[:2].multiply(-1))
+        else:
+            plain.append(term)
+    if apart:
+        plain_row = jnp.concatenate([plain_row, jnp.stack(weights)])
+    return _sum(plain_row, [*plain, *apart])
 
 
 def _partnered(row: jax.Array, terms: Sequence[Term], weights: jax.Array | None = None) -> jax.Array:
