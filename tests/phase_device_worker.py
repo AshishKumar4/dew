@@ -230,15 +230,12 @@ def token_phases(first: int, second: int, last: int = 3, between: int = 5):
 
 
 def token_runs(directory: Path, accumulation: int = 1, tracker=None) -> dict:
-    """The run of `token_phases` the step whose commit reaches its first end ends both its first and its
-    second phase at: the committed tokens of the first phase's steps, read off a run of it alone; the run
-    trained whole, its first and last phases switching at that step on the step clock, and the run stopped an
-    update before it, at it and an update after it and resumed, by `Committing` under updates of
-    `accumulation` steps, each run's checkpoints its own under `directory`; that step, the tokens it reached,
-    each run's parameters and the whole run's last saved position of its phases reported."""
+    """Compare a whole run with a step-clock reference and resumes around its token boundary."""
     from recording import RecordingTracker
 
     from dew._coordination import broadcast_from_process_zero
+    from dew.training.budget import Pause
+    from dew.training.interval import committed_tokens
 
     def trainer(name: str, tracked=None, resume: DataResume = "relaxed") -> Trainer:
         return Trainer(Committing(), optax.sgd(RATE), key=jax.random.key(0), tracker=tracked,
@@ -270,14 +267,24 @@ def token_runs(directory: Path, accumulation: int = 1, tracker=None) -> dict:
     report = {"reach": reach, "end": end, "committed": committed, "whole": trained(whole),
               "switched": trained(switched),
               "saved": {name: held.get(name) for name in ("phase", "steps", "ends", "tokens")}}
-    for stop in (reach - accumulation, reach, reach + accumulation):
+    # Pause one update before the boundary, pause again exactly on it, then finish on the token
+    # clock alone. The budget and each boundary must count the updates before the latest resume.
+    budget = committed_tokens(ran.checkpoints.control(steps))
+    for at, target in ((reach - accumulation, 1), (reach, end), (steps, budget)):
+        paused = trainer("pauses")
+        stop_at = None if target == budget else Pause((target - 0.5) / budget)
+        state = paused.fit(scheduled, tokens=budget, stop=stop_at,
+                           log_every=100, checkpoint_every=accumulation, device_prefetch=2)
+        assert int(state.step) == at, (at, target, budget, int(state.step))
+        if at == reach:
+            assert paused.checkpoints is not None and committed_tokens(paused.checkpoints.control(at)) == end
+    report["resumed_pauses"] = trained(state)
+    for stop in (reach, reach + accumulation):
         trainer(f"stopped{stop}").fit(scheduled, steps=stop, log_every=100, checkpoint_every=accumulation,
                                       device_prefetch=2)
         report[f"resumed{stop}"] = trained(trainer(f"stopped{stop}").fit(
             scheduled, steps=steps, log_every=100, checkpoint_every=None, device_prefetch=2))
-    # Stopped inside its second phase, which the first's commit at `reach` opened, and resumed by phases whose
-    # first ends a token later, which its commits had passed too: the run's data starts again (its plan
-    # changed), at the phase its commits reached, the first ended where it resumes.
+    # A changed schedule restarts at the phase reached by the saved clock.
     stop = reach + accumulation
     trainer("moved").fit(data(end, 10**9), steps=stop, log_every=100, checkpoint_every=accumulation)
     moved = trainer("moved")
@@ -286,9 +293,7 @@ def token_runs(directory: Path, accumulation: int = 1, tracker=None) -> dict:
     _, saved = moved.checkpoints.restore(share=DataPartition.of(moved.device_mesh))
     assert saved is not None
     report["moved"] = {"stop": stop, "ends": json.loads(saved)[STEP_PHASES]["ends"]}
-    # Stopped at the step whose commit ended its first two phases, the third read nothing of, and resumed
-    # exactly: by phases whose third mixes another corpus, which reads the new third; by phases whose first
-    # ends at other tokens, or whose second, which read nothing, mixes another, both of which it refuses.
+    # Only an unread phase can change under exact resume.
     trainer("swapped", resume="exact").fit(data(end - 1, end, resume="exact"), steps=reach, log_every=100,
                                            checkpoint_every=accumulation)
     report["refused"] = []

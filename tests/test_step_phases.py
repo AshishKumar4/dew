@@ -1478,13 +1478,8 @@ def assert_switched_where_committed(report: dict) -> None:
 @pytest.mark.parametrize("accumulation", [1, 2])
 def test_phases_on_the_committed_token_clock_read_per_share_train_as_phases_switching_where_commits_did(
         tmp_path, accumulation):
-    """Three phases on the committed-token clock read each on its own stream, sharing a corpus, the first
-    ending in a device step that reads `a`, the others in one that reads `b`, whose second ends a token after
-    the first: the step whose commit reaches the first's tokens ends both, under updates of one or two steps,
-    and the run lands where phases switching at that step on the step clock land; stopped an update before
-    it, at it, or an update after it, and resumed, it lands where the run nobody stopped does, its start
-    reading the batch of the phase it reads on in, through that phase's device step, its input named from
-    it (`Committing`) (`phase_device_worker.token_runs`)."""
+    """One update crosses both token boundaries. Pause twice and finish with the same weights
+    and budget as uninterrupted training, including when each update spans two steps."""
     assert_switched_where_committed(phase_device_worker.token_runs(tmp_path, accumulation))
 
 
