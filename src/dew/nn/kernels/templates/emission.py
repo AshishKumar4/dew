@@ -870,7 +870,9 @@ class _Counting:
                                                   indexed=self.shared.indexed))
         around, enclosing, around_held = self.around, self.scope, self.around_held
         held_values = functools.partial(liveness.described, laid=self.scope, threads=self.threads,
-                                        indexed=self.shared.indexed, defined=equations)
+                                        indexed=self.shared.indexed,
+                                        defining=functools.cache(functools.partial(liveness.definitions,
+                                                                                   equations)))
         # The values it holds itself (its own refs, its equations' outputs, the inputs its caller hands it,
         # `owned`): its other inputs are its caller's, held there, which no reading of them here frees. An
         # accumulator its scope allocates holds registers from its first store (`liveness.first_stored`).

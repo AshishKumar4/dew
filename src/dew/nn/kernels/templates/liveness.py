@@ -56,19 +56,23 @@ class Point(NamedTuple):
 
 
 def described(variables: Iterable, *, laid: Mapping, threads: int, indexed: frozenset,
-              defined: Sequence) -> tuple[Held, ...]:
-    """Each of `variables` holding registers (`words`) as a count reads it (`Held`), its defining equation
-    among `defined` (its body's), the most registers first."""
-    defining = {variable: equation for equation in defined for variable in equation.outvars}
+              defining: Callable[[], Mapping]) -> tuple[Held, ...]:
+    """Each of `variables` holding registers (`words`) as a count reads it (`Held`), its defining equation's
+    primitive and line among its body's (`defining()`, `definitions`), the most registers first."""
     found = []
     for variable in variables:
         if count := words(variable, laid, threads, indexed):
-            equation = defining.get(variable)
-            primitive = "input" if equation is None else str(equation.primitive)
-            traced = "" if equation is None else _traced(equation)
+            primitive, traced = defining().get(variable, ("input", ""))
             found.append(Held(variable.aval, laid_out(variable, laid), count, threads, variable in indexed,
                               primitive, traced))
     return tuple(sorted(found, key=lambda held: -held.words))
+
+
+def definitions(defined: Sequence) -> dict:
+    """Each value a body's equations (`defined`) output, by its defining equation's primitive and the line
+    of Dew's that traced it (`_traced`): read once a body's count (`described`)."""
+    return {variable: (str(equation.primitive), _traced(equation))
+            for equation in defined for variable in equation.outvars}
 
 
 def _traced(equation) -> str:
