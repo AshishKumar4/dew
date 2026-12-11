@@ -2286,6 +2286,10 @@ def settled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | N
             kernels = ", ".join(sorted({report.kernel for _, report, _ in found}))
             raise Exhausted(f"kernels {kernels} are refused (a spill, or warpgroup MMAs serialized) and "
                             f"their launches have no config left: {failed}") from failed
+        # A refusal its launch's derivation did not take is kept, as one it offers again is: every later
+        # program launching it keeps its spill unrelowered, the refusal named once (row 16057).
+        for refusal, _ in untaken:
+            _kept_launch(*refusal)
         if replacement is None:
             break
         _commit(proposal)

@@ -929,15 +929,19 @@ def test_a_program_whose_launch_spills_at_every_config_left_is_refused_not_kept(
     assert misses and not any(miss.stepped for miss in misses), misses
 
 
-class Reoffered(Uncounted):
-    """`Uncounted` whose derivation reads none of its refusals, as a block no refusal is read for
-    (`norm_swiglu._Rows`'): past its first tile's refusal it offers that tile again
-    (`tuning.KernelOp.keeps`)."""
+class Unread(Uncounted):
+    """`Uncounted` whose derivation reads none of its refusals and states none it offers again: a refusal
+    that does not take, as a norm's reverse's did in a cold compile of many programs (row 16057)."""
 
     def remaining(self, ba):
         # Its offer read under no refusal: the first, spilling tile, whatever a compile refused.
         with report.reading(()):
             return super().remaining(ba)
+
+
+class Reoffered(Unread):
+    """`Unread`, as a block no refusal is read for (`norm_swiglu._Rows`'): past its first tile's refusal it
+    offers that tile again (`tuning.KernelOp.keeps`)."""
 
     def keeps(self, ba, config):
         # Its tiles derived from its operands' shapes alone, as a row block's are.
@@ -987,11 +991,14 @@ class UncountedOwned(Uncounted):
 
 @COMPILE_ONLY
 @lowers("sm90")
-@pytest.mark.parametrize("launch", [Reoffered(), UncountedOwned()], ids=["offered-again", "stepping"])
+@pytest.mark.parametrize("launch", [Reoffered(), UncountedOwned(), Unread()],
+                         ids=["offered-again", "stepping", "untaken"])
 def test_a_launch_whose_derivation_offers_its_refused_tile_again_traces_its_program_once(launch, caplog):
     """Where a spilling launch's derivation offers its refused tile again (`Reoffered`), the refusal is kept
     and its function traced once, its spill the program's one miss (row 5556); where it steps past it
-    (`Uncounted`), its fresh trace takes the next tile."""
+    (`Uncounted`), its fresh trace takes the next tile; where it reads its refusal not (`Unread`), its
+    program is relowered past it, the refusal named once and kept: a second program launching it is traced
+    once, unrelowered (row 16057)."""
     import logging
 
     from dew.nn.kernels import tuning
@@ -1009,6 +1016,10 @@ def test_a_launch_whose_derivation_offers_its_refused_tile_again_traces_its_prog
           generation.assumed("sm90"), report.certifying(compile_only_gpus("sm90")[0]),
           jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90"))):
         owned_program(counted).compiled(*operands)
+        first = len(traced)
+        if type(launch) is Unread:
+            owned_program(lambda x, gate, up: jax.tree.map(lambda each: 2 * each, counted(x, gate, up))
+                          ).compiled(*operands)
         misses = report.misses()
     # The first tile's misses alone, each spilling.
     assert misses and len({repr(miss.config) for miss in misses}) == 1, misses
@@ -1017,6 +1028,10 @@ def test_a_launch_whose_derivation_offers_its_refused_tile_again_traces_its_prog
     if isinstance(launch, Reoffered):
         assert len(traced) == 1 and not any(miss.stepped for miss in misses) and not untaken, (
             traced, misses, untaken)
+    elif isinstance(launch, Unread):
+        # The first program relowered past the refusal it does not take; the second, keeping it, traced once.
+        assert first > 1 and len(traced) == first + 1 and len(untaken) == 1, (traced, first, untaken)
+        assert not any(miss.stepped for miss in misses), misses
     else:
         assert len(traced) > 1 and all(miss.stepped for miss in misses), (traced, misses)
 
