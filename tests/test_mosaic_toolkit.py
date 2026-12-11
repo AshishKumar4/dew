@@ -1581,9 +1581,13 @@ def test_a_uniform_read_gives_each_lane_its_warps_lane_zero_value():
     np.testing.assert_array_equal(np.asarray(each_own), threads + 7)
 
 
-ONCE_BUNDLES = [pytest.param("wgmma", marks=INTERPRETS), pytest.param("fed", marks=INTERPRETS), "mxu"]
-"""The ways a family walks a once stream: held beside a ring, held by a consumer-fed bundle's loader, and a
-TPU core's fold, its kernels interpreted on any host."""
+ONCE_WALKS = [pytest.param(bundle, variant, marks=() if bundle == "mxu" else INTERPRETS,
+                           id=f"{bundle}-{variant}")
+              for variant in ("once", "prologue", "all_once") for bundle in ("wgmma", "fed", "mxu")
+              if (bundle, variant) != ("mxu", "prologue")]
+"""The ways a family walks a once stream (held beside a ring, held by a consumer-fed bundle's loader, and a
+TPU core's fold, its kernels interpreted on any host) by the walk that reads it: alone, beside a prologue (a
+GPU's alone), and with every operand once."""
 
 
 def _adding_loaded(step):
@@ -1671,55 +1675,35 @@ def test_a_walks_prologue_loads_before_it_waits_on_its_once_streams(bundle):
     assert "get" in order and order.index("get") < order.index("barrier_wait"), order
 
 
-@pytest.mark.parametrize("bundle", ONCE_BUNDLES)
-def test_a_walks_once_stream_loads_once_and_every_step_reads_it(bundle):
-    """Interpreted: a plain walk whose left operand is a once stream (`Walk.once`), its index map moving with
-    the step, on each way a family holds one: warpgroup MMA's producer loading it beside the ring, its
-    consumer-fed bundle's loading consumer before the walk (`fed.ConsumerFed.taken_once`), and a TPU core
-    folding it into its walked streams (`folded`); every step reads its step-zero block with its own ringed
-    block, so the walk sums that block times every step's: exactly, small integers in fp32. (tcgen05's plain
-    walks' accumulators are their persist's or their launch's tensor memory, which this one scopes none of;
-    mma.sync's pipeline refuses a once stream, `test_a_cp_async_walk_refuses_a_once_stream`.) On the host's
-    CPU (`on_the_host`)."""
+@pytest.mark.parametrize(("bundle", "variant"), ONCE_WALKS)
+def test_a_walks_once_streams_are_read_by_every_step(bundle, variant):
+    """Interpreted on the host's CPU (`on_the_host`): a plain walk whose left operand is a once stream
+    (`Walk.once`), its index map moving with the step, on each way a family holds one: warpgroup MMA's
+    producer loading it beside the ring, its consumer-fed bundle's loading consumer before the walk
+    (`fed.ConsumerFed.taken_once`), and a TPU core folding it into its walked streams (`folded`); every step
+    reads its step-zero block with its own ringed block, so the walk sums that block times every step's:
+    exactly, small integers in fp32. `prologue`, on a GPU's two ways: its prologue reads `w`'s first row from
+    global memory before the walk waits on its once streams (row 6657; a TPU core's walk reads HBM only by a
+    copy, its prologue none), every step adding it to the walk's carry, which its read adds to every row
+    (base review 584d4776f F1: a prologue whose value no step read held only the emitted order). `all_once`,
+    both operands once streams and no ring to rotate (a consumer-fed bundle's loading consumer one step
+    deep, as a ring family's walk is): every step reads the two step-zero blocks. (tcgen05's plain walks'
+    accumulators are their persist's or their launch's tensor memory, which this one scopes none of;
+    mma.sync's pipeline refuses a once stream, `test_a_cp_async_walk_refuses_a_once_stream`.)"""
     family, target, interpret = _once_bundle(bundle)
     x, w = _persisted_operands(family.rows)
     x = x[:family.rows]
     with generation.assumed(target), on_the_host():
-        got = np.asarray(_walked_once(x, w, family=family, interpret=interpret))
-    blocks = np.asarray(w, np.float32).reshape(PERSISTED_STEPS, PERSISTED_DEPTH, -1).sum(axis=0)
-    np.testing.assert_array_equal(got, np.asarray(x, np.float32)[:, :PERSISTED_DEPTH] @ blocks)
-
-
-@pytest.mark.parametrize("bundle", ONCE_BUNDLES[:2])
-def test_a_walks_prologue_value_reaches_every_step_beside_its_once_stream(bundle):
-    """Interpreted: the once-stream walk with a prologue (`Walk.prologue`) on a GPU's two ways of holding
-    one, the prologue reading `w`'s first row from global memory before the walk waits on its once streams
-    (row 6657; a TPU core's walk reads HBM only by a copy, its prologue none): every step adds that row to
-    the walk's carry, which its read adds to every row of the sums, so the output is the once-stream walk's
-    plus `PERSISTED_STEPS` times that row, exactly in fp32 (base review 584d4776f F1: a prologue whose value
-    no step read held only the emitted order)."""
-    family, target, interpret = _once_bundle(bundle)
-    x, w = _persisted_operands(family.rows)
-    x = x[:family.rows]
-    with generation.assumed(target):
-        got = np.asarray(_walked_once(x, w, family=family, interpret=interpret, prologue=True))
-    blocks = np.asarray(w, np.float32).reshape(PERSISTED_STEPS, PERSISTED_DEPTH, -1).sum(axis=0)
-    expected = np.asarray(x, np.float32)[:, :PERSISTED_DEPTH] @ blocks
-    np.testing.assert_array_equal(got, expected + PERSISTED_STEPS * np.asarray(w, np.float32)[0])
-
-
-@pytest.mark.parametrize("bundle", ONCE_BUNDLES)
-def test_a_walk_whose_every_operand_is_a_once_stream_reads_them_at_each_step(bundle):
-    """Interpreted: a plain walk of two operands both once streams, no ring to rotate (a consumer-fed
-    bundle's loading consumer one step deep, as a ring family's walk is): every step reads the two step-zero
-    blocks, so the walk sums their product once a step, on the host's CPU (`on_the_host`)."""
-    family, target, interpret = _once_bundle(bundle)
-    x, w = _persisted_operands(family.rows)
-    x = x[:family.rows]
-    with generation.assumed(target), on_the_host():
-        got = np.asarray(_walked_once(x, w, family=family, interpret=interpret, all_once=True))
-    first = np.asarray(x, np.float32)[:, :PERSISTED_DEPTH] @ np.asarray(w, np.float32)[:PERSISTED_DEPTH]
-    np.testing.assert_array_equal(got, PERSISTED_STEPS * first)
+        got = np.asarray(_walked_once(x, w, family=family, interpret=interpret,
+                                      prologue=variant == "prologue", all_once=variant == "all_once"))
+    left, right = np.asarray(x, np.float32)[:, :PERSISTED_DEPTH], np.asarray(w, np.float32)
+    if variant == "all_once":
+        expected = PERSISTED_STEPS * (left @ right[:PERSISTED_DEPTH])
+    else:
+        expected = left @ right.reshape(PERSISTED_STEPS, PERSISTED_DEPTH, -1).sum(axis=0)
+    if variant == "prologue":
+        expected = expected + PERSISTED_STEPS * right[0]
+    np.testing.assert_array_equal(got, expected)
 
 
 def _once_bundle(bundle: str):
