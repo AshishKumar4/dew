@@ -473,9 +473,8 @@ def _opened(given_ref, table, entries_ref, turning, load, add, document, zero):
     entry write added where the call gives one (`entries_ref`: `[D, P, N]`, `_entry_writes`)."""
     first, second = _slot(given_ref, table, load, zero), _slot(given_ref, table, add, zero)
     inv = jnp.float32(1.0 / TURN_LOAD_SCALE) if turning is not None else 1.0
-    if turning is not None:
-        first, second = jax.lax.optimization_barrier((first * inv, second * inv))
-    taken = first + second
+    # Each scaled slot rounded on its own before their sum: Mosaic TPU issues no fused multiply-add.
+    taken = first * inv + second * inv if turning is not None else first + second
     if turning is not None:
         cos_ref, sin_ref = turning
         taken = _rotate_memory(taken, cos_ref[document], sin_ref[document])
