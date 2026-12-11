@@ -15,6 +15,7 @@ import pytest
 from process_support import (
     REPO_ROOT,
     ProcessGroup,
+    Stuck,
     drained,
     output,
     run_pool,
@@ -103,18 +104,32 @@ def gone_within(pid: int, seconds: float) -> bool:
         os.close(ended)
 
 
-def test_a_pool_fails_at_its_first_failed_worker_whatever_an_earlier_one_still_runs(tmp_path):
-    """A pool of two ranks, the first of which runs on while the second fails at once: the pool fails as
-    the second does, by its failure (an AssertionError naming it, never the timeout's `Stuck`), within one
-    deadline for both, where waiting on the first under its own deadline before the second held the pool
-    its whole timeout and named a stuck rank in place of the failed one."""
+@pytest.mark.parametrize("case", ["failed", "slow", "stalled"])
+def test_a_pool_waits_on_each_rank_by_its_own_milestones_and_fails_at_its_first_failure(tmp_path, case):
+    """A pool of two ranks, each waited on by its own milestones (`progress_of`, `Waited`): the first runs on
+    while the second fails at once, and the pool fails as the second does (an AssertionError naming it, never
+    `Stuck`), where a deadline of the first's own held the pool its whole timeout; the first works past the
+    timeout marking milestones, and the pool waits on it; or it stalls while the second keeps marking, and the
+    pool is stuck within its timeout, its peer's work no reprieve (a graded run's pool, working on a loaded
+    host, failed on its total time)."""
+    def marking(out: Path, seconds: float) -> str:
+        return (f"import pathlib, time\np = pathlib.Path({str(out)!r})\n"
+                f"for _ in range({int(seconds * 2)}):\n    progress_of = p.with_name(p.name + '.progress')\n"
+                "    progress_of.touch()\n    time.sleep(0.5)\np.write_text('{}')")
+
     def start(mode, out, *, processes, process_id, coordinator):
-        code = "import time; time.sleep(120)" if process_id == 0 else "raise SystemExit(1)"
-        return start_process([sys.executable, "-c", code], devices=1)
+        sleeping = "import time; time.sleep(120)"
+        codes = {"failed": (sleeping, "raise SystemExit(1)"), "slow": (marking(out, 6), marking(out, 0)),
+                 "stalled": (sleeping, marking(out, 120))}[case]
+        return start_process([sys.executable, "-c", codes[process_id]], devices=1)
 
     began = time.monotonic()
-    with pytest.raises(AssertionError):
-        run_pool("none", tmp_path, 2, timeout=60, start=start)
+    if case == "slow":
+        assert run_pool("none", tmp_path, 2, timeout=3, start=start) == [{}, {}]
+        assert time.monotonic() - began > 3
+        return
+    with pytest.raises(Stuck if case == "stalled" else AssertionError):
+        run_pool("none", tmp_path, 2, timeout=3 if case == "stalled" else 60, start=start)
     assert time.monotonic() - began < 30
 
 
