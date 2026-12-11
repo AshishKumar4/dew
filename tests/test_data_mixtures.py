@@ -533,6 +533,18 @@ def test_a_weighted_packed_pass_counts_and_scores_every_corpus(packed_pair):
     assert len(scored) == len(set(scored))
     assert {corpus_of(row) for row in scored} == {0, 1}
 
+    # A short held-out token file forms no complete window. Its mixture ends before any row;
+    # the training split still yields complete windows, and a short training mixture is refused.
+    short = Pipeline(TokenFiles(document_dir(tmp_path / "short", [[7]]))).windows(8)
+    whole = Pipeline(TokenFiles(first)).windows(8)
+    validation = mix([short, whole], by="tokens").batch(1)
+    run = compile(whole.repeat().batch(1), validation=validation, read="memory", loading=READ)
+    with contextlib.closing(run.train(DataPartition())) as training:
+        assert next(training)["text"].shape == (1, 9)
+    assert run.val is not None and not list(run.val(DataPartition()))
+    with pytest.raises(ValueError):
+        compile(validation, read="memory", loading=READ)
+
 
 def test_corpora_from_different_tokenizers_are_not_mixed(tmp_path):
     first = packed_corpus(tmp_path / "first")
@@ -2053,6 +2065,22 @@ def test_a_streamed_token_mix_of_stated_counts_draws_as_its_indexed_read(tmp_pat
 
     streamed, shares = read("streamed", [member.prefetch() for member in members])
     assert shares == STATED_SHARES and streamed == read("indexed", members)[0]
+
+    # A streamed draw discards singleton rows before handing one on. Price the delivered targets,
+    # not the raw number of records that included those singletons. Equal shares should alternate.
+    members = [Memory([{"id": tag * 100 + i, "text": np.arange(length, dtype=np.int32)}
+                       for i, length in enumerate(lengths)], identity=str(tag)).repeat()
+               for tag, lengths in ((1, (1, 2, 1, 2)), (2, (2, 2, 2, 2)))]
+    chain = mix(members, by="tokens").filter(lambda row: row["id"] > 0, identity="keep-positive-id").batch(1)
+    make = compile(chain, read="memory", loading=READ, resume="exact").train
+    with contextlib.closing(make(DataPartition())) as reader:
+        prefix = taken(reader, 3)
+        state = reader.get_state()
+        rest = taken(reader, 9)
+    assert [i // 100 for batch in prefix + rest for i in batch] == [1, 2] * 6
+    with contextlib.closing(make(DataPartition())) as resumed:
+        resumed.set_state(state)
+        assert taken(resumed, 9) == rest
 
 
 TEXTS = {"short": " ".join(["short"] * 3), "long": " ".join(["long"] * 10)}

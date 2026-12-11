@@ -1462,15 +1462,18 @@ def mixed_indexed(members: Sequence[pygrain.MapDataset], weights: Sequence[float
         members, ProportionalSelection([len(member) for member in members], weights, seed))
 
 
-def stated_weights(mixture: Mixture) -> tuple[float, ...]:
-    """Window shares for a token mixture whose members state their rows and valid targets."""
+def target_draws(mixture: Mixture, *, accepted: bool = False, training: bool = True
+                 ) -> tuple[bool, tuple[float, ...]]:
+    """A fixed schedule prices each member's target mass per draw. A per-share reader discards
+    zero-target rows *before* choosing the next member. If the stated mean includes any such rows, or
+    does not say, charge delivered targets instead. An empty validation member ends the mix unpriced."""
     from dew.data.analysis import _name
 
-    leaves = [child.source for child in mixture.pipelines if not isinstance(child.source, Combined)]
-    facts = [source.metadata() for source in leaves]
-    return token_weights(
-        [_name(child) for child in mixture.pipelines],
-        mixture.weights,
-        [integer(stated["rows"], "rows") for stated in facts],
-        [integer(stated["valid_targets"], "valid_targets") for stated in facts],
-    )
+    facts = [child.source.metadata() for child in mixture.pipelines if not isinstance(child.source, Combined)]
+    rows = [integer(fact["rows"], "rows") for fact in facts]
+    targets = [integer(fact["valid_targets"], "valid_targets") for fact in facts]
+    if not training and (0, 0) in zip(rows, targets, strict=True):
+        return True, mixture.weights
+    if accepted and min(targets) > 0 and any(fact.get("zero_target_windows") != 0 for fact in facts):
+        return False, mixture.weights
+    return True, token_weights([_name(child) for child in mixture.pipelines], mixture.weights, rows, targets)
