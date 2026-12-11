@@ -127,8 +127,8 @@ def packed_arms(packed: DecisionObjective, alone: DecisionObjective, rows):
                         mask = (owners[window] == row)[:, None] & options[window]
                         picks[key] = window * options[window].size + np.flatnonzero(mask)
             if picks:
-                inputs = laid_out(batch, objective.bounds.segments, spans_in_context=objective.spans_in_context,
-                                  attention=objective.layout.attention)
+                inputs = laid_out(batch, objective.bounds.segments, attention=objective.layout.attention,
+                                  spans_in_context=objective.spans_in_context)
                 reads.append((inputs, picks))
         return reads
 

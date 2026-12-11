@@ -17,6 +17,7 @@ from dew.decision import Decide
 from dew.decision.images import Images
 from dew.decision.inputs import DecisionInputs
 from dew.decision.model import DecisionModel
+from dew.decision.questions import ChoiceAnswer, Question
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "tests" / "fixtures"
@@ -44,6 +45,15 @@ def discrete(response: dict) -> dict:
     return {"answers": {name: {field: answer[field] for field in DISCRETE if field in answer}
                         for name, answer in response["answers"].items()},
             "usage": response["usage"], "model": response["model"]}
+
+
+def clear(decide: Decide, request: dict) -> bool:
+    """Whether every choice of `request`, alone, holds its two likeliest options `MARGIN` apart."""
+    questions = {name: Question.from_wire(wire) for name, wire in request["questions"].items()}
+    [answers] = decide([(request["state"], questions)])
+    gaps = [np.diff(np.sort(answer.probabilities)[-2:])[0] for answer in answers.values()
+            if isinstance(answer, ChoiceAnswer) and len(answer.probabilities) > 1]
+    return all(float(gap) > MARGIN for gap in gaps)
 
 
 IMAGE_SEEDS = 8

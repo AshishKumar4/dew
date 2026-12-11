@@ -11,7 +11,7 @@ import jax
 import numpy as np
 from model_support import attending
 from reference_error import as_given, assert_as_exact
-from test_decision_batches import MARGIN, discrete
+from test_decision_batches import clear, discrete
 from tool_support import run_from
 
 from dew.decision import Choice, Decide
@@ -122,9 +122,7 @@ def test_a_block_slot_source_trains_checkpoints_exports_and_serves_its_updated_r
     # Through a server stepping it after another body, in another window, whose place a CPU's arithmetic may
     # round apart: its discrete fields exactly, its margin clear (`test_decision_batches.DISCRETE`), its
     # continuous ones on par with its scores alone (check 1).
-    # Wire probabilities are rounded to four places; even their maximum rounding leaves a clear gap.
-    probabilities = sorted(alone["answers"]["team"]["probabilities"].values())
-    assert probabilities[-1] - probabilities[-2] > MARGIN + 1e-4
+    assert clear(exported, request)
     server = ScoringServer.from_task(*exported.scoring())
     _, after = server.submit(other), server.submit(request)
     server.step()
