@@ -43,27 +43,30 @@ def test_finalizer_kills_descendants_after_the_session_leader_exits():
     assert not running(descendant)
 
 
-def test_a_worker_ends_with_its_owner_however_the_owner_dies(tmp_path):
-    """A worker in a session of its own, and what it started, end when the harness that owns them dies, by
-    SIGKILL from outside as by any signal that unwinds nothing: their ownership outlives no owner (a
-    worker once outlived its killed owner 43 hours at 195% CPU on the VM; armada job
-    20261028061537-7e66486a)."""
+@pytest.mark.parametrize("forked", [False, True], ids=["owned", "forked"])
+def test_a_worker_ends_with_its_owner_however_the_owner_dies(tmp_path, forked):
+    """A worker in a session of its own, or forked by the fork server (a script's), and what it started, end
+    when the harness that owns them dies, by SIGKILL from outside as by any signal that unwinds nothing: their
+    ownership outlives no owner (a worker once outlived its killed owner 43 hours at 195% CPU on the VM;
+    armada job 20261028061537-7e66486a). A forked worker's lifeline kills its group, and it dies with its
+    fork server."""
+    code = ("import os, time\npid = os.fork()\nif pid:\n    print(os.getpid(), pid, flush=True)\n"
+            "time.sleep(600)\n")
+    command = [str(script(tmp_path, "forks.py", code))] if forked else ["-c", code]
     owner = (
         "import sys, time\n"
         f"sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})\n"
         "from process_support import drained, start_process\n"
-        "code = ('import os, time\\npid = os.fork()\\n'\n"
-        "        'if pid:\\n    print(os.getpid(), pid, flush=True)\\ntime.sleep(600)\\n')\n"
-        "worker = start_process([sys.executable, '-c', code], devices=1)\n"
-        "print(drained(worker).line(0, timeout=60).strip(), flush=True)\n"
+        f"worker = start_process([sys.executable, *{command!r}], devices=1)\n"
+        "print(drained(worker).line(0, timeout=300).strip(), worker.pid, flush=True)\n"
         "time.sleep(600)\n"
     )
-    for signal_number in (9, 15):
+    for signal_number in (signal.SIGKILL, signal.SIGTERM):
         harness = subprocess.Popen([sys.executable, "-c", owner], stdout=subprocess.PIPE, text=True,
                                    start_new_session=True)
         assert harness.stdout is not None
-        workers = [int(pid) for pid in harness.stdout.readline().split()]
-        assert len(workers) == 2
+        *workers, leader = (int(pid) for pid in harness.stdout.readline().split())
+        assert len(workers) == 2 and (workers[0] == leader or not forked)
         os.kill(harness.pid, signal_number)
         harness.wait(timeout=30)
         for worker in workers:
@@ -250,31 +253,3 @@ def test_terminating_a_forked_worker_kills_what_it_started(tmp_path):
         descendant = int(drained(process).line(0, timeout=300))
         terminate([process])
     assert process.returncode == -signal.SIGKILL and gone_within(descendant, 30)
-
-
-def test_a_forked_worker_ends_with_its_owner_however_the_owner_dies(tmp_path):
-    """A forked worker, and what it started, end when the harness that owns them dies, by SIGKILL as by a
-    signal that unwinds nothing, as an owned worker does
-    (`test_a_worker_ends_with_its_owner_however_the_owner_dies`): its lifeline kills its group, and it dies
-    with its fork server."""
-    forks = script(tmp_path, "forks.py", "import os, time\npid = os.fork()\n"
-                                         "if pid:\n    print(os.getpid(), pid, flush=True)\n"
-                                         "time.sleep(600)\n")
-    owner = (
-        "import sys, time\n"
-        f"sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})\n"
-        "from process_support import drained, start_process\n"
-        f"worker = start_process([sys.executable, {str(forks)!r}], devices=1)\n"
-        "print(drained(worker).line(0, timeout=300).strip(), worker.pid, flush=True)\n"
-        "time.sleep(600)\n"
-    )
-    for signal_number in (signal.SIGKILL, signal.SIGTERM):
-        harness = subprocess.Popen([sys.executable, "-c", owner], stdout=subprocess.PIPE, text=True,
-                                   start_new_session=True)
-        assert harness.stdout is not None
-        *workers, leader = (int(pid) for pid in harness.stdout.readline().split())
-        assert workers[0] == leader and len(workers) == 2
-        os.kill(harness.pid, signal_number)
-        harness.wait(timeout=30)
-        for worker in workers:
-            assert gone_within(worker, 30), (signal_number, worker)
