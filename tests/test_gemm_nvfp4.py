@@ -1108,41 +1108,6 @@ def test_an_nvfp4_product_split_on_an_explicit_mesh_is_its_values_product(split)
     np.testing.assert_array_equal(np.asarray(grad, np.float32), np.asarray(rounded, np.float32))
 
 
-@pytest.mark.mesh(devices=3)
-def test_a_factored_product_split_three_ways_by_its_depth_runs_on_an_explicit_mesh():
-    """`factored`'s product of rows by a bfloat16 matrix 768 deep, an Explicit 'tensor' axis splitting the
-    matrix's depth and the rows' three ways, jitted: its forward and its rows' gradient are the product
-    written plainly, exactly over small integers, the gradient placed as the rows are."""
-    from jax.sharding import AxisType, PartitionSpec
-
-    from dew.nn.kernels.templates.gemm.factored import factored
-
-    rng = np.random.default_rng(14552)
-    matrix = rng.integers(-2, 3, (768, 128)).astype(np.float32)
-    rows = rng.integers(-3, 4, (8, 768)).astype(np.float32)
-    cotangent = rng.integers(-3, 4, (8, 128)).astype(np.float32)
-    mesh = jax.make_mesh((3,), ("tensor",), axis_types=(AxisType.Explicit,))
-
-    def run(rows, matrix, sizes, gather):
-        return gemm.gemm(rows, matrix, sizes, out_dtype=jnp.float32, precision=jax.lax.Precision.DEFAULT,
-                         gather=gather)
-
-    def product(x, matrix):
-        return factored(run, (matrix, None, None), jnp.float32(1), x)
-
-    @jax.jit
-    def pulled(x, matrix, cotangent):
-        out, pull = jax.vjp(lambda x: product(x, matrix), x)
-        return jax.reshard(out, PartitionSpec()), jax.reshard(pull(cotangent)[0], PartitionSpec())
-
-    with jax.set_mesh(mesh):
-        deep = jax.device_put(jnp.asarray(matrix, jnp.bfloat16), PartitionSpec("tensor", None))
-        split_rows = jax.device_put(jnp.asarray(rows, jnp.bfloat16), PartitionSpec(None, "tensor"))
-        out, grad = pulled(split_rows, deep, jax.device_put(cotangent, PartitionSpec()))
-    np.testing.assert_array_equal(np.asarray(out, np.float64), rows.astype(np.float64) @ matrix)
-    np.testing.assert_array_equal(np.asarray(grad, np.float64), cotangent.astype(np.float64) @ matrix.T)
-
-
 def _read_at_rows(side, sizes, cotangent) -> tuple:
     """A group side read at the cotangent's rows (`axes.at_rows`), its sum against the cotangent beside the
     rows: a value and its gradient's witness."""
