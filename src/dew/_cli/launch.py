@@ -206,6 +206,12 @@ class Launch:
     def extra_env(self) -> dict[str, str]:
         return dict(variable.split("=", 1) for variable in self.env)
 
+    def child_env(self) -> dict[str, str]:
+        """The environment the program runs in: this process's, the `--env` variables over it, which what
+        is checked of the program (whether it runs on GPUs) and its exec both read (row 16199: a CPU
+        rehearsal placed in a Slurm step was refused by the launcher's own GPUs)."""
+        return {**os.environ, **self.extra_env()}
+
     def host_names(self) -> tuple[str, ...]:
         """The --hosts names split at commas, or the first word of each
         hostfile line, so an MPI hostfile's `slots=` is ignored."""
@@ -253,7 +259,7 @@ class Launch:
             raise ValueError(f"{cluster.name} already placed this process; jax reads the pool "
                              f"from it, so drop {', '.join(refused)}")
         tasks = slurm_tasks_here()
-        if cluster.name == "slurm" and tasks is not None and runs_on_gpu(os.environ):
+        if cluster.name == "slurm" and tasks is not None and runs_on_gpu(self.child_env()):
             refuse_idle_gpus(tasks, local_gpu_count(), "this slurm step", node=slurm_node_gpus())
         place = cluster.place()
         process = "a process" if place.process_id is None else f"process {place.process_id}"
@@ -279,7 +285,7 @@ class Launch:
                 "task a GPU, and drop --devices-per-process, --port and --coordinator")
         allocation = f"slurm allocation {os.environ['SLURM_JOB_ID']}"
         gpus: int | None = 0
-        if runs_on_gpu({**os.environ, **self.extra_env()}):
+        if runs_on_gpu(self.child_env()):
             per_node = os.environ.get("SLURM_GPUS_PER_NODE")
             # --gpus-per-node reads `[type:]count`, several types separated by commas.
             gpus = (sum(int(part.rsplit(":", 1)[-1]) for part in per_node.split(","))
@@ -310,7 +316,7 @@ class Launch:
         if not self.dry_run:
             if self.cwd is not None:
                 os.chdir(self.cwd)
-            os.execvpe(argv[0], list(argv), {**os.environ, **extra})
+            os.execvpe(argv[0], list(argv), self.child_env())
         prefix = [f"cd {shlex.quote(self.cwd)} &&"] if self.cwd else []
         emit(" ".join([*prefix, *(f"{name}={shlex.quote(value)}" for name, value in extra.items()),
                        shlex.join(argv)]))

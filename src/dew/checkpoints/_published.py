@@ -78,12 +78,13 @@ def published_records(checkpoints: Checkpoints, steps: Iterable[int]) -> dict[in
 
 
 def published_scores(checkpoints: Checkpoints, step: int, metrics: Mapping[str, float],
-                     rankings: Sequence[Ranking]) -> None:
+                     rankings: Sequence[Ranking], control: Mapping[str, object] | None = None) -> None:
     """`Checkpoints.scored`: `metrics` with the scores of the `rankings` that score them, their rules
-    held for the run's retention (`Checkpoints._ranked`), naming the committed save they score, written by
+    held for the run's retention (`Checkpoints._ranked`), and the run's `control` as their evaluation left
+    it (its stop rule's count), naming the committed save they score, written by
     process 0 once `step`'s save has landed, agreed by every process; then the run's retention decided
-    again with them (`_RankedSteps.roles`, over the steps Orbax last handed it) before any step is cut
-    to it, the step no longer held whole for them (`Checkpoints.save`'s `provisional`). With no
+    again with them (`_RankedSteps.roles`, over the steps Orbax last handed it) and the run cut to it, the
+    step no longer held whole for them (`Checkpoints.save`'s `provisional`). With no
     `metrics`, the step's provisional hold alone ends, where it is held so."""
     from dew.checkpoints import _RankedSteps
 
@@ -96,7 +97,8 @@ def published_scores(checkpoints: Checkpoints, step: int, metrics: Mapping[str, 
         scores = dict(metrics)
         rules = checkpoints._ranked(rankings, scores)
         late = {"metrics": scores, "rankings": rules, "primary": next(iter(rules), None),
-                "save": checkpoints._committed[step][1].get("save")}
+                "save": checkpoints._committed[step][1].get("save"),
+                **({} if control is None else {"control": dict(control)})}
 
         def write() -> None:
             if jax.process_index() == 0:
@@ -107,9 +109,14 @@ def published_scores(checkpoints: Checkpoints, step: int, metrics: Mapping[str, 
         # Written before any process goes on, so each reads the step's record with them from here on.
         agreed("published scores", write)
     checkpoints._provisional = None
-    if checkpoints._plan is not None and checkpoints._planned is not None:
+    # Its retention settled with its scores, whether or not the wait that made its save durable before they
+    # came cut the run to the plan its save left (row 16177: that plan, taken by the wait, held the step
+    # whole, and its optimizer and resume items stayed though no rule asked for them).
+    if checkpoints._planned is not None:
         steps, context = checkpoints._planned
-        checkpoints._plan = checkpoints._plan[0], _RankedSteps(checkpoints).roles(steps, context)
+        newest = max((checkpoint.step for checkpoint in steps), default=None)
+        roles = _RankedSteps(checkpoints).roles(steps, context)
+        checkpoints._plan = None if newest is None else (newest, roles)
     checkpoints._metadata = None
     checkpoints.wait()
 
@@ -132,9 +139,12 @@ def merged(metrics: Mapping[str, float], custom: Mapping[str, object],
            scores: Mapping[str, object] | None) -> tuple[dict, dict]:
     """A step's metrics and custom metadata as its save recorded them, with the scores published for that
     save after it (`scores`; none of another save of its step): their metrics beside its own, their
-    rankings' rules beside its own, and the first of them its primary ranking where its save named none."""
+    rankings' rules beside its own, the first of them its primary ranking where its save named none, and the
+    run's control as their evaluation left it in place of the one it was saved with (row 16173)."""
     if scores is None or custom.get("save") is None or scores.get("save") != custom.get("save"):
         return dict(metrics), dict(custom)
     rankings = {**record(custom.get("rankings") or {}, "rankings"), **record(scores["rankings"], "rankings")}
+    control = {"control": scores["control"]} if "control" in scores else {}
     return ({**metrics, **record(scores["metrics"], "metrics")},
-            {**custom, "rankings": rankings, "primary": custom.get("primary") or scores.get("primary")})
+            {**custom, "rankings": rankings, "primary": custom.get("primary") or scores.get("primary"),
+             **control})

@@ -318,13 +318,18 @@ class PairedRing(CommittedRing):
 
     def load(self, turn: rings.Turn, view, ahead: rings.Ahead | None = None) -> None:
         del ahead  # A pair's rows are a tile's own, read by no table (`rings.reads_ahead`).
-        if not isinstance(view, rings.Split):
+        # A step chosen among sources (`rings.Chosen`: matrices side by side) copies the chosen one's block,
+        # which both CTAs choose alike (their column tile's), one copy a CTA as any step's.
+        chosen = view if isinstance(view, rings.Chosen) else rings.Chosen(0, (view,))
+        if not all(isinstance(tile, rings.Split) for tile in chosen.tiles):
             raise ValueError(f"a pair's step is the pair's block (`rings.Paired` indices), not {view}")
         slot = rings.opaque(turn.slot)
         pl.when(turn.counter >= self.stages)(lambda: plgpu.barrier_wait(
             self.consumed.at[slot], phase=turn.rotation - 1))
-        plgpu.copy_gmem_to_smem(view.ref, self.smem.at[slot], self.full.at[slot],
-                                **self.topology.copied(view.along))
+        for index, tile in enumerate(chosen.tiles):
+            pl.when(chosen.which == index)(functools.partial(
+                plgpu.copy_gmem_to_smem, tile.ref, self.smem.at[slot], self.full.at[slot],
+                **self.topology.copied(tile.along)))
 
     def release(self, turn: rings.Turn) -> None:
         plgpu.tcgen05_commit_arrive(self.consumed.at[rings.opaque(turn.slot)], **self.topology.issued())

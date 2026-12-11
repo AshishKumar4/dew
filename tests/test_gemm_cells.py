@@ -115,21 +115,22 @@ def test_a_scoreboards_products_run_the_template_where_at_parity_and_its_kind_el
     timed = grouped_cells.CUTLASS_A100_TIMED if board.generation == "sm80" else {}
     for matrix, (rows, groups, ratio) in timed.items():
         case = _dense_case("sm80", grouped_cells.Made.FORWARD, matrix, rows, groups=groups)
-        won = grouped_matmul.MOSAIC if ratio <= generation.PARITY else grouped_matmul.CUTLASS
+        won = grouped_matmul.MOSAIC if grouped_cells.Measured(ratio).at_parity() else grouped_matmul.CUTLASS
         assert grouped_matmul.DECLARED[case.cell][0] is won, (matrix, case.cell)
         more = _dense_case("sm80", grouped_cells.Made.FORWARD, matrix, rows, groups=2 * groups)
         assert grouped_matmul.DECLARED[more.cell][0] is grouped_matmul.CUTLASS, (matrix, more.cell)
 
 
 def test_a_gh200s_dense_products_run_the_route_that_won_them_at_todays_cublas():
-    """`grouped_cells.GH200_DENSE`, the template within `generation.PARITY`; untimed rows XLA's per
-    `GH200_KINDS` (input gradients since row 15799), a 2560 -> 1024 one timed apart keeping its route."""
+    """`grouped_cells.GH200_DENSE`, the template where no slower (`Measured`: no temporaries measured beside
+    the times); untimed rows XLA's per `GH200_KINDS` (input gradients since row 15799), a 2560 -> 1024 one
+    timed apart keeping its route."""
     for made, matrices in grouped_cells.GH200_DENSE.items():
         for matrix, timed in matrices.items():
             for rows, ratio in timed.items():
                 case = _dense_case("sm90", made, matrix, rows)
                 assert (case.kind.matrix, case.kind.span) == (matrix, (rows, rows)), (made, matrix, rows)
-                won = ratio <= generation.PARITY
+                won = ratio <= 1
                 assert _route(case) == ("mosaic" if won else "xla"), (made, matrix, rows)
                 stated = grouped_cells.timed_ratio("sm90", made, matrix, rows, dtype="bfloat16",
                                                    stored=grouped_cells.STORED[made])
@@ -149,7 +150,8 @@ def test_a_gh200s_normed_projections_run_the_norm_apart_at_todays_cublas():
             case = _dense_case("sm90", grouped_cells.Made.FORWARD, matrix, timed.most, prologue="normed")
             assert case.kind.formed and _route(case) == "xla", (matrix, timed.most)
     interior = _dense_case("sm90", grouped_cells.Made.KERNEL_GRADIENT, (4096, 6144), 8192, prologue="normed")
-    assert not interior.kind.formed and _route(interior) == "mosaic"
+    bare = _dense_case("sm90", grouped_cells.Made.KERNEL_GRADIENT, (4096, 6144), 8192)
+    assert not interior.kind.formed and _route(interior) == _route(bare)
     for made in (grouped_cells.Made.FORWARD, grouped_cells.Made.KERNEL_GRADIENT):
         bare = _dense_case("sm90", made, (2560, 2 * 9216), 12288)
         for other in ("biased", "shifted"):

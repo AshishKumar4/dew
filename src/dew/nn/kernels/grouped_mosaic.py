@@ -1754,7 +1754,7 @@ class MosaicGmm(_Mosaic):
                  arguments.get('gather'), arguments.get('scatter'), config.swapped or None,
                  self._scaled or None)
         family = pricing.family_of(config, arguments['tokens'].dtype, target)
-        return beside.refusal(config, family, widths, parts=parts) is None
+        return beside.refusal(config, family, widths, parts=parts, pairs=True) is None
 
     def _fwd(self, tokens: jax.Array, kernel: jax.Array, sizes: jax.Array,
              prologue_operands: tuple = (), epilogue_operands: tuple = (), paired: jax.Array | None = None,
@@ -2208,7 +2208,7 @@ class MosaicTgmm(_Mosaic):
         widths = tuple(each.shape[1] for each in (arguments['cotangent'], *arguments['beside']))
         parts = (arguments['hooks'].prologue, arguments.get('gather'), self.K_MAJOR or None)
         family = pricing.family_of(config, arguments['tokens'].dtype, target)
-        return beside.refusal(config, family, widths, parts=parts) is None
+        return beside.refusal(config, family, widths, parts=parts, pairs=True) is None
 
     BLOCKS: ClassVar[dict[str, str]] = {'rows': 'block_k', 'depth': 'block_m'}
 

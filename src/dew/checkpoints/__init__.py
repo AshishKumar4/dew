@@ -451,13 +451,11 @@ def placement(tree: Mapping[str, StateLeaf]) -> dict[str, str]:
 
 
 def _read(want, dtype) -> ocp.ArrayRestoreArgs:
-    """How a stored leaf is read for its template leaf `want` (None where
-    there is none): in `dtype`, which Orbax casts it to on the host, where
-    `want` places it (a leaf `want` does not place, where it was saved), or
-    on the host where there is no template or JAX cannot hold that dtype now
-    (a float64 saved with x64 on, read with it off). A step's leaves read in
-    the template's dtype; a stored collection's in its own, which its digest
-    checks, and `_placed` casts and places them. A key reads as its data."""
+    """How a stored leaf is read for its template leaf `want` (None where there is none): in `dtype`, which
+    Orbax casts it to on the host, where `want` places it (a leaf `want` does not place, where it was saved),
+    or on the host where there is no template or JAX cannot hold that dtype now (a float64 saved with x64 on,
+    read with it off). A step's leaves read in the template's dtype; a stored collection's in its own, which
+    its digest checks, and `_placed` casts and places them. A key reads as its data."""
     if jnp.issubdtype(dtype, jax.dtypes.prng_key):
         return ocp.ArrayRestoreArgs(sharding=getattr(want, 'sharding', None))
     if want is None or jax.dtypes.canonicalize_dtype(dtype) != np.dtype(dtype):
@@ -467,10 +465,9 @@ def _read(want, dtype) -> ocp.ArrayRestoreArgs:
 
 
 def _keyed(leaf, want, keys: Mapping[str, str]):
-    """A key `want` asks for, read (`_read`) as its key data, which no array metadata store types
-    (`_types`): a key of the implementation the step records for `want`'s dtype (`key_record`), or of a
-    concrete `want`'s own; its key data where neither names one (a step an earlier Dew wrote), which
-    `request_key` types."""
+    """A key `want` asks for, read (`_read`) as its key data, which no array metadata store types (`_types`):
+    a key of the implementation the step records for `want`'s dtype (`key_record`), or of a concrete `want`'s
+    own; its key data where neither names one (a step an earlier Dew wrote), which `request_key` types."""
     if jnp.issubdtype(leaf.dtype, jax.dtypes.prng_key):
         return leaf
     impl = keys.get(want.dtype.name)
@@ -643,9 +640,8 @@ def host_or_placed(on_host: bool, mesh, layout) -> None:
 
 
 def _host_read(*, from_local: bool) -> ocp.ArrayRestoreArgs:
-    """How a leaf that no template places is read. It is typed as a host
-    array, so Orbax reads no sharding file and warns about none. A local
-    checkpoint knows device arrays only, so its leaves land on one of this
+    """How a leaf that no template places is read. It is typed as a host array, so Orbax reads no sharding
+    file and warns about none. A local checkpoint knows device arrays only, so its leaves land on one of this
     process's devices and come home from there."""
     if from_local:
         return ocp.ArrayRestoreArgs(sharding=jax.sharding.make_single_device_sharding(jax.local_devices()[0]))
@@ -933,9 +929,8 @@ def _rmtrees(paths: Sequence[epath.Path], failures: list[OSError]) -> None:
 class Checkpoints:
     """Manages the checkpoints of one run in one directory.
 
-    Constructing one opens nothing; the orbax managers are created on first
-    use. The directory keeps the latest `keep` steps, so a resume has
-    something recent, plus the step with the lowest `loss` metric a save
+    Constructing one opens nothing; the orbax managers are created on first use. The directory keeps the
+    latest `keep` steps, so a resume has something recent, plus the step with the lowest `loss` metric a save
     reported. A save without metrics can never become the best step.
 
     `local_directory` names a path on every host's own disk where the run
@@ -1136,9 +1131,13 @@ class Checkpoints:
         return json_value(self._custom_of(step).get('training'), 'training')
 
     def control(self, step: int) -> dict:
+        """The run's control `step` resumes with: its save's, or as the evaluation that scored the save once
+        it landed left it, published with its scores (`published_records`, row 16173)."""
+        custom = self._custom_of(step)
         if step != self._local_latest():
             self.kept()
-        return copy.deepcopy(dict(record(self._custom_of(step).get('control', {}), 'control')))
+            custom = published_records(self, [step]).get(step, (None, custom))[1]
+        return copy.deepcopy(dict(record(custom.get('control', {}), 'control')))
 
     def _custom_of(self, step: int) -> Mapping[str, object]:
         """The custom metadata `step` was saved with, alone (`_custom`): the local step's as its process
@@ -1503,10 +1502,11 @@ class Checkpoints:
         # Pinned-host state is written before returning (`_landed_in_place` says why).
         _landed_in_place(persistent, state_tree)
 
-    def scored(self, step: int, metrics: Mapping[str, float], ranking: Sequence[Ranking] = ()) -> None:
-        """Publish `metrics` and the rankings they give for `step`, a committed step its save recorded without
-        them, beside its saved state, which stays as it was (`_published.published_scores`, row 15994)."""
-        published_scores(self, step, metrics, tuple(ranking))
+    def scored(self, step: int, metrics: Mapping[str, float], ranking: Sequence[Ranking] = (),
+               control: Mapping[str, object] | None = None) -> None:
+        """Publish `metrics`, their rankings and the run's `control` as their evaluation left it, for `step`,
+        saved without them, beside its state, which stays as it was (`_published.published_scores`)."""
+        published_scores(self, step, metrics, tuple(ranking), control)
 
     def _ranked(self, rankings: Sequence[Ranking], scores: dict[str, float]) -> dict[str, dict]:
         """Each of a save's `rankings` that scored it, as its step records it, its score added to the

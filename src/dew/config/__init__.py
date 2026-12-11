@@ -43,7 +43,7 @@ from dew import _records, registry, training
 from dew._cleanup import attempted
 from dew._coordination import agree_process_phase, agreed, agreed_same
 from dew._files import write_atomically
-from dew._flags import implied_subcommand
+from dew._flags import flag_selected, implied_subcommand
 from dew._records import JSON
 from dew.checkpoints import RUN_FILE, Checkpoints, location
 from dew.checkpoints._step_records import saved_under
@@ -348,7 +348,9 @@ def flag_subcommands(config: type, prefix: str = "", held: Configured = None) ->
         if implied is None and len(own) == 1:
             implied = own[0]
         if marked and len(marked) == len(given) < len(options):
-            found[path] = marked[0][1]
+            # The held default's own choice where it has one (row 16198: a recipe's Plateau, whose flags
+            # chose the field's first member, Pause), else the field's first.
+            found[path] = marked[0][1] if implied is None else implied
             nested = [kind for kind, _ in marked]
         else:
             if implied is not None:
@@ -360,18 +362,6 @@ def flag_subcommands(config: type, prefix: str = "", held: Configured = None) ->
                 found.update(flag_subcommands(kind, f"{path}.",
                                               default if isinstance(default, kind) else None))
     return found
-
-
-def flag_selected(given: Sequence[str], selected: Mapping[str, str]) -> list[str]:
-    """`given` command-line arguments with each optional setting of `selected`, a field's name and its
-    subcommand's, turned on by its own flags: `--lora.rank 16` stands for `lora:lora --lora.rank 16`,
-    where no `lora:` choice is given. A setting none of whose flags is given stays off."""
-    given = list(given)
-    for field, subcommand in selected.items():
-        flags = [index for index, arg in enumerate(given) if arg.startswith(f"--{field}.")]
-        if flags and not any(arg.startswith(f"{field}:") for arg in given):
-            given.insert(flags[0], f"{field}:{subcommand}")
-    return given
 
 
 def _chain_label(chain: Dataset | None) -> str:
@@ -850,19 +840,13 @@ class RunConfig:
     @classmethod
     def from_dict(cls, values: Mapping[str, object]) -> Self:
         """Read back what `to_dict` wrote, for subclasses too. A field the
-        record lacks takes its default; an unknown field raises. A chain
+        record lacks takes its default; an unknown field raises, a field a model's component lost since
+        among them, which a saved run's record alone reads without (`_from_saved`). A chain
         recorded as unrecorded, or a recipe's record written before runs
-        recorded chains, is refused by name. A model recorded with an earlier
-        main's fields reads as its checkpoint's record does."""
-        from dew.inference.tasks import earlier_model
-
+        recorded chains, is refused by name."""
         # A `stop` naming no class reads through the registry's one rule (`registry._unnamed`): a record
         # written while it held a Pause alone (ledger 1552) a Pause, a plateau's fields a Plateau (row 12115).
         rest = {name: value for name, value in values.items() if name not in CHAINS}
-        # A model recorded before its components' fields changed reads as today's, as its checkpoint's
-        # record does (`earlier_model`, ledger 2423).
-        if isinstance(rest.get("model"), Mapping):
-            rest["model"] = earlier_model({"model": rest["model"]})["model"]
         chains = {name: _read_chain(name, values[name]) for name in CHAINS if name in values}
         return dataclasses.replace(from_record(cls, rest, dtypes=False), **chains)
 
@@ -1169,7 +1153,13 @@ class RunConfig:
     def _from_saved(cls, fields: Mapping[str, object]) -> Self:
         """The run a saved record's `fields` state, as every reader of a saved run reads them (`load`,
         `_saved_as`): a field a class it holds lost since, at any depth, read without
-        (`_records.reading_saved`, `_records.DECODED_REMOVED`)."""
+        (`_records.reading_saved`, `_records.DECODED_REMOVED`), its model recorded before its components'
+        fields changed read as today's, as its checkpoint's record is (`earlier_model`, ledger 2423). A
+        live record is read as it is (row 16200: a decoder's retired pin was dropped from one unsaid)."""
+        from dew.inference.tasks import earlier_model
+
+        if isinstance(fields.get("model"), Mapping):
+            fields = {**fields, "model": earlier_model({"model": fields["model"]})["model"]}
         with _records.reading_saved():
             return cls.from_dict(fields)
 
@@ -2239,5 +2229,4 @@ def _theta_rows(variables, passes: int):
 
 
 __all__ = ["DecoderRunConfig", "Diagnostics", "LowerTarget", "MetricConfig", "ObjectiveConfig", "Prepared",
-           "Release", "RunConfig", "SourceOptions", "Suite", "TrainerConfig",
-           "flag_selected"]
+           "Release", "RunConfig", "SourceOptions", "Suite", "TrainerConfig"]

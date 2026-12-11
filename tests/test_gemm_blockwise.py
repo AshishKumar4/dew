@@ -52,13 +52,13 @@ def a_blockwise_fp8_product_at_large_finite_scales_is_finite(interpret_on_cpu: b
 
 RECEIPT_CELLS = {"routed gate forward": grouped_cells.ROUTED_GATE,
                  "routed gate input gradient": grouped_cells.ROUTED_DOWN}
-"""Timed products, the selector's own declared Hopper records (`grouped_cells.BLOCKWISE_CELLS`):
-DeepSeek-V3's routed gate, its input gradient launched at the down projection's extents."""
+"""DeepSeek-V3's routed gate, its input gradient launched at the down projection's extents: the products a
+GH200 timed the template's walk at, as a model's call takes it unnamed (`gemm.BLOCKWISE_FP8`)."""
 
 
 def a_receipt_cells_blockwise_product_holds_check_1_unnamed(name: str) -> None:
     """`_shares_hold_check_1` against cuBLASLt's FP8 GEMM at extents a receipt timed on Hopper, as a
-    model's call reaches it via the template's walk (`grouped_cells.BLOCKWISE_CELLS`)."""
+    model's call reaches it unnamed, through the template's walk (`gemm.BLOCKWISE_FP8`)."""
     taken = _shares_hold_check_1(RECEIPT_CELLS[name], f"blockwise receipt {name}")
     assert "mosaic" in taken, taken
 

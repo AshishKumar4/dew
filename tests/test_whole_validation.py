@@ -173,6 +173,19 @@ def test_a_dpo_accuracy_is_the_real_rows_whatever_the_repeats_hold(windows):
     assert alone == 1.0 and reported == alone
 
 
+def grown(windows) -> None:
+    """The LM case's loss pass over a reader whose third batch holds twice the rows of its first two, as a
+    native reader's later batches may: a signature first met past the pass's first batches (row 16125), run
+    on every process of the pool."""
+    objective, batch = cases(windows)["lm"]()
+    records = records_of(batch, 2 * ROWS)
+    with jax.enable_x64(new_val=True):
+        variables = moved(objective.init(jax.random.key(0)), 1)
+        read = [{**stacked(records[:ROWS]), VALID_ROWS: np.ones(ROWS, bool)}] * 2 + [
+            {**stacked(records), VALID_ROWS: np.ones(2 * ROWS, bool)}]
+        Evaluation.run(objective, variables, lambda partition: iter(read), key=3, loss=True)
+
+
 def perplexity(windows, count: int = RECORDS) -> dict:
     """`Perplexity` over the LM case's split of `count` records in batches of
     `ROWS`, run on every process of the pool, with the cross entropy of every

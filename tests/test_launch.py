@@ -194,11 +194,16 @@ def test_a_gpu_pool_of_more_processes_than_gpus_is_refused_before_any_rank_start
     said = output(placed, timeout=120)
     assert placed.returncode != 0, said
     assert not marker.exists()
+    # Placed in the step, its rehearsal on the CPU is checked in the environment the program runs in (row
+    # 16199: refused by the launcher's own GPUs).
+    rehearsed = launcher("--env", "JAX_PLATFORMS=cpu", *program, env=slurm)
+    said = output(rehearsed, timeout=120)
+    assert rehearsed.returncode == 0 and marker.read_text() == "x", said
     rehearsal = launcher("--processes-per-host", "9", "--env", "JAX_PLATFORMS=cpu",
                          "--env", f"CUDA_VISIBLE_DEVICES={gpus}", *program, env=env)
     said = output(rehearsal, timeout=300)
     assert rehearsal.returncode == 0, said
-    assert marker.read_text() == "x" * 9
+    assert marker.read_text() == "x" * 10
 
 
 def test_a_slurm_step_of_a_task_a_gpu_each_bound_to_its_own_runs_in_place(tmp_path):
