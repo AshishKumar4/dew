@@ -56,7 +56,7 @@ def launch_name(kernel: str, launch: str | None, index: str | None = None) -> st
 
 
 MOSAIC_TARGET = b"mosaic_gpu_v2"
-"""The custom call target of a Mosaic GPU kernel, which its thunk names (`_kernels`)."""
+"""The custom call target of a Mosaic GPU kernel, which its thunk names (`_kernel_entries`)."""
 SERIALIZED = frozenset({*(f"C751{digit}" for digit in range(6)), "C7519", "C7520"})
 """The codes of ptxas's notes (`AssemblerNote`) of a kernel's warpgroup MMAs serialized, each product waited
 for before the next issues (C7520 a warpgroup arrive ptxas inserted in a divergent path, as a branch on a
@@ -176,7 +176,7 @@ def binaries(executable: jax.stages.Compiled, *, decoded: bool = False, spills: 
     (`executable_thunks`): XLA keeps a Mosaic kernel's cubin in its custom call's state
     (`MosaicGpuKernelProto`) whether this compile ran ptxas for it, another thread's program compiled it
     first (Mosaic compiles a module once a process) or the executable came from the persistent cache, and a
-    Pallas-Triton template launch's in its custom kernel's (`custom_kernel`), its kernel naming its launch:
+    Pallas-Triton template launch's in its custom kernel's (`_custom_kernel`), its kernel naming its launch:
     the thunk's own `binary` is its module's, in a program holding a constant that constant's module alone,
     no kernel's code in it. Nothing is read
     from or written to the process's environment or disk: Mosaic's dump settings are process-wide, so a
@@ -203,17 +203,9 @@ def carried_entries(thunks: list[tuple[str, bytes]]) -> list[tuple[Binary, bytes
     re-serializing or re-parsing thunks."""
     found: list[tuple[Binary, bytes]] = []
     for name, proto in thunks:
-        kernels, calls = _kernel_entries(proto)
-        if len(kernels) != calls:
-            raise ValueError(
-                f"a thunk names {calls} Mosaic GPU calls but carries {len(kernels)} kernel binaries")
-        found.extend(kernels)
-        # XLA's own kernels carry their cubins too: a template launch's names its launch (`named`), its loader
-        # spec's name (`custom_kernel_name`) where the thunk states none.
-        name = custom_kernel_name(proto) or name
-        kernel = custom_kernel(proto) if LAUNCH_SUFFIX.search(name) else None
-        if kernel is not None:
-            elf, shared = kernel
+        found.extend(_mosaic_entries(proto))
+        if (kernel := _custom_kernel(name, proto)) is not None and LAUNCH_SUFFIX.search(kernel[0]):
+            name, elf, shared = kernel
             found.append((dataclasses.replace(binary_of(name, elf, kind="triton"), shared=shared), elf))
     return found
 
@@ -252,55 +244,45 @@ def carried(executable, decoded: bool = False, spills: bool = False) -> list[Bin
     `lowered.compiled_alone`), its thunks read one at a time (`carried_thunks`)."""
     return _decode_entries(carried_entries(executable.carried_thunks()), decoded=decoded, spills=spills)
 
+
 def launched_kernels(thunks: list[tuple[str, bytes]]) -> list[tuple[str, int]]:
-    """Every custom kernel a program's `thunks` launch (`executable_thunks`, or a compile record's), by the
-    name its loader spec gives it (`custom_kernel_name`: a Pallas-Triton call's as the call named it), else
-    its thunk's, with the shared bytes its launch asks for (`custom_kernel`): a template launch's and XLA's
-    own custom kernels alike."""
-    return [(custom_kernel_name(proto) or name, kernel[1]) for name, proto in thunks
-            if (kernel := custom_kernel(proto)) is not None]
+    """Each custom kernel's name and shared bytes, including XLA's own launches."""
+    return [(kernel[0], kernel[2]) for name, proto in thunks
+            if (kernel := _custom_kernel(name, proto)) is not None]
 
 
-def thunk_kernels(proto: bytes, *, decoded: bool = False, spills: bool = False) -> list[Binary]:
-    """The kernel binaries of a thunk's serialized proto (`_kernels`), one for each Mosaic GPU call it names:
-    a call whose binary is missing would read as a kernel that does not spill, so it raises."""
-    kernels, calls = _kernels(proto, decoded, spills)
+def _mosaic_entries(proto: bytes) -> list[tuple[Binary, bytes]]:
+    """A missing binary would let a spilling kernel pass inspection."""
+    kernels, calls = _kernel_entries(proto)
     if len(kernels) != calls:
         raise ValueError(f"a thunk names {calls} Mosaic GPU calls but carries {len(kernels)} kernel binaries")
     return kernels
 
 
-def custom_kernel(proto: bytes) -> tuple[bytes, int] | None:
-    """The cubin of the custom kernel a thunk's serialized proto launches and the shared bytes its launch
-    asks for (`CUSTOM_KERNEL_THUNK`), None where the thunk launches no custom kernel's cubin."""
+def _custom_kernel(name: str, proto: bytes) -> tuple[str, bytes, int] | None:
+    """Read the loader's kernel name and cubin together. The name can be absent on the thunk
+    itself. The launch spec holds scratch bytes, formerly on the kernel (field 6)."""
     kernels = [kernel for thunk in proto_fields(proto).get(CUSTOM_KERNEL_THUNK, [])
                for kernel in proto_fields(thunk).get(3, [])]
     if len(kernels) != 1:
         return None
     kernel = proto_fields(kernels[0])
-    cubins = [elf for spec in kernel.get(2, []) for cubin in proto_fields(spec).get(2, [])
+    loaders = [proto_fields(spec) for spec in kernel.get(2, [])]
+    cubins = [elf for loader in loaders for cubin in loader.get(2, [])
               for elf in proto_fields(cubin).get(1, [])]
     if len(cubins) != 1 or cubins[0][:4] != ELF:
         return None
-    # proto3 omits a zero.
+    names = [label for loader in loaders for label in loader.get(4, [])]
+    if len(names) == 1 and isinstance(names[0], bytes):
+        name = names[0].decode() or name
     stated = [proto_fields(spec).get(4, [0])[0] for spec in kernel.get(7, [])]
-    return cubins[0], stated[0] if stated else kernel.get(6, [0])[0]
-
-
-def custom_kernel_name(proto: bytes) -> str | None:
-    """The name a thunk's custom kernel's loader spec gives it (`CUSTOM_KERNEL_THUNK`'s kernel, 3; its
-    loader spec, 2; the spec's kernel name, 4): a Pallas-Triton call's as the call named it, which JAX
-    0.12.2.post17's `carried_thunks` no longer states beside the thunk; None where the thunk launches none."""
-    names = [name for thunk in proto_fields(proto).get(CUSTOM_KERNEL_THUNK, [])
-             for kernel in proto_fields(thunk).get(3, []) for spec in proto_fields(kernel).get(2, [])
-             for name in proto_fields(spec).get(4, [])]
-    return names[0].decode() if len(names) == 1 and isinstance(names[0], bytes) else None
+    return name, cubins[0], stated[0] if stated else kernel.get(6, [0])[0]
 
 
 def proto_fields(message: bytes) -> dict[int, list]:
     """A serialized proto's fields by number, each its values (a varint's int, a length-delimited field's
     bytes), read without its schema; none where `message` parses as no proto. Dew's one reader of XLA's
-    serialized protos: a thunk's (`custom_kernel`, `_kernels`) and a GPU topology's
+    serialized protos: a thunk's (`_custom_kernel`, `_kernel_entries`) and a GPU topology's
     (`dew.training.ahead.topology_memory`)."""
     parsed = empty_pb2.Empty()
     try:
@@ -348,13 +330,6 @@ def _record(record) -> dict | None:
             "spilled_bytes": record.spilled_bytes if record.HasField("spilled_bytes") else None,
             "assembler_notes": [(note.code, note.message) for note in record.assembler_notes]}
 
-
-def _kernels(message: bytes, decoded: bool = False, spills: bool = False) -> tuple[list[Binary], int]:
-    """`_kernel_entries` decoded as requested (`thunk_kernels`)."""
-    entries, calls = _kernel_entries(message)
-    if not decoded and not spills:
-        return [binary for binary, _ in entries], calls
-    return [decoded_entry(binary, elf, decoded=decoded, spills=spills) for binary, elf in entries], calls
 
 def binary_of(function: str, elf: bytes, decoded: bool = False, spills: bool = False, *,
             kind: str = "mosaic_gpu", spilled: int | None = None, listing: str | None = None) -> Binary:

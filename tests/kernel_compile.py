@@ -177,70 +177,49 @@ class Report:
 
 def reports(estimates: dict[str, str], binaries: list[assembled.Binary],
             modules: dict[str, str] | None = None) -> list[Report]:
-    """Each kernel's `Report` of its total shared memory from its binary (`binaries`, `assembled.binaries`)
-    and tensor memory from its resource estimate (`estimates`, Pallas's printed `Resources`, its module's,
-    `_estimates`), paired by the kernel's name and launch (`assembled.launch_name`), with its module
-    (`modules`, its kernel hash): its registers and spills are its PTX's as the GPU compiles it
-    (`inherited`), or, for a Pallas-Triton template binary (`Binary.kind == "triton"`), its cubin's own
-    shared memory, registers and stack frame (row 7263: Triton prints no Mosaic resource estimate or PTX;
-    TMEM is 0 only where its decoded SASS proves `uses_tmem is False`). An estimate past the shared memory
-    its binary's launch asks for, or none where it asks for some, is another kernel's, and raises, as two
-    binaries of one launch do."""
-    mosaic_found: dict[str, assembled.Binary] = {}
-    triton_found: dict[str, assembled.Binary] = {}
+    """Join Mosaic resource estimates to binaries by body. A Triton launch has no estimate,
+    so its own cubin supplies the register and spill counts and disassembly must rule out TMEM."""
+    indexed: dict[tuple[bool, str], assembled.Binary] = {}
     for binary in binaries:
-        if binary.kind == "triton":
-            key = assembled.launch_name(binary.kernel, binary.launch, binary.index)
-            if triton_found.setdefault(key, binary) != binary:
-                raise ValueError(f"two binaries of {key}")
-        else:
-            key = assembled.launch_name(binary.kernel, binary.launch)
-            if mosaic_found.setdefault(key, binary) != binary:
-                raise ValueError(f"two binaries of {key}")
-    found_reports = []
-    for name in sorted(set(estimates) | set(mosaic_found)):
-        text, binary = estimates.get(name, ""), mosaic_found.get(name)
-        shared, tmem = SHARED.search(text), TENSOR_MEMORY.search(text)
-        if shared and binary is not None and binary.shared is not None and not (
-                int(shared.group(1)) <= binary.shared
-                and (int(shared.group(1)) > 0 or binary.shared == 0)):
-            raise ValueError(f"{name}'s estimate of {shared.group(1)} shared bytes pairs with a binary "
-                             f"whose launch asks for {binary.shared}: the estimate is another kernel's")
-        # A kernel no binary carries is no compiled kernel, whatever its PTX's compile says.
+        triton = binary.kind == "triton"
+        name = assembled.launch_name(binary.kernel, binary.launch, binary.index if triton else None)
+        if indexed.setdefault((triton, name), binary) != binary:
+            raise ValueError(f"two binaries of {name}")
+
+    found = []
+    for triton, name in sorted(indexed.keys() | {(False, name) for name in estimates}):
+        binary = indexed.get((triton, name))
+        estimate = estimates.get(name, "")
+        shared = SHARED.search(estimate)
+        tmem = TENSOR_MEMORY.search(estimate)
+        columns = sum(map(int, tmem.groups())) if tmem else None
+        if triton:
+            columns = 0 if binary is not None and binary.uses_tmem is False else None
+        elif shared and binary is not None and binary.shared is not None:
+            size = int(shared.group(1))
+            if size > binary.shared or (not size and binary.shared):
+                raise ValueError(f"{name}'s estimate of {size} shared bytes cannot describe "
+                                 f"a binary asking for {binary.shared}")
         unread = tuple(field for field, read in (
-            ("shared bytes", shared is not None and binary is not None and binary.shared is not None),
-            ("tensor memory columns", tmem), ("binary", binary),
+            ("shared bytes", (triton or shared) and binary is not None and binary.shared is not None),
+            ("tensor memory columns", columns is not None), ("binary", binary),
             ("machine code", binary is None or binary.sass is not None)) if not read)
+        module = None if triton else (modules or {}).get(name)
         kernel, launch, _ = assembled.kernel_of(name)
-        found_reports.append(Report(
-            kernel, binary.shared if binary is not None else None,
-            sum(map(int, tmem.groups())) if tmem else None,
-            None, None, unread, (modules or {}).get(name), launch,
-            sass=tuple(binary.sass or ()) if binary is not None else (),
-            launched=binary.launched if binary is not None else None,
-            binary_registers=binary.registers if binary is not None else None,
-            binary_spilled=binary.spills if binary is not None else None,
-            binary_losses=(tuple(note.code for note in binary.notes if note.code in LOSSES)
-                           if binary is not None else ()),
-            threads=binary.threads if binary is not None else None,
-            decreased=binary.decreased if binary is not None else None,
-            raised=binary.raised if binary is not None else None,
-            kind="mosaic_gpu", spilled_in=binary.spilled_in if binary is not None else ())),
-    for name in sorted(triton_found):
-        binary = triton_found[name]
-        tmem_known = binary.uses_tmem is False
-        unread = tuple(field for field, read in (
-            ("shared bytes", binary.shared is not None),
-            ("tensor memory columns", tmem_known),
-            ("machine code", binary.sass is not None)) if not read)
-        found_reports.append(Report(
-            binary.kernel, binary.shared, 0 if tmem_known else None,
-            binary.registers, binary.spills, unread, None, binary.launch,
-            sass=tuple(binary.sass or ()), launched=binary.launched,
+        if binary is None:
+            found.append(Report(kernel, None, columns, None, None, unread, module, launch))
+            continue
+        found.append(Report(
+            binary.kernel if triton else kernel, binary.shared, columns,
+            binary.registers if triton else None, binary.spills if triton else None, unread, module,
+            binary.launch if triton else launch, sass=tuple(binary.sass or ()), launched=binary.launched,
             binary_registers=binary.registers, binary_spilled=binary.spills,
+            binary_losses=tuple(note.code for note in binary.notes if note.code in LOSSES),
             threads=binary.threads, decreased=binary.decreased, raised=binary.raised,
-            kind="triton", planned=False, index=binary.index))
-    return found_reports
+            kind=binary.kind, planned=not triton, index=binary.index if triton else None,
+            spilled_in=binary.spilled_in))
+    return found
+
 
 
 UNIQUIFIED = re.compile(r"__\d+$")
@@ -485,6 +464,8 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
         record["error"] = "its tensor-core commits pass another warp's wait: " + "; ".join(unsynced)
         return None
     modules = report.kernel_modules(calls)
+    record["callers"] = {assembled.launch_name(call.name, call.launch): call.caller
+                         for call in calls if call.caller is not None}
     record["modules"] = modules
     # Each kernel certification compiled alone in this process, by name and launch: its module.
     record["certified"] = _certified_modules()
@@ -1215,13 +1196,16 @@ def _read_kernels(record: dict, generation: str, build: str, judge: report.Judge
     with the model its launch stated as it traced, its build's registers and spills (`_compiled_reports`),
     whether its PTX was printed here and the registers a thread may hold (`cap`)."""
     kernels = mosaic_kernels(record, judge)
-    # Each kernel's model its launch stated as it traced (`report.Launch.kernels`), whose producer its
-    # schedule lowers to (`producer_failures`).
-    record["stated_models"] = {
-        assembled.launch_name(kernel["kernel"], kernel["launch"]): stated.record()
-        for kernel in kernels if kernel["planned"] and kernel["launched"] is not None
-        and (launch := report.traced(kernel["launched"])) is not None
-        and (stated := launch.kernels.get(kernel["kernel"])) is not None}
+    # The call carries the launch. A reused binary can belong to another config's first trace.
+    stated_models = {}
+    for kernel in kernels:
+        if kernel["planned"]:
+            name = assembled.launch_name(kernel["kernel"], kernel["launch"])
+            caller = kernel["launched"] = record.get("callers", {}).get(name, kernel["launched"])
+            launch = report.traced(caller) if caller else None
+            if launch is not None and (stated := launch.kernels.get(kernel["kernel"])) is not None:
+                stated_models[name] = stated.record()
+    record["stated_models"] = stated_models
     compiled = _compiled_reports(record.get("modules") or {}, generation, build)
     record["kernels"] = [inherited(kernel, compiled, generation) for kernel in kernels]
     for kernel in record["kernels"]:
