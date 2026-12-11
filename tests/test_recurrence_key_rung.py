@@ -40,9 +40,9 @@ def test_a_spilled_query_key_narrows_its_value_block_on_register_families():
     14261, 14264): refusing `recurrence_query_key` derives the same tiles with that launch alone at half its
     value block (`Tiles.keys`), a legal divisor meeting `narrowest_columns`, leaving every other launch
     record and the forward alone's tiles equal; refused at every narrower block down to `value_unit`, its
-    training derives none at its chunk, the derivation halving it (`Mosaic.derived`). On sm90 (products
-    reading shared memory, no operand fragments to narrow), `recurrence_query_key` declares no narrowable
-    block and never enters `_narrowed`."""
+    training derives none at its chunk, the derivation taking another chunk whose tiles hold
+    (`Mosaic.derived`). On sm90 (products reading shared memory, no operand fragments to narrow),
+    `recurrence_query_key` declares no narrowable block and never enters `_narrowed`."""
     sm80 = generation.gpu_target("sm80")
     shape, _, dtype, documents = seeded_case("bf16")
     bound = _ssd_bound(*shape, dtype=dtype, documents=documents)
@@ -70,7 +70,7 @@ def test_a_spilled_query_key_narrows_its_value_block_on_register_families():
         while rung is not None and rung.keys.of(QUERY_KEY):
             report.refuse_launch(template.MOSAIC, bound, rung, {QUERY_KEY})
             rung = template.MOSAIC.derived(bound, sm80)
-        assert rung is None or rung.chunk == tiles.chunk // 2, rung
+        assert rung is None or rung.chunk != tiles.chunk, rung
 
     sm90 = generation.gpu_target("sm90")
     with report.refusals(), generation.assumed(sm90):
@@ -84,13 +84,21 @@ def test_a_refused_keys_split_derives_its_unsplit_tiles():
     compile past their rungs, `_chunked`'s round), the derivation takes the unsplit tiles it allowed, at the
     same value block, never offering the refused split again (row 15746: each round rebuilt it from the
     unsplit tiles). A round refuses the training call's tiles as its derivation gives them, the joined
-    tiles less a forward alone's own (`Tiles.forward`)."""
+    tiles less a forward alone's own (`Tiles.forward`).
+
+    Its chunks are those its launches' price takes (`Mosaic.priced_seconds`), in the order an A100 ran them:
+    4B's training and forward alone at 64 tokens, and 30B's training (64 heads of 64), faster than at 128
+    (M-JS-352: training 3.32 against 3.85 ms at 4B, 1.79 against 1.93 at 30B; M-JS-353: the 4B forward alone
+    0.761 against 0.915)."""
     sm80 = generation.gpu_target("sm80")
     bound = _ssd_bound(1, 4096, 96, 80, 8, 128, dtype=jnp.bfloat16, documents=False)
     fast = dataclasses.replace(generation.numerics(), forms="fast")
     with report.refusals(), generation.assumed(sm80), generation.run_precision(fast):
         split = template.MOSAIC.derived(bound, sm80)
         assert split is not None and split.split_keys, split
+        assert split.chunk == (split.forward or split).chunk == 64, split
+        wide = _ssd_bound(1, 4096, 64, 64, 8, 128, dtype=jnp.bfloat16, documents=False)
+        assert (tiles := template.MOSAIC.derived(wide, sm80)) is not None and tiles.chunk == 64, tiles
         trained = dataclasses.replace(split, forward=None)
         unsplit = template.MOSAIC._derive(bound, sm80, split.chunk, training=True, refused={trained})
         assert unsplit is not None and not unsplit.split_keys and unsplit.block_v == split.block_v, unsplit
