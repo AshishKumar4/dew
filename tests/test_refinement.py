@@ -92,6 +92,13 @@ def test_a_documents_term_is_its_blocks_errors_over_their_travel_its_own_tokens_
     np.testing.assert_array_equal(point(x, y, jnp.zeros((2, 5))), first)
     np.testing.assert_array_equal(point(x, y, jnp.ones((2, 5))), last)
 
+    # Two documents prefer different exits. A tie goes to the first; unscored slots use the endpoint.
+    policy = RefinementLoss(1, target="best")
+    unit = jnp.ones(4)
+    scores = [jnp.array([0., 1., 2., 0.]), jnp.array([1., 1., 0., 0.])]
+    best = policy.best(scores, unit, jnp.arange(4), jnp.array([1., 1., 1., 0.]))
+    np.testing.assert_array_equal(best, [0, 0, 1, 1])
+
 
 def walked_terms(first: np.ndarray, last: np.ndarray, segments: np.ndarray,
                  documents: np.ndarray) -> np.ndarray:
@@ -330,13 +337,12 @@ def test_a_numbered_packs_documents_keep_their_ids_however_packed_and_resumed(tm
     assert all(idents == {value - 1} for value, idents in by_value.items()), by_value
     assert any(value % 5 == 0 for value in by_value), "no long document was read"
 
-    whole = named(itertools.islice(numbered_windows(url, 8, pack, read)(DataPartition()), 8))
     stopped = numbered_windows(url, 8, pack, read)(DataPartition())
     first = named(itertools.islice(stopped, 3))
     resumed = numbered_windows(url, 8, pack, read)(DataPartition())
     assert isinstance(stopped, Checkpointable) and isinstance(resumed, Checkpointable)
     resumed.set_state(stopped.get_state())
-    assert first + named(itertools.islice(resumed, 5)) == whole
+    assert first + named(itertools.islice(resumed, 5)) == narrow
 
 
 def test_pieces_reaching_a_numbered_pack_out_of_order_keep_their_documents_ids():
@@ -465,7 +471,7 @@ def test_a_diffusion_objectives_term_joins_its_loss_at_its_tasks_mass_for_one_qu
     task's plus the weight times the documents' mass-weighted term, over the task's mass; and its work is
     one query of the field beside the task's (`refined_flops` thrice)."""
     build, batch_of, one_query = FAMILIES[family]
-    refined, plain = build(RefinementLoss(0.25)), build(None)
+    refined, plain = build(RefinementLoss(0.25, target_passes=3)), build(None)
     variables = moved_reads(plain.init(jax.random.key(0)), 14)
     batch, at = batch_of(), step(2)
     stats, aux = refined.loss(variables, batch, at)
@@ -476,7 +482,7 @@ def test_a_diffusion_objectives_term_joins_its_loss_at_its_tasks_mass_for_one_qu
     np.testing.assert_array_equal(joined.mass, task.mass)
     if one_query is not None:
         host = jax.tree.map(np.asarray, batch)
-        query = 3 * one_query(plain, host)
+        query = 4 * one_query(plain, host)
         assert refined.training_flops(None, host) == plain.training_flops(None, host) + query
 
 
@@ -593,15 +599,20 @@ def test_a_decision_objectives_rows_each_take_their_term_at_their_questions_mass
     """A decision objective that refines numbers its windows' rows (its pack and `PackedRows`), so each row
     draws its own time; its rows' terms join the label loss at the questions' mass, the label loss's
     numerator its own plus the weight times the rows' question-weighted term."""
-    from decision_support import decision_rows
-
-    from dew.decision import Choice, Example
+    from dew.data import Memory
+    from dew.data.pipeline import mix
+    from dew.decision import Choice, Example, decisions
 
     team = Choice("Which team?", ["billing", "technical"])
     examples = [Example(text, {"team": team}, {"team": label})
                 for text, label in (("charged twice", 0), ("site down", 1), ("refund me", 0))] * 2
     refined, plain = decision_objective(RefinementLoss(0.5)), decision_objective(None)
-    batch = next(decision_rows(examples, 2, objective=refined.data()).train(DataPartition()))
+    members = [Memory([{"example": example} for example in examples]).pipe(decisions) for _ in range(2)]
+    stream = compile(mix(members).batch(2), read="memory", loading=READ, objective=refined.data()).train(DataPartition())
+    try:
+        batch = next(stream)
+    finally:
+        stream.close()
     named = np.asarray(batch[DOCUMENTS_FIELD])
     held = [tuple(row) for window in named for row in window if row[0] >= 0]
     assert held and len(set(held)) == len(held), named

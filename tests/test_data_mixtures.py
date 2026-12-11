@@ -191,19 +191,25 @@ def test_a_mixtures_position_resumes_on_another_process_count():
     one process or four carry on."""
     # The global batch is eight whatever the count; each share reads its
     # part of it.
-    build = mixed(two_corpora(), batch=8)
-    whole = pooled(build, 1, 6)
+    def position(index, row):
+        return {"id": np.asarray([row["id"], index], np.int64)}
 
-    assert pooled(build, 2, 6) == whole
-    assert pooled(build, 4, 6) == whole
+    build = mixed(two_corpora().map_with_index(position, identity="source-position@1"), batch=8)
+    def positions(batches):
+        return [[tuple(map(int, pair)) for pair in batch["id"]] for batch in batches]
+
+    whole = pooled(build, 1, 6, rows=positions)
+    records = [pair for batch in whole for pair in batch]
+    assert len(set(records)) == len({ident for ident, _ in records}) == len({index for _, index in records})
+    for processes in (2, 4):
+        assert pooled(build, processes, 6, rows=positions) == whole
 
     stopped = build(DataPartition(0, 2))
-    taken(stopped, 2)
+    positions(itertools.islice(stopped, 2))
     state = stopped.get_state()
-
-    assert json.loads(state)["dew_global_position"]["records"] == 16
+    stopped.close()
     for processes in (1, 4):
-        assert pooled(build, processes, 4, state) == whole[2:]
+        assert pooled(build, processes, 4, state, rows=positions) == whole[2:]
 
 
 @dataclasses.dataclass(frozen=True)

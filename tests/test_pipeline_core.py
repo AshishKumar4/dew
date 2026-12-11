@@ -1,5 +1,6 @@
 """The pipeline's observable order, branch scope and exact positions."""
 
+import contextlib
 import dataclasses
 import importlib
 import itertools
@@ -348,6 +349,36 @@ def test_a_saved_plan_naming_an_encoder_by_its_earlier_path_resumes_as_one_namin
     assert plan.check(saved("dew.inputs.encoders:CLIPText")) == ()
     with pytest.raises(ValueError):
         plan.check(saved("dew.interop.encoders:T5Text"))
+
+    @dataclasses.dataclass(frozen=True)
+    class Cast:
+        dtype: object
+
+        def __call__(self, row):
+            return {"id": np.asarray(row["id"], dtype=self.dtype)}
+
+    def opened(dtype):
+        chain = Pipeline(source()).map(Cast(dtype), identity="cast@1").repeat().batch(2)
+        return compile(chain, read="indexed", loading=READ, resume="exact").train(DataPartition())
+
+    with contextlib.closing(opened(np.dtype("bfloat16"))) as reader:
+        next(reader)
+        state = reader.get_state()
+        expected = next(reader)["id"]
+    # A global position holds its order as JSON text and its step configurations as JSON text too.
+    legacy = json.loads(state)
+    position = legacy["dew_global_position"]
+    def earlier(text):
+        return text.replace(json.dumps({"dtype": "bfloat16"}), json.dumps({"class": "jax.numpy.bfloat16"}))
+    position["order"] = earlier(position["order"])
+    for identity in position["plan"]["manifest"]["steps"]:
+        identity["config"] = earlier(identity["config"])
+    with contextlib.closing(opened(jax.numpy.bfloat16)) as resumed:
+        for saved_state in (state, json.dumps(legacy).encode()):
+            resumed.set_state(saved_state)
+            np.testing.assert_array_equal(next(resumed)["id"], expected)
+    with contextlib.closing(opened(jax.numpy.float32)) as changed, pytest.raises(ValueError):
+        changed.set_state(state)
 
 
 SHIFTED = """import dataclasses
