@@ -4,6 +4,7 @@ contract (tests/native_certificates.py); the MoE dispatcher; `dew.nn.kernels.tem
 
 import dataclasses
 import functools
+import math
 
 import jax
 import jax.numpy as jnp
@@ -143,27 +144,31 @@ def routed(got, group, admitted, label):
     held(got[group >= 0], admitted, label)
 
 
-def _kernels(traced) -> list:
-    """`traced`'s native kernel launches, one at least."""
+def _counted_alike(traced, config: tiling.Tiles, walk=None):
+    """The classes `pricing.alike` states for `config`, `traced`'s kernels (one at least) counted as every
+    place counts them: a product's emission at those classes; a kernel gradient's (`walk`, its launch's)
+    launch as its costing counted it (`emission.launched_of`: its work, the warps its issue spreads over, its
+    live registers) over the walk, its buffers and grid, where classes not alike keep the busiest
+    warpgroup's work and move the warps (rows 16062, 16238)."""
     from dew.nn import programs
-
-    kernels = [each for each in programs.equations(traced.jaxpr.jaxpr)
-               if each.primitive in programs.NATIVE_KERNELS]
-    assert kernels
-    return kernels
-
-
-def _counted_alike(traced, config: tiling.Tiles, gradient=None):
-    """The classes `pricing.alike` states for `config` (`gradient`: a kernel gradient's cotangent dtype),
-    `traced`'s kernels counted by them as every place counts them (row 16062)."""
     from dew.nn.kernels.templates import cost, emission
 
     alike = pricing.alike(config, pricing.family_of(config, jnp.bfloat16), rewriting=0, tail=False,
-                          gradient=gradient)
-    stated = cost.Stated(steps=4, alike=alike)
-    for kernel in _kernels(traced):
-        assert emission.emitted_of(kernel, stated) == emission.emitted_of(
-            kernel, dataclasses.replace(stated, alike=None)), alike
+                          gradient=None if walk is None else jnp.bfloat16)
+    kernels = [each for each in programs.equations(traced.jaxpr.jaxpr)
+               if each.primitive in programs.NATIVE_KERNELS]
+    assert kernels
+    for kernel in kernels:
+        if walk is None:
+            stated = cost.Stated(steps=4, alike=alike)
+            assert emission.emitted_of(kernel, stated) == emission.emitted_of(
+                kernel, dataclasses.replace(stated, alike=None)), alike
+            continue
+        every = walk.stated(*(each.aval for each in (*kernel.invars, *kernel.outvars)))
+        (mesh,) = kernel.params["meshes"]
+        assert emission.launched_of(kernel) == emission.launched_from(
+            emission.emitted_of(kernel, every), every, math.prod(mesh.grid), emission.buffers_of(kernel),
+            mosaic=True), alike
     return alike
 
 
@@ -197,11 +202,14 @@ def test_the_hopper_grouped_matmuls_lower_for_an_h100_at_their_tile_and_a_narrow
         pairs = 1 if isinstance(launch, grouped_matmul.MosaicTgmm) else 2
         paired = dataclasses.replace(narrow, cluster=pairs)
         assert launch.legal(ba, paired, target)
-        gradient, classed = jnp.bfloat16 if isinstance(launch, grouped_matmul.MosaicTgmm) else None, []
+        classed = []
         for config in {derived, narrow, paired}:
             traced = jax.jit(functools.partial(launch.replace(config=config), **options)).trace(*args)
             traced.lower(lowering_platforms=("cuda",))
-            classed.append(_counted_alike(traced, config, gradient))
+            walk = None if isinstance(launch, grouped_matmul.MosaicGmm) else mosaic_tgmm.tgmm_walked(
+                config, pricing.family_of(config, jnp.bfloat16), rows=rows, m=depth, n=width, groups=groups,
+                per=groups, dense=False, whole_steps=False, unstaged=False, interpret=False)
+            classed.append(_counted_alike(traced, config, walk))
         assert any(classed), classed  # a tile's consumers, a pair's producers, counted a class at a time
 
 
@@ -428,8 +436,6 @@ def test_a_hoppers_gpt_oss_kernel_gradient_takes_a_cooperative_tile_its_depth_le
     """`mosaic_tgmm.ragged_rows`: each partial share's rows past the depth stored nowhere (row 2295:
     one consumer's 64 x 192 tile ran behind Triton's). Its three 64-column atoms split two and one, so the
     launch's own count, at the classes it states, is every place's over its walk (row 16238)."""
-    from dew.nn.kernels.templates import emission
-
     bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
     sizes = jax.ShapeDtypeStruct((128,), jnp.int32)
     launch = grouped_matmul.MosaicTgmm()
@@ -452,12 +458,10 @@ def test_a_hoppers_gpt_oss_kernel_gradient_takes_a_cooperative_tile_its_depth_le
             traced = jax.jit(lowered).trace(bf16((4096, 2880)), bf16((4096, 2880)),
                                             jax.ShapeDtypeStruct((16,), jnp.int32))
             traced.lower(lowering_platforms=("cuda",))
-            family = pricing.family_of(cooperative, jnp.bfloat16)
-            walk = mosaic_tgmm.tgmm_walked(cooperative, family, rows=4096, m=2880, n=2880, groups=16, per=16,
-                                           dense=False, whole_steps=False, unstaged=False, interpret=False)
-            for kernel in _kernels(traced):
-                every = walk.stated(*(each.aval for each in (*kernel.invars, *kernel.outvars)))
-                assert emission.launched_of(kernel).work == emission.launch_work(kernel, every)
+            # Its consumers' shares unequal, each counted at its own place.
+            assert _counted_alike(traced, cooperative, mosaic_tgmm.tgmm_walked(
+                cooperative, pricing.family_of(cooperative, jnp.bfloat16), rows=4096, m=2880, n=2880,
+                groups=16, per=16, dense=False, whole_steps=False, unstaged=False, interpret=False)) is None
         whole = launch.derived(launch.bind(bf16((32768, 2048)), bf16((32768, 2880)), sizes, (),
                                            out_dtype="float32", interpret=False), target)
         assert whole is not None and 2048 % whole.block_m == 0, whole
