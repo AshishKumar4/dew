@@ -538,7 +538,7 @@ def test_a_filled_rows_document_carries_no_mass_and_a_model_of_no_walk_is_refuse
     batch = {"x": rows, "y": jnp.zeros((2, 12, VOCAB))}
     _, units = supervised.scored_units(tree, batch, step(2))
     for i, unit in enumerate(units):
-        one = jax.tree.map(lambda array: array[i:i + 1], batch)
+        one = {name: value[i:i + 1] for name, value in batch.items()}
         want = supervised.loss(tree, one, step(1, places=[i], count=2))[0].total
         assert_fp32_reduction_bound(float(unit), float(want), float(want), rows.size)
 

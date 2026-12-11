@@ -635,17 +635,17 @@ class DecisionObjective(Objective[Ratio | Weighted]):
     def loss(self, variables: Variables, batch: Batch, step: Step):
         inputs = self._laid_out(batch)
         counted = loop_passes_given(batch)
-        refining = step.training and self.refinement is not None
-        if refining:
-            self.refinement.check_count(batch)
+        refinement = self.refinement if step.training else None
+        if refinement is not None:
+            refinement.check_count(batch)
         passes, gates, ran, sown = self._pass_logits(
             variables, inputs, train=step.training, rngs=model_rngs(step.key, training=step.training),
-            progress=self.progress(step), opened=step.sown(*((REFINEMENT,) if refining else ())),
+            progress=self.progress(step), opened=step.sown(*((REFINEMENT,) if refinement is not None else ())),
             loop_passes=counted)
         # Each earlier pass weighed where it ran, where the call gives its count.
         charged = [self._charge(logits, inputs, batch) for logits in passes]
         loss, aux = self._charged(charged, inputs, batch, gates, () if counted is None else ran)
-        if refining:
+        if refinement is not None:
             loss, aux = self._refined(variables, inputs, sown, batch, step, loss, aux, charged)
         term = self.input_terms(variables, inputs, batch, step) if self.input_lm else None
         loss = self._with_input_term(loss, term)
