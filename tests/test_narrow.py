@@ -15,7 +15,6 @@ from dew.optim import Optax, OptimConfig
 from dew.training import TrainerAdvanced
 from dew.training.narrow import narrowed
 
-
 ADAM_3 = OptimConfig(optimizer=Optax('optax:adam'), lr=1e-3)
 SGD = OptimConfig(optimizer=Optax('optax:sgd'), lr=0.5)
 
