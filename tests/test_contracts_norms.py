@@ -9,6 +9,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from contract_support import (
+    BOUND_ORDERS,
     EDGES,
     OWN_FORWARD_ORDERS,
     REVERSE_ONLY,
@@ -198,7 +199,7 @@ def test_generated_compensated_words_hold_every_order(edge):
     directions = tuple(normal_draw(2680 + i, shape)[0] for i in range(4))
     (cotangent,) = normal_draw(2690, shape)
     assert_contract(compensated, values, directions, cotangent, f"generated compensated words {edge}",
-                    truth_fn=written, plain_fn=written)
+                    truth_fn=written, plain_fn=written, taking=BOUND_ORDERS)
 
 
 @pytest.mark.parametrize("edge", EDGES)
@@ -736,7 +737,9 @@ def test_ngpts_join_and_normed_hidden_hold_every_order(edge):
         "nGPT's unit norm": (precision.l2norm, plain_l2norm, (residual,), directions[:1]),
     }
     for name, (fn, plain, primals, direction) in sites.items():
-        assert_contract(fn, primals, direction, cotangent, f"{name} {edge}", truth_fn=plain, plain_fn=plain)
+        # The join and the hidden are bound launches; the unit norm's tangent is declared, every order.
+        assert_contract(fn, primals, direction, cotangent, f"{name} {edge}", truth_fn=plain, plain_fn=plain,
+                        taking=None if name == "nGPT's unit norm" else BOUND_ORDERS)
         if name == "nGPT's join":
             continue
         # A normalized row far under `sqrt(eps)` (the hidden at 2^-63, its product near 2^-123) keeps its
@@ -788,4 +791,5 @@ def test_a_module_reading_its_parameters_formed_together_holds_every_order(edge)
         x, parameters = formed_together(x, (gain, shift, jnp.ones(8), jnp.arange(8)))
         return read(x, *parameters)
 
-    assert_contract(tied, primals, direction, cotangent, f"parameters formed together {edge}", plain_fn=plain)
+    assert_contract(tied, primals, direction, cotangent, f"parameters formed together {edge}", plain_fn=plain,
+                    taking=BOUND_ORDERS)
