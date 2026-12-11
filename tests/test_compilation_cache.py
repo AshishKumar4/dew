@@ -83,8 +83,6 @@ def test_a_directory_the_user_names_keeps_the_kernels_lowerings_for_another_prog
                      variables={"XDG_CACHE_HOME": str(tmp_path / "home")})
 
     first = lowered("default,default")
-    for states in (tmp_path / "home").rglob("installations/*"):  # nested past JSON's depth: none
-        states.write_text("[" * 100_000 + "]" * 100_000)
     second = lowered("default,default")
     assert first[0].get("miss") and not first[0].get("hit")
     assert first[1].get("hit") and not first[1].get("miss")

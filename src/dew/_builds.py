@@ -104,41 +104,35 @@ def dew_cache_dir() -> str:
     )
 
 
-INSTALLED = re.compile(r"^(jax|jaxlib|jax-cuda\d+-.+)$")
-"""The distributions, by normalized name, whose code lowers and compiles Dew's kernels: JAX, jaxlib and
-JAX's CUDA plugins."""
-
-SETTLED_SECONDS = 2.0
-"""How long a file had not changed when its bytes were checked for its state to stand for them after
-(`_verified`): one changed later may change again within its file system's timestamp tick, its state then
-stating neither version."""
+INSTALLED = ("jax", "jaxlib", "jax-cuda12-plugin", "jax-cuda12-pjrt", "jax-cuda13-plugin", "jax-cuda13-pjrt")
+"""The distributions whose code lowers and compiles Dew's kernels: JAX, jaxlib and the CUDA plugins Dew's
+extras install (pyproject.toml's `cuda12` and `cuda13`)."""
 
 
 @functools.cache
 def installation() -> str | None:
     """The identity of the installed JAX, jaxlib and CUDA plugins (`INSTALLED`), whose code lowers and
     compiles every kernel a stored decision or lowering stands for, the same on every machine holding them:
-    the digest of each distribution's name, version and `RECORD` manifest, where each file a manifest lists a
-    hash for holds those bytes (`_verified`). None where JAX's is no installed wheel's (an editable or source
-    install, a manifest missing or hashing by other than sha256), a file differs from its manifest or cannot
-    be read, or the `jax` or `jaxlib` package this process imported is no listed file (a copy ahead on the
-    path; their modules are found through their packages' paths, listed directories): no key states that
-    code. Read once a process."""
+    the digest of each one's name, version and `RECORD` manifest, which lists each of its files by the
+    sha256 its wheel was built with, so the manifests are the build's identity, read without hashing the
+    tree (row 13752: a fresh process hashed 872 files, 1.2 GiB, in 4.2 s, then statted them each start).
+    None where JAX's is no installed wheel's (an editable or source install, a manifest missing or hashing by
+    other than sha256), a listed file's size is not its manifest's (an edit in place, a partial install) or
+    it is missing, or the `jax` or `jaxlib` package this process imported is not its distribution's (a copy
+    ahead on the path): no key states that code. Read once a process."""
     import hashlib
-    import time
     from importlib import metadata
 
     import jax
     import jaxlib
 
     found: dict[str, metadata.Distribution] = {}
-    for distribution in metadata.distributions():
-        name = re.sub(r"[-_.]+", "-", distribution.metadata["Name"] or "").lower()
-        if INSTALLED.match(name):
-            found.setdefault(name, distribution)
+    for name in INSTALLED:
+        with contextlib.suppress(metadata.PackageNotFoundError):
+            found[name] = metadata.distribution(name)
     if not {"jax", "jaxlib"} <= found.keys():
         return None
-    digest, listed = hashlib.sha256(), {}
+    digest = hashlib.sha256()
     for name, distribution in sorted(found.items()):
         if (record := distribution.read_text("RECORD")) is None:
             return None
@@ -146,67 +140,18 @@ def installation() -> str | None:
         for file in distribution.files or ():
             if file.hash is None:
                 continue
-            if file.hash.mode != "sha256":
+            if file.hash.mode != "sha256" or file.size is None or not _sized(distribution, file):
                 return None
-            listed[os.path.realpath(str(distribution.locate_file(file)))] = file.hash.value
-    if any(os.path.realpath(package.__file__ or "") not in listed for package in (jax, jaxlib)):
-        return None
-    identity = digest.hexdigest()
-    # One file of states per environment holding the installation: two environments hold other paths.
-    place = hashlib.sha256(os.path.realpath(str(found["jax"].locate_file(""))).encode()).hexdigest()[:16]
-    remembered = os.path.join(dew_cache_dir(), "installations", f"{identity}-{place}")
-    return identity if _verified(listed, remembered, time.time_ns() - int(SETTLED_SECONDS * 1e9)) else None
+    for package in (jax, jaxlib):
+        listed = found[package.__name__].locate_file(f"{package.__name__}/__init__.py")
+        if os.path.realpath(package.__file__ or "") != os.path.realpath(str(listed)):
+            return None
+    return digest.hexdigest()
 
 
-def _verified(listed: dict[str, str], remembered: str, settled: int) -> bool:
-    """Whether each file `listed` (by its resolved path, its manifest's unpadded URL-safe base64 sha256)
-    holds those bytes: each read and hashed, but one whose state (device, inode, size, modification and
-    change times) `remembered`, this machine's file of states checked before, holds as it is now. A state is
-    kept there where its file had not changed since `settled` (ns since the epoch, `SETTLED_SECONDS` before
-    now) as it was read, so an edit, a modification time put back (its change time moves) or a reinstall is
-    read again."""
-    import base64
-    import concurrent.futures
-    import hashlib
-    import json
-
-    def matches(path: str) -> bool:
-        try:
-            with open(path, "rb") as file:
-                held = hashlib.file_digest(file, "sha256").digest()
-        except OSError:
-            return False
-        return base64.urlsafe_b64encode(held).rstrip(b"=").decode() == listed[path]
-
+def _sized(distribution, file) -> bool:
+    """Whether `distribution`'s listed `file` is on disk at the size its manifest states."""
     try:
-        with open(remembered) as file:
-            known = json.load(file)
-    except (OSError, ValueError, RecursionError):
-        # A file of no states read (torn, nested past the decoder's depth) states none.
-        known = {}
-    states, unchecked = {}, []
-    for path in listed:
-        try:
-            state = os.stat(path)
-        except OSError:
-            return False
-        fields = [state.st_dev, state.st_ino, state.st_size, state.st_mtime_ns, state.st_ctime_ns]
-        if not isinstance(known, dict) or known.get(path) != fields:
-            unchecked.append(path)
-        if max(state.st_mtime_ns, state.st_ctime_ns) <= settled:
-            states[path] = fields
-    with concurrent.futures.ThreadPoolExecutor(min(8, os.cpu_count() or 1)) as pool:
-        if not all(pool.map(matches, unchecked)):
-            return False
-    if states != known:
-        temporary = f"{remembered}.{os.getpid()}.tmp"
-        try:
-            with contextlib.suppress(OSError):
-                os.makedirs(os.path.dirname(remembered), exist_ok=True)
-                with open(temporary, "w") as file:
-                    json.dump(states, file)
-                os.replace(temporary, remembered)
-        finally:
-            if os.path.exists(temporary):
-                os.unlink(temporary)
-    return True
+        return os.stat(distribution.locate_file(file)).st_size == file.size
+    except OSError:
+        return False
