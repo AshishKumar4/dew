@@ -29,6 +29,7 @@ from jax.ad_checkpoint import checkpoint_name
 from dew import _cache
 from dew.nn import derivative_kinds, derivatives, norms
 from dew.nn.kernels import chunked_launch, generation, targets
+from dew.nn.kernels.launches import priced_trace
 from dew.nn.kernels.templates import base, bundles, cost, mosaic, report, resources, sass
 from dew.nn.kernels.templates.recurrence import chunk_forward, mainloop, mainloop_backward
 from dew.nn.residuals import Residual
@@ -627,7 +628,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
 
         shapes = [jax.ShapeDtypeStruct(leaves[index].shape, leaves[index].dtype) for index in arrays]
         with generation.assumed(target), report.launching(self, ba, joined):
-            traced = jax.make_jaxpr(trained if training else forward)(*shapes)
+            traced = priced_trace(trained if training else forward, *shapes)
         if not (counted := emission.launched_kernels(traced.jaxpr)):
             return None
 

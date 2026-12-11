@@ -1610,7 +1610,7 @@ class Selective(base.Template[Tiles]):
                                   affine=tiles.affine, priced=True, dt_bias=dt_bias)
 
         with generation.assumed(target), report.launching(self, ba, tiles):
-            traced = jax.make_jaxpr(forward)(*operands, **({} if bias is None else {"dt_bias": bias}))
+            traced = launches.priced_trace(forward, *operands, **({} if bias is None else {"dt_bias": bias}))
         if not (found := emission.launched_kernels(traced.jaxpr)):
             return None
         held = self._forward_held(ba, tiles.chunk, target)
