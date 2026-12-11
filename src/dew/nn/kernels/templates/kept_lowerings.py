@@ -13,13 +13,19 @@ from jax.core import ShapedArray
 
 from dew import _builds, _files
 from dew._records import JSON
-from dew.nn.kernels.templates import report
 
 _log = logging.getLogger(__name__)
 
 
 _LOWERING_EVENTS = "/dew/mosaic_gpu/lowerings/"
 """The prefix of the events `MosaicLowerings` records in JAX's monitoring: `hit`, `miss` and `unkeyed`."""
+
+
+def install(directory: str) -> None:
+    """Give JAX the provider for this process's current cache directory."""
+    from jax._src.pallas.mosaic_gpu import lowering_provider
+
+    lowering_provider.set_provider(MosaicLowerings(directory))
 
 
 class MosaicLowerings:
@@ -73,6 +79,8 @@ def lowering_key(request) -> str | None:
     topology and NVSHMEM), and the installed JAX, jaxlib and CUDA plugins (`dew._builds.installation`). None
     where no process may serve it: a kernel no launch named alone, an installation of no identity, a value
     given of no exact form (`_typed`)."""
+    from dew.nn.kernels.templates import report
+
     identity, installed = report.kernel_identity(request.name), _builds.installation()
     if identity is None or installed is None:
         return None

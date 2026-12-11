@@ -321,17 +321,28 @@ def _set(name: str, value: Setting) -> None:
     _SET[name] = value
 
 
+_LOWERING_STORE: Callable[[str], None] | None = None
+_LOWERING_DIRECTORY: str | None = None
+_LOWERING_LOCK = threading.Lock()
+
+
+def lowering_store(install: Callable[[str], None]) -> None:
+    """Register the kernels' lowering store when their report loads. A process may have configured its
+    cache first. The cache itself imports no kernels, so its users' code digests stay independent of them."""
+    global _LOWERING_STORE
+    with _LOWERING_LOCK:
+        _LOWERING_STORE = install
+        if _LOWERING_DIRECTORY is not None:
+            install(_LOWERING_DIRECTORY)
+
+
 def keep_lowerings(path: str) -> None:
-    """Keep each Pallas Mosaic GPU lowering of Dew's kernels beside the compiled programs in `path`, in
-    `<path>/pallas`, by its full key (`kept_lowerings.MosaicLowerings`: the kernel's launch and all its body
-    is traced from, Dew's code it runs, what its lowering is given and reads, and the installed JAX), so
-    another program or process reads it back rather than lowering it again, where every process lowered
-    its kernels afresh."""
-    from jax._src.pallas.mosaic_gpu import lowering_provider
-
-    from dew.nn.kernels.templates import kept_lowerings
-
-    lowering_provider.set_provider(kept_lowerings.MosaicLowerings(os.path.join(path, 'pallas')))
+    """Keep Mosaic GPU lowerings beside the programs in `path`, once the kernels are imported."""
+    global _LOWERING_DIRECTORY
+    with _LOWERING_LOCK:
+        _LOWERING_DIRECTORY = os.path.join(path, 'pallas')
+        if _LOWERING_STORE is not None:
+            _LOWERING_STORE(_LOWERING_DIRECTORY)
 
 
 UNCACHED = ("jax_enable_compilation_cache",)

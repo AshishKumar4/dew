@@ -33,7 +33,7 @@ from dew._devices import deterministic_ops_requested
 from dew.algebra import records
 from dew.algebra.records import RECORDS_HELD
 from dew.nn.kernels import generation, targets
-from dew.nn.kernels.templates import assemblers, compiling, lowerings
+from dew.nn.kernels.templates import assemblers, compiling, kept_lowerings, lowerings
 from dew.nn.kernels.templates.assembled import (
     SERIALIZED,
     Binary,
@@ -69,6 +69,7 @@ def shared_asked(error: BaseException) -> int | None:
 
 
 _log = logging.getLogger("dew.kernels")
+_cache.lowering_store(kept_lowerings.install)
 
 
 @dataclasses.dataclass(frozen=True)
