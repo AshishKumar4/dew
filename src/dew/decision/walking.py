@@ -340,7 +340,10 @@ def staged(tree):
     program lowers over shapes, no host array reaching a device (a compile-only node's) it need not."""
     if not compiling_together():
         return tree
-    return jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(np.shape(leaf), np.result_type(leaf)), tree)
+    def shape(leaf):
+        held = leaf if hasattr(leaf, "dtype") else np.asarray(leaf)
+        return jax.ShapeDtypeStruct(held.shape, held.dtype)
+    return jax.tree.map(shape, tree)
 
 
 def _local(leaf: jax.Array, index: jax.Array, devices: int) -> jax.Array:
