@@ -9,8 +9,8 @@ apart (`activations.gated_product`) or of one packed projection's two halves rea
 (`reference_error.with_gradients`, a drawn cotangent) are held to the same entry's with its choice named XLA
 (`generation.chosen`, check 1), from the entry in float64 on the CPU, as tests/test_norm_swiglu.py holds the
 kernels it calls itself. The kernels under test are the Pallas ones, named where the cells run them (the
-selector's own pick is XLA's arithmetic off the declared cells, `norm_swiglu.NORM_CELLS`, `SWIGLU_CELLS`):
-the cells' `CHOICES` are `rms_norm` and `swiglu`, a cell running its own op's, and the other named XLA.
+selector's own pick over the rows its receipts measured, `norm_swiglu.RECEIVED`): the cells' `CHOICES` are
+`rms_norm` and `swiglu`, a cell running its own op's, and the other named XLA.
 
 What the route serves is read from the op's own selector (`norm_swiglu.NORM`, `SWIGLU`): the entry's training
 step traced for its shapes as the case's generation within an abstract mesh of one of its devices, its

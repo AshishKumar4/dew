@@ -15,9 +15,11 @@ observer = CompileAccounting(Path(sys.argv[1]))
 from dew._cache import enable_compilation_cache, default_compilation_cache_dir
 enable_compilation_cache(default_compilation_cache_dir())
 assert jax.config.jax_compilation_cache_max_size == -1
-for k in range(1, 17):
-    compiled = jax.jit(lambda x, k=k: x * k + 7).lower(jax.ShapeDtypeStruct((), 'float32')).compile()
-    assert float(compiled(2.0)) == 2 * k + 7
+from dew.nn.kernels.templates import report
+# Compiled at once through the real compile pool, so misses overlap across its threads.
+lowered = [jax.jit(lambda x, k=k: x * k + 7).lower(jax.ShapeDtypeStruct((), 'float32')) for k in range(1, 17)]
+compiled = report.compiled_at_once([(low, None, lambda low=low: low) for low in lowered])
+assert [float(program(2.0)) for program in compiled] == [2 * k + 7 for k in range(1, 17)]
 enable_compilation_cache(str(Path(sys.argv[1]) / 'local'))
 assert jax.config.jax_compilation_cache_max_size == 256
 observer.finish()
@@ -38,8 +40,8 @@ observer.finish()
     assert cold["complete"] and warm["complete"]
     assert cold["cache_misses"] > 0 and warm["cache_hits"] > 0 and warm["cache_misses"] == 0
     assert sum(cold["native_misses"].values()) == cold["cache_misses"] and not warm["native_misses"]
-    # Each missed key's fields hashed alone, so a key that moved names its field: the 16 programs differ in
-    # their computation alone.
+    # Each missed key's fields hashed alone, overlapping misses each their own, so a key that moved names its
+    # field: the 16 programs differ in their computation alone.
     fields = list(cold["miss_fields"].values())
     assert set(cold["miss_fields"]) == set(cold["native_misses"]) and not warm["miss_fields"]
     assert len({f["computation"] for f in fields}) == len(fields)
@@ -104,60 +106,41 @@ def test_a_directory_the_user_names_keeps_the_kernels_lowerings_for_another_prog
     assert all(program.get("unkeyed") and not program.get("hit") for program in both[1:]), both
 
 
-def test_a_process_whose_cache_directory_cannot_be_written_runs_uncached_saying_why_once(tmp_path):
-    """A process named no cache directory whose default one cannot be made (its cache home a file, as a
-    read-only home is to a user) readies twice, as a run does, and compiles with no persistent cache, saying
-    why once, where the directory's error stopped every run's and task's load (row 15388; its review: each
-    readying said it again)."""
-    import os
+def test_a_lone_process_admits_the_default_cache_unopened_and_runs_uncached_where_it_cannot_be_made(tmp_path):
+    """A process alone, named no cache directory, admits the default one without opening its backend, so XLA
+    reads the autotuner's flags the cache sets as the backend opens (the review of row 15388: its admission's
+    pool round opened the backend first, and every restart measured its picks again). One whose default
+    cannot be made (its cache home a file, as a read-only home is to a user) readies twice, as a run does, and
+    compiles with no persistent cache, saying why once, where the directory's error stopped every run's and
+    task's load (row 15388; its review: each readying said it again)."""
     import subprocess
     import sys
-    from pathlib import Path
 
-    home = tmp_path / "home"
-    home.write_text("")
-    program = """import jax
-from dew.training.runtime import ready_process
-ready_process()
-ready_process()
-assert jax.config.jax_compilation_cache_dir is None
-assert int(jax.jit(lambda x: x + 1)(1)) == 2
-"""
-    paths = (Path(__file__).parents[1] / "src", Path(__file__).parent)
-    env = {**os.environ, "JAX_PLATFORMS": "cpu", "JAX_ENABLE_COMPILATION_CACHE": "true",
-           "XDG_CACHE_HOME": str(home), "PYTHONPATH": os.pathsep.join(map(str, paths))}
-    for variable in ("JAX_COMPILATION_CACHE_DIR", "DEW_XLA_CACHE_ROOT"):
-        env.pop(variable, None)
-    ran = subprocess.run([sys.executable, "-c", program], env=env, capture_output=True, text=True,
-                         timeout=120)
-    assert ran.returncode == 0, ran.stderr
-    assert sum(str(home) in line for line in ran.stderr.splitlines()) == 1, ran.stderr
+    def ran(directory, program: str) -> subprocess.CompletedProcess:
+        env = {**_uncached_environment(directory), "JAX_ENABLE_COMPILATION_CACHE": "true"}
+        done = subprocess.run([sys.executable, "-c", program], env=env, capture_output=True, text=True,
+                              timeout=120)
+        assert done.returncode == 0, done.stderr
+        return done
 
-
-def test_a_lone_process_admits_its_cache_with_its_backend_unopened(tmp_path):
-    """A process alone, named no cache directory, admits the default one without opening its backend, so
-    XLA reads the autotuner's flags the cache sets as the backend opens (the review of row 15388: its
-    admission's pool round opened the backend first, and every restart measured its picks again)."""
-    import os
-    import subprocess
-    import sys
-    from pathlib import Path
-
-    program = """import jax
+    ran(tmp_path / "admitted", """import jax
 from jax._src import xla_bridge
 from dew._cache import persist_compilations
 persist_compilations()
 assert jax.config.jax_compilation_cache_dir is not None
 assert not xla_bridge.backends_are_initialized()
-"""
-    paths = (Path(__file__).parents[1] / "src", Path(__file__).parent)
-    env = {**os.environ, "JAX_PLATFORMS": "cpu", "JAX_ENABLE_COMPILATION_CACHE": "true",
-           "XDG_CACHE_HOME": str(tmp_path / "home"), "PYTHONPATH": os.pathsep.join(map(str, paths))}
-    for variable in ("JAX_COMPILATION_CACHE_DIR", "DEW_XLA_CACHE_ROOT"):
-        env.pop(variable, None)
-    ran = subprocess.run([sys.executable, "-c", program], env=env, capture_output=True, text=True,
-                         timeout=120)
-    assert ran.returncode == 0, ran.stderr
+""")
+    home = tmp_path / "unwritable" / "home"
+    home.parent.mkdir()
+    home.write_text("")
+    said = ran(home.parent, """import jax
+from dew.training.runtime import ready_process
+ready_process()
+ready_process()
+assert jax.config.jax_compilation_cache_dir is None
+assert int(jax.jit(lambda x: x + 1)(1)) == 2
+""").stderr
+    assert sum(str(home) in line for line in said.splitlines()) == 1, said
 
 
 def test_a_process_whose_picks_place_in_its_cache_is_a_file_caches_where_xla_places_the_picks_elsewhere(

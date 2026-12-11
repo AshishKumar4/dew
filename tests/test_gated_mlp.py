@@ -2,7 +2,6 @@
 interpreted as a GPU on a CPU (its training step compiled within resources and under remat:
 tests/test_gemm_formed.py), and its selector's call site in `GatedMLP`."""
 
-import dataclasses
 
 import jax
 import jax.numpy as jnp
@@ -35,14 +34,17 @@ def _apart(activation, limit, *, truth: bool = False):
     return run
 
 
-def test_a_gated_mlps_case_runs_at_the_dtype_its_products_run_and_asks_nothing_apart():
+def test_a_gated_mlps_case_runs_at_the_dtype_its_products_run_and_its_price_routes_it():
     """The fused MLP's selector reads the dtype its products run at, the promotion of the input and the
     kernels (`gated_case`, `canonicalize_dtype`): fp32 for bf16 rows over fp32 kernels with no dtype set,
-    bf16 where the layer states it, so a receipt's cell names the products it timed. And a `GatedMLP` its
-    selector runs apart (no cell, nothing named) asks no launch of its products fused: its routes are those
-    of the same products apart where nothing could fuse them (a scaled gate), its gated MLP's own aside."""
+    bf16 where the layer states it. Its own pick is its price's (`gated_mlp.priced`): a 4B MLP over a
+    microbatch of bf16 rows (`TOKENS`) on an H100 fused, its paired product's epilogue writing the gated
+    product where apart writes both projections and reads them back. And a `GatedMLP` run apart
+    (named so) asks no launch of its products fused: its routes are those of the same products apart
+    where nothing could fuse them (a scaled gate, which never asks the selector)."""
     from dew.nn.gated_mlp import gated_case
     from dew.nn.mlp import GatedMLP
+    from tools.timing_cases import DENSE, TOKENS
 
     x = jnp.zeros((2, 64, FEATURES), jnp.bfloat16)
     for dtype, runs in ((None, jnp.float32), (jnp.bfloat16, jnp.bfloat16)):
@@ -51,14 +53,19 @@ def test_a_gated_mlps_case_runs_at_the_dtype_its_products_run_and_asks_nothing_a
         case = gated_case(x, (bound.gate_proj, bound.up_proj, bound.down_proj), "swiglu")
         assert case.dtype == runs, dtype
 
-    def routes_of(layer):
-        params = jax.eval_shape(layer.init, jax.random.key(0), x)
-        with generation.assumed("sm90"), generation.routes() as routes:
-            jax.eval_shape(layer.apply, params, x)
-        return sorted((route.choice, route.kernel) for route in routes if route.choice != "gated_mlp")
+    def routes_of(layer, rows=x, *, choice=None, **named):
+        params = jax.eval_shape(layer.init, jax.random.key(0), rows)
+        with generation.assumed("sm90"), generation.chosen(**named), generation.routes() as routes:
+            jax.eval_shape(layer.apply, params, rows)
+        return sorted((route.choice, route.kernel) for route in routes if (route.choice == "gated_mlp") == (
+            choice == "gated_mlp"))
 
     plain = GatedMLP(hidden_features=HIDDEN, out_features=FEATURES, dtype=jnp.bfloat16)
-    assert routes_of(plain) == routes_of(plain.clone(gate_multiplier=0.5))
+    assert routes_of(plain, gated_mlp="apart") == routes_of(plain.clone(gate_multiplier=0.5))
+    hidden, depth = DENSE["qwen3.5-4b down"]
+    step = GatedMLP(hidden_features=hidden, out_features=depth, dtype=jnp.bfloat16)
+    rows = jax.ShapeDtypeStruct((TOKENS, depth), jnp.bfloat16)
+    assert routes_of(step, rows, choice="gated_mlp") == [("gated_mlp", "fused")]
 
 
 @pytest.mark.parametrize("products", [fused_products, wide_products], ids=["paired", "wide"])
@@ -103,50 +110,6 @@ def test_a_down_only_pull_keeps_named_projections_under_a_plain_checkpoint(decod
     for label in names[:2]:
         assert any(label in source and isinstance(aval, ShapedArray)
                    and aval.shape == (rows.shape[0], gate.shape[-1]) for aval, source in kept)
-
-
-def test_4b_gh200_selects_paired_only_for_its_measured_geometries_and_rungs():
-    from dew.nn.mlp import GatedMLP
-    from dew.nn.residuals import Residual, recomputing
-    from tools.timing_cases import DENSE, TOKENS
-
-    hidden, depth = DENSE["qwen3.5-4b down"]
-    shape = jax.ShapeDtypeStruct
-    weights = {"params": {f"{n}_proj": {"kernel": shape(s, jnp.bfloat16)} for n, s in
-                          (("gate", (depth, hidden)), ("up", (depth, hidden)), ("down", (hidden, depth)))}}
-
-    def route(*, device="NVIDIA GH200 480GB", tokens=TOKENS, keep=True, limit=None, precision=None,
-              products=False):
-        layer = GatedMLP(hidden_features=hidden, out_features=depth, dtype=jnp.bfloat16, swiglu_limit=limit)
-
-        def train(weights, rows):
-            y, pull = jax.vjp(layer.apply, weights, rows)
-            return pull(y)
-
-        with (jax.default_matmul_precision(precision), generation.assumed(generation.gpu_target(device)),
-              generation.routes() as routes,
-              recomputing((), retained=(Residual.GATED_PRODUCT,) if keep else ())):
-            jax.eval_shape(train if products else layer.apply, weights, shape((tokens, depth), jnp.bfloat16))
-        if products:
-            return {entry.kernel for entry in routes if entry.choice == "grouped_matmul"}
-        return [entry.kernel for entry in routes if entry.choice == "gated_mlp"]
-
-    assert route() == ["fused"]
-    # The measured cell's training step, its reverse mode's products too, runs its Mosaic launches.
-    assert route(products=True) == {"mosaic"}
-    assert route(tokens=TOKENS // 2) == ["apart"]
-    # The ordinary rung's measured cell: paired, its products Mosaic's.
-    assert route(keep=False) == ["fused"]
-    assert route(keep=False, products=True) == {"mosaic"}
-    assert route(keep=False, tokens=TOKENS // 2) == ["apart"]
-    # The A100's ordinary rung's measured cell: wide; its retaining rung and other geometries apart.
-    a100 = "NVIDIA A100-SXM4-40GB"
-    assert route(device=a100, keep=False) == ["wide"]
-    assert route(device=a100) == ["apart"]
-    assert route(device=a100, keep=False, tokens=TOKENS // 2) == ["apart"]
-    assert route(device="NVIDIA H100 80GB HBM3") == ["apart"]
-    assert route(limit=7.0) == ["apart"]
-    assert route(precision="highest") == ["apart"]
 
 
 def _minimal_remat():
@@ -596,7 +559,8 @@ def test_keeps_tile_counts_grouped_waves_and_honors_legal_pins():
 
 @pytest.mark.parametrize("generation_name", generations("sm90", "sm100"))
 def test_grouped_gated_experts_selector_defaults_apart_and_honors_named_and_handoff_gates(generation_name):
-    """Grouped expert MLPs (`gated_mlp.fuses_grouped`, row 12847) default to `'apart'` without a receipt,
+    """Grouped expert MLPs (`gated_mlp.fuses_grouped`, row 12847) default to `'apart'`, no price stating
+    their gathered region,
     run `'fused'` when named on supported 3D expert kernels (both under the default grouped selector and
     under `grouped_matmul='mosaic'`), and hand off cleanly to `'apart'` when `paired`, `down_prologue`,
     `hook`, `whole`, or `launched` fails."""
@@ -643,45 +607,3 @@ def test_grouped_gated_experts_selector_defaults_apart_and_honors_named_and_hand
                 assert not gated_mlp.fuses_grouped(wide_rows, (gate, down), None, hook)
 
 
-def test_a_grouped_mlps_cell_is_its_own_geometry_alone():
-    """A grouped gated expert MLP keys its own cell (`GatedCase.cell`, the key a receipt declares in
-    `FUSED_CELLS`): its device, dtype, the extents of the tables its launches gather the rows and scatter
-    their output by, whether its gathered rows are scaled, its rows, its expert banks and its rung, its gated
-    product an unclamped SwiGLU. So a receipt for one call is read by no other: not the call gathering where
-    the receipt's read sorted rows, not other rows, not the same tokens routed to more experts each, not its
-    rows scaled, not inside another rung, and never a dense MLP's; a clamped gated product, or one under a
-    default matmul precision, keys no cell."""
-    from dew.nn import gated_mlp
-    from dew.nn.residuals import recomputing
-
-    sorted_rows = jax.ShapeDtypeStruct((256, 128), jnp.bfloat16)
-    tokens = jax.ShapeDtypeStruct((128, 128), jnp.bfloat16)
-    gate = jax.ShapeDtypeStruct((4, 128, 256), jnp.bfloat16)
-    down = jax.ShapeDtypeStruct((4, 256, 128), jnp.bfloat16)
-    slots = {top_k: jax.ShapeDtypeStruct((128 * top_k,), jnp.int32) for top_k in (2, 4)}
-    hook = activations.gated_hook("swiglu")
-    calls = {"sorted": {}, "more rows": {"rows": jax.ShapeDtypeStruct((512, 128), jnp.bfloat16)},
-             **{f"gathered, top {top_k}": {"rows": tokens, "gather": table, "scatter": table}
-                for top_k, table in slots.items()},
-             "gathered, top 2, scaled": {"rows": tokens, "gather": slots[2], "scatter": slots[2],
-                                         "scaled_rows": True}}
-
-    def cell(rows=sorted_rows, **given):
-        return gated_mlp.grouped_case(rows, (gate, down), None, hook,
-                                      **{"unclamped_swiglu": True, **given}).cell[1]
-
-    # A dense MLP of the sorted call's rows and one expert's widths.
-    dense = dataclasses.replace(
-        gated_mlp.grouped_case(sorted_rows, (gate, down), None, hook, unclamped_swiglu=True), grouped=False,
-        kernels=tuple(jax.ShapeDtypeStruct(bank.shape[1:], bank.dtype) for bank in (gate, down)))
-    with generation.assumed("sm90"):
-        assert cell() is None, "a default matmul precision (the suite's) keys no cell"
-        # A cell is measured at the products' own precision.
-        with jax.default_matmul_precision(None):
-            cells = {name: cell(**given) for name, given in calls.items()}
-            assert None not in cells.values() and len(set(cells.values())) == len(calls), cells
-            assert cell(**calls["sorted"]) == cells["sorted"]
-            assert cell(unclamped_swiglu=False) is None
-            with recomputing(()):
-                assert cell() is not None and cell() not in cells.values()
-            assert dense.cell[1] is not None and dense.cell[1] not in cells.values()

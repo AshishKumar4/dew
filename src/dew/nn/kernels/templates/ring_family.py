@@ -149,6 +149,11 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
     def depths(self, dtype) -> tuple[int, ...]:
         return (swizzling.swizzle_columns(dtype, swizzling.SWIZZLE_BYTES),)
 
+    def walked_depth(self, dtype) -> int:
+        # A wgmma's depth, 32 bytes: its descriptor reads rows of an operand whose columns are contiguous in
+        # 8-row swizzle atoms, so a product of such an operand and one in registers steps by it.
+        return 32 // jnp.dtype(dtype).itemsize
+
     def kernel(self, entry, *, out_type, grid: tuple, grid_names: tuple, consumers: int,
                interpret: bool, approx_math: bool = True, name: str | None = None,
                cluster: int = 1, cost: pl.CostEstimate | Stated | None = None,

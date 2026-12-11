@@ -18,7 +18,7 @@ from jax.core import ShapedArray
 
 from dew import _cache
 from dew._facts import Held
-from dew.nn.kernels import generation, targets
+from dew.nn.kernels import generation, launches, targets
 from dew.nn.kernels.templates import (
     assembled,
     attention_algebra as algebra,
@@ -360,7 +360,7 @@ def _trace_forward_direct(hookless, ba: tokamax.BoundArguments, operands: tuple,
     priced.__name__ = priced.__qualname__ = (
         f"priced_{type(hookless).__name__}_l{report._digest(identity)}_c{report._digest(repr(config))}")
     with generation.assumed(target), report.launching(hookless, ba, config):
-        traced = jax.make_jaxpr(priced)(*operands)
+        traced = launches.priced_trace(priced, *operands)
     if not (found := emission.launched_kernels(traced.jaxpr)):
         return None
     return tuple(
@@ -386,7 +386,7 @@ def _split_forward_templates(base_op, ba: tokamax.BoundArguments, operands: tupl
     priced.__name__ = priced.__qualname__ = (
         f"priced_{type(base_op).__name__}_l{report._digest(identity)}_c{report._digest(repr(config))}")
     with generation.assumed(target), report.launching(base_op, ba, config):
-        traced = jax.make_jaxpr(priced)(*operands)
+        traced = launches.priced_trace(priced, *operands)
         if not (found := emission.launched_kernels(traced.jaxpr)):
             return None
         family = bundle_of(config, q_in.dtype, target=target)
@@ -518,7 +518,7 @@ def backward_price_work(
         priced.__name__ = priced.__qualname__ = (
             f"priced_{type(hookless).__name__}_l{report._digest(identity)}_c{report._digest(repr(config))}")
         with report.launching(hookless, ba, config):
-            traced = jax.make_jaxpr(priced)(*operands)
+            traced = launches.priced_trace(priced, *operands)
         if not (found := emission.launched_kernels(traced.jaxpr)):
             return None
         return tuple(

@@ -33,8 +33,8 @@ its slot).
      "arms": [{"name": "fused", "implementation": "fused"}, {"name": "apart", "implementation": "apart"}]}
 
 `normed`, `swiglu`, `joined`: a standalone kernel's call at a model's width through its selector named by the
-arm, each against XLA's or the projections apart, the cells a generation's declared ones read
-(norm_swiglu's `NORM_CELLS` and `SWIGLU_CELLS`, joined's `JOINED_FASTER`): the RMS norm's residual seam
+arm, each against XLA's or the projections apart (the receipts norm_swiglu's `RECEIVED` and joined's
+`_join` state): the RMS norm's residual seam
 (`form` "seam") or the linear attention's gated norm (`form` "gated", `heads` of their width), "pallas"
 or "xla"; the SiLU product of the MLP's gate and up outputs, "pallas" or "xla"; the dense MLP's gate and
 up projections (`join` "gate_up", its MLP apart) or a gated delta net's b and a gates (`join`

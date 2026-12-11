@@ -901,11 +901,11 @@ def gated_experts(x: jax.Array | Gathered, gate: jax.Array | Layered, up: jax.Ar
     activation rounded to the compute dtype, as `GatedMLP`'s fused products take it), check 1 against
     float64 and bitwise the unfused hook's; a dense layer's standalone `norm_swiglu` launch multiplies by
     the unrounded fp32 activation, a bf16 ulp apart where they differ. It runs so where the gated MLP's
-    selector chooses its fused kernel for the grouped call (`gated_mlp.fuses_grouped`, its grouped cell
-    `GatedCase.cell`, row 12847): where a receipt declares it faster or the block names it
-    (`generation.chosen(gated_mlp='fused')`) and its requirements hold. Where the selector takes it apart,
-    or a requirement hands it off (the pair runs apart, `paired_projections`; the down projection takes no
-    prologue, a packed bank's NVFP4 product or a run's recipe that takes the experts, `expert_projection`;
+    selector chooses its fused kernel for the grouped call (`gated_mlp.fuses_grouped`, row 12847): where
+    the block names it (`generation.chosen(gated_mlp='fused')`) and its requirements hold. Where the
+    selector takes it apart, or a requirement hands it off (the pair runs apart, `paired_projections`; the
+    down projection takes no prologue, a packed bank's NVFP4 product or a run's recipe that takes the
+    experts, `expert_projection`;
     the gated product's hook lowers on no launch's epilogue, a `Situ`, an exact GELU's erfc), each
     projection runs on its own and the gated product between them (`gated_product`). Every arm's output the
     compute dtype's. `scatter`, `expert_projection`'s. `scales`, the gate's, up's and down's
@@ -916,7 +916,7 @@ def gated_experts(x: jax.Array | Gathered, gate: jax.Array | Layered, up: jax.Ar
     down_stack, down_layer = (down.stack, down.layer) if isinstance(down, Layered) else (down, None)
     hook = None if isinstance(activation, Situ) else gated_hook(activation, limit)
     gate_stack = gate.stack if isinstance(gate, Layered) else gate
-    # Fused where the gated MLP's selector chooses it (`gated_mlp.GATED_MLP`, its grouped cell, row 12847):
+    # Fused where the gated MLP's selector chooses it (`gated_mlp.GATED_MLP`, row 12847):
     # the pair one product of a layer the down projection's, which takes the gated product as its prologue
     # (no NVFP4 bank's, no recipe's that takes the experts), the hook lowering on the template's launches.
     packed = isinstance(gate_stack, formats.NvFp4) or isinstance(down_stack, formats.NvFp4)
@@ -936,8 +936,7 @@ def gated_experts(x: jax.Array | Gathered, gate: jax.Array | Layered, up: jax.Ar
             down_prologue=not isinstance(down_stack, formats.NvFp4) and not _recipe_takes_experts(down_stack),
             whole=launched_whole(paired, down_stack, group_sizes, scatter), group_sizes=group_sizes,
             gather=x.rows if isinstance(x, Gathered) else None, scatter=scatter, layer=down_layer,
-            unclamped_swiglu=activation == 'swiglu' and limit is None,
-            scaled_rows=isinstance(x, Gathered) and x.scales is not None)
+            unclamped_swiglu=activation == 'swiglu' and limit is None)
     # The selector fuses a pair alone, of a gated product with a hook (its `paired` and `hook` requirements).
     if paired is None or hook is None or not fused:
         gate_scale, up_scale, down_scale = scales or (None, None, None)
