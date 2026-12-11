@@ -115,18 +115,20 @@ def _publishing():
     from dew.training.memory import refused_for_memory
 
     error: BaseException | None = None
+    capacity = False
     try:
         yield
+    except CommunicatorRoom as room:
+        error, capacity = room, True
+    except jax.errors.JaxRuntimeError as rejected:
+        error, capacity = rejected, refused_for_memory(rejected.error_code_string, str(rejected))
     except BaseException as failure:
         error = failure
+
     def ready_here() -> bool:
-        if error is None:
-            return True
-        if isinstance(error, CommunicatorRoom) or (
-                isinstance(error, jax.errors.JaxRuntimeError)
-                and refused_for_memory(error.error_code_string, str(error))):
-            return False
-        raise error
+        if error is not None and not capacity:
+            raise error
+        return error is None
 
     _, ready = agreed_count("scoring warm-up", ready_here, bool)
     if ready < jax.process_count():

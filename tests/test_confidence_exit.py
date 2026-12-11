@@ -99,22 +99,25 @@ def _objective(arm: str, dtype) -> DecisionObjective:
 
 
 @functools.cache
-def _drawn(arm: str):
-    """The arm's weights as drawn, flattened."""
-    return jax.tree.flatten(_objective(arm, jnp.float32).init(jax.random.key(0)))
+def _initial(arm: str):
+    return _objective(arm, jnp.float32).init(jax.random.key(0))
 
 
-def _variables(arm: str, seed: int):
-    """The arm's weights, every one moved off its draw by `seed`'s, so the rows' answers differ in how sure
-    they are."""
-    leaves, tree = _drawn(arm)
-    keys = jax.random.split(jax.random.key(seed + 1), len(leaves))
+@jax.jit
+def _perturbed(variables, key):
+    """Draw the whole tree in one call, still with a distinct random key per leaf."""
+    leaves, tree = jax.tree.flatten(variables)
+    keys = jax.random.split(key, len(leaves))
 
     def moved(leaf, key):
         if not jnp.issubdtype(leaf.dtype, jnp.floating):
             return leaf
         return leaf + 0.2 * jax.random.normal(key, leaf.shape, leaf.dtype)
     return jax.tree.unflatten(tree, [moved(leaf, key) for leaf, key in zip(leaves, keys, strict=True)])
+
+
+def _variables(arm: str, seed: int):
+    return _perturbed(_initial(arm), jax.random.key(seed + 1))
 
 
 @functools.cache
@@ -180,26 +183,26 @@ def test_a_confidence_exit_answers_each_row_at_its_first_pass_where_sure_and_its
     between its rows' least sure answers, the rows of a packed window stopping apart and a pass's windows
     padded by repeats."""
     requests = _requests()
-    rows = [row for laid in _held_tasks(arm, jnp.float32)[0].rows(requests) for row in laid]
+    looped, once = _held_tasks(arm, jnp.float32)
+    rows = [row for laid in looped.rows(requests) for row in laid]
     assert len(rows) == len(requests)
+    plan = looped._planned(rows)
 
     def draw(seed):
         # The threshold a draw's input, as an array the gate reads as it reads every input.
         variables = _variables(arm, seed)
-        _, once = _held_tasks(arm, jnp.float32)
-        threshold = _candidates(_least_sure(requests, rows, once._pass(once._planned(rows), variables)))[0]
+        threshold = _candidates(_least_sure(requests, rows, once._pass(plan, variables)))[0]
         return variables, np.asarray(threshold, np.float32)
 
     @as_given
     def stopped(variables, threshold):
-        looped, _ = _held_tasks(arm, jnp.float32)
-        return _answered(requests, rows, looped._pass(looped._planned(rows), variables,
+        return _answered(requests, rows, looped._pass(plan, variables,
                                                       confidence_exit=ConfidenceExit(float(threshold))))
 
     def gated(variables, threshold, dtype):
         looped, once = _held_tasks(arm, dtype)
-        first = once._pass(once._planned(rows), variables)
-        last = looped._pass(looped._planned(rows), variables)
+        first = once._pass(plan, variables)
+        last = looped._pass(plan, variables)
         sure = _least_sure(requests, rows, first) >= threshold
         return _answered(requests, rows, [alone if held else whole
                                           for alone, whole, held in zip(first, last, sure, strict=True)])
