@@ -92,10 +92,11 @@ def chunk_of(ba: tokamax.BoundArguments, family: mosaic.Family, target: targets.
     chunk (the states launch's store, the output launch's read), in `LIMBS` limbs where its boundaries pass
     its memories so (`mainloop.Call.memories_limbed`). Without blocks and limbs the least price is the closed
     form's optimum, `sqrt((traffic / memory rate) / (work / tensor rate))`, rounded in log2. A forward alone
-    (not `training`) prices its boundaries at one limb. A family whose products read their operands from
-    registers (mma.sync's, `Family.operands_in_registers`) walks a paired chunk's blocks in loops, forward
-    and backward (`mainloop.Call.loops_pairs`), each launch holding one block's registers whatever the chunk:
-    at its role's rows, an SSD walked four times the states and steps of mamba_ssm's 256-token chunks."""
+    (not `training`) prices its boundaries at one limb. A paired call's training prices its backward too:
+    its scores' backward, local backward and query/key launches' pair products, `2 C (4 Dk + 2 Dv)` a token
+    (a chunk's every block of pairs, as the looped launches walk them, `mainloop.Call.loops_pairs`), at the
+    rate its family's backward reaches (`BACKWARD_PAIRS_RATE`), and their memories' traffic, the reverse's
+    store and the query/key and local backward's reads, `6 Dk Dv` words a chunk in all."""
     rows = family.role_rows
     key_width, value_width, dtype = _widths(ba, family)
     tensor, memory = cost.rates(target, device=True).tensor, target.memory_rate
@@ -109,18 +110,29 @@ def chunk_of(ba: tokamax.BoundArguments, family: mosaic.Family, target: targets.
     gated = mainloop.keys_gated(delta, held_parts, arguments.get("values_gated", False))
     blocked = mainloop.paired(gated, arguments["g"].ndim == 4, arguments.get("apart", 0))
     work = 2 * (3 * key_width + 2 * value_width) + 4 * rows * (math.log2(rows) - 1)
-    words = 2 * key_width * value_width * dtype.itemsize
+    # A paired call's training: its backward's memories' traffic beside the forward's, its pair products at
+    # its family's backward's rate.
+    trained = blocked and training
+    words = (6 if trained else 2) * key_width * value_width * dtype.itemsize
+    backward = (2 * (4 * key_width + 2 * value_width) / BACKWARD_PAIRS_RATE[family.operands_in_registers]
+                if trained else 0.0)
 
     # The memories' limbs (`mainloop.Call.memories_limbed`): two under a schedule that keeps them.
     limbs = (mainloop.LIMBS if mainloop.limbed(gated, dtype, alone=not training)
              and _rate_schedule(ba, training)[0] == 'both' else 1)
 
     def price(chunk: int) -> float:
-        flops = (key_width + value_width) * (chunk + rows) if blocked else chunk * work
+        flops = (key_width + value_width) * (chunk + rows) + backward * chunk if blocked else chunk * work
         return flops / tensor + words * limbs / (chunk * memory)
 
     return min((rows * 2 ** k for k in range(CHUNK_DOUBLINGS + 1)), key=price)
 
+
+BACKWARD_PAIRS_RATE = {True: 0.2, False: 1.0}
+"""The share of its tensor rate a paired call's backward pair products reach (`chunk_of`), by whether its
+family's products read their operands from registers (`Family.operands_in_registers`): mma.sync's looped
+launches a fifth (an A100's Nemotron-H 4B SSD, their launches' growth from 64 to 128 tokens a chunk, M-JS-352:
+training 15% slower at 128, 30B's 8%); a family reading shared memory its rate, unmeasured."""
 
 CHUNK_DOUBLINGS = 7
 """The doublings of the role's rows `chunk_of` prices: 64 to 8192 tokens at a role's 64 rows, past any
