@@ -17,11 +17,16 @@ WHOLE_HARNESS = ("tools/armada/invocation.py", "tools/armada/child_groups.py", "
                  "tools/armada/progress.py")
 """The harness every test process runs from its start, which every row's key holds whole (ci.py's `SHARED`):
 how it is started, its process group, its recorder and plugins."""
-CONTRACT = (*WHOLE_HARNESS, "tools/armada/grading.py", "tools/armada/recycle.py", "tools/armada/cells.py")
-"""The harness's execution contract: the modules whose code decides how a test is collected, isolated, run
-and judged, each executed part of which a row's key holds (followed.py's `recorded`); `WHOLE_HARNESS`, the
-grader, the recycler of a test process, and a site's cell selection. No other harness code a test process
-runs keys a row: placement, boot, booking, receipts, logging, and the plan's selection a group's members key."""
+MIRRORED = ("tools/armada/prepares.py", *(f"tools/armada/session.py::{unit}" for unit in (
+    "<module>", "_beside", "entry", "warm_cold", "peak", "cost", "costs", "declared_marks", "declared",
+    "drawn_from", "site_name", "unit_seconds", "cut", "planned", "bound", "standing", "own", "cut_record",
+    "starts", "milliseconds", "groups", "entries", "moved_peak", "heavy_files", "sized")))
+"""The harness code a test process runs whose decision a row's key already holds, so a change to it keys no
+row (followed.py's `recorded`): the plan's weights and cut of a split file, which the group's key holds as
+its members (run_keys.py's `members`, cut by this same code at the plan), and a dry prepare's cut, which its
+key holds as its collected variant. Every other harness code a test process runs keys its rows: the
+execution contract, how a test is collected, isolated, run and judged, the placement of a test its record
+lacks among them (session.py's `kept`, `placed` and `units`, which no member holds)."""
 DURATIONS = Path("tests/test_durations.json")
 """Each test's seconds, by its node id, as main's CI fold estimates them (fold.py's `entries`): a number, its
 warm time, where only runs whose programs the shared compilation cache held have timed it; [warm, cold] once

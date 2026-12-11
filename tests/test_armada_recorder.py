@@ -398,12 +398,12 @@ def test_a_file_whose_followed_child_opened_a_checkout_file_to_write_says_so(tmp
     record = followed.recorded(log)["tests/a.py"]
     assert record["depends"] is None and record["why"] == ["opened tests/data.bin to write"]
     (children / "1.log").write_text("owner\ttests/a.py\nbegan\t0\nfile\tsrc/b.py\nended\t1\nclosed\t1\n")
-    # Shared harness code is an input only in the execution contract; a file's own run of it always is.
-    harness = "tests/a.py\ttools/armada/split.py::kept\n\ttools/armada/session.py::kept\n\ttools/armada/"
-    log.write_text(log.read_text().replace("\tclosed", harness + "grading.py::graded\n\tclosed"))
-    record = followed.recorded(log, ("tools/armada/grading.py",))["tests/a.py"]
-    assert record["depends"] == ["src/b.py", "tests/a.py", "tools/armada/grading.py::graded",
-                                 "tools/armada/split.py::kept"] and record["why"] is None
+    # Shared harness code a key mirrors is no input; the placement it lacks is, and a file's own run of any.
+    harness = "tests/a.py\ttools/armada/session.py::cut\n\ttools/armada/session.py::cut\n\ttools/armada/"
+    log.write_text(log.read_text().replace("\tclosed", harness + "session.py::placed\n\tclosed"))
+    record = followed.recorded(log, ("tools/armada/session.py::cut",))["tests/a.py"]
+    assert record["depends"] == ["src/b.py", "tests/a.py", "tools/armada/session.py::cut",
+                                 "tools/armada/session.py::placed"] and record["why"] is None
 
 
 def test_read_only_mount_hardlink_ctime_bump_does_not_mark_fixture_written(tmp_path, monkeypatch):
