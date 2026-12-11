@@ -389,8 +389,8 @@ def test_a_dense_step_scaled_kernel_gradient_reads_no_group_sizes():
     flat = programs.flattened(program.jaxpr)[0]
     sizes = flat.invars[2]
     assert not [eqn.primitive.name for eqn in flat.eqns if sizes in eqn.invars]
-    # Unnamed, a kernel gradient or a finished epilogue no receipt timed takes XLA's arm, deriving no tile, and
-    # a forward the template's walk at the tile it derives (rows 16214, 16247).
+    # Unnamed, a kernel gradient or a finished epilogue no receipt timed takes XLA's arm deriving no tile, a
+    # forward the template's walk at the tile it derives (rows 16214, 16247).
     from dew.nn.kernels.templates import base
 
     back = (fp8((128, 256)), fp8((128, 256)), np.asarray([2], np.int32), scales((2, 128)), scales((2, 128)))
