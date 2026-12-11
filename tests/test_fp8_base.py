@@ -1,18 +1,5 @@
-"""A LoRA run's frozen base multiplied in FP8 (`LoRA.fp8_base`).
-
-The sites a record names (`InputQuantization.frozen_fp8`) hold their frozen
-kernels packed once, from the base the adapter freezes, as E4M3 rows for the
-forward product and for the input gradient (`frozen_fp8_leaves`); each such
-Dense computes its output from them inside the adapter's branch, its input's
-rows cast by the same FP8 block cast (`dew.interop.codecs`). The product is
-held to the float64 product of those exact operands, on one device and split
-over fsdp, every site of a model is checked to take it, and a run with an FP8
-base resumes and scans as one with a bf16 base does. A whole run split over
-fsdp is not held to one device's: a last-bit difference upstream moves an
-activation across an E4M3 rounding boundary. Where FP8 pays is a GPU's
-measurement (`measured_fp8_sites`), recorded with the generation it was
-taken on.
-"""
+"""`LoRA.fp8_base`'s E4M3 kernels (`frozen_fp8_leaves`), packed once for `InputQuantization.frozen_fp8`
+sites; a whole fsdp run is not held to one device's: a last-bit difference crosses E4M3 rounding."""
 
 
 import jax
@@ -88,10 +75,8 @@ def adapters(model=None, generation=None):
 
 @pytest.mark.mesh(devices=1)
 def test_a_one_stage_scan_reads_a_frozen_fp8_base_where_it_lies():
-    """A LoRA run over an FP8 base, its layers scanned on one stage, reads the packed frozen kernels where
-    they lie, a row an iteration (`QUANTIZATION` among its `LAYER_ROWS`), and holds no more temporaries for
-    its step than the same run over the layers unscanned, under no rung and under `full`: it stacked every
-    layer's packed kernels each step (row 4751: 40.8 MB against 21.8 MB, eight layers)."""
+    """`QUANTIZATION` among `LAYER_ROWS`: the packed frozen kernels read a row an iteration; the scan
+    stacked every layer's packed kernels each step (row 4751: 40.8 MB against 21.8 MB, eight layers)."""
     rows = {"text": jnp.asarray(np.random.default_rng(1).integers(0, VOCAB, (BATCH, SEQ + 1)), jnp.int32)}
     for remat in (None, "full"):
         held = {}
@@ -121,14 +106,9 @@ def trained(run):
 @pytest.mark.usefixtures("scanned_stacks")
 @pytest.mark.mesh(devices=1)
 def test_a_one_stage_scan_over_an_fp8_base_trains_its_adapter_as_one_holding_no_stage_state():
-    """A LoRA run over an FP8 base, its layers scanned on one stage and stage-local, reading its packed frozen
-    kernels a row an iteration where they lie (`QUANTIZATION` among its `LAYER_ROWS`), trains its factors
-    two steps on par with the same run holding no stage-local state, against that whole run's float64, the
-    FP8 cast of its own values its one rounding (`quantization._fp8_rows_exactly`, check 1, row 14107; a
-    cast of float64 values may decide a block apart from a bfloat16 arm's, which the check's budget then
-    holds), reading no row the way the stage-local arm does: each iteration reads its own layer's packed
-    rows, each layer drawn apart (row 14082: the memory bound alone holds a wrong row read), each step's
-    loss and gradient held, not the run's end alone (train 1455's review)."""
+    """`QUANTIZATION` among `LAYER_ROWS`; FP8 cast its one rounding (`quantization._fp8_rows_exactly`,
+    check 1, row 14107: a float64 cast may decide a block apart from bfloat16's, held by the budget);
+    per step (train 1455's review), layers apart (row 14082: memory bound alone holds a wrong row read)"""
     model = decoder(num_layers=4)
     adapted, given = lora(0, model, record)
     # No EMA: what the check holds is the factors' training (an FP8 base's average is its own test's).
@@ -145,9 +125,8 @@ ELSEWHERE = "sm90" if device_generation() == "sm80" else "sm80"
 
 
 def calls(model, variables, inputs):
-    """Every Dense call of `model`'s forward: its path, the module unbound, its input and its output. The
-    decoder runs the plain loop, each layer's Dense under its own path (`layers_N`): a scan runs a run's
-    layers as one traced body, under the run's path, whose values no interceptor reads (row 4099)."""
+    """Each Dense call of `model`'s forward by path: the module unbound, its input and its output.
+    Plain loop, each Dense under `layers_N`: no interceptor reads a scan body's values (row 4099)."""
     seen = {}
 
     def capture(next_fun, args, kwargs, context):
@@ -186,11 +165,8 @@ def tangents(x, forward, forward_scale, dgrad, dgrad_scale, direction):
 
 @pytest.mark.parametrize("measured_on", [None, ELSEWHERE], ids=["here", "elsewhere"])
 def test_every_named_site_computes_from_its_packed_kernel_inside_the_branch(measured_on):
-    """A fresh adapter's branch adds zero (B starts at 0), so each named
-    site's output is the frozen product of its own input, the adapted ones
-    included, and every other Dense computes as the bf16 base's does. Where
-    the record's sites were measured is provenance: one measured on another
-    generation computes the same products here."""
+    """A fresh adapter's branch adds zero (B starts at 0), so adapted sites give the frozen product too.
+    Where the record's sites were measured is provenance: another generation gives the same products."""
     plain, fp8 = adapters(generation=measured_on)
     seen, base = calls(fp8.model, fp8.variables, ids()), calls(plain.model, plain.variables, ids())
     named = set(sites(fp8))
@@ -227,11 +203,7 @@ def fit(adapter, steps, directory=None, ema=None):
 
 
 def test_lora_packs_the_frozen_base_once_in_place_of_its_kernels_and_training_moves_neither():
-    """The packed leaves are the frozen kernels' (`frozen_fp8_leaves`) and
-    stand in their place, so the state holds no FP8 site's kernel; a merge
-    reads the kernel the products ran on (`frozen_fp8_kernel`); and a run
-    trains the factors alone: the frozen tree and the packing come out as
-    they went in."""
+    """`frozen_fp8_leaves` packing; a merge reads the kernel the products ran on (`frozen_fp8_kernel`)."""
     plain, fp8 = adapters()
     base = flatten_dict(plain.variables[FROZEN], sep="/")
     frozen = flatten_dict(fp8.variables[FROZEN], sep="/")
@@ -253,11 +225,8 @@ def test_lora_packs_the_frozen_base_once_in_place_of_its_kernels_and_training_mo
 
 
 def test_a_merged_fp8_base_computes_the_kernels_its_training_moved():
-    """A merge decodes each FP8 site's kernel and adds its trained delta, and
-    the codes go with the kernel they stood for: the model without its
-    adapter computes the merged tree as the plain decoder computes its
-    kernels, which the trained deltas moved off the decoded base. The head is
-    tied, so no packed vocabulary head plays a part."""
+    """`merge`: each FP8 site's kernel decoded plus its trained delta, its codes gone with the kernel.
+    Head tied, so no packed vocabulary head plays a part."""
     model = decoder(tie_embeddings=True)
     _, fp8 = adapters(model)
     state = fit(fp8, 3)
@@ -316,12 +285,8 @@ own process from measuring (`dew._cache.keeps_picks`)."""
 
 
 def a_frozen_sites_products_take_no_fp8_gemm_whose_sum_is_narrower(tmp_path):
-    """On a GPU with FP8 tensor cores the frozen product's forward and input gradient compile to no
-    cuBLASLt FP8 GEMM, whose running sum on Hopper is narrower than fp32's (`_fp8_rows`), even at the
-    wide projection, and the measurement records the sites it took on this generation. The packed
-    leaves and the gradient are the step's arguments, as a train state's are. It runs in a process
-    without the suite's deterministic ops, as a run that measures does; a GPU shared with other work
-    (`READ_ONLY`) measures nothing, fairly, and skips."""
+    """Hopper's cuBLASLt FP8 GEMM keeps a running sum narrower than fp32's (`_fp8_rows`).
+    Leaves and gradient are step arguments, as a train state's; no deterministic ops, as when measuring."""
     found = fresh(QUALIFY, cache_dir=tmp_path, flags=keeping_picks())
     if found is None:
         pytest.skip("this GPU is shared with other work (gpu-run -n 0.5), where no process measures")

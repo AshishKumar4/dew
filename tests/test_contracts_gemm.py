@@ -1,7 +1,5 @@
-"""Float-range and nested-derivative contracts of the products' seams: embedding lookups, bf16 and wide CPU
-products, the grouped GEMM and its portable projection, the GEMM prologue and transposed hooks, a stored
-expert primal and a router's report of its differentiation, the frozen FP8 product, the quantized
-convolution, a broadcast summing its gradient wide (ledger 2641; the harness is tests/contract_support.py)."""
+"""Nested-derivative contracts of the products' seams, among them a broadcast summing its gradient
+wide (ledger 2641)."""
 
 import contextlib
 import functools
@@ -34,9 +32,7 @@ from dew.quantization import packed_values
 
 
 def test_an_embedding_lookup_holds_every_order():
-    """`blocks.table_rows` (a gather whose reverse mode sums each token's cotangent into its row, row
-    1869): every order runs in the table, the ids not differentiable, and each is finite wherever float64
-    is a normal float32."""
+    """`blocks.table_rows`, its reverse mode summing each token's cotangent into its row (row 1869)."""
     (table,) = normal_draw(1869, (11, 6))
     ids = jnp.asarray([[0, 3, 3, 10], [7, 0, 2, 2]], jnp.int32)
     (direction,) = normal_draw(1870, table.shape)
@@ -46,11 +42,7 @@ def test_an_embedding_lookup_holds_every_order():
 
 
 def test_a_grouped_gemm_holds_every_order():
-    """The GEMM template's grouped product (`gemm.gemm`, its custom derivative through
-    `derivatives.linear_tangent`): every order runs in the rows and the matrices, the group sizes not
-    differentiable, finite wherever float64 is a normal float32 and wherever the plain grouped product is
-    (each row's product with its group's matrix, by a mask, its float64 run the truth), at values whose
-    products near float32's ends."""
+    """`gemm.gemm`'s grouped product, its custom derivative through `derivatives.linear_tangent`."""
     def inputs(seed: int, scale: float) -> tuple:
         # Each stream salted apart (`normal_draw`'s salt): one seed's cotangent is no other's input.
         (cotangent,) = normal_draw([148, seed], (8, 4))
@@ -75,11 +67,8 @@ def _grouped_plain(rows, *matrices):
 
 
 def test_a_paired_products_kernel_gradients_hold_every_order():
-    """`gemm.gemm` of a pair (`paired`: each matrix's product its own output), whose two kernel gradients run
-    as one launch over their cotangents side by side where Mosaic GPU's takes them (`gemm._gemm_t_beside`,
-    bound by the products apart): every order runs in the rows and both matrices, finite wherever float64 is
-    a normal float32 and wherever the plain products are (each row's product with its group's matrix, by a
-    mask, its float64 run the truth), at values whose products near float32's ends."""
+    """`gemm.gemm` of a pair (`paired`: each matrix's product its own output), both kernel gradients
+    one launch where Mosaic GPU's takes them (`gemm._gemm_t_beside`, bound by the products apart)."""
     shapes = ((8, 16), (3, 16, 4), (3, 16, 4))
 
     def inputs(seed: int, scale: float) -> tuple:
@@ -99,11 +88,8 @@ def _grouped_pair(rows, first, second):
 
 
 def test_a_normed_product_holds_every_order():
-    """A pre-norm's RMS norm and its projection as one product (`normed_product`, its derivative the norm's
-    and the projection's, its eager twin's through the binder's launch, `derivatives.bind`), each family's
-    rounding order: every order runs in the rows, the norm's weight and the matrix, finite wherever float64
-    is a normal float32 and wherever the plain norm times the matrix is, at values whose products near
-    float32's ends."""
+    """`normed_product`: a pre-norm's RMS norm and its projection as one product, its derivative
+    the norm's and the projection's, its eager twin's through the binder's launch (`derivatives.bind`)."""
     def inputs(seed: int, scale: float) -> tuple:
         (cotangent,) = normal_draw([151, seed], (6, 4))
         return (normal_draw([149, seed], (6, 16), (16,), (16, 4), scale=scale),
@@ -135,12 +121,8 @@ def _normed(offset: bool, after_cast: bool):
 
 
 def test_an_adapted_product_holds_every_reverse_order():
-    """`low_rank.low_rank` (LoRA's adapted product as one product over the depth its rank extends, its custom
-    VJP declared through `derivatives.declared_derivative`): every reverse order, under a nested jit and a
-    scan, in the rows, the kernel and both factors, finite wherever float64 is a normal float32 and wherever
-    the plain adapted product (`x·W + s·(x·A)·B`, its float64 run the truth) is, at values whose products near
-    float32's ends. It takes no forward order yet: a custom VJP has none (row 1304; the appended pair walked
-    in place brings one)."""
+    """`low_rank.low_rank`, its custom VJP declared through `derivatives.declared_derivative`: no forward
+    order yet, a custom VJP has none (row 1304; the appended pair walked in place brings one)."""
     shapes = ((8, 16), (16, 12), (16, 4), (4, 12))
     primals = normal_draw(1304, *shapes)
     direction = normal_draw(1305, *shapes)
@@ -162,12 +144,8 @@ def _adapted_plain(rows, kernel, a, b):
 
 
 def test_an_mxfp8_projection_holds_every_reverse_order():
-    """`projections.mxfp8_projection` (the MXFP8 recipe, its custom VJP the recipe's own MX products, declared
-    as a surrogate): every reverse order, under a nested jit and a scan, in the rows and the matrices, finite
-    wherever float64 is a normal float32 and wherever the recipe's own fp32 sums are (tests/mx_matrix.py's
-    `recipe_truth`, its float64 run the truth: a value quantized can round up past float32's largest where the
-    unquantized one does not), at values whose products near float32's ends (row 2513). It takes no forward
-    order: a custom VJP has none."""
+    """`projections.mxfp8_projection`, its custom VJP the recipe's own MX products, declared as a surrogate
+    (row 2513); no forward order, a custom VJP having none."""
     primals = normal_draw(2519, (256, 128), (3, 128, 128))
     direction = normal_draw(2520, (256, 128), (3, 128, 128))
     (cotangent,) = normal_draw(2521, (256, 128))
@@ -177,11 +155,8 @@ def test_an_mxfp8_projection_holds_every_reverse_order():
 
 
 def test_an_nvfp4_projection_holds_every_reverse_order():
-    """`projections.nvfp4_projection` (the NVFP4 recipe, its custom VJP the recipe's own NVFP4 products,
-    declared as a surrogate): every reverse order, under a nested jit and a scan, in the rows and the
-    matrices, finite wherever float64 is a normal float32 and wherever the recipe's own fp32 sums are
-    (`mx_matrix.recipe_truth` of `formats.NvFp4Block`, its float64 run the truth), at values whose products
-    near float32's ends (row 2513). It takes no forward order: a custom VJP has none."""
+    """`projections.nvfp4_projection`, its custom VJP the recipe's own NVFP4 products (row 2513),
+    declared as a surrogate; no forward order, as a custom VJP has none."""
     primals = normal_draw(2522, (256, 128), (3, 128, 128))
     direction = normal_draw(2523, (256, 128), (3, 128, 128))
     (cotangent,) = normal_draw(2524, (256, 128))
@@ -197,8 +172,7 @@ RECIPE_BLOCKS = (1, 0, 1)
 @functools.cache
 def _recipe(projection):
     """`projection` (an MXFP8, NVFP4 or blockwise FP8 recipe's) over `RECIPE_BLOCKS`, one function a
-    projection, so its contract's programs compile once across the edges
-    (`contract_support._mesh_program`)."""
+    projection so its contract's programs compile once across edges (`contract_support._mesh_program`)."""
     def recipe(rows, matrices):
         return projection(rows, matrices, jnp.asarray(RECIPE_BLOCKS, jnp.int32), out_dtype=rows.dtype)
     return recipe
@@ -255,9 +229,8 @@ EXTREME_COTANGENTS = {"balanced": ([0.0, 0.0], [2.0**127, -(2.0**127)]),
                       "an expert no probability reaches": ([0.0, 0.0, -16.0, -1e4],
                                                            [FLOAT32_LARGEST, FLOAT32_LARGEST, 3 * 2.0**126,
                                                             -FLOAT32_LARGEST])}
-"""Logits and a cotangent near float32's largest at which a softmax's pullback overflowed before its result
-came back in range: at balanced logits, over three experts through their weighted mean, and that mean past the
-range beside an expert no probability reaches."""
+"""Logits and cotangents at which a softmax's pullback overflowed before its result came back in range:
+through the weighted mean, and that mean past range beside an expert no probability reaches."""
 
 
 def categorical_probabilities():
@@ -269,12 +242,8 @@ def categorical_probabilities():
 
 
 def int8_round_trip(values, kept: int, codes=None, met: "Int8Roundings | None" = None):
-    """`values` quantized to int8 and back as Qwix's absmax calibration has it: one scale per index of axis
-    `kept` (an activation's example, a kernel's output feature), the absolute maximum over the rest over
-    127.5, 1 where that is below the root of its dtype's least normal (Qwix's guard), the codes rounded and
-    clipped to int8's, or `codes` given (a followed truth's: an arm's decisions); the quotients rounded and
-    the codes made, met (`met`) where given. The codes take no derivative and the scale its own, as Qwix
-    computes them: neither holds the scale from differentiation."""
+    """Qwix's absmax int8 round trip, one scale per `kept` index (an activation's example, a kernel's
+    output feature); `codes` a followed truth's (an arm's decisions); as Qwix, the scale differentiable."""
     over = tuple(axis for axis in range(values.ndim) if axis != kept)
     scale = jnp.max(jnp.abs(values), axis=over, keepdims=True) / 127.5
     scale = jnp.where(scale < jnp.sqrt(jnp.finfo(scale.dtype).tiny), 1, scale)
@@ -298,9 +267,8 @@ class Int8Roundings:
         jax.debug.callback(lambda q, c: self.calls.append((np.asarray(q), np.asarray(c))), quotients, codes)
 
     def rounded(self, result, operands: dict) -> Rounded:
-        """`result` beside each operand's rounding (`operands`, by name, its shape): the quotients it rounded
-        a judged leaf (`rounded/<name>`), its codes a decision; an operand rounded more than once a run
-        rounded alike each time, one decision of it."""
+        """`result` beside each operand's rounding: its quotients a judged leaf (`rounded/<name>`),
+        its codes a decision; an operand rounded more than once a run, alike each time, one decision."""
         judged, decided = {}, {}
         for name, shape in operands.items():
             calls = [(q, c) for q, c in self.calls if q.shape == tuple(shape)]
@@ -327,12 +295,8 @@ def convolved(x, kernel, groups: int):
 
 
 def quantized_convolution(x, kernel, groups: int, codes: tuple | None = None, met=None):
-    """The convolution of `x` and `kernel` quantized to int8 and back (`int8_round_trip`: each example's
-    scale, each output feature's), its tangent `conv(dx, Q(kernel)) + conv(Q(x), dkernel)`: the float
-    convolution's at the dequantized operands, so its reverse mode is the transpose there, and a derivative of
-    that goes through the operands' quantization, the scales' derivatives included, as the seam's backward
-    reads the quantized operands its forward made. `codes` (the input's and the kernel's), where given, are
-    the int8 codes it takes for its own (a followed truth's); `met` meets the roundings it makes."""
+    """Convolution at `int8_round_trip`'s operands (per-example, per-output-feature scales), tangent the
+    float one's there, its derivative through the scales, as the seam's; `codes`: a followed truth's."""
     given = (None, None) if codes is None else codes
 
     def held(x, kernel):
@@ -353,9 +317,8 @@ def quantized_convolution(x, kernel, groups: int, codes: tuple | None = None, me
 
 
 def group_peaks(x, groups: int, features: int):
-    """Each example's absolute maximum in each of `groups` feature groups of an NHWC input, 1 for an all-zero
-    group, repeated over each group's share of `features` and held from differentiation: the scale a grouped
-    quantized convolution divides its input by before it quantizes and multiplies its output by after."""
+    """Each example's per-group absolute maximum, 1 for an all-zero group: the scale a grouped quantized
+    convolution divides its input by before it quantizes and multiplies its output by after."""
     grouped = x.reshape(*x.shape[:-1], groups, x.shape[-1] // groups)
     peak = jnp.max(jnp.abs(grouped), axis=(1, 2, 4))
     peak = jnp.where(peak > 0, peak, 1)
@@ -364,14 +327,8 @@ def group_peaks(x, groups: int, features: int):
 
 @pytest.mark.parametrize("groups", [1, 2])
 def test_a_quantized_convolution_holds_every_order_it_takes(groups):
-    """A quantized convolution under Qwix's quantized training, one group and two (`quantization`'s
-    `quantized_training`, a surrogate whose derivative is the float convolution's at the dequantized
-    operands): every order finite wherever float64 is a normal float32 and the convolution of the operands
-    quantized to int8 and back (each example's scale, each output feature's; a grouped input first over
-    each example's peak in each group, restored on that group's outputs) is, its forward derivative the
-    float convolution's at the dequantized operands, as the seam declares, its reverse mode that
-    derivative's transpose, and a second derivative one of that through the quantization, the scales'
-    included (`quantized_convolution`)."""
+    """`quantization`'s `quantized_training`, a surrogate whose derivative is the float convolution's at
+    the dequantized int8 operands; second derivative of that through the quantization, scales included."""
     from dew.nn.conv import Conv
     from dew.quantization import Quantization
 
@@ -394,13 +351,9 @@ def test_a_quantized_convolution_holds_every_order_it_takes(groups):
 
 
 def test_a_quantized_convolutions_second_derivative_reads_its_scales(monkeypatch):
-    """The quantized convolution's gradient in its kernel, differentiated in its input (a mixed second
-    derivative): the gradient reads the input quantized, whose scale (each example's absolute maximum)
-    moves with the input, so the derivative goes through it, as the independent oracle's does
-    (`quantized_convolution`): on par with the oracle (check 1), each against the float64 oracle that
-    rounds where it rounded (`followed`: two programs' quotients a rounding apart near a code's midpoint
-    choose its two codes, which no truth that rounds for itself holds both to; row 6939). Dew's roundings
-    are Qwix's own (`numerics.convert_to`), each met as its program computed it."""
+    """`quantized_convolution`: the input's scale (each example's absolute maximum) moves with the input.
+    `followed` (row 6939): two programs' quotients a rounding apart near a code's midpoint choose its
+    two codes, which no truth that rounds for itself holds both to."""
     from qwix._src.core import numerics
 
     from dew.nn.conv import Conv
@@ -463,10 +416,8 @@ def test_a_quantized_convolutions_second_derivative_reads_its_scales(monkeypatch
 
 
 def test_a_broadcast_summing_its_gradient_wide_holds_every_order():
-    """`precision.broadcast_summed` (a broadcast whose gradient sums in float32 and rounds once to its
-    value's dtype, as torch's autograd reduces a bf16 gradient, which tier 3's broadcasts run): every
-    order runs, forward mode's included (ledger 2653), finite wherever float64 is a normal float32, at
-    values near float32's ends, beside the plain broadcast."""
+    """`precision.broadcast_summed`: gradient summed in float32, rounded once to its value's dtype, as
+    torch's autograd reduces tier 3's bf16 broadcast gradients; forward mode included (ledger 2653)."""
     value, direction = normal_draw(959, (3, 1, 4), (3, 1, 4))
     (cotangent,) = normal_draw(961, (3, 5, 4))
 
@@ -482,9 +433,7 @@ def test_a_broadcast_summing_its_gradient_wide_holds_every_order():
 
 @pytest.mark.parametrize("form", ["gram", "polynomial"])
 def test_a_native_symmetric_products_second_derivative_moves_its_losss_cotangent(form):
-    """The native Mosaic SYRK's Gram (`symmetric_gram`) and polynomial (`symmetric_polynomial`, its square's
-    coefficient alone) under a loss nonlinear in its output: `sum(f(s I)**2)`, `f(s I) = s**2 I`, has the
-    second derivative `12 * width` at `s = 1`, as the formula's (row 15563: the forward held its operand
+    """`symmetric_gram`, `symmetric_polynomial` on Mosaic SYRK (row 15563: the forward held its operand
     still, so the loss's cotangent `2 f` moved with nothing and the second derivative read `4 * width`)."""
     width = 64
     eye = jnp.eye(width, dtype=jnp.bfloat16)[None]
@@ -502,12 +451,8 @@ def test_a_native_symmetric_products_second_derivative_moves_its_losss_cotangent
 
 
 def test_a_symmetric_gram_and_polynomial_hold_every_order():
-    """`symmetric_gram` (`X @ X^T` and `X^T @ X`) and `symmetric_polynomial`
-    (`c0 * I + c1 * A + c2 * (A @ A)`): XLA's route every reverse order, and the native SYRK launch, its
-    derivatives bound to its portable formula (`derivatives.bind`), every order, forward and mixed among
-    them, a rectangular transposed Gram and a float32 output's polynomial of moving float32 coefficients
-    with them, under a nested jit and a scan, finite wherever float64 is a normal float32 and wherever the
-    plain formula is (rows 11941, 15626)."""
+    """`symmetric_gram`, `symmetric_polynomial` on XLA's route and the native SYRK launch, its derivatives
+    bound to its portable formula by `derivatives.bind` (rows 11941, 15626)."""
     (x_fat,) = normal_draw(11941, (2, 6, 10))
     (d_fat,) = normal_draw(11942, (2, 6, 10))
     (c_gram,) = normal_draw(11943, (2, 6, 6))
@@ -634,9 +579,8 @@ def _poly_wide(operand, poly):
 
 
 def test_a_ternary_weight_product_holds_every_order():
-    """`gemm.ternary_weight_product` (2-bit packed BitNet b1.58 weights decoded inline, `linear_tangent`):
-    every order in `lhs`, plus interpreted packed & portable routes with `quantize_activations=True` checked
-    against independent integer-dot forward and STE activation + scale tangent oracles (row 1464)."""
+    """`gemm.ternary_weight_product`: 2-bit packed BitNet b1.58 weights decoded inline, `linear_tangent`
+    straight-through over the quantized activations (row 1464)."""
     import dataclasses
 
     from dew.nn import precision as prec
@@ -733,9 +677,7 @@ def test_a_wide_mlp_holds_every_order(rung):
 
 
 def test_a_bf16_dot_holds_every_order():
-    """`precision.bf16_dot_general` (the BF16_BF16_F32 algorithm's dot and its cotangent's one rounding
-    to bf16): every order runs, finite wherever float64 is a normal float32, at values whose products
-    near float32's ends."""
+    """`precision.bf16_dot_general`: the BF16_BF16_F32 algorithm's dot, its cotangent rounded once to bf16"""
     primals = normal_draw(956, (5, 8), (8, 3))
     direction = normal_draw(957, (5, 8), (8, 3))
     (cotangent,) = normal_draw(958, (5, 3))
@@ -757,9 +699,8 @@ def test_a_bf16_dot_holds_every_order():
 
 
 def test_a_wide_cpu_sum_of_products_holds_every_order(monkeypatch):
-    """`precision.accumulated` in a process running wide CPU arithmetic (`WIDE_CPU_ARITHMETIC`, its own
-    custom derivative of the float64-summed product): every order runs, finite wherever float64 is a
-    normal float32 and wherever XLA's plain product is, at values whose products near float32's ends."""
+    """`precision.accumulated` under `WIDE_CPU_ARITHMETIC`: its own custom derivative of the
+    float64-summed product."""
     monkeypatch.setenv(precision.WIDE_CPU_ARITHMETIC, "1")
     primals = normal_draw(343, (4, 16), (16, 5))
     direction = normal_draw(344, (4, 16), (16, 5))
@@ -769,10 +710,7 @@ def test_a_wide_cpu_sum_of_products_holds_every_order(monkeypatch):
 
 
 def test_a_once_rounded_biased_layer_holds_every_order():
-    """A bfloat16 Dense whose bias is stored at fp32 (its product summed in fp32, the bias added and the sum
-    rounded once: `dense._widened`'s declared tangent): every order, in the inputs, the kernel and the bias,
-    finite wherever float64 is a normal float32 and wherever the plain formula (JAX's derivatives of the
-    fp32 product plus the bias, rounded once) is, at values whose products near float32's ends."""
+    """`dense._widened`'s declared tangent: the fp32 product plus the bias, rounded once."""
     layer = Dense(16, dtype=jnp.bfloat16, param_dtype=jnp.float32)
     primals = normal_draw(634, (8, 16), (16, 16), (16,))
     direction = normal_draw(635, (8, 16), (16, 16), (16,))
@@ -791,9 +729,7 @@ def test_a_once_rounded_biased_layer_holds_every_order():
 
 
 def test_a_biased_sum_holds_every_order():
-    """A product plus its bias as a biased layer adds them (`precision.biased`: the bias spread at fp32, its
-    reverse mode through the rule's dual): every order, in the product and the bias, finite wherever float64
-    is a normal float32 and wherever the plain sum is, at values near float32's ends."""
+    """`precision.biased`: the bias spread at fp32, its reverse mode through the rule's dual."""
     primals = normal_draw(6471, (8, 16), (16,))
     direction = normal_draw(6472, (8, 16), (16,))
     (cotangent,) = normal_draw(6473, (8, 16))
@@ -805,9 +741,7 @@ def test_a_biased_sum_holds_every_order():
 
 
 def test_a_biased_sums_bias_gradient_sums_at_fp32_and_rounds_once():
-    """`precision.biased`'s bias gradient over rows whose bf16 cotangents cancel (2^8, 1, -2^8, 1 down each
-    column): summed at fp32 and rounded once to the bias's bfloat16, 2, where a bfloat16 sum in either
-    pairing loses a 1 (2^8 + 1 rounds to 2^8); the product's cotangent the cotangent itself."""
+    """`precision.biased`: a bfloat16 sum in either pairing loses the 1 (2^8 + 1 rounds to 2^8)."""
     product, bias = jnp.zeros((4, 3), jnp.bfloat16), jnp.zeros((3,), jnp.bfloat16)
     cotangent = jnp.asarray(np.repeat([[2.0 ** 8], [1.0], [-2.0 ** 8], [1.0]], 3, axis=1), jnp.bfloat16)
     d_product, d_bias = jax.vjp(precision.biased, product, bias)[1](cotangent)
@@ -817,12 +751,8 @@ def test_a_biased_sums_bias_gradient_sums_at_fp32_and_rounds_once():
 
 @pytest.mark.parametrize("jitted", [False, True], ids=["eager", "jit"])
 def test_a_biased_sums_gradient_in_one_operand_holds_the_other_frozen(jitted):
-    """`precision.biased` differentiated in one operand, the other frozen (an argument no tangent reaches,
-    under `jax.jit` too), on the cancellation witness's rows: in the product alone, its cotangent the
-    cotangent itself; in the bias alone, the cotangent's columns summed at fp32 and rounded once, 2. The
-    frozen operand's zero stays symbolic through the rule, where one formed beside the moving direction
-    shared a formation barrier its transpose refuses (`with_tangents_formed`); the witness above moves
-    both."""
+    """`precision.biased`: the frozen operand's zero stays symbolic through the rule; one formed beside
+    the moving direction shared a formation barrier its transpose refuses (`with_tangents_formed`)."""
     product, bias = jnp.zeros((4, 3), jnp.bfloat16), jnp.zeros((3,), jnp.bfloat16)
     cotangent = jnp.asarray(np.repeat([[2.0 ** 8], [1.0], [-2.0 ** 8], [1.0]], 3, axis=1), jnp.bfloat16)
     staged = jax.jit if jitted else (lambda function: function)
@@ -874,11 +804,8 @@ def test_a_decoded_mxfp8_operand_preserves_its_linear_rule():
 
 
 def test_a_blockwise_fp8_projection_holds_every_reverse_order():
-    """`projections.blockwise_fp8_projection` (DeepSeek-V3's blockwise FP8 recipe, its custom VJP the recipe's
-    own FP8 products, declared through `derivatives.declared_derivative` as a surrogate): every reverse order,
-    under a nested jit and a scan, in the rows and the matrices, finite wherever float64 is a normal float32
-    and wherever the plain grouped product (its float64 run the truth) is, at values whose products near
-    float32's ends (row 2513). It takes no forward order: a custom VJP has none."""
+    """`projections.blockwise_fp8_projection` (DeepSeek-V3's blockwise FP8 recipe): its custom VJP the
+    recipe's FP8 products, a `derivatives.declared_derivative` surrogate; no forward order (row 2513)."""
     primals = normal_draw(2513, (256, 128), (3, 128, 128))
     direction = normal_draw(2514, (256, 128), (3, 128, 128))
     (cotangent,) = normal_draw(2515, (256, 128))
@@ -895,14 +822,8 @@ def _recipe_plain(rows, matrices):
 
 @pytest.mark.parametrize("chain", ["blockwise fp8", "gated blockwise fp8", "gated delayed nvfp4"])
 def test_a_recipe_chain_holds_every_reverse_order(chain):
-    """A recipe chain (an MLP's projections, the down projection's rows quantized in the up projection's
-    epilogue; its custom VJP each projection's own surrogate): `projections.blockwise_chain` ungated through
-    ReLU and gated through SwiGLU (the gate's product read by the up projection's epilogue; rows 8547,
-    12689), and `projections.nvfp4_chain` gated at a delayed recipe's tensor scales, the draw's own largest
-    magnitudes' as a history of this step holds them (row 12721): every reverse order, under a nested jit
-    and a scan, in the rows and every matrix, finite wherever float64 is a normal float32 and wherever the
-    plain product through the activation is, at values whose products near float32's ends. It takes no
-    forward order: a custom VJP has none."""
+    """`projections.blockwise_chain`, the gate's product read by the up epilogue (rows 8547, 12689), and
+    `projections.nvfp4_chain` at this step's delayed scales (row 12721); a custom VJP: no forward order."""
     gated = chain.startswith("gated")
     shapes = ((256, 128), *((1, 128, 256),) * (1 + gated), (1, 256, 128))
     primals = normal_draw(8547, *shapes)
@@ -947,13 +868,8 @@ def _chained_plain(activation):
 
 
 def test_an_nvfp4_products_kernels_hold_every_order(kernel="xla"):
-    """`gemm.nvfp4_product` on its selector's `kernel` (`xla` here, the decoded matrix's product; `packed`,
-    the template's mainloop decoding each stage in place through `derivatives.linear_tangent` as `gemm` is,
-    on an H100 and an A100 in the GPU flow, tests/test_gpu_gemm.py: Mosaic GPU's interpreter runs its kernel
-    through ordered callbacks, which no rematerialization differentiates): every order runs in the rows,
-    finite wherever float64 is a normal float32 and wherever the plain product (the rows times the decoded
-    values times the deferred factor, its float64 run the truth) is, at values whose products near float32's
-    ends (row 3621). The frozen words and scales take no cotangent."""
+    """`gemm.nvfp4_product`'s `xla` kernel (row 3621); `packed` runs on GPUs in tests/test_gpu_gemm.py:
+    Mosaic GPU's interpreter runs it through ordered callbacks no rematerialization differentiates."""
     codes = np.random.default_rng(3621).integers(0, 16, size=(256, 64))
     e2m1 = np.asarray([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
     magnitudes = np.where(codes >= 8, -1.0, 1.0) * e2m1[codes & 7]
@@ -995,10 +911,8 @@ def test_a_portable_grouped_projection_holds_every_order():
 
 
 def test_a_portable_grouped_projections_tangent_takes_its_primals_promotion():
-    """`xla_products.portable_projection` of weak float32 rows (a Python number's array) beside a bf16 bank:
-    its primal computes in bf16 (flax's promotion of the operands themselves), and its tangent, its bound
-    meaning's derivative, is of that dtype, where a meaning promoting the dtypes alone made it float32,
-    which JAX refuses of a custom derivative."""
+    """`xla_products.portable_projection` over weak float32 rows: a bound meaning promoting dtypes alone,
+    not the operands as flax does, made the tangent float32, which JAX refuses of a custom derivative."""
     from dew.nn.kernels import xla_products
 
     rows = jnp.full((4, 8), 1.0)
@@ -1011,11 +925,8 @@ def test_a_portable_grouped_projections_tangent_takes_its_primals_promotion():
 
 
 def test_a_portable_grouped_projections_lone_direction_keeps_its_bf16_rounding():
-    """`xla_products.portable_projection` differentiated in its rows alone (its bank frozen), compiled, the
-    rows bf16 casts of float32 ones and the direction `1 + 2^-9`, which bf16 rounds to 1, summed into a
-    float32 output: its tangent the bf16 direction's product, 1 a row, the direction's rounding held
-    through the derivative's widening (its lone live tangent through the rule's barrier), where XLA's
-    excess-precision simplification may drop the round trip and read `1 + 2^-9`."""
+    """`xla_products.portable_projection`: its lone live tangent through the rule's barrier, where XLA's
+    excess-precision simplification may drop the bf16 round trip and read `1 + 2^-9`."""
     from dew.nn.kernels import xla_products
 
     bank = jnp.zeros((1, 8, 2), jnp.bfloat16).at[0, 0, 0].set(1.0)
@@ -1034,10 +945,8 @@ def test_a_portable_grouped_projections_lone_direction_keeps_its_bf16_rounding()
 
 
 def test_a_transposed_hooks_custom_vjp_holds_every_reverse_order():
-    """A custom VJP within a hook a mainloop runs on transposed tiles (`layout.transposed`, its pullback held
-    entry by entry, `_custom.held`): every reverse order, under a nested jit and a scan, finite wherever
-    float64 is a normal float32 and the hook on the tile as its caller holds it is; it takes no forward
-    order, as the call itself does not (ledger 2658)."""
+    """`layout.transposed`, its hook's custom VJP pulled back entry by entry (`_custom.held`);
+    it takes no forward order, as the call itself does not (ledger 2658)."""
     from dew.nn.kernels.templates import layout
 
     (tile,) = normal_draw(108, (6, 4))
@@ -1054,10 +963,8 @@ def test_a_transposed_hooks_custom_vjp_holds_every_reverse_order():
 
 @pytest.mark.parametrize("stated", ["meaning", "tiled"])
 def test_a_gemm_prologue_holds_every_order(stated):
-    """The GEMM template's prologue (`gemm._prologued`): its derivatives its meaning's, the producer bound as
-    the fused GEMM hands it (`fused_gemm._whole_value`, `derivatives.bind`), on its tiles as a producer of
-    custom derivatives runs it (`fused_gemm.ProducerTiles`, its weight a depth's): every order finite
-    wherever float64 is a normal float32 and the producer as written is."""
+    """`gemm._prologued`: its derivatives its meaning's, the producer bound as the fused GEMM hands it
+    (`fused_gemm._whole_value`, `derivatives.bind`), on tiles as a custom-derivative producer runs it."""
     from dew.nn.kernels import fused_gemm
     from dew.nn.kernels.gemm import _prologued
 
@@ -1076,10 +983,8 @@ def test_a_gemm_prologue_holds_every_order(stated):
 
 
 def test_a_fused_gemm_epilogue_holds_every_order():
-    """The fused GEMM's epilogue (`fused_gemm._declared`): its consumer's arithmetic with each call read
-    through to its body, as the fuser tiles it, its derivative the consumer's as written, a gated product's
-    SwiGLU (`activations.gated_hook`): every order finite wherever float64 is a normal float32 and the plain
-    formula is, where the inlined logistic's own derivative is no number past exp's overflow."""
+    """`fused_gemm._declared`: its consumer's arithmetic, each call read through to its body as the fuser
+    tiles it, its derivative the consumer's as written; the consumer a SwiGLU (`activations.gated_hook`)."""
     from dew.nn import activations
     from dew.nn.kernels import fused_gemm
 
@@ -1108,10 +1013,8 @@ def test_a_fused_gemm_epilogue_holds_every_order():
 
 
 def test_a_transposed_hooks_custom_derivative_holds_every_order():
-    """A custom JVP within a hook a mainloop runs on transposed tiles (`layout.transposed`, its rule held
-    entry by entry, `_custom`): every order, forward ones too, under a nested jit and a scan, finite wherever
-    float64 is a normal float32 and the hook on the tile as its caller holds it is (ledger 2658: the held
-    rule was a custom VJP whatever the call's own, so it took no forward order)."""
+    """`layout.transposed` holding a hook's custom JVP entry by entry (`_custom`); ledger 2658: the held
+    rule was a custom VJP whatever the call's own, so it took no forward order."""
     from dew.nn.kernels.templates import layout
 
     (tile,) = normal_draw(105, (6, 4))
@@ -1149,10 +1052,7 @@ def test_a_stored_expert_primal_holds_every_order():
 
 
 def test_a_routers_differentiation_report_holds_every_order():
-    """A fixed router's report of its differentiation (`moe._differentiated`, a custom JVP: its parameters
-    themselves, their tangent passed through) over a router's kernel: every order finite
-    wherever float64 is a normal float32 and the plain identity is, and every order that differentiates
-    the kernel reports it."""
+    """`moe._differentiated`, a custom JVP: its parameters themselves, their tangent passed through."""
     from dew.nn import moe
 
     reports = []
@@ -1169,9 +1069,8 @@ def test_a_routers_differentiation_report_holds_every_order():
 
 
 def test_an_expert_softmax_holds_every_order():
-    """A router's softmax over its experts (`moe.expert_softmax`, a custom derivative: its value summed once
-    and divided as IEEE divides, its tangent a softmax's, `categorical.softmax_tangent`): every order finite
-    wherever float64 is a normal float32 and the plain formula, jax.nn's softmax as written, is."""
+    """`moe.expert_softmax`, a custom derivative: its value summed once and divided as IEEE divides,
+    its tangent a softmax's (`categorical.softmax_tangent`)."""
     from dew.nn import moe
 
     def plain(logits):
@@ -1183,14 +1082,8 @@ def test_an_expert_softmax_holds_every_order():
 
 
 def test_the_fused_router_holds_every_order():
-    """The fused router's choice over a softmax's top three of eight experts (`kernels.router.routed`, a
-    custom derivative whose tangent reads the kernel's own outputs, `categorical.softmax_tangent`;
-    interpreted off a GPU at an H100's facts): the chosen weights renormalized over the chosen and as
-    scored, and every expert's score, every order finite wherever float64 is a normal float32 and the plain
-    formula is (jax.nn's softmax, `lax.top_k` on it, the chosen logits' softmax). Off the mesh alone: its
-    kernel reads whole rows, so a mesh's automatic axis hands a router to XLA's arithmetic
-    (`kernels.router.RouterCase.whole`), whose softmax holds its own contract
-    (`test_an_expert_softmax_holds_every_order`)."""
+    """`kernels.router.routed`, tangent from the kernel's outputs (`categorical.softmax_tangent`); local:
+    a mesh falls to XLA (`kernels.router.RouterCase.whole`), `test_an_expert_softmax_holds_every_order`."""
     # Natively the target in effect stays, a GPU tier part's prepare's among them.
     interpreted = interprets()
 
@@ -1216,11 +1109,9 @@ def test_the_fused_router_holds_every_order():
 
 @pytest.mark.parametrize("point", EXTREME_COTANGENTS)
 def test_a_softmaxs_pullback_of_a_cotangent_near_the_largest_holds_every_order(point):
-    """A softmax's derivative (`categorical.softmax_tangent`, `categorical.probabilities`'; a router's
-    `moe.expert_softmax` is bound to it) at a cotangent near float32's largest (`EXTREME_COTANGENTS`): its
-    first orders finite wherever float64 is a normal float32 and its sums stay in range; and every order,
-    reverse over forward and reverse over reverse among them, wherever the plain formula's is too (a where's
-    unselected `-inf` made reverse over forward NaN where the plain formula's is finite; row 14098)."""
+    """`categorical.softmax_tangent`, `categorical.probabilities`'; `moe.expert_softmax` is bound to it.
+    A where's unselected `-inf` made reverse over forward NaN where the plain formula's is finite
+    (row 14098)."""
     logits, cotangent = EXTREME_COTANGENTS[point]
     (direction,) = normal_draw(14087, (1, len(logits)))
     args = ((jnp.asarray([logits], jnp.float32),), (direction,), jnp.asarray([cotangent], jnp.float32),
@@ -1237,9 +1128,7 @@ def _plain_softmax(x):
 
 
 def test_a_frozen_fp8_product_holds_every_order():
-    """A frozen FP8 kernel's product (`quantization.frozen_fp8_product`, its tangent the decoded kernel's):
-    every order in the input, on par with the product with the kernel its codes decode to (each row's codes
-    times its scale), the kernel and the input unit draws."""
+    """`quantization.frozen_fp8_product`, its tangent the decoded kernel's."""
     from dew.quantization import FROZEN_FP8, frozen_fp8_leaves
 
     (kernel,) = normal_draw(475, (16, 8))
@@ -1273,11 +1162,8 @@ def _launch(meaning):
 
 
 def test_a_bound_launch_holds_every_order():
-    """An XLA program whose last operand is a parameter bound as a launch of itself (`derivatives.bind`'s
-    launch arm: its value and every derivative XLA's of it, its reverse mode's cotangents leaving together):
-    every order, forward and reverse, under a nested jit and a scan, in the rows and the parameter, finite
-    wherever float64 is a normal float32 and wherever the program itself (its float64 run the truth) is, at
-    values near float32's ends."""
+    """`derivatives.bind`'s launch arm (the last operand a parameter bound as a launch of itself):
+    its value and every derivative XLA's of it, its reverse mode's cotangents leaving together."""
     primals = normal_draw(6471, (4, 32, 64), (64,))
     direction = normal_draw(6472, (4, 32, 64), (64,))
     (cotangent,) = normal_draw(6473, (4, 32, 64))
@@ -1290,11 +1176,8 @@ def test_a_bound_launch_holds_every_order():
 
 
 def test_a_cpu_channel_blocked_convolution_holds_every_order():
-    """A float32 convolution whose channel contraction a CPU sums in blocks (`conv._channel_blocked`, rows
-    15316, 15317: a launch bound to the one convolution as its meaning, its reverse mode the blocked sum's,
-    the one convolution's where a partial leaves float32's range): every order, forward and reverse, under a
-    nested jit and a scan, in the input and the kernel, finite wherever float64 is a normal float32 and
-    wherever the one convolution (its float64 run the truth) is, at values near float32's ends."""
+    """`conv._channel_blocked` (rows 15316, 15317): a launch bound to the one convolution as its meaning,
+    its reverse mode the blocked sum's."""
     from dew.nn.conv import _conv_general_dilated
 
     numbers = ("NHWC", "HWIO", "NHWC")
@@ -1313,9 +1196,8 @@ def test_a_cpu_channel_blocked_convolution_holds_every_order():
 
 
 def test_an_fp8_codes_product_holds_every_order():
-    """`gemm.fp8_codes_product` (FP8 codes' product through the template's converting launch on an A100,
-    `linear_tangent`, row 8548): every order in its rows, each a draw cast to E4M3, against the codes'
-    exact values' plain product; the frozen matrix takes no cotangent."""
+    """`gemm.fp8_codes_product` through the template's converting launch on an A100,
+    `linear_tangent` (row 8548)."""
     (raw,) = normal_draw(8548, (128, 256), scale=1.0)
     matrix = raw.astype(jnp.float8_e4m3fn)
     (x,) = normal_draw(8552, (64, 256), scale=1.0)
@@ -1339,10 +1221,8 @@ def test_an_fp8_codes_product_holds_every_order():
 
 
 def test_a_window_product_holds_every_order():
-    """`gemm.window_product` (a lossless bfloat16 window decoded in the template's stages, `linear_tangent`,
-    row 5387): every order in its rows finite against the decoded matrix's plain product, interpreted on the
-    template's route, and grouped on XLA's (`xla_products.decoded_dot`'s ragged dot and its declared
-    transpose; its frozen weights take no tangent)."""
+    """`gemm.window_product` (`linear_tangent`, row 5387), a lossless bfloat16 window decoded in the
+    template's stages; grouped on XLA, `xla_products.decoded_dot`'s ragged dot and declared transpose."""
     from dew.nn.kernels import formats
 
     depth = 256
@@ -1380,11 +1260,8 @@ def test_a_window_product_holds_every_order():
 
 
 def test_a_softmaxs_tied_class_keeps_its_share_beside_a_pivot_of_one():
-    """A softmax's pullback at logits `[0, 0, -20]` (`p = [1/2, 1/2, 1.03e-9]`) along `[1, 1, 0]` gives the
-    tied class its share `p_1 p_2 / sum p`, rounded once, and its tangent along `[0, 0, 1]` that share's
-    negative: each entry's difference to the pivot less the mean's, the pivot of one never rounded into the
-    mean (`1 - 1.03e-9` rounded to one gave the tied class zero and the pivot twice its
-    share)."""
+    """`categorical_probabilities`: `1 - 1.03e-9` rounded to one gave the tied class zero, the pivot twice
+    its share; differences to the pivot less the mean's, the pivot of one never rounded into the mean."""
     logits = jnp.asarray([0.0, 0.0, -20.0], jnp.float32)
     probability = np.asarray(categorical_probabilities()(logits), np.float64)
     share = np.float32(probability[1] * probability[2] / probability.sum())

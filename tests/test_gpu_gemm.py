@@ -1,57 +1,5 @@
-"""The GEMM template and the Mosaic toolkit on the GPU (no unit tests on GPUs), run in
-one process (`gpu_flow`), each cell its own file's property:
-
-- A dense product's exact sums survive one row tile through Triton's MMA accumulation (test_gemm_template).
-- A pair of multiprocessors' cooperative tile, a cluster multicasting its shared blocks, holds check 1 with
-  its hooks, and a dense kernel gradient's balanced tail, its partials fixed up across programs, holds
-  check 1, on an H100 (test_gemm_template).
-- CUTLASS runs the grouped projection as exactly as XLA wherever it is chosen, over every grouping that
-  routes a row (test_grouped_gemm).
-- The blockwise FP8 kernel gradient (rows contiguous, step scales) holds check 1 on an H100, and the
-  products a receipt timed (a routed gate's forward and its input gradient's launch) hold check 1 unnamed
-  at their own extents (test_gemm_blockwise).
-- The template takes gpt-oss's 2880-wide projection, its ragged stores' one-row rungs, as exactly as XLA's
-  (test_grouped_gemm; row 4474).
-- A ring streams tiles of their own trip counts, consumers feeding their own ring split a step, and every
-  read path of a warpgroup accumulator lands its products under a sign op on them (row 4346), on an H100
-  (test_mosaic_toolkit).
-- The shared GEMM mainloop runs on Blackwell's tcgen05, exactly, on a B200 or a B300, sm100 and sm103 alike,
-  and its epilogues (a column bias, a per-row scale, two outputs of two dtypes) hold check 1 at each
-  accumulator width and on a two-CTA pair, the pair also on extents no tile divides (test_gemm_tcgen05).
-- The NVFP4 product's packed kernel (its mainloop decoding each stage in place) holds every order on an
-  H100 and an A100 (test_contracts_gemm).
-- The quantize epilogue's E4M3 and E5M2 encodes, `bits.encode_form`'s PTX inline in the compiled epilogue,
-  are `bits.encoded` bit for bit on an H100 and an A100 (test_gemm_nvfp4; row 14105).
-- A delayed NVFP4 MLP's chain on a Blackwell, its up projection's block-scaled epilogue storing the down
-  projection's rows as codes two a byte and transposed block scales, is bitwise its projections apart,
-  value and every gradient, gated and ungated (test_gemm_nvfp4_chain; rows 12721, 12743); and a blockwise
-  FP8 MLP's chain on an H100, its epilogue's gelu rounded as traced, none of its multiplies contracted into
-  an add (test_gemm_blockwise; rows 8547, 15029).
-- A grouped product whose producer gathers its rows from the tokens by a table (cp.async, row 1376) holds
-  check 1 on an H100, plain and paired, the paired one's rows stored where a permutation says; a kernel
-  gradient reading its tokens and its cotangent through tables is bitwise its gathered rows' on an H100;
-  and on a B200 tcgen05's load warp gathers by TMA's four-row gathers, bitwise the rows gathered first
-  (test_gemm_gather).
-- The template's grouped product of 16-bit operands sums into fp32 as exactly as XLA's at depths 128 and
-  512, its sums the tensor cores' own at the default precision (test_grouped_gemm).
-- The toolkit's warpgroup scan walks a linear recurrence forward and reversed, each position's state or
-  the one before it, as float64 does (test_warpgroup_scan).
-- GEMM's check-1 matrix (tests/kernel_matrix.py): the template route's training step on par with the reference
-  path's, dense and grouped, each matrix layout, hook and dtype its served pairs name (gemm_matrix).
-- The fused GEMM's check-1 matrix (tests/kernel_matrix.py): a region's training step through the fuser's
-  prologue and epilogue on par with the same region's stages in XLA (fused_gemm_matrix).
-- The NVFP4, blockwise FP8 and adapted products' check-1 matrices (tests/kernel_matrix.py), each at the cases
-  a red found on a GPU (`kernel_matrix.seeded_cells`), and the MX products' over a covering of their block
-  formats and output dtypes on a Blackwell, whose block-scaled MMA no interpreter runs; every other pair is
-  the CPU's, interpreted.
-- The joined projections' check-1 matrix (tests/join_matrix.py), each cell on a GPU of its generation: an
-  attention layer's query, key and value side by side on a Hopper's warpgroup MMA among them.
-- The fused linear cross-entropy's check-1 matrix (tests/linear_ce_matrix.py), each cell on a GPU of its
-  generation: an LM head's loss and gradients through the template's fused kernel on par with the chunked
-  XLA program's.
-- The vocabulary head's check-1 matrix (tests/head_matrix.py), each cell on a GPU of its generation: a decode
-  step's fp32 states over its bf16 table through the head's launch on par with XLA's widened product.
-"""
+"""The GEMM template, the Mosaic toolkit and the kernel matrices on GPUs (no unit tests there), in one
+process (`gpu_flow`): row 4474, row 4346, row 14105, rows 12721, 12743, rows 8547, 15029, row 1376."""
 
 import functools
 
@@ -91,10 +39,8 @@ pytestmark = pytest.mark.gpu(reason="the GEMM template's and the Mosaic toolkit'
 
 
 def _fused_projection_training():
-    """One routed projection update, including an empty expert and rows beyond the routed ones. The
-    input cotangent exercises both paths through RMS normalization, and the updated parameters run
-    another forward. The reference is the plain program main's GEMM tests take: the RMS norm as a model
-    writes it and XLA's ragged product (`test_gemm_template`), outside the template."""
+    """Fused and reference update steps and their draw; the input cotangent exercises both RMS norm paths.
+    Reference: the plain program main's GEMM tests take (`test_gemm_template`), outside the template."""
     rows, depth, width = 256, 256, 256
     sizes = (0, 100, 150)
     groups = np.asarray(sizes, np.int32)
@@ -149,33 +95,28 @@ def a_fused_projection_trains_its_producer_and_epilogue():
 
 
 def _bf16_normal(rng: np.random.Generator, shape: tuple[int, ...], scale: float = 1.0) -> np.ndarray:
-    """A production-width draw of `shape`, normal at `scale`, in bf16: drawn in float32 and rounded once to
-    bf16, where a float64 draw and its rounding took a quarter of a GPU tier part's prepare at the Qwen3.5-4B
-    outlier's extents (its sampled frames)."""
+    """Production-width bf16 normal draw, taken in float32: a float64 draw and its rounding took a quarter
+    of a GPU tier part's prepare at the Qwen3.5-4B outlier's extents (its sampled frames)."""
     return (rng.standard_normal(shape, dtype=np.float32) * np.float32(scale)).astype(jnp.bfloat16)
 
 
 def native_hopper_cluster2_balanced_tail_holds_check_1():
-    """Native Hopper `cluster=2` dense forward with a verified nonempty balanced `Tail` holds check 1
-    against XLA dot_general from float64 truth at Qwen3.5-4B q dX outlier shape (row 10151), its tail's
-    first partials a slot a tail tile (`tail.slots`)."""
+    """`Tail` verified nonempty at the Qwen3.5-4B q dX outlier shape (row 10151); its first partials a
+    slot a tail tile (`tail.slots`)."""
     _cluster2_tail_holds_check_1(2048, 8192, 2560, transpose_rhs=False, seed=10151, rows_scale=8192 ** -0.5,
                                  label="hopper cluster=2 balanced tail 2048x8192x2560")
 
 
 def native_hopper_cluster2_multiwave_input_gradient_tail_holds_check_1():
-    """Native Hopper `cluster=2` dense input gradient at Qwen3.5-4B's MLP gate width, 12288 rows of 9216
-    into 2560: 480 tiles of 128 x 256 over the GPU's pairs, its last wave split alike by its own wave count
-    (`pricing._split_alike`, row 15736), check 1 against XLA's from float64 truth."""
+    """`pricing._split_alike` at Qwen3.5-4B's MLP gate width: 480 tiles of 128 x 256 over the GPU's pairs,
+    its last wave split alike by its own wave count (row 15736)."""
     _cluster2_tail_holds_check_1(12288, 9216, 2560, transpose_rhs=True, seed=15736, rows_scale=1.0,
                                  label="hopper cluster=2 multi-wave tail 12288x9216x2560")
 
 
 def _cluster2_tail_holds_check_1(rows: int, depth: int, width: int, *, transpose_rhs: bool, seed: int,
                                  rows_scale: float, label: str) -> None:
-    """A dense bf16 product of `rows` x `depth` rows into `width` (its matrix K-major where `transpose_rhs`)
-    at a pinned Hopper `cluster=2` 128 x 256 tile whose launch takes a nonempty tail: check 1 against XLA's
-    from float64 truth, the matrix's entries scaled by its depth's inverse square root."""
+    """`grouped_matmul.MosaicGmm`'s Hopper `cluster=2` tail, as exact as XLA's against float64 truth."""
     from dew.nn.kernels import gemm, grouped_matmul, tuning
     tile = tiling.Tiles(128, 256, 64, 4, 8, warpgroups=2, cluster=2, family="wgmma")
     launch = grouped_matmul.MosaicGmm()
@@ -204,11 +145,8 @@ def _cluster2_tail_holds_check_1(rows: int, depth: int, width: int, *, transpose
 
 
 def native_hopper_cluster2_balanced_tail_kernel_gradient_holds_check_1():
-    """The Qwen3.5-4B q outlier's kernel gradient (8192 rows, 2560 by 2048: 80 tiles over a GH200's 66
-    pairs, 14 of them a balanced tail) into bf16, as a bf16 model's weights take it, at a pinned 128 x 256
-    cluster tile, its tail tiles' first partials a slot a tile (`tail.slots`): check 1 against XLA's
-    from float64 truth. An fp32 output is summed exactly under the suite's precision, whose cluster tile's
-    tail the launch refuses (`BALANCED_TAILS`)."""
+    """Qwen3.5-4B q outlier, 80 tiles on 66 GH200 pairs: tail first partials a slot a tile (`tail.slots`).
+    bf16, as a bf16 model's weights take it: fp32 sums exactly, its tail refused (`BALANCED_TAILS`)."""
     from dew.nn.kernels import gemm, grouped_matmul, tuning
     tile = tiling.Tiles(128, 256, 64, 4, 8, warpgroups=2, cluster=2, family="wgmma")
     launch, bf16 = grouped_matmul.MosaicTgmm(), functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
@@ -233,9 +171,8 @@ def native_hopper_cluster2_balanced_tail_kernel_gradient_holds_check_1():
 
 
 def an_xla_fallbacks_dense_bf16_product_holds_check_1_against_xlas_own_dot():
-    """A dense bf16 product the template leaves to XLA, no derivative taken, stores bf16 directly
-    (`gemm_xla.direct_dtype`, row 12898): check 1 against XLA's own dense dot (Dense's, the reference's bf16
-    product) from float64 truth, over draws whose rows cancel to below a bf16 ulp of their terms."""
+    """`gemm_xla.direct_dtype`: the template's XLA fallback stores bf16 directly (row 12898).
+    XLA's dot is Dense's, the reference's bf16 product; rows cancel below a bf16 ulp of their terms."""
     from dew.nn.kernels import gemm
 
     def draw(seed):
@@ -323,9 +260,8 @@ def _chain_cells() -> tuple[Cell, ...]:
 
 
 def _encode_cells() -> tuple[Cell, ...]:
-    """The quantize epilogue's FP8 encodes compiled, each `bits.encode_form`'s PTX inline in the epilogue
-    (`inline_forms.registers`), which the interpreter runs as the form's evaluation instead (algebra.md §7.3,
-    row 14105): on an H100's warpgroup MMA and an A100's mma.sync, each `bits.encoded` bit for bit."""
+    """The quantize epilogue's FP8 encodes: `bits.encode_form`'s PTX inline (`inline_forms.registers`),
+    which the interpreter runs as the form's evaluation instead (algebra.md §7.3, row 14105)."""
     return tuple(
         Cell(f"the quantize epilogue's {name} encode is bits.encoded's on {gpu}",
              functools.partial(gemm_nvfp4.the_quantize_epilogue_encodes_as_bits_encoded, minifloat), gpu,
@@ -381,9 +317,8 @@ TANGENT_SUMS = declared_cells_memory.a_dense_bf16_products_tangent_sums_its_term
 """The tangent's cancellation check (tests/test_declared_cells_memory.py), run on CUDA's fallback."""
 
 EXACT_TANGENT = "an exact value its run compiles and reads, no check-1 site for a prepare to compile ahead"
-"""Why the fallback's tangent cells run their programs at run (`Cell.at_run`): each asserts one exact
-tangent, bitwise, where a compile-only prepare's program has no device to run on (an sm90
-prepare's: 'Executable' object has no attribute 'local_devices')."""
+"""Why the fallback's tangent cells use `Cell.at_run`: a compile-only prepare's program has no device
+to run on (an sm90 prepare's: 'Executable' object has no attribute 'local_devices')."""
 
 EXACT_OVERFLOW = "an exact finite value its run compiles and reads, no check-1 site for a prepare to compile"
 """Why the blockwise FP8 overflow witness runs at its run (`Cell.at_run`): it asserts one exact value of a
@@ -403,16 +338,13 @@ BALANCED_TAIL = "a balanced tail's partials fixed up across programs, which the 
 """Why a dense kernel gradient's balanced tail stays on the GPU."""
 
 A100_BALANCED_TAILS = ((320, 192, 1408, (64, 128, 64, 3, 2)), (320, 384, 704, (128, 64, 64, 3, 4)))
-"""Dense bf16 kernel gradients' rows, depth and width, each at a one-consumer mma.sync tile (its rows,
-columns, step, stages and band; two programs a multiprocessor) whose tail an A100 of 8 multiprocessors
-balances: a 128 x 128 tile holds no merge (280 registers a thread, `MosaicTgmm.balanced`)."""
+"""`MosaicTgmm.balanced`: dense bf16 kernel gradients on one-consumer mma.sync tiles whose tail
+an 8-multiprocessor A100 balances at two programs each; 128 x 128 holds no merge (280 registers)."""
 
 
 def _toolkit_cells() -> list[Cell]:
-    """The toolkit's rings and walks on the GPUs whose waits the interpreter takes as no-ops: an H100's rings
-    and reads, an A100's shared cp.async pipeline; and the products and conversions the interpreter computes
-    by a dot and in fp32: mma.sync's chained and row-bounded products, each generation's quantized stage
-    (each kept by name for its fault)."""
+    """The toolkit's rings and walks on the GPUs whose waits the interpreter takes as no-ops;
+    and the products and conversions the interpreter computes by a dot and in fp32."""
     return [
         *(Cell(f"a ring streams tiles of their own trip counts: {consumers} consumers",
                functools.partial(mosaic_toolkit.a_ring_streams_tiles_of_their_own_trip_counts_on_an_h100,
@@ -465,10 +397,8 @@ JOIN_PARTS = 2
 
 @in_parts(KERNEL_PARTS)
 def test_the_gemm_kernels_run_on_this_gpu(part):
-    """The GEMM and toolkit cells above a GPU runs (`gpu_flow.covering`: each kept for a GPU-only fault by
-    name, the fewest others covering its native axes, every other the CPU's, interpreted and through the
-    compile gate), each one's failure kept and all raised together, a part's share of them (`in_parts`); the
-    toolkit's apart (`_toolkit_cells`)."""
+    """`gpu_flow.covering`: each kept for a GPU-only fault by name, the fewest others covering native axes,
+    the rest the CPU's, interpreted and compile-gated; failures raised together; `_toolkit_cells` apart."""
     run_cells(parted(covering([
         Cell("a fused projection trains its producer and epilogue",
              a_fused_projection_trains_its_producer_and_epilogue, "sm90",
@@ -583,9 +513,8 @@ def test_the_gemm_kernels_run_on_this_gpu(part):
 
 
 def _cutlass_cells() -> tuple:
-    """The GPU flow's CUTLASS cells: the projection through CUTLASS's launches against XLA's, plain at each
-    group sizing, and a stack's layer and its rows scaled by a prologue at the ragged one alone: every sizing
-    takes the same stack slice (row 4074) and the same prologue, whose sizings the plain cells cover."""
+    """The GPU flow's CUTLASS cells, CUTLASS's launches against XLA's; stack and prologue at ragged alone:
+    every sizing takes the same stack slice (row 4074) and prologue, whose sizings plain cells cover."""
     return tuple(
         Cell(f"CUTLASS runs the projection as exactly as XLA where chosen: {sizes}"
              + (", a stack's layer" if stacked else "") + (", its rows scaled" if prologued else ""),
@@ -600,32 +529,26 @@ def _cutlass_cells() -> tuple:
 
 
 def test_the_gemm_matrix_holds_on_this_gpu():
-    """GEMM's check-1 matrix (tests/kernel_matrix.py): the template route's training step on par with the
-    reference path's (XLA's ragged dot), at each case a GPU-only red seeded
-    (`kernel_matrix.seeded_cells`), each cell on its own GPU; its other pairs are the CPU's."""
+    """GEMM's check-1 matrix: template route's training step vs the reference path, XLA's ragged dot.
+    Cells with a GPU-only red seeded, each on its own GPU; rest on CPU."""
     run_cells(kernel_matrix.seeded_cells("gemm"))
 
 
 def test_the_fused_gemm_matrix_holds_on_this_gpu():
-    """The fused GEMM's check-1 matrix (tests/kernel_matrix.py): a region's training step with its producer
-    and consumers fused into the template's stages on par with the same region's stages and product in XLA,
-    at each case a GPU-only red seeded (`kernel_matrix.seeded_cells`), each cell on its own GPU; its other
-    pairs are the CPU's."""
+    """Check-1 matrix: producer and consumers fused into the template's stages
+    vs XLA's; a GPU-only red seeded per case, each cell on its own GPU, other pairs the CPU's."""
     run_cells(kernel_matrix.seeded_cells("fused_gemm"))
 
 
 def test_the_nvfp4_matrix_holds_on_this_gpu():
-    """The NVFP4 product's check-1 matrix (tests/kernel_matrix.py): its training step with the matrix decoded
-    in the mainloop on par with it decoded once a call, at each case a GPU-only red seeded
-    (`kernel_matrix.seeded_cells`), each cell on its own GPU; its other pairs are the CPU's."""
+    """Seeded cells: check-1 training step, matrix decoded in mainloop vs once a call;
+    a GPU-only red seeded at each case, each cell on its own GPU; the other pairs are the CPU's."""
     run_cells(kernel_matrix.seeded_cells("nvfp4"))
 
 
 def test_the_mx_matrix_holds_on_this_gpu():
-    """The block-scaled product's check-1 matrix (tests/kernel_matrix.py): its forward through the template's
-    block-scaled products, MXFP8's and NVFP4's, on par with the decoded operands' product in XLA, over a
-    covering of its cells by block format and output dtype (`gpu_flow.covering`), each on its own GPU: a
-    Blackwell's block-scaled MMA and its scale loads, which no interpreter runs, though no red seeded them."""
+    """Check-1 matrix: the template's MXFP8 and NVFP4 products against decoded operands' product in XLA;
+    Blackwell's block-scaled MMA and scale loads, which no interpreter runs, though no red seeded them."""
     run_cells(covering(cells_of(
         kernel_matrix.check("mxfp8"),
         native=lambda case: dict(zip(("format", "out_dtype"), (case[1], case[4]), strict=True)))))
@@ -633,33 +556,26 @@ def test_the_mx_matrix_holds_on_this_gpu():
 
 @in_parts(JOIN_PARTS)
 def test_the_join_matrix_holds_on_this_gpu(part):
-    """The joined projections' check-1 matrix (tests/join_matrix.py): a layer's training step with two of its
-    projections joined, or an attention layer's query, key and value side by side, on par with them apart,
-    each cell on a GPU of its generation (its pin): Hopper's side-by-side forward and chained input gradient
-    on the warpgroup MMA, which the CPU only interprets; a part's share of them
-    (`in_parts`)."""
+    """tests/join_matrix.py check-1: two projections joined, or q, k, v side by side, matching them apart.
+    Hopper's side-by-side forward and chained input gradient use warpgroup MMA, only interpreted on CPU."""
     run_cells(parted(cells_of(kernel_matrix.check("join")), part, JOIN_PARTS))
 
 
 def test_the_blockwise_matrix_holds_on_this_gpu():
-    """The blockwise-scaled FP8 product's check-1 matrix (tests/kernel_matrix.py): its forward through the
-    template's step-scaled walk on par with the scaled blocks summed in XLA, at each case a GPU-only red
-    seeded (`kernel_matrix.seeded_cells`), each cell on its own GPU; its other pairs are the CPU's."""
+    """Seeded cells, check 1: the template's step-scaled walk against the scaled blocks
+    summed in XLA, seeded where only the GPU went red, each cell on its own GPU; other pairs the CPU's."""
     run_cells(kernel_matrix.seeded_cells("blockwise_fp8"))
 
 
 def test_the_low_rank_matrix_holds_on_this_gpu():
-    """The adapted product's check-1 matrix (tests/kernel_matrix.py): a LoRA-adapted projection's training
-    step with its base product and update fused on par with them apart, at each case a GPU-only red seeded
-    (`kernel_matrix.seeded_cells`), each cell on its own GPU; its other pairs are the CPU's."""
+    """Seeded cells check-1: a LoRA-adapted projection's training step, base product and
+    update fused vs apart; seeded GPU-only red per case, each cell on its own GPU; other pairs on CPU."""
     run_cells(kernel_matrix.seeded_cells("low_rank"))
 
 
 def test_an_adapted_products_factor_gradients_hold_fp32_under_a_bf16_preset():
-    """An adapted product of fp32 rows under the BF16_BF16_F32 preset, which a GPU's dot takes: its factor
-    `a`'s gradient, `rowsᵀ · (scale · dy · bᵀ)`, keeps fp32's digits (`low_rank._kept`), so a row entry of
-    `1 + 2**-20`, which bf16 rounds to 1, reaches it: exactly float64's (row 12394). Its operands are
-    NumPy's and its gradient an arm (`ahead_arm`), so a GPU tier part's prepare compiles it (row 12663)."""
+    """`low_rank._kept`, against the preset a GPU's dot takes: bf16 rounds `1 + 2**-20` to 1 (row 12394).
+    NumPy operands, gradient an arm (`ahead_arm`), so a GPU tier part's prepare compiles it (row 12663)."""
     from dew.nn.kernels.low_rank import low_rank
 
     rows = np.zeros((8, 16), np.float32)
@@ -681,11 +597,8 @@ def test_an_adapted_products_factor_gradients_hold_fp32_under_a_bf16_preset():
 
 
 def test_an_adapted_products_backward_keeps_a_narrow_presets_fp32_products_wide():
-    """An adapted product of fp16 rows under the F16_F16_F32 dot preset, which a GPU's dot takes: an fp32
-    cotangent of 2**16 against a 2**-10 kernel, and an fp16 one of 1 through a scale of 2**16 and a factor of
-    2**-10, each give the rows 64; the backward's products of fp32 operands keep them at fp32 (`_kept`), not
-    narrowed back to fp16's inf (row 1304). Its operands are NumPy's and each gradient an arm of its own
-    (`ahead_arm`), so a GPU tier part's prepare compiles them (row 12664)."""
+    """`_kept`, under F16_F16_F32 as a GPU's dot takes it: not narrowed back to fp16's inf (row 1304).
+    NumPy operands, an arm per gradient (`ahead_arm`): a GPU tier's prepare compiles them (row 12664)."""
     from dew.nn.kernels.low_rank import low_rank
 
     preset = jax.lax.DotAlgorithmPreset.F16_F16_F32

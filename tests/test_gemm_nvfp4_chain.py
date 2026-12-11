@@ -1,8 +1,5 @@
-"""An MLP's NVFP4 projections chained under a delayed-scaling recipe (`projections.nvfp4_chain`,
-`projections.recipe_chain`, row 12721): the up projection's epilogue scales its sums by both tensor scales
-and quantizes their activation at the hidden activation's delayed tensor scale as the down projection's rows
-(`gemm.nvfp4_block_finished`, `quantized.nvfp4_epilogue`), bitwise the projections apart at the same
-scales."""
+"""`projections.nvfp4_chain` under `projections.recipe_chain` (row 12721): the up epilogue quantizes
+at the hidden activation's delayed scale (`gemm.nvfp4_block_finished`, `quantized.nvfp4_epilogue`)."""
 
 
 import contextlib
@@ -46,14 +43,9 @@ def _scales(x):
 
 
 def a_delayed_nvfp4_chain_is_its_projections_apart(gated: bool, *, interpret: bool) -> None:
-    """An MLP's NVFP4 projections chained at delayed tensor scales (`projections.nvfp4_chain`) through the
-    template named, as a B200 runs them (interpreted on a CPU process): the up projection's block-scaled
-    tcgen05 product taking an epilogue that scales its sums by both tensor scales and quantizes their
-    activation (with a gate, its rounded product a side tile) as E2M1 codes stored two a byte (row 12743)
-    and E4M3 block scales, four 16-column blocks a 64-column chunk stored transposed, which the down
-    projection reads as stored; every NVFP4 product the template's, and its value and every gradient bitwise
-    the projections apart (`nvfp4_projection`) at the same scales with the activation between them in XLA
-    (row 12721)."""
+    """`projections.nvfp4_chain`'s up epilogue: sums scaled by both tensor scales, activation quantized to
+    E2M1 two a byte (row 12743), E4M3 block scales transposed as the down product reads them.
+    Apart: `nvfp4_projection`, the activation between them in XLA (row 12721)."""
     x, matrices, down, cotangent = _operands(12731 + gated, 256, gated)
     matrices, down = [matrix[None] for matrix in matrices], down[None]
     scales = _scales(x)
@@ -94,9 +86,7 @@ def test_a_delayed_nvfp4_chain_through_the_template_is_its_projections_apart(gat
 
 @pytest.mark.parametrize("staged", [8, 16, 32])
 def test_an_nvfp4_quantizing_epilogue_reads_its_tile_out_in_whole_blocks(staged):
-    """A column-local NVFP4 quantizing epilogue (`quantized.nvfp4_epilogue` of a declared activation) on a
-    B200's tcgen05, at any staging a tile states, is read out of tensor memory in whole 16-column blocks
-    (`hooks.read_out`: no fewer columns than one tcgen05 load's), each block's maximum a whole block's: its
+    """`hooks.read_out`, no fewer columns than one tcgen05 load's, each block's maximum a whole block's:
     fp32 outputs, stored in no form, take an 8-column staging, whose 8-column read saw no whole block."""
     from dew.nn.kernels.templates import bundles
     from dew.nn.kernels.templates.gemm.hooks import read_out
@@ -109,11 +99,8 @@ def test_an_nvfp4_quantizing_epilogue_reads_its_tile_out_in_whole_blocks(staged)
 
 
 def test_nvfp4_codes_stored_two_a_byte_read_back_as_their_float4_codes():
-    """An epilogue's E2M1 codes stored packed (`quantized.Form`'s `packed`, XLA's form of its store) are
-    the float4 codes `NvFp4Block.quantized` forms at the same tensor scale, read back as stored
-    (`NvFp4Block.packed`): two a byte, `[rows, columns / 2]`, the even column's in the low nibble, as XLA
-    packs float4 (row 12743); a packed form transposed, of other than two codes a byte or declared other than
-    uint8 is refused, the last at a public product's call before its route is chosen."""
+    """`quantized.Form`'s `packed` (XLA's form of an epilogue's store), read by `NvFp4Block.packed`:
+    the even column's code in the low nibble, as XLA packs float4 (row 12743)."""
     x = jnp.asarray(np.random.default_rng(12743).normal(size=(64, 128)), jnp.float32)
     scale = jnp.float32(2.0 ** -7)
     want = formats.NvFp4Block.quantized(x, scale)
@@ -136,9 +123,8 @@ def test_nvfp4_codes_stored_two_a_byte_read_back_as_their_float4_codes():
 
 
 def _finished_up_projection():
-    """A gated MLP's NVFP4 up projection at delayed tensor scales (Llama 3 8B's 4096 x 14336, 1024 rows)
-    through the template named: its sums scaled, SwiGLU of its gate's rounded product beside them, and the
-    hidden activation quantized in its epilogue (`gemm.nvfp4_block_finished`, `quantized.nvfp4_epilogue`)."""
+    """A gated MLP's NVFP4 up projection (Llama 3 8B) at delayed tensor scales, with its argument specs:
+    SwiGLU with the gate's rounded product, then quantization, fused in `quantized.nvfp4_epilogue`."""
     def product(x, gate, w_up):
         with generation.chosen(nvfp4_block="mosaic"):
             rows = formats.NvFp4Block.quantized(x, jnp.float32(2.0 ** -6))

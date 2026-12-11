@@ -1,9 +1,5 @@
-"""The low-precision products' test operands, one builder each: an NVFP4 matrix of random codes under
-power-of-two block scales and its exact values (`nvfp4`), a normal draw whose blocks of the product's depth
-span a range of binades (`spread`), as the MX and NVFP4 block-scaled products' tests and matrix cells draw
-them, and a float format's values at every edge of its bits (`edge_values`), as a reading or a scaling of
-them is tested; and the packed products' one harness: a product on a route a GPU takes (`routed`) against
-its values' float64 product (`grouped_truth`)."""
+"""The low-precision products' test operands, one builder each, and the packed products' one harness:
+a product on a route a GPU takes against its values' float64 product."""
 
 import contextlib
 import itertools
@@ -17,10 +13,8 @@ from dew.nn.kernels import formats, generation
 
 
 def routed(product, *operands, cotangent=None, gpu: str | None = None, choice: str, kernel: str, **chosen):
-    """`product(*operands)` on `gpu` (assumed; the device's own where None) with `choice` named `kernel` (and
-    `chosen`'s other choices), and its first operand's gradient under `cotangent` where given (else None),
-    as one compiled program: run op by op, an interpreted launch's derivative compiled its every operation
-    apart. The route `choice` reported is `kernel`'s."""
+    """`product(*operands)` and its first operand's gradient under `cotangent` (else None), as one
+    compiled program: op by op, an interpreted launch's derivative compiled its every operation apart."""
     def run(cotangent, rows, *rest):
         if cotangent is None:
             return product(rows, *rest), None
@@ -47,9 +41,7 @@ def grouped_truth(rows, values: np.ndarray, sizes=None) -> np.ndarray:
 
 
 def nvfp4(seed: int, depth: int, width: int, *, scale: float) -> tuple[formats.NvFp4, np.ndarray]:
-    """An NVFP4 matrix (`formats.NvFp4.of`) of random E2M1 codes (`fake_quant.E2M1`, each code's value) under
-    power-of-two block scales from 2^-3 to 2^3 and the tensor's `scale`, and its values in float64, each
-    exact: code times block scale times `scale`."""
+    """An NVFP4 matrix (`formats.NvFp4.of`) of random E2M1 codes and its values in float64, each exact."""
     rng = np.random.default_rng(seed)
     magnitudes = fake_quant.E2M1[rng.integers(0, 16, size=(depth, width))].astype(np.float64)
     block = np.exp2(rng.integers(-3, 4, size=(depth // 16, width)))
@@ -68,10 +60,8 @@ def spread(rng: np.random.Generator | int, shape: tuple[int, ...], block: int) -
 
 
 def edge_values(dtype) -> np.ndarray:
-    """A float format's values across every binade, of both signs, from their bits: zeros, subnormals of
-    every leading bit's place and the least and largest, the least normal and the largest, normals across
-    every exponent, and significands of ties to even at every shift (1.5, 3 and an ulp, a subnormal's 0b11
-    and 0b101 leads): every edge of a reading or a scaling of its bits."""
+    """A float format's values of both signs from their bits, every edge of reading or scaling them:
+    binades, subnormal leads, extremes, and ties to even at every shift (1.5, 3 + an ulp, 0b11, 0b101)."""
     limits = jnp.finfo(dtype)
     word = np.dtype(f"uint{limits.bits}")
     width = limits.nmant

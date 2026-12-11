@@ -1,6 +1,5 @@
-"""Check-1 accuracy, stage decode, BitNet b1.58 activation quantization + STE, sm80/sm90 compilation, and
-TF32 grouped/dense Mosaic GEMM tests (`gemm.ternary_weight_product`, `formats.TernaryWeights`, rows 1464,
-3428)."""
+"""`gemm.ternary_weight_product` and `formats.TernaryWeights` (rows 1464, 3428): check-1 accuracy,
+BitNet b1.58 activation quantization with its STE, decode, and sm80/sm90 and Mosaic compilation."""
 
 from __future__ import annotations
 
@@ -25,9 +24,8 @@ from dew.nn.kernels.templates.gemm import packed
 
 
 def test_ternary_weights_pack_decode_and_stage_match_bitwise():
-    """`formats.TernaryWeights` packs 16 2-bit codes per uint32 word (`0->0`, `1->+1`, `2->-1`, `3->0`),
-    matches a stage's decode (`packed.stage_decoded_words`) bitwise, and validates form version & scale
-    shapes (row 1464)."""
+    """`formats.TernaryWeights`: 16 2-bit codes per uint32 word (`0->0`, `1->+1`, `2->-1`, `3->0`);
+    form-version and scale-shape validation (row 1464)."""
     rng = np.random.default_rng(1464)
     w = jnp.asarray(rng.standard_normal((256, 64)), jnp.float32)
     packed_w = formats.TernaryWeights.of(w)
@@ -69,11 +67,8 @@ def test_ternary_weights_pack_decode_and_stage_match_bitwise():
 @pytest.mark.parametrize("devices", [2, 4], ids=["whole groups a device", "groups cut by the devices"])
 @pytest.mark.mesh(devices=4)
 def test_a_depth_split_ternary_matrix_decodes_on_an_explicit_mesh(devices):
-    """A 512-deep ternary matrix whose depth an Explicit 'tensor' axis splits (its words' last axis: two
-    devices each a whole 256-deep group, or four each half a group), jitted: its codes are the unsplit
-    matrix's, placed by the same depth. Each group's staged order is undone where it lies, as an NVFP4
-    matrix's (`formats._unstaged`; row 14097's class: a gather across the split depth
-    had no placement)."""
+    """`formats._unstaged`: a 256-deep group's staged order undone where it lies, whole or half per device,
+    as an NVFP4 matrix's (row 14097's class: a gather across the split depth had no placement)."""
     from jax.sharding import AxisType, PartitionSpec
 
     rng = np.random.default_rng(14098)
@@ -92,11 +87,8 @@ def test_a_depth_split_ternary_matrix_decodes_on_an_explicit_mesh(devices):
 @pytest.mark.parametrize("columns", [False, True], ids=["a-scale-a-matrix", "a-scale-a-column"])
 @pytest.mark.parametrize("interpret", [False, True], ids=["xla", "mosaic"])
 def test_a_ternary_matrixs_columns_multiply_as_its_products_columns(interpret, columns):
-    """A ternary matrix's output columns in spans that cut its tiles (5 to 70 and 130 to 161, 96 columns,
-    `TernaryWeights.columns`), its scale one a matrix or one a column, multiplied on the XLA route and the
-    interpreted Mosaic one (its narrower matrix padded to whole tiles and trimmed) are those columns of its
-    whole product, bit for bit, its rows quantized a token at a time alike, each product's route the one asked
-    (row 15047)."""
+    """`TernaryWeights.columns`, spans cutting its tiles; on Mosaic the narrower matrix padded to whole
+    tiles and trimmed, rows quantized a token at a time alike (row 15047)."""
     spans = ((5, 70), (130, 161))
     rng = np.random.default_rng(15047)
     values = rng.integers(-1, 2, size=(256, 192)).astype(np.float32)
@@ -139,9 +131,7 @@ def test_ternary_weight_product_holds_check_1_on_both_routes():
 
 
 def test_a_grouped_ternary_weight_product_is_exact_at_every_scale_shape():
-    """A grouped ternary product of small integer rows is its decoded ragged dot exactly at a scalar, a
-    per-column, a per-group and a per-group-column scale, on both routes and through `gemm.gemm` (row
-    1464)."""
+    """`gemm.ternary_weight_product` equal to its decoded ragged dot (row 1464)."""
     rng = np.random.default_rng(1465)
     x_g = jnp.asarray(rng.integers(-3, 4, size=(64, 256)), jnp.bfloat16)
     w_g = jnp.asarray(rng.standard_normal((2, 256, 64)), jnp.float32)
@@ -163,10 +153,8 @@ def test_a_grouped_ternary_weight_product_is_exact_at_every_scale_shape():
 
 @pytest.mark.mesh(devices=2)
 def test_a_column_split_ternary_pullback_over_an_odd_half_width_runs_on_an_explicit_mesh():
-    """A ternary product 6146 columns wide (3073 a device) whose per-column scale an Explicit axis of two
-    devices splits by those columns, its cotangent placed as its output is and unplaced, jitted under its
-    mesh and outside its context (the placed arguments' types carrying it): its rows' gradient is the unsplit
-    one's, exactly over small integers, its rows whole."""
+    """`gemm.ternary_weight_product`'s pullback; outside `jax.set_mesh` the placed arguments' types
+    carry the mesh."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     rng = np.random.default_rng(14261)
@@ -197,10 +185,8 @@ def test_a_column_split_ternary_pullback_over_an_odd_half_width_runs_on_an_expli
 
 @pytest.mark.mesh(devices=2)
 def test_an_eager_ternary_pullback_of_explicitly_split_rows_runs_outside_its_mesh():
-    """A ternary product of rows an Explicit axis splits by their rows, pulled back eagerly (no `jit`)
-    outside its mesh's context, the cotangent placed as the product is and unplaced: the rows' gradient is
-    the unsplit one's, exactly over small integers, the pullback's seed made on the rows' own devices
-    (an eager allocation at an abstract mesh had no devices)."""
+    """`gemm.ternary_weight_product`: the pullback's seed made on the rows' own devices (an eager
+    allocation at an abstract mesh had no devices)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     rng = np.random.default_rng(14264)
@@ -223,12 +209,7 @@ def test_an_eager_ternary_pullback_of_explicitly_split_rows_runs_outside_its_mes
 
 @pytest.mark.mesh(devices=2)
 def test_a_broadcasts_transpose_sums_a_split_cotangent_keeping_its_placement():
-    """`sharding.unbroadcast` of a `[8, 16, 64]` cotangent an Explicit axis splits by its leading rows, back
-    to each operand shape broadcast to it (a rank-changing `[1, 64]` under a batch axis, a widened `[8, 1,
-    64]`, a trailing `[64]`, a scalar), jitted under its mesh and outside its context: the sum JAX's own
-    broadcast pullback gives of the plain cotangent, exactly over small integers, its placement the split
-    cotangent's sum's where its rows remain (a pullback traced from plain zeros refused
-    the split cotangent)."""
+    """`sharding.unbroadcast`: a pullback traced from plain zeros refused the split cotangent."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     from dew.nn import sharding
@@ -302,9 +283,8 @@ PACKED_COMPILES = {
     "window, prefill": (lambda: formats.Bf16Window.of(np.ones((2560, 9728), jnp.bfloat16)), (4096, 2560),
                         gemm.window_product),
 }
-"""Packed products' Mosaic launches by a sample matrix, the rows, and the product: the ternary one (row 1464),
-and a window's, each stage decoded in place, at a Qwen3-4B projection's shape, a decode step's rows and a
-prefill's (row 5387)."""
+"""Packed products' Mosaic launches: the ternary one (row 1464), and a window's, each stage decoded
+in place, at a Qwen3-4B projection's shape (row 5387)."""
 
 
 @pytest.mark.parametrize("product", PACKED_COMPILES)
@@ -413,11 +393,8 @@ def test_fp32_tf32_grouped_and_dense_gemm_derives_and_compiles_on_mosaic(gpu: st
 
 @pytest.mark.mesh(devices=2)
 def test_a_packed_products_transpose_holds_in_a_checked_map_linear_transpose_and_an_empty_width():
-    """A packed ternary product's input gradient in a `shard_map` over two CPU devices that checks the axes
-    its values vary over, the rows and codes the same on every device and each device its own scale, is
-    each device's partial summed, as the decoded product written plainly gives it, exactly; with each
-    device's codes its own, their partials sum before the scale joins; its transpose by
-    `jax.linear_transpose` is its VJP's; and a product of no columns pulls back zeros (row 1464)."""
+    """`gemm.ternary_weight_product`'s VJP: device partials summed as the plain decoded product sums them,
+    before the scale joins when codes vary by device (row 1464)."""
     rng = np.random.default_rng(1464)
     codes = jnp.asarray(rng.integers(-1, 2, (256, 32)), jnp.float32)
     weights = formats.TernaryWeights.of(codes, scale=jnp.float32(1.0))
@@ -503,9 +480,8 @@ def test_a_packed_products_input_gradient_differentiates_in_its_scale():
 
 
 def test_swapped_register_decode_holds_for_ternary_at_skinny_rows():
-    """Skinny decode products (`M=13`) for `TernaryWeights` decode directly into `wgmma` register operand A
-    (`packed_rows=True`, zero SMEM staging), matching the decoded fp32 dot bitwise under forced `mosaic`,
-    rejecting `splits=2`, and compiling spill-free on sm90 (row 5387)."""
+    """`ternary.MosaicTernaryPackedGmm`: `TernaryWeights` decode directly into `wgmma` register operand A
+    (`packed_rows=True`, zero SMEM staging), compiling spill-free on sm90 (row 5387)."""
     from dew.nn.kernels import tuning
     from dew.nn.kernels.templates.gemm import ternary, tiling
 
@@ -550,11 +526,8 @@ def test_swapped_register_decode_holds_for_ternary_at_skinny_rows():
 
 @pytest.mark.mesh(devices=2)
 def test_a_named_ternary_launch_takes_whole_rows_and_words_beside_a_split_scale():
-    """A ternary product named Mosaic's (interpreted on this CPU) whose rows and codes are whole on two
-    devices and whose per-column scale alone an Explicit axis splits, jitted outside the mesh's context: its
-    launch reads the rows and the words (the scale multiplies its product after it, `factored`), so it
-    runs, each column its codes' product times its scale (its admission read the
-    scale and refused the named launch)."""
+    """`factored`: the scale multiplies the product after the launch, which reads only rows and words;
+    admission once read the scale and refused the named launch."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
@@ -579,12 +552,8 @@ def test_a_named_ternary_launch_takes_whole_rows_and_words_beside_a_split_scale(
 @pytest.mark.parametrize("grouped", [False, True], ids=["dense", "grouped"])
 @pytest.mark.mesh(devices=2)
 def test_reverse_mode_over_a_packed_pullback_takes_its_scales_gradient_placed_as_it(grouped):
-    """Reverse mode over a ternary rows' pullback in its scale (the gradient of the pulled-back rows' sum),
-    its rows and their cotangent split over two devices (an Explicit axis's placement, jitted in its mesh's
-    context and outside it, and a checked `shard_map`'s varying rows), its scale every device's (one, or a
-    bank's one a group, `[2, 1, 1]`, read at each row): the scale's gradient is the unsplit one's, typed and
-    placed as the scale (the transpose's adjoint kept the rows' variation and
-    placement, which JAX refused for the replicated scale)."""
+    """`gemm.ternary_weight_product`'s pullback: the transpose's adjoint kept the rows' variation and
+    placement, which JAX refused for the replicated scale."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     rng = np.random.default_rng(14093)
@@ -628,11 +597,8 @@ def test_reverse_mode_over_a_packed_pullback_takes_its_scales_gradient_placed_as
 
 @pytest.mark.parametrize("use_bias", [False, True], ids=["no bias", "bias"])
 def test_a_dense_layer_serves_a_packed_ternary_kernel_as_its_ternary_product(use_bias):
-    """A Dense layer whose `quantization` collection holds a packed BitNet b1.58 kernel
-    (`formats.TernaryWeights`, a checkpoint's weight served as its codes, row 1464) holds no kernel parameter
-    and computes BitNet's product of it plus its bias, rounded once to its dtype, bitwise: its inputs
-    quantized a token at a time to int8, times the unpacked {-1, 0, 1} codes, summed exactly, then the
-    scales; its scale frozen (no cotangent), its inputs' straight through."""
+    """`formats.TernaryWeights` in `Dense`'s `quantization` collection: a checkpoint's weight served as
+    its codes (row 1464), no kernel parameter; its inputs' gradient straight through."""
     from dew.nn.dense import QUANTIZATION, Dense
 
     rng = np.random.default_rng(1464)

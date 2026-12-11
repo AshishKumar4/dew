@@ -1,7 +1,5 @@
-"""The dense GEMM's routes and resources as its receipts and its reference's state them: each GPU
-generation's declared cells derived from the receipts that timed its products (`grouped_cells`,
-`grouped_matmul.DECLARED`), and a split launch's fp32 partials within the workspace the reference's
-library holds (`GpuTarget.reference_workspace`, row 12850)."""
+"""Per-GPU dense GEMM routes from their timing receipts (`grouped_cells`, `grouped_matmul.DECLARED`);
+a split launch's fp32 partials within `GpuTarget.reference_workspace` (row 12850)."""
 
 import functools
 
@@ -24,10 +22,8 @@ def consumed(tile, *sides):
 def _dense_case(generation_name: str, made: grouped_cells.Made, matrix: tuple[int, int], rows: int,
                 dtype=jnp.bfloat16, stored=None, precision=jax.lax.Precision.DEFAULT,
                 epilogue=None, prologue: str | None = None, groups: int = 1) -> grouped_matmul.GroupedCase:
-    """The `GroupedCase` of a product of `dtype` operands on `generation_name` making `made` of `matrix` `[in,
-    out]` over `rows` into `stored` (`grouped_cells.STORED` where None), declared at `precision`; its output
-    written through a receipt's `epilogue` or its rows formed by `prologue` where given; grouped over `groups`
-    matrices where more than one."""
+    """The `GroupedCase` of `made` on `generation_name`, `matrix` read as `[in, out]`;
+    `stored` defaulting to `grouped_cells.STORED[made]`; a `prologue` displaces a receipt's `epilogue`."""
     from dew.nn.kernels.templates.product import declared
 
     width_in, width_out = matrix
@@ -73,10 +69,8 @@ def _biased(x, scale, bias):
 
 
 def _formed(rows: int, depth: int, prologue: str | None) -> dict:
-    """A call's prologue options: an RMS norm's apply (`"normed"`) or a row's scale and a depth's bias
-    (`"biased"`) over `rows` x `depth` bf16 rows, each stating its program (`hooks.prologue_form`, as
-    `fused_gemm` states its stage) with an fp32 value of each row's and a bf16 one of each depth's its sides,
-    or a shift stating none and reading none (`"shifted"`), or none (`None`)."""
+    """A call's prologue options: an RMS norm's apply (`"normed"`) or a row's scale and depth's bias
+    (`"biased"`), each stating its program (`hooks.prologue_form`), or an unstated shift (`"shifted"`)."""
     from dew.nn.kernels.templates.gemm.hooks import Hooks, StatedPrologue, prologue_form
 
     if prologue is None:
@@ -104,10 +98,8 @@ def _route(case: grouped_matmul.GroupedCase) -> str:
 
 @pytest.mark.parametrize("board", grouped_cells.SCOREBOARDS, ids=lambda board: board.evidence.split()[0])
 def test_a_scoreboards_products_run_the_template_where_at_parity_and_its_kind_elsewhere(board):
-    """A dense kind runs the template whole only where every product any receipt timed of it is at parity in
-    time and temporaries and its step holds no more (kernel-templates.md §1); a kind
-    with a product lagging keeps XLA's dot, its products at parity the template's over their timed rows,
-    its lagging ones and every product it did not time XLA's (`grouped_cells.Scoreboard`)."""
+    """`grouped_cells.Scoreboard`: parity in time and temporaries, its step holding no more
+    (kernel-templates.md §1); one lagging product keeps its kind on XLA's dot."""
     untimed = (3 * 1024 + 64, 8 * 1024 + 64)
     for made, projections in board.times.items():
         lags = any(timing.winner == "xla" for timing in grouped_cells.timings()
@@ -130,12 +122,8 @@ def test_a_scoreboards_products_run_the_template_where_at_parity_and_its_kind_el
 
 
 def test_a_gh200s_dense_products_run_the_route_that_won_them_at_todays_cublas():
-    """Each GH200 dense product re-timed at today's cuBLAS (`grouped_cells.GH200_DENSE`) is its receipt's own
-    cell, its matrix over its rows, and runs the route its receipts hold: XLA's dot where the template ran
-    behind past parity, the template where it was at parity or faster (its ratio within `generation.PARITY`),
-    the ratio it states its own (`grouped_cells.timed_ratio`). At rows no receipt timed, its forwards, input
-    gradients (since row 15799) and kernel gradients are XLA's (`GH200_KINDS`); a cell no re-timing replaced
-    keeps its route (a 2560 -> 1024 input gradient timed apart at other rows, the template's)."""
+    """`grouped_cells.GH200_DENSE`, the template within `generation.PARITY`; untimed rows XLA's per
+    `GH200_KINDS` (input gradients since row 15799), a 2560 -> 1024 one timed apart keeping its route."""
     for made, matrices in grouped_cells.GH200_DENSE.items():
         for matrix, timed in matrices.items():
             for rows, ratio in timed.items():
@@ -154,12 +142,8 @@ def test_a_gh200s_dense_products_run_the_route_that_won_them_at_todays_cublas():
 
 
 def test_a_gh200s_normed_projections_run_the_norm_apart_at_todays_cublas():
-    """The GH200's normed projections re-timed at today's cuBLAS (`grouped_cells.GH200_NORMED`), whose norm in
-    the template's prologue ran behind the norm then XLA's dot, run XLA's dot at the rows timed (row 15859);
-    rows between them none timed formed, so no formed cell recognizes them and a 4096 -> 6144 kernel gradient
-    at 8,192 takes its bare receipt's route (the template's); an A100's (`NORMED`) keep the template. A
-    prologue whose stated program is no norm's apply, though it reads a norm's sides (a row's scale and a
-    depth's bias), or one stating none (a shift), is no formed cell (rows 15864, 15869)."""
+    """`grouped_cells.GH200_NORMED`: the template's prologue norm trailed norm then XLA's dot (row 15859);
+    a prologue reading a norm's sides yet stating no norm's apply is no formed cell (rows 15864, 15869)."""
     for timed in grouped_cells.GH200_NORMED:
         for matrix in sorted(timed.matrices):
             case = _dense_case("sm90", grouped_cells.Made.FORWARD, matrix, timed.most, prologue="normed")
@@ -179,11 +163,8 @@ def test_a_gh200s_normed_projections_run_the_norm_apart_at_todays_cublas():
 
 @pytest.mark.parametrize(("producer", "normed"), [("normed", True), ("biased", False)])
 def test_a_fused_products_prologue_states_a_norms_apply_only_where_its_producer_is_one(producer, normed):
-    """A product whose left operand a producer forms, fused into its prologue (`fused_gemm.fused`), on an
-    A100 whose dense forwards the template runs: the prologue its dispatcher weighs (`grouped_matmul.weighed`,
-    the call as `grouped_case` reads it) states a norm's apply (one of `grouped_cells.NORM_APPLIES`, the
-    programs the formed receipts hold for) where the producer is an RMS norm, and another program where it
-    reads the same row and depth values but adds the depth's (row 15869)."""
+    """`fused_gemm.fused` under `grouped_matmul.weighed`; `grouped_cells.NORM_APPLIES` the programs formed
+    receipts hold for; the other producer reads the same values but adds the depth's (row 15869)."""
     from dew.nn import norms
     from dew.nn.kernels import fused_gemm
     from dew.nn.kernels.templates.gemm.hooks import StatedPrologue, given_hook
@@ -220,12 +201,8 @@ RECEIPTS = {f"{matrix[0]}x{matrix[1]} at {timed.fewest}": (timed, matrix)
 
 
 def test_an_epilogued_product_runs_its_receipts_winner_or_else_its_bare_products_route():
-    """A GH200's epilogued forwards (sm90): each timed with its epilogue,
-    convert or two fp32 residuals' adds then a convert, the route that won its receipt
-    (`grouped_cells.EPILOGUED`, `EPILOGUED_GH200`); each no receipt timed with its epilogue, the route its
-    bare product takes, whichever cell gives it: the 4B's 2560 -> 1024 at 24,576 tokens its matrix's (FOUR_B,
-    the template), a 4096 -> 2560 at 12,288 its matrix's (GH200_DENSE, XLA), and a B200's 2560 -> 64 at
-    24,576 its matrix's (the B200 grid, XLA) where its kind declares none."""
+    """GH200 receipts (`grouped_cells.EPILOGUED`, `EPILOGUED_GH200`) timed with the epilogue fused;
+    otherwise the bare product's cell: FOUR_B (template), GH200_DENSE or the B200 grid (XLA)."""
     forward = grouped_cells.Made.FORWARD
     for name, (timed, matrix) in RECEIPTS.items():
         case = _dense_case("sm90", forward, matrix, timed.fewest, epilogue=timed.epilogue)
@@ -259,12 +236,8 @@ def _gelu_tanh(power: int):
 
 
 def _activations():
-    """Each entrywise function of an up projection's fp32 sums before its bf16 convert, and whether a GH200
-    receipt timed it fused faster (`grouped_cells.EPILOGUED_FORMS_GH200`): GELU's tanh form, ReLU squared and
-    Dew's logistic's arithmetic (`precision.logistic_value`) as the receipts wrote them, ReLU squared and the
-    logistic as Dew's activations compute them too (`activations.relu2`, `activations.logistic`, its span
-    joining the epilogue as its arithmetic); no receipt's GELU at a fifth power, its exponent alone apart, or
-    SiLU, which ran behind."""
+    """Entrywise functions of an up projection's fp32 sums before bf16, and whether a GH200 receipt timed
+    it fused faster (`grouped_cells.EPILOGUED_FORMS_GH200`); no receipt's fifth-power GELU; SiLU behind."""
     from dew.nn import activations, precision
 
     return {"gelu tanh": (_gelu_tanh(3), True), "gelu at a fifth power": (_gelu_tanh(5), False),
@@ -277,11 +250,8 @@ def _activations():
 @pytest.mark.parametrize("name", ["gelu tanh", "gelu at a fifth power", "relu squared", "dew's relu2",
                                   "logistic", "dew's logistic", "silu"])
 def test_a_fused_ups_entrywise_epilogue_runs_the_template_where_its_receipt_timed_it(name):
-    """Qwen3.5-4B's MLP up on a GH200 at 12,288 rows, an entrywise function then a bf16 convert written after
-    its product (`fused_gemm.fused`): where the epilogue the fused call states is one a receipt declared
-    (`grouped_cells.GELU_TANH`, `RELU_SQUARED`, `LOGISTIC`, row 15741), whether the caller wrote it or Dew's
-    activations compute it, the launch its dispatcher weighs is the template's; any other, another exponent
-    or a function that ran behind, runs its bare product's route."""
+    """`fused_gemm.fused`: epilogues a receipt declared (`grouped_cells.GELU_TANH`, `RELU_SQUARED`,
+    `LOGISTIC`, row 15741), caller's or Dew's; another exponent or one that ran behind: the bare route."""
     from dew.nn.kernels import fused_gemm
     from dew.nn.kernels.templates.gemm.hooks import StatedEpilogue, given_hook
 
@@ -306,10 +276,8 @@ def test_a_fused_ups_entrywise_epilogue_runs_the_template_where_its_receipt_time
 
 
 def test_a_receipts_hook_states_its_own_form_whatever_scope_first_asks():
-    """A receipt's prologue and epilogue (`grouped_cells.Prologue`, `Epilogue`) first stated within a scope of
-    the caller's own (the algebra pass off, a norm kernel named, routes collected): each states the form the
-    receipts' own settings give, as the cells' declarations do, selecting and reporting no route (its norm
-    the portable arithmetic, no kernel's)."""
+    """`grouped_cells.Prologue`, `Epilogue`: the form the receipts' own settings give, its norm the
+    portable arithmetic, no kernel's."""
     from dew.algebra import program
 
     with program.passes(on=False), generation.chosen(rms_norm="pallas"), generation.routes() as routes:
@@ -323,11 +291,8 @@ def test_a_receipts_hook_states_its_own_form_whatever_scope_first_asks():
 
 
 def test_a_promoted_products_route_is_its_precisions_not_a_receipts():
-    """A bf16 product into fp32 whose call asks each step's partial added apart (promoted,
-    `templates.product.promoted`), on a GH200 at a matrix and rows whose cells declare XLA's (FOUR_B_CELLS',
-    GH200_DENSE's): its cell no declaration holds (`Kind.promoted`), so the template runs it
-    where it takes the call, XLA's dot summing as the tensor cores do; the same product unpromoted keeps its
-    declared XLA (row 15757)."""
+    """`templates.product.promoted`: XLA's dot sums as the tensor cores do, not each partial apart, so
+    no declaration holds `Kind.promoted` cells; unpromoted, FOUR_B_CELLS'/GH200_DENSE' XLA (row 15757)."""
     forward, highest = grouped_cells.Made.FORWARD, jax.lax.Precision.HIGHEST
     for matrix, rows in (((9216, 2560), 24576), ((4096, 2560), 12288)):
         plain = _dense_case("sm90", forward, matrix, rows, stored=jnp.float32)

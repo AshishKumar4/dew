@@ -1,6 +1,5 @@
-"""A frozen bfloat16 matrix's lossless 13-bit window (`formats.Bf16Window`, row 5387): each weight its bits
-again decoded, a group past its escapes refused by its site's name, and a Dense served its window as its
-kernel (`quantization.bf16_windows`), its variables' kernels back bitwise (`decoded_packed`)."""
+"""`formats.Bf16Window`: a frozen bfloat16 matrix's lossless 13-bit window (row 5387), served as a
+Dense's kernel by `quantization.bf16_windows`, its kernels given back by `decoded_packed`."""
 
 import contextlib
 import dataclasses
@@ -22,9 +21,8 @@ from dew.nn.kernels.templates.gemm.packed import WINDOW
 
 
 def _drawn(shape, seed=5387) -> np.ndarray:
-    """A normal bfloat16 weight draw (a trained projection's scale) beside the edges its window codes:
-    signed zeros, subnormals and a tiny weight among its escapes, a group's floor `2^b` exactly, and a group
-    anchored at the largest finite and holding infinities and NaNs (each its bits)."""
+    """bfloat16 weights beside the edges their window codes: signed zeros, subnormals and a tiny weight
+    as escapes, a group's floor `2^b` exactly, and a group at the largest finite with ±inf and a NaN."""
     rng = np.random.default_rng(seed)
     weights = rng.normal(0.0, 0.02, shape).astype(jnp.bfloat16)
     bits = weights.view(np.uint16)
@@ -47,13 +45,8 @@ def test_a_bf16_window_decodes_every_weight_to_its_bits():
 
 
 def test_a_window_codec_at_another_meta_layout_decodes_in_its_stages_and_reads_as_anothers():
-    """The window codec at a layout of eight meta words a group, its base and escapes moved among them
-    (`packed.WindowLayout`, the one descriptor its encoder, its decode, its stage reader and its stream
-    read, row 13707; this Dew serves its own): its meta the default encoding's words relocated alone
-    (`formats.window_planes`); its decode (`formats.window_weights`) and every lane of each step the shared
-    stage walk decodes from its blocks and its step's meta halves (`packed.packed_lanes`, a step's 32 halves,
-    `PackedWeightFormat.meta_columns`), its weights' bits; and a window holding its planes and its form is
-    refused by this Dew's check (its digest another layout's)."""
+    """`packed.WindowLayout`, the one descriptor its encoder, its decode, its stage reader and its stream
+    read (row 13707); this Dew serves its own."""
     drawn = _two_steps()
     depth, width = drawn.shape
     moved = packed.WindowLayout(meta_words=8, base_word=5, escape_words=(6, 2))
@@ -88,10 +81,8 @@ def test_a_window_codec_at_another_meta_layout_decodes_in_its_stages_and_reads_a
 
 
 def test_a_window_saved_before_its_layout_was_a_descriptor_restores():
-    """A window whose form is the digest every saved `Bf16Window` has stored (`bf16-window-v2` and both
-    planes' staged orders: 05 34 8c 5a 97 fb 62 4d, as an earlier Dew encoded it) passes this Dew's check
-    and decodes to its weights, its words and meta this Dew's encoding's (the layout's
-    fingerprint folded into the served layout's digest refused every saved window)."""
+    """`Bf16Window`: the digest every saved window stored (`bf16-window-v2` and both planes'
+    staged orders); the layout's fingerprint folded into the served layout's digest refused them all."""
     drawn = _two_steps()
     encoded = Bf16Window.of(drawn)
     stored = bytes([5, 52, 140, 90, 151, 251, 98, 77])
@@ -100,9 +91,8 @@ def test_a_window_saved_before_its_layout_was_a_descriptor_restores():
 
 
 def test_a_group_past_its_escapes_is_refused():
-    """A group holding as many nonzeros below its window as it stores escapes (`packed.WindowLayout.escapes`:
-    tiny weights, 2^-20, beside 0.25) is held, each weight its bits again; one more is refused, where no
-    window holds it."""
+    """`packed.WindowLayout.escapes`: 2^-20 beside 0.25 lies below the group's window and takes an escape;
+    past the last escape, no window holds it."""
     weights = np.full((128, 4), 0.25, jnp.bfloat16)
     weights[:WINDOW.escapes, 3] = np.asarray(2.0 ** -20, jnp.bfloat16)
     np.testing.assert_array_equal(np.asarray(Bf16Window.of(weights).decoded()).view(np.uint16),
@@ -113,9 +103,8 @@ def test_a_group_past_its_escapes_is_refused():
 
 
 def test_a_dense_served_its_window_is_its_kernels_product_and_its_kernel_comes_back():
-    """A bfloat16 Dense whose kernel `bf16_windows` stores as its window computes what it computes over its
-    kernel, bit for bit (its product of exact dyadic values, its bfloat16 bias added past it as Dense adds
-    one), and `decoded_packed` gives its kernel back bitwise, the collection gone."""
+    """`quantization.bf16_windows`, `quantization.decoded_packed`: a product of exact dyadic values, its
+    bfloat16 bias added past it as Dense adds one."""
     rng = np.random.default_rng(5387)
     kernel = (rng.integers(-64, 64, (256, 64)) / 16.0).astype(jnp.bfloat16)
     bias = (rng.integers(-8, 8, (64,)) / 4.0).astype(jnp.float32)
@@ -133,10 +122,8 @@ def test_a_dense_served_its_window_is_its_kernels_product_and_its_kernel_comes_b
 
 
 def _two_steps(seed: int = 5387) -> np.ndarray:
-    """`_drawn`'s edges in a first 256-deep step and, in a second, a draw 2**-20 smaller (other bases) whose
-    column 5 holds, in its first group, one weight setting its window and four distinct weights 30 to 35
-    binades below it (its four escapes, of signs and binades of their own): a launch reading step zero's
-    words or meta, or an escape's other slot, decodes the second wrong."""
+    """Two steps, the second's column 5 holding a weight setting its group's window and four escapes:
+    a launch reading step zero's words or meta, or an escape's other slot, decodes the second wrong."""
     scale = np.float32(2.0 ** -20)
     second = _drawn((256, 64), seed + 1).astype(np.float32)
     second = np.where(np.isfinite(second), second * scale, 0.0)
@@ -153,13 +140,8 @@ def _flipped(form: bytes) -> bytes:
 
 @pytest.mark.parametrize("grouped", [False, True], ids=["dense", "grouped"])
 def test_a_window_product_decoded_in_its_stages_is_its_weights_product(grouped):
-    """A window over two 256-deep steps (`_two_steps`: signed zeros, subnormals, escapes, a group's floor, a
-    group near the largest finite, infinities and NaNs, and a second step of other bases and escapes) times
-    the rows of the identity, each output entry one weight times one: its product on the template's route,
-    each stage decoded in place (interpreted), and on XLA's, the decoded matrix's, each XLA's plain product
-    of the weights themselves, bit for bit (a NaN where it is NaN), dense and grouped (two groups of
-    finite weights, the second's reversed in its columns, each group's rows the even or the odd depths, so
-    each reads both steps); the route each took reported."""
+    """`gemm.window_product`, the template's route decoding each stage in place, XLA's the whole matrix;
+    identity rows, each entry one weight; each group's rows even or odd depths, reading both steps."""
     weights = _two_steps()
     depth = weights.shape[0]
     rows = np.eye(depth, dtype=jnp.bfloat16)
@@ -195,11 +177,8 @@ def test_a_window_product_decoded_in_its_stages_is_its_weights_product(grouped):
 
 @pytest.mark.parametrize("kernel", ["mosaic", "xla"])
 def test_a_windows_columns_multiply_as_its_products_columns(kernel):
-    """A window's output columns in spans of whole launch tiles (0 to 64 and 128 to 192, `Bf16Window.columns`,
-    `window.takes_width`), each column's groups, bases and escapes its own, times the rows of the identity on
-    the template's route (interpreted) and XLA's are those columns of its whole product, bit for bit, each
-    product's route the one asked; a width of no whole tile (96 columns) is no launch's (row 15047: its
-    columns read apart keep the whole call, `dew.nn.dense.column_product`)."""
+    """`Bf16Window.columns`, each column's groups, bases and escapes its own; row 15047: a width of no
+    whole tile is no launch's, `window.takes_width`; `dew.nn.dense.column_product` keeps the whole call."""
     from dew.nn.kernels.templates.gemm.window import takes_width
 
     spans = ((0, 64), (128, 192))
@@ -220,10 +199,8 @@ def test_a_windows_columns_multiply_as_its_products_columns(kernel):
 
 
 def test_a_windows_columns_below_its_launchs_tile_decode_and_multiply_as_its_own():
-    """A window's columns in spans that cut its launch's tiles and the depth's 32-deep groups' columns (5 to
-    37 and 64 to 96, `Bf16Window.columns`): each column's bases and escapes its own, they decode to those
-    columns of its decode (`decoded`), and multiply on XLA's route as those columns of its whole product,
-    bit for bit, each weight's bits again (row 15047)."""
+    """`Bf16Window.columns` on spans cutting the launch's tiles and the depth's 32-deep groups: each
+    column keeps its own bases and escapes (row 15047)."""
     spans = ((5, 37), (64, 96))
     weights = _two_steps()
     window = Bf16Window.of(np.concatenate([weights, weights[:, ::-1]], axis=1))
@@ -303,21 +280,14 @@ SERVED = {
     "a whole algorithm under a narrowing run": functools.partial(
         _served_algorithm, jax.lax.DotAlgorithmPreset.F32_F32_F32, "F16_F16_F32"),
 }
-"""Dense layers a window serves, each `(layer, variables, rows, the run's matmul precision)`: one computing in
-float32 over a bfloat16 kernel (rows `1 + 2**-9`, which bfloat16 rounds away: a window multiplies bfloat16
-rows alone, `gemm.window_product`); one of no dtype over bfloat16 rows and kernel and a float32 bias (flax's
-promotion computes in float32), and one boxing its kernel with its logical axes (`nn.LogicallyPartitioned`);
-a bfloat16 one whose bias is stored bfloat16 (`2**-8`, over a column `[1, 2**-8, 0, ...]` and rows of ones:
-its product rounds before the bias adds, two ties to even, `1`, not once with it, `1 + 2**-7`); and ones
-stating a dot algorithm that narrows its operands (`F16_F16_F32`: a bfloat16 row of `2**-30` is zero in fp16),
-or `F32_F32_F32` under a run's narrowing one, the window's dot reading the run's."""
+"""Layers a window serves: `gemm.window_product` multiplies bfloat16 rows alone (`1 + 2**-9` lost);
+a narrow bias adds to a rounded product; fp16 zeroes `2**-30`; the window's dot reads the run's."""
 
 
 @pytest.mark.parametrize("case", SERVED)
 def test_a_dense_served_its_window_computes_as_over_its_kernel(case):
-    """A Dense served its window (`SERVED`) computes what it computes over its kernel, bit for bit and in its
-    dtype, or refuses alike where the backend runs no such algorithm (a CPU): the window's product multiplies
-    its operands whole, so each layer's own product runs."""
+    """`quantization.bf16_windows`: the window's product multiplies its operands whole, so each
+    layer's own product runs; where the backend runs no such algorithm (a CPU), both refuse alike."""
     layer, variables, x, run = SERVED[case]()
 
     def applied(held):
@@ -337,10 +307,8 @@ def test_a_dense_served_its_window_computes_as_over_its_kernel(case):
 
 
 def test_a_window_products_rows_cotangent_keeps_a_cancellation():
-    """A window of `+1` and `-1` columns, its product's cotangent `[1 + 2**-12, 1]` pulled back on the
-    template's route, XLA's and the one the selector takes at the highest precision: the rows' cotangent is
-    `2**-12` at each depth, the
-    cotangent's difference read whole (a product rounding it to TF32's 10 bits cancels it to zero)."""
+    """`gemm.window_product`'s pullback reads the cotangent whole: a product rounding it to TF32's 10 bits
+    cancels its difference to zero."""
     weights = np.zeros((256, 64), jnp.bfloat16)
     weights[:, 0], weights[:, 1] = 1.0, -1.0
     window = Bf16Window.of(weights)
@@ -356,9 +324,7 @@ def test_a_window_products_rows_cotangent_keeps_a_cancellation():
 
 
 def test_a_windowed_source_saves_as_its_kernels_would(tmp_path):
-    """A loaded source whose MLP's down projection `bf16_windows` stores as its window saves
-    (`Pretrained.save(variables=windowed)`) the release its own kernels save, every tensor bit for bit:
-    the export reads every packed leaf back through the one traversal (`decoded_packed`)."""
+    """`Pretrained.save` reads every packed leaf back through the one traversal, `decoded_packed`."""
     from pathlib import Path
 
     from safetensors.numpy import load_file
@@ -379,11 +345,8 @@ def test_a_windowed_source_saves_as_its_kernels_would(tmp_path):
 
 
 def test_a_windowed_fused_projection_saves_as_its_members_would(tmp_path):
-    """A bfloat16 Llama whose served tree packs its gated MLP's projections into one (`Pretrained.packed`),
-    that packed kernel `bf16_windows` stores as its window, saves the release its unpacked members save,
-    every tensor bit for bit: the export splits the window's deferred decode into its members, each
-    decoded as it is written (`PackedDecode.split`; the split refused the deferred
-    leaf)."""
+    """`PackedDecode.split`: the export splits the window's deferred decode into its members,
+    each decoded as it is written (the split refused the deferred leaf)."""
     import torch
     from flax.traverse_util import flatten_dict
     from safetensors.numpy import load_file
@@ -411,11 +374,8 @@ def test_a_windowed_fused_projection_saves_as_its_members_would(tmp_path):
 
 
 def test_a_windowed_dense_the_recipe_takes_runs_the_recipes_product():
-    """A bfloat16 Dense whose kernel `bf16_windows` stores as its window, in a role the run's FP8 recipe
-    takes (whole 128-wide blocks, the feed-forward's), computes the recipe's product of its kernel bit for
-    bit, as the layer over its kernel does: a row holding 1 and 2^-20 in one block, whose small coordinate a
-    unit weight alone reads, rounds that coordinate to zero in E4M3 where the window's exact product keeps
-    it (row 13699)."""
+    """`quantization.bf16_windows` in a role the FP8 recipe takes (whole 128-wide blocks): E4M3 rounds
+    the 2^-20 coordinate to zero where the window's exact product keeps it (row 13699)."""
     from dew.nn.kernels import generation
     from dew.nn.numerics import FP8, projection_role
 
@@ -433,10 +393,8 @@ def test_a_windowed_dense_the_recipe_takes_runs_the_recipes_product():
 
 
 def test_a_windowed_dense_with_an_fp32_bias_keeps_its_declared_tangent():
-    """A bfloat16 Dense with its bias stored fp32, its kernel a window: its tangent is Dense's own, each
-    direction's product rounded to bfloat16 before the bias's direction joins it (`dense._widened`), bit
-    for bit the layer's over its kernel: a column `[1, 2^-8, 0, ...]`, an input direction `[1, 1, 0, ...]`
-    and a bias direction -1 give 0, where an fp32 sum of the products gives 2^-8 (row 13701)."""
+    """`dense._widened`, each direction's product rounded to bfloat16 before the bias's direction joins:
+    an fp32 sum of the products gives 2^-8 where the tangent is 0 (row 13701)."""
     kernel = np.zeros((128, 64), jnp.bfloat16)
     kernel[0, 0], kernel[1, 0] = 1.0, 2.0 ** -8
     layer = Dense(64, dtype=jnp.bfloat16, param_dtype=jnp.float32)
@@ -481,10 +439,8 @@ def test_a_window_of_another_shape_than_its_dense_is_refused_on_every_route():
 
 
 def test_a_windowed_dense_under_delayed_nvfp4_records_its_rows_largest_magnitude():
-    """A bfloat16 Dense whose kernel is its window, under a delayed-scaling NVFP4 recipe that takes it,
-    reads its amax history and sows its rows' largest magnitude as the layer over its kernel does: under
-    two histories that quantize its rows apart, its output and its sown amax bit for bit the unpacked
-    layer's (row 13699)."""
+    """`quantization.bf16_windows`: the window's layer reads `NVFP4_HISTORY` as its kernel's, under
+    histories that quantize the rows apart so an ignored history would show (row 13699)."""
     from dew.nn.dense import NVFP4_AMAX, NVFP4_HISTORY
     from dew.nn.kernels import generation
     from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics, projection_role
@@ -517,10 +473,8 @@ def test_a_windowed_dense_under_delayed_nvfp4_records_its_rows_largest_magnitude
 @pytest.mark.parametrize(("compute", "rounded"), [(jnp.float32, False), (jnp.bfloat16, True)],
                          ids=["fp32 compute", "bf16 compute"])
 def test_gemm_over_a_window_computes_in_its_calls_dtype(compute, rounded):
-    """`gemm.gemm` over a bfloat16 window computes in its call's `compute` (row 13686): fp32 rows of
-    1 + 2^-9 under fp32 compute keep their low bit (the decoded kernel's ordinary product), under bf16
-    compute read as 1 (the window's product), each output its exact oracle: its kernel sixteenths of small
-    integers, every sum exact in float32 (testing.md's oracle rule)."""
+    """`gemm.gemm` (row 13686): 1 + 2^-9 keeps its low bit in fp32 (decoded kernel's product), reads
+    as 1 in bf16 (window's product); sixteenths keep float32 sums exact (testing.md's oracle rule)."""
     rng = np.random.default_rng(13686)
     kernel = (rng.integers(-64, 64, (128, 64)) / 16.0).astype(np.float64)
     x = np.full((8, 128), 1 + 2.0 ** -9)
@@ -531,11 +485,8 @@ def test_gemm_over_a_window_computes_in_its_calls_dtype(compute, rounded):
 
 
 def test_gemm_over_a_window_into_bf16_at_the_highest_precision_takes_the_windows_launch():
-    """`gemm.gemm` over a bfloat16 window into bf16 asked the highest precision (its partial sums promoted
-    nowhere: a bf16 output's, `templates.product.declared`) keeps the window: its own launch decoding each
-    stage (`MosaicWordPackedGmm`, interpreted on a Hopper's template), whose identity rows give each weight
-    back exactly, bit for bit (row 13686: a call routed to the decoded matrix's product took no
-    window launch)."""
+    """`gemm.gemm`: a bf16 output's partial sums promoted nowhere (`templates.product.declared`).
+    row 13686: a call routed to the decoded matrix's product took no window launch."""
     # Finite dyadics, sixteenths of small integers, their zeros positive: the identity's sums are each one
     # weight exactly (a signed zero's survival is the codec's own test).
     weights = (np.random.default_rng(13686).integers(-64, 64, (256, 64)) / 16.0).astype(jnp.bfloat16)
@@ -549,9 +500,8 @@ def test_gemm_over_a_window_into_bf16_at_the_highest_precision_takes_the_windows
 
 
 def test_gemm_over_a_window_sums_exactly_where_its_call_asks():
-    """`gemm.gemm` over a bfloat16 window asked above the default precision into fp32 (its partial sums
-    promoted, `templates.product.declared`) takes the ordinary product's launch summing exactly, on a
-    Hopper's template (interpreted): the window's own launch promotes none (row 13686)."""
+    """`gemm.gemm` takes the ordinary product's launch, its partial sums promoted
+    (`templates.product.declared`); the window's own launch promotes none (row 13686)."""
     kernel = jnp.asarray(_drawn((256, 64)), jnp.bfloat16)
     window = Bf16Window.of(jnp.where(jnp.isfinite(kernel), kernel, 0).astype(jnp.bfloat16)).checked()
     rows = jax.ShapeDtypeStruct((128, 256), jnp.bfloat16)
@@ -590,11 +540,8 @@ F16_PRODUCTS = programs.dot_arithmetic(jax.lax.DotAlgorithmPreset.F16_F16_F32, j
 
 
 def test_a_grouped_window_products_value_and_tangent_state_one_algorithm():
-    """A grouped window product (`window_product`, its XLA route) under a run's `F16_F16_F32`, its precision
-    omitted, lowered for a GH200 (its platform's branch alone), states that algorithm in every ragged dot of
-    its value and its tangent, the contractions it lowers to (row 13704): the value's no longer forced to the
-    default where the tangent's took the run's (bf16 rows of 2^-30 would read 2^-30 and a zero tangent on a
-    CUDA device)."""
+    """`window_product`'s XLA route (row 13704): the value's dots no longer forced to the default where
+    the tangent's took the run's (bf16 rows of 2^-30 would read 2^-30 and a zero tangent on CUDA)."""
     from kernel_compile import lowered_for
 
     kernel = jnp.zeros((2, 128, 64), jnp.bfloat16).at[:, 0, 0].set(1.0)
@@ -623,11 +570,8 @@ def test_a_grouped_window_products_value_and_tangent_state_one_algorithm():
                          ids=["omitted: the run's narrowing algorithm", "the default over a narrowing run",
                               "the default over a whole run"])
 def test_gemm_over_a_window_states_the_algorithm_its_call_and_run_declare(run, stated, algorithm):
-    """`gemm.gemm` over a bfloat16 window of bf16 rows under a run's algorithm, lowered for a GH200 (its
-    platform's branch alone), states to XLA the algorithm the call declares (row 13686): the run's
-    where the call states no precision, none where it states the default (its level overriding the run's,
-    a narrowing one's or a whole one a TPU does not run), on its decoded fallback (the window's own dot
-    reads the run's)."""
+    """`gemm.gemm` (row 13686): the run's algorithm where the call states no precision, none where it
+    states the default (overriding the run's); on decoded fallback the window's own dot reads the run's."""
     from kernel_compile import lowered_for
 
     window = Bf16Window.of(jnp.zeros((128, 64), jnp.bfloat16).at[0, 0].set(1.0)).checked()
@@ -640,11 +584,8 @@ def test_gemm_over_a_window_states_the_algorithm_its_call_and_run_declare(run, s
 
 @pytest.mark.parametrize("compute", [jnp.bfloat16, jnp.float32], ids=["window", "decoded"])
 def test_gemm_over_a_window_of_another_encoding_is_refused(compute):
-    """A window of another encoder's form is refused by `gemm.gemm` at its product, on the window's own
-    route (bf16 compute at the default precision, `window_product`) and on its decoded fallback (fp32
-    compute, `Bf16Window.decoded`) alike, its words never read through this form's decode (row 13686): called
-    as it is, passed into a jitted program, and forged inside one by a replace of its form
-    (row 13700: a form traced there was checked nowhere); this Dew's window runs in the same program."""
+    """`gemm.gemm` on bf16 `window_product` and fp32 `Bf16Window.decoded`, its words never read through
+    this form's decode (row 13686); forged in jit: a form traced there was checked nowhere (row 13700)."""
     kernel = jnp.asarray((np.arange(128 * 64).reshape(128, 64) % 7 - 3) / 4.0, jnp.bfloat16)
     window = Bf16Window.of(kernel)
     foreign = dataclasses.replace(window, form=_flipped(window.form))
@@ -665,10 +606,8 @@ def test_gemm_over_a_window_of_another_encoding_is_refused(compute):
 
 
 def test_an_exports_windows_are_decoded_as_each_is_written():
-    """A save's float tree (`quantization.deferred_packed`) decodes each window as its tensor is read, not
-    when the tree is built: a window another encoder packed is refused only when it is read, a row of a
-    window reads its rows, and the tree decoded now (`decoded_packed`) refuses it at once (the export held
-    every decoded window before its shards' bound applied)."""
+    """`quantization.deferred_packed`: the export held every decoded window
+    before its shards' bound applied."""
     kernels = [np.asarray(np.random.default_rng(seed).standard_normal((128, 64)), jnp.bfloat16)
                for seed in (0, 1)]
     variables = {"params": {"first": {"kernel": jnp.asarray(kernels[0])},
@@ -688,11 +627,8 @@ def test_an_exports_windows_are_decoded_as_each_is_written():
 
 
 def test_a_stage_stacked_packed_leaf_reads_as_its_stored_layers_rows():
-    """A packed bank stacked by stage, as a stage-local store holds a run's layers, read for an export
-    (`quantization.deferred_packed`) and cut into its stored layers (`layer_names.array_rows`, which
-    `stored_layers` cuts a stage-local run with), each row decoded as it is read, its values the bank's own
-    row's (the deferred leaf had no reshape), the bank's row sliced before its decode,
-    which holds that row alone."""
+    """`quantization.deferred_packed` cut by `layer_names.array_rows` (as `stored_layers` cuts a
+    stage-local run): the deferred leaf had no reshape, each row sliced before its decode."""
     from dew.nn.backbones.layer_names import array_rows
     from dew.nn.kernels.formats import NvFp4
 

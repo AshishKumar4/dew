@@ -40,9 +40,7 @@ def test_unforced_syrk_skips_mosaic_certification_while_forced_certifies():
 
 @pytest.mark.parametrize("other", ["mosaic", "cutlass", "triton"])
 def test_naming_the_grouped_products_kernel_leaves_muons_symmetric_products_their_own(other):
-    """Muon's symmetric Gram and Newton-Schulz polynomial (`symmetric.SYRK`) select under their own choice
-    (`syrk`): naming the grouped products' kernel (`grouped_matmul`) routes no SYRK call to it nor refuses
-    one, each symmetric product on an sm90's routes the default's, as `syrk` unnamed takes it (row 12485)."""
+    """`symmetric.SYRK` selects under its own choice, `syrk` (row 12485)."""
     x = jax.ShapeDtypeStruct((4, 128, 256), jnp.bfloat16)
 
     def routes_of(**named):

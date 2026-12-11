@@ -1,7 +1,5 @@
-"""A GEMM prologue rewritten in shared memory by its family's producer warpgroup behind its loads
-(`mosaic.Family.rewrite_producer`, `ring_family.RingFamily.persist`'s `prepared`, `rings.loads_rewritten`),
-its products reading the stage as a plain product's: bitwise the register-operand path's, and within an
-H100's resources."""
+"""A GEMM prologue rewritten in shared memory behind its loads (`mosaic.Family.rewrite_producer`,
+`ring_family.RingFamily.persist`'s `prepared`, `rings.loads_rewritten`), read as a plain product's."""
 
 import json
 
@@ -70,21 +68,14 @@ with generation.assumed("sm90"):
             found[f"{name} {call}"] = {"digest": digest, "rewritten": rewritten}
 print(json.dumps(found))
 """
-"""One arm of the witness in a fresh interpreter (argv[1]: 'rewritten' or 'registers'): the wgmma family's
-producer rewriting the stage or not, set before anything traces, so no launch traced under the other arm's
-family is reused; a normed and a gated prologue's interpreted products' digests, dense, and over two groups
-whose first ends mid-tile at a depth whose last step is part padding, and the route each took."""
+"""One arm of the `mosaic_sm90.Wgmma.rewrite_producer` witness, run in a fresh interpreter so no launch
+traced under the other arm's setting is reused; each prologue product's digest and its route."""
 
 
 @INTERPRETS
 def test_a_prologue_rewritten_in_shared_memory_is_bitwise_its_register_operand_products():
-    """An interpreted H100 product of 256 rows and 256 columns at the cooperative 128 x 128 x 64 tile over
-    three stages: dense, 320 deep (five steps, the last not a whole ring's turn), and over two groups of 100
-    and 156 rows (a tile holding both groups' rows) 200 deep, padded to 256 with its prologue depth-masked as
-    an aligned launch binds it (`mosaic_gpu.depth_masked`), each with a normed prologue (row and depth
-    vectors) and a gated one (a rows-by-depth side streamed beside the rows): its stage rewritten by the
-    producer behind its loads and read by the products from shared memory is bitwise the products taking
-    the prologue's value from their registers, the route each took the one its arm states."""
+    """`mosaic_gpu.depth_masked` binding a 200-deep prologue padded to 256 as an aligned launch does,
+    over groups of 100 and 156 rows sharing a tile; 320 deep ends mid-ring; normed and gated prologues."""
     rewritten = fresh(ARM, "rewritten")
     registers = fresh(ARM, "registers")
     assert all(each["rewritten"] for each in rewritten.values()), rewritten
@@ -129,17 +120,14 @@ for binary, elf in assembled.carried_entries(assembled.executable_thunks(compile
                                       for line in listing.splitlines() if "HGMMA" in line})})
 print(json.dumps(found))
 """
-"""Llama-3-8B's qkv projection with its norm in its prologue rewritten by the producer, lowered for a
-compile-only H100 at the derived tile: each kernel's spills, threads, and its warpgroup MMAs' forms by
-their left operand (a register's or a descriptor's)."""
+"""Llama-3-8B's qkv projection, its norm prologue rewritten by `mosaic_sm90.Wgmma.rewrite_producer`,
+lowered for compile-only H100 at the derived tile; HGMMAs by left operand (register or descriptor)."""
 
 
 @COMPILES_ON_CPU
 def test_a_rewritten_prologues_launch_holds_within_an_h100s_registers():
-    """Llama-3-8B's qkv projection (4096 x 4096 -> 6144, bf16) with its norm's apply in its prologue
-    rewritten by the producer, compiled for an H100 at its derived tile: its launch runs no warpgroup beyond
-    its producer and two consumers (384 threads), spills nothing, and its warpgroup MMAs read their left
-    operand from shared memory (SS: a descriptor where the register operand form, RS, names a register)."""
+    """Llama-3-8B's qkv projection (4096 x 4096 -> 6144, bf16), its norm's apply in the prologue.
+    384 threads = producer + two consumer warpgroups; SS MMAs: left operand from shared memory, not RS."""
     (kernel,) = [each for each in fresh(LOWERED) if each["kernel"].startswith("dew_gmm")]
     assert kernel["threads"] == 384 and not kernel["spilled"], kernel
     forms = kernel["products"]

@@ -1,16 +1,5 @@
-"""The fused norms and SiLU products against XLA and float64, each kernel called itself (`fused_seam`),
-interpreted on a CPU: off a GPU the selectors take XLA's arithmetic, a kernel named per call too.
-
-Every operand gradient is checked, including the fp32 weight's column sum
-and Liger's fp32-intermediate VJP contract. Ragged tiles and enough rows to make
-each norm program accumulate multiple blocks exercise the masked paths.
-Every output and gradient, the weight's column sum among them, is held by
-check 1 against XLA's from the float64 function over its site's draws; a
-step of 24,576 repeated rows holds the column sum's accumulation alone. The
-bf16 VJPs keep wider intermediates than XLA's autodiff, so their contract is
-distance from float64, not bitwise XLA agreement. Forwards retain each
-model's cast sites.
-"""
+"""`fused_seam` calls each fused norm and SiLU kernel; off a GPU the selectors take XLA's arithmetic.
+Held to float64 (check 1), not bitwise to XLA: bf16 VJPs keep wider intermediates than its autodiff."""
 
 
 import dataclasses
@@ -130,9 +119,8 @@ def assert_drawn_as_exact(fused, xla, exact, draw, leaves, label, seeds):
 
 
 def compare(functions, draw, labels, seeds, *, judged=None, site: str = ""):
-    """Every output's dtype on `draw`'s first operands (`gated`); the accuracy of the `judged` labels (every
-    one by default) held by check 1 over `draw`'s `seeds` (`assert_drawn_as_exact`), its site's label the
-    labels' and `site`'s, where one test compares several (a GPU tier part's store holds one site a label)."""
+    """Dtypes held by `gated`, the `judged` labels' accuracy by check 1 (`assert_drawn_as_exact`);
+    `site` suffixes the label where a test has several (a GPU tier part's store holds one site a label)."""
     xla, pallas, exact = functions
     # Drawn on the host and their types alone read, nothing computed: a GPU tier part's prepare computes
     # nothing on its GPU before the site below.
@@ -201,11 +189,8 @@ def _fused_norm(activation):
 
 
 def a_norm_with_dews_silu_after_it_holds_the_float64_gate():
-    """The fused fp32 norm with Dew's own silu after it (`activations.silu`, `x` times the one logistic, a
-    declared tangent over a marked span the kernel's lowering runs as its body), its output and its input's
-    and weight's gradients on par with XLA's (check 1): interpreted on a CPU, and compiled through Pallas's
-    Triton lowering on a GPU (tests/test_gpu_numerics.py), where a span the lowering cannot take fails the
-    launch (row 7371)."""
+    """`activations.silu`, a declared tangent over a marked span the kernel's lowering runs as its body:
+    Triton lowering (tests/test_gpu_numerics.py): a span it cannot take fails the launch (row 7371)."""
     from dew.nn import activations
 
     assert norm_swiglu.elementwise(activations.silu, (2, 3, 31))
@@ -217,14 +202,9 @@ def a_norm_with_dews_silu_after_it_holds_the_float64_gate():
 
 @pytest.mark.parametrize("rows", ["repeated", "distinct"])
 def test_rms_weight_gradient_accumulates_a_full_step_of_rows(rows):
-    """Repeated bf16 tokens hold the row arithmetic fixed while the column sum grows to Qwen3.5-0.8B's
-    size, isolating partial-sum error from bf16 midpoint flips: the weight gradient holds check 1 over the
-    step's draws. Repeated rows give the output and input gradient one row's evidence a draw, so the same
-    launch holds all three over a third of a step of distinct rows too (8192, its weight gradient's sum
-    thousands of rows long; the full step's sum is the repeated case's to hold). Each is its own case, so
-    each fits its group's time bound, which both in one and the full step of distinct rows alone ran past
-    (row 4458). Its fp32 partial sums are one mechanism whatever the rows' dtype, which the norm's other
-    cases vary."""
+    """`full_step`'s repeated tokens fix the row arithmetic over a Qwen3.5-0.8B-sized column sum, isolating
+    partial-sum error from bf16 midpoint flips for the weight gradient's check 1; distinct rows stop
+    at a third of a step: one case for both, or a full distinct step, overran the time bound (row 4458)."""
     dtype = jnp.bfloat16
     functions = norm_functions(dtype, offset=True, after_cast=True)
 
@@ -270,9 +250,8 @@ def each_config_holds(kernel, functions, draw, labels, seeds):
 
 
 def every_config_of_the_norm_kernels_holds_the_float64_gate(kernel, dtype, operands):
-    """Each config the tuner may pick, at a step's rows, at rows wider than
-    a tile holds two of, and at rows narrow enough for its tallest tiles:
-    its variants are only configs proven here (`KernelOp.variants`)."""
+    """`KernelOp.variants` holds only configs proven here; wide rows are wider than a tile holds two of,
+    narrow rows narrow enough for its tallest tiles."""
     # A step's launch over distinct rows: repeated rows give the output and input gradient one row's evidence.
     draw, shape = {"full step": (functools.partial(norm_operands, (24576, 1000), dtype, jnp.float32),
                                  "step of distinct rows"),
@@ -322,9 +301,8 @@ or bf16 beside another) meets in some cell (a covering of their pairs)."""
 
 @pytest.mark.parametrize(("dtype", "shape", "activation", "gate_dtype"), GATED_NORM_CELLS)
 def test_gated_norm_and_every_gradient_hold_the_float64_gate(activation, dtype, shape, gate_dtype):
-    """Qwen3-Next's gated norm: the kernel's output and its input, gate and weight gradients on par
-    with XLA's over the shape's seeds (check 1), its gate in the input's dtype or in bf16 beside an
-    fp32 input, as a decode step's recurrence hands it over."""
+    """Qwen3-Next's gated norm against XLA's (check 1); the bf16 gate beside an fp32 input is how a
+    decode step's recurrence hands it over."""
     def draw(seed):
         keys = jax.random.split(jax.random.fold_in(jax.random.key(51), seed), 4)
         x, gate, dy = (jax.random.normal(key, shape).astype(dtype) for key in keys[:3])
@@ -339,9 +317,8 @@ def test_gated_norm_and_every_gradient_hold_the_float64_gate(activation, dtype, 
 @pytest.mark.parametrize("shape", [(2, 3, 4, 31), (2, 1, 16, 128)])
 def test_a_decode_steps_gated_norm_of_an_fp32_input_by_a_bf16_gate_holds_the_float64_gate(activation, output,
                                                                                            shape):
-    """A decode step's gated norm (Qwen3-Next's, Kimi's): the recurrence's fp32 output gated by its bf16
-    projection, the gate read in fp32 as XLA widens it, cast once to `output`; its output and its input,
-    gate and weight gradients, each in its operand's dtype, on par with XLA's over the shape's seeds."""
+    """A decode step's gated norm (Qwen3-Next's, Kimi's), the recurrence's output gated by its projection:
+    the gate read in fp32 as XLA widens it, cast once to `output`; gradients in their operands' dtypes."""
     def draw(seed):
         keys = jax.random.split(jax.random.fold_in(jax.random.key(61), seed), 4)
         x, gate, dy = (jax.random.normal(key, shape) for key in keys[:3])
@@ -369,9 +346,8 @@ def test_the_accurate_swiglu_gate_gradient_holds_where_the_cotangent_times_up_ov
 
 
 def a_gpu_hosts_cpu_runs_the_seams_its_placement_chooses(without_deterministic_ops, implementation):
-    """On a GPU host, the norm, the SiLU product and attention placed on the CPU, eagerly under the
-    default device and in a JIT on a CPU mesh, as a host-layout run places its state, run there: no
-    GPU kernel runs off the GPU, so 'auto' and a kernel named per call alike take XLA's arithmetic."""
+    """Placed as a host-layout run places its state: no GPU kernel runs off the GPU, so 'auto' and a
+    kernel named per call alike take XLA's arithmetic."""
     cpu = jax.devices("cpu")[0]
 
     def seams(x):
@@ -389,10 +365,8 @@ def a_gpu_hosts_cpu_runs_the_seams_its_placement_chooses(without_deterministic_o
 
 
 def test_a_custom_derivative_activation_after_the_norm_differentiates_on_a_padded_row():
-    """An activation after the fused norm whose derivative is a custom rule reading its input's shape (an
-    identity whose tangent is twice its direction, `jnp.full(y.shape, 2)`), on a row whose width (31) the
-    kernel's tile pads: its gradients are the rule's, the rule traced at the logical shape and retiled
-    (`Realization.tile`), not replayed at the tile's shape against the logical one's arrays."""
+    """`Realization.tile`: the custom rule, reading its input's shape, traced at the logical shape and
+    retiled, not replayed at the tile's shape against the logical one's arrays."""
     @jax.custom_jvp
     def doubled_slope(y):
         return y

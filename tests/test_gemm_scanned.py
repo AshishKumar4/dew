@@ -1,6 +1,5 @@
-"""A scanned decoder's GEMM launches through its layers' scan: what a launch's derivative keeps of a layer's
-weight is the weight as the scan holds it, which the scan forwards from its stacked weights to its reverse
-pass, never a copy of it the scan stacks a step at a time (row 14192)."""
+"""A scanned decoder's GEMM launch: its derivative keeps a layer's weight as the scan holds it,
+forwarded from the stacked weights to the reverse pass (row 14192)."""
 
 import json
 import math
@@ -29,8 +28,7 @@ def _shape(var) -> tuple[int, ...]:
 
 def _relaid(var, jaxpr):
     """The input of `jaxpr` whose entries `var` holds laid out again, through operations that only move
-    entries (`programs.rearranges`, read from the first operand) and the calls XLA inlines
-    (`programs.called`), else None."""
+    entries (`programs.rearranges`) and the calls XLA inlines (`programs.called`), else None."""
     made = {out: eqn for eqn in jaxpr.eqns for out in eqn.outvars}
     while programs.computed(var) and var in made:
         eqn = made[var]
@@ -46,11 +44,8 @@ def _relaid(var, jaxpr):
 
 
 def _scanned(jaxpr) -> tuple[list[tuple[int, ...]], list[tuple[tuple[int, ...], tuple[int, ...]]]]:
-    """Every scan in `jaxpr` (`programs.equations`, at any depth): the matrices it reads a step at a time
-    (its stacked inputs of two axes or more: a scanned decoder's layers' weights), and each of its stacked
-    outputs that is one of those laid out again (`_relaid`, as many entries), its shape and the weight's, a
-    step's. A scan forwards a stacked input its reverse pass reads as it is; such an output is a copy of it
-    written a step at a time."""
+    """Per-step shapes of every scan's stacked matrices, at any depth (a scanned decoder's layer weights),
+    plus (output, weight) shape pairs for outputs re-laying one: copies forwarded for the reverse pass."""
     weights, copies = [], []
     for eqn in programs.equations(jaxpr):
         if eqn.primitive is not jax.lax.scan_p:
@@ -67,9 +62,8 @@ def _scanned(jaxpr) -> tuple[list[tuple[int, ...]], list[tuple[tuple[int, ...], 
 
 
 def _decoder_gradient(**overrides):
-    """The jaxpr of a scanned Qwen3.5 decoder's loss gradient over bfloat16 weights (`qwen35-tiny`'s
-    layers four times over, `overrides` its fields), traced for a compile-only H100, and the routes its
-    products took."""
+    """The jaxpr of a scanned Qwen3.5 decoder's loss gradient over bfloat16 weights, traced for a
+    compile-only H100, and the routes its products took; `overrides` patch `qwen35-tiny`'s config."""
     from dew.interop.hf_decoders import decoder_config, translate_config
     from dew.nn.backbones.layer_names import stacked_rows
     from dew.registry import models
@@ -102,12 +96,9 @@ def _decoder_gradient(**overrides):
 
 
 def test_a_scanned_decoders_gradient_stacks_no_copy_of_a_layers_weight():
-    """A scanned bfloat16 decoder's gradient traced for an H100, whose projections take the GEMM template's
-    dense product (`gemm.gemm`): its forward scan reads each layer's weights a step at a time and its
-    reverse pass reads them as the scan holds them, no stacked output of any scan a copy of a stacked weight.
-    A dense matrix given its one group outside the launch's derivative (`w[None]`) was a value the step made,
-    which the derivative kept: the scan stacked a grouped copy of every layer's weights, a large share of a
-    cold Qwen3.5-4B start's peak on a GH200 (row 14192)."""
+    """`gemm.gemm`: a dense matrix's one group (`w[None]`) outside the launch's derivative was a value the
+    step made, which the derivative kept: the scan stacked a grouped copy of every layer's weights, a
+    large share of a cold Qwen3.5-4B start's peak on a GH200 (row 14192)."""
     jaxpr, routes = _decoder_gradient()
     launched = [route for route in routes if route.choice == generation.Choice.GROUPED_MATMUL]
     assert any(route.kernel != "xla" for route in launched), routes

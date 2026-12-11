@@ -1,7 +1,5 @@
-"""FP8 codes' product on a GPU of no FP8 products (`gemm.fp8_codes_product`, row 8548): each code converted
-exactly into bfloat16 as an A100's stages convert them, the converting launch on par with XLA's widened
-product (check 1) interpreted as an A100's, its default XLA's until a receipt, and its launch compiled
-spill-free for a compile-only sm80."""
+"""`gemm.fp8_codes_product` on GPUs without FP8 products (row 8548): codes converted exactly into
+bfloat16 as an A100's stages do; XLA's the default until a receipt; spill-free on compile-only sm80."""
 
 from __future__ import annotations
 
@@ -38,17 +36,14 @@ ORIENTATIONS = {
     "unswapped": tiling.Tiles(64, 64, 64, 4, 2, warpgroups=1, family="mma.sync", programs=2),
     "swapped": tiling.Tiles(64, 32, 64, 4, 1, warpgroups=1, family="mma.sync", programs=2, swapped=True),
 }
-"""The converting launch's two forms on an A100 (row 5387), each pinned so each runs by name: its matrix's
-codes converted a stage at a time, or a decode's, its codes the products' rows, each consumer converting its
-own (`MosaicConvertedGmm._swapped`)."""
+"""Converting launch's two A100 forms (row 5387), pinned to run by name: codes converted a stage at a
+time, or a decode's as the products' rows, each consumer its own (`MosaicConvertedGmm._swapped`)."""
 
 
 def an_fp8_codes_product_through_the_converting_template_is_on_par(name: str, interpret_on_cpu: bool = False,
                                                                    orientation: str = "unswapped") -> None:
-    """On an A100, the product of FP8 codes through the template named in `orientation` (`ORIENTATIONS`'
-    tile pinned: at a partial tile's rows unswapped, at a decode's swapped), its codes converted exactly into
-    bfloat16 before its products read them (`converted.MosaicConvertedGmm`), on par with XLA's widened
-    product (check 1) from float64; the routes it records name the template."""
+    """On an A100, `converted.MosaicConvertedGmm` converting FP8 codes exactly into bfloat16 before its
+    products read them, against XLA's widened product (check 1); rows a partial tile's or a decode's"""
     from dew.nn.kernels import tuning
     from dew.nn.kernels.templates.gemm import converted
 

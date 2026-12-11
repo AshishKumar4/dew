@@ -1,6 +1,5 @@
-"""The GEMM template's product of an NVFP4 matrix (`gemm.nvfp4_product`, row 3621): its weights' E2M1 codes
-and E4M3 block scales decoded exactly (`NvFp4.decoded`, its codes in the staged order a stage decodes), the
-deferred factor applied to the fp32 accumulator before the one rounding."""
+"""`gemm.nvfp4_product` (row 3621): E2M1 codes and E4M3 block scales decoded exactly (`NvFp4.decoded`,
+in the staged order), the deferred factor applied to the fp32 accumulator before the one rounding."""
 
 import dataclasses
 import faulthandler
@@ -24,10 +23,8 @@ from dew.nn.kernels.templates.hooks import Hook, Side
 
 
 def test_an_nvfp4_matrix_holds_its_codes_and_the_staged_order_reads_back():
-    """A matrix quantized from fp32 (`formats.NvFp4.quantized`) holds `bits.nvfp4_quantized`'s codes and
-    scales: its codes read back in the depths' own order (`NvFp4.codes`) are the quantizer's natural words'
-    codes, its scales the quantizer's; and its words are K-major, in the staged order (`formats.staged_rows`,
-    within each 128 depths word w holding depths w + 16j), not the natural one's."""
+    """`formats.NvFp4.quantized` against `bits.nvfp4_quantized`: words K-major in `formats.staged_rows`
+    order (within each 128 depths, word w holds depths w + 16j); `NvFp4.codes` reads back in depth order."""
     x = jnp.asarray(np.random.default_rng(5).standard_normal((256, 64)), jnp.float32)
     matrix = formats.NvFp4.quantized(x)
     words, scales, scale = bits.nvfp4_quantized(x)
@@ -42,9 +39,8 @@ def test_an_nvfp4_matrix_holds_its_codes_and_the_staged_order_reads_back():
 
 
 def test_an_nvfp4_product_is_its_decoded_products_times_the_deferred_factor():
-    """XLA's route (a CPU's): the rows rounded to bfloat16 times the decoded matrix, summed in fp32, times
-    `bits.NVFP4_OWED` and the tensor's scale, then rounded once: bitwise the program written out, and, its
-    operands small integers and powers of two, exactly the float64 product of the matrix's values."""
+    """`gemm.nvfp4_product` on XLA's route (a CPU's); its operands small integers and powers of two,
+    hence exact against the float64 product."""
     matrix, values = nvfp4(0, 256, 192, scale=0.25)
     rows = jnp.asarray(np.random.default_rng(1).integers(-3, 4, size=(64, 256)), jnp.bfloat16)
     got = jax.jit(lambda x, m: gemm.nvfp4_product(x, m, out_dtype=jnp.float32))(rows, matrix)
@@ -57,8 +53,7 @@ def test_an_nvfp4_product_is_its_decoded_products_times_the_deferred_factor():
 @INTERPRETS
 @pytest.mark.parametrize("generation_name", ["sm80", "sm90"])
 def test_an_nvfp4_product_through_the_template_is_exact(generation_name):
-    """The template's launch interpreted on each family, the template named for the product: the same exact
-    product; and the rows' gradient through the decoded matrix, the weights frozen, on the route its selector
+    """`gemm.nvfp4_product`; the rows' gradient through the decoded matrix on the route its selector
     picks (the cotangent fp32 beside a bfloat16 matrix)."""
     matrix, values = nvfp4(2, 256, 256, scale=0.25)
     rows = jnp.asarray(np.random.default_rng(3).integers(-3, 4, size=(128, 256)), jnp.bfloat16)
@@ -82,10 +77,7 @@ def test_an_nvfp4_product_through_the_template_is_exact(generation_name):
 @pytest.mark.parametrize("family, gathered", [("mma.sync", False), ("wgmma", False), ("wgmma", True)],
                          ids=["mma.sync", "wgmma", "wgmma gathered"])
 def test_the_mainloops_nvfp4_stage_decode_lowers_for_cuda(family, gathered):
-    """The packed matrix's kernel (`mosaic_gpu.gmm` with `scales`) lowers for CUDA on the CPU on each
-    family: its words' and scales' streams, the stage decode in the warpgroup MMA's fragment layout and its
-    buffers; and on Hopper with its rows gathered by a table (a mixture of experts' tokens, the producer's
-    128-byte-swizzled ring), whose decoded buffer the products read beside the rows under one transform
+    """`mosaic_gpu.gmm` with `scales`; on Hopper, gathered rows and the decoded buffer under one transform
     (row 14111: its 16-column stores held it to a narrower swizzle, which layout inference could not
     assign beside the rows', on a GH200 and in this lowering alike)."""
     words = jax.ShapeDtypeStruct((1, 128, 512 // 8), jnp.uint32)
@@ -106,9 +98,8 @@ def test_the_mainloops_nvfp4_stage_decode_lowers_for_cuda(family, gathered):
 
 
 def test_the_mainloops_nvfp4_rows_decode_lowers_for_hopper():
-    """The swapped packed kernel (`mosaic_gpu.gmm` with `packed_rows`) lowers for CUDA on the CPU on warpgroup
-    MMA: its rows' words and scales streamed at the row tile, each stage decoded in registers in the
-    warpgroup MMA's fragment layout and taken as the products' register operand."""
+    """`mosaic_gpu.gmm` with `packed_rows`: words and scales streamed at the row tile, each stage
+    decoded in registers in the warpgroup MMA's fragment layout as the products' register operand."""
     words = jax.ShapeDtypeStruct((256, 512 // 8), jnp.uint32)
     scales = jax.ShapeDtypeStruct((256, 512 // 16), jnp.float8_e4m3fn)
     rows = jax.ShapeDtypeStruct((1, 16, 512), jnp.bfloat16)
@@ -127,10 +118,8 @@ def test_the_mainloops_nvfp4_rows_decode_lowers_for_hopper():
 @INTERPRETS
 @pytest.mark.parametrize("generation_name", ["sm80", "sm90"])
 def test_an_nvfp4_products_packed_kernel_is_its_decoded_product(generation_name):
-    """`gemm.nvfp4_product` with its packed kernel named (`generation.chosen(nvfp4='packed')`: the template's
-    mainloop decoding each stage in place, row 3621) gives the decoded product's value and rows' gradient
-    bitwise, its route reporting the packed kernel: small integer rows, every product and sum exact in
-    fp32."""
+    """`gemm.nvfp4_product` under `generation.chosen(nvfp4='packed')`: the template's mainloop decoding
+    each stage in place (row 3621); integer rows keep every product and sum exact in fp32."""
     matrix, values = nvfp4(8, 512, 128, scale=0.25)
     rows = jnp.asarray(np.random.default_rng(9).integers(-3, 4, size=(96, 512)), jnp.float32)
     cotangent = jnp.asarray(np.random.default_rng(10).integers(-2, 3, size=(96, 128)), jnp.float32)
@@ -153,10 +142,8 @@ whole tile of them."""
 @pytest.mark.parametrize("columned", [False, True], ids=["a-scale-a-matrix", "a-scale-a-column"])
 @pytest.mark.parametrize("kernel", ["packed", "xla"])
 def test_an_nvfp4_matrixs_columns_multiply_as_its_products_columns(kernel, columned):
-    """An NVFP4 matrix's output columns in spans that cut its tiles (`SPANS`, `NvFp4.columns`), its tensor
-    scale one a matrix or one a column, multiplied through `kernel` on an H100 (the packed kernel interpreted,
-    its narrower matrix padded to whole tiles and trimmed) are those columns of its whole product, bit for bit
-    (small integer rows: every sum exact), each product's route the one asked (row 15047)."""
+    """`NvFp4.columns` over `SPANS` cutting tiles, the narrower matrix padded to whole tiles and trimmed
+    by the packed kernel; small integer rows keep every sum exact; each route the one asked (row 15047)."""
     matrix, _ = nvfp4(31, 512, 192, scale=0.25)
     if columned:
         matrix = dataclasses.replace(matrix, scale=jnp.exp2(jnp.arange(192) % 7 - 3.0).astype(jnp.float32))
@@ -175,10 +162,9 @@ def test_an_nvfp4_matrixs_columns_multiply_as_its_products_columns(kernel, colum
 
 
 def test_an_nvfp4_products_packed_kernel_on_a_cpu_uninterpreted_is_its_decoded_product():
-    """`gemm.nvfp4_product` with its packed kernel named for an assumed H100 and not interpreted, in a CPU
-    process: its launch's branch is CUDA's alone (`gemm._dispatched`), the CPU's the decoded product, exact
-    here (small integer rows), where the launch lowered for the CPU raised "Only interpret mode is supported
-    on CPU backend" (row 8492: a packed product's per-shard cell)."""
+    """`gemm.nvfp4_product`: its launch's branch is CUDA's alone (`gemm._dispatched`); lowered for the
+    CPU, the launch raised "Only interpret mode is supported on CPU backend" (row 8492: a packed
+    product's per-shard cell)."""
     matrix, values = nvfp4(8, 512, 128, scale=0.25)
     rows = jnp.asarray(np.random.default_rng(11).integers(-3, 4, size=(96, 512)), jnp.float32)
     got, _ = routed(lambda x: gemm.nvfp4_product(x, matrix, out_dtype=jnp.float32), rows, gpu="sm90",
@@ -188,11 +174,8 @@ def test_an_nvfp4_products_packed_kernel_on_a_cpu_uninterpreted_is_its_decoded_p
 
 @INTERPRETS
 def test_a_decode_sized_nvfp4_product_swapped_is_its_decoded_product():
-    """`gemm.nvfp4_product` at a decode step's 13 rows on an H100, its packed kernel named, derives a tile
-    the launch holds legal, and at a swapped tile (pinned: the matrix decoded in registers into the
-    warpgroup MMA's left operand, the rows padded to the tile's 64 columns and read transposed, row 5387)
-    gives the decoded product's value bitwise over four stages: small integer rows, every product and sum
-    exact in fp32."""
+    """`gemm.nvfp4_product`, swapped tile: the matrix decoded in registers into the warpgroup MMA's left
+    operand, rows padded to 64 columns, read transposed (row 5387); every product and sum fp32-exact."""
     matrix, values = nvfp4(13, 1024, 256, scale=0.25)
     rows = jnp.asarray(np.random.default_rng(14).integers(-3, 4, size=(13, 1024)), jnp.float32)
     swapped = tiling.Tiles(128, 64, 256, 3, 1, warpgroups=2, family="wgmma.fed", swapped=True)
@@ -227,10 +210,8 @@ def nvfp4_bank(seed: int, groups: int, depth: int, width: int) -> tuple[formats.
 
 
 def a_gathered_packed_nvfp4_bank_is_its_values_product():
-    """On a Hopper, a bank of four NVFP4 experts named packed (the mainloop decoding each stage in place) over
-    rows its producer gathers by a table (`gemm.gemm`'s `gather`: a mixture of experts' tokens read where
-    they lie), natively: bitwise its values' product over the gathered rows, XLA's decoded route's and the
-    float64 truth's, small integers making every sum exact (row 14111: the launch failed Mosaic's layout
+    """`gemm.gemm`'s `gather` (a mixture of experts' tokens read where they lie) on Hopper's packed NVFP4
+    route, the mainloop decoding each stage in place (row 14111: the launch failed Mosaic's layout
     inference on a GH200). Run by tests/test_gpu_gemm.py's cells."""
     bank, values = nvfp4_bank(14, 4, 512, 128)
     rng = np.random.default_rng(15)
@@ -258,13 +239,8 @@ meets in some cell (a covering of their pairs), 4 cells where their product took
 @pytest.mark.parametrize(("generation_name", "kernel", "sizes"), BANK_CELLS,
                          ids=[f"{g}-{k}-{'empty' if not any(z) else 'ragged'}" for g, k, z in BANK_CELLS])
 def test_an_nvfp4_banks_grouped_product_is_its_values_product(generation_name, kernel, sizes):
-    """`gemm.nvfp4_product` of a bank of four experts' NVFP4 matrices (row 4516: each its own tensor scale)
-    over a ragged group table (one group empty, rows past the groups), or a call of no rows, through
-    `kernel`: the packed kernel, each tile decoding its group's expert's stages in place (interpreted), or
-    the bank decoded once a call;
-    exactly the float64 product of the values, small integer rows making every product and sum exact in
-    fp32; the bank takes no gradient. A hang dumps every thread's stack (the packed walk was suspected of
-    one on an empty group; it walks)."""
+    """`gemm.nvfp4_product` (row 4516: each expert its own tensor scale); integer rows keep fp32 exact.
+    One group empty, rows past the groups; the packed walk, once suspected of hanging there, walks."""
     faulthandler.dump_traceback_later(240, exit=True)
     bank, values = nvfp4_bank(11, 4, 512, 128)
     sizes = np.asarray(sizes)
@@ -280,13 +256,8 @@ def test_an_nvfp4_banks_grouped_product_is_its_values_product(generation_name, k
 @pytest.mark.parametrize("grouped", [False, True], ids=["matrix", "bank"])
 @pytest.mark.parametrize("kernel", ["packed", "xla"])
 def test_nvfp4_members_side_by_side_are_their_products_apart(kernel, grouped):
-    """Two NVFP4 members (a gate and an up projection, 128 columns each) of tensor scales of their own, side
-    by side as one matrix whose tensor scale is one a column (`NvFp4.columned`, row 13743: a ModelOpt
-    source's fused experts), through `kernel` on an H100 (interpreted) and as a bank of three experts each
-    its own pair: `gemm.nvfp4_product` of it is exactly the float64 product of each member's values times
-    its own scale, side by side (small integer rows, dyadic values: every product and sum exact in fp32),
-    the decoded arm's inner product XLA's; the matrix checks its scale one a matrix or one a column
-    (`NvFp4.checked`)."""
+    """`NvFp4.columned`: gate and up projections with their own tensor scales fused into one matrix
+    (row 13743: a ModelOpt source's fused experts); integer rows, dyadic values: exact in fp32."""
     experts = 3 if grouped else 1
     drawn = [nvfp4_bank(21 + member, experts, 512, 128) for member in range(2)]
     # Each member's own tensor scales, five binades apart from the other's.
@@ -314,9 +285,8 @@ def test_nvfp4_members_side_by_side_are_their_products_apart(kernel, grouped):
 
 
 def test_a_columned_nvfp4_linear_binds_as_a_dense_kernel():
-    """A Linear's NVFP4 kernel whose tensor scale is one a column (`NvFp4.columned`, row 13743) binds by its
-    matrix's rank as a dense kernel (`quantized_loads.with_banks`: transposed from the source's `[out, in]`),
-    not as a bank by its scale's; a packed matrix of another rank is refused by name."""
+    """`quantized_loads.with_banks` binds `NvFp4.columned` (row 13743) by its matrix's rank, not its
+    scale's; a packed matrix of another rank is refused by name."""
     from dew.interop.quantized_loads import with_banks
     from dew.interop.streaming import WeightLayout
     from dew.quantization import QUANTIZATION
@@ -340,9 +310,7 @@ def test_a_columned_nvfp4_linear_binds_as_a_dense_kernel():
 
 @pytest.mark.parametrize("columned", [False, True], ids=["scale a matrix", "scale a column"])
 def test_an_nvfp4_bank_of_no_experts_multiplies_no_rows(columned):
-    """A bank of no experts (`[0, depth, width]`), its tensor scales `[0]` or one a column `[0, width]`
-    (`NvFp4.columned`): its product of no rows is `[0, width]` and pulls back an empty gradient, each row
-    taking its group's scale where there is none (`factored`'s `groups`; the factor
+    """`factored`'s `groups`, each row taking its group's scale where there is none (the factor
     reshaped to `[0, -1]` raised)."""
     scale = jnp.zeros((0, 128) if columned else (0,), jnp.float32)
     bank = formats.NvFp4(jnp.zeros((0, 128, 64), jnp.uint32), jnp.zeros((0, 128, 32), jnp.float8_e4m3fn),
@@ -359,12 +327,7 @@ def test_an_nvfp4_bank_of_no_experts_multiplies_no_rows(columned):
 @pytest.mark.parametrize("grouped", [False, True], ids=["matrix", "bank"])
 @pytest.mark.parametrize("kernel", ["packed", "xla"])
 def test_an_nvfp4_column_scale_of_2_122_keeps_its_product_and_gradient_finite(kernel, grouped):
-    """Columns whose tensor scales are 2^122 beside columns of 2^100 (`NvFp4.columned`, row 13743), every
-    code 0.5 under block scales of 0.25, so each value is 2^119 or 2^97 (`quantization.packed_values`),
-    through `kernel` on an H100 (interpreted; the decoded arm's inner product XLA's), as one matrix and as
-    a bank of two experts whose large columns differ: the product of small integer rows is the float64 one
-    exactly, and their gradient under a small integer cotangent is finite and the float64 one within fp32's
-    sum of terms 2^22 apart, where the decode's owed 2^8 folded into the scale (2^130) was infinite."""
+    """`NvFp4.columned` (row 13743): the decode's owed 2^8 folded into the scale (2^130) was infinite."""
     from dew.quantization import packed_values
 
     experts, depth, width = (2 if grouped else 1), 256, 64
@@ -396,12 +359,8 @@ def test_an_nvfp4_column_scale_of_2_122_keeps_its_product_and_gradient_finite(ke
 
 @pytest.mark.parametrize(("kernel", "gathered"), [("packed", False), ("packed", True), ("xla", True)])
 def test_a_stack_of_nvfp4_banks_is_read_at_its_layer_as_that_layers_bank(kernel, gathered):
-    """`gemm.nvfp4_product` of a stack of three layers' banks (`[layers, groups, ...]` fields, a scanned
-    packed load's, row 4861) at a traced layer (`layer`) through `kernel`: the packed kernel reading the
-    layer's experts where they lie in the stack (`mosaic_gpu.gmm`'s `first`, interpreted as an H100's), or
-    the layer's bank decoded; bit for bit that layer's bank's own product, its rows' gradient too, at each
-    layer, over a ragged group table; `gathered`, its rows a routing's gather of the tokens read where they
-    lie (a scanned MoE layer's, row 5391), as that bank's product of the same gather."""
+    """`gemm.nvfp4_product` on a scanned packed load's stack (row 4861): `mosaic_gpu.gmm`'s `first` reading
+    the layer's experts in place, else decoded; `gathered`: a scanned MoE layer's gather (row 5391)."""
     banks = [nvfp4_bank(20 + 4 * layer, 4, 256, 128)[0] for layer in range(3)]
     stack = jax.tree.map(lambda *fields: jnp.stack(fields), *banks)
     sizes = jnp.asarray([40, 0, 56, 24], jnp.int32)
@@ -430,9 +389,7 @@ def test_a_stack_of_nvfp4_banks_is_read_at_its_layer_as_that_layers_bank(kernel,
 
 
 def test_an_nvfp4_bank_packs_its_nibbles_on_the_host_as_its_values():
-    """A bank's codes given as uint8 nibbles in NumPy (row 4516: a checkpoint's E2M1 codes, never floats)
-    pack on the host, `formats.NvFp4.of` returning NumPy words, scales and scale, bitwise the words of the
-    same codes given as their E2M1 values on the device."""
+    """`formats.NvFp4.of` taking uint8 nibbles (row 4516: a checkpoint's E2M1 codes, never floats)."""
     rng = np.random.default_rng(13)
     nibbles = rng.integers(0, 16, size=(2, 256, 64)).astype(np.uint8)
     scales = np.exp2(rng.integers(-3, 4, size=(2, 16, 64))).astype(jnp.float8_e4m3fn)
@@ -446,12 +403,8 @@ def test_an_nvfp4_bank_packs_its_nibbles_on_the_host_as_its_values():
 
 @pytest.mark.parametrize("kernel", ["packed", "xla"])
 def test_gemm_takes_an_nvfp4_bank_as_its_matrix(kernel):
-    """`gemm.gemm` of a bank of NVFP4 experts (row 4516: moe's projection seam, no branch of its own), its
-    bias epilogue on the fp32 sums before the one rounding, its rows gathered from the tokens and scattered
-    back by a permutation: bitwise the decoded bank's grouped product of the gathered rows plus the bias,
-    the rows put back by the permutation (small integers, every sum exact), through `kernel` (the packed
-    kernel's producer gathering the rows, interpreted); and refused with a prologue. A hang dumps every
-    thread's stack."""
+    """`gemm.gemm` (row 4516: moe's projection seam, no branch of its own): bias epilogue on the fp32
+    sums before the one rounding; under `kernel` the packed kernel's producer gathers the rows."""
     faulthandler.dump_traceback_later(240, exit=True)
     bank, values = nvfp4_bank(14, 4, 512, 128)
     rng = np.random.default_rng(15)
@@ -480,9 +433,7 @@ def test_gemm_takes_an_nvfp4_bank_as_its_matrix(kernel):
 
 
 def test_an_nvfp4_products_input_gradient_keeps_its_cotangents_precision():
-    """The packed NVFP4 product's input gradient multiplies the cotangent at its own precision:
-    a cotangent row of 1 and -511/512 against a matrix of equal values sums to the 1/512 their difference
-    is, where the cotangent narrowed to bfloat16 first (-511/512 rounding to -1) summed to 0."""
+    """`gemm.nvfp4_product`: a cotangent narrowed to bfloat16 first rounds -511/512 to -1, summing to 0."""
     matrix = formats.NvFp4.quantized(jnp.ones((256, 128), jnp.float32))
     rows = jnp.zeros((8, 256), jnp.float32)
     cotangent = jnp.zeros((8, 128), jnp.float32).at[:, 0].set(1.0).at[:, 1].set(-511 / 512)
@@ -504,12 +455,8 @@ class _EarlierBank:
 
 
 def test_a_bank_carries_its_forms_version_and_a_load_refuses_another(tmp_path):
-    """`formats.NvFp4` states the version of the form its words are packed by (`formats.FORM`, the encoder's
-    digest, `bits.BitForm.version`; algebra.md 7.4, row 6101), a stacked bank's one, and a checkpoint holds
-    it beside its words (`formats.stored`); a restore of words another encoder packed is refused
-    (`formats.restored`): written and read back with its version, a bank restores into a template of its
-    shapes alone; the same bank stored under another version is refused by name, read into this Dew's
-    template."""
+    """`formats.NvFp4`'s form version, `formats.FORM` (the encoder's digest, `bits.BitForm.version`;
+    algebra.md 7.4, row 6101), held beside its words (`formats.stored`), checked by `formats.restored`."""
     from dew.checkpoints import Checkpoints
 
     bank, _ = nvfp4_bank(3, 2, 256, 128)
@@ -598,11 +545,8 @@ def test_an_nvfp4_product_over_operands_a_mesh_splits_decodes_its_matrix(group_s
 
 def the_quantize_epilogue_encodes_as_bits_encoded(minifloat: bits.Minifloat, interpret_on_cpu: bool = False
                                                    ) -> None:
-    """`quantized.gemm_quantized` through the template encodes the GEMM accumulator via `bits.encode_form`
-    bit-exact with `bits.encoded`, dividing by `tensor_scale` on encode and returning `(codes, scale)`
-    consistent with `NvFp4Block` (rows 8547, 12037, 12160): interpreted, the form's evaluation
-    (`BitForm.traced`); compiled on a GPU, its PTX inline in the epilogue (`inline_forms.registers`, row
-    14105)."""
+    """`bits.encode_form` in the epilogue; `(codes, scale)` as in `NvFp4Block` (rows 8547, 12037, 12160).
+    Interpreted, `BitForm.traced`; on a GPU, its PTX inline (`inline_forms.registers`, row 14105)."""
     rng = np.random.default_rng(17)
     lhs = jnp.asarray(rng.integers(-3, 4, size=(128, 128)), jnp.bfloat16)
     rhs = jnp.asarray(rng.integers(-3, 4, size=(128, 128)), jnp.bfloat16)
@@ -637,9 +581,8 @@ def test_gemm_quantize_epilogue_matches_bits_encoded(minifloat):
 
 @lowers("sm90")
 def test_gemm_quantize_epilogue_lowers_inline_ptx():
-    """`quantized.gemm_quantized` lowers FP8 and MXFP8 epilogues with `bits.encode_form`'s inline PTX on an
-    H100 (rows 8547, 12037); an A100's, lowered and compiled through ptxas, is
-    `test_a_quantize_epilogue_compiles_for_an_a100`'s."""
+    """`quantized.gemm_quantized`'s epilogue via `bits.encode_form`'s inline PTX (rows 8547, 12037);
+    an A100's, compiled through ptxas, is `test_a_quantize_epilogue_compiles_for_an_a100`'s."""
     gpu = "sm90"
     x = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16)
     w = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16)
@@ -655,12 +598,8 @@ def test_gemm_quantize_epilogue_lowers_inline_ptx():
 @COMPILES_ON_CPU
 @pytest.mark.parametrize("minifloat", [bits.E4M3, bits.E5M2, formats.MxFp8], ids=["e4m3", "e5m2", "mxfp8"])
 def test_a_quantize_epilogue_compiles_for_an_a100(minifloat):
-    """`quantized.gemm_quantized` compiles for a compile-only A100 (Mosaic GPU through the plugin's LLVM
-    NVPTX code generation and ptxas, on this CPU) with its FP8 and MXFP8 epilogues: its codes and scales cross
-    the launch as their bytes and are viewed as their float8 dtypes past it, where a kernel storing them as
-    float8 died compiling (SIGSEGV in the plugin's `GpuModuleToAssemblyPass`, main's A100 tier, row
-    14235); the bytes are what the GPU cells (tests/test_gpu_gemm.py's encode cells)
-    read."""
+    """`quantized.gemm_quantized`: codes and scales cross the launch as bytes, viewed as float8 past it;
+    stored as float8, the kernel died compiling (SIGSEGV in `GpuModuleToAssemblyPass`, row 14235)."""
     from kernel_compile import lowered_for
 
     x = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16)
@@ -682,11 +621,8 @@ def _columned_case(rows: int, *, grouped: bool):
 
 
 def a_packed_nvfp4_prefills_finish_is_its_products_finished_apart():
-    """On a GPU, a packed NVFP4 prefill (named packed, 256 rows of two experts' groups) whose tensor scale is
-    one a column, the columns' scales 1, 1/4 and 8 by turns and each expert's its own: its launch's finish
-    (`gemm._packed_finish`, the scale and the owed 2^8 in the epilogue) is bitwise its products finished
-    apart (XLA's decoded product, `factored`'s finish after it) and the float64 truth, over small integer
-    codes and rows. Run by tests/test_gpu_gemm.py's cells."""
+    """`gemm._packed_finish`, the scale and the owed 2^8 in the epilogue; apart, XLA's decoded product
+    and `factored`'s finish after it. On a GPU, run by tests/test_gpu_gemm.py's cells."""
     rng = np.random.default_rng(13743)
     codes = rng.integers(-2, 3, (2, 256, 128)).astype(np.float32) / 2
     scales = np.tile(np.asarray([1.0, 0.25, 8.0], np.float32), 43)[:128]
@@ -719,12 +655,8 @@ def _packed_epilogues(launched) -> list:
 
 @pytest.mark.parametrize("grouped", [False, True], ids=["matrix", "bank"])
 def test_a_packed_nvfp4_call_finishes_its_scale_in_its_launch_where_it_varies_by_group(grouped):
-    """An NVFP4 product named packed on an H100 whose tensor scale is one a column, as a bank of two experts
-    and as a matrix: a bank's prefill launch takes the scale and the decode's owed 2^8 in its epilogue
-    (`gemm._packed_finish`, row 13743), no row's expert's scales gathered after it; a matrix's takes none,
-    its one scale XLA's in the output's conversion, which the epilogue's finish only slowed on a
-    GH200; a decode's 16 rows (swapped or not) take none, as its receipts timed it; interpreted on this CPU
-    (whose float32 flushes the subnormals `factored`'s own rounding keeps) no launch takes it either."""
+    """`gemm._packed_finish` (row 13743), with the decode's owed 2^8; a matrix's one scale left to XLA's
+    output conversion, which the epilogue's finish only slowed on a GH200."""
 
     def epilogues(rows, *, interpret):
         spec, matrix, sizes = _columned_case(rows, grouped=grouped)
@@ -743,11 +675,8 @@ def test_a_packed_nvfp4_call_finishes_its_scale_in_its_launch_where_it_varies_by
 
 @pytest.mark.parametrize("interpret", [False, True], ids=["native", "interpretation asked on a GPU"])
 def test_a_packed_nvfp4_pin_its_finish_cannot_take_keeps_the_plain_launch(interpret):
-    """A prefill's packed NVFP4 product on an H100's abstract mesh (its launch native, whatever it asks of a
-    CPU), its finished launch's tile refused by a compile (`report.refuse_launch`, as a spill refuses it)
-    while another finished tile still derives, and that tile pinned, which the plain launch takes: the call
-    keeps the plain launch at the pin, the factor XLA's after it, where the finish's refused pin would have
-    raised (`gemm._packed_finish`: the optional finish bound as its native launch is, row 13743)."""
+    """`gemm._packed_finish`: the optional finish bound as its native launch is (row 13743), where the
+    finish's pin, refused as a spill refuses it, would have raised; the factor is XLA's after it."""
     from dew.nn.kernels.templates import report
 
     spec, matrix, sizes = _columned_case(256, grouped=True)
@@ -779,9 +708,8 @@ def test_a_packed_nvfp4_pin_its_finish_cannot_take_keeps_the_plain_launch(interp
 @pytest.mark.parametrize("gpu", [pytest.param("sm80", marks=lowers("sm80")),
                                  pytest.param("sm90", marks=lowers("sm90"))])
 def test_a_packed_nvfp4_prefill_finishing_its_scale_lowers_for_cuda(gpu):
-    """A prefill-sized NVFP4 product named packed whose tensor scale is one a column of each of a bank's
-    two experts lowers for CUDA on an A100 and an H100 with its launch's epilogue taking the scale, a side
-    each tile reads where it lands (row 13743)."""
+    """`gemm.nvfp4_product`, the tensor scale one a column of each of a bank's two experts, taken by the
+    launch's epilogue as a side each tile reads where it lands (row 13743)."""
     spec, matrix, sizes = _columned_case(256, grouped=True)
     mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), gpu)
     with (generation.assumed(gpu), jax.sharding.use_abstract_mesh(mesh), generation.chosen(nvfp4="packed"),
@@ -803,10 +731,8 @@ def test_packed_rows_supported_reads_bundle_fragment_name():
 
 
 def test_a_hooks_admission_traces_its_epilogue_in_its_issuing_bundles_layout():
-    """A hook asked whether a launch takes it (`hooks.hook_lowers`) is traced in the accumulator register
-    layout its launch's issuing bundle holds it in (`quantized.epilogue_register_layout`, which an encoding
-    epilogue lowers by): an H100's wgmma bundle's, an A100's mma.sync bundle's, and a TPU core's none (row
-    12038; the bundle resolved once)."""
+    """`hooks.hook_lowers`: `quantized.epilogue_register_layout`, which an encoding epilogue lowers by,
+    holds the bundle's layout while the hook traces (row 12038; the bundle resolved once)."""
     from dew.nn.kernels.templates import bundles
     from dew.nn.kernels.templates.gemm import hooks, quantized
 
@@ -855,9 +781,8 @@ def test_e8m0_bit_form_is_exact():
 @pytest.mark.parametrize("gpu", [pytest.param("sm80", marks=lowers("sm80")),
                                  pytest.param("sm90", marks=lowers("sm90"))])
 def test_gemm_quantized_nvfp4_block_matches_bits_nvfp4_coded_and_lowers(gpu: str):
-    """`quantized.gemm_quantized` emits `formats.NvFp4Block` and `formats.MxFp8` bitwise matching
-    `formats.NvFp4Block.quantized` and `formats.MxFp8.quantized`, and lowers through Mosaic GPU on sm80/sm90
-    (rows 8547, 12037)."""
+    """`quantized.gemm_quantized`, matching `formats.NvFp4Block.quantized` and `formats.MxFp8.quantized`;
+    lowering through Mosaic GPU on sm80/sm90 (rows 8547, 12037)."""
     rng = np.random.default_rng(8547)
     x = jnp.asarray(rng.standard_normal((64, 64)) / np.sqrt(64), jnp.bfloat16)
     w = jnp.asarray(rng.standard_normal((64, 64)) / np.sqrt(64), jnp.bfloat16)
@@ -892,10 +817,8 @@ def test_gemm_quantized_nvfp4_block_matches_bits_nvfp4_coded_and_lowers(gpu: str
 
 
 def test_ternary_weights_checkpoint_restore_verifies_form_and_scale(tmp_path):
-    """Checkpoint restore (`formats.restored`) restores a matching `TernaryWeights` bank, its words and scale,
-    beside a concrete bank the checkpoint holds none of, kept as supplied; and refuses one of an invalid scale
-    shape (row 12161), stored or supplied, which the restore checks as it checks a read one (a form version
-    another encoder wrote is refused as an NVFP4 bank's is, `a_bank_carries_its_forms_version`)."""
+    """`formats.restored` checks a stored or supplied bank's scale shape as a read one's (row 12161);
+    another encoder's form version refused as an NVFP4 bank's is (`a_bank_carries_its_forms_version`)."""
     from dew.checkpoints import Checkpoints
 
     where = jax.sharding.make_single_device_sharding(jax.devices()[0])
@@ -929,9 +852,8 @@ def test_ternary_weights_checkpoint_restore_verifies_form_and_scale(tmp_path):
                          ids=["whole groups a device", "groups cut by the devices"])
 @pytest.mark.mesh(devices=4)
 def test_a_depth_split_nvfp4_projection_decodes_and_pulls_back_on_an_explicit_mesh(depth, devices):
-    """A dense NVFP4 matrix whose depth an Explicit axis splits (whole groups a device, and half a group): its
-    decode, values and projection's forward and rows' gradient are the unsplit matrix's, exactly over small
-    integers (row 14097)."""
+    """`gemm.nvfp4_product` and `formats.NvFp4.decoded` under a depth split of whole groups a device
+    and of half a group: the unsplit matrix's results (row 14097)."""
     from jax.sharding import AxisType, PartitionSpec
 
     from dew.nn.kernels.templates import product
@@ -967,10 +889,8 @@ def test_a_depth_split_nvfp4_projection_decodes_and_pulls_back_on_an_explicit_me
 
 
 def test_a_staged_order_no_transposition_states_is_refused_its_portable_decode():
-    """The portable decode undoes a staged order by transposing each group's words and codes
-    (`formats._unstaging`), so a declaration that no such transposition states is refused at the depth it
-    decodes, not decoded wrong: NVFP4's own order with words 0 and 1 of code 0 exchanged in the third group
-    alone, which the first two groups' strides cannot show (row 14097)."""
+    """`formats._unstaging`, transposing each group's words and codes: refused at the depth it decodes,
+    not decoded wrong; an exchange the first two groups' strides cannot show (row 14097)."""
     from dew.nn.kernels.templates.gemm import packed
 
     def exchanged(group, word, code):
@@ -983,9 +903,8 @@ def test_a_staged_order_no_transposition_states_is_refused_its_portable_decode()
 
 
 def _small_integer_projection(seed: int) -> tuple:
-    """A `[512, 128]` NVFP4 matrix of small integer codes (unit block scales, a tensor scale of 2^-8, its
-    values the codes), its values in float64 (`packed_values`), eight rows and their output's cotangent,
-    small integers each: every product and sum of them exact."""
+    """An NVFP4 matrix whose values are its codes, those values in float64 (`packed_values`), rows and
+    their output's cotangent: small integers each, every product and sum of them exact."""
     from dew.quantization import packed_values
 
     rng = np.random.default_rng(seed)
@@ -999,16 +918,9 @@ def _small_integer_projection(seed: int) -> tuple:
 @pytest.mark.parametrize("split", ["columns", "bank columns", "bank experts"])
 @pytest.mark.mesh(devices=2)
 def test_an_nvfp4_product_split_on_an_explicit_mesh_is_its_values_product(split):
-    """An NVFP4 projection jitted over a two-device Explicit mesh, its matrix split (`split`): a dense matrix
-    by its columns (its words' and scales' leading axis) over replicated rows, the cotangent split alike (the
-    input gradient contracts the columns both its operands split, which JAX asks to be told where it lands:
-    `xla_products.xla_dot` through `sharding.contracted_alike`, row 12225); a bank of two experts whose
-    tensor scales are one a column (`NvFp4.columned`, row 13743: a ModelOpt source's fused gate and up)
-    split by its columns (`NvFp4.leaf_axes`), each row reading its group's column scales where the product
-    and its pullback expand them (`factored`'s `groups`); and that bank split by its experts, one row an
-    expert (`axes.at_rows`: the repeat along a split axis raised). Its forward and its rows' gradient are the
-    product written plainly over the values in float64, exactly over small integers, the gradient rounded
-    once to the rows' dtype (a bank's bfloat16)."""
+    """`xla_products.xla_dot` via `sharding.contracted_alike` (row 12225): the input gradient contracts
+    columns both operands split, JAX told where it lands; `NvFp4.columned` (row 13743: a ModelOpt fused
+    gate and up) split by `NvFp4.leaf_axes`, `factored`'s `groups`; `axes.at_rows` raising split repeats"""
     from jax.sharding import AxisType, PartitionSpec
 
     from dew.quantization import packed_values
@@ -1062,10 +974,8 @@ def _read_at_rows(side, sizes, cotangent) -> tuple:
 
 @pytest.mark.mesh(devices=2)
 def test_a_replicated_group_side_read_at_rows_its_split_group_sizes_count_is_its_repeat():
-    """`axes.at_rows` of a replicated `[4, 128]` group side over group sizes of one row each that an
-    Explicit axis splits over two devices, jitted outside the mesh's context: each row its group's value
-    and its gradient each group's row's cotangent, as the unsplit repeat reads them, exactly over small
-    integers (the split sizes repeated the side by each device's half, which raised)."""
+    """`axes.at_rows`, jitted outside the mesh's context: the split sizes repeated the side by each
+    device's half, which raised."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     rng = np.random.default_rng(14371)
@@ -1087,12 +997,8 @@ def test_a_replicated_group_side_read_at_rows_its_split_group_sizes_count_is_its
 
 @pytest.mark.mesh(devices=4)
 def test_a_group_side_read_at_its_rows_across_an_explicit_groups_split_is_its_repeat():
-    """`axes.at_rows` of a `[2, 128]` group side whose groups one Explicit axis splits and whose columns
-    another does, over groups of 3 and 5 rows and 2 rows past them, jitted: each row its group's value (a
-    row past the groups the last's), as the unsplit repeat reads them, placed whole along the rows with its
-    columns' split kept, and its gradient under each row's cotangent each group's rows summed, as the
-    repeat's transpose sums them, placed as the side is, exactly over small integers (the repeat along a split
-    axis raised)."""
+    """`axes.at_rows`: a row past the groups reads the last group's value.
+    The repeat along a split axis raised."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     rng = np.random.default_rng(14092)
@@ -1116,10 +1022,8 @@ def test_a_group_side_read_at_its_rows_across_an_explicit_groups_split_is_its_re
 
 @pytest.mark.mesh(devices=2)
 def test_an_nvfp4_pullback_over_a_matrix_split_by_its_columns_alone_runs_outside_its_mesh():
-    """A dense NVFP4 projection whose matrix alone an Explicit 'tensor' axis splits by its columns, its rows,
-    tensor scale and cotangent unplaced, jitted outside the mesh's context (the matrix's type carrying it):
-    its rows' gradient is the product written plainly over its values (`packed_values`), exactly over small
-    integers."""
+    """`gemm.nvfp4_product`'s pullback, the mesh carried only by the matrix's Explicit-axis type:
+    its rows' gradient the product written plainly over its values (`packed_values`)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     matrix, values, rows, cotangent = _small_integer_projection(14263)
@@ -1138,10 +1042,8 @@ def test_an_nvfp4_pullback_over_a_matrix_split_by_its_columns_alone_runs_outside
 
 @pytest.mark.mesh(devices=2)
 def test_an_nvfp4_products_gathered_gradient_in_a_checked_map_is_the_tokens_sum():
-    """An NVFP4 bank's gathered product in a `shard_map` over two CPU devices that checks the axes its values
-    vary over, the tokens and bank every device's and each device its own routing table: the tokens'
-    gradient is each device's routes summed into their tokens and over the devices, as the product written
-    plainly over the decoded bank gives it, exactly, over small integers (row 1464)."""
+    """`gemm.nvfp4_product` under `check_vma`: the invariant tokens' gradient sums each device's routes
+    into their tokens and across the devices (row 1464)."""
     rng = np.random.default_rng(14641)
     codes = jnp.asarray(rng.integers(-2, 3, (2, 512, 128)), jnp.float32)
     bank = formats.NvFp4.of(codes, jnp.ones((2, 32, 128), jnp.float8_e4m3fn),
@@ -1174,11 +1076,8 @@ def test_an_nvfp4_products_gathered_gradient_in_a_checked_map_is_the_tokens_sum(
 
 
 def test_an_nvfp4_operand_at_a_given_tensor_scale_is_the_rule_at_that_scale():
-    """`NvFp4Block.quantized(x, tensor_scale)`, a delayed-scaling recipe's operand (row 12721): at `x`'s own
-    tensor scale it is the current rule's operand bit for bit; at four times it, the operand of `x / 4` at
-    `x`'s scale (an exact power of two through every quotient), its tensor scale the given one; at a scale
-    below `x`'s own, its block scales saturate at 448 and its codes at 6, as delayed scaling clips; and a
-    scale an array of more than one is refused."""
+    """`NvFp4Block.quantized(x, tensor_scale)`, a delayed-scaling recipe's operand (row 12721).
+    4 an exact power of two through every quotient; below `x`'s scale it clips as delayed scaling does."""
     from dew.nn.kernels.projections import delayed_tensor_scale
 
     x = jnp.asarray(np.random.default_rng(12721).normal(size=(64, 128)), jnp.float32)
@@ -1224,10 +1123,8 @@ def test_an_nvfp4_projection_at_its_rows_own_tensor_scale_is_the_current_recipes
 
 
 def test_a_delayed_nvfp4_recipe_takes_its_rows_tensor_scale_and_only_it_does():
-    """A run's NVFP4 recipe under delayed tensor scaling (`LowPrecision.tensor_scaling`, opt-in, row 12721):
-    its recipe projection requires the rows' tensor scale and is `nvfp4_projection` at it; the current
-    recipe refuses one; and delayed scaling is NVFP4's alone (a layer's product taking the scale it is
-    given is `a_delayed_layers_product_takes_each_call_its_own_tensor_scale`'s)."""
+    """`LowPrecision.tensor_scaling`, delayed and opt-in (row 12721); a layer's product taking the scale
+    it is given is `a_delayed_layers_product_takes_each_call_its_own_tensor_scale`'s."""
     from dew.nn.kernels import projections
     from dew.nn.numerics import DTYPE_PRESETS, NVFP4, LowPrecision, Numerics, projection_role
 
@@ -1253,10 +1150,8 @@ def test_a_delayed_nvfp4_recipe_takes_its_rows_tensor_scale_and_only_it_does():
 
 
 def test_a_delayed_layers_product_takes_each_call_its_own_tensor_scale():
-    """A layer's product under delayed NVFP4 scaling (`recipe_general`, a `Dense`'s, and its `dot_general`)
-    takes its rows' tensor scale as an operand (row 12721): one compiled program called at two scales is the
-    projection at each, and under `jax.checkpoint` in a `jax.lax.scan` over the scales each step's value is
-    the projection's at its scale and the gradients the sum of theirs."""
+    """`recipe_general` and a `Dense`'s `dot_general` under delayed NVFP4 scaling take the rows' tensor
+    scale as an operand (row 12721)."""
     from dew.nn.kernels import projections
     from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics, projection_role
 
@@ -1312,9 +1207,7 @@ def test_a_delayed_layers_product_takes_each_call_its_own_tensor_scale():
 
 
 def test_a_delayed_scale_is_its_records_largest_finite_magnitude():
-    """`nvfp4_amax` and `delayed_tensor_scale` (row 12721), compiled, reduce finite values alone from zero:
-    an empty history's scale is 1, a NaN or infinite record leaves the finite ones' scale, and an empty
-    tensor records 0."""
+    """`nvfp4_amax` and `delayed_tensor_scale` (row 12721), reducing finite values alone from zero."""
     from dew.nn.kernels import projections
 
     amax, scale = jax.jit(projections.nvfp4_amax), jax.jit(projections.delayed_tensor_scale)
@@ -1337,9 +1230,8 @@ def test_an_amax_history_is_a_whole_number_of_steps(history):
 
 @pytest.mark.parametrize("generation_name", ["sm80", "sm90"])
 def test_a_grouped_nvfp4_product_of_no_depth_is_zero(generation_name):
-    """A grouped NVFP4 product of rows of no depth and a bank of one empty matrix `[1, 0, 64]` is zeros,
-    its launch priced by its format's bytes a value (a bank of no values, row 5387: a byte count
-    divided by its size raised before its route was chosen)."""
+    """`gemm.nvfp4_product`, its launch priced by its format's bytes a value (row 5387: for a bank of no
+    values, a byte count divided by its size raised before its route was chosen)."""
     matrix = formats.NvFp4.of(np.zeros((1, 0, 64), np.float32), np.zeros((1, 0, 64), ml_dtypes.float8_e4m3fn),
                               np.ones((1,), np.float32))
     with generation.assumed(generation_name):
@@ -1349,12 +1241,8 @@ def test_a_grouped_nvfp4_product_of_no_depth_is_zero(generation_name):
 
 
 def test_a_packed_steps_price_counts_its_decodes_integer_pipes():
-    """A step whose NVFP4 operand its consumers decode (`pricing.step_seconds`, the form's work in its
-    `Decoded`, row 14106): on the tile an H100's planner takes for an 8-token call (its forms the launch's
-    own, `_operand_bytes`) the shared bytes outlast the decode, so its price
-    stands, and a decode of sixty-four times its work outlasts them, the step priced past them; and two
-    operands' decodes on one pipe add, not overlap, each pipe's work summed before the busiest is read (a
-    64x64x256 step's two decodes 384 clocks, not 192)."""
+    """`pricing.step_seconds`, the form's work in its `Decoded` (row 14106): decodes on one pipe add, not
+    overlap, each pipe's work summed before the busiest is read (64x64x256: 384 clocks, not 192)."""
     from dew.nn.kernels.templates import cost
     from dew.nn.kernels.templates.gemm import pricing
 

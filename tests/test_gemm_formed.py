@@ -1,7 +1,5 @@
-"""The GEMM template's rules for a product's operand formed by its producer (`gemm`'s `applied`), an
-entrywise prologue's VJP in the transposed product's epilogue, and an output no reverse pass reaches, which
-its product's reverse mode forms nothing for: each interpreted as a GPU on a CPU, and a gated MLP's three
-products composed on them compiled for compile-only GPUs within their resources."""
+"""GEMM template rules composed in a gated MLP for compile-only GPUs: `gemm`'s `applied` operands,
+entrywise prologue VJPs in the transposed product's epilogue, unreached outputs unformed."""
 
 import functools
 
@@ -35,11 +33,8 @@ def _composed(x, gate, up, down, *, names=None, interpret: bool = False):
 @COMPILES_ON_CPU
 @pytest.mark.parametrize("generation_name", ["sm90", "sm100"])
 def test_a_composed_mlps_training_step_compiles_within_its_resources(generation_name):
-    """A gated MLP's three products composed on the template's hooks (`_composed`) at the 4B's MLP (2560 to
-    9216 to 2560) over 2048 rows, its training step compiled for a compile-only `generation_name`, every
-    product on the template: every kernel within its shared and tensor memory, none spilling. On sm100 the
-    input gradient's VJP epilogue derives no tile and runs in XLA, and the down product's kernel gradient,
-    whose prologue tcgen05's kernel gradient takes none of, multiplies the operand XLA forms."""
+    """`_composed` at the 4B's MLP. On sm100 the input gradient's VJP epilogue runs in XLA (no tile);
+    the down product's kernel gradient, tcgen05's taking none of its prologue, multiplies XLA's operand."""
     import fla_gdn_support as support
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
 

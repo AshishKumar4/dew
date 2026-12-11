@@ -1,7 +1,5 @@
-"""The GEMM template's side operands by group (`axes.GROUPS`, kernel-templates.md Appendix C row 10): a
-bias of each group's own on the epilogue, and a scale of each group's own on the prologue, read at each
-tile's group in the template's streams, their outputs and gradients held to check 1; and sides along the
-depth, the rows and the columns of a product of no rows (row 7610)."""
+"""The GEMM template's per-group side operands (`axes.GROUPS`, kernel-templates.md Appendix C row 10):
+epilogue bias and prologue scale read at each tile's group; sides of a zero-row product (row 7610)."""
 
 
 import functools
@@ -20,10 +18,8 @@ from dew.nn.kernels.templates.hooks import Hook, Side
 
 @pytest.mark.parametrize("generation_name", generations("sm80", "sm90"))
 def test_a_per_group_side_operand_and_its_gradient_hold_check_1(generation_name):
-    """A bias of each group's own, `[G, N]` on the axes `('groups', 'columns')` (an expert's,
-    kernel-templates.md §3, Appendix C row 10): the template's output and its gradient through the bias, a
-    sum over each group's rows, on par with the program that adds each row its group's bias over the draws
-    (check 1), truth in float64, where the side operand's groups axis was refused (row 3642)."""
+    """`Side` on `('groups', 'columns')`, an expert's bias (kernel-templates.md §3, Appendix C row 10),
+    its gradient a sum over each group's rows; the side operand's groups axis was refused (row 3642)."""
     sizes = jnp.asarray(SIZES)
 
     def draw(seed):
@@ -83,10 +79,8 @@ def _row_and_depth_scaled(x, r, g):
 
 
 def test_an_amperes_prologue_reads_its_16_bit_side_vectors_whole():
-    """A prologue of bf16 side vectors, one over its rows and one over its depth, on an A100's template: its
-    launch lowers (row 15309: a bf16 depth vector's slice read from global memory took no whole 32-byte
-    sector), and interpreted its value is XLA's exactly over small integers, the side read at fp32 and
-    rounded back to its own dtype before the prologue sees it."""
+    """`gemm.gemm`'s prologue `Side` (row 15309: a bf16 depth vector's slice from global memory took no
+    whole 32-byte sector); each side read at fp32, rounded to its own dtype before the prologue sees it."""
     from kernel_compile import lowered_for
 
     draw = np.random.default_rng(71)
@@ -112,10 +106,8 @@ def test_an_amperes_prologue_reads_its_16_bit_side_vectors_whole():
                                                         ("mosaic", True, False)],
                          ids=["cutlass", "template", "template under x64"])
 def test_epilogue_capable_answers_for_the_epilogue_a_call_hands_it(kernel, x64, capable):
-    """`gemm.epilogue_capable` of a real epilogue, a bfloat16 bias's `[1, N]` fp32 side
-    (`projections.bias_epilogue`), on abstract operands: CUTLASS named takes no epilogue, the template named
-    takes it, and the template named where x64 is enabled refuses the product itself, which answers False
-    rather than raising; each reporting nothing."""
+    """`gemm.epilogue_capable` over `projections.bias_epilogue`'s `[1, N]` fp32 side: CUTLASS takes none,
+    the template takes it, and the template under x64 refuses the product itself: False, not a raise."""
     from dew.nn.kernels.projections import bias_epilogue
 
     rows = jax.ShapeDtypeStruct((ROWS, DEPTH), jnp.bfloat16)
@@ -132,18 +124,15 @@ SIDE_EPILOGUES = {
     "branching on its shape": (lambda acc, b: acc + b if b.shape[0] == 1 else acc + 2 * b, 2.0),
     "of a custom derivative": (lambda acc, b: acc + _doubled(b), 4.0),
 }
-"""Epilogues of a `[1, width]` side and its gradient under unit cotangents over two rows: summed over its
-singleton rows, not a bias it only broadcasts (2: read spread to every row it summed every row's copy, 4,
-row 15193); branching on its shape (2: called again with the side spread to every row it took the other
-branch, 4, row 15207); through a function of its own derivative, `jax.custom_jvp` (4: a staged replay bound
-its equations without their parameters, row 15222)."""
+"""Epilogues of a `[1, width]` side: spread to every row, its sum took every row's copy (row 15193),
+a re-call with it spread to every row took the other shape branch (row 15207); a staged replay of
+`jax.custom_jvp` bound its equations without their parameters (row 15222)."""
 
 
 @pytest.mark.parametrize("epilogue", SIDE_EPILOGUES)
 def test_a_side_an_epilogue_reads_keeps_its_own_gradient(epilogue):
-    """A side an epilogue reads (`SIDE_EPILOGUES`): its reverse pass differentiates the program its forward
-    ran, by JAX at the hook's own signature, the side never given it at another shape, so its gradient is
-    each column's two rows' unit cotangents as the epilogue reads them, once."""
+    """`SIDE_EPILOGUES`: the reverse pass differentiates the program its forward ran, by JAX at the
+    hook's own signature, the side never given it at another shape; each column's cotangents read once."""
     read, expected = SIDE_EPILOGUES[epilogue]
     x = jnp.ones((2, 8), jnp.float32)
     w = jnp.ones((8, 4), jnp.float32)
@@ -157,9 +146,8 @@ def test_a_side_an_epilogue_reads_keeps_its_own_gradient(epilogue):
 
 
 def test_an_epilogue_of_a_custom_derivative_on_its_accumulator_differentiates_both_paths():
-    """An epilogue applying a function of its own derivative (`jax.custom_jvp`) to its accumulator and adding
-    a side apart: every gradient, the rows', the matrix's (through the accumulator's path) and the side's
-    (through its own), JAX's of the plain program exactly over small integers (row 15227)."""
+    """`jax.custom_jvp` (`_tripled`) on the epilogue's accumulator: the rows' and matrix's gradients
+    through the accumulator's path, the side's through its own (row 15227)."""
     draw = np.random.default_rng(43)
     x = jnp.asarray(draw.integers(-3, 4, (64, 32)), jnp.float32)
     w = jnp.asarray(draw.integers(-3, 4, (32, 16)), jnp.float32)

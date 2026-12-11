@@ -1,6 +1,5 @@
-"""Regions fused through `fused_gemm.fused` (the fusion pass's entry): a region's product declared as the dot
-it stands for (`fused_gemm.product`), its consumers reading it as that dot rounds it, and
-`fused_gemm.analysis`' report of what fusing a region decides, raises and costs, from its shapes alone."""
+"""`fused_gemm.fused`: `fused_gemm.product` declared as the dot it stands for, consumers reading it as
+that dot rounds it; `fused_gemm.analysis`' decisions, raises and costs from a region's shapes alone."""
 
 
 import jax
@@ -21,11 +20,8 @@ def _chained(function, wide):
 
 
 def test_a_regions_price_reads_its_declared_precision_and_every_bank_of_its_matrix():
-    """`fused_gemm.priced` reads what the region's product declares (a compile-only H100): a float32 product
-    with a bias declared at a three-pass algorithm (`BF16_BF16_F32_X3`) costs three passes of its one-pass
-    preset's (`algebra.cost.product_work`), where the ambient default priced both alike; and a grouped
-    product of few rows over four banks of its matrix reads every bank, at least their bytes at the device
-    memory rate, where one bank was priced. Shapes only."""
+    """`fused_gemm.priced`, passes priced by `algebra.cost.product_work`: the ambient default priced both
+    presets alike, and a grouped product was priced at one bank."""
     x32 = jax.ShapeDtypeStruct((8192, 4096), jnp.float32)
     w32 = jax.ShapeDtypeStruct((4096, 4096), jnp.float32)
     bias = jax.ShapeDtypeStruct((4096,), jnp.float32)
@@ -57,12 +53,9 @@ def _products(jaxpr) -> int:
 
 @pytest.mark.check1_shards(seeds=32, per_task=8)
 def test_fused_product_fuses_its_epilogue_with_gather_and_scatter():
-    """`fused_gemm.product(..., gather=..., scatter=...)` over a token-order RMSNorm producer (top-k routes,
-    `M_routed != M_tok`) runs the producer in XLA in its tokens' order, so its derivative sums each token's
-    routes first, and fuses a post-scatter bias+residual consumer into the epilogue, holding check 1
-    forward and VJP against float64 truth (rows 5391, 12306). Its 32 seeds, the count `seeds_for` sized
-    for it, are declared and drawn in map tasks of 8: sized at each run they ran past the group target (row
-    12633)."""
+    """`fused_gemm.product`: the token-order producer runs in XLA, so its derivative sums each token's
+    routes first (rows 5391, 12306). Its 32 seeds, `seeds_for`'s count, are declared and drawn in
+    map tasks of 8: sized at each run they ran past the group target (row 12633)."""
     # 512 routed rows: the bias's gradient, a sum over them of bf16 cotangents, rounds in fp32 on most draws,
     # so its error from float64 resolves (at 64 rows it was exact on most, its ratio inconclusive).
     tokens_n, rows, depth, width, groups = 256, 512, 64, 64, 4

@@ -1,6 +1,5 @@
-"""A GEMM over vmapped operands (`gemm.gemm` under `jax.vmap`): its batch dimensions folded into one
-launch's groups, its singleton-group sides and named kernel kept, and an unfolded call's named kernel
-lowered."""
+"""`gemm.gemm` under `jax.vmap`: batch dimensions folded into one launch's groups, singleton-group
+sides and named kernel kept, an unfolded call's named kernel lowered."""
 
 import functools
 
@@ -26,10 +25,8 @@ def _shaped_bias(acc, b):
 
 
 def test_a_vmapped_dense_products_bias_epilogue_keeps_its_hooks_signature():
-    """A batch of dense products with a mapped `[1, width]` bias side (axes `(None, 'columns')`, a Dense
-    layer's bias riding the epilogue), its hook branching on its side's shape: unfolded, the hook called at
-    its own signature, so values and every gradient are exactly the batch's own over small integers (row
-    15221: folded to a groups' side it read another shape)."""
+    """A Dense layer's bias riding the epilogue as a mapped `[1, width]` side (axes `(None, 'columns')`),
+    its hook branching on its side's shape (row 15221: folded to a groups' side it read another shape)."""
     draw = np.random.default_rng(31)
     x = jnp.asarray(draw.integers(-3, 4, (3, 64, 128)), jnp.bfloat16)
     w = jnp.asarray(draw.integers(-3, 4, (128, 64)), jnp.bfloat16)
@@ -58,10 +55,8 @@ def _rows_shaped(acc, b):
 
 
 def test_a_vmap_over_rows_and_one_over_a_bias_call_the_hook_at_its_own_rows():
-    """A product vmapped over its bias inside and over its rows outside, its epilogue branching on its
-    accumulator's rows, the template named, interpreted as a Hopper's: each result its unmapped call's, the
-    hook called at the call's own 64 rows alone (row 15226: the outer map folded the batch's rows into 128 and
-    took the other branch)."""
+    """`_rows_shaped`'s epilogue branching on its accumulator's rows (row 15226: the outer map
+    folded the batch's rows into 128 and took the other branch)."""
     draw = np.random.default_rng(41)
     x = jnp.asarray(draw.integers(-3, 4, (2, 64, 128)), jnp.bfloat16)
     w = jnp.asarray(draw.integers(-3, 4, (128, 64)), jnp.bfloat16)
@@ -86,10 +81,8 @@ _reverse_only.defvjp(lambda acc: (acc, acc), lambda acc, dy: (acc * dy,))
 
 @pytest.mark.parametrize(("route", "fused"), [("xla", False), ("mosaic", True)], ids=["portable", "fused"])
 def test_a_vmapped_products_reverse_only_epilogue_takes_its_own_pullback(route, fused):
-    """A batch of dense products whose epilogue defines reverse mode alone (a custom_vjp identity, its
-    pullback `acc * dy`), the gradient of their sum: each row's `(x w) w^T`, exactly (small integers), on
-    XLA's route and fused into the template's epilogue (`fuser.fuse`), where the batch traced its forward
-    derivative for its output's type and refused the hook (row 15230)."""
+    """`Hook` and `fuser.fuse` epilogues, `_reverse_only` a custom_vjp identity: the batch traced
+    its forward derivative for its output's type and refused the hook (row 15230)."""
     rng = np.random.default_rng(15230)
     x = jnp.asarray(rng.integers(-2, 3, size=(3, 128, 64)), jnp.float32)
     w = jnp.asarray(rng.integers(-2, 3, size=(64, 128)), jnp.float32)

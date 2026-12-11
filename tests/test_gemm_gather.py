@@ -1,6 +1,5 @@
-"""The GEMM template's gathered rows (row 1376): a grouped product whose rows are read from the tokens where a
-table says, a mixture of experts' sort fused into the rows' loads (`mosaic_gpu.gmm`'s `gather`), and a kernel
-gradient's operands read so (`mosaic_tgmm.tgmm`'s)."""
+"""The GEMM template's gathered rows (row 1376): a mixture of experts' sort fused into the rows' loads
+(`mosaic_gpu.gmm`'s `gather`), a kernel gradient's operands read so (`mosaic_tgmm.tgmm`'s)."""
 
 import dataclasses
 import functools
@@ -29,11 +28,8 @@ token from the end, the first, the last, and past the last (clipped)."""
 
 def a_gathered_product_is_on_par(interpret: bool = False, *, paired: bool = False, scattered: bool = False,
                                  pinned: bool = True, cublas: bool = False):
-    """A grouped product of rows a table gathers (`gmm`'s `gather`: ragged groups, one empty, a token read by
-    several slots and some by none) through the template at a pinned tile or its derived one, on par from
-    float64 with the route the selector runs where the template is not taken: on this GPU or interpreted;
-    `paired`, a second matrix's product beside it; `scattered`, each row stored at its permutation entry;
-    `cublas`, the default form held to cuBLAS on the same inputs (row 5491)."""
+    """`gmm`'s `gather` through `grouped_matmul.MosaicGmm`, held to the selector's route without it;
+    `cublas`, the default form also held to cuBLAS on the same inputs (row 5491)."""
     tiles = tiling.Tiles(128, 128, 64, 2, 1, warpgroups=2, family='wgmma')
     # NumPy's, formed on no device: a GPU tier's prepare computes on none (its default a compile-only GPU's).
     sizes, depth = np.asarray([70, 0, 129, 51], np.int32), 128
@@ -100,11 +96,8 @@ def a_gathered_product_is_on_par(interpret: bool = False, *, paired: bool = Fals
 
 
 def _strided_gathers(tokens, table, plain, at: int | None = None):
-    """`plain @ tokens[table[:, 0]]` a step of `STRIDED_BLOCK`'s rows at a time through a Blackwell's
-    gathered ring (`gathered_walks.gathered_kernel`), its table's column zero the ring's (`rings.Rows` over a
-    view of stride two): one tile; or, `at` given, every step's rows those of a flat `table` from entry `at`
-    (a Python int, past int32's reach where the table is:
-    `test_a_gathered_rings_steps_past_int32s_reach_lower_for_cuda`)."""
+    """`plain @ tokens[table[:, 0]]` via `gathered_walks.gathered_kernel`, column zero of stride two;
+    else flat from `at`, past int32 in `test_a_gathered_rings_steps_past_int32s_reach_lower_for_cuda`"""
     (height, width), rows = STRIDED_BLOCK, plain.shape[0]
 
     def views(operands, tile):
@@ -130,9 +123,8 @@ issuing warpgroup's load warps)."""
 
 
 def a_gathered_ring_reads_a_strided_tables_entries() -> None:
-    """A Blackwell's gathered ring reading column zero of a row-major `[128, 2]` table (stride two) gathers
-    each step's own token's rows, on par with the rows gathered first; on this GPU alone, where its load warps
-    run."""
+    """`_strided_gathers` on Blackwell, the only GPU where its load warps run: column zero at stride two
+    gathers each step's own token's rows."""
     (height, width), steps, rows = STRIDED_BLOCK, 2, 128
     table = np.concatenate([np.tile([0, 1], (height, 1)), np.tile([1, 0], (height, 1))]).astype(np.int32)
 
@@ -160,12 +152,8 @@ producer warpgroup's cp.async gathers and Blackwell's load warp's TMA four-row g
 
 def a_gathered_kernel_gradient_is_its_gathered_rows_gradient(interpret=False, splits: int = 1,
                                                             tiles: tiling.Tiles | None = None) -> tuple:
-    """A kernel gradient's gathered operands (`mosaic_tgmm.tgmm`'s `gather`, row 1376: the tokens a mixture of
-    experts' slots read, and a scattered product's cotangent at its slots), bitwise the same tile's gradient
-    of the rows gathered first, the tokens' rows alone and both operands', its groups ragged, one empty, rows
-    past them, its depth split or not, at 257 rows (a table padded to whole steps, an ungathered operand to
-    8 rows), at `tiles` (Hopper's by default; `KERNEL_GRADIENT_TILES`). Integers, every sum exact. Its
-    tokens, cotangent and table."""
+    """`mosaic_tgmm.tgmm`'s `gather` (row 1376), the tokens a mixture of experts' slots read and a
+    scattered product's cotangent at its slots; integers, every sum exact. Its tokens, cotangent, table."""
     from reference_error import ahead_arm
 
     tiles = dataclasses.replace(tiles or KERNEL_GRADIENT_TILES["sm90"], splits=splits)
@@ -193,11 +181,8 @@ def a_gathered_kernel_gradient_is_its_gathered_rows_gradient(interpret=False, sp
 
 
 def a_blackwells_gathered_product_is_its_gathered_rows_product(interpret_on_cpu: bool = False):
-    """A gathered, scattered grouped product on a Blackwell GPU (row 1376): tcgen05's bundle takes it (its
-    load warp's TMA four-row gathers, `gathered.Committed`), its value bitwise the product of the rows
-    gathered first and put at their slots after; and its kernel gradient's tables on the template too (row
-    4852: mma.sync's consumer-fed rings, their loading consumer gathering each step's rows, `gathered.Ring`),
-    bitwise the gradient of the rows gathered first. Integers, every sum exact."""
+    """`gathered.Committed`: tcgen05's load warp's TMA four-row gathers (row 1376); gradient tables on
+    `gathered.Ring` (row 4852), mma.sync's rings whose loading consumer gathers each step's rows."""
 
     rng = np.random.default_rng(13)
     tokens = jnp.asarray(rng.integers(-1, 2, size=(200, 256)), jnp.bfloat16)
@@ -223,10 +208,8 @@ def a_blackwells_gathered_product_is_its_gathered_rows_product(interpret_on_cpu:
 
 @pytest.mark.parametrize("format_", ["mxfp8", "nvfp4"])
 def test_a_blackwells_gathered_block_scaled_product_gathers_its_scales_by_its_table(format_):
-    """A gathered block-scaled product on an sm100, interpreted (row 4851: `mxfp8_product`'s and
-    `nvfp4_block_product`'s `gather`): its codes read where they lie by tcgen05's gather and its rows' block
-    scales by the same table, bitwise the product of the operand gathered first (codes and scales), its
-    groups whole 128-row blocks, one empty."""
+    """`mxfp8_product`'s and `nvfp4_block_product`'s `gather` (row 4851): codes read where they lie by
+    tcgen05's gather."""
 
     choice, form, product = {"mxfp8": ("mxfp8", formats.MxFp8, gemm.mxfp8_product),
                              "nvfp4": ("nvfp4_block", formats.NvFp4Block, gemm.nvfp4_block_product)}[format_]
@@ -247,10 +230,8 @@ def test_a_blackwells_gathered_block_scaled_product_gathers_its_scales_by_its_ta
 
 
 def test_a_gathered_products_table_covers_every_tile_its_schedule_walks():
-    """A gathered product's table, on a family whose loads past the rows are bounded (wgmma's TMA, compiled),
-    still extends to every row its schedule's tiles walk (`row_tiles.row_extent`): the producer's threads
-    read a tile's entries by plain loads, which no TMA bounds; read past it, a GH200 faulted
-    (CUDA_ERROR_ILLEGAL_ADDRESS)."""
+    """`row_tiles.row_extent`, though wgmma's TMA bounds its loads: the producer's threads read the table
+    by plain loads, which no TMA bounds; read past it, a GH200 faulted (CUDA_ERROR_ILLEGAL_ADDRESS)."""
     tiles = tiling.Tiles(128, 128, 64, 2, 1, warpgroups=2, family='wgmma')
     table = jnp.zeros((256,), jnp.int32)
     tokens = jnp.zeros((200, 128), jnp.bfloat16)
@@ -285,10 +266,8 @@ def _gathered_layer(tokens, sizes, table, inv_rms, weight, gate_w, up_w, **optio
 @pytest.mark.check1_shards(seeds=8, per_task=4)
 @pytest.mark.parametrize("gpu", ["sm90", "sm100"])
 def test_gathered_prologued_paired_stacked_layer_runs_fused(gpu: str, request):
-    """A gathered, prologued, paired, stacked-layer grouped GEMM (`#5391`: scanned MoE gate|up over a
-    normalized/scaled token stream) runs inside the one Mosaic mainloop on Hopper `sm90` and Blackwell
-    `sm100`, interpreted, and holds check 1 forward + VJP. Its draws run in map tasks of 4: with the compile
-    below in one test they ran past the group target on sm100 (row 12639)."""
+    """`#5391` (scanned MoE gate|up over a normalized/scaled token stream), check 1 forward + VJP.
+    Draws in map tasks of 4: with the compile in one test, sm100 ran past the group target (row 12639)."""
     sizes = jnp.asarray(_LAYER_SIZES, jnp.int32)
     rows = sum(_LAYER_SIZES)
 
@@ -334,12 +313,9 @@ def test_gathered_prologued_paired_stacked_layer_runs_fused(gpu: str, request):
 
 @pytest.mark.parametrize("depth", [512, 511], ids=["whole", "padded"])
 def test_a_refused_gathered_tile_leaves_its_launch_a_config_it_takes(depth):
-    """A gathered paired product on an H100 (an MoE gate/up, 512 tokens gathered to 1024 rows over two
-    experts, its gated epilogue's three outputs) whose tile a compile refused spilling, and the first rungs of
-    its producer's ladder too (`producers.rungs`), each modelled past its consumers' budget: the launch still
-    offers a config no compile refused and its launch takes, the tile refused where its ladder settles on a
-    rung it does not take, at a depth its tiles divide and at one they pad (row 12972: the
-    refused tile offered again, its offer refused, the call Exhausted)."""
+    """`op.remaining` past a tile refused for spilling and its first `producers.rungs`, where its ladder
+    settles on a rung the launch does not take, at a depth tiles divide and one they pad (row 12972:
+    the refused tile offered again, its offer refused, the call Exhausted)."""
     from dew.nn.activations import gated_hook, rounded_gated
     from dew.nn.kernels.templates import report
     from dew.nn.kernels.templates.gemm import producers
@@ -383,12 +359,8 @@ def _routed(rows, matrix, *, routes=2, **options):
 
 
 def test_a_gathered_calls_tangent_is_its_typed_programs():
-    """A gathered bf16 call's forward-mode tangent is its typed program's (rows 13588, 15757): a
-    prologue reading its operand's dtype differentiated at the compute dtype the forward calls it in (x times
-    2 in bf16, 3 in any other: 2); an fp32 master matrix of 1 + 2^-9 rounded to bf16 as the forward
-    multiplies it (1); the rows' and the matrix's terms summed before one rounding into a bf16 output (a row
-    (1, 1) along (-1, 0), a column (1, 0) along (1, 2^-9): 2^-9, where each term rounded apart cancels to 0);
-    and an epilogue's boolean output's tangent its float0."""
+    """`_routed` (rows 13588, 15757): prologue run at the forward's compute dtype, an fp32 master rounded
+    to bf16 as the forward multiplies it; row and matrix terms rounded once (apart they cancel to 0)."""
     row = jnp.zeros((1, 64), jnp.bfloat16).at[0, 0].set(1.0)
     unit = jnp.zeros((1, 64, 64), jnp.bfloat16).at[0, 0, 0].set(1.0)
     along = jnp.zeros_like(row).at[0, 0].set(1.0)

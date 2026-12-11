@@ -1,7 +1,5 @@
-"""The GEMM template's shared mainloop (`mosaic_gpu.gmm`) on Blackwell's tcgen05 (`mosaic_sm100.RINGS`, the
-fold of the old Blackwell GEMM mainloop into it, template push piece 7, and its two-CTA pair,
-`mosaic_sm100.PAIR`): interpreted as an sm100 on a CPU, compiled for a compile-only B200, and run on a B200 or
-a B300 itself (tests/test_gpu_gemm.py's cells)."""
+"""`mosaic_gpu.gmm`'s shared mainloop on tcgen05: `mosaic_sm100.RINGS`, the old Blackwell mainloop
+folded in by template push piece 7, and its two-CTA pair `mosaic_sm100.PAIR`."""
 
 
 import dataclasses
@@ -33,25 +31,19 @@ a B200's shared memory beside two outputs' staging (four stages asked past it, r
 
 DEEP = (tiling.Tiles(128, 128, 64, 6, 1, family='tcgen05'),
         tiling.Tiles(128, 64, 64, 8, 1, family='tcgen05'))
-"""The compile-ahead step's two spilling pins (row 5358): the deepest ring a 128-column tile's shared memory
-holds, which spilled while its epilogue read every tensor-memory chunk at once, and
-an eight-slot ring, whose kernel gradient spilled the predicate file (P2R, STL) holding a predicate a slot
-past a thread's seven (`test_an_eight_slot_kernel_gradient_compiles_within_its_predicates`)."""
+"""Compile-ahead step's spilling pins (row 5358): the deepest ring a 128-column tile's shared memory
+holds, spilled while its epilogue read every tensor-memory chunk at once; the eight-slot ring's
+kernel gradient spilled the predicate file (P2R, STL), a predicate a slot past a thread's seven."""
 
 
 PAIRED = tiling.Tiles(128, 128, 64, 4, 1, cluster=2, family='tcgen05.pair')
-"""A pair of CTAs' tile (`mosaic_sm100.PAIR`: 256 x 256, each CTA's accumulators its 128 rows by the pair's
-256 columns). Mosaic GPU's interpreter models no collective tcgen05 product, so it is compiled here and run
-on a B200 (and in nvgpu-lean's simulator) alone."""
+"""`mosaic_sm100.PAIR`'s tile, each CTA accumulating its 128 rows by the pair's 256 columns.
+Mosaic GPU's interpreter models no collective tcgen05 product; B200 or nvgpu-lean's simulator only."""
 
 
 def _on_tcgen05(*, interpret: bool) -> None:
-    """The shared GEMM mainloop (`mosaic_gpu.gmm`) on tcgen05's bundle (`mosaic_sm100.RINGS`), the template's
-    launch named and tcgen05's tile pinned (`TILE`), over integers from -1 to 1 at a depth of 256 (every sum
-    at most 256, which a bf16 output holds exactly): a grouped forward, a grouped input gradient (its matrix
-    read transposed) and a dense forward, each exactly numpy's; a grouped kernel gradient, its stages
-    rewritten by a role of their own, and a dense one into bf16 and into fp32, its stages read as loaded (row
-    5209), each exactly numpy's too. Interpreted as an sm100 on a CPU, or run on the Blackwell GPU itself."""
+    """The shared GEMM mainloop (`mosaic_gpu.gmm`) on tcgen05's bundle (`mosaic_sm100.RINGS`); the grouped
+    kernel gradient's stages rewritten by a role of their own, a dense one's read as loaded (row 5209)."""
     sizes = jnp.asarray([128, 200, 56], jnp.int32)
     starts = np.cumsum([0, *np.asarray(sizes)])
 
@@ -103,9 +95,8 @@ programs fix up a chunk at a time (`Tcgen05Rings.moved_partials`)."""
 
 def _tail_product(generation_name: str, rows: int, depth: int, width: int, programs: int | None = None,
                   tail=None):
-    """A dense forward of `rows` x `depth` by `depth` x `width` bf16 at `TAIL_TILE` on `generation_name`,
-    its last wave balanced as `tail` states or as its planner prices it over `programs` multiprocessors (the
-    target's every one where None, `pricing.dense_tail`), its abstract operands beside it."""
+    """A dense bf16 forward at `TAIL_TILE` on `generation_name` and its abstract operands, its last wave
+    balanced as `tail` states or as `pricing.dense_tail` prices it over `programs` multiprocessors."""
     from dew.nn.kernels.templates.gemm import pricing
 
     with generation.assumed(generation_name):
@@ -130,11 +121,8 @@ def _tail_product(generation_name: str, rows: int, depth: int, width: int, progr
 @INTERPRETS
 @pytest.mark.parametrize("generation_name", ["sm100", "sm103"])
 def test_a_dense_product_on_tcgen05_fixes_its_balanced_tail_up_in_tensor_memory(generation_name):
-    """A dense forward on tcgen05 whose last wave is balanced (`tail.Tail`: three programs walk one tile
-    each, then share the fourth's eight steps in ranges of 2, 3 and 3), interpreted as a B200 and a B300:
-    each program's partial left a chunk of tensor memory at a time and the last arriver's merge read back
-    chunk by chunk (`Tcgen05Rings.moved_partials`), so every column of every tile is exactly numpy's over
-    integers from -1 to 1 (a chunk's partial merged at another's columns, or one left out, would not be)."""
+    """`Tcgen05Rings.moved_partials`: partials leave tensor memory a chunk at a time, the last arriver
+    reading back chunk by chunk; a chunk merged at another's columns, or one left out, would differ."""
     from dew.nn.kernels.templates import tail
 
     balanced = tail.Tail(waves=1, iterations=8, partitions=3, steps=8)
@@ -167,18 +155,9 @@ COMPILED = {
     "balanced tail, B300": ("sm103", lambda: _tail_product("sm103", 4096, 4096, 4096)),
     "delayed nvfp4 up projection": ("sm100", lambda: _nvfp4_chain_up()),
 }
-"""tcgen05 launches compiled for a compile-only Blackwell: a B200's gated MLP as one paired product (its gate
-and up accumulators side by side in tensor memory, their SwiGLU read out a chunk of each at once) on one CTA
-and on a CTA pair at 64 columns a CTA, where tcgen05 took no paired product and a pair no second matrix (the
-call fell to mma.sync's fed bundle at 128 x 64); its SwiGLU rounded as a gated MLP rounds it
-(`test_gemm_paired.swiglu`), column-local as `activations.gated_hook` is, read out 32 columns at a time
-(`pricing.hook_staging`), which read out 64 at a time spilled under JAX 0.12.1.post4; and a 4096 x 4096 x 4096
-dense forward at `TAIL_TILE`, its last wave balanced as its planner prices it over every multiprocessor
-(`pricing.dense_tail`: the 3.5 waves its tiles walk round-robin lose about a seventh, M-HS-60), its partials
-moved a chunk at a time, on a B200 and a B300; and the fused up projection of a delayed NVFP4 chain (its
-block-scaled product's epilogue scaling its sums, taking a gate's tile and quantizing the hidden activation,
-its codes paired two a byte in the registers that hold them, row 12743, its block scales four 16-column
-blocks a 64-column chunk stored transposed, row 12721)."""
+"""tcgen05 on compile-only Blackwell: the paired gated MLP (once falling to mma.sync at 128 x 64);
+`pricing.hook_staging` (64 columns spilled under JAX 0.12.1.post4); `pricing.dense_tail` (M-HS-60);
+delayed NVFP4 up projection: codes two a byte (row 12743), scales stored transposed (row 12721)."""
 
 
 @COMPILES_ON_CPU
@@ -218,9 +197,8 @@ EPILOGUES = {
     "row scale": ((("scale", ("rows",)),), scaled_rows, (jnp.float32,)),
     "two outputs": ((), doubled, (jnp.bfloat16, jnp.float32)),
 }
-"""Each case's epilogue side operands (drawn by name, with their launch axes), its epilogue and its output
-dtypes: a column bias, a per-row scale and a mixed-dtype pair of outputs, which the fold's old Blackwell
-mainloop's tests held."""
+"""Each case's epilogue side operands (drawn by name, with their launch axes), epilogue and
+output dtypes; the cases the fold's old Blackwell mainloop's tests held."""
 
 
 SIZES = (0, 70, 1, 129, 100, 0)
@@ -284,19 +262,16 @@ def _plain(case: str, *, truth: bool = False):
 
 
 def tcgen05s_epilogues_hold_check_1_on_blackwell(case, tiles):
-    """Each epilogue case compiled and run on a B200 or a B300 at `tiles`, a CTA's or a pair's (`PAIRED`),
-    over every multiprocessor, where the interpreter's synchronization is the hardware's: as exact as the
-    plain program from float64 truth (tests/test_gpu_gemm.py's cells)."""
+    """On a B200 or B300 over every multiprocessor, `tiles` a CTA's or a pair's (`PAIRED`), where the
+    interpreter's synchronization is the hardware's (tests/test_gpu_gemm.py's cells)."""
     assert_as_exact(jax.jit(_epilogued(case, tiles, interpret=False)), jax.jit(_plain(case)), _draw,
                     f"{case} at {tiles} on Blackwell", seeds=SEEDS, truth_fn=_plain(case, truth=True))
 
 
 def _pair_gradient(out_dtype, *, k_major: bool = False, rows: int = 4096, depth: int = 1024,
                    width: int = 1024):
-    """The dense kernel gradient (`mosaic_tgmm.tgmm`, x^T dy over `rows`) on a pair's tile (`PAIRED`): each
-    CTA its 128 of the pair's 256 depth rows by the pair's 256 columns, loading its share of both
-    operands' blocks along their features (`rings.Paired`), as cuBLASLt runs a B200's (cta_group::2);
-    `k_major`, its operands rows-contiguous (`[depth, rows]`, `[width, rows]`), as blockwise FP8's lie."""
+    """`mosaic_tgmm.tgmm`'s dense x^T dy on `PAIRED`, as cuBLASLt runs a B200's (cta_group::2): each CTA
+    128 of 256 depth rows, operands' blocks split via `rings.Paired`; `k_major`, as blockwise FP8's lie."""
     def product(lhs, rhs):
         return mosaic_tgmm.tgmm(lhs, rhs, jnp.asarray([rows], jnp.int32), tiles=PAIRED, out_dtype=out_dtype,
                                multiprocessors=generation.gpu_target("sm100").multiprocessors, dense=True,
@@ -308,9 +283,7 @@ def _pair_gradient(out_dtype, *, k_major: bool = False, rows: int = 4096, depth:
 
 
 def pairs_dense_kernel_gradient_holds_check_1_on_blackwell(out_dtype, k_major):
-    """The dense kernel gradient on a pair (`_pair_gradient`, a 4096-row step, its operands rows-major or
-    rows-contiguous), run on a B200 or a B300: as exact as XLA's x^T dy from float64 truth (check 1;
-    tests/test_gpu_gemm.py's cell)."""
+    """`_pair_gradient` over a 4096-row step against XLA's x^T dy (tests/test_gpu_gemm.py's cell)."""
     product, shapes = _pair_gradient(out_dtype, k_major=k_major)
 
     def draw(seed):
@@ -340,9 +313,8 @@ def _paired(transposed: bool):
 
 
 def a_pairs_partial_extents_hold_check_1_on_blackwell(rows, depth, width, transposed):
-    """A dense product at the pair's tile on extents no tile divides (`PARTIALS`), run on a B200 or a B300:
-    as exact as the plain product from float64 truth, its loads past the call zero-filled and its stores past
-    it dropped (tests/test_gpu_gemm.py's cells)."""
+    """`_paired` on extents no tile divides (`PARTIALS`): loads past the call zero-filled, stores
+    past it dropped (tests/test_gpu_gemm.py's cells)."""
     matrix = (width, depth) if transposed else (depth, width)
 
     def draw(seed):
@@ -382,10 +354,8 @@ def _gated_product(tile, hook=_gated):
 
 @INTERPRETS
 def test_a_dense_gated_mlp_read_out_half_a_chunk_at_a_time_is_as_exact_as_its_plain_program():
-    """The 4B's gated MLP as one dense paired product at 128 x 128 on one CTA, its column-local SwiGLU
-    holding a chunk of both accumulators read out 32 columns at a time (`pricing.hook_staging`: two tiles
-    sharing tcgen05's 64-column chunk), interpreted as a B200: as exact as the plain program from float64
-    truth, every chunk's columns where the plain program's are."""
+    """`pricing.hook_staging`: two tiles sharing tcgen05's 64-column chunk.
+    The 4B's column-local SwiGLU holding a chunk of both accumulators."""
     tile = dataclasses.replace(TILE, block_n=128)
 
     def draw(seed):
@@ -412,11 +382,9 @@ def test_a_dense_gated_mlp_read_out_half_a_chunk_at_a_time_is_as_exact_as_its_pl
 
 
 def test_a_tile_is_balanced_at_the_widest_width_the_calls_tile_takes():
-    """A derivation's widths the widest first (`derivation._best_width`), the widest offering no tile (an
-    exactly summed tcgen05 call's 256 columns: its turns and running sums three times its columns of tensor
-    memory, past a CTA's): the 128-column tile at its balanced rows is the balanced one, the widest the
-    call's tile takes, where a balance read against the 256 columns its accumulator area holds read it as
-    unbalanced and the derivation could fall to a narrower tile at more programs (row 15674)."""
+    """`derivation._best_width`: an exactly summed tcgen05 call's 256 columns offer no tile (its turns and
+    running sums three times its columns of tensor memory, past a CTA's); a balance read against those
+    256 read the 128-column tile as unbalanced, risking a narrower tile at more programs (row 15674)."""
     from dew.nn.kernels.templates.gemm import derivation
 
     tiles = {block_n: tiling.Tiles(128, block_n, 64, 6, 1, family="tcgen05") for block_n in (128, 64)}
@@ -433,12 +401,9 @@ def test_a_tile_is_balanced_at_the_widest_width_the_calls_tile_takes():
 
 @pytest.mark.parametrize("target", ["sm100", "sm103"])
 def test_a_qkv_input_gradient_chains_its_products_on_tcgen05(target):
-    """A qkv projection's input gradient at a 4096-wide decoder layer's extents (4096 rows by 4096, its
-    query, key and value 4096, 1024 and 1024 wide), traced for a B200 and a B300 on this CPU: its three
-    products chain on one tcgen05 launch, at a tile whose replay (`chained.replay_tile`, its columns narrowed
-    four ways) is whole 64-column units: 256 columns, which tcgen05's accumulators in tensor memory hold
-    (row 15420: its derivation bounded them by a thread's registers, offered no such tile, and the chain fell
-    to mma.sync)."""
+    """`chained.replay_tile`, its columns narrowed four ways, whole 64-column units: 256 columns, which
+    tcgen05's accumulators in tensor memory hold (row 15420: its derivation bounded them by a thread's
+    registers, offered no such tile, and the chain fell to mma.sync)."""
     rows, hidden, widths = 4096, 4096, (4096, 1024, 1024)
     x = jax.ShapeDtypeStruct((rows, hidden), jnp.bfloat16)
     matrices = [jax.ShapeDtypeStruct((hidden, width), jnp.bfloat16) for width in widths]

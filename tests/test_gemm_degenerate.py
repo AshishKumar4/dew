@@ -1,9 +1,5 @@
-"""The GEMM template's derivation at its edges: each degenerate input (no, one or odd rows, rows, a depth or a
-width no tile or step divides, a shallow depth, a narrow width, one column, no depth or width) a cell in each
-form of call through it (a plain product, matrices side by side, a pair, a prologue and an epilogue on their
-sides), dense and grouped, on each GPU family's derivation as `generation.assumed` routes it (interpreted),
-its outputs and its forward's, input's and matrices' gradients bitwise XLA's (`grouped_matmul='xla'`) over
-small integers, whose sums every route makes exactly."""
+"""The GEMM template's derivation at degenerate edges, on each GPU family `generation.assumed` routes:
+outputs and gradients XLA's (`grouped_matmul='xla'`), on small integers every route sums exactly."""
 
 import functools
 import zlib
@@ -39,9 +35,8 @@ RUNS = tuple(name for name in GPUS if runnable(name))
 """Those this process can run (`generation_support.runnable`)."""
 
 FORMS = ("plain", "beside", "paired", "hooked")
-"""The forms of call a cell takes through its input: a product, matrices side by side (a second of half the
-width, at least one column), a pair into two outputs, and a prologue on the depth with an epilogue on the
-rows and the columns."""
+"""Forms of call a cell takes through its input: a product, matrices side by side, a pair into two
+outputs, and a prologue on the depth with an epilogue on the rows and columns."""
 
 EMPTY = ("no rows", "no depth", "no width")
 """The edges of an empty operand, whose outputs each form makes its own way (side by side, a pair, hooked)."""
@@ -50,9 +45,8 @@ CELLS = [(edge, form, (e + f + i) % 2 == 0, GPUS[i % len(GPUS)])
          for i, (e, edge, f, form) in enumerate(
              (e, edge, f, form) for e, edge in enumerate(EDGES) for f, form in enumerate(FORMS)
              if edge in EMPTY or f == (e + 2) % len(FORMS))]
-"""Each empty edge in each form, and each other edge in one form by turns (a tail of rows, depth or columns
-the launch masks alike whatever it forms), dense or grouped and on one GPU's derivation by turns: every pair
-of a form, a layout and a GPU meets in some cell, 20 cells of one GPU each."""
+"""Non-empty edges in one form only, the launch masking a tail of rows, depth or columns alike
+whatever it forms; every pair of a form, a layout and a GPU meets in some cell."""
 
 
 def _scaled(x, scale):
@@ -109,9 +103,8 @@ def _call(form: str, sizes, dense: bool):
 
 
 def _run(form: str, operands: dict, sizes, dense: bool, kernel: str | None, gpu: str):
-    """The call's outputs and every operand's gradient under the outputs' cotangents, on `gpu` as `kernel`
-    routes it (None: as derived), as one compiled program (an interpreted kernel's body run whole, not an
-    operation at a time)."""
+    """The call's outputs and operands' gradients, on `gpu` as `kernel` routes it (None: as derived);
+    one compiled program: an interpreted kernel's body run whole, not an operation at a time."""
     call = _call(form, sizes, dense)
     differentiated = (operands["rows"], operands["matrices"], operands["scale"], operands["bias"],
                       operands["row_scale"])
@@ -129,9 +122,8 @@ def _run(form: str, operands: dict, sizes, dense: bool, kernel: str | None, gpu:
                          ids=[f"{edge}-{form}-{'dense' if dense else 'grouped'}-{gpu}"
                               for edge, form, dense, gpu in CELLS])
 def test_a_degenerate_call_is_xlas(edge, form, dense, gpu):
-    """`edge`'s rows, depth and width in `form` (`FORMS`), dense or grouped (`_groups`), on `gpu`'s
-    derivation (`CELLS`): the outputs and every gradient bitwise XLA's program's, the call taken by whichever
-    route the GPU's derivation gives (a tile, or none and the next route)."""
+    """Outputs and gradients alike, by the route `gpu`'s derivation (`CELLS`) gives: a tile, or none
+    and the next route."""
     if gpu not in RUNS:
         pytest.skip(f"this process runs no {gpu} derivation")
     rows, depth, width = EDGES[edge]
@@ -147,11 +139,9 @@ def test_a_degenerate_call_is_xlas(edge, form, dense, gpu):
 
 
 def test_a_product_of_no_groups_is_its_zeros_and_compiles_for_a_gpu():
-    """A grouped product of a bank of no matrices (`[0, depth, width]`, group sizes `[0]`) over no rows,
-    forward and both gradients: its zeros on this CPU, and its program compiled by XLA for a compile-only
-    H100, where a ragged dot of no groups failed its compile (row 14112: a forward's legalization left its
-    result unmaterialized, the kernel gradient's contraction aborted the process; a bank of no experts on a
-    GH200). `precision.accumulated` forms no ragged dot of no groups."""
+    """`precision.accumulated` forms no ragged dot of no groups, which failed its compile (row 14112: a
+    forward's legalization left its result unmaterialized, the kernel gradient's contraction aborted
+    the process; a bank of no experts on a GH200)."""
     from kernel_compile import lowered_for
 
     x, w = jnp.ones((0, 512), jnp.bfloat16), jnp.ones((0, 512, 128), jnp.bfloat16)
@@ -170,10 +160,8 @@ def test_a_product_of_no_groups_is_its_zeros_and_compiles_for_a_gpu():
 
 
 def test_a_float64_product_of_no_groups_stays_float64_outside_x64():
-    """A ragged product of no groups (`precision.accumulated`'s, as `xla_products.ragged_product` binds it)
-    over float64 rows and an empty float64 bank made in x64, multiplied after x64's scope ends, no preferred
-    dtype: float64 zeros, as JAX types the product, not float32 ones its scope would have asked for (row
-    14112)."""
+    """`precision.accumulated` as `xla_products.ragged_product` binds it, typed as JAX types the product:
+    not the float32 its scope would have asked for (row 14112)."""
     from dew.nn import precision
     from dew.nn.kernels import xla_products
 
@@ -187,9 +175,8 @@ def test_a_float64_product_of_no_groups_stays_float64_outside_x64():
 
 @pytest.mark.mesh(devices=2)
 def test_a_product_of_no_groups_keeps_its_explicit_placement_beside_an_auto_axis():
-    """A ragged product of no groups whose empty bank an Explicit 'tensor' axis splits by its width, on a mesh
-    that holds an Auto axis too, jitted: its zeros split by the width as the product would be, where a
-    shape's evaluation dropped the placement beside the Auto axis (row 14112)."""
+    """`xla_products.xla_ragged_dot`: a shape's evaluation dropped the placement beside the Auto axis
+    (row 14112)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     from dew.nn.kernels import xla_products
@@ -206,10 +193,8 @@ def test_a_product_of_no_groups_keeps_its_explicit_placement_beside_an_auto_axis
 
 
 def test_a_batched_ragged_product_of_no_groups_is_its_zeros_and_compiles_for_a_gpu():
-    """A ragged dot batched over a leading axis (its group sizes `[batch, groups]`) of no groups, through
-    `precision.accumulated`: its zeros, compiled by XLA for a compile-only H100, whose compile of the batched
-    ragged dot of no groups failed as the plain one's did (row 14112: its group count the sizes'
-    last axis)."""
+    """`precision.accumulated`: XLA's H100 compile of the batched ragged dot of no groups failed as the
+    plain one's did (row 14112: its group count the sizes' last axis)."""
     from kernel_compile import lowered_for
 
     from dew.nn import precision
@@ -229,10 +214,8 @@ def test_a_batched_ragged_product_of_no_groups_is_its_zeros_and_compiles_for_a_g
 
 
 def test_a_ragged_batch_product_of_no_groups_is_its_batched_dot():
-    """A ragged dot whose rows' ragged axis is a batch axis (JAX's ragged-batch mode, a batched dot that reads
-    no group sizes) at sizes of no groups, through `precision.accumulated` at F32_F32_F32: two [2, 1, 1]
-    operands of 2s and 3s multiply to two 6s, and their gradients are 3s and 2s, not a product of no groups'
-    zeros (row 14112)."""
+    """`precision.accumulated` in JAX's ragged-batch mode, a batched dot that reads no group sizes:
+    its gradients are the batched dot's, not a product of no groups' zeros (row 14112)."""
     from dew.nn import precision
 
     numbers = jax.lax.RaggedDotDimensionNumbers(dot_dimension_numbers=(((2,), (1,)), ((0,), (0,))),
@@ -255,10 +238,8 @@ def test_a_ragged_batch_product_of_no_groups_is_its_batched_dot():
 
 
 def test_a_jitted_ragged_product_of_no_groups_reads_its_mode():
-    """A ragged dot jitted before it reaches `precision.ragged` (its primitive bound inside the jit's program)
-    at sizes of no groups: in its non-contracting mode its zeros, in its ragged-batch mode its batched dot,
-    two 6s of two [2, 1, 1] operands of 2s and 3s (row 14112: its dimension numbers read at any
-    depth of its program)."""
+    """`precision.ragged`, the ragged dot's primitive bound inside the jit's program (row 14112: its
+    dimension numbers read at any depth of its program)."""
     from dew.nn import precision
 
     def jitted(numbers):
@@ -280,11 +261,8 @@ def test_a_jitted_ragged_product_of_no_groups_reads_its_mode():
 
 
 def test_a_weakly_typed_product_of_no_groups_stays_weak():
-    """A ragged product of no groups over weakly typed rows, bank and sizes (Python scalars' fills) outside
-    x64, through `precision.accumulated`: its zeros weakly typed float32 as JAX types the product, so beside a
-    strong bfloat16 value the sum is bfloat16, not float32 (row 14112); the same operands
-    multiplied inside x64 a weak float32 still, not the weak float64 a Python zero's fill took there (its
-    third)."""
+    """`precision.accumulated`: the zeros typed as JAX types the product, weak float32 (row 14112);
+    inside x64 not the weak float64 a Python zero's fill took there (its third)."""
     from dew.nn import precision
     from dew.nn.kernels import xla_products
 
@@ -299,9 +277,8 @@ def test_a_weakly_typed_product_of_no_groups_stays_weak():
 
 
 def _no_groups_derivatives(how, rows, bank, sizes):
-    """A ragged product of no groups' value and derivative taken eagerly by `how`: called alone (`call`), a
-    JVP in both operands (`jvp`; under `jax.disable_jit`, `jvp unjitted`) or a batch of two of its rows
-    (`vmap`): `(value, derivative)`, the derivative's leaves none where it is called alone."""
+    """`(value, derivative)` of a no-groups ragged product by `how`: `call` (derivative of no leaves),
+    `jvp`, `jvp unjitted` (under `jax.disable_jit`) or `vmap` (the batch of two as derivative)."""
     from dew.nn.kernels import xla_products
 
     def product(rows, bank):
@@ -319,10 +296,7 @@ def _no_groups_derivatives(how, rows, bank, sizes):
 
 @pytest.mark.mesh(devices=2)
 def test_an_eager_product_of_no_groups_lands_where_a_product_of_its_operands_would():
-    """A ragged product of no groups called or transformed eagerly outside any mesh context makes its +0 zeros
-    where JAX places a product of its operands: on a width-split Explicit bank, through JVP and batch, over
-    weak operands, jitted in the mesh's context, over two Auto devices, and committed to a non-default device
-    (row 14112)."""
+    """`xla_products.placed_ragged_dot` with no groups: placement of its +0 zeros (row 14112)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     from dew.nn.kernels import xla_products
@@ -382,11 +356,8 @@ def test_an_eager_product_of_no_groups_lands_where_a_product_of_its_operands_wou
 
 @pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float16, jnp.bool_], ids=["bf16", "f16", "bool"])
 def test_an_eager_product_of_no_groups_is_its_typed_zeros(dtype):
-    """A ragged product of no groups over rows and a bank of `dtype`, called eagerly with
-    `jax_allow_f16_reductions` off and no preferred dtype (`xla_products.placed_ragged_dot`): its zeros of
-    the product's shape and type, +0 a half float's and false a bool's, where the zeros read from their
-    operands summed them, which that flag refuses for half floats and a sum takes not
-    for bools."""
+    """`xla_products.placed_ragged_dot`: zeros read from the operands summed them, which
+    `jax_allow_f16_reductions` off refuses for half floats and a sum rejects for bools."""
     from jax._src import config as jax_config
 
     from dew.nn.kernels import xla_products
@@ -406,12 +377,8 @@ STACKED = {"no depth": (0, 8), "no width": (8, 0), "a layer's first groups": (64
 
 @pytest.mark.parametrize(("depth", "width"), STACKED.values(), ids=STACKED)
 def test_a_stacked_layers_call_is_the_call_over_its_layers_first_matrices(depth, width):
-    """A layer of a stacked `[layers, groups, depth, width]` bank picked by an index (`gemm`'s `layer`), its
-    call's groups fewer than a layer's (two of three): the call over that layer's first two matrices alone,
-    bit for bit, on each GPU's derivation as XLA's program; its rows' gradient that call's, and the stack's
-    that call's matrices' at the layer and zero at every other (a stack's layer read a layer's stored groups
-    apart, not the call's groups). With no depth or no width too: a stack of no
-    entries grouped by its layers' and groups' counts, none inferred."""
+    """`gemm`'s `layer`: a stack's layers read its stored groups apart, not the call's (three, not two).
+    With no depth or width, an empty stack grouped by its layers' and groups' counts, none inferred."""
     layers, groups, rows = 2, 3, 6
     sizes, at = jnp.asarray([4, 1], jnp.int32), jnp.int32(1)
     rng = np.random.default_rng(14192)
@@ -445,9 +412,8 @@ def test_a_stacked_layers_call_is_the_call_over_its_layers_first_matrices(depth,
 
 
 def _launched(program) -> list[tuple[int, ...]]:
-    """Each Mosaic GPU launch of the traced `program` (a closed jaxpr), its sub-programs' included: the
-    programs its grid runs, each of its cluster's multiprocessors' (`mpmd_map`'s program mesh; a warp
-    mesh beside it runs within them)."""
+    """Each Mosaic GPU launch of the traced `program` (a closed jaxpr), sub-programs included, as its
+    grid then cluster shape (`mpmd_map`'s program mesh; a warp mesh beside it runs within them)."""
     from jax.experimental.pallas import mosaic_gpu as plgpu
 
     from dew.nn import programs
@@ -458,12 +424,8 @@ def _launched(program) -> list[tuple[int, ...]]:
 
 
 def test_a_walk_of_fewer_tiles_than_its_residency_launches_a_program_a_tile():
-    """An H100's dense 32 x 768 -> 3072 product at 64 x 64 x 64 tiles, three programs a multiprocessor, bare
-    and through an epilogue: its walk's 48 tiles are fewer than the 396 programs its residency holds, so its
-    launch's grid is a program a tile, no more; its idle programs, resident beside the walking ones, ran it
-    slower than 132 programs did (row 14225). A B200's 256 x 256 kernel
-    gradient at a pair's one tile launches that pair, a cluster of two (counted in
-    tiles, not programs, it launched none)."""
+    """`mosaic_gpu.gmm`: idle programs resident beside walking ones ran slower than 132 did (row 14225).
+    `mosaic_tgmm.tgmm`'s pair at one tile: counted in tiles, not programs, it launched none."""
     from dew.nn.kernels.templates.gemm import mosaic_gpu, mosaic_tgmm, tiling
 
     tiles = tiling.Tiles(64, 64, 64, 4, 1, warpgroups=1, family="wgmma", programs=3)
@@ -490,10 +452,8 @@ def test_a_walk_of_fewer_tiles_than_its_residency_launches_a_program_a_tile():
 
 
 def test_a_dense_kernel_gradients_split_computes_its_tables_on_the_host():
-    """A dense kernel gradient split over its depth (the 4B key projection's, three runs at 128 x 256 on a
-    GH200) states its runs' group tables as constants of its launch (`row_tiles.static`): every
-    operand its Mosaic GPU launch takes is the call's own or a constant, none computed beside it, where traced
-    its tables took a sort and a fused reduction beside the kernel."""
+    """`row_tiles.static`, the 4B key projection's gradient; traced, its group tables took a sort and a
+    fused reduction beside the kernel."""
     import jax.extend.core as jcore
 
     from dew.nn import programs

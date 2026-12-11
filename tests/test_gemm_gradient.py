@@ -21,11 +21,8 @@ pytestmark = pytest.mark.kernel
 @INTERPRETS
 @pytest.mark.parametrize("rows", [229, 256])
 def test_a_dense_kernel_gradient_of_two_consumers_rotates_its_ring_and_sums_every_row(rows):
-    """A dense kernel gradient on an A100 at two consumers over three slots, interpreted: its steps stated
-    to its walk (`_tgmm_scheduled`'s `dense_steps`), so the walk rotates its ring (`_Walk.rotates`), and
-    its product over small integers is exact at 229 rows (eight 32-row steps, not a rotation's multiple,
-    the last step's 5 rows its group's alone: the stated bounds' zeroing past them) and at 256 (eight
-    whole steps, nothing zeroed)."""
+    """`_tgmm_scheduled`'s `dense_steps` stated to its walk, so `_Walk.rotates`; 229 rows: eight steps,
+    not a rotation's multiple, its last 5 rows its group's alone: the stated bounds zero past them."""
     draw = np.random.default_rng(2253)
     x = jnp.asarray(draw.integers(-3, 4, (rows, 128)), jnp.bfloat16)
     dy = jnp.asarray(draw.integers(-3, 4, (rows, 64)), jnp.bfloat16)
@@ -38,10 +35,8 @@ def test_a_dense_kernel_gradient_of_two_consumers_rotates_its_ring_and_sums_ever
 
 @pytest.mark.parametrize("rows", [229, 256])
 def test_a_dense_kernel_gradient_with_a_prologue_lowers_for_an_a100(rows):
-    """A dense kernel gradient on an A100 at two consumers over three slots whose prologue scales its rows'
-    stage by a depth vector, lowered on any host at 229 rows (its last step partial, its rows past them
-    zeroed) and 256 (every step whole, nothing zeroed): its stated rows a static of its launch, so its steps'
-    bounds are constants of its kernel, not a captured scalar it reads as a buffer."""
+    """`mosaic_tgmm.tgmm` (dense): its stated rows a static of its launch, so its steps' bounds are
+    kernel constants, not a captured scalar read as a buffer; 229 rows leave a partial last step."""
     def scaled(stage, scale):
         return (stage * scale).astype(stage.dtype)
 
@@ -61,11 +56,8 @@ def test_a_dense_kernel_gradient_with_a_prologue_lowers_for_an_a100(rows):
 
 @INTERPRETS
 def test_a_kernel_gradient_of_cotangents_side_by_side_is_each_ones_own():
-    """`tgmm` over cotangents side by side (`beside`: a gated MLP's gate and up projections' kernel
-    gradients, one launch reading the shared rows once) on an H100's bundle, interpreted: each output its own
-    cotangent's kernel gradient, as its own launch computes it and as the product of the rows and it does,
-    bitwise over small integers (every product and sum exact); a cotangent whose width is no whole column
-    tile refused."""
+    """`tgmm`'s `beside`: a gated MLP's gate and up kernel gradients, one launch reading the rows once;
+    small integers keep every product and sum exact; a width of no whole column tile refused."""
     draw = np.random.default_rng(1958)
     x = jnp.asarray(draw.integers(-2, 3, (256, 128)), jnp.bfloat16)
     gate, up = (jnp.asarray(draw.integers(-2, 3, (256, width)), jnp.bfloat16) for width in (64, 128))
@@ -112,10 +104,8 @@ def test_a_kernel_gradient_of_cotangents_side_by_side_is_each_ones_own():
 
 
 def test_cotangents_side_by_side_derive_and_pin_no_depth_split():
-    """A dense kernel gradient's cotangents side by side (`tgmm_call`'s `beside`) on an H100, its output a
-    tile or two and its rows deep, where the plain call's derivation splits its depth: their derived tile is
-    unsplit and a split pin of it refused (`beside.refusal`: a split's runs would write partials no
-    side-by-side output takes), as `MosaicTgmm._legal` judges the split it would run."""
+    """`tgmm_call`'s `beside`, a split refused by `beside.refusal` as `MosaicTgmm._legal` judges it:
+    a split's runs would write partials no side-by-side output takes."""
     from dew.nn.kernels import grouped_matmul
 
     target = generation.gpu_target("NVIDIA H100 80GB HBM3")
@@ -157,11 +147,8 @@ def test_cotangents_side_by_side_derive_and_pin_no_depth_split():
 @pytest.mark.parametrize(("rows", "runs", "stated"), [(8192, 4, 64), (8192, 2, 128), (8192, 3, None),
                                                       (8000, 4, None), (512, 4, None)])
 def test_a_dense_kernel_gradients_split_states_its_alike_runs_steps(rows, runs, stated):
-    """A dense kernel gradient's split (`whole_steps`, its `runs` alike) states each run's steps to its
-    schedule (`mosaic_tgmm.tgmm_stated`), its trips known, where its rows' steps divide into the runs alike
-    and each run is at least the tile's stages (its ring whole, as its planner sizes it); its trips traced
-    where a run would be the rest (8192 rows in 3 runs, 250 steps in 4) or shorter than the ring (512 rows
-    in 4)."""
+    """`mosaic_tgmm.tgmm_stated` (`whole_steps`): trips known where the rows' steps divide into the runs
+    alike, each at least the tile's stages (its ring whole, as its planner sizes it); else traced."""
     tile = tiling.Tiles(128, 128, 32, 5, 1, warpgroups=1, cluster=1, family="mma.sync", programs=2)
     assert mosaic_tgmm.tgmm_stated(None, tile, rows, runs, dense=False, whole_steps=True, tailed=False,
                                   gather=None) == stated

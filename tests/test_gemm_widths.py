@@ -1,8 +1,5 @@
-"""The GEMM template on widths and depths no tile divides: on a TMA family, a product whose operands' rows
-are whole 16 bytes runs its last step and column tile partial (`mosaic_gpu.partial_runs`, row 5299), its
-loads past the call zero-filled and its stores past it dropped; elsewhere the call runs padded with zeros to
-whole tiles of its family and its outputs sliced back (`grouped_matmul._Mosaic._aligned`), as Triton's
-masked tiles ran it."""
+"""`mosaic_gpu.partial_runs` on TMA families (rows of whole 16 bytes, row 5299): loads past the call
+zero-filled, stores dropped; elsewhere zero-padded to tiles (`grouped_matmul._Mosaic._aligned`)."""
 
 import itertools
 
@@ -18,13 +15,8 @@ width padded (a 100-wide bf16 row is 200 bytes), 200 x 72's both partial (rows o
 
 
 def unaligned_widths_run_on_the_template(widths: list, *, interpret: bool) -> None:
-    """At each of `widths`' depth and width, which no tile of the family divides, a grouped forward, its input
-    gradient and its kernel gradient, and a dense forward, all one program (traced and compiled once,
-    in a tier's prepare: `ahead_arm`), the template's launch named (`'mosaic'`): over integers from -1 to
-    1, every product and sum exact, bitwise numpy's, groups of rows no tile divides and one empty; on a GPU
-    itself too (tests/test_gpu_gemm.py's cell), where a TMA family runs a product's last step and column
-    tile partial (`mosaic_gpu.partial_runs`), its loads past the call zero-filled, interpreted padded to
-    whole tiles (`grouped_matmul._Mosaic._aligned`), as the kernel gradient is everywhere."""
+    """Shapes and row groups no tile divides, one group empty, entries -1, 0, 1 so every sum is exact;
+    TMA tails partial (`mosaic_gpu.partial_runs`), else padded (`grouped_matmul._Mosaic._aligned`)."""
     from reference_error import ahead_arm
 
     calls, inputs = {}, []
@@ -46,9 +38,8 @@ def unaligned_widths_run_on_the_template(widths: list, *, interpret: bool) -> No
 
 
 def _unaligned_calls(depth: int, width: int, *, interpret: bool) -> tuple[dict, tuple]:
-    """`unaligned_widths_run_on_the_template`'s calls at a depth and a width, each a function of its
-    operands with numpy's product, and those operands: NumPy's, as a site's draws are (a GPU tier's prepare
-    computes on no device)."""
+    """`unaligned_widths_run_on_the_template`'s calls at a depth and width, each with numpy's product,
+    and the operands: NumPy's, as a site's draws are (a GPU tier's prepare computes on no device)."""
     sizes = [70, 0, 129, 57]
     starts = np.cumsum([0, *sizes])
     rng = np.random.default_rng(4)

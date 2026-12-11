@@ -1,6 +1,5 @@
-"""Check-1 accuracy, normalizer (`peak`/`mass`/`rest`) parity, gating, sm80/sm90 spill-free compilation,
-and TPU derivation tests for the `MOSAIC_LINEAR_CE` kernel arm of `dew.objectives.lm.chunked` (rows 6103,
-12136, 12139)."""
+"""`MOSAIC_LINEAR_CE`, the kernel arm of `dew.objectives.lm.chunked`: its gating and sm80/sm90
+spill-free compilation (rows 6103, 12136, 12139)."""
 
 from __future__ import annotations
 
@@ -19,10 +18,8 @@ from dew.objectives.lm import chunked
 
 
 def test_chunked_linear_ce_non_gated_cases_take_existing_path_untouched():
-    """Cases outside `MOSAIC_LINEAR_CE`'s gate (`predict=True`, `excluded`, `temperature!=1`, scaled
-    columns, `softcap`, or unselected default) take `chunked._forward`'s existing XLA path untouched and
-    stay bit-equal to `linear_ce='xla'`; an fp32 head, a dtype the kernel takes none of, does so unpinned and
-    refuses a `linear_ce='mosaic'` pin (rows 12136, 12457)."""
+    """`MOSAIC_LINEAR_CE`'s gate, its misses on `chunked._forward`'s XLA path (rows 12136, 12457);
+    an fp32 head, a dtype the kernel takes none of, refuses a `linear_ce='mosaic'` pin."""
     rng = np.random.default_rng(12136)
     x = jnp.asarray(rng.standard_normal((64, 64)) / 8.0, jnp.bfloat16)
     w = jnp.asarray(rng.standard_normal((128, 64)) / 8.0, jnp.bfloat16)

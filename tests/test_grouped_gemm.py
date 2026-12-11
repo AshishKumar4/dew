@@ -1,7 +1,5 @@
-"""The grouped GEMM template's kernels and their choice: Dew's Mosaic GPU grouped matmuls for Hopper
-(`dew.nn.kernels.templates.gemm.mosaic_gpu`), interpreted on the CPU, each output element held to its
-exact products (check 2's native GEMM contract, tests/native_certificates.py); the MoE dispatcher's
-implementations; and the cost model (`dew.nn.kernels.templates.cost`) on analytic launches."""
+"""Grouped GEMM: Hopper's `dew.nn.kernels.templates.gemm.mosaic_gpu` held to check 2's native GEMM
+contract (tests/native_certificates.py); the MoE dispatcher; `dew.nn.kernels.templates.cost`."""
 
 
 import dataclasses
@@ -78,11 +76,8 @@ a 128-row tile and ending past one, a short last one, and unrouted rows past the
                                                          ("every grouping", jnp.float16, 1),
                                                          ("all-empty", jnp.bfloat16, 1)])
 def test_the_hopper_grouped_matmuls_sum_each_groups_rows_as_exactly_as_xla(grouping, dtype, turn):
-    """Both orientations of the forward, and the kernel gradient, interpreted on a CPU, at row blocks
-    groups share and blocks of their own: every element a value its exact products admit summed in fp32
-    and rounded once (check 2's native GEMM contract, per element, so one draw holds every element),
-    unrouted rows and empty groups exactly zero. Each tile takes the other orientation in each dtype
-    (`turn`), so every pair of a dtype, a tile and an orientation meets."""
+    """`mosaic_gpu.gmm`, `mosaic_tgmm.tgmm`: summed in fp32, rounded once (check 2's native GEMM contract)
+    at shared row blocks; unrouted rows, empty groups zero; `turn` meets each dtype, tile, orientation."""
     sizes = EVERY_GROUPING if grouping == "every grouping" else SIZES[grouping]
     x, w, dy, group = operands(sizes, dtype, tail=21)
     fmt = FORMAT[dtype]
@@ -154,12 +149,8 @@ def routed(got, group, admitted, label):
                                               (grouped_matmul.MosaicTgmm(), None)],
                          ids=["MosaicGmm", "MosaicGmm-transposed", "MosaicTgmm"])
 def test_the_hopper_grouped_matmuls_lower_for_an_h100_at_their_tile_and_a_narrow_pin(launch, trans_rhs):
-    """The tile each Mosaic GPU launch derives at an expert layer's shapes (`Template.derived`), and the
-    narrowest cooperative tile a pin may name there, of another block shape and schedule, lower for an
-    H100 on the CPU, as a GPU session's compile would, over rows no multiple of 8; the forward's on a pair
-    of multiprocessors and on one (its matrix's blocks multicast between the pair). The interpreter takes
-    kernels Mosaic GPU's layout inference and TMA descriptors refuse; the GPU's tile gate runs each one
-    (test_moe_precision)."""
+    """`Template.derived`: the interpreter takes kernels Mosaic GPU's layout inference and TMA
+    descriptors refuse; the GPU's tile gate runs each one."""
     # Rows not a multiple of 8, which a TMA descriptor tiles by.
     rows, depth, width, groups = 2044, 768, 1536, 8
     bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
@@ -188,12 +179,8 @@ def test_the_hopper_grouped_matmuls_lower_for_an_h100_at_their_tile_and_a_narrow
 
 
 def test_a_gh200_sums_exactly_only_the_grouped_forms_its_ab_qualified():
-    """A GH200's launch sums a bf16 call's fp32 output exactly where its exactly summed walk prices no slower
-    (row 15359), on the forms its paired A/B qualified alone (a grouped call's one product into one
-    output). At that A/B's cell (six groups of 0, 70, 1, 129, 100 and 0 rows, 128 deep into 128 columns),
-    traced on this CPU, its plain call sums exactly, and the same call paired with a second matrix or beside
-    one sums as its tensor cores do: their walks, priced for the first output alone, were never qualified
-    (row 15493)."""
+    """`MosaicGmm`'s `exact_sums`, set where the exactly summed walk prices no slower (row 15359).
+    Shapes: the A/B's cell; paired and beside walks were priced for the first output alone (row 15493)."""
     bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
     tokens, kernel, sizes = bf16((300, 128)), bf16((6, 128, 128)), jax.ShapeDtypeStruct((6,), jnp.int32)
     summed = {}
@@ -206,11 +193,8 @@ def test_a_gh200_sums_exactly_only_the_grouped_forms_its_ab_qualified():
 
 
 def test_a_16_bit_products_stated_dot_algorithm_reaches_xla():
-    """A dense float16 product through Dew's selector's portable arm (`gemm.gemm`, `grouped_matmul` chosen
-    `xla`, on this CPU) stating an explicit dot algorithm multiplies by it, as XLA's own dot does, where a
-    precision level on 16-bit operands is the default product's: one XLA:CPU lacks (`F16_F16_F16`, its
-    float16 accumulator) is refused as XLA's own dot refuses it, not run as the default product, and
-    one it has (`BF16_BF16_F32` on bfloat16 operands) is XLA's own dot with it."""
+    """`gemm.gemm`'s `xla` arm: where a precision level on 16-bit operands is the default product, an
+    algorithm XLA:CPU lacks (`F16_F16_F16`) is refused, not run as the default product."""
     preset = jax.lax.DotAlgorithmPreset
 
     def through_dew(x, w, algorithm, out_dtype):
@@ -240,13 +224,8 @@ def test_a_16_bit_products_stated_dot_algorithm_reaches_xla():
 
 
 def cutlass_runs_the_projection_as_exactly_as_xla_where_chosen(sizes, stacked=False, prologued=False):
-    """Where the installed dew-cutlass holds this GPU's kernels, the projection's forward and both
-    gradients through CUTLASS's launches, chosen by name and the forward's kernel pinned, are as exact as
-    XLA's ragged dot from float64, unrouted rows and empty groups included. `stacked`, its matrices the
-    second layer of a stack the call reads from its layer's first (a scanned stack's, `gemm._grouped`),
-    which a pinned CUTLASS launch takes as a slice of the stack (row 4074). `prologued`, its rows
-    scaled by a side of one value a row, `[rows, 1]` (an input-scaled MoE's routing weights), which a
-    CUTLASS launch forms in XLA before its call (`grouped_cutlass._formed`), its gradient compared too."""
+    """`stacked`: a scanned stack's layer, read from its first (`gemm._grouped`), a pinned launch's slice
+    (row 4074). `prologued`: a side CUTLASS forms in XLA before its call (`grouped_cutlass._formed`)."""
     # The wheel is optional: a process without it, or whose wheel holds no kernel for its GPU, runs the
     # template's launches, which the suite checks apart.
     here = generation.gpu_target().generation
@@ -300,11 +279,9 @@ def cutlass_runs_the_projection_as_exactly_as_xla_where_chosen(sizes, stacked=Fa
 
 
 def the_template_sums_16_bit_products_into_fp32_as_exactly_as_xla(depth):
-    """On this GPU the template's grouped product of bfloat16 rows and matrices into an fp32 output (its
-    route named, `mosaic_gpu`), forward and both gradients, is as exact as XLA's ragged dot from float64 at a
-    `depth`-deep contraction: at the default precision its sums the tensor cores' own, as XLA's (cuBLAS's)
-    are, which held a dense kernel gradient at cuBLAS's error from float64 on an A100 and an
-    H100 at depths of 128 to 2048 (row 4331)."""
+    """`mosaic_gpu`'s sums at the default precision the tensor cores' own, as XLA's (cuBLAS's) are, which
+    held a dense kernel gradient at cuBLAS's error from float64 on an A100 and an H100 at depths of
+    128 to 2048 (row 4331)."""
     group_sizes = np.asarray([70, 66], np.int32)
 
     def draw(seed):
@@ -333,10 +310,8 @@ def the_template_sums_16_bit_products_into_fp32_as_exactly_as_xla(depth):
 
 
 def the_template_takes_a_gpt_oss_width_as_exactly_as_xla():
-    """On this GPU the template named (`mosaic_gpu`) for a projection 2880 wide, gpt-oss-120b's (every tile
-    width dividing it an odd multiple of 64), its groups' rows odd, so each group's last tile stores a
-    one-row rung (an A100's in a row's layout, `swizzling.copied`: row 4474): its forward and both gradients
-    are as exact as XLA's ragged dot, from float64."""
+    """`mosaic_gpu` at gpt-oss-120b's 2880 (every dividing tile width an odd multiple of 64); odd groups'
+    last tiles store a one-row rung (an A100's in a row's layout, `swizzling.copied`: row 4474)."""
     group_sizes = np.asarray([67, 69], np.int32)
 
     def draw(seed):
@@ -357,10 +332,8 @@ def the_template_takes_a_gpt_oss_width_as_exactly_as_xla():
 
 
 def cutlass_runs_a_mapped_projection_as_exactly_as_xla_where_chosen(shared):
-    """Where the installed dew-cutlass holds this GPU's kernels, a projection mapped over a batch of two
-    (`jax.vmap`: each its rows and cotangent, and its matrices unless `shared`), its forward and both
-    gradients through CUTLASS's launches chosen by name, each map one launch in turn (their FFI calls'
-    sequential batching, row 4389), are as exact as XLA's ragged dot mapped, from float64."""
+    """`jax.vmap` over CUTLASS's launches: their FFI calls' sequential batching, each map one launch in turn
+    (row 4389)."""
     here = generation.gpu_target().generation
     if generation.cutlass_built().get(here) is None:
         pytest.skip(f"no installed dew-cutlass holds kernels for {here}")
@@ -388,10 +361,8 @@ def cutlass_runs_a_mapped_projection_as_exactly_as_xla_where_chosen(shared):
 
 @pytest.mark.parametrize("generation_name", ["sm90", "sm100"])
 def test_tritons_tile_counts_every_stage_where_its_mma_reads_shared_memory_asynchronously(generation_name):
-    """Pallas Triton's pipeline holds all its stages where the MMA reads shared memory asynchronously
-    (Hopper's wgmma, Blackwell's tcgen05), so the dense fp32 product of the exact-sums cell (64 rows, depth
-    4096, 128 columns, at the highest precision) derives a tile whose `stages` steps fit the device's shared
-    memory: a B200 refused the tile counted at `stages - 1` (row 4449)."""
+    """`grouped_triton.Gmm` under Hopper's wgmma and Blackwell's tcgen05: a B200 refused the tile
+    counted at `stages - 1` (row 4449)."""
     launch = grouped_triton.Gmm()
     f32 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.float32)
     with generation.assumed(generation_name):
@@ -406,11 +377,8 @@ def test_tritons_tile_counts_every_stage_where_its_mma_reads_shared_memory_async
 
 
 def test_an_amperes_gpt_oss_forward_takes_a_half_swizzle_width_beside_its_odd_widths():
-    """gpt-oss's expert forward on an A100 (32 experts, 2880 wide: every width the widest swizzle divides it
-    by is an odd number of 64-column rows) derives a width of the half swizzle's beside them
-    (`derivation._derived_columns`: 64 x 160, which ran its grouped forward faster than the 64 x 192 its
-    widest-swizzle widths gave and than 128 x 96); Qwen3-30B-A3B's down projection, 2048 wide (an even number
-    of them), keeps the widest swizzle's widths."""
+    """`derivation._derived_columns`: on gpt-oss's 2880-wide expert forward, 64 x 160 ran faster than the
+    64 x 192 of the widest swizzle's widths and than 128 x 96; Qwen3-30B-A3B's 2048 keeps them."""
     bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
     launch = grouped_matmul.MosaicGmm()
     target = generation.gpu_target("NVIDIA A100-SXM4-80GB")
@@ -430,13 +398,8 @@ def test_an_amperes_gpt_oss_forward_takes_a_half_swizzle_width_beside_its_odd_wi
 
 
 def test_a_hoppers_gpt_oss_kernel_gradient_takes_a_cooperative_tile_its_depth_leaves_partial():
-    """gpt-oss's expert kernel gradient (2880 deep and wide: 2880 divides by no cooperative wgmma tile's 128
-    rows) on an H100 derives a tile the launch takes (`legal`, `candidate`), and a two-consumer 128-row tile,
-    its last row tile half past the depth (`mosaic_tgmm.ragged_rows`; row 2295: one consumer's 64 x 192 tile
-    ran behind Triton's), is one it takes and lowers for CUDA; interpreted at a smaller depth no 128 rows
-    divide (320), its value bitwise the gradient at a tile that divides it, each partial share's rows past the
-    depth stored nowhere. A depth a cooperative tile divides keeps whole tiles. On an A100, a 192-row
-    mma.sync tile's shares at a 264-deep depth (72 rows past the first share) give the exact gradient."""
+    """`mosaic_tgmm.ragged_rows`: each partial share's rows past the depth stored nowhere (row 2295:
+    one consumer's 64 x 192 tile ran behind Triton's)."""
     bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
     sizes = jax.ShapeDtypeStruct((128,), jnp.int32)
     launch = grouped_matmul.MosaicTgmm()
@@ -488,12 +451,8 @@ def test_a_hoppers_gpt_oss_kernel_gradient_takes_a_cooperative_tile_its_depth_le
 
 
 def test_an_a100s_two_consumers_take_no_tile_whose_blocks_split_into_no_shares_of_their_copies():
-    """An A100's grouped forward (gpt-oss's up projection: 32768 rows over 32 experts, 2880 deep and wide)
-    takes no two-consumer mma.sync tile whose blocks they split into no shares of their copies
-    (`CpAsync.shares`), which its lowering refuses (`mosaic_sm80._filled`): at 128 x 192 x 32 the 32-deep
-    step's [32, 192] matrix block splits into no two shares of whole 32-row chunks, nor its 192 columns into
-    two of whole 128-byte swizzled rows; pinned there it raised at lowering. At a 64-deep step its [64, 192]
-    block splits into two shares of 32 rows, and the launch takes it."""
+    """`CpAsync.shares`, the rest refused by `mosaic_sm80._filled` (pinned at 128 x 192 x 32, it raised):
+    [32, 192] splits into two shares of neither 32-row chunks nor 128-byte swizzled rows; 64-deep does."""
     bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
     launch = grouped_matmul.MosaicGmm()
     with generation.assumed("sm80"):
@@ -507,11 +466,8 @@ def test_an_a100s_two_consumers_take_no_tile_whose_blocks_split_into_no_shares_o
 
 
 def test_a_paired_products_input_gradient_adds_its_parts_on_the_launch_its_plain_product_takes():
-    """A paired product's input gradient (row 2164) adds its first product into the second's epilogue
-    (`gemm._added`) where that hook keeps the second on the launch its plain product takes (`_keeps_launch`:
-    an H100's warpgroup MMA and an A100's mma.sync both count the hook); the same sum rounded once:
-    interpreted on an H100 and an A100 through the template, the paired projection's input gradient bitwise
-    the two products' fp32 sum rounded to the rows' dtype."""
+    """`gemm._added` (row 2164): the first product summed into the second's epilogue, rounded once;
+    `_keeps_launch`: an H100's warpgroup MMA and an A100's mma.sync both count the hook."""
     rng = np.random.default_rng(41)
     tokens = jnp.asarray(rng.integers(-3, 4, size=(200, 128)), jnp.bfloat16)
     first, second = (jnp.asarray(rng.integers(-3, 4, size=(3, 128, 128)), jnp.bfloat16) for _ in range(2))
@@ -546,9 +502,8 @@ UNSEEN = {
                                          multiprocessors=78, clock_hz=1.6e9, memory_bandwidth=2.4e12,
                                          host_links={}),
 }
-"""GPUs no row measured, one of each family: an Ampere-class part with fewer multiprocessors and the
-smaller block of an sm86 than an A100's, and a Hopper-class one with fewer multiprocessors, a smaller
-block and another L2 bandwidth than an H100's."""
+"""GPUs no row measured, unlike the measured parts: fewer multiprocessors than an A100 with an sm86's
+smaller block; fewer multiprocessors, a smaller block and another L2 bandwidth than an H100."""
 
 
 @INTERPRETS
@@ -619,13 +574,8 @@ def twice(acc, bias):
 
 @pytest.mark.mesh(devices=8)
 def test_a_ragged_products_portable_route_places_its_output_on_an_explicit_mesh():
-    """XLA's ragged products on a CPU (`gemm.gemm` and its reverse pass, `gemm.gemm_t`, the portable route a
-    fused producer's analysis replays) of rows an Explicit data axis splits, as a device step's are
-    (test_device_image_augmentation): JAX infers no placement for a ragged dot, so each states its own
-    (`xla_products.ragged_placement`): the forward's and the input gradient's rows split as the tokens'
-    are, the kernel gradient's sum over the split rows whole; a replicated operand on that mesh, placed too.
-    Integers, so each value is the unplaced program's bit for bit; and of no rows, each the empty product,
-    the kernel gradient each group's zeros."""
+    """`xla_products.ragged_placement`: JAX infers no placement for a ragged dot, so each states its own.
+    Integers, so exact against the unplaced program; the route a fused producer's analysis replays."""
     from dew.distributed.placement import MeshSpec
 
     rng = np.random.default_rng(23)
@@ -664,11 +614,9 @@ def test_a_ragged_products_portable_route_places_its_output_on_an_explicit_mesh(
                          [("sm90", False, True), ("sm90", True, False), ("sm100", True, True)],
                          ids=["h100-scattered", "h100-stack-layer", "b200-stack-layer-scattered"])
 def test_a_gathered_projections_reverse_pass_reads_its_rows_where_they_lie(scattered, name, layered):
-    """`a_gathered_projection_is_its_gathered_rows_projection` through the template, interpreted: on an H100
-    the kernel and input gradients read the tokens and cotangent through the tables, none gathered first (row
-    1376); `layered`, a stack's layer read in place (row 5391), its pair one launch on an H100 and two on a
-    B200; `scattered`, its rows written through the permutation, by turns: each launch's reading and its
-    writing meet in some cell."""
+    """`a_gathered_projection_is_its_gathered_rows_projection`: on an H100 the kernel and input gradients
+    read through the tables, none gathered first (row 1376); `layered`, layer read in place (row 5391),
+    the pair one launch on an H100, two on a B200; `scattered`, rows written through the permutation."""
     rng = np.random.default_rng(5)
     # 64 deep and wide, one step and one column tile a launch: every path the cell names at a quarter of
     # the interpreter's work at 128 (row 8942: past its group's target).
@@ -686,11 +634,8 @@ def test_a_gathered_projections_reverse_pass_reads_its_rows_where_they_lie(scatt
 
 def a_gathered_projection_is_its_gathered_rows_projection(tokens, matrices, rng, *, scattered: bool,
                                                           interpret_on_cpu: bool = False, layer=None):
-    """The projection of `tokens[gather]` (ragged groups, one empty, rows past them): its value, tangent and
-    reverse pass bitwise those of the rows gathered first, paired; `scattered`, each row written at its
-    permutation entry and its cotangents read back through it (row 12396); `layer`, two stacks read at that
-    layer, each stack's gradient that layer's; an unpaired epilogue's named rounding read back where its rows
-    landed (row 7131)."""
+    """`gemm.gemm`'s `gather`; `scattered`, cotangents read back through the permutation (row 12396);
+    an unpaired epilogue's named rounding read back where its rows landed (row 7131)."""
     table = jnp.asarray(rng.integers(0, 30, 72), jnp.int32)
     slots = jnp.asarray(rng.permutation(72), jnp.int32) if scattered else None
     sizes = jnp.asarray([20, 0, 44], jnp.int32)
@@ -766,9 +711,8 @@ def a_gathered_projection_is_its_gathered_rows_projection(tokens, matrices, rng,
 
 @INTERPRETS
 def test_mma_sync_grouped_gemm_suppresses_ragged_rows_via_bounded():
-    """One-consumer `mma.sync` grouped tiles (`tiles.sharing == 1`) bounding each MMA's rows by its group's
-    end (`family.bounded`, `_row_bound`): check 1 on `[64, 64]` and unaligned groupings with an empty group,
-    `[48, 0, 35, 45]`, and a spill-free compile on `sm80` (rows 5623, 7091)."""
+    """`family.bounded`, `_row_bound`: one-consumer tiles (`tiles.sharing == 1`) bound each MMA's rows
+    by its group's end, unaligned and empty groups included (rows 5623, 7091)."""
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
 
@@ -811,12 +755,9 @@ def test_mma_sync_grouped_gemm_suppresses_ragged_rows_via_bounded():
 
 
 def test_an_amperes_transposed_walk_prefetches_where_its_panels_hold_in_l2():
-    """Ampere's `CpAsync` reads a step's first fragments under the step before's last product on a
-    transposed matrix (an input gradient) and on a dense kernel gradient only where the tile's operand
-    panels over the walk's depth take at most half an L2 partition (`pricing.prefetch_held`): an A100's input
-    gradients to 10,240 deep ran faster with it and those from 24,576 deep slower, its kernel gradients at
-    8192 rows faster (row 14427); its forward prefetches at any depth, each with its registers at 32-deep
-    steps (row 5271), and an interpreted kernel gradient none."""
+    """`CpAsync` only where operand panels take at most half an L2 partition (`pricing.prefetch_held`):
+    an A100's input gradients ran faster to 10,240 deep, slower from 24,576, its kernel gradients
+    faster at 8192 rows (row 14427); forward prefetch registers at 32-deep steps (row 5271)."""
     from dew.nn.kernels.templates.gemm import pricing
 
     launch, gradient = grouped_matmul.MosaicGmm(), grouped_matmul.MosaicTgmm()

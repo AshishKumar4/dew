@@ -14,9 +14,8 @@ SEEDS = 8
 
 
 def test_an_mxfp8_projections_training_step_is_on_par():
-    """One training step through the MXFP8 recipe (`projections.mxfp8_projection`: its output and both
-    gradients), the decoded arms in XLA, on par with the recipe in float64 (tests/mx_matrix.py's
-    `recipe_truth`) over the draws (check 1), against the same step's float32 sums of the decoded operands."""
+    """`projections.mxfp8_projection`'s output and both gradients (check 1), against float32 sums of the
+    decoded operands."""
     blocks = jnp.asarray([1, 0, 2], jnp.int32)
 
     def projection(x, w):
@@ -30,11 +29,8 @@ def test_an_mxfp8_projections_training_step_is_on_par():
 
 
 def test_a_block_scaled_products_receipt_cell_runs_the_template_unnamed():
-    """A block-scaled product's selector (`gemm._block_scaled_op`, `MXFP8`'s and `NVFP4_BLOCK_OP`'s) runs the
-    template unnamed at a cell a receipt declares (`grouped_cells.MX_CELLS`), where it plans a tile; XLA's
-    product at another product's cell (its extents, a gather's rows, a dense walk or a finishing epilogue
-    another launch),
-    at the declared cell where it plans none, and on another GPU."""
+    """`gemm._block_scaled_op` (`MXFP8`'s and `NVFP4_BLOCK_OP`'s), receipts in `grouped_cells.MX_CELLS`.
+    XLA's product otherwise: a gather's rows, a dense walk or a finishing epilogue is another launch."""
     from dew.nn.kernels import gemm, selection
     from dew.nn.kernels.grouped_cells import BlockScaled
     from dew.nn.kernels.templates.gemm import tiling
@@ -53,12 +49,8 @@ def test_a_block_scaled_products_receipt_cell_runs_the_template_unnamed():
 
 
 def test_a_block_scaled_products_cell_is_its_launch_walk_and_its_epilogues_program():
-    """The cell a block-scaled product reaches its selector with (`gemm.block_scaled_cell`, row 16025): its
-    dense walk's apart from its grouped one's, an epilogue's by the program it lowers, two functions of one
-    program one cell and another program (a transpose of the same arithmetic among them, the same
-    arithmetic over another constant's values, a nested one's too, or over a side of other extents) or none
-    another;
-    an epilogue closing over a value of the trace around it no receipt's cell."""
+    """`gemm.block_scaled_cell` (row 16025): two functions of one program one cell; a constant's values,
+    a nested one's too, and a side's extents in its program; an epilogue closing over a tracer none."""
     from dew.nn.kernels import formats, gemm
 
     lhs = formats.NvFp4Block.quantized(jnp.ones((128, 256), jnp.float32))

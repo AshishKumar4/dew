@@ -1,6 +1,5 @@
-"""The blockwise-scaled FP8 product (`gemm.blockwise_fp8_product`, DeepSeek-V3's blockwise FP8, row 4518)
-on the CPU: the template's step-scaled walk, interpreted as an H100's, on par with the scaled blocks summed in
-XLA (check 1), from the float64 sum of the dequantized blocks (tests/blockwise_matrix.py's `truth`)."""
+"""`gemm.blockwise_fp8_product` (DeepSeek-V3's blockwise FP8, row 4518) on the CPU: the template's
+step-scaled walk, interpreted as an H100's, against XLA's scaled-block sum (check 1)."""
 
 import contextlib
 import functools
@@ -26,11 +25,8 @@ def _every_block(code: float) -> np.ndarray:
 
 def _edge_product(row_codes, column_codes, scales: tuple[float, float], dtype, interpret_on_cpu: bool
                   ) -> np.ndarray:
-    """The blockwise FP8 product through the template of rows each `row_codes` (`blockwise_matrix.DEPTH`
-    codes in `dtype`) and one matrix whose columns are each `column_codes`, every block's row and column
-    scales `scales`. Its routes name the template: a selector falling back to XLA, whose arm scales each
-    partial in `precision.scaled_partial`'s orders, would read the same exact value of no kernel (row
-    13292)."""
+    """The blockwise FP8 product through the template, named by its routes: an XLA fallback scaling each
+    partial in `precision.scaled_partial`'s orders reads the same exact value of no kernel (row 13292)."""
     blocks = blockwise_matrix.DEPTH // 128
     rows = np.broadcast_to(np.asarray(row_codes, np.float32), (blockwise_matrix.ROWS, blockwise_matrix.DEPTH))
     matrices = np.broadcast_to(np.asarray(column_codes, np.float32),
@@ -46,10 +42,8 @@ def _edge_product(row_codes, column_codes, scales: tuple[float, float], dtype, i
 
 
 def a_blockwise_fp8_product_at_large_finite_scales_is_finite(interpret_on_cpu: bool = False) -> None:
-    """A blockwise FP8 product through the template of codes 2^-3 (one a 128-deep block in each row and
-    column: each block's partial 2^-6) at row and column scales 2^64: each block's scaled partial is 2^122,
-    finite, so the product is its blocks' count times 2^122, exactly, though the two scales' own product
-    overflows (row 13257)."""
+    """`blockwise_matrix`: each block's scaled partial is 2^122, finite, though the two scales' own
+    product overflows (row 13257)."""
     out = _edge_product(_every_block(2.0 ** -3), _every_block(2.0 ** -3), (2.0 ** 64, 2.0 ** 64),
                         jnp.float8_e4m3fn, interpret_on_cpu)
     np.testing.assert_array_equal(out, np.full(out.shape, blockwise_matrix.DEPTH // 128 * 2.0 ** 122,
@@ -58,32 +52,21 @@ def a_blockwise_fp8_product_at_large_finite_scales_is_finite(interpret_on_cpu: b
 
 RECEIPT_CELLS = {"routed gate forward": grouped_cells.ROUTED_GATE,
                  "routed gate input gradient": grouped_cells.ROUTED_DOWN}
-"""Two of the timed products, the selector's own declared Hopper records (`grouped_cells.
-BLOCKWISE_CELLS`): DeepSeek-V3's routed gate's forward at 8192 rows over 256 experts
-and the launch of its input gradient (the down projection's extents), each expert's rows an equal share."""
+"""Timed products, the selector's own declared Hopper records (`grouped_cells.BLOCKWISE_CELLS`):
+DeepSeek-V3's routed gate, its input gradient launched at the down projection's extents."""
 
 
 def a_receipt_cells_blockwise_product_holds_check_1_unnamed(name: str) -> None:
-    """A blockwise FP8 product at one of the extents a receipt timed on Hopper (`RECEIPT_CELLS[name]`),
-    unnamed, as a model's call reaches it: its route the template's walk (`grouped_cells.BLOCKWISE_CELLS`),
-    on par with cuBLASLt's FP8 GEMM a 128-deep block at a time from the float64 sum of the dequantized
-    blocks, over the gate's seeds, at production width (`_shares_hold_check_1`; the
-    cells' native check at their own extents, beside the matrix's small named cases)."""
+    """`_shares_hold_check_1` against cuBLASLt's FP8 GEMM at extents a receipt timed on Hopper, as a
+    model's call reaches it via the template's walk (`grouped_cells.BLOCKWISE_CELLS`)."""
     taken = _shares_hold_check_1(RECEIPT_CELLS[name], f"blockwise receipt {name}")
     assert "mosaic" in taken, taken
 
 
 def _shares_hold_check_1(cell: grouped_cells.Blockwise, label: str, *,
                          arm=blockwise_matrix.cublaslt_arm) -> set[str]:
-    """Check 1 of the unnamed blockwise FP8 product of `cell` (a `grouped_cells.Blockwise` record): its rows
-    by its experts' width x depth matrices, each expert an equal share of the rows (as the receipts drew
-    them), each column scale over 128 depths and `cell.per` columns:
-    against cuBLASLt's FP8 GEMM a 128-deep block at a time (`blockwise_matrix.cublaslt_shares` compiled by
-    `arm`, cuBLASLt's: the reference docs/design/testing.md holds block-scaled FP8 to) from the float64 sum
-    of the dequantized blocks an expert at a time, over the gate's seeds (each its rows and scales, the bank
-    every seed's); the kernels its route took. Its codes travel as their bits (`uint8`), which the gate keeps
-    as they are, so no arm holds a float64 stack of them: each arm reads them back as E4M3, and the truth
-    widens an expert's alone (a receipt extent's stack is 28 GiB in float64)."""
+    """`gemm.blockwise_fp8_product` against cuBLASLt's FP8 GEMM (docs/design/testing.md's reference); the
+    kernels its route took. Codes as `uint8` bits: a receipt extent's float64 stack is 28 GiB."""
     rows, depth, width, groups, per = cell
     sizes = np.full((groups,), rows // groups, np.int32)
     share, blocks = rows // groups, depth // 128
@@ -142,9 +125,8 @@ E5M2_EDGES = {
     "row first": ((32768.0, 32768.0, 40960.0, 16384.0), (32768.0, 32768.0, 32768.0, 8192.0),
                   ((2.0 ** 23 + 3) * 2.0 ** 25, 9942050.0 * 2.0 ** 25)),
 }
-"""An E5M2 step whose scaled partial is fp32's largest (row 13291): its leading codes in each row and in each
-column and its row and column scales, a partial (27/16) 2^31 times the row scale first, where the scales'
-rounded product first rounds past fp32's overflow midpoint (`precision.scaled_partial`'s order)."""
+"""An E5M2 step whose scaled partial is fp32's largest (row 13291) with the row scale first,
+`precision.scaled_partial`'s order; multiplying the scales first rounds past the overflow midpoint."""
 
 
 def _e5m2_edge(edge: str) -> tuple[np.ndarray, np.ndarray, tuple[float, float], np.float32]:
@@ -158,10 +140,8 @@ def _e5m2_edge(edge: str) -> tuple[np.ndarray, np.ndarray, tuple[float, float], 
 
 def an_e5m2_blockwise_kernel_gradient_at_fp32s_largest_is_finite(edge: str, interpret_on_cpu: bool = False
                                                                  ) -> None:
-    """A blockwise E5M2 kernel gradient through the template, one group of one 128-row block whose depth
-    rows each hold `E5M2_EDGES[edge]`'s row codes and its columns its column codes, at its scales: each entry
-    fp32's largest, as the product's (`mosaic_tgmm.tgmm`'s step scaling, row 13291). Its routes name the
-    template (row 13292)."""
+    """`mosaic_tgmm.tgmm`'s step scaling, as the product's (row 13291).
+    Its routes name the template (row 13292)."""
     rows, matrix, (row_scale, column_scale), want = _e5m2_edge(edge)
     lhs_t = np.broadcast_to(rows[:128], (GRADIENT_DEPTH, 128)).astype(jnp.float8_e5m2)
     rhs_t = np.broadcast_to(matrix[:128], (GRADIENT_WIDTH, 128)).astype(jnp.float8_e5m2)
@@ -222,21 +202,14 @@ def _gradient_truth(lhs_t, rhs_t, *scales):
 
 
 def _gradient_cublaslt(*operands):
-    """cuBLASLt's FP8 GEMM on the kernel gradient's codes a block at a time (`blockwise_matrix.cublaslt_arm`:
-    its blocks' dots of the FP8 codes into fp32 at `CUBLASLT_PRECISION`, cuBLASLt's fast accumulation), each
-    partial scaled and added in order. The precision read as a name of this module's: a test module an arm
-    reads through is no value its prepare's statement holds (`truths_ahead.arm_role`), and the arm would run
-    unprepared."""
+    """cuBLASLt's FP8 GEMM on the kernel gradient's codes (`blockwise_matrix.cublaslt_arm`).
+    Precision a module name: an arm's prepare holds no test module's value (`truths_ahead.arm_role`)."""
     return _blocked(*operands, jnp.float32, precision=CUBLASLT_PRECISION)
 
 
 def a_blockwise_kernel_gradient_is_on_par(interpret: bool = False):
-    """Each group's rows of FP8 operands (rows contiguous) contracted over its whole 128-row blocks, each
-    block's partial times its depth rows' and its columns' scales before it is added to its group's sum,
-    through the template named (`mosaic_tgmm.tgmm`'s `k_major` and `step_scales`), on par with cuBLASLt's FP8
-    GEMM on the same codes a block at a time (check 1, `_gradient_cublaslt`: block-scaled FP8 on Hopper is
-    held at parity with cuBLASLt), from float64; an empty group's gradient is zero. On this GPU, or
-    `interpret`ed (test_gpu_gemm's cell)."""
+    """`mosaic_tgmm.tgmm` (`k_major`, `step_scales`): each block's partial scaled before the group sum, an
+    empty group's zero. Check 1 (`_gradient_cublaslt`): block-scaled FP8 on Hopper at cuBLASLt parity."""
     reference = blockwise_matrix.cublaslt_arm(_gradient_cublaslt)
     with generation.routes() as routes:
         assert_as_exact(jax.jit(_gradient("mosaic", interpret)), reference, _gradient_operands,
@@ -245,12 +218,8 @@ def a_blockwise_kernel_gradient_is_on_par(interpret: bool = False):
     assert ("blockwise_fp8", "mosaic") in {(route.choice, route.kernel) for route in routes}
 
 def a_blockwise_kernel_gradients_portable_arm_sums_exactly():
-    """On this GPU, under its lane's flags (the CUDA lane's deterministic ops, which keep XLA's Triton GEMMs
-    off), the kernel gradient's portable arm (`blockwise_fp8` chosen `xla`, `gemm._blocks_summed`) on par
-    with the FP8 codes' values multiplied in fp32 at the highest precision (check 1), from float64: each
-    block's products exact and summed into fp32, as the FP8 contract's reference arm states them
-    (docs/design/testing.md, "FP8 products"). Its dot of the widened codes was XLA's to fold into cuBLASLt's
-    FP8 GEMM there, its error from float64 orders of magnitude past the exact sums' on a GH200."""
+    """`blockwise_fp8` chosen `xla`, `gemm._blocks_summed`: each block's products exact, summed into fp32.
+    XLA folded the widened codes' dot into a cuBLASLt FP8 GEMM, error orders of magnitude off on GH200."""
     def values(*operands):
         lhs_t, rhs_t, *scales = operands
         return _blocked(lhs_t.astype(jnp.float32), rhs_t.astype(jnp.float32), *scales, jnp.float32,
@@ -262,9 +231,8 @@ def a_blockwise_kernel_gradients_portable_arm_sums_exactly():
 
 
 def a_blockwise_chain_is_its_two_projections_apart(rows: int, *, interpret: bool) -> None:
-    """The interpreted chain's GELU value and all gradients are bitwise the projections apart. On Hopper
-    the gradients are still bitwise; the value must hold Check 1, since Mosaic and XLA can evaluate tanh
-    differently. 384 rows exercise a partial final share of the transposed scale output."""
+    """`projections.blockwise_chain`: on Hopper the value only holds Check 1, as Mosaic and XLA can
+    evaluate tanh differently. 384 rows exercise a partial final share of the transposed scale output."""
     group_blocks = (rows // 128,)
     sizes = np.asarray(group_blocks, np.int32)
 
@@ -307,9 +275,8 @@ def a_blockwise_chain_is_its_two_projections_apart(rows: int, *, interpret: bool
 
 
 def a_quantizing_epilogue_rounds_before_subtraction(gpu: str, *, interpret: bool = False) -> None:
-    """(129/128)(127/128) is 1 - 2^-14: in bf16 the product rounds to 1, so subtracting 1 must encode
-    positive zero, not the negative residual of a fused multiply-add. Read the epilogue's raw code bytes,
-    before a down projection can hide a difference."""
+    """`quantized` epilogues: (129/128)(127/128) = 1 - 2^-14 rounds to 1 in bf16, so subtracting 1
+    encodes +0, not an FMA's negative residual; raw code bytes, before a down projection can hide it."""
     from dew.nn.kernels.templates.gemm import quantized
 
     def activate(x):
@@ -329,11 +296,8 @@ def a_quantizing_epilogue_rounds_before_subtraction(gpu: str, *, interpret: bool
 
 
 def test_a_blockwise_fp8_epilogues_codes_and_scales_are_the_recipes():
-    """The blockwise quantizing epilogue (`quantized.blockwise_fp8_epilogue`) on XLA's route of a product:
-    its stored product rounded once, and its codes and transposed 1 x 128 scales of the activated product,
-    bitwise `projections.rows_quantized` of the activation of that rounded product (row 8547), including
-    rows of zeros (amax floored at 1e-4), a block past E4M3's range, and blocks holding an infinity and a
-    NaN beside finite and zero values."""
+    """`quantized.blockwise_fp8_epilogue` on XLA's route: `projections.rows_quantized` of the activated,
+    once-rounded product (row 8547); a zero row's amax floored at 1e-4."""
     from dew.nn.kernels.templates.gemm import quantized
 
     rng = np.random.default_rng(8550)
@@ -355,10 +319,8 @@ def test_a_blockwise_fp8_epilogues_codes_and_scales_are_the_recipes():
 
 
 def fp8_codes_convert_as_the_rounding_does():
-    """On a GPU, `fake_quant.fp8_codes`' conversion (XLA's float32 to E4M3FN and back) is its rounding by
-    arithmetic (`fake_quant._round_e4m3fn`) bit for bit, at every E4M3 code, each midpoint between two and
-    the float32s either side of it, the subnormal codes' range, both zeros, values past 448 and NaN (row
-    14171). Run by tests/test_gpu_gemm.py's cells: a CPU's codes take the rounding alone."""
+    """`fake_quant.fp8_codes`' convert (XLA's float32 to E4M3FN and back) on a GPU (row 14171).
+    Run by tests/test_gpu_gemm.py's cells: a CPU's codes take the rounding alone."""
     from dew.algebra import bits
     from dew.nn import fake_quant
 
@@ -406,10 +368,9 @@ def _same_codes(converted, rounded):
 
 
 def test_a_dense_step_scaled_kernel_gradient_reads_no_group_sizes():
-    """A blockwise FP8 recipe's kernel gradient (`grouped_quantized.MosaicStepScaledTgmm`) called dense, its
-    256 rows two 128-row steps on an H100's derivation: its walk is the dense one its planner priced, its
-    tables static (`mosaic_tgmm.tgmm`'s `dense`), so its program reads its group sizes nowhere (row 15668: the
-    launch dropped `dense` at its emission and its kernel walked a grouped table its planner never priced)."""
+    """`grouped_quantized.MosaicStepScaledTgmm`: `mosaic_tgmm.tgmm`'s `dense` keeps its tables static and
+    its walk the dense one its planner priced (row 15668: the launch dropped `dense` at its emission,
+    its kernel walking a grouped table its planner never priced)."""
     from dew.nn import programs
     from dew.nn.kernels import grouped_quantized
 

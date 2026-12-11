@@ -16,10 +16,8 @@ def _adds_its_rows_sum(a, b):
 
 @pytest.mark.parametrize("route", ["mosaic", "triton"])
 def test_a_declared_local_hook_reads_its_broadcast_side_at_its_own_shape(route):
-    """An epilogue declared row- and column-local (`ColumnLocal(rows_local=True)`, honoured: each row reads
-    its own row and the side's one row) summing its `[1, width]` side over its rows: the tiled launch's value
-    is XLA's exactly (row 15229: bound as it was, the side reached it spread across a tile's rows, each copy
-    summed)."""
+    """`ColumnLocal(rows_local=True)`, row 15229: bound as it was, the side reached the epilogue spread
+    across a tile's rows, each copy summed."""
     from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
 
     x = (jnp.arange(72 * 64).reshape(72, 64) % 3).astype(jnp.bfloat16)
@@ -45,9 +43,8 @@ def _asserts_its_rows(a):
 
 @pytest.mark.parametrize("route", ["mosaic", "triton"])
 def test_a_keyed_pin_never_traces_a_grouped_epilogue_at_a_tiles_rows(route):
-    """A grouped product whose epilogue holds only at its call's 72 rows, a keyed tuning pin in scope (any:
-    its lookup keys the launch before the epilogue is bound to a tile): its value XLA's, the hook never
-    called at a tile's rows (row 15228: the key traced it at 16)."""
+    """`tuning.pinned`, any pin: its lookup keys the launch before the epilogue is bound to a tile
+    (row 15228: the key traced the epilogue at 16)."""
     from dew.nn.kernels import grouped_triton, tuning
 
     sizes = jnp.array([7, 65], jnp.int32)
@@ -83,10 +80,8 @@ def _small_ints(shape, seed: int):
 @pytest.mark.parametrize("route", ["mosaic", "triton"])
 @pytest.mark.parametrize("hooked", ["prologue", "epilogue"])
 def test_a_hook_reading_another_row_is_xlas_on_a_named_route(hooked, route):
-    """A grouped call of groups [7, 65] whose prologue or epilogue reads another row (`v + v[:1]`), the
-    template named on an H100 (interpreted): its output and both gradients bitwise XLA's whole program's,
-    where a tile computing the hook at its own rows (its group's first row rounded down) gave other rows
-    (row 13734)."""
+    """`gemm.gemm`'s hooks: a tile computing the hook at its own rows (its group's first row rounded down)
+    gave other rows (row 13734)."""
     x, w = _small_ints((72, 64), 3), _small_ints((2, 64, 128), 4)
     sizes = jnp.asarray([7, 65], jnp.int32)
     cotangent = jnp.asarray(np.random.default_rng(5).integers(-2, 3, (72, 128)), jnp.float32)
@@ -106,10 +101,8 @@ def test_a_hook_reading_another_row_is_xlas_on_a_named_route(hooked, route):
 
 @pytest.mark.parametrize("route", ["mosaic", "triton"])
 def test_a_dense_epilogue_reducing_across_its_columns_is_xlas_on_a_named_route(route):
-    """A dense 192 x 64 product of 384 columns whose epilogue subtracts each row's largest
-    (`acc - acc.max(axis=1)`), the template named on an H100 (interpreted): its output and both gradients
-    bitwise XLA's, where its column tiles each took their own largest (49152 of 73728 entries apart,
-    row 15063)."""
+    """`gemm.gemm`'s epilogue `acc - acc.max(axis=1)` seeing whole rows, where its column tiles each
+    took their own largest (49152 of 73728 entries apart, row 15063)."""
     x, w = _small_ints((192, 64), 1), _small_ints((64, 384), 2)
     cotangent = jnp.asarray(np.random.default_rng(6).integers(-2, 3, (192, 384)), jnp.float32)
 
