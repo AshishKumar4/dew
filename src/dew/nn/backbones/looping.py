@@ -498,8 +498,10 @@ def _read_weights_at(reads: ResidualReads, tau, segments) -> jax.Array:
     or each packed example's `[B, slots]` at its tokens' `segments` `[B, S]` (a token's slot its document's
     number) as `[B, S, knots]`, so no read's parameters are formed a token before the read. A token's time
     is its slot's selected by a one-hot over the row's few slots, exact and local to its row: no gather,
-    which a partitioner lowers to an all-to-all where the times and the tokens are placed apart."""
-    tau = jnp.asarray(tau, jnp.float32)
+    which a partitioner lowers to an all-to-all where the times and the tokens are placed apart. The times in
+    at least float32, a wider time's own (a float64 twin's)."""
+    tau = jnp.asarray(tau)
+    tau = tau.astype(at_least_fp32(tau.dtype) if jnp.issubdtype(tau.dtype, jnp.floating) else jnp.float32)
     if tau.ndim == 2:
         if segments is None:
             raise ValueError("a time a packed example reads at its tokens' documents, which this call "
