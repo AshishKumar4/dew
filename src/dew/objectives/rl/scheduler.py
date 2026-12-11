@@ -116,7 +116,7 @@ moments, which every share's pool so its advantages are whitened over the
 step's whole batch, the packing, the engine records' layout, the first
 reader's rows and the proximal rescoring; with a reward-side reference
 penalty (`reference`), the moments wait for it, and the rows' scoring
-under the reference, the moments, the repacked advantages and the first
+under the reference, the moments, the advantages priced again and the first
 reader's rows follow the rescoring. A
 weight push is one call every process makes, so the publisher has to agree
 on it across processes. When a tensor or sequence axis spans processes,
@@ -175,6 +175,7 @@ from .sessions import (
     Snapshot,
     Status,
     Task,
+    advantages,
     agreed_records,
     centred_moments,
     check_credit,
@@ -182,6 +183,7 @@ from .sessions import (
     check_truncation,
     local_task_ids,
     pack,
+    placed_advantages,
     planned,
     planned_rows,
     pooled,
@@ -1043,7 +1045,7 @@ class RolloutScheduler:
             # At the updates the step's loss reads its policy at (`Objective.progress`).
             packed[OLD_LOG_PROBS_KEY] = scored_rows(grpo, state.variables, packed, Progress(state.updates))
         if self.penalized and grpo is not None:
-            packed = self._penalized(state, mesh, entries[0], mine if sampling else None, packed, grpo)
+            packed = self._penalized(state, mesh, mine if sampling else None, packed, grpo)
         if sampling:
             updates = snapshot.updates
             versions = [call.version for rollout in rollouts for call in rollout.calls]
@@ -1128,12 +1130,13 @@ class RolloutScheduler:
             return pooled([moments])
         return pooled([Moments(**share) for share in from_every_process(dataclasses.asdict(moments))])
 
-    def _penalized(self, state: TrainState, mesh, entry: _Entry, rollouts: Sequence[Session] | None,
+    def _penalized(self, state: TrainState, mesh, rollouts: Sequence[Session] | None,
                    packed: dict[str, np.ndarray], objective: GRPOObjective) -> dict[str, np.ndarray]:
         """`packed` with the advantages of rewards that pay the step's `objective`'s reward-side penalty:
         its rows scored under it at the state's frozen starting policy, the reference, once over the pool's
-        rows, and each first reader's rollouts repacked with each call's penalty (`reference_penalties`),
-        which its share's later readers take from it. `rollouts` is None on a later reader."""
+        rows, and each first reader's advantages priced again with each call's penalty
+        (`reference_penalties`) and written into the rows laid (`placed_advantages`), which its share's
+        later readers take from it. `rollouts` is None on a later reader."""
         if state.ema is None:
             raise ValueError("the rewards' reference penalty reads the frozen starting policy, and the "
                              "state holds none; build it from the objective that names the penalty")
@@ -1144,25 +1147,25 @@ class RolloutScheduler:
                    reference_penalties(rollouts, packed, reference, objective.reward_kl))
         whitening = self._whitening(mesh, rollouts or [], shaping) if self.estimator == "global" else None
 
-        def repacked() -> dict[str, np.ndarray]:
+        def priced() -> dict[str, np.ndarray]:
             if rollouts is None:
                 return packed
-            again = self._packed(entry, rollouts, shaping=shaping, whitening=whitening)
-            return {**packed, ADVANTAGES_KEY: again[ADVANTAGES_KEY]}
+            values = advantages(rollouts, self.estimator, truncation=self.truncation, credit=self.credit,
+                                overlong=self.overlong, shaping=shaping, whitening=whitening)
+            return {**packed, ADVANTAGES_KEY: placed_advantages(packed, values)}
 
-        packed = _within(mesh, "reference penalty", repacked)
+        packed = _within(mesh, "reference penalty", priced)
         return packed if mesh is None else first_reader_batch(mesh, packed)
 
     def _packed(self, entry: _Entry, rollouts: Sequence[Session], *,
-                shaping: Mapping[int, Sequence[float]] | None = None,
                 whitening: tuple[float, float] | None = None) -> dict[str, np.ndarray]:
         """The admitted rollouts packed into this call's rows, with the proximal likelihoods the
         calls recorded where the acquisition drew them from the step's variables."""
         packed = pack(rollouts, self.acquisition.width,
                       rows=self.acquisition.rows(len(entry.tasks), self.groups),
                       estimator=self.estimator, truncation=self.truncation, credit=self.credit,
-                      support_capacity=self.support_capacity, overlong=self.overlong, shaping=shaping,
-                      whitening=whitening, share=self.share)
+                      support_capacity=self.support_capacity, overlong=self.overlong, whitening=whitening,
+                      share=self.share)
         if not self.acquisition.rescores:
             packed[OLD_LOG_PROBS_KEY] = sampled_values(
                 packed, lambda index, call: _recorded(rollouts[index], call))

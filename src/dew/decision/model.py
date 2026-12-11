@@ -19,6 +19,7 @@ from dew.nn.cross_attention import ContextEncoder, encode_context
 from dew.nn.dense import NVFP4_AMAX
 from dew.nn.inputs import CONTEXT, CONTEXT_LENGTHS, CONTEXT_SEGMENTS, ModelInputs
 from dew.nn.inspection import INSPECTED, QK, component, in_parts
+from dew.nn.multimodal import Fusion
 from dew.nn.progress import END, Progress, ReadsProgress, progressed
 from dew.nn.protocols import EXIT_PASSES, EXITS, CountedCondition, Looped, TokenModel, VocabularyRows
 from dew.nn.sharding import stored_at
@@ -76,12 +77,15 @@ class PassLogits(NamedTuple):
 
 class ScoringCarry(NamedTuple):
     """A scoring call's walk between two of its backbone's passes (`DecisionModel.scoring_opened`): its loop's
-    (`looping.PassCarry`), the conditioning the backbone's cross-attention reads of the rows' context and
-    the context's states the head pools the questions' spans from (None of either where none)."""
+    (`looping.PassCarry`), the conditioning the backbone's cross-attention reads of the rows' context, the
+    context's states the head pools the questions' spans from, and the rows' media fused into their
+    embeddings once (`MultimodalTransformer.fusion`), which every later piece reads in place of the towers
+    (None of each where none)."""
 
     loop: PassCarry
     conditioning: Mapping[str, jax.Array] | None
     spanned: jax.Array | None
+    fused: Fusion | None = None
 
 
 @dataclass(frozen=True)
@@ -217,15 +221,17 @@ class DecisionModel(HeadedModel):
               train: bool, rngs: dict[str, jax.Array] | None, progress: Progress,
               opened: Sequence[str] = (), loop_passes: jax.Array | None = None,
               piece: LoopPiece | None = None,
-              conditioned: tuple[Mapping[str, jax.Array] | None, jax.Array | None] | None = None
-              ) -> tuple[jax.Array | PassCarry, jax.Array | None, Variables]:
+              conditioned: tuple[Mapping[str, jax.Array] | None, jax.Array | None] | None = None,
+              fused: Fusion | None = None) -> tuple[jax.Array | PassCarry, jax.Array | None, Variables]:
         """The row's final states (`states`), the context's where the questions' spans are in it, and
         what the row's pass sowed into the `opened` collections; a looped backbone runs `loop_passes` of its
         loop's passes where the call gives a count (`dew.batch.LOOP_PASSES`), every pass where None, or its
         loop's `piece` (`looping.LoopPiece`), whose states are its `PassCarry` but a closing piece's. The
         context's conditioning and the states the head pools its spans from are `conditioned`'s where given
         (a scoring piece's, read once by the first, `scoring_opened`), else read here; the context's own
-        pass, where the backbone encodes it, runs every pass."""
+        pass, where the backbone encodes it, runs every pass. A scoring piece's images are the media its walk
+        fused once (`fused`, `ScoringCarry.fused`), its towers run no more, their payloads `media` holds
+        unread."""
         backbone = thaw(part(variables, "backbone"))
         # The run's progress, the declared input of a backbone that reads it (`dew.nn.progress`), and the
         # call's pass count or loop piece, where it gives one.
@@ -249,6 +255,10 @@ class DecisionModel(HeadedModel):
                 # The images' own conditioning beside the context's, one mapping the backbone reads;
                 # the rows' layout is the decision's coordinates alone, the processor's left out.
                 kwargs = {name: value for name, value in given.kwargs().items() if name != COORDINATES_FIELD}
+                if fused is not None:
+                    # The walk's fused media in place of the towers over the payloads (`fusion`).
+                    kwargs.pop("conditioning", None)
+                    kwargs["fused"] = fused
                 if conditioning is not None:
                     held = kwargs.get("conditioning", {})
                     assert isinstance(held, Mapping)
@@ -296,11 +306,24 @@ class DecisionModel(HeadedModel):
         conditioned = ((held.conditioning, held.spanned) if held is not None else
                        self._context_read(variables, inputs, train=False, rngs=None, progress=END,
                                           loop_passes=None))
+        fused = held.fused if held is not None else None if media is None else self._fusion(variables, inputs,
+                                                                                            media)
         piece = LoopPiece("opened", None if held is None else held.loop, block=block)
         carry, _, _ = self._read(variables, inputs, media=media, train=False, rngs=None, progress=END,
-                                 piece=piece, conditioned=conditioned)
+                                 piece=piece, conditioned=conditioned, fused=fused)
         assert isinstance(carry, PassCarry), "an opening piece's walk"
-        return ScoringCarry(carry, *conditioned)
+        return ScoringCarry(carry, *conditioned, fused)
+
+    def _fusion(self, variables: Variables, inputs: DecisionInputs, media: ModelInputs) -> Fusion:
+        """The rows' media fused into their embeddings by the backbone's towers
+        (`MultimodalTransformer.fusion`), once for a scoring call's walk (`ScoringCarry.fused`)."""
+        given = media.kwargs()
+        with component("backbone"), stored_at("backbone"):
+            fused = self.backbone.apply(thaw(part(variables, "backbone")), inputs.tokens,
+                                        given.get("image_indices"), given.get("audio_indices"),
+                                        given.get("conditioning"), method="fusion")
+        assert isinstance(fused, Fusion), "a multimodal backbone's fusion"
+        return fused
 
     def scoring_later(self, variables: Variables, held: ScoringCarry, inputs: DecisionInputs,
                       step: jax.Array, *, media: ModelInputs | None = None, block: int = 0) -> ScoringCarry:
@@ -308,7 +331,7 @@ class DecisionModel(HeadedModel):
         (`scoring_opened`)."""
         carry, _, _ = self._read(variables, inputs, media=media, train=False, rngs=None, progress=END,
                                  piece=LoopPiece("later", held.loop, step, block),
-                                 conditioned=(held.conditioning, held.spanned))
+                                 conditioned=(held.conditioning, held.spanned), fused=held.fused)
         assert isinstance(carry, PassCarry), "a later piece's walk"
         return held._replace(loop=carry)
 
@@ -319,7 +342,7 @@ class DecisionModel(HeadedModel):
         answers so, as does every row after the loop's last pass."""
         states, _, _ = self._read(variables, inputs, media=media, train=False, rngs=None, progress=END,
                                   piece=LoopPiece("closed", held.loop),
-                                  conditioned=(held.conditioning, held.spanned))
+                                  conditioned=(held.conditioning, held.spanned), fused=held.fused)
         return self.head_logits(variables, _array(states), inputs, held.spanned)[0]
 
     def _layout(self, inputs: DecisionInputs) -> Mapping[str, object]:

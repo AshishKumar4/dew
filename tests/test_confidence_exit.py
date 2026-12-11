@@ -42,6 +42,7 @@ from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.cross_attention import CrossAttention
 from dew.nn.protocols import EXITS
+from dew.telemetry.compiles import Compiles
 
 FIXTURES = Path(__file__).with_name("fixtures") / "hf"
 STEPS = 3
@@ -264,18 +265,9 @@ def test_a_confidence_exits_stopped_pass_traces_once_at_any_threshold():
     thresholded = dataclasses.replace(looped, model=dataclasses.replace(looped.model, backbone=gated))
     with pytest.raises(ValueError):
         thresholded._pass(thresholded._planned(rows), confidence_exit=ConfidenceExit(0.61))
-    traced = []
-
-    def heard(event: str, seconds: float, **fields) -> None:
-        if event == "/jax/core/compile/jaxpr_trace_duration" and fields.get("fun_name") == "_unsure_first":
-            traced.append(seconds)
-
-    jax.monitoring.register_event_duration_secs_listener(heard)
-    try:
+    with Compiles("_unsure_first") as compiles:
         looped._pass(looped._planned(rows), confidence_exit=ConfidenceExit(0.73))
-    finally:
-        jax.monitoring.unregister_event_duration_listener(heard)
-    assert traced == []
+    assert not compiles.programs
 
 
 @attending("xla")
@@ -287,7 +279,6 @@ def test_a_served_confidence_exit_reads_each_request_at_one_pass_and_the_unsure_
     requests (`compile_waiting`), every executable released before, serving its unsure ones compiles none of
     the walk's programs."""
     from dew.nn.kernels.options import release
-    from dew.telemetry.compiles import Compiles
 
     looped, once = _tasks("labels", _variables("labels", 0))
     bodies = [{"state": state, "questions": {name: question.wire() for name, question in questions.items()}}
@@ -513,8 +504,8 @@ def test_a_multimodal_backbones_rows_stop_through_its_language_model(tmp_path):
     through the wrapper, which hands the loop's pieces to the language model: at a threshold every answer
     meets each row answers at its first pass and no later pass runs, at one none meets each answers at the
     last and every later pass runs over the smallest of the pass's halvings holding the request's windows,
-    the windows repeating them to fill the pass left out; a server's pass of rows holding images records the
-    windows its later passes ran as a text pass does."""
+    the windows repeating them to fill the pass left out; a server's pass of rows holding images, its
+    images read once a walk, records the windows its later passes ran as a text pass does."""
     from dew.nn.multimodal import MultimodalTransformer
 
     fixtures = Path(__file__).with_name("fixtures")

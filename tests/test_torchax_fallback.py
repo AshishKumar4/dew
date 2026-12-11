@@ -334,8 +334,9 @@ def test_a_slot_release_over_a_tier_3_backbone_scores_and_serves_by_transformers
     own final states of the row, as exact as transformers' float32 from its float64 twin (check 1), and
     the scoring server answers a request as the task does alone. The task scores the seeds' rows sixteen
     a pass (`DecisionTask.scored`), each row scored as it is alone, as a server packs them: a pass of one
-    row computes its whole declared shape, and 128 of them took a minute of the case (ledger 4375)."""
-    from dew.decision import Question
+    row computes its whole declared shape, and 128 of them took a minute of the case (ledger 4375). Its
+    backbone looped scores through its whole looped forward: a tier-3 source walks no loop in pieces."""
+    from dew.decision import Decide, Question
     from dew.inference import ScoringServer
 
     model, stored = tier3_slot_release(tmp_path)
@@ -397,6 +398,12 @@ def test_a_slot_release_over_a_tier_3_backbone_scores_and_serves_by_transformers
     assert served["choice"] == alone.choice
     rounded = [round(float(value), 4) for value in alone.probabilities]
     assert served["probabilities"] == dict(zip(alone.options, rounded, strict=True))
+    loop = Loop(2, step_norm=False, layers=(0, 1))
+    looped = dataclasses.replace(bundle, model=bundle.model.with_loop(loop)).pipeline()
+    assert isinstance(looped, Decide)
+    twice = looped.scored([row(seed) for seed in range(PASS_ROWS)])
+    assert all(np.isfinite(scores[np.isfinite(once)]).all() and not np.array_equal(scores, once)
+               for scores, once in zip(twice, passed(0), strict=True))
 
 
 def _moving_ropes() -> dict:

@@ -1455,9 +1455,9 @@ class Decide(SavedRunTask, InItsForm):
             # One rule stops a call's passes: an exit threshold's gate is a rule of its own; and a row stops
             # at a pass of one block, which a loop of several holds none of alone.
             raise ValueError(f"a confidence exit stops a looped backbone's passes by pieces of one block, "
-                             f"every pass run: no exit threshold (its gate's own stop), several blocks, "
-                             f"shared cache or other sampler, which this {type(model.backbone).__name__} "
-                             f"holds (`looping.walks_in_pieces`)")
+                             f"every pass run (`WalksInPieces`): a {type(model.backbone).__name__} runs its "
+                             f"loop whole, or holds an exit threshold (its gate's own stop), several blocks, "
+                             f"a shared cache or another sampler")
         if model.reports_exits:
             reported = program(type(model).exit_logits, static_argnums=(0,))
             return *reported(model, variables, inputs, media=media), None
@@ -1466,11 +1466,13 @@ class Decide(SavedRunTask, InItsForm):
         logits = program(type(model).logits, static_argnums=(0,))(model, variables, inputs, media=media)
         return logits, None, None
 
-    def _windows_holding(self, length: int, count: int) -> int:
-        """The fewest windows a pass shape of `length` declares that hold `count` (`pass_shapes`), where a
-        confidence exit's unsure windows run on; `count` where none of them does."""
-        return min((shape.rows for shape in self.pass_shapes
-                    if shape.length == length and shape.rows >= count), default=count)
+    def _plan_holding(self, mesh: jax.sharding.Mesh | None, length: int, count: int) -> RowPlan | None:
+        """The plan of the fewest windows a pass shape of `length` declares (`pass_shapes`) whose places over
+        every process (`RowPlan.global_rows`) hold `count` windows, the unit a confidence exit counts its
+        unsure windows in (`walking._unsure_first`), where they run on; None where none does."""
+        plans = [RowPlan.over(mesh, shape.rows) for shape in self.pass_shapes if shape.length == length]
+        return min((plan for plan in plans if plan.global_rows >= count), key=lambda plan: plan.global_rows,
+                   default=None)
 
     def tournament(self, state: JSON, questions: Mapping[str, Question], *,
                    rounds: Knockout | Finalists = LAYA_ROUNDS) -> dict[str, Answer]:
