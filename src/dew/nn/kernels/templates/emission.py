@@ -102,7 +102,8 @@ def priced(jaxpr: jax_core.Jaxpr, forms: Mapping | None) -> bool:
 def emitted(body: jax_core.Jaxpr, warpgroups: int, axis: str | None, *, device: Sequence[int] = (),
             forms: Mapping | None = None, issued: float = 1.0,
             cluster: Mapping[str, int] = MappingProxyType({}),
-            segments: tuple[float, ...] | None = None, threads: int = resources.THREADS) -> Emitted:
+            segments: tuple[float, ...] | None = None, threads: int = resources.THREADS,
+            alike: Sequence[Sequence[int]] | None = None) -> Emitted:
     """`body`, a kernel's jaxpr, as each of a program's `warpgroups` warpgroups along `axis` runs it
     (`Emitted`). Operands at indices `device` are device-memory refs, each read and write its bytes' device
     traffic; special functions in `forms` where given (`forms_of`), else one MUFU an element each. A barrier
@@ -113,7 +114,9 @@ def emitted(body: jax_core.Jaxpr, warpgroups: int, axis: str | None, *, device: 
     in it, its roles the cluster's (`Emitted.ctas`): what one CTA alone issues counted once, what each issues
     each's. A walking warpgroup's loops step at its stated `segments` of its walk's steps (`Stated.segments`,
     an equal run of its loops a segment), their mean where None; segments its loops do not divide into raise
-    `ValueError`. A role's body runs over `threads` threads: a warpgroup's, a Triton program's warps'."""
+    `ValueError`. A role's body runs over `threads` threads: a warpgroup's, a Triton program's warps'. Places
+    in a class of `alike` (`Stated.alike`, which must partition them) are counted once, at the class's first,
+    each other its role."""
     values = [_DEVICE if at in device else barrier_of(var) or buffer_of(var, at)
               for at, var in enumerate(body.invars)]
     kernel = forms in KERNEL_FORMS.values()
@@ -128,9 +131,19 @@ def emitted(body: jax_core.Jaxpr, warpgroups: int, axis: str | None, *, device: 
         {**dict(zip(cluster, cta, strict=True)), **({} if axis is None else {axis: index})}
         for cta in itertools.product(*map(range, cluster.values())) for index in range(warpgroups)]
 
+    # Each place's class's first place (`alike`), itself where none is stated.
+    first = list(range(len(places)))
+    if alike is not None:
+        if sorted(at for group in alike for at in group) != first or not all(alike):
+            raise ValueError(f"classes {alike} of a launch's places partition none of its {len(places)}")
+        first = [min(group) for at in first for group in alike if at in group]
+
     def counted() -> list[Role]:
-        roles = []
-        for place in places:
+        roles: list[Role] = []
+        for at, place in enumerate(places):
+            if first[at] != at:
+                roles.append(roles[first[at]])
+                continue
             counting = _Counting(place, shared, root)
             counting.run(body, values)
             roles.append(Role(counting.held(), tuple(counting.walks), counting.tiled, tuple(counting.endings),
@@ -2228,7 +2241,7 @@ def emitted_of(kernel, stated: Stated, *, forms: Mapping | None = None) -> Emitt
     if kernel.primitive is mpmd.mpmd_map_p:
         (mesh,) = kernel.params["meshes"]
         return emitted(body, mesh.num_threads or 1, mesh.thread_name, forms=forms, issued=share,
-                       cluster=_cluster(kernel), segments=shares)
+                       cluster=_cluster(kernel), segments=shares, alike=stated.alike)
     warps = triton_warps(kernel)
     return emitted(body, 1, None, forms=forms, issued=share, segments=shares,
                    threads=resources.THREADS if warps is None else warps * inline_work.WARP)

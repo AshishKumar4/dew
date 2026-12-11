@@ -99,6 +99,11 @@ class Stated:
     launch's bounded walk, which walks again the rare tiles its flagged walk flags, `chained.guarded_walk`):
     XLA's scheduler reads that common walk, and its call declares its work its data's
     (`instrumentation.UNSIZED`), which Dew's FLOP count leaves unsized, never exact (row 15428)."""
+    alike: tuple[tuple[int, ...], ...] | None = None
+    """Classes of its programs' places that count alike (`emission.emitted`'s places, CTA by CTA, each CTA's
+    warpgroups in turn): each class counted at its first place, its others that count's role. Its template
+    states them from its schedule's facts (a GEMM's consumers walking alike, its CTAs issuing alike); None
+    counts every place. A class whose places count apart misprices: a witness counts every place beside."""
 
     @property
     def segment_shares(self) -> tuple[float, ...] | None:
