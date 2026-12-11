@@ -23,14 +23,7 @@ from dew.nn.backbones.looping import refined_point
 from dew.nn.backbones.unet import Unet
 from dew.nn.backbones.unet_condition import UNet2DCondition, UNetStage
 from dew.nn.inputs import DenoisingCondition
-from dew.nn.pass_rules import (
-    PassReads,
-    ResidualReads,
-    TimeReads,
-    evaluation_plan,
-    knot_weights,
-    walk,
-)
+from dew.nn.pass_rules import PassReads, ResidualReads, TimeReads, evaluation_plan, knot_weights, walk
 from dew.nn.protocols import REFINEMENT
 
 VOCAB = 37
@@ -191,7 +184,7 @@ def test_a_walks_sown_ends_are_what_its_refined_query_reads(moved):
         for steps in (4, 3):
             model = decoder(dataclasses.replace(spread, steps=steps))
 
-            def walked(queried: bool, model=model, steps=steps):
+            def walked(*, queried: bool, model=model, steps=steps):
                 def run(variables, tokens):
                     sown = model.apply(variables, tokens, mutable=[REFINEMENT])[1][REFINEMENT]
                     estimates, start = [], sown["first"][0]
@@ -204,8 +197,9 @@ def test_a_walks_sown_ends_are_what_its_refined_query_reads(moved):
 
             def draw(seed, model=model):
                 return moved_reads(model.init(jax.random.key(seed), ids(seed=seed)), seed), ids(seed=seed)
-            assert_as_exact(walked(False), dew_path(walked(True)), draw, f"a spread walk of {steps} passes",
-                            seeds=SPREAD_SEEDS, truth_fn=walked(True, model.clone(dtype=jnp.float64)))
+            assert_as_exact(walked(queried=False), dew_path(walked(queried=True)), draw,
+                            f"a spread walk of {steps} passes", seeds=SPREAD_SEEDS,
+                            truth_fn=walked(queried=True, model=model.clone(dtype=jnp.float64)))
     # Every sampler at two evaluations is the fixed one's (`evaluation_plan`), its state the second's.
     for sampler in ("spread", "rising", "euler"):
         two = decoder(Loop(2, step_norm=False, sampler=sampler, rule=ResidualReads(1, TimeReads(3))))
