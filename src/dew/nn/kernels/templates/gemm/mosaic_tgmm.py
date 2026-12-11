@@ -531,9 +531,12 @@ def _tgmm_finished(wg, tile: tuple, summed, store, *, active, family: mosaic.Fam
     (workspace, ready, pairs), (first, gathered, slot, _) = partials, gathered
     cta = mosaic.cluster_index(tiles.cluster)
     held, firsts = tail_of.slots(workspace, cta, wg, pairs)
+    # The merged tile stored as its family reads it out (`_stored_chunks`: tensor memory's a chunk at a time).
+    def stored(value) -> None:
+        _stored_chunks(family, value, lambda chunk, at: store(0, chunk, out_gmem, at), place)
+
     family.fixed_up(summed, held, None if ready is None else ready.at[cta, :, wg], program, first, gathered,
-                    lambda value: store(0, value, out_gmem, place), firsts=firsts, slot=slot,
-                    exchange=store.partials)
+                    stored, firsts=firsts, slot=slot, exchange=store.partials)
 
 
 def _tgmm_allocated(family: mosaic.Family, tiles: Tiles, operands: tuple, prologue: tuple, *, out_dtype,

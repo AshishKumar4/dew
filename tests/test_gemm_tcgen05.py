@@ -96,6 +96,104 @@ def _on_tcgen05(*, interpret: bool) -> None:
             np.testing.assert_array_equal(got, expected, err_msg=f"dense kernel gradient into {out_dtype}")
 
 
+TAIL_TILE = tiling.Tiles(128, 256, 64, 3, 2, family='tcgen05')
+"""A tcgen05 tile of two of tensor memory's chunks (128 columns each) a tile, whose balanced tail its
+programs fix up a chunk at a time (`Tcgen05Rings.moved_partials`)."""
+
+
+def _tail_product(generation_name: str, rows: int, depth: int, width: int, programs: int | None = None,
+                  tail=None):
+    """A dense forward of `rows` x `depth` by `depth` x `width` bf16 at `TAIL_TILE` on `generation_name`,
+    its last wave balanced as `tail` states or as its planner prices it over `programs` multiprocessors (the
+    target's every one where None, `pricing.dense_tail`), its abstract operands beside it."""
+    from dew.nn.kernels.templates.gemm import pricing
+
+    with generation.assumed(generation_name):
+        target = generation.gpu_target()
+        programs = programs or target.multiprocessors
+        if tail is None:
+            quote = pricing.dense_tail(TAIL_TILE, jnp.bfloat16, (rows, depth, width), (2, 2), target,
+                                       programs, stored=2, plain=True)
+            assert quote is not None, (generation_name, rows, depth, width)
+            tail = quote.tail
+
+    def product(x, w, interpret=False):
+        with generation.assumed(generation_name):
+            return mosaic_gpu.gmm(x, w, jnp.asarray([rows], jnp.int32), tiles=TAIL_TILE, transpose_rhs=False,
+                                  out_dtype=jnp.float32, multiprocessors=programs, interpret=interpret,
+                                  dense=True, balanced=tail)
+
+    return product, (jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16),
+                     jax.ShapeDtypeStruct((1, depth, width), jnp.bfloat16))
+
+
+@INTERPRETS
+@pytest.mark.parametrize("generation_name", ["sm100", "sm103"])
+def test_a_dense_product_on_tcgen05_fixes_its_balanced_tail_up_in_tensor_memory(generation_name):
+    """A dense forward on tcgen05 whose last wave is balanced (`tail.Tail`: three programs walk one tile
+    each, then share the fourth's eight steps in ranges of 2, 3 and 3), interpreted as a B200 and a B300:
+    each program's partial left a chunk of tensor memory at a time and the last arriver's merge read back
+    chunk by chunk (`Tcgen05Rings.moved_partials`), so every column of every tile is exactly numpy's over
+    integers from -1 to 1 (a chunk's partial merged at another's columns, or one left out, would not be)."""
+    from dew.nn.kernels.templates import tail
+
+    balanced = tail.Tail(waves=1, iterations=8, partitions=3, steps=8)
+    product, _ = _tail_product(generation_name, 256, 512, 512, programs=3, tail=balanced)
+    x, w = (jax.random.randint(jax.random.key(key), shape, -1, 2).astype(jnp.bfloat16)
+            for key, shape in ((0, (256, 512)), (1, (1, 512, 512))))
+    got = jax.jit(functools.partial(product, interpret=grouped_launch.INTERPRETED))(x, w)
+    expected = np.asarray(x, np.float32) @ np.asarray(w[0], np.float32)
+    np.testing.assert_array_equal(np.asarray(got, np.float32).reshape(expected.shape), expected)
+
+
+def _nvfp4_chain_up():
+    from test_gemm_nvfp4_chain import _finished_up_projection
+
+    return _finished_up_projection()
+
+
+def _rounded_gated(tile):
+    from test_gemm_paired import swiglu
+
+    return _gated_product(tile, ColumnLocal(swiglu))
+
+
+COMPILED = {
+    "gated mlp, one CTA": ("sm100", lambda: _gated_product(dataclasses.replace(TILE, block_n=64))),
+    "gated mlp, pair": ("sm100", lambda: _gated_product(dataclasses.replace(PAIRED, block_n=64))),
+    "rounded gated mlp, two chunks": ("sm100",
+                                      lambda: _rounded_gated(dataclasses.replace(TILE, block_n=128))),
+    "balanced tail, B200": ("sm100", lambda: _tail_product("sm100", 4096, 4096, 4096)),
+    "balanced tail, B300": ("sm103", lambda: _tail_product("sm103", 4096, 4096, 4096)),
+    "delayed nvfp4 up projection": ("sm100", lambda: _nvfp4_chain_up()),
+}
+"""tcgen05 launches compiled for a compile-only Blackwell: a B200's gated MLP as one paired product (its gate
+and up accumulators side by side in tensor memory, their SwiGLU read out a chunk of each at once) on one CTA
+and on a CTA pair at 64 columns a CTA, where tcgen05 took no paired product and a pair no second matrix (the
+call fell to mma.sync's fed bundle at 128 x 64); its SwiGLU rounded as a gated MLP rounds it
+(`test_gemm_paired.swiglu`), column-local as `activations.gated_hook` is, read out 32 columns at a time
+(`pricing.hook_staging`), which read out 64 at a time spilled under JAX 0.12.1.post4; and a 4096 x 4096 x 4096
+dense forward at `TAIL_TILE`, its last wave balanced as its planner prices it over every multiprocessor
+(`pricing.dense_tail`: the 3.5 waves its tiles walk round-robin lose about a seventh, M-HS-60), its partials
+moved a chunk at a time, on a B200 and a B300; and the fused up projection of a delayed NVFP4 chain (its
+block-scaled product's epilogue scaling its sums, taking a gate's tile and quantizing the hidden activation,
+its codes paired two a byte in the registers that hold them, row 12743, its block scales four 16-column
+blocks a 64-column chunk stored transposed, row 12721)."""
+
+
+@COMPILES_ON_CPU
+@pytest.mark.parametrize("case", COMPILED)
+def test_a_tcgen05_launch_compiles_within_its_resources(case):
+    """A tcgen05 launch (`COMPILED`) compiled by Mosaic for a compile-only Blackwell through ptxas: it lowers,
+    within its shared and tensor memory, no register spilled."""
+    from kernel_compile import compile_mosaic_kernels, mosaic_failures
+
+    generation_name, build = COMPILED[case]
+    found = compile_mosaic_kernels([support.KernelCase(f"tcgen05 {case}", build)], generation_name)
+    assert not (failed := mosaic_failures(found)), "\n".join(failed)
+    assert found and all(record.get("kernels") for record in found), found
+
+
 def the_shared_mainloop_runs_exactly_on_blackwell():
     """`_on_tcgen05` on a B200 or a B300 itself (tests/test_gpu_gemm.py's cell)."""
     _on_tcgen05(interpret=False)
@@ -282,23 +380,6 @@ def _gated_product(tile, hook=_gated):
     return product, shapes
 
 
-@COMPILES_ON_CPU
-@pytest.mark.parametrize("tile", [dataclasses.replace(TILE, block_n=64),
-                                  dataclasses.replace(PAIRED, block_n=64)], ids=["one CTA", "pair"])
-def test_a_gated_mlp_runs_as_one_paired_product_on_tcgen05_within_its_resources(tile):
-    """A B200's gated MLP as one paired product (its gate and up accumulators side by side in tensor memory,
-    their SwiGLU read out a chunk of each at once) on one CTA and on a CTA pair at 64 columns a CTA, compiled
-    by Mosaic for a compile-only B200 through ptxas: within its shared and tensor memory, no register
-    spilled, where tcgen05 took no paired product and a pair no second matrix (the call fell to mma.sync's
-    fed bundle at 128 x 64)."""
-    from kernel_compile import compile_mosaic_kernels, mosaic_failures
-
-    case = support.KernelCase(f"tcgen05 gated mlp {tile.family}", lambda: _gated_product(tile))
-    found = compile_mosaic_kernels([case], "sm100")
-    assert found and all(record.get("kernels") for record in found), found
-    assert not mosaic_failures(found), "\n".join(mosaic_failures(found))
-
-
 @INTERPRETS
 def test_a_dense_gated_mlp_read_out_half_a_chunk_at_a_time_is_as_exact_as_its_plain_program():
     """The 4B's gated MLP as one dense paired product at 128 x 128 on one CTA, its column-local SwiGLU
@@ -328,23 +409,6 @@ def test_a_dense_gated_mlp_read_out_half_a_chunk_at_a_time_is_as_exact_as_its_pl
     with generation.assumed("sm100"):
         assert_as_exact(jax.jit(launched), jax.jit(plain()), draw,
                         "a gated MLP read out 32 columns at a time", seeds=SEEDS, truth_fn=plain(truth=True))
-
-
-@COMPILES_ON_CPU
-def test_a_gated_mlps_rounded_swiglu_at_two_chunks_compiles_for_a_b200_within_its_resources():
-    """The 4B's gated MLP as one paired product on one CTA at 128 x 128, its SwiGLU rounded as a gated MLP
-    rounds it (`test_gemm_paired.swiglu`) and declared column-local as `activations.gated_hook` is, read out
-    32 columns at a time (`pricing.hook_staging`), compiled by Mosaic for a compile-only B200 through ptxas:
-    within its shared and tensor memory, no register spilled, where read out 64 at a time it spilled
-    under JAX 0.12.1.post4."""
-    from kernel_compile import compile_mosaic_kernels, mosaic_failures
-    from test_gemm_paired import swiglu
-
-    tile = dataclasses.replace(TILE, block_n=128)
-    case = support.KernelCase("tcgen05 rounded gated mlp", lambda: _gated_product(tile, ColumnLocal(swiglu)))
-    found = compile_mosaic_kernels([case], "sm100")
-    assert found and all(record.get("kernels") for record in found), found
-    assert not mosaic_failures(found), "\n".join(mosaic_failures(found))
 
 
 def test_a_tile_is_balanced_at_the_widest_width_the_calls_tile_takes():

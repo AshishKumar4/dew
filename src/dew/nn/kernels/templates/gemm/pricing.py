@@ -341,11 +341,14 @@ def merges(tiles: "Tiles", dtype, *, dense: bool, target: targets.GpuTarget | No
 def fixes_up(tiles: "Tiles", dtype, target: targets.GpuTarget | None = None) -> bool:
     """Whether a tile's steps may be walked by several programs at `tiles`, each leaving its partial and the
     last to arrive adding them (`mosaic.Family.fixed_up`): its family's, where its consumers hold the tile's
-    accumulator in registers, which `fixed_up` leaves and adds whole; not tcgen05's, whose accumulator stays
-    in tensor memory (`Issuer.tensor_columns`), read out a chunk of columns at a time; nor a ping-pong tile's,
-    whose consumers each finish their own tiles, which no last wave's partials share."""
+    accumulator in registers, which `fixed_up` leaves and adds whole, or in tensor memory where its family
+    moves the partials a chunk of columns at a time (`Family.fixes_up_in_tensor_memory`: tcgen05's, M-HS-60's
+    B200 tail of 13.5% at 4096 x 4096); not a ping-pong tile's, whose consumers each finish their own tiles,
+    which no last wave's partials share."""
     family = family_of(tiles, dtype, target)
-    return family.fixes_up and not family.tensor_columns(tiles.block_n, 1) and not tiles.pingpong
+    in_tensor_memory = bool(family.tensor_columns(tiles.block_n, 1))
+    return (family.fixes_up and not tiles.pingpong
+            and (not in_tensor_memory or family.fixes_up_in_tensor_memory))
 
 
 def balanced_tail(tiles: "Tiles", grid: tuple[int, int], steps: int, itemsizes: tuple[int, int], target,

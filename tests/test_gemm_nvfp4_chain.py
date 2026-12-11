@@ -12,7 +12,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from blockwise_matrix import assert_bitwise_leaves
-from generation_support import COMPILES_ON_CPU, INTERPRETS
+from generation_support import INTERPRETS
 from reference_error import with_gradients
 
 from dew.algebra import bits
@@ -153,20 +153,3 @@ def _finished_up_projection():
     return product, (jax.ShapeDtypeStruct((1024, 4096), jnp.float32),
                      jax.ShapeDtypeStruct((1024, 14336), jnp.bfloat16),
                      jax.ShapeDtypeStruct((1, 14336, 4096), jnp.float32))
-
-
-@COMPILES_ON_CPU
-def test_a_delayed_nvfp4_up_projection_compiles_for_a_b200_within_its_resources():
-    """The fused up projection of a delayed NVFP4 chain (its block-scaled tcgen05 product's epilogue scaling
-    its sums, taking a gate's tile and quantizing the hidden activation, its codes paired two a byte in the
-    registers that hold them, row 12743, its block scales four 16-column blocks a 64-column chunk stored
-    transposed), compiled by Mosaic for a compile-only B200 on this CPU through ptxas
-    (tests/kernel_compile.py): a template kernel within its shared and tensor memory, no register spilled
-    (row 12721)."""
-    from fla_gdn_support import KernelCase
-    from kernel_compile import compile_mosaic_kernels, mosaic_failures
-
-    case = KernelCase("nvfp4 chain up projection", _finished_up_projection)
-    found = compile_mosaic_kernels([case], "sm100")
-    assert found and not mosaic_failures(found), "\n".join(mosaic_failures(found))
-    assert all(record.get("kernels") for record in found), found

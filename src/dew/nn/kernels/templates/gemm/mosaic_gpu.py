@@ -353,8 +353,8 @@ def _dense_tail(tiles: Tiles, dtype, extents: tuple, itemsizes: tuple, multiproc
     tensor cores', as the planner's `grouped_matmul._Mosaic._tail_plan` states it)."""
     if isinstance(balanced, tail_of.Tail):
         if not fixes_up(tiles, dtype):
-            # A ping-pong tile's consumers each finish their own tiles, a tcgen05 accumulator stays in tensor
-            # memory: no program adds another's partial of a tile there (`pricing.fixes_up`).
+            # A ping-pong tile's consumers each finish their own tiles: no program adds another's partial of
+            # a tile there (`pricing.fixes_up`).
             raise ValueError(f"a balanced tail is a tile's whose programs fix it up, not {tiles}'s")
         return balanced
     if not balanced:
@@ -1150,8 +1150,18 @@ def _cleared(family: mosaic.Family, partials: tuple | None, wg, pair: int, gathe
         return
     workspace, _, pairs = partials
     _, _, slot, cleared = gathered
+
+    def zeroed(ref) -> None:
+        # A tensor-memory family's zeros a chunk of columns at a time, as its partials are left
+        # (`moved_partials`), never a whole tile in a thread's registers.
+        span = (family.chunk_columns(ref.shape[-1]) if family.tensor_columns(ref.shape[-1], 1)
+                else ref.shape[-1])
+        for column in range(0, ref.shape[-1], span):
+            plgpu.store(ref.at[:, pl.ds(column, span)], family.as_tile(family.zeros((ref.shape[0], span))),
+                        optimized=False)
+
     tail_of.clear(tail_of.slots(workspace, mosaic.cluster_index(pair), wg, pairs), program, slot, cleared,
-                  lambda ref: plgpu.store(ref, family.as_tile(family.zeros(ref.shape)), optimized=False))
+                  zeroed)
 
 
 def _scale_refs(refs: tuple, step_scales, mx_scales, gather, scatter) -> tuple:
