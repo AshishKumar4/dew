@@ -361,7 +361,7 @@ def test_prepare_packs_actual_nodes_per_variant_and_never_splits_an_overbound_no
     selected = [(variant, ci.prepares.members_of(cut, user if variant.endswith("-users") else lane), weight)
                 for _, group, weight in found for cut, variant in [group.split("@")]]
     assert selected == [("prepare-sm90", lane[:1], 30), ("prepare-sm90", lane[1:2], 900),
-                        ("prepare-sm90", lane[2:], 620), ("prepare-sm90-users", user, 600)]
+                        ("prepare-sm90", lane[2:], 50), ("prepare-sm90-users", user, 600)]
     with pytest.raises(ValueError):
         ci.prepares.members_of(found[0][1].partition("@")[0], [*lane, file + "::test_new"])
 

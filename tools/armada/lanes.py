@@ -223,7 +223,7 @@ def gpu_prepared(python: str, tests: list[str], out: Path, *, processes: int, de
                    timeout=max(1.0, left()))
     units = ci.lane_units(python, tests, max(1.0, left()))
     verdicts = {name: out.with_name(f"{out.name}.{index}") for index, name in enumerate(units)}
-    threads = str(max(1, len(os.sched_getaffinity(0)) // processes))
+    threads = str(max(1, ci.prepares.booked_cpus() // processes))
 
     def prepared(name: str, verdict: Path) -> int:
         file, group, variant = units[name]
@@ -332,7 +332,7 @@ def gpu_lane(python: str, tests: list[str], out: Path, *, cache: str, processes:
     # session's settings): its processes may take what one process takes by JAX's own default (row 2570).
     budget = float(os.environ.get("XLA_PYTHON_CLIENT_MEM_FRACTION", ci.WHOLE_GPU)) * total
     held = ci.run_keys.device_class(network)
-    threads = str(max(1, len(os.sched_getaffinity(0)) // processes))
+    threads = str(max(1, ci.prepares.booked_cpus() // processes))
 
     # Each process the lane runs (`lane_units`): a test's file and group (`<file>#G/N`; none, a whole
     # file), and its file's process under other flags, where it holds tests for one.

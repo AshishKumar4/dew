@@ -10,6 +10,8 @@ import ctypes
 import ctypes.util
 import json
 import os
+import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -78,6 +80,12 @@ def pytest_runtest_logfinish(nodeid: str, location) -> None:
     if not at or not recycled or session is None or not session.items or session.items[-1].nodeid == nodeid:
         return
     fresh = _session.pop("fresh", False)
+    # A dry prepare past its time cap starts no test of those left (tests/tier_wire.py's `past_cap`): they skip
+    # here at once, where a recycled process's start ran into its task's deadline (main 1b616035ab's
+    # test_gpu_models prepare: its one test passed in 782 s of 798, its next process killed with no report).
+    wire = sys.modules.get("tier_wire")  # Dew's tests/tier_wire.py, as its conftest imported it.
+    if wire is not None and (by := os.environ.get(wire.PREPARE_BY)) and time.monotonic() > float(by):
+        return
     # Past the bound only what the allocator cannot return: a process recycled is a row run again by each train.
     if fresh or (resident() > int(at) and trimmed() > int(at)):
         Path(recycled).write_text(nodeid)

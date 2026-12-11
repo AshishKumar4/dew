@@ -64,23 +64,26 @@ def test_a_resumed_task_runs_whole_a_file_whose_process_ended_red_after_its_test
 def test_a_plain_task_runs_its_tests_past_its_recycle_bound_in_fresh_processes(ci, tmp_path, monkeypatch):
     """A plain task (`task`, no dry prepare's) runs its pytest under `PLAIN_RECYCLE_AT`, so a process holding
     more than it after a test ends and the tests left run in a fresh one, its row one and green (row 13063:
-    a group's compiles held 10 GiB of a 10 GiB container in one process, each green alone)."""
+    a group's compiles held 10 GiB of a 10 GiB container in one process, each green alone); but past a dry
+    prepare's time cap (tests/tier_wire.py's `PREPARE_BY`) the tests left skip in its process."""
     monkeypatch.setattr(ci, "PLAIN_RECYCLE_AT", 1)
     monkeypatch.setattr(ci.run_keys, "record", lambda *args: set())
     # Outside the checkout, which each later process finds as the commit holds it (`restored`).
     pids = tmp_path.parent / f"{tmp_path.name}-pids"
-    written(tmp_path, {"test_plain.py": f"import os\ndef ran():\n    with open({str(pids)!r}, 'a') as pids:\n"
-                                        "        pids.write(f'{os.getpid()} ')\n"
-                                        "def test_a():\n    ran()\ndef test_b():\n    ran()\n"})
+    plain = (f"import os\ndef ran():\n    open({str(pids)!r}, 'a').write(f'{{os.getpid()}} ')\n"
+             "def test_a():\n    ran()\ndef test_b():\n    ran()\n")
+    written(tmp_path, {"test_plain.py": plain, "conftest.py": "import tier_wire\n",
+                       "tier_wire.py": 'PREPARE_BY = "DEW_TIER_PREPARE_BY"\n'})
     commit(tmp_path, "the commit")
     interpreter(tmp_path, "3.12")
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("ARMADA_ARTIFACTS", str(tmp_path / "artifacts"))
     out = tmp_path / "verdict.json"
-    ci.task("3.12", ["tests/test_plain.py"], "", out, 600.0, "off")
-    [row] = json.loads(out.read_text())["rows"]
-    assert row["exitCode"] == 0, row["output"]
-    assert len(set(pids.read_text().split())) == 2
+    for cap, processes in (("", 2), ("0", 1)):
+        pids.unlink(missing_ok=True)
+        monkeypatch.setenv("DEW_TIER_PREPARE_BY", cap)
+        ci.task("3.12", ["tests/test_plain.py"], "", out, 600.0, "off")
+        [row] = json.loads(out.read_text())["rows"]
+        assert row["exitCode"] == 0, row["output"]
+        assert len(set(pids.read_text().split())) == processes
 
 
 def test_a_recycled_rows_later_process_runs_on_the_commits_checkout(ci, tmp_path, monkeypatch):
@@ -98,7 +101,6 @@ def test_a_recycled_rows_later_process_runs_on_the_commits_checkout(ci, tmp_path
     commit(tmp_path, "the commit")
     interpreter(tmp_path, "3.12")
     monkeypatch.setattr(ci.run_keys, "record", lambda *args: set())
-    monkeypatch.setenv("ARMADA_ARTIFACTS", str(tmp_path / "artifacts"))
     out = tmp_path / "verdict.json"
     ci.tested("3.12", ["tests/test_recycled.py"], "", out, 600.0, "off", 5.0, "", {}, recycle_at=1,
               recorded=True)
@@ -155,7 +157,6 @@ def test_a_report_its_killed_pytest_cut_short_greens_nothing_and_the_tasks_other
                        "cut/test_cut.py": "def test_cut():\n    pass\n",
                        "test_whole.py": "def test_whole():\n    pass\n"})
     interpreter(tmp_path, "3.12")
-    monkeypatch.setenv("ARMADA_ARTIFACTS", str(tmp_path / "artifacts"))
     out = tmp_path / "verdict.json"
     ci.task("3.12", ["tests/cut/test_cut.py", "tests/test_whole.py"], "", out, 600.0, cache="off")
     rows = {row["name"]: row["exitCode"] for row in json.loads(out.read_text())["rows"]}
@@ -206,7 +207,6 @@ def test_a_targeted_run_past_its_deadline_says_where_it_stood_and_is_stopped(ci,
     exits as it exits. Its pytest's pid is written among the artifacts as it starts (`PID_ARTIFACT`), for
     armada's agent to read its stacks too (2026-12-04: a gang's rank 0 blocked for 30 minutes before its
     rendezvous, and armada's kill left an empty log)."""
-    monkeypatch.setenv("ARMADA_ARTIFACTS", str(tmp_path / "artifacts"))
     read = []
 
     def stood(pid, spy, host) -> str:
