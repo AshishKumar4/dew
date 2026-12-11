@@ -14,8 +14,7 @@ import pytest
 from generation_support import COMPILES_ON_CPU, INTERPRETS, here, on_a_v5e, on_the_host
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
-from jax.sharding import Mesh
-from kernel_compile import gate_generations, stated_outputs
+from kernel_compile import gate_generations, lowered_for, stated_outputs
 from reference_error import ahead_arm, equations
 
 from dew.nn.kernels import generation, targets
@@ -132,10 +131,7 @@ def test_a_ring_streams_tiles_of_their_own_trip_counts(consumers):
 def test_the_ring_lowers_for_an_h100(consumers):
     """The ring's kernel lowers for an H100 on any host, as the GPU gate runs it."""
     x = jax.ShapeDtypeStruct(_stream().shape, jnp.bfloat16)
-    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
-    with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(mesh):
-        jax.jit(functools.partial(_ring_sums, interpret=False, consumers=consumers)).trace(x).lower(
-            lowering_platforms=("cuda",))
+    lowered_for(functools.partial(_ring_sums, interpret=False, consumers=consumers), (x,), "sm90")
 
 
 @pytest.mark.parametrize("bundle", ["wgmma", "tcgen05", "tcgen05.pair"])
@@ -637,10 +633,8 @@ def test_a_kernels_outputs_stated_as_its_operands_axes_are_stated_on_its_call():
 
     family = mosaic_sm100.RINGS
     x, w = (jax.ShapeDtypeStruct(each.shape, each.dtype) for each in _persisted_operands(family.rows))
-    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm100")
-    with generation.assumed("sm100"), jax.sharding.use_abstract_mesh(mesh):
-        lowered = jax.jit(functools.partial(_persisted_products, family=family, interpret=False)).trace(
-            x, w).lower(lowering_platforms=("cuda",))
+    persisted = functools.partial(_persisted_products, family=family, interpret=False)
+    lowered = lowered_for(persisted, (x, w), "sm100")
     assert lowered.out_info.shape == (x.shape[0], w.shape[1])
     assert [dims for _, dims in stated_outputs(lowered) if dims is not None] == [[[[[0, 0]], [[1, 1]]]]]
 
@@ -671,13 +665,12 @@ def test_a_few_rows_lower_on_every_bundle_their_device_issues(generation_name, r
     mma.sync's on TMA rings, so neither leaves Mosaic, row 4727), its tile padded to the bundle's least rows
     and storing only its own."""
     x, w = (jax.ShapeDtypeStruct(each.shape, each.dtype) for each in _persisted_operands(64))
-    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), generation_name)
-    with generation.assumed(generation_name), jax.sharding.use_abstract_mesh(mesh):
-        for family in bundles.layouts(generation_name, jnp.bfloat16, rows=rows):
-            padded = (PERSISTED_TILES * _padded(rows, family), x.shape[1])
-            lhs = jax.ShapeDtypeStruct(padded, x.dtype)
-            jax.jit(functools.partial(_persisted_products, family=family, interpret=False, rows=rows)).trace(
-                lhs, w).lower(lowering_platforms=("cuda",))
+    with generation.assumed(generation_name):
+        families = bundles.layouts(generation_name, jnp.bfloat16, rows=rows)
+    for family in families:
+        lhs = jax.ShapeDtypeStruct((PERSISTED_TILES * _padded(rows, family), x.shape[1]), x.dtype)
+        persisted = functools.partial(_persisted_products, family=family, interpret=False, rows=rows)
+        lowered_for(persisted, (lhs, w), generation_name)
 
 
 def test_the_tcgen05_persistent_walk_lowers_for_a_b200():
@@ -685,10 +678,7 @@ def test_the_tcgen05_persistent_walk_lowers_for_a_b200():
     from dew.nn.kernels.templates import mosaic_sm100
     family = mosaic_sm100.RINGS
     x, w = (jax.ShapeDtypeStruct(each.shape, each.dtype) for each in _persisted_operands(family.rows))
-    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm100")
-    with generation.assumed("sm100"), jax.sharding.use_abstract_mesh(mesh):
-        jax.jit(functools.partial(_persisted_products, family=family, interpret=False)).trace(x, w).lower(
-            lowering_platforms=("cuda",))
+    lowered_for(functools.partial(_persisted_products, family=family, interpret=False), (x, w), "sm100")
 
 
 def _relayed_products(q, k, v, *, interpret, weighed=lambda scores, side: scores * 2, side=None):
@@ -790,11 +780,8 @@ def test_a_role_relays_scores_through_tensor_memory_into_a_product_that_reads_th
 
 def test_the_relay_through_tensor_memory_lowers_for_a_b200():
     """The relay lowers for a B200 on any host, as the GPU gate runs it."""
-    q, k, v = (jax.ShapeDtypeStruct(each.shape, each.dtype) for each in _relayed_operands())
-    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm100")
-    with generation.assumed("sm100"), jax.sharding.use_abstract_mesh(mesh):
-        jax.jit(functools.partial(_relayed_products, interpret=False)).trace(q, k, v).lower(
-            lowering_platforms=("cuda",))
+    operands = tuple(jax.ShapeDtypeStruct(each.shape, each.dtype) for each in _relayed_operands())
+    lowered_for(functools.partial(_relayed_products, interpret=False), operands, "sm100")
 
 
 def _keys_first_products(k, q_t, statistic, do, *, interpret):
@@ -827,10 +814,7 @@ def test_a_keys_first_role_takes_each_querys_statistic_from_its_column_into_a_pr
 def test_the_keys_first_relay_lowers_for_a_b200():
     """The keys-first relay lowers for a B200 on any host, as the GPU gate runs it."""
     operands = tuple(jax.ShapeDtypeStruct(each.shape, each.dtype) for each in _keys_first_operands())
-    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm100")
-    with generation.assumed("sm100"), jax.sharding.use_abstract_mesh(mesh):
-        jax.jit(functools.partial(_keys_first_products, interpret=False)).trace(*operands).lower(
-            lowering_platforms=("cuda",))
+    lowered_for(functools.partial(_keys_first_products, interpret=False), operands, "sm100")
 
 
 def test_a_tpu_core_walks_the_persistent_tiles_interpreted():
@@ -1023,11 +1007,8 @@ def test_an_accumulator_feeds_the_next_product_on_any_warp_split(rows, m_warps):
     if here() != "cpu":
         pytest.skip(f"lowers for an A100 on a CPU, not on this {here()}")
     a, b, c = _chained_operands(rows)
-    shapes = [jax.ShapeDtypeStruct(x.shape, x.dtype) for x in (a, b, c)]
-    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm80")
-    with generation.assumed("sm80"), jax.sharding.use_abstract_mesh(mesh):
-        jax.jit(functools.partial(_chained, m_warps=m_warps, interpret=False)).trace(*shapes).lower(
-            lowering_platforms=("cuda",))
+    shapes = tuple(jax.ShapeDtypeStruct(x.shape, x.dtype) for x in (a, b, c))
+    lowered_for(functools.partial(_chained, m_warps=m_warps, interpret=False), shapes, "sm80")
 
 
 def an_accumulator_feeds_the_next_product_on_a_gpu(rows, m_warps):
@@ -1108,10 +1089,8 @@ def test_mma_sync_products_within_a_row_bound_keep_the_accumulator_past_it(m_war
             found = run(a, b, c, np.asarray(bounds, np.int32), family=family.bounded(constant),
                         interpret=INTERPRETED)
         np.testing.assert_array_equal(np.asarray(found), held)
-    shapes = [jax.ShapeDtypeStruct(x.shape, x.dtype) for x in (a, b, c, np.zeros(2, np.int32))]
-    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm80")
-    with generation.assumed("sm80"), jax.sharding.use_abstract_mesh(mesh):
-        run.trace(*shapes, family=family, interpret=False).lower(lowering_platforms=("cuda",))
+    shapes = tuple(jax.ShapeDtypeStruct(x.shape, x.dtype) for x in (a, b, c, np.zeros(2, np.int32)))
+    lowered_for(functools.partial(run, family=family, interpret=False), shapes, "sm80")
 
 
 def mma_sync_products_within_a_row_bound_on_a_gpu(m_warps):
