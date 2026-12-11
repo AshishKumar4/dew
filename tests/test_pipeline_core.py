@@ -355,6 +355,7 @@ def test_a_saved_plan_naming_an_encoder_by_its_earlier_path_resumes_as_one_namin
 
     @dataclasses.dataclass(frozen=True)
     class Cast:
+        identity = "cast@1"
         head: DecisionHead
         dtype: type = np.float64  # A callable the step uses, not a declaration of the head's dtype.
 
@@ -362,9 +363,8 @@ def test_a_saved_plan_naming_an_encoder_by_its_earlier_path_resumes_as_one_namin
             return {"id": np.asarray([self.dtype(row["id"]) for row in rows], dtype=self.head.dtype)}
 
     def opened(step):
-        chain = Pipeline(source()).repeat().batch(2, batch_fn=step)
-        data = compile(chain, read="indexed", loading=READ, resume="exact")
-        return contextlib.closing(data.train(DataPartition()))
+        chain = Pipeline(source()).repeat().batch(2, batch_fn=step).read("indexed")
+        return contextlib.closing(compile(chain, loading=READ, resume="exact").train(DataPartition()))
 
     def former(node):
         if node.get("class") == "dew.decision.head.DecisionHead":
