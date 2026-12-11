@@ -2089,8 +2089,9 @@ def _coords(family: mosaic.Family, spans: _Spans | None, row, first, k_first, sh
     ids = None
     if query_ids is not None and spans.key_ids is not None:
         # Tie `k_first` to `first` via `lax.optimization_barrier` so resident-key walks read key ids inside
-        # each step instead of hoisting them across the loop and increasing register pressure.
-        at, _ = lax.optimization_barrier((k_first, first))
+        # each step instead of hoisting them across the loop and increasing register pressure; a family that
+        # budgets no registers (Mosaic TPU's, which fences no value) reads them where its compiler puts them.
+        at = lax.optimization_barrier((k_first, first))[0] if family.budgets_registers else k_first
         ids = query_ids, of_keys(spans.key_ids.at[row, pl.ds(at, shape[key_axis])])
     return algebra.Coords(q_pos, k_pos, bounds, ids, draw, keys_first=keys_first, tile_keys=tile_keys,
                           drop_at=drop_at)

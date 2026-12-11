@@ -638,11 +638,14 @@ def test_a_tpu_cores_forward_and_backward_are_on_par_under_a_score_hooks_paramet
     """The forward, and the backward's every gradient, on a v5e's MXU under a score hook of a key's or a
     tile's parameter, each step reading its block where the core's one role walks (no producer: `riding`
     takes none), over 160 causal tokens at its derived configs, under Pallas TPU's interpreter: on par with
-    the reference (check 1)."""
+    the reference (check 1); and over two packed documents, each step reading its keys' ids where its
+    compiler puts them (Mosaic TPU fences no value, `attention_mosaic_program`'s coordinates)."""
     spans = template.spans(160, 160, 1, causal=True)
+    documents = template.spans(160, 160, 1, causal=True, segment_ids=jnp.repeat(
+        jnp.asarray([[1, 2]], jnp.int32), 80, axis=1))
     v5e = generation.gpu_target("v5e")
-    for hooks in ("key-bias", "tile-bias"):
-        _check_spans("causal", spans, (1, 160, 2, 1), interpret=True, backward=True, include_forward=True,
+    for hooks, called in (("key-bias", spans), ("tile-bias", spans), ("key-bias", documents)):
+        _check_spans("causal", called, (1, 160, 2, 1), interpret=True, backward=True, include_forward=True,
                      score=SCORE_HOOKS[hooks], pins=(None, None), target=v5e, routed=False)
 
 
