@@ -713,7 +713,7 @@ def _d256_rows() -> list[Row]:
                     whole = op.completed(ba, dataclasses.replace(
                         derived, consumers=2, columns=None, relaunch_k=None, relaunch_consumers=None,
                         relaunch_columns=None, relaunch_family=None, relaunch_q=None))
-                    assert op.takes(ba, whole, target), whole
+                    assert isinstance(whole, attention_mosaic.Tiles) and op.takes(ba, whole, target), whole
                 seen: list = []
 
                 def forward(query, key, value):
@@ -892,17 +892,17 @@ def _gated_rows() -> list[Row]:
                                                       (Side(side, template.Kind.OUTPUT),)))
 
                 target = generation.gpu_target()
-                registers = []
+                bound = []
                 for scaled in (False, True):
                     op, args = attention_mosaic._forward_call(q_gate, k_gate, k_gate, spans12k1,
                                                               hooks(q_gate),
                                                               scale=None, natural=attention_mosaic.NATURAL,
                                                               residuals=kept, scaled=scaled)
-                    ba = op.bind(*args, residuals=kept, interpret=False)
-                    config = config if scaled else op.derived(ba, target)
-                    assert (config is not None and config.family == "tcgen05.chunks"
-                            and config.columns is None), config
-                    registers.append(op.registers(ba, config, target=target))
+                    bound.append((op, op.bind(*args, residuals=kept, interpret=False)))
+                config = bound[0][0].derived(bound[0][1], target)
+                assert (isinstance(config, attention_mosaic.Tiles) and config.family == "tcgen05.chunks"
+                        and config.columns is None), config
+                registers = [op.registers(ba, config, target=target) for op, ba in bound]
                 assert None not in registers and registers[1] > registers[0], registers
 
                 def forward(query, key, value, side):
@@ -1034,8 +1034,9 @@ def _roofline_rows() -> list[Row]:
             row = jax.ShapeDtypeStruct((2, heads, 4096), jnp.float32)
             residuals = (row, row, jax.ShapeDtypeStruct((2, heads, 4096), jnp.int32), template.Split(
                 jax.ShapeDtypeStruct((2, heads, 4096, width), jnp.float32), row, row, row))
-            found.append(Row("sm90", f"roofline-bwd-d{width}", lambda q=q, k=k, residuals=residuals: (
-                _fast_backward_case(f"roofline-bwd-d{width}", q, k, spans, residuals), None), ops="without"))
+            found.append(Row("sm90", f"roofline-bwd-d{width}",
+                             lambda q=q, k=k, residuals=residuals, width=width: (_fast_backward_case(
+                                 f"roofline-bwd-d{width}", q, k, spans, residuals), None), ops="without"))
 
     def natural():
         from dew.nn.kernels.templates.attention_mosaic_registers import forward_registers
@@ -1175,10 +1176,9 @@ def _prologue_rows() -> list[Row]:
                    if kernel[1] or kernel[2]}
         assert forwards and not spilled, (record["name"], forwards)
 
-    for count in (1, 2, 3):
-        found.append(_row("sm90", f"{count}-runs", lambda count=count: (
-            over_runs, (q_runs, q_runs, q_runs, jax.ShapeDtypeStruct((2, 2048, count, 2), jnp.int32))),
-            certifies_none_spilled, ops="without"))
+    found.extend(_row("sm90", f"{count}-runs", lambda count=count: (
+        over_runs, (q_runs, q_runs, q_runs, jax.ShapeDtypeStruct((2, 2048, count, 2), jnp.int32))),
+        certifies_none_spilled, ops="without") for count in (1, 2, 3))
     return found
 
 
@@ -1353,7 +1353,8 @@ def _unit_axis_rows() -> list[Row]:
         def unit_axis(s, q_pos, k_pos, *, axis=axis):
             return s + 0.01 * (q_pos[:, :1] if axis == 0 else k_pos[:1, :]).astype(s.dtype)
 
-        def step(query, key, value, dout, *, hooks=template.Hooks(score=Hook(unit_axis))):
+        def step(query, key, value, dout, *, unit_axis=unit_axis):
+            hooks = template.Hooks(score=Hook(unit_axis))
             residuals = attention_mosaic.forward(query, key, value, spans256, hooks,
                                                  residuals=template.Kept.SPLIT)[1:]
             grads = attention_mosaic.backward(query, key, value, spans256, hooks, dout, residuals=residuals)
