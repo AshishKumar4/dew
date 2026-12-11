@@ -125,7 +125,8 @@ def test_a_save_its_evaluation_scores_once_landed_resumes_with_the_count_that_ev
     from dew.training.budget import Plateau
 
     trainer(tmp_path / "run", keep=5).fit(dataset(train=Training), steps=4, checkpoint_every=2, eval_every=2,
-                                         log_every=1, stop=Plateau("loss", evals=5), validation=two_suites())
+                                         log_every=1, stop=Plateau("loss", evals=5, split="near"),
+                                         validation=two_suites())
     control = Checkpoints(str(tmp_path / "run")).control(2)
     assert [held["step"] for name, held in control.items() if name.startswith("plateau:")] == [2], control
 

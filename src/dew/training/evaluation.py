@@ -809,8 +809,11 @@ def _compiled_alike(objective: Objective[Loss, Effects], variables: Variables, b
         loss_sums: _LossSums = _LossSums()
         passes: list[tuple[_Accumulators, _LossSums]] = []
         with jax.set_mesh(mesh):
-            _scored_batch(objective, variables, batch, context, index, loss=loss, evaluate=evaluate,
-                          score_key=score_key, loss_sums=loss_sums, passes=passes)
+            # Twice at the pass's first signature: the second adds to the first's sums (`_summed`), as a
+            # pass's second batch does.
+            for _ in range(2 if reduced else 1):
+                _scored_batch(objective, variables, batch, context, index, loss=loss, evaluate=evaluate,
+                              score_key=score_key, loss_sums=loss_sums, passes=passes)
         agreed(f"{split} evaluation's programs compiled at batch {index}", lambda: [
             sums.reduction(objective, mesh) for sums in (loss_sums, *(held for _, held in passes))
             if reduced])
