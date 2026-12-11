@@ -1,8 +1,10 @@
 """Residual-read loops (`pass_rules.ResidualReads`): a loop's later evaluations read the sub-blocks' own
-writes by pass or by time, walked by one of four samplers (`pass_rules.evaluation_plan`,
+writes by pass or by time, walked by one of five samplers (`pass_rules.evaluation_plan`,
 `pass_rules.walk`), in a decoder, a DiT and a conditional U-Net's spatial attention blocks, each run by
 the loops' one driver (`looping.run_loop`), its walk's ends sown for an objective (`REFINEMENT`) and its
 field queried there (`refined`)."""
+
+import dataclasses
 
 import jax
 import jax.numpy as jnp
@@ -120,18 +122,6 @@ def test_each_sampler_walks_the_flow_by_its_own_rule():
     assert [tau for tau, _ in asked] == [0.0, 0.5, 1.0]
 
 
-@pytest.mark.parametrize("sampler", ["rising", "euler"])
-def test_a_two_evaluation_loop_computes_the_fixed_samplers_whatever_its_sampler(sampler):
-    """Every sampler at two evaluations is the fixed sampler's (`evaluation_plan`): a residual-read loop of
-    two passes by time computes the fixed sampler's logits bit for bit, its state the second evaluation's
-    (row 16020)."""
-    tokens = ids()
-    fixed = decoder(Loop(2, step_norm=False, rule=ResidualReads(1, TimeReads(3))))
-    variables = moved_reads(fixed.init(jax.random.key(0), tokens), 3)
-    sampled = decoder(Loop(2, step_norm=False, sampler=sampler, rule=ResidualReads(1, TimeReads(3))))
-    np.testing.assert_array_equal(sampled.apply(variables, tokens), fixed.apply(variables, tokens))
-
-
 def test_a_host_walk_computes_in_its_offsets_own_float64():
     """A walk over the host's float64 offsets (`walk`) computes in NumPy's float64, as a JAX walk computes in
     its offsets' dtype: a value float32 cannot hold (`1 + 2**-40`) reaches the field and the walk's end
@@ -198,9 +188,10 @@ def test_a_residual_read_loop_of_one_pass_is_its_decoder_whatever_its_reads():
 @pytest.mark.parametrize("moved", [False, True], ids=["reads at zero", "reads moved"])
 def test_a_walks_sown_ends_are_what_its_refined_query_reads(moved):
     """A two-pass walk by time sows its ends (`REFINEMENT`): the block's input, the first pass's and the last
-    estimate's sub-block offsets in float32, and the estimate its last evaluation read (`before`, the first
-    pass's). Its second evaluation, at τ = 0 from the first pass's offsets, is `refined`'s there, bit for
-    bit; with its reads at zero, it rewrites the first pass's offsets exactly. Asked the query at a time
+    estimate's sub-block offsets in float32, the estimate its last evaluation read (`before`, the first
+    pass's) and every later pass's (`estimates`). Its second evaluation, at τ = 0 from the first pass's
+    offsets, is `refined`'s there, bit for bit, and so is each later pass of a spread walk at its own time;
+    with its reads at zero, it rewrites the first pass's offsets exactly. Asked the query at a time
     (`loop_refining`), the forward sows as `estimate` what the walk then `refined` at the point between its
     ends compute, bit for bit, and so is its gradient."""
     looped = decoder(Loop(2, step_norm=False, rule=ResidualReads(1, TimeReads(3))))
@@ -208,12 +199,27 @@ def test_a_walks_sown_ends_are_what_its_refined_query_reads(moved):
     variables = looped.init(jax.random.key(0), tokens)
     variables = moved_reads(variables, 2) if moved else variables
     _, state = looped.apply(variables, tokens, mutable=[REFINEMENT])
-    anchor, first, last, before = (jnp.asarray(leaf[0]) for leaf in state[REFINEMENT].values())
+    anchor, first, last, before, estimates = (jnp.asarray(state[REFINEMENT][name][0])
+                                              for name in ("anchor", "first", "last", "before", "estimates"))
     assert first.shape == last.shape == (2, *anchor.shape) and first.dtype == jnp.float32
     np.testing.assert_array_equal(before, first)
+    np.testing.assert_array_equal(estimates, last[None])
     np.testing.assert_array_equal(looped.apply(variables, anchor, first, 0.0, tokens, method="refined"), last)
     if not moved:
         np.testing.assert_array_equal(last, first)
+    # A spread walk's later passes, each its own time's evaluation from the estimate before it (`estimates`),
+    # spaced over its horizon whatever count a run sets (`dataclasses.replace`): a shorter walk its prefix.
+    spread = Loop(4, step_norm=False, sampler="spread", rule=ResidualReads(1, TimeReads(3)))
+    walks = [decoder(loop).apply(variables, tokens, mutable=[REFINEMENT])[1][REFINEMENT]["estimates"][0]
+             for loop in (spread, dataclasses.replace(spread, steps=3))]
+    for tau, start, estimate in zip((0.0, 0.5, 1.0), (first, *walks[0][:-1]), walks[0], strict=True):
+        refined = decoder(spread).apply(variables, anchor, start, tau, tokens, method="refined")
+        np.testing.assert_array_equal(refined, estimate)
+    np.testing.assert_array_equal(walks[1], walks[0][:2])
+    # Every sampler at two evaluations is the fixed one's (`evaluation_plan`), its state the second's.
+    for sampler in ("spread", "rising", "euler"):
+        two = decoder(Loop(2, step_norm=False, sampler=sampler, rule=ResidualReads(1, TimeReads(3))))
+        np.testing.assert_array_equal(two.apply(variables, tokens), looped.apply(variables, tokens))
 
     def asked(params, *, forward: bool):
         bound = {**variables, "params": params}

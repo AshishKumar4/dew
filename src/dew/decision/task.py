@@ -91,7 +91,7 @@ from dew.interop.sources import SourceReference
 from dew.mesh import batch_axes
 from dew.nn.cross_attention import ContextEncoder
 from dew.nn.inputs import ModelInputs, RowPlan, mesh_of
-from dew.nn.kernels.options import compiled_together, program
+from dew.nn.kernels.options import compiled_together, compiling_together, program
 from dew.objectives.base import Metric, Objective, joined
 
 if TYPE_CHECKING:
@@ -1412,10 +1412,14 @@ class Decide(SavedRunTask, InItsForm):
         def laid(placed: Sequence[Window]) -> tuple[Batch, DecisionInputs]:
             fields = [read.map(window) for window, _ in placed]
             batch = {name: np.stack([window[name] for window in fields]) for name in fields[0]}
-            return batch, laid_out(batch, bounds.segments, spans_in_context=in_context,
-                                   whole_blocks=whole_blocks_of(self.layout),
-                                   attention=self.layout.attention, fork_depth=fork_depth(self.layout),
-                                   joint_forks=joint(self.layout))
+            inputs = functools.partial(laid_out, batch, bounds.segments, spans_in_context=in_context,
+                                       whole_blocks=whole_blocks_of(self.layout),
+                                       attention=self.layout.attention, fork_depth=fork_depth(self.layout),
+                                       joint_forks=joint(self.layout))
+            # Within a block compiling at once, the inputs' shapes alone, which its programs lower over: no
+            # row reaches a device, so the passes compile ahead on devices a process need not reach (a
+            # compile-only node's, `dew.nn.kernels.generation.compile_only_gpus`).
+            return batch, jax.eval_shape(inputs) if compiling_together() else inputs()
         batch, inputs = laid(windows)
         padded = RowPlan(None, len(windows), shape.rows, 0, 1).pad(inputs)
         again = None if confidence_exit is None else PackedPass(documents, pack, windows, laid, batch,
@@ -1440,8 +1444,10 @@ class Decide(SavedRunTask, InItsForm):
         from dew.decision.walking import walked, walks_in_pieces
 
         model = self.model
-        if confidence_exit is not None and not walks_in_pieces(model):
-            # One rule stops a call's passes: an exit threshold's gate is a rule of its own.
+        blocks = getattr(getattr(model.backbone, "loop", None), "blocks", None)
+        if confidence_exit is not None and (not walks_in_pieces(model) or blocks is not None):
+            # One rule stops a call's passes: an exit threshold's gate is a rule of its own; and a row stops
+            # at a pass of one block, which a loop of several holds none of alone.
             raise ValueError(f"a confidence exit stops a looped backbone's passes by pieces of one block, "
                              f"every pass run: no exit threshold (its gate's own stop), several blocks, "
                              f"shared cache or other sampler, which this {type(model.backbone).__name__} "

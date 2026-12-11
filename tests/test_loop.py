@@ -34,6 +34,7 @@ from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.backbones.embeddings import prepared_embeddings
 from dew.nn.backbones.layer_names import group_layers
+from dew.nn.backbones.looping import LoopPiece
 from dew.nn.inspection import QK
 from dew.nn.pass_rules import Matrix, ResidualReads, TimeReads, theta_moved
 from dew.objectives.base import Step
@@ -224,6 +225,8 @@ float64 pair draw by draw, resolved at the fewest seeds (`FEWEST_SEEDS`)."""
 
 @attending("reference")
 def test_a_decoder_gains_a_loop_over_its_own_block_that_one_pass_leaves_as_it_was(rng):
+    """A decoder's own block looped once, or its blocks so, computes the decoder; a loop of blocks walked a
+    piece a pass, block after block (`LoopPiece`), computes its call."""
     plain = tiny(num_layers=4, loop=None)
     ids = tokens(rng)
     params = nn.unbox(plain.init(rng, ids))
@@ -238,6 +241,16 @@ def test_a_decoder_gains_a_loop_over_its_own_block_that_one_pass_leaves_as_it_wa
         assert not np.array_equal(looped.apply(params, ids), plain.apply(params, ids))
     assert plain.with_passes(2) is None and plain.with_passes(None, (1, 3)) is None
     assert twice.with_passes(4).loop == Loop(4, step_norm=False, layers=(1, 3))
+
+    def pieces(tokens, carry=None):
+        # Its blocks walked a piece at a time, block after block, as a scorer walks them.
+        for piece in (("opened", 0), ("later", 0), ("opened", 1), ("later", 1), ("closed", 1)):
+            step = jnp.int32(1) if piece[0] == "later" else None
+            carry = blocks[1].apply(params, tokens, loop_piece=LoopPiece(piece[0], carry, step, piece[1]),
+                                    method="hidden_and_mtp_inputs")[0]
+        return blocks[1].apply(params, carry, method="logits_from_hidden")
+    assert_forwards_alike(pieces, (blocks[1], params), lambda seed: (tokens(jax.random.key(seed)),),
+                          "a loop of blocks walked in pieces", seeds=ONE_PASS_SEEDS)
 
 
 QWEN35 = Path(__file__).with_name("fixtures") / "hf" / "qwen35-tiny"

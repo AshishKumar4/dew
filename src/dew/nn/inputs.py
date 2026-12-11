@@ -1292,27 +1292,38 @@ class RowPlan:
 
     def pad(self, tree):
         """Repeat rows up to ``count``, cycling through the real ones (`padded_rows`); device arrays
-        stay on device."""
+        stay on device, and a shape (`jax.ShapeDtypeStruct`, a program compiled ahead of its rows) is its
+        padded shape."""
         if self.count == self.rows:
             return tree
         indices, _ = padded_rows(self.rows, self.count)
-        return jax.tree.map(lambda leaf: leaf[indices] if isinstance(leaf, jax.Array)
-                            else np.asarray(leaf)[indices], tree)
+
+        def padded(leaf):
+            if isinstance(leaf, jax.ShapeDtypeStruct):
+                return leaf.update(shape=(self.count, *leaf.shape[1:]))
+            return leaf[indices] if isinstance(leaf, jax.Array) else np.asarray(leaf)[indices]
+        return jax.tree.map(padded, tree)
 
     def place(self, tree):
-        """Place padded host or device rows, sharded by row on a mesh.
+        """Place padded host or device rows, sharded by row on a mesh; a shape (`jax.ShapeDtypeStruct`, a
+        program compiled ahead of its rows) as the shape its rows would be placed as, moving none.
 
         Without a mesh this is `jax.device_put`. Raises ValueError for a leaf
         without ``count`` rows on axis 0.
         """
         sharding = self.sharding
         if sharding is None:
-            return jax.device_put(tree)
+            # Unplaced shapes stay as they are, as `jax.device_put` leaves arrays uncommitted.
+            shapes = all(isinstance(leaf, jax.ShapeDtypeStruct) for leaf in jax.tree.leaves(tree))
+            return tree if shapes else jax.device_put(tree)
 
         def put(leaf):
-            rows = leaf if isinstance(leaf, jax.Array) else np.asarray(leaf)
-            if rows.ndim == 0 or rows.shape[0] != self.count:
+            rows = leaf if isinstance(leaf, jax.Array | jax.ShapeDtypeStruct) else np.asarray(leaf)
+            if not rows.shape or rows.shape[0] != self.count:
                 raise ValueError(f"a placed leaf needs {self.count} rows on axis zero, got {rows.shape}")
+            if isinstance(rows, jax.ShapeDtypeStruct):
+                return jax.ShapeDtypeStruct((self.global_rows, *rows.shape[1:]), rows.dtype,
+                                            sharding=sharding, weak_type=rows.weak_type)
             return jax.make_array_from_process_local_data(sharding, rows)
 
         return jax.tree.map(put, tree)
