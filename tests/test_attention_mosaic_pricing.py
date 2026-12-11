@@ -20,6 +20,15 @@ from dew.nn.kernels.templates import attention as template, attention_mosaic
 pytestmark = pytest.mark.kernel
 
 
+def _bound_backward(q, k, spans, residuals=None, *, natural=attention_mosaic.NATURAL, accurate: bool = False):
+    """The Mosaic backward of a hookless call of `q` over keys and values `k` under `spans`, from the training
+    residuals of its shapes where none are given, and its bound arguments."""
+    residuals = jax.eval_shape(lambda: _residuals(q.shape)) if residuals is None else residuals
+    op, args = attention_mosaic._backward_call(q, k, k, spans, None, q, residuals=residuals, scale=None,
+                                               natural=natural, accurate=accurate)
+    return op, op.bind(*args, interpret=False)
+
+
 @INTERPRETS
 @pytest.mark.parametrize("kept", list(template.Kept))
 def test_a_rewalk_on_fewer_consumers_reads_the_last_query_and_its_own_keys(kept):
@@ -149,16 +158,12 @@ def test_a_call_of_spans_prices_both_legal_backward_forms():
     tokens = 8192
     q = jax.ShapeDtypeStruct((1, tokens, 8, 256), jnp.bfloat16)
     k = jax.ShapeDtypeStruct((1, tokens, 2, 256), jnp.bfloat16)
-    residuals = jax.eval_shape(lambda: _residuals(q.shape))
     with generation.assumed("sm80"):
         target = generation.gpu_target()
         blocks = jnp.arange(tokens, dtype=jnp.int32)[None] // 2048
         for groups in (None, blocks):
             spans = template.spans(tokens, tokens, 1, causal=True, block_groups=groups)
-            op, args = attention_mosaic._backward_call(q, k, k, spans, None, q, residuals=residuals,
-                                                       scale=None, natural=attention_mosaic.NATURAL,
-                                                       accurate=False)
-            ba = op.bind(*args, interpret=False)
+            op, ba = _bound_backward(q, k, spans)
             facts = attention_mosaic._priced(target)
             candidates = op.candidates(ba, target)
             assert any(c.fused for c in candidates) and any(not c.fused for c in candidates), candidates
@@ -179,13 +184,10 @@ def test_a_pinned_ring_of_one_slot_on_an_asynchronous_launch_is_refused(arch):
     tokens, width = 4096, 128 if arch == "sm90" else 64
     q = jax.ShapeDtypeStruct((1, tokens, 16, width), jnp.bfloat16)
     k = jax.ShapeDtypeStruct((1, tokens, 4, width), jnp.bfloat16)
-    residuals = jax.eval_shape(lambda: _residuals(q.shape))
     with generation.assumed(arch):
         target = generation.gpu_target()
         spans = template.spans(tokens, tokens, 1, causal=True)
-        op, args = attention_mosaic._backward_call(q, k, k, spans, None, q, residuals=residuals, scale=None,
-                                                   natural=attention_mosaic.NATURAL, accurate=False)
-        ba = op.bind(*args, interpret=False)
+        op, ba = _bound_backward(q, k, spans)
         # A B200's placed keys-first dK/dV launch (`KEYS_TILES`), which its derivation leaves for the fused.
         placed = (KEYS_TILES["two launches"], KEYS_TILES["fused"]) if arch == "sm100" else ()
         candidates = [*op.candidates(ba, target), *placed]
@@ -207,14 +209,11 @@ def test_derived_category_matches_derived_launch_form_and_two_launch_alternate(a
 
     q = jax.ShapeDtypeStruct((1, 4096, 16, 256), jnp.bfloat16)
     k = jax.ShapeDtypeStruct((1, 4096, 4, 256), jnp.bfloat16)
-    residuals = jax.eval_shape(lambda: _residuals(q.shape))
     with generation.assumed(arch):
         target = generation.gpu_target()
         spans = template.spans(4096, 4096, 1, causal=True)
         for accurate in (False, True):
-            op, args = attention_mosaic._backward_call(q, k, k, spans, None, q, residuals=residuals,
-                                                       scale=None, natural=accurate, accurate=accurate)
-            ba = op.bind(*args, interpret=False)
+            op, ba = _bound_backward(q, k, spans, natural=accurate, accurate=accurate)
             derived = op.derived(ba, target)
             expected = None if derived is None else attention_matrix._launch_form(derived)
             assert op.derived_category(ba, target, attention_matrix._launch_form) == expected
@@ -243,13 +242,10 @@ def test_each_backward_launch_prices_its_warps_and_takes_the_stages_its_residenc
     tokens, width = 8192, 256
     q = jax.ShapeDtypeStruct((1, tokens, heads, width), jnp.bfloat16)
     k = jax.ShapeDtypeStruct((1, tokens, kv_heads, width), jnp.bfloat16)
-    residuals = jax.eval_shape(lambda: _residuals(q.shape))
     with generation.assumed("sm80"):
         target = generation.gpu_target()
         spans = template.spans(tokens, tokens, 1, causal=True)
-        op, args = attention_mosaic._backward_call(q, k, k, spans, None, q, residuals=residuals, scale=None,
-                                                   natural=attention_mosaic.NATURAL, accurate=False)
-        ba = op.bind(*args, interpret=False)
+        op, ba = _bound_backward(q, k, spans)
         derived = op.derived(ba, target)
         assert derived is not None and derived.fused, derived
         facts = attention_mosaic._priced(target)
@@ -274,13 +270,10 @@ def test_split_queries_dkv_budgets_post_walk_sum_scope_as_sibling_maximum():
 
     q = jax.ShapeDtypeStruct((1, 4096, 16, 64), jnp.bfloat16)
     k = jax.ShapeDtypeStruct((1, 4096, 4, 64), jnp.bfloat16)
-    residuals = jax.eval_shape(lambda: _residuals(q.shape))
     with generation.assumed("sm90"):
         target = generation.gpu_target()
         spans = template.spans(4096, 4096, 1, causal=True)
-        op, args = attention_mosaic._backward_call(q, k, k, spans, None, q, residuals=residuals, scale=None,
-                                                   natural=attention_mosaic.NATURAL, accurate=False)
-        ba = op.bind(*args, interpret=False)
+        op, ba = _bound_backward(q, k, spans)
         config = BackwardTiles(64, 64, 1, 1, family="wgmma.fed", fused=False, staged_logits=True,
                                dkv_blocks=(128, 256), dkv_consumers=2, dkv_stages=1)
         dkv_family = bundle_of(config.dkv, q.dtype, target=target)
@@ -308,13 +301,10 @@ def test_backward_price_work_keys_on_typed_operand_signature():
 
     q = jax.ShapeDtypeStruct((1, 2048, 8, 64), jnp.bfloat16)
     k = jax.ShapeDtypeStruct((1, 2048, 2, 64), jnp.bfloat16)
-    residuals = jax.eval_shape(lambda: _residuals(q.shape))
     with generation.assumed("sm90"):
         target = generation.gpu_target()
         spans = template.spans(2048, 2048, 1, causal=True)
-        op, args = attention_mosaic._backward_call(q, k, k, spans, None, q, residuals=residuals, scale=None,
-                                                   natural=attention_mosaic.NATURAL, accurate=False)
-        ba = op.bind(*args, interpret=False)
+        op, ba = _bound_backward(q, k, spans)
         candidates = op.candidates(ba, target)
         fused = next(c for c in candidates if c.fused)
         two = next(c for c in candidates if not c.fused)
@@ -758,18 +748,43 @@ def test_cp_async_shared_keys_requires_per_consumer_rows_to_divide_transposed_ro
                 assert cfg.fused and not cfg.shared_keys, cfg
     q256 = jax.ShapeDtypeStruct((1, 4096, 16, 256), jnp.bfloat16)
     k256 = jax.ShapeDtypeStruct((1, 4096, 4, 256), jnp.bfloat16)
-    res256 = jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype), _residuals(q256.shape))
     sp4k = template.spans(4096, 4096, 1, causal=True)
     with generation.assumed("sm120"):
         sm120 = generation.gpu_target()
-        op, args = attention_mosaic._backward_call(
-            q256, k256, k256, sp4k, None, q256, res256, scale=None,
-            natural=attention_mosaic.NATURAL, accurate=False)
-        ba = op.bind(*args, interpret=False)
+        op, ba = _bound_backward(q256, k256, sp4k)
         tma_shared = attention_mosaic.BackwardTiles(
             32, 32, 1, 2, fused=True, family="mma.sync.fed", shared_keys=True)
         assert op.legal(ba, tma_shared, sm120)
         assert attention_mosaic.bundle_of(tma_shared, jnp.bfloat16, target=sm120).transposed_rows == 32
+
+
+def _hand_by_kernel(query, key, spans, config, target) -> tuple[dict, dict, attention_mosaic.Tiles]:
+    """A training forward of `query` over `key` (its residuals split) at `config` (its derivation's where
+    None): the hand model's registers for each kernel its launches name (`attention_mosaic_registers`: the
+    walk, its natural rewalk at `Tiles.relaunch`, the peak walk; a rare call's scaled op's for a `scaled`
+    kernel), and its emission's (`lowered.kernels_live`), both by the kernel's name, and the config."""
+    from dew.nn.kernels.lowered import kernels_live
+
+    hand: dict[str, int] = {}
+    live: dict[str, int] = {}
+    for scaled in (False, True):
+        op, args = attention_mosaic._forward_call(query, key, key, spans, None, scale=None,
+                                                  natural=attention_mosaic.NATURAL, scaled=scaled)
+        ba = op.bind(*args, residuals=template.Kept.SPLIT, interpret=False)
+        config = op.derived(ba, target) if config is None else config
+        if not scaled:
+            pinned = op.replace(config=config)
+            live = kernels_live(jax.jit(lambda q, k, v, pinned=pinned, args=args: pinned(
+                q, k, v, *args[3:], residuals=template.Kept.SPLIT, interpret=False)).trace(*args[:3]).jaxpr)
+        walks = {"training": op.registers(ba, config, target=target),
+                 "training_natural": op.registers(ba, config.relaunch, target=target),
+                 "peaks": op.registers(ba, config, target=target, peaks=True)}
+        walks["peaks_natural"] = walks["peaks"]
+        for name in live:
+            kind = name.removeprefix("attention_").split("_columns")[0].removesuffix("_scaled")
+            if ("scaled" in name) == scaled and kind in walks:
+                hand[name] = walks[kind]
+    return hand, live, config
 
 
 def test_liveness_words_caches_layout_word_counts_across_calls():
@@ -802,31 +817,21 @@ def test_liveness_words_caches_layout_word_counts_across_calls():
     assert after_second.misses == after_first.misses and after_second.hits > after_first.hits
 
     # The training forward's launches as a step takes them (its residuals split), counted as they trace: each
-    # kernel by the name its launch gave it (`lowered.kernels_live`), its walk the most a consumer holds.
+    # kernel by the name its launch gave it (`lowered.kernels_live`). An H100's folded training walk's count
+    # is the hand model's (`_hand_by_kernel`), within its consumers' registers.
     causal = template.spans(4096, 4096, 1, causal=True)
     with generation.assumed("sm90"):
         target = generation.gpu_target()
         for width in (64, 128, 256):
             wide = jax.ShapeDtypeStruct((1, 4096, 8, width), jnp.bfloat16)
-            op, args = attention_mosaic._forward_call(wide, wide, wide, causal, None, scale=None,
-                                                      natural=attention_mosaic.NATURAL)
-            ba = op.bind(*args, residuals=template.Kept.SPLIT, interpret=False)
-            config = op.derived(ba, target)
-            pinned = op.replace(config=config)
-            traced = jax.jit(lambda q, k, v, pinned=pinned, args=args: pinned(
-                q, k, v, *args[3:], residuals=template.Kept.SPLIT, interpret=False)).trace(*args[:3])
-            live = kernels_live(traced.jaxpr)
-            _, _, hand = op._decides_and_registers(ba, config, target)
-            assert live and hand == max(live.values()) <= resources.consumer_registers(config.consumers), (
-                width, config, hand, live)
+            hand, live, config = _hand_by_kernel(wide, wide, causal, None, target)
+            assert live["attention_training"] == hand["attention_training"] <= resources.consumer_registers(
+                config.consumers), (width, config, hand, live)
 
         # The backward's launches: the hand model's spill verdict for each (`within` its budget) is the one
         # the emitted count gives.
         wide = jax.ShapeDtypeStruct((1, 4096, 8, 128), jnp.bfloat16)
-        op, args = attention_mosaic._backward_call(
-            wide, wide, wide, causal, None, wide, _residuals(wide.shape), scale=None,
-            natural=attention_mosaic.NATURAL, accurate=False)
-        ba = op.bind(*args, interpret=False)
+        op, ba = _bound_backward(wide, wide, causal)
         derived = op.derived(ba, target)
         assert derived is not None and derived.fused, derived
         for config in (derived, next(each for each in op.candidates(ba, target) if not each.fused)):

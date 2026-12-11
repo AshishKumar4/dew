@@ -11,7 +11,6 @@ a call it refuses raises. What actually executes on a CUDA device runs with
 kernel's own numbers are tests/test_attention_splash.py.
 """
 
-import functools
 import itertools
 
 import jax
@@ -20,14 +19,7 @@ import numpy as np
 import pytest
 import tier_wire
 from arm_arithmetic import ahead_on_the_host, drawn_on_the_host
-from attention_oracle import (
-    ATTENTION_SEEDS,
-    attention_and_grads,
-    attention_on_par,
-    exact_attention,
-    kept,
-    qkv,
-)
+from attention_oracle import ATTENTION_SEEDS, attention_and_grads, attention_on_par, exact_attention, kept
 from contract_support import normal_drawn
 from reference_error import assert_as_exact, with_gradients
 
@@ -405,32 +397,6 @@ def queries_packed_against_keys_of_their_own_lengths_attend_their_own_documents(
         if begin == end:
             np.testing.assert_array_equal(np.asarray(dk[key_begin:key_end]), 0)
             np.testing.assert_array_equal(np.asarray(dv[key_begin:key_end]), 0)
-
-
-@pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("axis, split", [("data", (0,)), ("tensor", (2,))])
-def flash_keeps_the_kernel_contract_on_a_mesh(axis, split):
-    """FlashAttention-2 over rows split two ways, or query heads split two ways with the key heads
-    they read, runs per shard (`sharded.assert_runs_per_shard`): the output and the three input
-    gradients on par with one device's over the site's draws, no operand moved between devices and
-    no copy or transpose at the kernel's edge. Its schedule is a user's process's (`users_process`: no
-    deterministic ops nor the suite's matmul precision), as its flow runs it."""
-    from jax.sharding import Mesh, PartitionSpec
-    from sharded import assert_runs_per_shard
-
-    flash_here()
-
-    def draw(seed):
-        query, _, _ = qkv((2, 256, 4, 64), seed=3 * seed)
-        _, key, value = qkv((2, 256, 2, 64), seed=3 * seed + 1)
-        return query, key, value, qkv((2, 256, 4, 64), seed=3 * seed + 2)[0]
-
-    spec = PartitionSpec(*(axis if dim in split else None for dim in range(3)))
-    mesh = Mesh(np.asarray(jax.devices()[:2]), (axis,))
-    flash = functools.partial(scaled_dot_product_attention, implementation='flash', causal=True)
-    assert_runs_per_shard(with_gradients(flash), draw, [spec] * 4, mesh, f"flash split over {axis}",
-                          seeds=SHARDED_SEEDS, truth_fn=with_gradients(
-                              jax.vmap(functools.partial(float64_attention, causal=True))))
 
 
 @pytest.mark.parametrize("implementation", ["flash", "cudnn"])

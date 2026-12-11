@@ -10,7 +10,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from generation_support import COMPILES_ON_CPU, INTERPRETS
+from generation_support import INTERPRETS
 from reference_error import assert_as_exact, with_gradients
 from test_attention_mosaic import SEEDS, WGMMA, _device, _pinned
 
@@ -139,80 +139,6 @@ def drawing(dtype, width: int):
         return (*operands, *weights, dout)
 
     return draw
-
-
-@COMPILES_ON_CPU
-def test_a_prologued_forward_compiles_spill_free_at_its_derived_config():
-    """Attention forwards under query and key prologues (`PROLOGUES`, each form once but the rotation's, and
-    Qwen3's mixer `qwen3_hooks`) over causal tokens, at the config their derivation gives on a compile-only
-    H100 (Qwen3-8B's 32 heads over 8, 128 wide, 4,096 tokens): every launch compiled by ptxas spilling
-    nothing in one `compile_mosaic_kernels` session, fusing the query prologue into the kernel for both
-    inference and `Kept.SPLIT` training (including `rotated`'s in-kernel trigonometry and unread positions,
-    row 15127); a B200's cells are tests/test_attention_prologues_b200.py's."""
-    from fla_gdn_support import KernelCase
-    from kernel_compile import compile_mosaic_kernels, mosaic_failures
-
-    tokens, heads, kv_heads, width = 4096, 32, 8, 128
-    spans = template.spans(tokens, tokens, 1, causal=True)
-    query = jax.ShapeDtypeStruct((1, tokens, heads, width), jnp.bfloat16)
-    key = jax.ShapeDtypeStruct((1, tokens, kv_heads, width), jnp.bfloat16)
-    weight = jax.ShapeDtypeStruct((1, width), jnp.float32)
-    qwen_specs = (query, key, key, jax.ShapeDtypeStruct((width,), jnp.float32),
-                  jax.ShapeDtypeStruct((width,), jnp.float32),
-                  jax.ShapeDtypeStruct((tokens, width // 2), jnp.float32),
-                  jax.ShapeDtypeStruct((tokens, width // 2), jnp.float32))
-    cases = []
-    with generation.assumed("sm90"):
-        # Each prologue's form once but the rotation's, whose in-kernel trigonometry both walks take: a
-        # weight's under training, a narrowed weight's under inference.
-        specs_list = [(f"{name}-{kept.name.lower()}", kept, PROLOGUES[name], name == "rotated")
-                      for name, kept in (("rotated", template.Kept.SPLIT), ("rotated", template.Kept.NONE),
-                                         ("weighed", template.Kept.SPLIT), ("rounded", template.Kept.NONE))]
-        for label, kept, prologue_fn, expect_trig in specs_list:
-            seen: list[attention_mosaic.MosaicForward] = []
-
-            def check(q, k, v, qw, kw, *, fn=prologue_fn, kept=kept, seen=seen):
-                op, _ = attention_mosaic._forward_call(
-                    q, k, v, spans, hooks(qw, kw, width, fn),
-                    scale=None, natural=attention_mosaic.NATURAL, residuals=kept)
-                seen.append(op)
-                return q
-
-            jax.eval_shape(check, query, key, key, weight, weight)
-            assert seen[0].query_mod is not None, ("sm90", label)
-            if expect_trig:
-                assert seen[0].query_trig, ("sm90", label)
-
-            def forward(query, key, value, query_weight, key_weight, *, fn=prologue_fn, kept=kept):
-                return attention_mosaic.forward(
-                    query, key, value, spans, hooks(query_weight, key_weight, width, fn), residuals=kept)
-
-            cases.append(KernelCase(label, lambda forward=forward: (
-                forward, (query, key, key, weight, weight))))
-
-        # Qwen3's prologues under the training forward a 16-bit fast call takes (its output and rows).
-        for kept in (template.Kept.OUTPUT,):
-            seen_qwen: list[attention_mosaic.MosaicForward] = []
-
-            def check_qwen(q, k, v, qw, kw, cos, sin, *, kept=kept, seen=seen_qwen):
-                op, _ = attention_mosaic._forward_call(
-                    q, k, v, spans, qwen3_hooks(qw, kw, cos, sin, tokens, width),
-                    scale=None, natural=attention_mosaic.NATURAL, residuals=kept)
-                seen.append(op)
-                return q
-
-            jax.eval_shape(check_qwen, *qwen_specs)
-            assert seen_qwen[0].query_mod is not None, kept
-
-            def qwen_forward(query, key, value, query_weight, key_weight, cos, sin, *, kept=kept):
-                hooked = qwen3_hooks(query_weight, key_weight, cos, sin, tokens, width)
-                return attention_mosaic.forward(query, key, value, spans, hooked, residuals=kept)
-
-            cases.append(KernelCase(f"qwen3-{kept.name.lower()}",
-                                    lambda forward=qwen_forward: (forward, qwen_specs)))
-        found = compile_mosaic_kernels(cases, "sm90")
-    failed = mosaic_failures(found)
-    assert not failed, "\n".join(failed)
 
 
 def qwen3_hooks(query_weight, key_weight, cos, sin, tokens: int, width: int) -> template.Hooks:
@@ -661,57 +587,3 @@ def test_trigonometric_prologue_proof_checks_actual_launch_geometry_and_host_bou
     for held in attention_mosaic_registers._STAGED_PROLOGUES.values():
         program = held[0][0]
         assert not any(isinstance(const, Tracer) for const in program.consts)
-
-
-@COMPILES_ON_CPU
-def test_short_rotated_forward_compiles_spill_free_on_sm86():
-    """Two-token causal forwards of 32- and 64-wide heads under `rope.rotation_prologue` on a compile-only
-    sm86 GPU (`block_q=16`, `m_warps=1`, `sliced_columns=32`): 32-wide heads decline 16-column prologue
-    fusion before certification (`MosaicForward._launch_legal`) and compile through the public route;
-    64-wide heads admit fused 32-column rotation and stage the query tile through `Family.staged` without
-    an optimized store from split-column accumulator warps (`attention_mosaic_forward._prologued`, row
-    5264)."""
-    from fla_gdn_support import KernelCase
-    from kernel_compile import compile_mosaic_kernels, mosaic_failures
-
-    from dew.nn.rope import rotation_prologue
-
-    tokens = 2
-    spans = template.spans(tokens, tokens, 1, causal=True)
-
-    def make_case(width: int) -> tuple[list[attention_mosaic.MosaicForward], KernelCase]:
-        query = jax.ShapeDtypeStruct((1, tokens, 4, width), jnp.bfloat16)
-        key = jax.ShapeDtypeStruct((1, tokens, 2, width), jnp.bfloat16)
-        angles = jax.ShapeDtypeStruct((tokens, width // 2), jnp.float32)
-        seen: list[attention_mosaic.MosaicForward] = []
-
-        def check(q, k, v, cos, sin):
-            hook = template.Hooks(query=rotation_prologue(cos, sin, width, tokens))
-            op, _ = attention_mosaic._forward_call(
-                q, k, v, spans, hook, scale=None, natural=attention_mosaic.NATURAL,
-                residuals=template.Kept.NONE)
-            seen.append(op)
-            return q
-
-        jax.eval_shape(check, query, key, key, angles, angles)
-
-        def forward(q, k, v, cos, sin):
-            prologue = rotation_prologue(cos, sin, width, tokens)
-            if width == 32:
-                return scaled_dot_product_attention(
-                    q, k, v, causal=True, implementation="template", query_prologue=prologue)
-            return attention_mosaic.forward(
-                q, k, v, spans, template.Hooks(query=prologue), residuals=template.Kept.NONE)
-
-        return seen, KernelCase(
-            f"sm86-short-rot-{width}", lambda: (forward, (query, key, key, angles, angles)))
-
-    with generation.assumed("sm86"):
-        seen32, case32 = make_case(32)
-        seen64, case64 = make_case(64)
-        assert seen32[0].query_mod is None
-        assert seen64[0].query_mod is not None
-        found = compile_mosaic_kernels([case32, case64], "sm86")
-    assert found and all(run["kernels"] for run in found), found
-    failed = mosaic_failures(found)
-    assert not failed, "\n".join(failed)

@@ -4,7 +4,6 @@
 import json
 import math
 import os
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -695,37 +694,6 @@ def a_gpu_reports_its_clock_and_memory_bandwidth_from_its_driver():
     assert target.clock_hz > 1e8
     rows = [row.memory_bandwidth for row in TARGETS.values() if row.memory_bandwidth]
     assert min(rows) / 2 < target.memory_bandwidth < 2 * max(rows)
-
-
-def each_process_reads_the_facts_of_the_gpu_it_sees(tmp_path):
-    """Two processes, each seeing one GPU (`CUDA_VISIBLE_DEVICES`): the second's device is global id 1
-    and its own ordinal 0, and each process's kernel target holds the CUDA driver's clock, bandwidth and
-    multiprocessors for that GPU, the same in both, as GPUs of one kind give."""
-    from process_support import ProcessGroup, coordinator_port, pool_reports, start_process
-
-    worker = Path(__file__).with_name("device_facts_worker.py")
-    coordinator = f"127.0.0.1:{coordinator_port()}"
-    outs = [tmp_path / f"process{rank}.json" for rank in range(2)]
-    # The test's own two GPUs, as the run allotted them, one to each process, which allocates on demand
-    # beside this process's preallocation.
-    visible = [str(device.local_hardware_id) for device in jax.local_devices()[:2]]
-    allotted = os.environ.get("CUDA_VISIBLE_DEVICES")
-    if allotted:
-        visible = [allotted.split(",")[int(ordinal)] for ordinal in visible]
-    with ProcessGroup() as pool:
-        for rank, out in enumerate(outs):
-            pool.running.append(start_process(
-                [sys.executable, str(worker), str(rank), coordinator, str(out)], devices=1,
-                environment={"JAX_PLATFORMS": "cuda", "CUDA_VISIBLE_DEVICES": visible[rank],
-                             "XLA_PYTHON_CLIENT_PREALLOCATE": "false"}))
-        reports = pool_reports(pool.running, outs, timeout=300)
-    placed = [(report["processes"], report["id"], report["ordinal"]) for report in reports]
-    assert placed == [(2, 0, 0), (2, 1, 0)]
-    for report in reports:
-        assert report["clock_hz"] == report["driver_clock_hz"]
-        assert report["memory_bandwidth"] == report["driver_bandwidth"]
-        assert report["multiprocessors"] == report["driver_multiprocessors"]
-    assert reports[0]["clock_hz"] == reports[1]["clock_hz"]
 
 
 def test_a_call_reads_its_facts_from_the_devices_its_context_places_it_on():

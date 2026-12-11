@@ -18,14 +18,9 @@ kernel named `pallas`, a call the kernel's requirements refuse (a norm wider tha
 `selection.KernelRefused`, and the route the selector reports the Pallas kernel's.
 """
 
-import generation_support
 import jax
 import jax.numpy as jnp
-import numpy as np
-import pytest
-from gpu_flow import cell
-from jax.sharding import Mesh
-from kernel_matrix import AXES
+from kernel_matrix import AXES, matrix_cell, ran_alone, traced_routes
 from reference_error import assert_as_exact, with_gradients
 
 from dew.nn import activations, norms
@@ -145,16 +140,11 @@ def supported(case: dict[str, str]) -> bool:
     (`selection.KernelRefused`) and reports the Pallas kernel for the op."""
     if case["form"] not in FORMS[case["op"]]:
         return False
-    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), case["generation"])
-    step = with_gradients(_call(case, KERNEL))
-    refused = None
-    with (generation.assumed(case["generation"]), jax.sharding.use_abstract_mesh(mesh),
-          generation.routes() as routes):
-        try:
-            jax.eval_shape(step, *_spec(case))
-        except selection.KernelRefused as refusal:
-            refused = refusal
-    return refused is None and {route.kernel for route in routes if route.choice == case["op"]} == {KERNEL}
+    try:
+        routes = traced_routes(case["generation"], with_gradients(_call(case, KERNEL)), *_spec(case))
+    except selection.KernelRefused:
+        return False
+    return {route.kernel for route in routes if route.choice == case["op"]} == {KERNEL}
 
 
 CASES = (
@@ -183,9 +173,7 @@ CASES = (
 (`kernel_matrix.covering("norm_swiglu")`, regenerated where the axes or the route's support change)."""
 
 
-@cell("norm_swiglu", covers=lambda case: dict(zip(AXES["norm_swiglu"], case, strict=True)))
-@pytest.mark.parametrize("case", [pytest.param(case, marks=generation_support.pinned(case[0]))
-    for case in CASES], ids="-".join)
+@matrix_cell("norm_swiglu", CASES)
 def a_fused_entrys_training_step_is_on_par(case: tuple[str, ...]) -> None:
     """The fused kernel's training step of `case` on its GPU on par with its entry's XLA arithmetic (check
     1): the output and the gradients of every operand, from the entry in float64. Its routes run its op's
@@ -195,9 +183,7 @@ def a_fused_entrys_training_step_is_on_par(case: tuple[str, ...]) -> None:
         assert_as_exact(jax.jit(with_gradients(_call(combination, KERNEL))),
                         jax.jit(with_gradients(_call(combination, REFERENCE))), _drawn(combination),
                         "-".join(case), seeds=SEEDS[combination["width"]], truth_fn=_truth(combination))
-    recorded = {(found.choice, found.kernel) for found in routes}
-    unnamed = sorted(pair for pair in recorded if pair[0] != combination["op"] and pair[1] != REFERENCE)
-    assert (combination["op"], KERNEL) in recorded and not unnamed, (sorted(recorded), unnamed)
+    ran_alone(routes, (combination["op"], KERNEL), {combination["op"]}, (REFERENCE,))
 
 
 def per_shard(choice: str, kernel: str) -> dict:

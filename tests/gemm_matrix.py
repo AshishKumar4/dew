@@ -25,15 +25,12 @@ kernels' contract (`_cutlass_takes`).
 import contextlib
 import functools
 
-import generation_support
 import jax
 import jax.numpy as jnp
 import numpy as np
-import pytest
 from flax import linen as nn
-from gpu_flow import cell
 from jax.sharding import AbstractDevice, AbstractMesh, AxisType, Mesh
-from kernel_matrix import AXES
+from kernel_matrix import AXES, matrix_cell, ran_alone
 from reference_error import assert_as_exact, with_gradients
 
 from dew.mesh import DEFAULT_RULES
@@ -263,9 +260,7 @@ CASES = (
 (`kernel_matrix.covering("gemm")`, regenerated where the axes or the route's support change)."""
 
 
-@cell("gemm", covers=lambda case: dict(zip(AXES["gemm"], case, strict=True)))
-@pytest.mark.parametrize("case", [pytest.param(case, marks=generation_support.pinned(case[0]))
-    for case in CASES], ids="-".join)
+@matrix_cell("gemm", CASES)
 def a_gemm_training_step_is_on_par(case: tuple[str, ...]) -> None:
     """The route's training step of `case` on its accelerator on par with the reference path's (check 1):
     the output and the gradients of the rows, the matrix and the hook's operands, from the plain formula in
@@ -276,9 +271,7 @@ def a_gemm_training_step_is_on_par(case: tuple[str, ...]) -> None:
         assert_as_exact(jax.jit(with_gradients(_call(combination, route))),
                         jax.jit(with_gradients(_call(combination, REFERENCE))), _drawn(combination),
                         "-".join(case), seeds=SEEDS, truth_fn=with_gradients(_plain(combination)))
-    recorded = {(found.choice, found.kernel) for found in routes}
-    unnamed = sorted(pair for pair in recorded if pair[0] not in CHOICES and pair[1] != "xla")
-    assert ("grouped_matmul", combination["kernel"]) in recorded and not unnamed, (sorted(recorded), unnamed)
+    ran_alone(routes, ("grouped_matmul", combination["kernel"]), CHOICES)
 
 
 def _projection_scope():

@@ -8,14 +8,12 @@ from __future__ import annotations
 import abc
 import contextlib
 import contextvars
+import csv
 import dataclasses
 import enum
 import functools
-import hashlib
 import importlib.metadata
 import inspect
-import json
-import logging
 import site
 import sys
 import sysconfig
@@ -23,15 +21,7 @@ import types
 import typing
 from collections.abc import Callable, Hashable, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, runtime_checkable
-
-from dew._builds import dew_cache_dir
-from dew._files import written_once
-
-if TYPE_CHECKING:
-    from _typeshed.importlib import MetaPathFinderProtocol
-
-_log = logging.getLogger(__name__)
+from typing import Any, NamedTuple, Protocol, runtime_checkable
 
 
 def source_file(held: Callable | type) -> Path | None:
@@ -90,7 +80,7 @@ def own_source(name: str | None) -> bool:
         return held[1]
     path = recorded(name)
     placed = path is not None and within(path, installs())
-    own = path is not None and not (placed and name.partition(".")[0] in packages()) and (
+    own = path is not None and not (placed and owners(name.partition(".")[0])) and (
         placed or not within(path, standard()))
     if given is None:
         _OWN[name] = (module, own)
@@ -100,7 +90,7 @@ def own_source(name: str | None) -> bool:
 @dataclasses.dataclass(frozen=True)
 class Environment:
     """An install: the directories distributions are installed into and the distributions each top-level
-    package belongs to (`installed`, `distributed`, the process's)."""
+    package belongs to (`installed`, `owners`, the process's)."""
 
     directories: tuple[Path, ...]
     packages: Mapping[str, Sequence[str]]
@@ -113,7 +103,7 @@ _ENVIRONMENT: contextvars.ContextVar[Environment | None] = contextvars.ContextVa
 @contextlib.contextmanager
 def environment(installed: Environment):
     """Within the block, `installed` is the install code is classified by (`own_source`, `installs`,
-    `packages`): a test's double of a distribution installed beside the process's."""
+    `owners`): a test's double of a distribution installed beside the process's."""
     token = _ENVIRONMENT.set(installed)
     try:
         yield
@@ -127,11 +117,11 @@ def installs() -> tuple[Path, ...]:
     return installed() if given is None else given.directories
 
 
-def packages() -> Mapping[str, Sequence[str]]:
-    """The distributions each top-level package belongs to in effect (`environment`'s, else
-    `distributed`)."""
+def owners(package: str) -> tuple[str, ...]:
+    """The distributions the top-level package `package` belongs to in effect (`environment`'s, else the
+    installed ones, `_installed_owners`), none where it is no distribution's."""
     given = _ENVIRONMENT.get()
-    return distributed() if given is None else given.packages
+    return _installed_owners(package) if given is None else tuple(given.packages.get(package, ()))
 
 
 _OWN: dict[str, tuple[object, bool]] = {}
@@ -139,85 +129,59 @@ _OWN: dict[str, tuple[object, bool]] = {}
 asks it of every function it states, its file's path resolved and placed each time (13% of a small fit)."""
 
 
-@functools.cache
-def distributed() -> Mapping[str, list[str]]:
-    """The installed distributions each top-level package belongs to (`packages_distributions`), read
-    once: a process installs none while it runs. Read from the record of it kept for the install as the
-    files it is read from stand (`_install_key`), which every process of that install reads in place of
-    parsing every distribution's file lists again (a process's first statement of a function paid it,
-    every test process and every pool's process, row 15542); read afresh, and recorded, where no record is
-    kept for it, and read afresh unrecorded where the install holds what the key cannot account for. A
-    record that cannot be read or written is read past."""
-    key = _install_key()
-    record = None if key is None else Path(dew_cache_dir()) / "distributions" / f"{key}.json"
-    with contextlib.suppress(OSError, ValueError):
-        kept = None if record is None else json.loads(record.read_text())
-        if isinstance(kept, dict):
-            return kept
-    found = importlib.metadata.packages_distributions()
-    if record is not None:
-        with contextlib.suppress(OSError):
-            record.parent.mkdir(parents=True, exist_ok=True)
-            written_once(record, json.dumps(found, sort_keys=True))
-    return found
-
-
-_NAMING_FILES = ("METADATA", "PKG-INFO", "top_level.txt")
-"""The metadata files `packages_distributions` reads a distribution's name and declared packages from."""
-
 _LISTING_FILES = ("RECORD", "installed-files.txt", "SOURCES.txt")
-"""The file lists `packages_distributions` infers a distribution's packages from where it declares none."""
+"""The file lists a distribution's files are read from (`importlib.metadata.Distribution.files`)."""
 
 
-def _install_key() -> str | None:
-    """The install's distributions as `packages_distributions` reads them, as a digest: the interpreter,
-    the path it searches in order, and each distribution `importlib.metadata` finds there, in its order, by
-    where its metadata is and the bytes of every file its packages and name are read from: its name and
-    its declared packages (`_NAMING_FILES`), and where it declares none the file lists they are inferred
-    from (`_LISTING_FILES`), so a distribution installed, upgraded, removed or edited in place, a
-    directory's or an archive's alike, is another install. None where the install holds what that cannot
-    account for: a finder `_PLAIN_FINDERS` does not name, a distribution not read from files there, or
-    metadata that cannot be read."""
-    if any(map(_foreign, sys.meta_path)):
-        return None
-    digest = hashlib.sha256(repr((sys.version, sys.executable, sys.path)).encode())
-    try:
-        for distribution in importlib.metadata.distributions():
-            if not isinstance(distribution, importlib.metadata.PathDistribution):
-                return None
-            digest.update(repr(distribution.locate_file("")).encode())
-            declared = (distribution.read_text("top_level.txt") or "").split()
-            for name in (*_NAMING_FILES, *(() if declared else _LISTING_FILES)):
-                text = distribution.read_text(name)
-                held = None if text is None else hashlib.sha256(text.encode()).hexdigest()
-                digest.update(repr((name, held)).encode())
-    except (OSError, ValueError, UnicodeError) as unread:
-        _log.debug("the install's distributions are read afresh, unrecorded: %s", unread)
-        return None
-    return digest.hexdigest()
+class _Installed:
+    """An installed distribution as `owners` reads it: its declared packages (top_level.txt), read as it is
+    listed, and its name and the packages its files infer, each read once, where first asked."""
+
+    def __init__(self, distribution: importlib.metadata.Distribution):
+        self.distribution = distribution
+        self.declared = tuple((distribution.read_text("top_level.txt") or "").split())
+
+    @functools.cached_property
+    def name(self) -> str:
+        return self.distribution.metadata["Name"]
+
+    def holds(self, package: str) -> bool:
+        """Whether `package` is one of its top-level packages, as `packages_distributions` reads them: its
+        declared ones, else those its files infer, its file list read only where its text names `package`."""
+        if self.declared:
+            return package in self.declared
+        if "inferred" not in vars(self) and not any(
+                package in (self.distribution.read_text(name) or "") for name in _LISTING_FILES):
+            return False
+        return package in self.inferred
+
+    @functools.cached_property
+    def inferred(self) -> frozenset[str]:
+        """The top-level packages its files infer, as `packages_distributions` infers them: each file's top
+        directory, else a module's name, else its name, those holding no dot. A wheel's from its RECORD's
+        paths as they stand (every path it lists exists where it is installed whole), read past the
+        existence checks of `Distribution.files`, which took most of the read (row 15542)."""
+        recorded = self.distribution.read_text("RECORD")
+        paths = ([row[0] for row in csv.reader(recorded.splitlines()) if row] if recorded is not None
+                 else [str(file) for file in self.distribution.files or ()])
+        names = {path.split("/", 1)[0] if "/" in path else inspect.getmodulename(path) or path
+                 for path in paths}
+        return frozenset(name for name in names if "." not in name)
 
 
-_PLAIN_FINDERS = frozenset({
-    "_frozen_importlib.BuiltinImporter", "_frozen_importlib.FrozenImporter",
-    "_frozen_importlib_external.PathFinder",
-    # Finders an install or a test process places that find no distributions: setuptools' distutils shim,
-    # pytest's assertion rewriting, absl's reload check, the test fleet's import trackers
-    # (tools/armada/followed.py, loaded as `followed` in its pytest workers and `dew_followed` in theirs).
-    "_distutils_hack.DistutilsMetaFinder", "_pytest.assertion.rewrite.AssertionRewritingHook",
-    "absl.flags._flagvalues.ReloadDetector",
-    "followed.imports.<locals>.Imports", "followed.missed.<locals>.Missed",
-    "dew_followed.imports.<locals>.Imports", "dew_followed.missed.<locals>.Missed",
-})
-"""The finders of the interpreter's import path (`sys.meta_path`) known to find no distributions but the
-path's own (`PathFinder`'s), by class: an install holding only these is one `_install_key` accounts for."""
+@functools.cache
+def _declarations() -> tuple[_Installed, ...]:
+    """Each installed distribution (`_Installed`), listed once: a process installs none while it runs."""
+    return tuple(map(_Installed, importlib.metadata.distributions()))
 
 
-def _foreign(finder: MetaPathFinderProtocol) -> bool:
-    """Whether `finder`, a finder of the interpreter's import path, is one `_install_key` cannot account
-    for: any whose class `_PLAIN_FINDERS` does not name, since `importlib.metadata` may ask it for
-    distributions of its own."""
-    kind = finder if isinstance(finder, type) else type(finder)
-    return f"{kind.__module__}.{kind.__qualname__}" not in _PLAIN_FINDERS
+@functools.cache
+def _installed_owners(package: str) -> tuple[str, ...]:
+    """The installed distributions the top-level package `package` belongs to, as
+    `importlib.metadata.packages_distributions` maps it, read for it alone (`_Installed.holds`). Mapping
+    every package parsed every distribution's file list, which a process's first statement of a function
+    paid (3.6 of a 4B step's first region's 9.7 s, row 15542)."""
+    return tuple(installed.name for installed in _declarations() if installed.holds(package))
 
 
 @functools.cache

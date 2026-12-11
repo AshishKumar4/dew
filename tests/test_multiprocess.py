@@ -593,7 +593,7 @@ def test_a_metric_reads_the_host_fields_of_every_process_share(tmp_path):
 # --------------------------------------------------------------------------
 
 @pytest.mark.distributed
-def test_two_processes_train_the_step_one_process_trains(tmp_path):
+def test_two_processes_train_the_step_one_process_trains_and_one_process_restores_it(tmp_path):
     """Splitting the batch across processes must not change the arithmetic.
 
     Same seed, same global batch, same 4x2 mesh; only the number of processes
@@ -601,10 +601,25 @@ def test_two_processes_train_the_step_one_process_trains(tmp_path):
     twenty steps on all eight devices itself. Largest observed difference on
     CPU is 6.0e-8 for the losses and 6.3e-8 for the parameters, against a
     tolerance of rtol 2e-4 and atol 2e-5.
+
+    The two processes write the shards of one checkpoint and one process reads
+    it, on a different mesh, as a resume on smaller hardware does: a checkpoint
+    is bytes, not arithmetic, so the restored parameters are equal, not close.
+    The DiT's `constants` (its time embedding's frequencies) go to the store
+    once (`FROZEN_STORE`).
     """
     steps = 20
-    pool = run_pool("steps", tmp_path / "pool", 2, fsdp_size=2, steps=steps,
-                    name="pool", run_dir=tmp_path / "pool-run")
+    pool = run_pool("steps", tmp_path / "pool", 2, fsdp_size=2, steps=steps, save=True,
+                    name="pool", run_dir=tmp_path / "written")
+    written = worker.checkpoint_dir(tmp_path / "written", "pool")
+    assert pool[0]["checkpoint_path"] == str(written)
+    assert len(list((written / FROZEN_STORE).iterdir())) == 1
+    restored = run_worker("steps", tmp_path / "restored.json", fsdp_size=1, steps=0,
+                          save=True, name="pool", run_dir=tmp_path / "written")
+    assert restored["restored_step"] == steps
+    assert restored["sharding"]["specs"] == ["P()"], "a replicated run sharded something"
+    assert largest_difference(dumped_params(tmp_path / "restored.json"),
+                              dumped_params(tmp_path / "pool" / "process0.json")) == 0.0
 
     from dew.distributed.batches import shard_batch
 
@@ -757,29 +772,6 @@ def test_a_pipeline_whose_stages_are_each_one_processs_checkpoints_and_resumes(t
 # --------------------------------------------------------------------------
 # Checkpoints between topologies
 # --------------------------------------------------------------------------
-
-@pytest.mark.distributed
-def test_a_checkpoint_written_by_a_pool_restores_in_one_process(tmp_path):
-    """Two processes write the shards of one checkpoint; one process reads it.
-
-    A checkpoint is bytes, not arithmetic, so the restored parameters have
-    to be equal, not close. The reading run also uses a different mesh, as a
-    resume on smaller hardware does. The DiT's `constants` (its time
-    embedding's frequencies) go to the store once (`FROZEN_STORE`).
-    """
-    pool = run_pool("steps", tmp_path / "pool", 2, fsdp_size=2, steps=4, save=True,
-                    name="pool", run_dir=tmp_path / "written")
-    written = worker.checkpoint_dir(tmp_path / "written", "pool")
-    assert pool[0]["checkpoint_path"] == str(written)
-    assert len(list((written / FROZEN_STORE).iterdir())) == 1
-
-    restored = run_worker("steps", tmp_path / "restored.json", fsdp_size=1, steps=0,
-                          save=True, name="pool", run_dir=tmp_path / "written")
-    assert restored["restored_step"] == 4
-    assert restored["sharding"]["specs"] == ["P()"], "a replicated run sharded something"
-    assert largest_difference(dumped_params(tmp_path / "restored.json"),
-                              dumped_params(tmp_path / "pool" / "process0.json")) == 0.0
-
 
 @pytest.mark.distributed
 def test_a_checkpoint_written_by_one_process_restores_in_a_pool(tmp_path):

@@ -21,15 +21,12 @@ fuses reporting the `fused` kernel, no named kernel refusing the region, and the
 
 import functools
 
-import generation_support
 import jax
 import jax.numpy as jnp
 import numpy as np
-import pytest
 from gemm_matrix import DEPTH, ROWS, SIZES, WIDTH, grouped_product
-from gpu_flow import cell
 from jax.sharding import Mesh
-from kernel_matrix import AXES
+from kernel_matrix import AXES, matrix_cell
 from reference_error import assert_as_exact, with_gradients
 from test_gemm_template import rms_norm
 
@@ -175,9 +172,7 @@ CASES = (
 (`kernel_matrix.covering("fused_gemm")`, regenerated where the axes or the route's support change)."""
 
 
-@cell("fused_gemm", covers=lambda case: dict(zip(AXES["fused_gemm"], case, strict=True)))
-@pytest.mark.parametrize("case", [pytest.param(case, marks=generation_support.pinned(case[0]))
-    for case in CASES], ids="-".join)
+@matrix_cell("fused_gemm", CASES)
 def a_fused_gemm_training_step_is_on_par(case: tuple[str, ...]) -> None:
     """The fused region's training step of `case` on its GPU on par with the same region's stages in XLA
     (check 1): the output and the gradients of the rows, the matrices, the producer's weight and the

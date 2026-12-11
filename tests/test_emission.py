@@ -265,7 +265,9 @@ def test_a_launchs_cost_counts_a_scalar_predicate_as_the_gpu_computes_it(predica
     a GPU: a uint64's wrap (edd99fc1d F1) is no cell, as Mosaic GPU lowers no uint64 arithmetic of a
     warpgroup's index (std::bad_cast, Lane's and Warpgroup's alike). Its cost, JAX's in-memory caches
     cleared before it, compiles no program (`Compiles`: no backend compile within its trace; row 8707, the
-    fold proved through the launch that consumes it, not its helper alone)."""
+    fold proved through the launch that consumes it, not its helper alone). Traced uncosted (a launch stating
+    no walk: a spans call's), its registers are counted where they are read (`launched_of`,
+    `lowered.kernels_live`)."""
     from dew.telemetry.compiles import Compiles
 
     def body(x_ref, o_ref, row):
@@ -274,6 +276,9 @@ def test_a_launchs_cost_counts_a_scalar_predicate_as_the_gpu_computes_it(predica
 
     launch = _kernel(body, predicate)
     lowered_for(launch, (_ROW,), "sm90")
+    plain = jax.make_jaxpr(launch)(_ROW)
+    [kernel] = [each for each in programs.equations(plain.jaxpr) if each.primitive in programs.NATIVE_KERNELS]
+    assert emission.launched_of(kernel).live
     jax.clear_caches()
     with Compiles(None) as compiles:
         traced = jax.make_jaxpr(emission.costed(launch, Stated(steps=1, bytes_accessed=0)))(_ROW)

@@ -3,7 +3,7 @@
 Declarations: dew.algebra.tangent_cases.compensated_sum, dew.algebra.tangent_cases.compensated_pair_sum,
   dew.algebra.tangent_cases.largest_peak, dew.algebra.tangent_cases.exp, dew.algebra.tangent_cases.exp2,
   dew.algebra.tangent_cases.softplus, dew.algebra.tangent_cases.logistic,
-  dew.algebra.tangent_cases.gelu_exact, dew.algebra.tangent_cases.squash.
+  dew.algebra.tangent_cases.gelu_exact, dew.algebra.tangent_cases.squash, dew.algebra.tangent_cases.unit_rows.
 Rule sets: identities, contracted, stable, linear, reuse, joined.
 egglog 14.0.0.post2; measured on cpu.
 
@@ -151,6 +151,21 @@ def _squash_0(x1, x2, x3):
     return (v7,)
 
 
+def _unit_rows_0(x1, x2, x3, x4):
+    v5 = lax.broadcast_in_dim_p.bind(x4, shape=_generated.kept(x1), broadcast_dimensions=(0,), sharding=None)
+    v6 = _generated.bound(lax.mul_p, x3, x2, out_dtype=None)
+    v7 = lax.reduce_sum_p.bind(v6, axes=_generated.reduced(x1), out_sharding=None)
+    v8 = lax.broadcast_in_dim_p.bind(v7, shape=_generated.kept(x1), broadcast_dimensions=(0,), sharding=None)
+    v9 = _generated.bound(lax.mul_p, x3, v8, out_dtype=None)
+    v10 = _generated.bound(lax.sub_p, x2, v9)
+    v11 = _generated.bound(lax.mul_p, v5, v10, out_dtype=None)
+    v12 = _generated.bound(lax.mul_p, v5, v8, out_dtype=None)
+    v13 = _generated.bound(lax.mul_p, v5, v12, out_dtype=None)
+    v14 = lax.neg_p.bind(v13)
+    v15 = lax.reshape_p.bind(v14, new_sizes=(x1.shape[0],), dimensions=None, sharding=None)
+    return (v11, v15)
+
+
 _compensated_pair_sum_forms = _generated.Forms(single=True, cases={
     ('default', 'sm90', (*('float32',) * 5,)):
         _compensated_pair_sum_0,
@@ -274,3 +289,16 @@ _squash_forms = _generated.Forms(single=True, cases={
 def squash(*operands, policy: str = 'default', target: str = 'sm90'):
     """squash's generated form for `policy` and `target` at its operands' case."""
     return _generated.call(_squash_forms, operands, policy, target)
+
+
+_unit_rows_forms = _generated.Forms(single=False, cases={
+    ('default', 'sm90', (*('float32',) * 4,)):
+        _unit_rows_0,
+    ('accurate', 'sm90', (*('float32',) * 4,)):
+        _unit_rows_0,
+}, shaped=False, ranked=False)
+
+
+def unit_rows(*operands, policy: str = 'default', target: str = 'sm90'):
+    """unit_rows's generated form for `policy` and `target` at its operands' case."""
+    return _generated.call(_unit_rows_forms, operands, policy, target)

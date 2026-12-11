@@ -931,14 +931,14 @@ def kernels_live(jaxpr: jcore.Jaxpr) -> dict[str, int]:
     too), by its name as its launch named it (`report.named`; `assembled.kernel_of`'s kernel, no launch
     digest), with the most
     registers a thread of any of its warpgroups holds as its emission counted it (`emission.launched_of`:
-    `Launched.live`), the most of a name's launches where one name launches several (a rewalk's column
-    blocks). A kernel no costed launch counted is absent."""
+    `Launched.live`, a launch costing counted none counted for it), the most of a name's launches where one
+    name launches several (a rewalk's column blocks)."""
     found: dict[str, int] = {}
     for equation in programs.equations(jaxpr):
         if equation.primitive not in programs.NATIVE_KERNELS:
             continue
         launched = emission.launched_of(equation)
-        if launched is None or not launched.live:
+        if not launched.live:
             continue
         name = (equation.params["meshes"][0].kernel_name if equation.primitive is mpmd.mpmd_map_p
                 else equation.params["name"])

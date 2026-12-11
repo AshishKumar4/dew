@@ -65,7 +65,7 @@ def choose(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *, accu
            saturation: engine.Saturation, admits: Callable[[Callable, Callable], bool],
            in_range: Callable[[Callable], bool] | None = None, baseline: Callable | None = None,
            equal: Sequence[tuple[int, int]] = (), linear: Sequence[int] = (),
-           variants: int = VARIANTS) -> Choice:
+           laws: Sequence[tuple[str, Callable]] = (), variants: int = VARIANTS) -> Choice:
     """`function`'s form chosen for operands of `operands`' shapes and dtypes: its candidates proposed in
     order of price (the form as written, the cheapest and the most stable extractions, and each root's
     forms beside the others' cheapest, `VARIANTS`, each distinct one priced as a whole, `_priced`), then each
@@ -84,17 +84,20 @@ def choose(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *, accu
     tangent's recomputed meaning and the forward's value, `dew.algebra.tangents.derivative`), so a form may
     read the operand wherever it read the output's computation. `linear` names the operands the function is
     linear in (a derived tangent's directions), each of which a normalized quotient divides down before its
-    coefficient multiplies it (`factored.normalized`). `variants` is each root's count of forms proposed
-    (`VARIANTS`; a range filter's choice reads more, among forms one price apart, one ordering of a product
-    in range where another is not)."""
+    coefficient multiplies it (`factored.normalized`). `laws` are forms of the function a law of its
+    meaning states, each `(name, form)` over the same operands, exact over the reals (a unit norm's tangent
+    through its outputs, `unit_norm.laws`): proposed beside the extractions, each at its own price. `variants`
+    is each root's count of forms proposed (`VARIANTS`; a range filter's choice reads more, among forms one
+    price apart, one ordering of a product in range where another is not)."""
     written, candidates = proposed(function, operands, saturation=saturation, equal=equal, linear=linear,
-                                   variants=variants)
+                                   laws=laws, variants=variants)
     return _chosen(written, candidates, admits=admits, accurate=accurate, in_range=in_range,
                    baseline=baseline)
 
 
 def proposed(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *, saturation: engine.Saturation,
              equal: Sequence[tuple[int, int]] = (), linear: Sequence[int] = (),
+             laws: Sequence[tuple[str, Callable]] = (),
              variants: int = VARIANTS) -> tuple[Candidate, list[Candidate]]:
     """`choose`'s proposal: the form as written and every candidate (`choose`), in order of price."""
     closed, shaped = jax.make_jaxpr(function, return_shape=True)(*operands)
@@ -134,6 +137,12 @@ def proposed(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *, sa
         seen.add(key)
         valued = _valued(region, closed.consts, dict(zip(map(terms.key, roots), chosen, strict=True)), tree)
         candidates.append(_reprinted(name, _priced(region, chosen, timed), valued, operands, tree))
+    for name, law in laws:
+        # A law's form priced as its own program, each of its values once.
+        stated = terms.region(jax.make_jaxpr(law)(*operands))
+        price = _priced(stated, [term for term in stated.outputs if term is not None],
+                        cost.model(stated, cost.fused(facts)))
+        candidates.append(_reprinted(name, price, law, operands, tree))
     candidates = _distinct(candidates)
     candidates = _distinct([*candidates, *(found for candidate in candidates
                                            if (found := compensated(candidate, operands, tree)) is not None)])

@@ -350,19 +350,25 @@ def tangent(name: str, layout: str, primals: Sequence, directions: Sequence, val
     kept = tuple(axis for axis in range(rank) if axis not in reduced)
     order = (*kept, *reduced)
 
+    def laid(operand) -> bool:
+        # A value of the primals' shape (a unit norm's row, `tangent_cases.unit_rows`), laid out as they are.
+        return jnp.shape(operand) == shape and any(shape[axis] != 1 for axis in reduced)
+
     def reduction(operand):
         # A reduction's value (each of a rows declaration's, `tangent_cases`): its reduced dims dropped
         # where it kept them.
         return jnp.squeeze(operand, reduced) if jnp.ndim(operand) == rank else operand
 
     operands = [jnp.transpose(jnp.broadcast_to(operand, shape), order) for operand in (*primals, *directions)]
-    operands += [reduction(operand) for operand in values]
+    operands += [jnp.transpose(operand, order) if laid(operand) else reduction(operand) for operand in values]
     if kept:
         found = _mapped(form, len(kept) - 1)(*operands)
     else:
         found = tuple(leaf[0] for leaf in form(*(operand[None] for operand in operands)))
 
     def back(leaf, of):
+        if laid(of):
+            return jnp.transpose(leaf, tuple(int(axis) for axis in np.argsort(order)))
         return jnp.expand_dims(leaf, reduced) if jnp.ndim(of) == rank else leaf
 
     return jax.tree.unflatten(structure, [back(leaf, of) for leaf, of in zip(found, values, strict=True)])
