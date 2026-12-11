@@ -799,17 +799,17 @@ def rebased_config(config: Mapping[str, object], before: nn.Module, after: nn.Mo
     family writes (a wrapper's, whose folders a save writes as loaded; an unwritable one, whose export
     refuses)."""
     old, new = _written_config(before), _written_config(after)
-    if old is None or new is None or old == new:
+    if isinstance(old, Unwritable) or isinstance(new, Unwritable) or old == new:
         return config
     unset = object()
     return {**{key: value for key, value in config.items() if key in new or key not in old},
             **{key: value for key, value in new.items() if old.get(key, unset) != value}}
 
 
-def _written_config(model: nn.Module) -> Mapping[str, object] | None:
+def _written_config(model: nn.Module) -> Mapping[str, object] | Unwritable:
     """The config.json a plain decoder `model` is written with, as `source_layout` writes it (the decoder its
-    adapter or differential extension extends, its family's `export_config`), None where it is no plain
-    decoder or its family refuses it."""
+    adapter or differential extension extends, its family's `export_config`), or why none is: it is no
+    plain decoder, or its family refuses it."""
     from dew.interop import hf_decoders
     from dew.lora import unadapted
     from dew.nn.backbones.causal_transformer import CausalTransformer
@@ -817,9 +817,9 @@ def _written_config(model: nn.Module) -> Mapping[str, object] | None:
 
     try:
         return hf_decoders.export_config(from_record(CausalTransformer, unadapted(model)).with_dex(None))
-    except (ValueError, StopIteration):
-        # No plain decoder (its record refused), or none its family writes (refused, or no family matches).
-        return None
+    except ValueError as refused:
+        # No plain decoder (its record refused), or none its family writes (`ExportRefused`).
+        return Unwritable(str(refused))
 
 
 def source_layout(model: nn.Module, *,

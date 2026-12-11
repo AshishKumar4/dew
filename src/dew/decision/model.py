@@ -319,9 +319,11 @@ class DecisionModel(HeadedModel):
         (`MultimodalTransformer.fusion`), once for a scoring call's walk (`ScoringCarry.fused`)."""
         given = media.kwargs()
         with component("backbone"), stored_at("backbone"):
-            return self.backbone.apply(thaw(part(variables, "backbone")), inputs.tokens,
-                                       given.get("image_indices"), given.get("audio_indices"),
-                                       given.get("conditioning"), method="fusion")
+            fused = self.backbone.apply(thaw(part(variables, "backbone")), inputs.tokens,
+                                        given.get("image_indices"), given.get("audio_indices"),
+                                        given.get("conditioning"), method="fusion")
+        assert isinstance(fused, Fusion), "a multimodal backbone's fusion"
+        return fused
 
     def scoring_later(self, variables: Variables, held: ScoringCarry, inputs: DecisionInputs,
                       step: jax.Array, *, media: ModelInputs | None = None, block: int = 0) -> ScoringCarry:

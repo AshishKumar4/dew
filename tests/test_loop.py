@@ -225,8 +225,7 @@ float64 pair draw by draw, resolved at the fewest seeds (`FEWEST_SEEDS`)."""
 
 @attending("reference")
 def test_a_decoder_gains_a_loop_over_its_own_block_that_one_pass_leaves_as_it_was(rng):
-    """A loop of one pass, of a block or of blocks, is its decoder; blocks walked a pass a piece its call, and
-    a gated block's whose layer after it shares the block's keys and values."""
+    """A loop of one pass, of a block or of blocks, is its decoder; walked a piece a call, gated or not."""
     plain = tiny(num_layers=4, loop=None)
     ids = tokens(rng)
     params = nn.unbox(plain.init(rng, ids))

@@ -111,7 +111,7 @@ def walked(decide: Decide, variables: Variables, inputs: DecisionInputs, media: 
     answered = program(type(model).scoring_answered, static_argnums=(0,))
     # The media's token fields alone after the first piece, which fuses its images once
     # (`ScoringCarry.fused`): no later piece holds their payloads.
-    fields = None if media is None else media.replace(conditioning={})
+    fields = None if media is None else dataclasses.replace(media, conditioning={})
 
     def onward(held, inputs, start: int, end: int, block: int):
         # A host scalar each step, one program for every step (`abstract_signature`), no device touched.
@@ -174,19 +174,8 @@ def walked(decide: Decide, variables: Variables, inputs: DecisionInputs, media: 
         return plan if plan is not None and plan.global_rows < width else None
 
     if staging:
-        # Every continuation the walk may take, lowered with the pass's own programs.
-        if after < steps and moving is not None:
-            whole()
-            (per, *sizes), devices = _halvings(moving), _devices(moving.plan)
-            for size in sizes:
-                moved(moving, [[_whole(moving, device * per + index) for index in range(size)]
-                               for device in range(devices)])
-        elif after < steps:
-            plans = {None} if media is not None else {holding(count) for count in range(1, width + 1)}
-            for plan in sorted(plans - {None}, key=lambda plan: plan.global_rows):
-                taken(plan)
-            if None in plans:
-                whole()
+        if after < steps:
+            _staged(whole, moved, taken, holding, moving, media is not None, width)
         return logits, None, None
     widths = [width] * (after - 1)
     documents = None if moving is None else _documents(moving, sure)
@@ -203,6 +192,27 @@ def walked(decide: Decide, variables: Variables, inputs: DecisionInputs, media: 
         logits = whole() if plan is None else taken(plan)
         widths += [width if plan is None else plan.global_rows] * (steps - after)
     return logits, passes, jnp.asarray(widths + [0] * (steps - 1 - len(widths)), jnp.int32)
+
+
+def _staged(whole: Callable[[], object], moved: Callable[[PackedPass, list], object],
+            taken: Callable[[RowPlan], object], holding: Callable[[int], RowPlan | None],
+            moving: PackedPass | None, seen: bool, width: int) -> None:
+    """Every continuation a confidence exit's walk may take after its stop (`walked`), lowered with the
+    pass's own programs within a block compiling at once: each device's windows moved whole at each of its
+    halvings (`moved`), or, a pass of `width` windows not moved (its media's, `seen`, run whole), each
+    bucket's windows taken (`taken`, `holding`); and the pass's every window running on (`whole`)."""
+    if moving is not None:
+        whole()
+        (per, *sizes), devices = _halvings(moving), _devices(moving.plan)
+        for size in sizes:
+            moved(moving, [[_whole(moving, device * per + index) for index in range(size)]
+                           for device in range(devices)])
+        return
+    plans = {None} if seen else {holding(count) for count in range(1, width + 1)}
+    for plan in sorted((plan for plan in plans if plan is not None), key=lambda plan: plan.global_rows):
+        taken(plan)
+    if None in plans:
+        whole()
 
 
 def walks_in_pieces(model: DecisionModel) -> bool:
