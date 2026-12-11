@@ -404,7 +404,6 @@ def _callers(calls) -> dict[str, list[str]]:
     return {name: list(digests) for name, digests in owners.items()}
 
 
-
 def _compiled(case, generation: str, record: dict, directory: str | None = None, *,
               earlier: Mapping[str, dict] | None = None, judge: report.Judge | None = None,
               decoded: bool = True) -> tuple[list[tuple[str, int]], dict[str, int]] | None:

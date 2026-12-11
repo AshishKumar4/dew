@@ -315,22 +315,22 @@ def test_two_hooks_share_an_identity_only_where_they_lower_to_one_program():
 
     square = jax.ShapeDtypeStruct((16, 16), jnp.float32)
     assert tuning.program(doubled, square) == tuning.program(squares_doubled, square)
+    # Hold the pre-trace key fixed. Only the rectangular kernel body distinguishes these calls.
+    arguments = op.bind(TILE, _Hooks(doubled, ()))
 
     def kernel_names(hook, calls):
-        # Trace repeated calls to one kernel. The hook is called inside its body, bypassing any
-        # wrapper a staged query or a differentiated score could skip.
-        arguments = op.bind(TILE, _Hooks(hook, ()))
         with generation.assumed("sm90"), report.launching(op, arguments, 1):
-            kernel = triton_kernel(hook, TILE, report.named("hooked_kernel"))
+            provisional = report.named("hooked_kernel")
+            kernel = triton_kernel(hook, TILE, provisional)
             traced = jax.make_jaxpr(lambda x: tuple(kernel(x) for _ in range(calls)))(TILE)
             named = report.kernels_renamed(traced.jaxpr)
-            return [eqn.params["name"] for eqn in programs.equations(named)
-                    if eqn.primitive in programs.NATIVE_KERNELS]
+            return provisional, [eqn.params["name"] for eqn in programs.equations(named)
+                                 if eqn.primitive in programs.NATIVE_KERNELS]
 
-    [first] = kernel_names(doubled, 1)
-    assert kernel_names(doubled, 2) == [first, first]
-    [second] = kernel_names(squares_doubled, 1)
-    assert first != second
+    before, [first] = kernel_names(doubled, 1)
+    assert kernel_names(doubled, 2) == (before, [first, first])
+    same, [second] = kernel_names(squares_doubled, 1)
+    assert before == same and first != second
 
 
 
