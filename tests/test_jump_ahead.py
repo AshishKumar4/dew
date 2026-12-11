@@ -165,20 +165,29 @@ def test_a_plan_reading_its_block_gathered_runs_the_program_a_run_stating_it_run
     assert chosen == stated < kept, (chosen, stated, kept)
 
 
-def test_a_tight_looped_start_compiles_its_jump_sharded_where_the_place_holds_no_gathered_copy(
+def test_a_tight_looped_start_compiles_its_jump_gathered_only_where_the_place_holds_the_copy(
         tmp_path, monkeypatch):
     """A looped decoder whose block's weights outweigh its step's activations, on H100s holding what its
     step needs recomputing as `minimal` states: its start misses, and its second compile is the place its
-    schedule reads as fitting, read sharded, as before row 15418; it fits, the jump its plan. 180 MiB less,
-    the climb's rung asks and takes its block gathered: the copy and partial sum priced where they live in its
-    schedule (`memory.gathered_rise`), not whole on its peak (row 16021: a 9B run never gathered)."""
+    schedule reads as fitting, which fits, the jump its plan. The place reads its block gathered exactly where
+    what it clears the start's shortfall by holds the copy its quote prices (`gathered_copy`), sharded where
+    it does not, as before row 15418: which side this room falls on is XLA's schedule's (a JAX upgrade moved
+    it from sharded to gathered), that the jump follows its quote and fits is the plan's. 180 MiB less, the
+    climb's rung asks its block gathered, the copy and partial sum priced where they live in its schedule
+    (`memory.gathered_rise`), not whole on its peak (row 16021: a 9B run never gathered), and takes it where
+    its compile fits, the judge of a price that bounds the rise below."""
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path))
     minimal = planned(*looped_decoder(ROOMY, REMAT_POLICIES["minimal"], heavy=True))
     room = ROOMY - minimal["probes"][0]["headroom"]
     plan = planned(*looped_decoder(room, heavy=True))
-    assert read(plan)[:2] == [(False, False), (True, False)] and plan["jump"]["jumped"], plan
+    jump, (start, placed) = plan["jump"], read(plan)[:2]
+    # What the place frees, read before the copy's room was taken from it.
+    frees = jump["freed"] + (jump["copy"] if placed[1] else 0)
+    assert start == (False, False) and placed[0] and jump["jumped"], plan
+    assert jump["copy"] is not None and placed[1] == (frees - jump["short"] >= jump["copy"]), jump
     climbed = planned(*looped_decoder(room - 180 * 2 ** 20, heavy=True))
-    assert read(climbed)[-1] == (True, True) and climbed.get("loop_gathered") is True, read(climbed)
+    asked = read(climbed)[-1]
+    assert asked[1] and climbed.get("loop_gathered", False) is asked[0], read(climbed)
     # A head's 1000 peak, a loop of 300 a phase: 500 + 200 fit under it, 900 moves it in by 400; none: whole.
     from dew.training.memory import Held, LiveProfile, gathered_rise
     phases = ((1000, "jvp(f)/head", 0), (300, "jvp(f)/layers_1", 3), (300, "transpose(jvp(f))/layers_1", 6))

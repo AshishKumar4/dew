@@ -524,11 +524,10 @@ class Trainer(Generic[Loss, Effects]):
             window_size=jnp.asarray(self.accumulation, jnp.int32),
             variables=params, opt_state=opt_state,
             # The average starts equal to the parameters but as its own buffers, copied by the transfer: the
-            # step donates the state, and a buffer can be donated once.
-            # No amax history is averaged: an averaged forward reads the committed one (`with_ema`); but a
-            # frozen reference (`Objective.ema_is_reference`: DPO's, GRPO's) holds its start's histories with
-            # its start's weights (row 12993).
-            # What waits to roll (`NVFP4_PENDING`) is the live run's, never averaged.
+            # step donates the state, and a buffer can be donated once. No amax history is averaged: an
+            # averaged forward reads the committed one (`with_ema`); but a frozen reference
+            # (`Objective.ema_is_reference`: DPO's, GRPO's) holds its start's histories with its start's
+            # weights (row 12993). What waits to roll (`NVFP4_PENDING`) is the live run's, never averaged.
             ema=None if ema is None else jax.tree.map(transferred_copy, select(
                 params, lambda path: path[0] != NVFP4_PENDING and (path[0] != NVFP4_HISTORY or reference)
                 and ema.select(path))),
@@ -1305,10 +1304,9 @@ class Trainer(Generic[Loss, Effects]):
         """`fit`, continuing where a configured run admitted its resume (`admitted`: the step it chose, its
         numerics compared and its data's position read before it replaced its record, `RunConfig.train`,
         row 13708), which its start then neither chooses nor reads again; as `resume` says where None."""
-        # The main thread's waits on the data's workers take a signal however it lands (`signal_wake`),
-        # from the plan's first read of the data on.
-        # A fatal signal's stacks go to the run's directory, where it keeps one, for the fit's whole length,
-        # its teardown's included (`faults.recording`).
+        # The main thread's waits on the data's workers take a signal however it lands (`signal_wake`), from
+        # the plan's first read of the data on. A fatal signal's stacks go to the run's directory, where it
+        # keeps one, for the fit's whole length, its teardown's included (`faults.recording`).
         directory = None if self.checkpoints is None else self.checkpoints.directory
         with faults.recording(directory), signal_wake():
             self._handed_ahead()
@@ -2058,7 +2056,12 @@ class Trainer(Generic[Loss, Effects]):
         ending = plan.finished(current, real, interval.consumed) or (
             (evaluation_due or pausing) and run.ends_here(interval))
         paused = not ending and pausing
+        saving = not ending and (paused or run.checkpoint_due)
         scored = (paused or run.checkpoint_due) and plan.scores_at_save(paused=paused)
+        if saving and (evaluation_due or scored) and checkpoints is not None:
+            # Its save landed before the evaluation scoring it, which then loses no training if it fails.
+            self._saves(plan, run, interval, state, position, {}, evaluation_due=False, full=paused)
+            checkpoints.wait()
         if not ending and (evaluation_due or scored):
             read_taken(self, run)
             with run.outside_window(), run.held(), region("evaluate"):
@@ -2071,9 +2074,8 @@ class Trainer(Generic[Loss, Effects]):
                 run.other += run.evaluation.elapsed_seconds
         evaluated = run.evaluation
         scores = {} if evaluated is None or evaluated.step != current else dict(evaluated.scores)
-        # Before the step's save, so a preemption inside the branch saves this step to run it again; at
-        # the run's last step, after its final save (`_wind_down`). The points share one length and
-        # decay, so those due together are one branch.
+        # A preemption inside the branch resumes this step to run it again (`Checkpoints.cooling`); at the
+        # run's last step, after its final save (`_wind_down`). Points due together are one branch.
         crossed = run.committed_examples(interval, plan.example_points, state,
                                          (self._shape.split or 1) * self.accumulation)
         due = next((b for b in plan.branches if b.due(current, {**counts, "examples": crossed})), None)
@@ -2086,11 +2088,11 @@ class Trainer(Generic[Loss, Effects]):
         with contextlib.nullcontext() if branch is None else run.outside_window():
             state, cut = (state, False) if branch is None else self._cooled(plan, run, interval, state,
                                                                              shardings, position, branch)
-        # Asked at every step on every process, as JAX's agreement needs, before the step's save, so a
-        # stop's save is its one save, whole; the last step ends the run. A pause falls on the same step
-        # on every process, so where it is reached none asks. A notice reached inside an update window
-        # stops the run where the window closes, its save holding none (a window's handed copies' partial
-        # sums, `narrow.Handed`, a block's gradient on each device): the notice stays reached until then.
+        # Asked at every step on every process, as JAX's agreement needs, before the step's save, so a stop's
+        # save is its one save, whole; the last step ends the run. A pause falls on the same step on every
+        # process, so where it is reached none asks. A notice reached inside an update window stops the run
+        # where the window closes, its save holding none (a window's handed copies' partial sums,
+        # `narrow.Handed`, a block's gradient on each device): the notice stays reached until then.
         assert run.notice is not None
         stopping = paused or cut or (not ending and run.notice.reached() and not occupied(state.window))
         if not ending:
@@ -2262,7 +2264,7 @@ class Trainer(Generic[Loss, Effects]):
                 and not (final and plan.checkpoint_final) and bool(winners)
                 and all(rank.weights_only for rank in winners) and not run.ends_here(interval))
             run.last_checkpoint, run.saved = time.perf_counter(), (current, frozenset(scores))
-        elif final and checkpoints is not None and run.saved is not None and run.saved[0] == current:
+        elif scores and checkpoints is not None and run.saved is not None and run.saved[0] == current:
             checkpoints.scored(current, {k: v for k, v in scores.items() if k not in run.saved[1]}, ranking)
         if run.local_due and checkpoints is not None and run.last_local_saved != current:
             read_taken(self, run)
@@ -2316,10 +2318,8 @@ class Trainer(Generic[Loss, Effects]):
         scored = run.scored if joined is not None else frozenset()
         if plan.evaluates and run.preempted is None and run.paused is None:
             missing = [name for name in plan.suites if name not in scored]
-            if ((not plan.suites or missing) and checkpoints is not None
-                    and (plan.checkpoint_final or run.checkpoint_due)):
-                # Landed whole everywhere before the evaluation, which then loses no training if it fails or
-                # is killed; held so (provisional) till its scores settle what is kept (`Checkpoints.scored`).
+            if checkpoints is not None and (not plan.suites or missing) and (plan.checkpoint_final
+                                                                             or run.checkpoint_due):
                 self._saves(plan, run, interval, state, position, {}, evaluation_due=False, full=True)
                 checkpoints.wait()
             if not plan.suites or missing:

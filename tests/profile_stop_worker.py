@@ -19,8 +19,8 @@ def mode_profile_stop_failure(args) -> dict:
     """A profile window whose capture rank 0 cannot stop: its capture's directory replaced by a file while the
     window traces (by an observer, which runs at each step on the loop), so its trace cannot be written as
     the window stops, a directory under a file being one no user can make, root included, while rank 1's stop
-    starts its export. Every rank fails the stop together, and the run's cleanup still waits for the export
-    rank 1 started (`dew.telemetry.profile.exported`): its manifest is written as the fit returns."""
+    starts its export. Every rank trains on (a profile never ends a run), and the run's cleanup waits for the
+    export rank 1 started (`dew.telemetry.profile.exported`): its manifest is written as the fit returns."""
     import shutil
 
     import jax
@@ -45,17 +45,17 @@ def mode_profile_stop_failure(args) -> dict:
     loader = indexed_loader(args.records, BATCH // args.processes)
     trainer = Trainer(make_objective(), optax.adam(1e-3), key=jax.random.key(0),
                       advanced=TrainerAdvanced(profile=ProfileWindow(str(profile_dir), steps=2, warmup=0)))
-    error = None
+    error, step = None, None
     try:
-        trainer.fit(Loader(lambda partition: iter(loader), None, batch=BATCH, records=None),
-                    steps=args.steps, log_every=1, observe=Observe(1, locked))
+        step = int(trainer.fit(Loader(lambda partition: iter(loader), None, batch=BATCH, records=None),
+                               steps=args.steps, log_every=1, observe=Observe(1, locked)).step)
     except BaseException as failure:
         error = failure
     manifests = len(list((profile_dir / f"process-{args.process_id}").glob("capture-*/manifest.json")))
     recovered = agree_process_phase(None, phase="after the profile stop failure")
     return {"failed": None if error is None else
             f"{type(error).__name__}: {error} | {'; '.join(getattr(error, '__notes__', ()))}",
-            "manifests": manifests, "recovered": recovered}
+            "step": step, "manifests": manifests, "recovered": recovered}
 
 
 MODES = {"profile_stop_failure": mode_profile_stop_failure}

@@ -122,15 +122,26 @@ def test_a_pause_ranks_its_step_so_a_resume_restoring_the_best_restores_it(tmp_p
     """A run pausing at a step its checkpoint cadence saves, restoring no best, ranks that checkpoint by the
     suite its run ranks by, its first suite's loss (rows 15980, 15993): fitted again with the same pause and
     `restore_best`, the run is already there and restores the paused step's model, where an unranked pause
-    left it no best to read."""
+    left it no best to read. The pause's checkpoint is written before the evaluation that scores it, which
+    then loses no training where it fails: the step is on disk as the suite is read (a run lost its last
+    steps to an evaluation that failed before its save)."""
     from dew.training.budget import Pause
+
+    committed: list[list[int]] = []
+
+    def near(partition):
+        # `two_suites`' first suite, its one batch, read once a pass: the steps on disk as it is read.
+        committed.append(list(Checkpoints(str(tmp_path / "run")).committed()))
+        yield {"x": np.repeat(np.arange(8, dtype=np.float32)[:, None], 3, axis=1),
+               "y": np.zeros((8, 2), np.float32), "index": np.arange(8), "validation": np.ones(8, bool)}
 
     def fitted(restore_best: bool):
         return trainer(tmp_path / "run", keep=3).fit(
             dataset(train=Training), steps=5, checkpoint_every=2, eval_every=None, log_every=1,
-            stop=Pause(0.4), restore_best=restore_best, validation=two_suites())
+            stop=Pause(0.4), restore_best=restore_best, validation={**two_suites(), "near": near})
 
     paused = fitted(restore_best=False)
+    assert committed and 2 in committed[0], committed
     (kept,) = [checkpoint for checkpoint in Checkpoints(str(tmp_path / "run")).kept() if checkpoint.step == 2]
     assert kept.ranked_by == "near/loss" and "near/loss" in kept.metrics, dict(kept.metrics)
     restored = fitted(restore_best=True)
