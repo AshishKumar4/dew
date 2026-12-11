@@ -232,7 +232,7 @@ class Work:
     device_reads: tuple[float, ...] = dataclasses.field(default=(), metadata=_NOT_ISSUED)
     """The bytes of a body's `device_bytes` its copies into shared memory read on every path its data may
     take (no store or reduction, nor a copy under a conditional its data decides), each buffer's at its place
-    among the body's inputs (`emission._Buffer`), which a launch's `l2_bytes` reads past that buffer's whole
+    among the body's inputs (`count_refs.Buffer`), which a launch's `l2_bytes` reads past that buffer's whole
     (`emission.launch_work`): summed, repeated and taken at their most buffer by buffer, so one buffer's
     rereads hide no other's reads."""
     shared_bytes: float = 0.0

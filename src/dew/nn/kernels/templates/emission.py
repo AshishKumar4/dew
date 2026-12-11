@@ -61,6 +61,7 @@ from dew.nn.kernels.templates.cost import (
     stored_bytes,
     units as unit_seconds,
 )
+from dew.nn.kernels.templates.count_refs import Arrivals, Barrier, Buffer, Groups, barrier_of, buffer_of
 from dew.nn.kernels.templates.emitted import Choice, Emitted, Ending, Role, mean, merged_walk
 from dew.nn.kernels.templates.operation_work import (
     ACCURATE_FORMS,
@@ -113,12 +114,12 @@ def emitted(body: jax_core.Jaxpr, warpgroups: int, axis: str | None, *, device: 
     each's. A walking warpgroup's loops step at its stated `segments` of its walk's steps (`Stated.segments`,
     an equal run of its loops a segment), their mean where None; segments its loops do not divide into raise
     `ValueError`. A role's body runs over `threads` threads: a warpgroup's, a Triton program's warps'."""
-    values = [_DEVICE if at in device else _barrier(var) or _buffer(var, at)
+    values = [_DEVICE if at in device else barrier_of(var) or buffer_of(var, at)
               for at, var in enumerate(body.invars)]
     kernel = forms in KERNEL_FORMS.values()
     architecture = generation.lowering_architecture() if kernel else None
     root = layouts(body) if kernel else provenance.Layouts()
-    shared = _Shared(forms, _Arrivals(), issued, cluster,
+    shared = _Shared(forms, Arrivals(), issued, cluster,
                      congruent=provenance.congruences(body) if kernel else {},
                      indexed=provenance.indexed(body, _ELEMENTWISE) if kernel else frozenset(),
                      control=None if architecture is None else architecture.control, threads=threads)
@@ -150,98 +151,15 @@ _DEVICE = object()
 
 
 @dataclasses.dataclass(frozen=True)
-class _Barrier:
-    """A barrier array a kernel allocates (its own operand or its scope's, `run_scoped`), as every
-    warpgroup's count holds it: one allocation however each role's branch names it, so what one warpgroup
-    lands on it another's wait reads (`_Arrivals`)."""
-
-    allocated: jax_core.Var
-
-
-@dataclasses.dataclass(frozen=True)
-class _Groups:
-    """The cp.async groups a warpgroup has in flight (`plgpu.copy_gmem_to_smem` with no barrier, an sm80
-    walk's), which its next `plgpu.wait_gmem_to_smem` drains: what lands on them kept as a barrier's is
-    (`_Counting.landing`), so what a walk's trip leaves in flight its next trip's wait reads (`_Arrivals`).
-    Its warpgroup's own (`role`, its places): another's wait drains none of them."""
-
-    role: tuple
-
-
-@dataclasses.dataclass(frozen=True)
-class _Buffer:
-    """A buffer a launch takes or makes as the count holds its kernel body's ref to it: its place `at` among
-    the body's inputs, so an access of it names it (`Emitted.touched`) and a copy reading it counts its reads
-    as its own (`Work.device_reads`)."""
-
-    at: int
-
-
-def _buffer(var: jax_core.Var, at: int) -> _Buffer | None:
-    """`var` at `at` as a count holds it where it is a ref of data (`_Buffer`): a GPU's in device memory,
-    a TPU core's in HBM or scalar memory, as its call places it; None for any other (a semaphore's,
-    a barrier's, a value)."""
-    inner = var.aval.inner_aval if isinstance(var.aval, state_types.AbstractRef) else None
-    held = isinstance(inner, jax_core.ShapedArray) and not jnp.issubdtype(inner.dtype, jax.dtypes.extended)
-    return _Buffer(at) if held else None
-
-
-def _barrier(var: jax_core.Var) -> _Barrier | None:
-    """`var` as a count holds it where it is a barrier array (`_Barrier`: a ref of a barrier type), None for
-    any other operand."""
-    aval = var.aval
-    inner = aval.inner_aval if isinstance(aval, state_types.AbstractRef) else None
-    if isinstance(inner, jax_core.ShapedArray) and isinstance(
-            inner.dtype, gpu_core.BarrierType | gpu_core.ClusterBarrierType):
-        return _Barrier(var)
-    return None
-
-
-class _Arrivals:
-    """What a loop's trips land on each barrier a kernel allocates (`_Barrier`) that their count never waits
-    on, collected as a count of the kernel's roles runs (`left`); and read as the next count prices a wait
-    no landing of its own answers (`arriving`): its paths, each one no other outlasts (`Work.__add__`). What
-    lands outside a loop's trip arrives for none, its wait a round trip."""
-
-    def __init__(self):
-        self.landed: dict[tuple[_Barrier | _Groups, jax_core.Jaxpr | None], tuple[Chain, ...]] = {}
-        self.arrived: dict[tuple[_Barrier | _Groups, jax_core.Jaxpr | None], tuple[Chain, ...]] = {}
-
-    def left(self, landing: Mapping, loop: jax_core.Jaxpr | None) -> None:
-        """Collect what a trip of the loop of body `loop` left unwaited (`landing`)."""
-        for barrier, chain in landing.items():
-            if isinstance(barrier, _Barrier | _Groups):
-                held = Work(chains=self.landed.get((barrier, loop), ()))
-                self.landed[(barrier, loop)] = (held + Work(chains=(chain,))).chains
-
-    def collected(self) -> bool:
-        """Take what the count left as what arrives on each barrier; whether anything does."""
-        self.arrived = dict(self.landed)
-        return bool(self.arrived)
-
-    def arriving(self, barrier, loop: jax_core.Jaxpr | None) -> tuple[Chain, ...]:
-        """The paths that arrive on `barrier` for a wait within a trip of the loop of body `loop`: what that
-        loop's own trips left on it where they left any (its last trip's), else what any loop did (a
-        producer's copies, a prologue's fills before a walk that refills none); none where the count took
-        none. A walk refilling its slot each trip waited a prologue's fills at every trip's wait, each its
-        own copies' or the prologue's in turn: a path through every one of them whole."""
-        own = self.arrived.get((barrier, loop), ()) if loop is not None else ()
-        if own:
-            return own
-        return sum((Work(chains=chains) for (held, _), chains in self.arrived.items() if held == barrier),
-                   Work()).chains
-
-
-@dataclasses.dataclass(frozen=True)
 class _Shared:
     """What every count of one body (`emitted`, each warpgroup's and region's within it) shares: its special
-    functions' forms (`forms_of`), barrier arrivals (`_Arrivals`), integer residues (`congruent`), the share
+    functions' forms (`forms_of`), barrier arrivals (`Arrivals`), integer residues (`congruent`), the share
     of a walk's steps whose consumer's share issues its products (`Stated.issued`'s, `_Counting.cond`), each
     expanded equation's first-traced expansion (`_Counting.expanded`), accessed buffers (`Emitted.touched`),
     and `emitted`'s cluster (each axis's CTAs: a multicast load's sharers, `transfer_work.multicast`)."""
 
     forms: Mapping | None
-    arrivals: _Arrivals
+    arrivals: Arrivals
     issued: float = 1.0
     cluster: Mapping[str, int] = MappingProxyType({})
     congruent: Mapping = MappingProxyType({})
@@ -729,14 +647,14 @@ class _Counting:
         self.used: tuple[bool, ...] = ()
         # The products it issued and has not waited on (each one's columns, `_columns`), and what lands on
         # each barrier it will wait on: products committed to it, copies arriving on it (`waited`), by the
-        # barrier's allocation where the count holds it (`_Barrier`).
+        # barrier's allocation where the count holds it (`Barrier`).
         self.issued: list[float] = []
-        self.landing: dict[_Barrier | _Groups | jax_core.Var, Chain] = {}
+        self.landing: dict[Barrier | Groups | jax_core.Var, Chain] = {}
         # Its work since each one-slot cp.async group in flight was committed, which its copy runs under.
-        self.tails: dict[_Groups, Work] = {}
+        self.tails: dict[Groups, Work] = {}
         # The slots of each barrier its copies landed on, as their transforms name them (`_slot`): a wait on
         # one of them waits for a copy it issued at once, which no stage of the ring hides (row 12369).
-        self.slots: dict[_Barrier | jax_core.Var, set[tuple]] = {}
+        self.slots: dict[Barrier | jax_core.Var, set[tuple]] = {}
 
     def add(self, work: Work) -> None:
         # The warpgroup's work in its order: its paths followed one by the next (`Work.then`).
@@ -751,18 +669,18 @@ class _Counting:
         self.tails = {groups: tail.then(work) for groups, tail in self.tails.items()}
 
     @property
-    def groups(self) -> _Groups:
-        return _Groups(tuple(sorted(self.places.items(), key=repr)))
+    def groups(self) -> Groups:
+        return Groups(tuple(sorted(self.places.items(), key=repr)))
 
     def waited(self, equation, values: list) -> None:
         """A wait the warpgroup's path runs through: products drained (`wgmma_wait`, the oldest past the `n`
         it lets fly), or a barrier's phase (its committed products and copies; else what another warpgroup
-        or an earlier trip lands on it, `_Arrivals`; else another warpgroup's arrival, a round trip). What
-        lands on a barrier is recorded at commit or copy, by its allocation (`_Barrier`, `values`'s). A
+        or an earlier trip lands on it, `Arrivals`; else another warpgroup's arrival, a round trip). What
+        lands on a barrier is recorded at commit or copy, by its allocation (`Barrier`, `values`'s). A
         product waited a trip after it issued waits no path here: its trip's work hid it."""
 
         def barrier(at: int):
-            return values[at] if isinstance(values[at], _Barrier) else equation.invars[at]
+            return values[at] if isinstance(values[at], Barrier) else equation.invars[at]
 
         primitive = equation.primitive
         if primitive in _PRODUCTS:
@@ -826,10 +744,10 @@ class _Counting:
     def in_flight(self) -> dict:
         """What its trip leaves in flight (`landing`), its cp.async groups' copies past its work since their
         commit (`exposed`)."""
-        return {held: self.exposed(held, chain) if isinstance(held, _Groups) else chain
+        return {held: self.exposed(held, chain) if isinstance(held, Groups) else chain
                 for held, chain in self.landing.items()}
 
-    def exposed(self, groups: _Groups, landed: Chain) -> Chain:
+    def exposed(self, groups: Groups, landed: Chain) -> Chain:
         """`landed` (copies of `groups` in flight) waited past the work issued since their commit (`tails`):
         a one-slot ring's copies run under its products, adds and issue (its slot refilled before the step's
         last products, `rings.ReleasedSlots`), so they wait out only their latency's excess over that work's
@@ -1165,7 +1083,7 @@ class _Counting:
             copied = _bytes(params["tree"].unflatten([variable.aval for variable in equation.invars])[1])
             if primitive is tpu.dma_start_p:
                 self.add(Work(device_bytes=copied, shared_bytes=copied))
-            elif not params.get("is_wait_send") and self.guaranteed and isinstance(values[0], _Buffer):
+            elif not params.get("is_wait_send") and self.guaranteed and isinstance(values[0], Buffer):
                 self.add(Work(device_reads=(0.0,) * values[0].at + (copied,)))
         elif primitive is gpu.atomic_store_p:
             self.add(self.atomic(equation, values))
@@ -1197,7 +1115,7 @@ class _Counting:
             raise Unpriced(f"no rule prices {primitive} in a kernel's body")
         # An access of the launch's buffers by its own operations or a region run within it: a copy (either
         # way), load, store, ref read or swap, atomic update or TPU copy.
-        self.shared.touched.update(value.at for value in values if isinstance(value, _Buffer))
+        self.shared.touched.update(value.at for value in values if isinstance(value, Buffer))
         return unknown
 
     def controlled(self, equation) -> Work:
@@ -1304,7 +1222,7 @@ class _Counting:
             depth = transfer_work.ring_depth(equation.invars[2])
             landed = (Chain(copies=1, copy_bytes=copied, stages=depth) if depth > 1
                       else Chain(whole_copies=1, whole_copy_bytes=copied))
-            barrier = values[2] if isinstance(values[2], _Barrier) else equation.invars[2]
+            barrier = values[2] if isinstance(values[2], Barrier) else equation.invars[2]
             self.landing[barrier] = self.landing.get(barrier, Chain()).then(landed)
             start = (3 + params["src_transforms_treedef"].num_leaves
                      + params["dst_transforms_treedef"].num_leaves)
@@ -1319,7 +1237,7 @@ class _Counting:
         surely = (not equation.params.get("has_user_predicate")
                   or (programs.integral_scalar(predicate) and bool(predicate)))
         # A read counts only from a buffer the count names, its own whole the bytes its rereads pass.
-        named = isinstance(values[0], _Buffer)
+        named = isinstance(values[0], Buffer)
         reads = equation.primitive is gpu.copy_gmem_to_smem_p and self.guaranteed and surely and named
         # A store reducing into its destination (a TMA reduction) takes L2's reduction input whole sectors
         # at a time (`Work.bulk_reductions`, row 14290).
@@ -1367,10 +1285,10 @@ class _Counting:
             self.allocated = len(body.invars)
             # Its operands its constants: those its caller hands it (`handed`) are its constants to free.
             self.handed_constants, self.handing = self.handing, ()
-            return self.run(body, list(map(_barrier, body.invars)), values, (), given)
+            return self.run(body, list(map(barrier_of, body.invars)), values, (), given)
         allocated = body.invars[len(values):]
         self.allocated = len(allocated)
-        return self.run(body, [*values, *map(_barrier, allocated)], static=given)
+        return self.run(body, [*values, *map(barrier_of, allocated)], static=given)
 
     def loop(self, equation, values: list, given: list[Number]) -> None:
         """A data-decided (while) loop: the outermost one running walk steps (`derivative_kinds.WalkStep`
@@ -1502,15 +1420,15 @@ class _Counting:
         """A warpgroup's warps each running its role (`plgpu.warp_map`'s `mpmd_map`): each warp's body
         counted with its warp's index concrete, so it takes its role's branch; the warpgroup's work theirs
         together, a step of its walk each warp's step summed, its enclosing loop's steps the most any warp
-        marks; the barriers its body takes are allocations every warp's count holds alike (`_Barrier`)."""
+        marks; the barriers its body takes are allocations every warp's count holds alike (`Barrier`)."""
         del given
         (mesh,), (inner,) = equation.params["meshes"], equation.params["jaxprs"]
         ((name, count),) = mesh.shape.items()
         steps, marks, tiles, streams, exact, marked = [], 0.0, 0.0, 0.0, True, set()
-        # Its body's refs the ones it captures (a device buffer its copies read, `_Buffer`), its barriers
+        # Its body's refs the ones it captures (a device buffer its copies read, `Buffer`), its barriers
         # each warp's alike.
         captured = values if len(values) == len(inner.invars) else [None] * len(inner.invars)
-        barriers = [held if held is not None else _barrier(var)
+        barriers = [held if held is not None else barrier_of(var)
                     for var, held in zip(inner.invars, captured, strict=True)]
         for warp in range(count):
             # Each warp's static work its own (its instructions), its sites marked by its warp.
