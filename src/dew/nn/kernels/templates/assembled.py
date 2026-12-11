@@ -166,7 +166,7 @@ class Binary:
         """This binary with the registers its launch's model stated for its kernel (`modelled`), where
         `traced` (`report.traced`) knows the launch, else as its record kept them: certification keeps them
         in the verdict it stores, so a refusal read from a warm store states what a cold one's does."""
-        stated = None if self.launch is None else traced(self.launch)
+        stated = None if (owner := self.launched) is None else traced(owner)
         model = None if stated is None else stated.kernels.get(self.kernel)
         return self if model is None else dataclasses.replace(self, modelled=model.registers)
 

@@ -22,7 +22,7 @@ from jax.extend.mlir import ir
 from jax.extend.mlir.dialects import stablehlo
 
 from dew.nn import programs
-from dew.nn.kernels.templates import assembled, emission
+from dew.nn.kernels.templates import assembled, compiling, emission
 from dew.telemetry.instrumentation import (
     BOUNDED,
     LAUNCH,
@@ -896,7 +896,8 @@ def compiled_alone(lowered: jax.stages.Lowered, options: jax.stages.CompilerOpti
         if "xla_replica_ids" in config or ("uses_xla_collective_metadata" in config
                                            and ir.BoolAttr(config["uses_xla_collective_metadata"]).value):
             return None
-    compiled: dict[str, Alone] = {}
+    # Clone in the owning context. Once detached, the modules can compile independently.
+    modules = {}
     for name, call in calls.items():
         with module.context, ir.Location.unknown():
             alone = ir.Module.create()
@@ -916,17 +917,21 @@ def compiled_alone(lowered: jax.stages.Lowered, options: jax.stages.CompilerOpti
                     for attribute in [name for name in held if name.startswith("sdy.")]:
                         del clone.attributes[attribute]
                     func.ReturnOp(clone.results)
+        modules[name] = alone
+
+    def compile_one(name: str) -> Alone:
         built = compiler.get_compile_options(num_replicas=1, num_partitions=1, device_assignment=(device,),
                                              env_options_overrides=overrides, backend=backend)
         try:
-            executable = compiler.backend_compile_and_load(backend, alone, xla_client.DeviceList((device,)),
-                                                           built, [])
+            with compiling._COMPILE_SLOTS.held(background=False):
+                executable = compiler.backend_compile_and_load(
+                    backend, modules[name], xla_client.DeviceList((device,)), built, [])
         except jax.errors.JaxRuntimeError as error:
-            compiled[name] = Alone(error=error)
-            continue
-        compiled[name] = Alone(tuple(dataclasses.replace(binary, caller=bodies[name].caller)
-                                     for binary in assembled.carried(executable)))
-    return compiled
+            return Alone(error=error)
+        return Alone(tuple(dataclasses.replace(binary, caller=bodies[name].caller)
+                           for binary in assembled.carried(executable)))
+
+    return dict(zip(modules, compiling.independent(tuple(modules), compile_one), strict=True))
 
 
 def kernels_live(jaxpr: jcore.Jaxpr) -> dict[str, int]:

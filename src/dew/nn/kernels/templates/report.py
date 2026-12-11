@@ -2424,26 +2424,28 @@ def _untaken(program: jax.stages.Lowered, refusals: list[tuple[tuple[str, Hashab
 
 
 def _shared(program: jax.stages.Lowered, refused: list["Binary"]) -> list["Binary"]:
-    """`refused`, each kernel read back to every call of `program` running it: a body launches share
-    (`held_body`), compiled alone once by its name (`lowered.compiled_alone`), refuses each launch calling it,
-    as the program's compile of each call would (an executable carries each call's binary). A call runs it
-    where it names it and compiles the same module (`KernelCall.config`, its kernel's hash) as the call it was
-    compiled from, its caller's: a body's name omits what its trace read beside its operands."""
-    from dew.nn.kernels.lowered import kernel_calls
+    """Attribute a refusal to each launch of the body in this program. The executable carries
+    the kernel name, while the lowered calls carry the launch digests. A standalone compile also
+    identifies the call it cloned, restricting the refusal to that call's module."""
+    from dew.nn.kernels.lowered import kernel_bodies, kernel_calls
 
-    if not refused:
+    names = {(binary.kernel, binary.launch) for binary in refused if binary.kind == "mosaic_gpu"}
+    if not names:
         return refused
-    calls = [call for call in kernel_calls(program, unrun=True)
-             if call.kind == "mosaic_gpu" and call.caller is not None]
+    calls = [call for call in kernel_calls(program, unrun=True) if call.kind == "mosaic_gpu"
+             and call.caller is not None and (call.name, call.launch) in names]
+    # Without a caller in the binary, the name must identify a single body.
+    if any(binary.caller is None for binary in refused if binary.kind == "mosaic_gpu"):
+        kernel_bodies(calls)
+    callers: dict[tuple, dict[str, str]] = {}
+    for call in calls:
+        if call.caller is not None:
+            callers.setdefault((call.name, call.launch), {})[call.caller] = call.config
     found: list[Binary] = []
     for binary in refused:
-        name = launch_name(binary.kernel, binary.launch)
-        modules = {call.config for call in calls
-                   if call.caller == binary.caller and launch_name(call.name, call.launch) == name}
-        calling = sorted({call.caller for call in calls if call.caller is not None and call.config in modules
-                          and launch_name(call.name, call.launch) == name})
-        found += [binary if caller == binary.caller else dataclasses.replace(binary, caller=caller)
-                  for caller in calling] or [binary]
+        owners = callers.get((binary.kernel, binary.launch), {}) if binary.kind == "mosaic_gpu" else {}
+        found.extend([dataclasses.replace(binary, caller=caller) for caller in sorted(owners)
+                      if binary.caller is None or owners[caller] == owners.get(binary.caller)] or [binary])
     return found
 
 
@@ -2490,4 +2492,4 @@ def _refused_binaries(lowered: jax.stages.Lowered, executable: jax.stages.Compil
         read_binaries = (read or binaries)(executable)
     except Exception as error:
         raise Uninspected(f"the compiled program's kernel binaries could not be read: {error}") from error
-    return [found for found in read_binaries if found.refused]
+    return _shared(lowered, [found for found in read_binaries if found.refused])
