@@ -151,7 +151,7 @@ def walked(decide: Decide, variables: Variables, inputs: DecisionInputs, media: 
     repeats = None if laid is None else laid.repeats
     sure, order, going, passes = program(_unsure_first, static_argnames=("after", "steps"))(
         logits, inputs, table, repeats, confidence_exit.rest_bound, after=after, steps=steps)
-    sure = _mapped(put, sure)
+    sure, order = _mapped(put, (sure, order))
     merged = program(_merged, static_argnames="count")
 
     def whole():

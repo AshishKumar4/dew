@@ -317,12 +317,7 @@ def test_a_served_confidence_exit_reads_each_request_at_one_pass_and_the_unsure_
 
 @attending("xla")
 def test_a_served_confidence_exit_answers_a_joint_schema_read_as_its_context():
-    """A server under a confidence exit over a looped backbone whose joint rows read their schemas as their
-    contexts (`Schema(stream="context")`), its head pooling each question's span from the context's pass,
-    warms and answers each request: at its first pass under a threshold every answer meets, at its last
-    under one none does (row 15822: the stop was bound before the context's pass, which its head pools the
-    spans from, and refused, the server's warm-up raising)."""
-    # Its weights as they enter Dew (`dew.batch.unboxed`), as a server holds them.
+    """The head pools the context's spans before the stop, both for early and final answers."""
     looped, _ = _tasks("context", unboxed(_variables("context", 0)))
     bodies = [{"state": state, "questions": {name: question.wire() for name, question in questions.items()}}
               for state, questions in _requests(4)]
