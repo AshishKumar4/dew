@@ -31,8 +31,6 @@ LABELS = Labels(variants=("{}",))
 """Labels a byte vocabulary spells as one token each: the bare letter."""
 LAYOUT = SegmentLayout.state_first_row(max_len=128, labels=LABELS)
 QUESTION = Choice("Which team?", ["billing", "technical", "sales"])
-READOUT_SEEDS = 8
-"""Check 1's declared seeds for each readout site."""
 
 
 def backbone(softcap: float | None = 3.0) -> CausalTransformer:
