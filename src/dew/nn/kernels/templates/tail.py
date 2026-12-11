@@ -93,8 +93,10 @@ class Tail:
         """The programs whose ranges reach into tail tile `tail_tile`: those whose first step
         `p * iterations // partitions` lies before its end, the first the last of them whose first step is at
         or before its start, and the exclusive end."""
-        return (-(-((tail_tile * self.steps + 1) * self.partitions) // self.iterations) - 1,
-                -(-((tail_tile + 1) * self.steps * self.partitions) // self.iterations))
+        # Ceilings of nonnegative quotients without a negation, which a warp's lowering (tcgen05's load and
+        # product warps walk the segments too) takes none of.
+        return (((tail_tile * self.steps + 1) * self.partitions + self.iterations - 1) // self.iterations - 1,
+                ((tail_tile + 1) * self.steps * self.partitions + self.iterations - 1) // self.iterations)
 
     def leaves(self, program):
         """Whether `program` leaves its partial in its own slot (`slots`' first, `mosaic.Family.fixed_up`'s
