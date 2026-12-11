@@ -111,27 +111,28 @@ class Supervised(Objective[Ratio]):
         return self.model.init(key, sample, method="__call__", **mode)
 
     def loss(self, variables: Variables, batch: Batch, step: Step) -> tuple[Ratio, Aux]:
-        statistics, aux, _ = self._scored(variables, batch, step, refine=step.training)
+        statistics, aux, _, _ = self._scored(variables, batch, step)
         return statistics, aux
 
     def scored_units(self, variables: Variables, batch: Batch, step: Step) -> tuple[Ratio, jax.Array]:
         """`loss`'s statistics, from the one scoring `loss` makes, with each example's share of their
         total: the sum of its losses, its row weighted as `row_mean` weights it."""
-        statistics, _, losses = self._scored(variables, batch, step)
-        weights = self.row_weights(batch, losses.shape[0])
-        shares = losses.reshape(losses.shape[0], -1).astype(at_least_fp32(losses.dtype)).sum(-1) * weights
-        return statistics, shares
+        statistics, _, losses, terms = self._scored(variables, batch, step)
+        values = losses.reshape(losses.shape[0], -1).astype(at_least_fp32(losses.dtype))
+        shares = values.sum(-1)
+        if terms is not None:
+            shares = shares + terms * values.shape[1]
+        return statistics, jnp.where(self.real_rows(batch, len(shares)), shares, 0)
 
-    def _scored(self, variables: Variables, batch: Batch, step: Step, *,
-                refine: bool = False) -> tuple[Ratio, Aux, jax.Array]:
+    def _scored(self, variables: Variables, batch: Batch, step: Step
+                ) -> tuple[Ratio, Aux, jax.Array, jax.Array | None]:
         """The batch's loss statistics and metrics with the losses they came from, one per example. The
         model's own collections besides its parameters, such as a BatchNorm's running statistics,
-        update as it runs in training, and the trainer keeps the updates (`Aux.variables`). Where `refine`
-        asks for the refinement term the objective states (`refinement`), each example's joins the loss,
-        weighed by its row's share of the mean's mass."""
+        update as it runs in training, and the trainer keeps the updates (`Aux.variables`). Each row's
+        refinement term joins training statistics at its mass, and is returned for its unit score."""
         # A step's cotangent probes are read, not updated, as its parameters are.
         held = [name for name in variables if name not in ("params", FROZEN, PROBES)] if step.training else []
-        refining = refine and self.refinement is not None
+        refining = step.training and self.refinement is not None
         mode = {} if self.mode is None else {self.mode: step.training}
         progress = progressed(self.model, self.progress(step))
         outputs, updates = self.model.apply(variables, batch[self.field],
@@ -149,6 +150,7 @@ class Supervised(Objective[Ratio]):
         metrics: dict[str, jax.Array | Ratio] = {
             name: self.row_mean(metric(outputs, batch), batch) for name, metric in self.metrics.items()}
         statistics = self.row_mean(losses, batch)
+        terms = None
         if walked is not None:
             assert self.refinement is not None
             rows = losses.shape[0]
@@ -160,11 +162,11 @@ class Supervised(Objective[Ratio]):
                                                  rngs=query_rngs(step.key), method=asked), at)
 
             # Each example weighed by its row's share of the mean's mass: its losses' count.
-            statistics, metrics["refinement"] = rows_refined(
+            statistics, metrics["refinement"], terms = rows_refined(
                 statistics, query, walked, step, self.row_weights(batch, rows) * math.prod(losses.shape[1:]),
                 self.refinement, self.model)
         aux = Aux(metrics, variables=dict(updates) if held else None, qk_stats=qk, inspected=sown, amax=amax)
-        return statistics, aux, losses
+        return statistics, aux, losses, terms
 
 
 def selected(outputs: Outputs, output: tuple[int | str, ...]) -> jax.Array:

@@ -495,8 +495,8 @@ class DecisionObjective(Objective[Ratio | Weighted]):
         # backbone and head read each question as its own row (`shared_for`), in a training step's form:
         # the two a run reads its rows by, by its data plan's version (`layout`).
         self.stated = layout
-        self._shared = (shared_for(layout, module, head, train=True) if per_question(layout)
-                        else layout)
+        self._shared = (shared_for(layout, module, head, train=True, independent_walks=refinement is not None)
+                        if per_question(layout) else layout)
         self.tokenizer = tokenizer
         self.specials = specials or Specials.of(tokenizer)
         self.loss_rule = LogLoss() if loss is None else loss
@@ -636,7 +636,7 @@ class DecisionObjective(Objective[Ratio | Weighted]):
         inputs = self._laid_out(batch)
         counted = loop_passes_given(batch)
         refining = step.training and self.refinement is not None
-        if step.training and self.refinement is not None:
+        if refining:
             self.refinement.check_count(batch)
         passes, gates, ran, sown = self._pass_logits(
             variables, inputs, train=step.training, rngs=model_rngs(step.key, training=step.training),
