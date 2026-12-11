@@ -646,8 +646,7 @@ DERIVED_DELTA_GEOMETRY = (24, 8, 4, 6)
 def _chunks(tree, chunk: int):
     """`tree`'s leaves cut along their tokens into `[chunks, chunk, ...]`, a scan's steps over a walk's chunks
     (`_derived_delta_arms`, `_derived_adjoint_arms`): one scan's body a chunk's forms, so each order's program
-    holds one chunk's, where the walk written out held each order's of every chunk (a unit's programs 41 s
-    each to compile cold)."""
+    holds one chunk's, where the walk written out held each order's of every chunk."""
     return jax.tree.map(lambda leaf: leaf.reshape(leaf.shape[0] // chunk, chunk, *leaf.shape[1:]), tree)
 
 
@@ -925,7 +924,7 @@ def test_a_mini_batched_memorys_prefixes_and_norm_hold_every_order(seam, edge):
     (`_lower_tri_walk` via `momentum_walk`) and scaled LayerNorm quotient (`_scaled_ratio` directly and via
     `layer_normed`): every derivative order finite wherever float64 is a normal float32 and the plain formula
     is (row 14200), the scaled ratio, bound through the binder to its meaning and saving nothing of its own,
-    at its bound orders (`BOUND_ORDERS`)."""
+    at its bound orders (`BOUND_ORDERS`), alone and in the layer norm it divides (testing.md's bound seam)."""
     scale = SCALES[edge]
     if seam == "prefix":
         entering, steps = normal_draw(14200, (2, 3), (2, 4, 3), scale=scale)
@@ -991,7 +990,8 @@ def test_a_mini_batched_memorys_prefixes_and_norm_hold_every_order(seam, edge):
 
     assert_contract(lambda x, w, b: recurrence_inner.layer_normed(x, w, b, 1.0),
                     (x_in, weight, b_in), (dx_in, d_weight, db_in), r_ct,
-                    f"mini-batched layer norm {edge}", truth_fn=plain_norm, plain_fn=plain_norm)
+                    f"mini-batched layer norm {edge}", truth_fn=plain_norm, plain_fn=plain_norm,
+                    taking=BOUND_ORDERS)
 
 
 @pytest.mark.parametrize("edge", EDGES)
