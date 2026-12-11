@@ -53,7 +53,6 @@ from dew.nn.derivatives import (
     bind,
     bound_span,
     contracted,
-    declared_tangent,
     surrogate,
     with_gradients_formed_at,
     with_tangents_formed,
@@ -116,7 +115,6 @@ __all__ = [
     "head_product",
     "issued_total",
     "iteration_dtype",
-    "l2_squares",
     "l2norm",
     "operand_precision",
     "paired_sum",
@@ -1074,71 +1072,28 @@ def l2norm(x: jax.Array, eps: float = L2NORM_EPS) -> jax.Array:
     return l2_normed(x, x.dtype, eps)
 
 
-def l2_squares(x: jax.Array) -> tuple[jax.Array, jax.Array]:
-    """`x` in at least fp32 and its rows' sums of squares: `l2_normed`'s reduction."""
-    wide = x.astype(at_least_fp32(x.dtype))
-    return wide, jnp.sum(jnp.square(wide), axis=-1, keepdims=True)
-
-
 def l2_normed(x: jax.Array, dtype, eps: float = L2NORM_EPS) -> jax.Array:
-    """`x`'s rows over their L2 lengths, `wide * rsqrt(squares + eps)` of their wide copy and sums of
-    squares (`l2_squares`), rounded once to `dtype`: `l2norm`, its derivative the unit norm's own, `r (t -
-    y <y, t>)` for the unit row `y = x r` and its transpose `r (c - y <y, c>)`: every term at the row's
-    own scale, where JAX's derivative of `rsqrt` reads `rsqrt(s) / s`, which flushes to zero at a row of
-    length 2^55 and leaves a radial cotangent its `r c` term alone, 2^-55 where the exact gradient is 0
-    (nGPT's join and hidden norm, row 11940: their written transposes cancelled it)."""
-    return _unit_rows(eps, *l2_squares(x)).astype(dtype)
+    """`x`'s rows over their L2 lengths, `wide * rsqrt(sum(wide^2) + eps)` of their copy in at least fp32,
+    rounded once to `dtype`: `l2norm`, its derivative the engine's (`tangent_cases.unit_rows`, through the
+    unit norm's law, `dew.algebra.unit_norm`), every order reading the row's unit and inverse length, never
+    `rsqrt`'s own derivative (nGPT's join and hidden norm, row 11940). Its eps is `L2NORM_EPS`, the one its
+    derivative is derived at."""
+    if eps != L2NORM_EPS:
+        raise ValueError(f"a unit norm's derivative is derived at eps {L2NORM_EPS}, not {eps}")
+    return _unit_rows(x)[0].astype(dtype)
 
 
-def _unit_rows_value(eps: float, wide: jax.Array, squares: jax.Array) -> jax.Array:
-    """The rows `wide` over their lengths, from their sums of squares (`l2_normed`'s, in its wide dtype)."""
-    return wide * jax.lax.rsqrt(squares + eps)
-
-
-def _unit_rows_tangent(eps: float, primals, tangents):
-    wide, squares = primals
-    along, _ = tangents
-    inverse = _inverse_length(eps, wide, squares)
-    unit = wide * inverse
-
-    def projected(v: jax.Array) -> jax.Array:
-        return v - unit * jnp.sum(unit * v, axis=-1, keepdims=True)
-
-    # The sums of squares are the rows' own (`l2_squares`): their tangent is the rows' through the norm.
-    # r P(t) for P(t) = t - y <y, t>, the unit row y (`1 - eps r^2` long), written as
-    # P(r P(t)) + r eps r^2 y <y, t> (P P = P - eps r^2 y y^T, and P its own transpose): every term
-    # projected or summed before it is scaled, both forward and in the reverse JAX transposes it into, so a
-    # radial tangent or cotangent as large as float32 holds meets a short row's inverse length only as the
-    # small part the eps leaves, where either order of one projection scaled one direction's first and
-    # overflowed to inf - inf.
-    radial = (inverse * (eps * inverse * inverse)) * jnp.sum(unit * along, axis=-1, keepdims=True)
-    return unit, projected(inverse * projected(along)) + unit * radial
-
-
-def _inverse_length_value(eps: float, wide: jax.Array, squares: jax.Array) -> jax.Array:
-    del wide
-    return jax.lax.rsqrt(squares + eps)
-
-
-def _inverse_length_tangent(eps: float, primals, tangents):
-    wide, squares = primals
-    along, _ = tangents
-    inverse = _inverse_length(eps, wide, squares)
-    # dr = -r^3 <x, dx> = -r (r <y, dx>) for the unit row y = x r, read from the row's own tangent: every
-    # factor at the row's scale in both directions, where through its squares' tangent (2 <x, dx>, 2^56 at a
-    # row of length 2^55) a second order's reverse met r^3 first and flushed to 0 (2^-166).
-    return inverse, -inverse * (inverse * jnp.sum(wide * inverse * along, axis=-1, keepdims=True))
-
-
-_inverse_length = contracted("test_ngpts_join_and_normed_hidden_hold_every_order")(
-    declared_tangent(Protected(), _inverse_length_value, _inverse_length_tangent, nondiff_argnums=(0,)))
-"""The rows' inverse lengths `rsqrt(squares + eps)` from the rows `wide` and their sums of squares, its
-derivative the rows' own (`_unit_rows`')."""
+def _unit_rows_value(x: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """`x`'s rows in at least fp32 over their lengths along its last axis, and their inverse lengths
+    `rsqrt(sum(wide^2) + L2NORM_EPS)` (its reduced axis kept): `tangent_meanings.unit_rows`' value."""
+    wide = x.astype(at_least_fp32(x.dtype))
+    inverse = jax.lax.rsqrt(jnp.sum(jnp.square(wide), axis=-1, keepdims=True) + L2NORM_EPS)
+    return wide * inverse, inverse
 
 
 _unit_rows = contracted("test_ngpts_join_and_normed_hidden_hold_every_order")(
-    declared_tangent(Protected(), _unit_rows_value, _unit_rows_tangent, nondiff_argnums=(0,)))
-"""`_unit_rows_value` with the unit norm's own tangent, every term at the row's scale (`l2_normed`)."""
+    tangents.derived(_unit_rows_value, "unit_rows", layout="rows", axes=lambda: -1))
+"""`_unit_rows_value` with the unit norm's derived tangent (`l2_normed`)."""
 
 
 def float32_dot_general(lhs, rhs, dimension_numbers, precision: jax.lax.PrecisionLike = None,

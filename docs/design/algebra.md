@@ -109,8 +109,11 @@ Dew holds 58 custom-derivative sites (the inventory of 2026-11-01, by class: 24 
 and two more since, retired again: nGPT's join and normed hidden (`ngpt.stepped`, `ngpt.normed_hidden`, row
 1308) reversed in two passes only to restructure the norm's algebra (§0's example). Since row 11940 JAX
 differentiates `ngpt.stepped` and `ngpt.normed_hidden` as written, and neither declares a derivative rule, so no
-hand-written algebra derivative is left in `src/dew`. Both call `precision.l2_normed`, whose `Protected`
-range-safe tangent (a Numerics site, below) the pass leaves as written. Their contract
+hand-written algebra derivative is left in `src/dew`. Both call `precision.l2_normed`, whose derivative the engine
+derives (`tangent_cases.unit_rows`): the unit norm's law (`dew.algebra.unit_norm`) proposes `r (t - y <y, t>)` and
+`-r (r <y, t>)` through the norm's two outputs beside the engine's own extractions, and the gate, held to PyTorch's
+`F.normalize` through autograd, takes it, the cheapest form proposed and within that reference on rows past 2^42,
+where JAX's own derivative reads `r^3`, which float32 flushes, and misses it. Their contract
 (`test_ngpts_join_and_normed_hidden_hold_every_order`) checks every order finite at the normal, least-normal and
 largest input scales wherever the float64 reference is a normal float32, the plain formula is finite and no sum
 overflows (`tests/contract_support.py`).

@@ -38,7 +38,7 @@ from jax.core import ShapedArray
 from jax.extend import core as jcore
 
 from dew import _cache, parity
-from dew.algebra import _component_sharing, _generated, error, forms, printed, rules
+from dew.algebra import _component_sharing, _generated, error, forms, printed, rules, unit_norm
 from dew.algebra._generated import case_of
 from dew.nn import programs
 from dew.nn.kernels import generation
@@ -881,6 +881,7 @@ class _TangentCase:
                                 in_range=functools.partial(own, held=held), baseline=self.outgoing,
                                 equal=self.equal,
                                 linear=range(len(self.primals), 2 * len(self.primals)),
+                                laws=unit_norm.laws(self.form.meaning, self.primals),
                                 variants=TANGENT_VARIANTS)
 
         # Anywhere else the site is differentiated while its form is chosen, the form as written stands in.
