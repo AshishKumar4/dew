@@ -2187,21 +2187,16 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
 
 
 def _beside[T](variables: Variables, tree: T) -> T:
-    """`tree`'s host rows placed where `variables` lie, whole on each of their devices (replicated over their
-    mesh), or within a block compiling at once their shapes so placed, each dtype as JAX holds it
-    (`walking.staged`): a pass no row plan places (a pass of images, `Decide._seen_forward`) runs its
-    programs, each after the first reading the one before's committed results, as a warm-up lowered them.
-    Weights placed nowhere leave the rows as they are, staged."""
-    from dew.decision.walking import staged
-
+    """`tree`'s host rows on the devices `variables` lie on, as a row plan places a text pass's
+    (`RowPlan.place`): unplaced device arrays without a mesh, replicated over one; within a block compiling at
+    once their shapes so placed, each dtype as JAX holds it. A pass no row plan places (a pass of images,
+    `Decide._seen_forward`) so calls its programs, each after the first reading the one before's results,
+    over arrays alike, warmed or served (host rows key a program apart from their shapes,
+    `abstract_signature`)."""
     mesh = mesh_of(variables)
-    held = next(iter(jax.tree.leaves(variables)), None)
-    sharding = (jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec()) if mesh is not None
-                else held.sharding if isinstance(held, jax.Array) else None)
-    if sharding is None:
-        return staged(tree)
+    sharding = None if mesh is None else jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
     if not compiling_together():
-        return jax.device_put(tree, sharding)
+        return jax.device_put(tree) if sharding is None else jax.device_put(tree, sharding)
 
     def shape(leaf) -> jax.ShapeDtypeStruct:
         dtype = leaf.dtype if hasattr(leaf, "dtype") else np.asarray(leaf).dtype
