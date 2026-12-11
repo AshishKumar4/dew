@@ -169,8 +169,10 @@ shared pool's worker reads each run it is asked by (`serve_runs`)."""
 
 def serve_mode(modes: Mapping[str, Callable], args) -> None:
     """In a worker: join the pool and write the mode's result as JSON to `args.out`; or, a shared pool's
-    (`SERVE`), each run asked of it in turn, read by the command line the worker built (`serve_runs`)."""
+    (`SERVE`), each run asked of it in turn, read by the command line the worker built (`serve_runs`). Its
+    work's milestones marked where its pool waits on them (`marking_progress`)."""
     prepare_worker(args)
+    marking_progress(args.out)
     if args.mode == SERVE:
         serve_runs(modes, args, _PARSERS[0].parse_args)
         return
@@ -804,6 +806,57 @@ def worker_outputs(pool: Sequence[Worker]) -> str:
     return "\n".join(outputs)
 
 
+PROGRESS_MARKED_EVERY = 1.0
+"""Seconds between a worker's milestone marks at most (`marking_progress`)."""
+
+
+def progress_of(out: Path) -> Path:
+    """Where a worker writing to `out` (its report, or a shared pool's channel) marks its milestones."""
+    return out.with_name(out.name + ".progress")
+
+
+def marking_progress(out: Path) -> None:
+    """In a worker: each JAX event this process records (a trace, a lowering, a compile, a cache read)
+    marks `progress_of(out)`, once a `PROGRESS_MARKED_EVERY` at most: the milestones its pool's deadline
+    waits on, rank by rank (`Waited`)."""
+    import jax
+
+    path, last = progress_of(out), [0.0]
+
+    def marked(*_: object, **__: object) -> None:
+        if time.monotonic() - last[0] >= PROGRESS_MARKED_EVERY:
+            last[0] = time.monotonic()
+            path.touch()
+
+    jax.monitoring.register_event_listener(marked)
+    jax.monitoring.register_event_duration_secs_listener(marked)
+
+
+class Waited:
+    """A pool's ranks waited on for one request, each by a deadline of its own, `timeout` seconds from the
+    request or from its own last milestone (`progress_of` its `outs`), so a rank stalled fails the pool
+    within `timeout` whatever its peers or another request do, and one slow but working never does."""
+
+    def __init__(self, outs: Sequence[Path], timeout: float):
+        self.paths, self.timeout = [progress_of(out) for out in outs], timeout
+        self.marked = [self._mark(path) for path in self.paths]
+        self.since = [time.monotonic()] * len(self.paths)
+
+    @staticmethod
+    def _mark(path: Path) -> int | None:
+        with contextlib.suppress(FileNotFoundError):
+            return path.stat().st_mtime_ns
+        return None
+
+    def stalled(self, running: Sequence[int]) -> list[int]:
+        """The ranks of `running` whose deadline has passed, none of their own milestones within it."""
+        now = time.monotonic()
+        for rank, path in enumerate(self.paths):
+            if (mark := self._mark(path)) != self.marked[rank]:
+                self.marked[rank], self.since[rank] = mark, now
+        return [rank for rank in running if now - self.since[rank] >= self.timeout]
+
+
 class Stuck(pytest.fail.Exception):
     """A pool that did not `what` in time (`stuck`): its message every worker's output, and `exits` each
     worker's exit status once aborted, in the pool's order, a worker's place its rank."""
@@ -878,22 +931,22 @@ def run_pools(*pools: tuple[str | Path, Path, int, Mapping], timeout: float = 60
 
 
 def pool_reports(pool: Sequence[Worker], outs: Sequence[Path], timeout: float) -> list[dict]:
-    """Each of `pool`'s workers' report, written to its place in `outs`, in their order, once all have ended
-    within one deadline, `timeout` seconds from now: the first to exit non-zero fails the pool at once, with
-    its output, and a pool one of whose workers still runs at the deadline is aborted for its stacks
-    (`stuck`). Each worker waited for in turn under a deadline of its own let a hung later worker hold the
-    pool for its own `timeout` past an earlier one's, and an early failure wait behind an earlier worker
-    still running."""
-    deadline = time.monotonic() + timeout
+    """Each of `pool`'s workers' report, written to its place in `outs`, in their order, once all have ended:
+    the first to exit non-zero fails the pool at once, with its output, and one still running with no
+    milestone of its own for `timeout` seconds (`Waited`) aborts the pool for its stacks (`stuck`), a slow
+    worker still working waited on. Each worker waited for in turn under a deadline of its own let a hung
+    later worker hold the pool for its own `timeout` past an earlier one's, and an early failure wait behind
+    an earlier worker still running."""
+    waited = Waited(outs, timeout)
     while True:
         exits = [process.poll() for process in pool]
         failed = next((index for index, code in enumerate(exits) if code), None)
         assert failed is None, f"{outs[failed].name} exited {exits[failed]}\n{output(pool[failed], 60)}"
         if None not in exits:
             return [json.loads(out.read_text()) for out in outs]
-        if time.monotonic() >= deadline:
-            running = ", ".join(out.name for out, code in zip(outs, exits, strict=True) if code is None)
-            raise stuck(pool, f"let {running} finish within {timeout}s")
+        if stalled := waited.stalled([rank for rank, code in enumerate(exits) if code is None]):
+            names = ", ".join(outs[rank].name for rank in stalled)
+            raise stuck(pool, f"progress: {names} marked no milestone in {timeout}s")
         time.sleep(POLL_SECONDS)
 
 
@@ -938,8 +991,11 @@ class SharedPool:
 
     def done(self, number: int) -> bool:
         """Whether every worker has run run `number`."""
-        return all((self.directory / f"rank{index}" / f"{number}.done").exists()
-                   for index in range(self.processes))
+        return all(self.ran(number, index) for index in range(self.processes))
+
+    def ran(self, number: int, index: int) -> bool:
+        """Whether worker `index` has run run `number`."""
+        return (self.directory / f"rank{index}" / f"{number}.done").exists()
 
     def close(self) -> None:
         """End its workers and its channels."""
@@ -985,9 +1041,10 @@ def shared_pool(script: Path, processes: int, devices: int) -> SharedPool:
 def shared_runs(runs: Sequence[tuple[str | Path, Sequence[Path], int, Mapping[str, object]]],
                 timeout: float) -> list[list[dict]]:
     """Each run `(mode, outs, processes, flags)` on a shared pool of its own (`shared_pool`), asked at once,
-    and each one's reports in rank order, once all have run within one deadline, `timeout` seconds from
-    now: a worker that exits fails its run at once, with its output, and a pool still running at the
-    deadline is aborted for its stacks (`stuck`); either pool is let go, the rest kept."""
+    and each one's reports in rank order, once all have run: a worker that exits fails its run at once, with
+    its output, and a run one of whose ranks has marked no milestone of its own for `timeout` seconds
+    (`Waited`) aborts its pool for its stacks (`stuck`), its peers' and the other runs' work no reprieve;
+    either pool is let go, the rest kept."""
     asked: list[tuple[SharedPool, int, Sequence[Path]]] = []
     try:
         for mode, outs, processes, flags in runs:
@@ -998,7 +1055,8 @@ def shared_runs(runs: Sequence[tuple[str | Path, Sequence[Path], int, Mapping[st
                 out.parent.mkdir(parents=True, exist_ok=True)
             given = {name: value for name, value in flags.items() if name not in ("devices", "script")}
             asked.append((pool, pool.ask(mode, outs, given), outs))
-        deadline = time.monotonic() + timeout
+        waits = [Waited([pool.directory / f"rank{index}" for index in range(pool.processes)], timeout)
+                 for pool, _, _ in asked]
         while not all(pool.done(number) for pool, number, _ in asked):
             for pool, number, outs in asked:
                 exits = [worker.poll() for worker in pool.workers]
@@ -1008,12 +1066,16 @@ def shared_runs(runs: Sequence[tuple[str | Path, Sequence[Path], int, Mapping[st
                     terminate(pool.workers)
                     raise AssertionError(f"{outs[failed].name} exited {exits[failed]}\n"
                                          f"{output(pool.workers[failed], 60)}")
-            if time.monotonic() >= deadline:
+            stalled = [(number, ranks) for (pool, number, _), waited in zip(asked, waits, strict=True)
+                       if (ranks := waited.stalled([index for index in range(pool.processes)
+                                                    if not pool.ran(number, index)]))]
+            if stalled:
                 running = [pool for pool, number, _ in asked if not pool.done(number)]
                 for pool in running:
                     _let_go(pool)
                 raise stuck([worker for pool in running for worker in pool.workers],
-                            f"run within {timeout}s on its shared pool")
+                            f"progress on its shared pool: run and ranks {stalled} marked no milestone in "
+                            f"{timeout}s")
             time.sleep(POLL_SECONDS)
         return [[json.loads(out.read_text()) for out in outs] for _, _, outs in asked]
     finally:
