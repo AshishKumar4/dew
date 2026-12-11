@@ -215,7 +215,8 @@ def chosen(**kernels: str) -> Iterator[None]:
     with (_facts.recording(alone=True) as reads,
           _cache.KERNEL_CHOICES(tuple(sorted({**dict(_cache.KERNEL_CHOICES.value), **named}.items())))):
         yield
-    set_here = {key for key in _facts.of(kernel_named, reads) if str(key[1][0][0]) in named}
+    # A kernel_named answer is keyed (its fact's name, ((choice,), {})): the choice it asked of the block.
+    set_here = {key for key in _facts.of(kernel_named, reads) if _asked(key) in named}
     _facts.replay({key: answered for key, answered in reads.items() if key not in set_here})
 
 
@@ -1155,6 +1156,15 @@ def _fact[**Question, Answer](reader: Callable[Question, Answer]) -> Callable[Qu
         return declared[0](*question, **named)
 
     return read
+
+
+def _asked(key) -> str | None:
+    """The choice a recorded `kernel_named` fact asked (its key `(name, ((choice,), {}))`), None for another
+    shape of key."""
+    match key:
+        case (_, ((choice, *_), _)):
+            return str(choice)
+    return None
 
 
 @_fact

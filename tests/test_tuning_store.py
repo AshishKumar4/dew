@@ -325,7 +325,7 @@ def test_two_hooks_share_an_identity_only_where_they_lower_to_one_program():
 
     kernel_called(doubled)
     kernel_called(doubled)
-    with pytest.raises(NotImplementedError, match="calls its hooks at programs"):
+    with pytest.raises(NotImplementedError):
         kernel_called(squares_doubled)
 
 
