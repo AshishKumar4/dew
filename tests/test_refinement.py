@@ -188,20 +188,18 @@ def test_a_rows_padding_takes_no_part_in_its_term_and_frozen_weights_are_read_as
     objective = lm(RefinementLoss(1.0))
     variables = moved_reads(objective.init(jax.random.key(0)), 16)
     row = ids(1, 9, seed=17)
-    laid = coordinates(valid=jnp.arange(13)[None] < 9, right_padded=True)
-    batches = [{TEXT_KEY: jnp.concatenate([row, pad], axis=1), "text_coordinates": laid}
-               for pad in (jnp.zeros((1, 4), row.dtype), ids(1, 4, seed=23))]
-    terms = [reported(objective.loss(variables, batch, step(1))[1]) for batch in batches]
-    np.testing.assert_array_equal(terms[0].total, terms[1].total)
-    np.testing.assert_array_equal(terms[0].mass, terms[1].mass)
+    laid = coordinates(valid=jnp.broadcast_to(jnp.arange(13) < 9, (2, 13)), right_padded=True)
+    def reports(padding, filler):
+        tokens = jnp.concatenate([jnp.concatenate([row, padding], axis=1), filler], axis=0)
+        batch = {TEXT_KEY: tokens, "text_coordinates": laid, VALID_ROWS: np.array([True, False])}
+        return objective.loss(variables, batch, step(2))[1].pooled
 
-    alone_aux = objective.loss(variables, {TEXT_KEY: row}, step(1))[1]
-    filled = {TEXT_KEY: jnp.repeat(row, 2, axis=0), VALID_ROWS: np.array([True, False])}
-    filled_aux = objective.loss(variables, filled, step(2))[1]
-    for field in ("total", "mass"):
-        np.testing.assert_array_equal(getattr(alone_aux.pooled["refinement/travel"], field),
-                                      getattr(filled_aux.pooled["refinement/travel"], field))
-    alone = reported(alone_aux)
+    same = reports(jnp.zeros((1, 4), row.dtype), jnp.zeros((1, 13), row.dtype))
+    changed = reports(ids(1, 4, seed=23), ids(1, 13, seed=24))
+    for metric in ("refinement", "refinement/travel"):
+        a, b = ratio(same[metric]), ratio(changed[metric])
+        np.testing.assert_array_equal((a.total, a.mass), (b.total, b.mass))
+    alone = reported(objective.loss(variables, {TEXT_KEY: row}, step(1))[1])
     held = freeze(variables, lambda path: "embed" not in "/".join(map(str, path)))
     refined = reported(objective.loss(held, {TEXT_KEY: row}, step(1))[1])
     np.testing.assert_array_equal(refined.total, alone.total)

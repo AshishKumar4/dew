@@ -640,8 +640,8 @@ class DecisionObjective(Objective[Ratio | Weighted]):
             refinement.check_count(batch)
         passes, gates, ran, sown = self._pass_logits(
             variables, inputs, train=step.training, rngs=model_rngs(step.key, training=step.training),
-            progress=self.progress(step), opened=step.sown(*((REFINEMENT,) if refinement is not None else ())),
-            loop_passes=counted)
+            progress=self.progress(step), loop_passes=counted,
+            opened=step.sown(*((REFINEMENT,) if refinement is not None else ())))
         # Each earlier pass weighed where it ran, where the call gives its count.
         charged = [self._charge(logits, inputs, batch) for logits in passes]
         loss, aux = self._charged(charged, inputs, batch, gates, () if counted is None else ran)
