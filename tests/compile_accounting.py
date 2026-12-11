@@ -11,18 +11,30 @@ from collections import Counter
 from pathlib import Path
 
 from jax import config, monitoring
+from jax._src import cache_key
 
 BACKEND = "/jax/core/compile/backend_compile_duration"
 CACHE = "/jax/compilation_cache/"
 
 
+FIELD = "get_cache_key hash of serialized %s: %s"
+"""JAX's debug record of one field of a cache key, hashed alone (`cache_key._log_cache_key_hash`)."""
+
+
 class MissKeys(logging.Filter):
-    """JAX's emitted lookup keys, only for the agent-managed cache. Do not enable debug output globally."""
+    """JAX's emitted lookup keys, only for the agent-managed cache, and each missed key's fields hashed alone
+    (`fields`), so a miss under another key than an earlier run's names what moved: its computation, flags,
+    options, versions or devices. Do not enable debug output globally."""
 
     def __init__(self):
         super().__init__()
         self.origin = os.environ.get("DEW_XLA_CACHE_ROOT")
         self.by_path = Counter()
+        self.fields: dict[str, dict[str, str]] = {}
+        # The last key each thread computed, its arguments kept to hash its fields again on a miss alone.
+        self.asked = threading.local()
+        self.computed = cache_key.get
+        cache_key.get = self.get
         self.logger = logging.getLogger("jax._src.compiler")
         self.level = self.logger.level
         self.threshold = self.logger.getEffectiveLevel()
@@ -36,12 +48,48 @@ class MissKeys(logging.Filter):
                 "PERSISTENT COMPILATION CACHE MISS for '%s' with key %r"):
             path = Path(config.jax_compilation_cache_dir or ".")
             if path.is_relative_to(self.origin):
-                relative = path.relative_to(self.origin) / (record.args[1] + "-cache")
+                relative = str(path.relative_to(self.origin) / (record.args[1] + "-cache"))
+                fields = self.hashed(record.args[1])
                 with self.lock:
-                    self.by_path[str(relative)] += 1
+                    self.by_path[relative] += 1
+                    if fields:
+                        self.fields[relative] = fields
         return record.levelno >= self.threshold
 
+    def get(self, *args, **kwargs):
+        """`cache_key.get`, its arguments kept for this thread's next miss (`hashed`)."""
+        key = self.computed(*args, **kwargs)
+        self.asked.last = key, args, kwargs
+        return key
+
+    def hashed(self, key: str) -> dict[str, str]:
+        """Each field of `key` hashed alone, as JAX's debug log states it: the key computed again with that
+        log on, its records taken by this thread alone. A miss compiles; hashing its key again is small
+        beside."""
+        asked = getattr(self.asked, "last", None)
+        if asked is None or asked[0] != key:
+            return {}
+        fields, thread = {}, threading.get_ident()
+        logger = logging.getLogger(cache_key.__name__)
+
+        class Taken(logging.Filter):
+            def filter(self, record):
+                if record.thread == thread and record.msg == FIELD:
+                    fields[record.args[0]] = record.args[1]
+                return False
+
+        taken, level = Taken(), logger.level
+        logger.addFilter(taken)
+        logger.setLevel(logging.DEBUG)
+        try:
+            self.computed(*asked[1], **asked[2])
+        finally:
+            logger.setLevel(level)
+            logger.removeFilter(taken)
+        return fields
+
     def close(self):
+        cache_key.get = self.computed
         self.logger.removeFilter(self)
         self.logger.setLevel(self.level)
 
@@ -126,7 +174,8 @@ class CompileAccounting:
                       "cache_requests": self.eligible, "cache_hits": self.hits,
                       "cache_misses": self.eligible - self.hits, "cache_write_events": self.writes,
                       "compile_or_load_wall_s": self.wall_s,
-                      "native_misses": dict(self.lookup.by_path), "cpu_during_hit_s": self.hit_cpu / 1e9,
+                      "native_misses": dict(self.lookup.by_path), "miss_fields": self.lookup.fields,
+                      "cpu_during_hit_s": self.hit_cpu / 1e9,
                       "cpu_during_miss_s": self.miss_cpu / 1e9,
                       "cpu_during_unattributed_s": (self.unknown_cpu + end_cpu) / 1e9,
                       "cpu_during_compile_or_load_s": (self.cpu_ns + end_cpu) / 1e9}

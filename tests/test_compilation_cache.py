@@ -38,6 +38,12 @@ observer.finish()
     assert cold["complete"] and warm["complete"]
     assert cold["cache_misses"] > 0 and warm["cache_hits"] > 0 and warm["cache_misses"] == 0
     assert sum(cold["native_misses"].values()) == cold["cache_misses"] and not warm["native_misses"]
+    # Each missed key's fields hashed alone, so a key that moved names its field: the 16 programs differ in
+    # their computation alone.
+    fields = list(cold["miss_fields"].values())
+    assert set(cold["miss_fields"]) == set(cold["native_misses"]) and not warm["miss_fields"]
+    assert len({f["computation"] for f in fields}) == len(fields)
+    assert len({f["XLA flags"] for f in fields}) == 1
     assert cold["cpu_during_miss_s"] > 0 and warm["cpu_during_hit_s"] > 0
     for sample in receipts:
         assert sample["requests"] >= sample["cache_requests"] == sample["cache_hits"] + sample["cache_misses"]
