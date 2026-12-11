@@ -96,17 +96,15 @@ def test_a_block_slot_source_trains_checkpoints_exports_and_serves_its_updated_r
     question = {"team": Choice("Which team?", ["billing", "technical"])}
     rows = loaded.layout.rows(loaded.tokenizer, loaded.specials, request["state"], question)
     # Both loads hold one layout of the weights, the run's packed and the export's apart packed alike
-    # (ledger 2299), so under the run's layout and widths, whose window and budget declare the pass's
-    # shape (`Decide.pass_shapes`), and placed alike (the run's over its mesh's devices, whose windows a pass
-    # splits among them), they run one program.
+    # (ledger 2299), and one model: the export's weights placed as the run's (over its mesh's devices, whose
+    # windows a pass splits among them) score in the run's task as its own do, under one program. Two
+    # programs, each task's own compile, may round apart on a host whose vectors are wider (AVX-512).
     assert jax.tree.structure(loaded.variables) == jax.tree.structure(exported.variables)
+    assert exported.model == loaded.model
     placed = jax.device_put(exported.variables, jax.tree.map(lambda leaf: leaf.sharding, loaded.variables))
-    alike = replace(exported, layout=loaded.layout, budget=loaded.budget, variables=placed)
-    np.testing.assert_array_equal(loaded.scored(rows), alike.scored(rows))
+    np.testing.assert_array_equal(loaded.scored(rows), replace(loaded, variables=placed).scored(rows))
     server = ScoringServer.from_task(*exported.scoring())
     first, second = server.submit(request), server.submit(request)
     server.step()
     assert not server.busy
     assert first.result() == second.result()
-
-
