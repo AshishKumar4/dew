@@ -4,8 +4,8 @@ the binades' sum set back last (`balanced`), so no intermediate leaves the range
 a normal result rounds once; a product of operands to the powers +1 and -1 entry by entry as one scaled
 contraction (`ranged_product`), whose derivatives at every order are the contraction again; the correctly
 rounded division's denominator derivative by it (`over_denominator`, `precision.correctly_rounded_divide`'s),
-its higher orders the ranged product's; the binades a linear map's seed is normalized by (`largest_binade`,
-`binade_parts`); and a special division's subnormal stand-in from its bits (`stood_in`, `finite_nonzero`)."""
+its higher orders the ranged product's; and a special division's subnormal stand-in from its bits (`stood_in`,
+`finite_nonzero`)."""
 from __future__ import annotations
 
 import functools
@@ -53,42 +53,6 @@ def divided_in(numerator: jax.Array, denominator: jax.typing.ArrayLike) -> jax.A
 def normal(value: jax.Array) -> jax.Array:
     """Whether each entry is a finite value no smaller than the format's least normal."""
     return jnp.isfinite(value) & (jnp.abs(value) >= jnp.finfo(value.dtype).tiny)
-
-
-def _binade(value: jax.Array) -> jax.Array:
-    """`floor(log2 |value|)` from its bits (`float_bits`, a subnormal's below the least normal), 0 for a zero
-    or a special value, held constant."""
-    held = jax.lax.stop_gradient(value)
-    return jnp.where(finite_nonzero(held), float_bits(held)[4], 0).astype(jnp.int32)
-
-
-def largest_binade(value: jax.Array, axis: int = -1) -> jax.Array:
-    """The binade (`floor(log2 |v|)`, `_binade`) of `value`'s largest magnitude along `axis`, kept along it
-    and held constant: the power of two a map linear in `value` divides it by first and sets back last
-    (`precision.power2`, exact), so its intermediates lie at the seed's significands' scale whatever its
-    size (row 13232). 0 where that largest is zero, an infinity or a NaN, so such a seed is its own value and
-    its arithmetic IEEE's."""
-    return _binade(jnp.max(jnp.abs(value), axis=axis, keepdims=True))
-
-
-def binade_parts(value: jax.Array, axis: int = -1) -> tuple[tuple[jax.Array, jax.Array], ...]:
-    """`value` as two parts along `axis`, each entry wholly in one by its own binade (`_binade`) and each part
-    over its own largest binade (`largest_binade`) with that binade, whose sum, each set back
-    (`precision.power2`), is `value`: the first the entries within the normal range beneath the largest, the
-    second the rest, so every entry a part holds normalizes exactly. A map linear in `value` takes each part
-    at its significands' scale and a small entry beside a large one keeps its share (`2^-30` beside `2^127`,
-    row 13232). An entry beneath the second part's normal range flushes; a non-finite entry's row is its first
-    part whole."""
-    from .precision import power2
-
-    parts = []
-    rest = value
-    for _ in range(2):
-        exponent = largest_binade(rest, axis)
-        held = _binade(rest) >= exponent + jnp.finfo(rest.dtype).minexp
-        parts.append((power2(jnp.where(held, rest, 0), -exponent), exponent))
-        rest = jnp.where(held, 0, rest)
-    return tuple(parts)
 
 
 def _scaled_by(value: jax.Array, exponent: jax.Array) -> jax.Array:
@@ -145,10 +109,10 @@ def balanced(value: jax.Array, multipliers: Sequence[jax.Array], divisors: Seque
 
 
 def _held_significand(value: jax.Array) -> tuple[jax.Array, jax.Array]:
-    """A held operand's significand `value / 2^_binade(value)`, in [1, 2) with its sign, set
-    in its bits (its normalized fraction under the format's own bias, `float_bits`): exactly that quotient, a
-    subnormal's raised by its leading bit, with no division; a zero or a special value as it is. And its
-    binade (`_binade`), both from one read of its bits."""
+    """A held operand's significand `value / 2^floor(log2 |value|)`, in [1, 2) with its sign, set in its bits
+    (its normalized fraction under the format's own bias, `float_bits`): exactly that quotient, a subnormal's
+    raised by its leading bit, with no division; a zero or a special value as it is. And that binade (0 for
+    a zero or a special value), both from one read of its bits."""
     held = jax.lax.stop_gradient(value)
     sign, biased, fraction, normalized, exponent = float_bits(held)
     present = _present(held.dtype, biased, fraction)
