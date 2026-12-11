@@ -105,10 +105,27 @@ def seen_by_every_process(directory: str) -> list[bool]:
     # Process 0's write agreed, so a write it cannot make (a read-only or full disk) raises on every
     # process rather than leaving them waiting for a mark that never lands (row 12176); its removal alike.
     agreed("the shared directory's mark", written)
+    _revalidated(directory)
     seen = from_every_process(os.path.exists(mark))
     agreed("the shared directory's mark removed",
            lambda: os.remove(mark) if jax.process_index() == 0 else None)
     return seen
+
+
+def _revalidated(directory: str) -> None:
+    """`directory` and every directory above it opened, from the root down: an NFS client checks a directory's
+    attributes against its server's at its open (close-to-open consistency) and, where it changed, looks its
+    names up again, so a lookup it cached before the directory was moved aside and another made under its
+    path, or before a file was written in it, is not read in place of the server's (a run directory moved
+    and remade on the server: a peer read the old one until remounted with `lookupcache=none`). A
+    directory it may not open is passed: the lookup below reads it as it stands."""
+    path = os.path.abspath(directory)
+    for depth in range(1, len(path.split(os.sep)) + 1):
+        ancestor = os.sep.join(path.split(os.sep)[:depth]) or os.sep
+        try:
+            os.close(os.open(ancestor, os.O_RDONLY | os.O_DIRECTORY))
+        except OSError as unopened:
+            _log.debug("the shared directory's ancestor %s is not revalidated: %s", ancestor, unopened)
 
 
 def agreed[T](phase: str, operation: Callable[[], T]) -> T:

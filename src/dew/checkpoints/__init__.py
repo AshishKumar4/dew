@@ -414,7 +414,8 @@ def _check_shared(directory: str) -> None:
             f"is written by every process of the pool and read back by any, so the "
             f"directory has to be one every process reads and writes, on a shared "
             f"filesystem or in a bucket. Each host's own disk can hold local checkpoints "
-            f"beside it (local_directory).")
+            f"beside it (local_directory). A process may miss it holding a lookup it cached before the "
+            f"directory or one above it was moved or remade on an NFS server (`lookupcache`).")
 
 
 def _landed_in_place(store: ocp.CheckpointManager, tree: Mapping[str, object]) -> None:

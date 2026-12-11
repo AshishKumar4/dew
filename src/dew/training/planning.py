@@ -2369,8 +2369,10 @@ class FitSearch[LossT, EffectsT]:
         # A jump keeps nothing beside its place's saves: its quote, a forecast off another program's schedule,
         # overprices the place's frees by the buffers it cannot name, and a keep spent from it can cost the
         # place its fit. A walk keeps what a measured miss of the same place reads room for (`kept_walk`).
+        # With the copy its block's gathered read is priced at (None where the place may not read it so),
+        # which the quote held or not.
         self.jump = {"jumped": jump not in self.asked, "rung": self.current(), "split": candidates[index],
-                     "priced_at": priced_at, "short": short, "freed": frees, **missed}
+                     "priced_at": priced_at, "short": short, "freed": frees, "copy": copy, **missed}
         self.at(start)
         if jump in self.asked:
             self.jump["why"] = "asked already"

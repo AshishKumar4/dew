@@ -477,6 +477,9 @@ class FitRun:
     """The seconds the loop waited on its batches over the run, which no log's interval begins afresh."""
     tracing: bool = False
     traced: int = 0
+    unprofiled: bool = False
+    """Whether the profile window's capture did not start (`start_capture`): the run trains on, its window
+    unopened, asking for none again."""
     window: Profiler | None = None
     """The profiler whose capture the open profile window writes (`open_window`), none once it closes."""
     window_paused: bool = False
@@ -576,14 +579,18 @@ class FitRun:
         """Open the profile window's capture before an iteration's first read, so the step row records
         the read it waits on, once its warmup steps have run and the run's first step has `compiled`:
         the window holds steps, not the compile. A window whose capture stopped for work beside the steps
-        (`outside_window`) starts its next capture here."""
+        (`outside_window`) starts its next capture here. A capture that does not start ends the window, the
+        run training on (`start_capture`)."""
         if self.window is not None and self.window_paused:
-            start_capture(self.window)
             self.window_paused = False
+            if not start_capture(self.window):
+                self.tracing, self.window = False, None
         elif (profiler is not None and profile is not None and not self.tracing and self.traced == 0
-                and seen >= profile.warmup and compiled):
-            start_capture(profiler)
-            self.tracing, self.window, self.window_waits = True, profiler, profile.wait
+                and not self.unprofiled and seen >= profile.warmup and compiled):
+            if start_capture(profiler):
+                self.tracing, self.window, self.window_waits = True, profiler, profile.wait
+            else:
+                self.unprofiled = True
 
     @contextlib.contextmanager
     def outside_window(self) -> Iterator[None]:
@@ -603,10 +610,10 @@ class FitRun:
         it until the run's cleanup waits for them and its outcome reports the window
         (`dew.training._written.reported_outcome`); a capture stopped for work beside the steps has stopped
         already."""
-        if not self.window_paused:
-            stop_capture(profiler, self.loss, wait=self.window_waits)
+        stopped = self.window_paused or stop_capture(profiler, self.loss, wait=self.window_waits)
         self.window, self.window_paused = None, False
-        self.profiled = (self.traced, self.current, str(profiler.directory), self.signature)
+        if stopped:
+            self.profiled = (self.traced, self.current, str(profiler.directory), self.signature)
 
     def committed_examples(self, interval: Interval, points: Sequence[int], state: TrainState,
                            window: int) -> tuple[int, int]:
