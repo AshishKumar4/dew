@@ -2390,10 +2390,13 @@ def _body(kernel) -> jax_core.Jaxpr:
     return kernel.params["jaxprs"][0] if kernel.primitive is mpmd.mpmd_map_p else kernel.params["jaxpr"]
 
 
-def launched_of(kernel) -> Launched | None:
-    """A kernel equation's costed launch (`Launched`: its work, the warps its programs issue over, each
-    warpgroup's most live registers a thread) as its emission counted it, None where none counted it."""
-    return _LAUNCHED.get(_body(kernel))
+def launched_of(kernel) -> Launched:
+    """A kernel equation's launch (`Launched`: its work, the warps its programs issue over, each warpgroup's
+    most live registers a thread) as its emission counted it costing it (`costed`), or, where costing counted
+    none (a launch stating no walk: a spans call's unsized cost, a rewalk's none), counted now at no steps for
+    its registers and warps, kept by nothing a price reads (`launched_kernels`, `work_of`, `held_of`)."""
+    launched = _LAUNCHED.get(_body(kernel))
+    return _counted_once(kernel, Stated(steps=0)) if launched is None else launched
 
 
 def resident_of(kernel) -> int:
