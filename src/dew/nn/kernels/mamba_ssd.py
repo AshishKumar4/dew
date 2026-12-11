@@ -1226,19 +1226,22 @@ def _documents_padded(seq, chunk: int):
     return jnp.pad(seq, ((0, 0), (0, -seq.shape[1] % chunk)), mode="edge")
 
 
+def _following(values):
+    """A term on the boundary after step i belongs to the gate of step i+1 in the same chunk."""
+    return jnp.pad(values[..., :-1], ((0, 0), (0, 0), (0, 0), (1, 0)))
+
+
 def _decay_gradient(dnext, dprev, dtotal, dintra, chunk: int):
     """Each step's log decay gradient `[B, H, Tp]` from the kernels' parts (mamba_ssm's
     `_mamba_chunk_scan_combined_bwd`, ssd_combined.py:494-507): the chunk state's gradient of `acs_last
     - acs_m` cumulated over the steps before (`_chunk_state_bwd_db`'s cumsum of its shifted part); the
     carried state's gradient of `acs_m`, the chunk total's `dtotal` `[B, H, NC]` added at the last step,
-    cumulated from the end; and the intra-chunk gradient, `dintra` `[B, H, NC, C]` shifted one step
-    later."""
+    cumulated from the end, and the intra-chunk gradient, `dintra` `[B, H, NC, C]`, already aligned
+    to the gate by `_read_gradients`."""
     batch, heads, padded = dnext.shape
     blocked = (batch, heads, padded // chunk, chunk)
-    shift = ((0, 0), (0, 0), (0, 0), (1, 0))
-    dnext = jnp.pad(jnp.cumsum(dnext.reshape(blocked), axis=3)[..., :-1], shift)
+    dnext = _following(jnp.cumsum(dnext.reshape(blocked), axis=3))
     dprev = jax.lax.cumsum(dprev.reshape(blocked).at[..., -1].add(dtotal), axis=3, reverse=True)
-    dintra = jnp.pad(dintra[..., :-1], shift)
     return (dintra + (dnext + dprev)).reshape(batch, heads, padded)
 
 
@@ -1257,7 +1260,7 @@ def _read_gradients(x, dy, dt, da, b, c, cb, leaving, entered, seq, *, groups: i
     db = _BMM_CHUNK_BWD(c, dcb, db, transposed=False, **launch)
     dc = _BMM_CHUNK_BWD(b, dcb, dc, transposed=True, **launch)
     intra = jnp.sum(_DDACS(x, dy, dt, da, cb, **launch), axis=3)
-    return db, dc, dcb, dprev, dnext, intra
+    return db, dc, dcb, dprev, dnext, _following(intra)
 
 
 def grouped_read_grads(x, dt, da, b, c, dy, entered, leaving, *, chunk: int, interpret: bool):
@@ -1269,8 +1272,6 @@ def grouped_read_grads(x, dt, da, b, c, dy, entered, leaving, *, chunk: int, int
     cb = _BMM_CHUNK(c, b, None, padded=dt.shape[-1], **launch)
     db, dc, dcb, dprev, dnext, intra = _read_gradients(x, dy, dt, da, b, c, cb, leaving, entered, None,
                                                        groups=c.shape[2], launch=launch, key_major=True)
-    # Stable within-chunk derivative is indexed by the position just *before* the gate.
-    intra = jnp.pad(intra[..., :-1], ((0, 0), (0, 0), (0, 0), (1, 0)))
     return dc, db, dcb, dprev, dnext, intra
 
 
@@ -1283,18 +1284,22 @@ def _scan(x, dt, A, b, c, d, h0, seq, chunk: int, interpret: bool):
     return _scan_fwd(x, dt, A, b, c, d, h0, seq, chunk, interpret)[0]
 
 
-def _scan_fwd(x, dt, A, b, c, d, h0, seq, chunk: int, interpret: bool):
-    """mamba_ssm's `_mamba_chunk_scan_combined_fwd` (ssd_combined.py:343-394): each chunk's own state,
-    the states across chunks (stored in `C`'s dtype), each chunk's `C B^T`, then the output. Saves the
-    inputs alone, as mamba_ssm does."""
-    groups = b.shape[2]
-    launch = {"chunk": chunk, "interpret": interpret}
-    seqp = _documents_padded(seq, chunk)
+def _boundaries(x, dt, A, b, c, h0, seq, launch, dtype):
+    """Rebuild the same prefix, boundary states and local scores in either direction. Forward
+    reads states in C's dtype. The reverse state passing takes the unrounded fp32 boundaries."""
+    seqp = _documents_padded(seq, launch["chunk"])
     dtp, da = _CHUNK_CUMSUM(dt, A, seqp, **launch)
-    states = _CHUNK_STATE(x, b, dtp, da, seqp, groups=groups, **launch)
+    states = _CHUNK_STATE(x, b, dtp, da, seqp, groups=b.shape[2], **launch)
     states, final = _STATE_PASSING(_flat(states), da, _flat(h0).astype(jnp.float32), seqp,
-                                   dtype=jnp.dtype(c.dtype).name, **launch)
+                                   dtype=jnp.dtype(dtype).name, **launch)
     cb = _BMM_CHUNK(c, b, seqp, padded=dtp.shape[-1], **launch)
+    return seqp, dtp, da, cb, states, final
+
+
+def _scan_fwd(x, dt, A, b, c, d, h0, seq, chunk: int, interpret: bool):
+    """mamba_ssm's `_mamba_chunk_scan_combined_fwd` (ssd_combined.py:343-394) saves the inputs alone."""
+    launch = {"chunk": chunk, "interpret": interpret}
+    seqp, dtp, da, cb, states, final = _boundaries(x, dt, A, b, c, h0, seq, launch, c.dtype)
     y = _CHUNK_SCAN(cb, x, dtp, da, c, states.reshape(*states.shape[:3], *h0.shape[2:]),
                     d.astype(jnp.float32), seqp, **launch)
     return (y, final.reshape(h0.shape)), (x, dt, A, b, c, d, h0, seq)
@@ -1310,12 +1315,7 @@ def _scan_bwd(chunk: int, interpret: bool, residual, cotangent):
     groups = b.shape[2]
     shape = h0.shape
     launch = {"chunk": chunk, "interpret": interpret}
-    seqp = _documents_padded(seq, chunk)
-    dtp, da = _CHUNK_CUMSUM(dt, A, seqp, **launch)
-    cb = _BMM_CHUNK(c, b, seqp, padded=dtp.shape[-1], **launch)
-    states = _CHUNK_STATE(x, b, dtp, da, seqp, groups=groups, **launch)
-    states, _ = _STATE_PASSING(_flat(states), da, _flat(h0).astype(jnp.float32), seqp, dtype="float32",
-                               **launch)
+    seqp, dtp, da, cb, states, _ = _boundaries(x, dt, A, b, c, h0, seq, launch, jnp.float32)
     dy = dy.astype(x.dtype)
     dentered = _DSTATES(dy, c, da, seqp, **launch)
     dstates, dtotal, dh0, states = _STATE_PASSING_BWD(

@@ -2034,7 +2034,7 @@ def _rated_scan(hooks: recurrence.Hooks, query, key, value, g, beta, given: dict
                                  skip=skip if hooks.skip else None, forked=documents,
                                  max_segments=max_segments, scale=1.0, delta=False,
                                  wide=not narrow, rounded=fast, **fused)
-        result = operand if narrow else work
+        output_dtype = operand if narrow else work
         if kernel in ('pallas', 'tpu'):
             x, B, C = (jnp.asarray(t, operand) for t in (value, key, query))
             head_dim, state_size = x.shape[-1], B.shape[-1]
@@ -2047,13 +2047,13 @@ def _rated_scan(hooks: recurrence.Hooks, query, key, value, g, beta, given: dict
                 out, final = _ssd_tpu(wide_x, beta, rate, wide_B, wide_C, skip, wide_state, chunk_size,
                                       starts, scan_case(x, B, chunk_size, padded=True).tpu, work, table,
                                       0 if documents is None else documents.held)
-            return out[..., :head_dim].astype(result), jnp.swapaxes(
+            return out[..., :head_dim].astype(output_dtype), jnp.swapaxes(
                 final[..., :head_dim, :state_size].astype(work), -1, -2)
         # The values widened once for the mainloop and the skip, their gradients summed before they round.
         wide = value.astype(work)
         out, final = xla_mainloop(Tiles(chunk_size), query, key, wide, g, beta, state, starts, scale=1.0,
                                   delta=False, dtype=work, forked=documents)
-        return recurrence.skipped(hooks, out, wide, {'skip': skip}, work).astype(result), final
+        return recurrence.skipped(hooks, out, wide, {'skip': skip}, work).astype(output_dtype), final
 
     # The rate and the skip's `D` (operands 5 and 6) the call's parameters; a norm as `_on_kernels` takes it.
     operands = (query, key, value, g, beta, rate, skip, state, starts, firsts)

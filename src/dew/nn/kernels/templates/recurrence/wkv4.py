@@ -374,8 +374,8 @@ _scan = derivatives.bind(
 def wkv4(w, u, k, v, state, starts, *, family: mosaic.Family, interpret: bool = False):
     """`kernels.rwkv4.wkv4` on the kernels: the decay `w` and bonus `u` `[D]` fp32, keys and values `[B, T,
     D]` (`D` whole warpgroups of channels), the carry entering `state` `[B, 3, D]` fp32,
-    `starts` `[B, T]` packed documents' first tokens or None; `(out [B, T, D] in their common dtype, final carry
-    [B, 3, D] fp32)`."""
+    `starts` `[B, T]` packed documents' first tokens or None. The output takes the common dtype of
+    the keys and values. The final carry is `[B, 3, D]` fp32."""
     rows, length, channels = k.shape
     shape = walk(rows, length, channels, family, interpret)
     flags = None if starts is None else jnp.asarray(starts, jnp.int8)

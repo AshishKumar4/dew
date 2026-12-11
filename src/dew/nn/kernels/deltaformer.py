@@ -112,9 +112,13 @@ def _corrected(q, k, v, beta, first, *, chunk: int, scale: float):
             d_corrected, d_q, d_k, d_v, d_beta = carry
             place = c * chunk
 
-            _, pull = jax.vjp(lambda *args: _rows_step(*args, place, scale=scale),
-                              *_block(q, k, v, beta, first, place, chunk), corrected)
-            d_q_c, d_keys, d_v_c, d_beta_c, _, d_read = pull(
+            q_c, keys, v_c, gates, starts = _block(q, k, v, beta, first, place, chunk)
+
+            def local(queries, keys, values, gates, history):
+                return _rows_step(queries, keys, values, gates, starts, history, place, scale=scale)
+
+            _, pull = jax.vjp(local, q_c, keys, v_c, gates, corrected)
+            d_q_c, d_keys, d_v_c, d_beta_c, d_read = pull(
                 jax.lax.dynamic_slice_in_dim(d_corrected, place, chunk, axis=1))
 
             def placed(x, x_c):

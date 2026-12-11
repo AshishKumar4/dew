@@ -74,19 +74,23 @@ def joined(decay, *, numerators: Callable = _weighed, denominators: Callable = _
     return join
 
 
-def _operands(time_decay, time_first, key, value, state):
-    """`wkv4`'s operands in its working dtype (`at_least_fp32` of the inputs'): the decay `-exp(time_decay)`,
-    the bonus, the keys and values, and the carry entering, an empty past's (no numerator or denominator,
-    the running maximum `EMPTY`) where `state` is None; and the inputs' dtype."""
+def _parameters(time_decay, time_first, key, value, state):
+    """The decay, bonus and entering carry in the working dtype, and the common output dtype.
+    With no state the past is empty, with zero numerator and denominator and maximum `EMPTY`."""
     dtype = jnp.result_type(key, value)
     work = at_least_fp32(dtype)
-    key, value = jnp.asarray(key, work), jnp.asarray(value, work)
     batch, _, channels = key.shape
     if state is None:
         state = jnp.stack([jnp.zeros((batch, channels), work), jnp.zeros((batch, channels), work),
                            jnp.full((batch, channels), EMPTY, work)], axis=1)
-    return (-jnp.exp(jnp.asarray(time_decay, work)), jnp.asarray(time_first, work), key, value,
+    return (-jnp.exp(jnp.asarray(time_decay, work)), jnp.asarray(time_first, work),
             jnp.asarray(state, work), dtype)
+
+
+def _operands(time_decay, time_first, key, value, state):
+    """The portable scans widen their entire inputs before the token updates."""
+    decay, bonus, state, dtype = _parameters(time_decay, time_first, key, value, state)
+    return decay, bonus, jnp.asarray(key, state.dtype), jnp.asarray(value, state.dtype), state, dtype
 
 
 WKV4 = ChannelCase.selector(Choice.WKV4, 'keys and values', 'ledger 1455')
@@ -107,7 +111,7 @@ def wkv4(time_decay, time_first, key, value, state=None, starts=None):
     call names it, per shard of rows on a mesh (`manual_map`); or the portable scan (`scanned`). A call of
     no tokens walks none: its final carry is the one entering."""
     if key.shape[1] == 0:
-        *_, state, dtype = _operands(time_decay, time_first, key, value, state)
+        *_, state, dtype = _parameters(time_decay, time_first, key, value, state)
         return jnp.zeros(key.shape, dtype), state
 
     def template(decay, bonus, key, value, state, *given):
@@ -120,7 +124,7 @@ def wkv4(time_decay, time_first, key, value, state=None, starts=None):
     def run(kernel, time_decay, time_first, key, value, state):
         if kernel != 'mosaic_gpu':
             return scanned(time_decay, time_first, key, value, state, starts)
-        decay, bonus, _, _, carry, _ = _operands(time_decay, time_first, key, value, state)
+        decay, bonus, carry, _ = _parameters(time_decay, time_first, key, value, state)
         rows, _ = grouped_heads((*key.shape[:2], 1, key.shape[-1]), 1)
         three, one = P(rows, None, None), P(None)
         # Each channel widens at the load. A mixed pair keeps its storage dtypes until then.

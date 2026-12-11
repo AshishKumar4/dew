@@ -338,7 +338,7 @@ def kept_forward(q, k, v, g, beta, h0=None, *, tiles: Tiles, starts=None, firsts
     returned = jnp.dtype(jnp.float32 if wide else run.dtype)
     if later:
         o = recurrence.skip_added(o, skip, v, jnp.float32).astype(returned)
-    if totals is not None:
+    if normed is not None and totals is not None:
         o = norms.grouped_finished(normed, o, run.unlaid(totals.T), gate, weight, out_dtype, jnp.float32)
     elif after is not None:
         read = o.astype(after.read_in or jnp.float32)
