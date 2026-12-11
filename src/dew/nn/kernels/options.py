@@ -491,8 +491,8 @@ def _single_device(inputs) -> Sharding | None:
     """A call over committed single-device inputs commits its inferred results to that same device.
     The trace and lowering can omit this placement, which a later program reading the results needs."""
     placed = {leaf.sharding for leaf in jax.tree.leaves(inputs)
-              if (isinstance(leaf, jax.Array) and leaf.committed
-                  or isinstance(leaf, jax.ShapeDtypeStruct) and leaf.sharding is not None)}
+              if (isinstance(leaf, jax.Array) and leaf.committed)
+              or (isinstance(leaf, jax.ShapeDtypeStruct) and leaf.sharding is not None)}
     if len(placed) == 1:
         sharding, = placed
         if not isinstance(sharding, NamedSharding) and sharding.num_devices == 1:
@@ -796,12 +796,9 @@ class OuterProgram:
             collections.OrderedDict())
         # What each call's key runs, read without the lock: a call of a signature compiled before costs its
         # key and a lookup (row 3326) and, where a refusal moved the registry since, the refusals its trace
-        # read (`_holding`). A compile within `collecting` is kept by its call's abstract signature too
-        # (`_Shapes`), which a later call over arrays alike in it runs, tracing nothing (`_shaped_for`); a
-        # call whose arrays differ in any of it (a sharding the shapes did not state) misses and traces,
-        # never running another program's executable.
+        # read (`_holding`). Live and warmed calls share one reservation per abstract signature. Each
+        # live call keeps its own fast dispatch key as an alias (`_resolved`).
         self._kept: dict[Hashable, tuple[_Kept, ...]] = {}
-        self._collected = False
         self._compiling = threading.Lock()
         held_until_release(self)
 
@@ -810,7 +807,6 @@ class OuterProgram:
         with self._compiling:
             self._compiles.clear()
             self._kept.clear()
-            self._collected = False
 
     def _jitted(self) -> jax.stages.Wrapped:
         """Its jit, of a callable of its own, past JAX's trace cache (a relowering's, `compiled`)."""
@@ -1006,7 +1002,6 @@ class OuterProgram:
                 with self._compiling:
                     self._compiles[kept.reserved] = settled
                     self._kept_under(shapes, kept)
-                    self._collected = True
                     self._bounded()
             _facts.replay(kept.reads)
             executable = kept.executable
@@ -1017,7 +1012,6 @@ class OuterProgram:
             return _outputs(executable.out_info, kept.weak_types)
         if (together := _TOGETHER.get()) is not None:
             abstract, dynamic, named = self._keyed(args, kwargs, _abstract_signature)
-            self._collected = True
             outputs = self._together(together, (_Shapes(abstract), refusals), args, kwargs)
             inferred = None if self.arguments.get("out_shardings") is not None else _single_device(
                 (dynamic, named))
@@ -1037,46 +1031,22 @@ class OuterProgram:
         return self._resolved(key, args, kwargs, refusals), dynamic, named
 
     def _resolved(self, key: Hashable, args: tuple, kwargs: dict, refusals: tuple) -> jax.stages.Compiled:
-        """The executable a call under `key` runs: the one kept under it, else one a compile within
-        `collecting` kept for a call alike in its abstract signature (`_shaped_for`), else compiled
-        (`_kept_for`); the facts its trace read replayed, which no trace of this call reads (`_settle`), its
-        executable read once, so what its `running` blocks admit is what runs, a guided replacement past it
-        (`guided`)."""
+        """The executable a call runs. On a dispatch miss join its shape's compilation, whichever
+        caller reserved it first. The executable and its dispatch aliases share one lifetime."""
         kept = _holding(self._kept.get(key, ()), refusals)
         if kept is None:
-            kept = (self._shaped_for(key, args, kwargs, refusals)
-                    or self._kept_for(key, args, kwargs, refusals))
+            abstract = self.abstract_of(args, kwargs)
+            shapes = _Shapes(abstract)
+            kept = (_holding(self._kept.get(_Shapes(abstract, collected=True), ()), refusals)
+                    or _holding(self._kept.get(shapes, ()), refusals)
+                    or self._kept_for(shapes, args, kwargs, refusals))
+            with self._compiling:
+                if kept in self._kept.get(kept.reserved[0], ()):
+                    self._compiles.move_to_end(kept.reserved)
+                    self._kept_under(key, kept)
+                    self._bounded()
         _facts.replay(kept.reads)
         return kept.executable
-
-    def _shaped_for(self, key: Hashable, args: tuple, kwargs: dict, refusals: tuple) -> _Kept | None:
-        """What a compile within `collecting` kept for a call alike in its abstract signature (`_Shapes`),
-        kept from here on under this call's `key` too and run, tracing nothing; None where none was, or its
-        trace's facts hold no longer under `refusals` (`_holding`). A later call alike in it under another
-        key (an array its last step committed where the first call's was not, or placed under an equal
-        sharding of another object) runs it, where it compiled the program again (a host step's EMA update at
-        its second step)."""
-        if not self._collected:
-            return None
-        abstract = self.abstract_of(args, kwargs)
-        shapes = _Shapes(abstract, collected=True)
-        kept = _holding(self._kept.get(shapes, ()), refusals)
-        if kept is None:
-            shapes = _Shapes(abstract)
-            kept = _holding(self._kept.get(shapes, ()), refusals)
-            if kept is None and (shapes, refusals) in self._compiles:
-                # A background warm-up may still own the reservation. Join it through the same
-                # fact and refusal checks a concurrent live call makes.
-                kept = self._kept_for(shapes, args, kwargs, refusals)
-        if kept is None:
-            return None
-        with self._compiling:
-            if kept not in self._kept.get(shapes, ()):
-                return None
-            self._compiles.move_to_end(kept.reserved)
-            self._kept_under(key, kept)
-            self._bounded()
-        return kept
 
     def _bounded(self) -> None:
         """Hold no more than `CACHED` compiles, the least recently used let go first with what they kept
