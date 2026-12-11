@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import functools
 from collections.abc import Callable, Iterator, Mapping, Sequence
 
 import jax
@@ -350,28 +351,42 @@ def tangent(name: str, layout: str, primals: Sequence, directions: Sequence, val
     kept = tuple(axis for axis in range(rank) if axis not in reduced)
     order = (*kept, *reduced)
 
-    def laid(operand) -> bool:
-        # A value of the primals' shape (a unit norm's row, `tangent_cases.unit_rows`), laid out as they are.
-        return jnp.shape(operand) == shape and any(shape[axis] != 1 for axis in reduced)
+    # Each value's role its meaning's output states (`_laid`): a row of the primals' shape (a unit norm's,
+    # `tangent_cases.unit_rows`) laid out as they are, or a reduction's, its reduced dims dropped where it
+    # kept them; never read off the value's shape, which a reduced axis of one leaves alike.
+    laid = _laid(name, len(primals), len(reduced))
 
     def reduction(operand):
-        # A reduction's value (each of a rows declaration's, `tangent_cases`): its reduced dims dropped
-        # where it kept them.
         return jnp.squeeze(operand, reduced) if jnp.ndim(operand) == rank else operand
 
     operands = [jnp.transpose(jnp.broadcast_to(operand, shape), order) for operand in (*primals, *directions)]
-    operands += [jnp.transpose(operand, order) if laid(operand) else reduction(operand) for operand in values]
+    operands += [jnp.transpose(operand, order) if row else reduction(operand)
+                 for operand, row in zip(values, laid, strict=True)]
     if kept:
         found = _mapped(form, len(kept) - 1)(*operands)
     else:
         found = tuple(leaf[0] for leaf in form(*(operand[None] for operand in operands)))
 
-    def back(leaf, of):
-        if laid(of):
+    def back(leaf, of, row: bool):
+        if row:
             return jnp.transpose(leaf, tuple(int(axis) for axis in np.argsort(order)))
         return jnp.expand_dims(leaf, reduced) if jnp.ndim(of) == rank else leaf
 
-    return jax.tree.unflatten(structure, [back(leaf, of) for leaf, of in zip(found, values, strict=True)])
+    return jax.tree.unflatten(structure, [back(leaf, of, row)
+                                          for leaf, of, row in zip(found, values, laid, strict=True)])
+
+
+@functools.cache
+def _laid(name: str, primals: int, reduced: int) -> tuple[bool, ...]:
+    """Which of a rows declaration's values are rows of its primals' shape, as its meaning's outputs state
+    them (`tangent_meanings.MEANINGS`): traced over primals of one kept axis and `reduced` reduced ones, each
+    of extent two, an output of that shape a row and any other a reduction's."""
+    from dew.algebra import tangent_meanings
+
+    shape = (2,) * (1 + reduced)
+    found = jax.eval_shape(tangent_meanings.MEANINGS[name],
+                           *(jax.ShapeDtypeStruct(shape, jnp.float32) for _ in range(primals)))
+    return tuple(leaf.shape == shape for leaf in jax.tree.leaves(found))
 
 
 def _derivative(name: str, operands: Sequence, values: int) -> tuple:

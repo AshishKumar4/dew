@@ -11,9 +11,9 @@ output and the gradients of its input and every parameter (`reference_error.with
 cotangent) are held to the layer with the join named apart (`generation.chosen`, check 1) from the layer in
 float64 with them apart, as tests/test_joined.py holds a join.
 
-The kernels under test are the joins', named `joined` where the cells run them (the selector's own pick is the
-projections apart where the join measured no faster on the generation, `dew.nn.joined.JOINED_FASTER`): the
-cells' `CHOICES` are `gate_up`, `delta_gates` and `qkv`, a cell running its own. Every other choice a layer
+The kernels under test are the joins', named `joined` where the cells run them (the selector's own pick
+wherever the join's requirements hold, `dew.nn.joined.JOINS`): the cells' `CHOICES` are `gate_up`,
+`delta_gates` and `qkv`, a cell running its own. Every other choice a layer
 reports (the products' `grouped_matmul`, the gated product's `swiglu`, the delta net's `rms_norm`,
 `short_conv` and `gated_delta_rule`, the attention layer's `attention`) runs at XLA, and the fused MLP's
 `gated_mlp` apart, each named in the cell (`UNFUSED`), so the layer's other kernels leave the join's check as

@@ -70,15 +70,17 @@ def squash(r):
     return r / (1.0 + jnp.abs(r))
 
 
-def unit_rows(x):
+def unit_rows(x, eps: float | None = None):
     """A row over its L2 length and the row's inverse length: `w rsqrt(sum(w^2) + eps)` of the row `w` in at
-    least float32 and `rsqrt(sum(w^2) + eps)`, eps under the root (`precision.L2NORM_EPS`):
+    least float32 and `rsqrt(sum(w^2) + eps)`, eps under the root (`precision.L2NORM_EPS` where None):
     `precision.l2norm`'s meaning, its inverse length an output of its own, so an order above the first reads
-    it through the derived rule, never `rsqrt`'s own derivative."""
+    it through the derived rule, never `rsqrt`'s own derivative. The eps is a static of the value: the law
+    that derives its tangent (`dew.algebra.unit_norm`) reads it nowhere."""
     from dew.nn.precision import L2NORM_EPS
 
     wide = _wide(x)
-    inverse = jax.lax.rsqrt(jnp.sum(jnp.square(wide), axis=_reduced(x), keepdims=True) + L2NORM_EPS)
+    floor = L2NORM_EPS if eps is None else eps
+    inverse = jax.lax.rsqrt(jnp.sum(jnp.square(wide), axis=_reduced(x), keepdims=True) + floor)
     return wide * inverse, jnp.squeeze(inverse, _reduced(x))
 
 
