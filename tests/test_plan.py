@@ -44,13 +44,7 @@ from dew.state import TrainState, apart
 from dew.telemetry.compiles import Compiles, Ledger
 from dew.training import Trainer, TrainerAdvanced
 from dew.training.compiler import UNPLACED_REFUSED
-from dew.training.memory import (
-    FirstRunFailed,
-    first_run,
-    local_devices,
-    memory_record,
-    step_fits,
-)
+from dew.training.memory import FirstRunFailed, first_run, local_devices, memory_record, step_fits
 from dew.training.planning import SEARCHED, Companion, PlanRefused, Trials
 
 ROWS, SEQ = 32, 16

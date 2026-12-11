@@ -24,6 +24,7 @@ def _decoder(*, remat=None, rows=8, seed=0, dtype=jnp.bfloat16):
     from dew.batch import TEXT_KEY
     from dew.nn.backbones.causal_transformer import CausalTransformer
     from dew.objectives.lm import LMObjective
+
     model = CausalTransformer(vocab_size=64, emb_features=32, num_layers=2, num_heads=2,
                               num_kv_heads=1, mlp="swiglu", mlp_features=64, max_seq_len=16, qk_norm=True,
                               tie_embeddings=True, dtype=dtype, remat=remat)
@@ -52,7 +53,7 @@ def _trained(optimizer, *, copies, steps=3, accumulation=1, split="auto", rows=8
         # A configured optimizer built over the run's updates, as a fit builds it.
         trainer._horizon(steps // accumulation)
         state = trainer.initial_state()
-        batches = [batch] if not long else [batch, long]
+        batches = [batch, long] if long else [batch]
         programs = [trainer.compile(state, inputs) for inputs in batches]
     losses = []
     for index in range(steps):
