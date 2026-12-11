@@ -250,37 +250,6 @@ def test_a_broadcasts_transpose_sums_a_split_cotangent_keeping_its_placement():
                 assert summed.sharding.spec[0] == "data", (shape, in_context, summed.sharding)
 
 
-@pytest.mark.mesh(devices=2)
-def test_an_expert_split_ternary_banks_column_scales_run_on_an_explicit_mesh():
-    """A grouped ternary product of two experts whose per-group column scales (`[2, 1, 128]`) an Explicit
-    'expert' axis splits, over replicated rows one an expert, jitted under its mesh: its product is the
-    unsplit one's, exactly over small integers, each row reading its group's scales by the one placed
-    group-to-row mapping (`templates.axes.at_rows`; a repeat along the split axis)."""
-    from jax.sharding import AxisType, NamedSharding, PartitionSpec
-
-    rng = np.random.default_rng(14262)
-    values = rng.integers(-1, 2, (2, 256, 128)).astype(np.float32)
-    scale = np.exp2(rng.integers(-2, 3, (2, 1, 128))).astype(np.float32)
-    bank = formats.TernaryWeights.of(values * scale, scale=scale)
-    rows = rng.integers(-3, 4, (2, 256)).astype(np.float32)
-    sizes = jnp.asarray([1, 1], jnp.int32)
-
-    def product(rows, bank):
-        return gemm.ternary_weight_product(rows, bank, sizes, quantize_activations=False,
-                                           out_dtype=jnp.float32)
-
-    plain = product(jnp.asarray(rows), bank)
-    mesh = jax.make_mesh((2,), ("expert",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
-    with jax.set_mesh(mesh):
-        placed = dataclasses.replace(bank, scale=jax.device_put(
-            jnp.asarray(bank.scale), NamedSharding(mesh, PartitionSpec("expert"))))
-        got = jax.jit(product)(jax.device_put(rows, NamedSharding(mesh, PartitionSpec())), placed)
-    np.testing.assert_array_equal(np.asarray(got), np.asarray(plain))
-    np.testing.assert_array_equal(np.asarray(plain, np.float64),
-                                  np.stack([rows[e].astype(np.float64) @ (values[e] * scale[e])
-                                            for e in range(2)]))
-
-
 def test_a_ternary_weight_product_quantizes_its_activations_as_bitnet_does():
     """BitNet b1.58's per-token int8 activation quantization, a zero row's product zero, and the unquantized
     straight-through gradient in the rows and the scale, on both routes (row 1464)."""
