@@ -562,46 +562,21 @@ def decision_objective(refinement: RefinementLoss | None, *, scored=False):
 
 
 def test_a_decision_rows_id_is_its_questions_however_its_options_are_drawn():
-    """A decision row's id names its source example and the questions it asks, stamped before its layout
-    draws its options' order (row 16030): one example read under eight seeds lays its options in more than
-    one order and names its row by one id under all of them, which ids hashed from the laid tokens would
-    not."""
-    from decision_support import decision_rows
-
-    from dew.decision import Choice, Example
-
-    team = Choice("Which team?", ["billing", "technical", "sales", "legal"])
-    refined = decision_objective(RefinementLoss(0.5))
-    field = refined.data().pack.fields[0]
-    read = [next(decision_rows([Example("charged twice", {"team": team}, {"team": 0})], 1,
-                               objective=refined.data(), seed=seed).train(DataPartition()))
-            for seed in range(8)]
-    assert len({np.asarray(batch[field]).tobytes() for batch in read}) > 1
-    assert int(np.asarray(read[0][DOCUMENTS_FIELD])[..., 0].max()) >= 0
-    assert len({np.asarray(batch[DOCUMENTS_FIELD]).tobytes() for batch in read}) == 1
-
-
-def test_grouped_siblings_trained_apart_take_ids_of_their_own_however_their_options_are_drawn():
-    """Two grouped examples that no consistency term ties train apart, each a row of its own at their
-    record's one source position, asking a question of one name (row 16030): each row's id names its example's
-    place among its siblings, so the two take two ids, and the same two under eight seeds that draw their
-    options in more than one order."""
+    """An ordinary example and two siblings from one record take distinct IDs before their options shuffle."""
     from decision_support import decision_rows
 
     from dew.decision import Choice, Example, GroupedExamples
 
     team = Choice("Which team?", ["billing", "technical", "sales", "legal"])
-    siblings = GroupedExamples((Example("charged twice", {"team": team}, {"team": 0}),
-                                Example("site down", {"team": team}, {"team": 1})))
-    refined = decision_objective(RefinementLoss(0.5))
-    field = refined.data().pack.fields[0]
-    read = [next(decision_rows([siblings], 2, objective=refined.data(), seed=seed).train(DataPartition()))
-            for seed in range(8)]
-    assert len({np.asarray(batch[field]).tobytes() for batch in read}) > 1
-    named = [sorted(tuple(int(half) for half in row) for window in np.asarray(batch[DOCUMENTS_FIELD])
-                    for row in window if row[0] >= 0) for batch in read]
-    assert len(named[0]) == 2 and named[0][0] != named[0][1], named[0]
-    assert all(ids == named[0] for ids in named), named
+    a, b = (Example(state, {"team": team}, {"team": i}) for i, state in 
+            enumerate(("charged twice", "site down")))
+    objective = decision_objective(RefinementLoss(0.5)).data()
+    batches = [next(decision_rows([a, GroupedExamples((a, b))], 3, objective=objective, seed=seed)
+                    .train(DataPartition())) for seed in range(8)]
+    assert len({np.asarray(batch[objective.pack.fields[0]]).tobytes() for batch in batches}) > 1
+    ids = [sorted(tuple(pair) for row in batch[DOCUMENTS_FIELD] for pair in row if pair[0] >= 0)
+           for batch in batches]
+    assert len(set(ids[0])) == 3 and all(named == ids[0] for named in ids)
 
 
 def test_a_decision_objectives_rows_each_take_their_term_at_their_questions_mass():

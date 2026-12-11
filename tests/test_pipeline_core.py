@@ -354,6 +354,7 @@ def test_a_saved_plan_naming_an_encoder_by_its_earlier_path_resumes_as_one_namin
 
     @dataclasses.dataclass(frozen=True)
     class Cast:
+        identity = "cast@1"
         head: DecisionHead
 
         def __call__(self, row):
@@ -379,8 +380,30 @@ def test_a_saved_plan_naming_an_encoder_by_its_earlier_path_resumes_as_one_namin
         for saved_state in (state, json.dumps(legacy).encode()):
             resumed.set_state(saved_state)
             np.testing.assert_array_equal(next(resumed)["id"], expected)
-    with contextlib.closing(opened(Cast(DecisionHead(64, dtype=jax.numpy.float32)))) as changed, pytest.raises(ValueError):
+    with contextlib.closing(opened(Cast(DecisionHead(64, dtype=jax.numpy.float32)))) as changed, (
+            pytest.raises(ValueError)):
         changed.set_state(state)
+
+    # A finished phase keeps a digest of each host transform, not that transform in its order.
+    from dew.data import Phase, Steps, phases
+
+    host = Cast(DecisionHead(64, dtype=np.dtype("bfloat16")))
+    chain = phases(Phase(Pipeline(source()).named("first"), Steps(1)),
+                   Phase(Pipeline(source()).named("rest")))
+    training = compile(chain.batch(2), read="streamed", host=(host,), loading=READ, resume="exact").train
+    with contextlib.closing(training(DataPartition())) as active, (
+            contextlib.closing(training(DataPartition()))) as restored:
+        next(active)
+        next(active)
+        held = json.loads(active.get_state())
+        identities = held["dew_step_phases"]["identities"]
+        order, _, raw = identities[0].rpartition(" under plan ")
+        parts = json.loads(raw)
+        step = StepIdentity.of(host).semantic()
+        parts["manifest steps"][-1] = fingerprint({**step, "config": earlier(step["config"])})[:12]
+        identities[0] = f"{order} under plan {json.dumps(parts, sort_keys=True)}"
+        restored.set_state(json.dumps(held).encode())
+        np.testing.assert_array_equal(next(active)["id"], next(restored)["id"])
 
     @dataclasses.dataclass(frozen=True)
     class Convert:

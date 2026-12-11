@@ -207,7 +207,7 @@ def _host_spelling(config: JSON) -> Iterator[JSON]:
                         variants = values[list(config).index("dtype")]
                         for cls in (getattr(jax.numpy, name, None), np.dtype(name).type):
                             if isinstance(cls, type):
-                                named = {"class": f"{cls.__module__}.{cls.__qualname__}"}
+                                named: JSON = {"class": f"{cls.__module__}.{cls.__qualname__}"}
                                 if named not in variants:
                                     variants.append(named)
             for variant in itertools.product(*values):

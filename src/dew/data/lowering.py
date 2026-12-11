@@ -1210,9 +1210,7 @@ _UNPLACED = (Prefetch, Workers, MapBatch)
 batches, so a resume cuts the batches before them (`_Build.batched`)."""
 
 
-def _member_key(members: Sequence[str], index: int) -> int:
-    """A mixture member's key for its random draws (`_member_keys`), as a seed."""
-    key = _member_keys(members)[index]
+def _member_key(key: str) -> int:
     return int.from_bytes(hashlib.blake2b(key.encode(), digest_size=8).digest(), "big")
 
 
@@ -1340,32 +1338,29 @@ class _Build:
         return self._member(index, None if self.pool is None else self._shares[index])
 
     def member_builds(self, capacities: Sequence[int | None]) -> list[_Build]:
-        """Every member's build (`child`), the pool shared out once for them all within each member's
-        `capacities` (`dew.data.pipeline.allocation`, `capacities`)."""
+        """All members with their shares of the pool, capped by the shards they can read."""
         if self.pool is None or not capacities:
-            return [self.child(index) for index in range(len(self.lowering.children))]
+            return [self.child(index) for index in range(len(self.keys))]
         counts = allocation(self.pool.count, self._weights, tuple(capacities))
-        return [self._member(index, Workers(count, self.pool.buffer)) for index, count in enumerate(counts)]
+        return [self._member(i, Workers(count, self.pool.buffer)) for i, count in enumerate(counts)]
+
+    @functools.cached_property
+    def keys(self) -> tuple[str, ...]:
+        return _member_keys(strings(self.lowering.order["members"], "mixture members"))
 
     @functools.cached_property
     def _weights(self) -> tuple[float, ...]:
-        """A mixture's draw weights (`_Lowering.draws`), which its members share its workers by; phases' and
-        a concatenation's, each read in turn, equal."""
-        return tuple(self.lowering.draws) or (1.0,) * len(self.lowering.children)
+        return self.lowering.draws or (1.0,) * len(self.keys)
 
     @functools.cached_property
     def _shares(self) -> tuple[Workers, ...]:
-        """Each member's share of the pool (`allocation`), worked out once for the build: a member's build
-        asked of each of a thousand corpora worked it out whole for each."""
         assert self.pool is not None
         return tuple(Workers(count, self.pool.buffer) for count in allocation(self.pool.count, self._weights))
 
     def _member(self, index: int, pool: Workers | None) -> _Build:
-        members = strings(self.lowering.order["members"], "mixture members")
         loading = self.loading if pool is None else dataclasses.replace(self.loading, workers=pool.count)
-        # A member's own mixes stamp nothing: only the phase's mix draws what other phases read on.
         return dataclasses.replace(self, lowering=self.lowering.children[index], loading=loading, pool=pool,
-                                   corpus=(*self.corpus, _member_key(members, index)), stamped=frozenset())
+                                   corpus=(*self.corpus, _member_key(self.keys[index])), stamped=frozenset())
 
     def pooled(self, pipeline: Pipeline) -> _Build:
         """This build with its loading workers moved before the first step that can't carry what it
@@ -1507,7 +1502,7 @@ class _Build:
         builds, parents = self.members(pipeline, partition, positioned)
         # A run bounded in examples counts each member's where its rows are delivered: each row says the
         # member it was drawn from (`MEMBER`, `counted_members`).
-        keys = _member_keys(strings(self.lowering.order["members"], "mixture members"))
+        keys = self.keys
         tagged = bool(self.counted_members(pipeline))
         # A mix whose members later phases read on draws each by its own read, whose positions it saves by
         # key and whose draws it stamps (`Stamping`).
@@ -1572,9 +1567,8 @@ class _Build:
         source = pipeline.source
         if self.global_order or not isinstance(source, Mixture) or not self.counting(pipeline):
             return ()
-        keys = _member_keys(strings(self.lowering.order["members"], "mixture members"))
         return tuple((key, _name(child), _label(child))
-                     for key, child in zip(keys, source.pipelines, strict=True))
+                     for key, child in zip(self.keys, source.pipelines, strict=True))
 
     def indexed(
         self, pipeline: Pipeline, source: Source, partition: DataPartition, last: int, *, marked: bool = False

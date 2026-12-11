@@ -759,7 +759,7 @@ def _own_key(branch: Pipeline) -> int | None:
     """A named chain's own key, read outside any mixture: the key a mixture keys it by as its first member
     of that name (`_member_key`), which its shuffles draw by from plan version 9 (`_Build.ordered`), so it
     reads one order mixed and alone; None for a chain given no name."""
-    return None if branch.name is None else _member_key(_members([branch]), 0)
+    return None if branch.name is None else _member_key(_member_keys(_members([branch]))[0])
 
 
 def _build(branch: Pipeline, read: Read, loading: Loading, *, batch: int, training: bool, seed: int = 0,

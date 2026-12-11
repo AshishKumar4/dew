@@ -363,9 +363,8 @@ def _placed(pipeline: Pipeline, place: tuple[int, ...] = ()) -> Iterator[tuple[t
     store's own name (`_name`) a promoted generation's or a pinned store's may."""
     source = pipeline.source
     if isinstance(source, Mixture | Phases):
-        members = _members(source.pipelines)
-        for index, child in enumerate(source.pipelines):
-            yield from _placed(child, (*place, _member_key(members, index)))
+        for key, child in zip(_member_keys(_members(source.pipelines)), source.pipelines, strict=True):
+            yield from _placed(child, (*place, _member_key(key)))
     else:
         yield place, pipeline
 

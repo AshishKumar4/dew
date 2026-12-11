@@ -929,7 +929,8 @@ def test_a_gated_runs_resume_keeps_the_exit_weight_its_record_states(tmp_path):
                      else record.objective)
         named = dataclasses.replace(record.trainer, name=name)
         dataclasses.replace(record, objective=objective, trainer=named).save(str(directory))
-        resumed, _ = trained(run, tmp_path, name, trainer={"name": name, "steps": 2, "checkpoint_final": True})
+        resumed, _ = trained(run, tmp_path, name,
+                             trainer={"name": name, "steps": 2, "checkpoint_final": True})
         assert int(resumed.step) == 2
     for directory in (earlier, later):
         assert max(scalars(trained_record(directory, {"trainer.steps": 2}))) == 2
