@@ -14,7 +14,6 @@ import json
 import logging
 import os
 
-import lane_environment
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -40,7 +39,7 @@ VOCAB, SEQ_LEN, BATCH = 96, 16, 8
 TINY_SHARD = 256
 LADDER_VOCAB = 16384
 """The vocabulary of `fine_tune`'s step whose need at one microbatch on its own rung exceeds both its need
-at two and the rung above's at one (`needing_microbatches`): its head's logits, which a second microbatch
+at two and the rung above's at one: its head's logits, which a second microbatch
 halves and the head's tile cuts, outweigh the 32 MiB workspace cuBLASLt takes for a scanned stack's sliced
 layer GEMMs on an H100, which neither lowers (at `VOCAB`, measured on sm90: 34,286,874 B whole and with
 its head tiled alike). At 65,536 the fused tiled head, which holds every column of its 128 tokens, needs
@@ -153,89 +152,51 @@ def test_a_bfloat16_decoders_step_compiles_ahead_for_an_a100():
     assert compile_ahead(trainer, token_rows(VOCAB, BATCH, SEQ_LEN + 1)).starts
 
 
-ROOMY = 2**36
-"""The bytes a compile-only GPU states (`gpus`' default) where a step's need is measured: room for any of
-`fine_tune`'s compiles, so its need does not depend on it (`memory.step_fits`)."""
-
-
-def _need(split: int, *, up: bool = False) -> int:
-    """What `fine_tune`'s step needs beside what a device holds, as its plan's search reads it (`limit -
-    headroom`, `memory.step_fits`): compiled ahead at `split` microbatches on its own rung, or with `up` the
-    rung above it, its search's first climb (`memory.recompute_more`: the head's tile, before any remat),
-    under `ROOMY`."""
+def test_compiling_ahead_with_its_frontier_lists_each_rung_above_its_plan_at_fewer_microbatches(
+        tmp_path, monkeypatch):
+    """Size the step on roomy devices, admit it on tight ones and replay the recorded plan.
+    A frontier lists only configurations that improve the microbatch count, besides offloaded siblings."""
+    from dew._devices import pool_share
+    from dew.nn.backbones.decoder_block import REMAT_POLICIES, remat_record
     from dew.training.ahead import compile_ahead
-    from dew.training.memory import recompute_more
+    from dew.training.memory import recompute_more, recompute_record
 
-    trainer = fine_tune(MeshSpec().build(gpus("sm90")), split=split, vocab=LADDER_VOCAB)
-    if up:
-        assert recompute_more(trainer.objective)
-    plan = record(compile_ahead(trainer, token_rows(LADDER_VOCAB, BATCH, SEQ_LEN + 1)).plan, "plan")
-    return ROOMY - listed(plan["probes"], "probes", read=record, what="probes")[0]["headroom"]
+    roomy = 2**36
+    rows = token_rows(LADDER_VOCAB, BATCH, SEQ_LEN + 1)
 
+    def build(limit, split="auto"):
+        return fine_tune(MeshSpec().build(gpus("sm90", limit=limit)), split=split, vocab=LADDER_VOCAB)
 
-@pytest.fixture(scope="module")
-def needing_microbatches(tmp_path_factory) -> int:
-    """Bytes a compile-only GPU states for `fine_tune`'s step to need several microbatches at its own rung
-    with a rung above it fitting at fewer, read from the step's own compiles (`_need`): the larger of its
-    own rung's need at two microbatches and the rung above's whole, where its own rung's need whole is more
-    (the scenario's condition, which the step's figures state or the cell says they do not). The needs are
-    measured under `ROOMY`, where XLA's scheduler, which reads the memory a target states, may need more
-    than under the limit; the admitted search under the limit is the judge (`plan["split"] > 1`, a frontier),
-    and where it goes red the three needs are measured again under the limit, never a margin added."""
-    with pytest.MonkeyPatch.context() as patch:
-        lane_environment.per_test_settings(patch, tmp_path_factory.mktemp)
-        patch.setenv("DEW_RUNG_RECORDS", str(tmp_path_factory.mktemp("needs")))
-        whole, halves, above = _need(1), _need(2), _need(1, up=True)
+    def need(split, up=False):
+        trainer = build(roomy, split)
+        if up:
+            assert recompute_more(trainer.objective)
+        plan = record(compile_ahead(trainer, rows).plan, "plan")
+        return roomy - plan["probes"][0]["headroom"]
+
+    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "needs"))
+    whole, halves, above = need(1), need(2), need(1, up=True)
     limit = max(halves, above)
     assert whole > limit, (whole, halves, above)
-    return limit
+    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "rungs"))
+    cold = build(limit)
+    earlier = compile_ahead(cold, rows)
+    admitted_plan = record(earlier.plan, "plan")
+    assert admitted_plan["split"] > 1
+    at_its_plan(admitted_plan, listed(admitted_plan["probes"], "probes", read=record, what="probes"))
+    assert cold.plan == earlier.plan and recompute_record(cold.objective) == admitted_plan["remat"]
+    pool = record(admitted_plan["pool"], "pool")
+    assert pool["source"] == "compile_only" and pool["share"] == pool_share() and pool["limit"] == limit
+    assert not earlier.tuned and admitted_plan["autotuned"] is False
 
-
-@pytest.fixture(scope="module")
-def admitted(tmp_path_factory, needing_microbatches):
-    """`fine_tune`'s step compiled ahead on GPUs of `needing_microbatches`, its plan kept beside the
-    compilation cache as every search keeps its own (`DEW_RUNG_RECORDS`): the records' directory, the
-    trainer and its `AheadOfTime`, admitted once for the module, and the limit."""
-    from dew.training.ahead import compile_ahead
-
-    records = tmp_path_factory.mktemp("rungs")
-    with pytest.MonkeyPatch.context() as patch:
-        # The module's own data and Hub caches, as each test's (`own_settings`), its rung records `records`.
-        lane_environment.per_test_settings(patch, tmp_path_factory.mktemp)
-        patch.setenv("DEW_RUNG_RECORDS", str(records))
-        trainer = fine_tune(MeshSpec().build(gpus("sm90", limit=needing_microbatches)), split="auto",
-                            vocab=LADDER_VOCAB)
-        ahead = compile_ahead(trainer, token_rows(LADDER_VOCAB, BATCH, SEQ_LEN + 1))
-    return records, trainer, ahead, needing_microbatches
-
-
-@pytest.mark.shared_setup("admitted")
-def test_compiling_ahead_with_its_frontier_lists_each_rung_above_its_plan_at_fewer_microbatches(
-        admitted, monkeypatch):
-    """With its frontier asked, a step compiled ahead on GPUs whose memory its plan needs several
-    microbatches for reports, past the plan it takes and saves, each rung above it that fits at fewer
-    microbatches than every plan before it, at the fewest that fit there (rows 2115, 3108, 3110): the plans
-    a run's speed is chosen among on its GPUs (tools/benchmark_step.py times each), the run naming the one it
-    takes. A rung at as many microbatches as one below it is none of them. The run is left at its plan. Its
-    search starts at the plan admitted before it (`admitted`), kept beside the compilation cache, as a run
-    after another starts at its recorded plan: that plan's compile alone, the frontier read above it."""
-    from dew.training.ahead import compile_ahead
-    from dew.training.memory import recompute_record
-
-    records, _, earlier, limit = admitted
-    monkeypatch.setenv("DEW_RUNG_RECORDS", str(records))
-    trainer = fine_tune(MeshSpec().build(gpus("sm90", limit=limit)), split="auto", vocab=LADDER_VOCAB)
-    ahead = compile_ahead(trainer, token_rows(LADDER_VOCAB, BATCH, SEQ_LEN + 1), frontier=True)
+    trainer = build(limit)
+    ahead = compile_ahead(trainer, rows, frontier=True)
     plan = record(ahead.plan, "plan")
     probes = listed(plan["probes"], "probes", read=record, what="probes")
-    # A sibling that offloads what the ladder's top recomputes sits at that top's split (row 1932).
-    from dew.nn.backbones.decoder_block import REMAT_POLICIES, remat_record
-
     offloaded = remat_record(REMAT_POLICIES["minimal_offloaded"])
     frontier = [entry for entry in listed(plan["frontier"], "frontier", read=record, what="frontier")
                 if entry["remat"] != offloaded]
     rung = ("split", "remat", "head_tile", "head_fused", "xla_defaults", "narrow")
-    admitted_plan = record(earlier.plan, "admitted plan")
     assert {name: plan[name] for name in rung} == {name: admitted_plan[name] for name in rung}
     assert len(probes) == 1
     splits = [plan["split"], *(entry["split"] for entry in frontier)]
@@ -838,26 +799,7 @@ def at_its_plan(plan, probes) -> None:
     assert any(probe["split"] == plan["split"] and probe["fits"] is True for probe in own), own
     assert not any(probe["split"] < plan["split"] and probe["fits"] is True for probe in own), own
 
-@pytest.mark.shared_setup("admitted")
-def test_compiling_ahead_on_gpus_its_plan_needs_microbatches_for_admits_it(admitted):
-    """A step compiled ahead on GPUs whose memory its plan needs several microbatches for searches for its
-    plan, the fewest microbatches that fit, which fits (`at_its_plan`), and saves it, the run left at its
-    plan; the plan states the limit it was made against, its GPUs' stated memory at the share their loading
-    run takes (`pool_record`). Compiled on compile-only GPUs outside a prepare into the cache, it is XLA's
-    untuned program, which its record says (`AheadOfTime.tuned`, `compiling.autotuned`)."""
-    from dew._devices import pool_share
-    from dew.training.memory import recompute_record
 
-    _, trainer, ahead, limit = admitted
-    plan = record(ahead.plan, "plan")
-    probes = listed(plan["probes"], "probes", read=record, what="probes")
-    assert plan["split"] > 1
-    at_its_plan(plan, probes)
-    assert trainer.plan == ahead.plan and recompute_record(trainer.objective) == plan["remat"]
-    pool = record(plan["pool"], "pool")
-    assert pool["source"] == "compile_only" and pool["share"] == pool_share()
-    assert pool["limit"] == limit
-    assert not ahead.tuned and plan["autotuned"] is False
 
 @COMPILES_ON_CPU
 def test_a_program_compiled_for_a_compile_only_gpu_is_refused_by_the_keeper_not_crashed_on():

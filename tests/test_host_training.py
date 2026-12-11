@@ -653,7 +653,7 @@ def streamed_only() -> int:
 
 
 @pytest.mark.usefixtures("scanned_stacks")
-def test_a_fit_its_devices_hold_only_streamed_trains_as_the_streamed_layout_states():
+def test_a_fit_its_devices_hold_only_streamed_trains_as_the_streamed_layout_states(tmp_path):
     """A fresh fit on GPUs (the host's CPUs standing in for H100s, `stand_in_gpus`) that hold the step
     streaming its parameters from the host and not the step keeping the state on them (its Adam state
     beside its parameters) streams, the one plan they hold: it is laid out as `Layout(host=("variables",))`
@@ -668,20 +668,29 @@ def test_a_fit_its_devices_hold_only_streamed_trains_as_the_streamed_layout_stat
         # The chosen run reads the steps the needs' fits traced; the given run, compared with it bit for
         # bit, traces its own.
         chosen = streaming_decoder(optimizer=STREAMING_ADAM)
-        trained = chosen.fit(streaming_data(), steps=2, log_every=100)
+        trained = chosen.fit(streaming_data(), steps=3, log_every=100)
         given = streaming_decoder(Layout(host=("variables",)))
-        expected = given.fit(streaming_data(), steps=2, log_every=100)
+        expected = given.fit(streaming_data(), steps=3, log_every=100)
         # A run that states the device layout, `Layout()` written out, keeps it, refused where its devices
         # do not hold it, never streamed in its place (row 9016: equal to the default, it was read as none
         # stated and streamed).
         stated = streaming_decoder(Layout(), optimizer=STREAMING_ADAM)
         with pytest.raises(PlanRefused):
             stated.fit(streaming_data(), steps=1, log_every=100)
+        path = str(tmp_path / "run")
+        streaming_decoder(checkpoints=Checkpoints(path), optimizer=STREAMING_ADAM).fit(
+            streaming_data(), steps=1, checkpoint_every=1, log_every=100)
     # The one plan its devices hold: laid out as the streamed layout states, through its construction.
     assert chosen.layout_choice is not None and chosen.layout_choice.streams, chosen.layout_choice
     assert chosen.host_master and chosen.layout == given.layout, chosen.layout_choice
     assert not stated.host_master
     equal(trained.variables, expected.variables)
+    # A restart on a roomy device still uses the saved layout and reads on from the saved batch.
+    resumed = streaming_decoder(checkpoints=Checkpoints(path), optimizer=STREAMING_ADAM)
+    with assumed_on_cpu("sm90"), stand_in_gpus(jax.devices("cpu"), 80 * 2 ** 30):
+        continued = resumed.fit(streaming_data(), steps=3, log_every=100)
+    assert resumed.host_master and resumed.layout_choice.resumed
+    equal(continued.variables, trained.variables)
 
 
 @pytest.mark.usefixtures("scanned_stacks")
@@ -729,31 +738,6 @@ def test_a_tpu_that_holds_only_the_streamed_step_streams_on_par_with_its_device_
     assert chosen.host_master and chosen.layout_choice.streamed is not None, chosen.layout_choice
     equal(trained.variables, expected.variables)
     crossed(optax.adam(.01), "three updates across a TPU's execution boundary", jax.devices()[:1])
-
-
-@pytest.mark.usefixtures("scanned_stacks")
-def test_a_run_that_chose_to_stream_resumes_streamed_where_it_would_have_stood(tmp_path):
-    """A run that chose to stream its parameters from the host (its devices holding that step alone),
-    stopped after its first step and resumed on devices that hold either step, resumes in its checkpoint's
-    layout, unpriced (`streaming.resumed_layout`, from the rung its checkpoint recorded), and lands bit for
-    bit where the same run nobody stopped lands."""
-    from model_support import memory_limited_to
-
-    from dew.training.ahead import stand_in_gpus
-
-    # One Adam for the three runs, so each reads the step the first traced (row 8411).
-    cpus, tight, adam = jax.devices("cpu"), memory_limited_to(streamed_only()), optax.adam(.001)
-    with assumed_on_cpu("sm90"), stand_in_gpus(cpus, tight):
-        straight = streaming_decoder(optimizer=adam)
-        expected = straight.fit(streaming_data(), steps=3, log_every=100)
-        assert straight.layout_choice is not None and straight.layout_choice.streams, straight.layout_choice
-        streaming_decoder(checkpoints=Checkpoints(str(tmp_path / "run")), optimizer=adam).fit(
-            streaming_data(), steps=1, checkpoint_every=1, log_every=100)
-    resumed = streaming_decoder(checkpoints=Checkpoints(str(tmp_path / "run")), optimizer=adam)
-    with assumed_on_cpu("sm90"), stand_in_gpus(cpus, 80 * 2 ** 30):
-        trained = resumed.fit(streaming_data(), steps=3, log_every=100)
-    assert resumed.host_master and resumed.layout_choice.resumed
-    equal(trained.variables, expected.variables)
 
 
 @pytest.mark.usefixtures("scanned_stacks")

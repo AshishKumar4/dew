@@ -302,6 +302,10 @@ def test_the_sized_pool_is_recorded_with_what_it_left_room_for(monkeypatch):
     assert sized.needed == NEEDS.needed(EVERY, MEMORY, runtime=True)
     assert sized.room == {gpu: free - int(sized.share * total) for gpu, (free, total) in MEMORY.items()}
     assert sized.record()["room"] == {str(gpu): room for gpu, room in sized.room.items()}
+    joined = communicators.sized_pool(measure=lambda: NEEDS, memories=lambda: MEMORY, cuda=True,
+                                      opened=False, processes=2)
+    assert joined.share < sized.share
+    assert joined.needed == {gpu: taken + NEEDS.collective[2] for gpu, taken in sized.needed.items()}
 
 
 def a_program_on_this_gpu_is_admitted_against_the_room_its_pool_left(tmp_path):

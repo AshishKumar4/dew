@@ -46,7 +46,7 @@ def test_a_checkpoint_whose_step_climbed_to_recompute_its_layers_resumes_at_that
         return data.train(partition)
 
     monkeypatch.setattr(resumed.checkpoints, "restore", load)
-    actual = resumed.fit(dataclasses.replace(data, train=training), steps=2, log_every=100, checkpoint_every=1)
+    actual = resumed.fit(dataclasses.replace(data, train=training), steps=2, checkpoint_every=1)
     first = resumed.plan["probes"][0]
     assert first["remat"] == climbed["remat"] and first["fits"]
     for left, right in zip(jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True):

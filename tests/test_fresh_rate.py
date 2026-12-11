@@ -155,7 +155,11 @@ def test_the_command_that_started_a_run_naming_a_fresh_group_resumes_it(tmp_path
     run = dataclasses.replace(context_run(tmp_path), validation=None)
     from dew.config import RunConfig
 
+    stale = dataclasses.replace(run, trainer=dataclasses.replace(
+        run.trainer, checkpoint_dir=str(tmp_path / "runs"), name="named")).prepare()
     original = launched(run, tmp_path, "named", (FRESH, BASE), 1)
+    with pytest.raises(ValueError):
+        stale.train("named")
     recorded = groups(tmp_path, "named")
     # A newer save between preparation and training cannot move a prepared resume.
     prepared = RunConfig.load(str(tmp_path / "runs" / "named")).prepare()

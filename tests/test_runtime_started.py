@@ -210,24 +210,17 @@ def _probed(lowered: dict[str, tuple[str, ...]], call: str = "__cublas$lt$matmul
 
 @pytest.mark.parametrize("call, lowered", [
     ("__cublas$lt$matmul", {"bf16": ("__cublas$gemm",), "f32": ("__cublas$lt$matmul",)}),
-    ("__cublas$gemm", {"bf16": ("__cublas$gemm", "__cublas$lt$matmul"), "f32": ("__cublas$gemm",)})],
-    ids=["another", "beside"])
+    ("__cublas$gemm", {"bf16": ("__cublas$gemm", "__cublas$lt$matmul"), "f32": ("__cublas$gemm",)}),
+    ("__cublas$lt$matmul", {"bf16": (), "f32": ("__cublas$lt$matmul",)})],
+    ids=["another", "beside", "none"])
 def test_a_probe_calling_any_library_but_the_one_asked_alone_is_never_run(call, lowered):
     """A probe for a handle whose bfloat16 program XLA lowered to another library's call (cuBLASLt's to
     cuBLAS's) or to another's beside it (cuBLAS's product beside a triangular solve, row 15997) never runs, so
     it makes no handle no program asked for; the float32 one, which calls the one asked alone, runs and makes
     its handle (`runtime_started` reads each probe's calls before it runs it)."""
-    unmade, runs, _, _ = _probed(lowered, call)
+    unmade, runs, charged, after = _probed(lowered, call)
     assert (unmade, runs) == ({}, ["f32"])
-
-
-def test_a_probe_is_charged_to_no_admission_once_settled():
-    """Each probe of the runtime's handles is settled as it completes, or as one never run
-    (`communicators.probed`): the float32 probe's admission is charged no load for the bfloat16 one before
-    it, which calls no library, and an admission after both none for either, as a later program's on a GPU
-    of little room free outside XLA's pool is (a probe left admitted and not run is charged a program's
-    load to every admission on its GPU while its executable lives)."""
-    _, _, charged, after = _probed({"bf16": (), "f32": ("__cublas$lt$matmul",)})
+    # Each probe releases its charge before the next program's admission, including a probe never run.
     assert (charged, after) == ([0, 0], 0)
 
 

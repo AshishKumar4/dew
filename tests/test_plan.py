@@ -13,7 +13,6 @@ import gc
 import json
 import logging
 import struct
-import types
 import weakref
 from collections.abc import Callable, Iterator
 
@@ -53,7 +52,7 @@ from dew.training.memory import (
     recompute_more,
     step_fits,
 )
-from dew.training.planning import SEARCHED, CommitStep, PlanRefused, SampledStep, Trials
+from dew.training.planning import SEARCHED, Companion, PlanRefused, Trials
 
 ROWS, SEQ = 32, 16
 BATCH = {"text": jnp.asarray((np.arange(ROWS * (SEQ + 1)).reshape(ROWS, SEQ + 1) * 7) % 64, jnp.int32)}
@@ -308,12 +307,7 @@ def test_a_second_trainer_of_one_step_reads_its_step_back_from_the_persistent_ca
 
 def trained(trainer, steps=3, batch=None):
     """The state after `steps` steps of `batch`, BATCH where None."""
-    batch = BATCH if batch is None else batch
-    state, _, _ = trainer.place()
-    step = trainer.compile(state, batch)
-    for _ in range(steps):
-        state, *_ = step(state, batch)
-    return state
+    return stepped(trainer, steps, batch=BATCH if batch is None else batch)[0]
 
 
 LIMIT = 2 ** 40
@@ -821,7 +815,7 @@ def test_a_search_before_placing_rules_out_nothing_by_room_its_devices_hold_now(
 
 
 def test_each_candidate_the_search_refuses_is_logged_with_why_as_it_is_refused(monkeypatch, caplog):
-    """The search logs each compile's verdict as it reaches it (`SEARCHED`, `Verdict`): the whole batch that
+    """The search logs each compile's verdict as it reaches it (`SEARCHED`, `Probe`): the whole batch that
     misses is short, with its headroom, XLA's temporaries and the terms its fit check admitted by, as a
     warning; the split that fits says so, as information; one line a compile, in the order of the probes the
     plan keeps (a search stopped before its end said nothing of the rungs it had refused, 2026-12-03)."""
@@ -914,92 +908,21 @@ def live_executables(since: list | None = None) -> collections.Counter:
                                if id(executable) not in held)
 
 
-def _chains(held, depth: int) -> list[list[str]]:
-    """The chains of objects that keep `held`, from it out to a module's namespace or a class, each named by
-    its type (a namespace by its module's name)."""
-    chains: list[list[str]] = []
-    frontier, seen = [(held, [type(held).__name__])], {id(held)}
-    for _ in range(depth):
-        reached = []
-        for kept, chain in frontier:
-            for referrer in gc.get_referrers(kept):
-                # The walk's own lists and frames hold what it walks, and keep nothing past it.
-                if (id(referrer) in seen or isinstance(referrer, types.FrameType)
-                        or referrer is frontier or referrer is reached):
-                    continue
-                seen.add(id(referrer))
-                namespace = isinstance(referrer, dict) and "__name__" in referrer
-                named = f"({referrer['__name__']})" if namespace else ""
-                step = [*chain, type(referrer).__name__ + named]
-                if namespace or isinstance(referrer, type):
-                    chains.append(step)
-                else:
-                    reached.append((referrer, step))
-        frontier = reached
-    return chains
-
-
-def holding(modules: collections.Counter, depth: int = 8) -> dict[str, list[list[str]]]:
-    """For each live executable of `modules`' names, the chains of objects that keep it, the first four
-    found; and, for a module JAX's lowering caches name (`jax._src.util`'s weakref LRU caches, each entry
-    kept while its weakly held key lives), the chains that keep each such key, under `<name> cache key`:
-    what a test of an executable's release reads where one outlives its step, past the cache that holds it
-    (row 13284: five steps held by pjit's cache, what kept their keys unread)."""
-    from jax._src import util
-
-    gc.collect()
-    found: dict[str, list[list[str]]] = {}
-    held: list = []
-    for executable in get_backend().live_executables():
-        name = executable.hlo_modules()[0].name
-        if name in modules:
-            held.append(executable)
-            found.setdefault(name, []).extend(_chains(executable, depth)[:4])
-    # Each cache that holds one of them in a key (`cache_keys`), by the name its module binds it under.
-    from jax._src.interpreters import partial_eval
-
-    caches = {id(cache): f"{module.__name__}.{name}" for module in (partial_eval, util)
-              for name, cache in vars(module).items() if hasattr(cache, "cache_keys")}
-    for executable in held:
-        for referrer in gc.get_referrers(executable):
-            if id(referrer) in caches:
-                found.setdefault("executable held by", []).append([caches[id(referrer)]])
-    # A weakref LRU cache's key (jaxlib's `cache_keys`): its weakly held object, its context, the call's
-    # arguments (pjit's lowering takes its program's name among them) and keyword arguments.
-    names = {name.removeprefix("jit_"): name for name in modules}
-    # The weakref LRU caches among JAX's registered caches, which state their keys (`functools`' state none).
-    for cache in [cache for cache in list(util._caches) if hasattr(cache, "cache_keys")]:
-        for key in cache.cache_keys():
-            if not (isinstance(key, tuple) and len(key) == 4 and isinstance(key[2], tuple)):
-                continue
-            parts = [*key[2], *dict(key[3] or {}).values()]
-            if any(part is executable for part in parts for executable in held):
-                found.setdefault("executable in a cache key", []).append([caches.get(id(cache), repr(cache))])
-            named = next((names[part] for part in key[2] if isinstance(part, str) and part in names), None)
-            weak = key[0]() if isinstance(key[0], weakref.ref) else key[0]
-            if named is not None and weak is not None:
-                found.setdefault(f"{named} cache key", []).extend(_chains(weak, depth)[:4])
-    return found
-
-
 COST = b"\x0a\x0c\x0a\x01x\x11" + struct.pack("<d", 1.0)
 """A profile of one instruction, `x`, at a microsecond, as XLA's ProfiledInstructionsProto writes it: what
 an NVIDIA GPU's profile holds, which a CPU's compile takes and does not read."""
 
 
-def stepped(trainer, steps: int = 3, trials: Callable[[TrainState], Trials] | None = None):
-    """The state after `steps` steps of BATCH from the trainer's placed state, its step compiled on the
-    `trials` of that state, from which it steps on, or on none, stepping that state itself; and the
-    trials."""
+def stepped(trainer, steps: int = 3, trials: Callable[[TrainState], Trials] | None = None, *, batch=BATCH):
+    """Compile the placed state, then advance the trial's state when the compile ran a trial."""
     state, _, _ = trainer.place()
     held = None if trials is None else trials(state)
-    # The garbage of the steps before collected, which the plan search would hold frozen while it runs
-    # (`dew.training.planning.held_objects`) where an executable counted inside it is part of it.
-    gc.collect()
-    step = trainer.compile(state, BATCH, held)
+    if held is not None:
+        gc.collect()  # Drop earlier programs before the trial measures live executables.
+    step = trainer.compile(state, batch, held)
     state = state if held is None else held.state
     for _ in range(steps):
-        state, *_ = step(state, BATCH)
+        state, *_ = step(state, batch)
     return state, held
 
 
@@ -1191,9 +1114,9 @@ def test_a_borrowed_trial_holds_room_for_the_programs_it_runs_beside_the_copy(mo
     planned, mesh, state, need = profiled_plan(monkeypatch, lm())
     wide = jax.jit(lambda: jnp.ones((4096, 4096), jnp.float32)).lower().compile()
     if program == "commit":
-        planned = dataclasses.replace(planned, commit=CommitStep(None, wide))
+        planned = dataclasses.replace(planned, commit=Companion(None, wide))
     else:
-        planned = dataclasses.replace(planned, sampled=SampledStep(None, wide))
+        planned = dataclasses.replace(planned, sampled=Companion(None, wide))
     free(monkeypatch, need + placed_bytes(apart(state)[0]))
     with pytest.raises(RuntimeError if program == "commit" else Stepped):
         Trials(state, BATCH, owned=False).profiled(raise_stepped, planned, mesh, 2)
@@ -1265,8 +1188,7 @@ def a_step_guided_by_its_profile_is_the_step_the_run_takes_and_trains_as_exactly
     live = live_executables(since=before)
     # The guided step the run's one: the plan's own freed beside it, and every program its search passed
     # over too (row 12131), none held that was not held at its handoff.
-    assert live["jit_step"] == 1, (live, trials.live, holding(live))
-    assert not live - trials.live, (live - trials.live, trials.live - live, holding(live - trials.live))
+    assert live["jit_step"] == 1 and not live - trials.live, (live, trials.live)
     guided = as_given(functools.partial(regression_steps, pgle=True))
     unguided = as_given(functools.partial(regression_steps, pgle=False))
     label, truth = "a step guided by its profile", regression_truth()
@@ -1608,9 +1530,9 @@ def test_a_tight_start_settles_the_split_beside_one_that_missed_and_compiles_onc
     one compile, its step the one it runs. The devices' memory lies between the fewest's need and the least
     of the whole batch's and the first's, so both miss: the whole batch's need, its accumulator absent, is
     not the most of every split's."""
-    whole, fewer, fewest = (needs(monkeypatch, lm(split=split, width=width)) for split in (1, *between))
-    missing = min(whole, fewer)
-    assert fewest < missing, (fewest, whole, fewer)
+    measured = {split: needs(monkeypatch, lm(split=split, width=width)) for split in {1, *between}}
+    missing, fewest = min(measured[1], measured[between[0]]), measured[between[1]]
+    assert fewest < missing, measured
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path))
     free(monkeypatch, (missing + fewest) // 2)
     cold_run, warm = lm(width=width), lm(width=width)
@@ -1702,5 +1624,4 @@ def test_the_executable_a_profile_replaces_goes_with_its_program(earlier):
     live = live_executables()
     # Nothing live past what the trial held with the admitted step alive: the earlier trainer's, which no
     # store keeps (row 12131), may be freed with the unguided lowering the two shared.
-    assert not live - trials.live and int(state.step) == 3, (live - trials.live, trials.live - live,
-                                                              holding(live - trials.live))
+    assert not live - trials.live and int(state.step) == 3, (live, trials.live)
