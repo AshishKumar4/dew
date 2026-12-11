@@ -36,8 +36,9 @@ def mode_served_refusals(args) -> dict:
         weights = jax.tree.map(lambda leaf: jax.make_array_from_callback(
             leaf.shape, pooled, lambda index: np.asarray(leaf)[index]), unboxed(_variables(arm, 0)))
         task, _ = _tasks(arm, weights)
-        return ScoringServer(*replace(task, budget=Budget(lengths=1, counts=(1, 5))).scoring(
-            confidence_exit=ConfidenceExit(threshold)))
+        task = replace(task, budget=Budget(lengths=1, counts=(1, 5)))
+        wire, held = task.scoring(confidence_exit=ConfidenceExit(threshold))
+        return ScoringServer(wire, held), wire.passes
 
     def score(server, state, count, depth):
         replies = [server.submit({"state": state, "questions": {"team": TEAM.wire()}}) for _ in range(count)]
@@ -48,7 +49,7 @@ def mode_served_refusals(args) -> dict:
         assert not live, live
         assert all(reply.result()["answers"]["team"]["exit_pass"] == depth for reply in replies)
 
-    server = server_for("labels", 1e-6)
+    server, _ = server_for("labels", 1e-6)
     with Compiles(None) as compiled:
         try:
             Engine(server)
@@ -56,14 +57,13 @@ def mode_served_refusals(args) -> dict:
         except ValueError as error:
             scoring = str(error)
     score(server, "refund", 1, 1)
-    context = server_for("context", 1.0)
+    context, counts = server_for("context", 1.0)
     score(context, "refund " * 128, 3, STEPS)
-    assert list(context.task.passes.widths.values()) == [{jax.device_count(): STEPS - 1}]
+    assert list(counts.widths.values()) == [{jax.device_count(): STEPS - 1}]
     return {"scoring": scoring, "compiled": compiled.count}
 
 
 def served_run(records: list) -> tuple:
-    """A shared rollout server drawing ahead of training with a weight push every second update."""
     import jax
     import optax
 
