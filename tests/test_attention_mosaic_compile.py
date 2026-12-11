@@ -1517,8 +1517,8 @@ def _short_rows() -> list[Row]:
 
 COMPILE_ROWS: list[Row] = [*_forward_rows(), *_backward_rows(), *_decode_rows(), *_edge_decode_rows(),
                    *_d256_rows(), *_prescaled_rows(), *_training_tile_rows(), *_walked_depth_rows(),
-                   *_qwen_forward_rows(), *_shared_forward_rows(), *_gated_rows(), *_ultra_rows(), *_deferring_rows(),
-                   *_roofline_rows(), *_prologue_rows(), *_runs_rows(),
+                   *_qwen_forward_rows(), *_shared_forward_rows(), *_gated_rows(), *_ultra_rows(),
+                   *_deferring_rows(), *_roofline_rows(), *_prologue_rows(), *_runs_rows(),
                    *_deepened_rows(), *_walked_rows(), *_fed_rows(), *_shared_keys_rows(),
                    *_unit_axis_rows(), *_wide_output_rows(), *_short_rows()]
 """Every row of the compile flow (`Row`), built as the flow compiles it: one list, so a program two rows
