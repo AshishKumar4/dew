@@ -18,7 +18,9 @@ from dew.nn.kernels import generation, targets
 from dew.nn.kernels.templates import (
     bundles,
     cost as unit_cost,
+    fed,
     mosaic,
+    mosaic_sm90,
     product as product_of,
     tail as tail_of,
 )
@@ -85,6 +87,24 @@ def walked_shares(tiles: "Tiles", walked: int) -> int:
     return walked * tiles.cluster * tiles.sharing
 
 
+def alike(tiles: "Tiles", family: mosaic.Family, *, rewriting: int, tail: bool
+          ) -> tuple[tuple[int, ...], ...] | None:
+    """Dew: the classes of a launch's places that count alike (`cost.Stated.alike`: each CTA's warpgroups in
+    turn, its consumers then its producer). On warpgroup MMA's producer-fed rings (`mosaic_sm90.Wgmma`) each
+    consumer issues and stores its own share and each CTA of a cluster loads its share of a multicast block,
+    so the consumers across the cluster are one class and the producers another: one count each (row 16062).
+    None, every place counted, where a place's work is its own: ping-pong's consumers waiting apart on
+    alternate tiles, a role rewriting the stage beside them, a balanced tail, consumer-fed rings (one
+    consumer loads), and every other family (tcgen05's leader CTA issues a pair's products)."""
+    if (not isinstance(family, mosaic_sm90.Wgmma) or isinstance(family, fed.ConsumerFed) or tiles.pingpong
+            or rewriting or tail or family.pairs_product):
+        return None
+    roles, ctas = tiles.warpgroups + 1, range(tiles.cluster)
+    classes = (tuple(cta * roles + wg for cta in ctas for wg in range(tiles.warpgroups)),
+               tuple(cta * roles + tiles.warpgroups for cta in ctas))
+    return classes if any(len(each) > 1 for each in classes) else None
+
+
 @dataclasses.dataclass(frozen=True)
 class Walk:
     """Dew: a GEMM launch's walk at its tile, the one description its kernel states (`stated`, its
@@ -110,18 +130,18 @@ class Walk:
     bounded: bool = False
     turns: int = 1
 
-    def stated(self, *arrays) -> unit_cost.Stated:
+    def stated(self, *arrays, alike: tuple[tuple[int, ...], ...] | None = None) -> unit_cost.Stated:
         """The launch's statement of its cost (`cost.Stated`): the steps its walk takes, every share of its
         walked tiles (`walked_shares`) each `steps` deep, its loads and prologue every share's; the steps its
         issuing shares take (`issued`, every share's where None); the tiles its programs finish (`slots`,
         each its finish's work once, row 14189); the bytes each of `arrays`, the operands it is called with
         and its outputs, takes in memory once (`cost.stored`); and whether its counts are the most its data
-        takes (`bounded`). The model's share of its work its launch declares apart (`Family.kernel`'s
-        `model_flops`)."""
+        takes (`bounded`); its places that count `alike` (`alike`). The model's share of its work its launch
+        declares apart (`Family.kernel`'s `model_flops`)."""
         issued = None if self.issued is None else self.issued * self.steps
         steps = walked_shares(self.tiles, self.walked) * self.steps
         return unit_cost.Stated(steps, unit_cost.stored(*arrays), tiles=self.slots, issued=issued,
-                                bounded=self.bounded)
+                                bounded=self.bounded, alike=alike)
 
     def priced(self, *, operand_bytes: float, held: int, width: int, stored: float, uniform_depth: bool,
                itemsizes: tuple[float, float], multiprocessors: int, step_seconds: float | None,

@@ -107,6 +107,7 @@ from dew.nn.kernels.templates.gemm.chained import (
 from dew.nn.kernels.templates.gemm.hooks import NO_READ_OUT, read_out
 from dew.nn.kernels.templates.gemm.pricing import (
     Walk,
+    alike,
     dense_tail,
     family_of,
     fixes_up,
@@ -534,21 +535,24 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
                            interpret=interpret, approx_math=APPROX_MATH, cluster=pair, registers=registers,
                            scalars=0 if dense else 1, **_named(when, reads, called, rhs),
                            model_flops=0 if when is not None else 2 * (rows or m) * n * k * products,
-                           cost=_stated(walk, called, out_type, when, table), shared=shared, moves=MOVES,
+                           cost=_stated(walk, called, out_type, when, table, (family, rewriting, tail)),
                            **_prefetched(tiles, walk.grid, k, transpose_rhs, interpret, dense=dense,
-                                         parts=plain, beside=beside))
+                                         parts=plain, beside=beside), shared=shared, moves=MOVES)
     return kernel(*called)[1:] if tail is not None else kernel(*called)
 
 
-def _stated(walk: Walk, called: tuple, out_type: tuple, when, table) -> unit_cost.Stated:
+def _stated(walk: Walk, called: tuple, out_type: tuple, when, table, roles: tuple) -> unit_cost.Stated:
     """Dew: a GEMM launch's statement of its cost over the operands it is `called` with and its outputs
     (`out_type`, `Walk.stated`); a bounded walk's (`when`, its flags: `chained.guarded_walk`), whose flagged
     tiles are rare (`_gmm_tile`), its common walk's, which walks no tile and reads its flags and its groups'
     `table` alone, for XLA's scheduler: the tiles its data flags are no bound its walk states, so Dew's FLOP
-    count leaves its work unsized (`Stated.common`, row 15428)."""
-    stated = walk.stated(*called, *out_type)
+    count leaves its work unsized (`Stated.common`, row 15428). Its places counted by the classes its `roles`
+    (its family, rewriting roles and tail) make alike (`pricing.alike`), a bounded walk's every place."""
     if when is None:
-        return stated
+        family, rewriting, tail = roles
+        return walk.stated(*called, *out_type, alike=alike(walk.tiles, family, rewriting=rewriting,
+                                                            tail=tail is not None))
+    stated = walk.stated(*called, *out_type)
     read = (when,) if table is None else (when, table)
     return dataclasses.replace(stated, bytes_accessed=unit_cost.stored(*read), bounded=False, common=True)
 

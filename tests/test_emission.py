@@ -360,10 +360,10 @@ def test_a_cp_async_wait_prices_the_groups_it_drains_and_a_partial_one_none():
     assert _waits(partial, plgpu.SMEM((2, 128), jnp.float32)) == ((),)
 
 
-def _one_slot(body, warpgroups: int = 1) -> tuple:
+def _one_slot(body, warpgroups: int = 1, alike=None) -> tuple:
     """The paths each warpgroup of a kernel of `body` waits through outside its walks, as an A100 counts them:
     over a one-slot ring of 16384 floats (its output's size, which a copy refills it from) and two 64 x 64
-    operand tiles."""
+    operand tiles; its warpgroups in classes `alike` counted once a class (`emission.emitted`)."""
     copied = jax.ShapeDtypeStruct((16384,), jnp.float32)
     tile = plgpu.SMEM((64, 64), jnp.bfloat16)
     kernel = plgpu.kernel(body, out_type=copied, num_threads=warpgroups, thread_name="wg",
@@ -372,8 +372,8 @@ def _one_slot(body, warpgroups: int = 1) -> tuple:
         # Its kernel's own body, counted at each warpgroup's place along its threads' axis.
         (launched,) = [equation for equation in programs.equations(jax.make_jaxpr(kernel)().jaxpr)
                        if equation.primitive in programs.NATIVE_KERNELS]
-        return tuple(role.fixed.chains
-                     for role in emission.emitted(emission._body(launched), warpgroups, "wg").roles)
+        counted = emission.emitted(emission._body(launched), warpgroups, "wg", alike=alike)
+        return tuple(role.fixed.chains for role in counted.roles)
 
 
 def _producted(a, b, products: int):
@@ -446,7 +446,8 @@ def test_one_warpgroups_wait_drains_none_of_anothers_cp_async_groups():
     """Two warpgroups walking alike, the first refilling a one-slot ring at each trip's end and waiting it
     atop the next, the second waiting at the same place and committing none: cp.async groups are a thread's
     own, so the second's wait drains nothing and waits on no copy, where the first waits on its own. Read
-    as one kernel's groups, the second waited on the first's copies."""
+    as one kernel's groups, the second waited on the first's copies. Stated alike (`Stated.alike`), the two
+    count as the first: a class whose places count apart misprices, which counting every place shows."""
     def body(o_ref, slot, a, b):
         del a, b
 
@@ -465,13 +466,15 @@ def test_one_warpgroups_wait_drains_none_of_anothers_cp_async_groups():
     first, second = _one_slot(body, warpgroups=2)
     assert any(chain.whole_copies or chain.exposed for chain in first), first
     assert not any(chain.whole_copies or chain.exposed or chain.copies for chain in second), second
+    assert _one_slot(body, warpgroups=2, alike=((0, 1),)) == (first, first)
 
 
 def test_a_one_slot_block_its_consumers_copy_in_shares_waits_out_each_share_whole():
     """A one-slot block two consumers copy in shares by Dew's own swizzled copies (`gathered.BlockCopies`,
     each share its group) and wait on alone before they meet (`gathered.WaitGroup(0)`), as an A100's walk of
     several consumers does: each consumer waits out its share's copy whole, as one consumer's native copy of
-    the block waits out the block's (the head review of fd38c0da6a9)."""
+    the block waits out the block's (the head review of fd38c0da6a9). The two consumers counting alike, a
+    count of the first stands for both (`Stated.alike`); classes partitioning no places are refused."""
     from dew.nn.kernels.templates import gathered, swizzling
 
     block = jax.ShapeDtypeStruct((64, 64), jnp.bfloat16)
@@ -486,14 +489,19 @@ def test_a_one_slot_block_its_consumers_copy_in_shares_waits_out_each_share_whol
         plgpu.copy_gmem_to_smem(o_ref, slot, None)
         plgpu.wait_gmem_to_smem(0)
 
-    def waits(body, warpgroups):
+    def waits(body, warpgroups, alike=None):
         kernel = plgpu.kernel(body, out_type=block, num_threads=warpgroups, thread_name="wg",
                               scratch_types=[staged])
-        return tuple(role.fixed.chains
-                     for role in emission.emitted(jax.make_jaxpr(kernel)(), warpgroups, "wg").roles)
+        return emission.emitted(jax.make_jaxpr(kernel)(), warpgroups, "wg", alike=alike)
 
-    assert waits(shared, 2) == ((Chain(whole_copies=1, whole_copy_bytes=4096),),) * 2
-    assert waits(alone, 1) == ((Chain(whole_copies=1, whole_copy_bytes=8192),),)
+    each = waits(shared, 2)
+    share = Chain(whole_copies=1, whole_copy_bytes=4096)
+    assert tuple(role.fixed.chains for role in each.roles) == ((share,),) * 2
+    assert waits(shared, 2, alike=((0, 1),)) == each
+    with pytest.raises(ValueError):
+        waits(shared, 2, alike=((0,),))
+    assert tuple(role.fixed.chains for role in waits(alone, 1).roles) == (
+        (Chain(whole_copies=1, whole_copy_bytes=8192),),)
 
 
 @pytest.mark.parametrize(("part", "overlapped"),
@@ -637,7 +645,8 @@ def test_a_triton_launch_issues_over_its_warps_and_is_held_by_them():
     its threads leave room for. So one program's chain of work prices slower at one warp than at eight,
     and a multiprocessor holds fewer programs of eight warps than of one, on an H100, whose warps' issue
     interval is measured (the fused norm launches' price against XLA's, row 15429). Counted as no backend's,
-    its warps were none and its residency unknown."""
+    its warps were none and its residency unknown. Where its registers peak (`emission.live_points`) its
+    program holds its row, at twice the registers in a row twice as long (`liveness.Held.at`)."""
     from jax.experimental.pallas import triton as pltriton
 
     from dew.nn.kernels.templates import cost
@@ -669,8 +678,14 @@ def test_a_triton_launch_issues_over_its_warps_and_is_held_by_them():
     with generation.assumed("sm90"):
         target = generation.gpu_target()
         (one, held_one), (eight, held_eight) = priced(1), priced(8)
+        kernel = launched(1)
+        [points] = emission.live_points(kernel)
     assert one > eight, (one, eight)
     assert held_eight < held_one, (held_one, held_eight)
+    peak = max(points, key=lambda point: point.words)
+    assert peak.words == max(emission.launched_of(kernel).live), peak
+    rows = [each for each in peak.held if each.aval.shape == row.shape and each.aval.dtype == row.dtype]
+    assert rows and all(each.at((2 * row.shape[0],)) == 2 * each.words for each in rows), peak
 
 
 def test_a_barriered_tiles_atomic_add_counts_as_the_tiles_own():
