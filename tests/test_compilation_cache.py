@@ -82,8 +82,8 @@ def test_a_directory_the_user_names_keeps_the_kernels_lowerings_for_another_prog
     keeps each Pallas Mosaic GPU lowering beside its programs, as Dew's own directory does: a second program
     of the process and a second process read the kernel's lowering back rather than lowering it again,
     where it lowered every kernel again in every program and process. Kept by the kernel's whole identity
-    (`report.lowering_key`): another matmul precision's kernels, named alike, read none, and a process under
-    both serves neither; a torn entry reads as none, replaced, never removed."""
+    (`kept_lowerings.lowering_key`): another matmul precision's kernels, named alike, read none, and a process
+    under both serves neither; a torn entry reads as none, replaced, never removed."""
     from process_support import fresh
 
     def lowered(precisions: str, cache: str = "theirs") -> list[dict]:
