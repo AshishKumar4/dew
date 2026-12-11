@@ -817,7 +817,8 @@ def _written_config(model: nn.Module) -> Mapping[str, object] | None:
 
     try:
         return hf_decoders.export_config(from_record(CausalTransformer, unadapted(model)).with_dex(None))
-    except ValueError:
+    except (ValueError, StopIteration):
+        # No plain decoder (its record refused), or none its family writes (refused, or no family matches).
         return None
 
 
