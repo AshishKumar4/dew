@@ -778,11 +778,6 @@ def test_a_role_relays_scores_through_tensor_memory_into_a_product_that_reads_th
     np.testing.assert_array_equal(got, weights @ np.asarray(v, np.float32))
 
 
-def test_the_relay_through_tensor_memory_lowers_for_a_b200():
-    """The relay lowers for a B200 on any host, as the GPU gate runs it."""
-    operands = tuple(jax.ShapeDtypeStruct(each.shape, each.dtype) for each in _relayed_operands())
-    lowered_for(functools.partial(_relayed_products, interpret=False), operands, "sm100")
-
 
 def _keys_first_products(k, q_t, statistic, do, *, interpret):
     """A tcgen05 attention backward's keys-first relay (row 4839): `Sᵀ = k qᵀ` into tensor memory with keys as
@@ -811,10 +806,14 @@ def test_a_keys_first_role_takes_each_querys_statistic_from_its_column_into_a_pr
     np.testing.assert_array_equal(got, weights @ np.asarray(do, np.float32))
 
 
-def test_the_keys_first_relay_lowers_for_a_b200():
-    """The keys-first relay lowers for a B200 on any host, as the GPU gate runs it."""
-    operands = tuple(jax.ShapeDtypeStruct(each.shape, each.dtype) for each in _keys_first_operands())
-    lowered_for(functools.partial(_keys_first_products, interpret=False), operands, "sm100")
+@pytest.mark.parametrize("relay", ["scores", "keys_first"])
+def test_the_relays_through_tensor_memory_lower_for_a_b200(relay):
+    """Each relay, the scores' and the keys-first one, lowers for a B200 on any host, as the GPU gate runs
+    it."""
+    products, operands = {"scores": (_relayed_products, _relayed_operands),
+                          "keys_first": (_keys_first_products, _keys_first_operands)}[relay]
+    shapes = tuple(jax.ShapeDtypeStruct(each.shape, each.dtype) for each in operands())
+    lowered_for(functools.partial(products, interpret=False), shapes, "sm100")
 
 
 def test_a_tpu_core_walks_the_persistent_tiles_interpreted():

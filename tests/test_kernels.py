@@ -19,13 +19,7 @@ import numpy as np
 import pytest
 import tier_wire
 from arm_arithmetic import ahead_on_the_host, drawn_on_the_host
-from attention_oracle import (
-    ATTENTION_SEEDS,
-    attention_and_grads,
-    attention_on_par,
-    exact_attention,
-    kept,
-)
+from attention_oracle import ATTENTION_SEEDS, attention_and_grads, attention_on_par, exact_attention, kept
 from contract_support import normal_drawn
 from reference_error import assert_as_exact, with_gradients
 
