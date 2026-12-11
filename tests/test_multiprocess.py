@@ -563,12 +563,9 @@ def test_every_objective_scores_every_record_of_a_split_once_on_two_processes(tm
                        part=str(part))
     # Every process holds a pass's programs before any runs one: none compiles while the pass scores but the
     # copy `collective_host` reads its results home through (`dew.collective._identity`), which compiles in
-    # milliseconds where it first reads a shape. Guidance distillation's loss weighs its fused regions with
-    # x64 off (`dew.algebra.fusion.weighed_widths`), which its trace records among its facts: under this
-    # test's x64 its executable never holds again, and it compiles at every call wherever it runs.
-    apart = {"jit(_identity)", *(["jit(validated_loss)"] if "guidance_distillation" in POOLED[part] else [])}
+    # milliseconds where it first reads a shape.
     compiled = [report["compiled_while_scoring"] for report in reports]
-    assert not [name for names in compiled for name in names if name not in apart], compiled
+    assert not [name for names in compiled for name in names if name != "jit(_identity)"], compiled
     assert reports[0]["passes"] == reports[1]["passes"]
     assert sorted(reports[0]["passes"]) == sorted(POOLED[part])
     for name, report in reports[0]["passes"].items():
