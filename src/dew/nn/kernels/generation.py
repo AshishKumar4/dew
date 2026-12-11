@@ -199,8 +199,11 @@ def chosen(**kernels: str) -> Iterator[None]:
     take, for an A/B of two kernels or a test of a kernel the selector does not take on this device.
     Nested blocks keep the outer block's other choices and restore its choices on exit. JAX keys its
     trace and compile caches on the choices (`dew._cache.KERNEL_CHOICES`), so a function jitted
-    outside the block traces again within it."""
-    from dew import _cache
+    outside the block traces again within it. The facts read within reach every enclosing recording but
+    the block's own answers to the choices it sets (`kernel_named`), which the block gives, not the
+    context around it: recorded, a value made around a block (a trainer's draw, whose model stages its
+    layers under one) held an answer its own context never gives, and was made again at every call."""
+    from dew import _cache, _facts
 
     if unknown := set(kernels) - CHOICES:
         raise ValueError(f"no kernel choice is named {', '.join(sorted(unknown))}; "
@@ -209,8 +212,11 @@ def chosen(**kernels: str) -> Iterator[None]:
         if (known := SITE_KERNELS.get(Choice(choice))) is not None and kernel not in known:
             raise ValueError(f"{choice} has no kernel {kernel!r}; its kernels are {', '.join(sorted(known))}")
     named = {str(choice): kernel for choice, kernel in kernels.items()}
-    with _cache.KERNEL_CHOICES(tuple(sorted({**dict(_cache.KERNEL_CHOICES.value), **named}.items()))):
+    with (_facts.recording(alone=True) as reads,
+          _cache.KERNEL_CHOICES(tuple(sorted({**dict(_cache.KERNEL_CHOICES.value), **named}.items())))):
         yield
+    set_here = {key for key in _facts.of(kernel_named, reads) if str(key[1][0][0]) in named}
+    _facts.replay({key: answered for key, answered in reads.items() if key not in set_here})
 
 
 @contextlib.contextmanager
