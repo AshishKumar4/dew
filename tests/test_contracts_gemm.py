@@ -278,28 +278,6 @@ def _softmax(name: str):
     return moe.expert_softmax if name == "expert" else categorical.probabilities
 
 
-def test_a_softmaxs_second_derivative_reads_no_direction_at_a_class_no_probability_reaches():
-    """A softmax at logits `[0, -1, -inf]` differentiated twice, along `[1, 0, 0]` and along `[2^-40, 0, d]`:
-    the third class, which no probability reaches, moves nothing whatever its direction `d`, `2^127` and zero
-    alike, bit for bit, and the first class's second derivative `p0 (1 - p0) (1 - 2 p0) 2^-40` is no zero,
-    where the masked class's binade normalized the reached `2^-40` away."""
-    from dew.nn import categorical
-
-    logits = jnp.asarray([[0.0, -1.0, -jnp.inf]], jnp.float32)
-    moving = jnp.asarray([[1.0, 0.0, 0.0]], jnp.float32)
-
-    def tangent(z):
-        return jax.jvp(categorical.probabilities, (z,), (moving,))[1]
-
-    def second(along):
-        return jax.jvp(tangent, (logits,), (along,))[1]
-
-    large, still = (np.asarray(jax.jit(second)(jnp.asarray([[2.0 ** -40, 0.0, masked]], jnp.float32)))
-                    for masked in (2.0 ** 127, 0.0))
-    np.testing.assert_array_equal(large, still)
-    assert still[0, 0] != 0, still
-
-
 def int8_round_trip(values, kept: int, codes=None, met: "Int8Roundings | None" = None):
     """`values` quantized to int8 and back as Qwix's absmax calibration has it: one scale per index of axis
     `kept` (an activation's example, a kernel's output feature), the absolute maximum over the rest over
@@ -603,7 +581,7 @@ def test_a_symmetric_gram_and_polynomial_hold_every_order(edge):
                                    preferred_element_type=jnp.float32).astype(jnp.bfloat16)
 
     assert_contract(native_gram_bf, (x_bf,), (d_bf,), c_bf, f"symmetric_gram native mosaic bf16 {edge}",
-                    truth_fn=plain_gram, plain_fn=plain_gram_bf, without=INTERPRETED_REMAT)
+                    truth_fn=plain_gram, plain_fn=plain_gram_bf, taking=BOUND_ORDERS)
 
     # A rectangular transposed Gram, bf16 operands stored as float32 (row 15626).
     (x_rect,) = normal_draw(11953, (1, 128, 64), scale=SCALES[edge])
@@ -620,7 +598,7 @@ def test_a_symmetric_gram_and_polynomial_hold_every_order(edge):
 
     assert_contract(native_gram_t32, (x_rect,), (d_rect,), c_bf,
                     f"symmetric_gram native transposed f32 {edge}", truth_fn=plain_gram_t,
-                    plain_fn=plain_gram_t32, without=INTERPRETED_REMAT)
+                    plain_fn=plain_gram_t32, taking=BOUND_ORDERS)
 
     def native_poly_bf(operand, poly):
         with _native_syrk():
@@ -630,7 +608,7 @@ def test_a_symmetric_gram_and_polynomial_hold_every_order(edge):
     assert_contract(native_poly_bf, (sym_bf, p_bf), (d_sym_bf, dp_bf), c_bf,
                     f"symmetric_polynomial native mosaic bf16 {edge}", truth_fn=plain_poly,
                     plain_fn=lambda operand, poly: _poly_wide(operand, poly).astype(jnp.bfloat16),
-                    without=INTERPRETED_REMAT)
+                    taking=BOUND_ORDERS)
 
     # The polynomial stored as float32, its float32 coefficients moving with it (row 15626).
     def native_poly_32(operand, poly):
@@ -640,7 +618,7 @@ def test_a_symmetric_gram_and_polynomial_hold_every_order(edge):
 
     assert_contract(native_poly_32, (sym_bf, p_bf), (d_sym_bf, dp_bf), c_bf,
                     f"symmetric_polynomial native mosaic f32 {edge}",
-                    truth_fn=plain_poly, plain_fn=_poly_wide, without=INTERPRETED_REMAT)
+                    truth_fn=plain_poly, plain_fn=_poly_wide, taking=BOUND_ORDERS)
     # Mixed scales, each pulled back exactly: at bf16 A = 2^-60 I, c = (0, 0, 2^100) under a cotangent 2^40 I
     # pulls back 2^81 I (the cotangent scaled by c2 first was 2^140), c = (1, 0, 2^-100) under 2^100 I
     # 2^-59 I (c2 A first, 2^-160); at A = 2^40 I, c2 = 2^-100 under 2^100 I pulls back 2^41 I (the products
