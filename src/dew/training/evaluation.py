@@ -597,6 +597,10 @@ def _score_split(objective: Objective[Loss, Effects], variables: Variables, batc
         assert iterator is not None and mesh is not None
         # A pass that writes its scoring artifacts evaluates its batches, whatever metrics it scores.
         evaluating = bool(metrics) or kept
+        # A scoring an objective's own `evaluate` runs, which may read its programs' results on the host,
+        # compiles where the pass runs it.
+        alike = alike and (evaluating or loss) and objective._reports_by_program(loss=loss,
+                                                                                 evaluate=evaluating)
         while True:
             held, available = _next_batch(iterator, scored)
             if not available:
@@ -610,7 +614,7 @@ def _score_split(objective: Objective[Loss, Effects], variables: Variables, batc
             records += int(np.sum(held[VALID_ROWS]))
             tokens = _counted_tokens(objective, held, tokens)
             produced = None
-            if (evaluating or loss) and alike and (signature := batch_signature(batch)) not in compiled:
+            if alike and (signature := batch_signature(split_fields(batch)[0])) not in compiled:
                 compiled.add(signature)
                 _compiled_alike(objective, variables, batch, context, scored, mesh, split=split, loss=loss,
                                 evaluate=evaluating, score_key=score_key, reduced=len(compiled) == 1)
@@ -800,7 +804,7 @@ def _compiled_alike(objective: Objective[Loss, Effects], variables: Variables, b
     evaluation: 2 of 8 of rank 0's devices initialized in 30 s, row 16125), at a pass's first batch as at a
     later larger one (a native reader's). Its batch is the pass's own, covered and placed as it scores it, so
     each process compiles what every other runs. A preview's generation, which reads its tokens on the host
-    as it decodes, compiles where it runs."""
+    as it decodes, and a scoring by an objective's own `evaluate`, compile where they run."""
     with collecting():
         loss_sums: _LossSums = _LossSums()
         passes: list[tuple[_Accumulators, _LossSums]] = []
