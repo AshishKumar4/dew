@@ -206,7 +206,9 @@ def carried_entries(thunks: list[tuple[str, bytes]]) -> list[tuple[Binary, bytes
             raise ValueError(
                 f"a thunk names {calls} Mosaic GPU calls but carries {len(kernels)} kernel binaries")
         found.extend(kernels)
-        # XLA's own kernels carry their cubins too: a template launch's names its launch (`named`).
+        # XLA's own kernels carry their cubins too: a template launch's names its launch (`named`), its loader
+        # spec's name (`custom_kernel_name`) where the thunk states none.
+        name = custom_kernel_name(proto) or name
         kernel = custom_kernel(proto) if LAUNCH_SUFFIX.search(name) else None
         if kernel is not None:
             elf, shared = kernel
@@ -252,7 +254,7 @@ def custom_kernels(executable: jax.stages.Compiled) -> list[tuple[str, bytes, in
     """Every custom kernel `executable` launches, by the name its thunk gives it, with its cubin and the
     shared bytes its launch asks for (`custom_kernel`): a Pallas-Triton call's whatever its name (`binaries`
     keeps a template launch's), and XLA's own custom kernels, read a thunk at a time (`executable_thunks`)."""
-    return [(name, *kernel) for name, proto in executable_thunks(executable)
+    return [(custom_kernel_name(proto) or name, *kernel) for name, proto in executable_thunks(executable)
             if (kernel := custom_kernel(proto)) is not None]
 
 
@@ -285,6 +287,16 @@ def custom_kernel(proto: bytes) -> tuple[bytes, int] | None:
         return None
     # proto3 omits a zero.
     return cubins[0], kernel.get(6, [0])[0]
+
+
+def custom_kernel_name(proto: bytes) -> str | None:
+    """The name a thunk's custom kernel's loader spec gives it (`CUSTOM_KERNEL_THUNK`'s kernel, 3; its
+    loader spec, 2; the spec's kernel name, 4): a Pallas-Triton call's as the call named it, which JAX
+    0.12.2.post17's `carried_thunks` no longer states beside the thunk; None where the thunk launches none."""
+    names = [name for thunk in proto_fields(proto).get(CUSTOM_KERNEL_THUNK, [])
+             for kernel in proto_fields(thunk).get(3, []) for spec in proto_fields(kernel).get(2, [])
+             for name in proto_fields(spec).get(4, [])]
+    return names[0].decode() if len(names) == 1 and isinstance(names[0], bytes) else None
 
 
 def proto_fields(message: bytes) -> dict[int, list]:

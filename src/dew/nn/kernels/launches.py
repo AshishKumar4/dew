@@ -57,9 +57,8 @@ _MOSAIC_GPU_REGISTERING = threading.Lock()
 
 def _register_mosaic_gpu_lowerings() -> None:
     """Register Dew's primitive owners' Pallas Mosaic GPU lowerings on first `kernel`, all before any caller
-    lowers: the Pallas Mosaic GPU lowering cache keys a lowering by the identity of the rules it reaches and
-    discards one whose rules changed as it lowered, so a kernel launched on one thread while another
-    installed a rule would read another registry (row 13752)."""
+    lowers: a kernel launched on one thread while another installed a rule would read another registry
+    (row 13752)."""
     from dew.algebra import scaled
     from dew.nn import division
 
@@ -98,8 +97,30 @@ def kernel(entry: Callable, *, name: str, out_type, **params) -> Callable:
     (`_held`), named by `name`, its body traced as a launch's (`_traced`), its scratch refs noted with their
     staging as it traces (`_scratch_noted`), its outputs typed as its operands make them (`_typed`)."""
     _register_mosaic_gpu_lowerings()
-    traced = _traced(_scratch_noted(entry, params.get("scratch_types", ())), params.get("interpret"))
+    noted = _scratch_noted(entry, params.get("scratch_types", ()))
+    laid = tuple(params.get("grid_names", ())), tuple(params.get("cluster", ()))
+
+    @functools.wraps(noted)
+    def gridded(*refs, **kw_refs):
+        token = _GRID.set(laid)
+        try:
+            return noted(*refs, **kw_refs)
+        finally:
+            _GRID.reset(token)
+
+    traced = _traced(gridded, params.get("interpret"))
     return _typed(lambda typed: plgpu.kernel(traced, out_type=typed, **params), out_type, name)
+
+
+_GRID: contextvars.ContextVar[tuple[tuple[str, ...], tuple[int, ...]]] = contextvars.ContextVar(
+    "grid", default=((), ()))
+"""The grid's axes by name and its cluster's extents while a Mosaic GPU launch's body traces (`kernel`)."""
+
+
+def grid() -> tuple[tuple[str, ...], tuple[int, ...]]:
+    """The grid's axes by name and its cluster's extents, its first axes', of the Mosaic GPU launch whose
+    body is tracing (`kernel`): what a coordinate read afresh reads (`templates.block_reads.fresh_index`)."""
+    return _GRID.get()
 
 
 def _scratch_noted(entry: Callable, scratch) -> Callable:

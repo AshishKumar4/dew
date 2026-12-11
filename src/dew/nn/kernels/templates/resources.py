@@ -23,8 +23,6 @@ from dew.nn.kernels.templates.axes import whole
 from dew.nn.kernels.templates.cost import itemsize_bits, stored_bytes
 
 if TYPE_CHECKING:
-    from jax._src.pallas.core import MemoryRef
-
     from dew.nn.kernels.targets import GpuTarget
     from dew.nn.kernels.templates.mosaic import Family
 
@@ -334,14 +332,28 @@ def program_shared(block: int, programs: int) -> int:
     return (block + reserved) // programs - reserved
 
 
-def tensor_memory_columns(allocations: Sequence["MemoryRef"]) -> int:
-    """The columns of tensor memory a launch's `allocations` take where one scope holds them (its scratch's
-    `plgpu.TMEM`s), as Pallas counts them for the kernel's one allocation (`_ref_group_tmem_col_size`): each
-    its layout's columns for its shape (16-bit elements two to a column, 4-bit eight, a block-scale ring's
-    rows past 128 its own columns), its leading axes laid side by side, aligned to `TMEM_COL_ALIGNMENT`."""
+def tensor_memory_columns(allocations) -> int:
+    """The columns of tensor memory a launch's `allocations` take where one scope holds them (a tree of its
+    scratch's `plgpu.TMEM`s and their unions), as Pallas counts them for the kernel's one allocation (its
+    lowering's `_tmem_cols_for_ref`, each aligned, and `_tmem_ref_union_layout`): each ref its layout's
+    columns for its shape (16-bit elements two to a column, 4-bit eight, a block-scale ring's rows past 128
+    its own columns), its leading axes laid side by side, aligned to `TMEM_COL_ALIGNMENT`; a `plgpu.RefUnion`
+    its widest group's, the groups aliasing one another (a union is a leaf of its tree: JAX
+    0.12.2.post17 flattens none)."""
     from jax._src.pallas.mosaic_gpu import core as plgpu_core
 
-    return plgpu_core._ref_group_tmem_col_size(allocations)
+    def held(ref) -> int:
+        shape = tuple(ref.shape)
+        if len(shape) > 2:
+            shape = (shape[-2], math.prod(shape[:-2]) * shape[-1])
+        columns = ref.layout.cols_in_shape(shape, itemsize_bits(ref.dtype))
+        return plgpu_core.align_to(columns, plgpu_core.TMEM_COL_ALIGNMENT)
+
+    def taken(tree) -> int:
+        return sum(max(map(taken, leaf.refs), default=0) if isinstance(leaf, plgpu.RefUnion) else held(leaf)
+                   for leaf in jax.tree.leaves(tree, is_leaf=lambda x: isinstance(x, plgpu.RefUnion)))
+
+    return taken(allocations)
 
 
 def tensor_memory_allocated(columns: int) -> int:

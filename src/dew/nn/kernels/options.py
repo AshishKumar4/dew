@@ -1568,7 +1568,9 @@ def _price_context_from(trace: TraceContext, names: tuple[str, ...]) -> PriceCon
     # A name is not a ContextVar identity. Admit only the actual selector settings, never another
     # library's variable of the same name or a live callback in one of the settings.
     settings = (LOWERED_AS_REWRITTEN, _COMPILED_WITH, _PASSING, *report.price_settings())
-    unknown = [(variable, value) for variable, value in scoped if variable not in settings]
+    # A held trace's naming state is no setting a price states (`report.naming_settings`).
+    naming = report.naming_settings()
+    unknown = [(variable, value) for variable, value in scoped if variable not in settings + naming]
     if unknown:
         empty = contextvars.Context()
         if any(empty.run(variable.get, _UNSET_CONTEXT) is not value for variable, value in unknown):
@@ -1590,7 +1592,8 @@ def _price_context_from(trace: TraceContext, names: tuple[str, ...]) -> PriceCon
 
 
 def _price_state(value):
-    """Only typed selector data; an unknown extension value or a callable cannot name a store entry."""
+    """Only typed selector data; an unknown extension value or a callable cannot name a store entry, but a
+    class its module defines (a pinned op's, `tuning.pinned`), named by where it is defined."""
     if value is jax_config.config_ext.unset:
         return ("jax unset",)
     if type(value) is object:
@@ -1602,6 +1605,8 @@ def _price_state(value):
         return value
     if isinstance(value, enum.Enum):
         return type(value).__module__, type(value).__qualname__, value.name
+    if isinstance(value, type) and "<locals>" not in value.__qualname__:
+        return "class", value.__module__, value.__qualname__
     if isinstance(value, Assumption):
         # Target capacities and rates have their own key; this slot states only the lowering mode.
         return ("assumption", value.generation, value.interpreted, value.portable)

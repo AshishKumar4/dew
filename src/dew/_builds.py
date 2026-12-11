@@ -5,6 +5,8 @@ file by its path to choose a checkout's lock before any environment exists to
 import Dew from, and `dew._devices` asks it at `import dew`.
 """
 
+import contextlib
+import functools
 import os
 import re
 
@@ -100,3 +102,56 @@ def dew_cache_dir() -> str:
     return os.path.expanduser(
         os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join("~", ".cache"), "dew")
     )
+
+
+INSTALLED = ("jax", "jaxlib", "jax-cuda12-plugin", "jax-cuda12-pjrt", "jax-cuda13-plugin", "jax-cuda13-pjrt")
+"""The distributions whose code lowers and compiles Dew's kernels: JAX, jaxlib and the CUDA plugins Dew's
+extras install (pyproject.toml's `cuda12` and `cuda13`)."""
+
+
+@functools.cache
+def installation() -> str | None:
+    """The identity of the installed JAX, jaxlib and CUDA plugins (`INSTALLED`), whose code lowers and
+    compiles every kernel a stored decision or lowering stands for, the same on every machine holding them:
+    the digest of each one's name, version and `RECORD` manifest, which lists each of its files by the
+    sha256 its wheel was built with, so the manifests are the build's identity, read without hashing the
+    tree (row 13752: a fresh process hashed 872 files, 1.2 GiB, in 4.2 s, then statted them each start).
+    None where JAX's is no installed wheel's (an editable or source install, a manifest missing or hashing by
+    other than sha256), a listed file's size is not its manifest's (an edit in place, a partial install) or
+    it is missing, or the `jax` or `jaxlib` package this process imported is not its distribution's (a copy
+    ahead on the path): no key states that code. Read once a process."""
+    import hashlib
+    from importlib import metadata
+
+    import jax
+    import jaxlib
+
+    found: dict[str, metadata.Distribution] = {}
+    for name in INSTALLED:
+        with contextlib.suppress(metadata.PackageNotFoundError):
+            found[name] = metadata.distribution(name)
+    if not {"jax", "jaxlib"} <= found.keys():
+        return None
+    digest = hashlib.sha256()
+    for name, distribution in sorted(found.items()):
+        if (record := distribution.read_text("RECORD")) is None:
+            return None
+        digest.update(f"{name}\0{distribution.version}\0{len(record)}\0{record}".encode())
+        for file in distribution.files or ():
+            if file.hash is None:
+                continue
+            if file.hash.mode != "sha256" or file.size is None or not _sized(distribution, file):
+                return None
+    for package in (jax, jaxlib):
+        listed = found[package.__name__].locate_file(f"{package.__name__}/__init__.py")
+        if os.path.realpath(package.__file__ or "") != os.path.realpath(str(listed)):
+            return None
+    return digest.hexdigest()
+
+
+def _sized(distribution, file) -> bool:
+    """Whether `distribution`'s listed `file` is on disk at the size its manifest states."""
+    try:
+        return os.stat(distribution.locate_file(file)).st_size == file.size
+    except OSError:
+        return False

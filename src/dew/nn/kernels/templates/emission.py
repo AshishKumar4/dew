@@ -10,7 +10,6 @@ import contextlib
 import contextvars
 import dataclasses
 import functools
-import hashlib
 import itertools
 import logging
 import math
@@ -27,7 +26,7 @@ import numpy as np
 from jax import lax
 from jax._src import core as jax_core, pjit
 from jax._src.lax import control_flow
-from jax._src.pallas import mpmd, primitives as pallas
+from jax._src.pallas import core as pallas_core, mpmd, primitives as pallas
 from jax._src.pallas.mosaic import primitives as tpu
 from jax._src.pallas.mosaic_gpu import core as gpu_core, primitives as gpu
 from jax._src.pallas.triton import core as triton_core
@@ -493,11 +492,13 @@ def _unreffed(aval) -> jax_core.ShapedArray:
 
 def _transformed(aval, tree, leaves: Sequence) -> jax_core.ShapedArray:
     """A ref's aval through its transforms (`tree` of `leaves`), applied in order by JAX's own walk of a
-    transform sequence (`state_types.transform_type`, Mosaic GPU's)."""
+    transform sequence (`state_types.transform_type`, Mosaic GPU's); a member of a ref union (whose own
+    value is none) taken from the union first (`ExtractAliasedRef`)."""
+    transforms = () if tree is None else tuple(jax.tree.unflatten(tree, leaves))
+    if transforms and isinstance(transforms[0], pallas_core.ExtractAliasedRef):
+        aval, transforms = transforms[0].transform_type(aval), transforms[1:]
     shaped = _unreffed(aval)
-    if tree is None:
-        return shaped
-    return _unreffed(state_types.transform_type(jax.tree.unflatten(tree, leaves), shaped))
+    return _unreffed(state_types.transform_type(transforms, shaped)) if transforms else shaped
 
 
 def _logical(aval, tree, leaves: Sequence) -> tuple[int, ...]:
@@ -511,7 +512,7 @@ def _product(equation) -> Work:
     `wgmma.mma_async` shapes), each of its warpgroup's warps issuing each (`Work.control`);
     a `tcgen05.mma`'s, one thread's."""
     m, n, k = _shape(equation)
-    dtype = equation.invars[1].aval.dtype
+    dtype = _left_dtype(equation)
     work = _tensor(dtype, 2 * m * n * k)
     if equation.primitive is not gpu.wgmma_ref_p:
         return work
@@ -536,7 +537,7 @@ def _columns(equation) -> float:
     """A product's columns as a waited one's latency counts them (`cost.Chain.columns`): its `n` columns, each
     a step of 128 bytes of its depth (a 16-bit operand 64 deep)."""
     _, n, k = _shape(equation)
-    return n * k * jnp.dtype(equation.invars[1].aval.dtype).itemsize / 128
+    return n * k * jnp.dtype(_left_dtype(equation)).itemsize / 128
 
 
 def _shape(equation) -> tuple[int, int, int]:
@@ -551,6 +552,13 @@ def _shape(equation) -> tuple[int, int, int]:
     m, n = _logical(avals[0], trees.get("acc_transforms_tree"), leaves("acc_transforms_tree"))[-2:]
     k = _logical(avals[1], trees.get("a_transforms_tree"), leaves("a_transforms_tree"))[-1]
     return m, n, k
+
+
+def _left_dtype(equation):
+    """A tensor-core product's left operand's dtype as its transforms read it (a ref union's member's)."""
+    trees, split = _transforms(equation)
+    left = [atom.aval for atom in split.get("a_transforms_tree", ())]
+    return _transformed(equation.invars[1].aval, trees.get("a_transforms_tree"), left).dtype
 
 
 def _transforms(equation) -> tuple[dict, dict]:
@@ -578,7 +586,7 @@ def _called(equation, control: multiprocessor.Control, picked: Callable[[Sequenc
     formed once, outside its loop); a call 256 columns wide its assembler's no-ops (`Control.wide`)."""
     _, n, k = _shape(equation)
     _, split = _transforms(equation)
-    dtype = equation.invars[1].aval.dtype
+    dtype = _left_dtype(equation)
     instructions = -(-n // 256) * -(-k * jnp.dtype(dtype).itemsize // 32)
     issued = control.wide * -(-n // 256) if n >= 256 else 0.0
     operands = ((equation.invars[1], "a_transforms_tree"), (equation.invars[2], "b_transforms_tree"))
@@ -2160,15 +2168,16 @@ def _kept(kernel, stated: Stated, key: tuple, forms: Mapping | None, buffers: Ma
 
 
 def _kept_key(kernel, key: tuple) -> str | None:
-    """What decides a named kernel's count across starts (`report.stored_key`): its process key but its name,
-    which its body's encoding holds (`_count_key`), avals by their text, the whole targets it counts for and
-    interprets (`gpu_target`, `interpreted_target`), its body's structural encoding (`_encoded_body`) and this
-    module's code. None where a part has no JSON form (`tuning.encoded`), the body none, or no seal."""
+    """What decides a named kernel's count across starts (`report.stored_key`): its process key (`_count_key`)
+    but its name, for which its body's identity stands (`report.kernel_identity`: its launch, all its body is
+    traced from and Dew's code it runs), avals by their text, the whole targets it counts for and interprets
+    (`gpu_target`, `interpreted_target`) and this module's code. None where a part has no JSON form
+    (`tuning.encoded`), the name no identity, or the installation none."""
     from dew.nn.kernels import tuning
 
     name, primitive, avals, buffers, grid, cluster, threads, forms, platform, capability, *_, interpreting, \
         stated = key
-    if (body := _encoded_body(kernel)) is None:
+    if (body := report.kernel_identity(name)) is None:
         return None
     try:
         fields = (primitive, [str(aval) for aval in avals],
@@ -2180,21 +2189,6 @@ def _kept_key(kernel, key: tuple) -> str | None:
         _log.debug("%s's count is kept by no start: %s", name, unencoded)
         return None
     return report.stored_key(frozenset({__name__}), *fields)
-
-
-def _encoded_body(kernel) -> str | None:
-    """The digest of a kernel's body as the Pallas lowering cache encodes it (`lowering_cache._jaxpr_encoded`,
-    its placement kept: every callable it runs by its code, state and package), the body itself, so its
-    lowering reads the encoding this made (its function named for its launch, `report.named`, a copy
-    renamed apart was encoded twice). None for a body holding what the encoding cannot identify
-    (`Uncacheable`), whose count no start keeps."""
-    from jax._src.pallas.mosaic_gpu import lowering_cache, lowering_cache_encoding
-
-    try:
-        return hashlib.sha256(lowering_cache._jaxpr_encoded(_body(kernel), placed=True)[1]).hexdigest()
-    except lowering_cache_encoding.Uncacheable as uncacheable:
-        _log.debug("%s's count is kept by no start: %s", kernel.primitive.name, uncacheable)
-        return None
 
 
 def _effective_forms(kernel) -> Mapping | None:

@@ -7,10 +7,18 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
-- Dew's JAX build is 0.12.2.post15 across `jax`, `jaxlib` (Linux x86_64 and aarch64, macOS arm64,
-  and Windows x86_64), and the Linux CUDA 12 and CUDA 13 plugins and PJRT plugins. Multi-GPU
-  profiler traces larger than protobuf's 2 GiB single-message limit stream across the plugin C API
-  boundary and write to Riegeli archives instead of failing collection or locking the profiler
+- Dew's JAX build is 0.12.2.post17 across `jax`, `jaxlib` (Linux x86_64 and aarch64, macOS arm64,
+  and Windows x86_64), and the Linux CUDA 12 and CUDA 13 plugins and PJRT plugins, built on
+  upstream JAX of 2026-12-09 and its XLA. It keeps Pallas's Triton backend, which upstream removed
+  that week, and the Python pytree registry Flax still imports. A process's lowering provider is
+  asked for each Pallas Mosaic GPU kernel's lowering, in place of the earlier lowering cache, and
+  Mosaic GPU's compiled kernels are cached by their module and the target they are compiled for,
+  so one module compiled for two GPUs is two kernels. A multi-process program's processes can
+  agree, program by program, whether to read it from the persistent cache
+  (`jax_agree_cache_reads_between_hosts`), so peers never wait in a compile one of them skipped. A
+  multi-weakref cache lists its keys without failing on a keyword whose value holds no strong leaf.
+  Multi-GPU profiler traces larger than protobuf's 2 GiB single-message limit stream across the
+  plugin C API boundary and write to Riegeli archives instead of failing collection or locking the profiler
   session. Concurrent GPU FFI instantiations run on a dedicated thread pool rather than the shared
   kernel compile pool, preventing compile deadlocks under the LLVM options lock, and a thunk's
   kernel emission releases that lock while it waits. The Pallas GPU and TPU interpreters run their

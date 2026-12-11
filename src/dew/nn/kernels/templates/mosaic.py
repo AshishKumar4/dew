@@ -41,6 +41,7 @@ from dew.nn.kernels import generation, launches
 from dew.nn.kernels.templates import (
     across,
     after_walk,
+    block_reads,
     bodies,
     emission,
     handoffs,
@@ -1699,10 +1700,10 @@ class Transport[Allocated, Opened](abc.ABC):
     def program_index(self, name: str, *, fresh: bool = False) -> jax.Array:
         """The program's coordinate on its launch grid's axis `name` (`kernel`'s `grid_names`): Mosaic GPU
         names a grid's axes as a mesh's, read by `lax.axis_index`; read afresh where it is used where `fresh`
-        (`plgpu.fresh_axis_index`, a read the compiler neither merges with another nor moves), so a late use
-        holds no earlier read live: a B200's forward at width 256 held its query tile's index from before
+        (`block_reads.fresh_index`, a read the compiler neither merges with another nor moves), so a late
+        use holds no earlier read live: a B200's forward at width 256 held its query tile's index from before
         the walk to its rows' stores and spilled it across its producer's register drop (row 5466)."""
-        return plgpu.fresh_axis_index(name) if fresh else lax.axis_index(name)
+        return block_reads.fresh_index(name, *launches.grid()) if fresh else lax.axis_index(name)
 
     @abc.abstractmethod
     def kernel(self, entry, *, out_type, grid: tuple, grid_names: tuple, consumers: int,

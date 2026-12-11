@@ -1961,8 +1961,8 @@ from dew.training.runtime import ready_process
 import test_recurrence_mosaic as gate
 
 served = collections.Counter()
-monitoring.register_event_listener(
-    lambda event, **_: served.update([event.rsplit("/", 1)[-1]]) if "lowering_cache" in event else None)
+monitoring.register_event_listener(lambda event, **_: served.update([event.rsplit("/", 1)[-1]])
+                                   if "/dew/mosaic_gpu/lowerings/" in event else None)
 ready_process()
 certified, refused = gate._reverse_walk_certified(gate.PastItsTop())
 print(json.dumps({"served": dict(served), "kernels": [len(each.kernels) for each in certified],
@@ -1980,10 +1980,11 @@ certification's kernels and its reverse walk's producer, the configs refused, an
 def test_a_ladders_rung_reads_every_kernel_but_the_raised_one_from_the_lowering_cache(tmp_path):
     """In a process that keeps its lowerings as a run does (`RUNG_LOWERED`), the reverse walk's next
     rung lowers only the kernel its producer changed: every other kernel of the launch is the module it was
-    at the floor (its identity, `report.named`), read back from the Pallas lowering cache, whose key holds no
-    caller metadata (Dew's JAX build, post93). Named by their launch's whole config, each rung lowered all
-    nine of the launch's kernels again in Python. A rung the assembler rejects is refused as a spilling one,
-    the template's that holds taken, never the one certification could not read (`report.certified`)."""
+    at the floor (its identity, `report.named`), read back from the lowerings a run keeps
+    (`report.MosaicLowerings`), whose key holds no caller metadata. Named by their launch's whole config,
+    each rung lowered all nine of the launch's kernels again in Python. A rung the assembler rejects is
+    refused as a spilling one, the template's that holds taken, never the one certification could not read
+    (`report.certified`)."""
     from process_support import fresh
 
     found = fresh(RUNG_LOWERED, cache_dir=tmp_path / "cache", platforms="cpu")
@@ -2068,8 +2069,8 @@ from dew.training.runtime import ready_process
 import test_recurrence_mosaic as gate
 
 served = collections.Counter()
-monitoring.register_event_listener(
-    lambda event, **_: served.update([event.rsplit("/", 1)[-1]]) if "lowering_cache" in event else None)
+monitoring.register_event_listener(lambda event, **_: served.update([event.rsplit("/", 1)[-1]])
+                                   if "/dew/mosaic_gpu/lowerings/" in event else None)
 ready_process()
 # A step on one B200, compiled ahead for it: its program set on one compile-only device's mesh, as a trainer
 # sets its step's (`jax.set_mesh`).
