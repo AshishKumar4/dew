@@ -1368,29 +1368,36 @@ def _shared_keys_rows() -> list[Row]:
 def _unit_axis_rows() -> list[Row]:
     """A score hook forming a unit column (`q_pos[:, :1]`) or a unit row (`k_pos[:1, :]`, which Mosaic
     GPU selects by a reduction across warps, its scratch its warpgroups reserve, ledger 1428), its
-    training forward and backward on an H100."""
-    found = []
+    training forward and backward on an H100. The two hooks, one function a loop defined apart from its
+    `axis` default, and two lambdas begun on one line apart from a constant, each compile as their own
+    kernels: a held launch's kernels named by its form read a local function by its name alone, so each
+    pair took one name and the second was refused as the first launch's (row 14179's check, a graded run on
+    1f1b804059)."""
     spans256 = template.spans(256, 256, 1, causal=True)
     q256 = jax.ShapeDtypeStruct((1, 256, 4, 128), jnp.bfloat16)
     k256 = jax.ShapeDtypeStruct((1, 256, 2, 128), jnp.bfloat16)
+    mods = {}
     for axis in (0, 1):
         def unit_axis(s, q_pos, k_pos, *, axis=axis):
             return s + 0.01 * (q_pos[:, :1] if axis == 0 else k_pos[:1, :]).astype(s.dtype)
 
-        def step(query, key, value, dout, *, unit_axis=unit_axis):
-            hooks = template.Hooks(score=Hook(unit_axis))
+        mods[f"step-axis{axis}"] = unit_axis
+    mods["near"], mods["far"] = lambda s, q, k: s + 0.01 * q[:, :1], lambda s, q, k: s + 0.02 * q[:, :1]
+
+    def within_shared(record: dict) -> None:
+        assert not failures([record]), "\n".join(failures([record]))
+
+    found = []
+    for name, score_mod in mods.items():
+        def step(query, key, value, dout, *, score_mod=score_mod):
+            hooks = template.Hooks(score=Hook(score_mod))
             residuals = attention_mosaic.forward(query, key, value, spans256, hooks,
                                                  residuals=template.Kept.SPLIT)[1:]
             grads = attention_mosaic.backward(query, key, value, spans256, hooks, dout, residuals=residuals)
             return grads.query, grads.key, grads.value
 
-        def within_shared(record: dict) -> None:
-            assert not failures([record]), "\n".join(failures([record]))
-
-        found.append(_row("sm90", f"step-axis{axis}", lambda step=step: (step, (q256, k256, k256, q256)),
-                          within_shared))
+        found.append(_row("sm90", name, lambda step=step: (step, (q256, k256, k256, q256)), within_shared))
     return found
-
 
 
 def _wide_output_rows() -> list[Row]:
