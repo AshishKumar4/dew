@@ -91,7 +91,7 @@ from dew.interop.sources import SourceReference
 from dew.mesh import batch_axes
 from dew.nn.cross_attention import ContextEncoder
 from dew.nn.inputs import ModelInputs, RowPlan, mesh_of
-from dew.nn.kernels.options import compiled_together, program
+from dew.nn.kernels.options import compiled_together, compiling_together, program
 from dew.nn.protocols import Looped
 from dew.objectives.base import Metric, Objective, joined
 
@@ -1287,10 +1287,8 @@ class Decide(SavedRunTask, InItsForm):
         """`planned`'s rows, which hold images, and `_forward` over them collated at its planned shape (a row
         a window, as long as its rows, its question and option slots their widest: `_WirePlan.final`), their
         images joined (`Images.joined`): the one preparation a served pass of images runs (`_seen_pass`) and
-        a warm-up lowers (`compile_passes`), its values their shapes alone within a block compiling at once
-        (`walking.staged`)."""
-        from dew.decision.walking import staged
-
+        a warm-up lowers (`compile_passes`), its rows placed where the weights lie (`_beside`).
+        """
         assert self.processor is not None, "a row of images was laid out with the processor"
         shape = planned.shape
         encoded = [row.encoded for row in planned.rows]
@@ -1299,12 +1297,8 @@ class Decide(SavedRunTask, InItsForm):
                                         options=planned.options, context_length=self.context_length,
                                         width=shape.length, attention=self.layout.attention)
         held = self.variables if variables is None else variables
-        # Under the weights' mesh, as a warm-up lowers it (`_compiled`): each program after the first reads
-        # the one before's results placed alike, whichever ran them.
-        mesh = mesh_of(held)
-        media = staged(Images.joined(self.processor, seen))
-        with contextlib.nullcontext() if mesh is None else jax.set_mesh(mesh):
-            return encoded, self._forward(held, staged(inputs), media=media, confidence_exit=confidence_exit)
+        placed, media = _beside(held, inputs), _beside(held, Images.joined(self.processor, seen))
+        return encoded, self._forward(held, placed, media=media, confidence_exit=confidence_exit)
 
     @property
     def context_length(self) -> int | None:
@@ -2190,6 +2184,29 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
                  for planned in placed if planned.rows[0].media is None]
         seen = [planned for planned in placed if planned.rows[0].media is not None]
         return self.decide.compile_passes(variables, texts, seen=seen, confidence_exit=self.confidence_exit)
+
+
+def _beside[T](variables: Variables, tree: T) -> T:
+    """`tree`'s host rows placed where `variables` lie, whole on each of their devices (replicated over their
+    mesh), or within a block compiling at once their shapes so placed, each dtype as JAX holds it
+    (`walking.staged`): a pass no row plan places (a pass of images, `Decide._seen_forward`) runs its
+    programs, each after the first reading the one before's committed results, as a warm-up lowered them.
+    Weights placed nowhere leave the rows as they are, staged."""
+    from dew.decision.walking import staged
+
+    mesh = mesh_of(variables)
+    held = next(iter(jax.tree.leaves(variables)), None)
+    sharding = (jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec()) if mesh is not None
+                else held.sharding if isinstance(held, jax.Array) else None)
+    if sharding is None:
+        return staged(tree)
+    if not compiling_together():
+        return jax.device_put(tree, sharding)
+
+    def shape(leaf) -> jax.ShapeDtypeStruct:
+        dtype = leaf.dtype if hasattr(leaf, "dtype") else np.asarray(leaf).dtype
+        return jax.ShapeDtypeStruct(np.shape(leaf), jax.dtypes.canonicalize_dtype(dtype), sharding=sharding)
+    return jax.tree.map(shape, tree)
 
 
 @dataclass(frozen=True)
