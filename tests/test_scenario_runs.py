@@ -84,6 +84,13 @@ class Scenario:
     trains: Callable[[Mapping], bool] | None = None
     """Where `run` trains some cells and does more for others, the cells whose run is their training alone
     (`trained`'s, held to nothing past it)."""
+    resumed: bool = True
+    """Whether the resume claim holds the scenario's first cells, False where another scenario's run holds the
+    state it restores (a hybrid's trainer state is a dense decoder's, its mixers keeping none across steps);
+    their claims are then the cell test's."""
+    resumed_by: Callable[[Mapping], object] | None = None
+    """Where its first cells' runs restore one kind of state, the key grouping them: the resume claim holds
+    each group's first alone (two language RL methods' rollouts, two diffusion LM objectives' noise draws)."""
     pauses: bool = False
     """Whether the resume claim pauses a run of its own, its stop's save the one its resumed run starts from,
     where every other scenario's starts from the checkpoint its uninterrupted run keeps there
@@ -111,6 +118,17 @@ class Scenario:
         """Whether `cell`'s run is its training (`run` None, or a cell `trains` names): a first cell's is the
         resume claim's uninterrupted run, held to `claims` there, never trained again apart."""
         return self.run is None or (self.trains is not None and self.trains(cell))
+
+    def resumes(self, cell: Mapping) -> bool:
+        """Whether the resume claim holds `cell`: a first cell of a trained scenario that resumes, the first
+        of its group (`resumed_by`)."""
+        firsts = self.firsts()
+        if self.trained is None or not self.resumed or cell not in firsts:
+            return False
+
+        def group(each: Mapping) -> object:
+            return None if self.resumed_by is None else self.resumed_by(each)
+        return cell == next(first for first in firsts if group(first) == group(cell))
 
     def firsts(self) -> list[dict]:
         """The cells where the scenario holds the claims a run of its own shows: its first cell at each value
@@ -705,10 +723,10 @@ SCENARIOS: Mapping[str, Scenario] = {
     "Diffusion language models": Scenario(
         {"objective": tuple(DIFFUSION_LMS), "precision": PRECISIONS, "rows": ("padded", "packed", "windows"),
          "devices": (1, 2)}, trained=diffusion_lm_trained, sampled="diffusion_sampled", admits=windowed,
-        apart=("objective",), claims=diffusion_lm),
+        apart=("objective",), claims=diffusion_lm, resumed_by=lambda cell: None),
     "Hybrid and state-space models": Scenario(
         {"mixer": recurrent(), "precision": PRECISIONS, "rows": ("padded", "packed"), "devices": (1, 2)},
-        trained=hybrid_trained, sampled="generated", claims=hybrid),
+        trained=hybrid_trained, sampled="generated", claims=hybrid, resumed=False),
     "Distributed training": Scenario(
         {"model": ("dense", "moe"), "mesh": ("fsdp", "expert"), "precision": PRECISIONS},
         trained=distributed_trained, sampled="generated", claims=distributed),
@@ -720,7 +738,8 @@ SCENARIOS: Mapping[str, Scenario] = {
         trained=called("jepa_trained"), pauses=True),
     "Online post-training": Scenario(
         {"method": (*LANGUAGE_RL, *DIFFUSION_RL), "precision": PRECISIONS, "devices": (1, 2)},
-        trained=online_rl_trained, apart=("method",), claims=online_rl),
+        trained=online_rl_trained, apart=("method",), claims=online_rl,
+        resumed_by=lambda cell: cell["method"] in LANGUAGE_RL),
     "Generation and serving": Scenario(
         {"serving": SERVING, "precision": PRECISIONS,
          "quantization": (None, *typing.get_args(QuantizedDtype)), "prompts": PROMPTS}, serving,
@@ -741,7 +760,7 @@ def _named(cell: Mapping) -> str:
 
 CELLS = [pytest.param(name, cell, id=f"{name}-{_named(cell)}")
          for name, scenario in SCENARIOS.items() for cell in scenario.cells()
-         if not (scenario.trains_alone(cell) and cell in scenario.firsts())]
+         if not (scenario.trains_alone(cell) and scenario.resumes(cell))]
 """Every scenario's cells but the first cells whose run is their training (`Scenario.trains_alone`): the
 resume claim's uninterrupted run is theirs, held to their claims there
 (`test_a_scenarios_run_resumed_ends_on_its_uninterrupted_run_from_its_compiled_programs`)."""
