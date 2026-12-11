@@ -11,12 +11,11 @@ import functools
 import gzip
 import json
 import logging
-import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from dew._coordination import agreed, from_every_process
+from dew._coordination import agreed, agreed_count, from_every_process
 from dew.telemetry import profile as telemetry_profile
 from dew.telemetry.instrumentation import BOUND_MARKS, logged_utilization
 from dew.telemetry.records import ProfileTraced, Record
@@ -148,32 +147,33 @@ def owned_capture(window: ProfileWindow | None) -> "Profiler | None":
     return agreed("profiling window setup", own_window)
 
 
-def start_capture(profiler: "Profiler") -> None:
-    """Open the profiler's capture on every rank.
+def start_capture(profiler: "Profiler") -> bool:
+    """Open the profiler's capture on every rank, where every rank opens it; whether they did. A profile
+    never ends a run: a rank whose capture does not start (CUPTI refusing its session, a two-node run's
+    `CUPTI_ERROR_NOT_INITIALIZED`) warns, the ranks that started theirs stop them, each manifest saying
+    so, and the run trains on with no window."""
+    def start() -> bool:
+        try:
+            profiler.start()
+        except Exception as failure:
+            _log.warning("the profile window's capture did not start on this process, and the run trains on "
+                         "without it: %r", failure)
+            return False
+        return True
 
-    A peer that failed to start raises here. A capture this rank did
-    start is closed first, so no live trace outlives the aborted run.
-    """
-    capturing = False
+    import jax
 
-    def start() -> None:
-        nonlocal capturing
-        profiler.start()
-        capturing = True
-
-    try:
-        agreed("profiling window start", start)
-    except BaseException as primary:
-        if capturing:
-            try:
-                profiler.stop()
-            except BaseException as failure:
-                primary.add_note(f"Profiler stop failed: {failure!r}")
-        raise
+    started, opened = agreed_count("profiling window start", start, bool)
+    if opened == jax.process_count():
+        return True
+    if started:
+        _stopped(profiler, wait=True)
+    return False
 
 
-def stop_capture(profiler: "Profiler", loss: "jax.Array | None", *, wait: bool = False) -> None:
-    """Stop the window's owned capture on every rank.
+def stop_capture(profiler: "Profiler", loss: "jax.Array | None", *, wait: bool = False) -> bool:
+    """Stop the window's owned capture on every rank; whether every rank's stopped as it should, which the
+    pool agrees, so its window is reported on every rank or on none (a report is a round of the pool's).
 
     The core Profiler drains the backend and stops the trace here, and
     exports its native reports in a process of its own while the run
@@ -181,34 +181,40 @@ def stop_capture(profiler: "Profiler", loss: "jax.Array | None", *, wait: bool =
     for (`dew.telemetry.profile.exported`), or here where the window
     `wait`s (`ProfileWindow.wait`). The run's last `loss` is blocked
     on only to order the primary's failure ahead of the profiler's own drain.
-    A window that reports nothing writes its manifest as it stops, a
-    diagnostic of the run's: its write failing is logged, and the run trains
-    on (`dew.telemetry.profile.ExportFailed`, which only such a window's stop
-    raises, a reporting window's export running in a process of its own)."""
-    def stop() -> None:
+    A profile never ends a run: a capture that fails to stop (CUPTI aborting the profiler's
+    controller) or whose manifest cannot be written warns, its manifest recording why where it can be
+    written, and the run trains on."""
+    import jax
+
+    def stop() -> bool:
         try:
             if loss is not None:
                 loss.block_until_ready()
         finally:
-            primary = sys.exception()
-            try:
-                profiler.stop(wait=wait)
-            except telemetry_profile.ExportFailed as failure:
-                _log.warning("the profile window traced, and its manifest was not written: %s (%s)",
-                             failure, failure.exceptions)
-            except BaseException as failure:
-                if primary is None:
-                    raise
-                primary.add_note(f"Profiler stop failed: {failure!r}")
+            stopped = _stopped(profiler, wait=wait)
+        return stopped
 
-    agreed("profile stop", stop)
+    _, stopped = agreed_count("profile stop", stop, bool)
+    return stopped == jax.process_count()
+
+
+def _stopped(profiler: "Profiler", *, wait: bool) -> bool:
+    """`profiler`'s capture stopped; whether it stopped and exported as it should, a failure warned of:
+    its manifest records why where it could be written."""
+    try:
+        profiler.stop(wait=wait)
+    except Exception as failure:
+        _log.warning("the profile window's capture did not stop or export cleanly, and the run trains on: "
+                     "%r", failure)
+        return False
+    return True
 
 
 def waited_export(window: ProfileWindow | None, profiler: "Profiler | None") -> Callable[[], None] | None:
     """What a fit's cleanup waits for of its `window`'s capture by `profiler`: this rank's export of the
     reports it converts, of the captures under the profiler's own directory alone
-    (`dew.telemetry.profile.exported`), a failed one failing every rank at the run's outcome's agreement;
-    none for a window that reports nothing, whose manifest its stop wrote, or that never started."""
+    (`dew.telemetry.profile.exported`), a failed one warned of (`_exported_under`); none for a window that
+    reports nothing, whose manifest its stop wrote, or that never started."""
     if window is None or not window.reports or profiler is None:
         return None
     return functools.partial(_exported_under, profiler)
@@ -216,9 +222,12 @@ def waited_export(window: ProfileWindow | None, profiler: "Profiler | None") -> 
 
 def _exported_under(profiler: "Profiler") -> None:
     """`profiler`'s exports waited for, under the directory it captured into once it started; none where it
-    never did."""
+    never did. One that failed warns, its manifest recording why: a profile never ends a run."""
     if profiler.directory is not None:
-        telemetry_profile.exported(profiler.directory)
+        try:
+            telemetry_profile.exported(profiler.directory)
+        except RuntimeError as failure:
+            _log.warning("the run's profile was not exported whole, and its outcome stands: %s", failure)
 
 
 def reported_window(report: Callable[[Record, int], None], note: Callable[[str], None],
