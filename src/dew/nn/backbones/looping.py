@@ -1846,14 +1846,13 @@ class _Passes:
             def keeping(module, carry, step_inputs):
                 ran, exits = later(module, carry[0], step_inputs)
                 # Each pass's estimate stacked beside its exits where the walk collects them (`estimates`).
-                kept = (exits, jax.lax.stop_gradient(ran[1])) if collecting else exits
-                return (ran, jax.lax.stop_gradient(carry[0][1])), kept
-            ((x, bank), self.before), kept = self.scan(
+                estimate = jax.lax.stop_gradient(ran[1]) if collecting else None
+                return (ran, jax.lax.stop_gradient(carry[0][1])), (exits, estimate)
+            ((x, bank), self.before), (exits, estimates) = self.scan(
                 keeping, steps, ((x, bank), jax.lax.stop_gradient(bank)), xs)
-            if collecting:
-                kept, estimates = kept
+            if self.estimates is not None:
                 self.estimates.append(estimates)
-            leavings, outputs, gated = kept
+            leavings, outputs, gated = exits
         else:
             (x, bank), (leavings, outputs, gated) = self.scan(later, steps, (x, bank), xs)
         if self.exit_outputs or gated is not None:

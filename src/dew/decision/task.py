@@ -92,6 +92,7 @@ from dew.mesh import batch_axes
 from dew.nn.cross_attention import ContextEncoder
 from dew.nn.inputs import ModelInputs, RowPlan, mesh_of
 from dew.nn.kernels.options import compiled_together, compiling_together, program
+from dew.nn.protocols import Looped
 from dew.objectives.base import Metric, Objective, joined
 
 if TYPE_CHECKING:
@@ -1444,7 +1445,9 @@ class Decide(SavedRunTask, InItsForm):
         from dew.decision.walking import walked, walks_in_pieces
 
         model = self.model
-        blocks = getattr(getattr(model.backbone, "loop", None), "blocks", None)
+        backbone = model.backbone
+        loop = backbone.loop if isinstance(backbone, Looped) else None
+        blocks = None if loop is None else loop.blocks
         if confidence_exit is not None and (not walks_in_pieces(model) or blocks is not None):
             # One rule stops a call's passes: an exit threshold's gate is a rule of its own; and a row stops
             # at a pass of one block, which a loop of several holds none of alone.
