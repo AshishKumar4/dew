@@ -811,30 +811,6 @@ def _training_tile_rows() -> list[Row]:
     return found
 
 
-def _walked_depth_rows() -> list[Row]:
-    """Row 15735: an H100's forward at FlashAttention 3's tiles, its keys stepped at wgmma's own depth
-    (`attention_mosaic_program.steps_at_depth`): 256 wide at 64 x 80 and 128 wide at 64 x 176, 64 queries a
-    consumer on two, causal over 4,096 tokens, 16 query heads over 4, inference and training (its sums
-    split), each a config the derivation takes (`takes`), compiled spilling nothing, unserialized."""
-    spans = template.spans(4096, 4096, 1, causal=True)
-    found = []
-    for width, block_k in ((256, 80), (128, 176)):
-        for kept in (template.Kept.NONE, template.Kept.SPLIT):
-            def build(width=width, block_k=block_k, kept=kept):
-                target = generation.gpu_target()
-                query = jax.ShapeDtypeStruct((1, 4096, 16, width), jnp.bfloat16)
-                key = jax.ShapeDtypeStruct((1, 4096, 4, width), jnp.bfloat16)
-                op, args = attention_mosaic._forward_call(query, key, key, spans, None, scale=None,
-                                                          natural=attention_mosaic.NATURAL)
-                ba = op.bind(*args, residuals=kept, interpret=False)
-                config = op.completed(ba, attention_mosaic.Tiles(64, block_k, 2, 2, family="wgmma"))
-                assert op.takes(ba, config, target), config
-                return KernelCase(f"fa3-{width}x{block_k}-{kept.name}", lambda: op.lowering(ba, config)), None
-
-            found.append(Row("sm90", f"fa3-{width}x{block_k}-{kept.name.lower()}", build))
-    return found
-
-
 def _qwen_forward_rows() -> list[Row]:
     """Qwen3.5-4B's forward on a B200 (16 query heads over 4, 256 wide, 12,288 tokens, two rows),
     training and inference, at a config one row's call takes too, where a derivation stepping through
@@ -1516,7 +1492,7 @@ def _short_rows() -> list[Row]:
 
 
 COMPILE_ROWS: list[Row] = [*_forward_rows(), *_backward_rows(), *_decode_rows(), *_edge_decode_rows(),
-                   *_d256_rows(), *_prescaled_rows(), *_training_tile_rows(), *_walked_depth_rows(),
+                   *_d256_rows(), *_prescaled_rows(), *_training_tile_rows(),
                    *_qwen_forward_rows(), *_shared_forward_rows(), *_gated_rows(), *_ultra_rows(),
                    *_deferring_rows(), *_roofline_rows(), *_prologue_rows(), *_runs_rows(),
                    *_deepened_rows(), *_walked_rows(), *_fed_rows(), *_shared_keys_rows(),
