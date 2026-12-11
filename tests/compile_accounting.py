@@ -19,6 +19,38 @@ CACHE = "/jax/compilation_cache/"
 
 FIELD = "get_cache_key hash of serialized %s: %s"
 """JAX's debug record of one field of a cache key, hashed alone (`cache_key._log_cache_key_hash`)."""
+ASKED = 4
+"""The keys a thread computed last that are kept with their arguments: a compile request computes at most two
+(AutoPGLE its optimized key, then its first pass's) before it reads one."""
+
+
+class Fields(logging.Filter):
+    """The one owner of the cache-key logger's debug records: `of` recomputes a key with them on, one thread
+    at a time, and takes that thread's field hashes, every record dropped from the log."""
+
+    def __init__(self):
+        super().__init__()
+        self.logger = logging.getLogger(cache_key.__name__)
+        self.lock = threading.Lock()
+        self.thread, self.taken = None, {}
+
+    def filter(self, record):
+        if record.thread == self.thread and record.msg == FIELD:
+            self.taken[record.args[0]] = record.args[1]
+        return False
+
+    def of(self, compute, args, kwargs) -> dict[str, str]:
+        with self.lock:
+            self.thread, self.taken, level = threading.get_ident(), {}, self.logger.level
+            self.logger.addFilter(self)
+            self.logger.setLevel(logging.DEBUG)
+            try:
+                compute(*args, **kwargs)
+            finally:
+                self.logger.setLevel(level)
+                self.logger.removeFilter(self)
+                self.thread = None
+            return self.taken
 
 
 class MissKeys(logging.Filter):
@@ -31,8 +63,10 @@ class MissKeys(logging.Filter):
         self.origin = os.environ.get("DEW_XLA_CACHE_ROOT")
         self.by_path = Counter()
         self.fields: dict[str, dict[str, str]] = {}
-        # The last key each thread computed, its arguments kept to hash its fields again on a miss alone.
+        # The keys each thread computed last (`ASKED`), their arguments kept to hash a missed one's fields
+        # again.
         self.asked = threading.local()
+        self.hashing = Fields()
         self.computed = cache_key.get
         cache_key.get = self.get
         self.logger = logging.getLogger("jax._src.compiler")
@@ -57,36 +91,23 @@ class MissKeys(logging.Filter):
         return record.levelno >= self.threshold
 
     def get(self, *args, **kwargs):
-        """`cache_key.get`, its arguments kept for this thread's next miss (`hashed`)."""
+        """`cache_key.get`, its arguments kept, by key, for a miss of it in this thread (`hashed`)."""
         key = self.computed(*args, **kwargs)
-        self.asked.last = key, args, kwargs
+        asked = getattr(self.asked, "keys", None)
+        if asked is None:
+            asked = self.asked.keys = {}
+        asked.pop(key, None)
+        asked[key] = args, kwargs
+        while len(asked) > ASKED:
+            del asked[next(iter(asked))]
         return key
 
     def hashed(self, key: str) -> dict[str, str]:
         """Each field of `key` hashed alone, as JAX's debug log states it: the key computed again with that
-        log on, its records taken by this thread alone. A miss compiles; hashing its key again is small
-        beside."""
-        asked = getattr(self.asked, "last", None)
-        if asked is None or asked[0] != key:
-            return {}
-        fields, thread = {}, threading.get_ident()
-        logger = logging.getLogger(cache_key.__name__)
-
-        class Taken(logging.Filter):
-            def filter(self, record):
-                if record.thread == thread and record.msg == FIELD:
-                    fields[record.args[0]] = record.args[1]
-                return False
-
-        taken, level = Taken(), logger.level
-        logger.addFilter(taken)
-        logger.setLevel(logging.DEBUG)
-        try:
-            self.computed(*asked[1], **asked[2])
-        finally:
-            logger.setLevel(level)
-            logger.removeFilter(taken)
-        return fields
+        log on (`Fields`), whichever of the request's keys missed (AutoPGLE's optimized one too), its
+        arguments then released. A miss compiles; hashing its key again is small beside."""
+        asked = getattr(self.asked, "keys", {}).pop(key, None)
+        return {} if asked is None else self.hashing.of(self.computed, *asked)
 
     def close(self):
         cache_key.get = self.computed
@@ -107,7 +128,10 @@ class CompileAccounting:
         self.requests = self.eligible = self.hits = self.writes = 0
         self.lookup = MissKeys()
         self.miss_cpu = self.hit_cpu = self.unknown_cpu = 0
-        self.span = None
+        # Each request of the current busy period, its wall seconds and outcome, and each thread's request in
+        # flight: a compile pool's requests overlap, and their process CPU is shared by their walls (`end`).
+        self.period: list[tuple[float, str]] = []
+        self.request = threading.local()
         # A process killed before cleanup leaves an explicit incomplete receipt.
         self.path.write_text(json.dumps({"pid": self.pid, "complete": False}))
         monitoring.register_event_listener(self.cache_event)
@@ -123,11 +147,16 @@ class CompileAccounting:
     def cache_event(self, event, **_):
         if os.getpid() != self.pid or not event.startswith(CACHE):
             return
+        request = getattr(self.request, "outcome", None)
         with self.lock:
             if event == CACHE + "compile_requests_use_cache":
                 self.eligible += 1
+                if request is not None:
+                    request["eligible"] = True
             elif event == CACHE + "cache_hits":
                 self.hits += 1
+                if request is not None:
+                    request["hit"] = True
             elif event == CACHE + "cache_misses":
                 # post9 emits this when writing an entry, not on every unsuccessful lookup.
                 self.writes += 1
@@ -135,31 +164,41 @@ class CompileAccounting:
     def begin(self, event, value, **_):
         if event != BACKEND or os.getpid() != self.pid:
             return
+        # The cache's events for this request come on its own thread, between its begin and end.
+        self.request.outcome = {"eligible": False, "hit": False}
         with self.lock:
             if not self.active:
                 self.began_cpu = time.process_time_ns()
-                self.span = self.eligible, self.hits
-            else:
-                self.span = None  # process CPU during concurrent requests cannot be apportioned
+                self.period = []
             self.active += 1
             self.requests += 1
 
     def end(self, event, duration, **_):
         if event != BACKEND or os.getpid() != self.pid:
             return
+        outcome = getattr(self.request, "outcome", None)
+        self.request.outcome = None
+        kind = ("unknown" if outcome is None or not outcome["eligible"]
+                else "hit" if outcome["hit"] else "miss")
         with self.lock:
             if self.active:
                 self.active -= 1
                 self.wall_s += duration
+                self.period.append((duration, kind))
                 if not self.active:
+                    # The busy period's process CPU, each request its share by its wall: a pool's overlapping
+                    # misses are misses, its hits hits, a request the cache was not asked of unattributed.
                     elapsed = time.process_time_ns() - self.began_cpu
                     self.cpu_ns += elapsed
-                    if self.span is None or self.eligible != self.span[0] + 1:
-                        self.unknown_cpu += elapsed
-                    elif self.hits == self.span[1] + 1:
-                        self.hit_cpu += elapsed
-                    else:
-                        self.miss_cpu += elapsed
+                    total = sum(seconds for seconds, _ in self.period)
+                    for seconds, kind in self.period:
+                        share = elapsed * seconds / total if total > 0 else elapsed / len(self.period)
+                        if kind == "hit":
+                            self.hit_cpu += share
+                        elif kind == "miss":
+                            self.miss_cpu += share
+                        else:
+                            self.unknown_cpu += share
 
     def finish(self):
         if os.getpid() != self.pid:
