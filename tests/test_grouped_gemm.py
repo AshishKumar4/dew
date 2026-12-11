@@ -143,19 +143,22 @@ def routed(got, group, admitted, label):
     held(got[group >= 0], admitted, label)
 
 
-def _counted_alike(traced, config: tiling.Tiles, gradient=None) -> None:
-    """`traced`'s kernels at `config`, their places counted a class at a time as `pricing.alike` states them
-    (`gradient`: a kernel gradient's cotangent dtype), count as every place does (rows 16062, 16238)."""
+def _counted_alike(traced, config: tiling.Tiles, gradient=None):
+    """The classes `pricing.alike` states for `config` (`gradient`: a kernel gradient's cotangent dtype),
+    `traced`'s kernels (one at least) counted by them as every place counts them (rows 16062, 16238)."""
     from dew.nn import programs
     from dew.nn.kernels.templates import cost, emission
 
     alike = pricing.alike(config, pricing.family_of(config, jnp.bfloat16), rewriting=0, tail=False,
                           gradient=gradient)
     stated = cost.Stated(steps=4, alike=alike)
-    for kernel in programs.equations(traced.jaxpr.jaxpr):
-        if kernel.primitive in programs.NATIVE_KERNELS:
-            assert emission.emitted_of(kernel, stated) == emission.emitted_of(
-                kernel, dataclasses.replace(stated, alike=None)), alike
+    kernels = [each for each in programs.equations(traced.jaxpr.jaxpr)
+               if each.primitive in programs.NATIVE_KERNELS]
+    assert kernels, config
+    for kernel in kernels:
+        assert emission.emitted_of(kernel, stated) == emission.emitted_of(
+            kernel, dataclasses.replace(stated, alike=None)), alike
+    return alike
 
 
 @lowers("sm90")
@@ -188,11 +191,12 @@ def test_the_hopper_grouped_matmuls_lower_for_an_h100_at_their_tile_and_a_narrow
         pairs = 1 if isinstance(launch, grouped_matmul.MosaicTgmm) else 2
         paired = dataclasses.replace(narrow, cluster=pairs)
         assert launch.legal(ba, paired, target)
-        gradient = jnp.bfloat16 if isinstance(launch, grouped_matmul.MosaicTgmm) else None
+        gradient, classed = jnp.bfloat16 if isinstance(launch, grouped_matmul.MosaicTgmm) else None, []
         for config in {derived, narrow, paired}:
             traced = jax.jit(functools.partial(launch.replace(config=config), **options)).trace(*args)
             traced.lower(lowering_platforms=("cuda",))
-            _counted_alike(traced, config, gradient)
+            classed.append(_counted_alike(traced, config, gradient))
+        assert any(classed), classed  # a tile's consumers, a pair's producers, counted a class at a time
 
 
 def test_a_gh200_sums_exactly_only_the_grouped_forms_its_ab_qualified():
@@ -440,7 +444,8 @@ def test_a_hoppers_gpt_oss_kernel_gradient_takes_a_cooperative_tile_its_depth_le
             traced = jax.jit(lowered).trace(bf16((4096, 2880)), bf16((4096, 2880)),
                                             jax.ShapeDtypeStruct((16,), jnp.int32))
             traced.lower(lowering_platforms=("cuda",))
-            _counted_alike(traced, cooperative, jnp.bfloat16)
+            # Its two consumers' shares of the atoms unequal, each counted at its own place.
+            assert _counted_alike(traced, cooperative, jnp.bfloat16) is None
         whole = launch.derived(launch.bind(bf16((32768, 2048)), bf16((32768, 2880)), sizes, (),
                                            out_dtype="float32", interpret=False), target)
         assert whole is not None and 2048 % whole.block_m == 0, whole
