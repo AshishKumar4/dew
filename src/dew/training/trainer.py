@@ -1584,7 +1584,7 @@ class Trainer(Generic[Loss, Effects]):
         # A run's last log is written at its cleanup, a failed run's only where no write waits on a step
         # its peers may never finish (`LogWriter.raise_failure`).
         unread = functools.partial(read_taken, self, run, agree=False)
-        exported = waited_export(profile, profiler)
+        exported = waited_export(profile, profiler, run)
         primed, run.primed = run.primed, None
         unopened = None if primed is None else _closer(primed[1])
         cleanups = (("Training log", unread), ("Log writer", run.writer.close), ("Training iterator", close),

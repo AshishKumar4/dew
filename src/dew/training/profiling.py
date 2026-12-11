@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     import jax
 
     from dew.telemetry.profile import Profiler
+    from dew.training._fit import FitRun
 
 
 _log = logging.getLogger(__name__)
@@ -210,29 +211,33 @@ def _stopped(profiler: "Profiler", *, wait: bool) -> bool:
     return True
 
 
-def waited_export(window: ProfileWindow | None, profiler: "Profiler | None") -> Callable[[], None] | None:
+def waited_export(window: ProfileWindow | None, profiler: "Profiler | None", run: "FitRun"
+                  ) -> Callable[[], None] | None:
     """What a fit's cleanup waits for of its `window`'s capture by `profiler`: this rank's export of the
     reports it converts, of the captures under the profiler's own directory alone
-    (`dew.telemetry.profile.exported`), a failed one warned of (`_exported_under`); none for a window that
-    reports nothing, whose manifest its stop wrote, or that never started."""
+    (`dew.telemetry.profile.exported`), a failed one warned of and held for the window's outcome
+    (`FitRun.unexported`); none for a window that reports nothing, whose manifest its stop wrote, or that
+    never started."""
     if window is None or not window.reports or profiler is None:
         return None
-    return functools.partial(_exported_under, profiler)
+    return functools.partial(_exported_under, profiler, run)
 
 
-def _exported_under(profiler: "Profiler") -> None:
+def _exported_under(profiler: "Profiler", run: "FitRun") -> None:
     """`profiler`'s exports waited for, under the directory it captured into once it started; none where it
-    never did. One that failed warns, its manifest recording why: a profile never ends a run."""
+    never did. One that failed warns and is held for the window's outcome (`FitRun.unexported`), its
+    manifest recording why: a profile never ends a run."""
     if profiler.directory is not None:
         try:
             telemetry_profile.exported(profiler.directory)
         except RuntimeError as failure:
             _log.warning("the run's profile was not exported whole, and its outcome stands: %s", failure)
+            run.unexported = str(failure)
 
 
 def reported_window(report: Callable[[Record, int], None], note: Callable[[str], None],
                     profiled: tuple[int, int, str, str | None] | None,
-                    error: BaseException | None) -> BaseException | None:
+                    error: BaseException | None, unexported: str | None = None) -> BaseException | None:
     """Report a fit's window that stopped, `profiled` its steps traced, the step it stopped at and the
     directory its capture is in, once every rank's export is written and the pool agreed the run's
     outcome (`dew.training._written.reported_outcome`), whatever that outcome: its record (`report`) and
@@ -243,7 +248,8 @@ def reported_window(report: Callable[[Record, int], None], note: Callable[[str],
     traced, step, directory, program = profiled
     try:
         report(ProfileTraced(directory, traced, program), step)
-        wrote = f"Wrote profile for {traced} steps to {directory}"
+        wrote = (f"Wrote profile for {traced} steps to {directory}" if unexported is None else
+                 f"Captured {traced} steps to {directory}, not exported whole: {unexported}")
         agreed("profile announcement", lambda: note(wrote))
     except BaseException as failure:
         if error is None:
