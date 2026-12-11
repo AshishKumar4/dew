@@ -136,7 +136,7 @@ def test_joined_projections_whose_biases_round_differently_are_each_its_own_call
 
 
 def test_a_float32_products_projections_run_apart_where_16_bit_ones_join():
-    """On a GPU whose gate and up projections join (`joined.JOINED_FASTER`'s sm80), two bf16 projections
+    """On a GPU whose gate and up projections join (`joined.JOINS`), two bf16 projections
     join and two float32 ones run apart: XLA's GEMM splits a float32 product's sums along its depth as the
     GEMM's width chooses, so one GEMM of the joined widths sums each column otherwise than its projection's
     own call (row 15868); so do bf16 projections whose float32 stored biases promote their product to

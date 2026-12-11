@@ -1,8 +1,8 @@
 """Projections of one input run as one GEMM, their kernels joined per call.
 
 A layer's projections that read one input stay separate parameters, as its
-checkpoints store them. Where the join measured faster on a device (`JOINS`'
-declared cells), a call stacks their kernels and runs one
+checkpoints store them. Where the join's requirements hold (`JOINS`), a call
+stacks their kernels and runs one
 product: one wide GEMM fills the device where narrower ones over the same
 rows do not, and reads the input once. Stacking copies the kernels once a
 call, small beside the activations, and their gradients unstack the same way.
@@ -46,7 +46,7 @@ from dew.nn.precision import biased, float32_dot_general
 from dew.nn.protocols import ProjectionGroup
 
 from .kernels import gemm, generation
-from .kernels.generation import INHERENT, Choice, device_generation
+from .kernels.generation import INHERENT, Choice
 from .kernels.projections import held_whole, kernel_path, mapped_shards, recipe_takes, shard_placement
 from .kernels.selection import Kernel, KernelRefused, Op, Requirement, forced, select
 from .kernels.templates.gemm import launched_whole
@@ -177,12 +177,6 @@ class JoinCase:
     uniform: bool
     wide: bool = False
 
-    @property
-    def cell(self) -> tuple[str, str]:
-        """The cell a receipt measures (`selection.Celled`): the device's generation, and the one kind of
-        call a join is."""
-        return device_generation(), 'join'
-
 
 JOIN_SUPPORTS: tuple[Requirement[JoinCase], ...] = (
     *projection_requirements(lambda case: case.projections, "the join"),
@@ -238,34 +232,20 @@ def _stored_dtypes(projection: nn.Module) -> tuple:
     return tuple(None if leaf is None else getattr(meta.unbox(leaf), 'dtype', None) for leaf in leaves)
 
 
-DELTA_GATES_FASTER = ("e5198da4e: a gated delta net's b and a, 24,576 tokens, forward and backward 5.44 -> "
-                      "5.29 ms on an A100 40GB and 2.006 -> 1.945 on an H100")
-"""The receipt behind the delta net's gates' joined cells."""
-
-JOINED_FASTER = {
-    (Choice.GATE_UP, 'sm80'): (
-        "dbf402f36: Qwen3.5-0.8B's packed step, 24,576 tokens, one 1024 -> 7168 GEMM for two 1024 -> 3584 "
-        "ones, 0.36 ms a layer less on an A100 80GB (forward 1.67 -> 1.54, input gradient 1.55 -> 1.49, "
-        "weight gradient 1.70 -> 1.51 ms); none on an H100"),
-    (Choice.DELTA_GATES, 'sm80'): DELTA_GATES_FASTER,
-    (Choice.DELTA_GATES, 'sm90'): DELTA_GATES_FASTER,
-}
-"""Each join's cells, (the join, the device generation it measured faster on) to its receipt: a literal of
-them, which each join's selector reads and thresh's declared-set seam registers (.thresh/thresh.cue)."""
-
-
 def _join(choice: Choice) -> Op[JoinCase]:
-    """The join's selector for `choice` (`CHOICES`): the projections apart, but joined where
-    the join measured faster (`JOINED_FASTER`) and its requirements hold."""
-    joined = Kernel[JoinCase]('joined', JOIN_SUPPORTS)
-    return Op(choice, (joined, Kernel('apart', (), generic=True)), lambda case: 'apart',
-              declared={(device, 'join'): (joined, receipt)
-                        for (join, device), receipt in JOINED_FASTER.items() if join == choice})
+    """The join's selector for `choice` (`CHOICES`): the projections joined wherever the join's
+    requirements hold, else apart. Each join measured faster joined or on par on every generation timed,
+    so it is the default on any generation, one no receipt timed among them: the gate and up projections
+    of Qwen3.5-0.8B's packed step (24,576 tokens, one 1024 -> 7168 GEMM for two 1024 -> 3584 ones) 0.36 ms
+    a layer less on an A100 (forward 1.67 -> 1.54, input gradient 1.55 -> 1.49, weight gradient 1.70 ->
+    1.51 ms) and on par on an H100; a gated delta net's b and a over 24,576 tokens, forward and backward
+    5.44 -> 5.29 ms on an A100 and 2.006 -> 1.945 on an H100."""
+    return Op(choice, (Kernel[JoinCase]('joined', JOIN_SUPPORTS), Kernel('apart', (), generic=True)),
+              lambda case: 'joined')
 
 
 CHOICES = (Choice.GATE_UP, Choice.DELTA_GATES)
-"""The joins layers ask for (`joins`): named apart from their cells, so a join whose every cell is retired
-keeps its selector and runs its projections apart."""
+"""The joins layers ask for (`joins`)."""
 
 JOINS = {choice: _join(choice) for choice in CHOICES}
 """The join's selector of each choice a layer joins projections for."""
@@ -273,8 +253,8 @@ JOINS = {choice: _join(choice) for choice in CHOICES}
 
 def joins(projections: Sequence[nn.Module], choice: Choice, x: jax.Array) -> TypeGuard[Sequence[Dense]]:
     """Whether `projections` run as one GEMM over their input `x` (`joined_dense`), as the join's selector
-    for `choice` reports it (`JOINS`): where the join measured faster on the device and their calls take
-    nothing the join does not reproduce, so each a bare `Dense` (the join's `dense` requirement), which the
+    for `choice` reports it (`JOINS`): where their calls take nothing the join does not reproduce, so each a
+    bare `Dense` (the join's `dense` requirement), which the
     answer states of them for `joined_dense` (a guard narrows its first argument). Initialization creates
     each projection's parameters through its own call."""
     if projections[0].is_initializing():
