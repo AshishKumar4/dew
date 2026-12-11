@@ -105,13 +105,14 @@ def kernel(entry, *, out_type, grid: tuple, grid_names: tuple, warpgroups: int,
     estimate, and every price a derivation reads counts its native launch."""
     clustered = {'cluster': (cluster,), 'cluster_names': (CLUSTER,)} if cluster > 1 else {}
     launched = bodies.dependent(entry, interpret, prefetched=prefetched, roles=roles)
+    took = report.named(name, model=model, carried=bool(compiled.metadata))
     built = launches.kernel(launched, name=name or family, out_type=outputs.structs(out_type), grid=grid,
                             grid_names=grid_names, num_threads=warpgroups, thread_name="wg",
                             scratch_types=scratch, interpret=bodies.interpreted(interpret),
-                            compiler_params=compiled,
-                            kernel_name=report.named(name, model=model, carried=bool(compiled.metadata)),
+                            compiler_params=compiled, kernel_name=took,
                             cost_estimate=emission.built_with(cost), **clustered)
-    return checked(built if interpret else emission.costed(built, cost), name or family,
+    counting = None if model is None else model.counting(took)
+    return checked(built if interpret else emission.costed(built, cost, counting), name or family,
                    compiled.min_blocks_per_sm, model_flops, moves=model is None or model.moves,
                    out_type=out_type)
 
@@ -1711,8 +1712,8 @@ class Transport[Allocated, Opened](abc.ABC):
                cluster: int = 1, cost: pl.CostEstimate | Stated | None = None,
                model_flops: int | None = None,
                reducing_warpgroups: int = 0, resident: int = 1, scalars: int = 0,
-               prefetched: Callable | None = None, registers: int | None = None, reduces: bool = True,
-               producer: int | None = None, shared: int | None = None, tmem: int = 0,
+               prefetched: Callable | None = None, registers: resources.StatedRegisters = None,
+               reduces: bool = True, producer: int | None = None, shared: int | None = None, tmem: int = 0,
                moves: bool | None = None, joined: handoffs.Joined = ()) -> Callable:
         """`entry` launched over `grid`, `consumers` compute roles a program beside the family's own and its
         `joined` roles (`role_schedule`: their warpgroups among its threads, their registers in its model),
@@ -1726,12 +1727,11 @@ class Transport[Allocated, Opened](abc.ABC):
         reduction scratch (`warpgroup_reduction_scratch`); its first `scalars` operands tables of integers its
         programs read an element at a time (a grouped schedule's), from global memory on a GPU and scalar
         memory on a TPU; its `prefetched` views prefetched into L2 before the program's wait for the launch
-        before it (`dependent`); its consumer thread's `registers`, where the launch states them, its register
-        decision recorded on the launch tracing it (`resources.register_model`, its producer lowered to
-        `producer` where the family has one, `roles`, and its residency bounded by the `shared` bytes it
-        stages where stated; `report.Launch.kernels`), which the compile point checks its kernel against;
-        whether its program moves registers between its roles (`moves`; else its model decides,
-        `resources.moves_registers`); its scratch where it `reduces`."""
+        before it (`dependent`); its consumer thread's `registers` where stated (its emission's count,
+        `resources.Counted`), its register decision recorded on the launch tracing it (`register_model`: its
+        producer at `producer`, `roles`, its residency bounded by its `shared` bytes; `Launch.kernels`), which
+        its compile point checks its kernel against; whether its program moves registers between its roles
+        (`moves`, else its model's); its scratch where it `reduces`."""
 
     def compiled_with(self, *, approx_math: bool) -> pl.CompilerParams:
         """The compiler parameters its kernels compile with at `approx_math` (`kernel`'s: Mosaic GPU's

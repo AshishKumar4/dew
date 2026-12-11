@@ -492,13 +492,11 @@ def hook_called(digest: str) -> None:
 
 def call_renames() -> dict[str, str]:
     """Each kernel the launch tracing named whose body called hooks, its name's digest renamed by the
-    programs those hooks ran at their call tiles (`hook_called`): a kernel's name, read before its body
-    traces (`named`), reads each hook at its launch's identity tile alone (`tuning.KernelOp.identified`), so
-    two hooks alike there and apart where the kernel calls them took one name, whose certification and
-    refusals were one launch's (rows 14179, 16065). Which programs, never how often: JAX holds a body's inner
-    traces (a loop's, a branch's) by their function and operands, so a later trace of a kernel may run fewer
-    calls, or a subset of their programs, which take the name of the set holding them (`_CALLED`). Each
-    renamed kernel registered as named (`_LAUNCHES`); none renamed outside a launch."""
+    programs those hooks ran at their call tiles (`hook_called`): its name, read before its body traces
+    (`named`), reads each hook at the launch's identity tile alone, where two hooks apart at the call tile
+    are alike (rows 14179, 16065). Which programs, never how often: a later trace of a kernel, its inner
+    traces held by JAX, may run a subset of them, which takes the name of the set holding it (`_CALLED`).
+    Each renamed kernel registered as named (`_LAUNCHES`); none renamed outside a launch."""
     pending = _TRACING.get()
     if pending is None:
         return {}
@@ -542,8 +540,7 @@ def kernels_renamed(jaxpr: "jax_core.Jaxpr", renames: Mapping[str, str]) -> "jax
             return name
         final = renames[digest]
         with _GUARD:
-            # Its identity its first name's beside what its hooks ran (`kernel_identity`, which a lowering
-            # and a kept count read by its name).
+            # Its identity its first name's beside what its hooks ran (`kernel_identity` reads it by name).
             if (first := launch_name(kernel, digest)) in _KERNELS:
                 stated = _KERNELS[first]
                 held = None if stated is None else (
@@ -644,6 +641,17 @@ def _named(name: str | None, model: "RegisterModel | None", carried: bool) -> st
         _LAUNCHES.setdefault(own, dataclasses.replace(launch, reverse=pending.reverse,
                                                       identity=identity if body is None else body))
     return took
+
+
+def counted(took: str, model: "RegisterModel") -> None:
+    """The register `model` its emission counted (`resources.Counted`) of the kernel `named` named `took`,
+    recorded where `named` recorded it uncounted: on the launch tracing it, in the trace naming it."""
+    if (digest := _tracing_digest()) is not None:
+        with _GUARD:
+            _LAUNCHES[digest].kernels[kernel_of(took)[0]] = model
+    if (names := _NAMING.get()) is not None:
+        names[:] = [(name, model if each == took else held, carried, each)
+                    for name, held, carried, each in names]
 
 
 def named_here(name: str) -> bool:
@@ -2215,12 +2223,10 @@ def compiled_at_once(programs: Sequence[tuple[jax.stages.Lowered, jax.stages.Com
     return [program for program in kept_programs if program is not None]
 
 
-def _pool_order(programs: Sequence[tuple[jax.stages.Lowered, jax.stages.CompilerOptions | None]]
-                ) -> list[int]:
-    """The order a process takes `programs`, each a lowering and its options, in: as given alone; in a pool
-    by the identity its processes agree each one's cache read under (`_program_identity`), then its options,
-    so every process asks its votes in one order (a program under two sets of options votes on each under
-    its own cache key, an order apart costing a compile, never a wait)."""
+def _pool_order(programs: Sequence[tuple]) -> list[int]:
+    """The order a process takes `programs` (each a lowering and its options) in: as given alone; in a pool by
+    the identity its cache read is agreed under (`_program_identity`), then its options, so every process
+    votes in one order (two sets of options vote under two keys, an order apart a compile, never a wait)."""
     if jax.process_count() == 1:
         return list(range(len(programs)))
     keys = [(_program_identity(lowered), repr(sorted((options or {}).items())))
@@ -2229,10 +2235,9 @@ def _pool_order(programs: Sequence[tuple[jax.stages.Lowered, jax.stages.Compiler
 
 
 def _program_identity(lowered: jax.stages.Lowered) -> str:
-    """The identity a pool's processes agree `lowered`'s cache read under (`jax._src.compiler._program`, the
-    one `jax_agree_cache_reads_between_hosts` votes under): its IR as its cache key hashes it, with no debug
-    information or partitioning pointers, and its devices' ids, its placement and the processes taking
-    part. Empty for a lowering holding no devices of its own (not a jit's), which no vote reads."""
+    """The identity a pool's processes agree `lowered`'s cache read under (`jax._src.compiler._program`,
+    `jax_agree_cache_reads_between_hosts`'): its IR as its cache key hashes it, its devices' ids, placement
+    and the processes taking part; empty for a lowering of no devices of its own, which no vote reads."""
     from jax._src import compiler
     from jax._src.interpreters import pxla
 

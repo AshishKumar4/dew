@@ -1401,8 +1401,8 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
                cluster: int = 1, cost: pl.CostEstimate | Stated | None = None,
                model_flops: int | None = None,
                reducing_warpgroups: int = 0, resident: int = 1, scalars: int = 0,
-               prefetched: Callable | None = None, registers: int | None = None, reduces: bool = True,
-               producer: int | None = None, shared: int | None = None, tmem: int = 0,
+               prefetched: Callable | None = None, registers: resources.StatedRegisters = None,
+               reduces: bool = True, producer: int | None = None, shared: int | None = None, tmem: int = 0,
                moves: bool | None = None, joined: tuple = ()) -> Callable:
         handoffs.runs_alone(self.name, joined)
         # Its warpgroups its consumers (two a thread axis 'wg'), no producer beside them, and no cluster;
@@ -1413,6 +1413,9 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
         _most(self, consumers, clustered=cluster > 1)
         threads = {} if consumers == 1 else {"num_threads": consumers, "thread_name": "wg"}
         metadata = report.launch_metadata()
+        model = None if registers is None else resources.register_model(
+            self, consumers, registers, shared=shared, target=generation.gpu_target())
+        took = report.named(name, model=model, carried=bool(metadata))
         built = launches.kernel(bodies.dependent(entry, interpret, prefetched=prefetched),
                                 name=name or self.name,
                                 out_type=outputs.structs(out_type), grid=grid, grid_names=grid_names,
@@ -1422,16 +1425,11 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
                                     reduction_scratch_bytes=self.reduction_scratch if reduces else 0,
                                     min_blocks_per_sm=resident, metadata=metadata),
                                 interpret=bodies.interpreted(interpret),
-                                kernel_name=report.named(
-                                    name, model=(None if registers is None
-                                                 else resources.register_model(
-                                                     self, consumers, registers, shared=shared,
-                                                     target=generation.gpu_target())),
-                                    carried=bool(metadata)),
-                                cost_estimate=emission.built_with(cost))
+                                kernel_name=took, cost_estimate=emission.built_with(cost))
         # An interpreted launch's cost is counted by none, as `mosaic.kernel`'s.
-        return mosaic.checked(built if interpret else emission.costed(built, cost), name or self.name,
-                              resident, model_flops, out_type=out_type)
+        counting = None if model is None else model.counting(took)
+        return mosaic.checked(built if interpret else emission.costed(built, cost, counting),
+                              name or self.name, resident, model_flops, out_type=out_type)
 
     def program_scoped(self, body, *allocations, streams):
         # Collective where its pipelines (`streams`, one or a tree of them) run on two consumers; a tree of

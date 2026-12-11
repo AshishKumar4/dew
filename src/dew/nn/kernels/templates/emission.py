@@ -2033,20 +2033,28 @@ def built_with(cost: pl.CostEstimate | Stated | None) -> pl.CostEstimate | None:
     return None if isinstance(cost, Stated) else cost
 
 
-def costed(launch: Callable, cost: pl.CostEstimate | Stated | None) -> Callable:
+def costed(launch: Callable, cost: pl.CostEstimate | Stated | None,
+           counting: "Callable[[Launched], None] | None" = None) -> Callable:
     """`launch` (a `mosaic.Family.kernel`, built `built_with` its `cost`), its `pallas_call`'s `cost_estimate`
     counted from its emission where it states its walk (`Stated`): traced once, its estimate filled
     (`_filled`), then bound as traced, declaring it a bound where the walk is the most its data takes
     (`Stated.bounded`, `instrumentation.BOUNDED`), its data's work where only the common walk is stated
-    (`Stated.common`, `instrumentation.UNSIZED`). Any other cost is the launch's own."""
-    if not isinstance(cost, Stated):
+    (`Stated.common`, `instrumentation.UNSIZED`). Any other cost is the launch's own. Each kernel's count
+    (`launched_of`: at no steps where its cost states no walk) is handed to `counting` where given."""
+    if not isinstance(cost, Stated) and counting is None:
         return launch
-    declared = {**({BOUNDED: "1"} if cost.bounded else {}), **({UNSIZED: "1"} if cost.common else {})}
+    stated = cost if isinstance(cost, Stated) else None
+    declared = {} if stated is None else {**({BOUNDED: "1"} if stated.bounded else {}),
+                                          **({UNSIZED: "1"} if stated.common else {})}
 
     @functools.wraps(launch)
     def counted(*operands):
         traced, shape = jax.make_jaxpr(launch, return_shape=True)(*operands)
-        filled = _filled(traced, cost)
+        filled = traced if stated is None else _filled(traced, stated)
+        if counting is not None:
+            for kernel in programs.equations(filled.jaxpr):
+                if kernel.primitive in programs.NATIVE_KERNELS:
+                    counting(launched_of(kernel))
         with set_xla_metadata(**declared):
             return jax.tree.unflatten(jax.tree.structure(shape),
                                       jax_core.eval_jaxpr(filled, filled.consts, *jax.tree.leaves(operands)))
