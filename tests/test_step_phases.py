@@ -876,27 +876,26 @@ def test_a_store_mixed_under_two_names_is_two_corpora_each_continued_past_its_ow
 
 
 @pytest.mark.parametrize("read", ["memory", "indexed"])
-def test_a_corpus_its_phases_batch_unrepeated_continues_in_the_next_from_its_records(read):
-    """One corpus its two phases each batch with no repeat of their own: the next phase continues it from
-    the first record the first left, its continuation repeated and sliced before its batch, in records
-    (train 1504's F5 review: written after the batch, it was refused at the start, a slice after a
-    batch)."""
+@pytest.mark.parametrize(("first", "second", "taken_first"), [
+    pytest.param(lambda rows: Pipeline(rows, name="a").batch(2), "a", [1000, 1001, 1002, 1003, 1004, 1005],
+                 id="unrepeated"),
+    pytest.param(lambda rows: Pipeline(rows, name="a").take(4).batch(2), "a",
+                 [1000, 1001, 1002, 1003, 1004, 1005], id="prefix"),
+    pytest.param(lambda rows: Pipeline(rows, name="a").batch(2).repeat(), "b",
+                 [1000, 1001, 1000, 1001, 1002, 1003], id="two names")])
+def test_a_corpus_continues_in_its_next_phase_where_it_left_and_a_name_apart_is_another_corpus(
+        read, first, second, taken_first):
+    """One corpus its two phases each batch with no repeat of their own, or its first reads a prefix of
+    (`take`, a step of two): the next phase continues it from the first record the first left, a prefix's
+    places its whole's. One store two phases read under two names, each batching it and then repeating its
+    batches, is two corpora, the next reading its own from its start (train 1504's F5 review: written after
+    the batch, a continuation was refused at the start; keyed by the steps before its placement, the prefix
+    was another corpus; keyed by the store alone, the next was continued past its batches' repeat)."""
     rows = Memory(Indexed(1, 8))
-    loader = compile(phases(DataPhase(Pipeline(rows, name="a").batch(2), Steps(1)),
-                            DataPhase(Pipeline(rows, name="a").batch(2))), read=read, loading=READ)
-    assert taken(loader.train(DataPartition()), 3) == [[1000, 1001], [1002, 1003], [1004, 1005]]
-
-
-@pytest.mark.parametrize("read", ["memory", "indexed"])
-def test_a_corpus_a_phase_reads_a_prefix_of_continues_in_the_next_where_the_prefix_left_it(read):
-    """One corpus its first phase reads the first four records of (`take`), a step of two, and its next
-    phase reads whole: the next continues it at its third record, a prefix's places its whole's (train 1504's
-    F5 review: keyed by the steps before its placement, the prefix was another corpus, read again from its
-    start)."""
-    rows = Memory(Indexed(1, 8))
-    loader = compile(phases(DataPhase(Pipeline(rows, name="a").take(4).batch(2), Steps(1)),
-                            DataPhase(Pipeline(rows, name="a").batch(2))), read=read, loading=READ)
-    assert taken(loader.train(DataPartition()), 3) == [[1000, 1001], [1002, 1003], [1004, 1005]]
+    then = Pipeline(rows, name=second).batch(2)
+    loader = compile(phases(DataPhase(first(rows), Steps(1)),
+                            DataPhase(then if second == "a" else then.repeat())), read=read, loading=READ)
+    assert [value for batch in taken(loader.train(DataPartition()), 3) for value in batch] == taken_first
 
 
 @pytest.mark.parametrize("read", ["memory", "indexed"])
@@ -1080,17 +1079,6 @@ def test_a_named_corpus_read_whole_after_its_held_tokens_reads_from_its_start(re
     stream = loader.train(DataPartition())
     rows = [np.asarray(batch["text"])[0].tolist() for batch in itertools.islice(stream, 4)]
     assert rows == [[0, 1], [2], [0, 1], [2, 3]]
-
-
-@pytest.mark.parametrize("read", ["memory", "indexed"])
-def test_a_store_two_phases_batch_and_then_repeat_under_two_names_reads_each_from_its_start(read):
-    """One store two phases read under two names, each batching it and then repeating its batches: two
-    corpora, the next phase reading its own from its start (train 1504's F5 review: keyed by the store
-    alone, the next was continued by a slice of records past its batches' repeat, refused)."""
-    rows = Memory(Indexed(1, 8))
-    loader = compile(phases(DataPhase(Pipeline(rows, name="a").batch(2).repeat(), Steps(1)),
-                            DataPhase(Pipeline(rows, name="b").batch(2).repeat())), read=read, loading=READ)
-    assert taken(loader.train(DataPartition()), 3) == [[1000, 1001], [1000, 1001], [1002, 1003]]
 
 
 @pytest.mark.parametrize("read", ["memory", "indexed"])
