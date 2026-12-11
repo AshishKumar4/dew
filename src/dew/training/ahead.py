@@ -1355,33 +1355,34 @@ def first_step_batch[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], loader:
     (`Trainer.validate`). A run its checkpoint completes has no step to take, and is refused. What a step
     compiled ahead (`AheadTarget.compiled`) and an offline view of a run (`dew.config.RunConfig.viewed`)
     start from."""
-    from dew.data.dataset import DataPartition
     from dew.mesh import bound_rules
     from dew.training._fit import committed_place, first_batch, resumed_first
     from dew.training.interval import committed_tokens
+    from dew.training.restoring import admit_checkpoint, cursor
     from dew.training.startup import resumed_step
 
-    trainer._reading(loader, examples=examples, steps=steps)
     checkpoints = trainer.checkpoints
     resumed = resumed_step(trainer, resume)
     if resumed is not None and steps is not None and resumed >= steps:
         raise ValueError(f"the run is complete at step {resumed}, its last checkpoint written, so it has no "
                          "step to take")
-    # The shares fit reads by, its layout placing the rows, the saved one's among them, read on from or
-    # started again as the run's data resume decides (`Trainer.data_resume`, `data_resumed`).
+    if resumed is not None:
+        admit_checkpoint(trainer, resumed)
+        position, _ = cursor(trainer, resumed)
+    else:
+        position = None
+    trainer._reading(loader, examples=examples, steps=steps)
     with bound_rules(trainer.layout.axis_rules):
         partition = trainer._stream_partition(loader)
         if checkpoints is None or resumed is None:
             batch = first_batch(loader, partition)
         else:
-            saved = DataPartition.of(trainer.device_mesh)
-
             def placed(position: bytes) -> bytes:
                 # Its phases its checkpoint's commits reached ended, as the run's resume ends them.
                 return committed_place(loader, partition, position,
                                        committed_tokens(checkpoints.control(resumed)))
 
-            batch = resumed_first(loader, partition, lambda: checkpoints.position(resumed, saved),
+            batch = resumed_first(loader, partition, lambda: position,
                                   resume=trainer.data_resume, step=resumed, placed=placed)
     trainer._declare_input(lambda: batch)
     trainer.validate(steps=steps)
@@ -1856,16 +1857,8 @@ def _planned_ahead[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Ba
 
 def _step_programs(planned: Planned, starts: Started, placed: TrainState
                    ) -> list[tuple[jax.stages.Compiled, int, int]]:
-    """Every program a run of a step compiled ahead runs, each with the bytes its run holds beside it and
-    those of them its first call builds (`memory.admission`'s `held` and `built`): the one list the build's
-    need (`programs_need`) and its choices left to run time (`compiling.left_at_run`) read (row 8713). Its
-    step and sampled step beside what their loop keeps (`Candidate.held`); its fresh state's build beside
-    none, run before any state is placed; every other program it runs (`started`) beside what the run holds
-    between its steps (the step's arguments, its first call's builds charged once, and what its loop
-    keeps), less the bytes of the state among the program's own arguments (row 8710: a program run beside
-    the placed state admitted beside none, so a device admitted at the need ran out of memory where the
-    run's own admission refused it); and each beside what of the run's placed state (`placed`) the step's
-    arguments hold none of (`_unread`). The step's memory is stated (`_planned_ahead`)."""
+    """Pair each executable with the bytes held beside it and built on first call.
+    Count unread state once and exclude its arguments when charging an auxiliary executable."""
     candidate = planned.candidate
     memory = compiled_memory(planned.executable)
     assert memory is not None

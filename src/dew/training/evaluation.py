@@ -758,18 +758,8 @@ def warmed_ahead(objective: Objective[Loss, Effects], variables: Variables, batc
                  mesh: Mesh, *, key: jax.Array, schedule: jax.Array,
                  averaged: Variables | None, metrics: Sequence[Metric], loss: bool,
                  kept: bool = False) -> None:
-    """The programs a warming pass over `batches` runs (`Evaluation.run`'s `warm`), called over shapes where
-    a run compiled ahead collects them (`dew.nn.kernels.options.collecting`, `dew.training.ahead.started`):
-    its event's context (`_context`) and scoring key, and over the split's first `WARM_BATCHES` batches as
-    this process reads and places them (`placed_abstract`), each batch's scoring (`_dispatched`) and the
-    loss's sum and reduction (`_LossSums`), each where `_score_split` calls it. `variables`, `averaged` and
-    `key` are the state's as placed, and `schedule` the shape of the step the objective's schedules read,
-    the committed updates' too; `kept`, a pass that writes what it scores (`scored_to`), which reports its
-    artifacts beside its loss, as `_score_split` scores it. The metrics' merges are the host's. A
-    scoring that runs an `evaluate` of the objective's own (`Objective._reports_by_program`), which may
-    read the batch on the host, a
-    preview, which a run compiled ahead has no tracker to show, and an episodic split's flights compile
-    where the run makes them."""
+    """Collect the scoring and reduction programs over the first batches, matching the live warm pass.
+    Episodic and host-read objectives run only when their inputs are available."""
     context = _context(key, 0, schedule, schedule, averaged)
     evaluating = bool(metrics) or kept
     if (batches is None or episodic(batches) or not (evaluating or loss)
@@ -805,7 +795,9 @@ def _compiled_alike(objective: Objective[Loss, Effects], variables: Variables, b
     later larger one (a native reader's). Its batch is the pass's own, covered and placed as it scores it, so
     each process compiles what every other runs. A preview's generation, which reads its tokens on the host
     as it decodes, and a scoring by an objective's own `evaluate`, compile where they run."""
-    with collecting():
+    from dew.communicators import admit_pool_program
+
+    with collecting() as programs:
         loss_sums: _LossSums = _LossSums()
         passes: list[tuple[_Accumulators, _LossSums]] = []
         with jax.set_mesh(mesh):
@@ -814,9 +806,14 @@ def _compiled_alike(objective: Objective[Loss, Effects], variables: Variables, b
             for _ in range(2 if reduced else 1):
                 _scored_batch(objective, variables, batch, context, index, loss=loss, evaluate=evaluate,
                               score_key=score_key, loss_sums=loss_sums, passes=passes)
-        agreed(f"{split} evaluation's programs compiled at batch {index}", lambda: [
-            sums.reduction(objective, mesh) for sums in (loss_sums, *(held for _, held in passes))
-            if reduced])
+        def admit() -> None:
+            if reduced:
+                for sums in (loss_sums, *(held for _, held in passes)):
+                    sums.reduction(objective, mesh)
+            for executable in programs.values():
+                admit_pool_program(executable, mesh)
+
+        agreed(f"{split} evaluation's programs compiled at batch {index}", admit)
 
 
 def _next_batch(iterator: Iterator, index: int) -> tuple[Batch | None, int]:

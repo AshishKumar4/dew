@@ -593,7 +593,7 @@ def first_run(loss: jax.Array, step: int, fitted: JSON, mesh: Mesh) -> dict[str,
 def noted_outside(mesh: Mesh, after: str) -> None:
     """Log each of this process's GPUs' bytes free outside XLA's pool (`outside_pool`) after `after`: what
     the programs that ran first since took there, their collectives' communicators (NCCL) and their CUDA
-    graphs among it, which a pool of processes sizes no room for (`dew.communicators.sized_pool`)."""
+    graphs among it. A host's measurement cannot include another host's network transport."""
     free = {device.id: room for device in local_devices(mesh) if (room := outside_pool(device)) is not None}
     if free:
         _log.info("the GPUs' free bytes outside XLA's pool after %s: %s", after, free)
@@ -1279,6 +1279,8 @@ def step_fits_admitted(executable: jax.stages.Compiled | None, mesh: Mesh, held:
             # allocator reads, or where it reads none.
             short = min((limit if isinstance(limit, int) else 0) - memory.summed, -1)
             headroom = short if headroom is None else min(headroom, short)
+        elif headroom is None or headroom >= 0:
+            communicators.admit_pool_program(executable, mesh)
         return headroom
 
     fit, headroom = fits_everywhere(read)

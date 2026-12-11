@@ -176,10 +176,10 @@ def share_pool(share: float) -> None:
 
 def pooled(*, joins: bool) -> None:
     """Decide XLA's pool once, before the backend opens: Dew's share written unless the run named a fraction
-    (`preallocate_gpu_pool`), sized on a host of several GPUs to leave its communicators room
-    (`dew.communicators.sized_pool`) unless the process `joins` a pool of processes, whose communicators
-    span hosts. A process whose backend opened first keeps the pool it took, its plans stating it
-    (`dew._devices.pool_statement`)."""
+    (`preallocate_gpu_pool`). A joining process sizes its own devices once distributed initialization
+    sets jax_cuda_visible_devices, before asking the backend for any devices."""
+    if joins and not jax.distributed.is_initialized():
+        return
     if _POOLED:
         return
     _POOLED.append(True)
@@ -191,25 +191,12 @@ def pooled(*, joins: bool) -> None:
                          "starts, for Dew's", FRACTIONS[1], DEW_SHARE)
         return
     preallocate_gpu_pool()
-    if not joins:
-        communicators.hold(communicators.sized_pool())
+    communicators.hold(communicators.sized_pool(processes=pool_size()))
 
 
 def ready_process() -> None:
-    """What every Dew run needs of its process and `import dew` leaves alone: its pool decided where nothing
-    has (`pooled`: a Trainer's run that opens the backend itself sizes it as `prepare_process` does, one
-    that joined a pool of processes itself as a joining process), Dew's
-    log handler (`dew._logging.configure`), the persistent compilation cache under the user's cache directory
-    (`dew._cache.persist_compilations`), which a run's own directory, a pool whose processes do not
-    share it or cannot write it (said once, the run going on uncached), or JAX_ENABLE_COMPILATION_CACHE=false
-    leaves alone, and the refusal of a machine with
-    an NVIDIA GPU whose JAX opened with none (`dew._devices.refuse_cpu_only_jax`) and of a GPU holding
-    tensor memory under a cuBLAS that frees it twice (`dew._devices.refuse_unsafe_cublas`), which open the
-    backend, so the cache's flags come first, and then the runtime's handles on each local GPU
-    (`dew._devices.runtime_started`); first of all, its fatal signals Python's fault handler's
-    (`dew.training.faults.owned`), which a fit's record writes through. `prepare_process` readies the
-    process once its flags are set and its pool joined, and `Trainer.fit` readies one no `prepare_process`
-    did; each step is idempotent."""
+    """Settle device memory and cache policy before the first backend access. Safe to call again when
+    entering fit on a process that has already joined its pool."""
     # Its fatal signals Python's fault handler's before NCCL starts (`faults.owned`).
     faults.owned()
     # A process that joined its pool of processes itself (`jax.distributed.initialize`) joins one.
@@ -343,6 +330,7 @@ def _joined() -> None:
     # host's libtpu need not know its flag.
     if cuda_plugin() and xla_flag("xla_gpu_execution_terminate_timeout") is None:
         apply_xla_flags(f"--xla_gpu_execution_terminate_timeout={EXECUTION_TIMEOUT}")
+    pooled(joins=True)
     _log.info(
         "Joined the JAX process pool: process %s of %s", jax.process_index(), jax.process_count()
     )

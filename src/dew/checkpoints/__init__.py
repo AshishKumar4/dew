@@ -61,6 +61,7 @@ checkpoint, as before.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import dataclasses
 import datetime
@@ -993,7 +994,7 @@ class Checkpoints:
         self._planned: tuple[Sequence[preservation.PolicyCheckpointInfo],
                              preservation.PreservationContext] | None = None
         self._metadata: tuple[bool, int, _StepFacts] | None = None
-        self._selected: Selected | None = None
+        self._reading_resume: tuple[Selected, contextlib.ExitStack] | None = None
         # The newest local step, the processes holding it and where its arrays lie, where some process
         # lost its copy and recovers it from them (`_local_latest`); None where every process holds it.
         self._recovery: tuple[int, frozenset[int], tuple[Grid, ...]] | None = None
@@ -1148,8 +1149,8 @@ class Checkpoints:
     def _custom_of(self, step: int) -> Mapping[str, object]:
         """The custom metadata `step` was saved with, alone (`_custom`): the local step's as its process
         holds it, a committed one's from the persistent directory."""
-        if self._selected is not None and step == self._selected.step:
-            return self._selected.custom
+        if self._reading_resume is not None and step == self._reading_resume[0].step:
+            return self._reading_resume[0].custom
         if step == self._local_latest():
             return self._step_metadata(step, local=True).custom_metadata or {}
         return self._custom(step)
@@ -1243,7 +1244,7 @@ class Checkpoints:
             metadata = _facts(self._open_local().metadata(step))
         else:
             metadata = _facts(self._open().metadata(step), self._payloads(step))
-        selected = self._selected
+        selected = None if self._reading_resume is None else self._reading_resume[0]
         if selected is not None and step == selected.step and (
                 (metadata.custom_metadata or {}).get("save") != selected.custom.get("save")):
             raise ValueError(f"checkpoint {step} in {self.directory} was replaced during resume")
@@ -1300,8 +1301,8 @@ class Checkpoints:
         here, and a host that lost its copy or was killed before its write
         landed sends the whole pool to the persistent checkpoint.
         """
-        if self._selected is not None:
-            return self._selected.local
+        if self._reading_resume is not None:
+            return self._reading_resume[0].local
         if self.local_directory is None:
             return None
         # A process that holds no local directory holds no local step, and asking makes none (`_newest`).
@@ -1345,8 +1346,8 @@ class Checkpoints:
     @property
     def latest(self) -> int | None:
         """Return the newest committed step a resume can read, local or persistent (`_newest`)."""
-        if self._selected is not None:
-            return self._selected.step
+        if self._reading_resume is not None:
+            return self._reading_resume[0].step
         return self._newest(RESUME, self._local_latest())
 
     def _newest(self, reads: str | None, local: int | None) -> int | None:
@@ -1488,7 +1489,8 @@ class Checkpoints:
                                 state_tree),
                   "profiles": profile_metadata, "rankings": rules,
                   "primary": primary or (rankings[0].metric if rankings else None),
-                  "weights_only": weights_only, "frozen": frozen, "tree": mapping, "save": generation()}
+                  "weights_only": weights_only, "frozen": frozen, "tree": mapping,
+                  "save": broadcast_from_process_zero(generation())}
         # The retention policy reads this step's record without waiting for its metadata to commit;
         # a save Orbax refuses leaves the step's committed record as it was, and one it takes replaces it.
         self._staged[step] = (copy.deepcopy(custom),

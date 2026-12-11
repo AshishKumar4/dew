@@ -67,12 +67,8 @@ def announce(program: Program) -> None:
 
 @dataclasses.dataclass
 class Startup:
-    """The seconds each phase of a run's start took, by its name, and whether its start took the lowering
-    begun beside its step's compile (`options.Compiling.taken`; None where none was begun), reported once
-    (`scalars`) with the seconds to its first step's result no phase holds: every second of a start is
-    named, a phase's or that remainder's. Beside them, the work its phases did (`work`): the programs JAX
-    traced, lowered and compiled (`compiles`) and the algebra's passes and stored derivations
-    (`algebra`)."""
+    """First-step phases and their compilation and algebra costs. Track concurrent work and subsequent
+    evaluation warming separately from the time to first step."""
 
     seconds: dict[str, float] = dataclasses.field(default_factory=dict)
     overlapped: bool | None = None

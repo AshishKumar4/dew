@@ -1209,12 +1209,8 @@ def data_resumed(loader: Loader, partition: DataPartition, position: Callable[[]
     """`resumed_on` the training stream `loader` opens for `partition`'s share, closed after: a run's data
     resume decided before anything is written over the run it resumes (`dew.training.startup
     .resume_admitted`)."""
-    stream = loader.train(partition)
-    try:
+    with _opened_at(loader, partition, None) as stream:
         return resumed_on(stream, position, resume=resume, step=step)
-    finally:
-        if isinstance(stream, Closeable):
-            stream.close()
 
 
 def resumed_first(loader: Loader, partition: DataPartition, position: Callable[[], bytes | None], *,
@@ -1509,7 +1505,7 @@ def committed_resume(loader: Loader, partition: DataPartition, resumed: Resumed,
     position, differs = resumed.position, resumed.differs
     if position is not None:
         try:
-            with _opened_stream(loader, partition) as stream:
+            with _opened_at(loader, partition, None) as stream:
                 restore_position(_positioned(stream), position)
             return dataclasses.replace(resumed,
                                        position=committed_place(loader, partition, position, committed))
@@ -1519,21 +1515,10 @@ def committed_resume(loader: Loader, partition: DataPartition, resumed: Resumed,
             differs = tuple(changed.differs)
     if not differs:
         return resumed
-    with _opened_stream(loader, partition) as stream:
+    with _opened_at(loader, partition, None) as stream:
         start = restarted(stream, None, position, resumed.step or 0, differs)
     return dataclasses.replace(resumed, position=committed_place(loader, partition, start, committed),
                                differs=differs)
-
-
-@contextlib.contextmanager
-def _opened_stream(loader: Loader, partition: DataPartition) -> Iterator[Iterator[Batch]]:
-    """`loader`'s training read of `partition`, closed after."""
-    stream = loader.train(partition)
-    try:
-        yield stream
-    finally:
-        if isinstance(stream, Closeable):
-            stream.close()
 
 
 @dataclasses.dataclass(frozen=True)

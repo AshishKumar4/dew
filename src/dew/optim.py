@@ -358,11 +358,11 @@ def _coefficients(ns_coeffs, ns_steps: int) -> jax.Array:
     public Muon builds holds them: its last `ns_steps` triples of a schedule, a preset's by its name."""
     if isinstance(ns_coeffs, str) and ns_coeffs == "polar_express":
         ns_coeffs = polar_express(ns_steps)
-    built = optax.contrib.muon(0.0, ns_coeffs=ns_coeffs, ns_steps=ns_steps)
-    state = built.init({"matrix": jnp.zeros((1, 1))})
-    found = [leaf for leaf in jax.tree.leaves(state, is_leaf=lambda node: isinstance(
-        node, optax.contrib.MuonState)) if isinstance(leaf, optax.contrib.MuonState)]
-    return jnp.asarray(found[0].ns_coeffs)
+    if isinstance(ns_coeffs, str):
+        # Only the composite optimizer resolves Optax's named presets.
+        transform = optax.contrib.muon(0.0, ns_coeffs=ns_coeffs, ns_steps=ns_steps)
+        return optax.tree.get(transform.init({"matrix": jnp.zeros((1, 1))}), "ns_coeffs")
+    return optax.contrib.scale_by_muon(ns_coeffs=ns_coeffs, ns_steps=ns_steps).init({}).ns_coeffs
 
 
 def _scale_by_shape(consistent_rms: float | None, per_head: Mapping[str, int] | None = None

@@ -38,6 +38,7 @@ from dew._coordination import agree_process_phase, agreed, agreed_same, broadcas
 from dew._records import JSON
 from dew.batch import Batch, Variables, at_path, owned_dicts, placed_at, select, unboxed
 from dew.checkpoints import Checkpoints, Resume
+from dew.checkpoints._step_records import selecting
 from dew.data.dataset import (
     Checkpointable,
     Closeable,
@@ -186,7 +187,12 @@ from dew.training.policy import FitPolicy, Remat, UpdateBatch
 from dew.training.profiling import ProfileWindow, owned_capture, pgle_runs, waited_export
 from dew.training.reading import UNTIMED, reopenable, retimed
 from dew.training.restoring import (
-    admit_checkpoint, cursor, refuse_lost_waiting, restore, restoring, resume_shape, selected,
+    admit_checkpoint,
+    array_read,
+    cursor,
+    refuse_lost_waiting,
+    restoring,
+    resume_shape,
 )
 from dew.training.rollout import Rollout, _branched, _reported, _rollout_metrics
 from dew.training.runtime import Preempted, PreemptionNotice, ready_process, signal_wake
@@ -836,7 +842,7 @@ class Trainer(Generic[Loss, Effects]):
         scan's runs of parameters stacked as the scan reads them; `stored` reads it on its stored layers.
         """
         ready_process()
-        with selected(self.checkpoints):
+        with selecting(self.checkpoints):
             return self._placed(self._started(), positioned=True)
 
     def _taking(self) -> contextlib.AbstractContextManager[None]:
@@ -939,7 +945,7 @@ class Trainer(Generic[Loss, Effects]):
             admit_checkpoint(self, resume)
             self.phase_passes.resumed(checkpoints.training(resume))
         state, position = (start.restoring.result() if start.restoring is not None else
-                           restore(self, start, abstract, positioned=positioned)())
+                           array_read(self, start, abstract, positioned=positioned)())
         refuse_lost_waiting(state, checkpoints, resume)
         state = restored(state, resume, self._shape.examples)
         _rollout_resumed(self.rollout, checkpoints, resume, state.key.sharding)
@@ -1303,7 +1309,8 @@ class Trainer(Generic[Loss, Effects]):
         # keeps one, for the fit's whole length, its teardown's included (`faults.recording`).
         directory = None if self.checkpoints is None else self.checkpoints.directory
         ready_process()
-        with faults.recording(directory), signal_wake(), selected(self.checkpoints if state is None else None):
+        with (faults.recording(directory), signal_wake(),
+              selecting(self.checkpoints if state is None else None) as scope):
             if state is None and admitted is None:
                 admitted = Resumed(resumed_step(self, resume))
                 if admitted.step is not None:
@@ -1325,7 +1332,7 @@ class Trainer(Generic[Loss, Effects]):
                 # A run handed a step compiled ahead runs every program compiled with it as compiled
                 # (`_taking`).
                 with self._taking(), streaming.noting(self):
-                    trained = self._training_loop(plan, run, profiler, profile, checkpoints, state, resume)
+                    trained = self._training_loop(plan, run, profiler, profile, scope, state, resume)
                 # The state a checkpoint would hold: the step rebuilds its narrow copies.
                 trained = dataclasses.replace(trained, compute=None)
                 # Whether this fit trained or found the run complete, inside the lifecycle, so a selection
@@ -1430,27 +1437,26 @@ class Trainer(Generic[Loss, Effects]):
         self._shape = dataclasses.replace(self._shape, updates=updates)
         self._optimizer = declaring(self.objective.optimizer(built), _objective_axes(self.objective))
 
-    def _training_loop(self, plan: FitPlan, run: FitRun, profiler: Profiler | None,
-                       profile: ProfileWindow | None,
-                       checkpoints: Checkpoints | None,
-                       initial: TrainState | None = None, resume: Resume = "auto") -> TrainState:
-        """Place the state, dispatch the numerical steps and finish their loop before resource cleanup.
-        Returns the final state, the placed one for a run already complete, its last checkpoint written.
-
-        The loop is the state's one holder: each step donates the state it is handed, and a reference
-        kept past that, as fit's own once was, holds an array whose buffers the step consumed."""
-        with contextlib.ExitStack() as scope:
+    def _started_fit(self, plan: FitPlan, run: FitRun, scope: contextlib.ExitStack,
+                     initial: TrainState | None, resume: Resume):
+        """Join the state read and release its future and snapshot before the first donation."""
+        with scope:
             with run.startup.phase("start", "tracing the state's start"):
                 current, position, placed, abstract, fresh = self._starting(
                     run, plan.dataset, initial, resume, scope)
             run.last_checkpoint = time.perf_counter()
-            interval = self._interval(run, current, checkpoints, abstract)
-            state, shardings, complete = self._opened(
+            interval = self._interval(run, current, self.checkpoints, abstract)
+            placed_state = self._opened(
                 plan, run, interval, current, position, placed, abstract,
                 resumed=initial is None and interval.last_saved is not None, fresh=fresh)
-        if checkpoints is not None:
-            checkpoints._selected = None
-        del placed, fresh, abstract
+        return interval, position, placed_state
+
+    def _training_loop(self, plan: FitPlan, run: FitRun, profiler: Profiler | None,
+                       profile: ProfileWindow | None, scope: contextlib.ExitStack,
+                       initial: TrainState | None, resume: Resume) -> TrainState:
+        """Dispatch the steps with a single owner of the state each step donates."""
+        interval, position, (state, shardings, complete) = self._started_fit(
+            plan, run, scope, initial, resume)
         if complete:
             return state
         # The update's work beyond the model's, of an optimizer the objective steps its params with whole: one
@@ -1505,7 +1511,8 @@ class Trainer(Generic[Loss, Effects]):
                     # A shape met later compiles inside the interval, which reports that time apart from
                     # its steps', its first draw's admissions (`DrawingStep.drawn`) among it.
                     interval.compiling = before + time.perf_counter() - began
-                with region("train.step"):
+                with (region("train.step"),
+                      run.startup.phase("dispatch", "dispatching the first step", when=not seen)):
                     state, loss, aux, finite, accepted, committed = self._stepped(
                         train_step, state, device, run.current, sampled=self.inspection is not None
                         and self.inspection.samples(run.current + 1, self.accumulation))
@@ -1523,7 +1530,8 @@ class Trainer(Generic[Loss, Effects]):
                     # outputs, the loss counters, so a newly compiled step's first run is awaited here,
                     # where its failure can be named.
                     self._unproven = False
-                    first_run(loss, run.current, self.memory, self.device_mesh)
+                    with run.startup.phase("wait", "waiting on the dispatched step", when=not seen):
+                        first_run(loss, run.current, self.memory, self.device_mesh)
                 run.loss = loss
                 assert run.train is not None
                 position = run.train.place if ahead is None else ahead
@@ -1621,13 +1629,15 @@ class Trainer(Generic[Loss, Effects]):
         self.phase_passes.began(handed=initial is not None)
         resumed = run.resumed
         if checkpoints is not None and resumed is not None and resumed.step is not None:
-            run.stop_control = checkpoints.control(resumed.step)
+            step = resumed.step
+            run.stop_control = checkpoints.control(step)
             if dataset.token_ends is not None:
                 resumed = committed_resume(dataset, self._stream_partition(dataset), resumed,
-                                           committed_tokens(run.stop_control), exact=self.data_resume == "exact")
+                                           committed_tokens(run.stop_control),
+                                           exact=self.data_resume == "exact")
                 run.resumed = resumed
             self.phase_passes.resumed(resumed.training if resumed.training is not None
-                                      else checkpoints.training(resumed.step))
+                                      else checkpoints.training(step))
         self._declare_input(lambda: self._primed_first(run, dataset,
                                                        None if resumed is None else resumed.position))
         if resume == "require" and (checkpoints is None or initial is not None):
@@ -1664,11 +1674,12 @@ class Trainer(Generic[Loss, Effects]):
                 with attempting(begun):
                     return self._placed(start, positioned=False)[:2]
             return 0, None, placed, start.abstract, start
+        current = start.resume
         resume_shape(self, start)
         start = restoring(self, run, start, scope)
         if resumed.differs:
             run.restarting(resumed.differs)
-        return (start.resume, resumed.position, lambda begun=None: self._placed(start, positioned=False)[:2],
+        return (current, resumed.position, lambda begun=None: self._placed(start, positioned=False)[:2],
                 start.abstract, start if start.restoring is not None else None)
 
     def _stream_partition(self, dataset: Loader) -> DataPartition:

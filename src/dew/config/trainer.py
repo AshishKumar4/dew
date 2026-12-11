@@ -20,9 +20,10 @@ from typing import TYPE_CHECKING, Annotated, ClassVar, Literal
 import tyro
 
 from dew._builds import dew_cache_dir
+from dew._cache import untraced
 from dew._records import duration, is_share, recorded_duration
 from dew.checkpoints import Checkpoints, Keep, Resume, location
-from dew.checkpoints._step_records import Selected
+from dew.checkpoints._step_records import Selected, selecting
 from dew.data.dataset import Loader, Ramp
 from dew.data.plan import DataResume
 from dew.data.ramp import ramped
@@ -158,7 +159,7 @@ class ResumeRead:
             self.checkpoints.directory, self.checkpoints)
 
 
-_READING = contextvars.ContextVar[ResumeRead | None]("reading_resume", default=None)
+_READING = untraced(contextvars.ContextVar[ResumeRead | None]("reading_resume", default=None))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -426,13 +427,12 @@ class TrainerConfig:
         with checkpoints:
             if read is None:
                 read = ResumeRead(checkpoints, Selected.of(checkpoints))
-            token = _READING.set(read)
-            checkpoints._selected = read.selected
-            try:
+            elif read.selected.step is None and Selected.of(checkpoints).step is not None:
+                raise ValueError(f"a checkpoint appeared in {checkpoints.directory} after preparation; "
+                                 "prepare the run again to resume it")
+            with selecting(checkpoints, read.selected) as scope:
+                scope.callback(_READING.reset, _READING.set(read))
                 yield read
-            finally:
-                checkpoints._selected = None
-                _READING.reset(token)
 
     def resumes(self) -> bool:
         """Whether this run continues from a checkpoint of its own: a named run whose directory holds a

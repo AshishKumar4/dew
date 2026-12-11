@@ -238,11 +238,10 @@ def _local_tracker(directory: str, name: str):
     return LocalTracker(local_records(directory, name, "tracking"))
 
 
-def _closed(tracker, checkpoints: Checkpoints | None, primary: BaseException | None,
+def _closed(tracker, primary: BaseException | None,
             rollout: Closeable | None = None) -> None:
     """Close `rollout` (what it runs beside the trainer: a served policy's engine, a reward pool), then
-    `tracker` on every rank and agree on the outcome, then `checkpoints`, each even where one before it
-    failed.
+    `tracker` on every rank and agree on the outcome before the checkpointer closes.
 
     `primary` is the exception the run is already unwinding with, if any. A
     close that fails is noted on it rather than replacing it, since the run's
@@ -269,9 +268,6 @@ def _closed(tracker, checkpoints: Checkpoints | None, primary: BaseException | N
                 # This process's own: the closes it came from, as `attempted` noted each with its step.
                 for note in error.__notes__:
                     primary.add_note(note)
-    raised = primary if primary is not None else failed
-    if checkpoints is not None:
-        checkpoints.__exit__(None if raised is None else type(raised), raised, None)
     if failed is not None:
         raise failed
 
@@ -298,18 +294,19 @@ class Prepared[LossT, EffectsT]:
     _resume: ResumeRead | None = dataclasses.field(default=None, repr=False, compare=False)
 
     def train(self, name: str) -> TrainState:
+        return self._run(name)
+
+    def _run(self, name: str, lowering: LowerTarget | None = None) -> TrainState:
         with self.run.trainer._reading(name, self._resume):
             return self.run.train(self.objective, self.dataset, name=name, metrics=self.metrics,
                                   rollout=self.rollout, summary=self.summary, validation=self.validation,
-                                  after=self.after)
+                                  after=self.after, lowering=lowering)
 
     def lower(self, name: str, target: LowerTarget) -> NoReturn:
         """Build the run under `name` as `train` would and compile (`AheadTarget`) or lower (`LowerFor`) its
         first step for `target`, training nothing: it ends by raising what says it did (`CompiledAhead`,
         `dew.training._lowering.Lowered`), a `SystemExit` of status 0."""
-        with self.run.trainer._reading(name, self._resume):
-            self.run.train(self.objective, self.dataset, name=name, metrics=self.metrics, rollout=self.rollout,
-                           summary=self.summary, validation=self.validation, after=self.after, lowering=target)
+        self._run(name, lowering=target)
         raise AssertionError("a run lowered for a target ends by raising")
 
     def inspected(self, name: str) -> dict[str, float]:
@@ -1176,7 +1173,8 @@ class RunConfig:
         if trainer.name is None or trainer.resume == "never":
             return self.resumed().pinned().build_run()
         with trainer._reading(trainer.name) as read:
-            return dataclasses.replace(self.resumed().pinned().build_run(), _resume=read)
+            prepared = self.resumed().pinned().build_run()
+            return dataclasses.replace(prepared, _resume=read)
 
     def resumed(self, paths: Sequence[str] | None = None) -> Self:
         """This run with each field it leaves None for its build to resolve (`BUILT`, or those of them
@@ -1623,8 +1621,15 @@ class RunConfig:
         decision run fits its calibration there, so what it writes is published.
         """
         with self.trainer._reading(name) as read:
-            self, dataset, validation, suites, steps = self.readied(objective, dataset, validation, metrics,
-                                                                    name)
+            return self._train(read, objective, dataset, name, metrics, rollout, summary, validation,
+                               after, lowering)
+
+    def _train(self, read: ResumeRead, objective: Objective[Loss, Effects], dataset: Dataset | Loader,
+               name: str, metrics: Sequence[Metric], rollout: Rollout | None,
+               summary: Mapping[str, object] | None,
+               validation: Dataset | Mapping[str, Dataset | Split] | None,
+               after: Callable[[TrainState, str], None] | None, lowering: LowerTarget | None) -> TrainState:
+        self, dataset, validation, suites, steps = self.readied(objective, dataset, validation, metrics, name)
         trainer = self.trainer
         if dataset.plan is not None:
             summary = {**(summary or {}), "data_plan": dataset.plan.record()}
@@ -1654,7 +1659,7 @@ class RunConfig:
         if isinstance(lowering, AheadTarget):
             raise self.compiled_ahead(objective, dataset, steps, rollout, name, lowering, fitted)
         lower_for = lowering.generation if isinstance(lowering, LowerFor) else None
-        tracker = checkpoints = None
+        tracker = None
         try:
             wandb_tracker = None
             if trainer.wandb is not None and lower_for is None:
@@ -1663,7 +1668,6 @@ class RunConfig:
                     trainer.wandb.project, name if trainer.wandb.name is None else trainer.wandb.name,
                     entity=trainer.wandb.entity, offline=trainer.wandb.offline, shared=trainer.wandb.shared)
             checkpoints = read.checkpoints
-            checkpoints._selected = read.selected
             local = _local_tracker(checkpoints.directory, name)
             tracker = Trackers(local, *(() if wandb_tracker is None else (wandb_tracker,)))
             # The trainer (`built`) holds mesh, layout, update, fit policy, loss scaling,
@@ -1705,8 +1709,7 @@ class RunConfig:
             return state
 
         finally:
-            _closed(tracker, checkpoints, sys.exception(),
-                    rollout if isinstance(rollout, Closeable) else None)
+            _closed(tracker, sys.exception(), rollout if isinstance(rollout, Closeable) else None)
 
     @contextlib.contextmanager
     def traced(self) -> Iterator[None]:
