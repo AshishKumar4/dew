@@ -13,7 +13,7 @@ from dew._records import integer
 from dew.data.analysis import _until, ends
 from dew.data.dataset import DataPartition, Tail
 from dew.data.lowering import _Build, _closing
-from dew.data.mixing import Proportions, _weights
+from dew.data.mixing import Proportions
 from dew.data.pipeline import BatchStage, Mixture, Pipeline, Repeat, TokenBudget
 
 
@@ -77,7 +77,7 @@ def epoch_records(train: Pipeline, build: _Build) -> int | None:
         known = [size for size in sizes if size is not None]
         if len(known) != len(sizes):
             return None
-        return Proportions.of(_weights(source), source.seed).covering(known)
+        return Proportions.of(build.lowering.draws, source.seed).covering(known)
 
     def covered(pipeline: Pipeline, build: _Build) -> int | None:
         """The records of a part a mix reads on past its end in which it comes round once: a view a
