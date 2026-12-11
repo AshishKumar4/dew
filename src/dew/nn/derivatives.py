@@ -42,7 +42,7 @@ from jax._src import util as jax_util
 from jax._src.ad_checkpoint import name_p
 from jax.ad_checkpoint import checkpoint_name
 from jax.core import Tracer, eval_context, eval_jaxpr
-from jax.custom_derivatives import CustomVJPPrimal, SymbolicZero
+from jax.custom_derivatives import CustomVJPPrimal, SymbolicZero, zero_from_primal
 from jax.extend import core as jax_core
 
 from dew import _cache
@@ -213,19 +213,20 @@ def _floating(leaf) -> bool:
     return not isinstance(leaf, SymbolicZero) and dtype is not None and jnp.issubdtype(dtype, jnp.inexact)
 
 
-def live_tangent(fn: Callable, operands, tangents, output, *, jvp: Callable = jax.jvp):
+def live_tangent(fn: Callable, operands, tangents, output, *, jvp: Callable = jax.jvp, kept: bool = False):
     """`fn(*operands)`'s tangent along `tangents`, for a tangent rule declared with symbolic zeros: `operands`
     a tree (a call's arguments) and `tangents` its leaves' directions (a tree like it, or its leaves), whose
     `SymbolicZero` leaves hold their operands still (`held_tangent`); with none moving, `output`'s symbolic
     zeros. A bound meaning's tangent (`bind`'s) and a kernel's portable one
-    (`symbolic_tangent`) alike (row 15819)."""
+    (`symbolic_tangent`) alike (row 15819); `kept` as `held_tangent` takes it."""
     directions = _leaves(tangents)
     live = [not isinstance(direction, SymbolicZero) for direction in directions]
     moving = [direction for direction, moves in zip(directions, live, strict=True) if moves]
-    return held_tangent(fn, operands, live, moving, output, jvp=jvp)
+    return held_tangent(fn, operands, live, moving, output, jvp=jvp, kept=kept)
 
 
-def held_tangent(fn: Callable, operands, live: Sequence[bool], moving, output, *, jvp: Callable = jax.jvp):
+def held_tangent(fn: Callable, operands, live: Sequence[bool], moving, output, *, jvp: Callable = jax.jvp,
+                 kept: bool = False):
     """`fn`'s tangent at `operands` along `moving`, the directions of the leaves `live` masks alone, the
     others held as constants (`programs.holes`): a zero direction would meet an infinite factor (inf * 0, NaN,
     where a bias's own tangent was 1: rows 8757, 6740). With none live, `output`'s symbolic zeros in its
@@ -235,9 +236,9 @@ def held_tangent(fn: Callable, operands, live: Sequence[bool], moving, output, *
     zero beside the others' tangents, as a rule taking each output's tangent apart did (a held group of
     several the meaning computes at once): the tangent traced once, as JAX's own rules state it, and each of
     its outputs no direction reaches through it (`programs.reached_tangent`: one a rule drops, a
-    `stop_gradient`'s, an instantiated zero) a symbolic zero. `jvp` is the derivative it takes (an
-    unintercepted one, `_cache.unintercepted`, where its caller's interceptions must not reach the
-    meaning)."""
+    `stop_gradient`'s, an instantiated zero) a symbolic zero, a single output's too where `kept`
+    (`Statement.kept_zeros`). `jvp` is the derivative it takes (an unintercepted one,
+    `_cache.unintercepted`, where its caller's interceptions must not reach the meaning)."""
     from jax.custom_derivatives import zero_from_primal
 
     zeros = zero_from_primal(output, symbolic_zeros=True)
@@ -248,7 +249,7 @@ def held_tangent(fn: Callable, operands, live: Sequence[bool], moving, output, *
     def at(*values):
         return fn(*fill(values))
 
-    if len(jax.tree.leaves(output)) < 2:
+    if len(jax.tree.leaves(output)) < 2 and not kept:
         return jvp(at, tuple(perturbed), tuple(moving))[1]
     return programs.reached_tangent(lambda primals, directions: jvp(at, primals, directions)[1], perturbed,
                                     moving, zeros)
@@ -399,7 +400,35 @@ class Reverse:
     symbolic_zeros: bool = False
 
 
-type Law = StraightThrough | Reverse
+@dataclasses.dataclass(frozen=True)
+class Multilinear:
+    """A law of a value multilinear in its operands, each term's factors read at its places: its tangent along
+    the live operands `expanded(*static, operands, directions, live, value)` (every term with one live
+    factor replaced by its direction, all formed in one evaluation: an exact sum's one rounding, the value's
+    type `value`), linear in the directions, whose transpose is `pulled(*static, operands, cotangent, live)`
+    (each live operand's cotangent); every order above the first the law's again, the expanded terms
+    differentiated in the operands they read through the bound value. `held(*static)` names the operands no
+    tangent reaches (a term's integer power)."""
+
+    expanded: Callable
+    pulled: Callable
+    held: Callable[..., tuple[int, ...]] = lambda *_: ()
+
+
+@dataclasses.dataclass(frozen=True)
+class Staged:
+    """A law of a value `outer(inner(*operands))` whose middle value a kernel forms beside it (`kept(*static,
+    *operands)` the value and that middle one): its tangent JAX's of `outer` at the kept middle value along
+    JAX's of `inner` (`symbolic_tangent` of each), the middle value never formed again for it (a wide
+    producer's rounded product, its activation's packed layout read as the kernel wrote it); every order
+    above the first the law's again, through `kept`."""
+
+    kept: Callable
+    inner: Callable
+    outer: Callable
+
+
+type Law = StraightThrough | Reverse | Multilinear | Staged
 
 
 @dataclasses.dataclass(frozen=True)
@@ -412,7 +441,11 @@ class Statement:
     `nondiff_argnums` its static arguments, as `jax.custom_jvp` takes them; `reads_value`, a meaning told the
     realization's own value at its operands held still (`meaning(*operands, value=...)`: a walk's anchor, so
     its derivatives are JAX's of the meaning without walking again), its every derivative the function's
-    whatever that value, which the binder alone differentiates (no launch, no stated reverse)."""
+    whatever that value, which the binder alone differentiates (no launch, no stated reverse);
+    `kept_zeros`, a meaning of one output whose tangent may reach it from no direction (a ratio whose
+    derived form reads no moving operand): that tangent's symbolic zero kept, never JAX's instantiated
+    zero, which the next infinite factor past the rule meets (`0 * (0.5 / 0)`), at one more trace of its
+    tangent's program (`programs.reached_tangent`), which a meaning of several outputs always takes."""
 
     contract: str
     meaning: Callable | None = None
@@ -420,13 +453,14 @@ class Statement:
     law: Law | None = None
     nondiff_argnums: tuple[int, ...] = ()
     reads_value: bool = False
+    kept_zeros: bool = False
 
     def __post_init__(self):
         if sum(part is not None for part in (self.meaning, self.derived, self.law)) != 1:
             raise ValueError(f"{self.contract}: a statement states exactly one of a meaning, a derived "
                              "tangent or a law")
-        if self.reads_value and self.meaning is None:
-            raise ValueError(f"{self.contract}: a value is read by a meaning alone")
+        if (self.reads_value or self.kept_zeros) and self.meaning is None:
+            raise ValueError(f"{self.contract}: a value is read, and a zero kept, by a meaning alone")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -510,7 +544,8 @@ def bound_kind(statement: Statement, realization: Realization) -> Kind:
     """The kind of the span `bind` binds `realization`'s value in, as its arm binds it, stated once here: a
     launch's `KernelGlue` and a straight-through law's `Surrogate` (its value exact), each its arm's alone; a
     reverse law's its realization's, else `Surrogate`; a meaning's or a derived tangent's its realization's,
-    else `Protected`, a tangent's span (`Protected`, `KernelGlue`, `Algebra`). A kind an arm does not bind
+    else `Protected`, a tangent's span (`Protected`, `KernelGlue`, `Algebra`), a multilinear or staged law's
+    undeclared (it states no meaning a reader could reach). A kind an arm does not bind
     is refused (`ValueError`), never dropped. A protected span that states its operation
     (`Protected.computes`) is declared with `statement`, so a reader that takes the span for that operation
     takes its derivative only where it is this statement's (`dew.algebra.recognize`,
@@ -527,6 +562,8 @@ def bound_kind(statement: Statement, realization: Realization) -> Kind:
         return given or Surrogate()
     if realization.pulled is not None:
         return _stated_kind(statement, realization)
+    if isinstance(law, (Multilinear, Staged)):
+        return undeclared(_tangent_kind(statement, realization))
     return _tangent_kind(statement, realization)
 
 
@@ -609,6 +646,10 @@ def bind(statement: Statement, realization: Realization) -> Callable:
         return contracted("test_a_declared_derivative_holds_every_order")(declared_derivative(
             kind, realization.value, law.forward, law.backward, nondiff_argnums=fixed,
             symbolic_zeros=law.symbolic_zeros))
+    if isinstance(law, Multilinear):
+        return _multilinear(law, realization, fixed, undeclared(_tangent_kind(statement, realization)))
+    if isinstance(law, Staged):
+        return _staged(law, realization, fixed, undeclared(_tangent_kind(statement, realization)))
     if realization.launch:
         if fixed or statement.meaning is None:
             raise ValueError(f"{statement.contract}: a launch binds a meaning of its operands alone")
@@ -676,12 +717,60 @@ def bind(statement: Statement, realization: Realization) -> Callable:
         value = bound(*_placed(static, primals, fixed))
         read = {"value": jax.lax.stop_gradient(value)} if statement.reads_value else {}
         return value, live_tangent(lambda *leaves: meaning(*_placed(static, leaves, fixed), **read),
-                                   tuple(primals), directions, value, jvp=jvp)
+                                   tuple(primals), directions, value, jvp=jvp, kept=statement.kept_zeros)
 
     bound = contracted("test_a_bound_meaning_holds_every_order")(
         declared_tangent(_tangent_kind(statement, realization), realization.value, differentiated,
                          nondiff_argnums=fixed, symbolic_zeros=True))
     return bound
+
+
+def _multilinear(law: Multilinear, realization: Realization, fixed: tuple[int, ...],
+                 kind: TangentKind) -> Callable:
+    """`realization`'s value bound under a multilinear `law`: its tangent the law's expanded terms along the
+    live operands, one linear map whose transpose is the law's pullback (`generation.linear_map`), with no
+    live operand its symbolic zero."""
+    from dew.nn.kernels import generation
+
+    def tangent(*arguments):
+        *static, primals, tangents = arguments
+        value = bound(*_placed(static, primals, fixed))
+        held = set(law.held(*static))
+        live = tuple(index for index, direction in enumerate(tangents)
+                     if index not in held and not isinstance(direction, SymbolicZero))
+        if not live:
+            return value, zero_from_primal(value, symbolic_zeros=True)
+        typed = jax.typeof(value)
+
+        def applied(operands, directions):
+            return law.expanded(*static, operands, directions, live, typed)
+
+        def pulled(operands, cotangent):
+            return law.pulled(*static, operands, cotangent, live)
+
+        moving = [tangents[index] for index in live]
+        return value, generation.linear_map(applied, pulled, list(primals), moving,
+                                            out_aval=typed.to_tangent_aval(), traced_tangent=True)
+
+    # The law's one site witnesses its arm (the aligned sum's contract), its value read again by every order.
+    bound = contracted("test_an_aligned_sum_holds_every_order")(
+        declared_tangent(kind, realization.value, tangent, nondiff_argnums=fixed, symbolic_zeros=True))
+    return bound
+
+
+def _staged(law: Staged, realization: Realization, fixed: tuple[int, ...], kind: TangentKind) -> Callable:
+    """`realization`'s value bound under a staged `law`: its tangent JAX's of the law's outer stage at the
+    middle value its `kept` forms, along JAX's of its inner stage."""
+    def tangent(*arguments):
+        *static, primals, tangents = arguments
+        value, middle = law.kept(*_placed(static, primals, fixed))
+        direction = symbolic_tangent(lambda *operands: law.inner(*static, *operands), primals, tangents,
+                                     middle)
+        return value, symbolic_tangent(lambda kept: law.outer(*static, kept), (middle,), (direction,), value)
+
+    # The law's one site witnesses its arm (the wide MLP's contract).
+    return contracted("test_a_wide_mlp_holds_every_order")(
+        declared_tangent(kind, realization.value, tangent, nondiff_argnums=fixed, symbolic_zeros=True))
 
 
 def _stated[Value](meaning: Callable[..., Value], realization: Realization, pulled: Callable,
