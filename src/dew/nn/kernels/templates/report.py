@@ -88,6 +88,9 @@ class Launch:
     (`certified`): a kernel's own entry (`named`) its trace's, the launch's its first trace's."""
     provenance: frozenset[str] | None = dataclasses.field(default=None, compare=False)
     """The modules of Dew's whose code its records key on (`_provenance`), None for the whole package's."""
+    called: list[str] = dataclasses.field(default_factory=list, compare=False)
+    """The programs of the hooks its body called, each at the operands it called it with (`hook_called`), as
+    its first trace recorded them (row 14179: a hook's identity at the tile its kernel calls it)."""
 
 
 @dataclasses.dataclass
@@ -104,6 +107,10 @@ class _Pending:
     provenance: Callable[[], frozenset[str] | None] = lambda: None
     identified: str | None = None
     """Its identity once asked (`_identity_of`), held for the launch's other askers."""
+    called: list[str] = dataclasses.field(default_factory=list)
+    """The programs of the hooks its body called, in order (`hook_called`)."""
+    kernels: list[str] = dataclasses.field(default_factory=list)
+    """The names' digests of the kernels it named (`named`)."""
 
 
 _TRACING: contextvars.ContextVar[_Pending | None] = _cache.untraced(
@@ -394,10 +401,39 @@ def launching(op, arguments: "tokamax.BoundArguments", config: Hashable) -> Iter
     body, read = _BODY.set(None), _READ.set(None)
     try:
         yield
+        _called_alike(_TRACING.get())
     finally:
         _READ.reset(read)
         _BODY.reset(body)
         _TRACING.reset(token)
+
+
+def hook_called(digest: str) -> None:
+    """The program of a hook a launch's body called, at the operands it called it with (`tuning.called`), on
+    the launch tracing (`launching`); nothing outside one."""
+    if (pending := _TRACING.get()) is not None:
+        pending.called.append(digest)
+
+
+def _called_alike(pending: "_Pending | None") -> None:
+    """Each kernel `pending` named, its hooks' programs at their call tiles (`hook_called`) held on its
+    launch, a kernel another trace named alike refused where its hooks' programs there differ: two hooks alike
+    at the tile their identity is read at (`tuning.KernelOp.identified`) and apart at the tile the kernel
+    calls them at, whose name, certification and refusals would be one launch's (row 14179). A trace
+    replaying a held body, which calls no hook again, holds what its first trace did."""
+    if pending is None or not pending.called:
+        return
+    with _GUARD:
+        for own in pending.kernels:
+            launch = _LAUNCHES.get(own)
+            if launch is None:
+                continue
+            if launch.called and launch.called != pending.called:
+                raise NotImplementedError(
+                    f"{pending.op}'s kernel {own} calls its hooks at programs another launch of the same "
+                    "identity called apart: two hooks alike where their identity is read, unlike at the "
+                    "tile its kernel calls them")
+            launch.called[:] = pending.called
 
 
 @contextlib.contextmanager
@@ -462,6 +498,7 @@ def _named(name: str | None, model: "RegisterModel | None", carried: bool) -> st
         if not carried:
             read_launch()
         own = _digest(f"{launch.identity if body is None else body}|{part!r}|{form!r}")
+        pending.kernels.append(own)
         # The kernel's identity names its launch too (`traced`), for a reader holding its name alone, in the
         # mode it traced in; a body's name its body (`held_body`), one identity whichever launch named it.
         _LAUNCHES.setdefault(own, dataclasses.replace(launch, reverse=pending.reverse,

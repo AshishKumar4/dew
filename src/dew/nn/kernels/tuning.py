@@ -1270,6 +1270,34 @@ def program(function: Callable, *arguments: jax.ShapeDtypeStruct) -> str:
     return tuning_evidence.fingerprint(closed)
 
 
+def called(function: Callable, *operands):
+    """`function` applied to `operands` inside a launch's body: traced alone at the operands' abstract values
+    (its array operands; any other operand a static it closes over), that program evaluated into the body,
+    so its body holds the equations it digests, and its digest recorded on the launch tracing
+    (`report.hook_called`): a hook's identity at the tile its kernel calls it (row 14179), where its launch's
+    identity reads it at one tile of its own (`KernelOp.identified`). A hook taking a custom derivative keeps
+    it: its program binds the custom call, whose rule a transformation around the body takes. Outside a
+    launch's trace, `function(*operands)`."""
+    from dew.nn.kernels.templates import report
+
+    if report.launch_digest() is None:
+        return function(*operands)
+    leaves, tree = jax.tree.flatten(operands)
+    traced = [index for index, leaf in enumerate(leaves) if isinstance(leaf, (jax.Array, jax.core.Tracer))]
+
+    def applied(*values):
+        filled = list(leaves)
+        for index, value in zip(traced, values, strict=True):
+            filled[index] = value
+        return function(*jax.tree.unflatten(tree, filled))
+
+    with programs.meshless():
+        closed, shape = jax.make_jaxpr(applied, return_shape=True)(*(leaves[index] for index in traced))
+    report.hook_called(tuning_evidence.fingerprint(closed))
+    return jax.tree.unflatten(jax.tree.structure(shape),
+                              jax_core.jaxpr_as_fun(closed)(*(leaves[index] for index in traced)))
+
+
 def _identity(op: tokamax.Op) -> tokamax.Op:
     """`op` as its picks name it: without the config and the vjp a call sets, its hook fields by what they
     compute, read once per hook while it lives so a model's shared hooks trace once (`KernelOp.identified`,
