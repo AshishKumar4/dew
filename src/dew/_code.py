@@ -112,7 +112,8 @@ REVIEWED = {
 """Each dynamic import site of Dew's (`module:function:expression`) whose code a closure need not follow,
 and why: a changed or added site is another site, unreviewed until it is."""
 
-SELECTED = {"dew.quantization:_complex_in_float.get_intercept_map:module": "UNQUANTIZED"}
+SELECTED = {"dew.quantization:_complex_in_float.get_intercept_map:module": "UNQUANTIZED",
+            "dew.algebra.generate:generate:module": "DECLARING"}
 """Each dynamic import site that imports the modules of the dotted names a literal table of its module holds
 (`module.function` keys), which a closure follows as it follows a stated import."""
 

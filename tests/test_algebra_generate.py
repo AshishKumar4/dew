@@ -44,14 +44,20 @@ def on_its_platform():
         pytest.skip("a generated module was measured on the CPU, and regenerates as its header says there")
 
 
-def test_the_written_modules_are_what_generation_writes(on_its_platform):
-    """Every declaring module's generated module, regenerated in memory, is the one written (`--check`): a
-    changed rule, declaration or chooser lands as a reviewed diff of generated code. Regenerated with no
-    product precision configured, as a bare `python -m dew.algebra.generate` runs it: what is written does
-    not depend on the suite's configured highest."""
+def test_the_written_modules_are_what_generation_writes(on_its_platform, monkeypatch):
+    """Every declaring module's generated module is what generation writes (`--check`): a changed rule,
+    declaration or chooser lands as a reviewed diff of generated code. Regenerated with no product precision
+    configured, as a bare `python -m dew.algebra.generate` runs it, or read where a process kept the texts
+    for the same inputs (`generate._kept`), which are held to the written modules as regenerated ones are:
+    a kept text that differs is refused."""
     with jax.default_matmul_precision(None):
         made = generate.generate(check=True)
     assert {name for found in made for name in found.declarations} == set(generate.DECLARATIONS)
+    if (kept := generate._kept()) is not None and (record := generate._read_kept(kept)) is not None:
+        record["writes"][0][1] += "\n"
+        monkeypatch.setattr(generate, "_read_kept", lambda _: record)
+        with pytest.raises(ValueError, match="differ from what generation writes"):
+            generate.generate(check=True)
 
 
 def test_a_compiled_ftz_replay_flushes_each_equation_before_the_next_reads_it():
