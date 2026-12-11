@@ -294,7 +294,11 @@ def _kernel_counted(body, *scratch, warpgroups: int = 1, out_type=_ROW, alike=No
     counted once a class."""
     kernel = plgpu.kernel(body, out_type=out_type, num_threads=warpgroups, thread_name="wg",
                           scratch_types=list(scratch))
-    return emission.emitted(jax.make_jaxpr(kernel)(), warpgroups, "wg", alike=alike)
+    # Count the device body. The enclosing call treats a thread axis as unknown, merging the
+    # branches that issue a copy and wait on it in different warpgroups.
+    traced = jax.make_jaxpr(kernel)().jaxpr
+    (call,) = [eqn for eqn in programs.equations(traced) if eqn.primitive in programs.NATIVE_KERNELS]
+    return emission.emitted(emission._body(call), warpgroups, "wg", alike=alike)
 
 
 def _costed_kernel(launch, *args):

@@ -387,44 +387,33 @@ def _uncertified_since(uncertified: dict) -> list[str]:
             for key, why in report.uncertified().items() if key not in uncertified]
 
 
-def _certified_since(count: int) -> list[dict]:
-    """Each launch certification compiled since the first `count` (`report.certifications`): its op and
-    config and each kernel's registers, spilled bytes and verdict (`Binary.refused`), what a cell a family
-    declines proves the decline by, read where a process of its own compiled it (`compiled_apart`)."""
-    return _certifications_read(report.certifications()[count:])
-
-
 def _certifications_read(certifications) -> list[dict]:
-    """Each of `certifications` (`report.Certification`) as a record keeps it: `_certified_since`'s."""
+    """Each launch's op, config and kernel resources, including the verdict for a declined case."""
     return [{"op": found.op, "config": repr(found.config),
              "kernels": {name: [binary.registers, binary.spills, binary.refused]
                          for name, (_, binary) in found.kernels.items()}}
             for found in certifications]
 
 
+def _callers(calls) -> dict[str, list[str]]:
+    """Each caller of each Mosaic body in program order. A shared body can have several models."""
+    owners: dict[str, dict[str, None]] = {}
+    for call in calls:
+        if call.caller is not None:
+            owners.setdefault(assembled.launch_name(call.name, call.launch), {})[call.caller] = None
+    return {name: list(digests) for name, digests in owners.items()}
+
+
+
 def _compiled(case, generation: str, record: dict, directory: str | None = None, *,
               earlier: Mapping[str, dict] | None = None, judge: report.Judge | None = None,
               decoded: bool = True) -> tuple[list[tuple[str, int]], dict[str, int]] | None:
-    """`case` lowered as on the CUDA `generation` (`lowered_for`) and compiled by XLA for a compile-only
-    device of it: the custom kernels its executable launches (`assembled.launched_kernels`) and the lowered
-    program's Triton calls by name (`triton_kernels`), or None, `record` holding why: the error, or the shared
-    bytes of a block XLA refused. Given a `directory` it returns None whether or not it compiled: its evidence
-    is `record['binaries']`, its failure `record`'s error or shared bytes. `record['modules']` holds each
-    Mosaic GPU kernel's module (its kernel hash) by its name and launch, and `record['certified']` each one
-    certification compiled alone in the process (`report.certifications`). Given a `directory`, its Mosaic GPU
-    kernels' evidence too (`_dumped`): `record['estimates']` each one's resource estimate Pallas prints as it
-    lowers, `record['binaries']` each one's binary (`_executable_binaries`: decoded, or supplied directly by a
-    `_Rebuilt` `judge` when it rebuilds every kernel in the executable so discarded host disassembly is
-    skipped; without `decoded`, as its ELF states it, for a check that reads none of its machine code), and
-    in `directory` the PTX Mosaic dumps as it compiles (`_dumped`), a `<kernel>.ptx` each.
-    `record['lowered']` is its lowering's digest; where an `earlier` run lowered the same program (by that
-    digest), nothing is compiled: that run's compile is this one's (`record['same']`, its name)."""
+    """Lower the case under the target GPU's compiler and retain the evidence its gate reads.
+    Without a dump directory, return the executable's Triton launches and lowered calls.
+    Otherwise collect estimates, PTX and binaries. Builds that select identical programs can
+    share compilation and judge their own binaries against the same modules and caller list."""
     fn, args = case.call()
     expected = getattr(case, "expected", None)
-    # Each launch's derived config is certified as it traces, as a start on the GPU certifies it
-    # (`report.certified`), on a compile-only device of the generation: its kernels compiled then, each
-    # module once a process, so their PTX prints as the program lowers, not as it compiles. Here, in the
-    # process of the generation's capability (`compile_mosaic_kernels`), never in a bare lowering.
     lowering, compiling = ((Path(directory, "lowering"), Path(directory, "compiling")) if directory
                            else (None, None))
     for dumped in (lowering, compiling):
@@ -448,36 +437,23 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
         # A derivation the assembler exhausted refuses at trace: preserve typed exhaustion, uncertified
         # failures and certifications so unrelated lowering failures cannot masquerade as exhaustion (6730).
         record["exhausted"] = isinstance(error, report.Exhausted)
-        record["uncertified"] = _uncertified_since(uncertified)
-        record["certifications"] = _certified_since(certifying)
         return None
+    finally:
+        record["uncertified"] = _uncertified_since(uncertified)
+        held = report.certifications()
+        record["certifications"] = _certifications_read(held[certifying:])
     if evidence is not None and kept is not None:
         record["trace_evidence"] = evidence(kept[0])
     record["lowered"] = hashlib.sha256(lowered.as_text().encode()).hexdigest()
-    # A launch the lowering could not certify (`report.certified`) is a failure of its own: its run would
-    # find its spills only as its whole program compiles.
-    record["uncertified"] = _uncertified_since(uncertified)
     calls = [call for call in kernel_calls(lowered, unrun=True) if call.kind == "mosaic_gpu"]
-    # A tensor-core commit past another warp's wait wedges the launch where it runs: the case fails as one
-    # that does not compile, in every gate reading its records (`failures`, row 12144).
     if unsynced := [found for call in calls for found in unsynced_commits(call.ir)]:
         record["error"] = "its tensor-core commits pass another warp's wait: " + "; ".join(unsynced)
         return None
-    modules = report.kernel_modules(calls)
-    callers: dict[str, list[str]] = {}
-    for call in calls:
-        if call.kind == "mosaic_gpu" and call.caller is not None:
-            owners = callers.setdefault(assembled.launch_name(call.name, call.launch), [])
-            if call.caller not in owners:
-                owners.append(call.caller)
-    record["callers"] = callers
-    record["modules"] = modules
-    # Each kernel certification compiled alone in this process, by name and launch: its module.
-    record["certified"] = _certified_modules()
-    # Each launch certification compiled for this case, its op and config and each kernel's registers, spilled
-    # bytes and verdict (`Binary.refused`): what a cell a family declines proves the decline by, read where
-    # a process of its own compiled it (`compiled_apart`) as here.
-    record["certifications"] = _certified_since(certifying)
+    modules = record["modules"] = report.kernel_modules(calls)
+    record["callers"] = _callers(calls)
+    # Certification may already have run in an earlier case. Keep only the modules under test.
+    record["certified"] = {name: module for found in held for name, (module, _) in found.kernels.items()
+                           if modules.get(name) == module}
     if directory is not None:
         record["estimates"] = _estimates(calls, dumps(str(lowering), ".resources.txt"))
     if (same := (earlier or {}).get(record["lowered"])) is not None:
@@ -1294,12 +1270,6 @@ def _read_printed(dumps: Iterable[Path], modules: Mapping[str, str]) -> None:
     for name, path in usable.items():
         if name in modules:
             _READ[path], PTX[modules[name]] = fresh[path]
-
-
-def _certified_modules() -> dict[str, str]:
-    """Each kernel this process's certifications compiled (`report.certifications`), its module by its name
-    and launch: whatever its case did after, a refused or exhausted one among them."""
-    return {name: module for found in report.certifications() for name, (module, _) in found.kernels.items()}
 
 
 _READ: dict[Path, tuple[int, int]] = {}

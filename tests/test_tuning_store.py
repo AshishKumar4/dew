@@ -304,6 +304,7 @@ def test_two_hooks_share_an_identity_only_where_they_lower_to_one_program():
             assert_computes_the_oracle(one(tile), other(tile), f"{one} and {other}", roundings=0)
 
     from kernel_compile import triton_kernel
+
     from dew.nn import programs
 
     def doubled(value):
