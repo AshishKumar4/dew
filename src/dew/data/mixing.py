@@ -192,18 +192,18 @@ class CorpusCounts:
     def state(self) -> Mapping[str, object]:
         """Its counters (`counters`) as a saved position keeps them."""
         return {field.name: dict(value) if isinstance(value := getattr(self, field.name), Counter) else value
-                for field in counters()}
+                for field in COUNTERS}
 
     def restore(self, state: Mapping[str, object]) -> None:
         """Its counters read back from a saved position (`state`), each by its codec."""
-        for field in counters():
+        for field in COUNTERS:
             held = state[field.name]
             setattr(self, field.name, integer(held, field.name) if field.metadata == COUNT else Counter(
                 {kind: integer(value, kind) for kind, value in record(held, field.name).items()}))
 
     def add(self, counts: CorpusCounts) -> None:
         """Add `counts`, another iterator's of the records it read, to its counters."""
-        for field in counters():
+        for field in COUNTERS:
             held = getattr(self, field.name)
             if isinstance(held, Counter):
                 held.update(getattr(counts, field.name))
@@ -387,15 +387,8 @@ class _KeepAccepted:
 
 
 COUNTER = "dew.corpus_counts"
-
-def counters() -> tuple[dataclasses.Field, ...]:
-    """`CorpusCounts`' counters, declared once with their codec (`COUNT`, `KINDS`): what a saved position
-    keeps of a corpus's counts (`state`, `restore`) and what two reads' counts add (`add`)."""
-    return tuple(field for field in dataclasses.fields(CorpusCounts) if field.metadata in (COUNT, KINDS))
-
-
-"""Where a counting iterator's position keeps its corpus's counts, beside its parent's position:
-a key of Dew's own, which `state_counts` and `rewound` find and no Grain position holds."""
+"""A corpus counter's key in its Grain position."""
+COUNTERS = tuple(field for field in dataclasses.fields(CorpusCounts) if field.metadata in (COUNT, KINDS))
 
 
 class _CountedIterator[Element](pygrain.DatasetIterator[Element]):
@@ -537,23 +530,23 @@ class _DeficitIterator(pygrain.DatasetIterator[Batch]):
 
     def __init__(
         self,
-        reads: Sequence[_MixRead],
+        reads: Mapping[str, _MixRead],
         weights: tuple[int, ...],
         tokens: Callable[[Batch], int],
-        keys: tuple[str, ...],
         stamping: Stamping | None = None,
     ):
-        super().__init__(reads)
-        self._reads, self._weights, self._tokens, self._keys = tuple(reads), weights, tokens, keys
-        self._stamping = stamping
+        parents = tuple(reads.values())
+        super().__init__(parents)
+        self._reads, self._weights, self._tokens, self._keys = parents, weights, tokens, tuple(reads)
+        self._stamping, self._scale = stamping, sum(weights)
         self._delivered = [0] * len(reads)
         # The targets each corpus delivered as a position holds them, the one corpus a row read replaced.
-        self._sent: SharedMapping[int] = SharedMapping(keys, self._delivered)
-        self._positions = _Captured(dict(zip(keys, self._reads, strict=True)))
+        self._sent: SharedMapping[int] = SharedMapping(self._keys, self._delivered)
+        self._positions = _Captured(reads)
 
     def __next__(self) -> Batch:
         total = sum(self._delivered)
-        scale = sum(self._weights)
+        scale = self._scale
         # The first corpus furthest behind its share, scored in one pass: a key function called for each
         # of a thousand corpora took a tenth of such a mix's read (row 7840).
         deficits = [weight * total - delivered * scale
@@ -817,47 +810,43 @@ def sliced(dataset: pygrain.IterDataset | pygrain.MapDataset, selection: slice,
         sliced(parent, selection, sequential_slice)
 
 
-class TokenDeficit(pygrain.IterDataset[Batch]):
-    """Pick the corpus furthest below its token share, with index-order ties."""
+class _MemberMix(pygrain.IterDataset[Batch]):
+    """A worker slices its members together; each iterator opens only the members its schedule draws."""
 
-    def __init__(
-        self,
-        parents: Sequence[pygrain.IterDataset[Batch]],
-        weights: Sequence[float],
-        keys: Sequence[str],
-        *,
-        tokens: Callable[[Batch], int],
-        names: Sequence[str],
-        labels: Sequence[str],
-        stamped: frozenset[str] = frozenset(),
-    ):
-        self._stamped: frozenset[str] = stamped
+    def __init__(self, parents: Sequence[pygrain.IterDataset[Batch]], keys: Sequence[str],
+                 stamped: frozenset[str]):
+        super().__init__(parents)
+        self._corpora, self._keys, self._stamped = tuple(parents), tuple(keys), stamped
         self._slice: slice | None = None
-        filtered = tuple(
-            Accepted(parent, name, label, tokens=tokens)
-            for parent, name, label in zip(parents, names, labels, strict=True)
-        )
-        super().__init__(filtered)
-        ratios = tuple(Fraction(weight) for weight in weights)
-        scale = math.lcm(*(ratio.denominator for ratio in ratios))
-        self._corpora, self._weights, self._tokens, self._keys = (
-            filtered,
-            tuple(ratio.numerator * (scale // ratio.denominator) for ratio in ratios),
-            tokens,
-            tuple(keys),
-        )
 
     def set_slice(self, selection: slice, sequential_slice: bool = False) -> None:
-        # The worker's slice names its mix read's draws (`node_of`); its corpora take it as before.
         self._slice = selection
         for corpus in self._corpora:
             sliced(corpus, selection, sequential_slice)
 
-    def __iter__(self) -> pygrain.DatasetIterator[Batch]:
+    def _reads(self) -> tuple[dict[str, _MixRead], Stamping | None]:
         group = _MixReads(self._corpora)
-        stamping = Stamping(self._stamped & set(self._keys), node_of(self._slice)) if self._stamped else None
-        reads = [_MixRead(group, index, self._keys[index], stamping) for index in range(len(self._corpora))]
-        return _DeficitIterator(reads, self._weights, self._tokens, self._keys, stamping)
+        stamping = (Stamping(self._stamped.intersection(self._keys), node_of(self._slice))
+                    if self._stamped else None)
+        return {key: _MixRead(group, i, key, stamping) for i, key in enumerate(self._keys)}, stamping
+
+
+class TokenDeficit(_MemberMix):
+    """Pick the corpus furthest below its token share, with index-order ties."""
+
+    def __init__(self, parents: Sequence[pygrain.IterDataset[Batch]], weights: Sequence[float],
+                 keys: Sequence[str], *, tokens: Callable[[Batch], int], names: Sequence[str],
+                 labels: Sequence[str], stamped: frozenset[str] = frozenset()):
+        super().__init__([Accepted(parent, name, label, tokens=tokens)
+                          for parent, name, label in zip(parents, names, labels, strict=True)], keys, stamped)
+        ratios = tuple(Fraction(weight) for weight in weights)
+        scale = math.lcm(*(ratio.denominator for ratio in ratios))
+        self._weights = tuple(ratio.numerator * (scale // ratio.denominator) for ratio in ratios)
+        self._tokens = tokens
+
+    def __iter__(self) -> pygrain.DatasetIterator[Batch]:
+        reads, stamping = self._reads()
+        return _DeficitIterator(reads, self._weights, self._tokens, stamping)
 
 
 _UNOPENED = "unopened"
@@ -1217,7 +1206,7 @@ class _MixRead(pygrain.DatasetIterator[Batch]):
         self._group.close(self._index)
 
 
-class KeyedMix(pygrain.IterDataset[Batch]):
+class KeyedMix(_MemberMix):
     """Grain's weighted mix of corpora, each read as it is drawn (`_MixReads`), and
     each keyed by its member's key (`keys`): its positions saved by key as Grain saves a keyed mix's,
     restoring those it finds, so a member that joins starts at its first row and one that left is
@@ -1229,22 +1218,12 @@ class KeyedMix(pygrain.IterDataset[Batch]):
     def __init__(self, parents: Sequence[pygrain.IterDataset[Batch]], weights: Sequence[float],
                  keys: Sequence[str], seed: int | None = None, *, stamped: frozenset[str] = frozenset(),
                  end: int | None = None):
-        super().__init__(parents)
-        self._corpora, self._weights, self._keys = tuple(parents), tuple(weights), tuple(keys)
-        self._seed, self._stamped, self._end = seed, stamped, end
-        self._slice: slice | None = None
-
-    def set_slice(self, selection: slice, sequential_slice: bool = False) -> None:
-        # The worker's slice names its mix read's draws (`node_of`); its corpora take it as before.
-        self._slice = selection
-        for corpus in self._corpora:
-            sliced(corpus, selection, sequential_slice)
+        super().__init__(parents, keys, stamped)
+        self._proportions, self._end = Proportions.of(weights, seed), end
 
     def __iter__(self) -> pygrain.DatasetIterator[Batch]:
-        group = _MixReads(self._corpora)
-        stamping = Stamping(self._stamped & set(self._keys), node_of(self._slice)) if self._stamped else None
-        reads = {key: _MixRead(group, index, key, stamping) for index, key in enumerate(self._keys)}
-        return _ProportionalMix(reads, Proportions.of(self._weights, self._seed), stamping, self._end)
+        reads, stamping = self._reads()
+        return _ProportionalMix(reads, self._proportions, stamping, self._end)
 
 
 class _Captured:
@@ -1289,7 +1268,7 @@ class _ProportionalMix(pygrain.DatasetIterator[Batch]):
         self._stamping = stamping
 
     def __next__(self) -> Batch:
-        # A mix whose members' lengths are known ends where its indexed read does (`mix_end`); one of a
+        # A mix whose members' lengths are known ends where its indexed selection ends; one of a
         # member of unknown length, at its first failed pull.
         if self._stop or (self._end is not None and self._index >= self._end):
             raise StopIteration

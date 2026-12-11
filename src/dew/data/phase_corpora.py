@@ -15,7 +15,7 @@ from collections.abc import Callable, Iterator, Mapping
 from dew._records import JSON, json_value
 from dew.data.analysis import _drops, _member_keys, _members, _name, _until, same_stage
 from dew.data.lowering import _member_key
-from dew.data.mixing import Proportions, _weights
+from dew.data.mixing import Proportions, stated_weights
 from dew.data.ordering import Places, place_of
 from dew.data.pipeline import (
     BatchStage,
@@ -439,7 +439,8 @@ def _delivered(staged: Pipeline, pipeline: Pipeline, count: int, before: Mapping
         case Phases(), _:
             raise ValueError("nested phases have no single corpus share")
         case Mixture() as mix, Mixture() as written:
-            counts = Proportions.of(_weights(mix), mix.seed).counts(count)
+            weights = mix.weights if mix.tokens is None else stated_weights(mix)
+            counts = Proportions.of(weights, mix.seed).counts(count)
             for child, member, taken in zip(mix.pipelines, written.pipelines, counts, strict=True):
                 _delivered(child, member, taken, before, consumed, key)
         case (Mixture(), _) | (_, Mixture()):

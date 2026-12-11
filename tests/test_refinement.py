@@ -568,8 +568,8 @@ def test_a_decision_rows_id_is_its_questions_however_its_options_are_drawn():
     from dew.decision import Choice, Example, GroupedExamples
 
     team = Choice("Which team?", ["billing", "technical", "sales", "legal"])
-    a, b = (Example(state, {"team": team}, {"team": i}) for i, state in 
-            enumerate(("charged twice", "site down")))
+    a = Example("charged twice", {"team": team}, {"team": 0})
+    b = Example("site down", {"team": team}, {"team": 1})
     objective = decision_objective(RefinementLoss(0.5)).data()
     batches = [next(decision_rows([a, GroupedExamples((a, b))], 3, objective=objective, seed=seed)
                     .train(DataPartition())) for seed in range(8)]
