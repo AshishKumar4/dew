@@ -732,7 +732,7 @@ def mode_local_made(args, *, lost: bool = False) -> dict:
     written = own((state.variables, state.opt_state, state.ema))
     kept = {name: tree for name, tree in restored.variables.items() if name != "made"}
     read = own((kept, restored.opt_state, restored.ema))
-    return {"refused": None, "control": checkpoints.control(1),
+    return {"refused": None, "control": checkpoints.control(1), "window": checkpoints.window_size(1),
             "made": np.asarray(restored.variables["made"]["leaf"]).tolist(),
             "as_written": len(written) == len(read) and all(
                 np.array_equal(left, right) for left, right in zip(written, read, strict=True))}

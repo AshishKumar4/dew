@@ -1298,13 +1298,7 @@ class Checkpoints:
         return self._local_manager
 
     def _local_latest(self) -> int | None:
-        """Return the local step every process holds, or None.
-
-        Each process keeps one local step, its newest; a resume can read a
-        local step only if every process has it, so the processes agree
-        here, and a host that lost its copy or was killed before its write
-        landed sends the whole pool to the persistent checkpoint.
-        """
+        """Choose the newest local step with a copy of every shard among this pool's surviving hosts."""
         if self._reading_resume is not None:
             return self._reading_resume[0].local
         if self.local_directory is None:
@@ -1329,7 +1323,7 @@ class Checkpoints:
         self._recovery = newest, holders, grids
         return newest
 
-    def _from_holder(self, holders: frozenset[int], read: Callable[[], JSON]) -> JSON:
+    def _from_holder[T: JSON](self, holders: frozenset[int], read: Callable[[], T]) -> T:
         """What `read` gives on the first of `holders`, the processes holding the local step a process
         lost, handed to every process: a read that fails on the holder raises on all (`agreed`, row 12175)."""
         held = agreed("a holder's read", lambda: read() if jax.process_index() == min(holders) else None)
@@ -2114,21 +2108,23 @@ class Checkpoints:
         return Accumulation(**arrays)
 
     def window_size(self, step: int) -> int:
-        """The microbatches an update of the state at `step` pools (`TrainState.window_size`), read alone on
-        the host: the split a resume of it steps at, which a step compiled ahead for it compiles at
-        (`dew.training.compiler.resumed_stepping`)."""
+        """Read the saved split before compiling a resume. A local save holds device arrays only."""
         from_local = step == self._local_latest()
         snapshot = self._step_metadata(step, local=from_local)
         _refuse_cut_resume(step, snapshot, 'window size')
         stored = _item_metadata(snapshot)['window_size']
-        wanted = {'window_size': jax.ShapeDtypeStruct(stored.shape, stored.dtype)}
-        restored = self._restored(step, wanted, {'window_size': _read(None, stored.dtype)}, local=from_local)
-        return int(np.asarray(restored['window_size']))
+
+        def read() -> int:
+            wanted = {'window_size': jax.ShapeDtypeStruct(stored.shape, stored.dtype)}
+            args = {'window_size': _host_read(from_local=from_local)}
+            return int(np.asarray(self._restored(step, wanted, args, local=from_local)['window_size']))
+
+        if from_local and self._recovery is not None and self._recovery[0] == step:
+            return self._from_holder(self._recovery[1], read)
+        return read()
 
     def position(self, step: int, share: DataPartition) -> bytes | None:
-        """The data position the reader of `share` resumes from at `step` (`read_position`), read
-        alone, before any state is restored: a run opens its data there and reads its first batch
-        while its state is still unplaced (`Trainer.fit`). None where the step saved no position."""
+        """Read the cursor of `share` before placing the state. None when no position was saved."""
         from_local = step == self._local_latest()
         snapshot = self._step_metadata(step, local=from_local)
         _refuse_cut_resume(step, snapshot, 'data position')

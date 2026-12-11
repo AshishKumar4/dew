@@ -63,6 +63,7 @@ def restoring[L, E](trainer: Trainer[L, E], run: FitRun, start: Start,
     with its other agreements. A host-mastered restore needs the banked shapes made at placement."""
     if trainer.host_master or jax.process_count() > 1:
         return start
+    resume_shape(trainer, start)
     load = array_read(trainer, start, start.abstract, positioned=False)
     future = scope.enter_context(run.startup.beside("restore", load))
     return dataclasses.replace(start, restoring=future)

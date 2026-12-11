@@ -1461,7 +1461,7 @@ def test_a_pools_local_step_restores_into_a_template_holding_an_array_it_never_w
                        local_dir=tmp_path / "local")
     for report in reports:
         assert report == {"refused": None, "made": [0.0, 1.0, 2.0], "as_written": True,
-                          "control": {"consumed_examples": worker.BATCH, "patience": 3}}, report
+                          "control": {"consumed_examples": worker.BATCH, "patience": 3}, "window": 1}, report
 
 
 @pytest.mark.distributed

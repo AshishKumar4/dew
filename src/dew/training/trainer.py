@@ -192,7 +192,6 @@ from dew.training.restoring import (
     cursor,
     refuse_lost_waiting,
     restoring,
-    resume_shape,
 )
 from dew.training.rollout import Rollout, _branched, _reported, _rollout_metrics
 from dew.training.runtime import Preempted, PreemptionNotice, ready_process, signal_wake
@@ -1670,7 +1669,6 @@ class Trainer(Generic[Loss, Effects]):
                     return self._placed(start, positioned=False)[:2]
             return 0, None, placed, start.abstract, start
         current = start.resume
-        resume_shape(self, start)
         start = restoring(self, run, start, scope)
         if resumed.differs:
             run.restarting(resumed.differs)
