@@ -1,9 +1,12 @@
 """The convolutional UNet, and the body it shares with the video UNet."""
 
 import dataclasses
+import math
 from collections.abc import Callable, Sequence
 from functools import partial
+from typing import NamedTuple
 
+import jax.numpy as jnp
 import numpy as np
 from flax import linen as nn
 from flax.typing import Dtype, PrecisionLike
@@ -14,7 +17,63 @@ from ..blocks import Downsample, FourierEmbedding, ResidualBlock, TimeProjection
 from ..conv import Conv
 from ..flops import MissingFlopsCount, patch_lengths
 from ..norms import GroupNorm, RMSNorm
+from .decoder_counts import read_flops
+from .decoder_stack import Loop
+from .looping import read_modules, refined, refuse_unexiting_reads, run_loop
 from .spatial import SpatialCount, SpatialForward, SpatialShape
+
+
+class MiddleStage(NamedTuple):
+    """A U-Net's shape-stable middle stage, at its bottleneck's `features` channels: `blocks` steps of a
+    residual block, the last one's attention over the text alone (`stage`, none where None) and a second
+    residual block, one layer-indexed stack (`layers`) the forward and its count walk alike."""
+
+    features: int
+    stage: Stage | None
+    blocks: int
+    activation: Callable
+    norm_groups: int
+    dtype: Dtype | None
+    precision: PrecisionLike
+
+    @classmethod
+    def of(cls, model: "Unet") -> "MiddleStage":
+        stage = model.attention_configs[-1]
+        # The middle stage attends over the text alone.
+        attended = None if stage is None else dataclasses.replace(stage, use_self_and_cross=False)
+        return cls(model.feature_depths[-1], attended, model.num_middle_res_blocks, model.activation,
+                   model.norm_groups, model.dtype, model.precision)
+
+    def layers(self, temporal: bool = False) -> list[tuple[str, str]]:
+        """Each layer's kind and name, in order; a video U-Net's frame mixing between the attention and the
+        second residual block where `temporal`."""
+        held = []
+        for j in range(self.blocks):
+            held.append(("residual", f"middle_res1_{j}"))
+            if self.stage is not None and j == self.blocks - 1:
+                held.append(("attention", f"middle_attention_{j}"))
+            if temporal:
+                held.append(("temporal", f"middle_temporal_{j}"))
+            held.append(("residual", f"middle_res2_{j}"))
+        return held
+
+    def module(self, kind: str, name: str):
+        """Layer `name`'s block, of `kind` (`layers`), in the scope it is made in."""
+        if kind == "residual":
+            return ResidualBlock(features=self.features, activation=self.activation,
+                                 norm_groups=self.norm_groups, dtype=self.dtype, precision=self.precision,
+                                 name=name)
+        assert self.stage is not None
+        return stage_attention(self.stage, self.features, self.dtype, self.precision, name=name)
+
+    def walked(self, operations, kind: str, name: str, x, temb, text, temporal=None):
+        """Layer `name` over `x` as `operations` walk it (the forward's, a count's)."""
+        if kind == "temporal":
+            assert temporal is not None, "a frame-mixing layer is a video U-Net's"
+            return temporal(x, name)
+        if kind == "residual":
+            return operations.residual(self.module(kind, name), x, temb)
+        return operations.stage_attention(self.module(kind, name), x, text)
 
 
 def unet_body(model: "Unet", x, temb, text, temporal=None, operations=None):
@@ -55,18 +114,18 @@ def unet_body(model: "Unet", x, temb, text, temporal=None, operations=None):
             x = operations.project(Downsample(features=dim_out, name=f"down_{i}_downsample",
                                               dtype=model.dtype, precision=model.precision), x)
 
-    middle_dim_out = feature_depths[-1]
-    middle_stage = attention_configs[-1]
-    for j in range(model.num_middle_res_blocks):
-        x = operations.residual(residual(features=middle_dim_out, name=f"middle_res1_{j}"), x, temb)
-        if middle_stage is not None and j == model.num_middle_res_blocks - 1:
-            # The middle stage attends over the text alone.
-            middle = dataclasses.replace(middle_stage, use_self_and_cross=False)
-            x = operations.stage_attention(
-                attention(middle, middle_dim_out, name=f"middle_attention_{j}"), x, text)
-        if temporal is not None:
-            x = temporal(x, f"middle_temporal_{j}")
-        x = operations.residual(residual(features=middle_dim_out, name=f"middle_res2_{j}"), x, temb)
+    middle = MiddleStage.of(model)
+    if model.loop is not None and temporal is not None:
+        raise ValueError("a video U-Net mixes its frames between its middle stage's layers, which a loop's "
+                         "passes would rerun apart from them: its middle stage loops in the image U-Net")
+    if model.loop is not None and isinstance(operations, SpatialForward):
+        # Its layers, and their reads, stored in the model as the unlooped ones are.
+        looped = _LoopedMiddle(middle, model.loop)
+        nn.share_scope(model, looped)
+        x = looped(x, temb, text)
+    else:
+        for kind, name in middle.layers(temporal is not None):
+            x = middle.walked(operations, kind, name, x, temb, text, temporal)
 
     for i, (dim_out, stage) in enumerate(
             zip(reversed(feature_depths), reversed(attention_configs), strict=True)):
@@ -117,6 +176,11 @@ class Unet(nn.Module):
     norm_groups:int=8
     dtype: Dtype | None = None
     precision: PrecisionLike = None
+    loop: Loop | None = None
+    """The middle stage looped by residual reads (`Loop`, `pass_rules.ResidualReads`, `MiddleStage`): at its
+    bottleneck's fixed resolution and channels, its tokens a stream, every evaluation reading the noise
+    time's embedding and the text alike, the loop's own time its reads' (`TimeReads`), never the noise's.
+    Nothing loops across a resize, a skip's concatenation or the output norm."""
 
     @nn.nowrap
     def _convolution(self, features: int, **scope):
@@ -141,7 +205,27 @@ class Unet(nn.Module):
             np.ones((rows,), np.int64), self.emb_features)
         unet_body(self, SpatialShape((rows, *sample_shape)), SpatialShape((rows, self.emb_features)),
                   None, operations=operations)
+        if self.loop is not None:
+            # A loop's later evaluations rerun its block's layers, each with its reads.
+            operations.flops += (self.loop.steps - 1) * self.refined_flops(
+                sample_shape, rows, context_lengths, text_features)
         return operations.flops
+
+    @nn.nowrap
+    def refined_flops(self, sample_shape: tuple[int, ...], rows: int, context_lengths=None,
+                      text_features: int | None = None) -> float:
+        """One later evaluation of the looped middle stage (`refined`) at its bottleneck: its block's layers'
+        work and their reads' (`decoder_counts.read_flops`)."""
+        assert self.loop is not None
+        middle = MiddleStage.of(self)
+        divisor = 2**(len(self.feature_depths) - 1)
+        x = SpatialShape((rows, sample_shape[0] // divisor, sample_shape[1] // divisor, middle.features))
+        operations = SpatialCount(context_lengths, text_features)
+        first, end = self.loop.span(len(middle.layers()))
+        for kind, name in middle.layers()[first:end]:
+            x = middle.walked(operations, kind, name, x, SpatialShape((rows, self.emb_features)), None)
+        looped = _LoopedMiddle(middle, self.loop, parent=None)
+        return operations.flops + read_flops(looped, operations.positions(x), 1)
 
     def setup(self):
         if self.norm_groups > 0:
@@ -157,5 +241,108 @@ class Unet(nn.Module):
 
     @nn.nowrap
     def time_embedding(self, temb):
-        return TimeProjection(features=self.emb_features, dtype=self.dtype, precision=self.precision)(
-            FourierEmbedding(features=self.emb_features, dtype=self.dtype)(temb))
+        return _time_embedding(self.emb_features, self.dtype, self.precision, temb)
+
+    def refined(self, anchor, offsets, tau, temb, textcontext=None, *, height: int | None = None,
+                segments=None):
+        """One evaluation of the looped middle stage by its residual reads by time (`looping.refined`) at the
+        point `offsets` and time `tau` from its input tokens `anchor` (`[B, height * width, C]`, its
+        bottleneck's rows of `height`, a square's where None), every layer reading the noise time `temb`'s
+        embedding and the text, as the forward's do: its sub-blocks' offsets in at least float32. The noise
+        time is the outer one, apart from the loop's own `tau`."""
+        assert self.loop is not None
+        text = None if textcontext is None else textcontext.hidden
+        if height is None:
+            height = math.isqrt(anchor.shape[1])
+            if height * height != anchor.shape[1]:
+                raise ValueError(f"{anchor.shape[1]} bottleneck tokens are no square's; name their rows "
+                                 "(`height`)")
+        query = _Refined(MiddleStage.of(self), self.loop, self.emb_features, parent=None)
+        return query.apply(dict(self.variables), anchor, offsets, tau, temb, text, height, segments)
+
+
+def _time_embedding(features: int, dtype: Dtype | None, precision: PrecisionLike, temb):
+    """A U-Net's time embedding of the noise time `temb`, made in the scope it is called in."""
+    return TimeProjection(features=features, dtype=dtype, precision=precision)(
+        FourierEmbedding(features=features, dtype=dtype)(temb))
+
+
+class _LoopedMiddle(nn.Module):
+    """A U-Net's middle stage looped by residual reads (`Unet.loop`): its layers as the unlooped stage stores
+    them (`MiddleStage.layers`), and a read at each layer of the loop's block (`looping.read_modules`), run by
+    the loops' one driver (`looping.run_loop`) over the bottleneck's tokens, each pass reading the noise
+    time's embedding and the text."""
+
+    middle: MiddleStage
+    loop: Loop
+
+    @property
+    def num_layers(self) -> int:
+        return len(self.middle.layers())
+
+    @property
+    def emb_features(self) -> int:
+        return self.middle.features
+
+    @property
+    def provides(self) -> bool:
+        """Whether a layer publishes what a later one reads: none does."""
+        return False
+
+    @property
+    def residual_in_fp32(self) -> bool:
+        """Whether its layers' stream is held in float32 whatever its dtype: theirs is its dtype's."""
+        return False
+
+    @property
+    def drops_masks(self) -> bool:
+        """Whether its layers draw dropout masks: none does."""
+        return False
+
+    def setup(self):
+        refuse_unexiting_reads(self.loop, "a U-Net's middle stage")
+        self.kinds = [kind for kind, _ in self.middle.layers()]
+        self.layers = [self.middle.module(kind, name) for kind, name in self.middle.layers()]
+        stream, features = jnp.dtype(self.middle.dtype or jnp.float32), self.middle.features
+        self.loop_reads, self.loop_shift = read_modules(self.loop, self.num_layers, features, 1e-5, stream)
+
+    def stack(self, x, *, span: tuple[int, int] | None = None, train: bool = False, decode: bool = False,
+              kv_store=None, temb=None, text=None, height: int):
+        """The layers `span` (every one where None) over the tokens `x` (`[B, height * width, C]`), each
+        residual block reading `temb` and the attention `text`."""
+        del train, decode, kv_store
+        first, end = span or (0, self.num_layers)
+        image = x.reshape(x.shape[0], height, -1, x.shape[-1])
+        for kind, layer in zip(self.kinds[first:end], self.layers[first:end], strict=True):
+            image = layer(image, temb) if kind == "residual" else layer(image, text)
+        return image.reshape(x.shape[0], -1, image.shape[-1])
+
+    def __call__(self, x, temb, text):
+        if x.shape[-1] != self.middle.features and self.loop.span(self.num_layers)[0] == 0:
+            # A pass's offsets are its layers' writes at one width.
+            raise ValueError(f"the middle stage's first residual block takes the bottleneck from "
+                             f"{x.shape[-1]} to {self.middle.features} channels, which a loop's passes "
+                             f"cannot read across: loop the layers after it "
+                             f"(Loop(layers=(1, {self.num_layers})))")
+        tokens = x.reshape(x.shape[0], -1, x.shape[-1])
+        looped = run_loop(self, tokens, train=False, decode=False, temb=temb, text=text, height=x.shape[1])
+        return looped.reshape(*x.shape[:-1], looped.shape[-1])
+
+    def refined(self, anchor, offsets, tau, temb, text, height: int, segments=None):
+        return refined(self, anchor, offsets, tau, segments=segments, temb=temb, text=text, height=height)
+
+
+class _Refined(nn.Module):
+    """A U-Net's `refined` query over the model's every variable: the noise time's embedding and the looped
+    middle stage named and scoped as the forward's (`_LoopedMiddle`)."""
+
+    middle: MiddleStage
+    loop: Loop
+    emb_features: int
+
+    @nn.compact
+    def __call__(self, anchor, offsets, tau, temb, text, height: int, segments=None):
+        embedded = _time_embedding(self.emb_features, self.middle.dtype, self.middle.precision, temb)
+        looped = _LoopedMiddle(self.middle, self.loop)
+        nn.share_scope(self, looped)
+        return looped.refined(anchor, offsets, tau, embedded, text, height, segments)
