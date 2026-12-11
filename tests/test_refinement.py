@@ -615,8 +615,6 @@ def test_a_decision_objectives_rows_each_take_their_term_at_their_questions_mass
                 for i in range(16)]
     refined = decision_objective(RefinementLoss(0.5, target_passes=3, target="best"), scored=True)
     plain = decision_objective(None, scored=True)
-    with pytest.raises(ValueError):
-        decision_objective(RefinementLoss(1), siblings=True)
     members = [Memory(examples, identity=name, shard_rows=4).pipe(decisions).named(name).repeat()
                for name in ("first", "second")]
     data = compile(mix(members, seed=3).batch(4), read="streamed", loading=READ,
@@ -674,4 +672,6 @@ def test_a_decision_objectives_rows_each_take_their_term_at_their_questions_mass
     assert_fp32_reduction_bound(float(term.total), reference, reference, int(np.prod(walk.first.shape)))
     label = stats.terms[0] if isinstance(stats, Weighted) else stats
     assert term.mass == len(asks) and ratio(label).mass == term.mass
+    with pytest.raises(ValueError):
+        decision_objective(RefinementLoss(1), siblings=True)
 

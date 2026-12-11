@@ -121,7 +121,8 @@ class Supervised(Objective[Ratio]):
         values = losses.reshape(losses.shape[0], -1).astype(at_least_fp32(losses.dtype))
         shares = values.sum(-1)
         if terms is not None:
-            shares = shares + terms * values.shape[1]
+            assert self.refinement is not None
+            shares = shares + terms * (self.refinement.weight * values.shape[1])
         return statistics, jnp.where(self.real_rows(batch, len(shares)), shares, 0)
 
     def _scored(self, variables: Variables, batch: Batch, step: Step
