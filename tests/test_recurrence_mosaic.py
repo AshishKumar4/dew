@@ -1981,10 +1981,10 @@ def test_a_ladders_rung_reads_every_kernel_but_the_raised_one_from_the_lowering_
     """In a process that keeps its lowerings as a run does (`RUNG_LOWERED`), the reverse walk's next
     rung lowers only the kernel its producer changed: every other kernel of the launch is the module it was
     at the floor (its identity, `report.named`), read back from the lowerings a run keeps
-    (`report.MosaicLowerings`), whose key holds no caller metadata. Named by their launch's whole config,
-    each rung lowered all nine of the launch's kernels again in Python. A rung the assembler rejects is
-    refused as a spilling one, the template's that holds taken, never the one certification could not read
-    (`report.certified`)."""
+    (`kept_lowerings.MosaicLowerings`), whose key holds no caller metadata. Named by their launch's whole
+    config, each rung lowered all nine of the launch's kernels again in Python. A rung the assembler rejects
+    is refused as a spilling one, the template's that holds taken, never the one certification could not
+    read (`report.certified`)."""
     from process_support import fresh
 
     found = fresh(RUNG_LOWERED, cache_dir=tmp_path / "cache", platforms="cpu")
