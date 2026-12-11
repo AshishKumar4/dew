@@ -824,18 +824,18 @@ def visited(lines: list[list[str]]) -> list[str]:
     return [name for name, item in lines if item == VISIT and name != SHARED]
 
 
-def recorded(path: Path, contract: Collection[str] = ()) -> dict[str, dict]:
+def recorded(path: Path, mirrored: Collection[str] = ()) -> dict[str, dict]:
     """Each test file's record in the log at `path` and its children's (followed.py's `gathered`): the files
     it executed and read, every earlier file's up to the end of its last visit, `SHARED`'s whenever, and its
     own and `SHARED`'s children's (`depends`, None for a file without a key); its reads of the backend and its
     marks; and the GPU memory it held, its children's pools and shares. A file the log never names has no
-    record. The harness's code `SHARED` ran is an input only where it is the execution `contract`'s (how a
-    test is collected, isolated, run and judged): the rest of it, the plan's selection a split file's
-    collection runs (split.py's group, which its key holds by its members), is none (2026-12-10: session.py's
-    `kept`, run in every split file's collection, re-keyed 109,000 seconds of rows a train)."""
+    record. The harness's code `SHARED` ran is an input but where a row's key holds what it decided already:
+    `mirrored`, each a module or a unit of one (2026-12-10: session.py's `<module>` and cuts, run in every
+    split file's collection, re-keyed 109,000 seconds of rows a train though the group's members, which the
+    key holds, stood). A file's own run of the harness's code (a test of it) is its input whole."""
     lines = [[name, item] for name, item in log_events(path)
-             if name != SHARED or not item.startswith(HARNESS) or CODE not in item
-             or item.partition(CODE)[0] in contract]
+             if name != SHARED or CODE not in item
+             or (item not in mirrored and item.partition(CODE)[0] not in mirrored)]
     closed = [SHARED, CLOSED] in lines
     starts = Counter(name for name, item in lines if item == f"{STARTED}followed")
     launches = Counter(name for name, item in lines if item == f"{STARTED}launched")
