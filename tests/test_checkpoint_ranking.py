@@ -330,6 +330,7 @@ def test_a_reopened_run_keeps_every_winner_its_published_ranking_names(tmp_path)
     as many of them as the ranking names (its `top`) as it saves on (row 15994): its limit and direction
     read from the published scores as from a save's own."""
     from dew.checkpoints import Keep, Ranking
+    from dew.config import TrainerConfig
 
     directory = str(tmp_path / "run")
     first = Checkpoints(directory, keep=Keep(latest=3))
@@ -348,4 +349,14 @@ def test_a_reopened_run_keeps_every_winner_its_published_ranking_names(tmp_path)
     second.save(4, {"w": np.full(2, 4.0, np.float32)})
     second.wait()
     assert [kept.step for kept in second.kept()] == [2, 3, 4]
+    second.close()
+    config = TrainerConfig(checkpoint_dir=str(tmp_path))
+    with config._reading("run") as prepared:
+        assert prepared.selected.step == 4
+    # The writer replaces this step while the reader is closed.
+    (tmp_path / "run" / "4").rename(tmp_path / "old")
+    with Checkpoints(directory) as other:
+        other.save(4, {"w": np.full(2, -1.0, np.float32)})
+    with pytest.raises(ValueError), config._reading("run", prepared):
+        pytest.fail("reopened a replaced persistent step")
 

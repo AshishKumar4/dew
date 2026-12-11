@@ -1,12 +1,4 @@
-"""One process of a real multi-process run, driven by tests/test_multiprocess.py.
-
-This is a file and not an argument to `python -c` because grain's worker
-processes re-exec the path they were started from, and "<stdin>" is not a path
-they can import. Every mode records what it saw into --out and asserts nothing,
-so the invariants stay in the test that reads the files back. The test imports
-this module as well, so its single-process reference run and the spawned
-processes are the same run in two topologies.
-"""
+"""The same run on one host or many. Grain workers re-execute this module by file path."""
 
 from __future__ import annotations
 
@@ -152,14 +144,7 @@ def jepa_objective():
 
 
 def as_numpy(tree):
-    """A pytree of plain arrays.
-
-    In a multi-process run no single process addresses every shard, so values
-    have to be gathered before numpy can read them. A global array only
-    gathers with tiled=True, which replicates it and keeps its shape; a fully
-    addressable one would be stacked or concatenated instead, so a single
-    process takes the other branch.
-    """
+    """Gather distributed arrays tiled, preserving their shape. Local arrays need no gather."""
     import jax
     import jax.numpy as jnp
 
@@ -690,17 +675,17 @@ def mode_fit(args) -> dict:
 
 def mode_local_made(args, *, lost: bool = False) -> dict:
     """Reopen a scored save on both tiers. A lost local copy reads rank zero's replica."""
-    import shutil
-
     import jax
     import jax.numpy as jnp
     from jax.experimental import multihost_utils
 
     from dew.checkpoints import Checkpoints
+    from dew.config import TrainerConfig
 
-    trainer = build_trainer(args.name, args.run_dir, args.fsdp_size, local_dir=args.local_dir, local_every=1)
-    checkpoints = trainer.checkpoints
-    assert checkpoints is not None
+    config = TrainerConfig(checkpoint_dir=args.run_dir, name=args.name,
+                           local_directory=args.local_dir, local_every=1)
+    checkpoints = config.checkpoints(args.name)
+    trainer = build_trainer(args.name, args.run_dir, args.fsdp_size)
     placed, _, _ = trainer.place()
     state = dataclasses.replace(placed, step=placed.step + 1)
     progress = {"consumed_examples": BATCH}
@@ -710,21 +695,36 @@ def mode_local_made(args, *, lost: bool = False) -> dict:
         checkpoints.scored(1, {"val/loss": 0.5}, control={"patience": 3})
     if lost:
         if jax.process_index() == 1:
-            shutil.rmtree(Path(args.local_dir) / "process1")
+            shutil.rmtree(Path(checkpoints.local_path))
         multihost_utils.sync_global_devices("local copy lost")
     with Checkpoints(checkpoints.directory) as persistent:
         expected = persistent.control(1)
     assert expected == {**progress, "patience": 3}
-    checkpoints = Checkpoints(checkpoints.directory, local_directory=args.local_dir, local_every=1)
+    checkpoints = config.checkpoints(args.name)
     made = jax.device_put(jnp.arange(3.0), jax.local_devices()[0])
     shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=leaf.sharding),
                           state)
-    # The variables, a dict, with a collection of the made array beside its own: the step's paths as written.
     template = dataclasses.replace(shapes, variables={**shapes.variables, "made": {"leaf": made}})
-    try:
+    with checkpoints:
         restored, _ = checkpoints.restore(template, 1)
-    except ValueError as refused:
-        return {"refused": str(refused)}
+        report = {"control": checkpoints.control(1), "window": checkpoints.window_size(1)}
+    # A local-only step is replaced under the same number between preparation and reopening.
+    newer = dataclasses.replace(state, step=state.step + 1)
+    with config.checkpoints(args.name) as writer:
+        writer.save_local(2, newer, None)
+    if lost and jax.process_index() == 1:
+        shutil.rmtree(Path(checkpoints.local_path))
+    multihost_utils.sync_global_devices("before selection")
+    with config._reading(args.name) as prepared:
+        assert prepared.selected.step == 2
+    with config.checkpoints(args.name) as writer:
+        writer.save_local(2, dataclasses.replace(newer, microstep=newer.microstep + 1), None,
+                          control=progress)
+    try:
+        with config._reading(args.name, prepared):
+            raise AssertionError("reopened a replaced local checkpoint")
+    except ValueError:
+        pass
 
     def own(tree) -> list[np.ndarray]:
         return [np.asarray(shard.data) for leaf in jax.tree.leaves(tree) for shard in leaf.addressable_shards]
@@ -732,7 +732,7 @@ def mode_local_made(args, *, lost: bool = False) -> dict:
     written = own((state.variables, state.opt_state, state.ema))
     kept = {name: tree for name, tree in restored.variables.items() if name != "made"}
     read = own((kept, restored.opt_state, restored.ema))
-    return {"refused": None, "control": checkpoints.control(1), "window": checkpoints.window_size(1),
+    return {"refused": None, **report,
             "made": np.asarray(restored.variables["made"]["leaf"]).tolist(),
             "as_written": len(written) == len(read) and all(
                 np.array_equal(left, right) for left, right in zip(written, read, strict=True))}
