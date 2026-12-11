@@ -5,8 +5,10 @@ save share."""
 
 from __future__ import annotations
 
+import contextlib
 import copy
-from collections.abc import Mapping
+import dataclasses
+from collections.abc import Iterator, Mapping
 from typing import TYPE_CHECKING
 
 import jax
@@ -14,7 +16,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from dew import _position
-from dew._coordination import from_every_process
+from dew._coordination import agreed, agreed_same, from_every_process, pool_size
 from dew._records import JSON, json_value
 from dew.mesh import LogicalAxes
 
@@ -31,6 +33,58 @@ CONSUMED_EXAMPLES = "consumed_examples"
 DISPATCHED_MICROBATCHES = "dispatched_microbatches"
 PROGRESS_FIELDS = frozenset((COMMITTED_TOKENS, CONSUMED_COMMITTED, CONSUMED_EXAMPLES,
                              DISPATCHED_MICROBATCHES))
+
+
+@dataclasses.dataclass(frozen=True)
+class Selected:
+    """The step and tier a resume chose, including a fresh start when neither tier has a step."""
+
+    step: int | None
+    local: int | None
+    custom: Mapping[str, object]
+
+    @classmethod
+    def of(cls, checkpoints: Checkpoints) -> Selected:
+        """Choose once, before building the model or reading the data cursor."""
+        from dew.checkpoints._payloads import RESUME
+
+        local = checkpoints._local_latest()
+
+        def newest() -> int | None:
+            return checkpoints._newest(RESUME, local)
+
+        # A configuration may ask before JAX opens a backend. A lone reader needs no pool rounds.
+        alone = pool_size() == 1
+        step = newest() if alone else agreed_same("resume checkpoint", newest)
+        if step is None:
+            return cls(None, local, {})
+
+        def metadata(step: int = step) -> Mapping[str, object]:
+            if step == local:
+                return checkpoints._step_metadata(step, local=True).custom_metadata or {}
+            return checkpoints._custom(step)
+
+        custom = metadata() if alone else agreed("resume metadata", metadata)
+        if not alone and step != local:
+            agreed_same("checkpoint generation", lambda: custom.get("save"))
+        return cls(step, local, custom)
+
+
+@contextlib.contextmanager
+def selecting(checkpoints: Checkpoints | None, prepared: Selected | None = None
+              ) -> Iterator[contextlib.ExitStack]:
+    """One lifetime from choosing a step through placing its arrays. Nested readers borrow that scope."""
+    if checkpoints is not None and checkpoints._reading_resume is not None:
+        yield checkpoints._reading_resume[1]
+        return
+    with contextlib.ExitStack() as scope:
+        if checkpoints is not None:
+            checkpoints._reading_resume = (prepared or Selected.of(checkpoints), scope)
+
+            @scope.callback
+            def released() -> None:
+                checkpoints._reading_resume = None
+        yield scope
 
 
 def saved_under(checkpoints: Checkpoints, step: int, key: str) -> JSON:

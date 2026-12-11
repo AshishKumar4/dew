@@ -17,22 +17,6 @@ from dew.objectives.lm import LMObjective
 from dew.optim import Muon, OptimConfig
 from dew.training import Trainer
 
-MUON_ROW = 512
-"""The tokens a row of `muon_long`'s holds."""
-
-
-def muon_long(remat: str | None = None, **opts) -> Trainer:
-    """A four-layer LM trained by Muon over one microbatch a step of eight rows of MUON_ROW tokens: narrow
-    enough that its joined Newton-Schulz stacks hold far less than the activations its forward keeps for
-    its backward (its attention's scores among them), which recomputing frees; recomputing as `remat` names
-    where given."""
-    recomputing = {} if remat is None else {"remat": REMAT_POLICIES[remat]}
-    model = CausalTransformer(vocab_size=64, emb_features=32, num_layers=4, num_heads=2, mlp_features=64,
-                              max_seq_len=MUON_ROW, **recomputing)
-    config = OptimConfig(optimizer=Muon(**opts), lr=1e-2)
-    return one_device(Trainer(LMObjective(model, seq_len=MUON_ROW), config, key=jax.random.key(0), split=1))
-
-
 MUON_SEQ = 32
 """Row length of `muon_lm`: two scanned runs of two layers over 32 tokens give eight square projection
 stacks, whose joined Newton-Schulz holds the step's peak, so parting them frees it."""

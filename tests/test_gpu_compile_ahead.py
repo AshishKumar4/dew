@@ -617,6 +617,7 @@ import sys
 import jax
 import numpy as np
 from jax.experimental import pallas as pl
+from jax.experimental.pallas import triton as pltriton
 
 from dew.nn.kernels.options import owned_program
 from dew.telemetry.compiles import Compiles
@@ -632,7 +633,8 @@ def kernel(x_ref, o_ref):
 
 
 def doubled(x):
-    return pl.pallas_call(kernel, out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype))(x)
+    return pl.pallas_call(kernel, out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
+                          compiler_params=pltriton.CompilerParams())(x)
 
 
 # Drawn on the host, so the only program a process needs is `doubled`'s.

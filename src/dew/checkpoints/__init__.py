@@ -61,6 +61,7 @@ checkpoint, as before.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import dataclasses
 import datetime
@@ -141,7 +142,13 @@ from dew.checkpoints._state_trees import (
     ahead_done,
     parameter_storage,
 )
-from dew.checkpoints._step_records import counted_processes, gather_positions, read_position, step_record
+from dew.checkpoints._step_records import (
+    Selected,
+    counted_processes,
+    gather_positions,
+    read_position,
+    step_record,
+)
 from dew.checkpoints.averaging import (
     Averaged as Averaged,
     NotOneModel as NotOneModel,
@@ -991,6 +998,7 @@ class Checkpoints:
         self._planned: tuple[Sequence[preservation.PolicyCheckpointInfo],
                              preservation.PreservationContext] | None = None
         self._metadata: tuple[bool, int, _StepFacts] | None = None
+        self._reading_resume: tuple[Selected, contextlib.ExitStack] | None = None
         # The newest local step, the processes holding it and where its arrays lie, where some process
         # lost its copy and recovers it from them (`_local_latest`); None where every process holds it.
         self._recovery: tuple[int, frozenset[int], tuple[Grid, ...]] | None = None
@@ -1139,14 +1147,14 @@ class Checkpoints:
     def control(self, step: int) -> dict:
         """The run's control `step` resumes with: its save's, or that save's published with its late scores,
         read from their one file (`published_for`, `merged`'s generation check, its local copy's alike)."""
-        if step != self._local_latest():
-            self.kept()
         custom = merged({}, self._custom_of(step), published_for(self.directory, step))[1]
         return copy.deepcopy(dict(record(custom.get('control', {}), 'control')))
 
     def _custom_of(self, step: int) -> Mapping[str, object]:
         """The custom metadata `step` was saved with, alone (`_custom`): the local step's as its process
         holds it, a committed one's from the persistent directory."""
+        if self._reading_resume is not None and step == self._reading_resume[0].step:
+            return self._reading_resume[0].custom
         if step == self._local_latest():
             return self._step_metadata(step, local=True).custom_metadata or {}
         return self._custom(step)
@@ -1181,7 +1189,7 @@ class Checkpoints:
 
     def _resolved(self, step: int | str | None, reads: str) -> int | None:
         if step is None or step == 'latest':
-            return self._newest(reads)
+            return self.latest if reads == RESUME else self._newest(reads, self._local_latest())
         if not isinstance(step, str):
             return step
         if step != 'best' and not step.startswith('best:'):
@@ -1240,6 +1248,10 @@ class Checkpoints:
             metadata = _facts(self._open_local().metadata(step))
         else:
             metadata = _facts(self._open().metadata(step), self._payloads(step))
+        selected = None if self._reading_resume is None else self._reading_resume[0]
+        if selected is not None and step == selected.step and (
+                (metadata.custom_metadata or {}).get("save") != selected.custom.get("save")):
+            raise ValueError(f"checkpoint {step} in {self.directory} was replaced during resume")
         self._metadata = local, step, metadata
         return metadata
 
@@ -1286,13 +1298,9 @@ class Checkpoints:
         return self._local_manager
 
     def _local_latest(self) -> int | None:
-        """Return the local step every process holds, or None.
-
-        Each process keeps one local step, its newest; a resume can read a
-        local step only if every process has it, so the processes agree
-        here, and a host that lost its copy or was killed before its write
-        landed sends the whole pool to the persistent checkpoint.
-        """
+        """Choose the newest local step with a copy of every shard among this pool's surviving hosts."""
+        if self._reading_resume is not None:
+            return self._reading_resume[0].local
         if self.local_directory is None:
             return None
         # A process that holds no local directory holds no local step, and asking makes none (`_newest`).
@@ -1315,7 +1323,7 @@ class Checkpoints:
         self._recovery = newest, holders, grids
         return newest
 
-    def _from_holder(self, holders: frozenset[int], read: Callable[[], JSON]) -> JSON:
+    def _from_holder[T: JSON](self, holders: frozenset[int], read: Callable[[], T]) -> T:
         """What `read` gives on the first of `holders`, the processes holding the local step a process
         lost, handed to every process: a read that fails on the holder raises on all (`agreed`, row 12175)."""
         held = agreed("a holder's read", lambda: read() if jax.process_index() == min(holders) else None)
@@ -1336,23 +1344,18 @@ class Checkpoints:
     @property
     def latest(self) -> int | None:
         """Return the newest committed step a resume can read, local or persistent (`_newest`)."""
-        return self._newest(RESUME)
+        if self._reading_resume is not None:
+            return self._reading_resume[0].step
+        return self._newest(RESUME, self._local_latest())
 
-    def _newest(self, reads: str | None) -> int | None:
-        """The newest committed step that holds what a reader of `reads` reads (`ROLES`), or any where None
-        (`occupied`), local or persistent: a local step holds a whole state.
-
-        Asking opens and writes nothing: until this process writes, Orbax's step format lists the committed
-        steps read-only, and once it has, its manager's view, which holds this process's own saves, does."""
+    def _newest(self, reads: str | None, local: int | None) -> int | None:
+        """Newest step holding `reads` among committed persistent saves and the local whole state."""
         steps = (self._manager.all_steps() if self._manager is not None
                  else [found.step for found in ocp.step.standard_name_format().find_all(self.directory)])
         found = (step for step in sorted(steps, reverse=True)
                  if self._complete(step) and (reads is None or reads in self._roles_held(step)))
         persistent = next(found, None)
-        local = self._local_latest()
-        if persistent is None or local is None:
-            return local if persistent is None else persistent
-        return max(persistent, local)
+        return max((s for s in (persistent, local) if s is not None), default=None)
 
     def resumed(self, resume: Resume = "auto") -> int | None:
         """The step a run continues under `resume`, the `latest`, or None where it starts afresh:
@@ -1365,7 +1368,7 @@ class Checkpoints:
         if resume == "require" and latest is None:
             raise ValueError(f"resume='require' continues a run, and {self.directory} holds no checkpoint "
                              "to continue")
-        held = None if resume != "never" else latest if latest is not None else self._newest(None)
+        held = None if resume != "never" else latest if latest is not None else self._newest(None, None)
         if held is not None:
             raise ValueError(f"resume={resume!r} starts a run afresh here, and {self.directory} holds a step "
                              f"at {held}{'' if latest is not None else ' that no run resumes'}; give the new "
@@ -1896,19 +1899,12 @@ class Checkpoints:
     def environment(self, step: int) -> Mapping[str, object] | None:
         """The code and machine that wrote `step`'s data position (`dew.data.plan.running_environment`), or
         None for a step that holds none, or one written before steps recorded it."""
-        snapshot = self._step_metadata(step, local=step == self._local_latest())
-        held = (snapshot.custom_metadata or {}).get("environment")
+        held = self._custom_of(step).get("environment")
         return None if held is None else record(held, "a step's environment")
 
     def _rung(self, step: int) -> JSON:
-        """Return the rung of `fit`'s ladder that the state at `step` trained on.
-
-        The value is what `save` recorded, read from the directory `restore`
-        reads the step from. It is None for a state saved outside `fit`,
-        which trained on no ladder.
-        """
-        snapshot = self._step_metadata(step, local=step == self._local_latest())
-        return json_value((snapshot.custom_metadata or {}).get('rung'), 'rung')
+        """The rung the step trained on, or None for a state saved outside `fit`."""
+        return json_value(self._custom_of(step).get('rung'), 'rung')
 
     def _boxed(self, step: int | str | None = None) -> dict[tuple[str, ...], LogicalAxes]:
         """The axes the model at `step` boxed on its own parameters, as `save`
@@ -2112,21 +2108,23 @@ class Checkpoints:
         return Accumulation(**arrays)
 
     def window_size(self, step: int) -> int:
-        """The microbatches an update of the state at `step` pools (`TrainState.window_size`), read alone on
-        the host: the split a resume of it steps at, which a step compiled ahead for it compiles at
-        (`dew.training.compiler.resumed_stepping`)."""
+        """Read the saved split before compiling a resume. A local save holds device arrays only."""
         from_local = step == self._local_latest()
         snapshot = self._step_metadata(step, local=from_local)
         _refuse_cut_resume(step, snapshot, 'window size')
         stored = _item_metadata(snapshot)['window_size']
-        wanted = {'window_size': jax.ShapeDtypeStruct(stored.shape, stored.dtype)}
-        restored = self._restored(step, wanted, {'window_size': _read(None, stored.dtype)}, local=from_local)
-        return int(np.asarray(restored['window_size']))
+
+        def read() -> int:
+            wanted = {'window_size': jax.ShapeDtypeStruct(stored.shape, stored.dtype)}
+            args = {'window_size': _host_read(from_local=from_local)}
+            return int(np.asarray(self._restored(step, wanted, args, local=from_local)['window_size']))
+
+        if from_local and self._recovery is not None and self._recovery[0] == step:
+            return self._from_holder(self._recovery[1], read)
+        return read()
 
     def position(self, step: int, share: DataPartition) -> bytes | None:
-        """The data position the reader of `share` resumes from at `step` (`read_position`), read
-        alone, before any state is restored: a run opens its data there and reads its first batch
-        while its state is still unplaced (`Trainer.fit`). None where the step saved no position."""
+        """Read the cursor of `share` before placing the state. None when no position was saved."""
         from_local = step == self._local_latest()
         snapshot = self._step_metadata(step, local=from_local)
         _refuse_cut_resume(step, snapshot, 'data position')

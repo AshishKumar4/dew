@@ -144,8 +144,9 @@ def _code(settings: StepSettings, modules: Sequence[object], step: Callable[...,
     objective's loss its base's, and what its optimizer was made from), its program's `modules` and a custom
     `step` can run (`dew._code.reached`: a function's own module and what its closure holds, a bound method's
     receiver, a wrapper's function), each with every module of Dew's it imports; an objective's class of a
-    user's own beside them, its code as an identity states it (`stated`). A callable whose code none of these
-    reads (`reached`'s second), an optimizer factory an import path names outside Optax that is not Dew's
+    user's own beside them, its code as an identity states it (`stated`), and so a callable whose code none
+    of these reads (`reached`'s second: a model of the user's own, row 16106) where an identity states it. An
+    optimizer factory an import path names outside Optax that is not Dew's, a callable no identity states
     (`dew.optim.Optax`: the registry's, which no identity states), or code no closure of its modules bounds
     (`dew._code.Unscoped`: an unreviewed import by a computed name), raise Unestablished, and the step keeps
     no record (`rung_key`): its key is never every file of Dew's (row 15198). A run keying a rung on them all
@@ -167,10 +168,12 @@ def _code(settings: StepSettings, modules: Sequence[object], step: Callable[...,
     if foreign:
         raise Unestablished(f"the optimizer factory {foreign[0]!r} the registry holds is none of Dew's, and "
                             "no identity states it")
-    if unread:
-        raise Unestablished(f"the step runs {unread[0]!r}, whose code nothing it holds reads")
     held = [] if stated_class(type(objective)) else [
         json.dumps(stated(type(objective), "the objective's class"), sort_keys=True)]
+    # A value of the user's own code nothing of Dew's reads (a model of their own, `reached`'s second) is
+    # its code as an identity states it, as the objective's class is; one no identity states keeps no record.
+    held += [json.dumps(stated(value, f"the step's {type(value).__name__}"), sort_keys=True)
+             for value in unread]
     try:
         return [*scoped_code("dew.training.compiler", modules_run), *held]
     except Unscoped as unscoped:
