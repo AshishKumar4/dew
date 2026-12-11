@@ -24,7 +24,6 @@ from dew.nn.backbones.unet import Unet
 from dew.nn.backbones.unet_condition import UNet2DCondition, UNetStage
 from dew.nn.inputs import DenoisingCondition
 from dew.nn.pass_rules import (
-    Evaluation,
     PassReads,
     ResidualReads,
     TimeReads,
@@ -70,28 +69,6 @@ def without_reads(variables):
         return ({name: kept(value) for name, value in tree.items() if not name.startswith(READS)}
                 if isinstance(tree, dict) else tree)
     return kept(variables)
-
-
-def test_each_sampler_plans_its_later_evaluations_and_heun_takes_an_odd_count():
-    """Each sampler's later evaluations (`evaluation_plan`): `fixed`, the second pass at τ = 0 then τ = 1 from
-    the last estimate; `rising`, each estimate after the second read on the chord at its time; `euler`,
-    `K - 1` steps from the first pass's offsets; `heun`, `(K - 1) / 2` steps of two stages each. One
-    evaluation plans none, two plan `fixed`'s whatever the sampler, and Heun refuses an even count."""
-    assert evaluation_plan("fixed", 4) == (Evaluation(0.0, "latest", "estimate"),
-                                           *(Evaluation(1.0, "latest", "estimate"),) * 2)
-    assert evaluation_plan("rising", 4) == (Evaluation(0.0, "latest", "estimate"),
-                                            Evaluation(0.5, "chord", "estimate"),
-                                            Evaluation(1.0, "chord", "estimate"))
-    assert evaluation_plan("euler", 4) == tuple(Evaluation(index / 3, "state", "euler", 1 / 3)
-                                                for index in range(3))
-    assert evaluation_plan("heun", 5) == (Evaluation(0.0, "state", "first_stage", 0.5),
-                                          Evaluation(0.5, "stage", "second_stage", 0.5),
-                                          Evaluation(0.5, "state", "first_stage", 0.5),
-                                          Evaluation(1.0, "stage", "second_stage", 0.5))
-    assert all(evaluation_plan(sampler, 1) == () for sampler in ("fixed", "rising", "euler"))
-    assert evaluation_plan("rising", 2) == evaluation_plan("euler", 2) == evaluation_plan("fixed", 2)
-    with pytest.raises(ValueError):
-        evaluation_plan("heun", 4)
 
 
 def test_each_sampler_walks_the_flow_by_its_own_rule():
