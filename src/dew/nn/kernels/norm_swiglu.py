@@ -91,7 +91,7 @@ from ..sharding import (
     varied_alike,
 )
 from . import generation, tuning
-from .generation import INHERENT, Choice, device_generation
+from .generation import INHERENT, Choice
 from .selection import Kernel, Op, Requirement, select
 from .templates import layout, outputs as kernel_outputs, report
 
@@ -440,19 +440,10 @@ class NormCase:
             raise ValueError(f"a gated norm's form is one of {GATED_FORMS}, not {self.form!r}")
 
     @property
-    def cell(self) -> tuple[str, "NormRows"]:
-        """The cell a receipt measures (`selection.Celled`): the device's generation and its rows
-        (`NormRows`)."""
-        return device_generation(), NormRows(jnp.dtype(self.dtypes[0]), self.width <= NARROW_WIDTH)
-
-
-class NormRows(NamedTuple):
-    """A norm's rows as its receipts measure them (`NormCase.cell`): their dtype, and whether they fit the
-    register tile (`NARROW_WIDTH`): a row past it is a cell of its own, walking its columns in steps, which no
-    receipt of a narrow row's measured (row 820), so it takes XLA's until one does."""
-
-    dtype: np.dtype
-    narrow: bool
+    def received(self) -> bool:
+        """Whether a receipt measured the fused norm faster or on par over rows like these (`NORM`): bf16 or
+        fp16 rows that fit the register tile (`NARROW_WIDTH`)."""
+        return jnp.dtype(self.dtypes[0]) in RECEIVED and self.width <= NARROW_WIDTH
 
 
 GATED_FORMS = ('gate after', 'gate after, rounded', 'gate first', 'gate first, rounded')
@@ -513,39 +504,21 @@ NORM_SUPPORTS: tuple[Requirement[NormCase], ...] = (
 statistics, a vector weight, and operands placed as the kernel reads them; rows past `NARROW_WIDTH` features
 walk their columns in steps."""
 
-FUSED_FASTER = ("Qwen3.5-0.8B's 4 x 3072 rows of 1024 in bf16: the fused kernels' forward and reverse faster "
-                "than XLA's fusions of the same math on an A100-SXM4-40GB and an H100 SXM")
-"""The receipt behind the fused norm's and SiLU product's declared cells (`NORM`, `SWIGLU`)."""
-
-FP16_NORM_FASTER = ("Qwen3.5-0.8B's 4 x 3072 rows of 1024 in fp16, CUPTI, arms rotated: the fused norm's "
-                    "forward and reverse faster than XLA's on an H100 SXM and an A100-SXM4-40GB")
-"""The receipt behind the fused norm's fp16 cells."""
-
-B200_FUSED = ("the 4B's one-row step's shapes in bf16 on a B200, CUPTI medians: the fused kernels' forward "
-              "and their forward with reverse against XLA's fusions of the same math, SwiGLU over 12,288 x "
-              "9,216 and the gated norm over 12,288 x 32 heads of 128 faster, the seam over 12,288 x 2,560 "
-              "near even; per remat step its 24 gated norms faster fused, its 64 seams slightly slower, one "
-              "cell of narrow bf16 rows")
-"""The receipt behind the B200's fused norm's and SiLU product's cells."""
+RECEIVED = (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
+"""The dtypes whose rows the fused norm and SiLU product measured faster than XLA's fusions of the same math,
+or on par, on every generation timed: Qwen3.5-0.8B's 4 x 3072 rows of 1024 in bf16 and in fp16 on an
+A100-SXM4-40GB and an H100 SXM (forward and reverse), and the 4B's one-row step's shapes in bf16 on a B200
+(SwiGLU over 12,288 x 9,216 and the gated norm over 12,288 x 32 heads of 128 faster, the seam over 12,288 x
+2,560 on par). A generation no receipt timed takes the same rule (a default route lands on the receipts held;
+only a speed claim waits on its own)."""
 
 FUSED_NORM = Kernel[NormCase]('pallas', NORM_SUPPORTS)
 """The fused norm's kernel."""
 
-NORM_CELLS: dict[tuple[str | None, NormRows], tuple[Kernel[NormCase], str]] = {
-    ('sm80', NormRows(jnp.dtype(jnp.bfloat16), narrow=True)): (FUSED_NORM, FUSED_FASTER),
-    ('sm90', NormRows(jnp.dtype(jnp.bfloat16), narrow=True)): (FUSED_NORM, FUSED_FASTER),
-    ('sm80', NormRows(jnp.dtype(jnp.float16), narrow=True)): (FUSED_NORM, FP16_NORM_FASTER),
-    ('sm90', NormRows(jnp.dtype(jnp.float16), narrow=True)): (FUSED_NORM, FP16_NORM_FASTER),
-    ('sm100', NormRows(jnp.dtype(jnp.bfloat16), narrow=True)): (FUSED_NORM, B200_FUSED),
-}
-"""The fused norm's declared cells (`selection.Op.declared`), (device generation, rows) to the fused kernel
-and its receipt: a literal of them, which the selector reads and thresh's declared-set seam registers
-(.thresh/thresh.cue, row 3209)."""
-
 NORM: Op[NormCase] = Op(Choice.RMS_NORM, (FUSED_NORM, Kernel('xla', (), generic=True)),
-                        lambda case: 'xla', declared=NORM_CELLS)
-"""The norm selector: XLA's arithmetic, but the fused kernel where it measured faster (bf16 rows on an
-A100 and an H100, `FUSED_FASTER`; fp16 rows, `FP16_NORM_FASTER`) and its requirements hold."""
+                        lambda case: 'pallas' if case.received else 'xla')
+"""The norm selector: the fused kernel over rows a receipt measured (`NormCase.received`) where its
+requirements hold, else XLA's arithmetic."""
 
 
 def rms_kernel(implementation: str, x, scale, dtype, fp32_statistics: bool, *,
@@ -578,13 +551,6 @@ class SwigluCase:
     shape_fits: bool
     placed: bool
 
-    @property
-    def cell(self) -> tuple[str, np.dtype]:
-        """The cell a receipt measures (`selection.Celled`): the device's generation and the product's
-        dtype."""
-        return device_generation(), jnp.dtype(self.promotes)
-
-
 SWIGLU_SUPPORTS: tuple[Requirement[SwigluCase], ...] = (
     Requirement('capability', lambda case: generation.triton_runs(),
                 "the SiLU product needs a Pallas Triton lowering", row=INHERENT),
@@ -606,21 +572,13 @@ as the kernel reads them."""
 FUSED_SWIGLU = Kernel[SwigluCase]('pallas', SWIGLU_SUPPORTS)
 """The fused SiLU product's kernel."""
 
-SWIGLU_CELLS: dict[tuple[str | None, np.dtype], tuple[Kernel[SwigluCase], str]] = {
-    ('sm80', jnp.dtype(jnp.bfloat16)): (FUSED_SWIGLU, FUSED_FASTER),
-    ('sm90', jnp.dtype(jnp.bfloat16)): (FUSED_SWIGLU, FUSED_FASTER),
-    ('sm100', jnp.dtype(jnp.bfloat16)): (FUSED_SWIGLU, B200_FUSED),
-}
-"""The fused SiLU product's declared cells (`selection.Op.declared`), as `NORM_CELLS` holds the norm's."""
-
 SWIGLU: Op[SwigluCase] = Op(Choice.SWIGLU, (FUSED_SWIGLU, Kernel('xla', (), generic=True)),
-                            lambda case: 'xla', declared=SWIGLU_CELLS)
-"""The SwiGLU selector: XLA's arithmetic, but the fused product where it measured faster (a bf16 product
-on an A100 and an H100, `FUSED_FASTER`) and its requirements hold.
-A product of the operands' common dtype, so a bf16 gate over an fp32 up (Gemma-4's per-layer input) is an
-fp32 product, which no receipt covers: XLA fuses its converts and neighbours into one pass the kernel's
-launch splits (8 layers of Dory's 1 x 2048 nGPT block on an A100 ran a step slower through the
-kernel). A kernel named per call or by `chosen` runs as named."""
+                            lambda case: 'pallas' if case.promotes == jnp.dtype(jnp.bfloat16) else 'xla')
+"""The SwiGLU selector: the fused product of bf16 operands (`RECEIVED`) where its requirements hold, else
+XLA's arithmetic. A product of the operands' common dtype, so a bf16 gate over an fp32 up (Gemma-4's per-
+layer input) is an fp32 product, which no receipt covers: XLA fuses its converts and neighbours into one
+pass the kernel's launch splits (8 layers of Dory's 1 x 2048 nGPT block on an A100 ran a step slower through
+the kernel). A kernel named per call or by `chosen` runs as named."""
 
 
 def swiglu_kernel(implementation: str, gate, up, *, axes=None) -> str:

@@ -6,8 +6,8 @@ output and the gradients of its input and every parameter (`reference_error.with
 cotangent) held to the layer with the fused MLP named apart (`generation.chosen`, check 1) from the layer in
 float64.
 
-Each cell names its fused form (`fused` or `wide`); the selector's own pick stays apart until a receipt
-declares a faster form (`gated_mlp.FUSED_CELLS`). The products take the GEMM template
+Each cell names its fused form (`fused` or `wide`); the selector's own pick is the price's
+(`gated_mlp.priced`). The products take the GEMM template
 (`grouped_matmul="mosaic"`); the products-apart arm takes the gated product's XLA kernel.
 The matrix reads support from the layer's route at its actual case and named form.
 """

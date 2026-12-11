@@ -183,26 +183,6 @@ seams: "grouped-step-held": {
 	}
 }
 
-seams: "join-cells": {
-	kind:    "declared-set"
-	purpose: "each cell runs a join's projections as one GEMM on a device whose receipt shows the join faster"
-	paths:   ["src/dew/nn/joined.py"]
-	entries: "JOINED_FASTER"
-	declared: {
-		"(gate_up, sm80)":     "the gate and up projections joined on an A100 (dbf402f36)"
-		"(delta_gates, sm80)": "a delta net's gates joined on an A100 (e5198da4e)"
-		"(delta_gates, sm90)": "a delta net's gates joined on an H100 (e5198da4e)"
-	}
-}
-
-seams: "gated-mlp-cells": {
-	kind:    "declared-set"
-	purpose: "each cell runs a gated MLP's three products fused on a device whose receipt shows the fused MLP faster"
-	paths:   ["src/dew/nn/gated_mlp.py"]
-	entries: "FUSED_CELLS"
-	declared: {}
-}
-
 seams: "nvfp4-cells": {
 	kind:    "declared-set"
 	purpose: "each cell runs an NVFP4 product's packed kernel on a receipt that shows it faster than decoding the matrix once a call"
@@ -211,32 +191,6 @@ seams: "nvfp4-cells": {
 	declared: {
 		"(sm80, PackedRows.DECODE)": "the packed kernel at 1-64 rows on an A100 (PACKED_FASTER, W13-a100-4-M-NS-8b-a100)"
 		"(sm90, PackedRows.DECODE)": "the packed kernel at 1-64 rows on a GH200 (PACKED_FASTER_SM90, W7-gh200-8-M-NS-8-h100)"
-	}
-}
-
-seams: "norm-cells": {
-	kind:    "declared-set"
-	purpose: "each cell routes the RMS norm to its fused kernel on a receipt that shows it faster than XLA's"
-	paths:   ["src/dew/nn/kernels/norm_swiglu.py"]
-	entries: "NORM_CELLS"
-	declared: {
-		"(sm80, NormRows(jnp.dtype(jnp.bfloat16), narrow=True))": "the fused norm in bf16 on an A100 (FUSED_FASTER, 14a0df682)"
-		"(sm90, NormRows(jnp.dtype(jnp.bfloat16), narrow=True))": "the fused norm in bf16 on an H100 (FUSED_FASTER, 14a0df682)"
-		"(sm80, NormRows(jnp.dtype(jnp.float16), narrow=True))":  "the fused norm in fp16 on an A100 (FP16_NORM_FASTER, FSNORM16)"
-		"(sm90, NormRows(jnp.dtype(jnp.float16), narrow=True))":  "the fused norm in fp16 on an H100 (FP16_NORM_FASTER, FSNORM16)"
-		"(sm100, NormRows(jnp.dtype(jnp.bfloat16), narrow=True))": "the fused norm in bf16 on a B200 (B200_FUSED, M-EM-40)"
-	}
-}
-
-seams: "swiglu-cells": {
-	kind:    "declared-set"
-	purpose: "each cell routes the SiLU product to its fused kernel on a receipt that shows it faster than XLA's"
-	paths:   ["src/dew/nn/kernels/norm_swiglu.py"]
-	entries: "SWIGLU_CELLS"
-	declared: {
-		"(sm80, jnp.dtype(jnp.bfloat16))": "the fused SiLU product in bf16 on an A100 (FUSED_FASTER, 14a0df682)"
-		"(sm90, jnp.dtype(jnp.bfloat16))": "the fused SiLU product in bf16 on an H100 (FUSED_FASTER, 14a0df682)"
-		"(sm100, jnp.dtype(jnp.bfloat16))": "the fused SiLU product in bf16 on a B200 (B200_FUSED, M-EM-40)"
 	}
 }
 

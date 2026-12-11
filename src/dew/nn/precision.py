@@ -1076,24 +1076,23 @@ def l2_normed(x: jax.Array, dtype, eps: float = L2NORM_EPS) -> jax.Array:
     """`x`'s rows over their L2 lengths, `wide * rsqrt(sum(wide^2) + eps)` of their copy in at least fp32,
     rounded once to `dtype`: `l2norm`, its derivative the engine's (`tangent_cases.unit_rows`, through the
     unit norm's law, `dew.algebra.unit_norm`), every order reading the row's unit and inverse length, never
-    `rsqrt`'s own derivative (nGPT's join and hidden norm, row 11940). Its eps is `L2NORM_EPS`, the one its
-    derivative is derived at."""
-    if eps != L2NORM_EPS:
-        raise ValueError(f"a unit norm's derivative is derived at eps {L2NORM_EPS}, not {eps}")
-    return _unit_rows(x)[0].astype(dtype)
+    `rsqrt`'s own derivative (nGPT's join and hidden norm, row 11940). `eps` is a static of the value alone,
+    each a trace of its own: the law's form reads the unit row, its inverse length and the direction, never
+    the eps, so one derivation holds at every eps."""
+    return _unit_rows(float(eps), x)[0].astype(dtype)
 
 
-def _unit_rows_value(x: jax.Array) -> tuple[jax.Array, jax.Array]:
+def _unit_rows_value(eps: float, x: jax.Array) -> tuple[jax.Array, jax.Array]:
     """`x`'s rows in at least fp32 over their lengths along its last axis, and their inverse lengths
-    `rsqrt(sum(wide^2) + L2NORM_EPS)` (its reduced axis kept): `tangent_meanings.unit_rows`' value."""
+    `rsqrt(sum(wide^2) + eps)` (its reduced axis kept): `tangent_meanings.unit_rows`' value."""
     wide = x.astype(at_least_fp32(x.dtype))
-    inverse = jax.lax.rsqrt(jnp.sum(jnp.square(wide), axis=-1, keepdims=True) + L2NORM_EPS)
+    inverse = jax.lax.rsqrt(jnp.sum(jnp.square(wide), axis=-1, keepdims=True) + eps)
     return wide * inverse, inverse
 
 
 _unit_rows = contracted("test_ngpts_join_and_normed_hidden_hold_every_order")(
-    tangents.derived(_unit_rows_value, "unit_rows", layout="rows", axes=lambda: -1))
-"""`_unit_rows_value` with the unit norm's derived tangent (`l2_normed`)."""
+    tangents.derived(_unit_rows_value, "unit_rows", layout="rows", axes=lambda eps: -1, nondiff_argnums=(0,)))
+"""`_unit_rows_value` with the unit norm's derived tangent (`l2_normed`), its eps a static."""
 
 
 def float32_dot_general(lhs, rhs, dimension_numbers, precision: jax.lax.PrecisionLike = None,
