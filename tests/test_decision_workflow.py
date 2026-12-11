@@ -192,8 +192,9 @@ def run_of(cell: Cell, backbone: Path, root: Path) -> DecisionRunConfig:
         head=HEADS[cell.head],
         # A question head's rows a question each, as Laya's release lays them; a letter readout's as its
         # layout derives them, a request's questions over one copy of its state.
-        rows=RowBudgets(max_len=window(cell.head, backbone), shared_state=1 if cell.head == "question" else None,
-                        option_tokens=None if cell.joint else OPTION_TOKENS),
+        rows=RowBudgets(max_len=window(cell.head, backbone),
+                        option_tokens=None if cell.joint else OPTION_TOKENS,
+                        shared_state=1 if cell.head == "question" else None),
         objective=ObjectiveConfig(functools.partial(DecisionObjective,
                                                     consistency=cell.consistency)), calibrate=False,
         data=read(TRAIN[0], "train"), validation=read(HELD[0], "held"))
