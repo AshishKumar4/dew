@@ -161,10 +161,14 @@ def _first_held(tiled: Callable, family: mosaic.Family, consumers_tried,
     residencies via `pricing.max_programs` and prices plans together."""
     for consumers in consumers_tried:
         program_counts = range(family.programs(consumers), 0, -1) if programs is None else (programs,)
-        held = [tiled(consumers, count) for count in program_counts]
-        tile = next((tile for tile, balanced in held if balanced), None)
-        if tile := tile or next((tile for tile, _ in held if tile is not None), None):
-            return tile
+        fallback = None
+        for count in program_counts:
+            tile, balanced = tiled(consumers, count)
+            if tile is not None and balanced:
+                return tile
+            fallback = fallback or tile
+        if fallback is not None:
+            return fallback
     return None
 
 
