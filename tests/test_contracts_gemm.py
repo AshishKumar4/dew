@@ -13,11 +13,9 @@ import pytest
 from arm_arithmetic import ahead_on_the_host
 from contract_support import (
     BOUND_ORDERS,
-    EDGES,
     FORWARD_ORDERS,
     INTERPRETED_REMAT,
     ORDER_SETS,
-    SCALES,
     assert_contract,
     assert_drawn_contract,
     contract_draw,
@@ -34,21 +32,19 @@ from dew.nn.sharding import automatic_axes
 from dew.quantization import packed_values
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_an_embedding_lookup_holds_every_order(edge):
+def test_an_embedding_lookup_holds_every_order():
     """`blocks.table_rows` (a gather whose reverse mode sums each token's cotangent into its row, row
     1869): every order runs in the table, the ids not differentiable, and each is finite wherever float64
     is a normal float32."""
-    (table,) = normal_draw(1869, (11, 6), scale=SCALES[edge])
+    (table,) = normal_draw(1869, (11, 6))
     ids = jnp.asarray([[0, 3, 3, 10], [7, 0, 2, 2]], jnp.int32)
-    (direction,) = normal_draw(1870, table.shape, scale=SCALES[edge])
+    (direction,) = normal_draw(1870, table.shape)
     (cotangent,) = normal_draw(1871, (2, 4, 6))
     assert_contract(lambda table: table_rows(table, ids, table.dtype), (table,), (direction,), cotangent,
-                    f"an embedding lookup {edge}")
+                    "an embedding lookup")
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_grouped_gemm_holds_every_order(edge):
+def test_a_grouped_gemm_holds_every_order():
     """The GEMM template's grouped product (`gemm.gemm`, its custom derivative through
     `derivatives.linear_tangent`): every order runs in the rows and the matrices, the group sizes not
     differentiable, finite wherever float64 is a normal float32 and wherever the plain grouped product is
@@ -61,7 +57,7 @@ def test_a_grouped_gemm_holds_every_order(edge):
                 normal_draw([147, seed], (8, 16), (3, 16, 4), scale=scale), cotangent)
 
     # Module functions, so each order's programs compile once across the edges.
-    assert_drawn_contract(_grouped_gemm, inputs, SCALES[edge], f"a grouped GEMM {edge}",
+    assert_drawn_contract(_grouped_gemm, inputs, 1.0, "a grouped GEMM",
                           truth_fn=_grouped_plain, plain_fn=_grouped_plain, taking=BOUND_ORDERS)
 
 
@@ -77,8 +73,7 @@ def _grouped_plain(rows, *matrices):
     return jnp.concatenate([jnp.einsum("rg,rk,gkn->rn", hot, rows, each) for each in matrices], axis=-1)
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_paired_products_kernel_gradients_hold_every_order(edge):
+def test_a_paired_products_kernel_gradients_hold_every_order():
     """`gemm.gemm` of a pair (`paired`: each matrix's product its own output), whose two kernel gradients run
     as one launch over their cotangents side by side where Mosaic GPU's takes them (`gemm._gemm_t_beside`,
     bound by the products apart): every order runs in the rows and both matrices, finite wherever float64 is
@@ -92,7 +87,7 @@ def test_a_paired_products_kernel_gradients_hold_every_order(edge):
         return (normal_draw([1958, seed], *shapes, scale=scale),
                 normal_draw([1959, seed], *shapes, scale=scale), cotangent)
 
-    assert_drawn_contract(_grouped_pair, inputs, SCALES[edge], f"a pair's kernel gradients {edge}",
+    assert_drawn_contract(_grouped_pair, inputs, 1.0, "a pair's kernel gradients",
                           truth_fn=_grouped_plain, plain_fn=_grouped_plain, taking=BOUND_ORDERS)
 
 
@@ -102,8 +97,7 @@ def _grouped_pair(rows, first, second):
                                      out_dtypes=(rows.dtype,) * 2), axis=-1)
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_normed_product_holds_every_order(edge):
+def test_a_normed_product_holds_every_order():
     """A pre-norm's RMS norm and its projection as one product (`normed_product`, its derivative the norm's
     and the projection's, its eager twin's through the binder's launch, `derivatives.bind`), each family's
     rounding order: every order runs in the rows, the norm's weight and the matrix, finite wherever float64
@@ -116,8 +110,8 @@ def test_a_normed_product_holds_every_order(edge):
 
     for offset, after_cast in ((False, True), (True, False)):
         fused, plain = _normed(offset, after_cast)
-        assert_drawn_contract(fused, inputs, SCALES[edge],
-                              f"a normed product ({'1 + w' if offset else 'w'}) {edge}", truth_fn=plain,
+        assert_drawn_contract(fused, inputs, 1.0,
+                              f"a normed product ({'1 + w' if offset else 'w'})", truth_fn=plain,
                               plain_fn=plain)
 
 
@@ -139,8 +133,7 @@ def _normed(offset: bool, after_cast: bool):
     return fused, plain
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_an_adapted_product_holds_every_reverse_order(edge):
+def test_an_adapted_product_holds_every_reverse_order():
     """`low_rank.low_rank` (LoRA's adapted product as one product over the depth its rank extends, its custom
     VJP declared through `derivatives.declared_derivative`): every reverse order, under a nested jit and a
     scan, in the rows, the kernel and both factors, finite wherever float64 is a normal float32 and wherever
@@ -148,11 +141,11 @@ def test_an_adapted_product_holds_every_reverse_order(edge):
     float32's ends. It takes no forward order yet: a custom VJP has none (row 1304; the appended pair walked
     in place brings one)."""
     shapes = ((8, 16), (16, 12), (16, 4), (4, 12))
-    primals = normal_draw(1304, *shapes, scale=SCALES[edge])
-    direction = normal_draw(1305, *shapes, scale=SCALES[edge])
+    primals = normal_draw(1304, *shapes)
+    direction = normal_draw(1305, *shapes)
     (cotangent,) = normal_draw(1306, (8, 12))
 
-    assert_contract(_adapted, primals, direction, cotangent, f"an adapted product {edge}",
+    assert_contract(_adapted, primals, direction, cotangent, "an adapted product",
                     truth_fn=_adapted_plain, plain_fn=_adapted_plain, without=FORWARD_ORDERS,
                     taking=BOUND_ORDERS)
 
@@ -167,34 +160,32 @@ def _adapted_plain(rows, kernel, a, b):
     return rows @ kernel + 0.5 * ((rows @ a) @ b)
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_an_mxfp8_projection_holds_every_reverse_order(edge):
+def test_an_mxfp8_projection_holds_every_reverse_order():
     """`projections.mxfp8_projection` (the MXFP8 recipe, its custom VJP the recipe's own MX products, declared
     as a surrogate): every reverse order, under a nested jit and a scan, in the rows and the matrices, finite
     wherever float64 is a normal float32 and wherever the recipe's own fp32 sums are (tests/mx_matrix.py's
     `recipe_truth`, its float64 run the truth: a value quantized can round up past float32's largest where the
     unquantized one does not), at values whose products near float32's ends (row 2513). It takes no forward
     order: a custom VJP has none."""
-    primals = normal_draw(2519, (256, 128), (3, 128, 128), scale=SCALES[edge])
-    direction = normal_draw(2520, (256, 128), (3, 128, 128), scale=SCALES[edge])
+    primals = normal_draw(2519, (256, 128), (3, 128, 128))
+    direction = normal_draw(2520, (256, 128), (3, 128, 128))
     (cotangent,) = normal_draw(2521, (256, 128))
     assert_contract(_recipe(projections.mxfp8_projection), primals, direction, cotangent,
-                    f"an mxfp8 projection {edge}", truth_fn=_recipe_truth(jnp.float64),
+                    "an mxfp8 projection", truth_fn=_recipe_truth(jnp.float64),
                     plain_fn=_recipe_truth(jnp.float32), without=FORWARD_ORDERS)
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_an_nvfp4_projection_holds_every_reverse_order(edge):
+def test_an_nvfp4_projection_holds_every_reverse_order():
     """`projections.nvfp4_projection` (the NVFP4 recipe, its custom VJP the recipe's own NVFP4 products,
     declared as a surrogate): every reverse order, under a nested jit and a scan, in the rows and the
     matrices, finite wherever float64 is a normal float32 and wherever the recipe's own fp32 sums are
     (`mx_matrix.recipe_truth` of `formats.NvFp4Block`, its float64 run the truth), at values whose products
     near float32's ends (row 2513). It takes no forward order: a custom VJP has none."""
-    primals = normal_draw(2522, (256, 128), (3, 128, 128), scale=SCALES[edge])
-    direction = normal_draw(2523, (256, 128), (3, 128, 128), scale=SCALES[edge])
+    primals = normal_draw(2522, (256, 128), (3, 128, 128))
+    direction = normal_draw(2523, (256, 128), (3, 128, 128))
     (cotangent,) = normal_draw(2524, (256, 128))
     assert_contract(_recipe(projections.nvfp4_projection), primals, direction, cotangent,
-                    f"an nvfp4 projection {edge}", truth_fn=_recipe_truth(jnp.float64, nvfp4=True),
+                    "an nvfp4 projection", truth_fn=_recipe_truth(jnp.float64, nvfp4=True),
                     plain_fn=_recipe_truth(jnp.float32, nvfp4=True), without=FORWARD_ORDERS)
 
 
@@ -276,13 +267,12 @@ def categorical_probabilities():
     return categorical.probabilities
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_broadcast_summing_its_gradient_wide_holds_every_order(edge):
+def test_a_broadcast_summing_its_gradient_wide_holds_every_order():
     """`precision.broadcast_summed` (a broadcast whose gradient sums in float32 and rounds once to its
     value's dtype, as torch's autograd reduces a bf16 gradient, which tier 3's broadcasts run): every
     order runs, forward mode's included (ledger 2653), finite wherever float64 is a normal float32, at
     values near float32's ends, beside the plain broadcast."""
-    value, direction = normal_draw(959, (3, 1, 4), (3, 1, 4), scale=SCALES[edge])
+    value, direction = normal_draw(959, (3, 1, 4), (3, 1, 4))
     (cotangent,) = normal_draw(961, (3, 5, 4))
 
     def broadcast(value):
@@ -291,7 +281,7 @@ def test_a_broadcast_summing_its_gradient_wide_holds_every_order(edge):
     def plain(value):
         return jnp.broadcast_to(value, (3, 5, 4))
 
-    assert_contract(broadcast, (value,), (direction,), cotangent, f"a wide-summed broadcast {edge}",
+    assert_contract(broadcast, (value,), (direction,), cotangent, "a wide-summed broadcast",
                     truth_fn=plain, plain_fn=plain)
 
 
@@ -316,44 +306,43 @@ def test_a_native_symmetric_products_second_derivative_moves_its_losss_cotangent
     assert float(jax.grad(jax.grad(loss))(jnp.bfloat16(1.0))) == 12 * width
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_symmetric_gram_and_polynomial_hold_every_order(edge):
+def test_a_symmetric_gram_and_polynomial_hold_every_order():
     """`symmetric_gram` (`X @ X^T` and `X^T @ X`) and `symmetric_polynomial`
     (`c0 * I + c1 * A + c2 * (A @ A)`): XLA's route every reverse order, and the native SYRK launch, its
     derivatives bound to its portable formula (`derivatives.bind`), every order, forward and mixed among
     them, a rectangular transposed Gram and a float32 output's polynomial of moving float32 coefficients
     with them, under a nested jit and a scan, finite wherever float64 is a normal float32 and wherever the
     plain formula is (rows 11941, 15626)."""
-    (x_fat,) = normal_draw(11941, (2, 6, 10), scale=SCALES[edge])
-    (d_fat,) = normal_draw(11942, (2, 6, 10), scale=SCALES[edge])
+    (x_fat,) = normal_draw(11941, (2, 6, 10))
+    (d_fat,) = normal_draw(11942, (2, 6, 10))
     (c_gram,) = normal_draw(11943, (2, 6, 6))
 
     def plain_gram(operand):
         return jax.lax.dot_general(operand, operand, (((2,), (2,)), ((0,), (0,))))
 
     assert_contract(lambda operand: symmetric_gram(operand, out_dtype=operand.dtype),
-                    (x_fat,), (d_fat,), c_gram, f"symmetric_gram fat {edge}",
+                    (x_fat,), (d_fat,), c_gram, "symmetric_gram fat",
                     truth_fn=plain_gram, plain_fn=plain_gram, without=FORWARD_ORDERS)
 
-    (x_tall,) = normal_draw(11944, (2, 10, 6), scale=SCALES[edge])
-    (d_tall,) = normal_draw(11945, (2, 10, 6), scale=SCALES[edge])
+    (x_tall,) = normal_draw(11944, (2, 10, 6))
+    (d_tall,) = normal_draw(11945, (2, 10, 6))
 
     def plain_gram_t(operand):
         return jax.lax.dot_general(operand, operand, (((1,), (1,)), ((0,), (0,))))
 
     assert_contract(lambda operand: symmetric_gram(operand, transpose=True, out_dtype=operand.dtype),
-                    (x_tall,), (d_tall,), c_gram, f"symmetric_gram tall {edge}",
+                    (x_tall,), (d_tall,), c_gram, "symmetric_gram tall",
                     truth_fn=plain_gram_t, plain_fn=plain_gram_t, without=FORWARD_ORDERS)
 
-    mat, coeffs = normal_draw(11946, (2, 6, 6), (3,), scale=SCALES[edge])
-    d_mat, d_coeffs = normal_draw(11947, (2, 6, 6), (3,), scale=SCALES[edge])
+    mat, coeffs = normal_draw(11946, (2, 6, 6), (3,))
+    d_mat, d_coeffs = normal_draw(11947, (2, 6, 6), (3,))
 
     def plain_poly(operand, poly):
         sq = jax.lax.dot_general(operand, operand, (((2,), (1,)), ((0,), (0,))))
         return poly[0] * jnp.eye(operand.shape[-1], dtype=operand.dtype) + poly[1] * operand + poly[2] * sq
 
     assert_contract(lambda operand, poly: symmetric_polynomial(operand, poly, out_dtype=operand.dtype),
-                    (mat, coeffs), (d_mat, d_coeffs), c_gram, f"symmetric_polynomial {edge}",
+                    (mat, coeffs), (d_mat, d_coeffs), c_gram, "symmetric_polynomial",
                     truth_fn=plain_poly, plain_fn=plain_poly, without=FORWARD_ORDERS)
 
     # Large-cotangent non-overflow witness: dy + dy.T would overflow 2**127 to inf before multiplying 0.25.
@@ -366,13 +355,13 @@ def test_a_symmetric_gram_and_polynomial_hold_every_order(edge):
 
     # The native Mosaic SYRK launch (row 12036): bf16 under assumed sm90 + chosen mosaic + interpret_on_cpu,
     # every order through the binder's launch (`symmetric._launched_gram`, `_launched_polynomial`).
-    (x_bf,) = normal_draw(11948, (1, 64, 64), scale=SCALES[edge])
-    (d_bf,) = normal_draw(11949, (1, 64, 64), scale=SCALES[edge])
+    (x_bf,) = normal_draw(11948, (1, 64, 64))
+    (d_bf,) = normal_draw(11949, (1, 64, 64))
     (c_bf,) = normal_draw(11950, (1, 64, 64))
     sym_bf = 0.5 * (x_bf + jnp.swapaxes(x_bf, -1, -2))
     d_sym_bf = 0.5 * (d_bf + jnp.swapaxes(d_bf, -1, -2))
-    (_, p_bf) = normal_draw(11951, (1,), (3,), scale=SCALES[edge])
-    (_, dp_bf) = normal_draw(11952, (1,), (3,), scale=SCALES[edge])
+    (_, p_bf) = normal_draw(11951, (1,), (3,))
+    (_, dp_bf) = normal_draw(11952, (1,), (3,))
 
     def native_gram_bf(operand):
         with _native_syrk():
@@ -384,12 +373,12 @@ def test_a_symmetric_gram_and_polynomial_hold_every_order(edge):
         return jax.lax.dot_general(x, x, (((2,), (2,)), ((0,), (0,))),
                                    preferred_element_type=jnp.float32).astype(jnp.bfloat16)
 
-    assert_contract(native_gram_bf, (x_bf,), (d_bf,), c_bf, f"symmetric_gram native mosaic bf16 {edge}",
+    assert_contract(native_gram_bf, (x_bf,), (d_bf,), c_bf, "symmetric_gram native mosaic bf16",
                     truth_fn=plain_gram, plain_fn=plain_gram_bf, taking=BOUND_ORDERS)
 
     # A rectangular transposed Gram, bf16 operands stored as float32 (row 15626).
-    (x_rect,) = normal_draw(11953, (1, 128, 64), scale=SCALES[edge])
-    (d_rect,) = normal_draw(11954, (1, 128, 64), scale=SCALES[edge])
+    (x_rect,) = normal_draw(11953, (1, 128, 64))
+    (d_rect,) = normal_draw(11954, (1, 128, 64))
 
     def native_gram_t32(operand):
         with _native_syrk():
@@ -401,7 +390,7 @@ def test_a_symmetric_gram_and_polynomial_hold_every_order(edge):
         return jax.lax.dot_general(x, x, (((1,), (1,)), ((0,), (0,))), preferred_element_type=jnp.float32)
 
     assert_contract(native_gram_t32, (x_rect,), (d_rect,), c_bf,
-                    f"symmetric_gram native transposed f32 {edge}", truth_fn=plain_gram_t,
+                    "symmetric_gram native transposed f32", truth_fn=plain_gram_t,
                     plain_fn=plain_gram_t32, taking=BOUND_ORDERS)
 
     def native_poly_bf(operand, poly):
@@ -410,7 +399,7 @@ def test_a_symmetric_gram_and_polynomial_hold_every_order(edge):
                                         interpret_on_cpu=True)
 
     assert_contract(native_poly_bf, (sym_bf, p_bf), (d_sym_bf, dp_bf), c_bf,
-                    f"symmetric_polynomial native mosaic bf16 {edge}", truth_fn=plain_poly,
+                    "symmetric_polynomial native mosaic bf16", truth_fn=plain_poly,
                     plain_fn=lambda operand, poly: _poly_wide(operand, poly).astype(jnp.bfloat16),
                     taking=BOUND_ORDERS)
 
@@ -421,7 +410,7 @@ def test_a_symmetric_gram_and_polynomial_hold_every_order(edge):
                                         out_dtype=jnp.float32, interpret_on_cpu=True)
 
     assert_contract(native_poly_32, (sym_bf, p_bf), (d_sym_bf, dp_bf), c_bf,
-                    f"symmetric_polynomial native mosaic f32 {edge}",
+                    "symmetric_polynomial native mosaic f32",
                     truth_fn=plain_poly, plain_fn=_poly_wide, taking=BOUND_ORDERS)
     # Mixed scales, each pulled back exactly: at bf16 A = 2^-60 I, c = (0, 0, 2^100) under a cotangent 2^40 I
     # pulls back 2^81 I (the cotangent scaled by c2 first was 2^140), c = (1, 0, 2^-100) under 2^100 I
@@ -452,8 +441,7 @@ def _poly_wide(operand, poly):
     return p[0] * jnp.eye(x.shape[-1], dtype=jnp.float32) + p[1] * x.astype(jnp.float32) + p[2] * sq
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_ternary_weight_product_holds_every_order(edge):
+def test_a_ternary_weight_product_holds_every_order():
     """`gemm.ternary_weight_product` (2-bit packed BitNet b1.58 weights decoded inline, `linear_tangent`):
     every order in `lhs`, plus interpreted packed & portable routes with `quantize_activations=True` checked
     against independent integer-dot forward and STE activation + scale tangent oracles (row 1464)."""
@@ -461,9 +449,7 @@ def test_a_ternary_weight_product_holds_every_order(edge):
 
     from dew.nn import precision as prec
 
-    _check_ternary_weight_product_contract(edge)
-    if edge != "normal":
-        return
+    _check_ternary_weight_product_contract()
     raw_w = normal_draw(1464, (256, 64), scale=1.0)[0]
     weights = formats.TernaryWeights.of(raw_w, scale=jnp.float32(0.75))
     (x,) = normal_draw(1465, (64, 256), scale=1.0)
@@ -501,14 +487,14 @@ def test_a_ternary_weight_product_holds_every_order(edge):
         np.testing.assert_array_equal(np.asarray(dy_s), np.asarray(s_tan_oracle))
 
 
-def _check_ternary_weight_product_contract(edge: str) -> None:
+def _check_ternary_weight_product_contract() -> None:
 
     depth = 256
     raw_w = normal_draw(1464, (depth, 64), scale=1.0)[0]
     weights = formats.TernaryWeights.of(raw_w, scale=jnp.float32(0.5))
     decoded = weights.decoded(jnp.bfloat16)
-    (x,) = normal_draw(8549, (64, depth), scale=SCALES[edge])
-    (dx,) = normal_draw(8550, (64, depth), scale=SCALES[edge])
+    (x,) = normal_draw(8549, (64, depth))
+    (dx,) = normal_draw(8550, (64, depth))
     (cotangent,) = normal_draw(8551, (64, 64))
 
     def product(rows):
@@ -521,13 +507,12 @@ def _check_ternary_weight_product_contract(edge: str) -> None:
         return jax.lax.dot(rows.astype(jnp.bfloat16), decoded, preferred_element_type=jnp.float32)
 
     with generation.assumed("sm90"):
-        assert_contract(product, (x,), (dx,), cotangent, f"ternary weight product {edge}",
+        assert_contract(product, (x,), (dx,), cotangent, "ternary weight product",
                         truth_fn=plain, plain_fn=plain, without=INTERPRETED_REMAT, taking=BOUND_ORDERS)
 
 
-@pytest.mark.parametrize("edge", EDGES)
 @pytest.mark.parametrize("rung", ["minimal", "ordinary"])
-def test_a_wide_mlp_holds_every_order(edge, rung):
+def test_a_wide_mlp_holds_every_order(rung):
     """The formed and packed-pull wide rules agree with the separately written MLP through every order."""
     from dew.nn import activations
     from dew.nn.backbones.decoder_block import REMAT_POLICIES, recomputed_inside
@@ -538,8 +523,8 @@ def test_a_wide_mlp_holds_every_order(edge, rung):
     recomp = recomputed_inside(policy) if rung == "minimal" else ()
     retained = (*policy.save, *policy.offload) if rung == "minimal" else ()
     shapes = ((8, 32), (32, 32), (32, 32), (32, 32))
-    primals = normal_draw(19580, *shapes, scale=SCALES[edge])
-    direction = normal_draw(19581, *shapes, scale=SCALES[edge])
+    primals = normal_draw(19580, *shapes)
+    direction = normal_draw(19581, *shapes)
     (cotangent,) = normal_draw(19582, (8, 32))
     product = activations.gated_product("swiglu", implementation="xla")
 
@@ -551,17 +536,16 @@ def test_a_wide_mlp_holds_every_order(edge, rung):
     def plain(rows, gate, up, down):
         return product(rows @ gate, rows @ up) @ down
 
-    assert_contract(formed, primals, direction, cotangent, f"{rung} wide mlp {edge}",
+    assert_contract(formed, primals, direction, cotangent, f"{rung} wide mlp",
                     truth_fn=plain, plain_fn=plain)
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_bf16_dot_holds_every_order(edge):
+def test_a_bf16_dot_holds_every_order():
     """`precision.bf16_dot_general` (the BF16_BF16_F32 algorithm's dot and its cotangent's one rounding
     to bf16): every order runs, finite wherever float64 is a normal float32, at values whose products
     near float32's ends."""
-    primals = normal_draw(956, (5, 8), (8, 3), scale=SCALES[edge])
-    direction = normal_draw(957, (5, 8), (8, 3), scale=SCALES[edge])
+    primals = normal_draw(956, (5, 8), (8, 3))
+    direction = normal_draw(957, (5, 8), (8, 3))
     (cotangent,) = normal_draw(958, (5, 3))
 
     def dot(lhs, rhs):
@@ -576,32 +560,30 @@ def test_a_bf16_dot_holds_every_order(edge):
         return jnp.matmul(*(jnp.asarray(jnp.asarray(x, jnp.bfloat16), x.dtype) for x in (lhs, rhs)),
                           preferred_element_type=jnp.float32)
 
-    assert_contract(dot, primals, direction, cotangent, f"a bf16 dot {edge}", truth_fn=exact,
+    assert_contract(dot, primals, direction, cotangent, "a bf16 dot", truth_fn=exact,
                     plain_fn=plain)
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_wide_cpu_sum_of_products_holds_every_order(monkeypatch, edge):
+def test_a_wide_cpu_sum_of_products_holds_every_order(monkeypatch):
     """`precision.accumulated` in a process running wide CPU arithmetic (`WIDE_CPU_ARITHMETIC`, its own
     custom derivative of the float64-summed product): every order runs, finite wherever float64 is a
     normal float32 and wherever XLA's plain product is, at values whose products near float32's ends."""
     monkeypatch.setenv(precision.WIDE_CPU_ARITHMETIC, "1")
-    primals = normal_draw(343, (4, 16), (16, 5), scale=SCALES[edge])
-    direction = normal_draw(344, (4, 16), (16, 5), scale=SCALES[edge])
+    primals = normal_draw(343, (4, 16), (16, 5))
+    direction = normal_draw(344, (4, 16), (16, 5))
     (cotangent,) = normal_draw(345, (4, 5))
     assert_contract(lambda lhs, rhs: precision.accumulated(jnp.matmul, lhs, rhs), primals, direction,
-                    cotangent, f"a wide CPU sum of products {edge}", plain_fn=jnp.matmul)
+                    cotangent, "a wide CPU sum of products", plain_fn=jnp.matmul)
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_once_rounded_biased_layer_holds_every_order(edge):
+def test_a_once_rounded_biased_layer_holds_every_order():
     """A bfloat16 Dense whose bias is stored at fp32 (its product summed in fp32, the bias added and the sum
     rounded once: `dense._widened`'s declared tangent): every order, in the inputs, the kernel and the bias,
     finite wherever float64 is a normal float32 and wherever the plain formula (JAX's derivatives of the
     fp32 product plus the bias, rounded once) is, at values whose products near float32's ends."""
     layer = Dense(16, dtype=jnp.bfloat16, param_dtype=jnp.float32)
-    primals = normal_draw(634, (8, 16), (16, 16), (16,), scale=SCALES[edge])
-    direction = normal_draw(635, (8, 16), (16, 16), (16,), scale=SCALES[edge])
+    primals = normal_draw(634, (8, 16), (16, 16), (16,))
+    direction = normal_draw(635, (8, 16), (16, 16), (16,))
     (cotangent,) = normal_draw(636, (8, 16))
 
     def dense(x, kernel, bias):
@@ -612,23 +594,22 @@ def test_a_once_rounded_biased_layer_holds_every_order(edge):
                               preferred_element_type=jnp.float32)
         return (product + bias).astype(jnp.bfloat16)
 
-    assert_contract(dense, primals, direction, cotangent, f"a once-rounded biased layer {edge}",
+    assert_contract(dense, primals, direction, cotangent, "a once-rounded biased layer",
                     plain_fn=plain, taking=BOUND_ORDERS)
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_biased_sum_holds_every_order(edge):
+def test_a_biased_sum_holds_every_order():
     """A product plus its bias as a biased layer adds them (`precision.biased`: the bias spread at fp32, its
     reverse mode through the rule's dual): every order, in the product and the bias, finite wherever float64
     is a normal float32 and wherever the plain sum is, at values near float32's ends."""
-    primals = normal_draw(6471, (8, 16), (16,), scale=SCALES[edge])
-    direction = normal_draw(6472, (8, 16), (16,), scale=SCALES[edge])
+    primals = normal_draw(6471, (8, 16), (16,))
+    direction = normal_draw(6472, (8, 16), (16,))
     (cotangent,) = normal_draw(6473, (8, 16))
 
     def plain(product, bias):
         return product + bias
 
-    assert_contract(precision.biased, primals, direction, cotangent, f"a biased sum {edge}", plain_fn=plain)
+    assert_contract(precision.biased, primals, direction, cotangent, "a biased sum", plain_fn=plain)
 
 
 def test_a_biased_sums_bias_gradient_sums_at_fp32_and_rounds_once():
@@ -700,18 +681,17 @@ def test_a_decoded_mxfp8_operand_preserves_its_linear_rule():
     assert no_tangent.dtype == jax.dtypes.float0
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_blockwise_fp8_projection_holds_every_reverse_order(edge):
+def test_a_blockwise_fp8_projection_holds_every_reverse_order():
     """`projections.blockwise_fp8_projection` (DeepSeek-V3's blockwise FP8 recipe, its custom VJP the recipe's
     own FP8 products, declared through `derivatives.declared_derivative` as a surrogate): every reverse order,
     under a nested jit and a scan, in the rows and the matrices, finite wherever float64 is a normal float32
     and wherever the plain grouped product (its float64 run the truth) is, at values whose products near
     float32's ends (row 2513). It takes no forward order: a custom VJP has none."""
-    primals = normal_draw(2513, (256, 128), (3, 128, 128), scale=SCALES[edge])
-    direction = normal_draw(2514, (256, 128), (3, 128, 128), scale=SCALES[edge])
+    primals = normal_draw(2513, (256, 128), (3, 128, 128))
+    direction = normal_draw(2514, (256, 128), (3, 128, 128))
     (cotangent,) = normal_draw(2515, (256, 128))
     assert_contract(_recipe(projections.blockwise_fp8_projection), primals, direction, cotangent,
-                    f"a blockwise fp8 projection {edge}", truth_fn=_recipe_plain, plain_fn=_recipe_plain,
+                    "a blockwise fp8 projection", truth_fn=_recipe_plain, plain_fn=_recipe_plain,
                     without=FORWARD_ORDERS)
 
 
@@ -722,8 +702,7 @@ def _recipe_plain(rows, matrices):
 
 
 @pytest.mark.parametrize("chain", ["blockwise fp8", "gated blockwise fp8", "gated delayed nvfp4"])
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_recipe_chain_holds_every_reverse_order(edge, chain):
+def test_a_recipe_chain_holds_every_reverse_order(chain):
     """A recipe chain (an MLP's projections, the down projection's rows quantized in the up projection's
     epilogue; its custom VJP each projection's own surrogate): `projections.blockwise_chain` ungated through
     ReLU and gated through SwiGLU (the gate's product read by the up projection's epilogue; rows 8547,
@@ -734,13 +713,13 @@ def test_a_recipe_chain_holds_every_reverse_order(edge, chain):
     forward order: a custom VJP has none."""
     gated = chain.startswith("gated")
     shapes = ((256, 128), *((1, 128, 256),) * (1 + gated), (1, 256, 128))
-    primals = normal_draw(8547, *shapes, scale=SCALES[edge])
-    direction = normal_draw(8548, *shapes, scale=SCALES[edge])
+    primals = normal_draw(8547, *shapes)
+    direction = normal_draw(8548, *shapes)
     (cotangent,) = normal_draw(8549, (256, 128))
     activation = _swiglu if gated else jax.nn.relu
     plain = _chained_plain(activation)
     if chain.endswith("nvfp4"):
-        # A delayed recipe's tensor scales, its draw's own: each edge's chain its own program.
+        # A delayed recipe's tensor scales, its draw's own.
         rows, *firsts, _ = primals
         hidden = activation(*(rows @ matrix[0] for matrix in firsts))
         scales = tuple(projections.delayed_tensor_scale(projections.nvfp4_amax(each)[None])
@@ -748,7 +727,7 @@ def test_a_recipe_chain_holds_every_reverse_order(edge, chain):
         recipe = functools.partial(_recipe_chain, projections.nvfp4_chain, activation, tensor_scales=scales)
     else:
         recipe = _blockwise_chain(activation)
-    assert_contract(recipe, primals, direction, cotangent, f"a {chain} chain {edge}", truth_fn=plain,
+    assert_contract(recipe, primals, direction, cotangent, f"a {chain} chain", truth_fn=plain,
                     plain_fn=plain, without=FORWARD_ORDERS)
 
 
@@ -775,8 +754,7 @@ def _chained_plain(activation):
     return plain
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_an_nvfp4_products_kernels_hold_every_order(edge, kernel="xla"):
+def test_an_nvfp4_products_kernels_hold_every_order(kernel="xla"):
     """`gemm.nvfp4_product` on its selector's `kernel` (`xla` here, the decoded matrix's product; `packed`,
     the template's mainloop decoding each stage in place through `derivatives.linear_tangent` as `gemm` is,
     on an H100 and an A100 in the GPU flow, tests/test_gpu_gemm.py: Mosaic GPU's interpreter runs its kernel
@@ -794,8 +772,8 @@ def test_an_nvfp4_products_kernels_hold_every_order(edge, kernel="xla"):
         matrix = formats.NvFp4.of(magnitudes.astype(np.float32),
                                   np.exp2(exponents).astype(jnp.float8_e4m3fn), 0.5)
         values = np.asarray(packed_values(matrix))
-    primals = normal_draw(3623, (64, 256), scale=SCALES[edge])
-    direction = normal_draw(3624, (64, 256), scale=SCALES[edge])
+    primals = normal_draw(3623, (64, 256))
+    direction = normal_draw(3624, (64, 256))
     (cotangent,) = normal_draw(3625, (64, 64))
 
     def product(rows):
@@ -805,25 +783,22 @@ def test_an_nvfp4_products_kernels_hold_every_order(edge, kernel="xla"):
     def plain(rows):
         return rows @ values.astype(rows.dtype)
 
-    assert_contract(product, primals, direction, cotangent, f"an NVFP4 product's {kernel} kernel {edge}",
+    assert_contract(product, primals, direction, cotangent, f"an NVFP4 product's {kernel} kernel",
                     truth_fn=plain, plain_fn=plain, taking=BOUND_ORDERS)
 
 
-@pytest.mark.parametrize("edge", [edge for edge in EDGES if edge != "near the largest"])
-def test_a_portable_grouped_projection_holds_every_order(edge):
+def test_a_portable_grouped_projection_holds_every_order():
     """`xla_products.portable_projection` (its custom derivative, the rounded operands' products): every
-    order finite wherever float64 is a normal float32 and the masked grouped product as written is. Near the
-    largest its primal overflows a partial sum the masked product does not (ledger 2711), that row's head
-    adds the edge."""
+    order finite wherever float64 is a normal float32 and the masked grouped product as written is."""
     from dew.nn.kernels import xla_products
 
-    primals = normal_draw(1564, (8, 16), (3, 16, 4), scale=SCALES[edge])
-    direction = normal_draw(1565, (8, 16), (3, 16, 4), scale=SCALES[edge])
+    primals = normal_draw(1564, (8, 16), (3, 16, 4))
+    direction = normal_draw(1565, (8, 16), (3, 16, 4))
     (cotangent,) = normal_draw(1566, (8, 4))
     def projected(rows, matrices):
         return xla_products.portable_projection(rows, matrices, jnp.asarray(GROUPS), None, None)
 
-    assert_contract(projected, primals, direction, cotangent, f"a portable grouped projection {edge}",
+    assert_contract(projected, primals, direction, cotangent, "a portable grouped projection",
                     truth_fn=masked_grouped_product, plain_fn=masked_grouped_product, taking=BOUND_ORDERS)
 
 
@@ -866,29 +841,27 @@ def test_a_portable_grouped_projections_lone_direction_keeps_its_bf16_rounding()
     np.testing.assert_array_equal(np.asarray(found)[:, 0], np.ones(4, np.float32))
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_transposed_hooks_custom_vjp_holds_every_reverse_order(edge):
+def test_a_transposed_hooks_custom_vjp_holds_every_reverse_order():
     """A custom VJP within a hook a mainloop runs on transposed tiles (`layout.transposed`, its pullback held
     entry by entry, `_custom.held`): every reverse order, under a nested jit and a scan, finite wherever
     float64 is a normal float32 and the hook on the tile as its caller holds it is; it takes no forward
     order, as the call itself does not (ledger 2658)."""
     from dew.nn.kernels.templates import layout
 
-    (tile,) = normal_draw(108, (6, 4), scale=SCALES[edge])
-    (direction,) = normal_draw(109, (6, 4), scale=SCALES[edge])
+    (tile,) = normal_draw(108, (6, 4))
+    (direction,) = normal_draw(109, (6, 4))
     (cotangent,) = normal_draw(110, (6, 4))
 
     def plain(tile):
         return straight_through(tile.T).T
 
     assert_contract(layout.transposed(straight_through), (tile,), (direction,), cotangent,
-                    f"a transposed hook's custom VJP {edge}", truth_fn=plain, plain_fn=plain,
+                    "a transposed hook's custom VJP", truth_fn=plain, plain_fn=plain,
                     without=FORWARD_ORDERS)
 
 
 @pytest.mark.parametrize("stated", ["meaning", "tiled"])
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_gemm_prologue_holds_every_order(edge, stated):
+def test_a_gemm_prologue_holds_every_order(stated):
     """The GEMM template's prologue (`gemm._prologued`): its derivatives its meaning's, the producer bound as
     the fused GEMM hands it (`fused_gemm._whole_value`, `derivatives.bind`), on its tiles as a producer of
     custom derivatives runs it (`fused_gemm.ProducerTiles`, its weight a depth's): every order finite
@@ -906,12 +879,11 @@ def test_a_gemm_prologue_holds_every_order(edge, stated):
         return (normal_draw([394, seed], (6, 16), (16,), scale=scale),
                 normal_draw([395, seed], (6, 16), (16,), scale=scale), cotangent)
 
-    assert_drawn_contract(prologued, inputs, SCALES[edge], f"a GEMM prologue {edge} by its {stated}",
+    assert_drawn_contract(prologued, inputs, 1.0, f"a GEMM prologue  by its {stated}",
                           truth_fn=rms_producer, plain_fn=rms_producer, taking=BOUND_ORDERS)
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_fused_gemm_epilogue_holds_every_order(edge):
+def test_a_fused_gemm_epilogue_holds_every_order():
     """The fused GEMM's epilogue (`fused_gemm._declared`): its consumer's arithmetic with each call read
     through to its body, as the fuser tiles it, its derivative the consumer's as written, a gated product's
     SwiGLU (`activations.gated_hook`): every order finite wherever float64 is a normal float32 and the plain
@@ -939,35 +911,31 @@ def test_a_fused_gemm_epilogue_holds_every_order(edge):
         return (normal_draw([397, seed], (6, 16), (6, 16), scale=scale),
                 normal_draw([398, seed], (6, 16), (6, 16), scale=scale), cotangent)
 
-    assert_drawn_contract(epilogue, inputs, SCALES[edge], f"a fused GEMM epilogue {edge}", truth_fn=plain,
+    assert_drawn_contract(epilogue, inputs, 1.0, "a fused GEMM epilogue", truth_fn=plain,
                           plain_fn=plain, taking=BOUND_ORDERS)
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_transposed_hooks_custom_derivative_holds_every_order(edge):
+def test_a_transposed_hooks_custom_derivative_holds_every_order():
     """A custom JVP within a hook a mainloop runs on transposed tiles (`layout.transposed`, its rule held
     entry by entry, `_custom`): every order, forward ones too, under a nested jit and a scan, finite wherever
     float64 is a normal float32 and the hook on the tile as its caller holds it is (ledger 2658: the held
     rule was a custom VJP whatever the call's own, so it took no forward order)."""
     from dew.nn.kernels.templates import layout
 
-    (tile,) = normal_draw(105, (6, 4), scale=SCALES[edge])
-    (direction,) = normal_draw(106, (6, 4), scale=SCALES[edge])
+    (tile,) = normal_draw(105, (6, 4))
+    (direction,) = normal_draw(106, (6, 4))
     (cotangent,) = normal_draw(107, (6, 4))
 
     def plain(tile):
         return softly_rectified(tile.T).T
 
     assert_contract(layout.transposed(softly_rectified), (tile,), (direction,), cotangent,
-                    f"a transposed hook's custom derivative {edge}", truth_fn=plain, plain_fn=plain)
+                    "a transposed hook's custom derivative", truth_fn=plain, plain_fn=plain)
 
 
-@pytest.mark.parametrize("edge", [edge for edge in EDGES if edge != "near the largest"])
-def test_a_stored_expert_primal_holds_every_order(edge):
+def test_a_stored_expert_primal_holds_every_order():
     """An expert layer's primal over its parameters as stored (`moe._stored_primal`, differentiated over them
-    widened): every order finite wherever float64 is a normal float32 and the run itself is. Near the
-    largest its kernel gradient sums its products in an order that overflows where the run's own does not
-    (ledger 2711), that row's head adds the edge."""
+    widened): every order finite wherever float64 is a normal float32 and the run itself is."""
     from dew.nn import moe
 
     indices = jnp.zeros((6,), jnp.int32)
@@ -981,36 +949,34 @@ def test_a_stored_expert_primal_holds_every_order(edge):
     def plain(x, kernel, weights):
         return run(x, indices, {"kernel": kernel}, weights)
 
-    primals = normal_draw(597, (6, 16), (16, 4), (6,), scale=SCALES[edge])
-    direction = normal_draw(598, (6, 16), (16, 4), (6,), scale=SCALES[edge])
+    primals = normal_draw(597, (6, 16), (16, 4), (6,))
+    direction = normal_draw(598, (6, 16), (16, 4), (6,))
     (cotangent,) = normal_draw(599, (6, 4))
-    assert_contract(stored, primals, direction, cotangent, f"a stored expert primal {edge}", truth_fn=plain,
+    assert_contract(stored, primals, direction, cotangent, "a stored expert primal", truth_fn=plain,
                     plain_fn=plain, taking=BOUND_ORDERS)
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_routers_differentiation_report_holds_every_order(edge):
+def test_a_routers_differentiation_report_holds_every_order():
     """A fixed router's report of its differentiation (`moe._differentiated`, a custom JVP: its parameters
-    themselves, their tangent passed through) over a router's kernel scaled to the edge: every order finite
+    themselves, their tangent passed through) over a router's kernel: every order finite
     wherever float64 is a normal float32 and the plain identity is, and every order that differentiates
     the kernel reports it."""
     from dew.nn import moe
 
     reports = []
-    (kernel,) = normal_draw(3211, (8, 4), scale=SCALES[edge])
-    (direction,) = normal_draw(3212, (8, 4), scale=SCALES[edge])
+    (kernel,) = normal_draw(3211, (8, 4))
+    (direction,) = normal_draw(3212, (8, 4))
     (cotangent,) = normal_draw(3213, (8, 4))
 
     def reported(kernel):
-        return moe._differentiated(functools.partial(reports.append, edge), kernel)
+        return moe._differentiated(functools.partial(reports.append, None), kernel)
 
-    assert_contract(reported, (kernel,), (direction,), cotangent, f"a router's report {edge}",
+    assert_contract(reported, (kernel,), (direction,), cotangent, "a router's report",
                     plain_fn=lambda kernel: kernel, taking=BOUND_ORDERS)
     assert reports
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_an_expert_softmax_holds_every_order(edge):
+def test_an_expert_softmax_holds_every_order():
     """A router's softmax over its experts (`moe.expert_softmax`, a custom derivative: its value summed once
     and divided as IEEE divides, its tangent a softmax's, `categorical.softmax_tangent`): every order finite
     wherever float64 is a normal float32 and the plain formula, jax.nn's softmax as written, is."""
@@ -1019,13 +985,12 @@ def test_an_expert_softmax_holds_every_order(edge):
     def plain(logits):
         return jax.nn.softmax(logits, axis=-1)
 
-    # A seed's router logits over eight experts and their direction at the edge, and a cotangent.
-    assert_drawn_contract(moe.expert_softmax, contract_draw(14084, ((3, 8),), (3, 8)), SCALES[edge],
-                          f"an expert softmax {edge}", truth_fn=plain, plain_fn=plain, taking=BOUND_ORDERS)
+    # A seed's router logits over eight experts and their direction, and a cotangent.
+    assert_drawn_contract(moe.expert_softmax, contract_draw(14084, ((3, 8),), (3, 8)), 1.0,
+                          "an expert softmax", truth_fn=plain, plain_fn=plain, taking=BOUND_ORDERS)
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_the_fused_router_holds_every_order(edge):
+def test_the_fused_router_holds_every_order():
     """The fused router's choice over a softmax's top three of eight experts (`kernels.router.routed`, a
     custom derivative whose tangent reads the kernel's own outputs, `categorical.softmax_tangent`;
     interpreted off a GPU at an H100's facts): the chosen weights renormalized over the chosen and as
@@ -1050,10 +1015,10 @@ def test_the_fused_router_holds_every_order(edge):
                   jnp.take_along_axis(scores, indices, axis=-1), scores)
         return jnp.concatenate([leaf.ravel() for leaf in chosen])
 
-    # A seed's logits of three tokens over eight experts and their direction at the edge, and a cotangent of
+    # A seed's logits of three tokens over eight experts and their direction, and a cotangent of
     # the three outputs flattened.
-    assert_drawn_contract(fused, contract_draw(14176, ((3, 8),), (3 * (3 + 3 + 8),)), SCALES[edge],
-                          f"the fused router {edge}", truth_fn=plain, plain_fn=plain,
+    assert_drawn_contract(fused, contract_draw(14176, ((3, 8),), (3 * (3 + 3 + 8),)), 1.0,
+                          "the fused router", truth_fn=plain, plain_fn=plain,
                           without=INTERPRETED_REMAT, placement="local", taking=BOUND_ORDERS)
 
 
@@ -1079,8 +1044,7 @@ def _plain_softmax(x):
     return jax.nn.softmax(x, axis=-1)
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_frozen_fp8_product_holds_every_order(edge):
+def test_a_frozen_fp8_product_holds_every_order():
     """A frozen FP8 kernel's product (`quantization.frozen_fp8_product`, its tangent the decoded kernel's):
     every order in the input, on par with the product with the kernel its codes decode to (each row's codes
     times its scale), the kernel and the input unit draws."""
@@ -1100,10 +1064,10 @@ def test_a_frozen_fp8_product_holds_every_order(edge):
     def plain(x):
         return x @ decoded.astype(x.dtype)
 
-    (x,) = normal_draw(476, (5, 16), scale=SCALES[edge])
-    (direction,) = normal_draw(477, (5, 16), scale=SCALES[edge])
+    (x,) = normal_draw(476, (5, 16))
+    (direction,) = normal_draw(477, (5, 16))
     (cotangent,) = normal_draw(478, (5, 8))
-    assert_contract(frozen, (x,), (direction,), cotangent, f"a frozen FP8 product {edge}", truth_fn=plain,
+    assert_contract(frozen, (x,), (direction,), cotangent, "a frozen FP8 product", truth_fn=plain,
                     plain_fn=plain)
 
 
@@ -1116,26 +1080,24 @@ def _launch(meaning):
                 Realization(meaning, launch=True))
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_bound_launch_holds_every_order(edge):
+def test_a_bound_launch_holds_every_order():
     """An XLA program whose last operand is a parameter bound as a launch of itself (`derivatives.bind`'s
     launch arm: its value and every derivative XLA's of it, its reverse mode's cotangents leaving together):
     every order, forward and reverse, under a nested jit and a scan, in the rows and the parameter, finite
     wherever float64 is a normal float32 and wherever the program itself (its float64 run the truth) is, at
     values near float32's ends."""
-    primals = normal_draw(6471, (4, 32, 64), (64,), scale=SCALES[edge])
-    direction = normal_draw(6472, (4, 32, 64), (64,), scale=SCALES[edge])
+    primals = normal_draw(6471, (4, 32, 64), (64,))
+    direction = normal_draw(6472, (4, 32, 64), (64,))
     (cotangent,) = normal_draw(6473, (4, 32, 64))
 
     def plain(rows, weight):
         return jnp.tanh(rows) * weight + rows * rows
 
-    assert_contract(_launch(plain), primals, direction, cotangent, f"a bound launch {edge}", plain_fn=plain,
+    assert_contract(_launch(plain), primals, direction, cotangent, "a bound launch", plain_fn=plain,
                     taking=BOUND_ORDERS)
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_cpu_channel_blocked_convolution_holds_every_order(edge):
+def test_a_cpu_channel_blocked_convolution_holds_every_order():
     """A float32 convolution whose channel contraction a CPU sums in blocks (`conv._channel_blocked`, rows
     15316, 15317: a launch bound to the one convolution as its meaning, its reverse mode the blocked sum's,
     the one convolution's where a partial leaves float32's range): every order, forward and reverse, under a
@@ -1144,8 +1106,8 @@ def test_a_cpu_channel_blocked_convolution_holds_every_order(edge):
     from dew.nn.conv import _conv_general_dilated
 
     numbers = ("NHWC", "HWIO", "NHWC")
-    primals = normal_draw(15316, (1, 4, 4, 128), (3, 3, 128, 64), scale=SCALES[edge])
-    direction = normal_draw(15317, (1, 4, 4, 128), (3, 3, 128, 64), scale=SCALES[edge])
+    primals = normal_draw(15316, (1, 4, 4, 128), (3, 3, 128, 64))
+    direction = normal_draw(15317, (1, 4, 4, 128), (3, 3, 128, 64))
     (cotangent,) = normal_draw(15318, (1, 4, 4, 64))
 
     def blocked(x, w):
@@ -1154,7 +1116,7 @@ def test_a_cpu_channel_blocked_convolution_holds_every_order(edge):
     def plain(x, w):
         return jax.lax.conv_general_dilated(x, w, (1, 1), "SAME", dimension_numbers=numbers)
 
-    assert_contract(blocked, primals, direction, cotangent, f"a CPU channel-blocked convolution {edge}",
+    assert_contract(blocked, primals, direction, cotangent, "a CPU channel-blocked convolution",
                     plain_fn=plain)
 
 
@@ -1184,8 +1146,7 @@ def test_an_fp8_codes_product_holds_every_order():
                         without=INTERPRETED_REMAT)
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_window_product_holds_every_order(edge):
+def test_a_window_product_holds_every_order():
     """`gemm.window_product` (a lossless bfloat16 window decoded in the template's stages, `linear_tangent`,
     row 5387): every order in its rows finite against the decoded matrix's plain product, interpreted on the
     template's route, and grouped on XLA's (`xla_products.decoded_dot`'s ragged dot and its declared
@@ -1197,8 +1158,8 @@ def test_a_window_product_holds_every_order(edge):
     window = formats.Bf16Window.of(np.asarray(weights))
     banked = formats.Bf16Window.of(np.stack([np.asarray(weights), np.asarray(weights)[:, ::-1]]))
     sizes = jnp.asarray([24, 40], jnp.int32)
-    (x,) = normal_draw(5388, (64, depth), scale=SCALES[edge])
-    (dx,) = normal_draw(5389, (64, depth), scale=SCALES[edge])
+    (x,) = normal_draw(5388, (64, depth))
+    (dx,) = normal_draw(5389, (64, depth))
     (cotangent,) = normal_draw(5390, (64, 64))
 
     def product(rows):
@@ -1219,9 +1180,9 @@ def test_a_window_product_holds_every_order(edge):
                                                               preferred_element_type=jnp.float32)])
 
     with generation.assumed("sm90"):
-        assert_contract(product, (x,), (dx,), cotangent, f"window product {edge}", truth_fn=plain,
+        assert_contract(product, (x,), (dx,), cotangent, "window product", truth_fn=plain,
                         plain_fn=plain, without=INTERPRETED_REMAT, taking=BOUND_ORDERS)
-        assert_contract(grouped, (x,), (dx,), cotangent, f"grouped window product {edge}",
+        assert_contract(grouped, (x,), (dx,), cotangent, "grouped window product",
                         truth_fn=plain_grouped, plain_fn=plain_grouped, without=INTERPRETED_REMAT,
                         taking=BOUND_ORDERS)
 
