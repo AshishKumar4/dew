@@ -101,7 +101,10 @@ def walked(decide: Decide, variables: Variables, inputs: DecisionInputs, media: 
     first unsure row nothing to compile."""
     model, backbone = decide.model, decide.model.backbone
     assert isinstance(backbone, Looped) and backbone.loop is not None, "a looped backbone's walk"
-    steps, last = backbone.loop.steps, len(backbone.loop.schedule(backbone.num_layers)) - 1
+    # The loop's last block: of its blocks, or its one (`Loop.schedule`), whatever stack holds it (a
+    # multimodal model's language model declares no layer count of its own).
+    loop = backbone.loop
+    steps, last = loop.steps, 0 if loop.blocks is None else len(loop.blocks) - 1
     after = steps if confidence_exit is None else min(confidence_exit.after, steps)
     opened = program(type(model).scoring_opened, static_argnums=(0,), static_argnames=("block",))
     later = program(type(model).scoring_later, static_argnums=(0,), static_argnames=("block",))
