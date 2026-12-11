@@ -539,9 +539,7 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
     record["thunks"] = [name for name, _ in thunks]
     if directory is not None:
         return None
-    launched = [(name, kernel[1]) for name, proto in thunks
-                if (kernel := assembled.custom_kernel(proto)) is not None]
-    return launched, triton_kernels(lowered)
+    return assembled.launched_kernels(thunks), triton_kernels(lowered)
 
 
 def _native_ptxas(generation: str) -> Path | None:

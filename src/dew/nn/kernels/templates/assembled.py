@@ -70,7 +70,9 @@ the template's structure; a run does not refuse it, as a role short of registers
 CUSTOM_KERNEL_THUNK = 36
 """The `ThunkProto` field of a custom kernel's thunk, a Pallas-Triton launch's (`CustomKernelThunkProto`): its
 kernel (3, `CustomKernelProto`), whose loader spec (2) holds its cubin (2, `CudaCubinProto`; 1) and which
-states the dynamic shared memory its launch asks for (6, `shared_memory_bytes`)."""
+states the dynamic shared memory its launch asks for: in its spec (7, `GpuKernelSpecProto`; its
+`scratch_bytes`, 4) where it states one, as JAX 0.12.2.post17's XLA does, else beside it (6,
+`shared_memory_bytes`, deprecated)."""
 ELF = b"\x7fELF"
 """A cubin's first bytes."""
 REGISTER_COUNT, FRAME_SIZE, MAX_THREADS = 0x2F, 0x11, 0x05
@@ -250,18 +252,13 @@ def carried(executable, decoded: bool = False, spills: bool = False) -> list[Bin
     `lowered.compiled_alone`), its thunks read one at a time (`carried_thunks`)."""
     return _decode_entries(carried_entries(executable.carried_thunks()), decoded=decoded, spills=spills)
 
-def custom_kernels(executable: jax.stages.Compiled) -> list[tuple[str, bytes, int]]:
-    """Every custom kernel `executable` launches, by the name its thunk gives it, with its cubin and the
-    shared bytes its launch asks for (`custom_kernel`): a Pallas-Triton call's whatever its name (`binaries`
-    keeps a template launch's), and XLA's own custom kernels, read a thunk at a time (`executable_thunks`)."""
-    return [(custom_kernel_name(proto) or name, *kernel) for name, proto in executable_thunks(executable)
+def launched_kernels(thunks: list[tuple[str, bytes]]) -> list[tuple[str, int]]:
+    """Every custom kernel a program's `thunks` launch (`executable_thunks`, or a compile record's), by the
+    name its loader spec gives it (`custom_kernel_name`: a Pallas-Triton call's as the call named it), else
+    its thunk's, with the shared bytes its launch asks for (`custom_kernel`): a template launch's and XLA's
+    own custom kernels alike."""
+    return [(custom_kernel_name(proto) or name, kernel[1]) for name, proto in thunks
             if (kernel := custom_kernel(proto)) is not None]
-
-
-def launched_kernels(executable: jax.stages.Compiled) -> list[tuple[str, int]]:
-    """Every custom kernel `executable` launches (`custom_kernels`), by its name, with the shared bytes its
-    launch asks for."""
-    return [(name, shared) for name, _, shared in custom_kernels(executable)]
 
 
 def thunk_kernels(proto: bytes, *, decoded: bool = False, spills: bool = False) -> list[Binary]:
@@ -286,7 +283,8 @@ def custom_kernel(proto: bytes) -> tuple[bytes, int] | None:
     if len(cubins) != 1 or cubins[0][:4] != ELF:
         return None
     # proto3 omits a zero.
-    return cubins[0], kernel.get(6, [0])[0]
+    stated = [proto_fields(spec).get(4, [0])[0] for spec in kernel.get(7, [])]
+    return cubins[0], stated[0] if stated else kernel.get(6, [0])[0]
 
 
 def custom_kernel_name(proto: bytes) -> str | None:
