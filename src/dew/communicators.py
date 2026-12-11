@@ -445,6 +445,24 @@ class Resident:
         return made, {gpu: (own + sum(gpu in pending.gpus for pending in others))
                       * self.cost.get(gpu, PROGRAM_FLOOR) for gpu in gpus}
 
+    def joined(self, sizing: Sizing, assignment: tuple[int, ...], processes: int,
+               before: Free, after: Free) -> Sizing:
+        """Keep the process-axis groups the join created in the fixed reserve only.
+        Free memory already excludes those groups. Account for any allocator growth separately."""
+        start, pools = before
+        end, grown = after
+        measured = max((start[gpu] - end[gpu] - (grown[gpu] - pools[gpu])
+                        for gpu in start.keys() & end.keys() & pools.keys() & grown.keys()), default=0)
+        prior = sizing.needs.collective
+        needs = dataclasses.replace(sizing.needs, collective={
+            **prior, processes: max(_at(prior, processes), measured)})
+        local = len(assignment) // processes
+        groups = frozenset(assignment[column::local] for column in range(local))
+        with self.lock:
+            self.held |= Collectives(groups=groups)
+        needed = needs.needed(everything(sizing.room, processes), sizing.room, runtime=True)
+        return dataclasses.replace(sizing, needs=needs, needed=needed)
+
     def dispatched(self, key: int) -> None:
         """Take the program `key` names as run, its first run seen to complete, its load unmeasured: its
         communicators made (`held`), its load what free memory reads from here on."""
@@ -612,24 +630,9 @@ def joined(barrier: Callable[[], None]) -> None:
         barrier()
         return
     devices = jax.local_devices()
-    before, pools = _free(devices)
+    before = _free(devices)
     barrier()
-    after, grown = _free(devices)
-    measured = max((before[gpu] - after[gpu] - (grown[gpu] - pools[gpu])
-                    for gpu in before.keys() & after.keys() & pools.keys() & grown.keys()), default=0)
-    count = jax.process_count()
-    prior = sizing.needs
-    collective = {**prior.collective, count: max(_at(prior.collective, count), measured)}
-    needs = dataclasses.replace(prior, collective=collective)
-    # sync_global_devices gathers down each column of [processes, local devices]. The free-memory
-    # reading already excludes those communicators. Keep charging their bytes to the total reserve.
-    all_devices = jax.devices()
-    made = Collectives(groups=frozenset(_assignment(all_devices[index::len(devices)])
-                                        for index in range(len(devices))))
-    with _RESIDENT.lock:
-        _RESIDENT.held |= made
-    hold(dataclasses.replace(sizing, needs=needs,
-                             needed=needs.needed(everything(sizing.room, count), sizing.room, runtime=True)))
+    hold(_RESIDENT.joined(sizing, _assignment(jax.devices()), jax.process_count(), before, _free(devices)))
 
 
 def collectives_kept(fingerprint: bytes, gpus: tuple[int, ...],
@@ -751,7 +754,10 @@ def _admit(executable: jax.stages.Compiled, program: LoadedProgram, sizing: Sizi
     _RESIDENT.admit(made, sizing.needs, sizing.room, free, Loaded(assigned(program.devices), id(executable)))
 
 
-def _free(devices: Sequence) -> tuple[dict[int, int], dict[int, int]]:
+type Free = tuple[dict[int, int], dict[int, int]]
+
+
+def _free(devices: Sequence) -> Free:
     """Current free memory and reserved allocator bytes, by GPU ordinal."""
     return ({ordinal(device): answered for device in devices
              if (answered := gpu_free_bytes(device.local_hardware_id)) is not None},

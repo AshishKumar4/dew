@@ -315,21 +315,9 @@ def test_the_sized_pool_is_recorded_with_what_it_left_room_for(monkeypatch):
                                    opened=False, processes=2)
     assert one is not None and one.room[0] == MEMORY[0][0] - int(one.share * MEMORY[0][1])
     # Simulate rank one. The barrier consumed 1 GiB and the allocator grew by 1 GiB.
-    from types import SimpleNamespace
-
-    devices = [SimpleNamespace(id=rank, process_index=rank, local_hardware_id=0) for rank in range(2)]
     resident = communicators.Resident()
-    monkeypatch.setattr(communicators, "_HELD", one)
-    monkeypatch.setattr(communicators, "_RESIDENT", resident)
-    monkeypatch.setattr(jax, "devices", lambda: devices)
-    monkeypatch.setattr(jax, "local_devices", lambda: devices[1:])
-    monkeypatch.setattr(jax, "process_count", lambda: 2)
-    monkeypatch.setattr(jax, "process_index", lambda: 1)
-    readings = iter([({0: 2 * GIB}, {0: 0}), ({0: 0}, {0: GIB})])
-    monkeypatch.setattr(communicators, "_free", lambda _: next(readings))
-    communicators.joined(lambda: None)
-    used = communicators.held()
-    assert used is not None and used.needed == {0: GIB}
+    used = resident.joined(one, (-1, 0), 2, ({0: 2 * GIB}, {0: 0}), ({0: 0}, {0: GIB}))
+    assert used.needed == {0: GIB}
     resident.admit(Collectives(frozenset({(-1, 0)})), used.needs, used.room, lambda _: 0)
     with pytest.raises(CommunicatorRoom):
         resident.admit(Collectives(frozenset({(0, -1)})), used.needs, used.room, lambda _: 0)
