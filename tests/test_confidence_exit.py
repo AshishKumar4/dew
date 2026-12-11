@@ -306,6 +306,7 @@ def test_a_served_confidence_exit_reads_each_request_at_one_pass_and_the_unsure_
     alone, _ = served(once)
     least = np.asarray([least_sure(response) for response in alone])
     threshold = _candidates(least)[0]
+    served(looped)
     stopped, server = served(looped, confidence_exit=ConfidenceExit(threshold))
     for response, sure in zip(stopped, least >= threshold, strict=True):
         assert {answer["exit_pass"] for answer in response["answers"].values()} == {1 if sure else STEPS}
