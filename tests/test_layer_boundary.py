@@ -78,9 +78,9 @@ def test_a_deeper_decoder_holds_no_more_unreduced_gradients_than_the_one_layer_i
     unreduced weight gradients at any depth, so a decoder of six blocks holds no more of them than one of
     four, its growth what the forward saves and the added blocks' gradients alone (the two cases whose growth
     from two blocks to four the layer in flight took past that)."""
-    from step_memory import grows_by_depth
+    from step_memory import holds
 
-    grows_by_depth(kind, "plain", copies)
+    holds(kind, "plain", copies, start=4)
 
 
 def tied(model, ids: jax.ShapeDtypeStruct | jax.Array, variables) -> int:
