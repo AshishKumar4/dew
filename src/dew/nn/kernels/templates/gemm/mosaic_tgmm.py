@@ -72,7 +72,7 @@ from dew.nn.kernels.templates.gemm.mosaic_gpu import (
     rewrites,
     tgmm_prefetches,
 )
-from dew.nn.kernels.templates.gemm.pricing import Walk, family_of, tgmm_walk, tile_columns, tile_rows
+from dew.nn.kernels.templates.gemm.pricing import Walk, alike, family_of, tgmm_walk, tile_columns, tile_rows
 from dew.nn.kernels.templates.gemm.row_tiles import TMA_ROWS, row_unit
 from dew.nn.kernels.templates.gemm.tiling import TGMM, Tiles
 from dew.nn.kernels.templates.product import SCALE_DEPTH
@@ -446,9 +446,8 @@ def _tgmm_streamed(operands: tuple, groups: tuple, shape: tuple, *, tiles: Tiles
                             else (prologue, prologue_axes, stepped, fixed, fixed_refs, read_refs))
 
                 staged_at = functools.partial(
-                    _tgmm_staged, family=family, stages=names, start=start, group=group,
-                    mine=(mine_depth, mine_columns), staging=(rewritten, k_major, unstaged), hook_of=hook_of,
-                    halves=halves)
+                    _tgmm_staged, family=family, stages=names, start=start, group=group, halves=halves,
+                    mine=(mine_depth, mine_columns), staging=(rewritten, k_major, unstaged), hook_of=hook_of)
                 scaling = scales_of.scaling(step_scales is not None, 1, block_n, 0, mine_depth)
                 return _walked_gradient(family, walk, staged_at, allocations.held, exact_sums,
                                         bool(interpret), scaling, family.summed_window(tiles.block_k),
@@ -484,7 +483,9 @@ def _tgmm_streamed(operands: tuple, groups: tuple, shape: tuple, *, tiles: Tiles
                            approx_math=APPROX_MATH, name=TGMM, cluster=pair, registers=registers,
                            producer=tiles.producers.of(TGMM), shared=shared, moves=MOVES,
                            resident=tiles.programs, scalars=len(groups), model_flops=2 * rows * m * n,
-                           cost=walk.stated(*called, *partials_out, *out_type))
+                           cost=walk.stated(*called, *partials_out, *out_type, alike=alike(
+                               tiles, family, rewriting=rewritten, tail=tail is not None,
+                               gradient=rhs.dtype)))
     return kernel(*called)[len(partials_out):] if beside_operands else kernel(*called)[-1]
 
 

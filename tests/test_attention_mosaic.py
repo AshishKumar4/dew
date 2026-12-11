@@ -244,7 +244,10 @@ def _check_forward_each(call: str, dtype, shape,
                                                           shape[1], value_width))
         return spans, hooks
 
-    arm_keys = [f"{_where_name(where)}-{training.name.lower()}" for where, training, _ in arms]
+    arm_keys = [f"{_where_name(where)}-{training.name.lower()}"
+                + ("" if tiles is None else f"-{tiles.block_q}x{tiles.block_k}")
+                for where, training, tiles in arms]
+    assert len(set(arm_keys)) == len(arm_keys), arm_keys
 
     def ours(query, key, value, dout):
         del dout
@@ -274,12 +277,8 @@ def _check_forward(call: str, dtype, shape, *, natural: bool, interpret: bool, w
                    training: template.Kept = template.Kept.NONE, target: targets.GpuTarget | None = None,
                    drop: bool = False, query_scale: float = 1.0, sinks: bool = False,
                    rounds: float | None = None):
-    """The forward, or with `training` (what it keeps, `template.Kept`) the training forward's output, over
-    the call form `call` of `shape`,
-    its query and key heads `width` wide and its value heads `value_width`, at `tiles` (the default when
-    None), with `drop` under probability dropout at `DROP_RATE` (`_dropping`), with `sinks` a sink a query
-    head (`template.sinks`, the initial state), its queries drawn times `query_scale` (a power of two,
-    exact), with `rounds` its weights rounded to a quantized model's codes (`template.Hooks.rounds`)."""
+    """Forward (or training forward when `training` is `Kept.SPLIT`) check over `call` at `shape`, widths,
+    `tiles`, dropout (`drop`), `query_scale`, `sinks`, and quantized weight rounding (`rounds`)."""
     where = target or _INTERPRETED.get()
     _check_forward_each(call, dtype, shape, ((where, training, tiles),), natural=natural, interpret=interpret,
                         width=width, value_width=value_width, drop=drop, query_scale=query_scale,
@@ -865,12 +864,8 @@ two parts, `algebra.kept_parts`), checking both families and plain+training walk
 
 @INTERPRETS
 def test_the_forward_is_on_par_dropping_interpreted():
-    """The forward and the training forward under probability dropout, its draw the reference's bit for bit
-    (`template.Draw`), over bf16 or fp16 operands, the kept weights narrowed exact (fp16's in two parts,
-    `algebra.kept_parts`) and summed in place, the draw's multiplier the output's (`attention.kept`,
-    `Forward.dropped`), under the interpreter on both families sharing one reference per draw; and an H100's
-    forward over key tiles of 80, two of the call's 160 keys, stepped at wgmma's own depth
-    (`attention_mosaic_program.steps_at_depth`, row 15735)."""
+    """Dropout forward and training forward (`template.Draw`, bf16 and fp16) on both families plus an H100
+    80-key walked-depth tile (`steps_at_depth`), sharing one reference per draw."""
     arms = [(gen, kept, None) for gen in INTERPRETED_ON
             for kept in (template.Kept.NONE, template.Kept.SPLIT)]
     arms.append(("sm90", template.Kept.NONE, attention_mosaic.Tiles(64, 80, 2, 2, family=WGMMA)))
@@ -1015,26 +1010,21 @@ multiprocessors, a smaller block and another L2 bandwidth than an H100's."""
 
 
 def _bound(op, *arrays, **options):
-    """`op`'s arguments for a call of `arrays` (`forward`'s, or `backward`'s with its residuals), as its
-    launch binds them compiled, as a GPU process runs it (`MosaicForward.eligible` takes an interpreted call
-    in a CPU process alone)."""
+    """Bind `op` compiled (`interpret=False`)."""
     return op.bind(*arrays, interpret=False, **options)
 
 
-def _kept(launch: str) -> template.Kept:
-    """What a forward launch named `launch` keeps: its split sums where it is the training forward."""
-    return template.Kept.SPLIT if launch == "training" else template.Kept.NONE
-
-
-def _forward_call(shape, width: int, value_width: int, residuals: template.Kept):
-    """A causal forward's op and bound arguments over `shape`'s operands, its heads `width` and its values
-    `value_width` wide."""
+def _forward_call(shape, width: int, value_width: int, residuals: template.Kept, *,
+                  keys: int | None = None):
+    """A forward's op and bound arguments over `shape`, causal unless `keys` overrides key length."""
     rows, tokens, heads, kv_heads = shape
-    spans = template.spans(tokens, tokens, rows, causal=True)
+    key_len = tokens if keys is None else keys
+    spans = template.spans(tokens, key_len, rows, causal=keys is None)
     query = jax.ShapeDtypeStruct((rows, tokens, heads, width), jnp.bfloat16)
-    key = jax.ShapeDtypeStruct((rows, tokens, kv_heads, width), jnp.bfloat16)
-    value = jax.ShapeDtypeStruct((rows, tokens, kv_heads, value_width), jnp.bfloat16)
-    op = attention_mosaic.MosaicForward(form="causal", keys=tokens, scale=width ** -0.5)
+    key = jax.ShapeDtypeStruct((rows, key_len, kv_heads, width), jnp.bfloat16)
+    value = jax.ShapeDtypeStruct((rows, key_len, kv_heads, value_width), jnp.bfloat16)
+    op = attention_mosaic.MosaicForward(form="causal" if keys is None else "full", keys=key_len,
+                                        scale=width ** -0.5)
     return op, _bound(op, query, key, value, spans.start, spans.end, None, None, (), (), None,
                       residuals=residuals)
 
@@ -1072,11 +1062,7 @@ def test_a_run_refuses_a_kernel_whose_warpgroup_products_ptxas_serialized_as_a_s
 
 
 def test_the_derived_tiles_stage_within_a_hoppers_block():
-    """On an H100 the forward's tiles derived from the facts (`MosaicForward.derived`) stage within its
-    block (`targets.shared_budget`), whatever the widths, the training forward's too (its anchored walk
-    keeps no value row): no table's tile, which at heads 256 wide staged 320 KiB against its 227 (ledger
-    1582); the anchored training forward of values 256 wide rewalks a block of its value columns a launch
-    (`Tiles.relaunch_columns`, row 2526). Its registers are the assembler's to judge (`legal`)."""
+    """H100 derived forward tiles stage within Hopper's shared budget across head widths and kept modes."""
     with generation.assumed("sm90"):
         target = generation.gpu_target()
         for width, value_width in ((128, 64), (128, 128), (128, 256), (256, 256)):
@@ -1089,13 +1075,7 @@ def test_the_derived_tiles_stage_within_a_hoppers_block():
 
 
 def test_a_scaled_forward_derives_wherever_its_common_one_does():
-    """A rare call's scaled op (`MosaicForward.scaled`) derives its own config, legal on the target with
-    its natural rewalk where it folds (`MosaicForward.legal`), for every call whose common op derives one:
-    its small weights' parts and their products priced in its register model (an H100's fp32 call under a
-    softcap and a B200's fp32 call at width 128 derived none, their scaled walk's terms priced beside tiles
-    they are not live with), narrower blocks of its value columns where a family stages them swizzled
-    (`_column_blocks_of`), and a call of fewer queries than a role's at fewer of them a tile (a 48-query
-    training walk's on mma.sync held no tile of 48, and its trace failed), so no call leaves the mainloop."""
+    """Every common forward that derives on a target also derives a legal `MosaicForward.scaled` config."""
     cases = (
         ("sm90", 64, ("softcap",), 512), ("sm90", 128, ("softcap",), 512), ("sm90", 128, ("alibi",), 512),
         ("sm100", 128, (), 512), ("sm100", 64, ("softcap",), 512), ("sm80", 128, ("softcap",), 512),
@@ -1124,18 +1104,36 @@ def test_a_scaled_forward_derives_wherever_its_common_one_does():
 
 
 def test_a_pinned_rewalk_runs_whichever_of_its_tiles_the_pin_names():
-    """A pin naming any of its natural rewalk's tiles (its key tile, its value columns) runs that rewalk, the
-    op deriving none over it (`MosaicForward.completed`, rows 2647, 2675); a pin naming none takes the
-    derived one."""
+    """Pinned rewalk overrides stay intact, unnamed rewalks derive, and wgmma walked-depth extents (48/80/176)
+    flow through auto-selection, rewalk, dividing, and neighbours."""
     with generation.assumed("sm90"):
+        target = generation.gpu_target()
         op, ba = _forward_call((2, 4096, 32, 8), 256, 256, template.Kept.SPLIT)
-        derived = op.derived(ba, generation.gpu_target())
+        derived = op.derived(ba, target)
+        assert derived is not None and 32 in {n.block_k for n in op.neighbours(ba, derived)}
         unnamed = dataclasses.replace(derived, relaunch_k=None, relaunch_consumers=None,
                                       relaunch_columns=None)
         assert op.completed(ba, unnamed) == derived
         for named in ({"relaunch_k": 64}, {"relaunch_columns": 64}):
             pinned = dataclasses.replace(unnamed, **named)
             assert op.completed(ba, pinned) == pinned
+        wgmma = attention_mosaic_program.bundle_of(derived, jnp.bfloat16, target=target)
+        op80, ba80 = _forward_call((1, 128, 2, 1), 64, 64, template.Kept.NONE, keys=80)
+        assert 80 in {cfg.block_k for cfg in op80.offered(ba80, wgmma, target)}
+        done80 = op80.completed(ba80, attention_mosaic.Tiles(64, 80, 2, 2, family=WGMMA))
+        assert (isinstance(done80, attention_mosaic.Tiles) and done80.relaunch_k is not None
+                and 80 % done80.relaunch_k == 0)
+        for key_len in (48, 80, 176):
+            op_k, ba_k = _forward_call((1, 128, 2, 1), 128, 128, template.Kept.SPLIT, keys=key_len)
+            picked = op_k.derived(ba_k, target)
+            assert (picked is not None and picked.family == WGMMA and picked.relaunch_k is not None
+                    and picked.block_k % picked.relaunch_k == 0)
+            assert any(key_len % tile.block_k == 0 for tile in op_k.streamings(ba_k, picked, target))
+            if key_len == 48:
+                assert 48 in {cfg.block_k for cfg in op_k.offered(ba_k, wgmma, target)}
+                done = op_k.completed(ba_k, attention_mosaic.Tiles(64, 48, 2, 2, family=WGMMA))
+                assert (isinstance(done, attention_mosaic.Tiles) and done.relaunch_k is not None
+                        and 48 % done.relaunch_k == 0)
 
 
 def _backward_call(shape, width: int, accurate: bool, causal: bool = True):

@@ -121,14 +121,19 @@ def test_a_checkpoint_between_evaluations_scores_only_the_suites_its_policies_re
 def test_a_save_its_evaluation_scores_once_landed_resumes_with_the_count_that_evaluation_left(tmp_path):
     """A cadence save its evaluation scores once it has landed (the save before its score) resumes with the
     stop rule's count as that evaluation left it, published with its scores, so a restart from it counts on
-    where the run did (row 16173: it resumed with the count before that evaluation, and stopped later)."""
+    where the run did (row 16173: it resumed with the count before that evaluation, and stopped later), from
+    its persistent copy and from the local one written beside it, which a same-host restart reads first
+    (16173's review: the local copy kept the count before the evaluation)."""
     from dew.training.budget import Plateau
 
-    trainer(tmp_path / "run", keep=5).fit(dataset(train=Training), steps=4, checkpoint_every=2, eval_every=2,
-                                         log_every=1, stop=Plateau("loss", evals=5, split="near"),
-                                         validation=two_suites())
-    control = Checkpoints(str(tmp_path / "run")).control(2)
-    assert [held["step"] for name, held in control.items() if name.startswith("plateau:")] == [2], control
+    local = {"local_directory": str(tmp_path / "local"), "local_every": 2}
+    run = Trainer(Overfit(), optax.sgd(0.1), key=jax.random.key(0),
+                  checkpoints=Checkpoints(str(tmp_path / "run"), keep=5, **local))
+    run.fit(dataset(train=Training), steps=3, checkpoint_every=2, eval_every=2, log_every=1,
+            stop=Plateau("loss", evals=5, split="near"), validation=two_suites())
+    for saved in (Checkpoints(str(tmp_path / "run")), Checkpoints(str(tmp_path / "run"), **local)):
+        control = saved.control(2)
+        assert [held["step"] for name, held in control.items() if name.startswith("plateau:")] == [2], control
 
 
 def test_a_pause_ranks_its_step_so_a_resume_restoring_the_best_restores_it(tmp_path):
@@ -328,13 +333,18 @@ def test_a_reopened_run_keeps_every_winner_its_published_ranking_names(tmp_path)
 
     directory = str(tmp_path / "run")
     first = Checkpoints(directory, keep=Keep(latest=3))
+    def clocks(step):
+        return {"committed_tokens": step * 12, "consumed_examples": step * 3,
+                "consumed_committed": step * 2, "dispatched_microbatches": step * 4}
     for step in (1, 2, 3):
-        first.save(step, {"w": np.full(2, float(step), np.float32)})
+        first.save(step, {"w": np.full(2, float(step), np.float32)}, control=clocks(step))
     first.wait()
     for step, loss in ((1, 0.3), (2, 0.1), (3, 0.2)):
-        first.scored(step, {"val/loss": loss}, [Ranking("val/loss", loss, top=2)])
+        first.scored(step, {"val/loss": loss}, [Ranking("val/loss", loss, top=2)],
+                     {"best_loss": loss, "committed_tokens": 0, "consumed_examples": 1})
     first.close()
     second = Checkpoints(directory, keep=Keep(latest=1))
+    assert second.control(2) == {**clocks(2), "best_loss": 0.1}
     second.save(4, {"w": np.full(2, 4.0, np.float32)})
     second.wait()
     assert [kept.step for kept in second.kept()] == [2, 3, 4]

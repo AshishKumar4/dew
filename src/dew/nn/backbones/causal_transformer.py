@@ -128,6 +128,7 @@ from .looping import (
     residual_reads,
     run_loop,
     summed_reads,
+    walks_fixed,
 )
 
 _INTERMEDIATES = "intermediates"
@@ -1929,6 +1930,12 @@ class CausalTransformer(LinearProducts):
         """This model running `loop` in place of its own, whole (`Looping.with_loop`): its block, passes,
         recompute, exits, θ and messages as `loop` states them; None runs its stack once."""
         return self.clone(loop=loop)
+
+    @nn.nowrap
+    def walks_in_pieces(self) -> bool:
+        """`WalksInPieces.walks_in_pieces`: a loop of two passes or more, walked fixed
+        (`looping.walks_fixed`)."""
+        return self.loop is not None and self.loop.steps >= 2 and walks_fixed(self.loop)
 
     @nn.nowrap
     def loop_gathered(self) -> bool | None:

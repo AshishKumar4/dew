@@ -28,7 +28,7 @@ from dew.mesh import SEQUENCE_AXIS
 from dew.nn.backbones import looping
 from dew.nn.inputs import ModelInputs, RowPlan, mesh_of, request_axes
 from dew.nn.kernels.options import compiling_together, program
-from dew.nn.protocols import Looped
+from dew.nn.protocols import Looped, WalksInPieces
 
 if TYPE_CHECKING:
     from dew.batch import Batch, Variables
@@ -109,27 +109,40 @@ def walked(decide: Decide, variables: Variables, inputs: DecisionInputs, media: 
     opened = program(type(model).scoring_opened, static_argnums=(0,), static_argnames=("block",))
     later = program(type(model).scoring_later, static_argnums=(0,), static_argnames=("block",))
     answered = program(type(model).scoring_answered, static_argnums=(0,))
+    # The media's token fields alone after the first piece, which fuses its images once
+    # (`ScoringCarry.fused`): no later piece holds their payloads.
+    fields = None if media is None else dataclasses.replace(media, conditioning={})
+    offsets = looping.residual_reads(loop) is not None
+    # Auto partitioning chooses each piece's output layout only at compile time. Give the next
+    # piece the row plan's placement in both warm-up and execution, including after compaction.
+    sharding = inputs.tokens.sharding
+    put, put_offsets = _placing(sharding if isinstance(sharding, jax.sharding.NamedSharding) else None)
 
     def onward(held, inputs, start: int, end: int, block: int):
+        def placed(held):
+            if not isinstance(sharding, jax.sharding.NamedSharding):
+                return held
+            return _by_rows(held, put, put_offsets, reads_offsets=offsets)
+
+        held = placed(held)
         # A host scalar each step, one program for every step (`abstract_signature`), no device touched.
         for step in range(start, end):
-            held = later(model, variables, held, inputs, np.int32(step), media=media, block=block)
+            held = placed(later(model, variables, held, inputs, np.int32(step), media=fields, block=block))
         return held
 
     def ran(held, inputs, start: int, end: int):
         # The last block's passes from `start`, then the head's read.
         held = onward(held, inputs, start, end, last)
-        return held, answered(model, variables, held, inputs, media=media)
+        return held, _mapped(put, answered(model, variables, held, inputs, media=fields))
     # Every block before the last walked whole, each later one opened from the walk the one before left.
     held = opened(model, variables, inputs, media=media)
     for block in range(1, last + 1):
-        held = opened(model, variables, inputs, media=media, held=onward(held, inputs, 1, steps, block - 1),
+        held = opened(model, variables, inputs, media=fields, held=onward(held, inputs, 1, steps, block - 1),
                       block=block)
     held, logits = ran(held, inputs, 1, after)
     staging = compiling_together()
     if confidence_exit is None:
         return logits, None, None
-    offsets = looping.residual_reads(backbone.loop) is not None
     # The pass's windows where its rows not yet sure move on whole (`_movable`), else None.
     moving = (laid if laid is not None and media is None and after < steps
               and _movable(held, inputs, laid.plan, offsets) else None)
@@ -138,6 +151,7 @@ def walked(decide: Decide, variables: Variables, inputs: DecisionInputs, media: 
     repeats = None if laid is None else laid.repeats
     sure, order, going, passes = program(_unsure_first, static_argnames=("after", "steps"))(
         logits, inputs, table, repeats, confidence_exit.rest_bound, after=after, steps=steps)
+    sure, order = _mapped(put, (sure, order))
     merged = program(_merged, static_argnames="count")
 
     def whole():
@@ -152,29 +166,25 @@ def walked(decide: Decide, variables: Variables, inputs: DecisionInputs, media: 
         gone = ran(walk, relaid, after, steps)[1]
         return program(_returned, static_argnames="devices")(logits, gone, back, devices=devices)
 
-    def taken(rows: int):
+    def taken(plan: RowPlan):
         # The windows running on, placed as a pass of that many is, so its programs are that pass's.
-        plan = RowPlan.over(mesh_of(variables), rows)
         kept, held_inputs = program(_taken, static_argnames=("count", "reads_offsets"))(
             (held, inputs), order, count=plan.global_rows, reads_offsets=offsets)
-        put, put_offsets = _placing(plan)
-        walk = _by_rows(kept, put, put_offsets, reads_offsets=offsets)
-        gone = ran(walk, _mapped(put, held_inputs), after, steps)[1]
-        return merged(logits, gone, sure, order, count=plan.global_rows), plan.global_rows
+        gone = ran(kept, _mapped(put, held_inputs), after, steps)[1]
+        return merged(logits, gone, sure, order, count=plan.global_rows)
 
     width, length = inputs.tokens.shape
+
+    def holding(count: int) -> RowPlan | None:
+        # The fewest of a declared pass's windows over every process that hold `count` unsure windows, both
+        # counted over the whole pass (`Decide._plan_holding`); None where that is the pass's every window,
+        # each then running on as it is.
+        plan = decide._plan_holding(mesh_of(variables), length, count)
+        return plan if plan is not None and plan.global_rows < width else None
+
     if staging:
-        # Every continuation the walk may take, lowered with the pass's own programs.
-        if after < steps and (moving is not None or media is not None):
-            whole()
-        if after < steps and moving is not None:
-            (per, *sizes), devices = _halvings(moving), _devices(moving.plan)
-            for size in sizes:
-                moved(moving, [[_whole(moving, device * per + index) for index in range(size)]
-                               for device in range(devices)])
-        elif after < steps and media is None:
-            for rows in sorted({decide._windows_holding(length, count) for count in range(1, width + 1)}):
-                taken(rows)
+        if after < steps:
+            _staged(whole, moved, taken, holding, moving, media is not None, width)
         return logits, None, None
     widths = [width] * (after - 1)
     documents = None if moving is None else _documents(moving, sure)
@@ -186,21 +196,41 @@ def walked(decide: Decide, variables: Variables, inputs: DecisionInputs, media: 
         elif size:
             logits = moved(moving, _filled(moving, windows, size))
         widths += [size * _devices(moving.plan) * moving.plan.processes] * (steps - after)
-    elif after < steps and media is not None and int(going):
-        logits = whole()
-        widths += [width] * (steps - after)
     elif after < steps and (count := int(going)):
-        logits, ran_on = taken(decide._windows_holding(length, count))
-        widths += [ran_on] * (steps - after)
+        plan = None if media is not None else holding(count)
+        logits = whole() if plan is None else taken(plan)
+        widths += [width if plan is None else plan.global_rows] * (steps - after)
     return logits, passes, jnp.asarray(widths + [0] * (steps - 1 - len(widths)), jnp.int32)
 
 
+def _staged(whole: Callable[[], jax.Array], moved: Callable[[PackedPass, list[list[_Moved]]], jax.Array],
+            taken: Callable[[RowPlan], jax.Array], holding: Callable[[int], RowPlan | None],
+            moving: PackedPass | None, seen: bool, width: int) -> None:
+    """Every continuation a confidence exit's walk may take after its stop (`walked`), lowered with the
+    pass's own programs within a block compiling at once: each device's windows moved whole at each of its
+    halvings (`moved`), or, a pass of `width` windows not moved (its media's, `seen`, run whole), each
+    bucket's windows taken (`taken`, `holding`); and the pass's every window running on (`whole`)."""
+    if moving is not None:
+        whole()
+        (per, *sizes), devices = _halvings(moving), _devices(moving.plan)
+        _agreed(moving.plan, per)
+        for size in sizes:
+            moved(moving, [[_whole(moving, device * per + index) for index in range(size)]
+                           for device in range(devices)])
+        return
+    plans = {None} if seen else {holding(count) for count in range(1, width + 1)}
+    for plan in sorted((plan for plan in plans if plan is not None), key=lambda plan: plan.global_rows):
+        taken(plan)
+    if None in plans:
+        whole()
+
+
 def walks_in_pieces(model: DecisionModel) -> bool:
-    """Whether `model` scores by its looped backbone's pieces (`walked`): a backbone looping its blocks fixed,
-    every pass run, of two passes or more (`looping.walks_in_pieces`)."""
+    """Whether `model` scores by its looped backbone's pieces (`walked`): a backbone that runs its loop a
+    piece at a time (`WalksInPieces`), its loop of two passes or more walked fixed; any other, a tier-3
+    source's among them, runs its loop whole."""
     backbone = model.backbone
-    loop = backbone.loop if isinstance(backbone, Looped) else None
-    return loop is not None and loop.steps >= 2 and looping.walks_in_pieces(loop)
+    return isinstance(backbone, WalksInPieces) and backbone.walks_in_pieces()
 
 
 def striped[T](windows: Sequence[T], plan: RowPlan) -> list[T]:
@@ -280,17 +310,17 @@ def _documents(laid: PackedPass, sure: jax.Array) -> tuple[list[list[_Moved]], i
         documents = [laid.documents[laid.windows[laid.placed[place]][1][row - 1]] for place, row in own]
         windows.append([_Moved(fields, tuple(own[index] for index in rows), read=True)
                         for fields, rows in (first_fit_windows(documents, pack) if own else ())])
-    most = _agreed(plan, max(len(own) if len(own) <= sizes[0] else sizes[0] + 1 for own in windows))
+    most = int(_agreed(plan, max(map(len, windows))))
     if most > sizes[0]:
         return None
     return windows, min(size for size in sizes if size >= most) if most else 0
 
 
-def _agreed(plan: RowPlan, most: int) -> int:
-    """The largest of every process's `most`, each its own windows' (`RowPlan.place`)."""
+def _agreed(plan: RowPlan, most: int) -> int | jax.Array:
+    """The largest window count across the pool, or its shape while warming the pass."""
     if plan.processes == 1:
         return most
-    return int(program(jnp.max)(plan.place(np.full(plan.count, most, np.int32))))
+    return program(jnp.max)(plan.place(staged(np.full(plan.count, most, np.int32))))
 
 
 def _filled(laid: PackedPass, windows: Sequence[Sequence[_Moved]], size: int) -> list[list[_Moved]]:
@@ -409,7 +439,7 @@ def _by_rows(held: ScoringCarry, first, second, *, reads_offsets: bool) -> Scori
                            store=_mapped(first, loop.store), left=_mapped(first, loop.left),
                            bank=offsets(loop.bank), first=offsets(loop.first))
     return held._replace(loop=walked, conditioning=_mapped(first, held.conditioning),
-                         spanned=_mapped(first, held.spanned))
+                         spanned=_mapped(first, held.spanned), fused=_mapped(first, held.fused))
 
 
 def _taken(tree, order: jax.Array, *, count: int, reads_offsets: bool):
@@ -423,18 +453,17 @@ def _taken(tree, order: jax.Array, *, count: int, reads_offsets: bool):
     return taken, _mapped(take, inputs)
 
 
-def _placing(plan: RowPlan):
-    """How a pass of `plan`'s windows places a row-led array and a residual read's offsets (`_by_rows`):
+def _placing(sharding: jax.sharding.NamedSharding | None):
+    """How a pass places a row-led array and a residual read's offsets (`_by_rows`):
     split by row over the mesh's request axes (`RowPlan.sharding`), a shape a block compiling at once states
     so typed, as it is, without a mesh."""
-    sharding = plan.sharding
     if sharding is None:
         return (lambda leaf: leaf), (lambda leaf: leaf)
     after = jax.sharding.NamedSharding(sharding.mesh, jax.sharding.PartitionSpec(None, *sharding.spec))
 
     def placed(to):
-        return lambda leaf: (jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=to)
-                             if isinstance(leaf, jax.ShapeDtypeStruct) else jax.device_put(leaf, to))
+        return lambda leaf: (leaf.update(sharding=to) if isinstance(leaf, jax.ShapeDtypeStruct)
+                             else jax.device_put(leaf, to))
     return placed(sharding), placed(after)
 
 

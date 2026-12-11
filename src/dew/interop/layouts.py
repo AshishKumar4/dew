@@ -791,6 +791,37 @@ def unwritten_loop(model: nn.Module) -> Unwritable | None:
     return layout if isinstance(layout, Unwritable) else None
 
 
+def rebased_config(config: Mapping[str, object], before: nn.Module, after: nn.Module) -> Mapping[str, object]:
+    """`config`, the source's config.json that `before` was loaded from, describing `after` in its place
+    (`Pretrained.with_model`: a loop rebound to another count of passes among them): each field the two
+    models' written configs differ in takes `after`'s, one `after` writes none of is dropped, and every other
+    field of the source's own is kept as published. `config` itself where either model is no plain decoder its
+    family writes (a wrapper's, whose folders a save writes as loaded; an unwritable one, whose export
+    refuses)."""
+    old, new = _written_config(before), _written_config(after)
+    if isinstance(old, Unwritable) or isinstance(new, Unwritable) or old == new:
+        return config
+    unset = object()
+    return {**{key: value for key, value in config.items() if key in new or key not in old},
+            **{key: value for key, value in new.items() if old.get(key, unset) != value}}
+
+
+def _written_config(model: nn.Module) -> Mapping[str, object] | Unwritable:
+    """The config.json a plain decoder `model` is written with, as `source_layout` writes it (the decoder its
+    adapter or differential extension extends, its family's `export_config`), or why none is: it is no
+    plain decoder, or its family refuses it."""
+    from dew.interop import hf_decoders
+    from dew.lora import unadapted
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.registry import from_record
+
+    try:
+        return hf_decoders.export_config(from_record(CausalTransformer, unadapted(model)).with_dex(None))
+    except ValueError as refused:
+        # No plain decoder (its record refused), or none its family writes (`ExportRefused`).
+        return Unwritable(str(refused))
+
+
 def source_layout(model: nn.Module, *,
                   config: Mapping[str, object] | None = None) -> SourceLayout | Unwritable:
     """The layout `model` is written in as its family's release, or what it cannot write (`Unwritable`):

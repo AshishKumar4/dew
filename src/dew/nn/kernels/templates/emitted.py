@@ -268,6 +268,8 @@ class Role:
     steps exactly), None where it does not (`Emitted._walked`)."""
     ordered: bool = True
     """The original loop order survives; a warp or data-dependent arm may collapse several walks into one."""
+    points: tuple = ()
+    """Its live set at each program point its count passes, where asked for (`emission.live_points`)."""
 
     @property
     def ends(self) -> Work:
