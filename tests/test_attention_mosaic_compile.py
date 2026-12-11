@@ -658,10 +658,14 @@ def _sm80_d256_c128_launchable(target: targets.GpuTarget):
     return op256, ba256, cfg256
 
 
-def _chosen(seen: Sequence) -> list:
-    """The configs a trace's unscaled Mosaic forwards took (`tuning.seen`), in order."""
-    return [entry.config for entry in seen if isinstance(entry.op, attention_mosaic.MosaicForward)
-            and isinstance(entry.config, attention_mosaic.Tiles) and not entry.op.scaled]
+def _chosen(seen: Sequence) -> list[tuple[attention_mosaic.MosaicForward, attention_mosaic.Tiles]]:
+    """Each unscaled Mosaic forward a trace took (`tuning.seen`) and its config, in order."""
+    found = []
+    for entry in seen:
+        op, config = entry.op, entry.config
+        if isinstance(op, attention_mosaic.MosaicForward) and isinstance(config, attention_mosaic.Tiles):
+            found += [] if op.scaled else [(op, config)]
+    return found
 
 
 def _report_of(record: dict, name: str):
@@ -681,31 +685,14 @@ def _report_of(record: dict, name: str):
     return primary[0]
 
 
-def _wide_forward_rows() -> list[Row]:
-    """Wide forwards at the tiles their derivations take or a pin's, each its typed facts asserted:
-    - rows 5272, 11965, 11990, 15609: a 256-wide bf16 causal forward (4 rows of 4,096, 8 query heads over 2)
-      on an H100 and an A100, inference and training (its output kept), at its derived tiles; an H100's
-      inference at the whole width (`columns=None`, two consumers: FA3's ping-pong) in one primary launch
-      whose trace calls it once at the call's shapes, its training forward never declined by a certification;
-      an A100's 64x64 forward over 128 columns (row 5273);
-    - rows 5272, 11789: a 256-wide forward prescaled before its walk (`natural`), on an H100 and a B200;
-    - the split training forward 128 wide on an H100 (2 rows of 2,048, 32 over 8) pinned at 64 x 128, two
-      stages and two consumers: `attention_algebra.anchored_step` sums the weights and their narrowed copies
-      before its products, so none stays live across them;
-    - Qwen3.5-4B's forward on a B200 (16 query heads over 4, 256 wide, 12,288 tokens, two rows), training
-      and inference, at a config one row's call takes too, where a derivation stepping through spilling chunk
-      forwards landed on the Ampere family's;
-    - an A100's derived two-consumer shared-KV 64x64 forwards (128 wide at two stages, 256 at one, inference
-      and the split sums' training): each consumer its role's rows;
-    - row 15423: a gated 256-wide causal call (16 over 4, a sigmoid output hook), inference and training, on
-      a B200 and a B300, its whole width on tcgen05's chunks with its gate in the epilogue, in one primary
-      launch, its prescaled walk holding more registers than its plain one;
-    - row 16013: a B300's (sm103) placed `tcgen05.rows` inference forwards, causal, full and packed, 128 and
-      256 wide, and their `tcgen05.chunks` natural rewalks (pinned at one consumer and the whole width with
-      a rewalk of two or one, and at two consumers over 32 columns), their registers above the
-      three-warpgroup cliff of 168 (`RegisterModel.moves`)."""
-    found = []
+def _d256_rows() -> list[Row]:
+    """Rows 5272, 11965, 11990, 15609: a 256-wide bf16 causal forward (4 rows of 4,096, 8 query heads
+    over 2) on an H100 and an A100, inference and training (its output kept), at its derived tiles; an
+    H100's inference at the whole width (`columns=None`, two consumers: FA3's ping-pong) in one primary
+    launch whose trace calls it once at the call's shapes, its training forward never declined by a
+    certification; an A100's 64x64 forward over 128 columns (row 5273)."""
     spans4k = template.spans(4096, 4096, 1, causal=True)
+    found = []
     q = jax.ShapeDtypeStruct((4, 4096, 8, 256), jnp.bfloat16)
     k = jax.ShapeDtypeStruct((4, 4096, 2, 256), jnp.bfloat16)
     for generation_name in ("sm90", "sm80"):
@@ -746,7 +733,7 @@ def _wide_forward_rows() -> list[Row]:
                 def judge(record: dict) -> None:
                     _spill_free(record)
                     if whole is None:
-                        config = _chosen(seen)[-1]
+                        config = _chosen(seen)[-1][1]
                         assert op.legal(ba, config, target) and op.takes(ba, config, target), config
                         if generation_name == "sm90":
                             for run in runs([record]):
@@ -772,6 +759,12 @@ def _wide_forward_rows() -> list[Row]:
 
     found.append(Row("sm80", "d256-64x64-c128", c128))
 
+    return found
+
+
+def _prescaled_rows() -> list[Row]:
+    """Rows 5272, 11789: a 256-wide forward prescaled before its walk (`natural`), on an H100 and a B200."""
+    found = []
     spans512 = template.spans(512, 512, 1, causal=True)
     q512 = jax.ShapeDtypeStruct((1, 512, 4, 256), jnp.bfloat16)
     k512 = jax.ShapeDtypeStruct((1, 512, 2, 256), jnp.bfloat16)
@@ -799,7 +792,14 @@ def _wide_forward_rows() -> list[Row]:
             return KernelCase("prescaled-d256", lambda: (forward, (q512, k512, k512))), None
 
         found.append(Row(generation_name, "prescaled-d256", prescaled))
+    return found
 
+
+def _training_tile_rows() -> list[Row]:
+    """The split training forward 128 wide on an H100 (2 rows of 2,048, 32 over 8) pinned at 64 x 128,
+    two stages and two consumers: `attention_algebra.anchored_step` sums the weights and their narrowed
+    copies before its products, so none stays live across them."""
+    found = []
     spans2k = template.spans(2048, 2048, 1, causal=True)
     q2k = jax.ShapeDtypeStruct((2, 2048, 32, 128), jnp.bfloat16)
     k2k = jax.ShapeDtypeStruct((2, 2048, 8, 128), jnp.bfloat16)
@@ -809,8 +809,15 @@ def _wide_forward_rows() -> list[Row]:
             return attention_mosaic.forward(query, key, value, spans2k, None, residuals=template.Kept.SPLIT)
 
     found.append(_row("sm90", "training-64x128", lambda: (pinned_64x128, (q2k, k2k, k2k))))
+    return found
 
+
+def _qwen_forward_rows() -> list[Row]:
+    """Qwen3.5-4B's forward on a B200 (16 query heads over 4, 256 wide, 12,288 tokens, two rows),
+    training and inference, at a config one row's call takes too, where a derivation stepping through
+    spilling chunk forwards landed on the Ampere family's."""
     tokens = 12288
+    found = []
     spans12k = template.spans(tokens, tokens, 2, causal=True)
     q12k = jax.ShapeDtypeStruct((2, tokens, 16, 256), jnp.bfloat16)
     k12k = jax.ShapeDtypeStruct((2, tokens, 4, 256), jnp.bfloat16)
@@ -833,11 +840,18 @@ def _wide_forward_rows() -> list[Row]:
                         one_q, one_k, one_k, template.spans(tokens, tokens, 1, causal=True), None, scale=None,
                         natural=attention_mosaic.NATURAL)
                     ba = op.bind(*args, residuals=kept, interpret=False)
-                    assert op.takes(ba, _chosen(seen)[-1], generation.gpu_target()), _chosen(seen)
+                    assert op.takes(ba, _chosen(seen)[-1][1], generation.gpu_target()), _chosen(seen)
             return KernelCase(f"4B-forward-{kept.name}", lambda: (forward, (q12k, k12k, k12k))), judge
 
         found.append(Row("sm100", f"4B-forward-{kept.name}", qwen))
+    return found
 
+
+def _shared_forward_rows() -> list[Row]:
+    """An A100's derived two-consumer shared-KV 64x64 forwards (128 wide at two stages, 256 at one,
+    inference and the split sums' training): each consumer its role's rows."""
+    spans4k = template.spans(4096, 4096, 1, causal=True)
+    found = []
     for width, kept in ((128, template.Kept.NONE), (256, template.Kept.NONE), (256, template.Kept.SPLIT)):
         def shared(width=width, kept=kept):
             target = generation.gpu_target()
@@ -856,7 +870,15 @@ def _wide_forward_rows() -> list[Row]:
                     _spill_free_binaries)
 
         found.append(Row("sm80", f"c2-d{width}-{kept.name.lower()}", shared))
+    return found
 
+
+def _gated_rows() -> list[Row]:
+    """Row 15423: a gated 256-wide causal call (16 over 4, a sigmoid output hook), inference and
+    training, on a B200 and a B300, its whole width on tcgen05's chunks with its gate in the epilogue, in
+    one primary launch, its prescaled walk holding more registers than its plain one."""
+    tokens = 12288
+    found = []
     spans12k1 = template.spans(tokens, tokens, 1, causal=True)
     q_gate = jax.ShapeDtypeStruct((1, tokens, 16, 256), jnp.bfloat16)
     k_gate = jax.ShapeDtypeStruct((1, tokens, 4, 256), jnp.bfloat16)
@@ -890,7 +912,16 @@ def _wide_forward_rows() -> list[Row]:
                         functools.partial(_spill_free_binaries, primary="attention_forward"))
 
             found.append(Row(generation_name, f"d256-gated-{kept.name.lower()}", gated))
+    return found
 
+
+def _ultra_rows() -> list[Row]:
+    """Row 16013: a B300's (sm103) placed `tcgen05.rows` inference forwards, causal, full and packed, 128
+    and 256 wide, and their `tcgen05.chunks` natural rewalks (pinned at one consumer and the whole width
+    with a rewalk of two or one, and at two consumers over 32 columns), their registers above the
+    three-warpgroup cliff of 168 (`RegisterModel.moves`)."""
+    spans4k = template.spans(4096, 4096, 1, causal=True)
+    found = []
     docs = jnp.concatenate([jnp.ones((1, 2048), jnp.int32), jnp.full((1, 2048), 2, jnp.int32)], axis=1)
     forms = {"causal": spans4k, "full": template.spans(4096, 4096, 1, causal=False),
              "spans": template.spans(4096, 4096, 1, causal=True, segment_ids=docs)}
@@ -943,6 +974,8 @@ def _wide_forward_rows() -> list[Row]:
 
         found.append(Row("sm103", f"pin-{form}-{tag}", rewalked))
     return found
+
+
 
 
 def _deferring_rows() -> list[Row]:
@@ -1165,27 +1198,12 @@ def _shapes(query) -> tuple:
     return jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), _residuals(query.shape))
 
 
-def _wide_backward_rows() -> list[Row]:
-    """Wide and walked backwards, each its typed facts asserted:
-    - row 5272: Qwen3-8B's fused backward 128 wide (2 rows of 4,096, 32 query heads over 8) deepens its
-      ring past two stages wherever a third holds without losing multiprocessor residency (always on an H100;
-      on an A100 its 64 x 32 c2 keeps its coalesced fp32 add staging at two stages);
-    - Qwen3.5-4B's heads (16 over 4, 12,288 causal tokens) 128 and 256 wide on a B200: the call has a
-      backward whose launches tcgen05's walked placements take (`MosaicBackward.walked`, row 4839), and its
-      training step pinned there compiles (dQ on mma.sync held 340 registers at 256, past a thread's 248);
-    - consumer Blackwell (`sm120`, 99 KiB) searches `fewer_rows` on its fed fused layouts: 128 wide derives
-      a two-consumer fused backward, 256 a one-launch (`columns=1`) two-consumer shared-keys one, not four
-      launches of `columns=2`;
-    - an H100's shared-keys backward 256 wide with chunked fp32 dQ adds stages a one-slot `douts` stream
-      beside its queries', so its freed shared memory holds a three-buffer `out_smem` ring (`(2, 3, 64,
-      32)`), dense (GQA 16:4, 2 x 4,096) and over four packed documents (rows 12844, 15735);
-    - an A100's causal shared-keys backward 256 wide pinned at 64 x 64 over one stage (row 15721): its
-      consumers in one walk keep each cross-consumer barrier at one site, no whole and masked copy a role;
-    - a score hook forming a unit column (`q_pos[:, :1]`) or a unit row (`k_pos[:1, :]`, which Mosaic GPU
-      selects by a reduction across warps, its scratch its warpgroups reserve, ledger 1428), its training
-      forward and backward on an H100."""
-    found = []
+def _deepened_rows() -> list[Row]:
+    """Row 5272: Qwen3-8B's fused backward 128 wide (2 rows of 4,096, 32 query heads over 8) deepens its
+    ring past two stages wherever a third holds without losing multiprocessor residency (always on an
+    H100; on an A100 its 64 x 32 c2 keeps its coalesced fp32 add staging at two stages)."""
     spans4k = template.spans(4096, 4096, 1, causal=True)
+    found = []
     for generation_name in ("sm90", "sm80"):
         def deepened(generation_name=generation_name):
             target = generation.gpu_target()
@@ -1211,7 +1229,14 @@ def _wide_backward_rows() -> list[Row]:
             return _fast_backward_case("fused-d128-3stage", q, k, spans4k, _shapes(q), config), None
 
         found.append(Row(generation_name, "fused-d128-3stage", deepened))
+    return found
 
+
+def _walked_rows() -> list[Row]:
+    """Qwen3.5-4B's heads (16 over 4, 12,288 causal tokens) 128 and 256 wide on a B200: the call has a
+    backward whose launches tcgen05's walked placements take (`MosaicBackward.walked`, row 4839), and its
+    training step pinned there compiles (dQ on mma.sync held 340 registers at 256, past a thread's 248)."""
+    found = []
     tokens = 12288
     spans12k = template.spans(tokens, tokens, 1, causal=True)
     for width in (128, 256):
@@ -1239,7 +1264,15 @@ def _wide_backward_rows() -> list[Row]:
             return KernelCase(f"4B-step-{width}", lambda: (step, (query, key, key, query))), None
 
         found.append(Row("sm100", f"4B-step-{width}", walked))
+    return found
 
+
+def _fed_rows() -> list[Row]:
+    """Consumer Blackwell (`sm120`, 99 KiB) searches `fewer_rows` on its fed fused layouts: 128 wide
+    derives a two-consumer fused backward, 256 a one-launch (`columns=1`) two-consumer shared-keys one,
+    not four launches of `columns=2`."""
+    spans4k = template.spans(4096, 4096, 1, causal=True)
+    found = []
     for width in (128, 256):
         def fed(width=width):
             target = generation.gpu_target()
@@ -1259,7 +1292,17 @@ def _wide_backward_rows() -> list[Row]:
                     _spill_free_binaries)
 
         found.append(Row("sm120", f"fused-d{width}", fed))
+    return found
 
+
+def _shared_keys_rows() -> list[Row]:
+    """An H100's shared-keys backward 256 wide with chunked fp32 dQ adds stages a one-slot `douts` stream
+    beside its queries', so its freed shared memory holds a three-buffer `out_smem` ring (`(2, 3, 64,
+    32)`), dense (GQA 16:4, 2 x 4,096) and over four packed documents (rows 12844, 15735); and an A100's
+    causal shared-keys backward 256 wide pinned at 64 x 64 over one stage (row 15721): its consumers in
+    one walk keep each cross-consumer barrier at one site, no whole and masked copy a role."""
+    spans4k = template.spans(4096, 4096, 1, causal=True)
+    found = []
     q_dense = jax.ShapeDtypeStruct((2, 4096, 16, 256), jnp.bfloat16)
     k_dense = jax.ShapeDtypeStruct((2, 4096, 4, 256), jnp.bfloat16)
     ids = np.repeat(np.arange(1, 5, dtype=np.int32), 1024)[None]
@@ -1295,7 +1338,14 @@ def _wide_backward_rows() -> list[Row]:
     found.append(Row("sm80", "causal-64x64s1", lambda: (
         _fast_backward_case("causal-64x64s1", q1k, k1k, spans1k, _shapes(q1k), shared_keys),
         functools.partial(_spill_free_binaries, carries="attention_dkv_shared"))))
+    return found
 
+
+def _unit_axis_rows() -> list[Row]:
+    """A score hook forming a unit column (`q_pos[:, :1]`) or a unit row (`k_pos[:1, :]`, which Mosaic
+    GPU selects by a reduction across warps, its scratch its warpgroups reserve, ledger 1428), its
+    training forward and backward on an H100."""
+    found = []
     spans256 = template.spans(256, 256, 1, causal=True)
     q256 = jax.ShapeDtypeStruct((1, 256, 4, 128), jnp.bfloat16)
     k256 = jax.ShapeDtypeStruct((1, 256, 2, 128), jnp.bfloat16)
@@ -1315,6 +1365,7 @@ def _wide_backward_rows() -> list[Row]:
         found.append(_row("sm90", f"step-axis{axis}", lambda step=step: (step, (q256, k256, k256, q256)),
                           within_shared))
     return found
+
 
 
 def _wide_output_rows() -> list[Row]:
@@ -1358,7 +1409,7 @@ def _wide_output_rows() -> list[Row]:
             for hooked in (False, True) if exponentials else ():
                 side = (Side(small, template.Kind.OUTPUT),)
                 hooks = template.Hooks(output=Hook(lambda out, scale: out * scale, side)) if hooked else None
-                traced = jax.make_jaxpr(lambda q, k, v: attention_mosaic.forward(
+                traced = jax.make_jaxpr(lambda q, k, v, hooks=hooks: attention_mosaic.forward(
                     q, k, v, template.spans(64, 64, 1), hooks))(small, small, small).jaxpr
                 work = next(w for eq in programs.equations(traced) if eq.primitive in programs.NATIVE_KERNELS
                             and (w := emission.work_of(eq)) is not None)
@@ -1368,9 +1419,7 @@ def _wide_output_rows() -> list[Row]:
             def traced_call(*args):
                 with tuning.seen() as taken:
                     out = call(*args)
-                seen[:] = [(entry.op.out_dtype, entry.config) for entry in taken
-                           if isinstance(entry.op, attention_mosaic.MosaicForward)
-                           and isinstance(entry.config, attention_mosaic.Tiles) and not entry.op.scaled]
+                seen[:] = [(op.out_dtype, config) for op, config in _chosen(list(taken))]
                 return out
 
             def judge(record: dict) -> None:
@@ -1397,17 +1446,22 @@ def _short_rows() -> list[Row]:
     (`attention_mosaic_derivation._role_rows`), where a forward's few-query tile (`query_rows`) under 64 query
     rows lowered in neither launch ("Cannot cast to layout" of 16 key rows to a consumer's 64; at 32 the one
     launch's "cannot relayout"; row 5326)."""
-    return [_row("sm80", f"short-step-{tokens}-{ops}",
-                 lambda shapes=(jax.ShapeDtypeStruct((8, tokens, 4, 32), jnp.bfloat16),
-                                jax.ShapeDtypeStruct((8, tokens, 2, 32), jnp.bfloat16)): (
-                     _template_step, (shapes[0], shapes[1], shapes[1])),
-                 ops=ops, models={})
-            for tokens in (16, 32) for ops in ("lane", "with")]
+    found = []
+    for tokens in (16, 32):
+        query = jax.ShapeDtypeStruct((8, tokens, 4, 32), jnp.bfloat16)
+        key = jax.ShapeDtypeStruct((8, tokens, 2, 32), jnp.bfloat16)
+        found += [_row("sm80", f"short-step-{tokens}-{ops}",
+                       lambda operands=(query, key, key): (_template_step, operands), ops=ops, models={})
+                  for ops in ("lane", "with")]
+    return found
 
 
-ROWS: list[Row] = [*_forward_rows(), *_backward_rows(), *_decode_rows(), *_edge_decode_rows(),
-                   *_wide_forward_rows(), *_deferring_rows(), *_roofline_rows(), *_prologue_rows(),
-                   *_wide_backward_rows(), *_wide_output_rows(), *_short_rows()]
+COMPILE_ROWS: list[Row] = [*_forward_rows(), *_backward_rows(), *_decode_rows(), *_edge_decode_rows(),
+                   *_d256_rows(), *_prescaled_rows(), *_training_tile_rows(), *_qwen_forward_rows(),
+                   *_shared_forward_rows(), *_gated_rows(), *_ultra_rows(), *_deferring_rows(),
+                   *_roofline_rows(), *_prologue_rows(),
+                   *_deepened_rows(), *_walked_rows(), *_fed_rows(), *_shared_keys_rows(),
+                   *_unit_axis_rows(), *_wide_output_rows(), *_short_rows()]
 """Every row of the compile flow (`Row`), built as the flow compiles it: one list, so a program two rows
 compile is assembled once in their batch and judged by each."""
 
@@ -1418,10 +1472,10 @@ programs' derivations shared by its rows."""
 
 
 def _row_batches() -> list[tuple[str, str, str, tuple[Row, ...]]]:
-    """`ROWS` grouped by GPU and deterministic-ops flags, in their order, at most `ROW_BATCH` a batch: its
+    """`COMPILE_ROWS` grouped by GPU and deterministic-ops flags, in their order, at most `ROW_BATCH` a batch: its
     GPU, its flags, its label and its rows."""
     grouped: dict[tuple[str, str], list[Row]] = {}
-    for row in ROWS:
+    for row in COMPILE_ROWS:
         grouped.setdefault((row.generation, row.ops), []).append(row)
     return [(generation_name, ops, f"{generation_name}-{ops}-{start // ROW_BATCH}",
              tuple(rows[start:start + ROW_BATCH]))
@@ -1551,7 +1605,7 @@ def test_an_a100_d128_and_d256_forward_use_whole_row_warps_and_high_residency():
     """An A100's 64x64 forward at width 128 keeps four warps along rows (no relay or cross-warp softmax)
     and omits unused vector staging (`CpAsync.stages_vectors`), fitting two resident programs per SM
     spill-free (compiled in `FORWARD_GATE`); width 256 at columns=128 caps its natural rewalk at columns=128
-    (compiled spill-free as `_wide_forward_rows`' `d256-64x64-c128`; rows 5272,
+    (compiled spill-free as `_d256_rows`' `d256-64x64-c128`; rows 5272,
     5273)."""
     with generation.assumed("sm80"):
         target = generation.gpu_target()
