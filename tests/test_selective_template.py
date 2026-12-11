@@ -617,46 +617,6 @@ def test_the_backward_holds_its_registers_at_the_residency_it_launches(packed):
     assert [kernel for kernel in record['kernels'] if 'selective_scan_backward' in kernel['kernel']], record
 
 
-@COMPILES_ON_CPU
-@pytest.mark.parametrize('target', [pytest.param(name, marks=lowers(name)) for name in ('sm80', 'sm90')])
-def test_a_forked_calls_training_step_compiles(target):
-    """The selective scan's training step over a forked call (`FORKED`'s, each row's documents from its
-    table) compiled for an A100 and an H100 (`kernel_compile`): both launches lower, and on an H100 none
-    spills (`mosaic_failures`), where a document's state taken up from its table selected each vector of it
-    on a scalar (its slot's load), which no warpgroup lowering broadcasts (a GH200's forked exactness test,
-    2026-11-19, and both compiles failed so, row 12904), and the backward's plan counted none of its
-    documents' token vectors, its thread spilling 288 bytes on an H100 (row 12905). An A100's at the plan's 8
-    tokens and two programs spills 8 bytes past them (1,200 before), which `Selective.derived` steps down from
-    on its compile's refusal (row 12905 open)."""
-    from fla_gdn_support import KernelCase
-    from kernel_compile import compile_mosaic_kernels, failures, mosaic_failures
-
-    forked = _forked("shared and chained")
-    rows, length, channels, states = 2, 2048, 256, 16
-    operands = (jax.ShapeDtypeStruct((rows, length, channels), jnp.bfloat16),) * 2 + (
-        jax.ShapeDtypeStruct((channels, states), jnp.float32),
-        *(jax.ShapeDtypeStruct((rows, length, states), jnp.bfloat16),) * 2,
-        jax.ShapeDtypeStruct((channels,), jnp.float32),
-        # The table's one given state a row (`FORKED`'s).
-        jax.ShapeDtypeStruct((rows, 1, channels, states), jnp.float32))
-    family = bundles.of(target, jnp.bfloat16)
-
-    def call():
-        def trained(*given):
-            out, pull = jax.vjp(lambda *a: selective.selective_scan(*a, family=family, forked=forked)[0],
-                                *given)
-            return pull(out)
-
-        return trained, operands
-
-    (record,) = compile_mosaic_kernels([KernelCase('selective forked training', call)], target)
-    refused = (mosaic_failures if target == 'sm90' else failures)([record])
-    assert not refused, refused
-    names = [kernel['kernel'] for kernel in record['kernels']]
-    assert [name for name in names if 'selective_scan_backward' in name], names
-    assert [name for name in names if 'selective_scan' in name and 'backward' not in name], names
-
-
 def _blocked_plan(affine: bool = False):
     from dew.nn.kernels import tuning
 
@@ -698,7 +658,9 @@ def test_a_routed_forked_training_step_compiles_spill_free(target):
     the template named) compiled for an A100 and an H100: its config the template's derived one
     (`Selective.derived`, which steps its backward's tokens down on its compile's refusal), so its backward
     spills nowhere (`mosaic_failures`), where the backward's own plan on an A100, 8 tokens at two programs,
-    spills (row 12905)."""
+    spills (row 12905); a document's state taken up from its table, a slot's load, selects each vector of it
+    on a scalar no warpgroup lowering broadcast (row 12904), and the backward's plan counts its documents'
+    token vectors (288 bytes spilled on an H100 where it counted none, row 12905)."""
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
 

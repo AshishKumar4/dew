@@ -1339,8 +1339,10 @@ def _gate_call(name: str, dtype, given: list, starts, tiles, family, *, training
     memory's cotangents in `given`, at `tiles` on `family`, over packed documents where `starts` are given.
     A training step runs as the template's call does (`Mosaic.launches`' backward): the forward keeping what
     its backward takes (`chunk_forward.kept_forward`, its output launch the step's own) and the backward
-    taking it, each of its launches compiled as the step compiles it."""
-    formed = {key: value for key, value in _form(name, dtype).items() if key != 'wide' or not training}
+    taking it, each of its launches compiled as the step compiles it, its output wide where its form's is
+    (a rated scan's, as Mamba-2's layer reads it: the backward takes its cotangent so)."""
+    formed = _form(name, dtype)
+    wide = formed.pop('wide', False)
     skip = list(_skipped(name).values())
     packed = starts is not None
 
@@ -1350,9 +1352,9 @@ def _gate_call(name: str, dtype, given: list, starts, tiles, family, *, training
         options = dict(tiles=tiles, starts=documents, max_segments=8 if packed else None, family=family,
                        skip=fused, **formed)
         if not training:
-            return chunk_forward.forward(*operands, **options)
+            return chunk_forward.forward(*operands, wide=wide, **options)
         *inputs, out_grad, final_grad = operands
-        out, final, (inverse, kept) = chunk_forward.kept_forward(*inputs, keeps=True, **options)
+        out, final, (inverse, kept) = chunk_forward.kept_forward(*inputs, keeps=True, wide=wide, **options)
         grads = mainloop_backward.gradients(*inputs, out_grad, final_grad, inverse=inverse, kept=kept,
                                             **options)
         return out, final, grads
@@ -1361,8 +1363,12 @@ def _gate_call(name: str, dtype, given: list, starts, tiles, family, *, training
 
 
 def _gate_bound(name: str, dtype, *, packed: bool, rows: int = 1, length: int = 256) -> tuple:
-    """Operand shapes, starts, and bound template call shared by `compiled_cases` and forced cases."""
+    """Operand shapes, starts, and bound template call shared by `compiled_cases` and forced cases: a rated
+    scan's from no entering memory, as Mamba-2's layer calls it (`mixers.mamba2.chunk_ssd`'s default), so
+    its training takes the schedule a layer's does (`template._rate_schedule`)."""
     args = resource_operands(name, dtype, rows, length)
+    if name in RATED:
+        args[-1] = None
     starts = jax.ShapeDtypeStruct((rows, length), jnp.bool_) if packed else None
     # A delta rule's layer declares unit keys and sigmoid write gates (`recurrence.Hooks.inverse_bound`).
     bound = template.MOSAIC.bind(*args, starts, max_segments=8 if packed else None,
@@ -1385,7 +1391,9 @@ def _gate_case(facts, family, name: str, dtype, args, starts, bound, tiles: main
     launches = template.MOSAIC.launches(bound, tiles, facts, backward=training)
     given = list(args)
     if training:
-        given += [jax.ShapeDtypeStruct((rows, length, value_heads, value_width), dtype),
+        # The output's cotangent in the output's dtype: fp32 where its form's is wide.
+        out_dtype = jnp.float32 if _form(name, dtype).get('wide') else dtype
+        given += [jax.ShapeDtypeStruct((rows, length, value_heads, value_width), out_dtype),
                   jax.ShapeDtypeStruct((rows, value_heads, key_width, value_width), jnp.float32)]
     call = functools.partial(_gate_call, name, dtype, given, starts, tiles, family, training=training)
     return KernelCase(label, call, _models(launches, family, facts)), launches, tiles
