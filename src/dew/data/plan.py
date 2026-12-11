@@ -1367,51 +1367,7 @@ class Plan:
                 f"saved data plan {', '.join(changed)} changed, so the records the saved position counts "
                 "are not this run's; resume with the sources, steps and tokenizers that wrote it"
             )
-        rewritten: list[str] = []
-        if edited is None:
-            # A function outside Dew that declares no identity, a step's or the factory's that configured
-            # it, is what its code computes: its module's bytes changed, it may make other rows from the
-            # same records (row 3938), which an exact resume refuses and a relaxed one reads on over, naming
-            # each such step (`code.<step>`).
-            saved_code = _saved_code(saved, (*self.manifest.ran, *self.manifest.steps))
-            steps = (*self.manifest.ran, *self.manifest.steps)
-            # A position main saved for an hour (2026-11-15) holds each step's held code after its own in its
-            # code list, and no `held`: its own places are its list's first.
-            appended = "held" not in saved and "reached" not in saved
-            rewritten = [step.name for step, before, now in zip(steps, saved_code, self.manifest.code(),
-                                                                strict=False)
-                         if before is not None and before != now
-                         and not (appended and list(before)[:len(now)] == list(now))]
-            # The code a step's own code reaches beside its module's (`Manifest.held`, `dew._stated.stated`),
-            # where its position holds it (`reached`).
-            if "reached" in saved:
-                saved_reached = listed(saved["reached"], "saved data reached code", read=json_value,
-                                       what="each step's reached code")
-                reached = zip(steps, saved_reached, self.manifest.held(), strict=False)
-                rewritten += [step.name for step, before, now in reached
-                              if before != now and step.name not in rewritten]
-            # A position saved before Dew saved the code a step's own code reaches holds none of it (or, saved
-            # under `held`, its class's text alone), and nothing it saved proves that code
-            # unchanged (its module digests are no part of a position since row 5862): a step that holds such
-            # code (a function or a callable object of the user's, a class or one a field holds) is refused an
-            # exact resume rather than read as unchanged.
-            unproven = [step.name for step, held in zip(steps, self.manifest.held(), strict=False)
-                        if "reached" not in saved and held and step.name not in rewritten]
-            if unproven and resume != "relaxed":
-                raise PlanChanged(
-                    tuple(f"code.{name}" for name in unproven),
-                    f"the position was saved before Dew saved the code a data step's own code reaches, so "
-                    f"nothing it holds proves the code of {', '.join(unproven)} unchanged; declare the "
-                    "step's identity (identity='name@version') to resume exactly, or resume relaxed "
-                    "(`data_resume='relaxed'`)")
-            rewritten += unproven
-            if rewritten and resume != "relaxed":
-                raise PlanChanged(
-                    tuple(f"code.{name}" for name in rewritten),
-                    f"the code of data step {', '.join(rewritten)} changed since the position was saved, "
-                    "and it declares no identity saying it computes the same; declare one "
-                    "(identity='name@version') to resume exactly, or resume relaxed "
-                    "(`data_resume='relaxed'`)")
+        code = self._changed_code(saved, resume) if edited is None else ()
         changes: tuple[str, ...] = ()
         if "environment" in saved:
             # A position of the previous format holds the environment it ran under, which a run's checkpoint
@@ -1422,7 +1378,42 @@ class Plan:
         self._volatility_admitted(resume)
         if edited:
             _log.warning("resuming a mixture whose members changed: %s", ", ".join(edited))
-        return changes + tuple(f"code.{name}" for name in rewritten) + (edited or ())
+        return changes + code + (edited or ())
+
+    def _changed_code(self, saved: Mapping[str, object], resume: DataResume) -> tuple[str, ...]:
+        """Unversioned external steps whose code changed or was never recorded by the writer."""
+        steps = (*self.manifest.ran, *self.manifest.steps)
+        saved_code = _saved_code(saved, steps)
+        # Older records appended a step's reached code after its own module digests.
+        appended = "held" not in saved and "reached" not in saved
+        rewritten = [step.name for step, before, now in zip(steps, saved_code, self.manifest.code(),
+                                                            strict=False)
+                     if before is not None and before != now and not (appended and before[:len(now)] == now)]
+        held = self.manifest.held()
+        if "reached" in saved:
+            previous = listed(saved["reached"], "saved data reached code", read=json_value,
+                              what="each step's reached code")
+            rewritten += [step.name for step, before, now in zip(steps, previous, held, strict=False)
+                          if before != now and step.name not in rewritten]
+        else:
+            unproven = [step.name for step, code in zip(steps, held, strict=False)
+                        if code and step.name not in rewritten]
+            if unproven and resume != "relaxed":
+                raise PlanChanged(
+                    tuple(f"code.{name}" for name in unproven),
+                    f"the position was saved before Dew saved the code a data step's own code reaches, so "
+                    f"nothing it holds proves the code of {', '.join(unproven)} unchanged; declare the "
+                    "step's identity (identity='name@version') to resume exactly, or resume relaxed "
+                    "(`data_resume='relaxed'`)")
+            rewritten += unproven
+        changed = tuple(f"code.{name}" for name in rewritten)
+        if changed and resume != "relaxed":
+            raise PlanChanged(
+                changed,
+                f"the code of data step {', '.join(rewritten)} changed since the position was saved, "
+                "and it declares no identity saying it computes the same; declare one "
+                "(identity='name@version') to resume exactly, or resume relaxed (`data_resume='relaxed'`)")
+        return changed
 
     def _volatility_admitted(self, resume: DataResume) -> None:
         """Refuse an exact resume of volatile data, warn of a relaxed one: a volatile step's fetched outcomes
