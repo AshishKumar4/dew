@@ -1,0 +1,5 @@
+# The main tier's "emulated" kind: each line a CI pytest task run on two emulated H100s (nvgpu-lean,
+# tools/nvgpu_lean.json's bundle), their kernels lifted onto the node's own GPU (tools/nvgpu_lean_run.sh).
+# The cells here need two GPUs, which the A10 fleet does not have.
+tests/test_gpu_mesh_attention.py
+tests/test_checkpoint_saves.py::test_a_run_that_meets_a_non_finite_state_keeps_its_good_checkpoints[diloco]
