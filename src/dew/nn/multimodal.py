@@ -372,6 +372,12 @@ class MultimodalTransformer(DecoderWrapper):
         engram = self.language_model.engram
         return engram is None or engram.media_stops
 
+    def fusion(self, tokens, image_indices=None, audio_indices=None, conditioning=None) -> Fusion:
+        """The rows' media fused into their embeddings (`_fused`), the towers reading the media of
+        `conditioning` (`CrossContext.parted`): what a scoring call's walk fuses once, in its opening piece,
+        and every later piece reads (`hidden_states`' `fused`)."""
+        return self._fused(tokens, image_indices, audio_indices, CrossContext.parted(conditioning)[1])
+
     def _fused(self, tokens, image_indices=None, audio_indices=None, conditioning=None,
                train: bool = False) -> Fusion:
         """Decoder token identities and their embeddings with media slots filled,
@@ -481,7 +487,7 @@ class MultimodalTransformer(DecoderWrapper):
                       coordinates: Coordinates | None = None, whole_blocks: bool = False,
                       progress: Progress | None = None, attention_pairwise_mask=None,
                       attention_key_positions=None, attention_key_runs=None, attention_key_valid=None,
-                      loop_passes=None, loop_piece=None):
+                      loop_passes=None, loop_piece=None, fused: Fusion | None = None):
         """Run the decoder over text with the media embeddings spliced in.
 
         `conditioning` holds the towers' payloads, and `image_indices` and
@@ -495,7 +501,9 @@ class MultimodalTransformer(DecoderWrapper):
         (`attention_pairwise_mask`, `attention_key_positions`, `attention_key_runs`,
         `attention_key_valid`), the count of its loop's passes a call runs (`loop_passes`) and the piece
         of its loop a scoring call runs (`loop_piece`) are the language model's
-        (`CausalTransformer.hidden_and_mtp_inputs`):
+        (`CausalTransformer.hidden_and_mtp_inputs`); a scoring walk's later pieces read the media its
+        opening piece fused (`fused`, `fusion`) in place of running the towers again, `conditioning` then
+        holding its context alone:
         the tokens as the decoder reads them, so the cursor counts the places the layers do. The
         media replace their placeholders in place, so a token's keys are the same places with media
         fused as without.
@@ -518,12 +526,13 @@ class MultimodalTransformer(DecoderWrapper):
             kept(cursor, jnp.where(valid.any(axis=1), following, cursor.value), POSITION)
         # The towers read the media; the language model reads the context, and checks it.
         context, media = CrossContext.parted(conditioning)
-        if media is None and self.is_initializing():
+        if fused is None and media is None and self.is_initializing():
             if self.vision is not None:
                 self.conditioner.initialize_parameters()
             if self.reads_audio:
                 self.audio_conditioner.initialize_parameters()
-        fused = self._fused(tokens, image_indices, audio_indices, media, train=train)
+        if fused is None:
+            fused = self._fused(tokens, image_indices, audio_indices, media, train=train)
         return self.language_model.hidden_states(
             fused.tokens, train=train, decode=decode, input_embeddings=fused.embeddings,
             image_groups=image_groups, block_groups=block_groups, rotary_positions=rotary_positions,

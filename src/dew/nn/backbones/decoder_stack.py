@@ -46,7 +46,7 @@ from ..inspection import counted, current_component, current_positions, watched_
 from ..kernels import generation
 from ..kv_cache import cache_at_layer, cache_from_layer, regrouped_rows
 from ..moe import BANKED_EXPERTS, ROUTER_COLLECTION, at_iteration, experts_apart, holds_experts
-from ..pass_rules import LATEST, SAMPLERS, PassRule, ResidualReads, TimeReads
+from ..pass_rules import SAMPLERS, WALKS, PassRule, ResidualReads, TimeReads, Walk
 from ..residuals import RESIDUALS, with_gathered
 from ..sharding import (
     constrained,
@@ -445,7 +445,12 @@ class Loop:
         chooses its passes itself (a shared cache, an exit threshold), moves its state by a share of its
         steps (`euler`) or repeats several blocks (`blocks`)."""
         return not (self.shared_cache or self.exit_threshold is not None or self.euler
-                    or self.blocks is not None or self.sampler not in LATEST)
+                    or self.blocks is not None or not self.walk.latest)
+
+    @property
+    def walk(self) -> Walk:
+        """How its later evaluations walk (`sampler`'s `pass_rules.Walk`): which drivers run it."""
+        return WALKS[self.sampler]
 
     def schedule(self, num_layers: int) -> tuple[tuple[int, int], ...]:
         """The blocks the loop repeats over a stack of `num_layers` layers, in order: its `blocks`, or its
@@ -521,10 +526,12 @@ class Loop:
     def __post_init__(self):
         if self.steps < 1:
             raise ValueError(f"a loop runs its stack at least once, got steps={self.steps}")
-        if self.horizon is not None and (self.sampler != "spread" or self.horizon < 2):
+        if self.sampler not in SAMPLERS:
+            raise ValueError(f"a sampler is one of {SAMPLERS}, got {self.sampler!r}")
+        if self.horizon is not None and (not self.walk.spaced or self.horizon < 2):
             raise ValueError(f"a horizon spaces a spread walk's times over at least two evaluations, got "
                              f"horizon={self.horizon} under the {self.sampler!r} sampler")
-        if self.sampler == "spread" and self.horizon is None and self.steps >= 2:
+        if self.walk.spaced and self.horizon is None and self.steps >= 2:
             # The walk's times fixed at the count it is made at, whatever count a run later sets; a walk of
             # one evaluation spaces none, and the first count of two or more a run sets fixes them.
             object.__setattr__(self, "horizon", self.steps)
@@ -556,8 +563,6 @@ class Loop:
         elif self.rule is not None and not self.implicit:
             raise ValueError(f"a later pass's rule ({type(self.rule).__name__}) replaces an implicit loop's "
                              "θ-method: it takes implicit")
-        if self.sampler not in SAMPLERS:
-            raise ValueError(f"a sampler is one of {SAMPLERS}, got {self.sampler!r}")
         if self.sampler != "fixed" and not (isinstance(self.rule, ResidualReads)
                                             and isinstance(self.rule.read_at, TimeReads)):
             raise ValueError(f"the {self.sampler!r} sampler reads its evaluations at times between the "
@@ -607,13 +612,13 @@ class Loop:
         if not isinstance(rule.read_at, TimeReads) and self.steps > rule.read_at.passes:
             raise ValueError(f"a loop of {self.steps} passes reads by pass, and its reads hold rows for "
                              f"{rule.read_at.passes} passes: run at most {rule.read_at.passes}")
-        if self.sampler == "heun" and self.steps % 2 == 0:
+        if self.walk.paired and self.steps % 2 == 0:
             raise ValueError(f"Heun's steps take two evaluations each after the first pass, an odd count, "
                              f"got steps={self.steps}")
-        if self.sampler not in LATEST and self.backprop_steps is not None:
+        if not self.walk.latest and self.backprop_steps is not None:
             raise ValueError(f"the {self.sampler!r} sampler's evaluations are steps of one walk, each "
                              "reading the walk so far: it cuts no gradient between them (backprop_steps)")
-        if self.sampler in ("euler", "heun") and self.exiting:
+        if self.walk.integrates and self.exiting:
             raise ValueError(f"under the {self.sampler!r} sampler an evaluation is a step of an integration, "
                              "no estimate: only the last exits, so it takes no exits and no exit_gate")
 

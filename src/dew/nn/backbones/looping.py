@@ -63,7 +63,6 @@ from ..dropout import adapter_dropout
 from ..kv_cache import row_axis
 from ..nested import nested
 from ..pass_rules import (
-    LATEST,
     AnchorShift,
     ResidualReads,
     TimeReads,
@@ -404,10 +403,10 @@ def residual_reads(loop: Loop | None) -> ResidualReads | None:
 
 def _walked_weights(loop: Loop, reads: ResidualReads, step: int) -> jax.Array:
     """Later pass `step`'s (from 1) weights over its reads' rows in a walk from the last estimate
-    (`pass_rules.LATEST`): by pass, its own row; by time, its sampler's time (`latest_time`), a `fixed` walk's
+    (`Walk.latest`): by pass, its own row; by time, its sampler's time (`latest_time`), a `fixed` walk's
     0 at the second pass and 1 after it, the walk that trains, wherever another sampler's walk is
     `sampled`."""
-    sampler = loop.sampler if loop.sampler in LATEST else "fixed"
+    sampler = loop.sampler if loop.walk.latest else "fixed"
     return reads.row_weights(index=step - 1, tau=latest_time(sampler, step, loop.horizon or loop.steps))
 
 
@@ -685,7 +684,7 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, driven: Driven
         return _piece(model, x, piece, driven, inputs)
     if refining is not None:
         _refuse_refining(model, decode=decode, driven=driven)
-    if loop is not None and loop.sampler not in LATEST and passes is not None:
+    if loop is not None and not loop.walk.latest and passes is not None:
         raise ValueError(f"the {loop.sampler!r} sampler walks every evaluation its steps plan "
                          "(`pass_rules.evaluation_plan`), which a count given per call would cut short")
     if loop is None:
@@ -801,7 +800,7 @@ def walks_fixed(loop: Loop) -> bool:
     every block run. No shared cache, no sampler but the fixed walk, and no exit threshold, which stops the
     passes at a gate, a rule a caller's own stop would race; a gate under none weighs no inference's pass,
     which runs as the loop's last does."""
-    sampled = residual_reads(loop) is not None and loop.sampler not in LATEST
+    sampled = residual_reads(loop) is not None and not loop.walk.latest
     return not (loop.exit_threshold is not None or loop.shared_cache or sampled)
 
 
@@ -1275,9 +1274,9 @@ class _Passes:
         reads = residual_reads(loop)
         sows = (answers_refined(loop) and module.is_mutable_collection(REFINEMENT)
                 and not module.is_initializing())
-        if sows and loop.sampler in LATEST and passes is None and not self.stops:
+        if sows and loop.walk.latest and passes is None and not self.stops:
             self.estimates = []
-        if reads is not None and loop.sampler not in LATEST:
+        if reads is not None and not loop.walk.latest:
             x, bank = self.sampled(module, x, bank)
         else:
             # A count given per call runs every later pass the loop's `steps` allow under one scan, each where
@@ -1288,7 +1287,7 @@ class _Passes:
             # The walk's ends, cut from the gradient: what an objective reads of the forward it ran, sown
             # where a refined query answers it (`answers_refined`), a loop by pass sowing none; beside them
             # every later pass's estimate where a walk from the last estimate collects them.
-            before = self.before if loop.sampler in LATEST and passes is None else None
+            before = self.before if loop.walk.latest and passes is None else None
             estimates = jnp.concatenate(self.estimates) if self.estimates else None
             for name, value in (("anchor", self.injected), ("first", self.first_offsets), ("last", bank),
                                 *((("before", before),) if before is not None else ()),
@@ -1383,7 +1382,7 @@ class _Passes:
             # One evaluation, its first pass: no offsets formed where none are read or sown.
             return x, first
         assert reads is not None and first is not None
-        if loop.sampler in ("euler", "heun") and len(plan) > 1 and _coda_reads_block(module, self.span):
+        if loop.walk.integrates and len(plan) > 1 and _coda_reads_block(module, self.span):
             # Its coda reads the state its integration ends at, which no evaluation's layers published.
             raise ValueError(f"under the {loop.sampler!r} sampler the coda reads the integration's endpoint, "
                              "which no evaluation of the block published: a coda reading what the block's "
@@ -1415,7 +1414,7 @@ class _Passes:
         plus its endpoint's offsets (one Euler step's, its one evaluation's own, never rebuilt from its
         offsets)."""
         loop = self.loop
-        if loop.sampler in ("euler", "heun") and evaluations > 1:
+        if loop.walk.integrates and evaluations > 1:
             wide = at_least_fp32(x.dtype)
             assert self.injected is not None
             endpoint = self.injected.astype(wide) + jnp.sum(latest, axis=0)

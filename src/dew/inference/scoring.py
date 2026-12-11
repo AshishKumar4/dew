@@ -319,8 +319,10 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
         (`_selected`: oldest first, at most `rows` requests looked at a pass), each once and before any
         step, so serving them compiles none: a known offline workload, submitted whole, then run
         (`run`), compiles its own passes' programs alone, not every shape the task serves at (row
-        15396). The task says which (`Scoring.compile_passes`): a decision's text passes', a pass of images
-        compiling on its first. `programs` holds their shapes beside those compiled up front.
+        15396), whether the server was built to compile the task's whole ladder behind its first answer
+        (`from_task`) or not: the workload, once known, is its preparation. The task says which programs
+        (`Scoring.compile_passes`): a decision's text passes' and its passes of images'. `programs` holds
+        their shapes beside those compiled up front.
 
         `behind`, the first pass's program alone before it returns, so the first step scores at once, and
         every other pass's on a thread of its own, under one block that compiles them at once
@@ -337,6 +339,9 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
                              "thread of its own; within a block compiling at once (compiled_together) it "
                              "compiles none before the block ends")
         self._joined()
+        # The known workload is the server's preparation: no ladder of shapes its passes do not take compiles
+        # behind its steps (`from_task`'s), a later request's pass compiling its own as it runs.
+        self._lazy = False
         # The queue as each step finds it, over counts of its own: a request leaves it when its rows are all
         # taken (a step answers it), and one cancelled as a step drops it, at its first row.
         left = collections.deque(self._waiting.queue)

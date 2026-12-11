@@ -251,12 +251,10 @@ def test_a_decoder_gains_a_loop_over_its_own_block_that_one_pass_leaves_as_it_wa
     assert_forwards_alike(lambda tokens: walked(blocks[1], params, tokens, plan), (blocks[1], params),
                           lambda seed: (tokens(jax.random.key(seed)),), "a loop of blocks walked in pieces",
                           seeds=ONE_PASS_SEEDS)
-    # A gated loop's later piece leaves its unread coda to the closing piece, which reads what the block's
-    # last pass publishes: layer 3, after the block, shares layer 2's keys and values.
+    # A gated loop's coda runs in its closing piece alone: layer 3 shares layer 2's keys and values.
     gated = plain.clone(kv_shared_layers=(3,), loop=Loop(2, step_norm=False, layers=(1, 3), exit_gate=True))
     held = nn.unbox(gated.init(rng, ids))
-    np.testing.assert_array_equal(walked(gated, held, ids, (("opened", 0), ("later", 0), ("closed", 0))),
-                                  gated.apply(held, ids))
+    np.testing.assert_array_equal(walked(gated, held, ids, plan[:2] + plan[-1:]), gated.apply(held, ids))
 
 
 QWEN35 = Path(__file__).with_name("fixtures") / "hf" / "qwen35-tiny"
@@ -1205,10 +1203,18 @@ def test_a_looped_decoders_program_holds_one_pass_whatever_its_count(loop):
     a loop, where each pass traced alone grew it by a pass, a stop's by its every bucket of rows, nearly
     doubling it (row 16020). A stop's rule reads one logit a pass (`RowStop.rule`), a few ops each."""
     def lowered(steps):
-        model = tiny(num_layers=4, loop=loop(steps))
-        variables = jax.eval_shape(model.init, jax.random.key(0), jnp.zeros((2, 12), jnp.int32))
-        text = jax.jit(model.apply).lower(variables, jnp.zeros((2, 12), jnp.int32)).as_text()
-        return text.count(" = "), text.count("stablehlo.while")
+        # The lowered module's operations, every region's walked (`compiler_ir`): their count and its loops'.
+        model, ids = tiny(num_layers=4, loop=loop(steps)), jnp.zeros((2, 12), jnp.int32)
+        names = []
+
+        def walk(operation):
+            names.append(operation.name)
+            for block in (block for region in operation.regions for block in region.blocks):
+                for inner in block.operations:
+                    walk(inner.operation)
+        walk(jax.jit(model.apply).lower(jax.eval_shape(model.init, jax.random.key(0), ids), ids)
+             .compiler_ir().operation)
+        return len(names), names.count("stablehlo.while")
 
     (four, loops), (eight, _) = lowered(4), lowered(8)
     assert loops >= 1 and eight - four < four / 10

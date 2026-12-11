@@ -398,9 +398,7 @@ def test_a_slot_release_over_a_tier_3_backbone_scores_and_serves_by_transformers
     assert served["choice"] == alone.choice
     rounded = [round(float(value), 4) for value in alone.probabilities]
     assert served["probabilities"] == dict(zip(alone.options, rounded, strict=True))
-    # A tier-3 backbone describes its loop and runs it whole (`WalksInPieces`): the release looped scores a
-    # pass of rows through its looped forward, each score moved off the unlooped one's.
-    loop = Loop(steps=2, layers=(0, 1), step_norm=False)
+    loop = Loop(2, step_norm=False, layers=(0, 1))
     looped = dataclasses.replace(bundle, model=bundle.model.with_loop(loop)).pipeline()
     twice = looped.scored([row(seed) for seed in range(PASS_ROWS)])
     assert all(np.isfinite(scores).all() and not np.array_equal(scores, once)

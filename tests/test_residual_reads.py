@@ -118,16 +118,11 @@ def test_a_residual_read_loop_refuses_what_moves_or_skips_its_evaluations():
     none, or of a call that opens no `REFINEMENT` to sow it in; a U-Net's loop across the channels its
     middle stage's first residual block changes."""
     by_pass, by_time = ResidualReads(1, PassReads(3)), ResidualReads(1, TimeReads(3))
-    with pytest.raises(ValueError):
-        Loop(3, step_norm=False, implicit=True, rule=by_pass)
-    with pytest.raises(ValueError):
-        Loop(3, step_norm=False, shared_cache=True, rule=by_pass)
-    with pytest.raises(ValueError):
-        Loop(4, step_norm=False, rule=by_pass)
-    with pytest.raises(ValueError):
-        Loop(3, step_norm=False, sampler="rising", rule=by_pass)
-    with pytest.raises(ValueError):
-        Loop(4, step_norm=False, sampler="heun", rule=by_time)
+    for steps, rule, fields in ((3, by_pass, {"implicit": True}), (3, by_pass, {"shared_cache": True}),
+                                (4, by_pass, {}), (3, by_pass, {"sampler": "rising"}),
+                                (4, by_time, {"sampler": "heun"})):
+        with pytest.raises(ValueError):
+            Loop(steps, step_norm=False, rule=rule, **fields)
     with pytest.raises(ValueError):
         ResidualReads(3, PassReads(3)).sub_blocks((0, 2))
     for rule, mutable in ((by_pass, [REFINEMENT]), (by_time, [])):
@@ -202,13 +197,11 @@ def test_a_walks_sown_ends_are_what_its_refined_query_reads(moved):
             assert_as_exact(walked(queried=False), dew_path(walked(queried=True)), draw,
                             f"a spread walk of {steps} passes", seeds=SPREAD_SEEDS,
                             truth_fn=walked(queried=True, model=model.clone(dtype=jnp.float64)))
-    for sampler in ("spread", "rising", "euler"):
-        two = decoder(Loop(2, step_norm=False, sampler=sampler, rule=ResidualReads(1, TimeReads(3))))
+    for sampler, steps in (("spread", 1), ("rising", 2), ("euler", 2)):
+        # Each rebuilt from its record (a spread walk's at one evaluation) and run at two.
+        loop = Loop(steps, step_norm=False, sampler=sampler, rule=ResidualReads(1, TimeReads(3)))
+        two = decoder(from_record(Loop, to_record(loop, Loop))).with_passes(2)
         np.testing.assert_array_equal(two.apply(variables, tokens), looped.apply(variables, tokens))
-    # A spread walk of one evaluation is rebuilt from its record and runs at two as any spread walk does.
-    one = Loop(1, step_norm=False, sampler="spread", rule=ResidualReads(1, TimeReads(3)))
-    rebuilt = decoder(from_record(Loop, to_record(one, Loop))).with_passes(2)
-    np.testing.assert_array_equal(rebuilt.apply(variables, tokens), looped.apply(variables, tokens))
 
     def asked(params, *, forward: bool):
         bound = {**variables, "params": params}

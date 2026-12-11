@@ -1200,21 +1200,24 @@ class Decide(SavedRunTask, InItsForm):
 
     def compile_passes(self, variables: Variables | None,
                        passes: Sequence[PlannedPass[Encoded] | Sequence[Encoded]], *,
+                       seen: Sequence["PlannedPass[_Row]"] = (),
                        confidence_exit: ConfidenceExit | None = None) -> tuple[PassShape, ...]:
         """Compile the program each of `passes` runs over `variables`: a pass's text rows as a server's plan
         placed them (`PlannedPass`, `dew.inference.scoring.ScoringServer.compile_waiting`), or its rows alone,
         placed here as a plan places them (`_planned`); its shape and its own rows' options and question
         slots, a pass widening them a program of its own (`_widths`), each program once, all at once
-        (`_compiled`), under `confidence_exit` where given; the shapes compiled."""
+        (`_compiled`), under `confidence_exit` where given; and each pass of rows holding images a server's
+        plan placed (`seen`) from the preparation its pass runs (`_seen_forward`). The shapes compiled."""
         return self._compiled(variables, [rows if isinstance(rows, PlannedPass) else self._planned(rows)
-                                          for rows in passes], confidence_exit)
+                                          for rows in passes], confidence_exit, seen)
 
     def _compiled(self, variables: Variables | None, passes: Sequence[PlannedPass[Encoded]],
-                  confidence_exit: ConfidenceExit | None) -> tuple[PassShape, ...]:
-        """`passes`, each placed once: each program they run (its shape and widths, under `confidence_exit`
-        where given) compiled together, once, over one pass of it; each program's shape, its options and
-        question slots its own (two passes of one shape and other widths are two programs), in `pass_shapes`'
-        order."""
+                  confidence_exit: ConfidenceExit | None, seen: Sequence["PlannedPass[_Row]"] = ()
+                  ) -> tuple[PassShape, ...]:
+        """`passes`, each placed once, and the passes of images `seen`: each program they run (its shape and
+        widths, under `confidence_exit` where given) compiled together, once, over one pass of it; each
+        program's shape, its options and question slots its own (two passes of one shape and other widths are
+        two programs), in `pass_shapes`' order."""
         mesh = mesh_of(self.variables if variables is None else variables)
         programs: dict[tuple[PassShape, int, int | None], PlannedPass[Encoded]] = {}
         for planned in passes:
@@ -1222,8 +1225,12 @@ class Decide(SavedRunTask, InItsForm):
         with contextlib.nullcontext() if mesh is None else jax.set_mesh(mesh), compiled_together():
             for planned in programs.values():
                 self._forwarded(planned, variables, confidence_exit=confidence_exit)
+            for images in seen:
+                # A pass's images are its program's operands too: each pass lowered, alike ones once.
+                self._seen_forward(images, variables, confidence_exit)
         at = {shape: index for index, shape in enumerate(self.pass_shapes)}
-        held = sorted((key for key in programs if key[0] in at),
+        keys = {*programs, *((images.shape, images.options, images.questions) for images in seen)}
+        held = sorted((key for key in keys if key[0] in at),
                       key=lambda key: (at[key[0]], key[1], key[2] or 0))
         return tuple(replace(shape, options=options,
                              questions=shape.questions if questions is None else questions)
@@ -1265,6 +1272,25 @@ class Decide(SavedRunTask, InItsForm):
         long as its rows, its question and option slots their widest: `_WirePlan.final`), under
         `confidence_exit` where given. A server's pass counts its tokens in `counted` (`PassTokens`) at
         that shape, and the windows each later pass of a stopping loop ran, as a text pass does."""
+        shape = planned.shape
+        encoded, (scores, exits, widths) = self._seen_forward(planned, variables, confidence_exit)
+        if counted is not None:
+            counted.add(shape, len(encoded), encoded, None if widths is None else np.asarray(widths))
+        scores, exits = np.asarray(scores), None if exits is None else np.asarray(exits)
+        return [RowScores(scores[index, :len(row.questions)],
+                          None if exits is None else exits[index, :len(row.questions)])
+                for index, row in enumerate(encoded)]
+
+    def _seen_forward(self, planned: "PlannedPass[_Row]", variables: Variables | None,
+                      confidence_exit: ConfidenceExit | None
+                      ) -> tuple[list[Encoded], tuple[jax.Array, jax.Array | None, jax.Array | None]]:
+        """`planned`'s rows, which hold images, and `_forward` over them collated at its planned shape (a row
+        a window, as long as its rows, its question and option slots their widest: `_WirePlan.final`), their
+        images joined (`Images.joined`): the one preparation a served pass of images runs (`_seen_pass`) and
+        a warm-up lowers (`compile_passes`), its values their shapes alone within a block compiling at once
+        (`walking.staged`)."""
+        from dew.decision.walking import staged
+
         assert self.processor is not None, "a row of images was laid out with the processor"
         shape = planned.shape
         encoded = [row.encoded for row in planned.rows]
@@ -1273,14 +1299,8 @@ class Decide(SavedRunTask, InItsForm):
                                         options=planned.options, context_length=self.context_length,
                                         width=shape.length, attention=self.layout.attention)
         held = self.variables if variables is None else variables
-        scores, exits, widths = self._forward(held, inputs, media=Images.joined(self.processor, seen),
-                                              confidence_exit=confidence_exit)
-        if counted is not None:
-            counted.add(shape, len(encoded), encoded, None if widths is None else np.asarray(widths))
-        scores, exits = np.asarray(scores), None if exits is None else np.asarray(exits)
-        return [RowScores(scores[index, :len(row.questions)],
-                          None if exits is None else exits[index, :len(row.questions)])
-                for index, row in enumerate(encoded)]
+        return encoded, self._forward(held, staged(inputs), media=staged(Images.joined(self.processor, seen)),
+                                      confidence_exit=confidence_exit)
 
     @property
     def context_length(self) -> int | None:
@@ -1466,11 +1486,13 @@ class Decide(SavedRunTask, InItsForm):
         logits = program(type(model).logits, static_argnums=(0,))(model, variables, inputs, media=media)
         return logits, None, None
 
-    def _windows_holding(self, length: int, count: int) -> int:
-        """The fewest windows a pass shape of `length` declares that hold `count` (`pass_shapes`), where a
-        confidence exit's unsure windows run on; `count` where none of them does."""
-        return min((shape.rows for shape in self.pass_shapes
-                    if shape.length == length and shape.rows >= count), default=count)
+    def _plan_holding(self, mesh: jax.sharding.Mesh | None, length: int, count: int) -> RowPlan | None:
+        """The plan of the fewest windows a pass shape of `length` declares (`pass_shapes`) whose places over
+        every process (`RowPlan.global_rows`) hold `count` windows, the unit a confidence exit counts its
+        unsure windows in (`walking._unsure_first`), where they run on; None where none does."""
+        plans = [RowPlan.over(mesh, shape.rows) for shape in self.pass_shapes if shape.length == length]
+        return min((plan for plan in plans if plan.global_rows >= count), key=lambda plan: plan.global_rows,
+                   default=None)
 
     def tournament(self, state: JSON, questions: Mapping[str, Question], *,
                    rounds: Knockout | Finalists = LAYA_ROUNDS) -> dict[str, Answer]:
@@ -2152,15 +2174,18 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
         return plan.final(rows)
 
     def compile(self, variables: Variables) -> tuple[PassShape, ...]:
-        # The text passes' programs (`Decide.pass_shapes`); a pass of images compiles on its first.
+        # The text passes' programs (`Decide.pass_shapes`); a pass of images, whose images no ladder knows,
+        # compiles on its first.
         return self.decide.compile_scoring(variables, confidence_exit=self.confidence_exit)
 
     def compile_passes(self, variables: Variables, passes: Sequence[Sequence[_Row]]) -> tuple[PassShape, ...]:
-        # Each text pass's program as its plan placed it (`Decide.compile_passes`); a pass of images compiles
-        # on its first.
+        # Each pass's program as its plan placed it (`Decide.compile_passes`): its text rows', or its rows and
+        # images as its pass prepares them (`Decide._seen_forward`).
+        placed = list(map(self._placed, passes))
         texts = [planned.over([row.encoded for row in planned.rows])
-                 for planned in map(self._placed, passes) if planned.rows[0].media is None]
-        return self.decide.compile_passes(variables, texts, confidence_exit=self.confidence_exit)
+                 for planned in placed if planned.rows[0].media is None]
+        seen = [planned for planned in placed if planned.rows[0].media is not None]
+        return self.decide.compile_passes(variables, texts, seen=seen, confidence_exit=self.confidence_exit)
 
 
 @dataclass(frozen=True)

@@ -109,21 +109,24 @@ def walked(decide: Decide, variables: Variables, inputs: DecisionInputs, media: 
     opened = program(type(model).scoring_opened, static_argnums=(0,), static_argnames=("block",))
     later = program(type(model).scoring_later, static_argnums=(0,), static_argnames=("block",))
     answered = program(type(model).scoring_answered, static_argnums=(0,))
+    # The media's token fields alone after the first piece, which fuses its images once
+    # (`ScoringCarry.fused`): no later piece holds their payloads.
+    fields = None if media is None else media.replace(conditioning={})
 
     def onward(held, inputs, start: int, end: int, block: int):
         # A host scalar each step, one program for every step (`abstract_signature`), no device touched.
         for step in range(start, end):
-            held = later(model, variables, held, inputs, np.int32(step), media=media, block=block)
+            held = later(model, variables, held, inputs, np.int32(step), media=fields, block=block)
         return held
 
     def ran(held, inputs, start: int, end: int):
         # The last block's passes from `start`, then the head's read.
         held = onward(held, inputs, start, end, last)
-        return held, answered(model, variables, held, inputs, media=media)
+        return held, answered(model, variables, held, inputs, media=fields)
     # Every block before the last walked whole, each later one opened from the walk the one before left.
     held = opened(model, variables, inputs, media=media)
     for block in range(1, last + 1):
-        held = opened(model, variables, inputs, media=media, held=onward(held, inputs, 1, steps, block - 1),
+        held = opened(model, variables, inputs, media=fields, held=onward(held, inputs, 1, steps, block - 1),
                       block=block)
     held, logits = ran(held, inputs, 1, after)
     staging = compiling_together()
@@ -152,29 +155,38 @@ def walked(decide: Decide, variables: Variables, inputs: DecisionInputs, media: 
         gone = ran(walk, relaid, after, steps)[1]
         return program(_returned, static_argnames="devices")(logits, gone, back, devices=devices)
 
-    def taken(rows: int):
+    def taken(plan: RowPlan):
         # The windows running on, placed as a pass of that many is, so its programs are that pass's.
-        plan = RowPlan.over(mesh_of(variables), rows)
         kept, held_inputs = program(_taken, static_argnames=("count", "reads_offsets"))(
             (held, inputs), order, count=plan.global_rows, reads_offsets=offsets)
         put, put_offsets = _placing(plan)
         walk = _by_rows(kept, put, put_offsets, reads_offsets=offsets)
         gone = ran(walk, _mapped(put, held_inputs), after, steps)[1]
-        return merged(logits, gone, sure, order, count=plan.global_rows), plan.global_rows
+        return merged(logits, gone, sure, order, count=plan.global_rows)
 
     width, length = inputs.tokens.shape
+
+    def holding(count: int) -> RowPlan | None:
+        # The fewest of a declared pass's windows over every process that hold `count` unsure windows, both
+        # counted over the whole pass (`Decide._plan_holding`); None where that is the pass's every window,
+        # each then running on as it is.
+        plan = decide._plan_holding(mesh_of(variables), length, count)
+        return plan if plan is not None and plan.global_rows < width else None
+
     if staging:
         # Every continuation the walk may take, lowered with the pass's own programs.
-        if after < steps and (moving is not None or media is not None):
-            whole()
         if after < steps and moving is not None:
+            whole()
             (per, *sizes), devices = _halvings(moving), _devices(moving.plan)
             for size in sizes:
                 moved(moving, [[_whole(moving, device * per + index) for index in range(size)]
                                for device in range(devices)])
-        elif after < steps and media is None:
-            for rows in sorted({decide._windows_holding(length, count) for count in range(1, width + 1)}):
-                taken(rows)
+        elif after < steps:
+            plans = {None} if media is not None else {holding(count) for count in range(1, width + 1)}
+            for plan in sorted(plans - {None}, key=lambda plan: plan.global_rows):
+                taken(plan)
+            if None in plans:
+                whole()
         return logits, None, None
     widths = [width] * (after - 1)
     documents = None if moving is None else _documents(moving, sure)
@@ -186,12 +198,10 @@ def walked(decide: Decide, variables: Variables, inputs: DecisionInputs, media: 
         elif size:
             logits = moved(moving, _filled(moving, windows, size))
         widths += [size * _devices(moving.plan) * moving.plan.processes] * (steps - after)
-    elif after < steps and media is not None and int(going):
-        logits = whole()
-        widths += [width] * (steps - after)
     elif after < steps and (count := int(going)):
-        logits, ran_on = taken(decide._windows_holding(length, count))
-        widths += [ran_on] * (steps - after)
+        plan = None if media is not None else holding(count)
+        logits = whole() if plan is None else taken(plan)
+        widths += [width if plan is None else plan.global_rows] * (steps - after)
     return logits, passes, jnp.asarray(widths + [0] * (steps - 1 - len(widths)), jnp.int32)
 
 
@@ -409,7 +419,7 @@ def _by_rows(held: ScoringCarry, first, second, *, reads_offsets: bool) -> Scori
                            store=_mapped(first, loop.store), left=_mapped(first, loop.left),
                            bank=offsets(loop.bank), first=offsets(loop.first))
     return held._replace(loop=walked, conditioning=_mapped(first, held.conditioning),
-                         spanned=_mapped(first, held.spanned))
+                         spanned=_mapped(first, held.spanned), fused=_mapped(first, held.fused))
 
 
 def _taken(tree, order: jax.Array, *, count: int, reads_offsets: bool):
