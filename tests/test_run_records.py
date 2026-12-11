@@ -9,8 +9,6 @@ import dataclasses
 import functools
 import json
 
-import pytest
-
 from dew import registry
 from dew.config import ObjectiveConfig
 from dew.config.diffusion import DiffusionRunConfig
@@ -35,11 +33,10 @@ def test_a_record_keeps_what_it_states_and_defaults_what_it_lacks(tmp_path):
     assert LMRunConfig.from_dict({}).objective == ObjectiveConfig(functools.partial(
         registry.objectives["lm"]))
 
-    # A field a decoder lost since is a saved run's to read without; a live record holding one is refused
-    # (row 16200: a decoder's retired attention pin was dropped from a live record unsaid).
+    # A field a decoder lost since is a saved run's to read without; a live record keeps it, for its model to
+    # take or refuse (row 16200: a decoder's retired attention pin was dropped from a live record unsaid).
     record = LMRunConfig().record()
     record["fields"]["model"]["fields"]["attention_impl"] = "reference"
-    with pytest.raises(ValueError):
-        LMRunConfig.read(record)
+    assert written(LMRunConfig.read(record))["model"]["fields"]["attention_impl"] == "reference"
     (tmp_path / "run.json").write_text(json.dumps(record))
     assert "attention_impl" not in written(LMRunConfig.load(str(tmp_path / "run.json")))["model"]["fields"]

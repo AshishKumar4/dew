@@ -487,6 +487,7 @@ def mode_packed_fit(args) -> dict:
 
     import jax
 
+    searched = Heard("the step's search starts", "the step keeps no rung record")  # (`searched_from`)
     trainer = token_trainer(args.name, args.run_dir, args.fsdp_size, args.seq_len)
     restored_step, restored = restored_state(trainer)
     data = token_data(args, packed=True, loading=Loading(workers=args.workers, worker_buffer=1))
@@ -503,7 +504,7 @@ def mode_packed_fit(args) -> dict:
         "restored_dataset_state": restored,
         "dataset_state": final_position,
         "windows": seen,
-        "train_len": data.records,
+        "train_len": data.records, "searched": searched.said,
     }
 
 
@@ -605,7 +606,6 @@ def failing_local_directory(checkpoints, directory: Path | None, step: int):
 def mode_fit(args) -> dict:
     import jax
 
-    searched = Heard("the step's search starts", "the step keeps no rung record")  # (`searched_from`)
     trainer = build_trainer(args.name, args.run_dir, args.fsdp_size,
                             local_dir=args.local_dir, local_every=args.local_every)
     checkpoints = trainer.checkpoints
@@ -677,7 +677,7 @@ def mode_fit(args) -> dict:
             for path, leaf in jax.tree_util.tree_flatten_with_path(variables)[0]})
     _, final_position = restored_state(trainer)
     return {
-        "step": int(as_numpy(state.step)), "searched": searched.said,
+        "step": int(as_numpy(state.step)),
         # A leaf whose shards are this process's and another's, not one replicated over both.
         "split_between_processes": any(not leaf.is_fully_addressable and not leaf.is_fully_replicated
                                        for leaf in jax.tree.leaves(state.variables)),

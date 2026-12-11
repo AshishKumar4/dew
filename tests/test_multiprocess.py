@@ -830,12 +830,14 @@ def pool_checkpoint(tmp_path_factory):
 
 
 @pytest.mark.distributed
-def test_a_pools_later_start_takes_the_rung_every_process_recorded(tmp_path):
+@pytest.mark.shared_setup("packed_checkpoint")
+def test_a_pools_later_start_takes_the_rung_every_process_recorded(tmp_path, packed_checkpoint):
     """Each process of a pool records the rung its step's search settled (`dew.training.rungs`), and a later
     start of the step takes it where every process holds it alike, its search beginning there on each (row
     16106: every start of a two-node run searched its rungs again, a pool keeping no record)."""
-    flags = {"name": "rungs", "fsdp_size": 2, "steps": 1, "records": RECORDS}
-    cold, warm = (run_pool("fit", tmp_path / start, 2, run_dir=tmp_path / f"{start}-run", **flags)
+    flags = {"name": "rungs", "fsdp_size": 1, "steps": 1, "tokens": packed_checkpoint["corpus"].train,
+             "seq_len": PACKED_SEQ_LEN}
+    cold, warm = (run_pool("packed_fit", tmp_path / start, 2, run_dir=tmp_path / f"{start}-run", **flags)
                   for start in ("cold", "warm"))
     began = [report["searched"][-1].split(":")[0] for report in cold]
     assert began == ["the step's search starts afresh"] * 2, cold
