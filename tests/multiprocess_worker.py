@@ -680,6 +680,7 @@ def mode_local_made(args, *, lost: bool = False) -> dict:
     import pytest
     from jax.experimental import multihost_utils
 
+    from dew._coordination import PeerFailure
     from dew.checkpoints import Checkpoints
     from dew.config import TrainerConfig
 
@@ -731,8 +732,11 @@ def mode_local_made(args, *, lost: bool = False) -> dict:
     with config._reading(args.name, prepared) as unchanged:
         assert unchanged.checkpoints.control(2)["committed_tokens"] == 0
     write(1)
-    with pytest.raises(ValueError), config._reading(args.name, prepared):
+    failure = PeerFailure if lost and jax.process_index() == 1 else ValueError
+    with pytest.raises(failure) as refused, config._reading(args.name, prepared):
         pytest.fail("reopened a replaced local checkpoint")
+    if isinstance(refused.value, PeerFailure):
+        assert refused.value.rank == 0 and refused.value.phase == "resume metadata"
 
     def own(tree) -> list[np.ndarray]:
         return [np.asarray(shard.data) for leaf in jax.tree.leaves(tree) for shard in leaf.addressable_shards]
