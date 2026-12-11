@@ -367,7 +367,7 @@ class Mamba(nn.Module):
         # The conv and the scan run in fp32, as the reference's torch path casts them, or in the model's own
         # dtype where it is wider: the conv's output rounded to a 16-bit layer's dtype under the fast forms,
         # as mamba_ssm's fast path gives it, held its cotangent past its layer in a trainer's step
-        # (test_step_memory_2's mamba case, train 1655).
+        # (test_step_memory's mamba case, train 1655).
         wide = at_least_fp32(mixed.dtype)
         taps, bias = self.conv1d()
         if shards > 1:

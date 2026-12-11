@@ -22,6 +22,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import jax
+import numpy as np
 import pytest
 from model_support import attending
 from process_support import assert_exits_cleanly
@@ -51,6 +52,20 @@ def computes_in(task) -> str:
     """The dtype a loaded task's model states it computes in (`dew.nn.protocols.ComputesIn`), by name, or
     where it states none its parameters' (`dew.interop.release.computed_in`)."""
     return computed_in(None, task.model, task.variables)
+
+
+def placed_as(task, other):
+    """`task` with its weights placed as `other`'s, by its run's layout, a weight it holds on the host held
+    there: placed otherwise, a product split over other devices sums in another order (a decision's
+    probabilities 1 ulp apart). A task holding another tree than `other` (a release's MLP products apart
+    where the run's task packs them) runs another program, and holds its weights as it loaded them."""
+    if jax.tree.structure(task.variables) != jax.tree.structure(other.variables):
+        return task
+
+    def placed(leaf, like):
+        return jax.device_put(leaf, like.sharding) if isinstance(like, jax.Array) else np.asarray(leaf)
+
+    return dataclasses.replace(task, variables=jax.tree.map(placed, task.variables, other.variables))
 
 
 def evidence(recorded: str, kind: str) -> dict | None:
@@ -233,7 +248,8 @@ def test_an_earlier_mains_run_reads_back_answers_and_exports_alike(tmp_path, mon
     - it rebuilds from its record, in the compute it recorded, and where its objective declared a saved task
       then and the run recorded that declaration, pins its last checkpoint and loads as that task, computing
       in its run's dtype, which answers a request; `dew export` writes a release that loads back through
-      `dew.pipeline` and answers that request as the task its run loads, leaf for leaf (MF01);
+      `dew.pipeline` and, its weights placed as the run's task holds them, answers that request as that
+      task, leaf for leaf (MF01);
     - a run whose objective declared none at its main recorded none (the corpus's JEPA runs, saved before a
       JEPA encoder had a release: row 4313, `dew.inference.models.SavedModel`): pinning it and exporting it
       are refused."""
@@ -274,7 +290,7 @@ def test_an_earlier_mains_run_reads_back_answers_and_exports_alike(tmp_path, mon
     assert computes_in(loaded) == recorded_run.compute_dtype()
     answered(loaded)
     assert main(["export", str(run), str(release)]) == 0
-    assert answered_alike(answers(pipeline(str(release))), answers(loaded))
+    assert answered_alike(answers(placed_as(pipeline(str(release)), loaded)), answers(loaded))
 
 
 # The name `train` is given and the data's form are apart from each other and from the main that saved the

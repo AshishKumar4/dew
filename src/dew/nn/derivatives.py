@@ -110,7 +110,7 @@ def with_gradients_formed[Input, Gradients](d_input: Input, gradients: Gradients
     it held 28.35 GB: there it frees the optimizer's per-parameter update to move into the backward and hold
     its momenta to the update's stacked Newton-Schulz at the step's end, and leaves each gradient in its
     accumulation dtype until then. Its guards are tests/step_memory.py's (the step users run over every
-    registered mixer, tests/test_step_memory_*.py), which a reverse mode forming a parameter gradient
+    registered mixer, tests/test_step_memory.py), which a reverse mode forming a parameter gradient
     without it fails, and tests/test_declared_cells_memory.py's stack of every kernel family's products.
     Only floating arrays enter the barrier: an integer operand's zero cotangent (`float0`) and an unreached
     one (None) pass through as they are, and where no gradient is a floating array (an unhooked call's, a

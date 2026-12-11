@@ -145,8 +145,7 @@ def _stored_moments(b1: float, b2: float, eps: float, eps_root: float, nesterov:
             # One array is a pytree of one leaf, so optax updates the leaf alone.
             update, one = inner.update(gradient, optax.ScaleByAdamState(
                 count=state.count, mu=store.decoded(mu, signed=True), nu=store.decoded(nu, signed=False)))
-            if not isinstance(one, optax.ScaleByAdamState):
-                raise TypeError(f"scale_by_adam returned {type(one).__name__}")
+            assert isinstance(one, optax.ScaleByAdamState)
             count = one.count
             salt = fmix32(step + jnp.uint32(2 * index + 1) * jnp.uint32(0x165667B1))
             scaled.append(update)
