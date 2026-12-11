@@ -20,7 +20,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from flax import linen as nn
-from gpu_flow import cell
 from kernel_matrix import AXES, matrix_cell
 from reference_error import FEWEST_SEEDS, assert_as_exact
 from test_linear_attention import fused_case, fused_layer

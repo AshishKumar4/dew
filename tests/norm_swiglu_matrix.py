@@ -20,7 +20,6 @@ kernel named `pallas`, a call the kernel's requirements refuse (a norm wider tha
 
 import jax
 import jax.numpy as jnp
-from gpu_flow import cell
 from kernel_matrix import AXES, matrix_cell, ran_alone, traced_routes
 from reference_error import assert_as_exact, with_gradients
 

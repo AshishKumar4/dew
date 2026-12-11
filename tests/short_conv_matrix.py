@@ -13,7 +13,6 @@ import functools
 import jax
 import jax.numpy as jnp
 from fla_gdn_support import CONV_SHAPES
-from gpu_flow import cell
 from kernel_matrix import AXES, matrix_cell
 from reference_error import as_given, assert_as_exact
 from test_short_conv import documents, row_truth, run, training_draw
