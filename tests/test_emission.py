@@ -289,12 +289,24 @@ def test_a_launchs_cost_counts_a_scalar_predicate_as_the_gpu_computes_it(predica
     assert compiles.count == 0, compiles.programs
 
 
-def _waits(body, *scratch, warpgroups: int = 1) -> tuple:
-    """The paths a kernel of `body` over `scratch` waits through, each warpgroup's work outside its walks."""
-    kernel = plgpu.kernel(body, out_type=_ROW, num_threads=warpgroups, thread_name="wg",
+def _kernel_counted(body, *scratch, warpgroups: int = 1, out_type=_ROW, alike=None):
+    """A kernel of `body` over `scratch` counted (`emission.emitted`), its warpgroups in classes `alike`
+    counted once a class."""
+    kernel = plgpu.kernel(body, out_type=out_type, num_threads=warpgroups, thread_name="wg",
                           scratch_types=list(scratch))
-    return tuple(role.fixed.chains for role in emission.emitted(jax.make_jaxpr(kernel)(), warpgroups,
-                                                                 "wg").roles)
+    return emission.emitted(jax.make_jaxpr(kernel)(), warpgroups, "wg", alike=alike)
+
+
+def _costed_kernel(launch, *args):
+    """`launch`'s one kernel at `args`, its cost counted from its emission at no steps (`emission.costed`)."""
+    traced = jax.make_jaxpr(emission.costed(launch, Stated(steps=0, bytes_accessed=0)))(*args)
+    (kernel,) = [each for each in programs.equations(traced.jaxpr) if "cost_estimate" in each.params]
+    return kernel
+
+
+def _waits(body, *scratch, **counted) -> tuple:
+    """The paths a kernel of `body` over `scratch` waits through, each warpgroup's work outside its walks."""
+    return tuple(role.fixed.chains for role in _kernel_counted(body, *scratch, **counted).roles)
 
 
 def _indexed(o_ref, tile):
@@ -314,9 +326,7 @@ def test_a_kernels_reads_and_writes_of_shared_memory_move_their_bytes_through_it
     each move the tile's bytes through shared memory (`Work.shared_bytes`), as a copy's do, and issue each
     thread's instructions, its 4 bytes one (`Work.control`). They moved and issued none: an A100 walk of
     narrow tiles, bound by its fragment reads and their issue, priced none of them."""
-    kernel = plgpu.kernel(body, out_type=_ROW, num_threads=1, thread_name="wg",
-                          scratch_types=[plgpu.SMEM(_ROW.shape, _ROW.dtype)])
-    (role,) = emission.emitted(jax.make_jaxpr(kernel)(), 1, "wg").roles
+    (role,) = _kernel_counted(body, plgpu.SMEM(_ROW.shape, _ROW.dtype)).roles
     assert (role.fixed.shared_bytes, role.fixed.control) == (2 * 128 * 4, 2 * 128), role.fixed
 
 
@@ -333,10 +343,8 @@ def test_an_mma_sync_product_issues_its_warps_instructions():
                 acc = plgpu.mma(acc, left, right)
             a[...] = acc.astype(a.dtype)
 
-        kernel = plgpu.kernel(body, out_type=_ROW, num_threads=1, thread_name="wg",
-                              scratch_types=[plgpu.SMEM((64, 64), jnp.bfloat16)] * 2)
         with generation.assumed("sm80"):
-            (role,) = emission.emitted(jax.make_jaxpr(kernel)(), 1, "wg").roles
+            (role,) = _kernel_counted(body, *[plgpu.SMEM((64, 64), jnp.bfloat16)] * 2).roles
         return role.fixed.control
 
     assert issued(2) - issued(1) == 64 * 64 * 64 / (16 * 8 * 16) * 32
@@ -366,14 +374,9 @@ def _one_slot(body, warpgroups: int = 1, alike=None) -> tuple:
     operand tiles; its warpgroups in classes `alike` counted once a class (`emission.emitted`)."""
     copied = jax.ShapeDtypeStruct((16384,), jnp.float32)
     tile = plgpu.SMEM((64, 64), jnp.bfloat16)
-    kernel = plgpu.kernel(body, out_type=copied, num_threads=warpgroups, thread_name="wg",
-                          scratch_types=[plgpu.SMEM(copied.shape, copied.dtype), tile, tile])
     with generation.assumed("sm80"):
-        # Its kernel's own body, counted at each warpgroup's place along its threads' axis.
-        (launched,) = [equation for equation in programs.equations(jax.make_jaxpr(kernel)().jaxpr)
-                       if equation.primitive in programs.NATIVE_KERNELS]
-        counted = emission.emitted(emission._body(launched), warpgroups, "wg", alike=alike)
-        return tuple(role.fixed.chains for role in counted.roles)
+        return _waits(body, plgpu.SMEM(copied.shape, copied.dtype), tile, tile, warpgroups=warpgroups,
+                      out_type=copied, alike=alike)
 
 
 def _producted(a, b, products: int):
@@ -489,19 +492,13 @@ def test_a_one_slot_block_its_consumers_copy_in_shares_waits_out_each_share_whol
         plgpu.copy_gmem_to_smem(o_ref, slot, None)
         plgpu.wait_gmem_to_smem(0)
 
-    def waits(body, warpgroups, alike=None):
-        kernel = plgpu.kernel(body, out_type=block, num_threads=warpgroups, thread_name="wg",
-                              scratch_types=[staged])
-        return emission.emitted(jax.make_jaxpr(kernel)(), warpgroups, "wg", alike=alike)
-
-    each = waits(shared, 2)
+    each = _kernel_counted(shared, staged, warpgroups=2, out_type=block)
     share = Chain(whole_copies=1, whole_copy_bytes=4096)
     assert tuple(role.fixed.chains for role in each.roles) == ((share,),) * 2
-    assert waits(shared, 2, alike=((0, 1),)) == each
+    assert _kernel_counted(shared, staged, warpgroups=2, out_type=block, alike=((0, 1),)) == each
     with pytest.raises(ValueError):
-        waits(shared, 2, alike=((0,),))
-    assert tuple(role.fixed.chains for role in waits(alone, 1).roles) == (
-        (Chain(whole_copies=1, whole_copy_bytes=8192),),)
+        _kernel_counted(shared, staged, warpgroups=2, out_type=block, alike=((0,),))
+    assert _waits(alone, staged, out_type=block) == ((Chain(whole_copies=1, whole_copy_bytes=8192),),)
 
 
 @pytest.mark.parametrize(("part", "overlapped"),
@@ -627,10 +624,7 @@ def test_a_launch_can_hold_as_many_programs_as_its_registers_blocks_and_threads_
         threads = {} if warpgroups == 1 else {"num_threads": warpgroups, "thread_name": "wg"}
         launch = plgpu.kernel(doubled, out_type=row, grid=(4,), grid_names=("p",),
                               compiler_params=mosaic_templates.compiler_params(), **threads)
-        traced = jax.make_jaxpr(emission.costed(launch, Stated(steps=0, bytes_accessed=0)))(row).jaxpr
-        (kernel,) = [equation for equation in programs.equations(traced)
-                     if "cost_estimate" in equation.params]
-        return kernel
+        return _costed_kernel(launch, row)
 
     one, three = launched(1), launched(3)
     a100, h100 = generation.gpu_target("sm80"), generation.gpu_target("sm90")
@@ -678,8 +672,7 @@ def test_a_triton_launch_issues_over_its_warps_and_is_held_by_them():
     with generation.assumed("sm90"):
         target = generation.gpu_target()
         (one, held_one), (eight, held_eight) = priced(1), priced(8)
-        kernel = launched(1)
-        [points] = emission.live_points(kernel)
+        [points] = emission.live_points(kernel := launched(1))
     assert one > eight, (one, eight)
     assert held_eight < held_one, (held_one, held_eight)
     peak = max(points, key=lambda point: point.words)
@@ -701,10 +694,7 @@ def test_a_barriered_tiles_atomic_add_counts_as_the_tiles_own():
             plgpu.atomic_add(o_ref, lax.optimization_barrier(value) if barriered else value)
 
         launch = plgpu.kernel(body, out_type=tile, compiler_params=plgpu.CompilerParams())
-        traced = jax.make_jaxpr(emission.costed(launch, Stated(steps=0, bytes_accessed=0)))(tile)
-        (kernel,) = [equation for equation in programs.equations(traced.jaxpr)
-                     if "cost_estimate" in equation.params]
-        return emission.work_of(kernel)
+        return emission.work_of(_costed_kernel(launch, tile))
 
     barriered, plain = work(barriered=True), work(barriered=False)
     reductions = ("global_reductions", "partial_reductions", "whole_reductions", "pair_reductions",
@@ -749,10 +739,7 @@ def test_a_helpers_static_work_counts_once_for_each_value_it_computes(nesting, r
                                            jnp.zeros_like(x))
 
         launch = plgpu.kernel(body, out_type=vector, compiler_params=plgpu.CompilerParams())
-        traced = jax.make_jaxpr(emission.costed(launch, Stated(steps=0, bytes_accessed=0)))(vector, vector)
-        (kernel,) = [equation for equation in programs.equations(traced.jaxpr)
-                     if "cost_estimate" in equation.params]
-        return emission.work_of(kernel).integer_operations
+        return emission.work_of(_costed_kernel(launch, vector, vector)).integer_operations
 
     one = counted("one")
     assert counted("equal") == counted("looped") == one < counted("distinct"), (nesting, one)
@@ -786,10 +773,7 @@ def test_a_helpers_folded_and_unread_work_counts_none(nesting):
                 o_ref[...] = x + (bits & jnp.uint32(0xFF)).astype(jnp.float32)
 
         launch = plgpu.kernel(body, out_type=vector, compiler_params=plgpu.CompilerParams())
-        traced = jax.make_jaxpr(emission.costed(launch, Stated(steps=0, bytes_accessed=0)))(vector)
-        (kernel,) = [equation for equation in programs.equations(traced.jaxpr)
-                     if "cost_estimate" in equation.params]
-        return emission.work_of(kernel).integer_operations
+        return emission.work_of(_costed_kernel(launch, vector)).integer_operations
 
     assert counted("literal") == 0, nesting
     assert counted("low") == counted("direct") > 0, nesting
@@ -854,11 +838,7 @@ def _sm80_added_work(staged: bool | None, staging: int, tiled: bool) -> Work:
     """`_sm80_added`'s kernel's count, as an A100 lowers its adds: scalar adds a lane (global f32 adds take
     vectors from sm90)."""
     with generation.assumed("sm80"):
-        traced = jax.make_jaxpr(emission.costed(_sm80_added(staged, staging, tiled),
-                                                Stated(steps=0, bytes_accessed=0)))()
-        (kernel,) = [equation for equation in programs.equations(traced.jaxpr)
-                     if "cost_estimate" in equation.params]
-        return emission.work_of(kernel)
+        return emission.work_of(_costed_kernel(_sm80_added(staged, staging, tiled)))
 
 
 def _counted_division(target, operands, forms) -> Work:
