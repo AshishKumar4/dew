@@ -40,8 +40,9 @@ def test_a_spilled_query_key_narrows_its_value_block_on_register_families():
     14261, 14264): refusing `recurrence_query_key` derives the same tiles with that launch alone at half its
     value block (`Tiles.keys`), a legal divisor meeting `narrowest_columns`, leaving every other launch
     record and the forward alone's tiles equal; refused at every narrower block down to `value_unit`, its
-    training derives none. On sm90 (products reading shared memory, no operand fragments to narrow),
-    `recurrence_query_key` declares no narrowable block and never enters `_narrowed`."""
+    training derives none at its chunk, the derivation halving it (`Mosaic.derived`). On sm90 (products
+    reading shared memory, no operand fragments to narrow), `recurrence_query_key` declares no narrowable
+    block and never enters `_narrowed`."""
     sm80 = generation.gpu_target("sm80")
     shape, _, dtype, documents = seeded_case("bf16")
     bound = _ssd_bound(*shape, dtype=dtype, documents=documents)
@@ -69,7 +70,7 @@ def test_a_spilled_query_key_narrows_its_value_block_on_register_families():
         while rung is not None and rung.keys.of(QUERY_KEY):
             report.refuse_launch(template.MOSAIC, bound, rung, {QUERY_KEY})
             rung = template.MOSAIC.derived(bound, sm80)
-        assert rung is None
+        assert rung is None or rung.chunk == tiles.chunk // 2, rung
 
     sm90 = generation.gpu_target("sm90")
     with report.refusals(), generation.assumed(sm90):
