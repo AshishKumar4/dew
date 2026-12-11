@@ -238,12 +238,19 @@ def _supported_launches(call: tuple[tuple[str, str], ...]) -> frozenset[str]:
         return frozenset({winner})
 
 
+CENSUS_CLASSES = {"heads": "mha"}
+"""Axis values the backward's derivation takes alike, each class read once by the census (`supported`) at its
+one value: its query and key heads, every one of the census's 1,296 calls deriving the same config under
+each (ATTN-OPUS-CENSUS, 52e635687)."""
+
+
 def supported(case: dict[str, str]) -> bool:
     """Whether the route's derivation offers `case` (tests/kernel_matrix.py's census): its backward on the
     Mosaic mainloop in the case's launch form (the one launch only where the derivation takes one,
     `pin_of`), or on another mainloop in two. The derivation's offer, not what a run takes: certification
-    steps a proposal that spills to the next, which may be another form (`served`)."""
-    call = tuple((axis, value) for axis, value in case.items() if axis != "launch")
+    steps a proposal that spills to the next, which may be another form (`served`); its call read at its
+    class's value of each axis the derivation takes alike (`CENSUS_CLASSES`)."""
+    call = tuple((axis, CENSUS_CLASSES.get(axis, value)) for axis, value in case.items() if axis != "launch")
     return case["launch"] in _supported_launches(call)
 
 
