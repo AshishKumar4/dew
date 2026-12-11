@@ -1099,18 +1099,18 @@ class Trainer(Generic[Loss, Effects]):
 
     def _warmed(self, plan: FitPlan, run: FitRun, state: TrainState, shardings: Placement[TrainState], *,
                 first: bool) -> None:
-        """The evaluations' programs warmed past a step's compile (`Evaluator.warm`): the run's first once its
-        first step's result has come, off the start's path (`FitRun.warming`), and one at another rung than
-        they were last warmed at (`FitRun.warmed`)."""
+        """The evaluations' programs warmed (`Evaluator.warm`): the run's first once its first step's result
+        has come (`FitRun.warming`), its suites admitted before any update (`Evaluator.admitted`), its
+        seconds off-step (`FitRun.other`); and those of each later rung (`FitRun.warmed`)."""
         if first and run.first_step is None:
+            self._evaluator().admitted(plan)
             run.warming = True
-            return
-        if not first and self._compiler.rung() == run.warmed:
-            return
-        with run.startup.phase("warm", "warming the evaluations", when=first), run.held():
-            self._evaluator().warm(plan, state, shardings, self._compiler.links(self.device_mesh),
-                                   first=first)
-        run.warmed = self._compiler.rung()
+        elif first or self._compiler.rung() != run.warmed:
+            began = time.perf_counter()
+            with run.startup.phase("warm", "warming the evaluations", when=first), run.held():
+                self._evaluator().warm(plan, state, shardings, self._compiler.links(self.device_mesh))
+            run.warmed, run.warming = self._compiler.rung(), False
+            run.other += (time.perf_counter() - began) if first else 0.0
 
     def _planned_afresh(self) -> None:
         """The step planned afresh, as where a phase of other passes begins at an update's end
@@ -1532,8 +1532,8 @@ class Trainer(Generic[Loss, Effects]):
                 if run.first_step is None:
                     loss.block_until_ready()
                     run.first_step = run.startup.first_step(run.started)
-                    if run.warming:
-                        self._warmed(plan, run, state, shardings, first=True)
+            if run.warming:
+                self._warmed(plan, run, state, shardings, first=True)
             # The step row is complete once its scope exits; the window's last step closes it before the work
             # after it, whose evaluations, saves and cooldowns run outside it (`FitRun.outside_window`).
             if run.tracing and profile is not None:
