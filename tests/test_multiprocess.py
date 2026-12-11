@@ -2096,31 +2096,31 @@ def test_masked_task_preserves_pool_rows_and_coordinates_invalid_requests(tmp_pa
 
 
 @pytest.mark.distributed
-def test_a_profile_window_that_fails_on_one_rank_fails_the_pool_together(tmp_path):
-    """A capture that cannot start on one rank must not leave its peer's open.
+def test_a_profile_window_that_fails_on_one_rank_ends_no_run(tmp_path):
+    """A capture that cannot start ends no run and leaves none open: a profile never ends a run (a
+    two-node run's capture refused by CUPTI ended it).
 
-    Rank 0's scheduled directory is a file, so its start fails while rank 1's
-    already began. Both have to report the profiling-start failure and reach
+    The window's directory is a file, so the capture starts on no rank.
+    Both train every step with no window, no capture left behind, and reach
     the barrier after it rather than hang in a collective. The capture's
     export reads XProf, the optional profile extra, as installed."""
     pytest.importorskip("xprof.convert.raw_to_tool_data", reason="optional profile extra")
     reports = run_pool("profile_failure", tmp_path / "pool", 2,
                        devices=2, timeout=120, steps=4,
                        profile_dir=str(tmp_path / "pool" / "trace"))
-    assert "profiling window start" in reports[0]["failed"]
-    assert "NotADirectoryError" in reports[0]["failed"]
-    assert "profiling window start" in reports[1]["failed"]
+    assert [(report["failed"], report["step"]) for report in reports] == [(None, 4)] * 2, reports
+    assert [report["manifests"] for report in reports] == [0, 0]
     assert all(report["recovered"] == 2 for report in reports)
 
 @pytest.mark.distributed
-def test_a_profile_window_that_one_rank_cannot_stop_still_waits_for_its_peers_exports(tmp_path):
-    """Rank 0 cannot write its trace as the window stops, while rank 1's stop starts its export: the pool
-    fails the stop together, and each rank's cleanup waits for the exports it started, so rank 1's export
-    has written its manifest and none runs on as the fit returns (row 2767's review)."""
+def test_a_profile_window_that_one_rank_cannot_stop_ends_no_run_and_waits_for_its_peers_exports(tmp_path):
+    """Rank 0 cannot write its trace as the window stops, while rank 1's stop starts its export: every rank
+    trains on (a profile never ends a run), and each rank's cleanup waits for the exports it started, so rank
+    1's export has written its manifest and none runs on as the fit returns (row 2767's review)."""
     pytest.importorskip("xprof.convert.raw_to_tool_data", reason="optional profile extra")
     reports = run_pool("profile_stop_failure", tmp_path / "pool", 2, script=PROFILE_STOP, devices=2,
                        timeout=300, steps=4, profile_dir=str(tmp_path / "pool" / "trace"))
-    assert all("profile stop" in (report["failed"] or "") for report in reports), reports
+    assert [(report["failed"], report["step"]) for report in reports] == [(None, 4)] * 2, reports
     assert reports[1]["manifests"] == 1
     assert all(report["recovered"] == 2 for report in reports)
 

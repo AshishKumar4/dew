@@ -874,11 +874,11 @@ def mode_fp8_sites(args) -> dict:
 
 
 def mode_profile_failure(args) -> dict:
-    """A scheduled profile window whose directory is a file on rank 0 only.
+    """A scheduled profile window whose directory is a file, which rank 0 makes.
 
-    Rank 0's start fails while rank 1's capture is already open; the
-    coordination has to fail every rank together, close the started capture
-    on the way out, and leave the pool able to reach the next barrier."""
+    Rank 0 makes it a file before either starts, so no rank's capture
+    starts; every rank trains on with no window (a profile never ends a run)
+    and the pool reaches the next barrier."""
     import jax
     import optax
 
@@ -892,16 +892,17 @@ def mode_profile_failure(args) -> dict:
     loader = indexed_loader(args.records, BATCH // args.processes)
     trainer = Trainer(make_objective(), optax.adam(1e-3), key=jax.random.key(0),
                       advanced=TrainerAdvanced(profile=ProfileWindow(str(profile_dir), steps=2, warmup=0)))
-    error = None
+    error, step = None, None
     try:
-        trainer.fit(Loader(lambda partition: iter(loader), None, batch=BATCH, records=None),
-                    steps=args.steps, log_every=1)
+        step = int(trainer.fit(Loader(lambda partition: iter(loader), None, batch=BATCH, records=None),
+                               steps=args.steps, log_every=1).step)
     except BaseException as failure:
         error = failure
+    manifests = len(list((profile_dir / f"process-{args.process_id}").glob("capture-*/manifest.json")))
     recovered = agree_process_phase(None, phase="after profiling failure")
     return {"failed": None if error is None else
-            f"{type(error).__name__}: {error} | {'; '.join(error.__notes__)}",
-            "recovered": recovered}
+            f"{type(error).__name__}: {error} | {'; '.join(getattr(error, '__notes__', ()))}",
+            "step": step, "manifests": manifests, "recovered": recovered}
 
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
