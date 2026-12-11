@@ -1413,14 +1413,14 @@ class Decide(SavedRunTask, InItsForm):
         def laid(placed: Sequence[Window]) -> tuple[Batch, DecisionInputs]:
             fields = [read.map(window) for window, _ in placed]
             batch = {name: np.stack([window[name] for window in fields]) for name in fields[0]}
-            # The host's rows read on the process's own device, outside the weights' mesh a compile enters:
-            # a pass's placement moves them (`RowPlan.place`), and a pass compiled ahead on devices a
-            # process cannot reach (compile-only ones) reads none on them.
+            # The host's rows read on the process's own device, outside the weights' mesh a compile enters,
+            # and held on the host, as a pass's placement reads them (`RowPlan.place`): a pass compiled ahead
+            # on devices a process cannot reach (compile-only ones) reads none on them.
             with jax.set_mesh(None):
-                return batch, laid_out(batch, bounds.segments, spans_in_context=in_context,
-                                       whole_blocks=whole_blocks_of(self.layout),
-                                       attention=self.layout.attention, fork_depth=fork_depth(self.layout),
-                                       joint_forks=joint(self.layout))
+                inputs = laid_out(batch, bounds.segments, spans_in_context=in_context,
+                                  whole_blocks=whole_blocks_of(self.layout), attention=self.layout.attention,
+                                  fork_depth=fork_depth(self.layout), joint_forks=joint(self.layout))
+            return batch, jax.device_get(inputs)
         batch, inputs = laid(windows)
         padded = RowPlan(None, len(windows), shape.rows, 0, 1).pad(inputs)
         again = None if confidence_exit is None else PackedPass(documents, pack, windows, laid, batch,
