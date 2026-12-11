@@ -1782,17 +1782,11 @@ def test_each_triton_call_needs_a_launch_of_its_own():
     A100: with every custom kernel its executable launches (`assembled.launched_kernels`), the gate reads
     their shared bytes; without one of the two `probe` launches, or without `probe_headroom`'s, it has no
     evidence (row 1381), where matching a launch by a name's prefix took one launch for both calls."""
-    from jax.experimental import pallas as pl
-    from kernel_compile import _compiled, triton_evidence
-
-    def double(x_ref, o_ref):
-        o_ref[...] = x_ref[...] * 2
+    from kernel_compile import _compiled, triton_evidence, triton_kernel
 
     def program(x):
-        shape = jax.ShapeDtypeStruct(x.shape, x.dtype)
-
         def call(name, operand):
-            return pl.pallas_call(double, out_shape=shape, name=name)(operand)
+            return triton_kernel(lambda row: row * 2, x, name)(operand)
         return call("probe", call("probe_headroom", call("probe", x)) + 1)
 
     operand = jax.ShapeDtypeStruct((16, 128), jnp.float32)
@@ -1990,13 +1984,10 @@ def _compile_held(monkeypatch, until: threading.Event) -> list[bool]:
 
 def _unrun_kernels_program():
     """Lower an sm90 program containing an unreachable Pallas kernel inside a 0-trip `while_loop`."""
-    from jax.experimental import pallas as pl
-
-    def added(x_ref, out_ref):
-        out_ref[...] = x_ref[...] + 1
+    from kernel_compile import triton_kernel
 
     shape = jax.ShapeDtypeStruct((128,), jnp.float32)
-    unrun = jax.jit(pl.pallas_call(added, out_shape=shape, name="unrun_kernel"))
+    unrun = jax.jit(triton_kernel(lambda row: row + 1, shape, "unrun_kernel"))
 
     def stepped(x):
         return jax.lax.while_loop(lambda _: False, unrun, x) * 2

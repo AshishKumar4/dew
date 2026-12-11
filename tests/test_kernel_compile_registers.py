@@ -104,18 +104,11 @@ def test_compile_mosaic_kernels_reports_both_xla_uniquified_triton_cubins():
     """Row 7263: two Pallas-Triton calls sharing one launch-tagged kernel name with distinct shapes force
     XLA to emit a uniquified second cubin (`__1`); `compile_mosaic_kernels` reports both distinct cubins
     with zero unread fields and zero spills."""
-    import jax.numpy as jnp
-    from jax.experimental import pallas as pl
-
     from dew.nn.kernels import generation
-
-    def add_one(x_ref, o_ref):
-        o_ref[...] = x_ref[...] + 1.0
 
     def program(a, b):
         def call(x):
-            return pl.pallas_call(add_one, out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
-                                  name="probe__l0123456789")(x)
+            return kc.triton_kernel(lambda row: row + 1.0, x, "probe__l0123456789")(x)
         return call(a), call(b)
 
     a = jax.ShapeDtypeStruct((128,), jnp.float32)
@@ -139,8 +132,6 @@ def test_report_binaries_distinguishes_sm100_tmem_mosaic_cubins_from_non_tmem_tr
     and an fp32 decode's four Triton kernels measured far slower (row 12717)."""
 
     import numpy as np
-    from jax.experimental import pallas as pl
-    from jax.experimental.pallas import triton as pltriton
     from test_mosaic_toolkit import _persisted_operands, _persisted_products
 
     from dew.nn.kernels import generation
@@ -157,15 +148,9 @@ def test_report_binaries_distinguishes_sm100_tmem_mosaic_cubins_from_non_tmem_tr
     assert mosaic_decoded and any(b.uses_tmem is True for b in mosaic_decoded), mosaic_decoded
     assert mosaic_raw and all(b.uses_tmem is None for b in mosaic_raw), mosaic_raw
 
-    def doubled(x_ref, o_ref):
-        o_ref[...] = x_ref[...] * 2
-
     row = jax.ShapeDtypeStruct((1024,), jnp.float32)
     with generation.assumed("sm100"):
-        # Named as a template launch is (`assembled.LAUNCH_SUFFIX`): `binaries` reads a Triton launch's
-        # cubin by its name.
-        doubling = pl.pallas_call(doubled, out_shape=row, compiler_params=pltriton.CompilerParams(),
-                                  name="doubled__l0123456789")
+        doubling = kc.triton_kernel(lambda x: x * 2, row, "doubled__l0123456789")
         exe_t = kc.lowered_for(doubling, (row,), "sm100").compile()
     triton_decoded = [b for b in assembled.binaries(exe_t, decoded=True) if b.kind == "triton"]
     triton_raw = [b for b in assembled.binaries(exe_t, decoded=False) if b.kind == "triton"]

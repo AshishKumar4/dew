@@ -247,6 +247,18 @@ UNIQUIFIED = re.compile(r"__\d+$")
 """The suffix XLA gives a kernel name's later launches in a program (`recurrence_cumulated__1`)."""
 
 
+def triton_kernel(operation: Callable, operand, name: str, *, interpret: bool = False):
+    """One shape-preserving Triton launch for reading a program's kernels and binaries."""
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import triton as pltriton
+
+    def kernel(source, out):
+        out[...] = operation(source[...])
+
+    return pl.pallas_call(kernel, out_shape=jax.ShapeDtypeStruct(operand.shape, operand.dtype), name=name,
+                          compiler_params=pltriton.CompilerParams(), interpret=interpret)
+
+
 @functools.cache
 def staged_copy(shape: tuple[int, ...], dtype):
     """A Mosaic GPU kernel copying its operand through shared memory by TMA: the least Mosaic kernel a test
