@@ -1354,6 +1354,96 @@ def weight_gathers(source: str | Iterable[str] | jax.stages.Compiled, weights: O
     return found
 
 
+@dataclass(frozen=True)
+class Overlap:
+    """One collective of a compiled module as its schedule runs it (`collective_overlap`): its kind
+    (`trace.collective`), the computation holding it and its name there (an async pair's start), where JAX
+    traced it (`traced`), the bytes it moves (its result's), whether it runs as an async pair, and what the
+    schedule runs between its start and its done: the launches (`kernels`, every instruction but a
+    bookkeeping one, `_UNLAUNCHED`, and the other collectives' halves) and their matmul and convolution work
+    (`work`, FLOPs, `HloInstruction.flops`; None where any is unsized). A synchronous collective, or a start
+    its done follows at once, runs beside none: its time is the step's."""
+
+    kind: str
+    computation: str
+    name: str
+    traced: frozenset[Traced]
+    bytes: int
+    asynchronous: bool
+    kernels: int
+    work: float | None
+
+    @property
+    def overlapped(self) -> bool:
+        """Whether any launch runs between its start and its done."""
+        return self.kernels > 0
+
+
+_UNLAUNCHED = frozenset({"parameter", "constant", "get-tuple-element", "tuple", "bitcast", "after-all",
+                         "partition-id", "replica-id", "opt-barrier"})
+"""The instructions XLA launches nothing for, which run beside no collective."""
+
+
+def collective_overlap(source: str | Iterable[str] | jax.stages.Compiled) -> tuple[Overlap, ...]:
+    """Each collective of a compiled module (`hlo_module`: a compiled executable's, scheduled) and what its
+    schedule runs while it moves (`Overlap`), computation by computation in the order the schedule runs
+    them (`hlo.scheduled`): an async pair (`<op>-start`, or `async-start` over a computation holding the
+    collective) with each instruction scheduled between its start and its done, a synchronous one with
+    none. None of a module XLA did not schedule."""
+    module = hlo_module(source)
+    if module is None:
+        return ()
+    read: dict[str, dict[str, hlo.Instruction]] = {}
+    for each in hlo.instructions(module):
+        read.setdefault(each.computation, {})[each.name] = each
+    described = hlo_instructions(source)
+
+    def kind_of(each: hlo.Instruction) -> str | None:
+        if each.opcode == "async-start":
+            wrapped = (inner for called in each.called for inner in read.get(called, {}).values())
+            return next((found for inner in wrapped if (found := collective(inner.opcode))), None)
+        return collective(each.opcode)
+
+    def moved(each: hlo.Instruction) -> int:
+        if each.opcode == "async-done":
+            start = next(iter(each.operands), None)
+            held = read[each.computation].get(start) if start is not None else None
+            inside = [] if held is None else [
+                inner for called in held.called for inner in read.get(called, {}).values()
+                if collective(inner.opcode)]
+            return sum(sum(described[inner.name].buffers) for inner in inside if inner.name in described)
+        return sum(described[each.name].buffers) if each.name in described else 0
+
+    # The computations an async op runs: its collective, which its start and done stand for.
+    wrapped = {called for held in read.values() for each in held.values() if each.opcode == "async-start"
+               for called in each.called}
+    found = []
+    for computation, order in hlo.scheduled(module).items():
+        if computation in wrapped:
+            continue
+        held = read.get(computation, {})
+        for index, name in enumerate(order):
+            each = held[name]
+            kind = kind_of(each)
+            if kind is None or each.opcode.endswith("-done"):
+                continue
+            traced = described[name].traced
+            if not each.opcode.endswith("-start"):
+                found.append(Overlap(kind, computation, name, traced, moved(each), asynchronous=False,
+                                     kernels=0, work=0.0))
+                continue
+            done = next((at for at in range(index + 1, len(order)) if held[order[at]].opcode.endswith("-done")
+                         and name in held[order[at]].operands), None)
+            between = [] if done is None else [held[other] for other in order[index + 1:done]]
+            launched = [other for other in between if other.opcode not in _UNLAUNCHED
+                        and not other.opcode.endswith(("-start", "-done"))]
+            size = 0 if done is None else moved(held[order[done]])
+            work = _summed(described[other.name].flops for other in launched)
+            found.append(Overlap(kind, computation, name, traced, size, asynchronous=True,
+                                 kernels=len(launched), work=work))
+    return tuple(found)
+
+
 def hlo_flops(source: str | jax.stages.Compiled) -> StepFlops | None:
     """Matmul and convolution FLOPs of one call of an optimized HLO module (`hlo_module`: a compiled
     executable's, or one written as text), read and weighted once: the forward a remat recomputes counted
