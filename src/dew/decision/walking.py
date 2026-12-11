@@ -133,7 +133,7 @@ def walked(decide: Decide, variables: Variables, inputs: DecisionInputs, media: 
     def ran(held, inputs, start: int, end: int):
         # The last block's passes from `start`, then the head's read.
         held = onward(held, inputs, start, end, last)
-        return held, put(answered(model, variables, held, inputs, media=fields))
+        return held, _mapped(put, answered(model, variables, held, inputs, media=fields))
     # Every block before the last walked whole, each later one opened from the walk the one before left.
     held = opened(model, variables, inputs, media=media)
     for block in range(1, last + 1):
@@ -151,7 +151,7 @@ def walked(decide: Decide, variables: Variables, inputs: DecisionInputs, media: 
     repeats = None if laid is None else laid.repeats
     sure, order, going, passes = program(_unsure_first, static_argnames=("after", "steps"))(
         logits, inputs, table, repeats, confidence_exit.rest_bound, after=after, steps=steps)
-    sure = put(sure)
+    sure = _mapped(put, sure)
     merged = program(_merged, static_argnames="count")
 
     def whole():
