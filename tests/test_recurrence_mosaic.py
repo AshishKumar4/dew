@@ -2028,10 +2028,13 @@ with report.refusals(), generation.assumed(facts), report.certifying(device):
 
         programs.append(lowered_for(program, tuple(shapes), target))
     first, second = (set(report.kernel_modules(kernel_calls(program, unrun=True))) for program in programs)
-    binary = next(binary for binary in assembled.binaries(programs[1].compile())
-                  if assembled.launch_name(binary.kernel, binary.launch) in first & second)
-    # The second rung's program refuses a kernel whose name the first rung's shares.
-    found = report._misses_of([dataclasses.replace(binary, spilled=8)])
+    def spilling(executable):
+        binary = next(binary for binary in assembled.binaries(executable)
+                      if assembled.launch_name(binary.kernel, binary.launch) in first & second)
+        return [dataclasses.replace(binary, spilled=8)]
+
+    # The executable knows the body. Its lowered call identifies the rung that used it.
+    found = report._misses_of(report._refused_binaries(programs[1], programs[1].compile(), spilling))
     report._held(found, programs[1])
     (identity, _), _, refused = found[0]
     where = report.verdict_target(device)
