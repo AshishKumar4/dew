@@ -372,7 +372,8 @@ def test_a_looped_spatial_attention_block_is_its_block_at_one_pass_and_refined_r
         anchor, first, last = (jnp.asarray(sown[name][0]) for name in ("anchor", "first", "last"))
         called.clear()
         with nn.intercept_methods(recorded):
-            refined = twice.apply(variables, anchor, first, 0.0, condition.context, site=site, method="refined")
+            refined = twice.apply(variables, anchor, first, 0.0, condition.context, site=site,
+                                  method="refined")
         np.testing.assert_array_equal(refined, last)
         steps = tuple(site.split("/"))
         assert set(called) == {path for path in forward if path[:len(steps)] == steps}
