@@ -1472,8 +1472,8 @@ programs' derivations shared by its rows."""
 
 
 def _row_batches() -> list[tuple[str, str, str, tuple[Row, ...]]]:
-    """`COMPILE_ROWS` grouped by GPU and deterministic-ops flags, in their order, at most `ROW_BATCH` a batch: its
-    GPU, its flags, its label and its rows."""
+    """`COMPILE_ROWS` grouped by GPU and deterministic-ops flags, in their order, at most `ROW_BATCH` a
+    batch: its GPU, its flags, its label and its rows."""
     grouped: dict[tuple[str, str], list[Row]] = {}
     for row in COMPILE_ROWS:
         grouped.setdefault((row.generation, row.ops), []).append(row)
