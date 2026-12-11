@@ -11,6 +11,7 @@ Local resume combines Dew's run and data-position policies; Orbax oracles the st
 
 import collections
 import dataclasses
+import logging
 import os
 import subprocess
 import sys
@@ -99,26 +100,36 @@ def test_a_run_records_where_its_optimizers_split_sent_each_parameter():
     assert started(None)[0] is None
 
 
-def test_a_runs_start_reports_each_phase_it_took_once():
+def test_a_runs_start_reports_each_phase_it_took_once(caplog):
     """A run's start reports each phase's seconds (data, state's start, first read, fit check, compile,
     placement, evaluations' warming) and the rest to its first step (`startup/other_seconds`) once, beside
-    its first logged step's scalars; a fresh start that took the lowering begun beside its compile says so
-    (`startup/start_overlapped`): its algebra passed once (row 6847)."""
+    its first logged step's scalars, with its work (JAX's traces, lowerings and compiles, the algebra's
+    passes); a fresh start that took the lowering begun beside its compile says so
+    (`startup/start_overlapped`): its algebra passed once (row 6847). Its evaluations warm once its first
+    step's result has come, off its start's path, which its timeline logs before them."""
+    caplog.set_level(logging.INFO, logger="dew.training.startup")
     tracker = RecordingTracker()
     trainer = make_trainer(objective=Features(), tracker=tracker)
     trainer.fit(dataset(val=val_batches(3)), steps=3, log_every=1, eval_every=2)
     reported = [{name: value for name, value in scalars.items() if name.startswith("startup/")}
                 for _, scalars in tracker.scalars]
     [first] = [phases for phases in reported if phases]
-    seconds = {f"startup/{name}_seconds"
-               for name in ("data", "start", "read", "check", "compile", "place", "warm", "other")}
-    assert set(first) == seconds | {"startup/start_overlapped"} and first["startup/start_overlapped"] == 1
+    seconds = {f"startup/{name}_seconds" for name in (
+        "data", "start", "read", "check", "compile", "place", "warm", "other", "traced", "lowered",
+        "compiled", "algebra")}
+    work = seconds | {f"startup/{name}" for name in ("compiled_programs", "loaded_programs",
+                                                     "algebra_passes")}
+    assert set(first) == work | {"startup/start_overlapped"} and first["startup/start_overlapped"] == 1
     assert all(first[name] >= 0 for name in seconds) and reported[0] == first
+    said = [record.getMessage() for record in caplog.records]
+    came, warmed = (next(index for index, message in enumerate(said) if message.startswith(begun))
+                    for begun in ("the first step's result came", "warming the evaluations"))
+    assert came < warmed, said
     # A run that logs no step reports its start with its outcome, once.
     quiet = RecordingTracker()
     make_trainer(objective=Features(), tracker=quiet).fit(dataset(), steps=2, log_every=100)
     started = [name for _, scalars in quiet.scalars for name in scalars if name.startswith("startup/")]
-    assert sorted(started) == sorted(seconds | {"startup/start_overlapped"})
+    assert sorted(started) == sorted(work | {"startup/start_overlapped"})
 
 
 LOOSE = TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0))

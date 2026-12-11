@@ -902,11 +902,10 @@ class Trainer(Generic[Loss, Effects]):
         together: its rates (`OptimConfig.rates`, `with_rates`), its bounds (`OptimConfig.bounds`,
         `with_bounds`) and its scheduled solvers' step horizons (`OptimConfig.horizons`, `with_horizons`),
         which its step reads as operands: its step and its start are one program at any length of run, a
-        rehearsal's or a restart's served from the persistent cache, and a resumed or supplied state
-        trains at the rate and within the bounds this run states, not the ones it held. Set on the
-        state a run places, fresh, restored or supplied, and on a restore's template (`_placing`), which
-        holds them made, so a checkpoint saved without them restores. A trainer given an Optax
-        transformation keeps its own."""
+        rehearsal's or a restart's served from the persistent cache, and a resumed or supplied state trains at
+        the rate and within the bounds this run states, not the ones it held. Set on the state a run places,
+        fresh, restored or supplied, and on a restore's template (`_placing`), which holds them made, so a
+        checkpoint saved without them restores. A trainer given an Optax transformation keeps its own."""
         config = self._config
         if config is None:
             return state
@@ -963,12 +962,11 @@ class Trainer(Generic[Loss, Effects]):
         return state, shardings, position
 
     def _artifact(self) -> JSON:
-        """The objective's inference record, which a checkpoint carries for
-        loaders. Training and resuming never read it, so a model or component
-        no record can describe (`dew.registry.Unrecordable`: one defined where no import path reaches it,
-        `__main__` or a function, or holding what no record carries) still checkpoints: the record says
-        why, a loader raises that, and the first checkpoint warns it. Any other error is the record's own
-        bug, and raises."""
+        """The objective's inference record, which a checkpoint carries for loaders. Training and resuming
+        never read it, so a model or component no record can describe (`dew.registry.Unrecordable`: one
+        defined where no import path reaches it, `__main__` or a function, or holding what no record carries)
+        still checkpoints: the record says why, a loader raises that, and the first checkpoint warns it. Any
+        other error is the record's own bug, and raises."""
         from dew.interop.saved_sources import with_release_sources
 
         artifact: JSON
@@ -991,9 +989,8 @@ class Trainer(Generic[Loss, Effects]):
         stacks `sites` over it, sits for a CPU-owned run.
 
         Before placement the layout names each row's shards, and `resident` moves the stack's rows to bank
-        memory, a scanned run's shared rows as one bank. Once placed, the tree holds those banks,
-        whose leading layer axis the layout's rules do not name, and its arrays say where they sit.
-        """
+        memory, a scanned run's shared rows as one bank. Once placed, the tree holds those banks, whose
+        leading layer axis the layout's rules do not name, and its arrays say where they sit."""
         leaves = jax.tree.leaves(frozen)
         if leaves and all(isinstance(leaf, jax.Array) for leaf in leaves):
             return jax.tree.map(lambda leaf: leaf.sharding, frozen)
@@ -1102,8 +1099,12 @@ class Trainer(Generic[Loss, Effects]):
 
     def _warmed(self, plan: FitPlan, run: FitRun, state: TrainState, shardings: Placement[TrainState], *,
                 first: bool) -> None:
-        """The evaluations' programs warmed beside a step's compile (`Evaluator.warm`): the run's first, and
-        one at another rung than they were last warmed at (`FitRun.warmed`)."""
+        """The evaluations' programs warmed past a step's compile (`Evaluator.warm`): the run's first once its
+        first step's result has come, off the start's path (`FitRun.warming`), and one at another rung than
+        they were last warmed at (`FitRun.warmed`)."""
+        if first and run.first_step is None:
+            run.warming = True
+            return
         if not first and self._compiler.rung() == run.warmed:
             return
         with run.startup.phase("warm", "warming the evaluations", when=first), run.held():
@@ -1531,6 +1532,8 @@ class Trainer(Generic[Loss, Effects]):
                 if run.first_step is None:
                     loss.block_until_ready()
                     run.first_step = run.startup.first_step(run.started)
+                    if run.warming:
+                        self._warmed(plan, run, state, shardings, first=True)
             # The step row is complete once its scope exits; the window's last step closes it before the work
             # after it, whose evaluations, saves and cooldowns run outside it (`FitRun.outside_window`).
             if run.tracing and profile is not None:
@@ -1747,15 +1750,14 @@ class Trainer(Generic[Loss, Effects]):
                 placed: Callable[[Compiling | None], tuple[TrainState, Placement[TrainState]]],
                 abstract: TrainState, *, resumed: bool, fresh: Start | None = None,
                 ) -> tuple[TrainState, Placement[TrainState], bool]:
-        """Start `fit` at step `current`: refuse a run already past its steps, a checkpoint cadence
-        with no checkpointer or a resume its stream cannot continue; open the training stream on its
-        prefetch worker at `position` and read its first batch, against which the whole state a
-        fresh or resumed run holds between steps (`abstract`'s, its accumulation included) is checked
-        before anything is placed (`_whole_validated`); a `fresh` start's first step is planned and compiled
-        there, over its state's shapes (`_planned_unplaced`), while its start's program compiles beside it;
-        then place the state (`placed`) and report
-        it. Returns the placed state, its shardings and whether the run is already complete, a
-        checkpoint at its last step having been written, so there is nothing to do."""
+        """Start `fit` at step `current`: refuse a run already past its steps, a checkpoint cadence with no
+        checkpointer or a resume its stream cannot continue; open the training stream on its prefetch worker
+        at `position` and read its first batch, against which the whole state a fresh or resumed run holds
+        between steps (`abstract`'s, its accumulation included) is checked before anything is placed
+        (`_whole_validated`); a `fresh` start's first step is planned and compiled there, over its state's
+        shapes (`_planned_unplaced`), while its start's program compiles beside it; then place the state
+        (`placed`) and report it. Returns the placed state, its shardings and whether the run is already
+        complete, a checkpoint at its last step having been written, so there is nothing to do."""
         mesh, checkpoints, steps = self.device_mesh, self.checkpoints, plan.steps
         begun: Compiling | None = None
         if steps is not None and current > steps:
@@ -2218,9 +2220,8 @@ class Trainer(Generic[Loss, Effects]):
 
     def _take(self, plan: FitPlan, run: FitRun, interval: Interval, state: TrainState, *,
               unlogged: bool = False) -> None:
-        """Take the log of the interval ending at the current step (`Interval.take`); with
-        `unlogged`, only where it holds steps no log took, as the step a run ends on between its
-        logging steps does."""
+        """Take the log of the interval ending at the current step (`Interval.take`); with `unlogged`, only
+        where it holds steps no log took, as the step a run ends on between its logging steps does."""
         if run.stepped is None or (unlogged and not interval.since_log):
             return
         if unlogged:
@@ -2436,8 +2437,7 @@ class Trainer(Generic[Loss, Effects]):
         another program, compiled as one: an executable refuses it. A step that begins a ramp's or a
         schedule's stage gets its state with the window a rejection left part filled dropped (`_staged`), the
         state an AutoPGLE trial steps on too. A compile reports at `reported`, a cooldown branch's at the
-        run's step, else at the state's; a step drawing its pass counts draws them at `interval`'s.
-        """
+        run's step, else at the state's; a step drawing its pass counts draws them at `interval`'s."""
         state = self._staged(state, run.current)
         signature = self.phase_passes.key(batch_signature(batch))
         later = (None if signature in compiled or self._later is None  # its phase's plan off the loop

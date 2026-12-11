@@ -1489,6 +1489,10 @@ class StepCompiler[L, E]:
         elif (searched := self._plan_of(batch)) is not None and not searched.resumed:
             recorded = {**record(searched.rung, 'plan'), 'split': searched.split}
             source = "this process's search of the step"
+        _log.info("the step's search starts %s", f"at the plan from {source}" if recorded is not None else
+                  f"afresh: no rung record at {record_path}" if record_path is not None else
+                  "afresh: a pool of processes keeps no rung record" if jax.process_count() > 1 else
+                  "afresh: the step keeps no rung record (`rung_records`, `rung_key`)")
         before = self.rung()
         # Where the run stands before this record moves it: the ladder a frontier reads below its plan.
         # Whether the run itself stated a remat policy is the configured run's (`remat_stated`), not one a

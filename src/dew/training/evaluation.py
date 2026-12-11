@@ -50,6 +50,7 @@ from dew.objectives.passes import PassReports
 from dew.scores import Summary, recorded_name
 from dew.telemetry.profile import region
 from dew.training.cadence import Counted
+from dew.training.memory import noted_outside
 from dew.training.staging import fetched_state
 from dew.training.tracker import Tracker, write_artifact
 from dew.training.transaction import with_ema
@@ -1165,6 +1166,7 @@ class Evaluator[L, E]:
         if plan.evaluates_midway:
             with region("evaluate"):
                 self.evaluation(plan, state, shardings, links, {}, plan.midway_suites(), warm=True)
+            noted_outside(self.mesh, "the evaluations' programs warmed")
         elif first:
             for split, suite in plan.suites.items():
                 admit_split(self.objective, suite.data, self.mesh, split, suite.metrics)
@@ -1248,6 +1250,8 @@ class Evaluator[L, E]:
         if formed:
             replace(evaluations[0], split=Summary.SPLIT, scores=formed, previews=(),
                     coordinated_batches=0)._report(self.display, self.tracker)
+        if not warm:
+            noted_outside(self.mesh, "the evaluation")
         return replace(evaluations[0], scores={**scores, **formed},
                        elapsed_seconds=sum(report.elapsed_seconds for report in evaluations))
 

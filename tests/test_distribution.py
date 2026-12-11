@@ -171,6 +171,7 @@ import jax, jax.numpy as jnp
 from jax.sharding import NamedSharding, PartitionSpec as P
 from dew import _cache
 from dew.nn.kernels.templates import report
+from dew.telemetry.compiles import Compiles
 rank, mesh = jax.process_index(), jax.make_mesh((jax.device_count(),), ('data',))
 ROWS = {'a': 2, 'b': 3}
 
@@ -202,16 +203,15 @@ else:
     # One CPU: `compiled_at_once` compiles one program at a time, in each process's order (`compile_threads`).
     os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
     _cache.enable_compilation_cache(str(base / f'own{rank}'), implicit=True)
-    hits = []
-    jax.monitoring.register_event_listener(
-        lambda event, **_: hits.append(event) if event == '/jax/compilation_cache/cache_hits' else None)
-    held = compiled(['a', 'b'] if rank == 0 else ['b', 'a'])
+    with Compiles(None) as compiles:
+        held = compiled(['a', 'b'] if rank == 0 else ['b', 'a'])
     values = {}
     for name in ROWS:
         x = jax.device_put(jnp.ones((ROWS[name] * jax.device_count(), 8)), NamedSharding(mesh, P('data')))
         values[name] = float(held[name](x))
     (base / f'run{rank}.json').write_text(json.dumps({
-        'agreed': jax.config.jax_agree_cache_reads_between_hosts, 'hits': len(hits), 'values': values}))
+        'agreed': jax.config.jax_agree_cache_reads_between_hosts, 'values': values,
+        'read': sorted(str(program.cache) for program in compiles.programs if program.kind == 'compiled')}))
 """
 """Two specializations of one program, `jit_step` at two shapes, compiled at once through Dew's compile
 point (`report.compiled_at_once`) on each process of a pool: warmed into one cache (`warm`, every process
@@ -226,11 +226,12 @@ def test_a_pool_caches_by_default_only_where_its_processes_share_the_directory(t
     0 alone, so caches apart would find a step on one process and compile it on the other. Wherever a
     pool's processes hold different programs in their caches, they agree program by program whether every
     one reads it (`jax_agree_cache_reads_between_hosts`, Dew's for every pool): of two variants of one step,
-    named alike and asked for in opposite orders, the one both hold is read on both, the one one holds is
-    compiled on both, and both processes step them (row 16011: one process read its step from its cache
-    while the other compiled it, its autotuning spread over the hosts, and the pool stood with every GPU
-    idle). Each compiling one at a time, a pool's processes take their programs in one order
-    (`report._pool_order`): in orders of their own each would wait on a program the other had not begun."""
+    named alike and asked for in opposite orders, the one both hold is read on both and the one one holds is
+    compiled on both, as each compile's ledger says (`Program.cache`), and both processes step them (row
+    16011: one process read its step from its cache while the other compiled it, its autotuning spread over
+    the hosts, and the pool stood with every GPU idle). Each compiling one at a time, a pool's processes take
+    their programs in one order (`report._pool_order`): in orders of their own each would wait on a program
+    the other had not begun."""
     program = (
         "import json, os, sys\n"
         "from pathlib import Path\n"
@@ -274,7 +275,7 @@ def test_a_pool_caches_by_default_only_where_its_processes_share_the_directory(t
                       devices=1, timeout=300)
         assert done.returncode == 0, done.stdout + done.stderr
     runs = [json.loads((variants / f"run{rank}.json").read_text()) for rank in range(2)]
-    assert [(run["agreed"], run["hits"]) for run in runs] == [(True, 1)] * 2, runs
+    assert [(run["agreed"], run["read"]) for run in runs] == [(True, ["loaded", "missed"])] * 2, runs
     # Each variant's ones, two rows a device of two (a) or three (b), eight wide, doubled and summed.
     assert runs[0]["values"] == runs[1]["values"] == {"a": 64.0, "b": 96.0}, runs
 

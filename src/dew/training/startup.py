@@ -2,7 +2,9 @@
 phase of it reported (`Startup`) as it starts and when it ends with what it took, its seconds reported
 once beside the first step's scalars, so a start that takes minutes says what it does and how long each
 part took: the data's preparation, the count of an examples-bounded run's steps, the step's compile and
-the evaluations' warming."""
+the evaluations' warming. Each program its phases compile is logged as it comes, read from the persistent
+compilation cache or compiled (`announce`), and the first step's result logs the whole start in one line
+(`Startup.timeline`): its traces, lowerings, XLA compiles and algebra passes beside its phases."""
 
 import contextlib
 import dataclasses
@@ -14,12 +16,14 @@ from typing import TYPE_CHECKING, Protocol
 import jax
 
 from dew._records import JSON
+from dew.algebra.records import Recorded, recording
 from dew.data.compile import fitted
 from dew.data.dataset import DataPartition, Loader
 from dew.data.handed import Handed
 from dew.data.pipeline import Dataset, ObjectiveData
 from dew.data.plan import DataResume, PlanChanged
 from dew.mesh import bound_rules
+from dew.telemetry.compiles import Ledger, Program
 from dew.telemetry.instrumentation import count_compilation_cache
 from dew.training._fit import data_resumed
 from dew.training.budget import Horizon, run_steps, run_tokens
@@ -34,12 +38,40 @@ if TYPE_CHECKING:
 _log = logging.getLogger(__name__)
 
 
+class _Announced(Ledger):
+    """A start's ledger (`Startup.compiles`): every program its phases trace, lower and compile, each
+    compiled one logged as it comes (`announce`)."""
+
+    def heard(self, kind: str, duration_secs: float, metadata: Mapping[str, str | int],
+              cache: str | None = None) -> None:
+        super().heard(kind, duration_secs, metadata, cache)
+        if kind == "compiled":
+            announce(self.programs[-1])
+
+
+def announce(program: Program) -> None:
+    """Log a program compiled or read from the persistent compilation cache (`Program.cache`): at INFO
+    where it was read, or compiled for as long as the cache keeps a program
+    (`jax_persistent_cache_min_compile_time_secs`); at DEBUG a shorter compile, which no start's cache
+    holds."""
+    if program.cache == "loaded":
+        _log.info("%s loaded from the persistent compilation cache in %.1f s", program.called,
+                  program.seconds)
+        return
+    kept = program.seconds >= jax.config.jax_persistent_cache_min_compile_time_secs
+    _log.log(logging.INFO if kept else logging.DEBUG, "%s compiled in %.1f s, %s", program.called,
+             program.seconds, "the persistent compilation cache missing it" if program.cache == "missed"
+             else "no persistent compilation cache read")
+
+
 @dataclasses.dataclass
 class Startup:
     """The seconds each phase of a run's start took, by its name, and whether its start took the lowering
     begun beside its step's compile (`options.Compiling.taken`; None where none was begun), reported once
     (`scalars`) with the seconds to its first step's result no phase holds: every second of a start is
-    named, a phase's or that remainder's."""
+    named, a phase's or that remainder's. Beside them, the work its phases did (`work`): the programs JAX
+    traced, lowered and compiled (`compiles`) and the algebra's passes and stored derivations
+    (`algebra`)."""
 
     seconds: dict[str, float] = dataclasses.field(default_factory=dict)
     overlapped: bool | None = None
@@ -49,40 +81,93 @@ class Startup:
     stepped: float | None = None
     """When its first step's result came (`perf_counter`), None before: with `began`, the one window every
     phase lies in."""
+    later: set[str] = dataclasses.field(default_factory=set)
+    """The phases timed past its first step's result (the evaluations' warming), whose seconds and work no
+    part of the start holds."""
+    reached: dict[str, float] | None = None
+    """Its work (`work`) as its first step's result found it, None before."""
+    compiles: Ledger = dataclasses.field(default_factory=lambda: _Announced(None))
+    algebra: Recorded = dataclasses.field(default_factory=Recorded)
+    open: list[str] = dataclasses.field(default_factory=list)
+    """The phases open now, the outermost first: its work is heard from the outermost's start to its end."""
 
     @contextlib.contextmanager
     def phase(self, name: str, doing: str, *, when: bool = True) -> Iterator[None]:
         """The phase `name` of the run's start, `doing` it, `when` the run is in it (a step's first
         compile, not a later shape's): logged as it starts and when it ends with what it took, its
-        seconds added to `name`'s."""
+        seconds added to `name`'s, and its work heard (`compiles`, `algebra`)."""
         if not when:
             yield
             return
         _log.info("%s", doing)
         began = time.perf_counter()
+        self.open.append(name)
         try:
-            yield
+            with contextlib.ExitStack() as heard:
+                if len(self.open) == 1:
+                    heard.enter_context(self.compiles)
+                    heard.enter_context(recording(self.algebra))
+                yield
         finally:
+            self.open.pop()
             took = time.perf_counter() - began
             self.seconds[name] = self.seconds.get(name, 0.0) + took
+            if self.stepped is not None:
+                self.later.add(name)
             _log.info("%s took %.1f s", doing, took)
 
     def first_step(self, started: float) -> float:
-        """Mark the first step's result as come now (`stepped`), and give its seconds since `started`."""
+        """Mark the first step's result as come now (`stepped`), log the start that reached it
+        (`timeline`), and give its seconds since `started`."""
         self.stepped = time.perf_counter()
+        self.reached = self.work()
+        _log.info("%s", self.timeline())
         return self.stepped - started
+
+    def work(self) -> dict[str, float]:
+        """What its phases did: the seconds JAX traced, lowered and compiled for (`compiles`), a program
+        read from the persistent cache counted as compiled; the programs compiled and those read from the
+        cache; and the algebra's passes and their seconds (`algebra`)."""
+        programs = self.compiles.programs
+        compiled = [program for program in programs if program.kind == "compiled"]
+        return {**{f"{kind}_seconds": sum(program.seconds for program in programs if program.kind == kind)
+                   for kind in ("traced", "lowered", "compiled")},
+                "compiled_programs": sum(program.cache != "loaded" for program in compiled),
+                "loaded_programs": sum(program.cache == "loaded" for program in compiled),
+                "algebra_passes": len(self.algebra.passes), "algebra_seconds": sum(self.algebra.passes)}
+
+    def timeline(self) -> str:
+        """The start in one line, as its first step's result logs it: each phase's seconds and the rest's,
+        and its work (`work`), the persistent cache's misses and its stored derivations' lookups among it."""
+        assert self.stepped is not None and self.reached is not None
+        work = self.reached
+        held = sum(seconds for name, seconds in self.seconds.items() if name not in self.later)
+        phases = ", ".join(f"{name} {seconds:.1f} s" for name, seconds in self.seconds.items())
+        missed = sum(program.cache == "missed" for program in self.compiles.programs)
+        stored = {str(outcome): count for outcome, count in self.algebra.stored.items()}
+        took = self.stepped - self.began
+        return (f"the first step's result came {took:.1f} s into the run's start: {phases}, other "
+                f"{took - held:.1f} s; JAX traced for {work['traced_seconds']:.1f} s, lowered for "
+                f"{work['lowered_seconds']:.1f} s and compiled {work['compiled_programs']:.0f} programs "
+                f"({missed} of them missed by the persistent cache) and read {work['loaded_programs']:.0f} "
+                f"from it in {work['compiled_seconds']:.1f} s; the algebra passed "
+                f"{work['algebra_passes']:.0f} programs in {work['algebra_seconds']:.1f} s, its stored "
+                f"derivations {stored or 'unread'}")
 
     def scalars(self) -> dict[str, float]:
         """Each phase's seconds as `startup/<name>_seconds`, the seconds from the start's beginning to its
-        first step's result (`began`, `stepped`) no phase holds as `startup/other_seconds`, and
-        `startup/start_overlapped` 1 where the start took the lowering begun beside its step's compile (its
-        algebra passed once) and 0 where it lowered again, the first time they are asked for; none after."""
+        first step's result (`began`, `stepped`) no phase before it holds as `startup/other_seconds`, its
+        work as `startup/<work>` (`work`), and `startup/start_overlapped` 1 where the start took the lowering
+        begun beside its step's compile (its algebra passed once) and 0 where it lowered again, the first
+        time they are asked for; none after."""
         if self.reported:
             return {}
         self.reported = True
         phases = {f"startup/{name}_seconds": seconds for name, seconds in self.seconds.items()}
+        phases.update({f"startup/{name}": value for name, value in (self.reached or self.work()).items()})
         if self.stepped is not None:
-            phases["startup/other_seconds"] = self.stepped - self.began - sum(self.seconds.values())
+            phases["startup/other_seconds"] = self.stepped - self.began - sum(
+                seconds for name, seconds in self.seconds.items() if name not in self.later)
         if self.overlapped is None:
             return phases
         return {**phases, "startup/start_overlapped": float(self.overlapped)}

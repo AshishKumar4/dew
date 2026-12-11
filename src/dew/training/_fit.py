@@ -573,6 +573,9 @@ class FitRun:
     warmed: JSON = None
     """The rung the evaluations' programs were last warmed at (`StepCompiler.rung`, `Trainer._warmed`): a
     step compiled at another shape or phase leaves them as they were unless it moved the run's objective."""
+    warming: bool = False
+    """Whether its first step's compile left the evaluations' programs to warm once that step's result has
+    come (`Trainer._warmed`), off the start's path."""
 
     def open_window(self, profile: ProfileWindow | None, profiler: Profiler | None, seen: int,
                     compiled: bool) -> None:
