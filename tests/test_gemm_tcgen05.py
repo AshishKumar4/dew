@@ -441,6 +441,6 @@ def test_a_qkv_input_gradient_chains_its_products_on_tcgen05(target):
                if observed.arguments.arguments.get("chained") and isinstance(observed.config, tiling.Tiles)]
     assert [config.family for config in chained] == ["tcgen05"], chained
     # Its forward, q, k and v side by side, on the pair (`beside.refusal`'s `pairs`, row 15424).
-    side_by_side = [observed.config for observed in launches
-                    if observed.arguments.arguments.get("beside") and isinstance(observed.config, tiling.Tiles)]
+    side_by_side = [config for observed in launches if observed.arguments.arguments.get("beside")
+                    and isinstance(config := observed.config, tiling.Tiles)]
     assert [config.family for config in side_by_side] == ["tcgen05.pair"], side_by_side
