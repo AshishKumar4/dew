@@ -333,7 +333,7 @@ def test_a_packed_calls_skip_gradient_on_the_template_is_as_exact_as_on_mamba_ss
 RATED = (1, 512, 2, 80, 1, 128)
 """The rate site's rows, tokens, heads, head width, groups and state width: Nemotron-H 4B's widths (heads of
 80, a state of 128) over two heads of one group and two of its chunks (`RATED_CHUNK`), across which the
-template's 64-token chunks cross seven boundaries to the port's one."""
+template's chunks cross more boundaries than the port's one."""
 RATED_CHUNK = 256
 """Nemotron-H 4B's chunk (tools/benchmark_recurrence.py's `nemotron-h-4b-ssd`), the port's."""
 
@@ -343,12 +343,12 @@ def test_the_templates_ssd_training_at_the_4bs_widths_is_as_exact_as_the_ports(r
     """Mamba-2's SSD training at Nemotron-H 4B's widths and chunk (`RATED`) on the recurrence template under
     the run's fast forms, interpreted on an A100's route (mma.sync's bundle at its facts): every output and
     gradient on par with the port of mamba_ssm's kernels' (check 1), the truth the portable math's in
-    float64. Its chunk boundaries at one bf16 limb put the rate's gradient `dA` past the port's distance
-    from float64, interpreted and natively, every other leaf on par; in two limbs (`mainloop.Call.limbed`)
-    it is well within it. Its
-    declared draws (`seeds_for` on armada, paired) its mark's, eight as map tasks of four and a judge, the
-    redraw its second stage's tasks where the first leaves a leaf unresolved: in one process the site
-    exceeds a task's budget (row 14234)."""
+    float64. Its chunk boundaries at one bf16 limb throughout put the rate's gradient `dA` past the port's
+    distance from float64, interpreted and natively, every other leaf on par; its default schedule's gated
+    keys in two limbs (`mainloop.Tiles.rate_boundary` 'keys') hold it within it. Its declared draws
+    (`seeds_for` on armada, paired) its mark's, eight as map tasks of four and a judge, the redraw its second
+    stage's tasks where the first leaves a leaf unresolved: in one process the site exceeds a task's budget
+    (row 14234)."""
     def on(kernel):
         def run(arrays):
             with generation.chosen(ssd=kernel):
@@ -387,7 +387,7 @@ def test_a_readout_apart_from_its_own_write_has_no_diagonal_gradient_on_a_measur
     q = x.at[0, 64, 0, 0].set(1.)
     beta = jnp.ones(v.shape[:-1], jnp.float32)
     g = jnp.zeros_like(beta)
-    tiles = (mainloop.Tiles(16, 1, chunk=64, rate_boundary='entered', grouped_read=True) if grouped
+    tiles = (mainloop.Tiles(16, 1, chunk=64, rate_boundary='keys', grouped_read=True) if grouped
              else mainloop.Tiles(16, 1, chunk=64, local_scores=True))
 
     def read(q, k):
@@ -403,8 +403,11 @@ def test_a_readout_apart_from_its_own_write_has_no_diagonal_gradient_on_a_measur
 
 
 @pytest.mark.parametrize('grouped', [False, True], ids=['local', 'grouped-dB-dC'])
-def test_entered_only_ssd_keeps_the_low_state_limb_for_dA(grouped):
-    """A BF16-midpoint checkpoint has a distinguishable rate derivative in its next chunk."""
+def test_an_ssds_limbed_memories_keep_their_low_limb_for_dA(grouped):
+    """A memory of `1 + 2^-8` (a bf16 midpoint, its low limb `2^-8`) entering a chunk read at its token 64:
+    every limb kept (`mainloop.Tiles.rate_boundary` 'both') the rate's gradient there reads the memory whole,
+    `1 + 2^-8`, and the default schedule's (gated keys alone in two limbs, 'keys', its dB/dC read grouped
+    or not) reads the same output, its forward the memories' leading limbs either way."""
     from test_recurrence_chunk import on_route
 
     from dew.nn.kernels.templates.recurrence import mainloop, template
@@ -414,20 +417,19 @@ def test_entered_only_ssd_keeps_the_low_state_limb_for_dA(grouped):
     v = jnp.repeat(x.at[0, :2, 0, 0].set(1.), 2, axis=2)
     q = x.at[0, 64, 0, 0].set(1.)
     beta = jnp.ones(v.shape[:-1], jnp.float32)
+
     def read(mode, g):
-        tiles = mainloop.Tiles(16, 1, chunk=64, rate_boundary=mode,
-                               grouped_read=grouped and mode == 'entered')
+        tiles = mainloop.Tiles(16, 1, chunk=64, rate_boundary=mode, grouped_read=grouped and mode == 'keys')
         return template.mosaic_rule(q, k, v, g, beta, rounded=True, delta=False, scale=1.,
                                     tiles=tiles)[0][0, 64, 0, 0].astype(jnp.float32)
 
     with on_route('sm80'):
         def run(mode):
             return jax.jit(jax.value_and_grad(functools.partial(read, mode)))(jnp.zeros_like(beta))
-        normal, expected = run('both')
-        out, rate = run('entered')
-    np.testing.assert_array_equal(expected[0, 64, 0], 1. + 2. ** -8)
-    np.testing.assert_array_equal(out, normal)
-    np.testing.assert_array_equal(rate, expected)
+        whole, rate = run('both')
+        default, _ = run('keys')
+    np.testing.assert_array_equal(rate[0, 64, 0], 1. + 2. ** -8)
+    np.testing.assert_array_equal(default, whole)
 
 
 def test_the_port_takes_widths_padded_to_powers_of_two():

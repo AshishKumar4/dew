@@ -296,11 +296,12 @@ class Issuer:
 
     def _entries(self, products: Iterable):
         """`products` as `summed` issues them: a `product.Blocks` it loops over as it is, more than one block
-        of tiles in memory (`Parts`) on a family whose products read registers; any other as its blocks'
-        products, one a block."""
+        of tiles in memory (`Parts`), or a traced count of them, on a family whose products read registers;
+        any other as its blocks' products, one a block."""
         for entry in products:
             as_is = (not isinstance(entry, product.Blocks)
-                     or (entry.count > 1 and self.call.family.operands_in_registers
+                     or ((not isinstance(entry.count, int) or entry.count > 1)
+                         and self.call.family.operands_in_registers
                          and isinstance(entry.left(0), Parts) and isinstance(entry.right(0), Parts)))
             if as_is:
                 yield entry

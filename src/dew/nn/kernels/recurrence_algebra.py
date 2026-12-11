@@ -1101,19 +1101,26 @@ def local_gradient(keys: TileLoad, columns: int, gate, low, pairs: Sequence[tupl
     block's rows of the output's gradient `out_grads(j, r)` ('local_dv'), several blocks' products summed in
     one accumulator; `apart` as `chunk_scores`'. The pairs' decays come before the products, as
     `chunk_scores`'."""
-    scores = []
-    for queries, laid, ahead in pairs:
-        column_gate, column_low = laid()
-        decay = decayed(-gate, -low, -column_gate, -column_low)
-        product = summed([("local_t", keys(c), queries(c).T) for c in range(columns)]) * decay
-        lag = _lags(product.shape) - ahead
-        kept = _later_groups(product.shape, apart, columns_later=True) if apart else lag <= 0
-        scores.append(jnp.where(kept, product * scale, 0.0).astype(dtype))
+    scores = [local_scores(keys, columns, gate, low, queries, laid, ahead, scale, dtype, summed, apart=apart)
+              for queries, laid, ahead in pairs]
     for j in range(blocks):
         # One block's product as its issue takes it (an operand of three parts apart, each its own sum,
         # `Issuer.__call__`); a paired call's blocks, one part each, into one accumulator.
         emit(j, issue("local_dv", scores[0], out_grads(j, 0)) if len(scores) == 1
              else summed([("local_dv", tile, out_grads(j, r)) for r, tile in enumerate(scores)]))
+
+
+def local_scores(keys: TileLoad, columns: int, gate, low, queries: TileLoad, laid: Callable[[], tuple], ahead,
+                 scale: float, dtype, summed: Callable[[list], jax.Array], *, apart: int = 0) -> jax.Array:
+    """`local_gradient`'s scores of a block of query rows against the key rows (`k q^T`, 'local_t', the key
+    blocks' sum in one accumulator), decayed, masked and scaled, in `dtype`: its `queries`, their prefix
+    halves as a column's vectors (`laid()`) and how many rows they lie `ahead` of the keys."""
+    column_gate, column_low = laid()
+    decay = decayed(-gate, -low, -column_gate, -column_low)
+    product = summed([("local_t", keys(c), queries(c).T) for c in range(columns)]) * decay
+    lag = _lags(product.shape) - ahead
+    kept = _later_groups(product.shape, apart, columns_later=True) if apart else lag <= 0
+    return jnp.where(kept, product * scale, 0.0).astype(dtype)
 
 
 def reverse_carried(grad: list, keys: Callable[[int, int], Tile] | None, weights: TileLoad | None,

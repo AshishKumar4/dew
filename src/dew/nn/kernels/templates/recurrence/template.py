@@ -45,14 +45,15 @@ def _widths(ba: tokamax.BoundArguments, family: mosaic.Family, *, training: bool
     return (*widths, jnp.dtype(dtype))
 
 
-def _rate_schedule(ba, training) -> tuple[Literal['both', 'entered'], bool]:
+def _rate_schedule(ba, training) -> tuple[Literal['both', 'keys'], bool]:
     """A bf16 SSD training call's boundary schedule (`Tiles.rate_boundary`, `Tiles.grouped_read`): its
-    entered memories alone in two limbs ('entered'), the rate's gradient reading both of each boundary's
-    (`mainloop.Call.gradient_memories`), and its dB/dC read group-major over the state planes in place
+    write's gated keys alone in two limbs ('keys'), its memories and their gradients in one, as mamba_ssm
+    rounds its `prev_states`, and its dB/dC read group-major over the state planes in place
     (`mainloop_backward._grouped_read_gradients`, where its kernels take the call's widths, `_grouped_takes`);
-    every other call both limbs, no grouped read. A property of the call's form, not of a device or a shape:
-    on par with mamba_ssm, every leaf and dA as both limbs', its live bytes under mamba_ssm's own training
-    peak (kernel-templates.md's bar: time and peak against the best existing kernel)."""
+    every other call every limb, no grouped read. A property of the call's form, not of a device or a shape:
+    every leaf on par with mamba_ssm's, `dA` within its distance from float64 (the default pays no speed for
+    accuracy past its reference's: the memories' second limbs held it far closer at a sixth more time), its
+    live bytes under mamba_ssm's own training peak (kernel-templates.md's bar)."""
     args = ba.arguments
     if (not training or _dtype(ba) != jnp.bfloat16 or args.get('delta', True)
             or not args.get('rounded') or args.get('apart') or args.get('values_gated')
@@ -60,7 +61,7 @@ def _rate_schedule(ba, training) -> tuple[Literal['both', 'entered'], bool]:
             or any(args.get(n) is not None for n in ('starts', 'forked', 'state', 'firsts', 'reads',
                                                      'normed', 'gate'))):
         return 'both', False
-    return 'entered', True
+    return 'keys', True
 
 
 def _local_score_head(ba, training) -> bool:
@@ -88,15 +89,13 @@ def chunk_of(ba: tokamax.BoundArguments, family: mosaic.Family, target: targets.
     whose launches walk its pairs a block of `R` rows at a time (`mainloop.paired`, the SSD's) `(C + R) / 2`
     pairs of `2 (Dk + Dv)` (its scores and its output, the blocks past the diagonal none of their work), each
     launch reading its chunk's operands once. Its memory's traffic shrinks with it, `2 Dk Dv` held words a
-    chunk (the states launch's store, the output launch's read), in `LIMBS` limbs where its boundaries take
-    them (`mainloop.limbed`). Without blocks and limbs the least price is the closed form's optimum,
-    `sqrt((traffic / memory rate) / (work / tensor rate))`, rounded in log2. A forward alone (not
-    `training`) prices its boundaries at one limb. A family whose products read their operands from
-    registers (mma.sync's, `Family.operands_in_registers`) trains no paired chunk past its role's rows,
-    where its scores' backward spills past a thread's registers; a forward alone, which runs none of the
-    backward's launches, takes the model's chunk, its output walking the chunk's blocks of pairs in loops
-    (`mainloop.Call.loops_pairs`): at its role's rows, an SSD walked four times the states and steps of
-    mamba_ssm's 256-token chunks."""
+    chunk (the states launch's store, the output launch's read), in `LIMBS` limbs where its boundaries pass
+    its memories so (`mainloop.Call.memories_limbed`). Without blocks and limbs the least price is the closed
+    form's optimum, `sqrt((traffic / memory rate) / (work / tensor rate))`, rounded in log2. A forward alone
+    (not `training`) prices its boundaries at one limb. A family whose products read their operands from
+    registers (mma.sync's, `Family.operands_in_registers`) walks a paired chunk's blocks in loops, forward
+    and backward (`mainloop.Call.loops_pairs`), each launch holding one block's registers whatever the chunk:
+    at its role's rows, an SSD walked four times the states and steps of mamba_ssm's 256-token chunks."""
     rows = family.role_rows
     key_width, value_width, dtype = _widths(ba, family)
     tensor, memory = cost.rates(target, device=True).tensor, target.memory_rate
@@ -109,14 +108,15 @@ def chunk_of(ba: tokamax.BoundArguments, family: mosaic.Family, target: targets.
     held_parts = mainloop._parts(dtype, family, rounded) if delta or rounded else 3
     gated = mainloop.keys_gated(delta, held_parts, arguments.get("values_gated", False))
     blocked = mainloop.paired(gated, arguments["g"].ndim == 4, arguments.get("apart", 0))
-    if blocked and family.operands_in_registers and training:
-        return rows
     work = 2 * (3 * key_width + 2 * value_width) + 4 * rows * (math.log2(rows) - 1)
     words = 2 * key_width * value_width * dtype.itemsize
 
+    # The memories' limbs (`mainloop.Call.memories_limbed`): two under a schedule that keeps them.
+    limbs = (mainloop.LIMBS if mainloop.limbed(gated, dtype, alone=not training)
+             and _rate_schedule(ba, training)[0] == 'both' else 1)
+
     def price(chunk: int) -> float:
         flops = (key_width + value_width) * (chunk + rows) if blocked else chunk * work
-        limbs = mainloop.LIMBS if mainloop.limbed(gated, dtype, alone=not training) else 1
         return flops / tensor + words * limbs / (chunk * memory)
 
     return min((rows * 2 ** k for k in range(CHUNK_DOUBLINGS + 1)), key=price)
