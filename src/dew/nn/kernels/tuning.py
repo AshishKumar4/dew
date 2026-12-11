@@ -705,7 +705,7 @@ class KernelOp(tokamax.Op):
                 collected.found.append(Observed(self, keyed, knobs, ba, report.launch_digest(),
                                                 Placement.current(), admission))
             awaiting = report.awaiting()
-            if awaiting is None:
+            if awaiting is None and not report.hooked(self, ba):
                 return self._fwd(*ba.args, config=config, **ba.kwargs)[0]
             return self._captured(ba, config, awaiting)
 
@@ -719,16 +719,18 @@ class KernelOp(tokamax.Op):
         del ba, config
         return None
 
-    def _captured(self, ba: tokamax.BoundArguments, config: Hashable, awaiting: tuple):
-        """The launch's call where its certification awaits it (`report.awaiting`): traced once into its
-        program's jaxpr at its operands' own abstract values (a shard's in a shard_map), which certification
-        replays and compiles aside (`report.capture`), and that jaxpr evaluated here, its equations bound into
-        the program as the call's own trace binds them (a custom derivative's rule kept as its equation). A
-        launch stating its walk (`certified_walk`) has that captured, and its call traced as it runs."""
+    def _captured(self, ba: tokamax.BoundArguments, config: Hashable, awaiting: tuple | None):
+        """The launch's call where its certification awaits it (`report.awaiting`) or it hands its launch a
+        hook (`report.hooked`): traced once into its program's jaxpr at its operands' own abstract values (a
+        shard's in a shard_map), its hooked kernels renamed by what their hooks ran (`report.call_renames`),
+        which certification replays and compiles aside where it awaits (`report.capture`), and that jaxpr
+        evaluated here, bound into the program as the call's own trace binds it (a custom derivative's rule
+        kept as its equation). A launch stating its walk (`certified_walk`) has that captured, and its call
+        traced as it runs, renamed alike where hooked."""
         from jax.extend import core as jax_core
 
         arrays, fill = programs.holes((ba.args, ba.kwargs), lambda leaf: isinstance(leaf, jax.Array))
-        walk = self.certified_walk(ba, config)
+        walk = None if awaiting is None else self.certified_walk(ba, config)
 
         def launched(*values):
             args, kwargs = fill(values)
@@ -736,10 +738,18 @@ class KernelOp(tokamax.Op):
                 return walk(args, kwargs)
             return self._fwd(*args, config=config, **kwargs)[0]
 
-        closed, shapes = jax.make_jaxpr(launched, return_shape=True)(*arrays)
-        report.capture(awaiting, closed)
+        def renamed(function: Callable) -> tuple:
+            closed, shapes = jax.make_jaxpr(function, return_shape=True)(*arrays)
+            return closed.replace(jaxpr=report.kernels_renamed(closed.jaxpr, report.call_renames())), shapes
+
+        closed, shapes = renamed(launched)
+        if awaiting is not None:
+            report.capture(awaiting, closed)
         if walk is not None:
-            return self._fwd(*ba.args, config=config, **ba.kwargs)[0]
+            if not report.hooked(self, ba):
+                return self._fwd(*ba.args, config=config, **ba.kwargs)[0]
+            walk = None
+            closed, shapes = renamed(launched)
         return jax.tree.unflatten(jax.tree.structure(shapes), jax_core.jaxpr_as_fun(closed)(*arrays))
 
     def exhausted(self, ba: tokamax.BoundArguments) -> report.Exhausted:
@@ -1074,6 +1084,8 @@ class _Held:
     named: tuple
     caller: bytes = b""
     identity: bytes | None = None
+    ran: Mapping[str, tuple[str, ...]] = dataclasses.field(default_factory=dict)
+    """Its kernels' hooks' programs (`report.calls_of`), which a replay hands its launch."""
     called: collections.OrderedDict[bytes, Held[Callable]] = dataclasses.field(
         default_factory=collections.OrderedDict)
 
@@ -1172,8 +1184,9 @@ def lowered_once(static: tuple[str, ...], *, configured: tuple[str, ...] = (), a
                         # program takes ahead of them: no function of its key, so none is held and each call
                         # runs the launch itself.
                         return None
+                    digests = [own for *_, took in named if took and (own := assembled.kernel_of(took)[1])]
                     made.append(_Held(program.jaxpr, (jax.tree.structure(program.out_info),), tuple(named),
-                                      metadata, identity if read else None))
+                                      metadata, identity if read else None, report.calls_of(digests)))
                     return made[-1]
 
                 with report.held_body(body):
@@ -1191,6 +1204,8 @@ def lowered_once(static: tuple[str, ...], *, configured: tuple[str, ...] = (), a
                 if found is None or found.identity is not None:
                     # Run itself, or its launch's own trace: a trace holding it reads this launch.
                     report.read_launch()
+                if found is not None and not made:
+                    report.replayed_calls(found.ran)
                 return calling(given) if found is None else found.bound(metadata)(*leaves)
 
         return called

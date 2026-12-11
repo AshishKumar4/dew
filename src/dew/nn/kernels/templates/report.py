@@ -19,7 +19,7 @@ import operator
 import os
 import re
 import threading
-from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Hashable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import TYPE_CHECKING, Protocol, overload
 
@@ -246,6 +246,22 @@ it gave it, None where launches of two took it (the 40 bits of `_digest`), whose
 for it (`relaunching`) no store serves."""
 
 
+def hooked(op, ba: "tokamax.BoundArguments") -> bool:
+    """Whether a call of `op` hands its launch a hook (`KernelOp.HOOKS`): an argument it names reaching a
+    function, as a tuple, an unchangeable mapping or a dataclass (a GEMM's `Hooks`) holds one."""
+    def reaches(value) -> bool:
+        if callable(value) and not isinstance(value, type):
+            return True
+        if isinstance(value, (tuple, frozenset)):
+            return any(map(reaches, value))
+        if type(value) is targets.Frozen:
+            return any(map(reaches, value.values()))
+        return (dataclasses.is_dataclass(value) and not isinstance(value, type)
+                and any(reaches(getattr(value, field.name, None)) for field in dataclasses.fields(value)))
+
+    return any(reaches(ba.arguments.get(name)) for name in op.HOOKS)
+
+
 def unnamed(value) -> bool:
     """Whether `value` reaches, as `tuning.holdable` walks it (a partial's parts, a function's defaults, a
     tuple's or frozenset's items, an unchangeable mapping's, a dataclass's fields, a prepared hook's source),
@@ -281,9 +297,9 @@ _LAUNCHES: dict[str, Launch] = {}
 """Each launch this process traced, by its digest, for the process's life: a program's compile (`compiled`)
 and a pullback's trace (`relaunched`) read launches whenever they come, and JAX hands a cached trace back
 without tracing it again, so no trace states when its launches are read last."""
-_CALLED: dict[str, frozenset[str]] = {}
-"""The programs of the hooks each kernel's body called, by the kernel's digest, as its first trace that
-called any recorded them (`_called_alike`; row 14179: a hook's identity at the tile its kernel calls it)."""
+_CALLED: dict[str, list[frozenset[str]]] = {}
+"""The sets of programs the hooks of each kernel named alike ran at their call tiles (`hook_called`), by its
+name's digest, each a set a trace of it ran (`call_renames`): its name now, its final name one a set."""
 Refused = tuple[str, tuple[str, ...] | None]
 """A kernel a compile refused, by its name, and the roles its spill stood in where the compile read them
 (`Binary.spilled_in`: `()` read and spilling none, its warpgroup MMAs serialized alone; None unread): one
@@ -460,7 +476,6 @@ def launching(op, arguments: "tokamax.BoundArguments", config: Hashable) -> Iter
     body, read = _BODY.set(None), _READ.set(None)
     try:
         yield
-        _called_alike(_TRACING.get())
     finally:
         _READ.reset(read)
         _BODY.reset(body)
@@ -475,28 +490,78 @@ def hook_called(digest: str) -> None:
         pending.called.setdefault(pending.kernels[-1], []).append(digest)
 
 
-def _called_alike(pending: "_Pending | None") -> None:
-    """Each kernel `pending` named whose body called hooks, the programs they ran at their call tiles
-    (`hook_called`) held by its name (`_CALLED`), a kernel another trace named alike refused where its own
-    body called a program there that its first trace did not: two hooks alike at the tile their identity is
-    read at (`tuning.KernelOp.identified`) and apart at the tile the kernel calls them at, whose name,
-    certification and refusals would be one launch's (row 14179). Each kernel's own calls, never its
-    launch's: two launches sharing a kernel apart from their others (a config's rungs, a body two launches
-    hold) were refused as two hooks. Which programs, never how often: JAX holds a body's inner traces (a
-    loop's, a branch's) by their function and operands, so a later trace of one kernel calls a hook as
-    few times as it traces afresh (a scanned decoder's step after its plain one called one program twice,
-    then once, and was refused). A trace replaying a held body, which calls no hook again, holds what its
-    first trace did."""
+def call_renames() -> dict[str, str]:
+    """Each kernel the launch tracing named whose body called hooks, its name's digest renamed by the
+    programs those hooks ran at their call tiles (`hook_called`): a kernel's name, read before its body
+    traces (`named`), reads each hook at its launch's identity tile alone (`tuning.KernelOp.identified`), so
+    two hooks alike there and apart where the kernel calls them took one name, whose certification and
+    refusals were one launch's (rows 14179, 16065). Which programs, never how often: JAX holds a body's inner
+    traces (a loop's, a branch's) by their function and operands, so a later trace of a kernel may run fewer
+    calls, or a subset of their programs, which take the name of the set holding them (`_CALLED`). Each
+    renamed kernel registered as named (`_LAUNCHES`); none renamed outside a launch."""
+    pending = _TRACING.get()
     if pending is None:
-        return
+        return {}
+    renames = {}
     with _GUARD:
         for own, calls in pending.called.items():
-            held = _CALLED.setdefault(own, frozenset(calls))
-            if not held.issuperset(calls):
-                raise NotImplementedError(
-                    f"{pending.op}'s kernel {own} calls its hooks at programs another launch of the same "
-                    "identity called apart: two hooks alike where their identity is read, unlike at the "
-                    "tile its kernel calls them")
+            ran = frozenset(calls)
+            sets = _CALLED.setdefault(own, [])
+            if (held := next((each for each in sets if ran <= each), None)) is None:
+                sets.append(held := ran)
+            renames[own] = final = _digest(f"{own}|{sorted(held)!r}")
+            _LAUNCHES.setdefault(final, _LAUNCHES[own])
+    return renames
+
+
+def replayed_calls(called: Mapping[str, tuple[str, ...]]) -> None:
+    """The hooks' programs a held trace's kernels ran (`calls_of`) as the launch tracing now ran them: a
+    replay of a held body calls no hook, its kernels renamed all the same (`call_renames`)."""
+    if (pending := _TRACING.get()) is not None:
+        for own, calls in called.items():
+            pending.called.setdefault(own, []).extend(calls)
+
+
+def calls_of(digests: Collection[str]) -> dict[str, tuple[str, ...]]:
+    """The hooks' programs each of the kernels of `digests` ran in the launch tracing (`hook_called`), for a
+    held trace to replay (`replayed_calls`)."""
+    pending = _TRACING.get()
+    return {} if pending is None else {own: tuple(pending.called[own]) for own in digests
+                                       if own in pending.called}
+
+
+def kernels_renamed(jaxpr: "jax_core.Jaxpr", renames: Mapping[str, str]) -> "jax_core.Jaxpr":
+    """`jaxpr`, each of its kernels whose name's digest `renames` holds (`call_renames`) named by its rename,
+    within a call's or a loop's program too (`programs.with_bodies`): a Mosaic GPU kernel's mesh's name, a
+    Pallas call's own; itself where none is renamed."""
+    from dew.nn import programs
+
+    def renamed(name):
+        kernel, digest, index = kernel_of(name) if isinstance(name, str) else (name, None, None)
+        if digest is None or digest not in renames:
+            return name
+        final = renames[digest]
+        with _GUARD:
+            # Its identity its first name's beside what its hooks ran (`kernel_identity`, which a lowering
+            # and a kept count read by its name).
+            if (first := launch_name(kernel, digest)) in _KERNELS:
+                stated = _KERNELS[first]
+                held = None if stated is None else (
+                    hashlib.sha256(f"{stated[0]}|{final}".encode()).hexdigest(), stated[1])
+                took = launch_name(kernel, final)
+                _KERNELS[took] = held if _KERNELS.get(took, held) == held else None
+        return launch_name(kernel, final, index)
+
+    def kernel(eqn):
+        if eqn.primitive not in programs.NATIVE_KERNELS:
+            return None
+        if "meshes" in eqn.params:
+            meshes = tuple(dataclasses.replace(mesh, kernel_name=renamed(mesh.kernel_name))
+                           for mesh in eqn.params["meshes"])
+            return eqn.replace(params={**eqn.params, "meshes": meshes})
+        return eqn.replace(params={**eqn.params, "name": renamed(eqn.params.get("name"))})
+
+    return _rewritten(jaxpr, kernel) if renames else jaxpr
 
 
 @contextlib.contextmanager
@@ -645,20 +710,30 @@ def recalled(jaxpr: "jax_core.Jaxpr", caller: bytes, launched: bytes) -> "jax_co
     call's or a loop's program are recalled too; a kernel's own body holds no call."""
     from jax.experimental.pallas import mosaic_gpu as plgpu
 
-    from dew.nn import programs
-
     if caller == launched:
         return jaxpr
 
-    # Each program and call rebuilt only where a call within it is recalled (`programs.with_bodies`), so the
-    # rest stay the held trace's own.
-    def equation(eqn):
+    def call(eqn):
         compiler = eqn.params.get("compiler_params")
-        if isinstance(compiler, plgpu.CompilerParams):
-            if compiler.metadata != caller:
-                return eqn
-            return eqn.replace(params={**eqn.params,
-                                       "compiler_params": dataclasses.replace(compiler, metadata=launched)})
+        if not isinstance(compiler, plgpu.CompilerParams):
+            return None
+        if compiler.metadata != caller:
+            return eqn
+        recalled_params = dataclasses.replace(compiler, metadata=launched)
+        return eqn.replace(params={**eqn.params, "compiler_params": recalled_params})
+
+    return _rewritten(jaxpr, call)
+
+
+def _rewritten(jaxpr: "jax_core.Jaxpr", rewrite: Callable) -> "jax_core.Jaxpr":
+    """`jaxpr`, each equation `rewrite` answers (its rewrite, or itself it leaves) replaced by that answer,
+    any other's calls' and loops' programs rewritten alike (`programs.with_bodies`); each program and call
+    rebuilt only where an equation within it is, so the rest stay the trace's own."""
+    from dew.nn import programs
+
+    def equation(eqn):
+        if (answered := rewrite(eqn)) is not None:
+            return answered
         params = programs.with_bodies(eqn.params, program)
         same = all(params[name] is value for name, value in eqn.params.items())
         return eqn if same else programs.with_bodies_of(eqn, params)
