@@ -76,8 +76,10 @@ class Tail:
         # The workspace's slots no partial fills, which this segment zeroes (so the launch declares the
         # workspace an output it writes whole): the program's own at its first tail segment, where
         # its range leaves none there (`leaves`), and the slot of a tail tile one program walks whole.
-        cleared = ((segment == self.waves) & jnp.logical_not(self.leaves(program)),
-                   jnp.logical_not(whole) & (end > start) & (gathered - first == 1))
+        # Each `not` an equality with False: a warp's lowering (tcgen05's load and product warps walk the
+        # segments too) takes no `not`, nor a negation.
+        cleared = ((segment == self.waves) & jnp.equal(self.leaves(program), False),
+                   jnp.equal(whole, False) & (end > start) & (gathered - first == 1))
         # A whole wave's tile is its program's alone, whatever the tail's partitions: a program past them
         # (idle in the tail, `_partitions`' split) still stores its whole waves' tiles.
         return (jnp.minimum(tile, tiles - 1), start, jnp.maximum(end - start, 0),
@@ -93,8 +95,7 @@ class Tail:
         """The programs whose ranges reach into tail tile `tail_tile`: those whose first step
         `p * iterations // partitions` lies before its end, the first the last of them whose first step is at
         or before its start, and the exclusive end."""
-        # Ceilings of nonnegative quotients without a negation, which a warp's lowering (tcgen05's load and
-        # product warps walk the segments too) takes none of.
+        # Ceilings of nonnegative quotients without a negation (`segment`'s warps').
         return (((tail_tile * self.steps + 1) * self.partitions + self.iterations - 1) // self.iterations - 1,
                 ((tail_tile + 1) * self.steps * self.partitions + self.iterations - 1) // self.iterations)
 
