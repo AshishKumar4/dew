@@ -104,13 +104,13 @@ def step_bytes(kind: str, layers: int, feature: str = "plain", copies: bool = Tr
     return {"live": ahead.live_bytes - ahead.argument_bytes, "temp": ahead.temp_bytes,
             "argument": ahead.argument_bytes, "output": ahead.output_bytes, "alias": ahead.alias_bytes,
             "saved": saved // devices, "gradients": gradients, "unreduced": unreduced,
-            "exposed": len(exposed(trainer.executable, layers))}
+            **interior_collectives(trainer.executable, layers)}
 
 
-def exposed(executable, layers: int) -> list[str]:
+def interior_collectives(executable, layers: int) -> dict[str, int]:
     """The weight all-gathers and gradient reduce-scatters of an interior layer of a `layers`-deep decoder's
-    step (`layers_1` to the one before its last, by the names JAX traced them under) that its schedule runs
-    beside no launch (`collective_overlap`): synchronous, or a start its done follows at once. A first
+    step (`layers_1` to the one before its last, by the names JAX traced them under), and those its schedule
+    runs beside no launch (`collective_overlap`): synchronous, or a start its done follows at once. A first
     layer's gathers and a last layer's reduce-scatters may wait on nothing to run beside."""
     import re
 
@@ -119,9 +119,9 @@ def exposed(executable, layers: int) -> list[str]:
     def interior(traced) -> bool:
         found = {int(index) for name in traced for index in re.findall(r"layers_(\d+)", name.op_name)}
         return bool(found) and all(0 < index < layers - 1 for index in found)
-    moving = ("all-gather", "reduce-scatter")
-    return [found.name for found in collective_overlap(executable)
-            if found.kind in moving and not found.overlapped and interior(found.traced)]
+    moving = [found for found in collective_overlap(executable)
+              if found.kind in ("all-gather", "reduce-scatter") and interior(found.traced)]
+    return {"interior": len(moving), "exposed": sum(not found.overlapped for found in moving)}
 
 
 FEATURES = ("plain", "sinks", "biases", "ngpt", "experts")
@@ -169,11 +169,11 @@ def holds(kind: str, feature: str, copies: bool) -> None:
     at no depth they reach, four at every depth past the first two, so their growth allows one layer's
     unreduced weight gradients whole (`step_bytes`' `unreduced`), which deeper decoders add no more of
     (`grows_by_depth`). Every interior layer's weight all-gathers and gradient reduce-scatters run beside a
-    launch of the step (`exposed`, row 15471)."""
+    launch of the step (`interior_collectives`, row 15471)."""
     two, four = (step_bytes(kind, layers, feature, copies) for layers in (2, 4))
     grown = {key: four[key] - two[key] for key in two}
     assert grown["live"] <= grown["saved"] + grown["gradients"] + four["unreduced"], f"{grown}"
-    assert four["exposed"] == 0, f"{four}"
+    assert four["interior"] and not four["exposed"], f"{four}"
 
 
 def grows_by_depth(kind: str, feature: str, copies: bool) -> None:
