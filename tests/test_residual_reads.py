@@ -160,10 +160,10 @@ def test_a_walks_sown_ends_are_what_its_refined_query_reads(moved):
     """A two-pass walk by time sows its ends (`REFINEMENT`): the block's input, the first pass's and the last
     estimate's sub-block offsets in float32, the estimate its last evaluation read (`before`, the first
     pass's) and every later pass's (`estimates`). Its second evaluation, at τ = 0 from the first pass's
-    offsets, is `refined`'s there, bit for bit, and each later pass of a spread walk its query at its own
-    time; with its reads at zero, it rewrites the first pass's offsets exactly. Asked the query at a time
-    (`loop_refining`), the forward sows as `estimate` what the walk then `refined` at the point between its
-    ends compute, bit for bit, and so is its gradient."""
+    offsets, is `refined`'s there, bit for bit (every sampler's second evaluation), and each later pass of a
+    spread walk its query at its own time; with its reads at zero, it rewrites the first pass's offsets
+    exactly. Asked the query at a time (`loop_refining`), the forward sows as `estimate` what the walk then
+    `refined` at the point between its ends compute, bit for bit, and so is its gradient."""
     looped = decoder(Loop(2, step_norm=False, rule=ResidualReads(1, TimeReads(3))))
     tokens = ids()
     variables = looped.init(jax.random.key(0), tokens)
@@ -200,7 +200,6 @@ def test_a_walks_sown_ends_are_what_its_refined_query_reads(moved):
             assert_as_exact(walked(queried=False), dew_path(walked(queried=True)), draw,
                             f"a spread walk of {steps} passes", seeds=SPREAD_SEEDS,
                             truth_fn=walked(queried=True, model=model.clone(dtype=jnp.float64)))
-    # Every sampler at two evaluations is the fixed one's (`evaluation_plan`), its state the second's.
     for sampler in ("spread", "rising", "euler"):
         two = decoder(Loop(2, step_norm=False, sampler=sampler, rule=ResidualReads(1, TimeReads(3))))
         np.testing.assert_array_equal(two.apply(variables, tokens), looped.apply(variables, tokens))
