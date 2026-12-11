@@ -26,15 +26,12 @@ import os
 from collections.abc import Mapping
 from pathlib import Path
 
-import generation_support
 import jax
 import jax.numpy as jnp
 import numpy as np
-import pytest
 import tier_wire
 from delta_rule_support import fla_layer_side
-from gpu_flow import cell
-from kernel_matrix import AXES
+from kernel_matrix import AXES, matrix_cell
 from reference_error import (
     FEWEST_SEEDS,
     assert_as_exact,
@@ -448,17 +445,13 @@ def _on_par_recorded(named: dict[str, str], step, truth, upstream: str, seeds: i
                     seeds=seeds, truth_fn=recorded_truth)
 
 
-@cell("recurrence", covers=lambda case: dict(zip(AXES["recurrence"], case, strict=True)))
-@pytest.mark.parametrize("case", [pytest.param(case, marks=generation_support.pinned(case[0]))
-    for case in CASES], ids="-".join)
+@matrix_cell("recurrence", CASES)
 def a_recurrences_training_step_is_on_par(case: tuple[str, ...]) -> None:
     """`_on_par` of a GPU's case at its declared seeds (`SEEDS`)."""
     _on_par("recurrence", case, SEEDS[case])
 
 
-@cell("recurrence_tpu", covers=lambda case: dict(zip(AXES["recurrence_tpu"], case, strict=True)))
-@pytest.mark.parametrize("case", [pytest.param(case, marks=generation_support.pinned(case[0]))
-    for case in TPU_CASES], ids="-".join)
+@matrix_cell("recurrence_tpu", TPU_CASES)
 def a_recurrences_training_step_on_a_tpu_is_on_par(case: tuple[str, ...]) -> None:
     """`_on_par` of a TPU's case (the TPU tier's flow, tests/test_ssd_kernel.py)."""
     _on_par("recurrence_tpu", case)

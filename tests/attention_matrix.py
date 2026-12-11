@@ -16,14 +16,11 @@ import contextlib
 import functools
 import multiprocessing
 
-import generation_support
 import jax
 import jax.numpy as jnp
 import numpy as np
-import pytest
 from attention_oracle import kept, traced_attention_terms
-from gpu_flow import cell
-from kernel_matrix import AXES
+from kernel_matrix import AXES, matrix_cell
 from reference_error import assert_as_exact
 from test_attention_mosaic import FED, WGMMA, _residuals
 
@@ -337,9 +334,7 @@ width-256 one-launch cell added; an A100's calls of documents, spans priced as t
 take the two launches, those cells two)."""
 
 
-@cell("attention", covers=lambda case: dict(zip(AXES["attention"], case, strict=True)))
-@pytest.mark.parametrize("case", [pytest.param(case, marks=generation_support.pinned(case[0]))
-    for case in CASES], ids="-".join)
+@matrix_cell("attention", CASES)
 def a_routes_training_step_is_on_par(case: tuple[str, ...]) -> None:
     """The route's training step of `case` on its GPU on par with the reference path's (check 1), its launch
     form pinned as a run takes it (`pin_of(certified=True)`, the form its cell is declared served in): its

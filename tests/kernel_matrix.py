@@ -15,9 +15,15 @@ import importlib
 import itertools
 from collections.abc import Callable, Collection, Mapping, Sequence
 
+import generation_support
 import gpu_flow
+import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
+from jax.sharding import Mesh
+
+from dew.nn.kernels import generation
 
 AXES: dict[str, dict[str, tuple[str, ...]]] = {
     "attention": {
@@ -391,6 +397,42 @@ def supported_pairs(
         if not holds <= pairs and supported(family, tuple(combination.items())):
             pairs |= holds
     return pairs
+
+
+def matrix_cell(family: str, cases: Sequence[tuple[str, ...]], *, ids: Callable = "-".join,
+                pinned: bool = True) -> Callable:
+    """Marks a cell function `family`'s matrix cells (`gpu_flow.cell`) over `cases`, each its axis values in
+    `AXES`' order, taken as `case` and covering the combination it names, its id `ids` of it; each pinned to
+    its generation's own device (`generation_support.pinned`) unless not `pinned` (a family the CPU runs)."""
+    params = [pytest.param(case, marks=generation_support.pinned(case[0])) if pinned else case
+              for case in cases]
+
+    def covers(case: tuple[str, ...]) -> dict[str, str]:
+        return dict(zip(AXES[family], case, strict=True))
+
+    def marked(check: Callable) -> Callable:
+        return gpu_flow.cell(family, covers=covers)(pytest.mark.parametrize("case", params, ids=ids)(check))
+
+    return marked
+
+
+def traced_routes(name: str, traced: Callable, *shapes, **chosen: str) -> list:
+    """The routes (`generation.routes`) of `traced` traced at `shapes` (`jax.eval_shape`) as the GPU
+    generation `name` within an abstract mesh of one of its devices, the choices `chosen` names: a cell
+    module's read of the kernel its route takes (`supported`)."""
+    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), name)
+    with (generation.assumed(name), jax.sharding.use_abstract_mesh(mesh), generation.chosen(**chosen),
+          generation.routes() as routes):
+        jax.eval_shape(traced, *shapes)
+    return routes
+
+
+def ran_alone(routes, ran: tuple[str, str], choices: Collection[str], kept: Collection[str] = ("xla",)):
+    """Asserts a cell's recorded `routes` (`generation.routes`) ran `ran`, its choice and kernel, and every
+    choice outside `choices` on a kernel of `kept`."""
+    recorded = {(found.choice, found.kernel) for found in routes}
+    unnamed = sorted(pair for pair in recorded if pair[0] not in choices and pair[1] not in kept)
+    assert ran in recorded and not unnamed, (sorted(recorded), unnamed)
 
 
 def covered(family: str) -> list[tuple[str, dict[str, str]]]:

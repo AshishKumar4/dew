@@ -16,14 +16,12 @@ import dataclasses
 import functools
 from collections.abc import Callable
 
-import generation_support
 import jax
 import jax.numpy as jnp
 import numpy as np
-import pytest
 from flax import linen as nn
 from gpu_flow import cell
-from kernel_matrix import AXES
+from kernel_matrix import AXES, matrix_cell
 from reference_error import FEWEST_SEEDS, assert_as_exact
 from test_linear_attention import fused_case, fused_layer
 
@@ -177,9 +175,7 @@ CASES = (
 (`kernel_matrix.covering("delta_decode")`, regenerated where the axes or the selector's support change)."""
 
 
-@cell("delta_decode", covers=lambda case: dict(zip(AXES["delta_decode"], case, strict=True)))
-@pytest.mark.parametrize("case", [pytest.param(case, marks=generation_support.pinned(case[0]))
-    for case in CASES], ids="-".join)
+@matrix_cell("delta_decode", CASES)
 def a_decode_token_is_on_par(case: tuple[str, ...]) -> None:
     """`on_par` of a GPU's case."""
     on_par(case)

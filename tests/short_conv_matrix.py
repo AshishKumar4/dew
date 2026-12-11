@@ -10,13 +10,11 @@ held to the same call on XLA's conv ('xla', check 1), the float64 conv a row at 
 
 import functools
 
-import generation_support
 import jax
 import jax.numpy as jnp
-import pytest
 from fla_gdn_support import CONV_SHAPES
 from gpu_flow import cell
-from kernel_matrix import AXES
+from kernel_matrix import AXES, matrix_cell
 from reference_error import as_given, assert_as_exact
 from test_short_conv import documents, row_truth, run, training_draw
 
@@ -108,9 +106,7 @@ CASES = (
 (`kernel_matrix.covering("short_conv")`, regenerated where the axes or the selector's support change)."""
 
 
-@cell("short_conv", covers=lambda case: dict(zip(AXES["short_conv"], case, strict=True)))
-@pytest.mark.parametrize("case", [pytest.param(case, marks=generation_support.pinned(case[0]))
-    for case in CASES], ids="-".join)
+@matrix_cell("short_conv", CASES)
 def a_short_convs_training_step_is_on_par(case: tuple[str, ...]) -> None:
     """`case`'s conv on its GPU on the kernels, on par with XLA's conv (check 1, the float64 conv a row at
     a time the truth): its pieces and the gradients of the projection and the taps. Its routes are its

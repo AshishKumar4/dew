@@ -21,9 +21,7 @@ import functools
 import jax
 import jax.numpy as jnp
 import numpy as np
-import pytest
-from gpu_flow import cell
-from kernel_matrix import AXES
+from kernel_matrix import AXES, matrix_cell
 from memory_support import GRADIENT_SEEDS, LENGTH, PADDED, ROWS, drawn, layer, with_cotangent
 from reference_error import assert_as_exact, with_gradients
 
@@ -107,8 +105,7 @@ CASES = (
 (`kernel_matrix.covering("memory")`, regenerated where the axes or the form's support change)."""
 
 
-@cell("memory", covers=lambda case: dict(zip(AXES["memory"], case, strict=True)))
-@pytest.mark.parametrize("case", CASES, ids="-".join)
+@matrix_cell("memory", CASES, pinned=False)
 def a_memorys_training_step_is_on_par(case: tuple[str, ...]) -> None:
     """The case's memory layer's training step on its form, its route the form's (`_taken`), on par with its
     general path (check 1): the readouts at its real tokens and the gradients of its stream and every

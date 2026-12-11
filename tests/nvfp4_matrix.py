@@ -18,15 +18,11 @@ case's generation with the packed kernel named, the route its choice reports the
 
 import functools
 
-import generation_support
 import jax
 import jax.numpy as jnp
 import numpy as np
-import pytest
 from arm_arithmetic import drawn_on_the_host
-from gpu_flow import cell
-from jax.sharding import Mesh
-from kernel_matrix import AXES
+from kernel_matrix import AXES, matrix_cell, ran_alone, traced_routes
 from low_precision_support import nvfp4
 from reference_error import assert_as_exact, with_gradients
 
@@ -55,11 +51,9 @@ def supported(case: dict[str, str]) -> bool:
     generation within an abstract mesh of one of its devices, the packed kernel named and the product at
     XLA, reports the packed kernel for `nvfp4`."""
     matrix, _ = _matrix(case)
-    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), case["generation"])
     x = jax.ShapeDtypeStruct((ROWS, int(case["depth"])), jnp.bfloat16)
-    with (generation.assumed(case["generation"]), jax.sharding.use_abstract_mesh(mesh),
-          generation.chosen(**XLA, nvfp4="packed"), generation.routes() as routes):
-        jax.eval_shape(lambda rows: gemm.nvfp4_product(rows, matrix, out_dtype=case["out_dtype"]), x)
+    routes = traced_routes(case["generation"], lambda rows: gemm.nvfp4_product(
+        rows, matrix, out_dtype=case["out_dtype"]), x, **XLA, nvfp4="packed")
     return [route.kernel for route in routes if route.choice == "nvfp4"] == ["packed"]
 
 
@@ -94,9 +88,7 @@ def _truth(values: np.ndarray):
     return with_gradients(lambda rows: rows @ jnp.asarray(values, jnp.float64))
 
 
-@cell("nvfp4", covers=lambda case: dict(zip(AXES["nvfp4"], case, strict=True)))
-@pytest.mark.parametrize("case", [pytest.param(case, marks=generation_support.pinned(case[0]))
-    for case in CASES], ids="-".join)
+@matrix_cell("nvfp4", CASES)
 def an_nvfp4_products_training_step_is_on_par(case: tuple[str, ...]) -> None:
     """The NVFP4 product's training step of `case` on its GPU with its matrix decoded in the mainloop on par
     with it decoded once a call (check 1): the output and the rows' gradient, from the plain product in
@@ -113,9 +105,7 @@ def an_nvfp4_products_training_step_is_on_par(case: tuple[str, ...]) -> None:
     with generation.routes() as routes:
         assert_as_exact(jax.jit(_step(matrix, out_dtype, "packed")), jax.jit(_step(matrix, out_dtype, "xla")),
                         draw, "-".join(case), seeds=SEEDS, truth_fn=_truth(values))
-    recorded = {(found.choice, found.kernel) for found in routes}
-    unnamed = sorted(pair for pair in recorded if pair[0] not in CHOICES and pair[1] != "xla")
-    assert ("nvfp4", "packed") in recorded and not unnamed, (sorted(recorded), unnamed)
+    ran_alone(routes, ("nvfp4", "packed"), CHOICES)
 
 
 SHARD_ROWS = (4, 8)
