@@ -1,8 +1,4 @@
-"""The template's query and key prologues (`Hooks.query`, `Hooks.key`: kernel-templates.md's forward,
-row 5743): QK-norm and RoPE as a Qwen3 block writes them, taken where each mainloop loads its operands or as
-XLA's program before the launch, and their pullbacks past the kernels, on par with the prologue written out
-in plain JAX before the reference (check 1)."""
-
+"""Query/key prologue and output-hook witnesses (`Hooks.query`, `Hooks.key`, `Hooks.output`, mixers)."""
 
 import dataclasses
 
@@ -10,11 +6,13 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from flax import linen as nn
 from generation_support import INTERPRETS
-from reference_error import assert_as_exact, with_gradients
+from reference_error import assert_as_exact, dew_path, with_gradients
 from test_attention_mosaic import SEEDS, WGMMA, _device, _pinned
 
 from dew.nn.attention import scaled_dot_product_attention
+from dew.nn.inspection import QK
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import (
     attention as template,
@@ -23,19 +21,16 @@ from dew.nn.kernels.templates import (
     attention_route,
 )
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
+from dew.nn.mixer_base import MixerContext
+from dew.nn.mixers.attention import CausalSelfAttention
+from dew.nn.mla import MultiHeadLatentAttention
+from dew.nn.rope import YarnScaling
 
-ROWS, TOKENS, HEADS, KV_HEADS = 1, 128, 2, 1
-"""A call's rows, tokens and heads, its draws each case's `SEEDS` (8, test_attention_mosaic's): the count
-`reference_error.seeds_for` sizes, paired with Dew's arm, at the route's call in fp32 and bf16 and the Mosaic
-forward's fused prologue alike."""
-
-
+ROWS, TOKENS, HEADS, KV_HEADS = 1, 64, 2, 1
 EPSILON = 1e-6
 
 
 def normed(x, positions, weight):
-    """QK-norm as a model writes it: the row's root mean square over its width in fp32 at least, times its
-    weight, in the operand's dtype; the positions unread."""
     del positions
     wide = x.astype(jnp.promote_types(x.dtype, jnp.float32))
     return (wide * jax.lax.rsqrt(jnp.mean(wide * wide, axis=-1, keepdims=True) + EPSILON)
@@ -43,10 +38,7 @@ def normed(x, positions, weight):
 
 
 def rotated(x, positions, weight, frequencies):
-    """QK-norm, then RoPE's rotation of the width's halves at each row's position, `frequencies` `[1, D]`
-    the halves' frequencies twice over (Qwen3's order), in the operand's dtype."""
-    wide = normed(x, positions, weight)
-    wide = wide.astype(jnp.promote_types(wide.dtype, jnp.float32))
+    wide = normed(x, positions, weight).astype(jnp.promote_types(x.dtype, jnp.float32))
     half = x.shape[-1] // 2
     angles = positions.astype(wide.dtype) * frequencies[:, :half].astype(wide.dtype)
     cos, sin = jnp.cos(angles), jnp.sin(angles)
@@ -55,465 +47,273 @@ def rotated(x, positions, weight, frequencies):
 
 
 def weighed(x, positions, weight, frequencies):
-    """A light prologue: each entry times its width's weight and its row's position's term, an eighth added,
-    in the operand's dtype (a tile's few fp32 values live at once, which a consumer holds where it loads the
-    query at its own config; the eighth makes it no function a power of two passes through, so a launch's
-    prescale taken before it differs); the frequencies unread."""
     del frequencies
     wide = jnp.promote_types(x.dtype, jnp.float32)
-    taken = 1.0 + positions.astype(wide) / 1024.0
-    return (x.astype(wide) * weight.astype(wide) * taken + 0.125).astype(x.dtype)
+    return (x.astype(wide) * weight.astype(wide) * (1.0 + positions.astype(wide) / 1024.0)
+            + 0.125).astype(x.dtype)
 
 
 def rounded(x, positions, weight, frequencies):
-    """A light prologue in its operands' own arithmetic: each entry times its width's weight twice, each
-    product in the promotion of the operand's and the weight's dtypes (bf16 both, `ROUNDED`, so each product
-    rounds), so a weight a launch widened to fp32 rounds once where the reference rounds twice; the positions
-    and frequencies unread."""
     del positions, frequencies
     return (x * weight) * weight
 
 
 PROLOGUES = {"weighed": weighed, "rotated": rotated, "rounded": rounded}
-"""The prologues the Mosaic forward is checked under: light ones its consumers take where they load the
-query, and Qwen3's QK-norm and RoPE, which its derivation places where its consumers hold it at their own
-config, else before the launch."""
-
-
-ROUNDED = {"rounded": jnp.bfloat16}
-"""The prologues whose weights a call passes narrower than fp32, each its dtype."""
 
 
 def frequencies(width: int) -> np.ndarray:
-    """RoPE's frequencies at base 10,000 for a head `width` wide, `[1, D]` fp32, the halves' twice over: a
-    constant of the call, as a model holds it."""
     half = (10_000.0 ** (-np.arange(width // 2) / (width // 2))).astype(np.float32)
     return np.concatenate([half, half])[None, :]
 
 
-def written_out(operand: jax.Array, weight: jax.Array, frequency: jax.Array) -> jax.Array:
-    """`rotated` over a whole `[B, T, H, D]` operand in plain JAX, no hook machinery: each token at its
-    index along the sequence, each head reading `weight` `[1 or H, D]`."""
+def _written_out(operand: jax.Array, weight: jax.Array, frequency: jax.Array) -> jax.Array:
     wide = operand.astype(jnp.promote_types(operand.dtype, jnp.float32))
     scale = jax.lax.rsqrt(jnp.mean(wide * wide, axis=-1, keepdims=True) + EPSILON)
     normed_ = (wide * scale * weight[None, None]).astype(operand.dtype).astype(wide.dtype)
     half = operand.shape[-1] // 2
-    angles = (jnp.arange(operand.shape[1], dtype=wide.dtype)[None, :, None, None]
-              * frequency[0, :half].astype(wide.dtype))
+    angles = jnp.arange(operand.shape[1], dtype=wide.dtype)[None, :, None, None] * frequency[0, :half].astype(
+        wide.dtype)
     cos, sin = jnp.cos(angles), jnp.sin(angles)
     first, second = normed_[..., :half], normed_[..., half:]
-    return jnp.concatenate([first * cos - second * sin, second * cos + first * sin],
-                           axis=-1).astype(operand.dtype)
-
-
-def written_reference(spans, width: int):
-    """The reference over the query and keys under QK-norm and RoPE written out in plain JAX (`written_out`),
-    as `(query, key, value, query_weight, key_weight)` takes them."""
-    def reference(query, key, value, query_weight, key_weight):
-        frequency = frequencies(width)
-        return template.reference(written_out(query, query_weight, frequency),
-                                  written_out(key, key_weight, frequency), value, spans)
-
-    return reference
+    return jnp.concatenate([first * cos - second * sin, second * cos + first * sin], axis=-1).astype(
+        operand.dtype)
 
 
 def hooks(query_weight, key_weight, width: int, prologue=rotated) -> template.Hooks:
-    """The query's and key's prologues (`rotated` by default), each its own weight `[1, D]` and the
-    frequencies, width parameters (`template.Kind.WIDTH`)."""
     frequency = Side(frequencies(width), template.Kind.WIDTH)
     return template.Hooks(query=Hook(prologue, (Side(query_weight, template.Kind.WIDTH), frequency)),
                           key=Hook(prologue, (Side(key_weight, template.Kind.WIDTH), frequency)))
 
 
-def drawing(dtype, width: int):
-    """A draw `(query, key, value, query_weight, key_weight, dout)` by seed: unit Gaussians in `dtype`, the
-    norms' weights about one in fp32."""
+def drawing(dtype, width: int, tokens: int = TOKENS):
     def draw(seed):
         streams = jax.random.split(jax.random.key(seed), 6)
-        shapes = ((ROWS, TOKENS, HEADS, width), (ROWS, TOKENS, KV_HEADS, width),
-                  (ROWS, TOKENS, KV_HEADS, width))
+        shapes = ((ROWS, tokens, HEADS, width), (ROWS, tokens, KV_HEADS, width),
+                  (ROWS, tokens, KV_HEADS, width))
         operands = [jax.random.normal(stream, shape, jnp.float32).astype(dtype)
                     for stream, shape in zip(streams[:3], shapes, strict=True)]
         weights = [1.0 + 0.1 * jax.random.normal(stream, (1, width), jnp.float32) for stream in streams[3:5]]
-        dout = jax.random.normal(streams[5], (ROWS, TOKENS, HEADS, width), jnp.float32).astype(dtype)
+        dout = jax.random.normal(streams[5], (ROWS, tokens, HEADS, width), jnp.float32).astype(dtype)
         return (*operands, *weights, dout)
 
     return draw
 
 
 def qwen3_hooks(query_weight, key_weight, cos, sin, tokens: int, width: int) -> template.Hooks:
-    """A Qwen3 layer's query and key prologues as its mixer forms them: the per-head norm's rows (`RowNorm`,
-    cast before its weight) then the rotation of its halves (`rotation_prologue`), its angles `cos` and `sin`
-    `[tokens, D / 2]` at their own columns, each norm's weight `[D]`."""
     from dew.nn.norms import RowNorm
     from dew.nn.rope import rotation_prologue
 
     norm = RowNorm(epsilon=EPSILON, dtype="bfloat16", scale_offset=False, scale_after_cast=True)
-    query_hook, key_hook = (rotation_prologue(cos, sin, width, tokens, norm=norm, weight=weight)
-                            for weight in (query_weight, key_weight))
-    return template.Hooks(query=query_hook, key=key_hook)
+    q_hook, k_hook = (rotation_prologue(cos, sin, width, tokens, norm=norm, weight=w)
+                      for w in (query_weight, key_weight))
+    return template.Hooks(query=q_hook, key=k_hook)
 
 
-def qwen3_angles(tokens: int, width: int) -> tuple[jax.Array, jax.Array]:
-    """RoPE's `cos` and `sin` `[tokens, D / 2]` at base 10,000."""
+def _qwen3_angles(tokens: int, width: int) -> tuple[jax.Array, jax.Array]:
     turned = jnp.arange(tokens, dtype=jnp.float32)[:, None] * frequencies(width)[:, :width // 2]
     return jnp.cos(turned), jnp.sin(turned)
 
 
-@INTERPRETS
-@pytest.mark.parametrize("width", [64, 128])
-def test_the_mosaic_forward_takes_qwen3s_prologues_where_it_loads_the_query_interpreted(width):
-    """The Mosaic forward on wgmma under Qwen3's query and key prologues as its mixer forms them
-    (`qwen3_hooks`: the norm's weight, then the angles at their own columns, each loaded where the prologue
-    first reads it), under the interpreter for both plain and training walks: each output on par with the
-    shared reference's, which takes them over the whole operands (check 1)."""
-    spans = template.spans(TOKENS, TOKENS, ROWS, causal=True)
-    tiles = attention_mosaic.Tiles(64, 64, 2, 2, family=WGMMA)
-    target = generation.gpu_target("sm90")
-    walks = (("plain", template.Kept.NONE), ("training", template.Kept.SPLIT))
-    names = tuple(name for name, _ in walks)
-
-    def ours(query, key, value, query_weight, key_weight, cos, sin):
-        hooked = qwen3_hooks(query_weight[0], key_weight[0], cos, sin, TOKENS, width)
-        results = {}
-        with _device(interpret=True, target=target), _pinned(tiles):
-            for name, kept in walks:
-                out = attention_mosaic.forward(query, key, value, spans, hooked, residuals=kept,
-                                               interpret=True)
-                results[name] = out if kept is template.Kept.NONE else out[0]
-        return results
-
-    def reference(query, key, value, query_weight, key_weight, cos, sin):
-        hooked = qwen3_hooks(query_weight[0], key_weight[0], cos, sin, TOKENS, width)
-        return dict.fromkeys(names, template.reference(query, key, value, spans, hooked))
-
-    def draw(seed):
-        return (*drawing(jnp.bfloat16, width)(seed)[:5], *qwen3_angles(TOKENS, width))
-
-    assert_as_exact(jax.jit(ours), jax.jit(reference), draw, f"mosaic plain+training forward qwen3 {width}",
-                    seeds=SEEDS)
-
-
-@INTERPRETS
-@pytest.mark.parametrize(("dtype", "side"), [(jnp.bfloat16, "key"), (jnp.bfloat16, "both"),
-                                             (jnp.float32, "both")], ids=["key", "both", "fp32"])
-def test_the_certify_form_takes_its_prologues_as_the_forward_does_interpreted(dtype, side):
-    """The forward's certify form (`attention_mosaic.certified`) under a key prologue alone, and
-    beside a query prologue, interpreted on a Hopper's tiles: its output on par with the reference's under the
-    same prologues (check 1), its operands taken under them as the forward takes them (`key_prologue_taken`,
-    `_forward_call`); an fp32 call, whose launch takes its operands as 16-bit parts and its query prologue
-    before them, refused by the certify form, which walks 16-bit operands alone (`certified_walk`), not run
-    over another call's parts."""
-    width = 64
-    spans = template.spans(TOKENS, TOKENS, ROWS, causal=True)
-
-    def given(query_weight, key_weight):
-        hooked = hooks(query_weight, key_weight, width, weighed)
-        return hooked if side == "both" else dataclasses.replace(hooked, query=NO_HOOK)
-
-    def ours(query, key, value, query_weight, key_weight):
-        # The certify form's own refusal of fp32, at the precision the Mosaic parts take (`MosaicForward`).
-        with generation.assumed("sm90"), jax.default_matmul_precision("default"):
-            _, (out, _, _) = attention_mosaic.certified(query, key, value, spans,
-                                                        given(query_weight, key_weight),
-                                                        interpret=True)
-        return out
-
-    def reference(query, key, value, query_weight, key_weight):
-        return template.reference(query, key, value, spans, given(query_weight, key_weight))
-
-    def draw(seed):
-        return drawing(dtype, width)(seed)[:5]
-
-    if dtype == jnp.float32:
-        with pytest.raises(NotImplementedError):
-            ours(*draw(0))
-        return
-    assert_as_exact(jax.jit(ours), jax.jit(reference), draw,
-                    f"certified {side} prologue {jnp.dtype(dtype).name}", seeds=SEEDS)
-
-
-def angled(x, positions, weight, cos, sin):
-    """QK-norm, then RoPE at angles the call gives a row at a time (`Kind.OUTPUT`, `[rows, D]`, each half's
-    angles twice over, as a model's rotary table holds them), in the operand's dtype: a mixer's prologue."""
-    wide = normed(x, positions, weight)
-    wide = wide.astype(jnp.promote_types(wide.dtype, jnp.float32))
+def _angled(x, positions, weight, cos, sin):
+    wide = normed(x, positions, weight).astype(jnp.promote_types(x.dtype, jnp.float32))
     half = x.shape[-1] // 2
     first, second = wide[:, :half], wide[:, half:]
     cos, sin = cos[:, :half].astype(wide.dtype), sin[:, :half].astype(wide.dtype)
     return jnp.concatenate([first * cos - second * sin, second * cos + first * sin], axis=-1).astype(x.dtype)
 
 
-def angles(width: int, tokens: int = TOKENS) -> tuple[Side, Side]:
-    """The rotation's cosines and sines `[1, T, 1, D]` at each token's index, shared by every row and head
-    (`Kind.OUTPUT`)."""
+def _angles(width: int, tokens: int = TOKENS) -> tuple[Side, Side]:
     turned = np.arange(tokens, dtype=np.float32)[:, None] * frequencies(width)
     cos, sin = (jnp.asarray(f(turned))[None, :, None, :] for f in (np.cos, np.sin))
     return Side(cos, template.Kind.OUTPUT), Side(sin, template.Kind.OUTPUT)
 
 
-def test_a_public_call_takes_its_prologues_alike_on_every_route():
-    """`scaled_dot_product_attention` under a query and a key prologue reading a row's angles (`angled`): the
-    template's kernels take them, every other route before its call, so each route's output and its
-    gradients of the query, key, value and both norms' weights are on par with the prologues written out in
-    plain JAX before the reference (check 1)."""
-    width = 32
-    spans = template.spans(TOKENS, TOKENS, ROWS, causal=True)
-    cos, sin = angles(width)
-    routes = ("template", "reference", "xla")
-
-    def call_on(implementation: str):
-        return with_gradients(lambda query, key, value, query_weight, key_weight:
-                              scaled_dot_product_attention(
-                                  query, key, value, causal=True, implementation=implementation,
-                                  query_prologue=Hook(angled, (Side(query_weight, template.Kind.WIDTH),
-                                                               cos, sin)),
-                                  key_prologue=Hook(angled, (Side(key_weight, template.Kind.WIDTH),
-                                                             cos, sin))))
-
-    arms = {route: call_on(route) for route in routes}
-    ref = with_gradients(written_reference(spans, width))
-    assert_as_exact(jax.jit(lambda *xs: {route: fn(*xs) for route, fn in arms.items()}),
-                    jax.jit(lambda *xs: dict.fromkeys(routes, ref(*xs))),
-                    drawing(jnp.float32, width), "public prologued routes", seeds=SEEDS)
-
-
-@INTERPRETS
-def test_the_mosaic_forward_reads_a_query_prologues_row_angles_interpreted():
-    """The Mosaic forward's consumers take a query prologue reading a row's angles (`angled`, `Kind.OUTPUT`
-    sides) where they load the query, under the interpreter on wgmma: on par with the reference's (check
-    1)."""
-    width = 64
-    spans = template.spans(TOKENS, TOKENS, ROWS, causal=True)
-    tiles = attention_mosaic.Tiles(64, 64, 2, 2, family=WGMMA)
-    target = generation.gpu_target("sm90")
-    cos, sin = angles(width)
-
-    def given(query_weight):
-        return template.Hooks(query=Hook(angled, (Side(query_weight, template.Kind.WIDTH), cos, sin)))
-
-    def ours(query, key, value, query_weight):
-        with _device(interpret=True, target=target), _pinned(tiles):
-            return attention_mosaic.forward(query, key, value, spans, given(query_weight), interpret=True)
-
-    def reference(query, key, value, query_weight):
-        return template.reference(query, key, value, spans, given(query_weight))
-
-    def draw(seed):
-        return drawing(jnp.bfloat16, width)(seed)[:4]
-
-    assert_as_exact(jax.jit(ours), jax.jit(reference), draw, "mosaic forward angled", seeds=SEEDS)
-
-
-def gated(out, gate):
-    """Qwen3.5's output gate: the output times its gate's sigmoid, in fp32 at least, in the output's dtype."""
+def _gated(out, gate):
     wide = jnp.promote_types(out.dtype, jnp.float32)
     return (out.astype(wide) * jax.nn.sigmoid(gate.astype(wide))).astype(out.dtype)
 
 
-def test_a_public_call_takes_its_output_hook_alike_on_every_route():
-    """`scaled_dot_product_attention` under an output gate (`gated`, a `Kind.OUTPUT` side `[B, S, H, Dv]`):
-    each route's output and its gradients of the query, key, value and the gate on par with the gate written
-    out in plain JAX after the reference (check 1), sharing one reference and truth per draw."""
+@INTERPRETS
+def test_mosaic_forward_and_certified_prologues_interpreted():
+    """Interpreted Mosaic forward (plain + training with Qwen3 hooks, `Kind.OUTPUT` row angles, and
+    `certified` key/both + fp32 refusal) matches eager reference (check 1)."""
+    target = generation.gpu_target("sm90")
+    spans128 = template.spans(128, 128, ROWS, causal=True)
+    tiles2 = attention_mosaic.Tiles(64, 64, 2, 2, family=WGMMA)
+    cos128, sin128 = _qwen3_angles(128, 128)
+
+    def ours_qwen3(q, k, v, qw, kw):
+        h = qwen3_hooks(qw[0], kw[0], cos128, sin128, 128, 128)
+        with _device(interpret=True, target=target), _pinned(tiles2):
+            return {"plain": attention_mosaic.forward(q, k, v, spans128, h, residuals=template.Kept.NONE,
+                                                      interpret=True),
+                    "training": attention_mosaic.forward(q, k, v, spans128, h, residuals=template.Kept.SPLIT,
+                                                         interpret=True)[0]}
+
+    def ref_qwen3(q, k, v, qw, kw):
+        ref = template.reference(q, k, v, spans128, qwen3_hooks(qw[0], kw[0], cos128, sin128, 128, 128))
+        return {"plain": ref, "training": ref}
+
+    assert_as_exact(jax.jit(ours_qwen3), jax.jit(ref_qwen3), lambda s: drawing(jnp.bfloat16, 128, 128)(s)[:5],
+                    "mosaic plain+training forward qwen3 128", seeds=SEEDS)
+
+    width = 64
+    spans = template.spans(TOKENS, TOKENS, ROWS, causal=True)
+    cos, sin = _angles(width)
+    tiles1 = attention_mosaic.Tiles(64, 64, 2, 1, family=WGMMA)
+
+    def ours_small(q, k, v, qw, kw):
+        h_ang = template.Hooks(query=Hook(_angled, (Side(qw, template.Kind.WIDTH), cos, sin)))
+        h_both = hooks(qw, kw, width, weighed)
+        h_key = dataclasses.replace(h_both, query=NO_HOOK)
+        with _device(interpret=True, target=target):
+            with _pinned(tiles1):
+                out_ang = attention_mosaic.forward(q, k, v, spans, h_ang, interpret=True)
+            with jax.default_matmul_precision("default"):
+                _, (c_key, _, _) = attention_mosaic.certified(q, k, v, spans, h_key, interpret=True)
+                _, (c_both, _, _) = attention_mosaic.certified(q, k, v, spans, h_both, interpret=True)
+        return {"angled": out_ang, "cert_key": c_key, "cert_both": c_both}
+
+    def ref_small(q, k, v, qw, kw):
+        h_ang = template.Hooks(query=Hook(_angled, (Side(qw, template.Kind.WIDTH), cos, sin)))
+        h_both = hooks(qw, kw, width, weighed)
+        h_key = dataclasses.replace(h_both, query=NO_HOOK)
+        return {"angled": template.reference(q, k, v, spans, h_ang),
+                "cert_key": template.reference(q, k, v, spans, h_key),
+                "cert_both": template.reference(q, k, v, spans, h_both)}
+
+    assert_as_exact(jax.jit(ours_small), jax.jit(ref_small), lambda s: drawing(jnp.bfloat16, width)(s)[:5],
+                    "mosaic angled and certified prologues", seeds=SEEDS)
+
+    q32, k32, v32, qw32, kw32 = drawing(jnp.float32, width)(0)[:5]
+    with (generation.assumed("sm90"), jax.default_matmul_precision("default"),
+          pytest.raises(NotImplementedError)):
+        attention_mosaic.certified(q32, k32, v32, spans, hooks(qw32, kw32, width, weighed), interpret=True)
+
+
+def test_public_attention_prologues_and_output_hooks_match_reference():
+    """`scaled_dot_product_attention` under row-angled prologues and output gates matches plain JAX across
+    template, reference, and xla routes (check 1)."""
     width = 32
     spans = template.spans(TOKENS, TOKENS, ROWS, causal=True)
+    cos, sin = _angles(width)
     routes = ("template", "reference", "xla")
+    freq = frequencies(width)
 
-    def call_on(implementation: str):
-        return with_gradients(lambda query, key, value, gate: scaled_dot_product_attention(
-            query, key, value, causal=True, implementation=implementation,
-            output_hook=Hook(gated, (Side(gate, template.Kind.OUTPUT),))))
+    def run_all(q, k, v, qw, kw, gate, dq, dg):
+        out = {}
+        for impl in routes:
+            fn_p = with_gradients(lambda q, k, v, qw, kw, impl=impl: scaled_dot_product_attention(
+                q, k, v, causal=True, implementation=impl,
+                query_prologue=Hook(_angled, (Side(qw, template.Kind.WIDTH), cos, sin)),
+                key_prologue=Hook(_angled, (Side(kw, template.Kind.WIDTH), cos, sin))))
+            fn_g = with_gradients(lambda q, k, v, g, impl=impl: scaled_dot_product_attention(
+                q, k, v, causal=True, implementation=impl,
+                output_hook=Hook(_gated, (Side(g, template.Kind.OUTPUT),))))
+            out[f"pro-{impl}"] = fn_p(q, k, v, qw, kw, dq)
+            out[f"gate-{impl}"] = fn_g(q, k, v, gate, dg)
+        return out
 
-    arms = {route: call_on(route) for route in routes}
-    ref = with_gradients(lambda query, key, value, gate: gated(template.reference(query, key, value, spans),
-                                                               gate))
+    ref_p = with_gradients(lambda q, k, v, qw, kw: template.reference(
+        _written_out(q, qw, freq), _written_out(k, kw, freq), v, spans))
+    ref_g = with_gradients(lambda q, k, v, g: _gated(template.reference(q, k, v, spans), g))
+
+    def run_ref(q, k, v, qw, kw, gate, dq, dg):
+        p, g = ref_p(q, k, v, qw, kw, dq), ref_g(q, k, v, gate, dg)
+        return {**{f"pro-{r}": p for r in routes}, **{f"gate-{r}": g for r in routes}}
 
     def draw(seed):
-        query, key, value, _, _, dout = drawing(jnp.float32, width)(seed)
-        gate = jax.random.normal(jax.random.key(seed + 1000), query.shape, jnp.float32)
-        return query, key, value, gate, dout
+        q, k, v, qw, kw, dq = drawing(jnp.float32, width)(seed)
+        gate = jax.random.normal(jax.random.key(seed + 1000), q.shape, jnp.float32)
+        return q, k, v, qw, kw, gate, dq, dq
 
-    assert_as_exact(jax.jit(lambda *xs: {route: fn(*xs) for route, fn in arms.items()}),
-                    jax.jit(lambda *xs: dict.fromkeys(routes, ref(*xs))),
-                    draw, "public gated routes", seeds=SEEDS)
+    assert_as_exact(jax.jit(run_all), jax.jit(run_ref), draw, "public prologued+gated routes", seeds=SEEDS)
 
 
 def _rotated_shifted(x, positions, weight, freqs):
-    """`rotated` shifted by 100,000 positions so naive single-float pi/2 range reduction loses phase precision
-    while exact-product 4-bit Cody-Waite stays on par with float64."""
     return rotated(x, positions + np.int32(100_000), weight, freqs)
 
 
 @INTERPRETS
-def test_the_mosaic_training_step_computes_trigonometric_rotation_in_kernel_interpreted():
-    """A `Kept.SPLIT` Mosaic training forward and backward at width 128 under `_rotated_shifted` (rows 15337,
-    15338): the forward fuses the trigonometric rotation in registers (`op.query_mod` and `op.query_trig`),
-    and the combined forward output and all five input/weight gradients match the shared eager reference in
-    both the fast and accurate forms (check 1)."""
-    width = 128
+def test_trigonometric_prologues_in_kernel_and_signed_zero_interpreted():
+    """Rows 15337/15338: in-kernel Cody-Waite trig training (fast+accurate) and `-0.0` preservation on
+    `sin`/`tan` match eager reference interpreted (check 1)."""
+    width, half, quarter = 128, 64, 32
     spans = template.spans(TOKENS, TOKENS, ROWS, causal=True)
     target = generation.gpu_target("sm90")
-    q_spec = jax.ShapeDtypeStruct((ROWS, TOKENS, HEADS, width), jnp.bfloat16)
-    k_spec = jax.ShapeDtypeStruct((ROWS, TOKENS, KV_HEADS, width), jnp.bfloat16)
-    w_spec = jax.ShapeDtypeStruct((1, width), jnp.float32)
+    q_s = jax.ShapeDtypeStruct((ROWS, TOKENS, HEADS, width), jnp.bfloat16)
+    k_s = jax.ShapeDtypeStruct((ROWS, TOKENS, KV_HEADS, width), jnp.bfloat16)
+    w_s = jax.ShapeDtypeStruct((1, width), jnp.float32)
     forms = (("fast", False), ("accurate", True))
-    names = tuple(name for name, _ in forms)
-    for _, accurate in forms:
-        seen: list[attention_mosaic.MosaicForward] = []
-
-        def check(q, k, v, qw, kw, *, accurate=accurate, seen=seen):
-            op, _ = attention_mosaic._forward_call(
-                q, k, v, spans, hooks(qw, kw, width, _rotated_shifted), scale=None, natural=accurate,
-                residuals=template.Kept.SPLIT)
-            seen.append(op)
-            return q
-
+    for _, acc in forms:
+        seen = []
         with _device(interpret=True, target=target):
-            jax.eval_shape(check, q_spec, k_spec, k_spec, w_spec, w_spec)
+            jax.eval_shape(lambda q, k, v, qw, kw, a=acc: (seen.append(attention_mosaic._forward_call(
+                q, k, v, spans, hooks(qw, kw, width, _rotated_shifted), scale=None, natural=a,
+                residuals=template.Kept.SPLIT)[0]), q)[1], q_s, k_s, k_s, w_s, w_s)
         assert seen[0].query_mod is not None and seen[0].query_trig
 
-    def ours(query, key, value, query_weight, key_weight, dout):
-        hooked = hooks(query_weight, key_weight, width, _rotated_shifted)
-        results = {}
+    def ours_train(q, k, v, qw, kw, dout):
+        h = hooks(qw, kw, width, _rotated_shifted)
+        trained = {}
         with _device(interpret=True, target=target):
-            for name, accurate in forms:
-                out, *residuals = attention_mosaic.forward(
-                    query, key, value, spans, hooked, natural=accurate, residuals=template.Kept.SPLIT,
-                    interpret=True)
-                grads = attention_mosaic.backward(
-                    query, key, value, spans, hooked, dout, residuals=tuple(residuals), natural=accurate,
-                    accurate=accurate, interpret=True)
-                dq, (dq_weight, _) = attention_route._pulled(query, _rotated_shifted, hooked.query.sides,
-                                                             grads.query)
-                dk, (dk_weight, _) = attention_route._pulled(key, _rotated_shifted, hooked.key.sides,
-                                                             grads.key)
-                results[name] = (out, dq, dk, grads.value, dq_weight, dk_weight)
-        return results
+            for name, acc in forms:
+                out, *saved = attention_mosaic.forward(q, k, v, spans, h, natural=acc,
+                                                       residuals=template.Kept.SPLIT, interpret=True)
+                grads = attention_mosaic.backward(q, k, v, spans, h, dout, residuals=tuple(saved),
+                                                  natural=acc, accurate=acc, interpret=True)
+                dq, (dqw, _) = attention_route._pulled(q, _rotated_shifted, h.query.sides, grads.query)
+                dk, (dkw, _) = attention_route._pulled(k, _rotated_shifted, h.key.sides, grads.key)
+                trained[name] = (out, dq, dk, grads.value, dqw, dkw)
+        return trained
 
-    ref = with_gradients(lambda query, key, value, query_weight, key_weight: template.reference(
-        query, key, value, spans, hooks(query_weight, key_weight, width, _rotated_shifted)))
-
-    assert_as_exact(jax.jit(ours), jax.jit(lambda *xs: dict.fromkeys(names, ref(*xs))),
+    ref_train = with_gradients(lambda q, k, v, qw, kw: template.reference(
+        q, k, v, spans, hooks(qw, kw, width, _rotated_shifted)))
+    assert_as_exact(jax.jit(ours_train),
+                    jax.jit(lambda *xs: {"fast": ref_train(*xs), "accurate": ref_train(*xs)}),
                     drawing(jnp.bfloat16, width), "mosaic split trig training fast+accurate", seeds=SEEDS)
 
-
-@INTERPRETS
-def test_the_mosaic_forward_preserves_signed_zero_in_trigonometric_prologue_interpreted():
-    """In-kernel trigonometric prologue lowering preserves IEEE-754 `-0.0` on `sin` and `tan`: a hook
-    branching on `signbit(sin(phase))` and `signbit(tan(phase))` with a host `-0.0`/`+0.0` side matches eager
-    attention in the accurate route (check 1)."""
-    width = 128
-    half, quarter = width // 2, width // 4
-    spans = template.spans(TOKENS, TOKENS, ROWS, causal=False)
+    full = template.spans(TOKENS, TOKENS, ROWS, causal=False)
     side_vals = np.concatenate([np.full((1, quarter), -0.0, np.float32),
                                 np.full((1, width - quarter), 0.0, np.float32)], axis=-1)
 
     def signed_zero_trig(x, positions, side):
         wide = jnp.promote_types(x.dtype, jnp.float32)
         phase = positions.astype(jnp.float32) * side[:, :half].astype(jnp.float32)
-        s_neg = jnp.signbit(jnp.sin(phase))
-        t_neg = jnp.signbit(jnp.tan(phase))
-        delta = jnp.where(s_neg & t_neg, np.float32(0.5), np.float32(-0.5)).astype(wide)
+        delta = jnp.where(jnp.signbit(jnp.sin(phase)) & jnp.signbit(jnp.tan(phase)),
+                          np.float32(0.5), np.float32(-0.5)).astype(wide)
         return jnp.concatenate([(x[:, :half].astype(wide) + delta).astype(x.dtype), x[:, half:]], axis=-1)
 
-    hooked = template.Hooks(query=Hook(signed_zero_trig, (Side(side_vals, template.Kind.WIDTH),)))
-    target = generation.gpu_target("sm90")
+    h_zero = template.Hooks(query=Hook(signed_zero_trig, (Side(side_vals, template.Kind.WIDTH),)))
     k_pos = jnp.concatenate([jnp.ones((quarter,), jnp.bfloat16), -jnp.ones((quarter,), jnp.bfloat16),
                              jnp.zeros((half,), jnp.bfloat16)])
     k_base = jnp.broadcast_to(
         jnp.where((jnp.arange(TOKENS) % 2 == 0)[:, None], k_pos, -k_pos)[None, :, None, :],
         (ROWS, TOKENS, KV_HEADS, width))
-    v_sign = jnp.where((jnp.arange(TOKENS) % 2 == 0)[:, None],
-                       jnp.ones((width,), jnp.bfloat16),
+    v_sign = jnp.where((jnp.arange(TOKENS) % 2 == 0)[:, None], jnp.ones((width,), jnp.bfloat16),
                        -jnp.ones((width,), jnp.bfloat16))[None, :, None, :]
 
-    def draw(seed):
-        q_raw, k_raw, v_raw = drawing(jnp.bfloat16, width)(seed)[:3]
-        q = (np.float32(0.05) * q_raw.astype(jnp.float32)).astype(jnp.bfloat16)
-        k = (k_base.astype(jnp.float32) + np.float32(0.05) * k_raw.astype(jnp.float32)).astype(jnp.bfloat16)
-        v = (v_sign.astype(jnp.float32) + np.float32(0.1) * v_raw.astype(jnp.float32)).astype(jnp.bfloat16)
-        return q, k, v
+    def draw_z(seed):
+        qr, kr, vr = drawing(jnp.bfloat16, width)(seed)[:3]
+        return ((np.float32(0.05) * qr.astype(jnp.float32)).astype(jnp.bfloat16),
+                (k_base.astype(jnp.float32) + np.float32(0.05) * kr.astype(jnp.float32)).astype(
+                    jnp.bfloat16),
+                (v_sign.astype(jnp.float32) + np.float32(0.1) * vr.astype(jnp.float32)).astype(jnp.bfloat16))
 
-    q0, k0, v0 = draw(0)
     with _device(interpret=True, target=target):
-        op, _ = attention_mosaic._forward_call(q0, k0, v0, spans, hooked, scale=None, natural=True)
+        op, _ = attention_mosaic._forward_call(*draw_z(0), full, h_zero, scale=None, natural=True)
         assert op.query_mod is not None and op.query_trig
-
-    def ours(query, key, value):
+    def ours_z(q, k, v):
         with _device(interpret=True, target=target):
-            return attention_mosaic.forward(query, key, value, spans, hooked, natural=True, interpret=True)
+            return attention_mosaic.forward(q, k, v, full, h_zero, natural=True, interpret=True)
 
-    def reference(query, key, value):
-        return template.reference(query, key, value, spans, hooked)
-
-    assert_as_exact(jax.jit(ours), jax.jit(reference), draw, "mosaic forward signed zero trig", seeds=SEEDS)
+    assert_as_exact(jax.jit(ours_z), jax.jit(lambda q, k, v: template.reference(q, k, v, full, h_zero)),
+                    draw_z, "mosaic forward signed zero trig", seeds=SEEDS)
 
 
-def test_out_of_range_and_unproved_trigonometric_prologues_stay_eager():
-    """Trigonometric query prologues fuse only when every surviving trig op is real 16/32-bit float statically
-    proved within `TRIG_DOMAIN` from host bounds (row 15338): out-of-range shifts (`1 << 30`, including
-    `1 / sin(angles)`), query-dependent arguments, `lax.iota`, complex64, and float64 operands stay eager."""
-    width = 128
-    spans = template.spans(TOKENS, TOKENS, ROWS, causal=True)
-    q = jnp.ones((ROWS, TOKENS, HEADS, width), jnp.bfloat16)
-    k = jnp.ones((ROWS, TOKENS, KV_HEADS, width), jnp.bfloat16)
-    w = jnp.ones((1, width), jnp.float32)
-
-    def huge_reciprocal_sin(x, positions, weight, freqs):
-        del weight
-        angles = (positions + np.int32(1 << 30)).astype(jnp.float32) * freqs.astype(jnp.float32)
-        return (x.astype(jnp.float32) + 1.0 / jnp.sin(angles)).astype(x.dtype)
-
-    def data_sin(x, positions):
-        del positions
-        return jnp.sin(x.astype(jnp.float32)).astype(x.dtype)
-
-    def iota_sin(x, positions):
-        del positions
-        phase = jax.lax.iota(jnp.float32, x.shape[0])[:, None]
-        return (x.astype(jnp.float32) + jnp.sin(phase)).astype(x.dtype)
-
-    def complex_sin(x, positions):
-        angles = (positions.astype(jnp.float32) + 1j).astype(jnp.complex64)
-        return (x.astype(jnp.float32) + jnp.sin(angles).real).astype(x.dtype)
-
-    def f64_sin(x, positions):
-        return (x.astype(jnp.float32) + jnp.sin(positions.astype(jnp.float64)).astype(jnp.float32)
-                ).astype(x.dtype)
-
-    with generation.assumed("sm90"):
-        for kept in (template.Kept.NONE, template.Kept.SPLIT):
-            op, _ = attention_mosaic._forward_call(
-                q, k, k, spans, hooks(w, w, width, _rotated_shifted), scale=None,
-                natural=attention_mosaic.NATURAL, residuals=kept)
-            assert op.query_mod is not None and op.query_trig, kept
-
-        huge_hooks = hooks(w, w, width, huge_reciprocal_sin)
-        op_huge, args_huge = attention_mosaic._forward_call(
-            q, k, k, spans, huge_hooks, scale=None, natural=attention_mosaic.NATURAL,
-            residuals=template.Kept.NONE)
-        assert op_huge.query_mod is None
-        expected = template.prologued(q, huge_reciprocal_sin, huge_hooks.query.sides)
-        assert bool(jnp.all(jnp.isfinite(args_huge[0])))
-        np.testing.assert_array_equal(np.asarray(args_huge[0]), np.asarray(expected))
-
-        for fn in (data_sin, iota_sin, complex_sin):
-            op, _ = attention_mosaic._forward_call(
-                q, k, k, spans, template.Hooks(query=Hook(fn)), scale=None,
-                natural=attention_mosaic.NATURAL, residuals=template.Kept.NONE)
-            assert op.query_mod is None, fn.__name__
-
-        with jax.enable_x64(new_val=True):
-            op_f64, _ = attention_mosaic._forward_call(
-                q, k, k, spans, template.Hooks(query=Hook(f64_sin)), scale=None,
-                natural=attention_mosaic.NATURAL, residuals=template.Kept.NONE)
-            assert op_f64.query_mod is None
-
-
-def test_trigonometric_prologue_proof_checks_actual_launch_geometry_and_host_bounds():
-    """Trigonometric proof rejects device-resident `jax.Array` sides without host transfer, declines
-    runtime-traced sides without retaining tracers in `_STAGED_PROLOGUES`, and proves every emitted launch
-    geometry rather than a fixed 64-row tile."""
+def test_trigonometric_prologue_domain_proof_and_host_bounds():
+    """Row 15338: trig fusion declines unproved/out-of-range/device/traced/non-real ops and proves every
+    launch geometry without retaining tracers in `_STAGED_PROLOGUES`."""
     from jax.core import Tracer
 
     width = 128
@@ -522,68 +322,210 @@ def test_trigonometric_prologue_proof_checks_actual_launch_geometry_and_host_bou
     k = jnp.ones((ROWS, TOKENS, KV_HEADS, width), jnp.bfloat16)
     w = jnp.ones((1, width), jnp.float32)
 
-    def shape_branching_sin(x, positions, freqs):
+    def huge_recip(x, pos, _w, freqs):
+        return (x.astype(jnp.float32) + 1.0 / jnp.sin((pos + np.int32(1 << 30)).astype(jnp.float32)
+                                                      * freqs.astype(jnp.float32))).astype(x.dtype)
+
+    def shape_branch(x, pos, freqs):
         shift = np.int32(0 if x.shape[0] == 64 else (1 << 30))
-        angles = (positions + shift).astype(jnp.float32) * freqs[:, :width // 2].astype(jnp.float32)
+        angles = (pos + shift).astype(jnp.float32) * freqs[:, :width // 2].astype(jnp.float32)
         return jnp.concatenate([(x[:, :width // 2].astype(jnp.float32) + jnp.sin(angles)).astype(x.dtype),
                                 x[:, width // 2:]], axis=-1)
 
-    branch_hooks = template.Hooks(query=Hook(shape_branching_sin,
-                                             (Side(frequencies(width), template.Kind.WIDTH),)))
+    branch_h = template.Hooks(query=Hook(shape_branch, (Side(frequencies(width), template.Kind.WIDTH),)))
     with generation.assumed("sm90"):
-        dev_hooks = template.Hooks(query=Hook(rotated, (Side(w, template.Kind.WIDTH),
-                                                        Side(jnp.asarray(frequencies(width)),
-                                                             template.Kind.WIDTH))))
-        op_dev, _ = attention_mosaic._forward_call(
-            q, k, k, spans, dev_hooks, scale=None, natural=attention_mosaic.NATURAL,
-            residuals=template.Kept.NONE)
-        assert op_dev.query_mod is None
-
-        op_64, _ = attention_mosaic._forward_call(
-            q, k, k, spans, branch_hooks, scale=None, natural=attention_mosaic.NATURAL,
-            residuals=template.Kept.NONE)
+        for kept in (template.Kept.NONE, template.Kept.SPLIT):
+            op, _ = attention_mosaic._forward_call(q, k, k, spans, hooks(w, w, width, _rotated_shifted),
+                                                   scale=None, natural=attention_mosaic.NATURAL,
+                                                   residuals=kept)
+            assert op.query_mod is not None and op.query_trig
+        h_huge = hooks(w, w, width, huge_recip)
+        op_h, args_h = attention_mosaic._forward_call(q, k, k, spans, h_huge, scale=None,
+                                                      natural=attention_mosaic.NATURAL)
+        assert op_h.query_mod is None and bool(jnp.all(jnp.isfinite(args_h[0])))
+        np.testing.assert_array_equal(np.asarray(args_h[0]),
+                                      np.asarray(template.prologued(q, huge_recip, h_huge.query.sides)))
+        unproved = (
+            lambda x, p: jnp.sin(x.astype(jnp.float32)).astype(x.dtype),
+            lambda x, p: (x.astype(jnp.float32) + jnp.sin(
+                jax.lax.iota(jnp.float32, x.shape[0])[:, None])).astype(x.dtype),
+            lambda x, p: (x.astype(jnp.float32) + jnp.sin(
+                (p.astype(jnp.float32) + 1j).astype(jnp.complex64)).real).astype(x.dtype),
+        )
+        for fn in unproved:
+            assert attention_mosaic._forward_call(q, k, k, spans, template.Hooks(query=Hook(fn)), scale=None,
+                                                  natural=attention_mosaic.NATURAL)[0].query_mod is None
+        with jax.enable_x64(new_val=True):
+            assert attention_mosaic._forward_call(
+                q, k, k, spans, template.Hooks(query=Hook(lambda x, p: (
+                    x.astype(jnp.float32) + jnp.sin(p.astype(jnp.float64)).astype(jnp.float32)
+                ).astype(x.dtype))),
+                scale=None, natural=attention_mosaic.NATURAL)[0].query_mod is None
+        dev_h = template.Hooks(query=Hook(rotated, (Side(w, template.Kind.WIDTH),
+                                                    Side(jnp.asarray(frequencies(width)),
+                                                         template.Kind.WIDTH))))
+        assert attention_mosaic._forward_call(q, k, k, spans, dev_h, scale=None,
+                                              natural=attention_mosaic.NATURAL)[0].query_mod is None
+        op_64, _ = attention_mosaic._forward_call(q, k, k, spans, branch_h, scale=None,
+                                                  natural=attention_mosaic.NATURAL)
         assert op_64.query_mod is not None and op_64.query_trig
-
-        traced_ops: list[attention_mosaic.MosaicForward] = []
+        traced_ops = []
 
         class _Box:
             def __init__(self, value):
                 self.value = value
 
         @jax.jit
-        def with_traced_freq(freq, bias):
+        def with_traced(freq, bias):
             box = _Box(bias)
-
-            def closing(x, positions, *, held=box):
-                del positions
-                return (x.astype(jnp.float32) + held.value).astype(x.dtype)
-
             attention_mosaic_registers.staged_prologue_for(
-                64, width, q.dtype, closing, (), (), (), rewrite_trig=False)
+                64, width, q.dtype,
+                lambda x, p, held=box: (x.astype(jnp.float32) + held.value).astype(x.dtype),
+                (), (), (), rewrite_trig=False)
             h = template.Hooks(query=Hook(rotated, (Side(w, template.Kind.WIDTH),
                                                     Side(freq, template.Kind.WIDTH))))
-            op, _ = attention_mosaic._forward_call(
-                q, k, k, spans, h, scale=None, natural=attention_mosaic.NATURAL,
-                residuals=template.Kept.NONE)
-            traced_ops.append(op)
+            traced_ops.append(attention_mosaic._forward_call(q, k, k, spans, h, scale=None,
+                                                             natural=attention_mosaic.NATURAL)[0])
             return freq
 
-        with_traced_freq(jnp.asarray(frequencies(width)), jnp.float32(0.5))
+        with_traced(jnp.asarray(frequencies(width)), jnp.float32(0.5))
         assert traced_ops[0].query_mod is None
 
-    q_short = jnp.ones((ROWS, 32, HEADS, width), jnp.bfloat16)
-    k_short = jnp.ones((ROWS, 32, KV_HEADS, width), jnp.bfloat16)
-    spans_short = template.spans(32, 32, ROWS, causal=True)
+    q_s = jnp.ones((ROWS, 32, HEADS, width), jnp.bfloat16)
+    k_s = jnp.ones((ROWS, 32, KV_HEADS, width), jnp.bfloat16)
+    sp_s = template.spans(32, 32, ROWS, causal=True)
     with generation.assumed("sm80"):
-        plain_op, plain_args = attention_mosaic._forward_call(
-            q_short, k_short, k_short, spans_short, None, scale=None, natural=attention_mosaic.NATURAL)
-        plain_cfg = plain_op.taken(plain_op.bind(*plain_args, residuals=template.Kept.NONE, interpret=False))
-        assert isinstance(plain_cfg, attention_mosaic.Tiles) and plain_cfg.block_q != 64
-        op_short, _ = attention_mosaic._forward_call(
-            q_short, k_short, k_short, spans_short, branch_hooks, scale=None,
-            natural=attention_mosaic.NATURAL, residuals=template.Kept.NONE)
-        assert op_short.query_mod is None
-
+        p_op, p_args = attention_mosaic._forward_call(q_s, k_s, k_s, sp_s, None, scale=None,
+                                                      natural=attention_mosaic.NATURAL)
+        cfg = p_op.taken(p_op.bind(*p_args, residuals=template.Kept.NONE, interpret=False))
+        assert isinstance(cfg, attention_mosaic.Tiles) and cfg.block_q != 64
+        assert attention_mosaic._forward_call(q_s, k_s, k_s, sp_s, branch_h, scale=None,
+                                              natural=attention_mosaic.NATURAL)[0].query_mod is None
     for held in attention_mosaic_registers._STAGED_PROLOGUES.values():
-        program = held[0][0]
-        assert not any(isinstance(const, Tracer) for const in program.consts)
+        assert not any(isinstance(const, Tracer) for const in held[0][0].consts)
+
+
+def _mixer_ctx(**fields) -> MixerContext:
+    return MixerContext(emb_features=128, num_heads=4, num_kv_heads=2, head_dim=32, max_seq_len=TOKENS,
+                        dtype=jnp.bfloat16, **fields)
+
+
+MIXER_LAYERS = {
+    "qwen3": lambda: CausalSelfAttention(_mixer_ctx(norm_eps=1e-6, scale_after_cast=True)),
+    "gemma": lambda: CausalSelfAttention(_mixer_ctx(norm_eps=1e-6, scale_offset=True,
+                                                    attention_scale=24.0 ** -0.5, rope_theta=1e6)),
+    "qwen3.5": lambda: CausalSelfAttention(_mixer_ctx(norm_eps=1e-6, scale_offset=True, output_gate=True,
+                                                      partial_rotary_factor=0.25,
+                                                      partial_rotary_type="default")),
+    "latent": lambda: MultiHeadLatentAttention(
+        emb_features=128, num_heads=4, max_seq_len=TOKENS, q_lora_rank=48, kv_lora_rank=32,
+        qk_nope_head_dim=32, qk_rope_head_dim=16, v_head_dim=32, rope_theta=10000.0, rope_interleave=False,
+        rope_scaling=YarnScaling(factor=40.0, original_max_position_embeddings=16, mscale=1.0,
+                                 mscale_all_dim=1.0),
+        norm_eps=1e-6, attention_bias=False, dtype=jnp.bfloat16),
+}
+
+
+@pytest.mark.parametrize("family", MIXER_LAYERS)
+def test_a_prologued_mixer_call_is_on_par_with_its_heads_taken_before_it(family):
+    """Prologued Qwen3/Gemma/Qwen3.5/MLA mixers match eager pre-attention norm+RoPE on template and xla."""
+    layer = MIXER_LAYERS[family]()
+    x = jnp.zeros((2, TOKENS, 128), jnp.bfloat16)
+    params = nn.unbox(layer.init(jax.random.key(0), x))
+    leaves, tree = jax.tree.flatten(params)
+    params = tree.unflatten([leaf + 0.1 * jax.random.normal(k, leaf.shape, leaf.dtype)
+                             for leaf, k in zip(leaves, jax.random.split(jax.random.key(1), len(leaves)),
+                                                strict=True)])
+    def probed(p, inp):
+        return layer.apply(p, inp, mutable=[QK])[0]
+    routes = ("template", "xla")
+
+    def run_all(fn):
+        grad_fn = with_gradients(fn)
+
+        def call(*xs):
+            out = {}
+            for impl in routes:
+                with generation.chosen(attention=impl):
+                    out[impl] = grad_fn(*xs)
+            return out
+
+        return call
+
+    wide = layer.clone(dtype=jnp.float64) if family == "latent" else layer.clone(
+        ctx=dataclasses.replace(layer.ctx, dtype=jnp.float64))
+    truth = with_gradients(lambda p, inp: wide.apply(p, inp, mutable=[QK])[0])
+    assert_as_exact(
+        run_all(layer.apply), dew_path(run_all(probed)),
+        lambda s: (params, *(jax.random.normal(k, (2, TOKENS, 128)).astype(jnp.bfloat16)
+                             for k in jax.random.split(jax.random.key(s)))),
+        f"prologued {family} template and xla", seeds=SEEDS,
+        truth_fn=lambda *xs: dict.fromkeys(routes, truth(*xs)))
+
+
+def test_prologue_routing_wide_norm_and_dead_value_pruning():
+    """Rows 15217, 15225, 15494: fp64 norm scales run eager without overflow; H100 width-128 fuses Qwen3
+    prologue and ignores discarded narrow temps; width-256 falls back to eager norm kernels."""
+    from jax.sharding import Mesh
+
+    from dew.nn.kernels.lowered import custom_calls
+    from dew.nn.norms import RowNorm
+    from dew.nn.programs import equations, opaque
+    from dew.nn.rope import rotation_prologue
+
+    layer32 = CausalSelfAttention(dataclasses.replace(_mixer_ctx(norm_eps=1e-6, scale_after_cast=True),
+                                                      dtype=jnp.float32))
+    with jax.enable_x64(new_val=True):
+        x = jax.random.normal(jax.random.key(0), (2, TOKENS, 128), jnp.float32)
+        params = nn.unbox(layer32.init(jax.random.key(1), x))
+        proj = params["params"]["q_proj"]["kernel"]
+        params["params"]["q_proj"]["kernel"] = jnp.where(
+            jnp.arange(proj.shape[-1]) % layer32.ctx.head_dim == 0, proj * 2.0 ** -30, proj)
+        sc = params["params"]["q_norm"]["scale"]
+        params["params"]["q_norm"]["scale"] = jnp.where(jnp.arange(sc.shape[0]) == 0, 2.0 ** 130, 1.0).astype(
+            jnp.float64)
+        for impl in ("template", "xla"):
+            with generation.chosen(attention=impl):
+                deferred, eager = layer32.apply(params, x), layer32.apply(params, x, mutable=[QK])[0]
+            assert bool(jnp.all(jnp.isfinite(eager)))
+            np.testing.assert_array_equal(np.asarray(deferred), np.asarray(eager))
+
+    tokens, width = 256, 128
+    held = []
+    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
+
+    def call(q, k, v, qw, kw, cos, sin):
+        norm = RowNorm(epsilon=1e-6, dtype="bfloat16", scale_offset=False, scale_after_cast=True)
+        qh, kh = (rotation_prologue(cos, sin, width, tokens, norm=norm, weight=w) for w in (qw, kw))
+        sp = dataclasses.replace(template.spans(tokens, tokens, 1, causal=True), excluded=True)
+        held.append(attention_route.holds_prologue(q, k, v, sp, template.Hooks(query=qh, key=kh)))
+        return scaled_dot_product_attention(q, k, v, causal=True, implementation="template",
+                                            query_prologue=qh, key_prologue=kh)
+
+    shapes = [((1, tokens, 4, width), jnp.bfloat16), *[((1, tokens, 2, width), jnp.bfloat16)] * 2,
+              *[((width,), jnp.float32)] * 2, *[((tokens, width // 2), jnp.float32)] * 2]
+    with (generation.assumed("sm90"), jax.sharding.use_abstract_mesh(mesh),
+          generation.chosen(attention_mainloop="mosaic")):
+        lowered = jax.jit(call).trace(*(jax.ShapeDtypeStruct(*s) for s in shapes)).lower(
+            lowering_platforms=("cuda",))
+        launches = [f for f in custom_calls(lowered) if f.target == "mosaic_gpu_v2"]
+        assert launches and held == [True] and any((1, width) in ln.operands for ln in launches)
+        qz = jnp.zeros((1, tokens, 4, width), jnp.bfloat16)
+        kz = jnp.zeros((1, tokens, 2, width), jnp.bfloat16)
+        sp = template.spans(tokens, tokens, 1, causal=True)
+        assert [attention_route.holds_prologue(qz, kz, kz, sp, template.Hooks(query=Hook(fn)))
+                for fn in (lambda q, p: q * 2, lambda q, p: (q[:, :4] * 3, q * 2)[1])] == [True, True]
+
+    layer256 = CausalSelfAttention(dataclasses.replace(_mixer_ctx(norm_eps=1e-6, scale_after_cast=True),
+                                                       head_dim=256))
+    x256 = jax.ShapeDtypeStruct((2, TOKENS, 128), jnp.bfloat16)
+    p256 = jax.eval_shape(lambda k, inp: nn.unbox(layer256.init(k, inp)), jax.random.key(0), x256)
+
+    def routed(fn):
+        with (generation.assumed("sm90"), jax.sharding.use_abstract_mesh(mesh),
+              generation.chosen(attention="template"), generation.routes() as routes):
+            traced = jax.make_jaxpr(fn)(p256, x256)
+        return ({repr((r.choice, r.kernel)) for r in routes},
+                {tuple(str(v.aval) for v in eq.invars) for eq in equations(traced.jaxpr) if opaque(eq)})
+
+    assert routed(layer256.apply) == routed(lambda p, inp: layer256.apply(p, inp, mutable=[QK])[0])

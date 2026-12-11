@@ -1,29 +1,122 @@
-"""A program of the template's forward and its backward (its first pass, and its dQ and dK/dV walks by the
-derived forms, `derived_backward`), as every mainloop that walks a block's tiles in a loop composes them (the
-Pallas-Triton one, `attention_triton`, and the plain-JAX one,
-`attention_portable`): each mainloop gives its own reads of a key tile (`keys_at`, `formed`) and of a key's
-value row (`rows`), and these compose the algebra's steps over them (`attention_algebra`,
-`attention_gradient`), once.
-"""
+"""Shared forward and backward attention programs composed once over `attention_algebra` and
+`attention_gradient` for backend schedules (`attention_triton`, `attention_portable`, `attention_mosaic`,
+`decode_launch`)."""
 
 from collections.abc import Callable
 from typing import NamedTuple
 
+import functools
 import jax
 import jax.numpy as jnp
 
 from dew.algebra.forms import Accumulated
 from dew.nn.kernels.templates import attention_algebra as algebra, attention_gradient as gradient
-from dew.nn.kernels.templates.attention import DQ_GRADS, Kind, by_power
+from dew.nn.kernels.templates.attention import (
+    DQ_GRADS,
+    Gradients,
+    Hooks,
+    Kept,
+    Kind,
+    KeySpans,
+    PaddedCall,
+    Split,
+    by_power,
+    gradients,
+    output_split,
+    prologues_taken,
+    walked_initial,
+)
 from dew.nn.kernels.templates.attention_backward_algebra import derived_backward
 from dew.nn.precision import power2
 
 
+def padded_initial(call: PaddedCall, initial) -> tuple[jax.Array, jax.Array, jax.Array] | None:
+    """Padded `(m0, total0, acc0)` for `initial` at `call`'s padded shapes, or None."""
+    if (state := walked_initial(initial)) is None:
+        return None
+    widened = ((0, 0),) * 3 + ((0, call.value.shape[-1] - state.acc.shape[-1]),)
+    return call.rows(state.m, algebra.LEAST), call.rows(state.total), jnp.pad(call.rows(state.acc), widened)
+
+
+def unpad_forward(out, kept: Kept, queries: int, value_width: int):
+    """Slice padded forward outputs and residuals back to `(queries, value_width)`."""
+    if kept is Kept.NONE:
+        return out[:, :queries, :, :value_width]
+    if kept is Kept.OUTPUT:
+        raw, peak, total = out
+        raw, peak, total = raw[:, :queries, :, :value_width], peak[:, :, :queries], total[:, :, :queries]
+        return raw, peak, total, jnp.full(peak.shape, -1, jnp.int32), output_split(raw)
+    raw, peak, total, anchors, others, own, others_total, shift = out
+    return (raw[:, :queries, :, :value_width], peak[:, :, :queries], total[:, :, :queries],
+            anchors[:, :, :queries],
+            Split(others[:, :, :queries, :value_width], own[:, :, :queries], others_total[:, :, :queries],
+                  shift[:, :, :queries]))
+
+
+def recompute_for(scale: float, score_mod, *, natural: bool, initial: bool, prescale: float
+                  ) -> algebra.Recompute:
+    """Backward weight recomputation form for a forward `(scale, score_mod, natural, initial, prescale)`."""
+    return algebra.recompute(algebra.Forward("full", 0, ids=False, scale=scale, score_mod=score_mod,
+                                             natural=natural, initial=initial, prescale=prescale))
+
+
+def unit_scaled_dq(dout: jax.Array, value: jax.Array, offset: jax.Array | None, *, scale: float,
+                   accurate: bool, keys_dtype, score_kinds: tuple[Kind, ...], reach: float = 1.0,
+                   per_head: bool = False):
+    """Prepare `(queried_dout, scaled_offset, restore)` for accurate unit-scaled dQ passes."""
+    unit = gradient.unit_exponents(dout, value, scale, accurate=accurate, keys=keys_dtype, reach=reach,
+                                   per_head=per_head)
+    if unit is None:
+        return dout, offset, None
+    rows = jnp.swapaxes(unit, 1, 2)
+    queried = gradient.unit_scaled(dout, unit)
+    scaled_offset = None if offset is None else gradient.unit_scaled(offset, rows)
+    back = functools.partial(gradient.unit_scaled, sign=1)
+    dq_kinds = [kind for kind in score_kinds if kind in DQ_GRADS]
+
+    def restore(dq: jax.Array, delta: jax.Array, anchor: jax.Array, lost: jax.Array, grads):
+        return (back(dq, unit), back(delta, rows), back(anchor, rows), back(lost, rows),
+                gradient.unit_restored_grads(grads, dq_kinds, rows))
+
+    return queried, scaled_offset, restore
+
+
+def two_pass_backward(dq_fn: Callable, dkv_fn: Callable, dout: jax.Array, value: jax.Array,
+                      offset: jax.Array | None, *, scale: float, accurate: bool, keys_dtype,
+                      score_kinds: tuple[Kind, ...], reach: float = 1.0, per_head: bool = False) -> tuple:
+    """Run unit-scaled dQ pass, restore unit scaling if active, then run dK/dV pass on refined softmax."""
+    queried, scaled_offset, restore = unit_scaled_dq(
+        dout, value, offset, scale=scale, accurate=accurate, keys_dtype=keys_dtype,
+        score_kinds=score_kinds, reach=reach, per_head=per_head)
+    dq_out = dq_fn(queried, scaled_offset)
+    if restore is not None:
+        dq, delta, anchor, peak_out, total_out, mass, lost, chosen, *grads = dq_out
+        dq, delta, anchor, lost, grads = restore(dq, delta, anchor, lost, grads)
+        dq_out = (dq, delta, anchor, peak_out, total_out, mass, lost, chosen, *grads)
+    delta, anchor, peak, total = dq_out[1:5]
+    dkv_out = dkv_fn(peak, total, anchor, delta, dq_out[7])
+    return (*dq_out, *dkv_out)
+
+
+def backward_call(forward_fn: Callable, launch_fn: Callable, query: jax.Array, key: jax.Array,
+                  value: jax.Array, spans: KeySpans, hooks: Hooks | None, dout: jax.Array,
+                  residuals: tuple[jax.Array, jax.Array, jax.Array, Split] | None, *, block: int,
+                  scale: float | None, rounded: bool, offset: jax.Array | None,
+                  keep_drop: bool = False) -> Gradients:
+    """Apply prologues, recompute split residuals when omitted, and dispatch through `attention.gradients`."""
+    query, key, hooks = prologues_taken(query, key, hooks)
+    if residuals is None:
+        plain = (Hooks() if hooks is None else
+                 Hooks(score=hooks.score, initial=hooks.initial, drop=hooks.drop if keep_drop else None))
+        _, maxima, totals, anchors, sums = forward_fn(query, key, value, spans, plain)
+        residuals = maxima, totals, anchors, sums
+    return gradients(launch_fn, query, key, value, spans, hooks, dout, residuals, block=block, scale=scale,
+                     rounded=rounded, offset=offset)
+
+
 def plain_walk(spec: algebra.Forward, lo, hi, keys_at: Callable[[jax.Array], algebra.Keys],
                start: algebra.Partial, *, most: int | None = None) -> algebra.Partial:
-    """A program's walk of its key tiles `lo` to `hi` (`keys_at(index)`, of at most `most`,
-    `algebra.tiles_walked`) from `start`, its sums compensated where its form takes them so
-    (`algebra.compensated`, `algebra.settled`)."""
+    """Walk key tiles `lo..hi` with `algebra.plain_step` and settle compensated sums."""
     return algebra.settled(algebra.tiles_walked(
         lo, hi, lambda index, state: algebra.plain_step(spec, state, keys_at(index)),
         algebra.compensated(spec, start), most))
@@ -32,8 +125,7 @@ def plain_walk(spec: algebra.Forward, lo, hi, keys_at: Callable[[jax.Array], alg
 def training_walk(spec: algebra.Forward, lo, hi, keys_at: Callable[[jax.Array], algebra.Keys],
                   rows: Callable[[jax.Array], jax.Array], start: algebra.Partial, dropping: bool = False, *,
                   most: int | None = None) -> algebra.Carry:
-    """A training forward's walk (`plain_walk`), its carry also holding the anchor key and the split
-    sums, from none (`algebra.training_step`)."""
+    """Walk key tiles `lo..hi` carrying anchor keys and split sums via `algebra.training_step`."""
     nothing = jnp.zeros(start.total.shape, jnp.float32)
     state, arg, own, others_total = algebra.tiles_walked(
         lo, hi, lambda index, carry: algebra.training_step(spec, carry, keys_at(index), rows)[0],
@@ -44,10 +136,7 @@ def training_walk(spec: algebra.Forward, lo, hi, keys_at: Callable[[jax.Array], 
 
 def anchored_walk(spec: algebra.Forward, lo, hi, keys_at: Callable[[jax.Array], algebra.Keys],
                   start: algebra.Partial, *, most: int | None = None) -> algebra.Carry:
-    """A training forward's walk (`training_walk`'s carry) at each row's maximum and anchor found before it:
-    a walk of `algebra.argmax` over the logits alone, then `algebra.anchored_step`s from `algebra.anchored`'s
-    carry, as the Mosaic training launch walks a peak walk's anchors; a quantized call's (`Forward.rounds`),
-    whose weights round at that maximum."""
+    """Two-pass quantized walk: argmax pass over logits followed by `algebra.anchored_step`."""
 
     def peaked(index, arg):
         keys = keys_at(index)
@@ -63,12 +152,7 @@ def anchored_walk(spec: algebra.Forward, lo, hi, keys_at: Callable[[jax.Array], 
 def walk(spec: algebra.Forward, lo, hi, keys_at: Callable[[jax.Array], algebra.Keys],
          rows: Callable[[jax.Array], jax.Array], resumed: tuple[jax.Array, jax.Array, jax.Array] | None,
          block_q: int, width: int, *, training: bool, dropping: bool = False, most: int | None = None):
-    """A program's walk of its key tiles `lo` to `hi` (`keys_at(index)`, in `spec`'s form) from the initial
-    state `resumed` `(m0, total0, acc0)` or none (`algebra.started`, at its rows' scale where the walk is
-    scaled): the plain walk (`plain_walk`), or with `training` the training walk carrying the anchor
-    key and split sums (`training_walk`, `rows(keys)` each key's value row), at each row's maximum
-    found first where its weights round there (`anchored_walk`, `Forward.rounds`); its tiles at most
-    `most` (`algebra.tiles_walked`)."""
+    """Dispatch forward key-tile walk (`anchored_walk`, `training_walk`, or `plain_walk`)."""
     start = algebra.started(spec, resumed, block_q, width)
     if training and spec.rounds is not None:
         return anchored_walk(spec, lo, hi, keys_at, start, most=most)
@@ -80,10 +164,7 @@ def walk(spec: algebra.Forward, lo, hi, keys_at: Callable[[jax.Array], algebra.K
 def finished(spec: algebra.Forward, walked, rows: Callable[[jax.Array], jax.Array],
              resumed: tuple[jax.Array, jax.Array, jax.Array] | None, *, training: bool, output_mod=None,
              output_params: tuple = ()) -> tuple:
-    """A program's outputs from its walk (`walk`): the normalized output, its rows' maximum and denominator
-    (`algebra.finish`; a row of no mass NaN where its spans do not exclude it, `algebra.nan_massless`, a
-    padding row's sliced off with the call's), and with `training` its anchor keys and split sums and their
-    rows' shift (`algebra.split_residuals`)."""
+    """Finalize walked output, row maxima/denominators, and optional training split residuals."""
     state = algebra.joined(walked, rows, spec.units) if training else walked
     out, m, denominator = algebra.finish(spec, algebra.nan_massless(spec, state), initial=resumed is not None,
                                          output_mod=output_mod, output_params=output_params)
@@ -97,11 +178,7 @@ def off_anchor_pass(lo, hi, formed: Callable[[jax.Array], tuple[jax.Array, jax.A
                     before: gradient.OffAnchor, maximum: jax.Array, chosen: jax.Array, shift: jax.Array,
                     how: algebra.Recompute, dot: Callable[[jax.Array, jax.Array], jax.Array], *,
                     most: int | None = None) -> gradient.OffAnchor:
-    """A dQ program's first pass over its key tiles `lo` to `hi` without the forward's split sums
-    (`gradient.off_anchor`): each tile's weights against the forward's `maximum`, the anchor keys `chosen`'s
-    own apart, its products with the tile's values summed from `before` (`gradient.off_anchor_start`);
-    `formed(index)` a tile's key positions `[1, bk]`, logits as the forward formed them and values; its tiles
-    at most `most` (`algebra.tiles_walked`)."""
+    """First pass over key tiles `lo..hi` accumulating off-anchor value sums when split sums are absent."""
     def step(index, state):
         k_pos, logits, values = formed(index)
         at_anchor = k_pos == chosen[:, None]
@@ -114,9 +191,7 @@ def off_anchor_pass(lo, hi, formed: Callable[[jax.Array], tuple[jax.Array, jax.A
 
 
 def accurate_sums(dot: Callable) -> Callable:
-    """The accurate form's walked sums of products (`Derived.step`'s `stepped`): each the score cotangents'
-    product with the keys (dQ's, `Accumulated`) by their parts (`algebra.cotangent_product`, the accurate
-    form's three), added into the sum the step carries; every other sum the derived forms' own."""
+    """Step callback issuing accurate three-part cotangent products for `Accumulated` dQ terms."""
     def stepped(states, parts, _advanced):
         return tuple(None if not isinstance(part, Accumulated) else
                      (state if part.factor is None else algebra.expand(part.factor, state) * state)
@@ -131,15 +206,7 @@ def dq_sums(formed: Callable, q: jax.Array, do: jax.Array, m: jax.Array, anchor:
             score_kinds: tuple[Kind, ...], summed: tuple[bool, ...], prescale: float, grad_scale: float,
             how: algebra.Recompute, accurate: bool, dot: Callable[[jax.Array, jax.Array], jax.Array],
             most: int | None = None) -> gradient.DqSums:
-    """A dQ program's sums by the backward's derived forms (`derived_backward`, in the forward's units `how`
-    and the form `accurate` names): dQ the walk's over its key tiles `lo` to `hi` (`formed(index)` a tile's
-    key positions `[1, bk]`, mask, keys, values, logits as the forward formed them and their hook's slopes),
-    at the pass's D (`anchor`, `delta`, its anchor keys `chosen`) and denominator `total`, dQ at the call's
-    whole scale, its query the call's own (`q` the logits' operand, taken by the power of two `prescale`,
-    `attention.prescale`: exactly undone), under dropout's multipliers `keep(k_pos)` where it drops; the row
-    sums D's refinement and the hook's parameters read (`gradient.dq_rows`) from each tile's weights and
-    cotangents. The accurate form's dQ products issued through `dot` (`accurate_sums`), its keyed sums its own
-    (`gradient.dq_issued`). Its tiles at most `most` (`algebra.tiles_walked`)."""
+    """Walk key tiles `lo..hi` via `derived_backward` accumulating dQ, row stats, and hook gradients."""
     # dV's operands bf16's order where dO is bf16 (`derived_backward`'s `normalized_values`).
     forms = derived_backward(grad_scale, "keys", hooked, keep is not None, how, accurate, anchored=True,
                              normalized_values=do.dtype == jnp.bfloat16)
@@ -181,11 +248,7 @@ def dq_sums(formed: Callable, q: jax.Array, do: jax.Array, m: jax.Array, anchor:
 
 
 class DqRows(NamedTuple):
-    """A dQ program's per-query operands as its mainloop reads them for a block of queries: its query (`q`,
-    the logits' operand, taken by `prescale`) and cotangent `do`, the initial state's maximum `peak0`,
-    denominator `total0` and values' mean term `mean0`, the forward's maxima and anchor keys `chosen`, its
-    rows' shifts, each anchor key's value row `anchor_rows` and the forward's split sums `(others, own,
-    others_total, prior)` (None where the launch takes none, `TritonBackward.split`)."""
+    """Per-query operands for `dq_program`."""
 
     q: jax.Array
     do: jax.Array
@@ -198,13 +261,10 @@ class DqRows(NamedTuple):
     anchor_rows: jax.Array
     sums: tuple[jax.Array, jax.Array, jax.Array, jax.Array] | None
     offset: jax.Array | None = None
-    """What a call's cotangent on its denominator takes off each query's D (`dq_finish`'s `offset`)."""
 
 
 class DqFound(NamedTuple):
-    """A dQ program's results (`dq_program`): dQ, the refined `D - c`, `c` (`anchor`), the softmax's maximum
-    and denominator, the keys' share of the weights, what the refinement's rounding lost, each query's
-    anchor key and the dQ program's hook gradients."""
+    """Results of `dq_program`."""
 
     dq: jax.Array
     delta: jax.Array
@@ -221,16 +281,7 @@ def dq_program(rows: DqRows, lo, hi, formed: Callable, *, score_mod, score_kinds
                prescale: float, grad_scale: float, how: algebra.Recompute, accurate: bool,
                dot: Callable, row_products: Callable, keys: int, value_width: int, split: bool = True,
                draw: Callable | None = None, most: int | None = None) -> DqFound:
-    """A query block's dQ program, as every mainloop that walks its key tiles in a loop runs it (the
-    Pallas-Triton one's kernel, the plain-JAX one's program): each query's denominator and `D - c` from the
-    forward's split sums (`gradient.split_delta`), or without them from a first pass at the forward's
-    maximum and its rows' shift (`gradient.off_anchor_delta`; with them but unsplit, for the rows whose
-    split sums are not normalized, shift >= 0, `algebra.normalized_rows`), or under dropout's draw from its
-    own centred first pass (`gradient.dropout_centre`); then dQ and its hook gradients by the derived forms
-    (`dq_sums`), `D` refined once from its own sums (`gradient.dq_finish`). `formed(index, slopes=)` is a key
-    tile's positions `[1, bk]`, mask, keys, values, logits as the forward formed them (at a scale of 1 for
-    raw products, `how`), and their hook's slopes where asked; `row_products` D's and the anchor's products
-    with dO, summed as `dot` sums dP. A dropping call reads its forward's denominator from its split sums."""
+    """Compute D (split, off-anchor, or dropout centre), walk `dq_sums`, and refine via `dq_finish`."""
     before, state_total = gradient.off_anchor_start(rows.peak0, rows.total0, rows.maximum, value_width,
                                                     rows.shift)
     maximum, chosen = rows.maximum, rows.chosen
@@ -293,37 +344,40 @@ def dq_program(rows: DqRows, lo, hi, formed: Callable, *, score_mod, score_kinds
     return DqFound(dq, delta, anchor, maximum, total, mass, lost, chosen, grads)
 
 
+def _rows_walk(formed: Callable, k_tile: jax.Array, v_tile: jax.Array, lo, hi, extra, step_with: Callable, *,
+               hooked: bool, dropped: bool, grad_scale: float, how: algebra.Recompute, accurate: bool,
+               most: int | None):
+    """Shared `rows`-walked `derived_backward` loop for `fused_sums` and `dkv_sums`."""
+    forms = derived_backward(grad_scale, "rows", hooked, dropped, how, accurate, anchored=True,
+                             normalized_values=v_tile.dtype == jnp.bfloat16)
+
+    def tiles_of(index):
+        tiles, slopes, seen = formed(index)
+        return {**tiles, "k": k_tile, "values": v_tile}, slopes, seen
+
+    shapes = {name: (value.shape, value.dtype) for name, value in tiles_of(lo)[0].items()}
+    sums, carried = algebra.tiles_walked(
+        lo, hi, lambda index, carry: step_with(forms, index, *tiles_of(index), *carry),
+        (forms.init(shapes), extra), most)
+    dk, dv = forms.finish(sums, shapes=shapes)[1:3]
+    return dk, dv, carried
+
+
 def fused_sums(formed: Callable, k_tile: jax.Array, v_tile: jax.Array, lo, hi, dq: jax.Array,
                add_dq: Callable, *, hooked: bool, grad_scale: float, how: algebra.Recompute,
                dot: Callable[[jax.Array, jax.Array], jax.Array], most: int | None = None):
-    """A one-pass backward program's sums (the fast form's one launch, FlashAttention's): `dkv_sums`' walk of
-    one key block over its query tiles `lo` to `hi`, each tile's own dQ (the derived forms' first output,
-    walked keys first) added into the carried `dq` by `add_dq(index, dq, tile)` as it is formed, so dQ,
-    dK and dV come from one recomputation of each tile's weights and cotangents, its tiles at most `most`
-    (`algebra.tiles_walked`). dK, dV `[bk, ...]` and `dq`."""
-    forms = derived_backward(grad_scale, "rows", hooked, dropped=False, how=how, accurate=False,
-                             anchored=True, normalized_values=v_tile.dtype == jnp.bfloat16)
+    """Single-pass fused backward sums over query tiles `lo..hi`, accumulating dQ via `add_dq`."""
+    def step(forms, index, tiles, _slopes, _seen, sums, dq_acc):
+        sums, (tile,) = forms.step(sums, tiles, product=dot, outputs=(0,))
+        return sums, add_dq(index, dq_acc, tile)
 
-    def tiles_of(index):
-        tiles, _, _ = formed(index)
-        return {**tiles, "k": k_tile, "values": v_tile}
-
-    def step(index, carry):
-        sums, dq = carry
-        sums, (tile,) = forms.step(sums, tiles_of(index), product=dot, outputs=(0,))
-        return sums, add_dq(index, dq, tile)
-
-    shapes = {name: (value.shape, value.dtype) for name, value in tiles_of(lo).items()}
-    sums, dq = algebra.tiles_walked(lo, hi, step, (forms.init(shapes), dq), most)
-    dk, dv = forms.finish(sums, shapes=shapes)[1:3]
-    return dk, dv, dq
+    return _rows_walk(formed, k_tile, v_tile, lo, hi, dq, step, hooked=hooked, dropped=False,
+                      grad_scale=grad_scale, how=how, accurate=False, most=most)
 
 
 def query_tiles(logits: jax.Array, slopes, seen: jax.Array, q: jax.Array, do: jax.Array, rows: tuple,
                 at_anchor: jax.Array, keep: jax.Array | None = None) -> tuple[dict, tuple | None, jax.Array]:
-    """A query tile's operands as a dK/dV walk's derived forms read them (`dkv_sums`'s `formed`), from its
-    logits as the forward formed them and their hook's `slopes`, its mask, queries, cotangents, its rows'
-    `(peak, total, anchor, delta)`, its anchor test and dropout's multipliers where it drops."""
+    """Pack a query tile's operands for `derived_backward` rows walks."""
     peak, total, anchor, delta = rows
     tiles = {"logits": logits, "q": q, "dout": do, "peak": peak, "total": total, "anchor": anchor,
              "delta": delta, "seen": seen, "at_anchor": at_anchor}
@@ -338,30 +392,12 @@ def dkv_sums(formed: Callable, k_tile: jax.Array, v_tile: jax.Array, lo, hi, pul
              hooked: bool, dropped: bool, grad_scale: float, how: algebra.Recompute, accurate: bool,
              score_kinds: tuple[Kind, ...], dot: Callable[[jax.Array, jax.Array], jax.Array],
              most: int | None = None):
-    """A dK/dV program's sums by the backward's derived forms (`derived_backward`, walked over the query tiles
-    `lo` to `hi`, in the forward's units `how`), its keys `k_tile` and values `v_tile` its own:
-    `formed(index)`
-    a query tile's operands as the forms read them (`q`, `dout`, its mask, its logits as the forward formed
-    them, its rows' maximum, denominator, anchor and D, its hook's slopes and dropout's multipliers) and its
-    slopes and mask; each tile's score cotangents pulled through the hook (`gradient.pulled`) into `hooks` by
-    `pulled(index, hooks, pieces)`; each product issued through the mainloop's `dot`; its tiles at most `most`
-    (`algebra.tiles_walked`). dK and dV `[bk, ...]` and the hooks' sums."""
-    forms = derived_backward(grad_scale, "rows", hooked, dropped, how, accurate, anchored=True,
-                             normalized_values=v_tile.dtype == jnp.bfloat16)
-
-    def tiles_of(index):
-        tiles, slopes, seen = formed(index)
-        return {**tiles, "k": k_tile, "values": v_tile}, slopes, seen
-
-    def step(index, carry):
-        sums, held = carry
-        tiles, slopes, seen = tiles_of(index)
+    """Walk query tiles `lo..hi` via `derived_backward` accumulating dK, dV, and pulled hook gradients."""
+    def step(forms, index, tiles, slopes, seen, sums, held):
         if slopes is None:
             return forms.step(sums, tiles, product=dot), held
         sums, (cotangents,) = forms.step(sums, tiles, product=dot, outputs=(4,))
         return sums, pulled(index, held, gradient.pulled(cotangents, slopes, seen, score_kinds)[1])
 
-    shapes = {name: (value.shape, value.dtype) for name, value in tiles_of(lo)[0].items()}
-    sums, hooks = algebra.tiles_walked(lo, hi, step, (forms.init(shapes), hooks), most)
-    dk, dv = forms.finish(sums, shapes=shapes)[1:3]
-    return dk, dv, hooks
+    return _rows_walk(formed, k_tile, v_tile, lo, hi, hooks, step, hooked=hooked, dropped=dropped,
+                      grad_scale=grad_scale, how=how, accurate=accurate, most=most)

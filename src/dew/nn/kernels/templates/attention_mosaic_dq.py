@@ -27,6 +27,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     _coords,
     _rows,
     _Spans,
+    alike_places,
     column_share,
     head_layout,
     head_slice,
@@ -55,6 +56,7 @@ from dew.nn.kernels.templates.attention_mosaic_scores import (
     _relayed,
     _score_params,
     _scores,
+    column_launches,
     kv_working_bytes,
     launch_grid,
     walk_streams,
@@ -62,17 +64,10 @@ from dew.nn.kernels.templates.attention_mosaic_scores import (
 from dew.nn.kernels.templates.hooks import Side
 
 DQ_ROWS = ("residual", "mass", "keyed_mass", "keyed_shift")
-"""The row sums a dQ launch writes (`gradient.DqSums`' fields, `[B, H, Qp]` fp32 each, in the order of its
-rows array), after them each summed dQ parameter's gradient (`DqSums.grads`) and then its weights' pullback
-(`DqSums.weighed`): `dq_rows` lays a pass's sums out so, `dq_sums` reads them back."""
 DQ_KERNEL = "attention_dq"
-"""The dQ launch's kernels' name, each of its columns' a suffix of it: what a price of the backward's launches
-reads a kernel's launch by (`MosaicBackward.price_config`)."""
 
 
 def dq_rows(named: dict, grads: tuple, weighed: tuple, summed: tuple, *, mass_only: bool) -> tuple:
-    """A dQ pass's rows in the order its launch writes them (`DQ_ROWS`): its `named` rows, then its summed
-    parameters' gradients and pullbacks."""
     if mass_only:
         return (named["mass"],)
     return (*(named[name] for name in DQ_ROWS), *(part for part, on in zip(grads, summed, strict=True) if on),
@@ -80,8 +75,6 @@ def dq_rows(named: dict, grads: tuple, weighed: tuple, summed: tuple, *, mass_on
 
 
 def dq_sums(dq: jax.Array, keyed: jax.Array, rows, count: int) -> gradient.DqSums:
-    """A dQ launch's sums from its dQ, its keyed sums and its `rows` (`dq_rows`' order), of `count` summed
-    parameters."""
     named = dict(zip(DQ_ROWS, rows[:len(DQ_ROWS)], strict=True))
     params = tuple(rows[len(DQ_ROWS):])
     return gradient.DqSums(dq=dq, keyed=keyed, grads=params[:count], weighed=params[count:], **named)
@@ -89,13 +82,7 @@ def dq_sums(dq: jax.Array, keyed: jax.Array, rows, count: int) -> gradient.DqSum
 
 def _dq_allocations(family: mosaic.Family, config: BackwardTiles, width: int, value_width: int, dtype,
                     stages: int, params: tuple = ()) -> tuple[list, dict, list]:
-    """The dQ program's allocations as `Family.scoped` takes them, in `_dq_launch`'s order, and those it
-    scopes after its walks: its consumers' query and output-cotangent stages, their dQ output stage (fp32,
-    its share of the config's `columns`; after the walks, in their slots, where the family scopes them apart,
-    `stages_after_walks`) and their rows' stage, the two loads' barriers, each consumer's relay tile where
-    its score cotangents reach dQ's product through shared memory (`Family.relay_shape`, `_relayed`), and its
-    key and value streams in `stages` slots (`Family.streams`), beside them the streams of the score hook's
-    parameters that ride them (`params`, each its `Kind` and dtype: `score_streams`), staged plain."""
+    """Scoped shared-memory, stream, and post-walk allocations for `_dq_launch`."""
     consumers, block_q, block_k = config.consumers, config.block_q, config.block_k
     # A family placing its products on a role reads dQ out of tensor memory a stage's columns at a time
     # (`placed.Tcgen05Placed.stored`): its stage that many columns.
@@ -122,13 +109,7 @@ def _dq_allocations(family: mosaic.Family, config: BackwardTiles, width: int, va
 
 def _dq_step(walk: _Backward, operands: tuple, stats: tuple, coords_of, params_of, whole, share, tile, index,
              slots, rows, accumulators, *, masked: bool | None = None):
-    """A dQ consumer's key tile `index`: its scores and score cotangents from the key and value slots
-    (`slots`) and its queries and output cotangents (`operands`) under its rows' statistics (`stats`), the
-    tile's coordinates (`coords_of(k_first)`), its hook parameters (`params_of(like, k_first=k_first,
-    slots=slots)`, those riding the keys' stream its slots') and
-    whether its block sees it whole (`whole(index)`), the step's key tile its index but where the walk is
-    indexed (`tile`, `_Program.tile_of`). The row sums are carried (`rows`); dQ's and the keyed sums'
-    products are issued into `accumulators` in place (`gradient.dq_issued`)."""
+    """Accumulate dQ (and accurate keyed sums) and row sums for key tile `index`."""
     q, do = operands
     peak, prior, anchor, delta, chosen = stats
     family, tiles, empty = walk.program.family, walk.program.tiles, jnp.zeros((), jnp.float32)
@@ -193,21 +174,10 @@ def _dq_step(walk: _Backward, operands: tuple, stats: tuple, coords_of, params_o
 QUERIES_FIRST = (mosaic.Product("keys", placed.SCORES, "queries", transposed=True, ahead=True),
                  mosaic.Product("values", placed.COTANGENTS, "douts", transposed=True, ahead=True),
                  mosaic.Product("keys", placed.DQ, placed.COTANGENTS, accumulate=True))
-"""A queries-first walk's products as a family placing them on a role issues them (`placed.walked_products`,
-`placed.QUERIES`): its scores `S = Q Kᵀ` from the queries taken by the call's power and their cotangents
-`dP = dO Vᵀ`, a step ahead, and dQ's onto its sums, its left the score cotangents the compute warpgroup
-writes over the cotangents' turn (`_placed_dq_step`)."""
 
 
 def _placed_dq_step(walk: _Backward, stats: tuple, coords_of, tile, index, slots, rows, accumulators):
-    """The compute warpgroup's key tile `index` of a walk whose family places its products on a role queries
-    first (`placed.QUERIES`, `QUERIES_FIRST`): the tile's scores and their cotangents its issuer's
-    (`awaited`, a query a thread's row in tensor memory's own layout), `PART` keys at a time under its rows'
-    statistics (`stats`) and coordinates (`coords_of(first key, shape=...)`), its key tile `tile(index)`
-    where the walk is indexed (`_Program.tile_of`), the row sums carried (`rows`,
-    `gradient.dq_issued`) and the scaled score cotangents written narrowed over the part's own columns of the
-    cotangents' turn, read already, then given to the issuer for dQ's product (`given`). The plain call's
-    alone (`MosaicBackward._walked_legal`)."""
+    """Placed-role queries-first dQ consumer step over `PART`-wide TMEM slices."""
     family, tiles, empty = placed.walked(walk.program.family), walk.program.tiles, jnp.zeros((), jnp.float32)
     peak, prior, anchor, delta, chosen = stats
     k_first = (index if tile is None else tile(index)) * tiles.block_k
@@ -234,20 +204,17 @@ def _placed_dq_step(walk: _Backward, stats: tuple, coords_of, tile, index, slots
 
 def _dq_launch(query, key, value, dout, peak, prior, anchor, delta, key_index, spans: _Spans | None,
                score_params: tuple, drop: Dropout | None, *, walk: _Backward):
-    """`_dq_columns`' launch of each of the config's `columns`, its share of dQ's (and the keyed sums')
-    columns, the rows the first's, the sums joined along their widths."""
+    """Launch `_dq_columns` across `walk.program.tiles.columns` and join column shares."""
     columns = walk.program.tiles.columns
-    width = query.shape[-1] // columns
-    launched = [_dq_columns(query, key, value, dout, peak, prior, anchor, delta, key_index, spans,
-                            score_params, drop, walk=walk, share=(column * width, width),
-                            name=DQ_KERNEL + ("" if columns == 1 else f"_columns{column}"))
-                for column in range(columns)]
+    launched = column_launches(
+        columns, (query.shape[-1],), DQ_KERNEL,
+        lambda shares, name: _dq_columns(query, key, value, dout, peak, prior, anchor, delta, key_index,
+                                         spans, score_params, drop, walk=walk, share=shares[0], name=name))
     if columns == 1:
         return launched[0]
     dq = jnp.concatenate([out[0] for out in launched], axis=-1)
     keyed_parts = [out[1] for out in launched if out[1] is not None]
-    keyed = jnp.concatenate(keyed_parts, axis=-1) if keyed_parts else None
-    return dq, keyed, launched[0][2]
+    return dq, (jnp.concatenate(keyed_parts, axis=-1) if keyed_parts else None), launched[0][2]
 
 @tuning.lowered_once(("walk", "share", "name"))
 def _dq_columns(query, key, value, dout, peak, prior, anchor, delta, key_index, spans: _Spans | None,
@@ -351,7 +318,8 @@ def _dq_columns(query, key, value, dout, peak, prior, anchor, delta, key_index, 
         registers=resources.Counted(walk.registers(dq=True)),
         cost=stated(walk.spec, batch, heads,
                     tile_walk=TileWalk((queries, key.shape[1]), (block_q, block_k), consumers,
-                                       common=family.feeds_itself)),
+                                       common=family.feeds_itself),
+                    alike=alike_places(family, consumers)),
         model_flops=modelled(walk.spec, batch, heads, walk.spec.queries or queries, share[1]))
     query, key, value, dout = (head_layout(family, arr) for arr in (query, key, value, dout))
     out = launch(query, key, value, dout, peak, prior, anchor, delta, key_index, *leaves)

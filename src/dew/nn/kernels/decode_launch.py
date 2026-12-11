@@ -1,8 +1,4 @@
-"""The paged decode kernel's launch (`PagedDecodeAttention`): its Pallas body, the slices a launch cuts
-a row's keys into (`Split`, derived from the GPU's multiprocessors and what each holds) and the tuner's op,
-which `dew.nn.kernels.decode_attention.attend_paged` launches. The front door's requirements and constants
-are read as a model loads (`dew.nn.kv_cache.PAGED`); this loads where a decode step launches, so a model
-that never decodes on a GPU loads no launch machinery."""
+"""Paged decode attention Pallas-Triton kernel (`PagedDecodeAttention`, loaded lazily by `attend_paged`)."""
 
 import dataclasses
 import functools
@@ -27,15 +23,7 @@ if TYPE_CHECKING:
 
 
 def _spec(scale: float, power: float, softcap: float | None, dtype, sinks: bool, stored) -> "algebra.Forward":
-    """The algebra's facts for a decode launch: each query block's keys its row's span (`spans`), no
-    documents, the cap as its score hook, the logits natural for fp32 operands (`algebra.Forward.base2`),
-    whose edge logit's base-2 conversion rounded before exp2 can shift large-value outputs, and in either
-    form whether a row's sums of `dtype` values are scaled in the walk (`algebra.headroom`,
-    `algebra.SCALED_WALK`) and keep their additions' rounding (`algebra.compensates`),
-    folded logits a difference of raw products scaled after it is taken (`algebra.Forward.subtracted`: no
-    fold divergence past its reach on a memory-bound walk). A decode block's rows are a key head's query
-    heads and positions (`grouped_query`), so the hook takes no query positions. Its output stored in
-    `stored`, the query's dtype, which its narrowing settles for (`algebra.Forward.narrowed`)."""
+    """Forward algebra spec for paged decode (natural logits on fp32; subtracted fold on 16-bit)."""
     from .templates import attention_algebra as algebra
 
     return algebra.Forward("spans", 0, ids=False, scale=scale,
@@ -86,18 +74,14 @@ def _run_slice(spans_ref, query_ref, read, block: int, refs, *, spec: "algebra.F
 
 
 def _combined(spec: "algebra.Forward", *parts, axis: int):
-    """The slices' states (`[..., splits, ..., QUERIES, D]` sums along `axis`, their maxima and totals, and
-    their rows' scale on the scaled walk, `algebra.exported`) merged at once (`algebra.merged`), as the
-    normalized output in fp32: an empty slice's state (a maximum of -inf) merges as nothing."""
+    """Merge split slice states along `axis` and normalize to fp32 output."""
     from .templates import attention_algebra as algebra
 
     return algebra.finish(spec, algebra.merged(spec, algebra.imported(parts), axis), initial=True)[0]
 
 
 def _outputs(shape: tuple[int, ...], dtype, splits: int, at: int, spec, summed, reduced, *, scaled: bool):
-    """The launch's outputs and their blocks: the output `shape` in `dtype` for one slice, else the
-    slices' fp32 states (`algebra.exported`: sums, maxima and totals, and the rows' exponents and bounds
-    where the walk is `scaled`) with a slices axis at `at` (`spec`, `summed` and `reduced` the blocks)."""
+    """Output shapes and BlockSpecs for 1-slice output or split fp32 state export."""
     if splits == 1:
         return jax.ShapeDtypeStruct(shape, dtype), spec
     split = (*shape[:at], splits, *shape[at:])
@@ -108,31 +92,27 @@ def _outputs(shape: tuple[int, ...], dtype, splits: int, at: int, spec, summed, 
     return [sums, *[rows] * count], [summed, *[reduced] * count]
 
 
-def _space(programs: int, steps: int, processors: int | None) -> set[Split]:
-    """The slices a launch of `programs` programs a slice over `steps` steps of the loop may take on a
-    GPU of `processors` multiprocessors (`GpuTarget.multiprocessors`): one where the programs already
-    fill most of them or none are known, as FlashAttention 2 rules (csrc/flash_attn/flash_api.cpp,
-    `num_splits_heuristic`), else the powers of two up to `min(steps, processors, MAX_SPLITS)`."""
+def _counts(programs: int, steps: int, processors: int | None) -> list[int]:
+    """Sorted candidate split counts (1 when programs >= 0.8 * SMs, else powers of two up to `MAX_SPLITS`)."""
     if not processors or programs >= 0.8 * processors:
-        return {Split(1)}
+        return [1]
     limit = min(steps, processors, MAX_SPLITS)
-    return {Split(1 << shift) for shift in range(limit.bit_length())} if limit >= 1 else {Split(1)}
+    return [1 << shift for shift in range(limit.bit_length())] if limit >= 1 else [1]
 
 
 def _variants(programs: int, steps: int, step_bytes: int, target: GpuTarget) -> tuple[Split, ...]:
-    """The rule's slices (`_heuristic`), then the counts of its space either side of them (`_space`): the
-    configs an opt-in tuning run times beside it (`tuning.KernelOp.variants`)."""
-    chosen = _heuristic(programs, steps, step_bytes, target)
-    counts = sorted(split.splits for split in _space(programs, steps, target.multiprocessors))
+    """Heuristic split count plus its immediate neighbors in `_counts`."""
+    counts = _counts(programs, steps, target.multiprocessors)
+    chosen = _heuristic(programs, steps, step_bytes, target, counts=counts)
     at = counts.index(chosen.splits)
     return (chosen, *(Split(count) for count in counts[max(at - 1, 0):at + 2] if count != chosen.splits))
 
 
-def _heuristic(programs: int, steps: int, step_bytes: int, target: GpuTarget) -> Split:
-    """The most slices a launch may take (`_space`) whose programs fill at most the multiprocessor
-    residency (bounded by threads, blocks, and double-buffered `4 * step_bytes` shared memory)."""
+def _heuristic(programs: int, steps: int, step_bytes: int, target: GpuTarget, *,
+               counts: list[int] | None = None) -> Split:
+    """Largest split count in `_counts` fitting SM residency (threads, blocks, and `4 * step_bytes`)."""
     processors = target.multiprocessors
-    counts = sorted(split.splits for split in _space(programs, steps, processors))
+    counts = _counts(programs, steps, processors) if counts is None else counts
     if processors is None:
         return Split(counts[0])
     mp = target.multiprocessor

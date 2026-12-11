@@ -1,28 +1,5 @@
-"""The attention template's shared core: which keys each query reads (`KeySpans`), the tiles a launch
-visits in either direction (`BlockMap`), the hooks it traces (`Hooks`), and its arithmetic in XLA ops
-(`reference`), the truth and portable arm every implementation is held to.
-
-Visibility is one input for every call form Dew has (`spans`): each query's interval of keys
-`[start, end)`, and where the call packs documents, the queries' and keys' document ids, a key visible
-to a query exactly when it lies in the query's interval and, with ids, carries the query's id
-(`visible`). Causality, windows on one or both sides, chunks, documents of the call's own or of another
-sequence (aligned to their last keys, `dew.nn.documents.CrossDocuments`), key lengths and key starts
-all narrow the interval. Every implementation reads the same predicate, so they mean the same keys.
-
-A hook is a plain JAX callable the kernel's body traces (`templates.hooks.Hook`), pointwise in the score
-tile: a score hook `fn(s, q_pos, k_pos, *sides)` on the scaled logits (softcap, ALiBi, a bias, a
-forget-gate decay), each side operand loaded as its axes say (`hooks.Side` on a `Kind`); the softmax
-starts from an initial state (`Initial`: sinks, a resumed partial); an output hook `fn(o, *sides)` on the
-normalized output tile. Absent, a hook adds no op.
-
-Precision, every implementation's contract: the products of the inputs accumulate in fp32, the logits'
-scale, hooks and softmax run in fp32, and the probabilities round to the values' dtype for each product
-they enter, the output's `P V` and the backward's `P^T dO`, as jax's own attention does
-(`jax.nn.dot_product_attention`'s xla path, jax/_src/nn/functions.py: `probs =
-softmax(...).astype(key.dtype)`) and FlashAttention 2's forward (csrc/flash_attn/src/flash_fwd_kernel.h:
-"Convert acc_s from fp32 to fp16/bf16" before the P V product); the output normalizes in fp32 before it
-rounds to the query's dtype (`reference`).
-"""
+"""Attention template core: visibility (`KeySpans`), tile maps (`BlockMap`), hooks (`Hooks`),
+reference arithmetic (`reference`), padding (`padded_call`), and backward dispatch (`gradients`)."""
 
 import dataclasses
 import enum
@@ -59,51 +36,30 @@ from dew.nn.precision import (
 )
 
 DTYPES = (jnp.float32, jnp.bfloat16, jnp.float16)
-"""The operand dtypes the attention template's kernels take, one on queries, keys and values alike."""
-
 WARPS = 4
-"""A program's warps: one warpgroup, its tile's rows over its four warps, FlashAttention 2's."""
-
 ROWS = 32
-"""A warp's rows of the block: two mma.sync instructions' sixteen."""
-
 BLOCK = WARPS * ROWS
-"""The most rows or keys a tile takes, the block a call pads to (`padded_call`): a warp's rows a warp
-(FlashAttention 2's 128 a program)."""
 
 
 def on_gpu() -> bool:
-    """Whether the template can use its NVIDIA mainloops on the assumed or placed lowering target."""
     return generation.cuda_at_least(8, 0)
 
 
 DROPS_NOT = ("the template's GPU mainloops draw probability dropout over 16-bit operands alone (the Mosaic "
              "dropping walk's, forward and backward; the Triton mainloop takes none): a dropping fp32 call "
              "there would run the plain-JAX mainloop, so the selector leaves it to the reference path")
-"""Why 'auto' leaves a dropping call on a GPU to the reference path where the Mosaic walk does not draw it
-(`drops`)."""
 
 
 def drops(dtype) -> bool:
-    """Whether the route's own mainloop here draws probability dropout over operands of `dtype`: the plain-JAX
-    mainloop's off a GPU (or on one before sm80, where the GPU mainloops do not run, `on_gpu`), and the
-    Mosaic mainloop's dropping walk over bf16 or fp16 operands on an sm80 or later GPU, its forward and its
-    backward, at the call's own query and key places or a sequence slice's global ones (`DropPlaces`)
-    (`attention_mosaic_program.refused`: but for fp16 past a rate of 1 - 2^-16, whose dropped weights pass
-    its largest, which the plain-JAX one takes); fp32 there runs the plain-JAX one (`DROPS_NOT`)."""
+    """Whether the route's own mainloop draws dropout over `dtype` (all off-GPU; 16-bit on GPU)."""
     return not on_gpu() or jnp.dtype(dtype).itemsize == 2
 
 
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class KeySpans:
-    """Each query's visible keys: the interval `[start, end)` `[B, Q]` of key indices, int32, empty
-    where `end <= start`, or R of them `[B, Q, R]`, disjoint and sorted, whose union a query sees (a
-    call's `runs`, `spans`), and where the call packs documents, the queries' ids `[B, Q]` and the keys'
-    `[B, K]`, 0 as padding, a key visible only to queries of its own id (`visible`). `keys` is the
-    key count, static, and `form` what the spans are, static, so a kernel resolves at trace time what
-    a plain call needs: 'full', every query sees every key; 'causal', query i sees keys 0 to i (top
-    left aligned); 'spans', anything else, which the intervals and ids say."""
+    """Per-query key visibility intervals `[start, end)` (`[B, Q]` or `[B, Q, R]`), optional document IDs,
+    static `keys` count and `form` ('full', 'causal', 'spans'), `per_span` grouping, and `excluded` flag."""
 
     start: jax.Array
     end: jax.Array
@@ -112,19 +68,9 @@ class KeySpans:
     keys: int = dataclasses.field(metadata={"static": True})
     form: str = dataclasses.field(default="spans", metadata={"static": True})
     per_span: int = dataclasses.field(default=1, metadata={"static": True})
-    """The consecutive queries each interval of a call of one run and no documents holds, `start` and `end`
-    then `[B, Q // per_span]`: a key head's packed rows of one position (`attention_decode.packed`), or a
-    call's every query where lengths and starts alone bound its keys (`spans`), which a program reads by
-    position (`per_query` repeats them)."""
     excluded: bool = dataclasses.field(default=True, metadata={"static": True})
-    """Whether a row of no mass (its every logit -inf) reads zero, Dew's exclusion, a template call's by
-    default (a score hook that masks a row's every key empties it); where not, a call whose spans hide no
-    logical key (the dispatch's call of no mask or of a finite fill, `dew.nn.attention.template_attention`;
-    a banded call's copies of its keys, `attention_products.selected`), NaN, as the reference path's jax.nn
-    softmax reads it (`attention_algebra.Forward.massless_nan`)."""
 
     def per_query(self) -> "KeySpans":
-        """These spans an interval a query (`per_span` 1)."""
         if self.per_span == 1:
             return self
         start, end = (jnp.repeat(bound, self.per_span, axis=1) for bound in (self.start, self.end))
@@ -133,12 +79,7 @@ class KeySpans:
 
 def within(keys: jax.Array, start: jax.Array, end: jax.Array,
            ids: tuple[jax.Array, jax.Array] | None = None) -> jax.Array:
-    """Whether each key index of `keys` lies in its query's interval `start` to `end` and, with `ids`
-    (the queries' and the keys', broadcasting alike), is of its document: the keys a call's spans let a
-    query see, which the reference (`visible`) and every mainloop (`attention_algebra.modify`, the
-    backward's tiles) mask by. Runs, an interval axis more on `start` and `end` than on `keys`, see their
-    union, taken run by run (their count is static), which Pallas Triton lowers where a reduction over the
-    axis (`reduce_or`) it does not."""
+    """Visibility predicate for `keys` against `[start, end)` (or multi-run union) and document `ids`."""
     if start.ndim > keys.ndim:
         held = [(keys >= start[..., run]) & (keys < end[..., run]) for run in range(start.shape[-1])]
         seen = functools.reduce(operator.or_, held)
@@ -148,9 +89,7 @@ def within(keys: jax.Array, start: jax.Array, end: jax.Array,
 
 
 def dense(spans: KeySpans, columns: jax.Array | None = None) -> jax.Array:
-    """Whether each key is visible to each query (`within`), every one, or each of `columns` (key indices, a
-    tile's, none past the call's keys visible): `[B, Q, K]` boolean, by broadcasting alone, so a
-    batch-sharded call's spans take no gather."""
+    """Dense `[B, Q, K]` visibility mask for `spans` (or selected `columns`)."""
     spans = spans.per_query()
     every = columns is None
     if not every and not spans.keys:
@@ -255,38 +194,8 @@ def spans(queries: int, keys: int, batch: int, *, causal: bool = False, sliding_
           block_groups: jax.Array | None = None, image_groups: jax.Array | None = None,
           valid: jax.Array | None = None, runs: jax.Array | None = None,
           slots: jax.Array | None = None) -> KeySpans:
-    """The `KeySpans` of a call of `queries` queries over `keys` keys in `batch` rows, in the terms
-    `dew.nn.attention.scaled_dot_product_attention` takes them: `causal` keeps query i to keys 0..i (top
-    left aligned, as jax's `is_causal`); `sliding_window=w` keeps the keys `window_sides` gives, the w - 1
-    before a query and it, or without causality those within w - 1 of it; `chunk=c` keeps a query to the
-    keys of its own chunk of c places (`chunk_mask`, Llama 4's, under causality those before it), the
-    queries' `[B, Q]` and keys' `[B, K]` places `positions`, which never decrease along a document's
-    keys, as Dew's coordinates count them, by default their indices, over which a window also counts where
-    they are given (the keys within w - 1 places, padding inside a row skipped: a key's place there is the
-    least at or after it in its document, so a padding slot that took the document before's place keeps
-    the real keys' windows exact); `segment_ids`, one `[B, S]`
-    array or a `CrossDocuments` (its keys in ascending id order, as it takes them), keeps each query to its
-    document's keys, under causality or a window a cross call's queries aligned to their document's last
-    keys (`aligned_places`); `lengths` `[B]` end each row's keys and `starts` `[B]` begin them.
-    `block_groups` and `image_groups` `[B, K]` number the keys' blocks, runs of contiguous keys, -1 outside
-    any: under causality a query whose own key (its index, or a cross call's aligned place: a cache call's
-    slot) is in a block also sees the block's later keys, within its document. A block of `block_groups`
-    is read whole whatever the window, transformers' `block_sequence_ids` (`(causal and window) or block`);
-    an image of `image_groups` within the window, which bounds the keys behind the query (Gemma 3's and
-    4's, `window and (causal or image)`). A block holds the query's key and is one run, so the query's keys
-    stay one interval, the union of both kinds' among them. `valid` `[B, K]` marks the real keys, any
-    others hidden from every query as the document ids hide them: an invalid key takes id 0, the padding
-    id no query matches, after every place a cross call's alignment reads is taken from the ids as given,
-    and a call of no documents takes 1 for its queries and its valid keys. `runs` `[B, Q, R, 2]` are each
-    query's key intervals `[lo, hi)`, R of them, static, whose union it may see, intersected with all the
-    rest: a window over `positions` is searched within each run alone, whose key places never decrease
-    (its builder's contract: a layout whose places restart, as a decision row's options do, splits its
-    runs there), so the spans keep R intervals a query `[B, Q, R]`, but one run a query, which is one
-    interval `[B, Q]` as every mainloop walks it. `slots` `[B, Q]` are the queries' own keys' indices, a cache
-    call's slots (by default each query's index, or a cross call's aligned place): causality ends a query's
-    keys at its slot, a window or a chunk without `positions` counts keys from it and a block reads the
-    block holding it; a negative slot (padding) sees no key. Lengths, starts and slots are int32 token
-    coordinates; places and ids keep their own dtypes."""
+    """Build `KeySpans` from attention visibility parameters (causality, window, chunks, documents,
+    lengths/starts, block/image groups, key validity, explicit runs, and cache slots)."""
     from dew.nn.documents import CrossDocuments, aligned_places, document_ids
     from dew.nn.visibility import chunk_of, window_sides
 
@@ -722,59 +631,37 @@ def ranges_walk(ranges: jax.Array) -> tuple[jax.Array, Callable[[jax.Array], jax
 
 
 class Kind(tuple, enum.Enum):
-    """How a hook's side operand is laid out and loaded per tile: its axes by name, in its layout's order
-    (`hooks.Side.axes`, `templates/axes.py`'s vocabulary: 'batch', 'heads', 'queries', 'keys' and 'width'),
-    a kind being its axes. Each backend composes its blocks, its loads and its broadcasts from them
-    (`axes.named`, `axes.placed`, `hooks.laid`), so none restates a kind's layout."""
+    """Hook side-operand layout vocabulary (`hooks.Side.axes`)."""
 
     HEAD = ("heads",)
-    """`[H]`: one value a query head, the head's scalar."""
     QUERY = ("batch", "heads", "queries")
-    """`[B, H, Q]`: one value a query, the tile's queries' `[block_q]`."""
     KEY = ("batch", "heads", "keys")
-    """`[B, H, K]`: one value a key, the tile's keys' `[block_k]`."""
     TILE = ("batch", "heads", "queries", "keys")
-    """`[B, H, Q, K]`: one value an entry, the tile's `[block_q, block_k]` (a dense bias)."""
     BAND = ("batch", "heads", "queries", "band")
-    """`[B, H, Q, Kb]`: one value an entry within a band of keys about each query (`band_width`), the tile's
-    `[block_q, block_k]` at its key tile's column of the band (`band_tile`), zeros where the tile lies past
-    the band. Its origins, the key each query's column 0 holds (`band_origins`, `[B, 1, Q]` int32), are the
-    side after it, a QUERY one (`band_origins_of`), which its hook takes and leaves (`band_hook`)."""
     OUTPUT = ("batch", "queries", "heads", "width")
-    """`[B, Q, H, Dv]`: one value an output entry, the output tile's `[block_q, Dv]` (a gate)."""
     WIDTH = ("heads", "width")
-    """`[H, D]`: one value a head's width entry, a prologue's row's `[D]` (QK-norm's weight); a head extent
-    of 1 every head shares."""
 
     def __repr__(self) -> str:
-        # A launch's identity reads its op's repr (`report._identity`), so a kind's names it, never its axes.
+        # `report._identity` keys ops by repr; print enum member name rather than raw axis tuple.
         return f"<{type(self).__name__}.{self.name}: {self.name.lower()!r}>"
 
 
 def kind_of(side: Side) -> Kind:
-    """A hook's side operand's kind: its axes, as `Kind` names them."""
     return Kind(side.axes)
 
 
 def kinds_of(sides: tuple[Side, ...]) -> tuple[Kind, ...]:
-    """Each of a hook's side operands' kind (`kind_of`)."""
     return tuple(map(kind_of, sides))
 
 
 TILED = (Kind.TILE, Kind.BAND)
-"""The side kinds a score tile holds an entry of each (`tiled`): a dense tile's and a band's."""
 
 
 def tiled(kind: Kind) -> Kind:
-    """A side operand's kind as a score tile holds its values: a band's a tile's (`band_tile`), every
-    other its own."""
     return Kind.TILE if kind is Kind.BAND else kind
 
 
 def scored(tile: jax.Array, kind: Kind) -> jax.Array:
-    """A score side operand's values over its own tile axes (its kind's queries and keys, as a launch loads
-    them) as the score tile's `[queries, keys]`: a singleton along the axis it does not vary on (`hooks.laid`
-    over `SCORE_TILE`), a band's its tile's (`tiled`)."""
     kind = tiled(kind)
     if "queries" not in kind:
         return tile[None, :]
@@ -782,8 +669,7 @@ def scored(tile: jax.Array, kind: Kind) -> jax.Array:
 
 
 def band_origins_of(kinds: Sequence[Kind]) -> dict[int, int]:
-    """Each band side's place among a hook's `kinds` and its origins' (the QUERY side after it,
-    `Kind.BAND`); raises where a band's next side is no QUERY one."""
+    """Map each `Kind.BAND` index to its following `Kind.QUERY` origins index."""
     pairs = {}
     for index, kind in enumerate(kinds):
         if kind is Kind.BAND:
@@ -796,26 +682,16 @@ def band_origins_of(kinds: Sequence[Kind]) -> dict[int, int]:
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class Initial:
-    """Where each query's online softmax starts: its running maximum `m` `[B, H, Q]` (natural log), its
-    unnormalized denominator `total` `[B, H, Q]` and numerator `acc` `[B, H, Q, Dv]`, fp32 or wider.
-    Sinks are `m` the head's sink, `total` one and `acc` zero (`sinks`), `valueless`: the output a mean of
-    the values and zeros (`attention_algebra.largest_of`); a resumed partial is its own state."""
+    """Initial online-softmax state `(m, total, acc)` (`[B, H, Q]` and `[B, H, Q, Dv]`)."""
 
     m: jax.Array
     total: jax.Array
     acc: jax.Array
     valueless: bool = dataclasses.field(default=False, metadata={"static": True})
     normalized: bool = dataclasses.field(default=False, metadata={"static": True})
-    """Whether `acc` holds the state's output, its numerator over `total` (a resumed decode step's,
-    `attention_decode.resumable`), where its numerator would pass fp32's range: a merge reads it as it is
-    (`attention_algebra.initial_state`, the decode step's past its stateless walk); a walk, which resumes
-    from a numerator, refuses it (`walked_initial`)."""
 
 
 def walked_initial(initial: "Initial | None") -> "Initial | None":
-    """`initial` as a walk resumes from it, its numerator in `acc`; one holding its output
-    (`Initial.normalized`) refused, as its numerator may pass fp32's range: the decode step merges it past
-    its stateless walk (`attention_decode.attend`)."""
     if initial is not None and initial.normalized:
         raise ValueError("a resumed decode state holds its output, which a walk does not resume from: "
                          "resume it on the template's decode (`attention_decode.attend`), which merges it")
@@ -823,11 +699,7 @@ def walked_initial(initial: "Initial | None") -> "Initial | None":
 
 
 def sinks(values: jax.Array, batch: int, queries: int, width: int) -> Initial:
-    """The `Initial` of one value-free logit a query head, `values` `[H]`, read by every batch row and
-    query, each head's gradient its rows' terms summed once rounded (`precision.compensated_spread`: XLA's
-    plain float32 reduction drifts farther from float64, row 4524), or one a query and head, `values`
-    `[B, Q, H]` (a sink projected from each query's input), in fp32 or their own wider dtype
-    (`at_least_fp32`)."""
+    """Build a valueless `Initial` from per-head `[H]` or per-query `[B, Q, H]` sink logits."""
     wide = at_least_fp32(values.dtype)
     m = (compensated_spread(values.astype(wide), (batch, values.shape[0], queries), (1,)) if values.ndim == 1
          else jnp.swapaxes(values, -1, -2).astype(wide))
@@ -836,23 +708,12 @@ def sinks(values: jax.Array, batch: int, queries: int, width: int) -> Initial:
 
 @dataclasses.dataclass(frozen=True)
 class Capped(FieldHook):
-    """Gemma 2's logit cap as a score hook, `softcap * tanh(logits / softcap)` on the scaled logits as
-    `reference_attention` takes it, reading no position: equal for equal caps, so a launch built once for
-    its static facts serves every layer of one cap (`tuning.lowered_once`), and its call reads its cap
-    alone, so one rebuilt each call shares its analysis (`FieldHook`). Of fp32 logits the quotient
-    is the logits times the cap's fp32 reciprocal (`reciprocal`), the arithmetic every backend runs alike
-    and its gradient's too: a division by a constant is XLA:CPU's multiply by its reciprocal (not correctly
-    rounded), and a kernel's division has no correctly rounded form every body lowers. Of any
-    other dtype, or a cap whose fp32 reciprocal is no finite nonzero number (a cap past fp32's range), the
-    logits are divided by the cap in their own dtype."""
+    """Logit softcap `softcap * tanh(logits / softcap)` using a single fp32 reciprocal multiply."""
 
     softcap: float
 
     @property
     def reciprocal(self) -> float:
-        """The fp32 cap's reciprocal, an fp32 division's (rounded once, where a float64 quotient rounded to
-        fp32 rounds twice), which its logits are multiplied by, the forward's fold
-        (`attention_algebra.folds`) reading the same."""
         return float(np.float32(1) / np.float32(self.softcap))
 
     def __call__(self, logits: jax.Array, q_pos: jax.Array, k_pos: jax.Array) -> jax.Array:
@@ -864,13 +725,7 @@ class Capped(FieldHook):
 
 @dataclasses.dataclass(frozen=True)
 class Biased(FieldHook):
-    """`score_mod`'s logits (the scaled logits where None) plus a bias as a score hook, its parameters the
-    bias's terms: the tile's keys' `[1, k]` (a `Kind.KEY` one: ALiBi's slope times each key's place), its
-    entries' `[q, k]` (a `Kind.TILE` one: a dense bias), or its queries' `[q, 1]` and keys' `[1, k]` (a
-    `Kind.QUERY` and a `Kind.KEY` one: `dew.nn.attention.SeparableBias`, FoX's prefix at the query less the
-    key's). The terms are summed before the logits take them, so a logit adds their difference and not each
-    one's magnitude, after a softcap as `reference_attention` adds its bias: equal for equal inner hooks
-    (`Capped`); its call reads its inner hook alone (`FieldHook`)."""
+    """Optional inner `score_mod` followed by summed additive bias terms."""
 
     score_mod: Callable | None = None
 
@@ -881,9 +736,7 @@ class Biased(FieldHook):
 
 @dataclasses.dataclass(frozen=True)
 class Banded(FieldHook):
-    """A score hook `score_mod(s, q, k, band)` of one band side (`Kind.BAND`) as the template calls it, the
-    band's origins the side after it: `score_mod` of the band's tile alone, the origins its launch's, which
-    it reads the band by (`band.band_tile`). Its call reads its inner hook alone (`FieldHook`)."""
+    """Score hook wrapper stripping the trailing `Kind.BAND` origins argument before calling `score_mod`."""
 
     score_mod: Callable
 
@@ -895,14 +748,7 @@ class Banded(FieldHook):
 
 @dataclasses.dataclass(frozen=True)
 class Filled(FieldHook):
-    """A masked logit as a score hook (`dew.nn.attention`'s `mask_fill`): `score_mod`'s logits (the scaled
-    logits where None), its parameters the hook's first `inner`, at each key the query's spans show it
-    (`within`), and the logit `fill` at every other, which the softmax weighs as the portable path's
-    `where(mask, logits, fill)` does, so a call under it walks every key. Its own parameters, after the inner
-    hook's, are the spans' bounds (`KeySpans.start` and `end`, each of its `runs` intervals' a `Kind.QUERY`
-    one, starts first) and, where it packs `documents`, the queries' ids (`Kind.QUERY`) and the keys'
-    (`Kind.KEY`), integers as the spans hold them, which take no derivative: equal for equal facts and inner
-    hooks (`FieldHook`)."""
+    """Score hook replacing hidden span entries with a finite `fill` value."""
 
     fill: float
     runs: int
@@ -925,9 +771,6 @@ class Filled(FieldHook):
     @classmethod
     def over(cls, spans: KeySpans, fill: float, score_mod: Callable | None,
              params: tuple[Side, ...]) -> tuple["Filled", tuple[Side, ...]]:
-        """The hook over `spans` beside `score_mod` and its `params`, and the parameters the two read: the
-        inner hook's, then each run's start, each run's end, and the documents' ids where `spans` packs
-        them."""
         spans = spans.per_query()
         start, end = ((bound[..., None] if bound.ndim == 2 else bound) for bound in (spans.start, spans.end))
         own = [Side(bound[:, None, :, run], Kind.QUERY) for bound in (start, end)
@@ -938,18 +781,11 @@ class Filled(FieldHook):
 
 
 DROP_DOMAIN = 0x6A09E667
-"""The keep draw's domain tag: the fraction bits of sqrt(2), so the draw's first word is one no other
-`fmix32` user mixes first, and its stream never coincides with theirs."""
 
 
 @dataclasses.dataclass(frozen=True)
 class Draw:
-    """One program's keep draw for probability dropout (`Coords.drop`): the seed's two words, the global
-    batch row and query head the program holds, and the rate. Called on query and key indices, which
-    broadcast, it gives each entry's multiplier: `1 / (1 - rate)` where the draw keeps the entry, 0 where
-    it drops it, as a float32 array. The seed's words, the domain tag, the row, the head and the query mix
-    into one word, one `fmix32` each, and each key mixes into it by one more, so every mainloop and the
-    reference run the same ops and their masks agree bit for bit at the same coordinates."""
+    """Stateless coordinate-hashed dropout mask (`fmix32`) shared across reference and all mainloops."""
 
     seed: tuple[jax.Array, jax.Array]
     row: jax.Array
@@ -960,26 +796,16 @@ class Draw:
 
     @property
     def bound(self) -> float:
-        """The multiplier a kept entry takes, `1 / (1 - rate)`, the largest an entry's weight takes."""
         return 1.0 / (1.0 - self.rate)
 
     @property
     def reach(self) -> float:
-        """The least power of two at or above `bound` (`dropped_reach`)."""
         return dropped_reach(self.bound)
 
     def keep(self, queries: jax.Array, keys: jax.Array) -> jax.Array:
-        """Whether the draw keeps the entries at `queries` and `keys` (indices that broadcast): the keep bits
-        every mainloop and the reference share, each taking its own scale for a kept entry. Where the draw
-        holds the call's global `queries` and `keys` (a sequence exchange's slice, `DropPlaces`), the indices
-        are local and read their global places there."""
         return self.kept(self.words(queries), keys)
 
     def words(self, queries: jax.Array) -> jax.Array:
-        """Each query's word of the draw (`keep`): the seed's two words, the domain tag, the row, the head
-        and the query's place mixed, a key's mixed in after (`kept`); a kernel takes it once a query."""
-        # A padded tile's places past a table read its fill, and an empty table (a slice of no queries or
-        # keys) is read at no place: no real entry draws there.
         if self.queries is not None and self.queries.shape[0]:
             queries = jnp.take(self.queries, queries)
         word = fmix32(self.seed[0] ^ jnp.uint32(DROP_DOMAIN))
@@ -988,36 +814,26 @@ class Draw:
         return word
 
     def kept(self, words: jax.Array, keys: jax.Array) -> jax.Array:
-        """Whether the draw keeps the entries of queries' `words` (`words`) at `keys`, which broadcast."""
         if self.keys is not None and self.keys.shape[0]:
             keys = jnp.take(self.keys, keys)
         bits = fmix32(words ^ jnp.asarray(keys).astype(jnp.uint32))
         return bits >= jnp.uint32(int(self.rate * 2 ** 32))
 
     def __call__(self, queries: jax.Array, keys: jax.Array) -> jax.Array:
-        """The kernels' multiplier of the entries at `queries` and `keys`: `bound` where kept, in fp32, the
-        kernels' precision (a reference takes its own scale from `keep`)."""
         return self.multiplied(self.keep(queries, keys))
 
     def multiplied(self, kept: jax.Array) -> jax.Array:
-        """The multiplier of entries `kept` or not: `bound` where kept, else 0, in fp32."""
         return jnp.where(kept, jnp.float32(self.bound), jnp.float32(0.0))
 
 
 def dropout_seed(dropout_rng) -> jax.Array:
-    """The two uint32 words a dropout key draws a call's keep mask from (`Draw`)."""
     return jax.random.bits(dropout_rng, (2,), jnp.uint32)
 
 
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class DropPlaces:
-    """The global places a slice of a call draws its dropout at, where a sequence exchange holds a slice of
-    its rows, heads, queries or keys (`dew.nn.attention_parallel.sequence_parallel_attention`): each local
-    batch row's `rows` `[B]`, query head's `heads` `[H]`, query's `queries` `[Q]` and key's `keys` `[K]`
-    global index, so every device drops the weights one device holding the whole call drops; `queries` or
-    `keys` None where the slice holds them whole, its local places global (a heads exchange's, whose every
-    device holds every query and key)."""
+    """Global row/head/query/key coordinates for sequence- or head-parallel dropout."""
 
     rows: jax.Array
     heads: jax.Array
@@ -1026,11 +842,6 @@ class DropPlaces:
 
 
 def dropout_keep(seed: jax.Array, rate: float, shape, places: DropPlaces | None = None) -> jax.Array:
-    """Which weights of `shape` `[..., H, Q, K]` probability dropout keeps, true where the draw keeps one.
-    Each weight takes its batch row (the leading dims, flattened), head, query and key, the coordinates the
-    attention templates draw at (`Draw`), their global places where a sequence exchange holds a slice of
-    the call (`places`, its leading dims one); a caller scales a kept weight by `1 / (1 - rate)` in its
-    own dtype."""
     *rows, heads, queries, keys = shape
     if places is None:
         places = DropPlaces(jnp.arange(math.prod(rows)), jnp.arange(heads))
@@ -1044,13 +855,7 @@ def dropout_keep(seed: jax.Array, rate: float, shape, places: DropPlaces | None 
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class Dropout:
-    """Attention's probability dropout as a weights hook (`Hooks.drop`): each softmax weight at a query
-    and key is kept where its draw keeps it and multiplied by `1 / (1 - rate)`, while the softmax's
-    denominator takes the undropped weights, so the output is the softmax over the values `z v`. `seed`
-    holds the call's two uint32 words, `rows` `[B]` and `heads` `[H]` each local batch row's and query
-    head's global index (a shard's own positions are not, `dew.nn.attention_parallel.on_attention_shards`),
-    `queries` `[Q]` and `keys` `[K]` each local query's and key's where a sequence exchange holds a slice
-    of them (`DropPlaces`; local are global where None), and `rate` is static."""
+    """Attention probability dropout hook (`Hooks.drop`)."""
 
     seed: jax.Array
     rows: jax.Array
@@ -1060,57 +865,38 @@ class Dropout:
     keys: jax.Array | None = None
 
     def draw(self, row, head) -> Draw:
-        """The draw of the local batch row `row` and query head `head`, indices into `rows` and `heads`, at
-        the call's global `queries` and `keys` where a sequence exchange holds a slice of them."""
         return Draw((self.seed[0], self.seed[1]), self.rows[row], self.heads[head], self.rate, self.queries,
                     self.keys)
 
     @property
     def bound(self) -> float:
-        """The multiplier a kept entry takes, every draw's (`Draw.bound`)."""
         return 1.0 / (1.0 - self.rate)
 
     @property
     def reach(self) -> float:
-        """The least power of two at or above `bound`, every draw's (`dropped_reach`)."""
         return dropped_reach(self.bound)
 
 
 def dropped_reach(bound: float) -> float:
-    """The least power of two at or above a dropout multiplier `bound`, the units a walk's sums hold a kept
-    weight in (`attention_algebra.Forward.units`), the most its bounds take one by (`frexp`'s exponent,
-    less one where `bound` is a power of two): at most 2^53, a rate below 1 in float64 its multiplier's."""
     mantissa, exponent = math.frexp(bound)
     return float(2.0 ** (exponent - 1 if mantissa == 0.5 else exponent))
 
 
 def kept(weights: jax.Array, multiplier: jax.Array | None, power: float = 1.0) -> jax.Array:
-    """`weights` where a dropout draw's `multiplier` keeps their keys, zero where it drops them, each kept one
-    taken exactly by `power` (`Forward.units`; a value's 1); `weights` where no call drops."""
     return weights if multiplier is None else jnp.where(multiplier > 0, weights * np.float32(power), 0.0)
 
 
 def drops_in_place(dtype, reach: float) -> bool:
-    """Whether dropped weights taken by a multiplier's `reach` (`Dropout.reach`) narrow to `dtype` as they
-    are, the forward's (`kept_parts`) and the backward's for dV's product (`value_parts`, `value_weights`):
-    `reach` within its largest binade (fp16's 2^15)."""
     return reach <= float(2.0 ** (jnp.finfo(dtype).maxexp - 1))
 
 
 def sums_units(drop: "Dropout | None", *, headroom: bool, initial: bool) -> float:
-    """`Forward.units`, what a dropping call's sums hold a kept weight by: its multiplier's reach, a state's
-    sums taken up into it by less than 2 on a walk whose headroom scales them; beside a state on a walk of
-    none, the multiplier, the products taken down to it (`in_units`) and the state's as they are (taken up,
-    3 * 2^126 overflowed), which no in-place mainloop takes (`refused`)."""
     if drop is None:
         return 1.0
     return drop.bound if initial and not headroom else drop.reach
 
 
 def anchor_multipliers(drop: Dropout, anchors: jax.Array) -> jax.Array:
-    """Each row's anchor's dropout multiplier (`Draw`) at its query and its anchor key `anchors`
-    `[B, H, Qp]`, every batch row and query head its draw's: the factor its own weight takes in the output
-    (`joined`) and its value in D (a dropping backward's `gradient.split_delta`)."""
     batch, heads, queries = anchors.shape
     draw = Draw((drop.seed[0], drop.seed[1]), drop.rows.reshape(batch, 1, 1), drop.heads.reshape(1, heads, 1),
                 drop.rate, drop.queries, drop.keys)
@@ -1118,36 +904,13 @@ def anchor_multipliers(drop: Dropout, anchors: jax.Array) -> jax.Array:
 
 
 def coded(p: jax.Array, bound: float) -> jax.Array:
-    """Weights `p` at most 1 (at their row's maximum) as a quantized model's codes of them: Qwix's symmetric
-    integer quantization by the row's largest weight, 1, `round(bound p)` clipped to the type's largest,
-    `floor(bound)` (int8's bound 127.5, `qwix/_src/core/numerics.py`'s `get_symmetric_bound`, and largest
-    127)."""
     return jnp.minimum(jnp.round(bound * p), math.floor(bound))
 
 
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class Hooks:
-    """The template's hooks (`hooks.Hook`), each absent where `NO_HOOK`: `score`, `fn(s, q_pos, k_pos,
-    *sides)` on the scaled logits `s` `[..., q, k]` with `q_pos` `[q, 1]` and `k_pos` `[1, k]` the entries'
-    query and key indices, pointwise in the entries; `initial` the softmax's start; `output`, `fn(o,
-    *sides)` on the normalized output `[..., q, Dv]`, pointwise in its entries too (a gate, a scale): a
-    kernel applies it to an output tile whose head width pads to a power of two. Each side operand is laid
-    as its `Kind` says. A pytree whose functions are static and whose side operands and state are its
-    leaves, so a compiled call takes new values of them. `drop` is probability dropout's weights hook
-    (`Dropout`), absent where None. `rounds`, static, is a quantized model's weights hook: each weight in
-    the value product its code at its row's maximum (`coded`, `round(rounds p)` clipped, a Qwix int8 rule's
-    bound 127.5, whose weights quantize by each row's largest, 1 at the maximum), the denominator the
-    weights themselves, absent where None. The prologues (kernel-templates.md's forward: RoPE, QK-norm),
-    `query`, `fn(q, q_pos, *sides)` on a tile of a query head's rows `[q, D]` with `q_pos` `[q, 1]` their
-    indices, and `key`, `fn(k, k_pos, *sides)` on a key head's `[k, D]` alike, each a row's own (a row's
-    reduction over its width is its own), returning the tile in its dtype, which the products take; their
-    side operands a HEAD's, a QUERY's (a query prologue's) or a KEY's (a key prologue's), each `[rows, 1]`
-    there, a WIDTH's `[1, D]` and an OUTPUT's `[rows, D]` (`prologue_kinds`, the operand's layout, a
-    rotation's angles): a Mosaic consumer gives a row's and a width's as the tile's
-    entries, `[rows, D]`, which a prologue reads alike where it broadcasts them. Its rows' indices are
-    their places in the call's sequence; a position of another count (a document's own, under packed
-    documents) is a QUERY's or KEY's side operand."""
+    """Attention score, initial-state, output, dropout, quantization-rounding, and Q/K prologue hooks."""
 
     score: Hook = NO_HOOK
     initial: Initial | None = None
@@ -1166,20 +929,12 @@ class Hooks:
 
 
 def prologue_kinds(side: str) -> tuple[Kind, ...]:
-    """The kinds a `side` ('query' or 'key') prologue's parameters take: a head's scalar, its rows' own (a
-    query prologue's QUERY, a key prologue's KEY), a WIDTH's, and an OUTPUT's, laid as the operand
-    `[B, T, H, D]` is, a row's width entries (a rotation's angles), its batch and head extents 1 where
-    every row or head shares them."""
     return (Kind.HEAD, Kind.QUERY if side == "query" else Kind.KEY, Kind.WIDTH, Kind.OUTPUT)
 
 
 @runtime_checkable
 class WholePrologue(Protocol):
-    """A query or key prologue (`Hooks.query`, `key`) stating its arithmetic twice: on a row tile `[rows, D]`
-    with its rows' positions and its parameters' tiles, as a kernel's consumers take it where they load the
-    operand (`__call__`), and over the whole operand `[B, T, H, D]` with its parameters as given, as its
-    model's eager program computes it (`whole`), which a call taking its prologues before it runs
-    (`prologued`)."""
+    """Prologue supporting both per-tile kernel execution (`__call__`) and eager whole-tensor `whole`."""
 
     def __call__(self, tile: jax.Array, positions: jax.Array, *params: jax.Array) -> jax.Array: ...
 
@@ -1187,11 +942,7 @@ class WholePrologue(Protocol):
 
 
 def prologued(operand: jax.Array, mod: Callable | None, params: tuple[Side, ...]) -> jax.Array:
-    """`operand` `[B, T, H, D]` under its prologue `mod` (`Hooks.query`'s or `key`'s): each batch row's
-    and head's tile `[T, D]` at its rows' indices, each reading its own parameters (`_prologue_param`);
-    `operand` itself where `mod` is None. A prologue that states its arithmetic over the whole operand
-    (`WholePrologue`, a model's eager program: its norm module's call, `rope.rotation_prologue`) runs that, so
-    a call taking its prologues before it runs its model's own program."""
+    """Apply query/key prologue `mod` to `[B, T, H, D]` operand (rematerialized in backward)."""
     if mod is None:
         return operand
     if isinstance(mod, WholePrologue):
@@ -1665,56 +1416,26 @@ def output_hooked_rows(out: jax.Array, output_mod: Callable | None, output_param
 
 
 LOG2E = 1.4426950408889634
-"""log2(e): a natural exponent times it is a base-2 one."""
 LN2 = math.log(2)
-"""ln 2, log2(e)'s reciprocal: a base-2 quantity taken to natural units is multiplied by it, one rounding (a
-division by LOG2E is folded into a product with its rounded reciprocal, the same float32 constant)."""
-
-
 NATURAL = False
-"""Whether attention keeps its logits natural unless a call says otherwise
-(`attention_algebra.Forward.base2`): False, the base-2 fold, the fast form, until the natural form's cost
-closes; every kernel's default reads it, so the default switches here."""
-
 ACCURATE = False
-"""Whether attention's backward takes its accurate products unless a call says otherwise: False, the fast
-form, the template's own D about each query's anchor (`attention_gradient.split_delta`, not
-FlashAttention's rowsum(dO * O)) with each bf16 score cotangent narrowed for one product and dQ at that
-first D, as FlashAttention's arithmetic takes them; True, the cotangents' products to fp32's accuracy and
-dQ at the refined D (`attention_algebra.cotangent_product`, `dq_finish`). The template's accurate form is
-this with natural logits (`natural=True, accurate=True`, a forward and backward of the one form), which the
-stability suite holds to check 1 at extreme inputs, where the default holds to finiteness.
-Every backward's default reads it."""
-
-
 FP32_BLOCK = 16
-"""The depth of the blocks a Triton kernel's fp32 product is summed in (`kernel_dot`): the least a dot
-takes."""
 
 
 def blocked(depth: int) -> bool:
-    """Whether a Triton kernel's fp32 product over `depth` sums in blocks (`kernel_dot`): two or more
-    `FP32_BLOCK`-deep blocks, a power of two of them, the parts Pallas's Triton lowering splits a value in."""
     blocks = depth // FP32_BLOCK
     return depth % FP32_BLOCK == 0 and blocks >= 2 and not blocks & (blocks - 1)
 
 
 def _compensated_blocks(lefts: list[jax.Array], rights: list[jax.Array],
                         reduce_block: Callable[[jax.Array, jax.Array], jax.Array]) -> jax.Array:
-    """Sum `reduce_block(left, right)` across `FP32_BLOCK`-deep blocks in order with TwoSum compensation
-    (`precision.issued_total`), shared by `kernel_dot` and `kernel_rows`."""
     from dew.nn.precision import issued_total
 
     return issued_total(reduce_block(left, right) for left, right in zip(lefts, rights, strict=True))
 
 
 def kernel_dot(a: jax.Array, b: jax.Array, interpret: bool) -> jax.Array:
-    """`a @ b` accumulated in fp32 as a template's Triton kernels issue it: bf16's and fp16's own product;
-    for fp32 operands IEEE fp32 products, a contraction of blocks (`blocked`) summed a block at a time, each
-    block's one chain, the blocks' sums added in order with each addition's rounding carried (`two_sum`) and
-    the carries added last, a non-finite sum's the plain one (`compensated_total`). Blocking keeps fp32
-    decode and gradient products on par with XLA's tree-reduced reference dots instead of drifting along one
-    deep sequential chain. Interpreted, the template's CPU product (`interpreted_dot`)."""
+    """Triton fp32-accumulated `a @ b` with `FP32_BLOCK`-blocked TwoSum compensation for fp32 operands."""
     if interpret:
         return interpreted_dot(a, b)
     from dew.algebra.error import triton_dot
@@ -1727,9 +1448,7 @@ def kernel_dot(a: jax.Array, b: jax.Array, interpret: bool) -> jax.Array:
 
 
 def kernel_rows(a: jax.Array, b: jax.Array, interpret: bool) -> jax.Array:
-    """Each row's `a · b` over the last axis as a Triton kernel forms D and the anchor's `v_c · dO`
-    (`attention_triton._dq_kernel`): `interpreted_rows` when interpreted, else `FP32_BLOCK`-blocked TwoSum
-    compensation matching `kernel_dot` on fp32 operands."""
+    """Row dot product `a · b` matching `kernel_dot`'s `FP32_BLOCK` TwoSum blocking on fp32."""
     if interpret:
         return interpreted_rows(a, b)
     if a.dtype != jnp.float32 or b.dtype != jnp.float32 or not blocked(a.shape[-1]):
@@ -1740,11 +1459,6 @@ def kernel_rows(a: jax.Array, b: jax.Array, interpret: bool) -> jax.Array:
 
 
 def interpreted_dot(a: jax.Array, b: jax.Array) -> jax.Array:
-    """`a @ b`, fp32, as every CPU arm of the attention template issues it (the plain-JAX mainloop, the
-    interpreted kernels): the product its operands declare at JAX's configured precision
-    (`jax_default_matmul_precision`), issued off a GPU by the declaration's owner
-    (`product.interpreted`), so an fp32 product accumulates in float64, within that sum's rounding bound
-    whatever the tile."""
     from dew.nn.kernels.templates import product
     from dew.nn.precision import products_dtype
 
@@ -1753,9 +1467,6 @@ def interpreted_dot(a: jax.Array, b: jax.Array) -> jax.Array:
 
 
 def interpreted_rows(a: jax.Array, b: jax.Array) -> jax.Array:
-    """Each row's `a · b` over the last axis, fp32, as `interpreted_dot` issues a product off a GPU: D's and
-    the anchor's products with dO (`attention_gradient.off_anchor_delta`'s `rows`), summed as the CPU arm's
-    dP is, so the anchor key's dP and c cancel exactly."""
     from dew.nn.kernels.templates import product
     from dew.nn.precision import products_dtype
 
@@ -1765,31 +1476,21 @@ def interpreted_rows(a: jax.Array, b: jax.Array) -> jax.Array:
 
 
 def power_of_two(width: int) -> int:
-    """The power of two from 16 that holds `width`: a head width a kernel tiles."""
-    return max(16, 1 << (width - 1).bit_length())
+    """Power-of-two head width padded with floor 16 (`pl.next_power_of_2`)."""
+    from jax.experimental import pallas as pl
+
+    return max(16, pl.next_power_of_2(width))
 
 
 WIDEST_POWER = 256
-"""The widest head a TMA family's launch pads to a power of two (`head_width`): past it, a power of two
-pads an absorbed MLA key's 576 columns to 1024."""
 
 
 def head_width(width: int) -> int:
-    """The head width a TMA family's launch tiles (`padded_call`'s `widths`): a power of two to
-    `WIDEST_POWER` (`power_of_two`), whole groups of 64 columns past it, an absorbed MLA key's 576 (its
-    latent's 512 and its rotary 64) and its value's 512 as they are, which a copy loads whole (a tiled
-    box's dimensions, `mosaic.Family.copy_extent`). 64 is a 128-byte swizzle's columns of a 16-bit dtype,
-    the Mosaic mainloop's only operands (`attention_mosaic_program.refused`'s 'dtype')."""
+    """TMA padded head width: power of two up to `WIDEST_POWER`, 64-column multiples past it."""
     return power_of_two(width) if width <= WIDEST_POWER else whole(width, 64)
 
 
 def padded_side(param: Side, queries: int, keys: int, value_width: int, *, widened: bool = True) -> jax.Array:
-    """A hook parameter at the padded call's shape, in fp32 as the kernels compute a score hook (its gradient
-    returns in its own dtype, `kept_value`), in its own where not `widened` (a prologue's, which takes it as
-    the reference gives it, `prologued`; an output hook's, which `attention_algebra.finish` widens as it
-    applies the hook, so a 16-bit gate reaches a kernel at its own width with no convert before it): zeros
-    past its queries, keys and value width, and a head vector at a power of two. A width parameter's
-    `value_width` the width it pads to, its prologue's operand's."""
     value = kept_value(param.value) if widened else param.value
     match kind_of(param):
         case Kind.HEAD:
@@ -1801,7 +1502,6 @@ def padded_side(param: Side, queries: int, keys: int, value_width: int, *, widen
         case Kind.TILE:
             return jnp.pad(value, ((0, 0), (0, 0), (0, queries - value.shape[2]), (0, keys - value.shape[3])))
         case Kind.BAND:
-            # Its band columns whole whatever the call's keys (`band_width`, whole `BAND_ALIGN`s).
             return jnp.pad(value, ((0, 0), (0, 0), (0, queries - value.shape[2]), (0, 0)))
         case Kind.OUTPUT:
             return jnp.pad(value, ((0, 0), (0, queries - value.shape[1]), (0, 0),
@@ -1812,10 +1512,7 @@ def padded_side(param: Side, queries: int, keys: int, value_width: int, *, widen
 
 @dataclasses.dataclass(frozen=True)
 class PaddedCall:
-    """A call at the launches' padded shapes (`padded_call`): its queries and keys at whole blocks of
-    a backend's largest tile (at least one, so a call of no keys still has a tile to trace), its head
-    widths at powers of two, its spans' rows and its score and output hooks' parameters alike; the
-    padding is unread and sliced off."""
+    """Attention call operands, spans, and hook sides padded to kernel block and head-width multiples."""
 
     query: jax.Array
     key: jax.Array
@@ -1829,26 +1526,17 @@ class PaddedCall:
     queries: int
     keys: int
     table: jax.Array | None = None
-    """A paged call's page table `[B, pages a row]` int32 (row `b`'s key `s` at offset `s % page` of page
-    `table[b, s // page]`), its `key` and `value` its pools flattened, `[KV, P·page, D]`."""
     page: int | None = None
-    """A paged call's keys a page: its pools' `[KV, P, page, D]`, their own."""
     per_span: int = 1
-    """The queries each of `start`'s and `end`'s intervals holds (`KeySpans.per_span`), unpadded where more
-    than one: a program reads them by position."""
     query_params: tuple[jax.Array, ...] = ()
-    """The query prologue's parameters (`Hooks.query`'s sides) at the padded call's shapes, each in its own
-    dtype, a width parameter's at the query's padded width."""
 
     @property
     def key_rows(self) -> int:
-        """The call's padded key count: a paged call's table's slots, else its keys' rows."""
         if self.table is None or self.page is None:
             return self.key.shape[1]
         return self.table.shape[1] * self.page
 
     def rows(self, array: jax.Array, fill: float = 0.0) -> jax.Array:
-        """A `[B, H, Q, ...]` row statistic at the padded queries."""
         pad = [(0, 0), (0, 0), (0, self.query.shape[1] - array.shape[2]), *[(0, 0)] * (array.ndim - 3)]
         return jnp.pad(array, pad, constant_values=fill)
 
@@ -1945,13 +1633,7 @@ def differentiable(score_mod: Callable, q_pos, k_pos, params, floating: list[int
 
 
 class Split(NamedTuple):
-    """A training forward's split sums (`attention_algebra.training_step`), residuals the backward
-    reads in place of its first pass: the weighted values of every key but each query's anchor key,
-    with the initial state's, `others` `[B, H, Q, Dv]`, the anchor's own weight `own` and the other
-    keys' weights' sum `others_total` `[B, H, Q]`, fp32, all at the forward's maximum and at each row's
-    `2^-shift` `[B, H, Q]` (its scale, `attention_algebra.Scale`), or normalized over the natural denominator
-    where the shift is `attention_algebra.NORMALIZED` (an output residual's, `output_split`;
-    `normalized_rows`)."""
+    """Training forward split sums (`others`, `own`, `others_total`, `shift`)."""
 
     others: jax.Array
     own: jax.Array
@@ -1960,69 +1642,41 @@ class Split(NamedTuple):
 
 
 class Kept(enum.Enum):
-    """What a Mosaic forward keeps for a backward (`attention_mosaic.forward`'s `residuals`): nothing, the
-    inference forward's output alone; its anchor's split sums (`Split`, the training forward); or its output
-    for the backward's D, its rows beside it (`takes_output_residuals`, `output_split`)."""
-
     NONE = enum.auto()
     SPLIT = enum.auto()
     OUTPUT = enum.auto()
 
 
 class OutputResiduals(NamedTuple):
-    """Compact training residuals when `takes_output_residuals` holds: output `[B, Q, H, Dv]` in the
-    forward's dtype, and per-query natural maxima and denominators `[B, H, Q]` fp32."""
-
     out: jax.Array
     peak: jax.Array
     total: jax.Array
 
 
 def output_residuals_split(residuals: OutputResiduals) -> tuple[jax.Array, jax.Array, jax.Array, Split]:
-    """Expand compact `OutputResiduals` into the 4-tuple `(peak, total, anchors, Split)` form."""
     return (residuals.peak, residuals.total, jnp.full(residuals.peak.shape, -1, jnp.int32),
             output_split(residuals.out))
 
 
 def output_split(out: jax.Array) -> Split:
-    """The split sums of a forward that keeps its output in place of its anchor's
-    (`takes_output_residuals`): its output `[B, Q, H, Dv]` as the normalized sums of every key (shift -1,
-    `attention_algebra.split_residuals`), no anchor's own weight and the others' weights 1, so
-    `attention_gradient.split_delta` takes D as `rowsum(dO ⊙ O)` about 0 with no anchor key (each query's
-    -1)."""
     others = jnp.swapaxes(out, 1, 2).astype(jnp.float32)
     rows = jnp.zeros(others.shape[:-1], jnp.float32)
     return Split(others, rows, rows + 1.0, rows - 1.0)
 
 
 def takes_output_residuals(hooks: Hooks, dtype, *, accurate: bool) -> bool:
-    """Whether a training forward keeps its output for the backward's D (`output_split`, FlashAttention's
-    `rowsum(dO ⊙ O)`) in place of its anchor's split sums: a 16-bit call in the fast form with no initial
-    state, no dropout and no output hook within it (D is the attention's own output's: a hook's fp32 input
-    where one takes it past the call, `attention_route._attend_forward`). Its forward is the inference walk
-    alone, which writes its rows beside the output (avoiding the anchor peaks pass, split-sum walk, and D
-    reductions); the backward's D is then the output's as it leaves, the rounded one as FlashAttention's is,
-    which check 1 judges a term at a time. The accurate form, an initial state (whose anchor keeps a sink's
-    share) and fp32 keep the anchor's."""
+    """Whether fast 16-bit training can reuse its forward output for D instead of split anchor sums."""
     return (jnp.dtype(dtype).itemsize == 2 and not accurate and hooks.initial is None and hooks.drop is None
             and hooks.output.fn is None)
 
 
 DQ_GRADS = (Kind.HEAD, Kind.QUERY)
-"""The parameter kinds whose gradients the dQ program writes: a head's partial sum over its queries and
-its queries' own."""
-
 DKV_GRADS = (Kind.KEY, Kind.TILE, Kind.BAND)
-"""The parameter kinds whose gradients the dK/dV program writes, under the refined D: its keys' and its
-tiles' entries, a band's at its tiles' columns."""
 
 
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class Gradients:
-    """The backward's gradients: of the queries, keys and values, of each score hook parameter (the
-    order `Hooks.score`'s sides give them), and of the softmax's initial state where it has one."""
-
     query: jax.Array
     key: jax.Array
     value: jax.Array
@@ -2031,13 +1685,6 @@ class Gradients:
 
 
 class BackwardRows(NamedTuple):
-    """The rows of D a backward's launches took (`gradients`' `certify`), each `[B, H, Q]` in the units its
-    launches take them: each query's centre `c` (the anchor key's `v_c · dO`), `D - c` as
-    `attention_gradient.split_delta` took it from the forward's split sums (`prior`, which the dQ program's
-    sums are about), the anchor key (`chosen`, -1 where D is taken about 0, `c` 0), `D - c` refined from
-    the dQ program's sums (`delta`, the dK/dV program's) and what its rounding lost (`lost`), and the dQ
-    program's own denominator (`denominator`, `attention_gradient.dq_finish`)."""
-
     anchor: jax.Array
     prior: jax.Array
     chosen: jax.Array
@@ -2047,11 +1694,6 @@ class BackwardRows(NamedTuple):
 
 
 def launch_cotangent(dout: jax.Array, dtype: DTypeLike, hooks: Hooks, totals: jax.Array) -> jax.Array:
-    """The one cotangent every part of the backward takes, its shift's (`value_shift`) and its launch's
-    (`launch_arguments`): the output's `dout` `[B, Q, H, Dv]` in the operands' `dtype`, as the reference
-    takes it, none at a query a score hook leaves seeing no key (its denominator `totals` `[B, H, Q]` 0, its
-    output the reference's zero), whose weights are 0 while its `dO Vᵀ` may overflow (`0 * inf`), and whose
-    `dO` of `inf` would take its row's values beneath a shift no visited query asks for."""
     dout = dout.astype(dtype)
     if hooks.score.fn is None:
         return dout
@@ -2063,13 +1705,7 @@ def launch_arguments(query: jax.Array, key: jax.Array, value: jax.Array, call: P
                      residuals: tuple[jax.Array, jax.Array, jax.Array, Split] | OutputResiduals, *,
                      scale: float | None, output_shift: jax.Array | None = None,
                      offset: jax.Array | None = None) -> tuple[tuple, dict, tuple]:
-    """The arrays and parameters `gradients` hands a mainloop's backward launch for this call (padded to
-    whole `block`s), `dout` the launch's cotangent (`launch_cotangent`), and what it finishes the gradients
-    from (the initial state's terms and cotangent `[B, H, Q, Dv]` fp32 when `hooks.initial` is present): a
-    launch's own fitting reads them before any launch runs (`attention_triton.backward_unfitted`). A call's
-    `OutputResiduals` go to the launch as they are, its output beside its shift (`output_shift`), no split
-    sums and no anchor values formed: the launch forms D from them (`attention_gradient.output_delta`). An
-    `offset` `[B, H, Q]` (`gradients`') goes to the launch beside the forward's denominator, else None."""
+    """Assemble padded `(arrays, params, (starts, cotangent))` for a backward mainloop launch."""
     batch, queries, heads, width = query.shape
     group, value_width = heads // key.shape[2], value.shape[-1]
     # The logits taken as the forward took them (`prescale`): every launch recomputes them from the query
@@ -2372,35 +2008,8 @@ def gradients(launch: Callable, query: jax.Array, key: jax.Array, value: jax.Arr
               scale: float | None = None, rounded: bool = True,
               prepare: Callable = padded_call, certify: bool = False, compact: bool = False,
               offset: jax.Array | None = None) -> Gradients | tuple[Gradients, BackwardRows]:
-    """The template's backward of its forward under the output's cotangent `dout` `[B, Q, H, Dv]`, from the
-    forward's `residuals` (each query's maximum and denominator `[B, H, Q]`, its anchor key, the first holding
-    the keys' maximum, `[B, H, Q]` int32, and its split sums, `Split`), through a mainloop's `launch` (the
-    Triton one, `attention_triton.backward`; the plain-JAX one, `attention_portable.backward`): the call
-    padded to whole `block`s (`padded_call`), `launch(query, key, value, dout, peak0, total0, initial_term,
-    maximum, key_index, anchor_value, others, own, others_total, total, start, end, query_ids, key_ids,
-    score_params, *, score_mod, score_kinds, score_dtypes, scale, prescale)` giving dQ, the softmax's rows (`D
-    - c`, `c`, `m`, `T`, the keys' mass, and what `D - c`'s rounding lost, `attention_gradient.dq_finish`),
-    each query's anchor key as it chose it, the dQ program's hook
-    gradients (`DQ_GRADS`), then dK, dV and the dK/dV program's (`DKV_GRADS`); each gradient fp32, then
-    rounded to its input's dtype. D is taken two ways, about 0 and about the anchor key's `v_c · dO`, each
-    query the nearer, from the forward's split sums (`attention_gradient.split_delta`) or a first pass of the
-    dQ launch's own over the keys at the forward's maximum (`off_anchor_delta`): the anchor key's `dP - c`
-    enters as exactly 0; the main pass then refines D once from its own sums for the dK/dV launch and the
-    head, query and initial state's gradients (`attention_gradient.refinement`). The output hook is no part of
-    it: a differentiated call applies `output_mod` past the kernel, where its own derivative runs, and passes
-    `dout` before it. Deterministic where `launch` writes every gradient element from one program (the
-    two-launch schedules: a head parameter's partial sums added in a fixed order and a key head's query heads
-    summed in XLA); the Mosaic one-launch schedule adds dQ's tiles and a key head's query heads' dK and dV
-    atomically, in their arrival order. A resumed decode state (`Initial.normalized`) is refused
-    (`walked_initial`), as every walk refuses it: its `acc` the output, which the state's gradient would
-    divide by its total again. Under `certify` (a certify form's,
-    `attention_mosaic.backward_certified`) the launch returns last the D `split_delta` took, and the
-    gradients come with the rows of D the launches took (`BackwardRows`). A 16-bit fast-form call keeping its
-    output (`OutputResiduals`, `takes_output_residuals`) hands its output and its rows whole to a launch
-    taking them `compact` (no initial state or dropout), its D formed from them in the launch
-    (`attention_gradient.output_delta`), else as the split sums they mean (`output_residuals_split`). An
-    `offset` `[B, H, Q]` comes off each query's D (`attention_route.attend`'s `stats`: its denominator's
-    cotangent times the denominator), every launch's alike (`launch_arguments`)."""
+    """Run backward mainloop `launch`, restore per-head shifts, reduce score-hook and initial gradients,
+    and slice outputs back to unpadded shapes."""
     hooks = Hooks() if hooks is None else hooks
     outputs, shift, hooks, call, kinds, starts, cotangent = _launched_gradients(
         launch, query, key, value, spans, hooks, dout, residuals, block=block, scale=scale, prepare=prepare,

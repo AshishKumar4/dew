@@ -48,13 +48,15 @@ from dew.nn.kernels.templates.attention_mosaic_registers import BackwardRegister
 from dew.nn.precision import scalar_power2
 
 KEY_ROWS = MappingProxyType({Kind.KEY: lambda entries: entries.sum(axis=-1)})
-"""`gradient.pulled`'s sums of a dK/dV tile, its keys its rows (`_dkv_step`): a key's over its row; the dK/dV
-program writes no head's or query's gradient (`DKV_GRADS`)."""
-
 PART = 16
-"""The walked-axis slice a compute warpgroup of a placed backward walk takes of a step at once
-(`attention_mosaic_dq._placed_dq_step`, `attention_mosaic_dkv._placed_step`): 32 registers per thread beside
-the row's statistics."""
+
+
+def column_launches(columns: int, widths: tuple[int, ...], name: str,
+                    run: Callable[[tuple[tuple[int, int], ...], str], tuple]) -> list[tuple]:
+    """Launch `columns` column-sliced backward kernels and return their raw output tuples."""
+    parts = tuple(w // columns for w in widths)
+    return [run(tuple((c * p, p) for p in parts), name if columns == 1 else f"{name}_columns{c}")
+            for c in range(columns)]
 
 
 def walk_streams(family: mosaic.Family, blocks: dict, hooked: dict, stages: int, consumers: int,
@@ -76,11 +78,7 @@ def uses_anchor_key(family: mosaic.Family, dropped: bool) -> bool:
 
 @dataclasses.dataclass(frozen=True)
 class _Backward:
-    """A backward launch's static choices: its program's geometry, its forward's (`spec`: the call's form, the
-    logits' scale and units, its score hook and initial state), its form, its consumers, whether it is
-    interpreted, the score hook's parameter kinds (`kinds`), and whether the dK/dV program adds each tile's
-    dQ too (`fused`: the fast form's one launch, dQ by atomic adds, D the forward's anchored one
-    unrefined)."""
+    """Static choices for a Mosaic GPU backward launch."""
 
     program: _Program[BackwardTiles]
     spec: algebra.Forward
@@ -90,91 +88,52 @@ class _Backward:
     fused: bool
     kinds: tuple[Kind, ...]
     approx_math: bool
-    """Whether its launches take the hardware's approximate transcendentals (`approximate`): never in the
-    accurate form."""
     hooked: tuple[bool, bool]
-    """Whether its score hook reads its queries' places and its keys' (`score_places`)."""
     dropped: bool
-    """Whether the call drops entries (a `Dropout`)."""
     reduces: bool
-    """Whether its score hook may reduce across warps (`hook_reduces`), its launches' warpgroups reserving
-    their scratch (`reducing`)."""
     rounded: bool = True
-    """Whether its caller takes dK and dV rounded to the operands' dtypes (`MosaicBackward.rounded`); where
-    not, the fused launch stores them fp32 (`attention_mosaic_fused.stores_typed`)."""
     registered: BackwardRegisters | None = None
-    """The call's facts its launches' registers read (`BackwardRegisters`), none where None."""
     query_only: bool = False
-    """No score-side gradients or keys-first walk read the query launch's output rows."""
     overlapped: bool = True
-    """Whether its step may overlap S's weights with dP's product (`_splits_scores`): disabled when consumers
-    share dQ (`attention_mosaic_fused.DqShare`) because keeping S, dP, and weights live beside the shared
-    exchange increases register pressure."""
     inverted: bool = False
-    """Whether query-walked launches receive precomputed row statistics (`peak` already safe in the fast form
-    and `total` already inverted as `1 / where(total == 0, 1, total)`), hoisted out of the inner tile loop."""
     prescaled_queries: bool = False
-    """Whether a fast-form fused launch receives queries already taken by `spec.prescale` (`by_power`), so
-    its steps read them straight from shared memory without in-loop register prescaling and `walked_sums`
-    restores dK once by `1 / spec.prescale`."""
 
     def registers(self, *, dq: bool) -> int | None:
-        """A consumer's registers in its launch at its program's tiles, the dQ launch's (`dq`) or a dK/dV
-        one's, as its derivation counts them (`BackwardRegisters.at`), which the launch states with its
-        kernel (`Family.kernel`'s `registers`); None where it states none, or its family budgets none
-        (`Family.budgets_registers`)."""
         if self.registered is None or not self.program.family.budgets_registers:
             return None
         return self.registered.at(self.program.tiles, dq=dq)
 
     def places_read(self, *, masked: bool | None = None) -> tuple[bool, bool]:
-        """Whether a step surely reads its queries' places and its keys' (`algebra.places_read`), `masked` or
-        not, or either (None: chosen at run time, or every entry's visibility read)."""
         return algebra.places_read(self.spec, masked=masked is not False, hooked=self.hooked,
                                    dropped=self.dropped,
                                    padded=self.spec.keys % self.program.tiles.block_k != 0)
 
     @property
     def how(self) -> algebra.Recompute:
-        """How the backward recomputes the forward's weights."""
         return algebra.recompute(self.spec)
 
     @property
     def scale(self) -> float:
-        """The logits' scale."""
         return self.spec.scale
 
     @property
     def grad_scale(self) -> float:
-        """The scale the gradients' cotangents take: the call's whole scale, the logits' times the power its
-        query took before its products (`algebra.Forward.prescale`), against the call's own keys for dQ and
-        its own queries for dK, so their products stay within the call's own range."""
         return self.spec.scale * self.spec.prescale
 
     @property
     def scaled(self) -> bool:
-        """Whether the call's queries take a power of two inside the kernel for their logits (`by_power`):
-        in registers where the fused launch did not receive `prescaled_queries`, or the keys-first launch's
-        own stream or stage (`_dkv_step`)."""
         return self.spec.prescale != 1.0 and not self.prescaled_queries
 
     @property
     def summed(self) -> tuple[bool, ...]:
-        """Which score parameters the dQ program sums per query (`DQ_GRADS`); the others' gradients the dK/dV
-        program writes."""
         return tuple(not self.query_only and kind in DQ_GRADS for kind in self.kinds)
 
 def _relay_tiles(family: mosaic.Family, consumers: int, rows: int, depth: int, dtype) -> list:
-    """A backward launch's relay tiles, one a consumer, where its register left operands of `rows` x `depth`
-    (its score cotangents and weights, a step's accumulators) cross warps on their way to a product's layout
-    (`Family.relay_shape`: a family arranged by fewer rows than a role's, `bundle_of`); none elsewhere."""
     shape = family.relay_shape(rows, depth)
     return [family.staged_memory((consumers, *shape), dtype, family.relay_swizzle)] if shape else []
 
 
 def _relayed(walk: _Backward, relay: list, index) -> _Backward:
-    """`walk` whose family relays its register left operands through consumer `index`'s tile of `relay`
-    (`_relay_tiles`' allocation, `Family.relaying`); itself where the launch allocates none."""
     if not relay:
         return walk
     family = walk.program.family.relaying(relay[0].at[index])
@@ -184,9 +143,6 @@ def _relayed(walk: _Backward, relay: list, index) -> _Backward:
 def _score_params(family: mosaic.Family, refs, kinds: tuple[Kind, ...], row, head, first, like,
                   k_first=None, *, keys_first: bool = False, held: tuple | None = None, slots=None,
                   streamed: tuple[int, ...] = (), at: tuple = (0, 0)) -> tuple:
-    """A tile's score hook parameters (`_param`), one per kind of `kinds`: those its walk holds its `held`
-    values (`held_params`), those riding its stream (`streamed`, by index: `riding`) the step's `slots`'
-    from `at`, every other read from its ref."""
     held = (None,) * len(kinds) if held is None else held
     return params_read(refs, kinds, lambda index, ref, kind, origins: _param(
         family, ref, kind, row, head, first, like, k_first, keys_first=keys_first, held=held[index],
@@ -194,14 +150,11 @@ def _score_params(family: mosaic.Family, refs, kinds: tuple[Kind, ...], row, hea
         origins=origins))
 
 def _read(value):
-    """Resolve a deferred reader (`functools.partial`), or return an eager value unchanged."""
     return value() if isinstance(value, functools.partial) else value
 
 
 def _splits_scores(walk: _Backward) -> bool:
-    """Whether a backward tile's scores split into `_score_weights` (`summed_together`'s `then` of `S`) and
-    `_score_cotangents`: undropped fast-form walks without score-hook parameters on overlapping
-    shared-memory issuers (keeping synchronous issuers on `_scores`)."""
+    """Whether to split `_scores` into overlapped `_score_weights` + `_score_cotangents`."""
     family = walk.program.family
     return (walk.overlapped and family.products_overlap and not family.operands_in_registers
             and not walk.interpret and not walk.accurate and not walk.dropped and not walk.kinds)
@@ -212,16 +165,7 @@ def _tile_scores(walk: _Backward, slots: tuple, resident: tuple, rows: tuple,
                  shape: tuple[int, int], *, masked: bool | None, whole_operands: bool = False,
                  on_weights: Callable | None = None, after_weights: Callable | None = None
                  ) -> tuple[jax.Array, jax.Array]:
-    """A queries-first step's tile of a fast-form call whose score hook, if any, takes no parameters
-    (`_fused_step`'s, `_coop_step`'s): its `S` and `dP` products (issued together, `summed_together`,
-    overlapping `_score_weights` with `dP` where `_splits_scores` and `masked is not None`), masked where
-    `masked`, or where it is None chosen at run time, unmasked where every query sees the tile `whole`. When
-    `on_weights` and `after_weights` are supplied on an overlapped step, stages narrowed `P` during `dP` and
-    issues `dV` before computing `dS`. Returns its weights narrowed for dV (`algebra.value_weights`), a
-    dropping call's dropped (`algebra.drawn`), and its score cotangents through the hook (`gradient.pulled`),
-    one part in the operands' dtype (dK's and dQ's); with `whole_operands` (fp16's, `algebra.running_parts`),
-    both fp32: the normalized weights, dropped, and the scaled cotangents. Its bf16 cotangents are narrowed
-    saturating by its family (`Family.formed`, natively a pair per saturating conversion instruction)."""
+    """Compute `(weights, cotangents)` for a queries-first fast-form backward tile."""
     family = walk.program.family
     (q_slot, do_slot), (keys, values) = slots, resident
     held, values_t = keys.transpose((1, 0)), values.transpose((1, 0))
@@ -360,11 +304,7 @@ def _score_cotangents(coords: algebra.Coords, weights, dp, anchor, delta, seen, 
 
 def _scores(walk: _Backward, coords: algebra.Coords, params: tuple, s, dp, peak, total, anchor, delta,
             chosen, *, masked: bool):
-    """A backward tile's weights unnormalized and over `total`, its score cotangents
-    (`attention_backward_algebra.softmax_cotangents`) and the score hook's slopes (`gradient.tile_logits`),
-    from its products `s` and `dp`, its coordinates, its hook parameters `params`, its mask (`algebra.seen`
-    where `masked`) and its queries' statistics, each a vector or a function reading it where it is used (a
-    stream's stage, `_dkv_step`)."""
+    """Return `(exponentials, weights, cotangents, slopes, seen)` for a backward tile."""
     multiplier = algebra.drawn(coords, coords.q_pos, coords.k_pos)
     if not walk.accurate and multiplier is None:
         exponentials, weights, slopes, seen = _score_weights(walk, coords, params, s, peak, total,
@@ -390,11 +330,7 @@ def _scores(walk: _Backward, coords: algebra.Coords, params: tuple, s, dp, peak,
     exponentials, weights, cotangents = forms.mapped(tiles)
     return exponentials, weights, cotangents, slopes, seen
 def _rescaled_parts(walk: _Backward, acc, shift, rhs, refs: tuple, staged: tuple = ()):
-    """An fp16 step's accumulator `acc` (dV's or dK's) taken to its walk's new scale (`shift`,
-    `precision.scalar_power2`, a power of two at most 1) before its operand's two fp16 parts' products over
-    `rhs` issue into it from their staged `refs`; `staged` the parts each staged into its ref just before its
-    product (the fused launch's order, `attention_mosaic_fused._sixteen_step`), none where they are staged
-    already (the cooperative launch's exchange, `attention_mosaic_coop._sixteen_step`)."""
+    """Rescale fp16 accumulator `acc` by `shift` and accumulate its two staged parts against `rhs`."""
     family = walk.program.family
     acc = family.rescaled_products(acc, lambda value: scalar_power2(value, shift), (), rhs,
                                    walk.interpret)
@@ -406,8 +342,7 @@ def _rescaled_parts(walk: _Backward, acc, shift, rhs, refs: tuple, staged: tuple
 
 
 def _parts_dq(walk: _Backward, refs: tuple, keys, shape: tuple[int, int], exponent) -> jax.Array:
-    """An fp16 step's dQ: its score cotangents' two staged fp16 parts (`refs`) times `keys`, summed and taken
-    back by their scale `exponent` (`algebra.running_restored`)."""
+    """Compute fp16 dQ from two staged cotangent parts and restore by `exponent`."""
     family = walk.program.family
     low, high = refs
     return algebra.running_restored(family.product(low, keys, shape) + family.product(high, keys, shape),
@@ -416,13 +351,7 @@ def _parts_dq(walk: _Backward, refs: tuple, keys, shape: tuple[int, int], expone
 
 def _dq_added(walk: _Backward, dq_ref, out_smem, place: tuple, index, q_first, dq, *,
               columns: tuple[pl.Slice, int] | None = None) -> None:
-    """A fused dK/dV consumer's tile `dq` added into dQ at its queries from `q_first` (`place` its row and
-    head), through its output stage, free until its dK and dV are stored (None where the family's adds read
-    no stage, `Transport.adds_through_shared`); interpreted, into a copy of the consumer's own
-    (`Family.added`). Where the stage holds several tiles'
-    rows (its keys' rows twice a query tile's), a query tile's add takes the next slot of them in turn, so
-    it waits for none of the earlier adds' reads of their own (`added`'s `pending`): FlashAttention 3's
-    dQ reduce runs off the consumers' path."""
+    """Atomically add a consumer's dQ tile into `dq_ref` through rotating `out_smem` slots."""
     row, head = place
     rows = dq.shape[0]
     # Its share of the head's columns where its program's consumers share dQ (`columns`: the share and the
@@ -448,11 +377,7 @@ def _dq_added(walk: _Backward, dq_ref, out_smem, place: tuple, index, q_first, d
 def _query_program(program: _Program, streams, k_ref, v_ref, spans, *, score: tuple = ((), ()), heads: int,
                    kv_heads: int, queries: int, consumers: int, grid: tuple[int, ...] = (),
                    grid_names: tuple[str, ...] = ("heads",)) -> tuple:
-    """A program over query tiles' place and key streams (the dQ launch's and dropout's first pass's): its
-    batch row and query head, its key and value views (`_views_of`) and those of its score hook's parameters
-    that ride them (`score`, their refs and kinds: `score_views`), their streams opened, its consumers'
-    first query (`_Program.query_tile`, a tile each) and the key tiles any of them reads (`_Program.reach`,
-    `_streamed`)."""
+    """Open query-program key/value/score streams -> `(row, head, views, streams, pair_first, streamed)`."""
     block_q, family = program.tiles.block_q, program.family
     row, head = batch_head(family, heads, grid, grid_names)
     pair = consumers * block_q
@@ -475,9 +400,7 @@ def _query_program(program: _Program, streams, k_ref, v_ref, spans, *, score: tu
 
 def _query_tile_loaded(family: mosaic.Family, refs: tuple, smem: tuple, loaded: tuple, place: tuple, first,
                        index, *, issued=True) -> None:
-    """Consumer or holder `index`'s resident tile from `first`, each `(ref, smem)` of `refs` and `smem`
-    loaded whole against its `loaded` barrier at the program's batch row and head (`place`), the copies
-    issued where `issued` (one consumer's when multiple consumers share a tile)."""
+    """Load each resident query-side `(ref, smem)` tile at `(row, head, first)` against its barrier."""
     row, head = place
     family.loaded(tuple(
         (ref.at[head_slice(family, row, head, pl.ds(first, stage.shape[1]), ref.dtype,
@@ -683,15 +606,7 @@ def batch_head(family: mosaic.Family, heads: int, grid: tuple[int, ...],
 def launch_grid(family: mosaic.Family, heads: int, batch: int, tiles: int, tile_name: str, *,
                 causal: bool, working_bytes: int = 0, unit: int = 1
                 ) -> tuple[tuple[int, int, int], tuple[str, str, str]]:
-    """3D grid and axis names for an attention launch: on causal GPU launches (`family.budgets_registers`
-    and `causal`, matching `_Program.query_tile`'s longest-first reversal and `_persisted`'s tile-major
-    order), place `heads` on the trailing axis (CUDA `gridDim.x`, fastest varying) and `tiles` on the
-    leading axis (`gridDim.z`, slowest) when `tiles` and `batch` fit `CUDA_GRID_Z_MAX` and the wave's
-    `working_bytes` fits `GpuTarget.l2_bytes`. When all `batch * heads` streams would overflow L2, tile
-    them into L2-fitting head groups `(groups, tiles, local_heads)` in multiples of `unit` (keeping GQA
-    siblings together when `unit = heads // kv_heads`, or `(heads, batch, tiles)` when `group_heads == 1`),
-    preserving longest-first causal order and atomic spread without L2 thrashing. Non-causal and
-    block-spans calls keep `tiles` fastest so one head's Q/dO stays warm in L2."""
+    """3D launch grid and axis names (L2-grouped head tiles on causal register-budgeted GPU launches)."""
     if causal and family.budgets_registers and tiles <= CUDA_GRID_Z_MAX and batch <= CUDA_GRID_Z_MAX:
         l2 = generation.gpu_target().l2_bytes if working_bytes > 0 else None
         total = batch * heads

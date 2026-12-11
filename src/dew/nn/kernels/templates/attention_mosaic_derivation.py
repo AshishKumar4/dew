@@ -1,6 +1,4 @@
-"""The attention template's Mosaic GPU mainloop's derivation (`attention_mosaic`'s `derived`, design §7): a
-launch's config from its family's facts and the call's extents (`_derived`), the value columns and stages it
-walks, and the facts its priced choices read (`_priced`)."""
+"""Mosaic GPU attention tile derivation, staging budgets, and cached pricing work."""
 
 import collections
 import dataclasses
@@ -39,6 +37,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     Tiles,
     TileWalk,
     _width,
+    alike_places,
     bundle_of,
     extents,
     few_rows,
@@ -56,37 +55,29 @@ WARPGROUP_WARPS = 4
 
 
 def _pages_hold(page: int, tile: int, family: mosaic.Family) -> bool:
-    """Whether a paged call's key tiles of `tile` keys lie in its pages of `page`: whole tiles a page, each
-    read where it lies (`attention_mosaic_launch._paged_views`), or whole pages a tile, any page, its rows
-    gathered through the table where `family` gathers rows (`attention_mosaic_forward.paged_reads`)."""
+    """Whether key tiles of `tile` align with `page` (dividing a page, or gathering whole pages)."""
     return page % tile == 0 or (tile % page == 0 and family.gathers_rows)
 
 
 def _keys(ba: tokamax.BoundArguments) -> int:
-    """A call's keys, from its arrays: its key rows, or a paged call's table's slots, its pages a row times
-    its pools' page (`forward`'s `table`)."""
+    """Key count from `key` or paged `table` slots."""
     page = _page(ba)
     return ba.arguments["key"].shape[1] if page is None else ba.arguments["table"].shape[1] * page
 
 
 def _computed(ba: tokamax.BoundArguments):
-    """The dtype a call's values are read in: the query's where they are quantized codes (their `scales`
-    given, `_codes_of`), their own otherwise."""
+    """Effective value compute dtype (`query.dtype` for quantized caches, else `value.dtype`)."""
     query, value = ba.arguments["query"], ba.arguments["value"]
     return query.dtype if ba.arguments.get("scales") is not None else value.dtype
 
 
 def _page(ba: tokamax.BoundArguments) -> int | None:
-    """A paged call's keys a page, its pools' own (`forward`'s `table`); None for a call of rows of keys."""
+    """Keys per page when `table` is present, else None."""
     return None if ba.arguments.get("table") is None else ba.arguments["key"].shape[2]
 
 
 def _band_held(kinds: tuple[Kind, ...], config: Tiles | BackwardTiles) -> bool:
-    """Whether every tile `config`'s launches read a band side of (`Kind.BAND`) lies within one of its
-    origins' groups and wholly within its band or wholly past it: a program's query rows (its consumers')
-    dividing `band.BAND_GROUP`, a tile's origin one scalar (`attention_mosaic_program._param`), and each key
-    tile dividing `band.BAND_ALIGN` (`band.band_column`), across the forward, dQ, and dK/dV launches
-    (`BackwardTiles.dkv`)."""
+    """Whether `config`'s query/key tiles divide `band.BAND_GROUP` and `band.BAND_ALIGN` for `Kind.BAND`."""
     if Kind.BAND not in kinds:
         return True
     tiles = (config, config.dkv) if isinstance(config, BackwardTiles) else (config,)
@@ -95,10 +86,7 @@ def _band_held(kinds: tuple[Kind, ...], config: Tiles | BackwardTiles) -> bool:
 
 
 def _column_blocks_of(family: mosaic.Family, dtype, value_width: int) -> list[int | None]:
-    """The value columns a forward launch walks at once, widest first: the whole (None), then halved while a
-    block stays whole swizzled columns, each block a launch (`Tiles.columns`), for calls no tile holds whole.
-    A family staging operands swizzled steps down to `swizzling.NARROWEST_SWIZZLE_BYTES` at the staged dtype;
-    register-operand families step down to `Family.column_unit`."""
+    """Candidate value column widths, widest first (`None` whole, then halved to swizzle/column unit)."""
     whole = _width(value_width, family, dtype)
     # An fp32 call's operands stage as their bf16 parts (`MosaicForward.parts`).
     staged = jnp.bfloat16 if jnp.dtype(dtype) == jnp.dtype(jnp.float32) else dtype
@@ -136,9 +124,7 @@ def _price_key[T](price: Callable[[T], tuple | float | None], candidate: T) -> t
 
 
 def cheapest[T](candidates: Sequence[T], price: Callable[[T], tuple | float | None]) -> T:
-    """The candidate `price` prices least, every one it prices before any it cannot (`None`), order breaking
-    ties alone: an unpriced candidate wins only where none is priced, never by its place in the list, which
-    states no measured speed."""
+    """Candidate with lowest `price` (priced before unpriced, list order breaks ties)."""
     return min(candidates, key=functools.partial(_price_key, price))
 
 
@@ -169,11 +155,7 @@ def cheapest_category[T, K: Hashable](candidates: Sequence[T], price: Callable[[
 
 
 def _priced(target: targets.GpuTarget) -> targets.GpuTarget:
-    """The facts a derivation's priced choice reads on `target`: its generation's canonical part
-    (`targets.TARGETS`) at `target`'s size (multiprocessors and shared memory), matching `report._identity`
-    so every part of the same generation and size selects the same priced config. Drops part-specific
-    `l2_bytes_per_second` (kernel-templates.md §6) while keeping canonical measured rates; live schedule
-    choices outside pricing (`rewalks_in_place`) still read `target`'s own facts."""
+    """Canonical generation target at `target`'s SM/SMEM size without part-specific `l2_bytes_per_second`."""
     canonical = targets.TARGETS.get(target.generation)
     if canonical is None:
         return target
@@ -192,16 +174,8 @@ def _derived[Config: (Tiles, BackwardTiles)](family: mosaic.Family, dtype, held:
                                              least_held: Callable[..., int] = query_rows,
                                              choose: Callable[[list[Config]], Config] | None = None
                                              ) -> Config | None:
-    """A launch's config from its family's facts and the call's extents (design §7): up to `Family.consumers`
-    (capped by `most_consumers`) when `overlapped`, else one; fewer where `held` rows fill fewer units.
-    Each consumer's rows start at the family's unit (`Family.role_rows`, in whole swizzled rows) and walk
-    the largest legal extent (`walks`: `extents` for backward register-fed tiles, `walked_extents` for
-    forward) within `walked` (at least `least_walked(rows)`) whose registers and stages satisfy `fits`,
-    trying narrow swizzle fallback (`Tiles.narrow`) on register-operand families. Single-consumer register-
-    budgeted `overlapped` launches also consider twice the unit height (FlashAttention-2's 128-row tile)
-    alongside the unit height when `choose` ranks them, before stepping down to fewer rows. `tiles(rows,
-    walked, consumers, narrow)` builds each candidate; `rows` fixes the consumer height, else `least_held`
-    chooses it (`query_rows` forward, `_role_rows` backward). Returns None if no tile fits."""
+    """Derive a legal tile config over multi-consumer, single-consumer (including 2x height), and fewer-row
+    tiers, ranking candidates within each tier by `choose` when supplied."""
     unit = least_held(family, dtype, held) if rows is None else rows
     stages_list = stagings(family)
     most = (min(most_consumers(family, tiles(unit, family.rows, 1, stages_list[0])),
@@ -268,17 +242,12 @@ def _derived[Config: (Tiles, BackwardTiles)](family: mosaic.Family, dtype, held:
 
 
 def _role_rows(family: mosaic.Family, dtype, held: int) -> int:
-    """A backward launch's least held tile: a role's rows in whole swizzled rows (`extents`), however few
-    the call's keys. Its two launches transpose tiles (`backward_family`), so a smaller row tile must be
-    shared across both sides (`fewer_rows`, `_query_walk`) rather than shrinking one side independently."""
+    """Backward least held tile: a role's rows in whole swizzled rows (`extents`)."""
     return extents(family, dtype, held)[-1]
 
 
 def _fewer_hooked(score_mod, family: mosaic.Family) -> bool:
-    """Whether a backward of `score_mod` takes fewer rows a consumer than a role's on `family` (`fewer_rows`):
-    a call of no score hook, or one whose family reads its products' fragments from registers
-    (`Family.operands_in_registers`, mma.sync's), where `_score_logits` places query coordinates in the
-    accumulator's layout so row-indexed hooks (`q_pos[:, :1]`) lower at 32-row tiles too."""
+    """Whether a backward of `score_mod` permits `fewer_rows` on `family`."""
     return score_mod is None or family.operands_in_registers
 
 
@@ -292,9 +261,7 @@ def _query_walk(rows: int | None) -> Callable[..., tuple[int, ...]]:
 
 
 def _columns_legal(ba: tokamax.BoundArguments, config: BackwardTiles, family: mosaic.Family, dtype) -> bool:
-    """Whether a backward config's consumers and programs split the call's widths as `family` stages them
-    (`MosaicBackward.legal`'s last part): a shared key block's consumers each their share of the columns, a
-    width split among programs its shares."""
+    """Whether `config`'s `shared_keys` or `columns` split aligns with `family`'s swizzle/column units."""
     def unit(width: int) -> int:
         if not family.operands_in_registers:
             return family.column_unit(dtype)
@@ -348,24 +315,41 @@ A future template that branches on `splits` past 1, changes tile shapes with `sp
 to `_Counting.place` breaks this invariance and must not enter `_FORWARD_SPLIT_EMITTED`."""
 
 
+def _trace_priced(op, ba: tokamax.BoundArguments, operands: tuple, config, target: targets.GpuTarget,
+                  call: Callable, *, assume: bool = True):
+    """Trace `call(*operands)` under `report.launching` and return `emission.launched_kernels`."""
+    identity = report._identity(op, ba, target)
+    call.__name__ = call.__qualname__ = (
+        f"priced_{type(op).__name__}_l{report._digest(identity)}_c{report._digest(repr(config))}")
+    if assume:
+        with generation.assumed(target), report.launching(op, ba, config):
+            return emission.launched_kernels(launches.priced_trace(call, *operands).jaxpr)
+    with report.launching(op, ba, config):
+        return emission.launched_kernels(launches.priced_trace(call, *operands).jaxpr)
+
+
+def _priced_metrics(found, target: targets.GpuTarget, *, dq_prefix: str | None = None):
+    """Project traced `(kernel, launched)` pairs to pricing tuples (optional `is_dq` prefix)."""
+    if dq_prefix is None:
+        return tuple(
+            (launched.work, emission.launch_programs(kernel),
+             emission.held_of(kernel, target), launched.warps)
+            for kernel, launched in found)
+    return tuple(
+        (assembled.kernel_of(kernel.params.get("name") or "")[0].startswith(dq_prefix),
+         launched.work, emission.launch_programs(kernel), emission.held_of(kernel, target), launched.warps)
+        for kernel, launched in found)
+
+
 def _trace_forward_direct(hookless, ba: tokamax.BoundArguments, operands: tuple, residuals: Kept,
                           config: Tiles, target: targets.GpuTarget
                           ) -> tuple[tuple[emission.Work, int, int | None, float], ...] | None:
-    identity = report._identity(hookless, ba, target)
-
-    def priced(*args):
-        return hookless._main_launch(*args, residuals=residuals, interpret=False, config=config,
-                                     pricing=True)
-
-    priced.__name__ = priced.__qualname__ = (
-        f"priced_{type(hookless).__name__}_l{report._digest(identity)}_c{report._digest(repr(config))}")
-    with generation.assumed(target), report.launching(hookless, ba, config):
-        traced = launches.priced_trace(priced, *operands)
-    if not (found := emission.launched_kernels(traced.jaxpr)):
+    if not (found := _trace_priced(
+            hookless, ba, operands, config, target,
+            lambda *args: hookless._main_launch(*args, residuals=residuals, interpret=False, config=config,
+                                                pricing=True))):
         return None
-    return tuple(
-        (launched.work, emission.launch_programs(kernel), emission.held_of(kernel, target), launched.warps)
-        for kernel, launched in found)
+    return _priced_metrics(found, target)
 
 
 def _split_forward_templates(base_op, ba: tokamax.BoundArguments, operands: tuple, residuals: Kept,
@@ -375,24 +359,15 @@ def _split_forward_templates(base_op, ba: tokamax.BoundArguments, operands: tupl
     `Emitted` template; returns `False` if any emitted kernel is not split-repriceable."""
     q_in = ba.arguments["query"]
     raw_keys = _keys(ba)
-    if q_in.shape[1] <= 0 or raw_keys <= 0:
+    if q_in.shape[1] <= 0 or raw_keys <= 0 or q_in.shape[0] % base_op.parts:
         return False
-    identity = report._identity(base_op, ba, target)
-
-    def priced(*args):
-        return base_op._main_launch(*args, residuals=residuals, interpret=False, config=config,
-                                    pricing=True)
-
-    priced.__name__ = priced.__qualname__ = (
-        f"priced_{type(base_op).__name__}_l{report._digest(identity)}_c{report._digest(repr(config))}")
-    with generation.assumed(target), report.launching(base_op, ba, config):
-        traced = launches.priced_trace(priced, *operands)
-        if not (found := emission.launched_kernels(traced.jaxpr)):
+    with generation.assumed(target):
+        if not (found := _trace_priced(
+                base_op, ba, operands, config, target,
+                lambda *args: base_op._main_launch(*args, residuals=residuals, interpret=False,
+                                                   config=config, pricing=True), assume=False)):
             return None
         family = bundle_of(config, q_in.dtype, target=target)
-        if q_in.shape[0] % base_op.parts:
-            return False
-        # Match `_launch_flops`'s canonical logical batch (`packed // parts`).
         batch, heads = q_in.shape[0] // base_op.parts, q_in.shape[2]
         keys_count = axes.whole(raw_keys, config.block_k)
         spec = algebra.Forward("full", raw_keys, ids=False, scale=1.0)
@@ -401,13 +376,11 @@ def _split_forward_templates(base_op, ba: tokamax.BoundArguments, operands: tupl
             if kernel.primitive is not mpmd.mpmd_map_p:
                 return False
             (mesh,) = kernel.params["meshes"]
-            if "q_tiles" not in mesh.grid_names:
+            if "q_tiles" not in mesh.grid_names or kernel.params.get("input_output_aliases"):
                 return False
             q_tiles = mesh.grid[mesh.grid_names.index("q_tiles")]
             base_programs = math.prod(mesh.grid)
             if q_tiles % 2 or base_programs % 2:
-                return False
-            if kernel.params.get("input_output_aliases"):
                 return False
             num_inputs = len(kernel.invars)
             buffers = emission.buffers_of(kernel)
@@ -423,16 +396,16 @@ def _split_forward_templates(base_op, ba: tokamax.BoundArguments, operands: tupl
             queries = (q_tiles // 2) * config.consumers * config.block_q
             tile_walk = TileWalk((queries, keys_count), (config.block_q, config.block_k), config.consumers,
                                  common=family.feeds_itself, splits=2)
-            stated_2 = stated(spec, batch, heads, tile_walk=tile_walk)
+            turns = family.takes_pingpong and config.turns is not False
+            stated_2 = stated(spec, batch, heads, tile_walk=tile_walk,
+                              alike=alike_places(family, config.consumers, turning=turns))
             if stated_2 is None:
                 return False
             counted = emission.emitted_of(kernel, stated_2)
-            # Reject template extraction if the reconstructed `Stated` disagrees with the traced launch.
             if emission.launched_from(counted, stated_2, base_programs, buffers,
                                       mosaic=True) != traced_launched:
                 return False
-            cluster_size = math.prod(mesh.cluster)
-            templates.append((counted, base_programs, cluster_size, buffers, output_avals,
+            templates.append((counted, base_programs, math.prod(mesh.cluster), buffers, output_avals,
                               emission.held_of(kernel, target), spec, batch, heads, tile_walk))
         return tuple(templates)
 
@@ -510,50 +483,40 @@ def backward_price_work(
     work_key = (hookless, abstract_signature(operands), config, target, derivation_contexts())
 
     def trace_work() -> tuple[tuple[bool, emission.Work, int, int | None, float], ...] | None:
-        identity = report._identity(hookless, ba, target)
-
-        def priced(*args):
-            return hookless._fwd(*args, interpret=False, config=config)[0]
-
-        priced.__name__ = priced.__qualname__ = (
-            f"priced_{type(hookless).__name__}_l{report._digest(identity)}_c{report._digest(repr(config))}")
-        with report.launching(hookless, ba, config):
-            traced = launches.priced_trace(priced, *operands)
-        if not (found := emission.launched_kernels(traced.jaxpr)):
+        if not (found := _trace_priced(
+                hookless, ba, operands, config, target,
+                lambda *args: hookless._fwd(*args, interpret=False, config=config)[0], assume=False)):
             return None
-        return tuple(
-            (assembled.kernel_of(kernel.params.get("name") or "")[0].startswith(dq_prefix),
-             launched.work, emission.launch_programs(kernel), emission.held_of(kernel, target),
-             launched.warps)
-            for kernel, launched in found)
+        return _priced_metrics(found, target, dq_prefix=dq_prefix)
 
     return _cache.holding(_BACKWARD_PRICE_WORK, work_key, trace_work, DERIVATIONS_HELD)
 
 
 def derive_backward_rows(family: mosaic.Family, dtype, keys: int, queries: int,
                          make: Callable[[int, int, int, bool], BackwardTiles],
-                         fits: Callable[[BackwardTiles], bool]) -> BackwardTiles | None:
+                         fits: Callable[[BackwardTiles], bool], *,
+                         overlapped: bool = False) -> BackwardTiles | None:
     """Derive a backward tile config on `family`, trying the role's rows then each `fewer_rows` step."""
     for rows in (None, *fewer_rows(family)):
         if config := _derived(family, dtype, keys, queries, make, fits,
-                              overlapped=False, rows=rows, walks=_query_walk(rows), least_held=_role_rows):
+                              overlapped=overlapped, rows=rows, walks=_query_walk(rows),
+                              least_held=_role_rows):
             return config
     return None
 
 
 def shared_candidates(family: mosaic.Family, dtype, keys: int, queries: int, stages: int,
                       fits: Callable[[BackwardTiles], bool]) -> list[BackwardTiles]:
-    """Shared-keys fused backward candidates on `CpAsync` whose consumers share keys
-    (`Family.shared_consumers`): at `stages`, plus a wider-tile single-stage candidate when `stages == 2`."""
+    """Shared-keys fused backward candidates on `CpAsync` at `stages` (plus a wider 1-stage option)."""
     if not (isinstance(family, mosaic_sm80.CpAsync) and family.shared_consumers > family.consumers):
         return []
 
     def at(depth: int) -> BackwardTiles | None:
-        def sharing(rows: int, walked: int, _consumers: int, narrow: bool) -> BackwardTiles:
-            return BackwardTiles(walked, rows, depth, family.shared_consumers, fused=True,
-                                 family=family.name, shared_keys=True, narrow=narrow)
-
-        return derive_backward_rows(family, dtype, keys, queries, sharing, fits)
+        return derive_backward_rows(
+            family, dtype, keys, queries,
+            lambda rows, walked, _, narrow: BackwardTiles(walked, rows, depth, family.shared_consumers,
+                                                          fused=True, family=family.name, shared_keys=True,
+                                                          narrow=narrow), fits)
 
     found = [c for c in (at(stages),) if c is not None]
     if stages == 2 and (wider := at(1)) is not None and (
@@ -565,42 +528,36 @@ def shared_candidates(family: mosaic.Family, dtype, keys: int, queries: int, sta
 def one_launch(family: mosaic.Family, dtype, keys: int, queries: int, fed: Sequence[mosaic.Family],
                dkv: dict, *, stages: int, raised: bool,
                fits: Callable[[BackwardTiles], bool]) -> BackwardTiles | None:
-    """`derived`'s one launch at `stages`: on the fed layout with its consumers (FlashAttention 3's CTA),
-    keys first on the dQ launch's layout, or a key block its consumers share; None where none holds."""
-    derive = functools.partial(_derived, least_held=_role_rows)
+    """Derive a single-launch fused backward config at `stages` across fed, paired, keys-first, and shared."""
     producer = [family] if fed and raised else []
     layouts = (*producer, *(layout for layout in fed if layout not in producer))
     for layout in layouts:
-        def fed_fused(rows: int, walked: int, consumers: int, narrow: bool, layout=layout) -> BackwardTiles:
-            return BackwardTiles(walked, rows, stages, consumers, fused=True, family=layout.name,
-                                 narrow=narrow)
-
-        for rows in (None, *fewer_rows(layout)):
-            config = derive(layout, dtype, keys, queries, fed_fused, fits, overlapped=True,
-                            rows=rows, walks=_query_walk(rows))
-            if config is not None and config.consumers > 1:
-                return config
-    if dq_summed(family, family.shared_consumers) and family.shared_consumers > family.consumers:
-        def paired(rows: int, walked: int, _consumers: int, narrow: bool) -> BackwardTiles:
-            return BackwardTiles(walked, rows, stages, family.shared_consumers, fused=True,
-                                 family=family.name, narrow=narrow)
-
-        if config := derive_backward_rows(family, dtype, keys, queries, paired, fits):
+        config = derive_backward_rows(
+            layout, dtype, keys, queries,
+            lambda rows, walked, consumers, narrow, layout=layout: BackwardTiles(
+                walked, rows, stages, consumers, fused=True, family=layout.name, narrow=narrow),
+            fits, overlapped=True)
+        if config is not None and config.consumers > 1:
             return config
-    for shared in [*({**dkv, "staged_logits": staged} for staged in (False, True) if dkv), {}]:
-        def fused(rows: int, walked: int, consumers: int, narrow: bool, shared=shared) -> BackwardTiles:
-            return BackwardTiles(walked, rows, stages, consumers, fused=True, family=family.name,
-                                 narrow=narrow, **shared)
-
-        if config := derive_backward_rows(family, dtype, keys, queries, fused, fits):
+    if (dq_summed(family, family.shared_consumers) and family.shared_consumers > family.consumers
+            and (config := derive_backward_rows(
+                family, dtype, keys, queries,
+                lambda rows, walked, _, narrow: BackwardTiles(
+                    walked, rows, stages, family.shared_consumers, fused=True, family=family.name,
+                    narrow=narrow), fits))):
+        return config
+    for extra in [*({**dkv, "staged_logits": staged} for staged in (False, True) if dkv), {}]:
+        if config := derive_backward_rows(
+                family, dtype, keys, queries,
+                lambda rows, walked, consumers, narrow, extra=extra: BackwardTiles(
+                    walked, rows, stages, consumers, fused=True, family=family.name, narrow=narrow, **extra),
+                fits):
             return config
     for layout in layouts:
-        def sharing(rows: int, walked: int, consumers: int, narrow: bool, layout=layout) -> BackwardTiles:
-            return BackwardTiles(walked, rows, stages, consumers, fused=True, family=layout.name,
-                                 shared_keys=True, narrow=narrow)
-
-        for rows in (None, *fewer_rows(layout)):
-            if config := derive(layout, dtype, keys, queries, sharing, fits, overlapped=True,
-                                rows=rows, walks=_query_walk(rows)):
-                return config
+        if config := derive_backward_rows(
+                layout, dtype, keys, queries,
+                lambda rows, walked, consumers, narrow, layout=layout: BackwardTiles(
+                    walked, rows, stages, consumers, fused=True, family=layout.name, shared_keys=True,
+                    narrow=narrow), fits, overlapped=True):
+            return config
     return None

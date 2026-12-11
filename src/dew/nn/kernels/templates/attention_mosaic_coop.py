@@ -1,16 +1,10 @@
-"""The attention template's Mosaic GPU fused backward over shared keys (`attention_mosaic_backward`): the fast
-form's one launch of a call whose score hook takes no parameters and whose consumers share one key block,
-each forming the logits and score cotangents of its share of the keys, the weights and cotangents exchanged
-through shared memory, and each holding its share of the head's columns of dK, dV and dQ (FlashAttention
-3's sm90 backward at width 256, hopper/flash_bwd_launch_template.h's run_mha_bwd_hdim256: two MMA
-warpgroups splitting dK's, dV's and dQ's columns, one stage of dO and dS). fp16's weights and cotangents
-exchange as two parts each at the walk's running scale, every share's (`_sixteen_step`)."""
+"""Shared-keys fused Mosaic backward (`BackwardTiles.shared_keys`): consumers split one resident key block
+and exchange weights/cotangents through shared memory."""
 
 import functools
 
 import jax
 import jax.numpy as jnp
-from jax import lax
 from jax.experimental import pallas as pl
 
 from dew.nn.kernels import launches, targets, tuning
@@ -25,9 +19,9 @@ from dew.nn.kernels.templates import (
     swizzling,
 )
 from dew.nn.kernels.templates.attention_mosaic_fused import (
-    _statistics,
     add_dq_strips,
     fused_reduces,
+    opened_query_streams,
     refill_names,
     staged_parts,
     staged_products,
@@ -41,7 +35,6 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     _coords,
     _Spans,
     _streamed,
-    _views_of,
     modelled,
     reducing,
     stated,
@@ -52,7 +45,6 @@ from dew.nn.kernels.templates.attention_mosaic_scores import (
     _parts_dq,
     _rescaled_parts,
     _tile_scores,
-    batch_head,
     k_working_bytes,
     launch_grid,
 )
@@ -74,15 +66,7 @@ def _coop_out_buffers(family: mosaic.Family, config: BackwardTiles, width: int, 
 def _coop_allocations(family: mosaic.Family, config: BackwardTiles, width: int, dtype, stages: int, *,
                       reduced: int = 0, streamed: int | None = None,
                       target: targets.GpuTarget | None = None) -> tuple[list, dict]:
-    """The shared-keys launch's allocations as `Family.scoped` takes them, in `_coop_launch`'s order: the
-    program's resident keys and values; a tile's weights and score cotangents, every consumer's share of
-    the keys whole rows of their swizzle (`Family.relay_swizzle` on register-operand families, else the
-    widest whose row divides the share and contractions via `swizzling.swizzle_for`), fp16's two parts
-    each (`staged_parts`); each consumer's fp32 stage of its adds a chunk of its columns at a time
-    (`stores.staged_columns`, tiled via `Family.added_staging` on element-wise add families); the
-    two loads' barriers and the exchange's (`Family.exchange`, named hardware barriers); fp16's shares'
-    exponents, a row each of the weights' and of the cotangents' (`_sixteen_step`); and its query,
-    output-cotangent, and streamed-statistics streams in `stages` slots (`Family.streams`)."""
+    """Scoped shared-memory and stream allocations for `_coop_launch`."""
     consumers, block_q, block_k = config.consumers, config.block_q, config.block_k
     columns = width // consumers
     chunk = stores.staged_columns(columns, (jnp.float32,))
@@ -131,17 +115,7 @@ def _share_scores(walk: _Backward, share: int | jax.Array, resident: tuple, rows
 def _coop_step(walk: _Backward, share: int | jax.Array, resident: tuple, exchanged, rows_of, coords_of,
                whole, add_dq, exchange: mosaic.Exchange, refill_names: tuple[str, ...], index, slots, carry,
                accumulators, *, overlap_douts: bool = False, masked: bool | None = None):
-    """Consumer `share`'s query tile `index` over the program's resident keys and values (`resident`):
-    its share of the keys' logits and score cotangents (`_scores`, `[bq, bk / consumers]`) from the query
-    and output-cotangent slots, under the tile's queries' statistics (`rows_of`) and coordinates
-    (`coords_of`), a tile every query sees whole (`whole(index)`) unmasked, or each tile `masked` or not
-    where the walk's segment says; its weights and score cotangents staged into the exchanged block
-    (`exchanged`) at its share of the keys once it claims the block (`mosaic.Exchange`: every consumer's
-    reads of the last tile's done, awaited only past this tile's products and softmax), then, once every
-    consumer's are published, its share of the head's columns of dV, dK and dQ over every key of the block
-    (`staged_products`); where `overlap_douts` is set (dedicated-producer ring with 1-deep `douts`) and dQ
-    takes its columns whole, dV -> dQ -> release `douts` -> dK overlaps the producer's `douts` refill
-    behind dK and dQ stores."""
+    """Shared-keys consumer step for query tile `index` (exchanging weights/cotangents across warpgroups)."""
     k_smem = resident[0]
     family = walk.program.family
     dk_acc, dv_acc = accumulators
@@ -184,14 +158,7 @@ def _coop_step(walk: _Backward, share: int | jax.Array, resident: tuple, exchang
 def _sixteen_step(walk: _Backward, share: int | jax.Array, resident: tuple, exchanged, exponents, rows_of,
                   coords_of, whole, add_dq, exchange: mosaic.Exchange, refill_names: tuple[str, ...], index,
                   slots, carry, accumulators, *, overlap_douts: bool = False, masked: bool | None = None):
-    """`_coop_step`'s for fp16 operands, whose fp32 weights and score cotangents (`_tile_scores`'
-    `whole_operands`) pass fp16's range. Every consumer stages its share's exponent of each
-    (`algebra.tile_exponent`, a row of it in `exponents`) and publishes it; the walk's running scale of each,
-    its last (`carry`, weights' then cotangents') and every share's tile joined, is then every consumer's
-    alike; each stages its share of both as two fp16 parts at it (`algebra.parts_at`) and publishes them,
-    takes dV's and dK's accumulators to the new scale (`algebra.running_shift`) before their parts'
-    products issue into them, and takes the tile's dQ, both cotangent parts over its columns of the keys,
-    back by the cotangents' scale (`algebra.running_restored`) before its add."""
+    """Shared-keys fp16 consumer step exchanging per-share running exponents and two-part operands."""
     k_smem = resident[0]
     family, tiles, consumers = walk.program.family, walk.program.tiles, walk.consumers
     operands, own, mine, q_first = _share_scores(walk, share, resident, rows_of, coords_of, whole, index,
@@ -277,13 +244,9 @@ def _coop_launch(query, key, value, dout, peak, total, anchor, delta, key_index,
         dq_ref, dkv_ref, k_smem, v_smem, exchanged, out_smem, loads, staged_meet, read_meet, *exponents = refs
         dk_ref, dv_ref = stacked.views([dkv_ref], groups)
         exchange = mosaic.Exchange(staged_meet, read_meet)
-        row, head = batch_head(family, heads, grid, grid_names)
-        key_head = lax.div(head, heads // kv_heads)
-        statistics, rows_of = _statistics(family, stat_refs, row, head, block_q, streamed=stats_streamed,
-                                          anchored=False)
-        views = {**_views_of(family, {"queries": q_ref, "douts": do_ref}, row, head, heads=heads),
-                 **statistics}
-        streams = family.opened(streams, views)
+        row, head, key_head, rows_of, views, streams = opened_query_streams(
+            family, streams, q_ref, do_ref, stat_refs, heads=heads, kv_heads=kv_heads, grid=grid,
+            grid_names=grid_names, block_q=block_q, streamed=stats_streamed, anchored=False)
         k_first = family.program_index("k_tiles") * block_k
         lo, hi, whole = program.readers(k_first, q_steps, spans_of, row)
         streamed = _streamed([(lo, hi)] * consumers, walked=family.walks_streamed and spans is not None)

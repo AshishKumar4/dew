@@ -5,10 +5,11 @@ proof within `TRIG_DOMAIN`."""
 
 from __future__ import annotations
 
+import collections
 import dataclasses
 import fractions
 import math
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Hashable, Iterable, Sequence
 from typing import TYPE_CHECKING
 
 import jax
@@ -19,10 +20,18 @@ from jax import lax
 from jax._src import ad_util
 from jax.core import ShapedArray
 
-from dew.nn.kernels import targets
-from dew.nn.kernels.templates import attention_algebra as algebra
+from dew import _cache
+from dew._facts import Held
+from dew.nn.kernels import options, targets, tuning
+from dew.nn.kernels.templates import attention_algebra as algebra, report
 from dew.nn.kernels.templates.attention import Kept, Kind, Side
-from dew.nn.kernels.templates.attention_mosaic_program import Tiles, _width, bundle_of
+from dew.nn.kernels.templates.attention_mosaic_program import (
+    Tiles,
+    _Identity,
+    _width,
+    bundle_of,
+)
+from dew.nn.kernels.templates.base import DERIVATIONS_HELD, derivation_contexts
 from dew.nn.programs import bodies, equations, with_bodies
 from dew.nn.widening import LAYOUT
 
@@ -419,6 +428,12 @@ def proved_trig_geometries(
     return tuple(proved)
 
 
+_PROLOGUE_HELD: collections.OrderedDict[
+    Hashable, Held[tuple[tuple[int, int, tuple[int, ...]], ...] | None]
+] = collections.OrderedDict()
+"""Cached `holds_prologue` verdicts keyed by hook identity, operand signature, host bounds, and contexts."""
+
+
 def holds_prologue(op: MosaicForward, args: tuple, residuals: Kept, *, max_position: int,
                    sides: tuple[Side, ...], target: targets.GpuTarget, stage: Callable,
                    check_scaled: bool = True
@@ -433,32 +448,50 @@ def holds_prologue(op: MosaicForward, args: tuple, residuals: Kept, *, max_posit
                                 query_trig=())
     rare = op.scaled or op.bounded or op.rounds is not None or not algebra.headroom(args[2].dtype)
     branches = (op,) if rare or not check_scaled else (op, dataclasses.replace(op, scaled=True))
-    planned: list[tuple[MosaicForward, tuple[Tiles, ...], Tiles]] = []
-    out_widths = prologue_out_widths(op.query_kinds, op.query_widths)
-    geometries: set[tuple[int, int, tuple[int, ...]]] = set()
-    for branch in branches:
-        alone_op = dataclasses.replace(plain, scaled=branch.scaled)
-        alone = alone_op.bind(*args[:-1], (), residuals=residuals, interpret=False)
-        if not (plain_held := alone_op.fits(alone, target)) or alone_op.pin_refuses(alone):
+
+    def compute() -> tuple[tuple[int, int, tuple[int, ...]], ...] | None:
+        planned: list[tuple[MosaicForward, tuple[Tiles, ...], Tiles]] = []
+        out_widths = prologue_out_widths(op.query_kinds, op.query_widths)
+        geometries: set[tuple[int, int, tuple[int, ...]]] = set()
+        for branch in branches:
+            alone_op = dataclasses.replace(plain, scaled=branch.scaled)
+            alone = alone_op.bind(*args[:-1], (), residuals=residuals, interpret=False)
+            if not (plain_held := alone_op.fits(alone, target)) or alone_op.pin_refuses(alone):
+                return None
+            plain_config = alone_op.taken(alone)
+            if not isinstance(plain_config, Tiles):
+                return None
+            found = launch_geometries((plain_held[0], plain_config), width=op.query_width,
+                                      dtype=args[0].dtype, out_widths=out_widths,
+                                      unrewalked=branch._unrewalked(alone), target=target)
+            if found is None:
+                return None
+            geometries |= found
+            planned.append((branch, plain_held, plain_config))
+        proved = proved_trig_geometries(
+            geometries, dtype=op.query_dtype, hook=hook, kinds=op.query_kinds, dtypes=op.query_dtypes,
+            max_position=max_position, sides=sides, stage=stage)
+        if proved is None:
             return None
-        plain_config = alone_op.taken(alone)
-        if not isinstance(plain_config, Tiles):
-            return None
-        found = launch_geometries((plain_held[0], plain_config), width=op.query_width, dtype=args[0].dtype,
-                                  out_widths=out_widths, unrewalked=branch._unrewalked(alone), target=target)
-        if found is None:
-            return None
-        geometries |= found
-        planned.append((branch, plain_held, plain_config))
-    proved = proved_trig_geometries(
-        geometries, dtype=op.query_dtype, hook=hook, kinds=op.query_kinds, dtypes=op.query_dtypes,
-        max_position=max_position, sides=sides, stage=stage)
-    if proved is None:
-        return None
-    for branch, plain_held, plain_config in planned:
-        checked = dataclasses.replace(branch, query_trig=proved)
-        bound = checked.bind(*args, residuals=residuals, interpret=False)
-        if (checked.pin_refuses(bound) or checked.fits(bound, target) != plain_held
-                or checked.taken(bound) != plain_config):
-            return None
-    return proved
+        for branch, plain_held, plain_config in planned:
+            checked = dataclasses.replace(branch, query_trig=proved)
+            bound = checked.bind(*args, residuals=residuals, interpret=False)
+            if (checked.pin_refuses(bound) or checked.fits(bound, target) != plain_held
+                    or checked.taken(bound) != plain_config):
+                return None
+        return proved
+
+    if not tuning.holdable(hook) or tuning.reads_picks():
+        return compute()
+    try:
+        identity = _Identity(hook)
+    except TypeError:
+        return compute()
+    alone = plain.bind(*args[:-1], (), residuals=residuals, interpret=False)
+    bound = op.bind(*args, residuals=residuals, interpret=False)
+    if plain.pinned(alone) is not None or op.pinned(bound) is not None:
+        return compute()
+    key = (identity, report.derivation_inputs(plain, alone, target),
+           options.abstract_signature(args[-1]), op.query_kinds, op.query_dtypes, op.query_widths,
+           max_position, host_param_bounds(op.query_kinds, sides), check_scaled, *derivation_contexts())
+    return _cache.holding(_PROLOGUE_HELD, key, compute, DERIVATIONS_HELD)

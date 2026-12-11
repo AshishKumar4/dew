@@ -1,7 +1,4 @@
-"""What every launch of the attention template shares as the tuner sees it (`AttentionLaunch`): its hooks
-keyed by what each computes (`hook_program`) and its timing operands' spans whole (`spanned`). The template's
-own vocabulary (`templates.attention`: its spans, hooks, dtypes and arithmetic) defines no launch, so a model
-that reads it loads no launch machinery (preventing `import dew.config` from pulling in tokamax)."""
+"""Shared `AttentionLaunch` base: semantic hook-program keying and full-span timing operands."""
 
 import math
 from collections.abc import Callable
@@ -16,22 +13,12 @@ from dew.nn.kernels.templates.hooks import TRACED_TILE, laid
 
 SITES = {"score_mod": ("queries", "keys"), "output_mod": ("queries", "width"),
          "query_mod": ("queries", "width"), "key_mod": ("keys", "width")}
-"""Each hook site's tile by its axes, which its side operands are laid over (`hooks.laid`): the score tile's
-queries by keys, the output tile's and a query prologue's queries by width, a key prologue's keys by width."""
 
 
 def hook_program(name: str, hook, kinds: tuple[Kind, ...], dtypes: tuple[str, ...], *,
                  differentiated: bool = False, width: int = TRACED_TILE, operand: str = "float32",
                  widths: tuple[int, ...] = ()) -> str | None:
-    """What a score, output or prologue hook computes, as its launch's picks key it (`tuning.program`): a
-    score hook traced at a `TRACED_TILE` square fp32 tile, an output hook at `TRACED_TILE` queries of the
-    call's padded value `width`, a prologue (`query_mod`, `key_mod`) at `TRACED_TILE` rows of the head
-    `width` in the `operand` dtype, the entries' indices and each side operand laid over its site's tile
-    (`SITES`, `hooks.laid`), in its dtype in the kernels (`dtypes`); `differentiated`, a score hook's
-    pullback too, so a hook whose derivative is its own rule (`jax.custom_vjp`) keys by that rule (a
-    prologue's pullback runs past the kernels, `jax.vjp` of `prologued`). None or a traced key as it is. One
-    trace a kernel call by its arguments and the trace's context (`tuning.once_a_call`). A
-    prologue's sides each at its own columns where `widths` states them (`AttentionLaunch.query_widths`)."""
+    """Key a score, output, or prologue hook by its traced jaxpr (`tuning.program`, cached per call)."""
     if hook is None or isinstance(hook, str):
         return hook
     stated = widths or (width,) * len(kinds)
@@ -68,18 +55,10 @@ def hook_program(name: str, hook, kinds: tuple[Kind, ...], dtypes: tuple[str, ..
 
 
 class AttentionLaunch(tuning.KernelOp):
-    """What every launch of the template shares as the tuner sees it (ahead of the op's own bases): its hooks
-    keyed by what each computes (`tuning.KernelOp.traced`, `hook_program`), a score hook at its parameters'
-    kinds and dtypes (`score_kinds`, `score_dtypes`) and with its pullback where the launch differentiates
-    it (`DIFFERENTIATED`, a backward's), a forward's output hook at its parameters' and the padded value
-    width (`output_kinds`, `output_dtypes`, `output_width`), a forward's query prologue at its parameters'
-    and the query's width and dtype (`query_kinds`, `query_dtypes`, `query_width`, `query_dtype`); and its
-    timing operands' spans whole (`tuning.KernelOp.operands`, `spanned`), the spans' starts at `SPANS`."""
+    """Shared `tuning.KernelOp` base keying hooks via `hook_program` and filling full spans in `operands`."""
 
     DIFFERENTIATED: ClassVar[bool] = False
     SPANS: ClassVar[int] = 3
-    """The place of the spans' starts among the launch's array arguments, their ends the next, then the
-    queries' and keys' ids where the call has them (a forward's after its queries, keys and values)."""
     score_kinds: tuple[Kind, ...] = ()
     score_dtypes: tuple[str, ...] = ()
     output_kinds: tuple[Kind, ...] = ()
@@ -88,8 +67,6 @@ class AttentionLaunch(tuning.KernelOp):
     query_kinds: tuple[Kind, ...] = ()
     query_dtypes: tuple[str, ...] = ()
     query_widths: tuple[int, ...] = ()
-    """Each query prologue parameter's columns as a launch loads it (`padded_side`): a rotation's angles at
-    their own, a width's at the query's."""
     query_width: int = TRACED_TILE
     query_dtype: str = "float32"
 

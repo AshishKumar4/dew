@@ -1,8 +1,4 @@
-"""Grouped-query causal attention as a mixer kind.
-
-The `attention` value builds this module: grouped-query projections, rotary
-positions, q/k norms and a fixed-size KV cache.
-"""
+"""Grouped-query causal attention mixer: QKV projections, rotary positions, QK norms, and KV cache."""
 
 from __future__ import annotations
 
@@ -110,43 +106,27 @@ from dew.nn.visibility import windowed
 
 
 def temperature_scale(positions, floor_scale: float, attn_scale: float, *, dtype: DTypeLike):
-    """Llama 4's query multiplier at each absolute position (arXiv 2501.19399),
-    `log1p(floor((p + 1) / floor_scale)) * attn_scale + 1` in `dtype`, so the
-    first `floor_scale` positions scale by 1."""
+    """Llama 4 query temperature multiplier `log1p(floor((p + 1) / floor_scale)) * attn_scale + 1`."""
     positions = jnp.asarray(positions, dtype)
     return jnp.log1p(jnp.floor((positions + 1.0) / floor_scale)) * attn_scale + 1.0
 
 
 def gated(attention: jax.Array, gate: jax.Array, activation: str) -> jax.Array:
-    """The attended values times their gate's activation in their dtype: the sigmoid of its gate, as the
-    reference multiplies before its projection (modeling_qwen3_5.py:701, modeling_qwen4_exp.py:836 the
-    same), or K2 Horizon's SiLU or softplus at beta log 2 (modeling_k2_horizon.py:500-506 at cca48b66)."""
+    """Scale `attention` by `GATE_ACTIVATIONS[activation](gate)` in `attention.dtype`."""
     return attention * GATE_ACTIVATIONS[activation](gate).astype(attention.dtype)
 
 
 @functools.cache
 def _gate_of(activation: str) -> Callable:
-    """`gated` under `activation` as an output hook's function (`CausalSelfAttention._attended`), one an
-    activation, so a call's hooks compare equal where their arithmetic is one."""
+    """Cached output-hook callable for `gated(..., activation)`."""
     def gate_hooked(output, gate):
         return gated(output, gate, activation)
     return gate_hooked
 
 
 def exclusive_self_attention(attention: jax.Array, value: jax.Array) -> jax.Array:
-    """Remove each head's component along its token's own value vector.
-
-    Exclusive self attention (arXiv 2603.09078) as lm-engine implements it
-    (`SoftmaxAttention._compute_xsa_output`, softmax_attention/module.py at
-    45b6b57b): `y - (<y, v> / <v, v>) v` per token and query head, in fp32
-    at least, with the key/value head repeated over its query group. `attention` is
-    `[B, S, heads, D]`, `value` `[B, S, kv_heads, D]`.
-
-    lm-engine divides by `<v, v>` with no guard, so a zero value vector
-    (padding under a values norm, or a zero-initialised projection) is NaN
-    there; here it leaves the output unchanged, which is the limit of the
-    projection onto a vanishing direction's span being empty.
-    """
+    """Remove each head's projection onto its own token's value vector (`y - (<y, v>/<v, v>) v`,
+    leaving zero-norm value rows unchanged)."""
     dtype = at_least_fp32(jnp.result_type(attention, value))
     value = repeat_kv_heads(value.astype(dtype), attention.shape[-2])
     work = attention.astype(dtype)
@@ -156,19 +136,13 @@ def exclusive_self_attention(attention: jax.Array, value: jax.Array) -> jax.Arra
 
 
 def held_reads(index: jax.Array, positions: jax.Array) -> jax.Array:
-    """The keys each row's decode query reads from a paged cache: the row's
-    filled slots `index` `[rows]`, or one where its query is padding
-    (`positions` -1), as the dense path's per-row key count reads. A freed
-    row keeps its last request's count until the next one is admitted, so
-    clamping padding rows to one key avoids scanning stale pages."""
+    """Filled cache slots per row, clamped to 1 on padding (`positions < 0`) to skip stale pages."""
     return jnp.where(jnp.asarray(positions) >= 0, index, 1)
 
 
 def mixed_attention_refusal(ctx: MixerContext, *, alibi: bool, relative_bias: bool = False,
                             projected_sinks: bool = False, short_convs: bool = False) -> str | None:
-    """Why attention over `ctx` cannot run a serving step's mixed call
-    (`dew.nn.inputs.Admitted`), or None: it reads a cache, dense or one page
-    pool, whole and causal, and nothing a row carries besides."""
+    """Return refusal reason if `ctx` cannot serve a mixed prefill/decode step, else None."""
     layout = ctx.kv_cache
     refusals = {
         "a page pool split into groups": layout.page_size is not None and layout.groups != 1,
@@ -195,27 +169,18 @@ def _keys_valid(metadata: AttentionMetadata | None, batch: int, keys: int) -> ja
 
 
 class _Groups(NamedTuple):
-    """The keys' block and image groups a layer reads, `[B, keys]` each, None where it reads none or the
-    call carries none (`CausalSelfAttention._masking`), as `scaled_dot_product_attention` takes them."""
-
     block_groups: jax.Array | None = None
     image_groups: jax.Array | None = None
 
 
 def group_fields(causal: bool, *, images: bool, blocks: bool) -> tuple[str, ...]:
-    """The `AttentionMetadata` fields of groups a causal layer reads whole: `image_groups` where it reads
-    images whole, `block_groups` where it reads blocks whole; a non-causal one reads none, since it sees
-    its whole row already."""
+    """`AttentionMetadata` bidirectional group field names read by a causal layer."""
     return tuple(name for name, reads in (("image_groups", images), ("block_groups", blocks))
                  if reads and causal)
 
 
 class CallVisibility(NamedTuple):
-    """A call's own visibility over its keys (`call_visibility`), which replaces a layer's causality,
-    documents, groups and validity: its mask `[B, 1, queries, keys]`, its key runs `[B, queries, R, 2]`
-    (the template's spans), the window the runs are read under, the places its keys are read at, a cached
-    call's queries' places (None: the call's own tokens, read at `key_places`),
-    and its keys' validity `[B, keys]` (`AttentionMetadata.key_valid`)."""
+    """Explicit per-call visibility (pairwise mask, key runs, or forks) overriding default causality."""
 
     mask: jax.Array | None
     runs: jax.Array | None
@@ -229,18 +194,7 @@ def call_visibility(metadata: AttentionMetadata, rotary_positions, *, batch: int
                     key_places, sliding_window: int | None, cached: bool = False,
                     anchor: tuple[jax.Array, jax.Array] | None = None,
                     groups: tuple[str, ...] = ()) -> CallVisibility | None:
-    """A call's own visibility, None where it states none: its pairwise mask
-    (`AttentionMetadata.pairwise_mask`), a windowed layer keeping each query to the keys within its
-    window of the query's rotary position where the call gives the keys' positions; its key runs
-    (`AttentionMetadata.key_runs`), a windowed layer windowing each run over the key positions the call
-    gives, its queries read at them too where they are its own tokens, or a cached call's at its rotary
-    positions through a mask; and its forks' runs (`dew.nn.inputs.fork_runs`): each token its ancestors'
-    keys and its own, a cached call's after the row's cache at `anchor` (`fork_anchor`), a token of a group
-    the layer reads both ways (`groups`) its group whole. A query reads a
-    key where every one of them it states lets it. An uncached call's forks window their runs over the
-    tokens' places, which their positions give; a cached call's over the key positions it gives, which a
-    windowed layer's cached keys need, held at their slots. `key_places` are where the keys are read
-    otherwise."""
+    """Resolve call-level pairwise mask, key runs, or fork runs (intersected with sliding window)."""
     forked = fork_runs(metadata, batch, queries, anchor if cached else None, groups)
     if metadata.pairwise_mask is None and metadata.key_runs is None and forked is None:
         # A validity alone hides its keys from the layer's own visibility (`_masking`), no call's.
@@ -288,10 +242,7 @@ def call_visibility(metadata: AttentionMetadata, rotary_positions, *, batch: int
 
 def fork_key_places(metadata: AttentionMetadata, rotary_positions, first: jax.Array, batch: int,
                     queries: int, keys: int) -> jax.Array:
-    """Each cache slot's place `[B, keys]` in a cached call over forks, as a windowed layer reads its keys:
-    the call's real tokens at the slots the cache stores them from `first` (`fork_anchor`), each at its
-    rotary position, and the row's cached tokens before them counted back from the place of the call's
-    roots, the least of its tokens' (the cache's last document continuing into them, one token a place)."""
+    """Per-cache-slot positions `[B, keys]` for a windowed cached call over forks."""
     positions = jnp.broadcast_to(jnp.asarray(rotary_positions, jnp.int32), (batch, queries))
     written = fork_slots(metadata, batch, queries, first)
     real = written >= 0
@@ -304,11 +255,7 @@ def fork_key_places(metadata: AttentionMetadata, rotary_positions, first: jax.Ar
 
 
 def fork_anchor(written: jax.Array, documents: jax.Array) -> tuple[jax.Array, jax.Array]:
-    """Where a cached call's forks follow its row's cache (`fork_runs`'s `anchor`), `(first, start)` `[B]`
-    each: the slot its first token is stored at (`written` `[B, S]`, each token's slot, -1 for padding),
-    and the first slot of the row's cached document that the call continues, by the cache's numbering
-    (`documents` `[B, keys]`, `dew.nn.kv_cache.DOCUMENTS`), so a packed prompt's earlier documents stay
-    unread, as a cached call reads its own document alone (`_cached_call`)."""
+    """Return `(first_written_slot, continued_document_start_slot)` `[B]` each for cached fork calls."""
     keys = documents.shape[-1]
     written = jnp.asarray(written, jnp.int32)
     first = jnp.min(jnp.where(written >= 0, written, keys), axis=-1)
@@ -324,12 +271,7 @@ def fork_anchor(written: jax.Array, documents: jax.Array) -> tuple[jax.Array, ja
 def dense_visibility(mask, documents, causal: bool, window: int | None, valid, runs, places, key_places,
                      queries: int, keys: int, chunk: int | None, *, block_groups=None,
                      image_groups=None, query_slots=None) -> jax.Array:
-    """The `[B, 1, queries, keys]` mask of a call's visibility as a kernel reads it: `mask` with its
-    documents, causality, window, block and image groups, key validity `valid` and key runs folded in
-    (`visibility_mask`, the window counting real tokens where validity is given, or a runs call's from its
-    queries' `places` over its keys'),
-    joined with the layer's chunks of `chunk` places, each query and key in the chunk of its counted place
-    (`places`, `key_places`), never its cache slot."""
+    """Materialize `[B, 1, queries, keys]` visibility mask, intersecting optional `chunk` blocks."""
     counted = (places, key_places) if runs is not None else None if valid is None else places
     seen = visibility_mask(queries, keys, causal, window, mask, documents, block_groups=block_groups,
                            image_groups=image_groups, key_valid=valid, key_runs=runs, places=counted,
@@ -338,8 +280,7 @@ def dense_visibility(mask, documents, causal: bool, window: int | None, valid, r
 
 
 class _Masking(NamedTuple):
-    """`CausalSelfAttention._masking`'s result: the kernel's operands and
-    the visibility they are read under."""
+    """Resolved attention operands, visibility descriptors, and kernel implementation."""
 
     query: jax.Array
     key: jax.Array
@@ -348,168 +289,61 @@ class _Masking(NamedTuple):
     window: int | None
     mask: jax.Array | None
     documents: jax.Array | CrossDocuments | None
-    """A call's packed documents, or a cache call's (`CausalSelfAttention._cached_documents`)."""
     max_segments: int | None
-    """The most documents a row of `documents` holds (`Coordinates.max_segments`)."""
     implementation: AttentionImpl
     cursor: jax.Array | None
-    """The decode mask over the cache's filled slots a decode step's kernels stand in for, where this
-    call builds it."""
     starts: jax.Array | None
-    """Each row's first key under the layer's window, `[rows]`, which the decode kernels read beside
-    the rows' key counts in place of the window's mask."""
     key_places: jax.Array
-    """Each key's place counted over its document's tokens (`counted_places`), which a chunk and ALiBi
-    read: a cached key's where its cache keeps them (`dew.nn.kv_cache.Append.places`), else
-    its slot."""
     groups: _Groups
-    """The keys' block and image groups the layer reads."""
     valid: jax.Array | None
-    """An uncached call's real keys `[B, S]`, which the kernel reads beside its causal flag, documents and
-    groups, its window counting `key_places`, the real tokens' (`counted_places`), or None."""
     runs: jax.Array | None
-    """The call's key runs `[B, S, R, 2]` (`AttentionMetadata.key_runs`), its window counting
-    `key_places`, or None."""
     query_places: jax.Array | None
-    """A cached call's queries' places its runs' window counts from (`CallVisibility.query_places`), or
-    None where its queries are its keys."""
     query_slots: jax.Array | None = None
-    """A cached call over forks's queries' own keys, the slots the cache stores them at (`fork_slots`),
-    whose blocks they read whole past their window, or None where its queries are its last keys."""
-
 
 
 INDEX_KEYS, INDEX_PLACES = "index_keys", "index_places"
-"""QSA's cache leaves beside a layer's keys: each slot's raw indexer key and its rotary place."""
 
 ATTENTION_AXES: dict[str, LogicalAxes] = {
     "q_proj": ("embed", "heads"),
     "k_proj": ("embed", "kv"),
     "v_proj": ("embed", "kv"),
-    # The output gate's own projection (`gate_projection='own'`) is per head like the query's.
     "gate_proj": ("embed", "heads"),
     "o_proj": ("attention", "embed"),
 }
-"""The logical axes of an attention layer's projections, by name, as `CausalSelfAttention` declares them
-where it makes them; a packed projection (`qkv_proj`) declares none."""
 
 
 class CausalSelfAttention(nn.Module):
-    """Causal self-attention with grouped-query heads, rotary positions, qk
-    RMSNorm and a fixed-size KV cache.
-
-    decode=True runs against the cache: the first call writes the prompt and
-    each later call appends, so prefill and decode are one path. Keys are
-    rotated before they are cached, so rotary positions come from the cache
-    index. causal=False is full attention, which a masked diffusion model reads
-    its corrupted sequence with and an encoder reads its input with; with
-    `bidirectional_window` a window keeps the keys within window - 1 positions
-    on either side (`dew.nn.visibility.window_sides`). Decoding attends a bidirectional canvas
-    over the frozen prefix a causal prefill cached, and writes nothing back.
-    kv_shared marks a layer without K/V projections (Gemma 3n/4 cross-layer
-    sharing): it reads the keys, values and places its provider stashed in
-    `kv_store`, post rope and norm, and keeps no cache.
-    """
+    """Grouped-query attention with RoPE, QK/V norms, optional gating/DEX/QSA/XSA, and KV cache."""
     reads: ClassVar[frozenset[str]] = frozenset({"pairwise_mask", "key_positions", "key_runs", "key_valid",
                                                  "position_bias", "admitted", "forks"})
-    """Every `MIXING` field of its call (`dew.nn.inputs.MixerCall`): it masks by a pairwise mask or key
-    runs, places keys, adds a position bias and runs a server's mixed step; forks it reads as each
-    token's ancestors' keys and its own (`call_visibility`)."""
-
     prologued: ClassVar[bool] = True
-    """Whether its general kernel takes its heads' norm and rotation as the attention call's prologues
-    (`_defers`): a kind whose attention reads the heads themselves (a selection gating on them,
-    `dew.nn.block_sparse.BlockSparseSelfAttention`) takes them normed and rotated."""
-
     honours: ClassVar[Mapping[str, frozenset[str]]] = MappingProxyType({
         "mixed": frozenset({"admitted"}), "local": frozenset({"key_valid", "key_positions"}),
         "general": reads - {"admitted"}})
-    """The fields of `reads` each route of a call honours (`_unhonoured`): a server's mixed step its rows'
-    caches alone, `local_attention` the keys' validity (and key positions, which only a call's mask or runs
-    read), the general kernel every other. A route given one it does not honour refuses it by name, or
-    leaves the call to the general kernel (`_runs_local`)."""
 
     ctx: MixerContext
-    """The layer's geometry and attention policies, as the backbone resolves
-    them for its kind (`MixerContext`)."""
-    qk_norm_weight: bool = True  # False: Llama 4's weightless L2 norm (Llama4TextL2Norm)
+    qk_norm_weight: bool = True  # False: Llama 4's weightless L2 norm
     temperature_tuning: tuple[float, float] | None = None
-    """A (floor_scale, attn_scale) that scales each query by its position, rotated or not, in the form
-    `temperature_form` names: Llama 4's unrotated layers'."""
     temperature_form: Literal['floored', 'log_ratio'] = 'floored'
-    """How `temperature_tuning` grows with the position: Llama 4's floored ratio plus one
-    (`temperature_scale`), or the log of the ratio past the floor (`log_ratio_scale`, Inkling 2's global
-    layers)."""
     qk_clip: QKClip | None = None
-    """Each query and key head's length clipped (`QKClip`), where a head norm (`MixerContext.qk_norm`)
-    would sit: after the projections, before any rotation and the temperature; a layer takes one or the
-    other."""
     short_convs: ShortConvs | None = None
-    """Its causal short convolutions (`ShortConvs`): its projected keys' and values' before their head
-    clip and norm, each its own decode history (its output's, on the residual's width, is its block's:
-    `LayerKind.mixer_conv`)."""
     projected_sinks: bool = False
-    """Each query's own value-free sink logit a head, a bias-free projection of its input (`sink_proj`,
-    `[B, Q, H]` in fp32; Inkling 2's), in place of a head's static ones (`MixerContext.attention_sinks`):
-    the template's initial state or the portable softmax's column, the kernels taking a head's sinks alone
-    declining it (`scaled_dot_product_attention`); a cached step attends it on the masked route."""
     relative_bias: RelativeBias | None = None
-    """An input-conditioned relative-position bias (`RelativeBias`): an fp32 `[B, H, Q, K]` dense bias,
-    O(Q K) memory at a prefill, added to the call's own before the softmax."""
     gate_projection: Literal['query', 'own', 'head'] = 'query'
-    """Where the output gate comes from: the doubled query projection
-    (Qwen3.5), a `gate_proj` of its own over the layer's input (Muse
-    Glimmer, modeling_muse_glimmer.py:305, 351), or such a `gate_proj` with one
-    gate a head, which scales the head's every value (LFM3,
-    modeling_lfm3.py:229, 268-269). Either way the branch multiplies by its
-    sigmoid."""
     bidirectional_images: bool = False
-    """Whether a causal layer lets each token of an image (`AttentionMetadata.image_groups`) see the
-    image's later tokens too, within its window (Gemma 3's, and Gemma 4's sliding layers')."""
     bidirectional_blocks: bool = False
-    """Whether a causal layer lets each token of a block (`AttentionMetadata.block_groups`) see the whole
-    block, whatever its window (transformers' `block_sequence_ids`): a decision prompt's blocks, read both
-    ways on the full layers that train so, a unified model's media. A layer reading image groups as well
-    sees the union."""
     mrope_section: tuple[int, int, int] | None = None
     rotary_axes: tuple[int, ...] | None = None
-    """The channel widths of a rotary over several axes (`dew.nn.rope.axis_tables`),
-    a vision tower's patch grid, whose ids `attention_metadata.rotary_positions`
-    carries `[B, S, len(rotary_axes)]`; None rotates by the positions."""
     rotary_pairs: Literal['half', 'adjacent'] = 'half'
-    """The channels each angle turns (`dew.nn.rope.rotate`): the HF decoders'
-    halves, or the adjacent pairs of Llama 4's vision tower."""
     rotary_interleaved: bool = False
-    """Whether the `rotary_axes` take their angles in turn, pair by pair, where they otherwise
-    each turn their own run of pairs (`dew.nn.rope.axis_tables`): MoonViT's patch grid, a column's
-    pair beside a row's."""
     rotary_per_axis: bool = False
-    """Whether each of the `rotary_axes` turns its own channels in halves,
-    Gemma 4's vision rope (`apply_multidimensional_rope`), where Qwen 3.5's
-    turns the axes' angles together over the whole head."""
     qk_norm_after_rotary: bool = False
-    """Whether each head's queries and keys are normed after their rotation, not before it:
-    Hunyuan's (modeling_hunyuan_v1_moe.py, HunYuanMoEV1Attention), a cached key normed as it is
-    written. The query's logit scale then multiplies after its norm, where a rotation folds it in."""
     packed: bool = False
-    """Whether the queries, keys and values project through one kernel,
-    `qkv_proj`, at init as from a checkpoint that stores them so (the Qwen 3.5
-    and DeepSeek-V4.1 vision towers)."""
     linear: Callable[..., Dense] = functools.partial(Dense, dot_general=float32_dot_general)
-    """The projections' module: Gemma 4's vision tower clips their inputs and
-    outputs (`dew.nn.vision.gemma4.Gemma4ClippableLinear`)."""
     nope: bool = False
-    """No positional encoding: q and k enter the kernel unrotated, and the
-    logits keep their scale (lm-engine's `position_embedding_type="nope"`)."""
     alibi: bool = False
-    """Linear key-position bias added to the logits, after any rotation of the
-    queries and keys; BLOOM's are unrotated (`nope`)."""
     exclusive_self_attention: bool = False
-    """XSA (arXiv 2603.09078): each head's output loses its component along
-    the token's own value vector before the output projection."""
     qsa: QSA | None = None
-    """Qwen4-Exp's QSA (`dew.nn.qsa`): the keys each query reads are those its `indexer` picks among the
-    ones it sees; None reads them all."""
 
     def setup(self):
         if self.rotary_per_axis and self.rotary_axes is None:
@@ -652,8 +486,7 @@ class CausalSelfAttention(nn.Module):
                                          at_least_fp32(self.ctx.dtype))
 
     def _ngpt_rotated(self, ngpt: NGPT, query, key):
-        """The rotated query and key heads on the unit sphere, the query times the square of its
-        learned gain, in at least fp32 and back to its dtype (dory.py:139-149)."""
+        """Unit-norm rotated Q and K, scaling Q by its squared learned gain in at least fp32."""
         heads = gain(self.sqk, ngpt.query(self.ctx.head_dim), query.dtype)
         heads = heads.reshape(self.ctx.num_heads, self.ctx.head_dim)
         query = (jnp.square(heads) * l2norm(query).astype(at_least_fp32(query.dtype))).astype(query.dtype)
@@ -661,18 +494,13 @@ class CausalSelfAttention(nn.Module):
 
     @property
     def reads_train(self) -> bool:
-        """Whether its call takes `train` (`ReadsTrain`): it drops attention
-        probabilities while training."""
         return bool(self.ctx.attention_dropout_rate)
 
     def _packed(self) -> bool:
-        """Whether one `qkv_proj` holds the projections: the layer's own
-        layout, or a server's packing of the three (`projection_groups`)."""
         return self.packed or self.has_variable('params', 'qkv_proj')
 
     @property
     def value_dim(self) -> int:
-        """The width of one value head."""
         return self.ctx.head_dim if self.ctx.value_head_dim is None else self.ctx.value_head_dim
 
     @nn.nowrap
@@ -749,11 +577,7 @@ class CausalSelfAttention(nn.Module):
 
     @nn.nowrap
     def projections(self) -> dict[str, tuple[int, int]]:
-        """The attention's maps as `{name: (inputs, outputs)}`, keys and
-        values absent where the layer shares them or the keys are the values, and values where routed
-        experts give them (`parameter_flops`):
-        what setup builds, the count reads and the packed group
-        (`_group`) concatenates."""
+        """Map projection names to `(in_features, out_features)` for setup, FLOPs, and packing."""
         # The gate doubles the query projection: the reference chunks its
         # output in half, one half the query and the other the gate the
         # branch multiplies by (modeling_qwen3_5.py:670-673, 701).
@@ -787,14 +611,7 @@ class CausalSelfAttention(nn.Module):
     def _projected_kv(self, x, whole: bool, projected=None,
                       sites: Mapping[str, jax.Array] | None = None, call: MixerCall = PLAIN_CALL,
                       normed: bool = True):
-        """Project the keys and values, norm them, and split them into heads.
-
-        `whole` norms the key projection before the head split, which is
-        OLMo 3's scope. Otherwise the key norm runs per head, after it.
-        With `sites` (`MixerCall.site_inputs`) the keys project the 'k' site's input and the values the
-        'v' site's, where a looped pass merged its message into each apart. Without `normed` the per-head
-        key norm is left to the attention call's key prologue (`_prologues`).
-        """
+        """Project, optionally convolve/norm/clip, and reshape key and value heads."""
         batch, length, _ = x.shape
         keys = x if sites is None else sites['k']
         values = keys if sites is None else sites.get('v', keys)
@@ -910,8 +727,6 @@ class CausalSelfAttention(nn.Module):
 
     @nn.nowrap
     def _kv_spec(self, rows: int) -> KVSpec:
-        """The layer's key and value storage for `rows` rows (`KVSpec`), its keys and values in the dtype
-        its projections give them (`compute_dtype`)."""
         ctx = self.ctx
         return KVSpec(ctx.kv_cache, rows, ctx.max_seq_len, ctx.num_kv_heads, ctx.head_dim,
                       compute_dtype(self, ctx.dtype), value_dim=self.value_dim, places=self._reads_places,
@@ -919,9 +734,6 @@ class CausalSelfAttention(nn.Module):
 
     @nn.nowrap
     def _indexed(self, rows: int) -> dict[str, Opened]:
-        """QSA's leaves beside the keys for `rows` rows: each slot's raw indexer key, in its projection's
-        dtype, and its rotary place, on each of the layer's rotary axes where it turns by several
-        (M-RoPE's three, `rotary_axes`)."""
         assert self.qsa is not None
         capacity, width = self.ctx.max_seq_len, self.qsa.indexer_head_dim
         axes = ((3,) if self.mrope_section is not None else
@@ -931,10 +743,7 @@ class CausalSelfAttention(nn.Module):
 
     @nn.nowrap
     def cache_spec(self, rows: int) -> CacheSpec:
-        """The layer's decode cache for `rows` rows: a causal layer's own keys and values with their
-        cursor (`open_kv_cache`), and QSA's indexer keys beside them; none for a layer sharing another's
-        keys or a bidirectional one, which reads its causal model's. Its short convolutions' histories
-        beside them, each under its site's name (`short_convs`)."""
+        """Decode cache leaves for `rows` rows (KV cache, cursor, optional QSA indexer and short convs)."""
         convs = ({} if self.short_convs is None or self.ctx.kv_shared else
                  {'k_conv': self.k_conv.cache_spec(rows), 'v_conv': self.v_conv.cache_spec(rows)})
         if not self.ctx.causal or self.ctx.kv_shared:
@@ -1105,31 +914,17 @@ class CausalSelfAttention(nn.Module):
 
     @property
     def _whole_norm(self) -> bool:
-        """Whether its q and k norms read the whole projection before the head split, OLMo 3's scope
-        (modeling_olmo3.py:162-163, :178-179), where Qwen3 and the Gemmas norm each head after it,
-        which the reference marks "unlike olmo, only on the head dim" (modeling_qwen3_moe.py:147)."""
         return self.ctx.qk_norm and self.ctx.qk_norm_scope == 'projection'
 
     @property
     def input_sites(self) -> tuple[str, ...]:
-        """`InputSites`: the query's input, and the keys' and values' where it projects them of its own
-        (a keys-are-values layer's one input for both, a sharing layer's none)."""
         if self.ctx.kv_shared:
             return ('q',)
         return ('q', 'k') if self.ctx.k_eq_v else ('q', 'k', 'v')
 
     def _query(self, x, keys: bool = True, sites: Mapping[str, jax.Array] | None = None,
                normed: bool = True):
-        """The query heads of `x` `[B, S, E]`, `[B, S, heads, head_dim]`, normed as the layer norms
-        them and column-parallel under a tensor axis (each shard a run of whole heads); the output gate
-        where it gates, else None; and the keys and values projected with the query, else None: those
-        `qkv_proj` packs beside it, or, where `keys` asks for them, its own three projections' side by
-        side (`joined.side_by_side`: one launch, their input gradient chained, where its selector takes
-        them). The projections carry the names a remat policy saves or offloads
-        (residuals.RESIDUALS). With `sites` (`MixerCall.site_inputs`) the keys and values read their own
-        sites' inputs: a packed `qkv_proj` projects each distinct input by its own members' columns
-        (`joined.members_apart`), and their own projections read theirs (`_projected_kv`). Without
-        `normed` the per-head query norm is left to the attention call's query prologue (`_prologues`)."""
+        """Project and norm query heads, optional output gate, and optional packed/fused `(key, value)`."""
         B, S, _ = x.shape
         projected_kv = None
         group = self._group()
@@ -1175,32 +970,23 @@ class CausalSelfAttention(nn.Module):
 
     @property
     def reads_context(self) -> bool:
-        """Whether it projects keys and values of its own to read a context with (`context_keys`):
-        a KV-sharing layer does not, nor one whose sinks each query projects (`projected_sinks`), which a
-        context's softmax (`attend_context`) takes no query's of."""
         return not self.ctx.kv_shared and not self.projected_sinks
 
     @nn.nowrap
     def context_heads(self) -> tuple[int, int, int]:
-        """Its key heads' count and the widths of a key and a value head, as `context_keys` gives them."""
         return self.ctx.num_kv_heads, self.ctx.head_dim, self.value_dim
 
     def context_query(self, x):
-        """Its query heads over `x` `[B, S, E]` as it reads another sequence (`attend_context`):
-        projected and normed as its own call does them, scaled to the logit scale its checkpoint asks
-        for, and placed nowhere: a context has no positions to rotate by, nor a temperature a place
-        tunes. With the output gate, None where it gates none."""
+        """Project, norm, and scale unrotated query heads and gate for `attend_context`."""
         query, gate, _ = self._query(x, keys=False)
         if self.qk_norm_after_rotary:
-            # Normed where a rotation would have turned it, before its scale, as the layer's own call.
             query = self.q_norm(query, axes=HEADS)
         if self.ctx.attention_scale is not None:
             query = scaled(query, self.ctx.attention_scale * math.sqrt(self.ctx.head_dim))
         return query, gate
 
     def context_keys(self, context):
-        """Its key and value heads over a context `[B, C, E]`, projected and normed as its own keys
-        and values (`_projected_kv`), unrotated. A KV-sharing layer projects none of its own."""
+        """Project and norm unrotated key and value heads for `attend_context`."""
         if self.ctx.kv_shared:
             raise ValueError("a KV-sharing layer projects no keys or values of its own to read a context "
                              "with")
@@ -1213,19 +999,12 @@ class CausalSelfAttention(nn.Module):
             projected = (key, value)
         key, value = self._projected_kv(context, self._whole_norm, projected)
         if self.qk_norm_after_rotary:
-            # Normed where a rotation would have turned them, as the layer's own keys.
             key = constrain(self.k_norm(key, axes=KV_HEADS), KV_HEADS)
         return key, value
 
     def attend_context(self, query, gate, key, value, *, lengths, queries=None, segments=None,
                        max_segments=None, progress=None):
-        """The layer's own attention of `query` heads (`context_query`) over a context's `key` and
-        `value` heads (`context_keys`), each row's first `lengths` keys real (none for a row without
-        context, whose read its block leaves out) and, where given, each
-        query reading its own document's keys alone (`queries` `[B, S]`, `segments` `[B, C]`): its
-        unit sphere under nGPT, its sinks, logit softcap and kernel, unmasked by causality, then its
-        output gate and projection. A context holds no token's own value, so exclusive self
-        attention excludes none."""
+        """Attend `query` over external context `(key, value)` of valid `lengths`, then gate and project."""
         if self.ctx.ngpt is not None:
             query, key = self._ngpt_rotated(self.ctx.ngpt, query, key)
         sow_context_logits(self, query, key, lengths, queries, segments)
@@ -1312,13 +1091,7 @@ class CausalSelfAttention(nn.Module):
                            wide_logits=self.ctx.wide_logits)
 
     def _prefixed(self, query, key, value, places, prefix, attention_metadata: AttentionMetadata | None):
-        """A bidirectional canvas's call over its encoder's frozen prefix and its own tokens: the query and
-        the keys and values joined, the real keys `[B, alloc + S]` the kernel reads beside the call (its key
-        validity, no dense mask) and the keys' places. Every canvas query reads the same retained encoder
-        keys and all canvas keys (modeling_diffusion_gemma.py:1399-1401); a local layer retains the last
-        window-1 prefix keys. The encoder's keys are read from its cache in whatever layout keeps them
-        (`KVStore.read`: paged, quantized, its keys in the layout's rotation, which the canvas's queries
-        and keys take too, as a sharing layer's do)."""
+        """Join frozen cached prefix keys/values with bidirectional canvas tokens and build validity."""
         B, S = query.shape[:2]
         store = KVStore.open(self, self._kv_spec(B))
         cached_key, cached_value = store.read()
@@ -1573,28 +1346,30 @@ class CausalSelfAttention(nn.Module):
             query_prologue=query_prologue, key_prologue=key_prologue, output_hook=output_hook, **extra),
             Residual.CONTEXT)
 
+    def _decode_step(self, store: KVStore, query_step: jax.Array,
+                     dense_kv: tuple[jax.Array, jax.Array] | Callable[[], tuple[jax.Array, jax.Array]],
+                     paged_reads: jax.Array, dense_reads: jax.Array, starts, sinks,
+                     route: tuple[Route | None, Route | None] | None = None) -> jax.Array:
+        """Run one decode step through a paged kernel when available, else gathered `_decode_attention`."""
+        paged = (self._paged_route(store, query_step, starts is not None, sinks is not None)
+                 if route is None else route[0])
+        kernel = None if paged is None else store.paged_of(generation.published(paged))
+        if kernel is not None:
+            out = store.decode(query_step, paged_reads, kernel, self.ctx.attn_logit_softcap, starts, sinks)
+            return checkpoint_name(out[:, None], Residual.CONTEXT)
+        key, value = dense_kv() if callable(dense_kv) else dense_kv
+        return self._decode_attention(query_step[:, None], key, value, dense_reads, starts, sinks,
+                                      route=None if route is None else route[1])
+
     @staticmethod
     def _plain_step(append, query, key, value, positions, reads, module, starts, *, sinks,
                     route: tuple[Route | None, Route | None] | None = None):
-        """Run one plain decode step through its paged kernel when available, else gathered attention."""
-        paged = (module._paged_route(append.store, query[:, 0], starts is not None, sinks is not None)
-                 if route is None else route[0])
-        kernel = None if paged is None else append.store.paged_of(generation.published(paged))
-        if kernel is not None:
-            held_k = held_reads(module.get_variable("cache", CURSOR), positions)
-            out = append.store.decode(query[:, 0], held_k, kernel, module.ctx.attn_logit_softcap,
-                                      starts, sinks)
-            return checkpoint_name(out[:, None], Residual.CONTEXT)
-        return module._decode_attention(query, key, value, reads, starts, sinks,
-                                        route=None if route is None else route[1])
+        return module._decode_step(append.store, query[:, 0], (key, value),
+                                   held_reads(module.get_variable("cache", CURSOR), positions),
+                                   reads, starts, sinks, route=route)
 
     def _mixed_attended(self, query, key, value, positions, metadata: AttentionMetadata):
-        """A mixed call's attention: every valid token's keys and values go
-        into its row of the cache, then each decoding row's query reads its
-        row as a decode step does, and each prompt's queries read their row
-        up to their own slot. Its rows' caches are its whole visibility, so a
-        call that also carries a field of its own visibility (`honours`) is
-        refused by name rather than run without it."""
+        """Write mixed serving tokens into the cache, then decode active rows and prefill prompt pieces."""
         carried = self._unhonoured(metadata, "mixed")
         if carried:
             raise ValueError(f"{self.name}: a serving step's mixed call reads each row's cache as a decode "
@@ -1634,17 +1409,9 @@ class CausalSelfAttention(nn.Module):
         if not groups and self._one_work_list(store, query):
             return self._worked(store, query, index.value, positions[:rows], prompt, admitted.slots, starts,
                                 window)
-        reads = held_reads(index.value, positions[:rows])
-        paged = self._paged_route(store, query[0, :rows], starts is not None, self.sinks is not None)
-        kernel = None if paged is None else store.paged_of(generation.published(paged))
-        if kernel is not None:
-            decoded = store.decode(query[0, :rows], reads, kernel, self.ctx.attn_logit_softcap, starts,
-                                   self.sinks)
-            decoded = checkpoint_name(decoded[:, None], Residual.CONTEXT)
-        else:
-            decoded = self._decode_attention(
-                query[0, :rows, None], *store.read(),
-                jnp.maximum(positions[:rows] + 1, 1).astype(jnp.int32), starts, self.sinks)
+        decoded = self._decode_step(
+            store, query[0, :rows], store.read, held_reads(index.value, positions[:rows]),
+            jnp.maximum(positions[:rows] + 1, 1).astype(jnp.int32), starts, self.sinks)
         queries = query[0, rows:].reshape(pieces, width, *query.shape[2:])
         # A piece over a quantized or rotated cache reads its keys as the cache keeps them, from its row,
         # as its own prefill reads them back (`KVStore.read_rows`).
@@ -1680,11 +1447,7 @@ class CausalSelfAttention(nn.Module):
                                 prefilled.reshape(1, -1, *prefilled.shape[2:])], axis=1)
 
     def _one_work_list(self, store: KVStore, query) -> bool:
-        """Whether a mixed call's attention runs as one work list through the attention template (`_worked`):
-        where no quantized model's rule owns the call's products (`AttentionCase.quantized`: the work list's
-        decode forms them whole, past the rule), the attention selector takes the template for the call's
-        queries over its cache (`attention_kernels.ATTENTION`) and the template reads the cache's rows
-        (`KVStore.attends_rows`)."""
+        """Whether mixed decode + prompt pieces can run as one work list via `store.attend_rows`."""
         if not store.attends_rows(query, self.ctx.attn_logit_softcap):
             return False
         keys = jax.ShapeDtypeStruct((1, self.ctx.max_seq_len, self.ctx.num_kv_heads, self.ctx.head_dim),
@@ -1696,13 +1459,7 @@ class CausalSelfAttention(nn.Module):
 
     def _worked(self, store: KVStore, query, index, positions, prompt, slots, starts=None,
                 window: int | None = None) -> jax.Array:
-        """A mixed call's attention as one work list: its decoding rows' one query each and its
-        prompt pieces' queries, a batch row each, `[rows + pieces, W]`, through the attention template's
-        decode over the cache's rows where they lie (`KVStore.attend_rows`): a decoding row over its row's
-        filled slots (`held_reads`) from its window's first key (`starts`), a piece's query over its row's
-        slots up to its own (its prefix and its own earlier keys, written this step) within the layer's
-        `window`, a padding query over none, each head from its sink where the layer has them. No mask, no
-        row copied."""
+        """Pack decoding queries and prompt pieces into one `store.attend_rows` work list."""
         from dew.nn.kernels.templates import attention as template
 
         rows, (pieces, width) = index.shape[0], prompt.shape
@@ -1744,18 +1501,7 @@ class CausalSelfAttention(nn.Module):
 
     def _decode_masks(self, positions, rows: int, key_length: int, valid, history: dict[str, jax.Array]
                       ) -> tuple[jax.Array, jax.Array | None]:
-        """The layer's decode mask over the cache's filled slots (`valid`, None for every slot up to the
-        query's), and each row's first key under its window `[rows]`, None where the layer narrows
-        nothing: the kernels stand in for the mask with each row's key count and that start
-        (`_decode_attention`). A window at least the cache's capacity narrows nothing. A token of a block
-        read whole sees its block's earlier keys past the window too, its first key the earlier of the
-        window's and the block's (the call's spans over the groups the cache keeps, `history`), so the
-        step keeps its decode kernel. Where the cache keeps its keys' documents (`DOCUMENTS` in `history`, as
-        `KVCache.documents` numbers them whether or not the call names one; a serving store's pages keep
-        none, a request a row), the query reads its own document's keys alone: its row's last, contiguous,
-        from its first slot, which bounds the row's first key too. A start that is that alone narrows a
-        row only where it holds several documents, which the step decides as it runs (`_attended`).
-        """
+        """Build single-step decode mask and per-row window/document start slot `[rows]` (or None)."""
         from dew.nn.kernels.templates import attention as template
 
         own_start = None
@@ -1783,16 +1529,7 @@ class CausalSelfAttention(nn.Module):
 
     def _cached_call(self, positions, history: dict[str, jax.Array], held, *, named: bool
                      ) -> tuple[CrossDocuments, bool, int | None]:
-        """A cache call of several tokens at `positions` `[B, S]` (-1 for padding) over the keys
-        `held` `[B, K]` marks filled, as its documents, causality and window, each token's and each held
-        key's document as the cache keeps them (`DOCUMENTS`, its `history`'s, which `KVCache.documents`
-        numbers whether or not the call names any): a call naming its documents (`named`) by them, in
-        ascending order along the slots (`CrossDocuments`); one naming none continues its row's last
-        document, so it is one document a row, whose last keys are the call's tokens, the keys of that
-        document alone (a row prefilled packed reads none of an earlier one). Causality and the layer's
-        window, where it narrows the K keys, align to those keys, which is the cache's own mask
-        (`causal_attention_mask` over the slots); flash reads one document a row as packed sequences, and no
-        kernel needs a mask for them."""
+        """Resolve `(CrossDocuments, causal=True, window)` for a multi-token cached call."""
         window = self.ctx.sliding_window
         held = jnp.asarray(held, bool)
         kept = history[DOCUMENTS]
@@ -1823,10 +1560,7 @@ class CausalSelfAttention(nn.Module):
                      if getattr(metadata, name) is not None)
 
     def _output(self, attention, gate, batch: int, length: int, own_value, progress):
-        """Take the differential on the chosen heads where the layer carries DEX (`dew.nn.dex`), its lambda
-        annealed over the call's `progress` (`AttentionMetadata.progress`), exclude the own value where
-        the layer does and the call has one (None for a read of another sequence), gate the attended
-        values where it gates, then project them."""
+        """Apply optional DEX, XSA, output gating, nGPT norm, and output projection."""
         if self.ctx.dex is not None:
             # Lambda annealed over the run's updates, one row's apiece (`dew.nn.progress`), its learned value
             # outside a run.
@@ -1854,62 +1588,31 @@ class CausalSelfAttention(nn.Module):
 
 @dataclasses.dataclass(frozen=True)
 class AttentionMixer(MixerBase):
-    """Grouped-query attention with optional image- and block-bidirectional masking and M-RoPE.
-
-    Geometry, norms and kernel policy come from the decoder context. Image and
-    block bidirectionality, spatial rotary sections, NoPE and exclusive self
-    attention are this mixer's own fields, which a hybrid names on its attention
-    kind (`{"name": "attention", "fields": {"nope": true}}`).
-    """
+    """Grouped-query attention mixer config; fields map directly onto `CausalSelfAttention`."""
 
     residuals = (*QKV_RESIDUALS, Residual.OUTPUT_GATE, Residual.O_PROJ, Residual.CONTEXT,
                  Residual.ATTENTION_KEPT)
-    # Each token reads its ancestors' keys and its own (`call_visibility`).
     reads_forks = True
     draws_init_std = True
     drops_attention = True
 
     bidirectional_images: bool = False
-    """Whether a causal layer reads an image whole (`CausalSelfAttention.bidirectional_images`)."""
     bidirectional_blocks: bool = False
-    """Whether a causal layer reads a block whole (`CausalSelfAttention.bidirectional_blocks`)."""
     mrope_section: tuple[int, int, int] | None = None
     nope: bool = False
-    """No positional encoding: q and k enter the kernel unrotated and the
-    logits keep their scale (lm-engine's `position_embedding_type="nope"`,
-    Granite 4.0-H)."""
     alibi: bool = False
-    """Per-head linear key-position bias (`CausalSelfAttention.alibi`)."""
     exclusive_self_attention: bool = False
-    """XSA (arXiv 2603.09078, lm-engine's `exclusive_self_attention`): each
-    head's output loses its component along the token's own value
-    (`exclusive_self_attention`)."""
     gate_projection: Literal['query', 'own', 'head'] = 'query'
-    """Where the decoder's output gate comes from (`CausalSelfAttention.gate_projection`)."""
     qk_norm_weight: bool = True
-    """Whether the decoder's qk norm has a weight (`CausalSelfAttention.qk_norm_weight`): Muse
-    Glimmer's has none (modeling_muse_glimmer.py:307), nor Llama 4's L2 norm."""
     rotary_pairs: Literal['half', 'adjacent'] = 'half'
-    """The channels each rotary angle turns (`CausalSelfAttention.rotary_pairs`): halves, or
-    adjacent pairs, as Llama 4's rotated layers turn them."""
     qk_norm_after_rotary: bool = False
-    """Whether each head's queries and keys are normed after their rotation
-    (`CausalSelfAttention.qk_norm_after_rotary`), as Hunyuan's are."""
     temperature_tuning: tuple[float, float] | None = None
-    """A (floor_scale, attn_scale) that scales each query by its position (`temperature_scale`,
-    arXiv 2501.19399), as Llama 4's unrotated layers do; None scales none."""
     temperature_form: Literal['floored', 'log_ratio'] = 'floored'
-    """How `temperature_tuning` grows (`CausalSelfAttention.temperature_form`)."""
     qk_clip: QKClip | None = None
-    """Each head's length clipped in place of a head norm (`CausalSelfAttention.qk_clip`)."""
     relative_bias: RelativeBias | None = None
-    """An input-conditioned relative-position bias (`CausalSelfAttention.relative_bias`)."""
     projected_sinks: bool = False
-    """Each query's own projected sink (`CausalSelfAttention.projected_sinks`)."""
     short_convs: ShortConvs | None = None
-    """Causal short convolutions at its keys and values (`CausalSelfAttention.short_convs`)."""
 
-    # `CausalSelfAttention` reads the mixed call's `Admitted` layout, and its cached keys by their documents.
     mixed_step = True
     packed_cache = True
 

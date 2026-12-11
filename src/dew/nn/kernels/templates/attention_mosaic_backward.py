@@ -1,8 +1,4 @@
-"""The attention template's Mosaic GPU backward (`attention_mosaic.MosaicBackward`'s launches): D about each
-query's anchor from a training forward's split sums (`gradient.split_delta`), then a dQ launch and a dK/dV
-launch, `dq_finish`'s refinement between them, in either form, or the fast form's one launch, the dK/dV
-program adding each tile's dQ (`_launch_backward`). Each launch's programs walk the bundle's streams as the
-forward's do (`attention_mosaic_program`), the algebra's steps between its products."""
+"""Mosaic GPU backward orchestration: delta calculation, fused single-pass or split dQ + dK/dV launches."""
 
 import dataclasses
 import functools
@@ -16,6 +12,7 @@ from dew.nn.kernels import generation
 from dew.nn.kernels.templates import (
     attention_algebra as algebra,
     attention_gradient as gradient,
+    attention_program,
     bundles,
     mosaic,
 )
@@ -115,37 +112,17 @@ def _launch_backward(query, key, value, dout, peak0, total0, initial_term, maxim
                      family: mosaic.Family, interpret: bool, drop: Dropout | None = None,
                      rounded: bool = True, registered: BackwardRegisters | None = None,
                      certify: bool = False, query_only: bool = False):
-    """`gradients`' launch on this mainloop: D from the forward's split sums, each query's anchor key as the
-    first pass chose it, or from a fast-form call's output where it hands that alone (`anchor_value` None,
-    `_backward_delta`). Two launches: the dQ program's sums, their finish (`gradient.dq_finish`) and the
-    dK/dV program under its refined D, whose cotangents sum to 0 where the first pass's do not, the accurate
-    form's always, and a score hook's parameters', whose gradients need the refined D (`gradient.dq_issued`).
-    The fast form's one launch (`tiles.fused`, a call whose score hook, if any, takes no parameters, an
-    initial state's gradient from the first pass's D): the dK/dV program adding each tile's dQ atomically,
-    under the first pass's D and the forward's denominator, the derived default of such a call
-    (`MosaicBackward.derived`; in deterministic mode a full or causal one's, its adds in turn); two launches,
-    in a fixed order, otherwise. Returns what `gradients` takes: dQ, the softmax's
-    rows, each query's anchor key, the dQ parameters' gradients (`DQ_GRADS`; a head's as per-query sums `[1,
-    B, H, 1]`, which `gradients` sums over the batch), then dK, dV and the dK/dV parameters' (`DKV_GRADS`).
-    The query arrives the call's own: its logits are those of the query taken by `prescale` (`by_power`) at
-    `scale`, the scale left (`gradients`), which `spec` takes; dK and dV leave fp32 where the caller takes
-    them unrounded (`rounded`, `MosaicBackward.rounded`). Each launch states its registers by `registered`
-    (`_Backward.registers`). Under `certify` (`MosaicBackward.certify`, off in production) it returns last the
-    D about each query's anchor that `split_delta` took, which the dQ program's sums are about. An `offset`
-    `[B, H, Q]` (`attention_route.attend`'s `stats`) comes off D before either launch reads it, at the dQ
-    program's scale, and `dq_finish` keeps its refinement rounding's alone (`offset`)."""
+    """Run fused (`_coop_launch`/`_fused_launch`/`_dkv_launch`) or split (`_dq_launch` + `dq_finish` +
+    `_dkv_launch`) Mosaic backward launches and return the gradient tuple for `attention.gradients`."""
     spec = dataclasses.replace(spec, scale=scale, prescale=prescale)
     width, value_width = query.shape[-1], value.shape[-1]
-    # The accurate form's dQ program at its cotangents' unit scale (`gradient.unit_exponents`, row 6639),
-    # its dO-linear outputs taken back after `dq_finish`; the dK/dV program the call's own dO's.
-    unit = gradient.unit_exponents(dout, value, scale * prescale, accurate=accurate and not tiles.fused,
-                                   keys=key.dtype, reach=1.0 if drop is None else drop.reach)
-    queried = dout if unit is None else gradient.unit_scaled(dout, unit)
+    queried, offset, restore_unit = attention_program.unit_scaled_dq(
+        dout, value, offset, scale=scale * prescale, accurate=accurate and not tiles.fused,
+        keys_dtype=key.dtype, score_kinds=score_kinds, reach=1.0 if drop is None else drop.reach)
     anchor, delta, chosen, state_total = _backward_delta(
         query, queried, peak0, total0, maximum, key_index, anchor_value, shift, others, own, others_total,
         forward_total, value_width=value_width, interpret=interpret, drop=drop)
     if offset is not None:
-        offset = offset if unit is None else gradient.unit_scaled(offset, jnp.swapaxes(unit, 1, 2))
         delta = delta - offset
     # The family's swizzled tiles hold whole rows (`Family.column_unit`).
     query, key, value, dout, queried = (_columns(array, family.column_unit(array.dtype))
@@ -209,10 +186,9 @@ def _launch_backward(query, key, value, dout, peak0, total0, initial_term, maxim
     dq, refined, lost, denominator, mass, dq_grads = gradient.dq_finish(
         sums, forward_total, state_total, peak0, (total0, initial_term), maximum, anchor, delta,
         accurate=accurate, offset=offset)
-    if unit is not None:
-        rows_unit = jnp.swapaxes(unit, 1, 2)
-        dq, refined, lost, anchor, delta, *dq_grads = (gradient.unit_scaled(x, rows_unit, 1) for x in
-                                                       (dq, refined, lost, anchor, delta, *dq_grads))
+    if restore_unit is not None:
+        dq, refined, anchor, lost, dq_grads = restore_unit(dq, refined, anchor, lost, dq_grads)
+        delta = refined
     if query_only:
         return (jnp.swapaxes(dq, 1, 2)[..., :width],)
     dkv_spans, dkv_walk = key_gradient_walk()

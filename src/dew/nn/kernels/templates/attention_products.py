@@ -1,20 +1,4 @@
-"""A step's score products declared as a list with their combine (kernel-templates.md §3, §A rows 16a and 25),
-each combine lowered onto one call of the template, its one softmax over one value:
-
-- `SUM` (absorbed MLA's content and rope products): `q1·k1ᵀ + q2·k2ᵀ` is the one product of the queries and
-  the keys side by side along their width, `[q1 | q2]·[k1 | k2]ᵀ`, exactly (`summed`).
-- `Banded` (piecewise attention, FlagAttention's `piecewise_attention`): product `p` takes the keys a band of
-  distances from its query holds, the first those within `bands[0]`, the last every farther one. The keys
-  stand once a product side by side along the keys' axis, product `p`'s copy its own columns of the keys'
-  width (`[0 | k_p | 0]`) beside the queries side by side (`[q1 | q2 | ...]`), so each entry of copy `p` is
-  `q_p·k_p` exactly, the value twice over, and each query's spans hold its band's keys of copy `p` alone
-  (`selected`): a walk steps a copy's tiles where its band reaches them, both at a tile a band's edge cuts
-  (the spec's tile classes), one softmax across them. Its every form, mainloop and backward is the
-  template's own; the copies' gradients sum back (`jax.vjp` of the layout). Against one walk holding both
-  products' operands, a visited tile's logits cost `len(products)` times the products' width and the keys'
-  copies their bytes; the one walk needs a second query tile and key ring resident and, in the backward, a
-  dQ and dK accumulator a product (three at width 128 past a 64 x 64 tile on two consumers' registers).
-"""
+"""Multi-product attention score combines (`SUM`, `Banded`) lowered onto one `attention_route.attend` call."""
 
 import dataclasses
 import functools
@@ -40,17 +24,12 @@ from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.nn.sharding import concatenated, placed_alike
 
 SUM = "sum"
-"""The combine summing a step's products (`summed`)."""
-
 
 
 @dataclasses.dataclass(frozen=True)
 class Banded:
-    """The combine selecting a step's products by the distance of each key from its query (`selected`):
-    product 0 takes the keys within `bands[0]` of it, `|i - j| <= bands[0]`, product `p` those past
-    `bands[p - 1]` and within `bands[p]`, the last every key past `bands[-1]`; so `len(bands) + 1` products,
-    disjoint and covering every key by construction. A distance is a key's index less its query's place
-    (`selected`'s `places`)."""
+    """Distance-banded product selection: product `0` covers `|i - j| <= bands[0]`, `p` covers
+    `bands[p - 1] < |i - j| <= bands[p]`, and the last covers `|i - j| > bands[-1]`."""
 
     bands: tuple[int, ...]
 
@@ -63,8 +42,7 @@ class Banded:
 
 
 def summed(queries: Sequence[jax.Array], keys: Sequence[jax.Array]) -> tuple[jax.Array, jax.Array]:
-    """The query and key of the products `queries[p]·keys[p]ᵀ` summed: each side by side along its width, at
-    their common placement where an Explicit mesh places them apart (`sharding.concatenated`)."""
+    """Concatenate `queries` and `keys` along width so `sum_p q_p @ k_p^T` becomes one product."""
     _paired(queries, keys)
     return concatenated(queries, -1), concatenated(keys, -1)
 
@@ -72,15 +50,7 @@ def summed(queries: Sequence[jax.Array], keys: Sequence[jax.Array]) -> tuple[jax
 def selected(queries: Sequence[jax.Array], keys: Sequence[jax.Array], value: jax.Array, spans: KeySpans,
              combine: Banded, hooks: Hooks | None = None, places: jax.Array | None = None
              ) -> tuple[jax.Array, jax.Array, jax.Array, KeySpans, Hooks]:
-    """The one call of the template whose softmax is the products `queries[p]` `[B, Q, H, Dp]` by `keys[p]`
-    `[B, K, Hk, Dp]` over `value` `[B, K, Hk, Dv]` selected by `combine` (`Banded`) within `spans`, under
-    `hooks`: `(query, key, value, spans, hooks)` as the module's docstring lays them, each query's distances
-    counted from its place `places` `[B, Q]` (its index by default). A score hook's KEY and TILE parameters
-    stand once a copy and it reads each key's own index (`_copied_hooks`); a band's parameters and the
-    prologues are refused (each product's query and key take theirs before the call); a dropping call draws
-    each entry at its key's own place. A call wider than fp32 (`_wide`) keeps its sides' own dtypes, at
-    least fp32, where the kernels' copies take fp32 (`_widely`'s).
-    """
+    """Lower `Banded` products onto one padded-key/copied-value template call with per-band spans/hooks."""
     hooks = Hooks() if hooks is None else hooks
     products = _paired(queries, keys)
     if products != len(combine.bands) + 1:
@@ -110,11 +80,7 @@ def attend(queries: Sequence[jax.Array], keys: Sequence[jax.Array], value: jax.A
            combine: "str | Banded", hooks: Hooks | None = None, *, places: jax.Array | None = None,
            scale: float | None = None, natural: bool | None = None,
            accurate: bool | None = None) -> jax.Array:
-    """Attention whose logits are the products `queries[p]·keys[p]ᵀ` combined by `combine` (`SUM` or a
-    `Banded` selection), on the template's route (`attention_route.attend`): `[B, Q, H, Dv]`, differentiable
-    in every product's query and key, the value and the hooks. `scale` is a Python float, `D ** -0.5` by
-    default, `D` the summed products' width or a selected product's (the first's; give it where they
-    differ)."""
+    """Attend over `SUM` or `Banded` score products via `attention_route.attend` (XLA reference if >fp32)."""
     if combine == SUM:
         query, key = summed(queries, keys)
         dtypes = None
@@ -146,9 +112,7 @@ def attend(queries: Sequence[jax.Array], keys: Sequence[jax.Array], value: jax.A
 
 
 def _wide(*operands, hooks: Hooks | None = None) -> jnp.dtype | None:
-    """The dtype a call computes in where its operands or its score hook's sides are wider than fp32
-    (x64's), their widest, which the template's arithmetic in XLA ops takes (`_widely`): the route's
-    mainloops multiply and sum in fp32, which ties logits `2^24` and `2^24 + 1`; None for any other call."""
+    """Widest floating dtype >fp32 among operands and score sides, or None."""
     sides = () if hooks is None else [side.value for side in hooks.score.sides]
     floating = [x for x in (*operands, *sides) if jnp.issubdtype(x.dtype, jnp.floating)]
     widest = jnp.dtype(jnp.result_type(*floating)) if floating else None
@@ -157,21 +121,14 @@ def _wide(*operands, hooks: Hooks | None = None) -> jnp.dtype | None:
 
 def _widely(query, key, value, spans: KeySpans, hooks: Hooks | None, scale: float | None,
             wide: jnp.dtype, *, rounded_to=None) -> jax.Array:
-    """A wide call on the template's arithmetic in XLA ops at its dtype `wide` (`_wide`), forward and
-    backward (`reference`): its query and key under their prologues at their own dtypes first
-    (`prologues_taken`: a prologue sees its operand's dtype), then the query taken to `wide`, so the
-    softmax's dtype is the call's, not the query's alone (an fp32 query over fp64 keys ties logits `2^24`
-    and `2^24 + 1`); its output in the query's own dtype. Values a Banded call widened for its copies'
-    gradients weigh at their own dtype, `rounded_to` (the route's `operand_dtypes`): fp16 values under fp64
-    logits `[0, -18]` read 0, where weighed at fp32 they read 1.52e-8."""
+    """Run >fp32 calls via XLA `reference` after taking prologues in operand dtypes."""
     taken, key, hooks = prologues_taken(query, key, hooks)
     return reference(taken.astype(wide), key, value, spans, hooks, scale=scale,
                      rounded_to=rounded_to).astype(query.dtype)
 
 
 def _paired(queries: Sequence[jax.Array], keys: Sequence[jax.Array]) -> int:
-    """The count of products `queries[p]·keys[p]ᵀ`, at least two, each pair one width, every query of one
-    batch, length and head count and every key alike."""
+    """Validate paired `(queries, keys)` sequences (`>= 2` pairs with matching shapes)."""
     if len(queries) != len(keys) or len(queries) < 2:
         raise ValueError(f"a step's products pair a query with a key, two or more: {len(queries)} queries, "
                          f"{len(keys)} keys")
@@ -237,11 +194,7 @@ def _banded_spans(spans: KeySpans, combine: Banded, places: jax.Array | None) ->
 
 
 def _copied_hooks(hooks: Hooks, products: int, count: int, *, wide: jnp.dtype | None = None) -> Hooks:
-    """`hooks` over the keys' `products` copies (`selected`): its score hook given each key's own index, a
-    copy's taken back to its key's (`k % count`), in every mainloop and derivative alike; a KEY or TILE
-    parameter once a copy, a dropping call's draw at each copy's keys' own places. Read off the hook's
-    program at one tile, a shape-dependent hook reading its keys' indices at another would otherwise pass
-    unseen and read its copy's index."""
+    """Adapt score hooks, key-indexed sides, and dropout keys across `products` concatenated key copies."""
     for side in hooks.score.sides:
         if kind_of(side) is Kind.BAND:
             raise ValueError("a band's parameters hold each query's keys about it, which a selected call's "

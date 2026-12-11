@@ -1,14 +1,5 @@
-"""The attention template's Pallas Triton implementations (`dew.nn.kernels.templates.attention`): the
-forward (`TritonForward`, `forward`) and the backward (`TritonBackward`, `backward`), over any
-`KeySpans` and hooks, query heads grouped over their key heads.
-
-A program takes `block_q` queries of one batch row and query head and walks the key blocks its query
-block visits (`BlockMap`): the edges with the visibility predicate, the whole tiles between without it
-(their ids still compared where the call packs documents). Its online softmax starts from the hooks'
-initial state, `score_mod` traces into the score tile and `output_mod` into the normalized output tile,
-so a hook adds its own ops and nothing else. Heads narrower than a power of two ride in zero-padded,
-and the call's queries and keys pad to whole blocks, which their spans leave unread.
-"""
+"""Pallas-Triton attention mainloop (`dew.nn.kernels.templates.attention`): forward (`TritonForward`,
+`forward`) and backward (`TritonBackward`, `backward`) over `KeySpans` and hooks with GQA."""
 
 import dataclasses
 import functools
@@ -51,7 +42,6 @@ from dew.nn.kernels.templates.attention import (
     block_map,
     blocked,
     by_power,
-    gradients,
     interpreted_dot,
     kept_dtype,
     kernel_dot,
@@ -60,7 +50,6 @@ from dew.nn.kernels.templates.attention import (
     kinds_of,
     launch_arguments,
     launch_cotangent,
-    output_split,
     padded_call,
     prescaled,
     prologues_taken,
@@ -86,32 +75,17 @@ class Tiles:
 
 
 STAGES = 2
-"""A launch's pipeline stages: one tile loading beside the one consumed (`resources.Launch.floor`)."""
 LEAST = 16
-"""The fewest rows, and keys, a tile takes: one mma.sync instruction's sixteen, for a launch no tile of a
-warp's rows holds (a scaled fp32 training walk at width 256, its small weights fp32 and their products' sums
-beside its compensated sums: 272 registers a thread at 32 by 32, 136 at 16 by 32)."""
+"""Smallest tile extent (one `mma.sync` 16-row step) for high-register scaled fp32 walks."""
 
 EXTENTS = tuple(LEAST << power for power in range((BLOCK // LEAST).bit_length()))[::-1]
-"""The extents a tile takes along its queries or its keys, largest first: powers of two from `BLOCK` down to
-`LEAST`, the extents the algebra's laws hold at (tests/test_algebra_laws.py's `ROWS` and `KEYS`)."""
-
 WARPGROUP_ROWS = WARPS * 16
-"""The rows a warpgroup's product takes at least (PTX ISA: wgmma's and tcgen05's M of 64, four warps of 16
-rows), and the rows four warps' mma.sync products tile (sixteen a warp)."""
-
 MBARRIER_BYTES = 8
-"""An mbarrier object's bytes in shared memory (PTX ISA: a 64-bit opaque object)."""
 
 
 @dataclasses.dataclass(frozen=True)
 class _Staged:
-    """How Triton stages a launch's products on a target, matching compiled shared-memory allocations across
-    sm80-sm120 GPUs: a product of 16-bit operands of
-    `WARPGROUP_ROWS` rows at least on warpgroup MMA where the target issues it (`warpgroup`: Hopper's wgmma,
-    Blackwell's tcgen05, `tensor_memory`), each stream's tiles loaded by TMA a buffer every stage; else on
-    mma.sync, loaded by cp.async a buffer every stage but the one in use; fp32 operands on mma.sync's tf32
-    form (`fp32`)."""
+    """Triton shared-memory staging mode on a target (`wgmma`/`tcgen05` warpgroup MMA vs `mma.sync`)."""
 
     warpgroup: bool
     tensor_memory: bool
@@ -125,27 +99,22 @@ class _Staged:
         return cls(warpgroup, warpgroup and issuer == "tcgen05", fp32)
 
     def buffers(self, stages: int) -> int:
-        """The tiles a stream of `stages` holds in shared memory."""
         return stages if self.warpgroup else stages - 1
 
     def barrier_bytes(self, products: int) -> int:
-        """The bytes of the barriers a program's `products` wait on: tcgen05's two a product."""
         return 2 * MBARRIER_BYTES * products if self.tensor_memory else 0
 
 
 @dataclasses.dataclass(frozen=True)
 class Staging:
-    """A launch's shared memory as its model counts it: its `bytes`, equal to what Triton allocates where
-    `whole` is False, and where True at or above it, some tile of it counted whole that Triton's allocator
-    overlaps with others by their liveness."""
+    """Modelled Triton shared-memory bytes (`whole=True` marks an liveness-overlap upper bound)."""
 
     bytes: int
     whole: bool = False
 
 
 def _eligible(ba: tokamax.BoundArguments, target: targets.GpuTarget) -> bool:
-    """Whether a launch runs on `target`: a CUDA GPU, one dtype of `DTYPES` on the queries, keys and
-    values, and bf16 only from `generation.BF16_GPU` on, where Triton compiles its products."""
+    """Whether `target` compiles a Triton launch for `ba`'s operand dtypes."""
     query, key, value = (ba.arguments[name] for name in ("query", "key", "value"))
     capability = targets.capability(target.generation)
     return (capability is not None and query.dtype == key.dtype == value.dtype and query.dtype in DTYPES
@@ -153,11 +122,7 @@ def _eligible(ba: tokamax.BoundArguments, target: targets.GpuTarget) -> bool:
 
 
 def refused(spans: KeySpans, hooks: Hooks | None = None) -> Refusal | None:
-    """Why this mainloop takes no call over `spans` under `hooks`, or None: probability dropout
-    (`Hooks.drop`), which the plain-JAX mainloop handles instead; and a quantized call's rounding
-    (`Hooks.rounds`). A call's runs, several key intervals a query (`KeySpans`), walk their block map's
-    envelope with each entry masked by its runs (`within`), holding the rows' runs as a block's whole
-    (`_run_spec`)."""
+    """Refusal reason for unsupported `hooks` (dropout or quantized rounding), or None."""
     del spans
     if hooks is not None and hooks.drop is not None:
         return Refusal('dropout', "the Pallas-Triton mainloop takes no probability dropout (the route runs a "
@@ -171,18 +136,10 @@ def refused(spans: KeySpans, hooks: Hooks | None = None) -> Refusal | None:
 def unfitted(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None = None,
              *, scale: float | None = None, natural: bool = NATURAL, residuals: bool | Kept = False,
              certified: bool = False, out_dtype=None) -> Refusal | None:
-    """Why no config of `forward`'s launch, bound as it binds this call (`_forward_call`), fits the GPU: its
-    own fitting (`Template.fits`: its padding, the configs dividing it, the registers they hold and the
-    shared memory they stage), and where `certified` (the route's selected mainloop alone,
-    `attention_route._mainloop`) every config it derives, of its common op or the scaled one the call can
-    launch (`_fwd`), spilling as the GPU's assembler builds it (`_holding`), or None. The route then takes
-    another mainloop rather than a launch that cannot run; the backward's own launches hold the same tiles'
-    operands."""
+    """Refusal reason if no forward config fits (and certifies when `certified=True`), else None."""
     op, args, _ = _forward_call(query, key, value, spans, hooks, scale=scale, natural=natural,
                                 out_dtype=out_dtype)
-    # A scaled op before the common op whose walk launches it (`_fwd`'s `rare`), whatever order
-    # `launched_ops` lists them in: certifying the common op traces the scaled op's call, which would raise
-    # Exhausted where every config of it spilled before its own refusal was read.
+    # Certify the scaled op before the common op so tracing the common op never raises Exhausted first.
     ops = sorted(op.launched_ops(value.dtype), key=lambda each: not each.scaled)
     for each in ops if certified else (op,):
         refused = _holding(each, each.bind(*args, residuals=_kept(residuals), interpret=False), "forward",
@@ -193,11 +150,7 @@ def unfitted(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans
 
 
 def _holding(op: Template, ba: tokamax.BoundArguments, launch: str, *, certified: bool) -> Refusal | None:
-    """Why `op` runs no call of `ba` on the GPU in effect: no config its model fits, or where `certified`
-    every config it derives spilling as the GPU's assembler builds it alone (`tuning`'s `_certified`: each
-    refused, the next derived, to `LEAST` over four warps and eight), or None; a call it does not run at all
-    (`_eligible`: its operands of one dtype among them, a banded call's mixed ones the plain-JAX mainloop's,
-    whose backward would narrow the wider one) refused first."""
+    """Check target eligibility, resource fit, and optional ptxas certification for `op`."""
     target = generation.gpu_target()
     if not _eligible(ba, target):
         return Refusal('dtype', f"the Triton mainloop's {launch} takes queries, keys and values of one dtype "
@@ -215,9 +168,7 @@ def _holding(op: Template, ba: tokamax.BoundArguments, launch: str, *, certified
 
 def _tile_param(ref, kind: Kind, head, *, rows: pl.Slice | None = None, keys: pl.Slice | None = None,
                 origins=None):
-    """A hook parameter's values for a tile, as `kind` lays them out (`_param_spec`): the head's scalar, the
-    tile's entries over `keys` (forward/dQ) or `rows` (dK/dV), a singleton along an axis it does not vary on
-    (`scored`), or its output rows; a band's at `keys`'s column from `origins`, zeros past its band."""
+    """Read a hook parameter tile for `kind` over `keys` (forward/dQ) or `rows` (dK/dV)."""
     if kind is Kind.HEAD:
         return ref[head]
     if kind is Kind.OUTPUT and rows is not None:
@@ -236,23 +187,27 @@ def _tile_param(ref, kind: Kind, head, *, rows: pl.Slice | None = None, keys: pl
 
 def _tile_params(refs, kinds: tuple[Kind, ...], head, keys: pl.Slice, *, rows: pl.Slice | None = None,
                  pairs: dict[int, int] | None = None) -> list:
-    """Each score hook parameter's values for a tile (`_tile_param`), a band's read by its origins, the side
-    after it (`band_origins_of`)."""
+    """Read all score hook parameter tiles, pairing band sides with their origins."""
     pairs = band_origins_of(kinds) if pairs is None else pairs
     return [_tile_param(ref, kind, head, rows=rows, keys=keys,
                         origins=refs[pairs[index]] if index in pairs else None)
             for index, (ref, kind) in enumerate(zip(refs, kinds, strict=True))]
 
 
+def _tensor_spec(seq: int, width: int, *, fixed: bool = False, group: int = 1) -> pl.BlockSpec:
+    if fixed:
+        return pl.BlockSpec((None, seq, None, width),
+                            (lambda i, b, h: (b, 0, h, 0)) if group == 1
+                            else (lambda i, b, h: (b, 0, h // group, 0)))
+    return pl.BlockSpec((None, seq, None, width),
+                        (lambda i, b, h: (b, i, h, 0)) if group == 1
+                        else (lambda i, b, h: (b, i, h // group, 0)))
+
+
 def _forward_kernel(*refs, spec: algebra.Forward, score_kinds: tuple[Kind, ...],
                     output_kinds: tuple[Kind, ...], initial: bool, residuals: Kept, output_mod, block_k: int,
                     interpret: bool, maxima: bool):
-    """The forward's Triton mainloop: one program a query block and head walks the key tiles its form
-    gives it (every tile, the causal diagonal's, or the spans' block map), issuing the tile's two
-    products and calling the algebra between them (`attention_algebra`), its rows' sums scaled where its
-    spec is (`algebra.SCALED_WALK`, the scaled op's, `TritonForward.scaled`); with `maxima` it also writes
-    each row's running maximum, which the fold's guard over whole launches reads
-    (`algebra.walked_launches`)."""
+    """Pallas-Triton forward kernel body over one `(query_block, batch, head)`."""
     refs = list(refs)
     spans = bounds = ids = None
     if spec.form == "spans":
@@ -314,14 +269,7 @@ def _forward_kernel(*refs, spec: algebra.Forward, score_kinds: tuple[Kind, ...],
 
 @dataclasses.dataclass(frozen=True)
 class TritonForward(AttentionLaunch, Template[Tiles]):
-    """The template's forward in Pallas Triton over padded operands (`forward` pads them): queries
-    `[B, Qp, H, Dp]` over keys `[B, Kp, Hk, Dp]` and values `[B, Kp, Hk, Dvp]`, each query's keys
-    `start` to `end` `[B, Qp]` and, with documents, its id `[B, Qp]` against the keys' `[B, Kp]`; the
-    score and output hooks' parameters (`score_params`, `output_params`, laid out by `score_kinds` and
-    `output_kinds`) and the softmax's initial state. Returns the output `[B, Qp, H, Dvp]` and, with
-    `residuals`, each query's running maximum and denominator `[B, H, Qp]`, fp32, and the first key
-    holding the keys' maximum `[B, H, Qp]` int32, the backward's anchor (`algebra.Argmax`). `natural`
-    keeps the logits natural (`algebra.Forward.base2`)."""
+    """Pallas-Triton forward template over padded `[B, Qp, H, Dp]` and `[B, Kp, Hk, ...]` operands."""
 
     HOOKS = ("score_mod", "output_mod")
     name = "triton"
@@ -338,21 +286,12 @@ class TritonForward(AttentionLaunch, Template[Tiles]):
     scale: float = 1.0
     natural: bool = NATURAL
     scaled: bool = False
-    """Whether its kernel walks scaled (`algebra.SCALED_WALK`): the op a call some row of which can be scaled
-    launches in its common op's place (`_fwd`, `algebra.may_scale`), its own tiles derived from its own
-    registers and shared memory (`registers`, `staged_bytes`)."""
     largest: DTypeLike | None = None
-    """The dtype whose largest its output is within, held there (`algebra.largest_of`, derived where the
-    call's hooks are known, `_forward_call`); None where its output may pass it."""
     excluded: bool = True
-    """Whether its spans exclude a row of no mass, which then reads zero, else NaN (`KeySpans.excluded`)."""
     out_dtype: str | None = None
-    """Its output's dtype, the query's where None."""
 
     def launched_ops(self, dtype) -> tuple["TritonForward", ...]:
-        """The ops a call of values `dtype` launches (`_fwd`): this op, and where it walks unscaled and the
-        values can pass fp32's largest (`algebra.headroom`), the scaled op a call some row of which can be
-        scaled launches in its place (`algebra.may_scale`), its own tiles (`scaled`)."""
+        """Return `(self,)` or `(self, scaled_op)` when `dtype` may require scaled walks."""
         if self.scaled or not algebra.headroom(dtype):
             return (self,)
         return self, dataclasses.replace(self, scaled=True)
@@ -407,9 +346,8 @@ class TritonForward(AttentionLaunch, Template[Tiles]):
         if ids:
             in_specs += [per_query, whole_keys]
             arrays += [query_ids, key_ids]
-        in_specs += [pl.BlockSpec((None, block_q, None, width), lambda i, b, h: (b, i, h, 0)),
-                     pl.BlockSpec((None, keys, None, width), lambda i, b, h: (b, 0, h // group, 0)),
-                     pl.BlockSpec((None, keys, None, value_width), lambda i, b, h: (b, 0, h // group, 0))]
+        in_specs += [_tensor_spec(block_q, width), _tensor_spec(keys, width, fixed=True, group=group),
+                     _tensor_spec(keys, value_width, fixed=True, group=group)]
         arrays += [query, key, value]
         for param, kind in [*zip(score_params, self.score_kinds, strict=True),
                             *zip(output_params, self.output_kinds, strict=True)]:
@@ -425,7 +363,7 @@ class TritonForward(AttentionLaunch, Template[Tiles]):
         columns = outputs.axis(value, -1)
         stored = query.dtype if self.out_dtype is None else jnp.dtype(self.out_dtype)
         out_shape = [outputs.output(stored, rows, positions, heads_of, columns)]
-        out_specs = [pl.BlockSpec((None, block_q, None, value_width), lambda i, b, h: (b, i, h, 0))]
+        out_specs = [_tensor_spec(block_q, value_width)]
         if residuals is not Kept.NONE:
             out_shape += [outputs.output(jnp.float32, rows, heads_of, positions)] * 2
             out_specs += [per_row, per_row]
@@ -502,20 +440,8 @@ class TritonForward(AttentionLaunch, Template[Tiles]):
         return self.staging(ba, config, target).bytes
 
     def staging(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget) -> Staging:
-        """The shared memory Triton gives a program, as its compiles allocate it (`_Staged`): the key and
-        value tiles a stream buffers (an fp32 call's keys every stage, its tf32 products reading them where
-        they land), the query tile, and the weights' tile where it reaches the second product through shared
-        memory: an fp32 call's, and on mma.sync where Triton gives the two chained products their warps
-        along the values (the values' product's, converted first, along its longer side: fewer query rows
-        than value columns), the weights otherwise staying in registers; tcgen05's barriers. A training
-        walk converts its anchor's value row `[bq, Dv]` through shared memory, Triton's tile of it at most
-        four warps' rows (warpgroup MMA's at most 64 columns; tcgen05 stages a query tile a buffered stage
-        and a row's word). Each equal to the bytes Triton asked on every launch compiled but one form: a
-        training walk on mma.sync with fewer query rows than value columns, whose row's tile Triton
-        allocates in part, counted whole. Counted whole too, where Triton's allocator overlaps them with
-        other buffers by their liveness (a conservative upper bound): a scaled walk's small
-        weights' parts and its weights at the scale fp32, a per-key and a per-tile score parameter's tile
-        on its way to the logits' layout. tcgen05 stages a head's and a query's parameters, a word a row."""
+        """Modelled Triton forward shared memory (`whole=True` where allocator liveness overlap gives an
+        upper bound: scaled walks, key/tile score parameters, or short-query `mma.sync` split walks)."""
         query, value = ba.arguments["query"], ba.arguments["value"]
         size = jnp.dtype(query.dtype).itemsize
         width, value_width = query.shape[-1], value.shape[-1]
@@ -577,12 +503,7 @@ class TritonForward(AttentionLaunch, Template[Tiles]):
 
 def _param_staged(kind: Kind, rows: int, keys: int, stages: int, *, tensor_memory: bool,
                   summed: bool = False) -> int:
-    """The shared memory a score parameter of `kind` takes in a program of `rows` by `keys` streamed at
-    `stages`, its fp32 words (`TritonForward.staging`): a per-key one its keys' vector and a per-tile one its
-    tile, each on its way to the logits' layout, counted whole; where its gradient is `summed` in the
-    program (dK/dV's), a key's its tile and a tile's two, its gradient's beside it. On tcgen05
-    (`tensor_memory`) a head's word and a query's rows' each buffered stage (a dK/dV program streams its
-    queries' with its rows, `_dkv_staging`)."""
+    """Shared-memory bytes for a score parameter of `kind` (`summed=True` in dK/dV)."""
     if kind is Kind.KEY:
         return 4 * (rows * keys if summed else keys)
     if kind in TILED:
@@ -602,17 +523,8 @@ def _kept(residuals: bool | Kept | None) -> Kept:
 def _derived[T: (Tiles, BackwardTiles)](launch: Template[T], ba: tokamax.BoundArguments,
                                        target: targets.GpuTarget, tiles: Callable[[int, int, int], T], *,
                                        held: int, walked: int) -> T | None:
-    """A launch's tile from the facts (design §7, as the Mosaic mainloop's
-    `attention_mosaic_derivation._derived`), no space ranked: the tile a program holds whole (a forward's
-    queries, a backward's keys, the dK/dV launch's accumulated rows) `BLOCK`, four warps of `ROWS` each,
-    FlashAttention 2's 128 a program, and the tile it walks the largest of `EXTENTS` whose program holds
-    (`legal`: the block's shared memory and a thread's registers), stepping down the held tile only where no
-    walked one does; each dividing the call's padded extent it lies along (`held`, `walked`; a longer tile
-    holds padding alone). `tiles(held, walked, warps)` builds the config. Where products issue on the FMA
-    pipes rather than tensor cores (an fp32 call's IEEE products, `kernel_dot`), prefer the largest tile
-    allowing at least two resident programs per multiprocessor (`_resident`) to hide latency; tensor-core
-    launches keep the largest legal tile. A launch where every four-warp tile down to `LEAST` spills falls
-    back to eight warps; returns None if neither holds."""
+    """Derive the largest legal `(held, walked)` tile dividing padded extents (preferring `>= 2` resident
+    programs on fp32 FMA launches, falling back from 4 to 8 warps)."""
     fp32 = _Staged.of(target, ba.arguments["query"].dtype, held).fp32
     for warps in (WARPS, 2 * WARPS):
         legal = [config for rows in (extent for extent in EXTENTS if held % extent == 0)
@@ -626,10 +538,7 @@ def _derived[T: (Tiles, BackwardTiles)](launch: Template[T], ba: tokamax.BoundAr
 
 def _resident[T: (Tiles, BackwardTiles)](launch: Template[T], ba: tokamax.BoundArguments, config: T,
                                         target: targets.GpuTarget) -> int:
-    """The programs of a launch at `config` a multiprocessor holds at once: its threads' registers
-    (`registers`, at the allocator's step) and warps within its register file, as many as it
-    holds blocks, and its shared memory (`staged_bytes`) within the multiprocessor's, each program's
-    reservation its own (`resources.shared_programs`)."""
+    """Resident programs per SM at `config` under register and shared-memory budgets."""
     held = target.multiprocessor
     step = held.register_step
     warps = config.warps if isinstance(config, Tiles) else max(config.dq_warps, config.dkv_warps)
@@ -641,9 +550,7 @@ def _resident[T: (Tiles, BackwardTiles)](launch: Template[T], ba: tokamax.BoundA
 
 def _param_spec(kind: Kind, param: jax.Array, queries: int, keys: int, *,
                 walked: str = "queries") -> pl.BlockSpec:
-    """How a program reads a hook parameter of `kind` (`Kind`), stepping along `walked` ('queries' for
-    forward/dQ, 'keys' for dK/dV): a head's scalar from the whole `[H]`, else its batch row's and head's
-    block (`_block_of`) of `queries` by `keys` and full width/band."""
+    """BlockSpec for a hook parameter of `kind` stepping along `walked`."""
     if walked == "keys" and kind is Kind.OUTPUT:
         raise ValueError("an output hook's parameter has no score tile")
     if kind is Kind.HEAD:
@@ -655,10 +562,7 @@ def _param_spec(kind: Kind, param: jax.Array, queries: int, keys: int, *,
 
 
 def _block_of(kind: Kind, param: jax.Array, row, head, **walked) -> tuple:
-    """The block a program of batch row `row` and query head `head` reads of a parameter of `kind`, at its
-    `walked` axes' blocks and every other's first: a query's, key's or tile's `[B or 1, H or 1, ...]` at the
-    row and head it shares where it holds one for every row or head (`shared_place`: T5's `[1, H, Q, K]`
-    table read by every row, never broadcast), an output's at its own."""
+    """Block index map for a parameter of `kind`, preserving broadcast axes via `shared_place`."""
     if kind in (Kind.QUERY, Kind.KEY, Kind.TILE, Kind.BAND):
         row, head = shared_place(param.shape, row, head)
     return axes.placed(kind, {"batch": row, "heads": head, **walked}, 0)
@@ -682,49 +586,23 @@ def forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
 def forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None = None,
             *, scale: float | None = None, residuals: bool | Kept = False, natural: bool = NATURAL,
             interpret: bool = False, out_dtype=None):
-    """The template's forward (`TritonForward`) on `query` `[B, Q, H, D]` over `key` and `value`
-    `[B, K, Hk, D]` and `[B, K, Hk, Dv]` and the keys `spans` leaves each query: as
-    `dew.nn.kernels.templates.attention.reference` computes it, with `residuals` its running maxima and
-    denominators `[B, H, Q]` too, and each query's anchor key `[B, H, Q]` int32 (`backward` reads them
-    all): `True` or `Kept.SPLIT` the training walk's anchor and split sums, `Kept.OUTPUT` the plain walk's
-    output in their place (`output_split`, `takes_output_residuals`: no anchor key, as the Mosaic training
-    forward keeps where the call takes it). The operands pad to whole blocks of the largest tile and to
-    power-of-two head widths (`padded_call`). `natural` keeps the logits natural (`algebra.Forward.base2`).
-    `interpret` runs it on the CPU. Its output in `out_dtype`, the query's where None. A call over runs or
-    under dropout is refused (`refused`)."""
+    """Run forward attention on the Pallas-Triton mainloop (`TritonForward`)."""
     if reason := refused(spans, hooks):
         raise NotImplementedError(reason)
-    # The prologues taken as XLA's program before the launch (`prologues_taken`).
     query, key, hooks = prologues_taken(query, key, hooks)
     op, args, queries = _forward_call(query, key, value, spans, hooks, scale=scale, natural=natural,
                                       out_dtype=out_dtype)
-    value_width = value.shape[-1]
     kept = _kept(residuals)
     out = op(*args, residuals=kept, interpret=interpret)
-    if kept is Kept.NONE:
-        return out[:, :queries, :, :value_width]
-    if kept is Kept.OUTPUT:
-        out, peak, total = out
-        out, peak, total = out[:, :queries, :, :value_width], peak[:, :, :queries], total[:, :, :queries]
-        return out, peak, total, jnp.full(peak.shape, -1, jnp.int32), output_split(out)
-    out, peak, total, anchors, others, own, others_total, shift = out
-    return (out[:, :queries, :, :value_width], peak[:, :, :queries], total[:, :, :queries],
-            anchors[:, :, :queries],
-            Split(others[:, :, :queries, :value_width], own[:, :, :queries], others_total[:, :, :queries],
-                  shift[:, :, :queries]))
+    return program.unpad_forward(out, kept, queries, value.shape[-1])
 
 
 def _forward_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None,
                   *, scale: float | None, natural: bool, out_dtype=None) -> tuple[TritonForward, tuple, int]:
-    """`forward`'s launch, its padded operands (`padded_call`) and the call's queries before padding."""
+    """Build `(TritonForward, padded_args, queries)` for `forward` and `unfitted`."""
     hooks = Hooks() if hooks is None else hooks
     call = padded_call(query, key, value, spans, hooks, BLOCK)
-    initial = walked_initial(hooks.initial)
-    m0 = total0 = acc0 = None
-    if initial is not None:
-        m0, total0 = call.rows(initial.m, algebra.LEAST), call.rows(initial.total)
-        acc0 = jnp.pad(call.rows(initial.acc),
-                       ((0, 0),) * 3 + ((0, call.value.shape[-1] - value.shape[-1]),))
+    m0, total0, acc0 = program.padded_initial(call, hooks.initial) or (None, None, None)
     op = TritonForward(score_mod=hooks.score.fn, output_mod=hooks.output.fn,
                        score_kinds=kinds_of(hooks.score.sides),
                        output_kinds=kinds_of(hooks.output.sides),
@@ -740,13 +618,7 @@ def _forward_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: Key
 
 
 def _issued(a: jax.Array, b: jax.Array, *, interpret: bool, accurate: bool = False) -> jax.Array:
-    """A product the backward's derived forms issue (`Derived.step`'s `product`) as a tensor-core dot takes
-    it, `a @ b` summed in fp32: a float32 left operand (the forms' weights and cotangents) against a 16-bit
-    one narrowed by its parts, each scaled into the other's range and taken back after its product
-    (`algebra.cotangent_product`: a cotangent past a 16-bit dtype's largest stays finite), as the hand steps
-    narrowed theirs, the `accurate` form's in its three parts (one bf16 part loses resolution on dK's
-    cotangents); a dQ walk's accurate form issues its parts itself (`attention_program.accurate_sums`), each
-    of the other's dtype already."""
+    """Issue a backward tensor-core product, narrowing fp32 weights/cotangents via `cotangent_product`."""
     def dot(x: jax.Array, y: jax.Array) -> jax.Array:
         if not interpret:
             return kernel_dot(x, y, interpret=False)
@@ -893,22 +765,17 @@ def _dkv_kernel(ranges_ref, start_ref, end_ref, *refs, ids: bool, score_kinds: t
 
 
 def _spans_specs(per_rows, whole, ids: bool, runs: int | None = None) -> list:
-    """The specs of the spans' starts and ends, each query's `runs` intervals a row where it has them
-    (`_run_spec`), and, with documents, the queries' and keys' ids."""
+    """BlockSpecs for span starts/ends (with optional multi-run axis) and document ids."""
     bounds = per_rows if runs is None else _run_spec(per_rows, runs)
     return [bounds, bounds, *([per_rows, whole] if ids else [])]
 
 
 def _run_spec(per_rows, runs: int):
-    """`per_rows`' spec with an axis of `runs` more, taken whole: a call's runs' starts or ends, `[.., R]`,
-    which `within` reads run by run."""
     return pl.BlockSpec((*per_rows.block_shape, runs), lambda *grid: (*per_rows.index_map(*grid), 0))
 
 
 def _intervals(start_ref, end_ref, rows: pl.Slice | None = None) -> tuple[tuple[jax.Array, jax.Array], ...]:
-    """The queries' intervals at `rows` (every one where None) as `Coords.spans` holds them
-    (`algebra.intervals`): their starts and ends `[rows]`, one interval, or each of a call's runs loaded from
-    its own column (`_run_spec`), as no Pallas Triton lowering slices a loaded value."""
+    """Read `(start, end)` span intervals for `rows` (each run loaded from its own column)."""
     taken = slice(None) if rows is None else rows
     if len(start_ref.shape) == 1:
         return ((start_ref[taken], end_ref[taken]),)
@@ -916,8 +783,6 @@ def _intervals(start_ref, end_ref, rows: pl.Slice | None = None) -> tuple[tuple[
 
 
 def _seen(k_pos: jax.Array, intervals: tuple[tuple[jax.Array, jax.Array], ...], ids) -> jax.Array:
-    """Whether each query sees each key of `k_pos` `[1, bk]`: in an interval of its own (`within`), their
-    union where it has runs, of its document with `ids`."""
     return functools.reduce(jnp.logical_or, (within(k_pos, start[:, None], end[:, None], ids)
                                              for start, end in intervals))
 
@@ -971,23 +836,15 @@ class TritonBackward(AttentionLaunch, Template[BackwardTiles]):
         shared["blocks"] = block_map(KeySpans(start, end, query_ids, key_ids, key.shape[1]), config.block_q,
                                      config.block_k)
         sums = (others, own, others_total, forward_total) if self.split else None
-        # The accurate form's dQ launch at its cotangents' unit scale (`gradient.unit_exponents`, row 6639),
-        # its dO-linear outputs taken back; the dK/dV launch the call's own dO's.
-        unit = gradient.unit_exponents(dout, value, self.scale * self.prescale, accurate=self.accurate,
-                                       keys=key.dtype, per_head=Kind.HEAD in self.score_kinds)
-        queried = dout if unit is None else gradient.unit_scaled(dout, unit)
-        if offset is not None and unit is not None:
-            offset = gradient.unit_scaled(offset, jnp.swapaxes(unit, 1, 2))
-        dq_out = _dq_launch(query, key, value, queried, peak, total, initial_term, maximum, key_index,
-                            anchor_value, shift, sums, *spans, warps=config.dq_warps,
-                            stages=config.dq_stages, offset=offset, **shared)
-        if unit is not None:
-            dq_out = _unit_restored(dq_out, unit, self.score_kinds)
-        delta, anchor, peak, total = dq_out[1:5]
-        # Each query's anchor key as the dQ launch chose it, -1 where it took D about 0.
-        dkv_out = _dkv_launch(query, key, value, dout, peak, total, anchor, delta, dq_out[7], *spans,
-                              warps=config.dkv_warps, stages=config.dkv_stages, **shared)
-        return (*dq_out, *dkv_out), None
+        return program.two_pass_backward(
+            lambda queried, off: _dq_launch(
+                query, key, value, queried, peak, total, initial_term, maximum, key_index, anchor_value,
+                shift, sums, *spans, warps=config.dq_warps, stages=config.dq_stages, offset=off, **shared),
+            lambda m, tot, anc, dlt, ch: _dkv_launch(
+                query, key, value, dout, m, tot, anc, dlt, ch, *spans, warps=config.dkv_warps,
+                stages=config.dkv_stages, **shared),
+            dout, value, offset, scale=self.scale * self.prescale, accurate=self.accurate,
+            keys_dtype=key.dtype, score_kinds=self.score_kinds, per_head=Kind.HEAD in self.score_kinds), None
 
 
     def derived(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> BackwardTiles | None:
@@ -1030,14 +887,7 @@ class TritonBackward(AttentionLaunch, Template[BackwardTiles]):
 
 def _dq_staging(ba: tokamax.BoundArguments, config: BackwardTiles, target: targets.GpuTarget,
                 score_kinds: tuple[Kind, ...]) -> Staging:
-    """The shared memory Triton gives a dQ program (`_Staged`, `Staging`): the key and value tiles a stream
-    buffers, the query and output-gradient tiles, and the score cotangents' tile where it reaches dQ's
-    product through shared memory (an fp32 call's; on mma.sync where the chained products' warps run along
-    the values, as the forward's weights do, `TritonForward.staging`); tcgen05's barriers. Matches compiled
-    bytes on bf16 and fp32 launches on mma.sync and wgmma. Counted
-    whole where Triton's allocator overlaps them by liveness (at or above every compile): an fp16 call's
-    cotangents' tile, which Triton stages in part; tcgen05's key tile and cotangents' tile beside its
-    streams; a per-key and per-tile score parameter's."""
+    """Modelled Triton dQ shared memory (`whole=True` on fp16, `tcgen05`, or key/tile score params)."""
     query, value = ba.arguments["query"], ba.arguments["value"]
     size = jnp.dtype(query.dtype).itemsize
     width, value_width = query.shape[-1], value.shape[-1]
@@ -1063,14 +913,7 @@ def _dq_staging(ba: tokamax.BoundArguments, config: BackwardTiles, target: targe
 
 def _dkv_staging(ba: tokamax.BoundArguments, config: BackwardTiles, target: targets.GpuTarget,
                  score_kinds: tuple[Kind, ...]) -> Staging:
-    """The shared memory Triton gives a dK/dV program (`_Staged`, its products' rows its keys): the query and
-    output-gradient tiles a stream buffers, the key and value tiles, the weights' tile on its way to dV's
-    product, and its query rows' words a buffered stage (`_dkv_launch`'s per-query operands: the spans'
-    start and end, the forward's five rows, a query's ids and per-query score parameters, a word each).
-    Matches compiled bytes on bf16 launches on mma.sync before Hopper and on Blackwell. An fp16 or fp32 call,
-    Hopper and warpgroup MMA stage additional walk tiles that Triton's allocator overlaps by liveness; these
-    are counted whole as the walk's widest fp32 tile (for fp16, four score tiles and two widest tiles), plus
-    per-key and per-tile score parameters and their gradients."""
+    """Modelled Triton dK/dV shared memory (`whole=True` when allocator liveness overlap gives a bound)."""
     query, value = ba.arguments["query"], ba.arguments["value"]
     size = jnp.dtype(query.dtype).itemsize
     width, value_width = query.shape[-1], value.shape[-1]
@@ -1107,24 +950,9 @@ def _per_row(query: jax.Array, param: jax.Array) -> outputs.Output:
 
 
 def _geometry(query, key, value):
-    """A backward launch's sizes: rows, padded queries, query heads, widths, padded keys, a key head's
-    group."""
     batch, queries, heads, width = query.shape
     keys, kv_heads, value_width = key.shape[1], key.shape[2], value.shape[-1]
     return batch, queries, heads, width, keys, value_width, heads // kv_heads
-
-
-def _unit_restored(dq_out: tuple, unit: jax.Array, score_kinds: tuple[Kind, ...]) -> tuple:
-    """A dQ launch's outputs (`_dq_launch`) at its call's dO from its unit scale (`gradient.unit_exponents`'s
-    `unit`, `[B, Qp, H]`): dQ, `D - c`, `c`, what the refinement's rounding lost and the hooks' gradients a
-    query's power each, a head's partials its head's (`per_head`); the softmax's rows and anchors as they
-    are."""
-    rows = jnp.swapaxes(unit, 1, 2)
-    dq, refined, anchor, peak, total, mass, lost, chosen, *grads = dq_out
-    back = functools.partial(gradient.unit_scaled, sign=1)
-    grads = gradient.unit_restored_grads(grads, [kind for kind in score_kinds if kind in DQ_GRADS], rows)
-    return (back(dq, unit), back(refined, rows), back(anchor, rows), peak, total, mass, back(lost, rows),
-            chosen, *grads)
 
 
 def _dq_launch(query, key, value, dout, peak, total, initial_term, maximum, key_index, anchor_value, shift,
@@ -1132,13 +960,7 @@ def _dq_launch(query, key, value, dout, peak, total, initial_term, maximum, key_
                score_kinds: tuple[Kind, ...], scale: float, prescale: float, grad_scale: float,
                how: algebra.Recompute, block_q: int, block_k: int, warps: int, stages: int, accurate: bool,
                interpret: bool, offset: jax.Array | None = None) -> tuple[jax.Array, ...]:
-    """The backward's dQ launch over padded operands (`backward` pads them): a program per query block
-    and query head runs the dQ program (`attention_program.dq_program`) over the key blocks the block map
-    gives it, from the forward's split `sums` or, where None, its own first pass. Returns dQ
-    `[B, Qp, H, Dp]` fp32, `D - c`, `c`, `m`, `T`, the keys' mass and what `D - c`'s rounding lost
-    (`gradient.dq_finish`) `[B, H, Qp]`, the anchor key it took
-    (-1 where about 0) `[B, H, Qp]` int32, and the gradients of the score hook's head (`[nQb, B, H, 1]`
-    partials) and query (`[B, H, Qp]`) parameters."""
+    """Launch the Triton dQ kernel across `(q_blocks, batch, heads)`."""
     from jax.experimental.pallas import triton as plgpu
 
     batch, queries, heads, width, keys, value_width, group = _geometry(query, key, value)
@@ -1146,19 +968,16 @@ def _dq_launch(query, key, value, dout, peak, total, initial_term, maximum, key_
     ids = query_ids is not None
     per_query = pl.BlockSpec((None, block_q), lambda i, b, h: (b, i))
     per_head = pl.BlockSpec((None, None, block_q), lambda i, b, h: (b, h, i))
+    q_value_spec = _tensor_spec(block_q, value_width)
     in_specs = [pl.BlockSpec((None, None, 2), lambda i, b, h: (b, i, 0)),
                 *_spans_specs(per_query, pl.BlockSpec((None, keys), lambda i, b, h: (b, 0)), ids,
                               start.shape[2] if start.ndim == 3 else None),
-                pl.BlockSpec((None, block_q, None, width), lambda i, b, h: (b, i, h, 0)),
-                pl.BlockSpec((None, keys, None, width), lambda i, b, h: (b, 0, h // group, 0)),
-                pl.BlockSpec((None, keys, None, value_width), lambda i, b, h: (b, 0, h // group, 0)),
-                pl.BlockSpec((None, block_q, None, value_width), lambda i, b, h: (b, i, h, 0)),
-                per_head, per_head, per_head, per_head, per_head,
-                pl.BlockSpec((None, block_q, None, value_width), lambda i, b, h: (b, i, h, 0)), per_head]
+                _tensor_spec(block_q, width), _tensor_spec(keys, width, fixed=True, group=group),
+                _tensor_spec(keys, value_width, fixed=True, group=group), q_value_spec,
+                per_head, per_head, per_head, per_head, per_head, q_value_spec, per_head]
     arrays = [bounds, start, end, *([query_ids, key_ids] if ids else []), query, key, value, dout, peak,
               total, initial_term, maximum, key_index, anchor_value, shift]
     if sums is not None:
-        # The forward's split sums `[B, H, Qp, Dvp]` and `[B, H, Qp]` twice, and its denominator.
         in_specs += [pl.BlockSpec((None, None, block_q, value_width), lambda i, b, h: (b, h, i, 0)),
                      per_head, per_head, per_head]
         arrays += list(sums)
@@ -1168,13 +987,11 @@ def _dq_launch(query, key, value, dout, peak, total, initial_term, maximum, key_
     for param, kind in zip(score_params, score_kinds, strict=True):
         in_specs.append(_param_spec(kind, param, block_q, keys))
         arrays.append(param)
-    # Its outputs as its query's and parameters' axes (`outputs.Output`).
     rows, positions, heads_of, depth = (outputs.axis(query, index) for index in range(4))
     out_shape = [outputs.output(jnp.float32, rows, positions, heads_of, depth),
                  *[outputs.output(jnp.float32, rows, heads_of, positions)] * 6,
                  outputs.output(jnp.int32, rows, heads_of, positions)]
-    out_specs = [pl.BlockSpec((None, block_q, None, width), lambda i, b, h: (b, i, h, 0)),
-                 *[per_head] * 7]
+    out_specs = [_tensor_spec(block_q, width), *[per_head] * 7]
     for param, kind in zip(score_params, score_kinds, strict=True):
         match kind:
             case Kind.HEAD:
@@ -1185,28 +1002,20 @@ def _dq_launch(query, key, value, dout, peak, total, initial_term, maximum, key_
                 out_specs.append(per_head)
     kernel = functools.partial(_dq_kernel, ids=ids, score_kinds=score_kinds,
                                score_mod=score_mod, scale=scale, prescale=prescale, grad_scale=grad_scale,
-                               how=how,
-                               block_k=block_k,
-                               split=sums is not None, accurate=accurate, interpret=interpret,
-                               offset=offset is not None)
-    out = launches.pallas_call(
+                               how=how, block_k=block_k, split=sums is not None, accurate=accurate,
+                               interpret=interpret, offset=offset is not None)
+    return tuple(launches.pallas_call(
         kernel, grid=(queries // block_q, batch, heads), in_specs=in_specs, out_specs=out_specs,
         out_shape=out_shape, interpret=interpret, name="attention_dq",
         compiler_params=plgpu.CompilerParams(num_warps=warps, num_stages=stages),
-    )(*arrays)
-    return tuple(out)
+    )(*arrays))
 
 
 def _dkv_launch(query, key, value, dout, peak, total, anchor, delta, key_index, start, end, query_ids,
                 key_ids, score_params, *, blocks, score_mod, score_kinds: tuple[Kind, ...], scale: float,
                 prescale: float, grad_scale: float, how: algebra.Recompute, block_q: int, block_k: int,
                 warps: int, stages: int, accurate: bool, interpret: bool) -> tuple[jax.Array, ...]:
-    """The backward's dK/dV launch over padded operands: a program per key block and query head walks the
-    query blocks the block map gives it, under the dQ launch's softmax at the dQ launch's tiles (a
-    product rounds by its shape, so the logits it weighs each entry by are the very ones the dQ launch
-    normalized); returns the query head's dK and dV `[B, Kp, H, Dp]` fp32, which `backward` sums over
-    each key head's group, and the gradients of the score hook's key (`[B, H, Kp]`) and tile
-    (`[B, H, Qp, Kp]`) parameters."""
+    """Launch the Triton dK/dV kernel across `(k_blocks, batch, heads)`."""
     from jax.experimental.pallas import triton as plgpu
 
     batch, queries, heads, width, keys, value_width, group = _geometry(query, key, value)
@@ -1217,29 +1026,24 @@ def _dkv_launch(query, key, value, dout, peak, total, anchor, delta, key_index, 
     in_specs = [pl.BlockSpec((None, None, 2), lambda j, b, h: (b, j, 0)),
                 *_spans_specs(whole_queries, pl.BlockSpec((None, block_k), lambda j, b, h: (b, j)), ids,
                               start.shape[2] if start.ndim == 3 else None),
-                pl.BlockSpec((None, queries, None, width), lambda j, b, h: (b, 0, h, 0)),
-                pl.BlockSpec((None, block_k, None, width), lambda j, b, h: (b, j, h // group, 0)),
-                pl.BlockSpec((None, block_k, None, value_width), lambda j, b, h: (b, j, h // group, 0)),
-                pl.BlockSpec((None, queries, None, value_width), lambda j, b, h: (b, 0, h, 0)),
-                *[whole_head] * 5]
+                _tensor_spec(queries, width, fixed=True), _tensor_spec(block_k, width, group=group),
+                _tensor_spec(block_k, value_width, group=group),
+                _tensor_spec(queries, value_width, fixed=True), *[whole_head] * 5]
     arrays = [ranges, start, end, *([query_ids, key_ids] if ids else []), query, key, value, dout, peak,
               total, anchor, delta, key_index]
     for param, kind in zip(score_params, score_kinds, strict=True):
         in_specs.append(_param_spec(kind, param, queries, block_k, walked="keys"))
         arrays.append(param)
-    # Its outputs as its operands' axes (`outputs.Output`): each query head's dK and dV over the keys.
     rows, heads_of, padded = outputs.axis(query, 0), outputs.axis(query, 2), outputs.axis(key, 1)
     out_shape = [outputs.output(jnp.float32, rows, padded, heads_of, outputs.axis(query, 3)),
                  outputs.output(jnp.float32, rows, padded, heads_of, outputs.axis(value, 3))]
-    out_specs = [pl.BlockSpec((None, block_k, None, width), lambda j, b, h: (b, j, h, 0)),
-                 pl.BlockSpec((None, block_k, None, value_width), lambda j, b, h: (b, j, h, 0))]
+    out_specs = [_tensor_spec(block_k, width), _tensor_spec(block_k, value_width)]
     aliases = {}
     for param, kind in zip(score_params, score_kinds, strict=True):
         if kind == Kind.KEY:
             out_shape.append(_per_row(query, param))
             out_specs.append(pl.BlockSpec((None, None, block_k), lambda j, b, h: (b, h, j)))
         elif kind in TILED:
-            # Entries no program visits keep their zeros: the output aliases a zero input.
             spec = (pl.BlockSpec((None, None, queries, block_k), lambda j, b, h: (b, h, 0, j))
                     if kind is Kind.TILE
                     else pl.BlockSpec((None, None, queries, param.shape[-1]), lambda j, b, h: (b, h, 0, 0)))
@@ -1251,25 +1055,20 @@ def _dkv_launch(query, key, value, dout, peak, total, anchor, delta, key_index, 
             out_specs.append(spec)
     kernel = functools.partial(_dkv_kernel, ids=ids, score_kinds=score_kinds,
                                score_mod=score_mod, scale=scale, prescale=prescale, grad_scale=grad_scale,
-                               how=how,
-                               block_q=block_q, accurate=accurate, interpret=interpret)
-    out = launches.pallas_call(
+                               how=how, block_q=block_q, accurate=accurate, interpret=interpret)
+    return tuple(launches.pallas_call(
         kernel, grid=(keys // block_k, batch, heads), in_specs=in_specs, out_specs=out_specs,
         out_shape=out_shape, input_output_aliases=aliases, interpret=interpret,
         name="attention_dkv",
         compiler_params=plgpu.CompilerParams(num_warps=warps, num_stages=stages),
-    )(*arrays)
-    return tuple(out)
+    )(*arrays))
 
 
 def _backward_op(*, score_mod, score_kinds: tuple[Kind, ...], score_dtypes: tuple[str, ...], scale: float,
                  prescale: float, split: bool, natural: bool, accurate: bool,
                  initial: bool) -> TritonBackward:
-    """The Triton mainloop's two launches under one tuning decision (`TritonBackward`), recomputing the
-    weights as a forward of the call's form computed them (`algebra.recompute`), from the call's own query
-    taken by `prescale` (`attention.prescale`) for its logits alone."""
-    how = algebra.recompute(algebra.Forward("full", 0, ids=False, scale=scale, score_mod=score_mod,
-                                            natural=natural, initial=initial, prescale=prescale))
+    """Build a `TritonBackward` matching a forward of `(scale, score_mod, natural, initial, prescale)`."""
+    how = program.recompute_for(scale, score_mod, natural=natural, initial=initial, prescale=prescale)
     return TritonBackward(score_mod=score_mod, score_kinds=score_kinds, scale=scale,
                           score_dtypes=score_dtypes, split=split, how=how, accurate=accurate,
                           prescale=prescale)
@@ -1279,9 +1078,7 @@ def backward_unfitted(query: jax.Array, key: jax.Array, value: jax.Array, spans:
                       hooks: Hooks | None, dout: jax.Array, *, residuals: tuple, scale: float | None = None,
                       natural: bool = NATURAL, accurate: bool = ACCURATE, certified: bool = False
                       ) -> Refusal | None:
-    """Why no config of `backward`'s launches, bound as `gradients` binds this call (`launch_arguments`),
-    fits the GPU (`Template.fits`), and where `certified` holds as its assembler builds it (`_holding`), or
-    None: the route then takes another mainloop (`attention_route`)."""
+    """Refusal reason if no backward config fits (and certifies when `certified=True`), else None."""
     hooks = Hooks() if hooks is None else hooks
     walked_initial(hooks.initial)
     dout = launch_cotangent(dout, query.dtype, hooks, residuals[1])
@@ -1297,32 +1094,19 @@ def backward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans
              split: bool = True, scale: float | None = None, natural: bool = NATURAL,
              accurate: bool = ACCURATE, interpret: bool = False, rounded: bool = True,
              offset: jax.Array | None = None) -> Gradients:
-    """The template's backward on the Triton mainloop (`gradients`, `TritonBackward`), from the forward's
-    `residuals`: its maxima, denominators, anchor keys and split sums (`forward`'s, which it takes again
-    where None). With `split`, D comes from the split sums; without, the dQ launch takes its own first pass
-    over the keys (`gradient.off_anchor`). `natural` keeps the forward's logits natural; `accurate` takes
-    the backward's accurate form (`ACCURATE`). `interpret` runs it on the CPU. A call over runs or under
-    dropout is refused (`refused`). Its query's and key's gradients are under their prologues
-    (`attention_route._pulled` takes them back)."""
+    """Run backward attention on the Pallas-Triton mainloop (`TritonBackward`)."""
     if reason := refused(spans, hooks):
         raise NotImplementedError(reason)
-    # The prologues taken as XLA's program before the launch (`prologues_taken`).
-    query, key, hooks = prologues_taken(query, key, hooks)
-    if residuals is None:
-        plain = Hooks() if hooks is None else Hooks(score=hooks.score, initial=hooks.initial)
-        _, maxima, totals, anchors, sums = forward(query, key, value, spans, plain, scale=scale,
-                                                   residuals=Kept.SPLIT, natural=natural, interpret=interpret)
-        residuals = maxima, totals, anchors, sums
     initial = hooks is not None and hooks.initial is not None
-    # Values whose sums the forward may scale (`algebra.headroom`, `algebra.SCALED_WALK`) take D from the
-    # split sums at their rows' scale (`attention_gradient.split_delta`), the pass their tiles are derived
-    # for, in either form; so does a call whose row of no mass reads NaN (`KeySpans.excluded`), whose
-    # forward denominator carries it (a first pass recomputes it 0).
+    # Scaled-walk values and unexcluded massless rows read D from the forward split sums.
     split = split or algebra.headroom(value.dtype) or not spans.excluded
 
     def launch(*arrays, **params):
         return _backward_op(**params, split=split, natural=natural, accurate=accurate,
                             initial=initial)(*arrays, interpret=interpret)
 
-    return gradients(launch, query, key, value, spans, hooks, dout, residuals, block=BLOCK, scale=scale,
-                     rounded=rounded, offset=offset)
+    return program.backward_call(
+        lambda q, k, v, sp, h: forward(q, k, v, sp, h, scale=scale, residuals=Kept.SPLIT, natural=natural,
+                                       interpret=interpret),
+        launch, query, key, value, spans, hooks, dout, residuals, block=BLOCK, scale=scale, rounded=rounded,
+        offset=offset)

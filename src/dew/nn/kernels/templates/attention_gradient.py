@@ -1,10 +1,5 @@
-"""The attention backward's tile algebra, what lies between its products (S = Q·Kᵀ, dP = dO·Vᵀ, then dV, dK
-and dQ) on natural logits: a tile's logits recomputed under the score hook and their derivatives
-(`tile_logits`, `scored`, `pulled`), its weights and score cotangents
-(`attention_backward_algebra.softmax_cotangents`), each query's dQ sums about its anchor key (`DqSums`,
-`dq_issued`, `dq_finish`), the anchors themselves (`off_anchor`, `centre_step`) and the dropout's
-(`dropped_products`). The forward's algebra and the products' operand parts every launch shares are
-`attention_algebra`'s; the declared backward and its derived forms `attention_backward_algebra`'s."""
+"""Attention backward tile algebra: score hooks and slopes, off-anchor/split D deltas, dQ accumulators,
+and dropout centring."""
 
 import math
 from collections.abc import Callable, Mapping
@@ -48,27 +43,18 @@ from dew.nn.precision import (
 
 def tile_logits(score_mod, product: jax.Array, seen: jax.Array | None, q_pos, k_pos, params, *, scale: float,
                 slopes: bool = False):
-    """A backward tile's logits from its product `Q·Kᵀ` taken by `scale`, under `score_mod`, -inf where
-    unseen (`seen`; None, a tile every query sees whole), and with `slopes` its entries' derivatives
-    (`scored`)."""
+    """Scaled, hooked, and masked tile logits plus optional pointwise hook slopes."""
     logits, derivatives = scored(score_mod, product * scale, q_pos, k_pos, params, slopes=slopes)
     return where_seen(seen, logits, -jnp.inf), derivatives
 
 
 def where_seen(seen: jax.Array | None, entries: jax.Array, unseen: float) -> jax.Array:
-    """A tile's `entries` where `seen`, `unseen` elsewhere; every entry where `seen` is None (a tile every
-    query sees whole, which a mainloop gives no mask)."""
+    """Replace unseen entries with `unseen`, or return `entries` unchanged when `seen` is None."""
     return entries if seen is None else jnp.where(seen, entries, unseen)
 
 
 def scored(score_mod, logits, q_pos, k_pos, params, *, slopes: bool):
-    """`score_mod` on the scaled logits, in fp32, and with `slopes` each entry's derivative of it along
-    the logits and along each parameter, a tile apiece: `score_mod` being pointwise in the entries, they
-    are the whole of its pullback (`pulled`). They are its reverse-mode pullback's transpose applied to
-    each input's ones, on the hook's own tile and layouts, so a hook through a `jax.custom_vjp`
-    differentiates as the reference's does and a hook reads its arguments at the ranks it is called
-    with. An integer parameter has no derivative: its slopes are zeros. Without a hook, the logits and
-    no slopes."""
+    """Apply `score_mod` in fp32 and, when `slopes=True`, return pointwise input/parameter slopes."""
     if score_mod is None:
         return logits, None
     if not slopes:
@@ -100,13 +86,7 @@ ROW_SUMS: Mapping[Kind, Callable[[jax.Array], jax.Array]] = MappingProxyType({
 
 def pulled(cotangents, slopes, seen, kinds: tuple[Kind, ...],
            sums: Mapping[Kind, Callable[[jax.Array], jax.Array]] = ROW_SUMS):
-    """The score cotangents `cotangents` through `score_mod`, its entries' derivatives `slopes`
-    (`scored`; None without a hook): the logits' tile, and each parameter's, a head's or a query's its
-    queries' sums `[block_q]`, a key's its keys' `[block_k]`, each by its kind's of `sums` (the mainloop's
-    own where it takes one, `Family.column_sums`, or a tile whose rows are its keys'), a tile's the tile;
-    None for a kind `sums` omits, whose gradient the mainloop does not write. Each entry is masked before
-    any sum, so one the call never sees (padding, another document) adds nothing even where the hook's
-    derivative there is not finite. fp32."""
+    """Pull `cotangents` through `score_mod` `slopes`, masking unseen entries before reducing by `kinds`."""
     if slopes is None:
         return cotangents, ()
     logits = where_seen(seen, cotangents * slopes[0], 0.0)
@@ -122,12 +102,7 @@ def pulled(cotangents, slopes, seen, kinds: tuple[Kind, ...],
 
 
 class OffAnchor(NamedTuple):
-    """The backward's first pass weighed against the forward's maximum m, so no running maximum rescales
-    a sum: the denominator `total` `[bq]`, and of every key but the forward's maximum key c
-    (`Argmax.key`) the weighted values `others` `B = sum_{j != c} e_j v_j` `[bq, Dv]` (the mainloop's
-    product of `off_anchor_weights`' narrowed weights with the values), their weights' sum
-    `others_total`, and c's own weight `own`, each `e_j = exp(s_j - m)` rounded as the forward rounds it,
-    fp32."""
+    """First-pass backward sums at the forward maximum, keeping the anchor key apart from `others`."""
 
     total: jax.Array
     others: jax.Array
@@ -137,11 +112,7 @@ class OffAnchor(NamedTuple):
 
 def off_anchor_start(peak0: jax.Array, total0: jax.Array, maximum: jax.Array, width: int,
                      shift: jax.Array) -> tuple[OffAnchor, jax.Array]:
-    """The first pass from the softmax's initial state (its maximum and denominator) weighed at the
-    forward's `maximum`, its sums at each row's `2^-shift` (the forward's scale, `Scale`), and that state's
-    denominator there, unshifted; its share of D enters as that weight over the total times its values'
-    mean's product with the cotangent (`off_anchor_delta`), never `acc0 · dO`, which overflows where the
-    state's sums are near fp32's largest."""
+    """Initialize `OffAnchor` sums from the initial softmax state at `maximum` and row `shift`."""
     # The fold's maximum is the state's taken to base 2 and back, which may round it an ulp below.
     carried = jnp.where(peak0 == -jnp.inf, 0.0, jnp.exp(jnp.minimum(peak0 - maximum, 0.0)))
     state_total = total0 * carried
@@ -154,12 +125,7 @@ def off_anchor_start(peak0: jax.Array, total0: jax.Array, maximum: jax.Array, wi
 def off_anchor_weights(logits: jax.Array, maximum: jax.Array, at_anchor: jax.Array,
                        dtype, shift: jax.Array, how: Recompute = PLAIN
                        ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-    """A tile's weights `exp(s - m)` at the forward's maximum, fp32, at the forward's weights' shift,
-    `2^-min(shift, WEIGHT_SHIFT)`; them narrowed to the values' `dtype` as the forward rounds
-    them, zero at the anchor key (`at_anchor`), the left operand of `B`'s product; the anchor key's
-    weight as it is, fp32, as the forward keeps it (`algebra.anchor_split`); and the weights that shift
-    would push below fp32's least normal, unshifted and narrowed, whose product the mainloop issues apart
-    (`off_anchor`), as the forward's small weights' (`at_scale`)."""
+    """Shifted weights, anchor-zeroed `dtype` weights, anchor weight, and subnormal-tail weights."""
     exponentials = below(logits, maximum, how)
     weight = expand(jnp.minimum(shift, WEIGHT_SHIFT), exponentials)
     small = jnp.where(exponentials < power2(jnp.float32(1.0), weight - 126.0), exponentials, 0.0)
@@ -170,10 +136,7 @@ def off_anchor_weights(logits: jax.Array, maximum: jax.Array, at_anchor: jax.Arr
 
 def off_anchor(state: OffAnchor, exponentials: jax.Array, rest: jax.Array, own: jax.Array,
                others: jax.Array, shift: jax.Array, small: jax.Array, small_others: jax.Array) -> OffAnchor:
-    """The first pass after a tile (`off_anchor_weights`), `others` the tile's `rest · V`, its sums taken
-    from the weights' shift to each row's `shift`, as the forward's (`carry_factor`), and the small
-    weights and their product `small_others` taken there after the product: they feed D alone, whose
-    small terms are below an ulp of it."""
+    """Accumulate one key tile into `OffAnchor` at row `shift`."""
     beyond = jnp.minimum(shift, WEIGHT_SHIFT) - shift
 
     def taken(x, by=beyond):
@@ -187,25 +150,18 @@ def off_anchor(state: OffAnchor, exponentials: jax.Array, rest: jax.Array, own: 
 
 
 def summed_rows(a: jax.Array, b: jax.Array) -> jax.Array:
-    """Each row's `a · b` over the last axis, as a kernel's body sums it: D's and the anchor's products with
-    dO where the body's issuer forms dP (`off_anchor_delta`'s `rows`)."""
+    """Dot product of `a` and `b` along the last axis."""
     return jnp.sum(a * b, axis=-1)
 
 
 def read(sums: jax.Array, cotangent: jax.Array) -> jax.Array:
-    """A row's `sums` as its cotangent reads them for D (`split_delta`, `off_anchor_delta`): nothing of a
-    column the cotangent is exactly 0 in. D is `sum_j p_j (v_j · dO)`, each key's product its own, so a
-    column an unseen key's infinite value poisons in the sums (its weight 0 times the value, a NaN in the
-    forward's product) adds nothing where dO reads none of it, as the reference's D: the derived forms'
-    gradients at fp16's largest were NaN where the reference's are finite."""
+    """Zero out `sums` where `cotangent == 0` so unseen infinite value columns do not poison `D`."""
     return jnp.where(cotangent == 0, 0.0, sums)
 
 
 def nearer_centre(anchor: jax.Array, about_anchor: jax.Array, about_zero: jax.Array, key_index: jax.Array
                   ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """D's centre, the nearer to D of the anchor key's `dP` (`anchor`) and zero, each sum's difference from
-    it (`about_anchor`, `about_zero`): the centre, D less it, and the anchor key's index (`key_index`), -1
-    where zero is the nearer."""
+    """Choose the smaller-magnitude residual between anchor-centred and zero-centred `D`."""
     anchored = jnp.abs(about_anchor) <= jnp.abs(about_zero)
     return (jnp.where(anchored, anchor, 0.0), jnp.where(anchored, about_anchor, about_zero),
             jnp.where(anchored, key_index, -1))
@@ -215,17 +171,7 @@ def off_anchor_delta(state: OffAnchor, anchor_value: jax.Array, dout: jax.Array,
                      mean0: jax.Array, key_index: jax.Array, shift: jax.Array, *,
                      rows: Callable[[jax.Array, jax.Array], jax.Array]
                      ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Each query's anchor c (`v_c · dO`, or 0), `D - c`, and the anchor key's index (-1 where c is 0),
-    from the first pass. D two ways: about 0, `sum_j p_j v_j · dO`, as the output's own product with dO
-    rounds it, which suits a query whose weights spread over many keys; and about `c = v_c · dO`,
-    `sum_{j != c} p_j (v_j - v_c) · dO`, where c enters as exactly 0, which suits one whose weight sits on
-    c. Each query takes the one nearer its D, the one whose terms cancel less. The pass's sums are at each
-    row's `2^-shift` (`Scale`), and each is taken over the total before its product with dO, as the
-    reference's output is, so none overflows where the sums are near fp32's largest; the initial state's
-    share is its weight over the total times its values' mean's product with dO (`mean0`). Each row's
-    product with dO is `rows`', the issuer's own that forms dP (`summed_rows` in a kernel's body,
-    `interpreted_rows` off a GPU), so c and the anchor key's dP sum alike and cancel exactly; the sums as dO
-    reads them (`read`)."""
+    """Compute `(centre, D - centre, anchor_index)` from `OffAnchor` sums using `rows` for `· dO`."""
     cotangent = dout.astype(jnp.float32)
     anchor_value = anchor_value.astype(jnp.float32)
     anchor = rows(anchor_value, cotangent)
@@ -245,26 +191,8 @@ def split_delta(others: jax.Array, own: jax.Array, others_total: jax.Array, tota
                 key_index: jax.Array, shift: jax.Array, *,
                 rows: Callable[[jax.Array, jax.Array], jax.Array], dropped: float = 1.0, power: float = 1.0,
                 together: bool = False) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """`off_anchor_delta` from a training forward's split sums (`training_step`), the backward's first
-    pass taken by the forward: `B` with the initial state's share inside it, the other keys' weights'
-    sum, the anchor's own weight, the denominator `total` and the initial state's own `state_total`, all
-    at the forward's maximum. D's numerator about 0 is `(B + own v_c) · dO`, about `c = v_c · dO` it is
-    `(B - others_total v_c) · dO - state_total c`, its terms kept apart so a state or keys that weigh
-    little beside the anchor are not lost from a total; each query takes the one nearer its D. The split
-    sums are at each row's `2^-shift` (`Scale`), and `total` is taken there; a row at the shift
-    `NORMALIZED` holds normalized sums (an output residual's, `normalized_rows`), its total 1. Each sum is
-    taken over the total before its product with dO, as the reference's output is, so none overflows where
-    the sums are near fp32's largest (a state's). A dropping call's `B` holds its kept keys' weights alone
-    and its anchor's value row arrives where its draw keeps it (`algebra.kept`), its sums at the
-    multiplier's reach `power` (`algebra.Forward.units`): its D and centre are taken without the
-    draw's multiplier `dropped`, which multiplies them once (`algebra.Forward.dropped`), as nearer centre is
-    chosen alike at any scale; a normalized row's sums (an output's) took it already. Taken
-    with each weight over the total, sums near fp32's largest times 4/3 overflowed where D is finite (row
-    8652). Each row's product with dO is `rows`' (`off_anchor_delta`'s), of the sums as dO reads them
-    (`read`). With `together` (XLA's glue around a launch, whose `rows` takes any rows first), the three
-    numerators that read `B` are one product over a stack of them, each row's its own over its last axis as
-    apart, so XLA's one reduction reads `B` once: three separate products each reading `B` over its total
-    cause XLA to materialize the division instead of fusing one reduction; a kernel takes them apart."""
+    """Compute `(centre, D - centre, anchor_index)` from forward split residuals; `together=True` stacks the
+    three `B` numerators into one XLA reduction."""
     multiplier = np.float32(dropped)
     over = jnp.where(normalized_rows(shift), 1.0, inverse(power2(total, -shift)))
     # The state's weight in one division: past 2^126 a total's inverse is subnormal, which flushes to 0,
@@ -338,22 +266,13 @@ def output_delta(out: jax.Array, dout: jax.Array, shift: jax.Array, *,
 
 
 def split_mass(own: jax.Array, others_total: jax.Array, total: jax.Array, shift: jax.Array) -> jax.Array:
-    """The keys' share of a query's weights from a training forward's split sums (`split_delta`'s), the
-    initial state's the rest: 0 exactly where no key weighs anything (`dq_finish`'s mass, for a backward
-    with no dQ pass)."""
+    """Keys' share of each query's softmax weight from forward split residuals."""
     over = jnp.where(normalized_rows(shift), 1.0, inverse(power2(total, -shift)))
     return (own + others_total) * over
 
 
 class DqSums(NamedTuple):
-    """A dQ pass's sums over its keys: dQ `[bq, D]` and the score cotangents' row sums and the HEAD and QUERY
-    hook parameters' pullbacks of them (`grads`), each cotangent taken over a `prior` denominator (the
-    forward's, or the first pass's; `attention_backward_algebra.softmax_cotangents`); and the unnormalized
-    weights' row sums, the hook parameters' pullbacks of them (`weighed`) and their product with the keys as
-    dQ's, scaled and pulled through the hook over the prior denominator, held as its coefficients' magnitude
-    `keyed_mass · 2^keyed_shift` (`[bq]` each, the mantissa at most the keys' count, the exponent the largest
-    coefficient's) times a mean of the keys under coefficients of magnitudes summing to at most one, `keyed`
-    `[bq, D]`: each finite wherever the keys are, whatever the scale and the hook's slopes, fp32."""
+    """Per-query dQ accumulators, cotangent/weight sums, hook grads, and exponent-scaled `keyed` mean."""
 
     dq: jax.Array
     residual: jax.Array
@@ -366,14 +285,11 @@ class DqSums(NamedTuple):
 
 
 NO_SHIFT = -1024.0
-"""The exponent of an empty sum of coefficients (`DqSums.keyed_shift`): below every composed coefficient's
-(a weight's, a scale's and an inverse denominator's exponents together reach about -430), so any tile's
-exponent is the larger, and `power2` of a zero mantissa by it stays zero."""
+"""Empty-sum exponent below any composed coefficient exponent so `power2(0, NO_SHIFT)` stays zero."""
 
 
 def no_dq_sums(rows: int, width: int, kinds: int) -> DqSums:
-    """A dQ pass's sums before its first key (`DqSums`) over `rows` queries `width` wide and `kinds` HEAD and
-    QUERY hook parameters: zeros, and an empty sum of coefficients (`NO_SHIFT`)."""
+    """Zero-initialized `DqSums` with `NO_SHIFT` for `rows` queries and `kinds` summed hook parameters."""
     nothing = jnp.zeros((rows,), jnp.float32)
     zeros = jnp.zeros((rows, width), jnp.float32)
     params = (nothing,) * kinds
@@ -382,16 +298,13 @@ def no_dq_sums(rows: int, width: int, kinds: int) -> DqSums:
 
 
 def _split(x: jax.Array) -> tuple[jax.Array, jax.Array]:
-    """Each entry of `x` as a mantissa of magnitude in (1/2, 1] and its power of two's exponent (0 for a
-    zero), so a product of several taken mantissa by mantissa and exponent by exponent neither overflows
-    nor flushes where the product itself is in range (`exponent_product`)."""
+    """Decompose `x` into `(mantissa in (0.5, 1], power_of_two_exponent)` (zeros map to `(0, 0)`)."""
     exponent = jnp.where(x != 0, jnp.ceil(jnp.log2(jnp.where(x != 0, jnp.abs(x), 1.0))), 0.0)
     return power2(x, -exponent), exponent
 
 
 def _static_split(x: float) -> tuple[np.float32, np.float32]:
-    """`_split` of a static fp32 value, taken in Python, so a kernel holds it as constants (a mainloop's
-    lowering may take no ceil or log2 of its own)."""
+    """Static Python counterpart of `_split` so kernels receive compile-time fp32 constants."""
     value = np.float32(x)
     if value == 0:
         return value, np.float32(0.0)
@@ -401,15 +314,13 @@ def _static_split(x: float) -> tuple[np.float32, np.float32]:
 
 
 def exponent_product(mantissa: jax.Array, exponent: jax.Array) -> jax.Array:
-    """`mantissa * 2^exponent`, zero where the mantissa is, whatever the exponent (`power2` of a zero by an
-    exponent past fp32's would multiply it by an infinite factor)."""
+    """`mantissa * 2**exponent`, returning exact zero when `mantissa == 0`."""
     return jnp.where(mantissa == 0, 0.0, power2(mantissa, exponent))
 
 
 def dq_rows(sums: DqSums, weights: jax.Array, cotangents: jax.Array, slopes, seen: jax.Array | None, *,
             kinds: tuple, summed: tuple) -> DqSums:
-    """A dQ tile's row sums (`dq_issued`): the HEAD and QUERY parameters' pullbacks of the cotangents and
-    of the weights, and the cotangents' and weights' sums."""
+    """Accumulate row sums of cotangents, weights, and HEAD/QUERY hook pullbacks into `sums`."""
     def summed_rows(values: jax.Array, totals: tuple[jax.Array, ...]) -> tuple[jax.Array, ...]:
         if slopes is None or not any(summed):
             return totals
@@ -425,13 +336,7 @@ def dq_rows(sums: DqSums, weights: jax.Array, cotangents: jax.Array, slopes, see
 
 def keyed_terms(sums: DqSums, weights: jax.Array, prior: jax.Array, *, scale: float, dtype,
                 rows: bool = False) -> tuple[DqSums, Parts]:
-    """The accurate form's keyed sums after a tile of a call without a score hook: their mass and exponent,
-    and the parts of the weights' product with the keys (`weights_parts`, `DqSums.keyed`) a mainloop adds
-    to them unscaled. Each coefficient is the scale times a weight over the prior denominator, which holds
-    every weight at its maximum: the weights over it sum to at most one, so their product with the keys is a
-    mean of them, finite wherever they are, and the scale is the mass's, its mantissa and exponent apart
-    (`dq_finish`). One product, no exponent a row; a score hook's coefficients rescale a row's sums each
-    tile instead (`dq_issued`)."""
+    """Unhooked accurate-form keyed sums: normalized weights parts with `scale` kept in mass/shift."""
     scale_mantissa, scale_exponent = _static_split(scale)
     keyed = weights_parts(weights * expand(inverse(prior), weights), dtype, rows)
     return (sums._replace(keyed_mass=jnp.full_like(sums.keyed_mass, scale_mantissa),
@@ -441,14 +346,7 @@ def keyed_terms(sums: DqSums, weights: jax.Array, prior: jax.Array, *, scale: fl
 def dq_issued(sums: DqSums, weights: jax.Array, cotangents: jax.Array, slopes, seen: jax.Array | None, dtype,
               prior: jax.Array, *, scale: float, kinds: tuple, summed: tuple, accurate: bool,
               rows: bool = False) -> tuple[DqSums, jax.Array, tuple[jax.Array | None, Parts] | None]:
-    """A dQ pass's row sums after a key tile and the products a mainloop issues for it, for keys of `dtype`:
-    the sums with their row fields updated (the cotangents' and the weights' sums, the summed parameters'
-    pullbacks and, in the accurate form, the keyed mass and exponent); dQ's parts (`cotangent_parts`), whose
-    products with the keys join dQ; and in the accurate form the keyed parts (`weights_parts`), whose products
-    join the keyed sums behind the row factor `(factor, parts)` the sums take first (None: none); None in the
-    fast form. Every mainloop issues these products (`attention_program.dq_sums`, the Mosaic dQ launch), in
-    place or by its own dot. dQ's come as its scaled cotangents, whose parts a mainloop forms
-    (`cotangent_parts`) or forms a part at a time (`formed_parts`)."""
+    """Update `DqSums` row fields and return scaled cotangents plus optional `(factor, keyed_parts)`."""
     terms = dq_rows(sums, weights, cotangents, slopes, seen, kinds=kinds, summed=summed)
     parts = (cotangents if slopes is None else where_seen(seen, cotangents * slopes[0], 0.0)) * scale
     if not accurate:
@@ -486,16 +384,8 @@ def dq_denominator(prior: jax.Array, state_total: jax.Array, key_mass: jax.Array
 
 def unit_exponents(dout: jax.Array, value: jax.Array, scale: float, *, accurate: bool, keys: jnp.dtype,
                    reach: float = 1.0, per_head: bool = False) -> jax.Array | None:
-    """Each query's power of two `e`, `[B, Q, H]` (`dout`'s rows), that its score cotangents lie within: a
-    cotangent `P (dP - D) scale` is at most `2 max|dO| max_k sum|V_k| |scale| reach` (`P <= 1`, `|D|` at
-    most `|dP|`'s largest), whose exponent rounded up `e` is. The accurate form takes a query's dO by `2^-e`
-    before its dQ (`unit_scaled`), so the cotangents' three bf16 parts hold every bit fp32's do where they
-    lie far below 1, their least above bf16's least subnormal (row 6639: dQ 0 where float32 gives 2^-105),
-    and takes the dQ program's dO-linear outputs back by `2^e`. 0 where a query's bound is 1 or more (dO
-    lowered would carry its small entries under fp32's normals), 0 or no finite power. With `per_head`, a
-    head's largest for each of its queries, so a score hook's head parameter's gradient, summed over its
-    queries in the launch, takes one power back. None where the call forms no cotangent in bf16 parts: the
-    fast form, and `keys` other than bf16 (fp32's held whole, fp16's parts at each row's own scale)."""
+    """Per-query (or per-head) negative power-of-two scale lifting small accurate bf16 score cotangents
+    above bf16 subnormals; None when not accurate bf16."""
     if not accurate or jnp.dtype(keys) != jnp.bfloat16:
         return None
     largest = jnp.max(jnp.sum(jnp.abs(value.astype(jnp.float32)), axis=-1))
@@ -507,17 +397,13 @@ def unit_exponents(dout: jax.Array, value: jax.Array, scale: float, *, accurate:
 
 
 def unit_scaled(x: jax.Array, exponent: jax.Array, sign: int = -1) -> jax.Array:
-    """`x` by `2^(sign e)` of its rows' exponents `e` (`unit_exponents`'s, broadcast over `x`'s trailing
-    axes), exactly, in `x`'s dtype: a query's dO taken to its cotangents' unit scale (`sign` -1), or a dQ
-    program's dO-linear output back from it (1)."""
+    """Scale `x` by `2**(sign * exponent)` along leading axes, preserving `x.dtype`."""
     raised = jax.lax.broadcast_in_dim(sign * exponent, x.shape, tuple(range(exponent.ndim)))
     return power2(x.astype(jnp.float32), raised).astype(x.dtype)
 
 
 def unit_restored_grads(grads, kinds, rows: jax.Array) -> list[jax.Array]:
-    """A unit-scaled dQ launch's hook gradients (`unit_exponents`) at its call's dO: a query parameter's
-    (`[B, H, Qp]`) by its query's power (`rows`, `[B, H, Qp]`), a head's partials (`[nQb, B, H, 1]`) by their
-    head's (`per_head`)."""
+    """Undo `unit_scaled` on HEAD and QUERY hook gradients from a unit-scaled dQ pass."""
     return [unit_scaled(grad, jnp.broadcast_to(rows[None, :, :, 0], grad.shape[:3]), 1) if kind == Kind.HEAD
             else unit_scaled(grad, rows, 1) for grad, kind in zip(grads, kinds, strict=True)]
 
@@ -525,21 +411,7 @@ def unit_restored_grads(grads, kinds, rows: jax.Array) -> list[jax.Array]:
 def dq_finish(sums: DqSums, prior: jax.Array, state_total: jax.Array, peak0: jax.Array,
               shares: tuple[jax.Array, jax.Array], peak: jax.Array, anchor: jax.Array, delta: jax.Array, *,
               accurate: bool, offset: jax.Array | None = None):
-    """A dQ pass's results from its sums, each taken to the pass's own denominator, the initial state's
-    `state_total` and its keys' weights, so the weights it differentiates sum to one over its own logits
-    whichever pass gave D: the cotangents' sums from the prior by their ratio (one division, about 1),
-    the weights' over it. D is then refined once from its own sums (`refinement`), the D the dK/dV launch
-    takes, and the HEAD and QUERY gradients take it, each less the refinement times its weights' own sum
-    (`weighed`). In the accurate form dQ takes it too, less the refinement times its weights' product with
-    the keys (`keyed`): a query's dQ cancels across its keys exactly as its cotangents sum to 0, so the D it
-    takes must be the one whose cotangents do, not the first pass's; the fast form leaves dQ at the first
-    pass's (`dq_issued`). Returns dQ, the refined `D - c` rounded and what its rounding lost (`two_sum`: a
-    refinement below the rounded D's ulp, which an initial state's maximum's gradient reads), the
-    denominator, the keys' share of the weights, and the hook gradients; a row the forward read NaN for its
-    lack of mass (its `prior` NaN, `algebra.nan_massless`) keeps its NaN denominator, which the dK/dV launch's
-    weights take. With `offset`, the
-    per-row amount a call's cotangent on its denominator took off D (`attention_route.attend`'s `stats`), the
-    refinement stays rounding's alone: the sums about `D - offset` refine back to it, not to D."""
+    """Finalize `dQ`, one-step refined `(delta, lost)`, denominator, key weight share, and hook gradients."""
     total, ratio = dq_denominator(prior, state_total, sums.mass)
     over = inverse(total)
     mass, residual = sums.mass * over, sums.residual * ratio
@@ -564,33 +436,24 @@ def dq_finish(sums: DqSums, prior: jax.Array, state_total: jax.Array, peak0: jax
 
 
 def safe_peak(peak: jax.Array) -> jax.Array:
-    """A query's forward maximum as `exponent` reads it unclamped (`safe`): +inf where it saw no key (its
-    -inf), so each of its weights is exp(-inf) = 0 whatever its logit, a row's select in place of each
-    entry's clamp, cutting per-entry min/max instructions in the backward loops."""
+    """Map `-inf` (empty row) to `+inf` so unclamped `exp(logits - peak)` evaluates to 0."""
     return jnp.where(peak == -jnp.inf, jnp.inf, peak)
 
 
 def below(logits: jax.Array, peak: jax.Array, how: Recompute = PLAIN, *, safe: bool = False) -> jax.Array:
-    """`exp(s - m)` for a tile's logits recomputed in the backward against the forward's maximum `m`,
-    fp32, in the forward's units (`Recompute`): `m` is every key's maximum, so a logit past it by the
-    rounding the two passes do not share (the forward's maximum taken in base 2 and back, or another tile
-    shape's product) is the maximum itself, its weight 1, never past it; in the accurate form one at it
-    weighs 1 however a compiler contracts its scaling into the subtraction (`weights`)."""
+    """Recomputed unnormalized weights `exp(logits - peak)` in `how`'s units."""
     return jnp.exp(exponent(logits, peak, how, safe=safe))
 
 
 def normalized(logits: jax.Array, peak: jax.Array, inverse_total: jax.Array, how: Recompute = PLAIN, *,
                safe: bool = False) -> tuple[jax.Array, jax.Array]:
-    """A tile's unnormalized weights `exp(s - m)` (`below`, unclamped where `safe`) and its weights `p`,
-    those over each query's denominator (`inverse_total`, its `inverse`), fp32."""
+    """Recomputed `(unnormalized_weights, normalized_weights)` in fp32."""
     exponentials = below(logits, peak, how, safe=safe)
     return exponentials, exponentials * expand(inverse_total, exponentials)
 
 
 def dropped_products(products: jax.Array, multiplier: jax.Array | None) -> jax.Array:
-    """A tile's score products as a dropping call takes them, `products * multiplier`, each rounded once
-    before it is centred: fused into its subtraction (a contracted multiply-add) it would round differently
-    against a centre that rounded it, so every centre and cotangent takes this one rounding."""
+    """Apply dropout `multiplier` uncontracted so every centre and cotangent sees the same rounding."""
     if multiplier is None:
         return products
     (dropped,) = uncontracted(products * multiplier)
@@ -600,16 +463,7 @@ def dropped_products(products: jax.Array, multiplier: jax.Array | None) -> jax.A
 def refinement(residual: jax.Array, mass: jax.Array, peak0: jax.Array, shares: tuple[jax.Array, jax.Array],
                peak: jax.Array, total: jax.Array, anchor: jax.Array, delta: jax.Array
                ) -> tuple[jax.Array, jax.Array]:
-    """D's one refinement from the main pass's own sums: the score cotangents of a query and of its
-    initial state (`shares`: its denominator and its values' mean's term at the state's maximum `peak0`,
-    `off_anchor_start`) sum to 0 by the softmax's shift, and what they sum to here (`residual`, over the
-    keys' weights `mass`) is D's rounding. Moving D by it over the weights' total lets dK/dV, the initial
-    state's gradients and the head and query parameters' take the D whose cotangents do. The state's
-    weight is taken whole before any product, so a state whose sums are near fp32's largest stays finite.
-    Returns the refinement and what its sum's rounding lost (`two_sum`), each over the weights' total: where
-    the first pass's D is an ulp off the state's term, that term takes the sum's leading bits and the keys'
-    residual falls below its ulp, which is the part an initial state's maximum's gradient reads
-    (`dq_finish`'s `lost`)."""
+    """One-step refinement `(delta_shift, lost_ulp)` driving total score cotangents (keys + state) to 0."""
     carried = jnp.where(peak0 == -jnp.inf, 0.0, jnp.exp(jnp.minimum(peak0 - peak, 0.0)))
     weight = (shares[0] * carried) * inverse(total)
     whole_residual, below = two_sum(residual, (shares[1] - (anchor + delta)) * weight)
@@ -620,13 +474,7 @@ def refinement(residual: jax.Array, mass: jax.Array, peak0: jax.Array, shares: t
 
 
 class Centre(NamedTuple):
-    """Dropout's first pass over a query's keys (`centre_step`): `centre`, the dropped product at the
-    forward's anchor, the row's heaviest key; and the running sums (`running_sum`) at the scale
-    `centre_scale` gives: `residual`, the weights' sum of the products less the centre, `zero`, of the
-    products themselves, and `mass`, the weights' sum. About the centre the heaviest key's term is exactly
-    zero and identical products cancel before any reduction, so a query whose weight one key holds takes D
-    as that key's product; about zero a query whose weights spread over many keys keeps its products' own
-    rounding; each query takes the nearer (`nearer_centre`). The sums stay finite for finite products."""
+    """First-pass dropout centring sums about the anchor product and about zero at `centre_scale`."""
 
     centre: jax.Array
     residual: Running
@@ -635,29 +483,18 @@ class Centre(NamedTuple):
 
 
 def centre_scale(keys: int) -> float:
-    """The exponent `centre_step` takes products at, `-(2 + ceil(log2 keys))`. A centred product is at most
-    twice the largest product's magnitude, and a sum of `keys` weighted ones at most `2 keys` times it, so
-    `2^-k >= 2 keys` keeps every sum, the state's share included, below the largest for any finite input."""
+    """Exponent `-(2 + ceil(log2(keys)))` keeping centred dropout sums finite for any finite input."""
     return -(2.0 + math.ceil(math.log2(max(keys, 1))))
 
 
 def centre_start(centre: jax.Array) -> Centre:
-    """The centre of queries that have seen no key, about `centre` `[rows]` (`Centre.centre`)."""
+    """Zero-initialized `Centre` about `centre`."""
     return Centre(centre, *(running_sum(centre.shape, jnp.float32) for _ in range(3)))
 
 
 def centre_step(state: Centre, weights: jax.Array, products: jax.Array, seen: jax.Array,
                 at_anchor: jax.Array, exponent: float) -> Centre:
-    """A key tile's part of dropout's centre (`Centre`): `weights` `[bq, bk]` (unnormalized, `exp(s - m)`),
-    the tile's dropped `products` (`dropped_products`) and `seen` where a key counts, each product taken at
-    `2^exponent`, about the row's anchor's and about zero, before any sum, so no difference or sum overflows
-    and a power of two is exact where the product is normal. About a lighter key's product the heaviest's
-    term rounded at the scale of the products (a product near 2^123 against a key near 2^30 made dQ infinite
-    where it is 1e-127), and about the first tile's heaviest a later tile's dominant one was lost. The sums
-    run as the loop's running sums (`added_to`), each tile's
-    rows summed compensated where loops are (`compensates_loops`). The anchor's own centred product is
-    zero, as in the score cotangents, even when the separate row and tile contractions round it
-    differently."""
+    """Accumulate one key tile into dropout `Centre` at `2**exponent`, zeroing the anchor entry."""
     # The scale a Python float, exact (`centre_scale`'s exponent is within fp32's normal range), so no
     # scalar arithmetic runs in a kernel (Mosaic GPU holds no rank-0 vector).
     factor = 2.0 ** exponent
@@ -674,14 +511,7 @@ def centre_step(state: Centre, weights: jax.Array, products: jax.Array, seen: ja
 
 def centre_finish(state: Centre, state_total: jax.Array, initial: jax.Array, exponent: float,
                   key_index: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Dropout's D from its first pass (`Centre`) as the second sweep takes it, `(anchor, delta, chosen)`:
-    about the nearer of the centre and zero (`nearer_centre`), the centre, D less it and the anchor's key
-    `key_index`, or zero, D and -1. Each mean is its sum over the weights with the initial state's share
-    (`state_total` its weight, `initial` its values' mean's product with the cotangent) centred the same
-    way, at the scale, the keys' sum and the state's share each over the total before they add (the state's
-    weight over the total at most 1), taken back where finite; 0 where a row saw no key and has no initial
-    state. D less the centre is passed apart, never added back into it: a residual of 3.9e-9 beside a centre
-    of 4/3 would otherwise be lost."""
+    """Finalize dropout `(anchor, D - anchor, chosen_index)` from `Centre` sums."""
     k = jnp.asarray(exponent, jnp.float32)
     total = running_total(state.mass) + state_total
     divisor = jnp.where(total > 0, total, 1.0)
@@ -705,12 +535,7 @@ def dropout_centre(lo, hi, terms: Callable[[jax.Array], tuple[jax.Array, jax.Arr
                    keys: int, centre: jax.Array, key_index: jax.Array, state_total: jax.Array,
                    initial: jax.Array, *,
                    most: int | None = None) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Dropout's first pass over a query block (`Centre`): `terms(j)` gives key tile `j`'s unnormalized
-    weights `exp(s - m)`, its dropped products (`dropped_products`), its visibility and its key indices.
-    Each product is taken about its query's `centre` (the dropped product at the forward's anchor key
-    `key_index`) and about zero, scaled, before any sum (`centre_step`), and D is rebuilt about the nearer
-    (`centre_finish`): the second sweep's `(anchor, delta, chosen)`, identical products cancelling exactly in
-    its cotangents. Its tiles at most `most` (`tiles_walked`)."""
+    """First-pass dropout centring walk over key tiles `[lo, hi)` returning `(anchor, delta, chosen)`."""
     exponent = centre_scale(keys)
 
     def step(j, state):

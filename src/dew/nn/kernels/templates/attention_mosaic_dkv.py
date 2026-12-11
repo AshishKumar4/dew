@@ -1,6 +1,4 @@
-"""The attention template's Mosaic GPU dK/dV launch keys first (`attention_mosaic_backward`): each consumer's
-key block resident, walked by the query tiles that read it, its dK and dV, and the hook's key and tile
-gradients; the fused fast form's keys-first launch adds each tile's dQ too."""
+"""Mosaic GPU/TPU keys-first dK/dV launch (and fused keys-first dQ/dK/dV launch)."""
 
 import dataclasses
 import functools
@@ -37,6 +35,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     _Spans,
     _streamed,
     _views_of,
+    alike_places,
     band_paired,
     column_share,
     head_first,
@@ -75,6 +74,7 @@ from dew.nn.kernels.templates.attention_mosaic_scores import (
     _scores,
     _splits_scores,
     batch_head,
+    column_launches,
     k_working_bytes,
     launch_grid,
     walk_streams,
@@ -85,22 +85,7 @@ from dew.nn.kernels.templates.hooks import Side
 def _dkv_allocations(family: mosaic.Family, config: BackwardTiles, width: int, value_width: int, dtype, *,
                      stages: int, columns: int = 1, tiled: bool = False,
                      params: tuple = ()) -> tuple[list, dict, list]:
-    """The dK/dV program's allocations as `Family.scoped` takes them, in `_dkv_launch`'s order: its consumers'
-    resident keys and values; dK's output stage and dV's (the one stage where the widths agree), fp32, each
-    its program's share of the `columns`; each consumer's stage for its key gradients' sums; the two loads'
-    barriers; a fused launch's (`BackwardTiles.fused`) staged score cotangents and dQ tile each consumer's;
-    where its logits' queries are staged (`BackwardTiles.staged_logits`) one slot's of them and their two
-    turns; where a score hook's tile parameter is `tiled`, each consumer's stage for its tile gradients'
-    stores (`Family.stored`); each consumer's relay tile where its weights and score cotangents reach dV's
-    and dK's products through shared memory (`Family.relay_shape`, `_relayed`); and its query and
-    output-cotangent streams, and its logits' queries' unless staged, in `stages` slots (`Family.streams`). On
-    a layout whose
-    consumers feed their rings (`split_queries`) the consumers share one key block, held once, and each takes
-    its share of a slot's queries: every block a product of theirs reads staged at the swizzle their share's
-    contraction takes (`swizzling.swizzle_for`). The output and key gradients' stages, which no walk reads,
-    are scoped after the walks where the family scopes them apart (`stages_after_walks`), in their slots. The
-    score hook's parameters that ride the stream of queries (`params`, each its `Kind` and dtype:
-    `score_streams`: a tile's keys-first block of the program's key block) take one each, staged plain."""
+    """Scoped shared-memory, stream, and post-walk allocations for `_dkv_launch`."""
     consumers, block_q, block_k = config.consumers, config.block_q, config.block_k
     split = split_queries(family)
     # A family placing its products on a role keys first (`placed.KEYS`) holds one key block its compute
@@ -168,17 +153,7 @@ def _dkv_allocations(family: mosaic.Family, config: BackwardTiles, width: int, v
 
 def _dkv_step(walk: _Backward, resident: tuple, rows_of, coords_of, params_of, store_tiles, shares, part,
               logits_stage, add_dq, index, slots, carry, accumulators, *, masked: bool = True):
-    """A dK/dV consumer's query tile `index`, its keys the tile's rows (`[bk, bq]`, FlashAttention 3's order,
-    hopper/mainloop_bwd_sm90_tma_gmma_ws.hpp's SdP_swapAB): its scores `K Qᵀ` (the call's power taken after
-    the product) and score cotangents from the query and output cotangent slots (`slots`) and its resident
-    keys and values (`resident`), under the tile's queries' statistics (`rows_of(first query)`, in a column's
-    layout), its coordinates (`coords_of(first query)`) and its hook parameters (`params_of(first query,
-    like, slots=slots)`, those riding the queries' stream the slots'). The weights and the score cotangents,
-    their keys as their rows, are dV's and dK's left operands from the registers (`algebra.value_weights`,
-    `cotangent_product`'s `aᵀ @ b`), issued into `accumulators` in place. The key gradients' sums (`carry`)
-    take the pulled cotangents' row sums, and the tile gradients go to `store_tiles(first query, pieces)`,
-    `[bk, bq]` each. The consumer takes `part` of each slot's queries (`(first, count)`, `split_queries`; the
-    whole slot where its keys are its own)."""
+    """Keys-first dK/dV (and optional fused dQ) consumer step for query tile `index`."""
     k_smem, v_smem = resident
     family, tiles, kinds = walk.program.family, walk.program.tiles, walk.kinds
     first_row, count = part
@@ -249,36 +224,20 @@ def _dkv_step(walk: _Backward, resident: tuple, rows_of, coords_of, params_of, s
     return carry, (dk_acc, dv_acc)
 
 def dq_halves(width: int) -> tuple[int, ...]:
-    """A fused keys-first walk's dQ's columns as its turns hold them (`placed.DQ`): a 64-row accumulator of
-    at most 128 columns over each turn of a step, in their order (width 256 over both)."""
+    """Column-slice widths (at most 128 each) for placed fused dQ accumulators."""
     return tuple(min(128, width - first) for first in range(0, width, 128))
 
 
 FUSED_DQ = (mosaic.Product("keys", placed.DQ, "staged"),)
-"""A fused keys-first walk's dQ product (`placed.WalkedProducts.fused`): `dS K` each step, its left the
-step's score cotangents its compute warpgroup stages, its right the resident keys (`_PlacedDq`)."""
-
 KEYS_FIRST = (mosaic.Product("logits", placed.SCORES, "keys", transposed=True, ahead=True),
               mosaic.Product("douts", placed.COTANGENTS, "values", transposed=True, ahead=True),
               mosaic.Product("douts", placed.DV, placed.SCORES, accumulate=True),
               mosaic.Product("queries", placed.DK, placed.COTANGENTS, accumulate=True))
-"""A keys-first walk's products as a family placing them on a role issues them (`placed.walked_products`,
-FlashAttention 4's backward): its scores `Sᵀ = K Qᵀ` from the queries taken by the call's power and their
-cotangents `dPᵀ = V dOᵀ`, a step ahead, and dV's and dK's onto their sums, their lefts the weights and score
-cotangents the step's compute warpgroup writes over the scores' and cotangents' turns (`_placed_step`)."""
 
 
 def _placed_step(walk: _Backward, rows_of, coords_of, dq_added, index, slots, carry, accumulators, *,
                  masked: bool = True):
-    """A compute warpgroup's query tile `index` of a walk whose family places its products on a role keys
-    first (`placed.KEYS`, `KEYS_FIRST`): the tile's scores and their cotangents its issuer's (`awaited`, a key
-    a thread's row in tensor memory's own layout), `PART` queries at a time under their statistics
-    (`rows_of(first query, count)`) and coordinates (`coords_of`), the algebra's weights and pulled score
-    cotangents (`_weighed`) written narrowed over the part's own columns of the turn (FlashAttention 4's `P`
-    over `S`, a part's 16-bit values over its first half, read already), then given to the issuer for dV's
-    and dK's products (`given`). The plain call's alone: no hook's parameters, dropout or tile gradients
-    (`MosaicBackward._keys_first_legal`). A fused walk's (`dq_added`, `_PlacedDq`) stages its score
-    cotangents for its step's dQ product too, and adds that dQ into the call's once the issuer's is done."""
+    """Placed-role keys-first dK/dV (and optional fused dQ) consumer step over `PART`-wide TMEM slices."""
     family, tiles = placed.walked(walk.program.family), walk.program.tiles
     q_first = index * tiles.block_q
     scores, cotangents = family.awaited(slots)
@@ -307,19 +266,11 @@ def _placed_step(walk: _Backward, rows_of, coords_of, dq_added, index, slots, ca
 
 
 REDUCED = 2
-"""The slots of each compute warpgroup's ring of a placed fused walk's dQ (`_PlacedDq`): it writes one while
-the reducer's add reads the other (`stores.OUTPUT_BUFFERS`'s two), each half the one stage's columns it
-replaces, so the launch's shared memory is unchanged."""
 
 
 @dataclasses.dataclass(frozen=True)
 class _PlacedDq:
-    """A fused keys-first walk's dQ (`_placed_step`'s `dq_added`): each compute warpgroup's stage of its
-    step's score cotangents (`staged(turn)`, `[bk, bq]`) and its ring of `REDUCED` dQ slots, which it fills
-    a slot's columns of its step's dQ at a time (`added`) and the launch's reducer adds into the call's at
-    the step's query tile (`reduced`, `handoffs.REDUCER`), each slot's fill and its free a barrier's phase
-    (the ring's `filled`, the warpgroup's arrival, and `emptied`, the reducer's, once its add has read the
-    slot), so compute warpgroups do not stall waiting on their own add reads before writing the next chunk."""
+    """Ringed dQ staging between compute warpgroups and per-role reducer warps on placed fused walks."""
 
     walk: _Backward
     dq_ref: Any
@@ -330,8 +281,7 @@ class _PlacedDq:
         return self.stages[0].at[turn]
 
     def pieces(self) -> tuple[tuple[int, int], ...]:
-        """A step's dQ a slot's columns at a time, in turn, each its first column and its count: its halves'
-        (`dq_halves`), sliced by `stores.column_spans` (one chunk plan shared with `added`)."""
+        """`(first_col, count)` chunks across `dq_halves` matching `stores.column_spans`."""
         columns, found, first = self.stages[1].shape[-1], [], 0
         for half in dq_halves(self.dq_ref.shape[-1]):
             found += [(first + at, count) for at, count in stores.column_spans(half, columns)]
@@ -339,7 +289,6 @@ class _PlacedDq:
         return tuple(found)
 
     def _turn(self, ordinal, piece: int):
-        """Piece `piece` of a compute warpgroup's `ordinal`-th step's turn of its ring."""
         return rings.Turn.of(ordinal * len(self.pieces()) + piece, REDUCED)
 
     def _view(self, q_first, turn: int = 0):
@@ -347,10 +296,7 @@ class _PlacedDq:
         return self.dq_ref.at[turn, row, pl.ds(q_first, self.walk.program.tiles.block_q), head]
 
     def added(self, halves: tuple, q_first, slots) -> None:
-        """A compute warpgroup's step's dQ `halves` (`slots`' turn its role, its ordinal among its steps the
-        walk's over the turns) written into its ring a slot at a time, each slot once the reducer's add has
-        read its last fill (`emptied`), its writes fenced for the add's read and the fill published
-        (`filled`); interpreted, added into its own copy of the call's (`Family.added`, no reducer)."""
+        """Write dQ `halves` into the reducer ring (or add directly under interpret mode)."""
         family, stage = self.walk.program.family, self.stages[1]
         filled, emptied = self.stages[2][slots.turn], self.stages[3][slots.turn]
         if self.walk.interpret:
@@ -376,11 +322,7 @@ class _PlacedDq:
         return lax.div(jnp.maximum(hi - lo - role, 0) + placed.TURNS - 1, placed.TURNS)
 
     def reduced(self, lo, hi, role: int) -> None:
-        """A compute warpgroup's (`role`'s) reducer: the adds of its steps among the walk's `lo` to `hi` (step
-        `n` the warpgroup's of its turn, `placed.TURNS`), each piece once filled (`filled`), each slot freed
-        once the add after it is issued and its own read done (`emptied`), two adds reading at once; its last
-        freed and its adds done before the program ends. A reducer a role: one serving both took each
-        role's whole step in turn, the other's filling waiting on it. Interpreted, nothing (`added`)."""
+        """Per-role reducer warp draining `filled` dQ ring slots with TMA adds and signalling `emptied`."""
         if self.walk.interpret:
             return
         stage, filled, emptied = self.stages[1], self.stages[2][role], self.stages[3][role]
@@ -413,9 +355,7 @@ class _PlacedDq:
         plgpu.wait_smem_to_gmem(0)
 
     def drained(self, lo, hi, role: int) -> None:
-        """A compute warpgroup's (`role`'s) last `REDUCED` fills of its ring read by the reducer's adds
-        (`emptied`), its walk's steps `lo` to `hi` the walk's in turn: no slot's free left unobserved, and
-        no scope after the walk written over a slot an add still reads."""
+        """Await final `emptied` signals for `role`'s ring before exiting or reusing SMEM."""
         if self.walk.interpret:
             return
         rings.drained((self.stages[3][role],), self._steps(lo, hi, role) * len(self.pieces()), REDUCED)
@@ -423,11 +363,7 @@ class _PlacedDq:
 
 def _weighed(walk: _Backward, coords: algebra.Coords, scored: tuple, dtypes: tuple, *,
              one_part: bool) -> tuple:
-    """A keys-first tile's: its weights narrowed for dV in the output cotangents' dtype
-    (`algebra.value_weights`, the dropped ones, `algebra.drawn`; the dQ program's sums take them
-    undropped), its pulled score cotangents and its hook's pieces (`gradient.pulled`), from its `_scores`
-    5-tuple `scored`; the cotangents the fast form's one part in the queries' dtype where the launch takes
-    it from the registers (`one_part`, the fused launch's), narrowed as they are formed."""
+    """Narrow keys-first weights for dV, pull score cotangents, and extract hook gradient pieces."""
     values, queries = dtypes
     exponentials, weights, cotangents, slopes, seen = scored
     logits, pieces = gradient.pulled(cotangents, slopes, seen, walk.kinds, KEY_ROWS)
@@ -444,11 +380,7 @@ def _weighed(walk: _Backward, coords: algebra.Coords, scored: tuple, dtypes: tup
 
 
 def _staged_logits(walk: _Backward, stage: tuple, q_slot, part: tuple):
-    """A step's logits' queries, the slot `q_slot`'s taken by the call's power, staged in `stage` (its ref,
-    its written and read turns, the consumer's index): the first consumer stages the whole slot (a share of
-    32 of its 64 rows takes no warpgroup-MMA tile to load and store), once every consumer has read the last
-    step's (`read`, which each arrives at past its product and once before its walk, and waits for once
-    past it), and every consumer waits for it (`written`); the consumer's share of it, `part`'s rows."""
+    """Stage prescaled logits queries into shared `stage` via consumer 0 and return `part`'s slice."""
     ref, written, read, index = stage
     family, consumers = walk.program.family, walk.consumers
     family.turn(read, consumers, arrive=False)
@@ -498,9 +430,7 @@ def _tiles_stored(family: mosaic.Family, refs, stage, place: tuple, k_first, ind
 
 
 def _dkv_stored(family: mosaic.Family, sums: tuple, views: tuple, stages: tuple, *, index) -> None:
-    """A dK/dV consumer's dK and dV of its own keys to their `views`, and its key gradients' sums written to
-    theirs, the program's row's and head's (one writer each: an A100's `red.add.f32` into their zeros flushed
-    a subnormal sum), through its `stages` (dK's output stage, dV's, the key gradients')."""
+    """Store a consumer's dK, dV, and key-hook gradient sums directly (single writer avoids flush-to-zero)."""
     out_smem, dv_smem, rows_smem = stages
     dk, dv, *key_sums = sums
     dk_view, dv_view, *key_views = views
@@ -582,11 +512,7 @@ def _dkv_summed_allocations(family: mosaic.Family, config: BackwardTiles, width:
 
 
 def _summed_stored(family: mosaic.Family, sums: tuple, views: tuple, consumers: int) -> None:
-    """The sums of the `consumers` sharing a key block (each over its share of the queries) added in a fixed
-    order and stored once to their `views` (`across.summed_across`), dK's and dV's and the key gradients'
-    (the program's row's and head's, one writer each), each in a
-    scope after the walk's, whose shared memory it reuses (`across.summing`): wait for the walk's pending
-    tile-gradient stores to finish reading their stage before reusing shared memory."""
+    """Reduce shared-key-block dK/dV/key-hook sums across `consumers` in fixed order and store once."""
     family.store_wait(0)
     for place, (value, view) in enumerate(zip(sums, views, strict=True)):
         def written(summed, stage, view=view, place=place):
@@ -614,11 +540,7 @@ def _keys_last(arrays, kinds, *, transpose_kinds=TILED) -> tuple[jax.Array, ...]
 
 def _dkv_kernel(walk: _Backward, entry, query, key, value, dout, shares: tuple, name: str, *,
                 grid: tuple[int, int, int], grid_names: tuple[str, str, str], group_dkv: bool = False):
-    """The dK/dV program `entry`'s launch (`Family.kernel`) over `query` `[B, Qp, H, D]` and `key` and
-    `value` `[B, Kp, Hk, D]`: dK and dV `[B, Kp, Hk, D]` when `group_dkv` sums query heads in-kernel, else
-    `[B, Kp, H, D]` fp32 out, each its share's columns (`shares`), the hook's key and tile gradients added
-    into refs of their own (`_dkv_launched`), and a fused walk's dQ; a program a key block a consumer, or one
-    its consumers share (`holders`)."""
+    """Build the keys-first dK/dV `family.kernel` with `Counted` registers, cost, and model FLOPs."""
     batch, queries, heads, width = query.shape
     keys_padded, kv_heads, value_width = key.shape[1], key.shape[2], value.shape[-1]
     family, consumers, tiles = walk.program.family, walk.consumers, walk.program.tiles
@@ -630,7 +552,8 @@ def _dkv_kernel(walk: _Backward, entry, query, key, value, dout, shares: tuple, 
     base_cost = stated(walk.spec, batch, heads,
                        tile_walk=TileWalk((queries, keys_padded), (tiles.block_q, tiles.block_k),
                                           holders(family, consumers), keyed=True,
-                                          common=family.feeds_itself or tiles.staged_logits))
+                                          common=family.feeds_itself or tiles.staged_logits),
+                       alike=alike_places(family, consumers, asymmetric=tiles.staged_logits or group_dkv))
     launch_cost = (dataclasses.replace(base_cost, longest=base_cost.longest * (heads // kv_heads))
                    if group_dkv and base_cost is not None and base_cost.longest is not None else base_cost)
     return family.kernel(
@@ -651,18 +574,14 @@ def _dkv_kernel(walk: _Backward, entry, query, key, value, dout, shares: tuple, 
 def _dkv_launch(query, key, value, dout, peak, total, anchor, delta, key_index, spans: _Spans | None,
                 score_params: tuple, drop: Dropout | None, scaled: jax.Array, *, walk: _Backward
                 ) -> tuple[jax.Array, ...]:
-    """`_dkv_columns`' launch of each of the config's `columns`, its share of dK's and dV's columns (the
-    score hook's key and tile gradients the first's), dK and dV joined along their widths; `scaled` the
-    queries taken by the call's power, its logits' (`_dkv_step`)."""
+    """Launch `_dkv_columns` across `walk.program.tiles.columns` and join column shares."""
     columns = walk.program.tiles.columns
-    width, value_width = query.shape[-1] // columns, value.shape[-1] // columns
     name = "attention_dkv_fused" if walk.fused else "attention_dkv"
-    launched: list[tuple[jax.Array, ...]] = [
-        _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index, spans, score_params,
-                     drop, scaled, walk=walk,
-                     shares=((column * width, width), (column * value_width, value_width)),
-                     name=name + ("" if columns == 1 else f"_columns{column}"))
-        for column in range(columns)]
+    launched = column_launches(
+        columns, (query.shape[-1], value.shape[-1]), name,
+        lambda shares, col_name: _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index,
+                                              spans, score_params, drop, scaled, walk=walk, shares=shares,
+                                              name=col_name))
     if columns == 1:
         return launched[0]
     dk, dv = (jnp.concatenate([out[place] for out in launched], axis=-1) for place in (0, 1))
@@ -838,11 +757,7 @@ def _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index,
 
 def _keys_first_issued(walk: _Backward, streams, reached: Callable, walked: placed.Tcgen05Walked, *, first,
                        resident: tuple, staged, shares: tuple) -> None:
-    """A walk's issuer where it is placed keys first (`placed.Tcgen05Walked.issuing`): its products
-    (`KEYS_FIRST`, a fused walk's dQ too, `FUSED_DQ`) over the key block's readers (`reached()`'s first
-    two, formed in the issuer's role), a step ahead of the compute warpgroups that read them, its resident
-    keys and values (`resident`, their tiles and their loads' barriers) their lefts once in, a fused walk's
-    `staged` score cotangents, dK's and dV's `shares` of their columns."""
+    """Issue keys-first `KEYS_FIRST` (and optional `FUSED_DQ`) products ahead on role-placed families."""
     k_smem, v_smem, k_loaded, v_loaded = resident
     lefts = {"keys": k_smem.at[0], "values": v_smem.at[0], **({"staged": staged[0]} if walk.fused else {})}
     walked.issuing(streams, KEYS_FIRST + (FUSED_DQ if walk.fused else ()), *reached()[:2], first=first,
@@ -901,13 +816,7 @@ def _consumer_step(walk: _Backward, place: tuple, k_first, index: int, holder: i
 def _dkv_launched(walk: _Backward, launch, operands: tuple, graded: list[Kind], buffers: list,
                   groups: tuple, *, dq_shape: tuple[int, int, int, int], query_first: bool,
                   dkv_heads: int) -> tuple[jax.Array, ...]:
-    """The dK/dV launch `launch` over `operands`: dK, dV and the hook's key and tile gradients in kind order,
-    each into zeros at the call's batch rows and heads (`buffers`, `_graded`) whatever rows its
-    parameter shares. A tile is stored by the program that reads its place, without a cross-head sum; the
-    shared rows are summed after, each at its own scale (`template.hook_gradient`), rather than summing
-    entries at different `value_shift` powers of two in the kernel; a fused one's dQ is added into zeros
-    first, one copy or each consumer's own interpreted (`Family.added`). Gradients of one shape (`groups`)
-    share one stacked ref (`stacked.zeros`)."""
+    """Run `launch` with stacked zero gradient refs (and optional fused dQ ref) and unlayout outputs."""
     family = walk.program.family
     operands = (*(head_layout(family, arr) for arr in operands[:4]), *operands[4:])
     grads = stacked.zeros(buffers, groups, *operands[:4])
