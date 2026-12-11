@@ -12,11 +12,11 @@ from flax import linen as nn
 from model_support import TINY_DECODER, decode_steps, model_draw, prefixes_forward
 from reference_error import as_given, assert_as_exact, dew_path
 
+from dew.nn.attention_blocks import BasicTransformerBlock, Stage
 from dew.nn.attention_residuals import anchored_departure
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.backbones.dit import SimpleDiT
-from dew.nn.attention_blocks import Stage
 from dew.nn.backbones.looping import refined_point
 from dew.nn.backbones.unet import Unet
 from dew.nn.backbones.unet_condition import UNet2DCondition, UNetStage
@@ -342,8 +342,6 @@ def test_a_looped_spatial_attention_block_is_its_block_at_one_pass_and_refined_r
     evaluates each block's second evaluation there from its own variables, the noise time apart, calling its
     transformers at exactly the paths the forward calls them at under the block's site (`module.path`), which
     an interception of the model's calls dispatches by (an adapter's factors, a quantization's scales)."""
-    from dew.nn.attention_blocks import BasicTransformerBlock
-
     images, noise = jax.random.normal(jax.random.key(1), (1, 8, 8, 4)), jnp.array([0.4])
     condition = DenoisingCondition(context=jax.random.normal(jax.random.key(2), (1, 3, 16)))
     once = _unet(Loop(1, step_norm=False, rule=ResidualReads(1, TimeReads(3))))
