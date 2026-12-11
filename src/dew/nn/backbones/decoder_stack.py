@@ -428,7 +428,8 @@ class Loop:
 
     horizon: int | None = None
     """The evaluations a `spread` walk spaces its times over, its `steps` where None, held when a run sets
-    another count (`dataclasses.replace`, `with_passes`), so a shorter walk is a prefix of the longest."""
+    another count (`dataclasses.replace`, `with_passes`), so a shorter walk is a prefix of the longest; None
+    for a walk of one evaluation, which spaces none, until a run sets two or more."""
 
     PASSED: ClassVar[tuple[str, ...]] = ("steps", "backprop_steps", "remat", "implicit", "exit_threshold",
                                          "exits", "gathered", "sampler", "horizon")
@@ -523,8 +524,9 @@ class Loop:
         if self.horizon is not None and (self.sampler != "spread" or self.horizon < 2):
             raise ValueError(f"a horizon spaces a spread walk's times over at least two evaluations, got "
                              f"horizon={self.horizon} under the {self.sampler!r} sampler")
-        if self.sampler == "spread" and self.horizon is None:
-            # The walk's times fixed at the count it is made at, whatever count a run later sets.
+        if self.sampler == "spread" and self.horizon is None and self.steps >= 2:
+            # The walk's times fixed at the count it is made at, whatever count a run later sets; a walk of
+            # one evaluation spaces none, and the first count of two or more a run sets fixes them.
             object.__setattr__(self, "horizon", self.steps)
         if self.reinject and (not self.step_norm or self.exiting):
             raise ValueError("a reinjecting loop norms each pass's state (step_norm) and exits at "

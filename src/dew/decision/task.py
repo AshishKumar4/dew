@@ -1455,9 +1455,9 @@ class Decide(SavedRunTask, InItsForm):
             # One rule stops a call's passes: an exit threshold's gate is a rule of its own; and a row stops
             # at a pass of one block, which a loop of several holds none of alone.
             raise ValueError(f"a confidence exit stops a looped backbone's passes by pieces of one block, "
-                             f"every pass run: no exit threshold (its gate's own stop), several blocks, "
-                             f"shared cache or other sampler, which this {type(model.backbone).__name__} "
-                             f"holds (`looping.walks_in_pieces`)")
+                             f"every pass run (`WalksInPieces`): a {type(model.backbone).__name__} runs its "
+                             f"loop whole, or holds an exit threshold (its gate's own stop), several blocks, "
+                             f"a shared cache or another sampler")
         if model.reports_exits:
             reported = program(type(model).exit_logits, static_argnums=(0,))
             return *reported(model, variables, inputs, media=media), None

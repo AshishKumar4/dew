@@ -225,7 +225,8 @@ float64 pair draw by draw, resolved at the fewest seeds (`FEWEST_SEEDS`)."""
 
 @attending("reference")
 def test_a_decoder_gains_a_loop_over_its_own_block_that_one_pass_leaves_as_it_was(rng):
-    """A loop of one pass, of a block or of blocks, is its decoder; blocks walked a pass a piece its call."""
+    """A loop of one pass, of a block or of blocks, is its decoder; blocks walked a pass a piece its call, and
+    a gated block's whose layer after it shares the block's keys and values."""
     plain = tiny(num_layers=4, loop=None)
     ids = tokens(rng)
     params = nn.unbox(plain.init(rng, ids))
@@ -241,13 +242,21 @@ def test_a_decoder_gains_a_loop_over_its_own_block_that_one_pass_leaves_as_it_wa
     assert plain.with_passes(2) is None and plain.with_passes(None, (1, 3)) is None
     assert twice.with_passes(4).loop == Loop(4, step_norm=False, layers=(1, 3))
 
-    def pieces(tokens, carry=None):
-        for kind, block in (("opened", 0), ("later", 0), ("opened", 1), ("later", 1), ("closed", 1)):
+    def walked(model, params, tokens, plan, carry=None):
+        for kind, block in plan:
             piece = LoopPiece(kind, carry, jnp.int32(1) if kind == "later" else None, block)
-            carry = blocks[1].apply(params, tokens, loop_piece=piece, method="hidden_and_mtp_inputs")[0]
-        return blocks[1].apply(params, carry, method="logits_from_hidden")
-    assert_forwards_alike(pieces, (blocks[1], params), lambda seed: (tokens(jax.random.key(seed)),),
-                          "a loop of blocks walked in pieces", seeds=ONE_PASS_SEEDS)
+            carry = model.apply(params, tokens, loop_piece=piece, method="hidden_and_mtp_inputs")[0]
+        return model.apply(params, carry, method="logits_from_hidden")
+    plan = (("opened", 0), ("later", 0), ("opened", 1), ("later", 1), ("closed", 1))
+    assert_forwards_alike(lambda tokens: walked(blocks[1], params, tokens, plan), (blocks[1], params),
+                          lambda seed: (tokens(jax.random.key(seed)),), "a loop of blocks walked in pieces",
+                          seeds=ONE_PASS_SEEDS)
+    # A gated loop's later piece leaves its unread coda to the closing piece, which reads what the block's
+    # last pass publishes: layer 3, after the block, shares layer 2's keys and values.
+    gated = plain.clone(kv_shared_layers=(3,), loop=Loop(2, step_norm=False, layers=(1, 3), exit_gate=True))
+    held = nn.unbox(gated.init(rng, ids))
+    np.testing.assert_array_equal(walked(gated, held, ids, (("opened", 0), ("later", 0), ("closed", 0))),
+                                  gated.apply(held, ids))
 
 
 QWEN35 = Path(__file__).with_name("fixtures") / "hf" / "qwen35-tiny"

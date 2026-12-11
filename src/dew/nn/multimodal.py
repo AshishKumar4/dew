@@ -655,6 +655,11 @@ class MultimodalTransformer(DecoderWrapper):
         return self.language_model.loop
 
     @nn.nowrap
+    def walks_in_pieces(self) -> bool:
+        """The language model's (`CausalTransformer.walks_in_pieces`), whose loop a scoring call walks."""
+        return self.language_model.walks_in_pieces()
+
+    @nn.nowrap
     def exit_passes(self, collections: Mapping[str, Mapping]) -> ExitPasses:
         """The language model's (`CausalTransformer.exit_passes`), from its scope of `collections`."""
         scoped = {name: tree["language_model"] for name, tree in collections.items()

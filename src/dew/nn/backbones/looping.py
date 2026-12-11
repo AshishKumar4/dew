@@ -796,11 +796,11 @@ class LoopPiece:
     block: int = 0
 
 
-def walks_in_pieces(loop: Loop) -> bool:
-    """Whether an inference call's passes of `loop` walk in pieces (`LoopPiece`): fixed, every pass of every
-    block run. No shared cache, no sampler but the fixed walk, and no exit threshold, which stops the passes
-    at a gate, a rule a caller's own stop would race; a gate under none weighs no inference's pass, which
-    runs as the loop's last does."""
+def walks_fixed(loop: Loop) -> bool:
+    """Whether an inference call's passes of `loop` may walk in pieces (`LoopPiece`): fixed, every pass of
+    every block run. No shared cache, no sampler but the fixed walk, and no exit threshold, which stops the
+    passes at a gate, a rule a caller's own stop would race; a gate under none weighs no inference's pass,
+    which runs as the loop's last does."""
     sampled = residual_reads(loop) is not None and loop.sampler not in LATEST
     return not (loop.exit_threshold is not None or loop.shared_cache or sampled)
 
@@ -810,7 +810,7 @@ def _piece(model, x, piece: LoopPiece, driven: Driven | None, inputs: dict):
     stack's input, the first block's first pass's `PassCarry`; else from the piece's carry, a block's first
     or later pass's, or the coda's state; as `run_loop` runs them, block after block."""
     loop = model.loop
-    if not walks_in_pieces(loop):
+    if not walks_fixed(loop):
         raise ValueError("a loop's pieces walk fixed, every pass run: no exit threshold, shared cache or "
                          "other sampler")
     if loop.blocks is not None and driven is not None:
@@ -1341,7 +1341,10 @@ class _Passes:
         rows = _theta(module, self.loop, range(1, self.loop.steps), rows=True)
         theta = (_theta(module, self.loop, range(1, 2)) if rows is None
                  else jax.tree.map(lambda row: row[step - 1], rows))
-        (x, bank), _, left = self.stepped(module, (x, bank), theta)
+        # The pass before's exit is read here only as the norm this pass enters by, which an exit hands on
+        # where no coda runs after the block (`stepped`'s `normed`): a coda after it is the closing piece's,
+        # over the publications the block's last pass leaves (`_piece`), and none runs here.
+        (x, bank), _, left = self.stepped(module, (x, bank), theta, exits=self.span[1] == module.num_layers)
         return x, bank, left
 
     def queried(self, module, last):

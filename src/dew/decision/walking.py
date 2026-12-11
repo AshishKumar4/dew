@@ -28,7 +28,7 @@ from dew.mesh import SEQUENCE_AXIS
 from dew.nn.backbones import looping
 from dew.nn.inputs import ModelInputs, RowPlan, mesh_of, request_axes
 from dew.nn.kernels.options import compiling_together, program
-from dew.nn.protocols import Looped
+from dew.nn.protocols import Looped, WalksInPieces
 
 if TYPE_CHECKING:
     from dew.batch import Batch, Variables
@@ -196,11 +196,11 @@ def walked(decide: Decide, variables: Variables, inputs: DecisionInputs, media: 
 
 
 def walks_in_pieces(model: DecisionModel) -> bool:
-    """Whether `model` scores by its looped backbone's pieces (`walked`): a backbone looping its blocks fixed,
-    every pass run, of two passes or more (`looping.walks_in_pieces`)."""
+    """Whether `model` scores by its looped backbone's pieces (`walked`): a backbone that runs its loop a
+    piece at a time (`WalksInPieces`), its loop of two passes or more walked fixed; any other, a tier-3
+    source's among them, runs its loop whole."""
     backbone = model.backbone
-    loop = backbone.loop if isinstance(backbone, Looped) else None
-    return loop is not None and loop.steps >= 2 and looping.walks_in_pieces(loop)
+    return isinstance(backbone, WalksInPieces) and backbone.walks_in_pieces()
 
 
 def striped[T](windows: Sequence[T], plan: RowPlan) -> list[T]:

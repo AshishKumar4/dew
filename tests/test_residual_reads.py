@@ -25,6 +25,7 @@ from dew.nn.backbones.unet_condition import UNet2DCondition, UNetStage
 from dew.nn.inputs import DenoisingCondition
 from dew.nn.pass_rules import PassReads, ResidualReads, TimeReads, evaluation_plan, knot_weights, walk
 from dew.nn.protocols import REFINEMENT
+from dew.registry import from_record, to_record
 
 VOCAB = 37
 
@@ -160,10 +161,11 @@ def test_a_walks_sown_ends_are_what_its_refined_query_reads(moved):
     """A two-pass walk by time sows its ends (`REFINEMENT`): the block's input, the first pass's and the last
     estimate's sub-block offsets in float32, the estimate its last evaluation read (`before`, the first
     pass's) and every later pass's (`estimates`). Its second evaluation, at τ = 0 from the first pass's
-    offsets, is `refined`'s there, bit for bit (every sampler's second evaluation), and each later pass of a
-    spread walk its query at its own time; with its reads at zero, it rewrites the first pass's offsets
-    exactly. Asked the query at a time (`loop_refining`), the forward sows as `estimate` what the walk then
-    `refined` at the point between its ends compute, bit for bit, and so is its gradient."""
+    offsets, is `refined`'s there, bit for bit (every sampler's second evaluation, a spread walk's rebuilt
+    from its record at one), and each later pass of a spread walk its query at its own time; with its reads
+    at zero, it rewrites the first pass's offsets exactly. Asked the query at a time (`loop_refining`), the
+    forward sows as `estimate` what the walk then `refined` at the point between its ends compute, bit for
+    bit, and so is its gradient."""
     looped = decoder(Loop(2, step_norm=False, rule=ResidualReads(1, TimeReads(3))))
     tokens = ids()
     variables = looped.init(jax.random.key(0), tokens)
@@ -203,6 +205,10 @@ def test_a_walks_sown_ends_are_what_its_refined_query_reads(moved):
     for sampler in ("spread", "rising", "euler"):
         two = decoder(Loop(2, step_norm=False, sampler=sampler, rule=ResidualReads(1, TimeReads(3))))
         np.testing.assert_array_equal(two.apply(variables, tokens), looped.apply(variables, tokens))
+    # A spread walk of one evaluation is rebuilt from its record and runs at two as any spread walk does.
+    one = Loop(1, step_norm=False, sampler="spread", rule=ResidualReads(1, TimeReads(3)))
+    rebuilt = decoder(from_record(Loop, to_record(one, Loop))).with_passes(2)
+    np.testing.assert_array_equal(rebuilt.apply(variables, tokens), looped.apply(variables, tokens))
 
     def asked(params, *, forward: bool):
         bound = {**variables, "params": params}
