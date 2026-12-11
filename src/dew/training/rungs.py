@@ -28,6 +28,7 @@ from jax.sharding import Mesh
 
 from dew import _cache
 from dew._code import Unscoped, reached, scoped_code, stated_class
+from dew._coordination import agreed, from_every_process
 from dew._devices import device_memory
 from dew._records import JSON, json_value, record
 from dew._stated import Unestablished, stated
@@ -181,27 +182,35 @@ def recorded_rung(modules: Sequence[object], arguments: tuple[TrainState, Batch]
                   settings: StepSettings, device: Sequence[object] = ()
                   ) -> tuple[Path | None, dict[str, JSON], JSON]:
     """Where the rung of the step over `arguments` on `mesh` is recorded, its key
-    (`rung_key`), and the rung the record holds (None if there is none). A
-    process of a pool keeps no record: its processes agree on the rung; nor does a step its key states
-    none of.
+    (`rung_key`), and the rung the record holds (None if there is none, or a step its key states none of).
+    Each process of a pool reads its own record, read as one agreement (`agreed`), and takes its rung only
+    where every process holds that same rung: one whose record is missing or another sends every process
+    to the search, which compiles the same programs on each, as one process's plan apart from its peers'
+    would not.
 
     A record whose contents name another key is refused by its path, as
     a stale or foreign file; deleting it lets the run decide again."""
-    directory = rung_records()
-    if directory is None or jax.process_count() > 1:
-        return None, {}, None
-    key = rung_key(modules, arguments, splits, mesh, step, remat, settings=settings, device=device)
-    if key is None:
-        return None, {}, None
-    path = directory / f"{hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()}.json"
-    found = _cache.read_kept(path)
-    if found is None:
-        return path, key, None
-    stored = record(found, f"rung record {path}")
-    if stored.get('key') != key:
-        raise ValueError(f"the rung record {path} was written for another step or device "
-                         f"({stored.get('key')!r}, not {key!r}); delete it to decide the rung again")
-    return path, key, json_value(stored.get('rung'), f"rung record {path}")
+    def read() -> tuple[Path | None, dict[str, JSON], JSON]:
+        directory = rung_records()
+        key = None if directory is None else rung_key(modules, arguments, splits, mesh, step, remat,
+                                                       settings=settings, device=device)
+        if directory is None or key is None:
+            return None, {}, None
+        path = directory / f"{hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()}.json"
+        found = _cache.read_kept(path)
+        if found is None:
+            return path, key, None
+        stored = record(found, f"rung record {path}")
+        if stored.get('key') != key:
+            raise ValueError(f"the rung record {path} was written for another step or device "
+                             f"({stored.get('key')!r}, not {key!r}); delete it to decide the rung again")
+        return path, key, json_value(stored.get('rung'), f"rung record {path}")
+
+    if jax.process_count() == 1:
+        return read()
+    path, key, rung = agreed("the step's rung record", read)
+    held = from_every_process(rung)
+    return path, key, rung if all(each == held[0] for each in held) else None
 
 
 def plan_flops(recorded: JSON, executable: jax.stages.Compiled) -> tuple[StepFlops | None, JSON]:

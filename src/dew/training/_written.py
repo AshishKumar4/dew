@@ -184,7 +184,7 @@ def reported_outcome[L, E](trainer: Trainer[L, E], error: BaseException | None,
     except BaseException as failure:
         if error is None:
             error = failure
-    error = reported_window(trainer._report, trainer._display.note, run.profiled, error)
+    error = reported_window(trainer._report, trainer._display.note, run.profiled, error, run.unexported)
     if error is None:
         def report_goodput() -> None:
             if jax.process_index() == 0:

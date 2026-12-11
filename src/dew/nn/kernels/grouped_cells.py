@@ -220,6 +220,31 @@ class Reference(NamedTuple):
     cublas: int | None
 
 
+class Measured(NamedTuple):
+    """A receipt's reading of the template against its reference at one product: the template's median over
+    the reference's (`ratio`), the two programs' temporaries measured beside them (`temporaries`, the
+    template's then the reference's bytes; None where the receipt measured none) and the build the reference
+    ran (`reference`). The one parity rule every cell is decided by (`at_parity`)."""
+
+    ratio: float
+    temporaries: tuple[int, int] | None = None
+    reference: Reference | None = None
+
+    def at_parity(self) -> bool:
+        """Whether the template replaces its reference here (kernel-templates.md §1, compute time and peak
+        memory): within `generation.PARITY` of it holding no more temporaries, both measured; where no
+        temporaries were measured beside the times, no slower (the strict rule, `generation.PARITY`), a time
+        alone retiring no reference within the parity band."""
+        if self.temporaries is None:
+            return self.ratio <= 1
+        held, theirs = self.temporaries
+        return self.ratio <= generation.PARITY and held <= theirs
+
+    def winner(self) -> str:
+        """The route it declares: `TEMPLATE` at parity (`at_parity`), `REFERENCE` past it."""
+        return TEMPLATE if self.at_parity() else REFERENCE
+
+
 class Timing(NamedTuple):
     """One product a receipt timed, the one record its cell is recognized by (`MEASURED`, `Kind.span`) and
     declared from (`grouped_matmul.DECLARED`): its `generation`, what it `made`, its `matrix` `[in, out]`,
@@ -272,8 +297,13 @@ class Scoreboard(NamedTuple):
         than XLA's, both measured. Overlapping timings do not establish parity: a retime's rounds overlapped
         at a GH200's Qwen3-32B qkv kernel gradient whose median ran behind XLA's past parity
         (kernel-templates.md §7)."""
-        template, reference, (held, theirs) = self.times[made][projection]
-        return template[1] <= generation.PARITY * reference[1] and held <= theirs
+        return self.measured(made, projection).at_parity()
+
+    def measured(self, made: Made, projection: str) -> Measured:
+        """`projection`'s reading making `made` (`Measured`): its medians' ratio, its temporaries, the
+        build."""
+        template, reference, temporaries = self.times[made][projection]
+        return Measured(template[1] / reference[1], temporaries, self.reference)
 
     def winner(self, made: Made) -> str:
         """The route a kind making `made` takes: `TEMPLATE` where every product it timed is at parity
@@ -297,10 +327,10 @@ class Scoreboard(NamedTuple):
         """Each product it timed (`Timing`), the template's where at parity, XLA's otherwise."""
         return tuple(Timing(self.generation, made, PROJECTIONS[name],
                             Timed(frozenset({PROJECTIONS[name]}), self.rows, self.rows, stored=STORED[made]),
-                            TEMPLATE if self.at_parity(made, name) else REFERENCE, self.why(made, name),
-                            reference=self.reference, ratio=template[1] / reference[1])
-                     for made, projections in self.times.items()
-                     for name, (template, reference, _) in projections.items())
+                            measured.winner(), self.why(made, name), reference=self.reference,
+                            ratio=measured.ratio)
+                     for made, projections in self.times.items() for name in projections
+                     for measured in (self.measured(made, name),))
 
 
 A100_SCOREBOARD = Scoreboard('sm80', 8192, "an A100-SXM4-40GB, XLA compiled and autotuned on the GPU", {
@@ -434,8 +464,8 @@ CUTLASS_A100_TIMED: dict[tuple[int, int], tuple[int, int, float]] = {
     (768, 2048): (65536, 128, 1.090), (2880, 2880): (32768, 32, 1.244)}
 """`CUTLASS_A100`'s grouped forwards by each group's matrix `[in, out]`: the routed rows and the experts it
 timed and the template's median over CUTLASS's (Mixtral's up and down over 8 experts, Qwen3-30B-A3B's over
-128, GPT-OSS-20B's up over 32), each a cell of those rows and experts (`timings`): the template's where at
-parity, the kind's CUTLASS past it."""
+128, GPT-OSS-20B's up over 32), each a cell of those rows and experts (`timings`): the template's where its
+reading is at parity (`Measured`), the kind's CUTLASS past it."""
 
 FOUR_B_TIMED = Timed(frozenset(FOUR_B), 24576, 24576)
 """The rows the GH200's and the B200's receipts timed the 4B's projections at (`FOUR_B_CELLS`): 24,576
@@ -568,10 +598,12 @@ def timings() -> tuple[Timing, ...]:
     (`NORMED`, `GH200_NORMED`), the epilogued ones' (`EPILOGUED`, `EPILOGUED_GH200`, `EPILOGUED_FORMS_GH200`),
     the A100's grouped forwards' (`CUTLASS_A100_TIMED`) and each scoreboard's (`SCOREBOARDS`), the one source
     `MEASURED` and `grouped_matmul.DECLARED` both read."""
-    return (*(Timing(generation, made, matrix, FOUR_B_TIMED._replace(stored=STORED[made]), winner, evidence)
-              for (generation, made, matrix), (winner, evidence) in FOUR_B_CELLS.items()),
+    return (*(Timing(generation, made, matrix, FOUR_B_TIMED._replace(stored=STORED[made]),
+                     Measured(ratio).winner(), f"{evidence}: the template {ratio:.3f}x XLA's dot{note}",
+                     ratio=ratio)
+              for (generation, made, matrix), (ratio, evidence, note) in FOUR_B_CELLS.items()),
             *(Timing('sm90', made, matrix, Timed(frozenset({matrix}), rows, rows, stored=STORED[made]),
-                     TEMPLATE if ratio <= generation.PARITY else REFERENCE,
+                     Measured(ratio, reference=GH200_BUILD).winner(),
                      f"{GH200_EVIDENCE}: the template {ratio:.3f}x XLA's dot", reference=GH200_BUILD,
                      ratio=ratio)
               for made, matrices in GH200_DENSE.items() for matrix, timed in matrices.items()
@@ -587,8 +619,8 @@ def timings() -> tuple[Timing, ...]:
               for timed in EPILOGUED for matrix in sorted(timed.matrices)),
             *(Timing('sm90', Made.FORWARD, matrix,
                      Timed(frozenset({matrix}), rows, rows, stored='bfloat16', epilogue=epilogue),
-                     TEMPLATE if ratio <= 1 else REFERENCE,
-                     f"{AL_EPILOGUED}: the template {ratio:.3f}x XLA's", epilogued=True, ratio=ratio)
+                     Measured(ratio).winner(), f"{AL_EPILOGUED}: the template {ratio:.3f}x XLA's",
+                     epilogued=True, ratio=ratio)
               for rows, epilogue, matrix, ratio in EPILOGUED_GH200),
             *(Timing('sm90', Made.FORWARD, matrix,
                      Timed(frozenset({matrix}), rows, rows, stored='bfloat16', epilogue=epilogue), TEMPLATE,
@@ -596,8 +628,8 @@ def timings() -> tuple[Timing, ...]:
               for rows, epilogue, matrix in EPILOGUED_FORMS_GH200),
             *(Timing('sm80', Made.FORWARD, matrix,
                      Timed(frozenset({matrix}), rows, rows, stored='bfloat16', groups=groups),
-                     TEMPLATE if ratio <= generation.PARITY else REFERENCE,
-                     f"{CUTLASS_A100}: the template {ratio:.3f}x CUTLASS's", ratio=ratio, dense=False)
+                     Measured(ratio).winner(), f"{CUTLASS_A100}: the template {ratio:.3f}x CUTLASS's",
+                     ratio=ratio, dense=False)
               for matrix, (rows, groups, ratio) in CUTLASS_A100_TIMED.items()),
             *(timing for board in SCOREBOARDS for timing in board.timings()))
 
@@ -678,29 +710,24 @@ FOUR_B_B200 = "a B200, CUPTI medians, cuBLASLt autotuned at run, 24,576 tokens"
 B200_GRID = ("the B200 grid, same-round ratios, cuBLASLt autotuned at run, 24,576 tokens; its down kernel "
              "gradient the template's")
 
-FOUR_B_CELLS: dict[tuple[str, Made, tuple[int, int]], tuple[str, str]] = {
-    ('sm90', Made.FORWARD, (9216, 2560)): (REFERENCE, f"{FOUR_B_GH200}: the template 1.01x XLA's dot"),
-    ('sm90', Made.FORWARD, (2560, 1024)): (TEMPLATE, f"{FOUR_B_GH200}: the template 0.96x XLA's dot"),
-    ('sm90', Made.FORWARD, (2560, 64)): (REFERENCE, f"{FOUR_B_GH200}: the template 1.294x XLA's dot"),
-    ('sm90', Made.INPUT_GRADIENT, (2560, 1024)): (TEMPLATE, f"{FOUR_B_GH200}: the template 0.949x XLA's dot"),
-    ('sm90', Made.INPUT_GRADIENT, (2560, 64)): (TEMPLATE, f"{FOUR_B_GH200}: the template 0.93x XLA's dot"),
-    ('sm90', Made.KERNEL_GRADIENT, (2560, 1024)): (
-        TEMPLATE, f"{FOUR_B_GH200_PAIRED}: the template 0.784x XLA's dot"),
-    ('sm90', Made.KERNEL_GRADIENT, (2560, 64)): (
-        TEMPLATE, f"{FOUR_B_GH200_PAIRED}: the template 0.39x XLA's dot"),
-    ('sm100', Made.FORWARD, (2560, 64)): (
-        REFERENCE, f"{B200_GRID}: the template 1.216x XLA's dot (1.225x alone)"),
-    ('sm100', Made.INPUT_GRADIENT, (2560, 9216)): (
-        REFERENCE, f"{FOUR_B_B200}: the template 1.009x XLA's dot"),
-    ('sm100', Made.KERNEL_GRADIENT, (2560, 9216)): (
-        REFERENCE, f"{B200_GRID}: the template 1.355x XLA's dot (1.303x alone)"),
-    ('sm100', Made.KERNEL_GRADIENT, (2560, 1024)): (
-        REFERENCE, f"{B200_GRID}: the template 1.148x XLA's dot (1.326x alone)"),
+FOUR_B_CELLS: dict[tuple[str, Made, tuple[int, int]], tuple[float, str, str]] = {
+    ('sm90', Made.FORWARD, (9216, 2560)): (1.01, FOUR_B_GH200, ""),
+    ('sm90', Made.FORWARD, (2560, 1024)): (0.96, FOUR_B_GH200, ""),
+    ('sm90', Made.FORWARD, (2560, 64)): (1.294, FOUR_B_GH200, ""),
+    ('sm90', Made.INPUT_GRADIENT, (2560, 1024)): (0.949, FOUR_B_GH200, ""),
+    ('sm90', Made.INPUT_GRADIENT, (2560, 64)): (0.93, FOUR_B_GH200, ""),
+    ('sm90', Made.KERNEL_GRADIENT, (2560, 1024)): (0.784, FOUR_B_GH200_PAIRED, ""),
+    ('sm90', Made.KERNEL_GRADIENT, (2560, 64)): (0.39, FOUR_B_GH200_PAIRED, ""),
+    ('sm100', Made.FORWARD, (2560, 64)): (1.216, B200_GRID, " (1.225x alone)"),
+    ('sm100', Made.INPUT_GRADIENT, (2560, 9216)): (1.009, FOUR_B_B200, ""),
+    ('sm100', Made.KERNEL_GRADIENT, (2560, 9216)): (1.355, B200_GRID, " (1.303x alone)"),
+    ('sm100', Made.KERNEL_GRADIENT, (2560, 1024)): (1.148, B200_GRID, " (1.326x alone)"),
 }
 """The 4B's projections (`FOUR_B`) at 24,576 tokens: (generation, what the product makes, its
-matrix) to its winner's route and the receipt, each a cell where its winner is not its kind's route
-(`grouped_matmul.DECLARED`). The GH200's up and down at 24,576, re-timed at today's cuBLAS, are
-`GH200_DENSE`'s; its others here were timed at an older build."""
+matrix) to the template's median over XLA's dot, its receipt and a note, each a cell where the route its
+reading declares (`Measured`, no temporaries measured) is not its kind's (`grouped_matmul.DECLARED`). The
+GH200's up and down at 24,576, re-timed at today's cuBLAS, are `GH200_DENSE`'s; its others here were timed
+at an older build."""
 
 GH200_BUILD = Reference("0.12.2.post9", 120902)
 """The build `GH200_DENSE`'s receipts ran: jaxlib 0.12.2.post9, its CUDA plugin's cuBLAS 12.9.2."""
@@ -746,8 +773,8 @@ GH200_DENSE: dict[Made, dict[tuple[int, int], dict[int, float]]] = {
 }
 """The GH200's dense products re-timed at `GH200_BUILD` (`GH200_EVIDENCE`): by what the product makes and its
 matrix `[in, out]`, each timed rows' template median over XLA's dot (its newest receipt of the derived route),
-each a cell of those rows: the template's where at parity (within `generation.PARITY`: kernel-templates.md §1,
-a template replacing its reference at parity), XLA's dot past it, its walk behind cuBLAS's there (row 15790)
+each a cell of those rows: the template's where its reading is at parity (`Measured`, no temporaries
+measured beside it: no slower), XLA's dot past it, its walk behind cuBLAS's there (row 15790)
 until it wins them back (§7). Its kinds' routes are `GH200_KINDS`'."""
 
 GH200_KINDS: dict[Made, str] = dict.fromkeys(
@@ -801,10 +828,8 @@ registers (.thresh/thresh.cue)."""
 
 
 class Blockwise(NamedTuple):
-    """A blockwise-scaled FP8 product as a receipt timed it (`BLOCKWISE_CELLS`, `gemm.ScaledCase`): its
-    `rows`, the `depth` its blocks' steps walk, its `width`, its `groups`' matrices and the columns a column
-    scale covers (`per`: a weight block's 128, or one), its launch's one for every output dtype (it stores
-    fp32, which XLA rounds after it)."""
+    """A blockwise-scaled FP8 product's extents: its `rows`, the `depth` its blocks' steps walk, its `width`,
+    its `groups`' matrices and the columns a column scale covers (`per`: a weight block's 128, or one)."""
 
     rows: int
     depth: int
@@ -812,49 +837,11 @@ class Blockwise(NamedTuple):
     groups: int
     per: int
 
-    @classmethod
-    def of(cls, lhs, kernel, group_sizes, row_scales, column_scales, per: int) -> 'Blockwise | None':
-        """The product of these operands (`kernel` K-major, `[groups, width, depth]`, a column scale every
-        `per` columns) where the receipts' operands are theirs: E4M3 codes and fp32 scales, every one read
-        whole on every device as its launch reads it (`templates.gemm.launched_whole`); None for any other
-        (E5M2 codes, 16-bit scales, operands a mesh axis splits: a launch no receipt timed, or one that
-        cannot take them)."""
-        from dew.nn.kernels.templates.gemm import launched_whole
-
-        codes = lhs.dtype == kernel.dtype == jnp.float8_e4m3fn
-        scales = row_scales.dtype == column_scales.dtype == jnp.float32
-        if not (codes and scales and launched_whole(lhs, kernel, group_sizes, row_scales, column_scales)):
-            return None
-        return cls(lhs.shape[0], lhs.shape[1], kernel.shape[1], kernel.shape[0], per)
-
-
-BLOCKWISE_GH200 = ("a GH200, CUPTI medians, check 1 green against an independent float64 and per-block FP8 "
-                   "cuBLASLt in every cell, its native scale-edge cells passed: the template far ahead of "
-                   "XLA's arm of the same arithmetic (xla_products.step_scaled), bfloat16 and float32 out "
-                   "alike")
-"""The receipt behind the blockwise FP8 product's cells (`BLOCKWISE_CELLS`, row 4518)."""
 
 ROUTED_GATE = Blockwise(8192, 7168, 2048, 256, 128)
 """DeepSeek-V3's routed gate and up at 8192 rows over its 256 experts, a weight block's column scales."""
 ROUTED_DOWN = Blockwise(8192, 2048, 7168, 256, 128)
 """DeepSeek-V3's routed down at 8192 rows (the gate's input gradient's launch extents)."""
-
-BLOCKWISE_CELLS: dict[tuple[str, Blockwise], str] = {
-    ('sm90', ROUTED_GATE): f"{BLOCKWISE_GH200}: DeepSeek-V3's routed gate and up, 0.030x XLA's",
-    ('sm90', Blockwise(32768, 7168, 2048, 256, 128)):
-        f"{BLOCKWISE_GH200}: DeepSeek-V3's routed gate and up, 0.020x XLA's",
-    ('sm90', ROUTED_DOWN): f"{BLOCKWISE_GH200}: DeepSeek-V3's routed down, 0.034x XLA's",
-    ('sm90', Blockwise(32768, 2048, 7168, 256, 128)):
-        f"{BLOCKWISE_GH200}: DeepSeek-V3's routed down, 0.024x XLA's",
-    ('sm90', Blockwise(8192, 2048, 768, 128, 128)):
-        f"{BLOCKWISE_GH200}: Qwen3-30B-A3B's routed gate, 0.037x XLA's",
-}
-"""The blockwise FP8 products a receipt timed on a GH200, each its rows and matrices exactly (a product of
-others takes XLA's arm: kernel-templates.md §1, a cell over its timed rows), to the receipt by which the
-template's walk runs them (`gemm.BLOCKWISE_FP8`): the product's launch, whichever call makes it. The kernel
-gradient's walk (`gemm.blockwise_fp8_kernel_gradient`) and an epilogue's several outputs are other
-launches, untimed."""
-
 
 class BlockScaled(NamedTuple):
     """A block-scaled product as a receipt times it (`MX_CELLS`, `NVFP4_BLOCK_CELLS`, `gemm.ScaledCase`): the

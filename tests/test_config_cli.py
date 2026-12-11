@@ -25,6 +25,7 @@ from dew.optim import ScheduleSpec
 from dew.registry import ModelConfig, import_path, record_argument
 from dew.sampling import Heun
 from dew.training import MeshSpec
+from dew.training.budget import Plateau
 
 pytestmark = pytest.mark.mesh
 
@@ -51,6 +52,11 @@ def test_the_flags_set_a_runs_own_settings_and_none_of_what_it_trains():
                   ["--set", "trainer.steps=2"]):
         with pytest.raises(SystemExit):
             parse(DiffusionRunConfig, flags, default=default)
+    # A recipe's own stop rule takes its flags: its Plateau's, not the field's first member's (row 16198).
+    stopped = dataclasses.replace(default.trainer, stop=Plateau("val/loss"))
+    plateau = parse(DiffusionRunConfig, ["--trainer.stop.evals", "3"],
+                    default=dataclasses.replace(default, trainer=stopped))
+    assert plateau.trainer.stop == Plateau("val/loss", evals=3)
     solved = default.override({"objective.solver": {"class": "heun"}})
     solver = solved.objective.fields["solver"]
     assert isinstance(solver, Mapping) and solver["class"] == import_path(Heun)

@@ -327,14 +327,28 @@ def shared_by(mine: Mapping, every: Sequence[Mapping]) -> HostShare:
                      {level: sum(1 for key in peers if level in key["levels"]) for level in mine["levels"]})
 
 
+_SHARED: list[bool] = []
+"""Whether this process has recorded its share of its host (`share_host`), once a process."""
+
+
 def share_host(gathered: Callable[[dict], list[dict]]) -> HostShare:
     """Record this process's share of its host (`SHARE`, `shared_by`), from every process's `sharing_key`,
     which `gathered` takes from every process of the pool in one round
-    (`dew._coordination.from_every_process`), called by every process as it joins the pool."""
+    (`dew._coordination.from_every_process`), called by every process as it joins the pool, or as Dew first
+    readies a process of a pool it did not join itself (`share_host_once`)."""
     global SHARE
     mine = sharing_key()
     SHARE = shared_by(mine, gathered(mine))
+    _SHARED.append(True)
     if HostShare() != SHARE:
         _log.info("this process shares its host with %d of its pool's processes, itself among them, and "
                   "sizes for its share of its CPUs and of each limit bounding it", SHARE.processes)
     return SHARE
+
+
+def share_host_once(gathered: Callable[[dict], list[dict]]) -> HostShare:
+    """This process's share of its host, recorded where it has not been (`share_host`): a pool JAX's own
+    initialization joined (`jax.distributed.initialize` called before Dew) records it as Dew first readies
+    its processes, each of which then sizes its loading for its own share, not its host's whole (row
+    16179)."""
+    return SHARE if _SHARED else share_host(gathered)

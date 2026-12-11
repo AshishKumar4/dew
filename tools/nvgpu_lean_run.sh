@@ -14,9 +14,10 @@ if [ -z "${NVGPU_LEAN_HOME:-}" ]; then
   NVGPU_LEAN_HOME=$NVGPU_LEAN_CACHE/bundle-${sha:0:12}/nvgpu-lean
   if [ ! -f "$NVGPU_LEAN_HOME/env.sh" ]; then
     tmp=$(mktemp -d "$NVGPU_LEAN_CACHE/.bundle.XXXXXX")
-    # A download that stalls (GitHub's release CDN stalls near the end from Colab) is resumed.
+    # A download that stops moving (GitHub's release CDN stalls near the end from Colab) is resumed;
+    # one that is slow but moving is left to finish.
     for _ in 1 2 3 4 5 6 7 8; do
-      curl -fsSL -C - --speed-limit 200000 --speed-time 20 -o "$tmp/b.tgz" "$url" && break
+      curl -fsSL -C - --speed-limit 1 --speed-time 60 -o "$tmp/b.tgz" "$url" && break
     done
     echo "$sha  $tmp/b.tgz" | sha256sum -c --quiet
     tar xzf "$tmp/b.tgz" -C "$tmp" && rm "$tmp/b.tgz"

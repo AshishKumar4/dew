@@ -34,7 +34,7 @@ from pool_records import (
     online_pipeline,
     replicated_loader,
 )
-from process_support import compiled_while, grid_refusals, refusal, serve_mode, worker_parser
+from process_support import Heard, compiled_while, grid_refusals, refusal, serve_mode, worker_parser
 from rl_support import pooled_rollout, rollout_prompts
 
 from dew.data import Loading, Phase, Tokens, phases
@@ -347,9 +347,8 @@ def mode_data(args) -> dict:
 
 
 def mode_online_data(args) -> dict:
-    """One pass of records fetched from the pool's server, each process fetching its share of the
-    shuffled catalog (`online_pipeline`) to its end: the records it read, by the image each url's bytes
-    hold."""
+    """One pass of records fetched from the pool's server, each process fetching its share of the shuffled
+    catalog (`online_pipeline`) to its end: the records it read, by the image each url's bytes hold."""
     import jax
 
     from dew.data.compile import compile
@@ -488,6 +487,7 @@ def mode_packed_fit(args) -> dict:
 
     import jax
 
+    searched = Heard("the step's search starts", "the step keeps no rung record")  # (`searched_from`)
     trainer = token_trainer(args.name, args.run_dir, args.fsdp_size, args.seq_len)
     restored_step, restored = restored_state(trainer)
     data = token_data(args, packed=True, loading=Loading(workers=args.workers, worker_buffer=1))
@@ -504,7 +504,7 @@ def mode_packed_fit(args) -> dict:
         "restored_dataset_state": restored,
         "dataset_state": final_position,
         "windows": seen,
-        "train_len": data.records,
+        "train_len": data.records, "searched": searched.said,
     }
 
 
@@ -2265,17 +2265,18 @@ def mode_whole_validation(args) -> dict:
     `Perplexity`'s, on this pool, as `tests/test_whole_validation.py` runs them on one process."""
     import jax
     from objective_data import corpus_windows
-    from test_whole_validation import POOLED, evaluated, perplexity
+    from test_whole_validation import POOLED, evaluated, grown, perplexity
 
     from dew.training import evaluation
 
     index = int(args.part)
     root = Path(args.run_dir) / f"process{jax.process_index()}"
     windows = corpus_windows(root / "corpus")
-    # The programs compiled while a pass scores its batches, which it compiles on every process before
-    # (`evaluation.compiled_on_every_process`).
-    with compiled_while(evaluation, "_score_split") as compiled:
+    # What compiles while a pass scores but its signatures' programs compiled alike first (`_compiled_alike`).
+    with compiled_while(evaluation, "_score_split", apart="_compiled_alike") as compiled:
         passes = {name: evaluated(name, windows, root / name) for name in POOLED[index]}
+        if not index:
+            grown(windows)
     scored = sorted(set(compiled))
     if index:
         return {"passes": passes, "compiled_while_scoring": scored}

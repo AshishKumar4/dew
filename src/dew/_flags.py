@@ -9,7 +9,7 @@ import functools
 import operator
 import types
 import typing
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import Annotated, Literal, Union
 
 import tyro
@@ -144,3 +144,15 @@ def implied_subcommand(default: registry.Configured) -> str | None:
     """The subcommand a field's `default` is (`record_flags`'s `_alias`: `env:flight`), which a flag of the
     field given without one implies; None for any other default."""
     return vars(type(default)).get("_alias") if isinstance(default, Bound) else None
+
+
+def flag_selected(given: Sequence[str], selected: Mapping[str, str]) -> list[str]:
+    """`given` command-line arguments with each optional setting of `selected`, a field's name and its
+    subcommand's, turned on by its own flags: `--lora.rank 16` stands for `lora:lora --lora.rank 16`,
+    where no `lora:` choice is given. A setting none of whose flags is given stays off."""
+    given = list(given)
+    for field, subcommand in selected.items():
+        flags = [index for index, arg in enumerate(given) if arg.startswith(f"--{field}.")]
+        if flags and not any(arg.startswith(f"{field}:") for arg in given):
+            given.insert(flags[0], f"{field}:{subcommand}")
+    return given

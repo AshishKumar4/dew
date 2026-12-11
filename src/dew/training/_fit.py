@@ -483,6 +483,9 @@ class FitRun:
     window: Profiler | None = None
     """The profiler whose capture the open profile window writes (`open_window`), none once it closes."""
     window_paused: bool = False
+    unexported: str | None = None
+    """Why its window's capture was not exported whole (`dew.training.profiling.waited_export`), None
+    where it was or nothing was captured: the window's outcome reports the failure, not a profile written."""
     """Whether the open window's capture is stopped for work beside the steps (`outside_window`), to start
     again before the next step's read."""
     window_waits: bool = False
@@ -604,8 +607,11 @@ class FitRun:
         the loop's own cadenced reads of its steps, which a profile of the loop shows; work inside a step's
         iteration (a rollout, a new shape's compile) stays too, as the step it serves."""
         if self.window is not None and not self.window_paused:
-            stop_capture(self.window, self.loss, wait=self.window_waits)
-            self.window_paused = True
+            if stop_capture(self.window, self.loss, wait=self.window_waits):
+                self.window_paused = True
+            else:
+                # A capture that did not stop ends the window, which reports nothing (row 16180).
+                self.tracing, self.window, self.unprofiled = False, None, True
         yield
 
     def close_window(self, profiler: Profiler) -> None:

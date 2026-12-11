@@ -163,8 +163,11 @@ def truth(tmp_path_factory) -> Draws:
 VARIANTS = """
 import functools, json, os, sys
 from pathlib import Path
-mode, base = sys.argv[1], Path(sys.argv[2])
+mode, base, route = sys.argv[1], Path(sys.argv[2]), sys.argv[3:]
 os.environ['XDG_CACHE_HOME'] = str(base / 'home')
+if route:
+    # The cache a launcher names in the environment, which Dew's own preparation finds named.
+    os.environ['JAX_COMPILATION_CACHE_DIR'] = str(base / f"own{os.environ['DEW_PROCESS_ID']}")
 from dew.training.runtime import prepare_process
 prepare_process()
 import jax, jax.numpy as jnp
@@ -202,7 +205,8 @@ if mode == 'warm':
 else:
     # One CPU: `compiled_at_once` compiles one program at a time, in each process's order (`compile_threads`).
     os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
-    _cache.enable_compilation_cache(str(base / f'own{rank}'), implicit=True)
+    if not route:
+        _cache.enable_compilation_cache(str(base / f'own{rank}'), implicit=True)
     with Compiles(None) as compiles:
         held = compiled(['a', 'b'] if rank == 0 else ['b', 'a'])
     values = {}
@@ -225,7 +229,8 @@ def test_a_pool_caches_by_default_only_where_its_processes_share_the_directory(t
     read it as one, and leaves the cache off where each has its own: JAX writes entries from process
     0 alone, so caches apart would find a step on one process and compile it on the other. Wherever a
     pool's processes hold different programs in their caches, they agree program by program whether every
-    one reads it (`jax_agree_cache_reads_between_hosts`, Dew's for every pool): of two variants of one step,
+    one reads it (`jax_agree_cache_reads_between_hosts`, Dew's for every pool, its cache named by Dew's run or
+    in the environment, row 16171): of two variants of one step,
     named alike and asked for in opposite orders, the one both hold is read on both and the one one holds is
     compiled on both, as each compile's ledger says (`Program.cache`), and both processes step them (row
     16011: one process read its step from its cache while the other compiled it, its autotuning spread over
@@ -264,20 +269,25 @@ def test_a_pool_caches_by_default_only_where_its_processes_share_the_directory(t
     assert held.parent == tmp_path / "home" / "dew" / "xla" and held.name.startswith(minor)
     variants = tmp_path / "variants"
     variants.mkdir()
-    for mode in ("warm", "run"):
+    # Warmed once, then run from caches of their own, as Dew's run names them and as the environment does.
+    for mode, route in (("warm", []), ("run", []), ("run", ["environment"])):
         if mode == "run":
             written = json.loads((variants / "warm0.json").read_text())
             for rank, names in enumerate((("a",), ("a", "b"))):
+                shutil.rmtree(variants / f"own{rank}", ignore_errors=True)
                 (variants / f"own{rank}").mkdir()
                 for file in (file for name in names for file in written[name]):
                     shutil.copy(variants / "shared" / file, variants / f"own{rank}" / file)
         done = launch("--processes-per-host", "2", "--", sys.executable, "-c", VARIANTS, mode, str(variants),
-                      devices=1, timeout=300)
+                      *route, devices=1, timeout=300)
         assert done.returncode == 0, done.stdout + done.stderr
-    runs = [json.loads((variants / f"run{rank}.json").read_text()) for rank in range(2)]
-    assert [(run["agreed"], run["read"]) for run in runs] == [(True, ["loaded", "missed"])] * 2, runs
-    # Each variant's ones, two rows a device of two (a) or three (b), eight wide, doubled and summed.
-    assert runs[0]["values"] == runs[1]["values"] == {"a": 64.0, "b": 96.0}, runs
+        if mode == "warm":
+            continue
+        runs = [json.loads((variants / f"run{rank}.json").read_text()) for rank in range(2)]
+        read = [(run["agreed"], run["read"]) for run in runs]
+        assert read == [(True, ["loaded", "missed"])] * 2, (route, runs)
+        # Each variant's ones, two rows a device of two (a) or three (b), eight wide, doubled and summed.
+        assert runs[0]["values"] == runs[1]["values"] == {"a": 64.0, "b": 96.0}, runs
 
 
 def test_hybrid_sharding_groups_hosts_into_replicas_and_trains_like_fsdp(tmp_path, reference, truth):

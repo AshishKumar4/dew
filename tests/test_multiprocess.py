@@ -830,6 +830,22 @@ def pool_checkpoint(tmp_path_factory):
 
 
 @pytest.mark.distributed
+@pytest.mark.shared_setup("packed_checkpoint")
+def test_a_pools_later_start_takes_the_rung_every_process_recorded(tmp_path, packed_checkpoint):
+    """Each process of a pool records the rung its step's search settled (`dew.training.rungs`), and a later
+    start of the step takes it where every process holds it alike, its search beginning there on each (row
+    16106: every start of a two-node run searched its rungs again, a pool keeping no record)."""
+    flags = {"name": "rungs", "fsdp_size": 1, "steps": 1, "tokens": packed_checkpoint["corpus"].train,
+             "seq_len": PACKED_SEQ_LEN}
+    cold, warm = (run_pool("packed_fit", tmp_path / start, 2, run_dir=tmp_path / f"{start}-run", **flags)
+                  for start in ("cold", "warm"))
+    began = [report["searched"][-1].split(":")[0] for report in cold]
+    assert began == ["the step's search starts afresh"] * 2, cold
+    assert all(report["searched"][-1].startswith("the step's search starts at the plan from")
+               for report in warm), (cold, warm)
+
+
+@pytest.mark.distributed
 def test_a_pools_observer_holds_every_processs_parameters_whole_at_each_observed_step(tmp_path):
     """An observer on two processes of one device each, whose parameters fsdp splits between them:
     every process runs the call and holds each observed step's variables whole, copied home before

@@ -264,12 +264,7 @@ def enable_compilation_cache(path: str, *, implicit: bool = False):
         apply_xla_flags(f"--xla_gpu_per_fusion_autotune_cache_dir={picks}")
     if local is not None:
         keep_lowerings(local)
-    # A pool's processes agree, program by program, whether every one reads it from the cache: one that read
-    # it while a peer compiled it, its autotuning spread over the hosts and waiting on every process, left
-    # the peer's compile and its own step waiting on each other with every GPU idle (row 16011). A process
-    # alone compiles with no vote.
-    if _asked('jax_agree_cache_reads_between_hosts') is None:
-        _set('jax_agree_cache_reads_between_hosts', value=True)
+    agree_cache_reads()
     # JAX's defaults skip small and fast compilations; a run's many small programs (its schedule, its
     # metrics, its data's transforms) each compile again on every restart without them, so the implicit
     # cache keeps every program, unless the user set a threshold, which is theirs.
@@ -817,6 +812,16 @@ def measures_picks() -> bool:
     return keeps_picks() and mode != 'AUTOTUNE_CACHE_MODE_READ'
 
 
+def agree_cache_reads() -> None:
+    """Have a pool's processes agree, program by program, whether every one reads it from the persistent
+    cache (`jax_agree_cache_reads_between_hosts`), whoever named the cache, unless the user set it: one that
+    read a program while a peer compiled it, its autotuning spread over the hosts and waiting on every
+    process, left the peer's compile and its own step waiting on each other with every GPU idle (row 16011),
+    a cache named in the environment as one Dew names (row 16171). A process alone compiles with no vote."""
+    if _asked('jax_agree_cache_reads_between_hosts') is None:
+        _set('jax_agree_cache_reads_between_hosts', value=True)
+
+
 def persist_compilations() -> None:
     """Point XLA at the on-disk executable cache, unless a directory is set or JAX's cache is
     turned off; a directory set keeps the kernels' lowerings beside its programs too
@@ -855,6 +860,7 @@ def persist_compilations() -> None:
         # Mosaic kernel again, 35 to 50 s a program on a 4B decoder's step (FS-TRACE-REAL).
         if (local := _sidecars(named)) is not None:
             keep_lowerings(local)
+        agree_cache_reads()
         return
     if not refused:
         enable_compilation_cache(directory, implicit=True)
