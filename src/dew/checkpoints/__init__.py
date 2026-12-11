@@ -143,7 +143,11 @@ from dew.checkpoints._state_trees import (
     parameter_storage,
 )
 from dew.checkpoints._step_records import (
-    Selected, counted_processes, gather_positions, read_position, step_record,
+    Selected,
+    counted_processes,
+    gather_positions,
+    read_position,
+    step_record,
 )
 from dew.checkpoints.averaging import (
     Averaged as Averaged,

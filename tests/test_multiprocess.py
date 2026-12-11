@@ -457,6 +457,7 @@ def test_four_processes_build_the_same_mesh_as_two(tmp_path):
     reports = run_pool("topology", tmp_path, 4, fsdp_size=2, start=zoned)
     for index, report in enumerate(reports):
         assert not report["cached"] and report["run_timestamp"] == reports[0]["run_timestamp"]
+        assert report["fits"] == [True, False, True] and report["refusals"] == 1
         assert report["process_index"] == index
         assert report["local_device_count"] == MESH_DEVICES // 4
         assert report["mesh_shape"] == {"diloco": 1, "data": MESH_DEVICES // 2, "expert": 1, "fsdp": 2,

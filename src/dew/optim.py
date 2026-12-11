@@ -362,7 +362,8 @@ def _coefficients(ns_coeffs, ns_steps: int) -> jax.Array:
         # Only the composite optimizer resolves Optax's named presets.
         transform = optax.contrib.muon(0.0, ns_coeffs=ns_coeffs, ns_steps=ns_steps)
         return optax.tree.get(transform.init({"matrix": jnp.zeros((1, 1))}), "ns_coeffs")
-    return optax.contrib.scale_by_muon(ns_coeffs=ns_coeffs, ns_steps=ns_steps).init({}).ns_coeffs
+    initialized = optax.contrib.scale_by_muon(ns_coeffs=ns_coeffs, ns_steps=ns_steps).init({})
+    return optax.tree.get(initialized, "ns_coeffs")
 
 
 def _scale_by_shape(consistent_rms: float | None, per_head: Mapping[str, int] | None = None

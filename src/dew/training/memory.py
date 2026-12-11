@@ -1231,16 +1231,26 @@ def gathered_rise(profile: LiveProfile, span: tuple[int, int], copied: int, summ
     return rise + (0 if backward else summed)
 
 
-def fits_everywhere(read: Callable[[], int | None]) -> tuple[bool, int | None]:
-    """Whether every process's headroom, which each `read`s of its own devices alone (a compile's measure),
-    is non-negative, with the same answer on every process, and this process's: a process that reads none
-    (None) holds it, so a pool where none reads one fits. The read and its answer are one agreement
-    (`agreed_count`): a process whose read fails ends every process's check with its error, none of them
-    left in an exchange the failing one never reaches (row 8767)."""
-    from dew._coordination import agreed_count
+def fits_everywhere(read: Callable[[], int | None], refusals: list[Exception]) -> tuple[bool, int | None]:
+    """A local memory miss rejects just this candidate everywhere. Carry the reason in the same round
+    as the verdict, so a sibling losing its admission cannot strand a peer or discard an earlier fit."""
+    from dew._coordination import agreed_values
 
-    headroom, holding = agreed_count("a step's fit", read, lambda headroom: headroom is None or headroom >= 0)
-    return holding == jax.process_count(), headroom
+    def measured() -> int | str | None:
+        try:
+            return read()
+        except communicators.CommunicatorRoom as error:
+            refusals.append(error)
+            return str(error)
+
+    room, votes = agreed_values("a step's fit", measured, lambda value: (
+        value if isinstance(value, str) else value is None or value >= 0))
+    for rank, vote in enumerate(votes):
+        if isinstance(vote, str):
+            if not isinstance(room, str):
+                refusals.append(RuntimeError(f"process {rank}: {vote}"))
+            return False, None
+    return all(votes), room if isinstance(room, int) else None
 
 
 def step_fits(executable: jax.stages.Compiled | None, mesh: Mesh, held: int = 0,
@@ -1259,7 +1269,8 @@ def step_fits(executable: jax.stages.Compiled | None, mesh: Mesh, held: int = 0,
 
 
 def step_fits_admitted(executable: jax.stages.Compiled | None, mesh: Mesh, held: int = 0, built: int = 0,
-                       *, placed: bool = True, options: jax.stages.CompilerOptions | None = None
+                       *, placed: bool = True, options: jax.stages.CompilerOptions | None = None,
+                       refusals: list[Exception] | None = None
                        ) -> tuple[bool, int | None, tuple[int, int, int] | None]:
     """`step_fits`, with the terms this process admitted the step by (`step_admitted`), read within the
     one agreement, so a process whose read fails ends every process's check with its error. A compile XLA
@@ -1267,8 +1278,9 @@ def step_fits_admitted(executable: jax.stages.Compiled | None, mesh: Mesh, held:
     that limit, as `options` state it, less its sum, and never zero or more, whatever the allocator reads or
     where it reads none, so no process admits it; a whole binary is judged by its memory alone."""
     local = [device for device in mesh.devices.flat if device.process_index == jax.process_index()]
+    errors = [] if refusals is None else refusals
     if executable is None:
-        return fits_everywhere(lambda: -1)[0], None, None
+        return fits_everywhere(lambda: -1, errors)[0], None, None
     terms: list[tuple[int, int, int] | None] = [None]
 
     def read() -> int | None:
@@ -1283,7 +1295,7 @@ def step_fits_admitted(executable: jax.stages.Compiled | None, mesh: Mesh, held:
             communicators.admit_pool_program(executable, mesh)
         return headroom
 
-    fit, headroom = fits_everywhere(read)
+    fit, headroom = fits_everywhere(read, errors)
     return fit, headroom, terms[0]
 
 

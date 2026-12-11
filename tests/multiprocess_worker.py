@@ -252,11 +252,21 @@ def dump_params(path: Path, params) -> None:
 def mode_topology(args) -> dict:
     import jax
 
+    from dew.communicators import CommunicatorRoom
     from dew.distributed.batches import shard_batch
     from dew.distributed.placement import MeshSpec
     from dew.training import runtime
+    from dew.training.memory import fits_everywhere
 
     runtime.ready_process()  # A fit readies the process again after prepare_process joined the pool.
+    errors = []
+
+    def sibling():
+        if args.process_id == 1:
+            raise CommunicatorRoom("extra collective", {0: 64}, {0: 32})
+        return 32
+
+    admitted = [fits_everywhere(read, errors)[0] for read in (lambda: 8, sibling, lambda: 4)]
     mesh = MeshSpec(fsdp=args.fsdp_size).build()
     rows = BATCH // args.processes
     local = row_marked_batch()[args.process_id * rows:(args.process_id + 1) * rows]
@@ -289,6 +299,7 @@ def mode_topology(args) -> dict:
         "preserved_rows": sorted({int(value) for shard in owned.addressable_shards
                                   for value in np.asarray(shard.data)[:, 0]}),
         "run_timestamp": runtime.run_timestamp(), "cached": jax.config.jax_enable_compilation_cache,
+        "fits": admitted, "refusals": len(errors),
         "own_clock": datetime.now().strftime("%Y-%m-%d_%H:%M:%S"),
         "grid_refusals": grid_refusals(mesh),
     }

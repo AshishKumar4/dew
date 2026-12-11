@@ -1326,7 +1326,7 @@ class Trainer(Generic[Loss, Effects]):
             self._planned_afresh()
             # A display of this fit's own: one before it may have run other steps.
             self._display = TrainingDisplay()
-            profile, checkpoints, profiler = self.profile, self.checkpoints, owned_capture(self.profile)
+            profile, profiler = self.profile, owned_capture(self.profile)
             ahead = self._compiler.ahead
             try:
                 # A run handed a step compiled ahead runs every program compiled with it as compiled

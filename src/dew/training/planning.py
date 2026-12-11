@@ -1306,7 +1306,7 @@ class FitSearch[LossT, EffectsT]:
             self.restoring = None
         return step_fits_admitted(executable, self.mesh, self.held(candidate),
                                   candidate.built + (self.unplaced or 0), placed=self.unplaced is None,
-                                  options=options)
+                                  options=options, refusals=self.refusals)
 
     def held(self, candidate: Candidate) -> int:
         """The bytes the fit check holds beside `candidate`'s step: its own (`Candidate.held`), and the
@@ -1528,8 +1528,8 @@ class FitSearch[LossT, EffectsT]:
             refused = len(self.refusals)
             self.chosen, candidate, executable, probe, judged = self.measured(split, self.lowered[key])
         failure = self.refusals[-1] if len(self.refusals) > refused else None
-        refused_by = None if judged is not None else (
-            "no executable" if failure is None else f"{type(failure).__name__}: {failure}")
+        refused_by = (None if probe.fits or (failure is None and judged is not None)
+                      else "no executable" if failure is None else f"{type(failure).__name__}: {failure}")
         work: dict[str, JSON] = {
             "algebra_seconds": sum(recorded.passes), "passes": len(recorded.passes),
             "derivations": {str(outcome): count for outcome, count in recorded.stored.items()},
@@ -1662,7 +1662,7 @@ class FitSearch[LossT, EffectsT]:
         with spending() as spent:
             candidate = self.lowering(split)
         self.lowered[split, self.rung()] = candidate
-        self.kernels["initial_lowering"] = {kind: seconds for kind, seconds in spent.items()}
+        self.kernels["initial_lowering"] = dict(spent)
         limits = [device_memory(device).get("bytes_limit") for device in devices]
         named = ({} if candidate.traced is None or None in limits else
                  keeping.named_saves(candidate.traced, candidate.share))
