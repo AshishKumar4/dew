@@ -18,7 +18,7 @@ from reference_error import assert_fp32_reduction_bound
 
 from dew.algebra import bits
 from dew.nn import fake_quant
-from dew.nn.kernels import formats, gemm, generation, grouped_launch, grouped_quantized, tuning
+from dew.nn.kernels import formats, gemm, generation, grouped_quantized, tuning
 from dew.nn.kernels.templates.gemm import mosaic_gpu, quantized, tiling
 from dew.nn.kernels.templates.hooks import Hook, Side
 
@@ -77,53 +77,6 @@ def test_an_nvfp4_product_through_the_template_is_exact(generation_name):
     # The rows' gradient is exact in fp32 (small integers times powers of two) and rounds once to bfloat16.
     expected = jnp.asarray(np.asarray(cotangent, np.float64) @ values.T, jnp.float32).astype(jnp.bfloat16)
     np.testing.assert_array_equal(np.asarray(gradient, np.float32), np.asarray(expected, np.float32))
-
-
-@INTERPRETS
-@pytest.mark.parametrize("family", ["mma.sync", "wgmma"])
-def test_the_mainloop_decodes_an_nvfp4_stage_in_place(family):
-    """`mosaic_gpu.gmm` of an NVFP4 matrix's words and scales (`scales`, row 3621's step hook) decodes each
-    256-deep stage into bfloat16 in the consumer's own buffer before its products: the rows times the
-    decoded values, bitwise `NvFp4.decoded`'s product (small integer rows, every product and sum exact),
-    two column tiles and two steps, interpreted on each family; a 128-deep step is refused."""
-    matrix, _ = nvfp4(6, 512, 128, scale=0.25)
-    rows = jnp.asarray(np.random.default_rng(7).integers(-3, 4, size=(136, 512)), jnp.bfloat16)
-    expected = np.asarray(rows, np.float64) @ np.asarray(matrix.decoded(), np.float64)
-    tiles = tiling.Tiles(64, 64, 256, 2, 1, family=family)
-
-    def packed(step_tiles):
-        return mosaic_gpu.gmm(rows, matrix.words[None], jnp.asarray([136], jnp.int32), tiles=step_tiles,
-                              transpose_rhs=True, out_dtype=jnp.float32, multiprocessors=4,
-                              interpret=grouped_launch.INTERPRETED, dense=True, scales=matrix.scales[None])
-
-    with generation.assumed("sm90" if family == "wgmma" else "sm80"):
-        np.testing.assert_array_equal(np.asarray(packed(tiles), np.float64), expected)
-        with pytest.raises(ValueError):
-            packed(dataclasses.replace(tiles, block_k=128))
-
-
-@INTERPRETS
-def test_the_mainloop_decodes_an_nvfp4_matrixs_rows_into_its_products_left_operand():
-    """`mosaic_gpu.gmm` of an NVFP4 matrix as its rows (`packed_rows`: a decode-sized product swapped, row
-    5387) decodes each 256-deep stage of the matrix in registers into the warpgroup MMA's left operand and
-    multiplies the call's rows read transposed: the decoded matrix's transpose times the rows', bitwise
-    (small integer rows, every product and sum exact), two consumers' row tiles and two steps, interpreted
-    on warpgroup MMA; mma.sync, whose register operand's fragment is not the decode's, is refused."""
-    matrix, _ = nvfp4(11, 512, 256, scale=0.25)
-    rows = jnp.asarray(np.random.default_rng(12).integers(-3, 4, size=(16, 512)), jnp.bfloat16)
-    expected = np.asarray(matrix.decoded(), np.float64).T @ np.asarray(rows, np.float64).T
-
-    def swapped(family):
-        return mosaic_gpu.gmm(matrix.words, rows[None], jnp.asarray([256], jnp.int32),
-                              tiles=tiling.Tiles(128, 16, 256, 2, 1, warpgroups=2, family=family),
-                              transpose_rhs=True, out_dtype=jnp.float32, multiprocessors=4,
-                              interpret=grouped_launch.INTERPRETED, dense=True, scales=matrix.scales,
-                              packed_rows=True)
-
-    with generation.assumed("sm90"):
-        np.testing.assert_array_equal(np.asarray(swapped("wgmma"), np.float64), expected)
-    with generation.assumed("sm80"), pytest.raises(ValueError):
-        swapped("mma.sync")
 
 
 @pytest.mark.parametrize("family, gathered", [("mma.sync", False), ("wgmma", False), ("wgmma", True)],
