@@ -31,6 +31,7 @@ from egglog import (
     String,
     StringLike,
     Vec,
+    builtins as egglog_builtins,
     expr_parts,
     f64,
     f64Like,
@@ -49,7 +50,7 @@ from egglog.declarations import (
     TypeOrVarRef,
     TypeRefWithVars,
 )
-from egglog.runtime import RuntimeFunction
+from egglog.runtime import RuntimeClass, RuntimeFunction
 from jax._src import ad_util, config as jax_config, core as jax_core
 from jax._src.literals import TypedNdArray
 from jax.core import ShapedArray
@@ -92,6 +93,18 @@ from dew.algebra._proofs import (
     typed_key,
 )
 from dew.nn import programs
+
+
+def _declared_builtins() -> None:
+    """Every egglog builtin class's declarations read. Until they are first read each class holds the frame
+    of egglog's import, and a frame holds its callers: this module imported within a trace (a marked span's
+    statement reads it, `dew._stated`), those callers' tracers stayed referenced (`jax.checking_leaks`)."""
+    for held in vars(egglog_builtins).values():
+        if isinstance(held, RuntimeClass):
+            _ = held.__egg_decls__
+
+
+_declared_builtins()
 
 
 @dataclasses.dataclass(frozen=True)
