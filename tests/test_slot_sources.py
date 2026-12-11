@@ -1,5 +1,6 @@
 """Released slot decisions through the native composite loader and task export."""
 
+import functools
 import json
 import shutil
 from dataclasses import replace
@@ -9,6 +10,8 @@ from types import SimpleNamespace
 import jax
 import numpy as np
 from model_support import attending
+from reference_error import as_given, assert_as_exact
+from test_decision_batches import clear, discrete
 from tool_support import run_from
 
 from dew.decision import Choice, Decide
@@ -16,6 +19,12 @@ from dew.distributed.placement import MeshSpec
 from dew.interop import Pretrained
 
 BACKBONE = Path(__file__).parent / "fixtures" / "hf" / "qwen38-dense-tiny"
+
+SCORED_SEEDS = 16
+"""Check 1's declared seeds for a body's logits scored after another body's (`assert_scored_after_another`),
+sized by `seeds_for`, paired, over draws of one row length (16, 2026-12-11)."""
+
+WORDS = ("refund", "billing", "login", "card", "password", "invoice", "error", "account")
 
 
 def slot_release(tmp_path, readout, n_slots=32):
@@ -103,8 +112,57 @@ def test_a_block_slot_source_trains_checkpoints_exports_and_serves_its_updated_r
     assert exported.model == loaded.model
     placed = jax.device_put(exported.variables, jax.tree.map(lambda leaf: leaf.sharding, loaded.variables))
     np.testing.assert_array_equal(loaded.scored(rows), replace(loaded, variables=placed).scored(rows))
+    # A body's answer is its own whatever its batch-mates (`Decide.systemone`): first in its pass, in the
+    # same window, alone and beside another body and one the task refuses, it answers alike to the bit.
+    other = {"state": "Refund requested twice, please.", "questions": request["questions"]}
+    refused = {"state": request["state"], "questions": {}}
+    alone = exported.systemone(request)
+    beside = exported.systemone([request, other, refused])
+    assert beside[0] == alone and isinstance(beside[2], ValueError)
+    # Through a server stepping it after another body, in another window, whose place a CPU's arithmetic may
+    # round apart: its discrete fields exactly, its margin clear (`test_decision_batches.DISCRETE`), its
+    # continuous ones on par with its scores alone (check 1).
+    assert clear(exported, request)
     server = ScoringServer.from_task(*exported.scoring())
-    first, second = server.submit(request), server.submit(request)
+    _, after = server.submit(other), server.submit(request)
     server.step()
     assert not server.busy
-    assert first.result() == second.result()
+    assert discrete(after.result()) == discrete(alone)
+    assert_scored_after_another(exported, tmp_path / "updated", question, other["state"])
+
+
+def assert_scored_after_another(task, path: Path, question, before: str) -> None:
+    """Check 1 of the continuous fields a served body answers (`test_decision_batches.DISCRETE`): its rows'
+    logits scored after another body's rows (`before`'s), in the pass's next windows, as a server's pass
+    scores it, on par from float64 with its rows scored alone, over drawn states of one row length."""
+    exact = functools.cache(lambda: Decide.from_pretrained(path, dtype="float64"))
+
+    def rows_of(reading, seed):
+        # A drawn order of the same words: every draw's rows are as long, so each arm compiles its pass once.
+        state = "Customer writes: " + " ".join(np.random.default_rng([0x5107, int(seed)]).permutation(WORDS))
+        return reading.layout.rows(reading.tokenizer, reading.specials, state, question)
+
+    def options(rows, scores) -> np.ndarray:
+        # Each question's real options' logits, its row's slots past them being no option's.
+        return np.concatenate([np.asarray(score)[slot, :len(laid.order)]
+                               for row, score in zip(rows, scores, strict=True)
+                               for slot, laid in enumerate(row.questions)])
+
+    others = task.layout.rows(task.tokenizer, task.specials, before, question)
+
+    def after(seed) -> np.ndarray:
+        rows = rows_of(task, seed)
+        return options(rows, task.scored([*others, *rows])[len(others):])
+
+    def alone(seed) -> np.ndarray:
+        rows = rows_of(task, seed)
+        return options(rows, task.scored(rows))
+
+    @as_given
+    def truth(seed) -> np.ndarray:
+        with jax.enable_x64(new_val=True):
+            rows = rows_of(exact(), seed)
+            return options(rows, exact().scored(rows))
+
+    assert_as_exact(as_given(after), as_given(alone), lambda seed: (np.int64(seed),),
+                    "a served body's logits after another body's", seeds=SCORED_SEEDS, truth_fn=truth)
