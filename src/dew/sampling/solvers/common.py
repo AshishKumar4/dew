@@ -315,6 +315,9 @@ class Apart(NamedTuple):
     over: jax.Array
     finite: jax.Array
 
+    def flushed(self, weight: jax.Array) -> jax.Array:
+        return (self.whole == 0) & (self.a != self.b) & self.finite & (weight[0] != 0)
+
 
 Term = jax.Array | Moved | Apart
 """A term a solved step weighs (`_weighted`)."""
@@ -348,16 +351,56 @@ def _weighted(row: jax.Array, terms: Sequence[Term], timed: jax.Array | None = N
     # Each shifted difference's rounding weighed beside it, among the weights' residuals (`Moved.low`).
     total = _sum(row, [term if isinstance(term, jax.Array) else term.whole for term in terms],
                  [(index, term.low) for index, term in enumerate(terms) if isinstance(term, Moved)])
-    # The terms the row weighs: a history slot it weighs by zero is none of the step's (`_sum`).
-    special = [(term, row[index, 0] != 0) for index, term in enumerate(terms)
-               if not isinstance(term, jax.Array)]
     # The row's weights of the terms alone, its further columns (a shift, a kept weight) none of them. Every
     # product is formed exact from its factors' bits (`_sum`), so none flushes; a history's difference the
     # walk formed that flushed, a subnormal a device flushes to zero, is weighed apart (-0.11 times
     # -4 2^-126, a DEIS step's).
     partnered = _partnered(row, terms)
+    repair = ~jnp.isfinite(total)
+    finite = jnp.ones((), bool)
+    for index, term in enumerate(terms):
+        if isinstance(term, (Moved, Apart)):
+            active = row[index, 0] != 0
+            repair |= (term.over & active) | (term.flushed(row[index]) if isinstance(term, Apart) else False)
+            finite &= term.finite | ~active
+    repair &= finite
+
+    def recovered():
+        return jnp.where(repair, _expanded(row, partnered, terms), total)
+
+    # With a local step, no sum is taken twice merely to discard the expanded value. A global
+    # predicate on a distributed latent would introduce a collective on every solver step.
+    mesh = jax.sharding.get_abstract_mesh()
+    local = mesh.size <= 1 and jax.typeof(total).sharding.mesh.size <= 1
+    stepped = jax.lax.cond(jnp.any(repair), recovered, lambda: total) if local else recovered()
+    # Its derivatives the step's on its operands as the row weighs them, each shifted difference unshifted (a
+    # difference's tangent formed before it is weighed passes the float's range where the step's does not:
+    # x = m = 1, their tangents 2^127 and -2^127) and each history's difference as its two
+    # operands; and, where the row moves with the walk's times (`timed`), in them.
+    operands = tuple((term.a, term.b) if isinstance(term, Apart) else
+                     (term.x,) if isinstance(term, Moved) else (term,) for term in terms)
+    formed = _formed(partnered, operands)
+    if timed is not None:
+        moving = _partnered(row, terms, timed)
+        # The weights as the walk forms them from its times, in a term of no value: its derivatives at every
+        # order JAX's own, the step's in the times their tangents under its operands, and a gradient in the
+        # operands moving with the times by them.
+        formed = formed + _moved_by(moving - lax.stop_gradient(moving), operands)
+    return straight_through(formed, stepped)
+
+
+def _moved_by(weights: jax.Array, operands: Sequence[Sequence[jax.Array]]) -> jax.Array:
+    """Each weight's motion times its operand (a history's second part negated). Even a zero weight
+    may move at an empty interval; a nonfinite operand contributes no time derivative."""
+    return functools.reduce(jnp.add, [sign * weights[i] * jnp.where(jnp.isfinite(lax.stop_gradient(part)),
+                                                                    part, 0).astype(weights.dtype)
+                                      for i, terms in enumerate(operands)
+                                      for sign, part in zip((1, -1), terms, strict=False)])
+
+
+def _expanded(row: jax.Array, partnered: jax.Array, terms: Sequence[Term]) -> jax.Array:
+    """The range-recovery form: moved samples unshifted, only overflowing or flushed histories apart."""
     plain_row, plain, apart, weights = partnered, [], [], []
-    flushed = jnp.zeros(jnp.shape(total), bool)
     for index, term in enumerate(terms):
         if isinstance(term, Moved):
             # Unshifted where its row shifted (its partner's weight `_partnered`'s).
@@ -366,9 +409,7 @@ def _weighted(row: jax.Array, terms: Sequence[Term], timed: jax.Array | None = N
             # Apart where it alone is past the float's range, or the difference itself flushed; a finite
             # difference whole elsewhere (a shifted term's overflow expands no difference that does
             # not).
-            lost = (term.whole == 0) & (term.a != term.b) & term.finite & (row[index, 0] != 0)
-            flushed = flushed | lost
-            expanded = term.over | lost
+            expanded = term.over | term.flushed(row[index])
             plain.append(jnp.where(expanded, term.a, term.whole))
             apart.append(jnp.where(expanded, term.b, jnp.zeros_like(term.b)))
             weights.append(row[index].at[:2].multiply(-1))
@@ -376,53 +417,13 @@ def _weighted(row: jax.Array, terms: Sequence[Term], timed: jax.Array | None = N
             plain.append(term)
     if apart:
         plain_row = jnp.concatenate([plain_row, jnp.stack(weights)])
-    over = functools.reduce(jnp.logical_or, [term.over & active for term, active in special],
-                            jnp.zeros((), bool))
-    finite = functools.reduce(jnp.logical_and, [term.finite | ~active for term, active in special],
-                              jnp.ones((), bool))
-    stepped = jnp.where((over | flushed | ~jnp.isfinite(total)) & finite,
-                        _sum(plain_row, [*plain, *apart]), total)
-    # Its derivatives the step's on its operands as the row weighs them, each shifted difference unshifted (a
-    # difference's tangent formed before it is weighed passes the float's range where the step's does not:
-    # x = m = 1, their tangents 2^127 and -2^127) and each history's difference as its two
-    # operands; and, where the row moves with the walk's times (`timed`), in them.
-    rows, operands, moving = _unshifted(partnered, row, terms, timed)
-    formed = _formed(rows, operands)
-    if moving is not None:
-        # The weights as the walk forms them from its times, in a term of no value: its derivatives at every
-        # order JAX's own, the step's in the times their tangents under its operands, and a gradient in the
-        # operands moving with the times by them.
-        formed = formed + _moved_by(*_flat(moving - lax.stop_gradient(moving), operands))
-    return straight_through(formed, stepped)
-
-
-Operands = tuple[tuple[jax.Array, ...], ...]
-"""A tabled step's operands as its linear form reads them (`_unshifted`): each column's one term, or a
-history's difference's two."""
-
-
-def _flat(weights: jax.Array, operands: Sequence[Sequence]) -> tuple[jax.Array, list]:
-    """Each operand under its column's entry of `weights`, a history difference's second under it negated:
-    the step's linear form as one plain sum (`_moved_by`), and its operands' parts in that order."""
-    signed = [sign * weights[index] for index, operand in enumerate(operands)
-              for sign in (1, -1)[:len(operand)]]
-    return jnp.stack(signed), [part for operand in operands for part in operand]
-
-
-def _moved_by(weights: jax.Array, terms: Sequence[jax.Array]) -> jax.Array:
-    """The sum of `terms` weighed plainly by `weights`, the tangents of a step's weights in the walk's times
-    (`_weighted`): sum_i dw_i t_i, each term pulled back to its own shape by JAX's own transpose. Every
-    finite term is read, a term the row weighs by zero among them, whose weight may move off zero (a step of
-    no length's: its review's F1)."""
-    held = [jnp.where(jnp.isfinite(lax.stop_gradient(term)), term, 0).astype(weights.dtype) for term in terms]
-    return functools.reduce(jnp.add, [weights[index] * term for index, term in enumerate(held)])
+    return _sum(plain_row, [*plain, *apart])
 
 
 def _partnered(row: jax.Array, terms: Sequence[Term], weights: jax.Array | None = None) -> jax.Array:
     """`weights`' (`row`'s, where given none) of `terms`, each shifted difference's partner (`Moved.partner`)
     at its weight in the step taken unshifted, a x + b m: b (`Moved.kept`) where `row` shifted them, its own
-    where it did not. Built once a step, for its plain form and its derivatives alike (`_weighted`,
-    `_unshifted`)."""
+    where it did not. Built once a step, for its plain form and its derivatives alike (`_weighted`)."""
     weights = row if weights is None else weights
     weighed = weights[:len(terms)]
     for term in terms:
@@ -430,24 +431,6 @@ def _partnered(row: jax.Array, terms: Sequence[Term], weights: jax.Array | None 
             weighed = weighed.at[term.partner].set(jnp.where(term.shifted(row), weights[term.kept],
                                                              weights[term.partner]))
     return weighed
-
-
-def _unshifted(partnered: jax.Array, row: jax.Array, terms: Sequence[Term], timed: jax.Array | None
-               ) -> tuple[jax.Array, Operands, jax.Array | None]:
-    """The step's linear form in its operands (`_weighted`, `_formed`), every derivative of it the step's own:
-    its row, its partners' weights unshifted (`partnered`, `row`'s `_partnered`), with every shifted
-    difference (`Moved`) read as its x and every history's (`Apart`) as its two operands, whatever their
-    values; and the weights the walk forms from its times (`timed`) alike, where given."""
-    operands: list[tuple[jax.Array, ...]] = []
-    for term in terms:
-        match term:
-            case Moved():
-                operands.append((term.x,))
-            case Apart():
-                operands.append((term.a, term.b))
-            case _:
-                operands.append((term,))
-    return partnered, tuple(operands), None if timed is None else _partnered(row, terms, timed)
 
 
 def _shifted(xp, a, b, shift):

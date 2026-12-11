@@ -70,10 +70,6 @@ def _kernel_gradient(h, dy, sizes):
                    matrices)[1](dy)[0]
 
 
-def reciprocal(x):
-    return 1 / x
-
-
 def biased(acc, bias):
     return acc + bias[None, :]
 
@@ -720,11 +716,6 @@ def _gradient_rows_draw(seed):
     rng = np.random.default_rng(seed + 4)
     return (jnp.asarray(rng.normal(size=(ROWS, DEPTH)), jnp.bfloat16),
             jnp.asarray(rng.normal(size=(ROWS, WIDTH)), jnp.bfloat16))
-
-
-def selected(x, mask):
-    """A prologue keeping the rows an integer mask selects."""
-    return jnp.where(mask[:, None] > 0, x, jnp.zeros_like(x))
 
 
 HIGHEST, DEFAULT = jax.lax.Precision.HIGHEST, jax.lax.Precision.DEFAULT

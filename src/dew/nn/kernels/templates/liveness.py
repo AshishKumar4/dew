@@ -6,7 +6,8 @@ returns as it was given, its operands' own registers (`passed`)."""
 import collections
 import functools
 import math
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -19,6 +20,64 @@ from jax.experimental.mosaic.gpu import fragmented_array as fragments
 from dew.nn import programs
 
 _LAYOUT_TYPES = (fragments.TiledLayout, fragments.WGStridedFragLayout, fragments.WGSplatFragLayout)
+
+
+class Held(NamedTuple):
+    """A value a body's count holds at a program point (`emission.live_points`): its type, the register
+    layout its registers are counted at (`laid_out`), the registers a thread of `threads` holds it in
+    (`words`), whether its threads' places and constants alone decide it (`indexed`), and the equation
+    defining it, by its primitive and the line of Dew's that traced it (`input` and none for a body's input
+    or constant)."""
+
+    aval: jax_core.ShapedArray | gpu_core.WGMMAAbstractAccumulatorRef
+    layout: fragments.TiledLayout | fragments.WGStridedFragLayout | fragments.WGSplatFragLayout | None
+    words: int
+    threads: int
+    indexed: bool
+    defined: str
+    traced: str
+
+    def at(self, shape: tuple[int, ...]) -> int:
+        """The registers a thread holds it in at another `shape` (another tile's), its layout kept: one an
+        indexed value's; a tiled layout's vector registers where its tiles divide `shape` (`lays`: a tiled
+        layout states no shape of its own), else its elements spread over the threads, as a strided layout's
+        (its own shape's alone) at any other; a splat's one value."""
+        return 1 if self.indexed else _shaped_words(tuple(shape), self.aval.dtype, self.layout, self.threads)
+
+
+class Point(NamedTuple):
+    """A program point a count passes (`emission.live_points`): the registers a thread holds there (`words`,
+    its count's), and the values holding them (`held`), its enclosing bodies' and its own, the most
+    registers first in each; a value an equation writes in place over its operand (`emission._in_place`)
+    held as both, its registers counted once."""
+
+    words: int
+    held: tuple[Held, ...]
+
+
+def described(variables: Iterable, *, laid: Mapping, threads: int, indexed: frozenset,
+              defined: Sequence) -> tuple[Held, ...]:
+    """Each of `variables` holding registers (`words`) as a count reads it (`Held`), its defining equation
+    among `defined` (its body's), the most registers first."""
+    defining = {variable: equation for equation in defined for variable in equation.outvars}
+    found = []
+    for variable in variables:
+        if count := words(variable, laid, threads, indexed):
+            equation = defining.get(variable)
+            primitive = "input" if equation is None else str(equation.primitive)
+            traced = "" if equation is None else _traced(equation)
+            found.append(Held(variable.aval, laid_out(variable, laid), count, threads, variable in indexed,
+                              primitive, traced))
+    return tuple(sorted(found, key=lambda held: -held.words))
+
+
+def _traced(equation) -> str:
+    """The innermost line of Dew's that traced `equation` (its file under `dew/` and line), none where its
+    traceback holds none."""
+    held = equation.source_info.traceback
+    frames = () if held is None else held.frames
+    return next((f"{frame.file_name.rsplit('/dew/', 1)[-1]}:{frame.line_num}" for frame in frames
+                 if "/dew/" in frame.file_name), "")
 
 
 @functools.cache
@@ -61,11 +120,16 @@ def words(variable, laid: Mapping, threads: int, indexed: frozenset = frozenset(
         return 0
     if not aval.shape and not jnp.issubdtype(aval.dtype, jnp.floating):
         return 0
-    raw = laid.get(variable)
     # A layout its shape does not take (a 16-row decode tile read as WGMMA's 64-row one) is not the one its
     # lowering infers: its elements spread over the threads inside `_shaped_words`.
-    layout = raw if isinstance(raw, _LAYOUT_TYPES) else None
-    return _shaped_words(tuple(aval.shape), aval.dtype, layout, threads)
+    return _shaped_words(tuple(aval.shape), aval.dtype, laid_out(variable, laid), threads)
+
+
+def laid_out(variable, laid: Mapping):
+    """The register layout `words` counts `variable` at: its own (`laid`) where it is a Mosaic GPU fragmented
+    array's, none for a warpgroup accumulator's, whose elements spread over its threads."""
+    raw = None if isinstance(variable.aval, gpu_core.WGMMAAbstractAccumulatorRef) else laid.get(variable)
+    return raw if isinstance(raw, _LAYOUT_TYPES) else None
 
 
 def lays(layout: fragments.TiledLayout | fragments.WGStridedFragLayout, shape: tuple[int, ...]) -> bool:

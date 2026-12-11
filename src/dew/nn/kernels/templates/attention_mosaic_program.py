@@ -632,21 +632,34 @@ def extents(family: mosaic.Family, dtype, extent: int) -> tuple[int, ...]:
     return _multiples(family, math.lcm(family.role_rows, family.column_unit(dtype)), extent)
 
 
-def walked_unit(family: mosaic.Family, dtype, parts: int = 1) -> int:
+def steps_at_depth(family: mosaic.Family) -> bool:
+    """Whether a forward's key tile on `family` steps by its weights' product's own depth
+    (`Family.walked_depth`): a family whose products read both operands from shared memory (wgmma's), its
+    values held in rows, columns contiguous, read at its instructions' depth (FlashAttention 3's 128 x 80 at
+    width 256, 128 x 176 at 128, row 15735); not one placed on a role, scoping its products in tensor
+    memory, or reading operands from registers."""
+    return not (family.places_on_role or scopes_products(family) or family.operands_in_registers)
+
+
+def walked_unit(family: mosaic.Family, dtype, parts: int = 1, *, keys: bool = False) -> int:
     """The row granule a walked tile steps by on `family` for `dtype` (`walked_extents`, `whole_tiles`):
     a placed family's `walked_rows`, a parted fp32 wgmma forward's 64-byte swizzle columns over its staged
-    bf16 parts (32 keys so width 256's three parts fit Hopper's shared memory), else `Family.column_unit`."""
+    bf16 parts (32 keys so width 256's three parts fit Hopper's shared memory), a forward's key tile
+    (`keys`) its family's walked depth where it steps at it (`steps_at_depth`), else `Family.column_unit`."""
     if family.places_on_role:
         return family.walked_rows
     staged = jnp.bfloat16 if parts > 1 else dtype
     if parts > 1 and not scopes_products(family):
         return min(family.column_unit(staged), swizzling.swizzle_columns(staged, 64))
+    if keys and steps_at_depth(family):
+        return family.walked_depth(staged)
     return family.column_unit(staged)
 
-def walked_extents(family: mosaic.Family, dtype, extent: int, *, parts: int = 1) -> tuple[int, ...]:
-    """A walked tile's extents on `family`, largest first: whole multiples of `walked_unit`, within
-    `extents`' bounds."""
-    return _multiples(family, walked_unit(family, dtype, parts), extent)
+def walked_extents(family: mosaic.Family, dtype, extent: int, *, parts: int = 1, keys: bool = False
+                   ) -> tuple[int, ...]:
+    """A walked tile's extents on `family`, largest first: whole multiples of `walked_unit` (a forward's key
+    tile's where `keys`), within `extents`' bounds."""
+    return _multiples(family, walked_unit(family, dtype, parts, keys=keys), extent)
 
 def _multiples(family: mosaic.Family, unit: int, extent: int) -> tuple[int, ...]:
     """Whole multiples of `unit`, largest first, at most what one of `family`'s copies moves and the call's
@@ -695,14 +708,19 @@ def column_share(array: jax.Array, count: int) -> outputs.Dim:
 def whole_tiles(family: mosaic.Family, tiles: "Tiles | BackwardTiles", *, parts: int = 1) -> bool:
     """Whether a program of `family` takes `tiles`: its query tiles positive whole multiples of the rows a
     role's products cover (`Family.rows`), its key tiles of the rows a walked tile comes in
-    (`Family.walked_rows`, or `walked_unit` for parted fp32 forwards), and one to its launch's count of
+    (`Family.walked_rows`, `walked_unit` for parted fp32 forwards, a forward's walked depth where it steps
+    at it, `steps_at_depth`), and one to its launch's count of
     consumers (`most_consumers`), whose turns its walks are written for; a family whose products a role
     issues (`Issuer.places_on_role`) one product's rows, a row a consumer thread: a keys-first walk's its
     key block (`placed.KEYS`)."""
     held, walked = held_walked(family, tiles)
     rows = held == family.rows if family.places_on_role else held % family.rows == 0
-    unit = (min(family.walked_rows, walked_unit(family, jnp.float32, parts))
-            if parts > 1 else family.walked_rows)
+    if parts > 1:
+        unit = min(family.walked_rows, walked_unit(family, jnp.float32, parts))
+    elif isinstance(tiles, Tiles) and steps_at_depth(family):
+        unit = family.walked_depth(jnp.bfloat16)
+    else:
+        unit = family.walked_rows
     return (0 < tiles.consumers <= most_consumers(family, tiles) and tiles.block_q > 0 and tiles.block_k > 0
             and rows and walked % unit == 0)
 

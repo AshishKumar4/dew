@@ -55,7 +55,6 @@ from dew._pool import (
     joins_pool,
     refuse_idle_gpus,
     runs_on_gpu,
-    share_host,
     share_host_once,
     slurm_node_gpus,
     slurm_tasks_here,
@@ -136,6 +135,11 @@ def prepare_process(wandb: Wandb | None = None,
     faults.owned()
     _join_process_pool(environment, joins)
     ready_process()
+    if joins:
+        # This barrier compiles a multi-process program. Agree the cache policy first, even if a
+        # rank already enabled read votes through its own compilation_cache_dir. Meet while ranks
+        # are together, before model and tracker setup can put them past Gloo's rendezvous deadline.
+        multihost_utils.sync_global_devices("dew process pool joined")
     _log.info("Number of devices: %s", jax.device_count())
 
 
@@ -346,18 +350,6 @@ def _joined() -> None:
     _log.info(
         "Joined the JAX process pool: process %s of %s", jax.process_index(), jax.process_count()
     )
-    # One collective while the processes are still in lockstep;
-    # initialize() returns on every process once the last one has
-    # connected. On CPU, collectives rendezvous through the
-    # coordinator with a 30 second deadline. Without this the first
-    # collective would fall inside orbax's checkpoint-manager barrier
-    # in the trainer. By then the processes are as far apart as a
-    # wandb init and their model builds, and one that arrives late
-    # dies in gloo before the run can report it.
-    multihost_utils.sync_global_devices("dew process pool joined")
-    # Its share of its host, while every process is in lockstep: what sizes its loading's workers and its
-    # pools (`dew.data.dataset.Host.current`).
-    share_host(from_every_process)
 
 
 class Preempted(SystemExit):

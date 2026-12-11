@@ -10,10 +10,11 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from model_support import TINY_DECODER
+from reference_error import assert_fp32_reduction_bound
 from test_residual_reads import VOCAB, decoder, ids, moved_reads
 from token_support import write_token_corpus
 
-from dew.batch import DOCUMENTS_FIELD, TEXT_KEY, coordinates
+from dew.batch import DOCUMENTS_FIELD, TEXT_KEY, VALID_ROWS, coordinates
 from dew.data import Loading, presets
 from dew.data.compile import compile
 from dew.data.dataset import Checkpointable, DataPartition
@@ -169,6 +170,15 @@ def test_the_loss_takes_the_term_at_its_weight_and_the_walks_ends_train_nothing(
     shown = {name: ratio(aux.pooled[f"refinement/{name}"]) for name in ("low", "mid", "high", "still")}
     assert sum(shown[name].mass for name in ("low", "mid", "high")) == term.mass and shown["still"].total == 0
 
+    from dew.objectives.base import TEACHER
+    from dew.objectives.distillation import DistillationObjective
+
+    mixed = DistillationObjective(refined, plain, alpha=0, divergence="selected")
+    distilled = ratio(mixed.loss({**variables, TEACHER: variables}, batch, at)[0])
+    _, units = refined.scored_units(variables, batch, at)
+    for actual in (distilled.total, units.sum()):
+        assert_fp32_reduction_bound(float(actual), float(joined.total), float(joined.total), units.size)
+
     def term_total(params):
         return reported(refined.loss({**variables, "params": params}, batch, at)[1]).total
 
@@ -193,13 +203,17 @@ def test_a_rows_padding_takes_no_part_in_its_term_and_frozen_weights_are_read_as
     objective = lm(RefinementLoss(1.0))
     variables = moved_reads(objective.init(jax.random.key(0)), 16)
     row = ids(1, 9, seed=17)
-    laid = coordinates(valid=jnp.arange(13)[None] < 9, right_padded=True)
-    batches = [{TEXT_KEY: jnp.concatenate([row, pad], axis=1), "text_coordinates": laid}
-               for pad in (jnp.zeros((1, 4), row.dtype), ids(1, 4, seed=23))]
-    terms = [reported(objective.loss(variables, batch, step(1))[1]) for batch in batches]
-    np.testing.assert_array_equal(terms[0].total, terms[1].total)
-    np.testing.assert_array_equal(terms[0].mass, terms[1].mass)
+    laid = coordinates(valid=jnp.broadcast_to(jnp.arange(13) < 9, (2, 13)), right_padded=True)
+    def reports(padding, filler):
+        tokens = jnp.concatenate([jnp.concatenate([row, padding], axis=1), filler], axis=0)
+        batch = {TEXT_KEY: tokens, "text_coordinates": laid, VALID_ROWS: np.array([True, False])}
+        return objective.loss(variables, batch, step(2))[1].pooled
 
+    same = reports(jnp.zeros((1, 4), row.dtype), jnp.zeros((1, 13), row.dtype))
+    changed = reports(ids(1, 4, seed=23), ids(1, 13, seed=24))
+    for metric in ("refinement", "refinement/travel"):
+        a, b = ratio(same[metric]), ratio(changed[metric])
+        np.testing.assert_array_equal((a.total, a.mass), (b.total, b.mass))
     alone = reported(objective.loss(variables, {TEXT_KEY: row}, step(1))[1])
     held = freeze(variables, lambda path: "embed" not in "/".join(map(str, path)))
     refined = reported(objective.loss(held, {TEXT_KEY: row}, step(1))[1])
@@ -531,6 +545,15 @@ def test_a_filled_rows_document_carries_no_mass_and_a_model_of_no_walk_is_refuse
     held = plain.init(jax.random.key(0))
     with pytest.raises(ValueError):
         plain.loss(held, {"x": jnp.ones((2, 3)), "y": jnp.zeros((2, 2))}, step(2))
+    supervised = Supervised(decoder(LOOP), squared, inputs=InputSpec(Field("x", (12,))), mode="train",
+                            refinement=RefinementLoss(1))
+    tree = moved_reads(supervised.init(jax.random.key(0)), 18)
+    batch = {"x": rows, "y": jnp.zeros((2, 12, VOCAB))}
+    _, units = supervised.scored_units(tree, batch, step(2))
+    for i, unit in enumerate(units):
+        one = {name: value[i:i + 1] for name, value in batch.items()}
+        want = supervised.loss(tree, one, step(1, places=[i], count=2))[0].total
+        assert_fp32_reduction_bound(float(unit), float(want), float(want), rows.size)
 
 
 def test_a_decision_windows_rows_take_ids_their_units_give_them_however_packed():
@@ -554,19 +577,21 @@ def test_a_decision_windows_rows_take_ids_their_units_give_them_however_packed()
     np.testing.assert_array_equal(alone[:2], halves(40, 2**40 + 1))
 
 
-def decision_objective(refinement: RefinementLoss | None, *, scored=False):
-    """A looped decision objective over byte tokens, its rows one question each, its options shuffled as a
-    training read draws them (`DecisionObjective.shuffle_options`), refining at `refinement`."""
+def decision_objective(refinement: RefinementLoss | None, *, scored=False, siblings=False):
     from dew.data.text import ByteTokenizer
     from dew.decision import DecisionObjective, Specials
-    from dew.decision.layout import SegmentLayout
+    from dew.decision.head import LabelReadout
+    from dew.decision.layout import Labels, SegmentLayout
     from dew.nn.backbones.causal_transformer import CausalTransformer
 
+    head = LabelReadout(features=32, label_ids=(), count=4)
+    labels = Labels(names=("A", "B", "C", "D"), variants=("{}",))
+    layout = SegmentLayout.state_first_row(max_len=128, labels=labels,
+                                           siblings=siblings, shared_state=2 if siblings else None)
     backbone = CausalTransformer(vocab_size=256, emb_features=32, num_layers=2, num_heads=4, mlp_features=64,
-                                 max_seq_len=32, loop=LOOP)
-    layout = SegmentLayout.state_first_row(max_len=32, head_max_len=24, option_tokens=6)
-    return DecisionObjective(backbone, tokenizer=ByteTokenizer(), layout=layout, refinement=refinement,
-                             pass_weights="mean" if scored else None,
+                                 max_seq_len=layout.max_len, loop=LOOP)
+    return DecisionObjective(backbone, tokenizer=ByteTokenizer(), layout=layout, head=head,
+                             refinement=refinement, pass_weights="mean" if scored else None,
                              specials=Specials(None, 10, 0, "\x00", 255))
 
 
@@ -594,17 +619,21 @@ def test_a_decision_objectives_rows_each_take_their_term_at_their_questions_mass
     numerator its own plus the weight times the rows' question-weighted term."""
     from dew.data import Memory
     from dew.data.pipeline import mix
-    from dew.decision import decisions
-    from dew.objectives.refinement import times
+    from dew.decision import Choice
+    from dew.decision.data import ParseExample
+    from dew.nn.protocols import REFINEMENT
+    from dew.objectives.refinement import query_rngs, times, walks
 
-    examples = [{"text": f"ticket {i}", "label": i % 2} for i in range(16)]
+    questions = {k: Choice("Team?", ["bill", "tech"]).wire() for k in ("team", "route")}
+    examples = [{"state": f"ticket {i}", "questions": questions, "answers": {"team": i % 2, "route": 1}}
+                for i in range(16)]
     refined = decision_objective(RefinementLoss(0.5, target_passes=3, target="best"), scored=True)
     plain = decision_objective(None, scored=True)
-    members = [Memory(examples, identity=name, shard_rows=4).pipe(
-        decisions, options=("billing", "technical"), instructions="Team?").named(name).repeat()
+    members = [Memory(examples, identity=name, shard_rows=4).map(ParseExample()).named(name).repeat()
                for name in ("first", "second")]
     data = compile(mix(members, seed=3).batch(4), read="streamed", loading=READ,
-                   objective=refined.data(), resume="exact")
+                   objective=refined.data(), widths={"slots": {"questions": len(questions), "options": 2}},
+                   resume="exact")
     names = []
     for rank in range(2):
         partition = DataPartition(rank, 2)
@@ -622,13 +651,42 @@ def test_a_decision_objectives_rows_each_take_their_term_at_their_questions_mass
         names.append(set(present))
     assert names[0] and names[1] and names[0].isdisjoint(names[1])
     variables = moved_reads(plain.init(jax.random.key(0)), 15)
-    stats, aux = refined.loss(variables, batch, step(2))
+    at, inputs = step(2), refined._laid_out(batch)
+    passes, _, _, captured = refined._pass_logits(variables, inputs, train=True, opened=[REFINEMENT])
+    [walk] = walks(captured).values()
+    def query(offset, tau):
+        return refined.model.refined(variables, walk.anchor, offset, tau, inputs, train=True,
+                                     rngs=query_rngs(at.key), progress=refined.progress(at))
+    # Choose a real option that prefers the first pass on alternating documents and the last on the rest.
+    first, last = (jax.nn.log_softmax(jnp.where(inputs.options, logits, -jnp.inf), axis=-1)
+                   for logits in passes)
+    gaps = np.asarray(first - last)
+    gold = np.zeros_like(batch["targets"])
+    wins = np.zeros((2, docs.shape[1] + 1), bool)
+    asks = np.argwhere(np.asarray(batch["scored"]) > 0)
+    for i, (row, question) in enumerate(asks):
+        slots = np.flatnonzero(np.asarray(inputs.options)[row, question])
+        gap = gaps[row, question, slots]
+        choice = np.argmax(gap) if i % 2 == 0 else np.argmin(gap)
+        gold[row, question, slots[choice]] = 1
+        wins[row, batch["question_rows"][row, question]] = gap[choice] >= 0
+    stats, aux = refined.loss(variables, {**batch, "targets": gold, "labels": gold.argmax(-1)}, at)
+    winners = wins[asks[:, 0], np.asarray(batch["question_rows"])[tuple(asks.T)]]
+    assert winners.any() and not winners.all()
+    reach = query(walk.last, jnp.float32(1))
+    segment = np.asarray(inputs.segments)
+    target = np.where(np.take_along_axis(wins, segment, axis=1)[None, ..., None], walk.first, reach)
+    tau = times(at, 2, docs)[0]
+    point = walk.first + np.take_along_axis(tau, segment, axis=1)[None, ..., None] * (target - walk.first)
+    g = query(point, tau)
+    error = np.sum(np.square(np.asarray(g, np.float64) - target), axis=(0, -1))
+    travel = np.sum(np.square(np.asarray(reach, np.float64) - np.asarray(walk.first)), axis=(0, -1))
+    reference = sum(error[row, mask].sum() / travel[row, mask].sum() for row, question in asks
+                    if (mask := segment[row] == batch["question_rows"][row, question]).any())
     term = reported(aux)
-    assert float(term.total) > 0 and float(term.mass) > 0
+    assert_fp32_reduction_bound(float(term.total), reference, reference, int(np.prod(walk.first.shape)))
+    label = stats.terms[0] if isinstance(stats, Weighted) else stats
+    assert term.mass == len(asks) and ratio(label).mass == term.mass
+    with pytest.raises(ValueError):
+        decision_objective(RefinementLoss(1), siblings=True)
 
-    def label(loss) -> Ratio:
-        return ratio(loss.terms[0] if isinstance(loss, Weighted) else loss)
-
-    task = label(plain.loss(variables, batch, step(2))[0])
-    joined = task.total + (0.5 * term.total).astype(task.total.dtype)
-    np.testing.assert_array_equal(label(stats).total, joined)

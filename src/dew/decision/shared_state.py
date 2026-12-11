@@ -217,7 +217,7 @@ def forkable(layout: SegmentLayout) -> bool:
 
 
 def shared_for(layout: SegmentLayout, backbone: nn.Module | TokenModel, head: Head, *,
-               train: bool = False) -> SegmentLayout:
+               train: bool = False, independent_walks: bool = False) -> SegmentLayout:
     """`layout` as `head` reads rows over `backbone`: its questions over one state where the backbone
     computes each question's documents as its own row does at no more work than the rows apart
     (`ForkedCalls.prefix_sharing_refusal`, in a training step where `train`, no dropout drawing) and the
@@ -227,6 +227,11 @@ def shared_for(layout: SegmentLayout, backbone: nn.Module | TokenModel, head: He
     but what a row's questions read (`SegmentLayout.siblings`): kept where the backbone runs forks, as it
     reads one row over one state in training too (its dropout drawn once, as the row's streams drew it),
     and the head reads a row's questions apart; refused otherwise, by the backbone's reason."""
+    if independent_walks:
+        if layout.siblings and layout.shared_state is not None and layout.shared_state > 1:
+            raise ValueError("refinement needs an independent walk for each row; sibling questions "
+                             "read each other's states")
+        return dataclasses.replace(layout, shared_state=1) if layout.shares or layout.streamed else layout
     if layout.siblings and layout.shares:
         refusal = (backbone.fork_refusal() if isinstance(backbone, ForkedCalls)
                    else f"a {type(backbone).__name__} runs no forks (ForkedCalls)")

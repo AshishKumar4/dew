@@ -94,22 +94,30 @@ def source_walked(schedule, process, times, rescale, label, scale, *, gradient: 
     function of a draw's `x_T` and `cotangent`: the latent at each grid interval's end (`after <i>`), or a
     guided walk's last alone (`final`, `source_final`), and with `gradient` the VJP of the last latent
     against the cotangent (`grad`)."""
+    if rescale is None:
+        trajectory = functools.partial(walk, schedule.solver, process, SourceOracle(), times=times)
+        if gradient:
+            return lambda inputs: trajectory_vjp(trajectory, inputs["x_T"], inputs["cotangent"], "grad")
+        return lambda inputs: {f"after {i}": x for i, x in enumerate(trajectory(inputs["x_T"]))}
     final = source_final(schedule, process, times, rescale, label, scale)
-    model = SourceOracle()
+    if not gradient:
+        return lambda inputs: {"final": final(inputs["x_T"])}
 
     def walked(inputs):
-        x_T, cotangent = inputs["x_T"], inputs["cotangent"]
-        if rescale is None:
-            latents, pullback = jax.vjp(lambda value: walk(schedule.solver, process, model, value, times),
-                                        x_T)
-            leaves = {f"after {index}": latent for index, latent in enumerate(latents)}
-            last = jnp.zeros_like(latents).at[-1].set(cotangent)
-        else:
-            latent, pullback = jax.vjp(final, x_T)
-            leaves, last = {"final": latent}, cotangent
-        return {**leaves, "grad": pullback(last)[0]} if gradient else leaves
-
+        latent, pullback = jax.vjp(final, inputs["x_T"])
+        return {"final": latent, "grad": pullback(inputs["cotangent"])[0]}
     return walked
+
+
+def trajectory_vjp(walk, start, cotangent, name):
+    """Record every visited latent but differentiate only the endpoint that has a cotangent."""
+    def endpoint(x):
+        latents = walk(x)
+        return latents[-1], latents
+
+    _, pullback, latents = jax.vjp(endpoint, start, has_aux=True)
+    return {**{f"after {i}": latent for i, latent in enumerate(latents)},
+            name: pullback(jnp.asarray(cotangent, latents.dtype))[0]}
 
 
 def walk(solver, process, model, x_T, times, key=0, initial=None):

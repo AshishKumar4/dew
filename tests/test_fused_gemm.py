@@ -8,15 +8,7 @@ import numpy as np
 import pytest
 from reference_error import assert_as_exact
 
-from dew.nn import programs
 from dew.nn.kernels import fused_gemm, generation
-
-
-def _chained(function, wide):
-    """`function` applied eight times over `wide`, in float32."""
-    for _ in range(8):
-        wide = function(wide)
-    return wide
 
 
 def test_a_regions_price_reads_its_declared_precision_and_every_bank_of_its_matrix():
@@ -42,13 +34,6 @@ def test_a_regions_price_reads_its_declared_precision_and_every_bank_of_its_matr
         rate = generation.gpu_target().memory_rate
     assert thrice.fused_seconds > 2 * once.fused_seconds, (thrice, once)
     assert found.fused_seconds >= 4 * 4096 * 4096 * 2 / rate, found
-
-
-def _products(jaxpr) -> int:
-    """How many products `jaxpr` and the programs within it compute (`programs.equations`): dots and kernel
-    launches."""
-    products = {"dot_general", "ragged_dot_general", "pallas_call"}
-    return sum(eqn.primitive.name in products for eqn in programs.equations(jaxpr))
 
 
 @pytest.mark.check1_shards(seeds=32, per_task=8)

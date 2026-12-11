@@ -323,15 +323,15 @@ def _set(name: str, value: Setting) -> None:
 
 def keep_lowerings(path: str) -> None:
     """Keep each Pallas Mosaic GPU lowering of Dew's kernels beside the compiled programs in `path`, in
-    `<path>/pallas`, by its full key (`report.MosaicLowerings`: the kernel's launch and all its body is
-    traced from, Dew's code it runs, what its lowering is given and reads, and the installed JAX), so
+    `<path>/pallas`, by its full key (`kept_lowerings.MosaicLowerings`: the kernel's launch and all its body
+    is traced from, Dew's code it runs, what its lowering is given and reads, and the installed JAX), so
     another program or process reads it back rather than lowering it again, where every process lowered
     its kernels afresh."""
     from jax._src.pallas.mosaic_gpu import lowering_provider
 
-    from dew.nn.kernels.templates import report
+    from dew.nn.kernels.templates import kept_lowerings
 
-    lowering_provider.set_provider(report.MosaicLowerings(os.path.join(path, 'pallas')))
+    lowering_provider.set_provider(kept_lowerings.MosaicLowerings(os.path.join(path, 'pallas')))
 
 
 UNCACHED = ("jax_enable_compilation_cache",)
@@ -846,50 +846,65 @@ def persist_compilations() -> None:
     one. XLA reads the autotuner's flags (`enable_compilation_cache`) as the backend opens, so a
     process whose backend is open keeps its executables here and measures its picks again.
     """
-    enabled, named = jax.config.jax_enable_compilation_cache, jax.config.jax_compilation_cache_dir
-    directory = default_compilation_cache_dir()
-    # Asked of every process of a pool before any of them leaves (row 15372): one process skipping the
-    # pool's round where its own setting differs, a cache it was named or turned off, left every later
-    # agreement of the run a round out of step, each process reading another's word for its own.
-    refused = _implicit_refused(directory, enabled, named or None)
+    from dew._coordination import pool_size
+
+    # One decision per pool. The decision itself can change the local settings on only some ranks.
+    # Keying the round by those settings made just those ranks repeat it on entry to fit.
+    with _UNCACHED:
+        local = _cache_settings()
+        directory, enabled, named = local
+        refused = _implicit_refused(local if pool_size() == 1 else None)
+        if refused is _MIXED:
+            # A cache set up before joining may already have enabled JAX's vote, even for a missing key.
+            _set('jax_enable_compilation_cache', value=False)
+            _set('jax_agree_cache_reads_between_hosts', value=False)
+            return
     if not enabled:
         return
     if named:
         # A directory the user or a launcher named (JAX_COMPILATION_CACHE_DIR) is theirs, and the
         # kernels' lowerings follow it (`_sidecars`): left off, every program and process lowered every
         # Mosaic kernel again, 35 to 50 s a program on a 4B decoder's step (FS-TRACE-REAL).
-        if (local := _sidecars(named)) is not None:
-            keep_lowerings(local)
+        if (path := _sidecars(named)) is not None:
+            keep_lowerings(path)
         agree_cache_reads()
         return
     if not refused:
         enable_compilation_cache(directory, implicit=True)
 
 
+_MIXED = "mixed"
+"""`_implicit_refused`'s word for a pool whose processes' own cache settings differ, every one of which then
+reads no cache (`persist_compilations`)."""
+
+
+def _cache_settings() -> tuple[str, bool, str | None]:
+    return (default_compilation_cache_dir(), jax.config.jax_enable_compilation_cache,
+            jax.config.jax_compilation_cache_dir or None)
+
+
 @functools.cache
-def _implicit_refused(directory: str, enabled: bool, named: str | None) -> bool:
-    """Whether the pool keeps no executables in the cache it was named none (`directory`,
-    `persist_compilations`), asked once a process, agreed by the pool and said once where it keeps none: a
-    process that cannot keep a file where the cache keeps them (a read-only home, row 15388: its error stopped
-    a run's load and a task's; `_unwritable`), each probing apart before any of JAX's settings move,
-    processes reading it as directories of their own (`seen_by_every_process`), or processes whose own
-    settings differ (one `named` a directory, or its cache not `enabled`), whose caches would hold a step on
-    some and not others. Every process of a pool takes its rounds whatever its own settings, each deciding
-    from what all stated. A directory a run or a caller names is theirs, and its error stops them
-    (`enable_compilation_cache`)."""
-    from dew._coordination import from_every_process, pool_size, seen_by_every_process
+def _implicit_refused(local: tuple[str, bool, str | None] | None) -> bool | str:
+    """A lone process checks its local settings once. A pool (`local=None`) decides once at
+    startup, independently of any check before joining. All ranks participate, including those with an
+    explicit directory or caching off. A mixed policy (`_MIXED`) would let only some ranks vote on a read.
+    The default directory must be writable by all ranks and shared between them."""
+    from dew._coordination import from_every_process, seen_by_every_process
 
     # A process alone probes for itself, its backend unopened: XLA reads the flags `enable_compilation_cache`
     # sets as the backend opens, which a pool's round (`jax.process_count`) would open first.
-    alone = pool_size() == 1
+    alone = local is not None
+    directory, enabled, named = local or _cache_settings()
     stated = (enabled, named, None if named or not enabled else _unwritable(directory))
     statements = [stated] if alone else [tuple(each) for each in from_every_process(list(stated))]
-    if any(each[:2] != (True, None) for each in statements):
-        if any(each[:2] == (True, None) for each in statements) and stated[:2] == (True, None):
+    if len({(each[0], each[1] is not None) for each in statements}) > 1:
+        if enabled:
             _log.warning("compiling with no persistent cache, so a restart compiles again: the processes' "
                          "caches differ (%s), which would hold a step on some and compile it on others; "
-                         "name one directory every process writes (JAX_COMPILATION_CACHE_DIR, "
+                         "name a directory on every process or on none (JAX_COMPILATION_CACHE_DIR, "
                          "--trainer.compilation-cache-dir)", [each[:2] for each in statements])
+        return _MIXED
+    if any(each[:2] != (True, None) for each in statements):
         return True
     failed = next(((rank, each[2]) for rank, each in enumerate(statements) if each[2] is not None), None)
     if failed is not None:

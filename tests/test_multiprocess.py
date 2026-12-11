@@ -410,10 +410,10 @@ processes on one machine read nearly the same second."""
 
 
 def zoned(mode, out, *, process_id: int, **flags):
-    """`spawn`, the rank's wall clock in its own time zone (`ZONES`), the second's cache one it names, the
-    first's none."""
-    named = {"JAX_COMPILATION_CACHE_DIR": str(out.with_name("named-cache")) if process_id else ""}
-    return spawn(mode, out, process_id=process_id, environment={"TZ": ZONES[process_id], **named}, **flags)
+    """Each rank has its own time zone. The first leaves its cache unnamed and the fourth disables it."""
+    environment = {"TZ": ZONES[process_id], "JAX_ENABLE_COMPILATION_CACHE": str(process_id != 3),
+                   "JAX_COMPILATION_CACHE_DIR": str(out.with_name("named-cache")) if process_id else ""}
+    return spawn(mode, out, process_id=process_id, environment=environment, **flags)
 
 
 @pytest.fixture(scope="module")
@@ -437,6 +437,8 @@ def test_the_mesh_covers_every_process_in_the_pool(two_processes):
     first, second = two_processes
     assert first["own_clock"] != second["own_clock"]
     assert first["run_timestamp"] == second["run_timestamp"]
+    # Their caches named apart, neither reads one, nor votes on a read the other never asks (16011's review).
+    assert [report["cached"] for report in two_processes] == [False, False], two_processes
     for index, report in enumerate(two_processes):
         assert report["process_index"] == index
         assert report["process_count"] == 2
@@ -454,6 +456,7 @@ def test_four_processes_build_the_same_mesh_as_two(tmp_path):
     """Two devices per process, four processes, one mesh over all eight."""
     reports = run_pool("topology", tmp_path, 4, fsdp_size=2, start=zoned)
     for index, report in enumerate(reports):
+        assert not report["cached"] and report["run_timestamp"] == reports[0]["run_timestamp"]
         assert report["process_index"] == index
         assert report["local_device_count"] == MESH_DEVICES // 4
         assert report["mesh_shape"] == {"diloco": 1, "data": MESH_DEVICES // 2, "expert": 1, "fsdp": 2,
@@ -1450,16 +1453,13 @@ def test_every_process_writes_its_own_local_checkpoint_every_n_steps(tmp_path):
 @pytest.mark.distributed
 @pytest.mark.parametrize("mode", ["local_made", "local_made_lost"], ids=["held", "lost"])
 def test_a_pools_local_step_restores_into_a_template_holding_an_array_it_never_wrote(tmp_path, mode):
-    """A local step restores onto the placement it was written with, each process its own shards of it,
-    and a template's array the step lacks, which the template holds made (a scheduled solver's horizons,
-    of a step written before a state held them), is kept as made wherever it lies: the step reads none
-    of it (row 5628: it was refused as placed as None, a current resume of every scheduled run). So too
-    where process 1 lost its copy (the data axis across the processes, so process 0 holds a replica of its
-    shards): its written leaves come from process 0's, its made array is its own."""
+    """A local restore preserves supplied arrays and reads the same progress and late score on every
+    rank as the persistent step, including after a replica replaced a missing local copy."""
     reports = run_pool(mode, tmp_path / "out", 2, name="made", run_dir=tmp_path / "run", fsdp_size=2,
                        local_dir=tmp_path / "local")
     for report in reports:
-        assert report == {"refused": None, "made": [0.0, 1.0, 2.0], "as_written": True}, report
+        assert report == {"refused": None, "made": [0.0, 1.0, 2.0], "as_written": True,
+                          "control": {"consumed_examples": worker.BATCH, "patience": 3}}, report
 
 
 @pytest.mark.distributed
