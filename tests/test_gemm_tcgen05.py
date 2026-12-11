@@ -158,8 +158,8 @@ def test_a_balanced_tail_on_tcgen05_compiles_within_its_resources(generation_nam
     case = support.KernelCase(f"tcgen05 balanced tail {generation_name}",
                               lambda: _tail_product(generation_name, 4096, 4096, 4096))
     found = compile_mosaic_kernels([case], generation_name)
+    assert not (failed := mosaic_failures(found)), "\n".join(failed)
     assert found and all(record.get("kernels") for record in found), found
-    assert not mosaic_failures(found), "\n".join(mosaic_failures(found))
 
 
 def the_shared_mainloop_runs_exactly_on_blackwell():
