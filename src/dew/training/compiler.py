@@ -552,13 +552,12 @@ def planned_over(batch: Batch, shape: RunShape) -> Hashable:
 def searched_from(recorded: JSON, source: Path | str | None, record_path: Path | None) -> str:
     """Where a step's plan search starts, as its log says it: at the plan `recorded` from its `source` (a rung
     record at `record_path`, the ahead step's, this process's own search), or afresh, and why: no record at
-    its path, a pool of processes, which keeps none (`recorded_rung`), or a step that keeps none."""
+    its path that every process of its pool holds alike (`recorded_rung`), or a step that keeps none."""
     if recorded is not None:
         return f"at the plan from {source}"
     if record_path is not None:
-        return f"afresh: no rung record at {record_path}"
-    if jax.process_count() > 1:
-        return "afresh: a pool of processes keeps no rung record"
+        return f"afresh: no rung record at {record_path}" + (
+            ", or another rung than a peer's" if jax.process_count() > 1 else "")
     return "afresh: the step keeps no rung record (`rung_records`, `rung_key`)"
 
 

@@ -13,6 +13,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import hashlib
+import logging
 import os
 import shutil
 import threading
@@ -603,9 +604,25 @@ def failing_local_directory(checkpoints, directory: Path | None, step: int):
     return observed
 
 
+class Heard(logging.Handler):
+    """Each message Dew's compiler logs that begins `begun`, as it is logged (`said`)."""
+
+    def __init__(self, begun: str):
+        super().__init__(logging.INFO)
+        self.begun, self.said = begun, []
+        logging.getLogger("dew.training.compiler").setLevel(logging.INFO)
+        logging.getLogger("dew.training.compiler").addHandler(self)
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if (message := record.getMessage()).startswith(self.begun):
+            self.said.append(message)
+
+
 def mode_fit(args) -> dict:
     import jax
 
+    # Where each plan's search started (`dew.training.compiler.searched_from`), as the run's log says it.
+    searched = Heard("the step's search starts")
     trainer = build_trainer(args.name, args.run_dir, args.fsdp_size,
                             local_dir=args.local_dir, local_every=args.local_every)
     checkpoints = trainer.checkpoints
@@ -677,7 +694,7 @@ def mode_fit(args) -> dict:
             for path, leaf in jax.tree_util.tree_flatten_with_path(variables)[0]})
     _, final_position = restored_state(trainer)
     return {
-        "step": int(as_numpy(state.step)),
+        "step": int(as_numpy(state.step)), "searched": searched.said,
         # A leaf whose shards are this process's and another's, not one replicated over both.
         "split_between_processes": any(not leaf.is_fully_addressable and not leaf.is_fully_replicated
                                        for leaf in jax.tree.leaves(state.variables)),

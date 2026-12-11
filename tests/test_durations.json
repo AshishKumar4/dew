@@ -8255,6 +8255,7 @@
 "tests/test_multiprocess.py::test_a_pools_cooldown_across_its_uneven_tail_reads_its_shares_as_its_run_does": [39.213, 48.683, 2929250304],
 "tests/test_multiprocess.py::test_a_pools_local_step_restores_into_a_template_holding_an_array_it_never_wrote[held]": [12.786, 16.571, 2929250304],
 "tests/test_multiprocess.py::test_a_pools_local_step_restores_into_a_template_holding_an_array_it_never_wrote[lost]": [14.187, 21.58, 2929250304],
+"tests/test_multiprocess.py::test_a_pools_later_start_takes_the_rung_every_process_recorded": [30.0, null, 2551742464],
 "tests/test_multiprocess.py::test_a_pools_observer_holds_every_processs_parameters_whole_at_each_observed_step": [27.296, 20.898, 2360557568],
 "tests/test_multiprocess.py::test_a_pools_reads_after_its_first_agree_nothing_where_no_share_can_run_out_alone": [19.809, 16.403, 2360557568],
 "tests/test_multiprocess.py::test_a_pools_rollout_drawing_further_on_the_examples_clock_ends_at_its_bound_and_resumes_as_it_ran[records-False]": [27.112, 29.762, 2360557568],
