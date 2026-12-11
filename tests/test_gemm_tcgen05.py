@@ -146,6 +146,12 @@ def test_a_dense_product_on_tcgen05_fixes_its_balanced_tail_up_in_tensor_memory(
     np.testing.assert_array_equal(np.asarray(got, np.float32).reshape(expected.shape), expected)
 
 
+def _nvfp4_chain_up():
+    from test_gemm_nvfp4_chain import _finished_up_projection
+
+    return _finished_up_projection()
+
+
 def _rounded_gated(tile):
     from test_gemm_paired import swiglu
 
@@ -159,6 +165,7 @@ COMPILED = {
                                       lambda: _rounded_gated(dataclasses.replace(TILE, block_n=128))),
     "balanced tail, B200": ("sm100", lambda: _tail_product("sm100", 4096, 4096, 4096)),
     "balanced tail, B300": ("sm103", lambda: _tail_product("sm103", 4096, 4096, 4096)),
+    "delayed nvfp4 up projection": ("sm100", lambda: _nvfp4_chain_up()),
 }
 """tcgen05 launches compiled for a compile-only Blackwell: a B200's gated MLP as one paired product (its gate
 and up accumulators side by side in tensor memory, their SwiGLU read out a chunk of each at once) on one CTA
@@ -168,7 +175,10 @@ call fell to mma.sync's fed bundle at 128 x 64); its SwiGLU rounded as a gated M
 (`pricing.hook_staging`), which read out 64 at a time spilled under JAX 0.12.1.post4; and a 4096 x 4096 x 4096
 dense forward at `TAIL_TILE`, its last wave balanced as its planner prices it over every multiprocessor
 (`pricing.dense_tail`: the 3.5 waves its tiles walk round-robin lose about a seventh, M-HS-60), its partials
-moved a chunk at a time, on a B200 and a B300."""
+moved a chunk at a time, on a B200 and a B300; and the fused up projection of a delayed NVFP4 chain (its
+block-scaled product's epilogue scaling its sums, taking a gate's tile and quantizing the hidden activation,
+its codes paired two a byte in the registers that hold them, row 12743, its block scales four 16-column
+blocks a 64-column chunk stored transposed, row 12721)."""
 
 
 @COMPILES_ON_CPU
