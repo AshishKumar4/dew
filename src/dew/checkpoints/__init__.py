@@ -2221,12 +2221,13 @@ class Checkpoints:
         held: dict[str, dict] | None = None
         if template is None:
             restored = self._host_restored(step, snapshot, metadata, local=from_local)
-        elif from_local and self._lost(step):
-            restored, held = self._lost_shards(step, template, frozen, snapshot, metadata, where)
         else:
             state_tree = _state_tree(template, stored)
             held = _held_apart(state_tree, frozen)
-            if from_local:
+            lost = from_local and self._lost(step)
+            if lost:
+                self._check_recovered(step, state_tree)
+            elif from_local:
                 self._check_placement(step, state_tree)
             targets, deltas = {}, _ema_deltas(snapshot)
             for path, planes in deltas.items():
@@ -2234,43 +2235,50 @@ class Checkpoints:
                     templated, targets[path] = _plane_template(_at(state_tree, path), planes)
                     state_tree = _with(state_tree, path, templated)
             _refuse_reshaped(state_tree, metadata, where)
-            restore_args = jax.tree.map(lambda want: _read(want, want.dtype), state_tree)
-            if 'position' in stored and not mapping and share is not None:
-                state_tree['position'], restore_args['position'] = _position_reads(
-                    metadata, from_local=from_local)
-            try:
-                # partial_restore: a key the checkpoint holds and the template
-                # does not is skipped instead of refused. A template asking for
-                # stored collections alone asks the step for nothing.
-                restored = {} if not state_tree else self._restored(step, state_tree, restore_args,
-                                                                     local=from_local)
-            except (TypeError, ValueError) as mismatch:
-                if mapping:
+            positioned = 'position' in stored and not mapping and share is not None
+            if lost:
+                written = _written(state_tree, self._placement(step))
+                zeros = _placed(jax.tree.map(_zeros, written), written, _keys(snapshot))
+                restored = _merged(zeros, state_tree)
+            else:
+                restore_args = jax.tree.map(lambda want: _read(want, want.dtype), state_tree)
+                if positioned:
+                    state_tree['position'], restore_args['position'] = _position_reads(
+                        metadata, from_local=from_local)
+                try:
+                    # partial_restore: a key the checkpoint holds and the template
+                    # does not is skipped instead of refused. A template asking for
+                    # stored collections alone asks the step for nothing.
+                    restored = {} if not state_tree else self._restored(step, state_tree, restore_args,
+                                                                         local=from_local)
+                except (TypeError, ValueError) as mismatch:
+                    if mapping:
+                        raise ValueError(
+                            f"The checkpoint at {where} holds a mapping that does not fit this "
+                            f"template ({mismatch}); restore it with the structure, shapes and "
+                            f"dtypes it was saved with.") from mismatch
+                    # Model, optimizer and retained record shapes are a resume contract.
                     raise ValueError(
-                        f"The checkpoint at {where} holds a mapping that does not fit this "
-                        f"template ({mismatch}); restore it with the structure, shapes and "
-                        f"dtypes it was saved with.") from mismatch
-                # Model, optimizer and retained record shapes are a resume contract.
-                raise ValueError(
-                    f"The checkpoint at {where} does not fit this run's "
-                    f"train state ({mismatch}). A checkpoint carries the optimizer "
-                    f"state (opt_state), so a resume needs the model, the optimizer "
-                    f"and the gradient accumulation it was written with. Resume it "
-                    f"with those, or start a fresh run in a directory of its own."
-                ) from mismatch
-            _refuse_lacking({jax.tree_util.keystr(path, simple=True, separator="/") for path, leaf
-                             in jax.tree_util.tree_flatten_with_path(dict(restored))[0]
-                             if isinstance(leaf, jax.ShapeDtypeStruct)}, where,
-                            _paths(dict(metadata)) - _paths(state_tree))
-            keys = _keys(snapshot)
-            restored = {name: value if name == 'position' else _placed(value, state_tree[name], keys)
-                        for name, value in restored.items()}
+                        f"The checkpoint at {where} does not fit this run's "
+                        f"train state ({mismatch}). A checkpoint carries the optimizer "
+                        f"state (opt_state), so a resume needs the model, the optimizer "
+                        f"and the gradient accumulation it was written with. Resume it "
+                        f"with those, or start a fresh run in a directory of its own."
+                    ) from mismatch
+                _refuse_lacking({jax.tree_util.keystr(path, simple=True, separator="/") for path, leaf
+                                 in jax.tree_util.tree_flatten_with_path(dict(restored))[0]
+                                 if isinstance(leaf, jax.ShapeDtypeStruct)}, where,
+                                _paths(dict(metadata)) - _paths(state_tree))
+                keys = _keys(snapshot)
+                restored = {name: value if name == 'position' else _placed(value, state_tree[name], keys)
+                            for name, value in restored.items()}
+            if from_local:
+                # Exchange the stored representation, including EMA byte planes, before any rank
+                # compiles a decoder. Every process must request these collectives in the same order.
+                restored = self._recovered(step, dict(restored), positioned=positioned)
             for path, wanted in targets.items():
                 restored = _with(restored, path, self._averages(step, metadata, restored, path, wanted,
                                                                 deltas[path], local=from_local))
-        if from_local and template is not None:
-            restored = self._recovered(step, dict(restored),
-                                       positioned='position' in stored and not mapping and share is not None)
         restored = self._with_frozen(dict(restored), frozen, held)
         table = None if mapping else restored.pop('position', None)
         saved = None if table is None or share is None else read_position(table, where, share)
@@ -2321,15 +2329,21 @@ class Checkpoints:
                     deltas[keys].shape, deltas[keys].dtype,
                     sharding=None if sharding is None else sharding.with_memory_kind("device"))
         if unread:
-            # The stored params tree, its containers kept, with every leaf
-            # but the ones to read held back by orbax's placeholder.
-            weights = _with({}, weights_path, jax.tree_util.tree_map_with_path(
-                lambda keys, _: unread.get(keys, ocp.PLACEHOLDER), _at(dict(metadata), weights_path)))
-            read = self._restored(step, weights, jax.tree.map(
-                lambda leaf: ocp.ArrayRestoreArgs(sharding=getattr(leaf, "sharding", None)), weights),
-                local=local)
-            lives.update({keys: leaf for keys, leaf in _by_path(_at(read, weights_path)).items()
-                          if keys in unread})
+            if local and self._lost(step):
+                values = [_zeros(unread[key]) for key in unread]
+            else:
+                weights = _with({}, weights_path, jax.tree_util.tree_map_with_path(
+                    lambda keys, _: unread.get(keys, ocp.PLACEHOLDER), _at(dict(metadata), weights_path)))
+                read = self._restored(step, weights, jax.tree.map(
+                    lambda leaf: ocp.ArrayRestoreArgs(sharding=getattr(leaf, "sharding", None)), weights),
+                    local=local)
+                loaded = _by_path(_at(read, weights_path))
+                values = [loaded[key] for key in unread]
+            # A cast or host copy cannot undo the XOR. Recover the original words too.
+            if local and self._recovery is not None and self._recovery[0] == step:
+                _, holders, grids = self._recovery
+                values = _from_replicas(values, grids, holders)
+            lives.update(zip(unread, values, strict=True))
 
         def average(keys, planes):
             if keys not in targets:
@@ -2402,26 +2416,6 @@ class Checkpoints:
                 f"layout and process count it was written with. Resume with those, or "
                 f"delete {self.local_directory} to resume from the persistent checkpoint "
                 f"at step {self._open().latest_step()} in {self.directory}.")
-
-    def _lost_shards(self, step: int, template, frozen, snapshot: _StepFacts, metadata,
-                     where: str) -> tuple[dict, dict | None]:
-        """What a process that lost its copy of local `step` restores before its replicas give it
-        their shards (`_recovered`): zeros where its template places each leaf, the template checked
-        against what the processes holding the step wrote; and the frozen trees held apart."""
-        state_tree = _state_tree(template, metadata)
-        held = _held_apart(state_tree, frozen)
-        self._check_recovered(step, state_tree)
-        # Each average is stored as byte planes of its difference from its weights, checked as such.
-        checked = dict(state_tree)
-        for path, planes in _ema_deltas(snapshot).items():
-            if _at(checked, path) is not None:
-                checked = _with(checked, path, _plane_template(_at(checked, path), planes)[0])
-        _refuse_reshaped(checked, metadata, where)
-        # A key's zeros typed as its holders' read is (`_placed`), so the replicas recover one key alike; a
-        # leaf the step never wrote, which the template holds made, is kept as made (`_written`).
-        written = _written(state_tree, self._placement(step))
-        zeros = _placed(jax.tree.map(_zeros, written), written, _keys(snapshot))
-        return _merged(zeros, state_tree), held
 
     def _placement(self, step: int) -> Mapping[str, str]:
         """Where local `step`'s writer placed each leaf it wrote (`placement`), by its path."""

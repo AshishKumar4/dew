@@ -70,12 +70,7 @@ def checkpoint_dir(base: str | Path, name: str) -> Path:
 
 
 def make_objective():
-    """Squared error against the input through the real DiT, no randomness.
-
-    dew is imported here, not at module scope, because a JAX backend opened
-    before jax.distributed.initialize() would pin the process to its own
-    devices, and this module is imported before the pool is joined.
-    """
+    """A deterministic DiT. Import it only after joining the pool, before any JAX device query."""
     import jax.numpy as jnp
     from diffusion_support import DeterministicObjective
 
@@ -178,14 +173,8 @@ def as_numpy(tree):
 
 
 class BlockUntilKilled:
-    """Hands out `limit` batches and then waits to be killed.
-
-    A preemption has to land mid-epoch, between two checkpoints. The loop
-    spends its waiting time asking the source for a batch, so stopping there
-    leaves the process in the state a preempted run dies in, and makes the step
-    it dies on the same on every machine. The wait is one blocking wait, bounded
-    so a test that never kills anything fails on the timeout.
-    """
+    """Stop in the next batch read after exactly `limit` batches. The parent kills the pool
+    between checkpoints, or the read times out and fails the test."""
 
     def __init__(self, loader, limit: int, timeout: float = 300.0):
         self._iterator = iter(loader)
@@ -560,12 +549,7 @@ def mode_schedule_fit(args) -> dict:
 
 
 def mode_steps(args) -> dict:
-    """`--steps` more steps of the executable fit runs, from the directory's state.
-
-    Driven step by step here, not through fit, so every process records
-    the losses it computed; fit reports them through the tracker on process 0
-    alone.
-    """
+    """Take steps from a checkpoint and capture every rank's losses. Fit logs only on rank zero."""
     from dew.distributed.batches import shard_batch
 
     trainer = build_trainer(args.name, args.run_dir, args.fsdp_size)
@@ -678,7 +662,9 @@ def mode_fit(args) -> dict:
         # A refusal the run expects: what it refused with, and the steps it observed and saved first.
         return {"refused": type(refusal).__name__, "written_steps": checkpoints.committed(),
                 "observed": [] if observe is None else [step for step, _ in observe.values]}
-    dump_params(args.out.with_suffix(".npz"), state.variables)
+    # Compare recovered averages bit for bit beside their live weights, including after a lost copy.
+    dump_params(args.out.with_suffix(".npz"),
+                (state.variables, state.ema) if args.local_dir else state.variables)
     if observe is not None:
         # Each observation is already whole on this host: written as it is, gathered by nothing.
         np.savez(args.out.with_suffix(".observed.npz"), **{
@@ -744,9 +730,9 @@ def mode_local_made(args, *, lost: bool = False) -> dict:
     def own(tree) -> list[np.ndarray]:
         return [np.asarray(shard.data) for leaf in jax.tree.leaves(tree) for shard in leaf.addressable_shards]
 
-    written = own((state.variables, state.opt_state))
+    written = own((state.variables, state.opt_state, state.ema))
     kept = {name: tree for name, tree in restored.variables.items() if name != "made"}
-    read = own((kept, restored.opt_state))
+    read = own((kept, restored.opt_state, restored.ema))
     return {"refused": None, "made": np.asarray(restored.variables["made"]["leaf"]).tolist(),
             "as_written": len(written) == len(read) and all(
                 np.array_equal(left, right) for left, right in zip(written, read, strict=True))}
