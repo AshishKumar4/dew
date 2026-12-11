@@ -351,44 +351,45 @@ def test_a_saved_plan_naming_an_encoder_by_its_earlier_path_resumes_as_one_namin
         plan.check(saved("dew.interop.encoders:T5Text"))
 
     from dew.decision.head import DecisionHead
+    from dew.registry import from_record, to_record
 
     @dataclasses.dataclass(frozen=True)
     class Cast:
-        identity = "cast@1"
         head: DecisionHead
+        dtype: type = np.float64  # A callable the step uses, not a declaration of the head's dtype.
 
         def __call__(self, row):
-            return {"id": np.asarray(row["id"], dtype=self.head.dtype)}
+            return {"id": np.asarray(self.dtype(row["id"]), dtype=self.head.dtype)}
 
     def opened(step):
         chain = Pipeline(source()).map(step, identity="typed-step@1").repeat().batch(2)
-        return compile(chain, read="indexed", loading=READ, resume="exact").train(DataPartition())
+        data = compile(chain, read="indexed", loading=READ, resume="exact")
+        return contextlib.closing(data.train(DataPartition()))
 
-    from dew.registry import from_record, to_record
+    def former(node):
+        if node.get("class") == "dew.decision.head.DecisionHead":
+            node["attention_impl"] = "xla"
+        return node
+
+    def earlier(text):
+        return json.dumps(json.loads(text, object_hook=former), sort_keys=True)
 
     head = DecisionHead(64, dtype=np.dtype("bfloat16"))
     rebuilt = from_record(DecisionHead, to_record(head, DecisionHead))
-    with (contextlib.closing(opened(Cast(head))) as reader,
-          contextlib.closing(opened(Cast(rebuilt))) as resumed):
+    with opened(Cast(head)) as reader, opened(Cast(rebuilt)) as resumed:
         next(reader)
-        resumed.set_state(reader.get_state())
+        state = json.loads(reader.get_state())
+        cursor = state["dew_global_position"]
+        cursor["order"] = earlier(cursor["order"])
+        for step in cursor["plan"]["manifest"]["steps"]:
+            if step["config"].startswith("{"):
+                step["config"] = earlier(step["config"])
+        position = json.dumps(state).encode()
+        resumed.set_state(position)
         np.testing.assert_array_equal(next(resumed)["id"], next(reader)["id"])
-        with contextlib.closing(opened(Cast(DecisionHead(64, dtype=jax.numpy.float32)))) as changed, (
-                pytest.raises(ValueError)):
-            changed.set_state(reader.get_state())
-
-    @dataclasses.dataclass(frozen=True)
-    class Convert:
-        dtype: type
-
-        def __call__(self, row):
-            return {"id": self.dtype(row["id"])}
-
-    with contextlib.closing(opened(Convert(np.float64))) as original, contextlib.closing(
-            opened(Convert(jax.numpy.float64))) as other:
-        next(original)
-        with pytest.raises(ValueError):
-            other.set_state(original.get_state())
+        for step in (Cast(DecisionHead(64, dtype=jax.numpy.float32)), Cast(head, jax.numpy.float64)):
+            with opened(step) as different, pytest.raises(ValueError):
+                different.set_state(position)
 
 
 SHIFTED = """import dataclasses
