@@ -4,7 +4,6 @@ import dataclasses
 import functools
 import hashlib
 import itertools
-import os
 from collections.abc import Callable, Mapping, Sequence
 
 import cache_roundings
@@ -123,125 +122,67 @@ def full_forward(model: nn.Module):
 
 def drawn_scores(forward, weights: Variables, prompt: np.ndarray, tokens: np.ndarray,
                  held: dict[str, np.ndarray], *, per_step: bool, policy: Sampling) -> list[np.ndarray]:
-    """Each drawn token's log probability `[D, T]` under `forward` (`[D, S, V]` log probabilities over
-    `weights`, tokens and their `held` fields) after `prompt` `[D, P]`, D draws' prompts of one request side
-    by side, and the tokens `[D, T]` drawn before it: with `per_step`, from a forward of its own over the
-    prompt and those tokens, at the width the step that drew it reads (ledger 1543: a step's reference at
-    the shapes the step computes); else from one forward over the whole row, as a float64 truth, whose
-    products round alike at every shape. Where `policy` samples, each token's log probability under its law
-    too (`behavior`), after the raw one."""
-    count, width = prompt.shape
-
+    """Each drawn token's log probability under `forward` (`[B, S, V]` log probabilities over `weights`,
+    tokens and their `held` fields) after `prompt` `[1, P]` and the tokens drawn before it: with
+    `per_step`, from a forward of its own over the prompt and those tokens, at the width the step that
+    drew it reads (ledger 1543: a step's reference at the shapes the step computes); else from one
+    forward over the whole row, as a float64 truth, whose products round alike at every shape. Where
+    `policy` samples, each token's log probability under its law too (`behavior`), after the raw one."""
     def at(step: int) -> jax.Array:
-        tail = np.full((count, step), -1, np.int32)
-        fields = {name: jnp.asarray(np.concatenate([value, tail], 1)) for name, value in held.items()}
-        logits = forward(weights, jnp.asarray(np.concatenate([prompt, tokens[:, :step]], 1)), fields)
-        return logits[:, width - 1:]
+        tail = np.full((1, step), -1, np.int32)
+        logits = forward(weights, jnp.asarray(np.concatenate([prompt, tokens[None, :step]], 1)),
+                         {name: jnp.asarray(np.concatenate([value, tail], 1))
+                          for name, value in held.items()})
+        return logits[0, prompt.shape[1] - 1:]
 
-    steps = tokens.shape[1]
-    read = jnp.stack([at(step)[:, step] for step in range(steps)], 1) if per_step else at(steps - 1)
+    steps = len(tokens)
+    read = jnp.stack([at(step)[step] for step in range(steps)]) if per_step else at(steps - 1)
     laws = [read] if policy.temperature == 0 else [read, behavior(read, policy)]
-    return [np.asarray(jnp.take_along_axis(law, jnp.asarray(tokens)[..., None], -1)[..., 0]) for law in laws]
+    return [np.asarray(jnp.take_along_axis(law, jnp.asarray(tokens)[:, None], -1)[:, 0]) for law in laws]
 
 
 def behavior(log_probs: jax.Array, policy: Sampling) -> jax.Array:
-    """`log_probs` `[..., V]` under `policy`'s law of a temperature and a top-k, in Transformers' order as
+    """`log_probs` `[steps, V]` under `policy`'s law of a temperature and a top-k, in Transformers' order as
     `Sampling` runs them: the scores over the temperature, all but the `top_k` highest removed (every score
     tied at the cutoff kept), normalized over what is kept."""
     scaled = log_probs / policy.temperature
     if policy.top_k is not None:
-        cutoff = jnp.sort(scaled, axis=-1)[..., -min(policy.top_k, scaled.shape[-1])][..., None]
+        cutoff = jnp.sort(scaled, axis=-1)[:, -min(policy.top_k, scaled.shape[-1])][:, None]
         scaled = jnp.where(scaled < cutoff, -jnp.inf, scaled)
     return jax.nn.log_softmax(scaled, axis=-1)
 
 
-AHEAD = 8
-"""The draws a full forward scores together (`full_forward_scores`): a draw's and the next ones', a
-request's prompts of one length side by side, its every step's forward one call for them all."""
-
-
-def drawn_until(count: int) -> int:
-    """The seed past a site's last drawn of `count` declared: a map task's range's end where it draws one
-    (`check1_wire.DRAWS`), the declared count else."""
-    from check1_wire import DRAWS
-
-    span = os.environ.get(DRAWS)
-    return int(span.split(":")[1]) if span else count
-
-
-class Ahead:
-    """A site's draws (`draw(seed)`) as the gate asks for them, and the later ones a full forward scores
-    ahead of their turn (`ahead`), each handed to the gate once when its turn comes, a draw asked again
-    made again (the gate's check that a draw is its seed's); and the seed each drawn row is of."""
-
-    def __init__(self, draw: Callable[[int], tuple]):
-        self._draw, self._held, self._seeds = draw, {}, {}
-
-    def __call__(self, seed: int) -> tuple:
-        return self._held.pop(seed) if seed in self._held else self._made(seed)
-
-    def ahead(self, seed: int) -> tuple:
-        if seed not in self._held:
-            self._held[seed] = self._made(seed)
-        return self._held[seed]
-
-    def seed_of(self, row) -> int | None:
-        return self._seeds.get(np.asarray(row).tobytes())
-
-    def _made(self, seed: int) -> tuple:
-        inputs = self._draw(seed)
-        self._seeds[np.asarray(inputs[0]).tobytes()] = seed
-        return inputs
-
-
-def full_forward_scores(task: TextGeneration, requests: Sequence[Served], forward, variables: Variables, *,
-                        wide: bool, drawn: Ahead, upto: int):
-    """The full forward's scores of each request's draws (`scored(row, drawn)`), `forward`'s (`full_forward`,
-    compiled as Dew's users compile a forward, as the server's programs are) over `variables`: the draw asked
-    for scored beside the `AHEAD - 1` draws of the seeds after its own below `upto` (`drawn.ahead`, the
-    last again where fewer remain), each request's prompts side by side, so a block's forwards are one call
-    where each draw's were its own. The reference arm scores each drawn token from a forward of its own over
-    the prompt and the tokens drawn before it, at the width the server's step reads (ledger 1543, the gate's
-    ruling: a step's reference at the shapes the step computes); the float64 truth (`wide`: the float64
-    twin over the variables widened), whose products round alike at every shape, scores them all from one
-    forward over the whole row. Every request's raw scores, then, where `task` samples, every request's
-    under its law, as the served arm orders them."""
-    vocab = task.model.vocab_size
-    weights = widened(variables) if wide else variables
-    found: dict[tuple, tuple] = {}
-
-    def block(draws: Sequence[tuple]) -> list[tuple]:
-        """Each of `draws` (a row and its requests' draws) scored, request by request over them all."""
-        scores: list[list] = [[] for _ in draws]
-        for index, request in enumerate(requests):
-            inputs = [served_inputs(np.asarray(row), request, vocab) for row, _ in draws]
-            prompt = np.concatenate([np.asarray(each.tokens) for each in inputs])
-            tokens = np.stack([np.asarray(made[index]) for _, made in draws])
-            carried = {name: np.concatenate([np.asarray(each.token_fields[name]) for each in inputs])
-                       for name in inputs[0].token_fields}
-            held = with_served_blocks(carried, np.ones(prompt.shape, bool), task.prefix)
-            conditioned = [request.conditioned(np.asarray(row)) for row, _ in draws]
-            given = {name: np.concatenate([each[name] for each in conditioned]) for name in conditioned[0]}
-            reading = functools.partial(forward, conditioning=widened(given) if wide else given)
-            laws = drawn_scores(reading, weights, prompt, tokens, held, per_step=not wide,
-                                policy=task.sampling)
-            for at, kept in enumerate(scores):
-                kept.append([law[at] for law in laws])
-        return [tuple(itertools.chain.from_iterable(zip(*each, strict=True))) for each in scores]
+def full_forward_scores(task: TextGeneration, requests: Sequence[Served], model: nn.Module,
+                        variables: Variables, *, wide: bool):
+    """The full forward's scores of each request's draws (`scored(row, drawn)`), a host loop over the
+    requests whose forward of `model` over `variables` compiles as Dew's users compile it, as the server's
+    programs do. The reference arm scores each drawn token from a forward of its own over the prompt and
+    the tokens drawn before it, at the width the server's step reads (ledger 1543, the gate's ruling: a
+    step's reference at the shapes the step computes); the float64 truth (`wide`: the float64 twin over
+    the variables widened), whose products round alike at every shape, scores them all from one forward
+    over the whole row. Every request's raw scores, then, where `task` samples, every request's under its
+    law, as the served arm orders them."""
+    forward, vocab = full_forward(model), task.model.vocab_size
 
     @as_given
-    def scored(row, made, _served=None):
-        # Each draw's scores handed once, the draw asked again scored again (the gate's check that an arm is
-        # a function of its inputs).
-        key = fingerprint((row, made))
-        if key not in found:
-            seed = drawn.seed_of(row)
-            later = () if seed is None else range(seed + 1, min(seed + AHEAD, upto))
-            draws = [(row, made), *(drawn.ahead(each)[:2] for each in later)]
-            draws += [draws[-1]] * (AHEAD - len(draws))
-            for each, value in zip(draws, block(draws), strict=True):
-                found.setdefault(fingerprint(each), value)
-        return found.pop(key)
+    def scored(row, drawn, _served=None):
+        weights = widened(variables) if wide else variables
+        # A request whose prompt, draws, fields and conditioning are another's of this call, bit for bit,
+        # scores as it does: computed once, each request's scores its own entry still.
+        scores, made = [], {}
+        for request, tokens in zip(requests, drawn, strict=True):
+            inputs = served_inputs(np.asarray(row), request, vocab)
+            prompt, tokens = np.asarray(inputs.tokens), np.asarray(tokens)
+            carried = {name: np.asarray(value) for name, value in inputs.token_fields.items()}
+            held = with_served_blocks(carried, np.ones(prompt.shape, bool), task.prefix)
+            given = request.conditioned(np.asarray(row))
+            key = fingerprint((prompt, tokens, held, given))
+            if key not in made:
+                reading = functools.partial(forward, conditioning=widened(given) if wide else given)
+                made[key] = drawn_scores(reading, weights, prompt, tokens, held, per_step=not wide,
+                                         policy=task.sampling)
+            scores.append(made[key])
+        return tuple(itertools.chain.from_iterable(zip(*scores, strict=True)))
     return scored
 
 
@@ -384,20 +325,9 @@ def assert_served_as_exact(task: TextGeneration, requests: Sequence[Served], lab
     # Paired: the server and the full forward run one model's arithmetic over the same weights and tokens,
     # their errors moving together across draws, which a hybrid stack's recurrence spreads too widely for
     # the reference compared with itself to resolve: a caller's seeds are sized paired (`seeds_for`).
-    forwards = full_forward(decoder), full_forward(wide)
-
-    def judged(served, draw, label: str, count: int) -> None:
-        """Check 1 of `served` over `draw`'s `count` seeds, a map task's own range where it draws one, the
-        full forward scoring a block of draws at a time (`full_forward_scores`)."""
-        drawn = Ahead(draw)
-        upto = drawn_until(count)
-        reference, held_truth = (
-            full_forward_scores(task, requests, forward, weights, wide=widen, drawn=drawn, upto=upto)
-            for forward, weights, widen in ((forwards[0], variables, False), (forwards[1], held_variables,
-                                                                             True)))
-        assert_as_exact(served, reference, drawn, label, seeds=count, truth_fn=held_truth)
-
-    judged(served, draw, label, seeds[0])
+    reference = full_forward_scores(task, requests, decoder, variables, wide=False)
+    truth = full_forward_scores(task, requests, wide, held_variables, wide=True)
+    assert_as_exact(served, reference, draw, label, seeds=seeds[0], truth_fn=truth)
     if alone:
         return
 
@@ -410,7 +340,8 @@ def assert_served_as_exact(task: TextGeneration, requests: Sequence[Served], lab
             likelihoods(generations)
 
     # The lone task held to the same full forward: served and alone each on par with it, so with each other.
-    judged(as_given(lambda row, drawn, scored: scored), drawn_alone, f"{label} alone", seeds[1])
+    lone = as_given(lambda row, drawn, scored: scored)
+    assert_as_exact(lone, reference, drawn_alone, f"{label} alone", seeds=seeds[1], truth_fn=truth)
 
 
 def assert_served_through_its_cache_as_exact(task: TextGeneration, requests: Sequence[Served], label: str, *,
