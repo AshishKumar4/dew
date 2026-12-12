@@ -6,11 +6,8 @@ launches' native Pallas equations so intermediate rungs lower, compile and disas
 through `kernel_compile.compile_mosaic_kernels` (reusing `compile_evidence`). Callers always verify the
 settled configuration with a full-program compile before asserting gate checks."""
 
-import json
-import os
-from collections.abc import Callable, Iterable, Set
+from collections.abc import Iterator, Set
 
-import apart_records
 import jax
 import kernel_compile
 
@@ -81,58 +78,31 @@ def probed_case(case, target: str, owners: Set[str]):
     return KernelCase(case.name, call, required=case.required)
 
 
-def renamed_records(found: Iterable[dict], label: str) -> list[dict]:
-    """Shallow copy of `compile_mosaic_kernels` records relabelled to `label`."""
-    return [{**record, "name": label,
-             "builds": {key: {**other, "name": f"{label} under {key}"}
-                        for key, other in record.get("builds", {}).items()}}
-            for record in found]
+def compiled_rung(cases, target: str, build: str, owners=None) -> Iterator[list[dict]]:
+    """Probe changed launches on intermediate rungs. Only a full compile can settle a rung.
+
+    A caller stops at the probe only when that result forces another configuration.
+    The compile gate owns both capture and replay, including their call indices.
+    """
+    if owners and len(cases) == 1:
+        probe = probed_case(cases[0], target, owners)
+        if probe is not None:
+            yield kernel_compile.compile_mosaic_kernels([probe], target, builds=(build,))
+    yield kernel_compile.compile_mosaic_kernels(cases, target, builds=(build,))
 
 
-_PACKED_KDA_SM100_RUNGS: dict[tuple[str, object], list[dict]] = {}
+def refused_kernels(record: dict, launches) -> set[str]:
+    """Match a planned launch and any suffixed copies the compiler emitted."""
+    return {kernel["kernel"] for kernel in record.get("kernels", ()) for name in launches
+            if kernel["kernel"] == name or kernel["kernel"].startswith(f"{name}__")}
 
 
-def _wire_models(models: dict) -> dict:
-    """JSON-normalized model records so in-process and child-process records compare equal."""
-    return json.loads(json.dumps({name: model.record() for name, model in models.items()}))
-
-
-def can_share_packed_kda() -> bool:
-    """True only when sm100 compiles run in-process without child-record capture or playback."""
-    return apart_records.RECORDS not in os.environ
-
-
-def has_packed_kda_rung(build: str, tiles) -> bool:
-    """Whether `(build, tiles)` has a reusable in-process full-program compile record."""
-    return can_share_packed_kda() and (build, tiles) in _PACKED_KDA_SM100_RUNGS
-
-
-def advance_compile_slot(count: int = 1) -> None:
-    """Keep `kernel_compile._CALLS` aligned with a fresh child on in-process cache hits."""
-    kernel_compile._CALLS[os.environ.get("PYTEST_CURRENT_TEST", "").rsplit(" ", 1)[0]] += count
-
-
-def probe_spilled(owners: Set[str], refused_fn: Callable[[dict], Set[str]] | None = None
-                  ) -> Callable[[list[dict]], bool]:
-    """Whether a `probed_case` over `owners` would have reported a spill on full-rung records."""
-    return lambda recs: any(
-        assembled.kernel_of(kernel["kernel"])[0] in owners
-        and (refused_fn is None or kernel["kernel"] not in refused_fn(run))
-        and assembled.refuses(kernel.get("spilled") or 0, kernel.get("losses", ()))
-        for run in kernel_compile.runs(recs) for kernel in run.get("kernels", ()))
-
-
-def compile_packed_kda_rung(case, tiles, build: str, *,
-                            spilled_probe: Callable[[list[dict]], bool] | None = None) -> list[dict]:
-    """Full-program sm100 compile for packed KDA at exact `tiles`, reusing cached evidence when present."""
-    if not can_share_packed_kda():
-        return kernel_compile.compile_mosaic_kernels([case], 'sm100', builds=(build,))
-    key = (build, tiles)
-    if (cached := _PACKED_KDA_SM100_RUNGS.get(key)) is not None:
-        reused = renamed_records(cached, case.name)
-        assert json.loads(json.dumps(reused[0]["models"])) == _wire_models(case.models)
-        advance_compile_slot(1 if (spilled_probe is None or spilled_probe(reused)) else 2)
-        return reused
-    found = kernel_compile.compile_mosaic_kernels([case], 'sm100', builds=(build,))
-    _PACKED_KDA_SM100_RUNGS[key] = found
-    return found
+def rejected(record, apart=()) -> set[str]:
+    """Kernels which spilled or serialized, excluding explicitly model-refused launches."""
+    failed = set()
+    for run in kernel_compile.runs([record]):
+        excluded = refused_kernels(run, apart)
+        failed.update(kernel["kernel"] for kernel in run.get("kernels", ())
+                      if kernel["kernel"] not in excluded
+                      and assembled.refuses(kernel.get("spilled") or 0, kernel.get("losses", ())))
+    return failed

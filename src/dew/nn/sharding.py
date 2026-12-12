@@ -699,7 +699,7 @@ def _gathered_whole(operand: jax.Array, spec: jax.sharding.PartitionSpec) -> jax
     """A shard of `operand`, placed by `spec`, gathered whole along each dimension `spec` splits, the
     gathered value named (`GATHERED_WEIGHTS`) for a plan that saves it rather than gather it again."""
     gathered = operand
-    for axis, entry in enumerate(spec):
+    for axis, entry in enumerate(spec.partitions):
         if names := mesh_axes(entry):
             gathered = jax.lax.all_gather(gathered, names, axis=axis, tiled=True)
     return operand if gathered is operand else checkpoint_name(gathered, GATHERED_WEIGHTS)

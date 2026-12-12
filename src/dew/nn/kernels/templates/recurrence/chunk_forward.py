@@ -222,14 +222,7 @@ def tabled(forked: ForkedTable, width: int, columns: int) -> Table:
                  turning)
 
 
-def forward(q, k, v, g, beta, h0=None, *, tiles: Tiles, starts=None, firsts=None,
-            max_segments: int | None = None,
-            scale: float | None = None, delta: bool = True, wide: bool = False,
-            family: mosaic.Family | None = None, interpret: bool = False,
-            rounded: bool = False, apart: int = 0, values_gated: bool = False, unit_pairs: bool = False,
-            decay_bound: float | None = None, unit_write: bool = False, ranged: bool = False, skip=None,
-            forked: ForkedTable | None = None, reads=None, normed: norms.OutputNorm | None = None,
-            gate=None, weight=None):
+def forward(q, k, v, g, beta, h0=None, **options):
     """The chunked rule's forward on this mainloop: `(o [B, T, HV, Dv], final [B, HV, Dk, Dv])` for `q`, `k`
     `[B, T, H, Dk]`, `v` `[B, T, HV, Dv]`, the natural log decay `g`, a head's `[B, T, HV]` (the gated delta
     rule) or a key dimension's `[B, T, HV, Dk]` (Kimi delta attention), the write gate `beta` `[B, T, HV]` and
@@ -263,14 +256,7 @@ def forward(q, k, v, g, beta, h0=None, *, tiles: Tiles, starts=None, firsts=None
     `[Dv]`, in the operands' dtype; a norm over several heads (`norms.OutputNorm.heads`) the launch's
     statistics alone, each head's totals emitted beside the output and the group's norm finished from them
     (`norms.grouped_finished`)."""
-    out, final, _ = kept_forward(q, k, v, g, beta, h0, starts=starts, firsts=firsts,
-                                 max_segments=max_segments, scale=scale, delta=delta, tiles=tiles, wide=wide,
-                                 family=family, interpret=interpret, keeps=False,
-                                 rounded=rounded, apart=apart, values_gated=values_gated,
-                                 unit_pairs=unit_pairs, unit_write=unit_write,
-                                 decay_bound=decay_bound, ranged=ranged, skip=skip, forked=forked,
-                                 reads=reads, normed=normed, gate=gate, weight=weight)
-    return out, final
+    return kept_forward(q, k, v, g, beta, h0, keeps=False, **options)[:2]
 
 
 def kept_forward(q, k, v, g, beta, h0=None, *, tiles: Tiles, starts=None, firsts=None,

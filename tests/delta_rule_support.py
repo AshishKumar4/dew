@@ -1,11 +1,5 @@
-"""The float64 oracle the delta rules' tests share: the gated delta rule token by token (`rule_math`), a chunk
-at a time for a real shape's gradient (`checkpointed`), grouped value heads and packed documents over it
-(`recurrence`), the gradient harness every rule
-is run through (`through`), fla's own outputs and gradients, the ports' reference (`fla_side`), the
-float64 terms of the decay gradient Kimi's port sums (`fla_decay_terms`), the portable math and its
-float64 terms (`math`, `float64_truth`), and the port's plain decay prefix (`plain_prefix`)."""
+"""Token and packed-document references, upstream FLA calls and fused decode inputs."""
 
-import functools
 import itertools
 import os
 import subprocess
@@ -16,17 +10,14 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from arm_arithmetic import on_float64_device
 from fla_gdn_support import fla_prefix
-from float64_terms import float64_terms
-from reference_error import widened, with_gradients
+from reference_error import with_gradients
 
 from dew.nn.kernels import fla_gdn, recurrence_chunk
 from dew.nn.kernels.recurrence import CHUNK_SIZE
 
 CHUNKED = 64
-"""The port's chunk length in tokens: the chunks `fla_decay_parts` sums within and `plain_prefix`
-re-cuts the decay by, each by default."""
+"""The port's chunk length for the plain prefix."""
 
 
 def rule_math(q, k, v, g, beta, h0, *, scale: float | None = None):
@@ -65,6 +56,22 @@ def checkpointed(chunk: int):
     return rule
 
 
+def document_spans(cuts, length):
+    """Include the prefix before the first reset and preserve row order."""
+    return [(row, lo, hi) for row, begins in enumerate(cuts)
+            for lo, hi in itertools.pairwise((*sorted({0, *begins}), length))]
+
+
+def joined_documents(out, final, spans, rows):
+    """Unpad a batch of independent documents, retaining each row's last state."""
+    pieces = [[] for _ in range(rows)]
+    last = [0] * rows
+    for i, (row, lo, hi) in enumerate(spans):
+        pieces[row].append(out[i, :hi - lo])
+        last[row] = i
+    return jnp.stack([jnp.concatenate(row) for row in pieces]), final[jnp.asarray(last)]
+
+
 def stacked_documents(x, spans, longest: int, value: float = 0.0):
     """Each document `(row, begin, end)` of `spans` of `x` `[B, T, ...]` a row of one batch
     `[len(spans), longest, ...]`, padded after its own tokens with `value`, a token that leaves a recurrence's
@@ -85,15 +92,11 @@ def recurrence(q, k, v, g, beta, h0, cuts=None, rule=rule_math):
     q, k = jnp.repeat(q, group, axis=2), jnp.repeat(k, group, axis=2)
     if cuts is None:
         return rule(q, k, v, g, beta, h0)
-    pieces = [(row, begin, end) for row, begins in enumerate(cuts)
-              for begin, end in itertools.pairwise((*begins, q.shape[1]))]
+    pieces = document_spans(cuts, q.shape[1])
     longest = max(end - begin for _, begin, end in pieces)
     entering = jnp.stack([h0[row] if begin == 0 else jnp.zeros_like(h0[row]) for row, begin, _ in pieces])
     out, final = rule(*(stacked_documents(x, pieces, longest) for x in (q, k, v, g, beta)), entering)
-    outs = [jnp.concatenate([out[i, :end - begin] for i, (held, begin, end) in enumerate(pieces)
-                             if held == row]) for row in range(len(cuts))]
-    last = [max(i for i, (held, _, _) in enumerate(pieces) if held == row) for row in range(len(cuts))]
-    return jnp.stack(outs), final[jnp.asarray(last)]
+    return joined_documents(out, final, pieces, len(cuts))
 
 
 def through(rule, do, dht):
@@ -288,120 +291,6 @@ def fla_run(script: str, given: dict, *arguments: str) -> dict:
             return dict(found)
 
 
-def fla_decay_parts(q, k, v, g, beta, h0, do, dht, starts=None, chunk: int = CHUNKED):
-    """The decay gradient Kimi's port sums, as fla's `chunk_kda_bwd` decomposes it, a value head at a
-    time `[B, T, HV, K]`: within each chunk, each token's parts from the memory and the WY
-    representation (`bwd_wy_dqkg`: `q dq_mem`, `-k dk_mem`, the chunk's last row's memory term,
-    `k exp(g) dkgb beta`) and from the scores within the chunk (`bwd_intra`: `q dq2`, `k dk2`,
-    `-k dkt`), each summed back over its chunk, and their sum: the gradient, the parts as its
-    float64 path adds them, for `float64_terms`. `starts` `[B, T]` (host) marks packed documents,
-    each a sequence of its own as the port runs them (fla's varlen): its chunks from its first token,
-    its memory from zero but the row's first, the row's final memory's cotangent its last's. A row's
-    first token's and a document's first token's gradients are the port's own
-    (`fla_kda.first_decay_grad`), not these."""
-    if starts is not None:
-        rows = []
-        for row, begun in enumerate(np.asarray(starts, bool)):
-            cuts = [0, *(np.flatnonzero(begun[1:]) + 1), begun.size]
-            pieces = []
-            for index, (begin, end) in enumerate(itertools.pairwise(cuts)):
-                memory, cotangent = h0[row:row + 1], dht[row:row + 1]
-                pieces.append(fla_decay_parts(
-                    *(x[row:row + 1, begin:end] for x in (q, k, v, g, beta)),
-                    memory if index == 0 else jnp.zeros_like(memory), do[row:row + 1, begin:end],
-                    cotangent if end == begun.size else jnp.zeros_like(cotangent), chunk=chunk))
-            rows.append(tuple(jnp.concatenate(parts, axis=1) for parts in zip(*pieces, strict=True)))
-        return tuple(jnp.concatenate(parts, axis=0) for parts in zip(*rows, strict=True))
-    batch, length, heads, width = k.shape
-    pad = -length % chunk
-    q, k, v, g, do = (jnp.pad(x, ((0, 0), (0, pad), (0, 0), (0, 0))) for x in (q, k, v, g, do))
-    beta = jnp.pad(beta, ((0, 0), (0, pad), (0, 0)))
-    count = (length + pad) // chunk
-
-    def chunks(x):
-        moved = jnp.moveaxis(x, 2, 1)
-        return moved.reshape(batch, heads, count, chunk, *moved.shape[3:])
-
-    q, k, v, g, do = chunks(q * width ** -0.5), chunks(k), chunks(v), chunks(g), chunks(do)
-    beta = chunks(beta)[..., None]
-    gc = jnp.cumsum(g, axis=3)
-    gated, last = jnp.exp(gc), gc[..., -1:, :]
-    lower = jnp.tril(jnp.ones((chunk, chunk), bool))
-    strict = jnp.tril(jnp.ones((chunk, chunk), bool), -1)
-    decay = jnp.where(lower[..., None], jnp.exp(gc[..., :, None, :] - gc[..., None, :, :]), 0.0)
-    akk = jnp.where(strict, jnp.einsum('...sd,...td,...std->...st', k * beta, k, decay), 0.0)
-    aqk = jnp.einsum('...sd,...td,...std->...st', q, k, decay)
-    eye = jnp.eye(chunk, dtype=akk.dtype)
-    inverse = jax.scipy.linalg.solve_triangular(eye + akk, jnp.broadcast_to(eye, akk.shape), lower=True)
-    w, u = inverse @ (k * beta * gated), inverse @ (v * beta)
-    last_decay = jnp.exp(last - gc)
-    leaving = k * last_decay
-
-    def carried(state, step):
-        # The chunk's corrected values from the memory it enters, then the memory it leaves.
-        k_c, w_c, u_c, gated_c, last_c = step
-        corrected = u_c - w_c @ state
-        written = jnp.swapaxes(k_c * last_c, -1, -2) @ corrected
-        return state * jnp.swapaxes(gated_c[..., -1:, :], -1, -2) + written, (state, corrected)
-
-    _, (entered, corrected) = jax.lax.scan(carried, h0, tuple(jnp.moveaxis(x, 2, 0)
-                                                              for x in (k, w, u, gated, last_decay)))
-    entered, corrected = jnp.moveaxis(entered, 0, 2), jnp.moveaxis(corrected, 0, 2)
-    daqk = jnp.where(lower, do @ jnp.swapaxes(corrected, -1, -2), 0.0)
-    local = jnp.swapaxes(aqk, -1, -2) @ do
-
-    def backward(dh, step):
-        q_c, w_c, do_c, local_c, last_c, leaving_c = step
-        dcorrected = local_c + leaving_c @ dh
-        entered_grad = (dh * jnp.swapaxes(jnp.exp(last_c), -1, -2) + jnp.swapaxes(q_c, -1, -2) @ do_c
-                        - jnp.swapaxes(w_c, -1, -2) @ dcorrected)
-        return entered_grad, (dh, dcorrected)
-
-    reversed_ = tuple(jnp.flip(jnp.moveaxis(x, 2, 0), 0) for x in (q * gated, w, do, local, last, leaving))
-    _, (written_grad, dcorrected) = jax.lax.scan(backward, dht, reversed_)
-    written_grad, dcorrected = (jnp.moveaxis(jnp.flip(x, 0), 0, 2) for x in (written_grad, dcorrected))
-    dq_mem = (do @ jnp.swapaxes(entered, -1, -2)) * gated
-    dk_mem = (corrected @ jnp.swapaxes(written_grad, -1, -2)) * last_decay
-    held = jnp.sum(entered * written_grad, axis=-1)[..., None, :] * jnp.exp(last)
-    held = held + jnp.sum(k * dk_mem, axis=3, keepdims=True)
-    # On each chunk's last real token, the row's last chunk's short of its padding.
-    real = jnp.minimum(chunk, length - chunk * jnp.arange(count))
-    closing = jnp.where((jnp.arange(chunk) == real[:, None] - 1)[..., None], held, 0.0)
-    dw = -(dcorrected @ jnp.swapaxes(entered, -1, -2))
-    dkgb = jnp.swapaxes(inverse, -1, -2) @ dw
-    scores = dcorrected @ jnp.swapaxes(v, -1, -2) + dw @ jnp.swapaxes(k * gated, -1, -2)
-    scores = scores * jnp.swapaxes(beta, -1, -2)
-    inverse_t = jnp.swapaxes(inverse, -1, -2)
-    dakk = jnp.where(strict, -(inverse_t @ jnp.where(strict, scores, 0.0) @ inverse_t), 0.0)
-    dq2 = jnp.einsum('...st,...td,...std->...sd', daqk, k, decay)
-    dk2 = jnp.einsum('...st,...td,...std->...sd', dakk, k, decay) * beta
-    dkt = (jnp.einsum('...st,...sd,...std->...td', daqk, q, decay)
-           + jnp.einsum('...st,...sd,...std->...td', dakk, k * beta, decay))
-    parts = (q * dq_mem, -k * dk_mem, closing, k * gated * dkgb * beta, q * dq2, k * dk2, -k * dkt)
-
-    def back(x):
-        summed = jax.lax.cumsum(x, axis=3, reverse=True)
-        return jnp.moveaxis(summed.reshape(batch, heads, count * chunk, width), 1, 2)[:, :length]
-
-    return back(sum(parts)), sum(back(part) for part in parts)
-
-
-def fla_decay_terms(q, k, v, g, beta, h0, do, dht, starts=None, chunk: int = CHUNKED):
-    """The float64 terms of the decay gradient Kimi's port sums, `[B, T, HV, K]`, a value head at a
-    time: the larger of its parts' (`fla_decay_parts`) summed back apart and summed back as the
-    kernels add them, each position's parts first, so that cancelling parts never shrink a size. A
-    row's first token and a packed document's first token take none (zero): their gradients are the
-    port's own."""
-    _, (summed, apart) = float64_terms(lambda *a: fla_decay_parts(*a, starts=starts, chunk=chunk),
-                                       q, k, v, g, beta, h0, do, dht)
-    terms = np.maximum(np.asarray(summed), np.asarray(apart))
-    first = np.zeros(terms.shape[:2], bool)
-    first[:, 0] = True
-    if starts is not None:
-        first |= np.asarray(starts, bool)
-    return np.where(first[..., None, None], 0.0, terms)
-
-
 def math(q, k, v, g, beta, h0, starts=None):
     """The portable rule (`recurrence_chunk.xla_mainloop`), value heads reading their key head, a decay per
     head `[B, T, H]` or per key dimension `[B, T, H, K]`, a row's packed documents starting at `starts`
@@ -410,89 +299,6 @@ def math(q, k, v, g, beta, h0, starts=None):
     tiles = recurrence_chunk.Tiles(CHUNK_SIZE)
     return recurrence_chunk.xla_mainloop(tiles, q, k, v, g, beta, h0, starts, scale=k.shape[-1] ** -0.5,
                                          delta=True)
-
-
-HEADS = 8
-"""The value heads `float64_truth` evaluates the portable math's terms over at once: fewer operations
-dispatched one by one, at a few GB of host memory a block for Kimi's decay per key dimension."""
-
-
-def float64_truth(inputs, cuts) -> tuple[list[np.ndarray], list[np.ndarray]]:
-    """The token recurrence's outputs and gradients in float64 (`recurrence`), a value head at a time
-    so a head's backward fits, and each one's float64 terms, evaluated op by op on the host: what the
-    sums of Dew's portable math add (`float64_terms`, `HEADS` value heads at a time), and for a decay
-    per key dimension's gradient those of the parts Kimi's port sums besides (`fla_decay_terms`). A
-    key head's gradients and terms are summed over the value heads it serves.
-
-    Packed at `cuts`, the port and fla each run a document as a sequence of its own, chunked from its
-    start, the row's memory the first's and its final memory and cotangent the last's; the terms are
-    that layout's (`_per_document`), since a chunk's last token reads the inter-chunk sum whole (a dot
-    of its key with the state's gradient, which `float64_terms` sizes at that sum's value) and chunks
-    cut from the row's start would end at other tokens."""
-    q, k, v, g, beta, h0, do, dht = inputs
-    group = v.shape[2] // q.shape[2]
-    rows = None if cuts is None else (cuts,)
-    host = jax.devices("cpu")[0]
-    starts = None
-    if cuts is not None:
-        starts = np.zeros(q.shape[:2], bool)
-        starts[0, list(cuts[1:])] = True
-    with jax.enable_x64(new_val=True), on_float64_device():
-        run = jax.jit(lambda q, k, v, g, beta, h0, do, dht: through(
-            functools.partial(recurrence, cuts=rows), do, dht)(q, k, v, g, beta, h0))
-        heads, decay = [], []
-        for head in range(v.shape[2]):
-            keyed = slice(head // group, head // group + 1)
-            valued = slice(head, head + 1)
-            sliced = widened((q[:, :, keyed], k[:, :, keyed], v[:, :, valued], g[:, :, valued],
-                              beta[:, :, valued], h0[:, valued], do[:, :, valued], dht[:, valued]))
-            heads.append([np.asarray(x) for x in run(*sliced)])
-            if g.ndim == 4:
-                with jax.default_device(host):
-                    decay.append(fla_decay_terms(*jax.device_put(sliced, host), starts=starts))
-        sizes = []
-        step = max(1, HEADS // group)
-        with jax.default_device(host):
-            for first in range(0, q.shape[2], step):
-                keyed, valued = slice(first, first + step), slice(first * group, (first + step) * group)
-                block = jax.device_put(widened((
-                    q[:, :, keyed], k[:, :, keyed], v[:, :, valued], g[:, :, valued], beta[:, :, valued],
-                    h0[:, valued], do[:, :, valued], dht[:, valued])), host)
-                if cuts is None:
-                    _, terms = float64_terms(through(math, *block[6:]), *block[:6])
-                    sizes.append([np.asarray(x) for x in terms])
-                else:
-                    sizes.append(_per_document(block, cuts))
-
-    def joined(leaves):
-        return [np.concatenate([each[i] for each in leaves], axis=axis)
-                for i, axis in enumerate((2, 1, 2, 2, 2, 2, 2, 1))]
-
-    def grouped(x):
-        return x.reshape(*x.shape[:2], q.shape[2], group, -1).sum(axis=3)
-
-    found, terms = joined(heads), joined(sizes)
-    if decay:
-        terms[5] = np.maximum(terms[5], np.concatenate(decay, axis=2))
-    for i in (2, 3):
-        found[i] = grouped(found[i])
-    return found, terms
-
-
-def _per_document(block, cuts) -> list[np.ndarray]:
-    """The float64 terms of `block` (`float64_truth`'s operands and cotangents) with its packed
-    documents at `cuts` each a sequence of its own, chunked from its start: the row's memory the
-    first's and its final memory and cotangent the last's."""
-    q, k, v, g, beta, h0, do, dht = block
-    pieces = []
-    for start, end in itertools.pairwise([*cuts, q.shape[1]]):
-        memory = h0 if start == 0 else jnp.zeros_like(h0)
-        cotangent = dht if end == q.shape[1] else jnp.zeros_like(dht)
-        _, terms = float64_terms(through(math, do[:, start:end], cotangent),
-                                 *(x[:, start:end] for x in (q, k, v, g, beta)), memory)
-        pieces.append([np.asarray(x) for x in terms])
-    timed = [np.concatenate([piece[i] for piece in pieces], axis=1) for i in (0, 2, 3, 4, 5, 6)]
-    return [timed[0], pieces[-1][1], *timed[1:], pieces[0][7]]
 
 
 def plain_prefix(g, chunk: int = CHUNKED):

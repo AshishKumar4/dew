@@ -103,7 +103,7 @@ def _corners(dtype, bound: int | None) -> np.ndarray:
     integers = jnp.iinfo(dtype)
     largest = 2 ** bound if bound is not None and bound >= 0 else 0
     high = int(integers.max) if bound is None else min(largest, int(integers.max))
-    low = int(integers.min) if bound is None else max(-high, int(integers.min))
+    low = int(integers.min) if bound is None else max(-largest, int(integers.min))
     picked = {value for end in (low, high) for value in (end, end - 1, end + 1)} | {0, 1, -1}
     return np.asarray(sorted(value for value in picked if low <= value <= high), dtype)
 

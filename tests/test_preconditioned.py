@@ -1,11 +1,4 @@
-"""The preconditioned delta rules (`dew.nn.kernels.preconditioned`, rows 1458 and 1459: fla's PGDN and PKDA)
-on the chunked op and the decode step: output, final state, final ATK moment and every operand's gradient,
-the key heads' centers among them, on par with fla's recurrence a token at a time
-(`naive_recurrent_precond_gated_delta_rule`, its PKDA twin) from float64 (check 1), one sequence and packed
-documents, a decay a head's and a key dimension's, value heads sharing their key head's moment, in fp32; and
-ATK's walk on the recurrence template beside it, packed over spans; and the squash's derivative where it
-saturates. A 16-bit call carries fla's own roundings, which no walk runs: it is held to fla's chunked release
-(row 12696's recorded arm)."""
+"""Preconditioned delta rules, read erasure and derivatives of the saturated squash."""
 
 import dataclasses
 import functools
@@ -19,12 +12,7 @@ from reference_error import assert_as_exact, with_gradients
 from test_recurrence_chunk import hosted, sigmoid, softplus
 
 from dew.nn.kernels import generation
-from dew.nn.kernels.preconditioned import (
-    CENTER,
-    preconditioned_delta_rule,
-    preconditioned_keys,
-    preconditioned_step,
-)
+from dew.nn.kernels.preconditioned import CENTER, preconditioned_delta_rule, preconditioned_keys
 from dew.nn.kernels.recurrence import Hooks
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk
 from dew.nn.precision import l2norm
@@ -43,51 +31,10 @@ TEMPLATED = (2, 80, 2, 4, 32, 32)
 INTERPRETED = interprets()
 
 
-def tokenwise(query, key, value, log_decay, beta, atk_decay, atk_beta, state, atk_state, center, starts=None):
-    """fla's recurrence a token at a time (naive_recurrent_precond_gated_delta_rule, its PKDA twin) in at
-    least fp32, the queries and keys l2-normalized (`precision.l2norm`, as Dew's) and the queries scaled by
-    their width, each key head's moment and center its value heads', a packed document's first token
-    entering both states at zero: the output in the values' dtype and `(final state, final moment)`."""
-    work = jnp.promote_types(jnp.result_type(query, key, value), jnp.float32)
-    group = value.shape[2] // key.shape[2]
-    query, key = (jnp.repeat(l2norm(x).astype(work), group, axis=2) for x in (query, key))
-    atk_decay, atk_beta = (jnp.repeat(jnp.asarray(x, work), group, axis=2) for x in (atk_decay, atk_beta))
-    centers = jnp.repeat(jnp.asarray(center, work), group)[:, None]
-    first = jnp.zeros(query.shape[:2], bool) if starts is None else jnp.asarray(starts)
-    per_key = log_decay.ndim == 4
-
-    def one(carried, token):
-        memory, moment = carried
-        q, k, v, g, b, ga, ba, fresh = token
-        memory, moment = (jnp.where(fresh.reshape(-1, *[1] * (x.ndim - 1)), 0.0, x)
-                          for x in (memory, moment))
-        moment = jnp.exp(ga)[..., None] * moment + ba[..., None] * k * k
-        r = jnp.log(moment + 1e-6) - centers
-        written = k * jnp.exp(-np.log(1.5) * r / (1.0 + jnp.abs(r)))
-        memory = memory * jnp.exp(g)[..., :, None] if per_key else memory * jnp.exp(g)[..., None, None]
-        corrected = v - jnp.einsum('bhk,bhkv->bhv', k, memory)
-        memory = memory + jnp.einsum('bhk,bhv->bhkv', b[..., None] * written, corrected)
-        return (memory, moment), jnp.einsum('bhk,bhkv->bhv', q * q.shape[-1] ** -0.5, memory)
-
-    steps = (*(jnp.moveaxis(jnp.asarray(x, work), 1, 0)
-               for x in (query, key, value, log_decay, beta, atk_decay, atk_beta)), first.T)
-    entering = (jnp.asarray(state, work), jnp.repeat(jnp.asarray(atk_state, work), group, axis=1))
-    (memory, moment), out = jax.lax.scan(one, entering, steps)
-    return jnp.moveaxis(out, 0, 1).astype(value.dtype), (memory, moment[:, ::group])
-
-
 def chunked(query, key, value, log_decay, beta, atk_decay, atk_beta, state, atk_state, center, starts=None):
-    """The chunked rule on `tokenwise`'s operands."""
+    """Run the preconditioned recurrence with its two entering states."""
     return preconditioned_delta_rule(query, key, value, log_decay, beta, atk_decay, atk_beta, state,
                                      atk_state, starts, center=center, chunk_size=CHUNK)
-
-
-def walked(*operands, starts=None):
-    """`chunked` with ATK's walk on the recurrence template (`diagonal_scan` 'mosaic_gpu'), interpreted off a
-    GPU at an H100's facts."""
-    with (generation.assumed("sm90" if INTERPRETED else None, interpreted=INTERPRETED),
-          generation.chosen(diagonal_scan="mosaic_gpu")):
-        return chunked(*operands, starts=starts)
 
 
 def read_erased(query, key, value, log_decay, beta, state, reads):
@@ -110,22 +57,11 @@ def read_erased(query, key, value, log_decay, beta, state, reads):
     return jnp.moveaxis(out, 0, 1), final
 
 
-def read_erased_forward(query, key, value, log_decay, beta, state, reads):
-    """`read_erased_on_the_template`'s output and final memory, its forward alone, under a decay a head
-    (`log_decay` `[B, S, HV]`) or a key dimension (`[B, S, HV, Dk]`, its decay the head's at every key)."""
-    return read_erased_on_the_template(query, key, value, log_decay, beta, state, reads)
-
-
 def with_key_decays(query, key, value, log_decay, beta, state, reads):
-    """`read_erased_forward` under a decay a key dimension, each key's the head's (`log_decay` `[B, S, HV]`
-    spread over the keys)."""
+    """Give every key the same decay as its head."""
     keyed = jnp.broadcast_to(log_decay[..., None], (*log_decay.shape, key.shape[-1]))
-    return read_erased_forward(query, key, value, keyed, beta, state, reads)
+    return read_erased_on_the_template(query, key, value, keyed, beta, state, reads)
 
-
-def sixteen_bit_forward(seed):
-    """`sixteen_bit_read_erase`'s draw of a seed, its cotangents gone."""
-    return sixteen_bit_read_erase(seed)[:-1]
 
 
 def but_state(fn):
@@ -139,9 +75,9 @@ def but_state(fn):
 
 
 def along_its_keys(query, key, value, log_decay, beta, state):
-    """`read_erased_forward` reading along its own keys: the keys' gradient their reads' and their own
+    """`read_erased_on_the_template` reading along its own keys: the keys' gradient their reads' and their own
     summed by the derivative."""
-    return read_erased_forward(query, key, value, log_decay, beta, state, key)
+    return read_erased_on_the_template(query, key, value, log_decay, beta, state, key)
 
 
 def kimis(query, key, value, log_decay, beta, state):
@@ -271,18 +207,53 @@ def test_a_read_erase_along_its_keys_under_distinct_key_decays_is_kimis_delta_at
     otherwise than the keys', moves the output past it (head review of 675cd1ecc). A swap of the system's
     rows and columns, the same here, `test_a_read_erase_under_a_decay_a_key_dimension_on_the_template_is_its
     _head_decays` sees."""
-    q, k, v, g, beta, state, _ = sixteen_bit_forward(0)
+    q, k, v, g, beta, state, _, _ = sixteen_bit_read_erase(0)
     # Each key its own log decay, a sigmoid's log about the head's.
     normal = np.random.default_rng([1459, 3]).standard_normal
     keyed = hosted(-softplus(-(normal((*g.shape, k.shape[-1])) + 3.0)))
-    read = read_erased_forward(q, k, v, keyed, beta, state, k)
-    fast = dataclasses.replace(generation.numerics(), forms='fast')
-    with (generation.assumed("sm90" if INTERPRETED else None, interpreted=INTERPRETED),
-          generation.run_precision(fast), generation.chosen(gated_delta_rule="mosaic_gpu")):
-        tied = chunk(Hooks(decay='vector', scale=q.shape[-1] ** -0.5),
-                     Chunk(q, k, v, log_decay=keyed, beta=beta, state=state))
+    read = read_erased_on_the_template(q, k, v, keyed, beta, state, k)
+    tied = kimis(q, k, v, keyed, beta, state)
     for found, expected in zip(read, tied, strict=True):
         np.testing.assert_array_equal(np.asarray(found, np.float32), np.asarray(expected, np.float32))
+
+
+@pytest.mark.parametrize("per_key", [False, True], ids=["pgdn", "pkda"])
+def test_a_preconditioned_write_and_its_adjoint_cross_a_chunk(per_key):
+    """Read the first write after a partial final chunk. ATK scales the write by 1/2,
+    but the erasure reads the original unit key. A read with the scaled key would
+    retain 7/8 of the initial state instead of 3/4. The second coordinate sees only
+    decay, and in PKDA has a different rate.
+    """
+    shape = (1, 65, 1, 64)
+    zeros = jnp.zeros(shape, jnp.bfloat16)
+    query = zeros.at[:, -1, :, 0].set(1)
+    key = zeros.at[:, 0, :, 0].set(1)
+    value = zeros.at[:, 0].set(5)
+    beta = jnp.full(shape[:-1], 0.5)
+    decays = jnp.zeros_like(beta).at[:, 32].set(-jnp.log(2.0))
+    if per_key:
+        decays = jnp.broadcast_to(decays[..., None], shape).at[:, 32, :, 1].set(-jnp.log(4.0))
+    initial = jnp.ones((1, 1, 64, 64))
+
+    def run(value, state):
+        # At the write the second moment is 1/2, so log(moment + eps) - center = 1.
+        y, (final, _) = preconditioned_delta_rule(
+            query, key, value, decays, beta, jnp.zeros_like(beta), beta, state, center=-jnp.ones((1,)),
+            eps=0.5, x=4.0, scale=1.0)
+        return y[:, -1], final
+
+    fast = dataclasses.replace(generation.numerics(), forms="fast")
+    with (generation.assumed("sm90" if INTERPRETED else None, interpreted=INTERPRETED),
+          generation.run_precision(fast), generation.chosen(gated_delta_rule="mosaic_gpu")):
+        (out, final), pull = jax.vjp(run, value, initial)
+        dv, dstate = pull((jnp.ones_like(out), jnp.ones_like(final)))
+    expected = jnp.full_like(initial, 0.5).at[..., 0, :].set(1)
+    if per_key:
+        expected = expected.at[..., 1, :].set(0.25)
+    np.testing.assert_array_equal(out, expected[..., 0, :])
+    np.testing.assert_array_equal(final, expected)
+    np.testing.assert_array_equal(dv, zeros.at[:, 0].set(0.25))
+    np.testing.assert_array_equal(dstate, expected.at[..., 0, :].set(0.75))
 
 
 @INTERPRETS
@@ -304,17 +275,6 @@ def test_a_key_decays_read_erase_trains_on_the_template(target):
         gradient()
     assert {route.kernel for route in found if route.choice == generation.Choice.GATED_DELTA_RULE} == {
         'mosaic_gpu', 'xla'}
-
-
-def stepped(query, key, value, log_decay, beta, atk_decay, atk_beta, state, atk_state, center):
-    """The decode step (`preconditioned_step`) a token at a time over the sequence."""
-    def one(carried, token):
-        out, carried = preconditioned_step(*token, *carried, center=center)
-        return carried, out
-
-    tokens = tuple(jnp.moveaxis(x, 1, 0) for x in (query, key, value, log_decay, beta, atk_decay, atk_beta))
-    final, out = jax.lax.scan(one, (state, atk_state), tokens)
-    return jnp.moveaxis(out, 0, 1), final
 
 
 @pytest.mark.mesh(devices=2)
@@ -340,8 +300,8 @@ def test_the_rule_runs_in_a_shard_map_that_checks_varying_axes():
 
 
 KEY_DECAY_CASES = {
-    'head decays': (but_state(with_key_decays), but_state(read_erased_forward), but_state(read_erased),
-                    sixteen_bit_read_erase),
+    'head decays': (but_state(with_key_decays), but_state(read_erased_on_the_template),
+                    but_state(read_erased), sixteen_bit_read_erase),
     'along its keys': (with_gradients(along_its_keys), with_gradients(kimis),
                        with_gradients(recurrence_along_its_keys), key_decayed_along_its_keys),
 }

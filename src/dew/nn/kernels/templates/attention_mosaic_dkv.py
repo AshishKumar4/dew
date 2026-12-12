@@ -21,7 +21,6 @@ from dew.nn.kernels.templates import (
     mosaic_sm100,
     outputs,
     placed,
-    resources,
     rings,
     stacked,
     stores,
@@ -35,7 +34,6 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     _Spans,
     _streamed,
     _views_of,
-    alike_places,
     band_paired,
     column_share,
     head_first,
@@ -46,17 +44,14 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     holders,
     issued_into,
     keys_first_sides,
-    modelled,
     param_types,
     placed_scratch,
-    reducing,
     riding,
     scheduled_roles,
     score_streams,
     score_views,
     split_queries,
     stages_after_walks,
-    stated,
     transposed_swizzles,
     walk_held,
 )
@@ -541,7 +536,7 @@ def _keys_last(arrays, kinds, *, transpose_kinds=TILED) -> tuple[jax.Array, ...]
 def _dkv_kernel(walk: _Backward, entry, query, key, value, dout, shares: tuple, name: str, *,
                 grid: tuple[int, int, int], grid_names: tuple[str, str, str], group_dkv: bool = False):
     """Build the keys-first dK/dV `family.kernel` with `Counted` registers, cost, and model FLOPs."""
-    batch, queries, heads, width = query.shape
+    _, queries, heads, width = query.shape
     keys_padded, kv_heads, value_width = key.shape[1], key.shape[2], value.shape[-1]
     family, consumers, tiles = walk.program.family, walk.consumers, walk.program.tiles
     rows, keys = outputs.axis(query, 0), outputs.axis(key, 1)
@@ -549,45 +544,27 @@ def _dkv_kernel(walk: _Backward, entry, query, key, value, dout, shares: tuple, 
     dkv_shape = (rows, heads_of, keys) if head_first(family, jnp.float32) else (rows, keys, heads_of)
     dk, dv = (outputs.output(jnp.float32, *dkv_shape, column_share(array, share))
               for array, (_, share) in zip((key, value), shares, strict=True))
-    base_cost = stated(walk.spec, batch, heads,
-                       tile_walk=TileWalk((queries, keys_padded), (tiles.block_q, tiles.block_k),
-                                          holders(family, consumers), keyed=True,
-                                          common=family.feeds_itself or tiles.staged_logits),
-                       alike=alike_places(family, consumers, asymmetric=tiles.staged_logits or group_dkv))
-    launch_cost = (dataclasses.replace(base_cost, longest=base_cost.longest * (heads // kv_heads))
-                   if group_dkv and base_cost is not None and base_cost.longest is not None else base_cost)
-    return family.kernel(
-        entry, out_type=(dk, dv),
-        grid=grid,
-        grid_names=grid_names, consumers=consumers, interpret=walk.interpret,
-        approx_math=walk.approx_math,
-        name=name,
-        reducing_warpgroups=reducing(family, consumers, walk.reduces),
-        registers=resources.Counted(walk.registers(dq=False)),
-        # Its walk's statement, its work and bytes its emission's (`stated`); a grouped GQA launch walks
-        # `heads // kv_heads` query heads serially per program (`longest`), keeping per-head total `steps`.
-        cost=launch_cost,
-        model_flops=modelled(walk.spec, batch, heads, walk.spec.queries or queries,
-                             (width if walk.fused else 0) + shares[0][1] + shares[1][1]
-                             + (value_width if shares[0][0] == 0 else 0)))
+    tile_walk = TileWalk((queries, keys_padded), (tiles.block_q, tiles.block_k),
+                         holders(family, consumers), keyed=True,
+                         common=family.feeds_itself or tiles.staged_logits)
+    widths = ((width if walk.fused else 0) + shares[0][1] + shares[1][1]
+              + (value_width if shares[0][0] == 0 else 0))
+    return walk.kernel(entry, query, out_type=(dk, dv), grid=grid, grid_names=grid_names, name=name,
+                       tile_walk=tile_walk, widths=widths, asymmetric=tiles.staged_logits or group_dkv,
+                       group=heads // kv_heads if group_dkv else 1)
+
 
 def _dkv_launch(query, key, value, dout, peak, total, anchor, delta, key_index, spans: _Spans | None,
                 score_params: tuple, drop: Dropout | None, scaled: jax.Array, *, walk: _Backward
                 ) -> tuple[jax.Array, ...]:
     """Launch `_dkv_columns` across `walk.program.tiles.columns` and join column shares."""
-    columns = walk.program.tiles.columns
     name = "attention_dkv_fused" if walk.fused else "attention_dkv"
-    def _run(shares: tuple[tuple[int, int], ...], col_name: str) -> tuple[jax.Array, ...]:
-        return _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index,
-                            spans, score_params, drop, scaled, walk=walk, shares=shares, name=col_name)
+    return column_launches(
+        walk.program.tiles.columns, (query.shape[-1], value.shape[-1]), name,
+        lambda shares, col: _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index,
+                                         spans, score_params, drop, scaled, walk=walk, shares=shares,
+                                         name=col))
 
-    launched = column_launches(columns, (query.shape[-1], value.shape[-1]), name, _run)
-    if columns == 1:
-        return launched[0]
-    dk, dv = (jnp.concatenate([out[place] for out in launched], axis=-1) for place in (0, 1))
-    joined: list[jax.Array] = [dk, dv]
-    joined.extend(launched[0][2:])
-    return tuple(joined)
 
 def _keys_stored(family: mosaic.Family, sums: tuple, views: tuple, stages: tuple, after: Callable | None, *,
                  index, widths: bool) -> None:

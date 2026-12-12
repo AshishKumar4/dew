@@ -19,14 +19,15 @@ from dew.nn.kernels.templates import (
 )
 from dew.nn.kernels.templates.attention_mosaic_fused import (
     add_dq_strips,
+    fit_streamed,
     fused_called,
     fused_kernel,
     opened_query_streams,
     refill_names,
     staged_parts,
     staged_products,
+    staging_fits,
     stream_blocks,
-    streamed_statistics,
     walked_sums,
 )
 from dew.nn.kernels.templates.attention_mosaic_program import (
@@ -36,6 +37,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     _streamed,
     reducing,
     scopes_products,
+    streamed_statistics_order,
 )
 from dew.nn.kernels.templates.attention_mosaic_registers import dq_strip_width
 from dew.nn.kernels.templates.attention_mosaic_scores import (
@@ -60,27 +62,19 @@ def coop_products(family: mosaic.Family, config: BackwardTiles, width: int) -> t
     return (config.consumers, (columns,), (), (), (columns, columns), (keys, keys))
 
 
-def _coop_out_buffers(family: mosaic.Family, config: BackwardTiles, width: int, stages: int) -> int:
-    """Output-add staging buffers per consumer in `_coop_allocations`: when a dedicated-producer ring family
-    walks `stages >= 2` with chunked fp32 dQ adds, holding `douts` one deep frees a full tile stage for
-    ringed `out_smem` buffers (`RingFamily.added`)."""
-    columns = width // config.consumers
-    chunk = stores.staged_columns(columns, (jnp.float32,))
-    if (isinstance(family, ring_family.RingFamily) and family.bulk_exchange
-            and not family.operands_in_registers and not family.feeds_itself
-            and stages >= 2 and columns > chunk):
-        return min(3, columns // chunk)
-    return 1
-
-
-def _coop_allocations(family: mosaic.Family, config: BackwardTiles, width: int, dtype, stages: int, *,
-                      reduced: int = 0, streamed: int | None = None,
-                      target: targets.GpuTarget | None = None) -> tuple[list, dict]:
-    """Scoped shared-memory and stream allocations for `_coop_launch`."""
+def coop_staging(family: mosaic.Family, config: BackwardTiles, width: int, dtype, stages: int, *,
+                 reduced: int, products: tuple | None, target: targets.GpuTarget | None = None
+                 ) -> tuple[int, int, tuple[list, dict]]:
+    """Budget shared keys once, then fit query statistics in the remaining ring storage."""
     consumers, block_q, block_k = config.consumers, config.block_q, config.block_k
     columns = width // consumers
     chunk = stores.staged_columns(columns, (jnp.float32,))
-    buffers = _coop_out_buffers(family, config, width, stages)
+    # A dedicated producer can hold douts one deep and spend the saved tile on overlapping dQ adds.
+    buffers = 1
+    if (isinstance(family, ring_family.RingFamily) and family.bulk_exchange
+            and not family.operands_in_registers and not family.feeds_itself
+            and stages >= 2 and columns > chunk):
+        buffers = min(3, columns // chunk)
     out_shape = ((consumers, buffers, max(block_q, block_k), chunk) if buffers > 1
                  else (consumers, max(block_q, block_k), chunk))
     out_stage = family.added_staging(out_shape)
@@ -98,16 +92,18 @@ def _coop_allocations(family: mosaic.Family, config: BackwardTiles, width: int, 
               family.load_barriers(2), *family.exchange(consumers)]
     if parts > 1:
         scoped.append(family.staged_memory((2, consumers, block_q), jnp.float32))
-    if streamed is None:
-        streamed = streamed_statistics(family, config, width, dtype, stages, reduced=reduced,
-                                       allocations_of=_coop_allocations, anchored=False, target=target,
-                                       products=coop_products(family, config, width))
-    blocks = stream_blocks(block_q, width, dtype, streamed, anchored=False)
-    if buffers > 1:
-        joined = tuple(name for name in blocks if name != "douts")
-        return scoped, family.streams(blocks, stages, consumers, joined=joined, depths={"douts": 1})
-    # Joined under one barrier pair, as the fused launch's (`_fused_allocations`).
-    return scoped, family.streams(blocks, stages, consumers, joined=tuple(blocks))
+
+    def allocate(streamed: int) -> tuple[list, dict]:
+        blocks = stream_blocks(block_q, width, dtype, streamed, anchored=False)
+        if buffers > 1:
+            joined = tuple(name for name in blocks if name != "douts")
+            return scoped, family.streams(blocks, stages, consumers, joined=joined, depths={"douts": 1})
+        return scoped, family.streams(blocks, stages, consumers, joined=tuple(blocks))
+
+    count = len(streamed_statistics_order(anchored=False)) if family.copies_vectors else 0
+    fits = staging_fits(family, config, reduced, target, products)
+    streamed, allocations = fit_streamed(count, allocate, fits)
+    return streamed, buffers, allocations
 
 
 def _share_scores(walk: _Backward, share: int | jax.Array, resident: tuple, rows_of, coords_of, whole,
@@ -296,14 +292,11 @@ def _coop_launch(query, key, value, dout, peak, total, anchor, delta, key_index,
         family.scheduled(consumers, run_consumer, producer, static_consumers=scopes_products(family))
 
     stages = min(program.tiles.stages, q_steps)
-    out_buffers = _coop_out_buffers(family, program.tiles, width, stages)
     reduced = reducing(family, consumers, walk.reduces, scaled=staged_parts(query.dtype) > 1)
     products = coop_products(family, program.tiles, width)
     tmem = family.product_columns(products) if products is not None else 0
-    stats_streamed = streamed_statistics(family, program.tiles, width, query.dtype, stages, reduced=reduced,
-                                         allocations_of=_coop_allocations, anchored=False, products=products)
-    scoped, rings = _coop_allocations(family, program.tiles, width, query.dtype, stages,
-                                      reduced=reduced, streamed=stats_streamed)
+    stats_streamed, out_buffers, (scoped, rings) = coop_staging(
+        family, program.tiles, width, query.dtype, stages, reduced=reduced, products=products)
 
     def entry(*refs):
         family.scoped(functools.partial(body, *refs), *scoped, streams=rings, products=products)

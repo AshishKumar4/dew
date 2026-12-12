@@ -297,23 +297,19 @@ def test_backward_and_liveness_caches_match_fresh():
     """`BackwardTiles.dkv`, `_BACKWARD_SCOPES`, and `liveness._shaped_words` caches match fresh values."""
     from dew.nn.kernels.templates import attention_mosaic_registers, cost, emission, liveness, resources
 
-    plain = attention_mosaic.BackwardTiles(64, 64, 2, 1, fused=False, family=WGMMA)
+    plain = attention_mosaic.BackwardTiles(64, 64, 2, 1, family=WGMMA)
+    fed = dataclasses.replace(plain, family="wgmma.fed", consumers=2)
+    independent = dataclasses.replace(plain, dkv_family=fed.family, dkv_consumers=2)
     assert plain.dkv is plain and not plain.dkv_apart and not plain.queries_first
-    for cfg in (dataclasses.replace(plain, dkv_stages=3),
-                dataclasses.replace(plain, dkv_columns=2),
-                dataclasses.replace(plain, dkv_family="wgmma.fed", dkv_consumers=2),
-                dataclasses.replace(plain, fused=True, dkv_family="wgmma.fed", dkv_consumers=2),
-                dataclasses.replace(plain, dkv_blocks=(64, 128), dkv_stages=3, dkv_columns=2)):
-        bq, bk = cfg.dkv_blocks or (cfg.block_q, cfg.block_k)
-        exp = dataclasses.replace(cfg, family=cfg.dkv_family or cfg.family,
-                                  consumers=cfg.dkv_consumers or cfg.consumers, block_q=bq, block_k=bk,
-                                  stages=cfg.dkv_stages or cfg.stages,
-                                  columns=cfg.columns if cfg.dkv_columns is None else cfg.dkv_columns,
-                                  dkv_family=None, dkv_consumers=None, dkv_blocks=None, dkv_stages=None,
-                                  dkv_columns=None)
-        apart = dataclasses.replace(exp, stages=cfg.stages, columns=cfg.columns) != dataclasses.replace(
-            cfg, dkv_family=None, dkv_consumers=None, dkv_blocks=None, dkv_stages=None, dkv_columns=None)
-        assert cfg.dkv == exp and cfg.dkv_apart == apart and cfg.queries_first == (cfg.fused and not apart)
+    for cfg, expected, apart in (
+        (dataclasses.replace(plain, dkv_stages=3), dataclasses.replace(plain, stages=3), False),
+        (dataclasses.replace(plain, dkv_columns=2), dataclasses.replace(plain, columns=2), False),
+        (independent, fed, True),
+        (dataclasses.replace(independent, fused=True), dataclasses.replace(fed, fused=True), True),
+        (dataclasses.replace(plain, dkv_blocks=(64, 128), dkv_stages=3, dkv_columns=2),
+         attention_mosaic.BackwardTiles(64, 128, 3, 1, family=WGMMA, columns=2), True),
+    ):
+        assert cfg.dkv == expected and cfg.dkv_apart == apart and not cfg.queries_first
 
     sp_c, sp_f = template.spans(1024, 1024, 1, causal=True), template.spans(1024, 1024, 1, causal=False)
     for gen in ("sm80", "sm90"):
@@ -333,9 +329,10 @@ def test_backward_and_liveness_caches_match_fresh():
                     cb, cm = op.staged_bytes(ba, cfg, target), op._launch_models(ba, cfg, target)
                     attention_mosaic._BACKWARD_SCOPES.clear()
                     attention_mosaic_registers._backward_registers_cached.cache_clear()
-                    fb = max(resources.shared_bytes(e.layout, e.scope)
-                             for e, _ in op._scopes_with_bytes(ba, cfg, target))
-                    assert cb == fb and op._launch_models(ba, cfg, target) == cm
+                    fresh = op._scopes_with_bytes(ba, cfg, target)
+                    assert cb == max(resources.shared_bytes(e.layout, e.scope) for e in fresh)
+                    assert op._launch_models(ba, cfg, target) == cm
+                    assert tuple(c for c, _, _ in cm) == ((cfg.dkv,) if cfg.fused else (cfg, cfg.dkv))
 
     ql = _sd(1, 128, 2, 64)
     with generation.assumed("sm90"):

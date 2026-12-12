@@ -397,7 +397,7 @@ def _located(ref, transforms) -> "tuple | frozenset[tuple]":
     one-entry slice of an axis, which keeps it, last: a gathered ring's slot mbarrier, `gathered.Ring`), else
     the ref whole. Two locations share memory where one's indices are a prefix of the other's (`_overlaps`):
     a consumer's two chunk buffers, keyed by its own index alone, read as one buffer, so its double-buffered
-    stores raced (base review f86cb5b03's witness at 128 x 256). Through a gather (an indexer's array of
+    stores raced. Through a gather (an indexer's array of
     indices), the blocks of the ref it reaches (`_reached`)."""
     transforms = list(transforms or ())
     if any(_selects_none(transform) for transform in transforms):
@@ -413,7 +413,7 @@ def _located(ref, transforms) -> "tuple | frozenset[tuple]":
     for transform in transforms:
         if getattr(transform, "indices", None) is None:
             # A transform that moves axes (a transpose, a reshape): later indices are not the base's
-            # coordinates, so the location stops at the prefix known (base review 2e4651b2e F3). A tiling's,
+            # coordinates, so the location stops at the known prefix. A tiling's,
             # a swizzle's or a bitcast's changes the trailing axes alone, the leading ones indexed as before.
             if _moves_axes(transform):
                 return (ref.name, *found) if found else (ref.name, None)
@@ -437,9 +437,7 @@ def _located(ref, transforms) -> "tuple | frozenset[tuple]":
 
 
 def _selects_none(transform) -> bool:
-    """Whether `transform` is an indexer of a static zero extent, a slice of no entry or a gather of no index:
-    an access through it touches nothing, whatever its other indices are (the base review of 369d0ad7b,
-    F2: `ref.at[[0, 1]].at[row, :0]`, at a row the checker does not evaluate, read the ref whole)."""
+    """A static empty slice or gather touches nothing, even when another index is unknown."""
     indices = getattr(transform, "indices", None)
     if indices is None:
         return False
@@ -461,18 +459,9 @@ def _moves_axes(transform) -> bool:
 
 
 def _reached(ref, transforms: list) -> "tuple | frozenset[tuple]":
-    """A gather's location (`_located`): the ref's elements its indexers reach, each indexer's indices
-    applied as NumPy indexes an array (JAX's `NDIndexer` lays a gather's axes out as NumPy's advanced
-    indexing does) to the places of the shape the first reads, so every view axis composes into the ref's
-    coordinates (`ref.at[[[0, 1], [2, 3]]].at[1, 0]`, a `(4,)` ref's element 2), as the blocks of them it
-    reaches whole (`_blocks`): one block's location, a set of several's, and an empty selection's no block,
-    which touches nothing (row 8978 and the base reviews of 2e043406d, 71686face, 8c1c9efca, 31b5fe85b,
-    8a5405c55 and 839bb19de: a gather crashed, lost an alias, located a cell at its row, flattened a
-    rank-two gather, raised on an empty one or on a pick the checker does not evaluate, or read an empty one
-    whole). A transform moving axes, or an indexer of an index or a slice's start the checker does not
-    evaluate (None to it; of 369d0ad7b, F1: `ref.at[[0, 1]].at[pl.ds(row, 1), 0]` raised), leaves the
-    elements reached before it, every one it could reach among them: the ref whole before the first
-    indexer."""
+    """Compose gather indices in NumPy's advanced indexing order and group the selected elements
+    into blocks. An empty selection touches nothing. At an unknown index or an axis transformation,
+    keep every location still reachable from the known prefix."""
     places, shape = None, None
     for transform in transforms:
         indices = getattr(transform, "indices", None)
@@ -755,12 +744,8 @@ def _lowered(body, avals, scalars: dict[int, int]) -> list[tuple[str, int | None
 
 
 def _lowered_reads(body: gathered.Gathers, avals, parity: int) -> list[tuple[str, int | None]]:
-    """A load warp's reads of its step's entries (where it reads them ahead: `gathered.Held.entry`) as the
-    production body's lowered loads state them (`gathered.Gathers.__call__`, lowered whole over its operands'
-    memrefs, `parity` the step's operand): each a `"read"` of the parity its address takes (`_walked`; base
-    review 0991196fb F2: the read was stated from the operand; head review of 0099a4701 F2: read from a Held
-    the checker built, a body handing on another parity passed). Its TMA copies, which `_gathers` counts from
-    the body's tiles, are issued nowhere."""
+    """Read each parity from the lowered load address, including reads ahead. A body's actual
+    address can disagree with its input parity. The TMA copies are counted separately."""
     source, rows, slot, barrier, _, entries, _ = avals
     # One stage's slot and barrier, as a kernel hands the body its ring's step: the walk's avals hold every
     # stage's (`_gathers`' `(slot, stage)`).
@@ -831,14 +816,8 @@ def _element(dtype):
 
 
 def _walked(block, memory, state: dict | None = None) -> list[tuple[str, int | None]]:
-    """The entries' events of `block`'s ops, in order, each with its argument: a cp.async group writing
-    `memory` (`"fill"`: its copies, committed, one a half of `memory`'s two steps its copies' addresses
-    write, `_half`), a wait for such groups seen by the warp's every lane (`"fill_wait"`, the groups it
-    leaves in flight: its `n`, at the warp barrier after it, a lane's copy its own till the warp meets: base
-    review 760be77fe F4), a load from `memory` (`"read"`, the parity its first index takes where a constant
-    states it). An op's regions are walked, a branch on a constant condition down its taken region alone,
-    a copy in any region counted toward the next commit and a wait toward the next barrier (`state`, shared
-    down the walk)."""
+    """Follow lowered copies, commits and reads in order. A fill lands at the warp barrier
+    following its wait. A constant branch contributes only its taken region."""
     state = {"copies": set(), "waited": None} if state is None else state
     found = []
     for op in block.operations:
@@ -872,10 +851,7 @@ def _memref_shape(memory) -> tuple[int, ...]:
 
 
 def _half(pointer, height: int) -> int:
-    """The half of a two-step entries memref (`height` entries a step) a cp.async copy's destination
-    `pointer` (its `llvm.getelementptr` from the memref's base) writes: its index's constant part over the
-    step's entries, its lane's own row below `height` (base review 9d013a4b9 F1: the destination was the
-    operand's parity, so a copy into the other half passed)."""
+    """Find the destination half from the copy's pointer. Each lane's row lies below `height`."""
     [index] = pointer.owner.operands[1:]
     return _constant_part(index) // height
 
@@ -938,8 +914,7 @@ def _started(self: _Interpreter, body: gathered.Started, values, located, extent
     """A load warp's start of its step's entries (`gathered.Started`, every ring's before its one drain and
     any ring's gathers), its events its lowered ops' (`_lowered`): a tile's first step its own fill of them,
     one asynchronous write of the half its copies' addresses take. Each start is the warp's next logical
-    step over the entries (`entry_steps`), which its fills and reads carry (base review 571a5ee10 F2: a read
-    of a parity a stale step filled passed)."""
+    step over the entries (`entry_steps`). Fills and reads must agree on the step as well as parity."""
     del extent_of
     entries, _, parity, held = located
     parity, held = (int(np.asarray(_governing(value, "an entry's parity"))) for value in (parity, held))
@@ -1176,14 +1151,24 @@ class _Barrier(NamedTuple):
     arrived: int
 
 
+@dataclasses.dataclass(eq=False, slots=True)
+class _Barriers:
+    """One distinct vector of slots in this exploration. A wait reads the vector but never changes
+    it. An arrival changes one slot independently of instruction positions and other pending work.
+    """
+    slots: tuple[_Barrier, ...]
+    after: dict = dataclasses.field(default_factory=dict)
+
+
 class _Action(NamedTuple):
     """One synchronization event and the local events after it, at their original positions."""
     at: int | None
     issue: int
     drain: int
     wait: tuple[int, int] | None
-    arrive: int | None
+    arrival: tuple | None
     following: int
+    event: tuple
 
 
 class _Program:
@@ -1214,7 +1199,8 @@ class _Program:
             if kind in ("fill", "committed", "load", "copy"):
                 # Independent bits even for two still-outstanding loads to the same barrier.
                 issue = issued[position] = 1 << len(flights)
-                flights.append((thread, position, at, kind == "committed"))
+                landing = (at, thread, 0) if kind == "committed" else (at, None, -1)
+                flights.append((("landed", (thread, position)), None if at is None else landing))
                 if kind == "load":
                     arrive = 1
             elif kind == "fill_wait":
@@ -1243,7 +1229,9 @@ class _Program:
         self.actions: dict[int, _Action] = {}
         self.upcoming: dict[int, dict] = {self.end: {}}
         for position, (at, issue, drain, wait, arrive, completion) in reversed(actions.items()):
-            self.actions[position] = _Action(at, issue, drain, wait, arrive, self.start)
+            arrival = None if arrive is None else (at, thread, arrive)
+            self.actions[position] = _Action(at, issue, drain, wait, arrival, self.start,
+                                              (thread, (thread, position)))
             upcoming = self.upcoming[self.start]
             self.upcoming[position] = upcoming if wait is None else {**upcoming, at: completion}
             self.start = position
@@ -1265,23 +1253,31 @@ class _Protocol:
         self.flights: list = []
         self.programs = [_Program(i, events, slots, self.flights) for i, events in enumerate(threads)]
         self.slots = tuple(slots)
-        self.initial = tuple(_Barrier(0, arrivals[slot[0]], 0, 0) for slot in self.slots)
+        self.initial = _Barriers(tuple(_Barrier(0, arrivals[slot[0]], 0, 0) for slot in self.slots))
+        self.vectors = {self.initial.slots: self.initial}
         self.end = tuple(program.end for program in self.programs)
 
-    def arrive(self, barriers, at, thread, trace, transaction: int, count: bool = True):
-        phase, pending, outstanding, arrived = barriers[at]
-        # A producer can arrive with several loads per phase. A plain arrival twice is early.
-        bit = (1 << thread) if count else 0
+    def arrive(self, before: _Barriers, arrival, trace):
+        """Share a slot transition across schedules. Merge vectors only when all their fields agree."""
+        at, thread, transaction = arrival
+        phase, pending, outstanding, arrived = before.slots[at]
+        bit = 0 if thread is None else 1 << thread
         if not transaction and arrived & bit:
             raise Violation("early", f"thread {thread} arrives twice on {self.slots[at]} in phase {phase}",
                             trace)
-        pending -= count
+        pending -= thread is not None
         outstanding += transaction
         if pending < 0:
             raise Violation("early", f"{self.slots[at]}: too many arrivals in phase {phase}", trace)
-        updated = (_Barrier(phase, pending, outstanding, arrived | bit) if pending or outstanding else
-                   _Barrier(phase + 1, self.initial[at].pending, 0, 0))
-        return (*barriers[:at], updated, *barriers[at + 1:])
+        if pending or outstanding:
+            update = _Barrier(phase, pending, outstanding, arrived | bit)
+        else:
+            update = _Barrier(phase + 1, self.initial.slots[at].pending, 0, 0)
+        slots = (*before.slots[:at], update, *before.slots[at + 1:])
+        after = self.vectors.setdefault(slots, _Barriers(slots))
+        edge = after, at if update.phases != phase else None
+        before.after[arrival] = edge
+        return edge
 
     def moves(self, state, trace) -> Iterator:
         positions, barriers, flight = state
@@ -1289,57 +1285,38 @@ class _Protocol:
         while remaining:
             bit = remaining & -remaining
             remaining ^= bit
-            issuer, position, at, commit = self.flights[bit.bit_length() - 1]
-            moved = trace, ("landed", (issuer, position))
-            changed = (barriers if at is None else
-                       self.arrive(barriers, at, issuer, moved, 0 if commit else -1, commit))
-            yield (positions, changed, flight ^ bit), moved, None, at
+            event, arrival = self.flights[bit.bit_length() - 1]
+            yield positions, flight ^ bit, event, arrival
 
         for thread, position in enumerate(positions):
             program = self.programs[thread]
             if position == program.end:
                 continue
-            at, issue, drain, wait, arrive, following = program.actions[position]
+            at, issue, drain, wait, arrival, following, event = program.actions[position]
             if flight & drain:
                 continue
-            moved = trace, (thread, (thread, position))
             if wait is not None:
                 parity, expected = wait
-                phase = barriers[at].phases
+                phase = barriers.slots[at].phases
                 if phase % 2 == parity:
                     continue
                 if phase != expected:
                     raise Violation("aliased", f"thread {thread} waits for completion {expected} on "
-                                    f"{self.slots[at]} but passes at phase {phase}", moved)
-            changed = barriers if arrive is None else self.arrive(barriers, at, thread, moved, arrive)
-            next_positions = (*positions[:thread], following, *positions[thread + 1:])
-            yield (next_positions, changed, flight | issue), moved, thread, at if arrive is not None else None
+                                    f"{self.slots[at]} but passes at phase {phase}", (trace, event))
+                # Only passing a wait can expose a new next wait, and only on this slot.
+                self.check(thread, following, at, phase, (trace, event))
+            yield (*positions[:thread], following, *positions[thread + 1:]), flight | issue, event, arrival
 
-    def check(self, state, trace, mover, changed):
-        """Only a changed barrier or the thread that moved can pass an upcoming completion."""
-        positions, barriers, _ = state
-        for thread, position in enumerate(positions):
-            if mover != thread and changed is None:
-                continue
-            upcoming = self.programs[thread].upcoming[position]
-            if mover == thread:
-                for at, completion in upcoming.items():
-                    if barriers[at].phases > completion:
-                        break
-                else:
-                    continue
-            else:
-                at = changed
-                completion = upcoming.get(at)
-                if completion is None or barriers[at].phases <= completion:
-                    continue
+    def check(self, thread, position, at, phase, trace):
+        completion = self.programs[thread].upcoming[position].get(at)
+        if completion is not None and phase > completion:
             raise Violation("aliased", f"{self.slots[at]} runs past completion {completion}, which thread "
                             f"{thread}'s next wait on it awaits", trace)
 
     def whole(self, barriers, trace):
         """Every phase completed and was observed. A tracked wait must observe every completion."""
         for at, state in enumerate(barriers):
-            if state.pending != self.initial[at].pending or state.transactions:
+            if state.pending != self.initial.slots[at].pending or state.transactions:
                 raise Violation("unfinished", f"{self.slots[at]} still awaits {state.pending} arrivals and "
                                 f"{state.transactions} transactions", trace)
             seen = set()
@@ -1364,29 +1341,40 @@ def explore(threads: list[list[Event]], arrivals: dict[str, int], *, limit: int 
     first = None
     for thread, position in enumerate(start):
         first = _advance(first, thread, 0, position)
-    seen: set = set()
-    stack: list = [((start, protocol.initial, 0), first)]
+    initial = (start, protocol.initial, 0)
+    seen = {initial}
+    stack = [(initial, first)]
     completed = None
     while stack:
         state, trace = stack.pop()
-        if state in seen:
-            continue
-        seen.add(state)
+        before = state[1]
         if len(seen) > limit:
             raise Violation("bounds", f"more than {limit} states: the bounds are past the checker's", trace)
         moved = False
-        for made, checked, mover, changed in protocol.moves(state, trace):
+        for positions, flight, event, arrival in protocol.moves(state, trace):
             moved = True
+            if arrival is None:
+                after, changed = before, None
+            else:
+                after, changed = before.after.get(arrival) or protocol.arrive(before, arrival, (trace, event))
+            made = positions, after, flight
             if made in seen:
                 continue
-            protocol.check(made, checked, mover, changed)
-            if mover is not None:
-                checked = _advance(checked, mover, state[0][mover] + 1, made[0][mover])
+            seen.add(made)
+            checked = trace, event
+            if changed is not None:
+                # An arrival can invalidate any thread's next wait only when a phase completes.
+                phase = after.slots[changed].phases
+                for thread, position in enumerate(positions):
+                    protocol.check(thread, position, changed, phase, checked)
+            mover = event[0]
+            if mover != "landed":
+                checked = _advance(checked, mover, state[0][mover] + 1, positions[mover])
             stack.append((made, checked))
         if not moved:
             if state[0] != protocol.end or state[2]:
                 raise Violation("deadlock", "no warpgroup can move and some has not ended", trace)
-            protocol.whole(state[1], trace)
+            protocol.whole(before.slots, trace)
             if completed is None:
                 completed = trace
     _races(threads, _trace_list(completed), arrivals)
@@ -1401,8 +1389,7 @@ def _joined(one: dict, other: dict) -> dict:
 def _drained(program: list, position: int) -> set[int]:
     """The positions of the fills a thread's `fill_wait` at `position` of `program` waits for: cp.async's
     wait for every group but its `n` latest (its argument), each issued before it; the one statement the
-    explorer's hold (`_Protocol.moves`) and the order's landings (`_Order.moved`) read (base review 9d013a4b9
-    F3)."""
+    explorer's hold (`_Protocol.moves`) and the order's landings (`_Order.moved`) read."""
     issued = [at for at in range(position) if program[at].kind == "fill"]
     return set(issued[:max(len(issued) - (program[position].argument or 0), 0)])
 
