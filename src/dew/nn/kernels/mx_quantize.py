@@ -149,6 +149,18 @@ def _run(x: jax.Array, transpose: bool, interpret: bool, tile: tuple[int, int], 
     )(x.reshape(groups * rows, depth), bound)
 
 
+def loaded(x_ref, live_ref, *, period: int, tile: tuple[int, int]) -> tuple[jax.Array, ...]:
+    """A quantizing program's tile of `x_ref`'s rows (`_quantize`'s, `nvfp4_quantize._quantize`'s): its rows
+    and columns, where both lie in the source, and its values in fp32, each matrix's rows (`period` of them)
+    past `live_ref`'s bound read as zeros."""
+    total, depth = x_ref.shape
+    n = pl.program_id(0) * tile[0] + jnp.arange(tile[0])
+    c = pl.program_id(1) * tile[1] + jnp.arange(tile[1])
+    held = (n[:, None] < total) & (c[None, :] < depth)
+    live = held & ((n % period) < live_ref[0])[:, None]
+    return n, c, held, plgpu.load(x_ref.at[n[:, None], c[None, :]], mask=live, other=0).astype(jnp.float32)
+
+
 def _quantize(x_ref, live_ref, codes_ref, scales_ref=None, *, transpose: bool, rows: int, period: int,
               tile: tuple[int, int]):
     """One program's tile: its blocks' scales and codes, stored where `launch` lays them (a transposed
@@ -156,11 +168,7 @@ def _quantize(x_ref, live_ref, codes_ref, scales_ref=None, *, transpose: bool, r
     rows (`period` of them) past `live_ref`'s bound read as zeros; with no `scales_ref`, `codes_ref` the
     values' (`decoded_launch`), stored where the source lies."""
     total, depth = x_ref.shape
-    n = pl.program_id(0) * tile[0] + jnp.arange(tile[0])
-    c = pl.program_id(1) * tile[1] + jnp.arange(tile[1])
-    held = (n[:, None] < total) & (c[None, :] < depth)
-    live = held & ((n % period) < live_ref[0])[:, None]
-    x = plgpu.load(x_ref.at[n[:, None], c[None, :]], mask=live, other=0).astype(jnp.float32)
+    n, c, held, x = loaded(x_ref, live_ref, period=period, tile=tile)
     if scales_ref is None:
         values = _decoded(x, along=0 if transpose else 1, dtype=codes_ref.dtype)
         plgpu.store(codes_ref.at[n[:, None], c[None, :]], values, mask=held)

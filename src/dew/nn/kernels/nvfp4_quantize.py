@@ -19,7 +19,7 @@ from dew.algebra import bits
 from dew.nn.fake_quant import E4M3_MAX
 from dew.nn.kernels import generation, launches
 from dew.nn.kernels.generation import Choice
-from dew.nn.kernels.mx_quantize import QuantizeCase, interpreted, launched, supports
+from dew.nn.kernels.mx_quantize import QuantizeCase, interpreted, launched, loaded, supports
 from dew.nn.kernels.selection import Kernel, Op
 from dew.nn.kernels.templates.product import NVFP4
 from dew.nn.precision import correctly_rounded_divide
@@ -107,11 +107,7 @@ def _quantize(x_ref, tensor_ref, live_ref, codes_ref, scales_ref, *, transpose: 
     `n % rows` of that group's rows of `depth`), each matrix's rows (`period` of them) past `live_ref`'s
     bound read as zeros."""
     total, depth = x_ref.shape
-    n = pl.program_id(0) * tile[0] + jnp.arange(tile[0])
-    c = pl.program_id(1) * tile[1] + jnp.arange(tile[1])
-    held = (n[:, None] < total) & (c[None, :] < depth)
-    live = held & ((n % period) < live_ref[0])[:, None]
-    x = plgpu.load(x_ref.at[n[:, None], c[None, :]], mask=live, other=0).astype(jnp.float32)
+    n, c, _, x = loaded(x_ref, live_ref, period=period, tile=tile)
     # The blocks along the laid rows' last axis: the source's columns, or its rows transposed.
     laid = x.T if transpose else x
     across, along = laid.shape
