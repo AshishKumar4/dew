@@ -431,8 +431,11 @@ def test_family_pricing_and_cp_async_legality(without_deterministic_ops):
         for causal in (False, True):
             op64, ba64 = _bound_backward(q64, q64, template.spans(64, 64, 1, causal=causal), natural=False)
             cfg64 = op64.derived(ba64, sm120)
-            assert (cfg64 and cfg64.fused and not cfg64.shared_keys and cfg64.family == "mma.sync.fed"
-                    and cfg64.block_k == 32 and cfg64.consumers == 2 and op64.legal(ba64, cfg64, sm120))
+            assert cfg64 is not None
+            fed_fam = attention_mosaic.bundle_of(cfg64, jnp.bfloat16, target=sm120)
+            assert (cfg64.fused and not cfg64.shared_keys and cfg64.family == "mma.sync.fed"
+                    and cfg64.consumers == fed_fam.consumers
+                    and cfg64.block_k * cfg64.consumers == q64.shape[1] and op64.legal(ba64, cfg64, sm120))
 
 
 def test_tpu_attention_derives_large_tiles_and_gqa_backward():

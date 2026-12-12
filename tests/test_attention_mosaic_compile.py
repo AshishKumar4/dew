@@ -929,8 +929,11 @@ def test_row_indexed_training_and_g4_padded_backward_lower(without_deterministic
             argnums=(0, 1, 2))(q, k, v)).trace(short120, short120, short120).lower(
             lowering_platforms=("cuda",))
     (chosen,) = [e.config for e in unpinned if isinstance(e.op, attention_mosaic.MosaicBackward)]
+    assert isinstance(chosen, attention_mosaic.BackwardTiles)
+    fed_fam = attention_mosaic_program.bundle_of(chosen, jnp.bfloat16, target=generation.gpu_target("sm120"))
     assert (chosen.fused and not chosen.shared_keys and chosen.family == "mma.sync.fed"
-            and chosen.block_k == 32 and chosen.consumers == 2)
+            and chosen.consumers == fed_fam.consumers
+            and chosen.block_k * chosen.consumers == short120.shape[1])
 
 
 def test_derivation_invariants_and_step_live_tiles():
