@@ -394,6 +394,22 @@ def test_a_released_program_drops_its_executables_and_compiles_again():
     assert held() is None
     np.testing.assert_array_equal(run(x), first)
 
+    # An abandoned warm-up must not remove a later owner's reservation of the same shape.
+    run.released()
+
+    def warm():
+        with options.compiled_together():
+            run(x)
+
+    with pytest.raises(InterruptedError), options.compiled_together():
+        run(x)
+        run.released()
+        contextvars.Context().run(warm)
+        raise InterruptedError
+    with Compiles(None) as reused:
+        np.testing.assert_array_equal(run(x), first)
+    assert not reused.count
+
 
 @ALIKE_ON_EVERY_BACKEND
 def test_a_programs_calls_of_two_shapes_compile_at_once_from_two_threads():
@@ -792,9 +808,6 @@ def _paired_step(launch):
 def _on_an_h100(devices, *, certifying: bool = True, store: bool = False):
     """A refusals scope of its own on `devices`' compile-only H100 mesh, its launches certified on that GPU
     where `certifying`, over a verdict store of its own where `store` (row 12915: a host's store answers)."""
-    from dew.nn.kernels import tuning
-    from dew.nn.kernels.generation import compile_only_gpus
-
     with contextlib.ExitStack() as stack:
         if store:
             stack.enter_context(tuning.verdicts_kept_in(stack.enter_context(tempfile.TemporaryDirectory())))
