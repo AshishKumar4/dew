@@ -78,6 +78,29 @@ def entries(value) -> int:
     return 1 if np.ndim(value) == 0 else len(value)
 
 
+def column_dtype(values: Sequence) -> np.dtype:
+    """A dtype for a nonempty column, keeping integers integral. Only a signed/uint64 mix can
+    lack a common integer dtype; its actual endpoints decide which 64-bit type holds it. Empty
+    fields contribute no values to promote unless the entire column is empty."""
+    arrays = (value if hasattr(value, "dtype") else np.asarray(value) for value in values)
+    types = {a.dtype for a in arrays if a.size} or {np.asarray(value).dtype for value in values}
+    if len(types) == 1:
+        return types.pop()
+    dtype = np.result_type(*types)
+    if dtype.kind != "f" or any(kind.kind not in "biu" for kind in types):
+        return dtype
+    held = [np.asarray(value) for value in values]
+    if all(a.dtype.kind != "u" or a.dtype.itemsize < 8 or int(a.max(initial=0)) <= 2**63 - 1 for a in held):
+        return np.dtype(np.int64)
+    if all(a.dtype.kind != "i" or int(a.min(initial=0)) >= 0 for a in held):
+        return np.dtype(np.uint64)
+    raise OverflowError("a field holds both negative integers and unsigned integers above int64's range")
+
+
+def concatenate_columns(values: Sequence) -> np.ndarray:
+    return np.concatenate(values, dtype=column_dtype(values), casting="unsafe")
+
+
 class PackedWindows:
     """`bins` windows documents are laid into end to end, as grain's packer lays them
     (`grain/_src/python/dataset/transformations/packing_packed_batch.py`, `PackedBatch`): each
@@ -93,8 +116,9 @@ class PackedWindows:
     mask and per-document RoPE read the token pair."""
 
     def __init__(self, template: Batch, lengths: Mapping[str, int], paired: Sequence[str], bins: int):
-        self.values = {key: np.zeros((bins, lengths[key], *np.shape(template[key])[1:]),
-                                     _dtype(template[key])) for key in lengths}
+        # Each bin starts as a view into the common allocation; a widened bin replaces only its view.
+        self.values = {key: list(np.zeros((bins, lengths[key], *np.shape(template[key])[1:]),
+                                          _dtype(template[key]))) for key in lengths}
         self.segment_ids = {key: np.zeros((bins, lengths[key]), np.int32) for key in paired}
         self.positions = {key: np.zeros((bins, lengths[key]), np.int32) for key in paired}
         self.filled = {key: [0] * bins for key in lengths}
@@ -105,9 +129,23 @@ class PackedWindows:
         self.held[window] += 1
         for key, values in self.values.items():
             value = document[key]
+            count = entries(value)
+            if not count:
+                continue  # The document took its segment number; this field has nothing to write.
+            dtype = _dtype(value)
+            row = values[window]
             start = self.filled[key][window]
-            end = self.filled[key][window] = start + entries(value)
-            values[window, start:end] = value
+            if dtype != row.dtype or (not start and np.shape(value)[1:] != row.shape[1:]):
+                # A bin starts with its own document's representation. If a later document needs a
+                # wider field, widen only this bin, never truncate an id to the first bin's dtype.
+                dtype = column_dtype((row[:start], value)) if start else dtype
+                if dtype != row.dtype or not start:
+                    shaped = np.zeros((len(row), *np.shape(value)[1:]), dtype)
+                    if start:
+                        shaped[:start] = row[:start]
+                    values[window] = row = shaped
+            end = self.filled[key][window] = start + count
+            row[start:end] = value
             if key in self.segment_ids:
                 self.segment_ids[key][window, start:end] = self.held[window]
                 self.positions[key][window, start:end] = np.arange(end - start, dtype=np.int32)
