@@ -487,7 +487,7 @@ def forward_walk(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeyS
         at, at_spans = _form_tiles(spec, call, form, tiles, spans_of)
         layout = bundle_of(at, raw.dtype)
         q, form = _rewalked(spec, form, raw, taken, hooks, layout, parts=parts)
-        run = functools.partial(mosaic_launch._launch, q, k, spec=form, tiles=at, family=layout,
+        run = functools.partial(mosaic_launch._launch, q, k, spec=form, tiles=at, family=layout, parts=parts,
                                 interpret=interpret, counted=counts and form.natural == spec.natural,
                                 registered=registered, tmem_columns=tmem_columns)
         if training:
