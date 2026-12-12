@@ -867,13 +867,18 @@ def compiled_alone(lowered: jax.stages.Lowered, options: jax.stages.CompilerOpti
     module = lowering.stablehlo()
     operations: dict[KernelCall, ir.Operation] = {}
 
-    def select(target, operation):
-        if target in (TRITON_TARGET, MOSAIC_CALL):
-            called = kernel_call(target, operation)
-            if called is not None and wanted(called):
-                operations.setdefault(called, operation)
+    def select(operation):
+        # Unlike a launch report, clone indices follow definition order, independent of calls.
+        if operation.name == "stablehlo.custom_call":
+            target = ir.StringAttr(operation.attributes["call_target_name"]).value
+            if target in (TRITON_TARGET, MOSAIC_CALL):
+                called = kernel_call(target, operation)
+                if called is not None and wanted(called):
+                    operations.setdefault(called, operation)
+        return ir.WalkResult.ADVANCE
 
-    _read_calls(lowered, select, unrun=True, weighted=False)
+    with module.context:
+        module.operation.walk(select, ir.WalkOrder.PRE_ORDER)
     # A Mosaic name identifies one body. XLA assigns Triton indices only at compile time,
     # so clone each distinct call here even when several shapes share the same name.
     bodies = kernel_bodies(call for call in operations if call.kind == "mosaic_gpu")
