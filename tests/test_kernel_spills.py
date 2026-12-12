@@ -1366,7 +1366,8 @@ def test_concurrent_compiles_use_each_calls_own_jax_effort(monkeypatch):
     def opened(*args, **kwargs):
         built = make(*args, **kwargs)
         plan = built.executable_build_options
-        requests.append((plan.optimization_level, plan.memory_fitting_level))
+        requests.append((plan.optimization_level, plan.memory_fitting_level,
+                         "rematerialization" in plan.debug_options.xla_disable_hlo_passes.split(",")))
         return built
 
     def staged():
@@ -1379,7 +1380,8 @@ def test_concurrent_compiles_use_each_calls_own_jax_effort(monkeypatch):
     level = compiler.CompilerEffortLevel
     with config.optimization_level("O2"), config.memory_fitting_level("O1"), compiling.compiled_once():
         (calls,) = options.compiled_passes([staged])
-        assert {(level.O1.value, level.O1.value), (level.O2.value, level.O3.value)} <= set(requests)
+        assert {(level.O1.value, level.O1.value), (level.O2.value, level.O3.value)} <= {
+            (opt, fit) for opt, fit, _ in requests}
         with config.optimization_level("O1"):
             assert run.executable(x) is calls[0].executable
         with config.memory_fitting_level("O3"):
@@ -1391,11 +1393,28 @@ def test_concurrent_compiles_use_each_calls_own_jax_effort(monkeypatch):
         begun = options.compiling(run, x)
         digest = program_digest(begun.lowered)
         built = begun.attempt.result().executable
-    assert built is not None and (level.O3.value, level.O1.value) in requests
+    assert built is not None and (level.O3.value, level.O1.value) in {(o, m) for o, m, _ in requests}
     with config.optimization_level("O1"), options.attempting(begun), taking({digest: lambda: built}):
         changed = run.compiled(x)
         assert changed is not built
         np.testing.assert_array_equal(changed(x), x + 3)
+
+    # A planner retains one lowering across fits. JAX can also cache its executable internally.
+    retained = jax.jit(lambda x: x * 7).lower(x)
+    requests.clear()
+    with compiling.compiled_once(), config.memory_fitting_level("O1"):
+        with config.optimization_level("O1"):
+            one = compiling.xla_compiled(retained, None)
+        with config.optimization_level("O3"):
+            other = compiling.xla_compiled(retained, None)
+            assert compiling.xla_compiled(retained, {"optimization_level": "O1"}) is one
+            with config.enable_remat_opt_pass(False):
+                changed = compiling.xla_compiled(retained, None)
+            with pytest.raises(jax.errors.JaxRuntimeError):
+                compiling.xla_compiled(retained, {"jax_compiler_enable_remat_pass": False})
+    assert one is not other and changed is not other
+    assert [entry[0] for entry in requests[:3]] == [level.O1.value, level.O3.value, level.O3.value]
+    assert requests[2][2]
 
 
 @ALIKE_ON_EVERY_BACKEND
