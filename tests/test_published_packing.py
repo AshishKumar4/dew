@@ -2,14 +2,16 @@
 
 
 import contextlib
+import json
 
 import grain.python as grain
 import numpy as np
 import pytest
 from grain.experimental import BestFitPackIterDataset
 
+from dew.batch import EXAMPLES_CONSUMED
 from dew.data.cache import Cache
-from dew.data.compile import publish, validation
+from dew.data.compile import compile, publish, validation
 from dew.data.dataset import DataPartition, Loading
 from dew.data.pipeline import Pipeline
 from dew.data.sources.memory import Memory
@@ -73,25 +75,39 @@ def test_a_published_best_fit_pack_reads_the_windows_grains_best_fit_packer_pack
 
 
 def test_a_best_fit_stream_resumes_grains_multi_field_bin_assignment():
+    from dew import _position
+    from dew.data.dataset import Checkpointable
     from dew.data.packing import packed_documents
     from dew.data.pipeline import Pack
+    from dew.data.plan import PlanChanged
 
-    # The third document fits either bin; with two aligned token fields the second is fuller,
-    # whereas counting only one token field would choose the first bin's auxiliary entries.
+    # The last document fits all three bins. Scoring one, two or four token fields prefers
+    # the first, second or third bin respectively. Only text and role were declared.
     docs = [{k: np.full(n, ident, np.int32) for k, n in (("text", t), ("role", t), ("extra", e))}
-            for ident, (t, e) in enumerate(((2, 6), (5, 1), (2, 0)), start=1)]
+            for ident, (t, e) in enumerate(((2, 8), (4, 5), (6, 0), (1, 0)), start=1)]
     parent = grain.MapDataset.source(docs).to_iter_dataset()
-    pack = Pack(8, ("text", "role"), bins=2, policy="best-fit", along=(("extra", 6),))
-    grain_windows = BestFitPackIterDataset(parent, length_struct={"text": 8, "role": 8, "extra": 6},
-                                           num_packing_bins=2, shuffle_bins=False, meta_features=("role",))
+    pack = Pack(7, ("text", "role"), bins=3, policy="best-fit", along=(("extra", 8),))
+    grain_windows = BestFitPackIterDataset(parent, length_struct={"text": 7, "role": 7, "extra": 8},
+                                           num_packing_bins=3, shuffle_bins=False, meta_features=("role",))
     with contextlib.closing(iter(grain_windows)) as reference, contextlib.closing(
             iter(packed_documents(parent, pack))) as restored:
         next(reference)
         restored.set_state(reference.get_state())
         expected, actual = next(reference), next(restored)
-        np.testing.assert_array_equal(actual["text"], [2, 2, 2, 2, 2, 3, 3, 0])
         for key in expected:
             np.testing.assert_array_equal(actual[key], expected[key])
+
+    chain = Memory(docs).pack(7, fields=pack.fields, bins=3, policy="best-fit", along=pack.along).repeat(1)
+    loader = compile(chain.batch(1), read="streamed", count_passes=True, steps=3, loading=READ)
+    with contextlib.closing(loader.train(DataPartition())) as counted:
+        assert isinstance(counted, Checkpointable)
+        batches = [(b["text"][0].tolist(), int(np.sum(b[EXAMPLES_CONSUMED]))) for b in counted]
+        previous = json.loads(counted.get_state())
+        del previous[_position.PLAN]["rules"]["best_fit"]
+        with pytest.raises(PlanChanged) as changed:
+            counted.set_state(json.dumps(previous).encode())
+        assert "rules.best_fit" in changed.value.differs
+    assert batches == [([1, 1, 0, 0, 0, 0, 0], 1), ([2, 2, 2, 2, 4, 0, 0], 2), ([3, 3, 3, 3, 3, 3, 0], 1)]
 
 
 @pytest.mark.parametrize("segments", [2, None])

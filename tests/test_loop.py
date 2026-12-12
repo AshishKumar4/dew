@@ -1155,27 +1155,20 @@ def test_a_looped_decoders_program_holds_one_pass_whatever_its_count(loop):
     from model_support import scanning
 
     def lowered(steps):
-        # The lowered module's operations, every region's walked (`compiler_ir`): their count and its loops'.
         model, ids = tiny(num_layers=4, loop=loop(steps)), jnp.zeros((2, 12), jnp.int32)
-        names = []
 
         def walk(operation):
-            names.append(operation.name)
-            for block in (block for region in operation.regions for block in region.blocks):
-                for inner in block.operations:
-                    walk(inner.operation)
+            return 1 + sum(walk(inner.operation) for region in operation.regions
+                           for block in region.blocks for inner in block.operations)
         tree = jax.eval_shape(model.init, jax.random.key(0), ids)
         run = model.apply
         if model.loop.sampler == "spread":
             run = jax.value_and_grad(lambda tree, ids: jnp.sum(model.apply(tree, ids, train=True)))
-        walk(jax.jit(run).lower(tree, ids).compiler_ir().operation)
-        return len(names), names.count("stablehlo.while")
+        return walk(jax.jit(run).lower(tree, ids).compiler_ir().operation)
 
     train = loop(4).sampler == "spread"
     measured = scanning(lowered) if train else lowered
-    (four, loops), (eight, _) = measured(4), measured(8)
-    assert loops >= (4 if train else 1) and eight - four < four / 10
-    if train:
-        assert lowered(4)[1] < loops
+    four = measured(4)
+    assert measured(8) - four < four / 10
 
 

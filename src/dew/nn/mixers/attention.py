@@ -506,6 +506,9 @@ class CausalSelfAttention(nn.Module):
     @nn.nowrap
     def model_flops(self, lengths) -> float:
         """Query/output maps, unshared K/V maps and DEX's maps of its chosen heads, plus QK and AV."""
+        if self.qsa is not None:
+            return self.parameter_flops(lengths) + self.qsa.attention_flops(
+                lengths, self.ctx.num_heads, self.ctx.head_dim, self.value_dim)
         window = self.ctx.sliding_window if self.ctx.causal or self.ctx.bidirectional_window else None
         return (self.parameter_flops(lengths)
                 + attention_flops(lengths, self.ctx.num_heads, self.ctx.head_dim, self.value_dim,
@@ -519,8 +522,10 @@ class CausalSelfAttention(nn.Module):
             experts = (projection_flops(lengths, self.ctx.emb_features, spec.experts)
                        + spec.top_k * projection_flops(lengths, self.ctx.emb_features,
                                                        self.ctx.num_kv_heads * self.value_dim))
+        indexer = (0.0 if self.qsa is None else
+                   projection_flops(lengths, self.ctx.emb_features, self.qsa.projection_width))
         return (sum(projection_flops(lengths, *shape) for shape in self.projections().values())
-                + self._dex_flops(lengths) + experts)
+                + self._dex_flops(lengths) + experts + indexer)
 
     @nn.nowrap
     def head_outputs(self) -> tuple[int, int]:

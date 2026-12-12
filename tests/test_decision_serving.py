@@ -1,7 +1,6 @@
 """examples/serve_decisions.py: Jev's endpoint over Starlette, on Laya's toy checkpoint."""
 
 import json
-import threading
 from pathlib import Path
 
 import jax
@@ -10,7 +9,6 @@ import optax
 import pytest
 from decision_support import decision_rows
 from model_support import attending
-from tool_support import load
 
 from dew.checkpoints import Checkpoints
 from dew.decision import Choice, Decide, Example
@@ -25,46 +23,42 @@ REQUEST = json.loads((FIXTURES / "cases.json").read_text())["quickstart"]
 
 
 @pytest.fixture(scope="module")
-def example():
-    return load("serve_decisions", "examples")
-
-
-@pytest.fixture(scope="module")
 @attending("xla")
 def decide() -> Decide:
     # Float32 masters, as a decision run trains (`DecisionObjective` keeps a task's weights as loaded).
     return Decide.from_pretrained(FIXTURES / "tiny", param_dtype="float32")
 
 
-class Counted:
-    """`task` whose passes are counted, each by the rows it scores; its first pass waits until
-    `expected` requests were admitted, so the rest wait in the queue meanwhile."""
+def full_window_requests(task, states):
+    from dew.decision import Question
 
-    def __init__(self, task, expected: int):
-        self.task, self.expected, self.calls = task, expected, []
-        self.admitted, self.all_in = 0, threading.Event()
+    (length,) = {shape.length for shape in task.pass_shapes}
+    name = next(iter(REQUEST["questions"]))
+    question = REQUEST["questions"][name]
+    bodies = [{"state": state, "questions": {name: question}} for state in states]
+    rows = [row for row, in task.rows([(state, {name: Question.from_wire(question)}) for state in states])]
+    assert all(length // 2 < len(row.tokens) <= length for row in rows)
+    return length, bodies, rows
 
-    def admit(self, request):
-        scored = self.task.admit(request)
-        self.admitted += 1
-        if self.admitted == self.expected:
-            self.all_in.set()
-        return scored
 
-    def planned(self):
-        return self.task.planned()
+def served_alone(task, bodies):
+    answers = []
+    for body in bodies:
+        server = ScoringServer(*task.scoring())
+        future = server.submit(body)
+        server.run()
+        answers.append(future.result())
+    return answers
 
-    def forward(self, variables, rows):
-        if not self.calls:
-            self.all_in.wait()
-        self.calls.append(len(rows))
-        return self.task.forward(variables, rows)
 
-    def compile(self, variables):
-        return self.task.compile(variables)
+class HostTokens(tuple):
+    """A request's tokens that record each time a scoring pass materializes them on the host."""
 
-    def answer(self, payload, outputs):
-        return self.task.answer(payload, outputs)
+    reads = 0
+
+    def __array__(self, dtype=None, copy=None):
+        self.reads += 1
+        return np.fromiter(self, dtype=dtype, count=len(self))
 
 
 @attending("xla")
@@ -199,7 +193,9 @@ def test_a_server_of_a_known_workload_compiles_the_shapes_its_passes_take_alone(
     from dataclasses import replace
 
     from dew.decision import Question
+    from dew.nn.kernels.options import release
     from dew.telemetry.compiles import Compiles
+    from dew.training.ahead import stand_in_gpus
 
     bodies = [REQUEST, {**REQUEST, "state": "Is the site down?"}]
     asked = [(body["state"], {name: Question.from_wire(wire) for name, wire in body["questions"].items()})
@@ -211,7 +207,18 @@ def test_a_server_of_a_known_workload_compiles_the_shapes_its_passes_take_alone(
     futures = [[server.submit(body) for body in bodies] for server in (online, known)]
     known.compile_waiting()
     assert known.programs and set(known.programs) < set(online.programs)
-    rows = [row for laid in task.rows(asked) for row in laid]
+    scored, variables = task.scoring()
+    admitted = [row for body in bodies for row in scored.admit(body).rows]
+    tokens = [HostTokens(row.encoded.tokens) for row in admitted]
+    wire = [replace(row, encoded=replace(row.encoded, tokens=ids))
+            for row, ids in zip(admitted, tokens, strict=True)]
+    with stand_in_gpus(jax.devices(), 8 * 2**30, share=1):
+        for expected_reads in (1, 2):
+            assert scored.compile_passes(variables, [wire]) == known.programs
+            assert all(ids.reads == expected_reads for ids in tokens)
+            if expected_reads == 1:
+                release()  # A remembered width must still warm its evicted executable on the next call.
+    rows = [row for group in task.rows(asked) for row in group]
     task.compile_passes(None, [rows])
     with Compiles(None) as compiles:
         for server in (online, known):
@@ -228,7 +235,6 @@ def test_a_server_whose_rows_overrun_its_pass_answers_them_in_passes_it_warmed(d
     give the same answers in the same order without a compile on the first live pass."""
     from dataclasses import replace
 
-    from dew.decision import Question
     from dew.nn.kernels.options import keeping, release
     from dew.telemetry.compiles import Compiles
     from dew.telemetry.instrumentation import compiled_memory
@@ -236,13 +242,7 @@ def test_a_server_whose_rows_overrun_its_pass_answers_them_in_passes_it_warmed(d
     from dew.training.memory import admission, least_limit
 
     task = replace(decide, budget=replace(decide.budget, lengths=1, counts=(1, 16), rows=16))
-    (length,) = {shape.length for shape in task.pass_shapes}
-    first = next(iter(REQUEST["questions"]))
-    bodies = [{"state": f"Ticket {index}: is the site down?",
-               "questions": {first: REQUEST["questions"][first]}} for index in range(16)]
-    asked = {first: Question.from_wire(bodies[0]["questions"][first])}
-    rows = [row for group in task.rows([(body["state"], asked) for body in bodies]) for row in group]
-    assert all(length // 2 < len(row.tokens) <= length for row in rows)
+    _, bodies, _ = full_window_requests(task, [f"Ticket {i}: is the site down?" for i in range(16)])
     release()
     jax.clear_caches()
     narrow = ScoringServer(*replace(task, budget=replace(task.budget, rows=1)).scoring())
@@ -336,18 +336,8 @@ def test_a_row_its_pass_refuses_leaves_the_rows_it_took_to_run_as_placed(decide)
     answers it (row 15824)."""
     from dataclasses import replace
 
-    from dew.decision import Question
-
     task = replace(decide, budget=replace(decide.budget, lengths=1, counts=(1,)))
-    (length,) = {shape.length for shape in task.pass_shapes}
-    first = next(iter(REQUEST["questions"]))
-    bodies = [{"state": state, "questions": {first: REQUEST["questions"][first]}}
-              for state in ("Is the site down?", "We were billed twice.")]
-    for body in bodies:
-        asked = {name: Question.from_wire(wire) for name, wire in body["questions"].items()}
-        [row] = task.rows([(body["state"], asked)])[0]
-        # A window holds one such row alone.
-        assert length // 2 < len(row.tokens) <= length, (len(row.tokens), length)
+    length, bodies, _ = full_window_requests(task, ["Is the site down?", "We were billed twice."])
     (warm, variables), (stepping, again) = task.scoring(), task.scoring()
     warmed, stepped = ScoringServer(warm, variables), ScoringServer(stepping, again)
     futures = [[server.submit(body) for body in bodies] for server in (warmed, stepped)]
@@ -355,11 +345,7 @@ def test_a_row_its_pass_refuses_leaves_the_rows_it_took_to_run_as_placed(decide)
     for server in (warmed, stepped):
         server.run()
     assert warm.passes.shapes[(1, length)].passes == stepping.passes.shapes[(1, length)].passes == 2
-    alone = [ScoringServer(*task.scoring()) for _ in bodies]
-    answers = [each.submit(body) for each, body in zip(alone, bodies, strict=True)]
-    for each in alone:
-        each.run()
-    expected = [answer.result() for answer in answers]
+    expected = served_alone(task, bodies)
     assert [[future.result() for future in each] for each in futures] == [expected, expected]
 
 
@@ -374,22 +360,12 @@ def test_a_pass_its_plan_cuts_short_runs_its_first_rows_at_their_narrower_shape_
     places them at that narrower shape all the same."""
     from dataclasses import replace
 
-    from dew.decision import Question
     from dew.decision.task import PassPlan
     from dew.telemetry.compiles import Compiles
 
     task = replace(decide, budget=replace(decide.budget, lengths=1, counts=(1, 2, 8)))
-    (length,) = {shape.length for shape in task.pass_shapes}
-    first = next(iter(REQUEST["questions"]))
-    bodies = [{"state": state, "questions": {first: REQUEST["questions"][first]}}
-              for state in ("Is the site down?", "We were billed twice.", "Cancel my plan.")]
-    rows = []
-    for body in bodies:
-        asked = {name: Question.from_wire(wire) for name, wire in body["questions"].items()}
-        [row] = task.rows([(body["state"], asked)])[0]
-        # A window holds one such row alone.
-        assert length // 2 < len(row.tokens) <= length, (len(row.tokens), length)
-        rows.append(row)
+    length, bodies, rows = full_window_requests(task, ["Is the site down?", "We were billed twice.",
+                                                       "Cancel my plan."])
     plan = PassPlan.holding(task, rows)
     cut = plan.final(rows[:2])
     assert (cut.shape.rows, cut.shape.length, plan.taken()) == (2, length, 2), cut.shape
@@ -401,8 +377,4 @@ def test_a_pass_its_plan_cuts_short_runs_its_first_rows_at_their_narrower_shape_
         server.run()
     assert [program.name for program in compiles.programs if program.kind == "compiled"] == []
     assert set(scored.passes.shapes) == {(2, length), (1, length)}, scored.passes.shapes
-    alone = [ScoringServer(*task.scoring()) for _ in bodies]
-    answers = [each.submit(body) for each, body in zip(alone, bodies, strict=True)]
-    for each in alone:
-        each.run()
-    assert [future.result() for future in futures] == [answer.result() for answer in answers]
+    assert [future.result() for future in futures] == served_alone(task, bodies)

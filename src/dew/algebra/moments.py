@@ -388,15 +388,18 @@ def _streamed_ratios(x: jax.Array, y: jax.Array, w: jax.Array, mu_x: jax.Array, 
     return means[..., 0], means[..., 1], ratios.ratio([cx0, cy0, w0, present, unit, sign], _COV_FORM)
 
 
-def _chunked_weighted_primal(
-    x: jax.Array, w: jax.Array, rare: jax.Array, tile: int,
-    mode: Literal["walk", "merge"], subnormal: bool,
-) -> tuple[jax.Array, jax.Array, jax.Array]:
-    tiled = _tiled({"x": x, "w": w}, tile)
-    mean, var, n = _eval_derived(_derived_with_total("weighted", tiled["x"].ndim - 1), tiled, mode)
-    has_mass = n > 0
+def _with_mass(kind, operands, tile, mode):
+    """Keep mass as a floating indicator so all outputs of the bound walk have tangent types."""
+    tiled = _tiled(operands, tile)
+    forms = _derived_with_total(kind, tiled["x"].ndim - 1)
+    *values, n = _eval_derived(forms, tiled, mode)
+    return *values, (n > 0).astype(values[0].dtype)
+
+
+def _weighted_value(x, w, rare, tile: int, mode: Literal["walk", "merge"], subnormal: bool):
+    mean, var, mass = _with_mass("weighted", {"x": x, "w": w}, tile, mode)
     if not subnormal:
-        return mean, var, has_mass
+        return mean, var, mass
 
     def replace_subnormal(x, w, rare, mean, var, has_mass):
         row = rare[..., None]
@@ -408,15 +411,7 @@ def _chunked_weighted_primal(
                 _select_placed(rare, jnp.ones_like(has_mass), has_mass))
 
     return jax.lax.cond(_any_subnormal(rare), replace_subnormal,
-                        lambda _x, _w, _r, m, v, mass: (m, v, mass),
-                        x, w, rare, mean, var, has_mass)
-
-
-def _weighted_value(x, w, rare, tile: int, mode: Literal["walk", "merge"], subnormal: bool):
-    """The weighted walk's mean, variance and mass, its mass a float (1 where the row holds weight), so every
-    output of its rule has a tangent's type."""
-    mean, var, has_mass = _chunked_weighted_primal(x, w, rare, tile, mode, subnormal)
-    return mean, var, has_mass.astype(mean.dtype)
+                        lambda _x, _w, _r, m, v, mass: (m, v, mass), x, w, rare, mean, var, mass)
 
 
 def _weighted_meaning(x, w, rare, tile: int, mode: Literal["walk", "merge"], subnormal: bool, *, value):
@@ -434,28 +429,8 @@ _weighted_rule = bind(Statement("test_the_weighted_moments_walk_holds_every_orde
                       Realization(_weighted_value))
 
 
-def _run_chunked_weighted(x, w, rare, tile: int, mode: Literal["walk", "merge"], subnormal: bool):
-    """The weighted walk's mean, variance and whether each row holds weight: its value the chunked walk's,
-    every derivative the algebra's of its ratios at the walk's own mean (`_weighted_rule`)."""
-    mean, var, mass = _weighted_rule(x, w, rare, tile, mode, subnormal)
-    return mean, var, mass > 0
-
-
-
-
-def _chunked_cov_primal(
-    x: jax.Array, y: jax.Array, w: jax.Array, tile: int, mode: Literal["walk", "merge"],
-) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-    tiled = _tiled({"x": x, "y": y, "w": w}, tile)
-    mean_x, mean_y, cov, n = _eval_derived(_derived_with_total("covariance", tiled["x"].ndim - 1),
-                                           tiled, mode)
-    return mean_x, mean_y, cov, n > 0
-
-
 def _cov_value(x, y, w, tile: int, mode: Literal["walk", "merge"]):
-    """The covariance walk's means, covariance and mass, its mass a float (`_weighted_value`'s account)."""
-    mean_x, mean_y, cov, has_mass = _chunked_cov_primal(x, y, w, tile, mode)
-    return mean_x, mean_y, cov, has_mass.astype(cov.dtype)
+    return _with_mass("covariance", {"x": x, "y": y, "w": w}, tile, mode)
 
 
 def _cov_meaning(x, y, w, tile: int, mode: Literal["walk", "merge"], *, value):
@@ -472,11 +447,7 @@ _cov_rule = bind(Statement("test_the_covariance_merge_holds_every_order", meanin
                  Realization(_cov_value))
 
 
-def _run_chunked_cov(x, y, w, tile: int, mode: Literal["walk", "merge"]):
-    """The covariance walk's means, covariance and whether each row holds weight (`_cov_rule`,
-    `_run_chunked_weighted`'s account)."""
-    mean_x, mean_y, cov, mass = _cov_rule(x, y, w, tile, mode)
-    return mean_x, mean_y, cov, mass > 0
+
 
 
 def _floating_dtype(*arrays: jax.Array):
@@ -517,8 +488,7 @@ def chunked_moments(x: jax.Array, w: jax.Array, *, tile: int,
     rare = (_subnormal_rows(x_obs, w_obs) if subnormal and x_obs.ndim >= 1
             else jnp.zeros(x_obs.shape[:-1], jnp.bool_))
     x_work, w_work = widened_exactly(x_obs, work), widened_exactly(w_obs, work)
-    walked = _run_chunked_weighted(x_work, w_work, rare, tile, mode, subnormal)[:2]
-    return _cast_back(walked, work, out_dtype)
+    return _cast_back(_weighted_rule(x_work, w_work, rare, tile, mode, subnormal)[:2], work, out_dtype)
 
 
 def chunked_covariance(x: jax.Array, y: jax.Array, w: jax.Array, *, tile: int,
@@ -531,5 +501,5 @@ def chunked_covariance(x: jax.Array, y: jax.Array, w: jax.Array, *, tile: int,
     out_dtype = _floating_dtype(x_arr, y_arr, w_arr)
     work = _working_dtype(out_dtype)
     x_arr, y_arr, w_arr = _observed(_present(w_arr, x_arr, y_arr), x_arr, y_arr, w_arr)
-    return _cast_back(_run_chunked_cov(x_arr.astype(work), y_arr.astype(work), w_arr.astype(work), tile,
-                                       mode)[:3], work, out_dtype)
+    walked = _cov_rule(x_arr.astype(work), y_arr.astype(work), w_arr.astype(work), tile, mode)
+    return _cast_back(walked[:3], work, out_dtype)

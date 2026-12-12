@@ -834,22 +834,6 @@ def pool_checkpoint(tmp_path_factory):
 
 
 @pytest.mark.distributed
-@pytest.mark.shared_setup("packed_checkpoint")
-def test_a_pools_later_start_takes_the_rung_every_process_recorded(tmp_path, packed_checkpoint):
-    """Each process of a pool records the rung its step's search settled (`dew.training.rungs`), and a later
-    start of the step takes it where every process holds it alike, its search beginning there on each (row
-    16106: every start of a two-node run searched its rungs again, a pool keeping no record)."""
-    flags = {"name": "rungs", "fsdp_size": 1, "steps": 1, "tokens": packed_checkpoint["corpus"].train,
-             "seq_len": PACKED_SEQ_LEN}
-    cold, warm = (run_pool("packed_fit", tmp_path / start, 2, run_dir=tmp_path / f"{start}-run", **flags)
-                  for start in ("cold", "warm"))
-    began = [report["searched"][-1].split(":")[0] for report in cold]
-    assert began == ["the step's search starts afresh"] * 2, cold
-    assert all(report["searched"][-1].startswith("the step's search starts at the plan from")
-               for report in warm), (cold, warm)
-
-
-@pytest.mark.distributed
 def test_a_pools_observer_holds_every_processs_parameters_whole_at_each_observed_step(tmp_path):
     """An observer on two processes of one device each, whose parameters fsdp splits between them:
     every process runs the call and holds each observed step's variables whole, copied home before
@@ -1142,7 +1126,8 @@ def packed_checkpoint(tmp_path_factory):
     corpus = document_corpus(directory / "corpus", 48, length=PACKED_SEQ_LEN)
     reports = run_pool("packed_fit", directory / "out", 2, name="packed",
                        run_dir=directory / "run", fsdp_size=1, steps=POOL_STEPS,
-                       tokens=corpus.train, seq_len=PACKED_SEQ_LEN)
+                       tokens=corpus.train, seq_len=PACKED_SEQ_LEN,
+                       environment={"DEW_RUNG_RECORDS": str(directory / "rungs")})
     positions = {report["dataset_state"] for report in reports}
     assert len(positions) == 1, "the processes saved different global positions"
     saved = json.loads(positions.pop())[ENVELOPE]
@@ -1160,7 +1145,7 @@ def packed_checkpoint(tmp_path_factory):
     read = _promoted(train)
     assert isinstance(read.source, PackedSource) and isinstance(read.source.plan.pack, Pack)
     assert not any(isinstance(stage, Pack) for stage in read.stages)
-    return {"run_dir": directory / "run", "corpus": corpus, "reports": reports}
+    return {"run_dir": directory / "run", "corpus": corpus, "reports": reports, "rungs": directory / "rungs"}
 
 
 @pytest.mark.distributed
@@ -1169,14 +1154,7 @@ def packed_checkpoint(tmp_path_factory):
 def test_a_packed_pool_position_resumes_on_another_process_count(tmp_path,
                                                                  packed_checkpoint,
                                                                  processes):
-    """The packed corpus is the case a resume used to refuse.
-
-    Its windows are planned over the whole corpus ahead of the shard, so
-    global batch k is the same windows at any process count, and the count
-    two processes saved is where one process or four carry on. What is
-    compared is the windows themselves, step by step, against a run of the
-    resumed size that nobody stopped, and the parameters they trained.
-    """
+    """Global windows, cursor and trained weights survive a change of process count."""
     directory = tmp_path / "resumed-run"
     shutil.copytree(packed_checkpoint["run_dir"], directory)
     flags = {"name": "packed", "fsdp_size": 1, "steps": 2 * POOL_STEPS,
@@ -1201,14 +1179,24 @@ def test_a_packed_pool_position_resumes_on_another_process_count(tmp_path,
 @pytest.mark.distributed
 @pytest.mark.shared_setup("packed_checkpoint")
 def test_a_packed_pool_reads_the_windows_one_process_reads(tmp_path, packed_checkpoint):
-    """The same claim without a checkpoint in it: the union of the windows a
-    pool reads at a step, the checkpointed pool's (`packed_checkpoint`, the same
-    fit), is the step one process reads, row for row."""
+    """A packed run's windows agree across process counts and a later pool starts at the saved remat."""
+    from dew.training.rungs import keep_rung
+
     flags = {"name": "packed", "fsdp_size": 1, "steps": POOL_STEPS,
              "tokens": packed_checkpoint["corpus"].train, "seq_len": PACKED_SEQ_LEN}
     single = run_worker("packed_fit", tmp_path / "single.json", devices=MESH_DEVICES,
                         run_dir=tmp_path / "single-run", **flags)
     pool = packed_checkpoint["reports"]
+    assert all(report["first"] is None for report in pool)
+    # Give the same program a non-default recorded choice, keeping the original per-rank keys.
+    for path in packed_checkpoint["rungs"].glob("*.json"):
+        saved = json.loads(path.read_text())
+        keep_rung(tmp_path / path.name, saved["key"], {**saved["rung"], "remat": "minimal"})
+    warm = run_pool("packed_fit", tmp_path / "again", 2, run_dir=tmp_path / "fresh-run",
+                    environment={"DEW_RUNG_RECORDS": str(tmp_path)}, **flags)
+    for before, after in zip(pool, warm, strict=True):
+        assert after["first"] == "minimal" and before["dataset_state"] == after["dataset_state"]
+        assert before["windows"] == after["windows"]
 
     for step in range(POOL_STEPS):
         rows = [row for held in zip(*(report["windows"][step] for report in pool), strict=True)

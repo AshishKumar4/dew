@@ -103,11 +103,12 @@ def walked(stages: int, consumers: int, tiles: tuple, in_flight: int, unrolled: 
                     return carry, accumulators
 
                 if logits:
-                    held = walk.once()["o"]
+                    held = walk.once()
 
                     def score(index, slots, carry, accumulators):
-                        family.scored(LOGITS, held, index, slots, BLOCK, pending=in_flight)
-                        return carry, (family.products(accumulators[0], held, slots["b"]),)
+                        # The walk acquires the once stream before the first step.
+                        family.scored(LOGITS, held["o"], index, slots, BLOCK, pending=in_flight)
+                        return carry, (family.products(accumulators[0], held["o"], slots["b"]),)
 
                     family.ahead_scoped(BLOCK, lambda: walk(score, None, (BLOCK,), products=(LOGITS,)))
                     return
@@ -305,8 +306,6 @@ against the tile's once block `o`, as an attention forward's `Q Kᵀ`."""
 AHEAD_CASES = [case for case in REWRITTEN_CASES if case["stages"] in (2, 3) and not case["unrolled"]]
 """An ahead walk's configurations: two slots at least (`mosaic.ahead_stages`), its weighted product in flight
 past its step or not."""
-
-
 
 
 @pytest.mark.parametrize("case", AHEAD_CASES, ids=[

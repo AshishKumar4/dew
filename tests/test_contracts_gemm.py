@@ -712,7 +712,9 @@ def test_a_wide_cpu_sum_of_products_holds_every_order(monkeypatch):
 
 
 def test_a_once_rounded_biased_layer_holds_every_order():
-    """`dense._widened`'s declared tangent: the fp32 product plus the bias, rounded once."""
+    """The widened product rounds once with its bias. A mapped product rounds before adding its bias."""
+    from gemm_matrix import _projection_scope
+
     layer = Dense(16, dtype=jnp.bfloat16, param_dtype=jnp.float32)
     primals = normal_draw(634, (8, 16), (16, 16), (16,))
     direction = normal_draw(635, (8, 16), (16, 16), (16,))
@@ -728,6 +730,17 @@ def test_a_once_rounded_biased_layer_holds_every_order():
 
     assert_contract(dense, primals, direction, cotangent, "a once-rounded biased layer",
                     plain_fn=plain, taking=BOUND_ORDERS)
+
+    def mapped(x, kernel, bias):
+        return dense(x, kernel, bias.astype(jnp.bfloat16))
+
+    def rounded(x, kernel, bias):
+        return x @ kernel + bias
+
+    with (_projection_scope(), generation.assumed("sm90", interpreted=True),
+          generation.chosen(grouped_matmul="mosaic")):
+        assert_contract(mapped, primals, direction, cotangent, "a mapped bias", truth_fn=rounded,
+                        plain_fn=rounded, taking=BOUND_ORDERS)
 
 
 def test_a_biased_sum_holds_every_order():

@@ -84,7 +84,7 @@ def _atom(name: Hashable) -> dict[Monomial, Fraction]:
 class _View:
     """The factored view of one region: each term's quotient by key, the atoms and divisors it reads."""
 
-    def __init__(self, region: terms.Region[Term], aliases: Mapping[Hashable, Term] | None = None):
+    def __init__(self, region: terms.Region, aliases: Mapping[Hashable, Term] | None = None):
         self.region = region
         self.aliases = dict(aliases or {})
         """Each term the region reads in place of a computation equal to it in the reals, by its key, to that
@@ -332,7 +332,7 @@ class _View:
         return compared[0], true
 
 
-def normalized(region: terms.Region[Term], roots: Sequence[Term], *,
+def normalized(region: terms.Region, roots: Sequence[Term], *,
                aliases: Mapping[Hashable, Term] | None = None,
                linear: Sequence[Term] = ()) -> list[Term] | None:
     """Each of `roots` written back from its factored quotient (`_View`), its numerator's cancelling
