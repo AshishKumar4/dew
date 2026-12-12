@@ -98,6 +98,7 @@ from dew.nn.kernels.selection import Unlowerable
 from dew.nn.kernels.targets import GpuTarget, capability, tpu
 from dew.nn.kernels.templates import assembled, compiling, report
 from dew.nn.sharding import Link
+from dew.telemetry.compiles import Ledger, measured
 from dew.telemetry.instrumentation import CompiledMemory, StepFlops, compiled_memory, step_flops
 from dew.training.memory import unlimited
 from dew.training.profiling import pgle_runs
@@ -271,14 +272,16 @@ class Executable:
         """The executable, loaded onto `devices` (the ones it was compiled for, which its loader checks:
         `BuildTarget.held`) and admitted as a compiled one is (`dew.communicators.admit`), the installed
         Dew kernel wheels' FFI targets registered first (`_wheel_targets_registered`)."""
-        _wheel_targets_registered()
-        in_tree, out_tree = self.trees
-        loaded = serialize_executable.deserialize_and_load(
-            self.executable, in_tree, out_tree, backend=devices[0].client, execution_devices=devices)
+        with measured("deserialized"):
+            _wheel_targets_registered()
+            in_tree, out_tree = self.trees
+            loaded = serialize_executable.deserialize_and_load(
+                self.executable, in_tree, out_tree, backend=devices[0].client, execution_devices=devices)
         communicators.admit(loaded)
         return loaded
 
 
+@functools.cache
 def _wheel_targets_registered() -> None:
     """Registers every installed Dew kernel wheel's FFI targets with jax, through the callable each names in
     the `dew.kernel_wheels` entry-point group (dew-cutlass's grouped GEMM, dew-flash-attn's attention). A
@@ -299,7 +302,8 @@ def _fingerprint(lowered: jax.stages.Lowered, options: jax.stages.CompilerOption
 def _lowered_as(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None) -> str | None:
     """A run's step's fingerprint as `_fingerprint` takes it, None where no file can hold its program
     (`stated_digest`)."""
-    return stated_digest(lowered, unlimited(options))
+    with measured("verified"):
+        return stated_digest(lowered, unlimited(options))
 
 
 class NotTheStepCompiledAhead(ValueError):
@@ -387,7 +391,7 @@ class AheadOfTime:
     """The seconds of that search's work by part, summed over its threads (a compile at once runs several):
     the step's JAX traces (`traced`), the algebra's passes over the traced programs (`algebra`,
     `report.passes`), the step's lowerings (`lowered`) and XLA's compiles (`compiled`; the planner's reading,
-    `planning.spending`), and a fresh state's start, traced, lowered and compiled beside them (`start`,
+    `telemetry.compiles.Ledger`), and a fresh state's start compiled beside them (`start`,
     `distributed.START_PROGRAM`'s, row 6740)."""
     capacity: int | None = None
     """The allocator's limit each target GPU holds the plan to, derived from the memory stated for it
@@ -417,17 +421,19 @@ class AheadOfTime:
     GPU, 5-7 s)."""
 
     def taking(self) -> contextlib.AbstractContextManager[None]:
-        """The block a run handed this step builds its start and its first step's copies in: each program
-        of `starts` that it lowers runs as compiled here, loaded onto this process's devices as the step
-        is (`loaded`), where it would have compiled it (`dew.nn.kernels.options.taking`)."""
-        def load(executable: Executable) -> Callable[[], jax.stages.Compiled]:
-            def loaded() -> jax.stages.Compiled:
-                found = jax.devices() if self.built is None else self.built.own_devices()
-                self.held(found)
-                return executable.loaded(found)
-            return loaded
+        """A fit can request several startup programs. Verify the shared target once in this
+        scope. Each program must still match its own lowering before the first load or reuse."""
+        @functools.cache
+        def devices() -> list:
+            found = jax.devices() if self.built is None else self.built.own_devices()
+            self.held(found)
+            return found
 
-        return taking({digest: load(executable) for digest, executable in self.starts.items()})
+        @functools.cache
+        def load(digest: str) -> jax.stages.Compiled:
+            return self.starts[digest].loaded(devices())
+
+        return taking({digest: functools.partial(load, digest) for digest in self.starts})
 
     @property
     def peak_bytes(self) -> int:
@@ -458,12 +464,7 @@ class AheadOfTime:
         return boolean(record(self.plan, "plan")["autotuned"], "autotuned")
 
     def runnable(self, devices: Sequence) -> AheadOfTime | None:
-        """The step a run on `devices` handed it runs: this one where it is tuned, or where the run's own
-        compile would take no tuned choice either (`compiling.autotuned`: XLA_FLAGS setting the autotuner's
-        level 0, as a repeatable lane's do), its products then the run's own; None where its XLA products
-        are untuned (`tuned`) and the run's would be tuned, which the run then compiles on its devices as
-        without a file, said once (`UNTUNED`). A step of another target is refused first, tuned or not
-        (`held`): no run takes it."""
+        """Verify the target first. Use an untuned step only where the local compile would not tune."""
         self.held(devices)
         if compiling.compiled_as_here(devices, tuned=self.tuned, at_run=self.at_run):
             return self
@@ -508,8 +509,8 @@ class AheadOfTime:
         if self.built is None:
             raise ValueError("this step was compiled ahead before steps recorded the target they were built "
                              "for, which a process loading it must be; compile it ahead again")
-        self.built.held(devices)
-
+        with measured("verified"):
+            self.built.held(devices)
 
     def derived_for(self, device: GpuTarget) -> GpuTarget:
         """The facts a run on a device of `device`'s facts derives its launches for while it reproduces
@@ -660,13 +661,14 @@ class BuildTarget:
         device's own, a compile-only GPU's derived from its stated memory), a CPU's with its host's
         processor (`host_cpu`), under this process's JAX, XLA flags and host; refused where they are not
         all of one generation and multiprocessors."""
-        found = {(target.generation, target.multiprocessors) for target in map(device_target, devices)}
+        targets = tuple(map(device_target, devices))
+        found = {(target.generation, target.multiprocessors) for target in targets}
         if len(found) != 1:
             raise ValueError(f"these devices are of several targets, {sorted(found, key=str)}: programs "
                              "compiled ahead load onto devices of one")
         limits = [limit for device in devices
                   if (limit := device_memory(device).get("bytes_limit")) is not None]
-        own = device_target(devices[0])
+        own = targets[0]
         # No topology: the attached GPUs' serialization differs call to call (`topology`).
         built = BuildTarget.built(own, len(devices), min(limits, default=None), chips=tpu_chips(devices),
                                   device_kind=held_kind(devices))
@@ -1704,21 +1706,15 @@ def _compiled_ahead[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: B
     """`compile_ahead`'s step and programs, the evaluations' with `plan`, what the run's `fit` is asked for
     (`Trainer._fit_plan`), over its own data or a configured run's loader (`AheadTarget.compiled`), with its
     planning's seconds by their parts (`AheadOfTime.planned_parts`)."""
-    from dew.telemetry.compiles import Ledger
     from dew.training.distributed import START_PROGRAM
-    from dew.training.planning import spending
 
-    with (report.recording() as recorded, spending() as spent, Ledger(START_PROGRAM) as start,
-          stepping_whole()):
+    with report.recording() as recorded, Ledger(None) as work, stepping_whole():
         ahead = _planned_ahead(trainer, batch, frontier=frontier, plan=plan, topology=topology)
-    # The planning's seconds by its parts, which perf_gate reports beside its whole (row 5339): the step's
-    # JAX traces, lowerings and compiles (the planner's own reading of them, `spending`), the fresh state's
-    # start compiled beside them (`start`, its own program's; row 6740: the gate read it as the step's) and
-    # the algebra's passes.
-    started = {kind: sum(made.seconds for made in start.programs if made.kind == kind) for kind in spent}
-    stepped = {kind: seconds - started[kind] for kind, seconds in spent.items()}
-    return dataclasses.replace(ahead, planned_parts={**stepped, "start": sum(started.values()),
-                                                     "algebra": sum(recorded.passes)})
+    parts = {"start": 0., "algebra": sum(recorded.passes)}
+    for event in work.programs:
+        key = "start" if event.called == START_PROGRAM else event.kind
+        parts[key] = parts.get(key, 0.) + event.seconds
+    return dataclasses.replace(ahead, planned_parts=parts)
 
 
 class _Targeted(NamedTuple):

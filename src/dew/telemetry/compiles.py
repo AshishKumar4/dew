@@ -6,6 +6,7 @@ import contextlib
 import contextvars
 import inspect
 import threading
+import time
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from typing import ClassVar
@@ -265,8 +266,45 @@ class Compiles:
 
 
 class Ledger(Compiles):
-    """Every program JAX traces, lowers or compiles while it is open, each kind of its events held: the
-    one ledger of what work took (a plan's, `dew.training.planning.spending`; a host step's startup's,
-    `dew.training.compiler.HostStartup`)."""
+    """Every JAX trace, lowering and backend event, with its owner and span."""
 
     COUNTED = frozenset(EVENTS.values())
+
+
+class Costs(Ledger):
+    """Sum JAX and executable loading costs without holding source frames or executable spans."""
+
+    def __init__(self) -> None:
+        super().__init__(None)
+        self.elapsed: dict[str, float] = {}
+        self.hits = self.misses = self.built = 0
+
+    def heard(self, kind: str, duration_secs: float, metadata: Mapping[str, str | int],
+              cache: str | None = None) -> None:
+        self.elapsed[kind] = self.elapsed.get(kind, 0.) + duration_secs
+        if kind == "compiled":
+            self.hits += cache == "loaded"
+            self.misses += cache == "missed"
+            self.built += cache != "loaded"
+            route = "loaded" if cache == "loaded" else "built"
+            self.elapsed[route] = self.elapsed.get(route, 0.) + duration_secs
+
+    @property
+    def totals(self) -> dict[str, float]:
+        return {**{name + "_seconds": self.elapsed.get(name, 0.) for name in
+                   ("traced", "lowered", "compiled", "built", "loaded", "verified", "deserialized")},
+                "compiled_programs": self.built, "loaded_programs": self.hits, "missed_programs": self.misses}
+
+
+@contextlib.contextmanager
+def measured(kind: str) -> Iterator[None]:
+    """Charge verification and deserialization separately from the backend's own cache events."""
+    began = time.perf_counter()
+    try:
+        yield
+    finally:
+        seconds = time.perf_counter() - began
+        with _open_lock:
+            for ledger in _open:
+                if isinstance(ledger, Costs):
+                    ledger.heard(kind, seconds, {})

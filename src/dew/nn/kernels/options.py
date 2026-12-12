@@ -39,7 +39,7 @@ from dew._stated import Unestablished
 from dew.nn.kernels.generation import Assumption, route_marks, withdrawn
 from dew.nn.nested import staged
 from dew.telemetry.benchmark import UNGRAPHED_FLAG, options_of
-from dew.telemetry.compiles import Span, spanning
+from dew.telemetry.compiles import Span, measured, spanning
 
 if TYPE_CHECKING:
     from _typeshed import DataclassInstance
@@ -296,9 +296,13 @@ def taken(lowered: jax.stages.Lowered,
     fingerprint (`program_digest`) on the devices it was lowered over (`placed`), or by its fingerprint
     alone where handed so (a step compiled ahead, loaded onto its run's devices); None where the block
     hands or holds none for it: a program whose trees no file can hold (`stated_digest`) among them."""
-    if (programs := _TAKEN.get()) is None or (digest := stated_digest(lowered, options)) is None:
+    if not (programs := _TAKEN.get()):
         return None
-    return programs.get(placed(digest, lowered_devices(lowered))) or programs.get(digest)
+    with measured("verified"):
+        digest = stated_digest(lowered, options)
+        if digest is None:
+            return None
+        return programs.get(placed(digest, lowered_devices(lowered))) or programs.get(digest)
 
 
 def placed(digest: str, devices: Sequence[int] | None) -> str:
