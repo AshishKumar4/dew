@@ -41,7 +41,7 @@ import threading
 import time
 import types
 import weakref
-from collections.abc import Callable, Collection, Hashable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Hashable, Iterator, Mapping, Sequence
 from typing import ClassVar, NamedTuple
 
 import filelock
@@ -254,7 +254,7 @@ def _elements(stored: dict, tag: str) -> list:
     return elements
 
 
-def _pairs(entries: object) -> Iterator[tuple[Hashable, JSON]]:
+def _pairs(entries: JSON) -> Iterator[tuple[Hashable, JSON]]:
     """The keyed entries shared by stored mappings and timing tables."""
     if not isinstance(entries, list):
         raise Unreadable(f"expected a stored list of pairs: {entries!r}")
@@ -290,13 +290,13 @@ def _dtype(name: str) -> np.dtype:
         raise Unreadable(f"no dtype {name!r} in this checkout") from error
 
 
-def _key(value: object) -> Hashable:
+def _key(value: Rebuilt) -> Hashable:
     """A tuple or frozen config can contain a field that no longer hashes."""
-    try:
-        hash(value)
-    except TypeError as error:
-        raise Unreadable(f"expected a hashable value in a kernel's picks: {value!r}") from error
-    return value
+    if isinstance(value, Hashable):
+        with contextlib.suppress(TypeError):
+            hash(value)
+            return value
+    raise Unreadable(f"expected a hashable value in a kernel's picks: {value!r}")
 
 
 def _named(cls: type) -> str:
@@ -445,7 +445,7 @@ def _timings_json(timings: Timings) -> list[JSON]:
     return [[encoded(config), _timing_json(timing)] for config, timing in timings._ran()]
 
 
-def _timings(entries: object) -> Timings:
+def _timings(entries: JSON) -> Timings:
     """The timings `_timings_json` wrote (`_timing`); `Unreadable` where they are not."""
     measured = Timings()
     for config, fields in _pairs(entries):
@@ -1679,8 +1679,8 @@ def _store(device_kind: str, fresh: _Fresh) -> None:
     if is_uri(path):
         while True:
             held = _versioned(path)
-            data, version = (None, None) if held is None else held
-            if _published(path, merged(data).encode(), version):
+            contents, version = (None, None) if held is None else held
+            if _published(path, merged(contents).encode(), version):
                 return
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with filelock.FileLock(path + '.lock'):
