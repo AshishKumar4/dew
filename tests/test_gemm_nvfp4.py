@@ -1032,15 +1032,18 @@ def an_nvfp4_launch_writes_its_quantizers_bytes(*, interpret: bool) -> None:
                                                                 interpret=False), np.float32(3))
         with generation.run_precision(ACCURATE), generation.chosen(nvfp4_quantize="xla"):
             want = formats.NvFp4Block.quantized(drawn, np.float32(3))
+        def straddles(values, boundaries):
+            # Whether each value's band of three fp32 steps either side holds one of its `boundaries`.
+            bits = values.astype(np.float32).view(np.int32)[..., None]
+            low, high = (bits - 3).view(np.float32), (bits + 3).view(np.float32)
+            return ((low <= boundaries) & (boundaries <= high)).any(axis=-1)
+
         quotients = np.abs(np.asarray(drawn, np.float64).reshape(-1, 16)) / 3
-        error = 3 * np.spacing(quotients.astype(np.float32)).astype(np.float64)
-        peak = quotients.max(axis=1)
-        held = np.abs(peak[:, None] - 6 * table).min(axis=1) > 3 * np.spacing(peak.astype(np.float32))
+        held = ~straddles(quotients.max(axis=1), 6 * table)
         scales = [np.asarray(each.scales).view(np.uint8).reshape(-1) for each in (fast, want)]
         np.testing.assert_array_equal(scales[0][held], scales[1][held])
-        scale = np.asarray(want.scales, np.float64).reshape(-1, 1)
-        midpoints = np.r_[0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5] * scale[..., None]
-        kept = held[:, None] & (np.abs(quotients[..., None] - midpoints).min(axis=-1) > error)
+        scale = np.asarray(want.scales, np.float64).reshape(-1, 1, 1)
+        kept = held[:, None] & ~straddles(quotients, np.r_[0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5] * scale)
         decoded = [np.asarray(each.decoded()).reshape(-1, 16)[kept] for each in (fast, want)]
         np.testing.assert_array_equal(*decoded)
 
