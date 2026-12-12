@@ -1359,7 +1359,7 @@ def test_a_program_its_caller_owns_is_released_with_its_caller():
     np.testing.assert_array_equal(np.asarray(bound(jnp.ones(4))), np.arange(4.0))
     bf16 = functools.partial(jnp.ones, dtype=jnp.bfloat16)
     call = grouped_matmul.MosaicGmm().bind(bf16((128, 64)), bf16((1, 64, 128)), jnp.asarray([128], jnp.int32),
-                                           out_dtype="bfloat16", interpret=False)
+                                           out_dtype="bfloat16", trans_rhs=False, interpret=False)
     with generation.assumed("sm90"):
         assert grouped_matmul.MosaicGmm().derived(call, generation.gpu_target()) is not None
     calls = weakref.ref(call)
