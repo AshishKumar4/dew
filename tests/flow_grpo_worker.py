@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import itertools
 import json
 import sys
 from pathlib import Path
@@ -15,10 +14,7 @@ from dew.training import TrainerAdvanced
 
 
 def reward_service():
-    """The test's reward, which rank zero alone serves, and the first values and captions it saw,
-    kept outside the code under test."""
-    import jax
-
+    """Only rank zero serves rewards. Keep the submitted groups before trainer conversion."""
     callback_rewards, callback_captions = [], []
 
     def reward(images, context):
@@ -94,16 +90,24 @@ def main() -> None:
         def finalize(self, values):
             return values[0] / values[1]
 
-    collected = []
+    collected, refusal = [], None
 
     class Collected(FlowRollout):
-        """The run's own rollout, each collection it makes kept for the checks after the run: a collection of
-        the test's own beside it compiled the generation a second time, the run's under its own trace context
-        and options (`Objective.program`), on every one of the test's three cold processes."""
+        """Capture the real policy before the step donates its state."""
 
         def __call__(self, state, batch, key, *, objective):
+            nonlocal refusal
+            if processes > 1:
+                try:
+                    super().__call__(state, local, key, objective=objective)
+                except ValueError as error:
+                    refusal = type(error).__name__
             made = super().__call__(state, batch, key, objective=objective)
-            collected.append(made)
+            rows = shard_batch(trainer.device_mesh, made)
+            scores = jax.jit(self.objective.log_probs)(state.variables, rows)
+            measured = collective_host((scores, rows["old_log_probs"], rows["rewards"], rows["advantages"],
+                                        state.variables["params"], state.ema), phase="flow policy")
+            collected.append((made, measured))
             return made
 
     tracker, metric = Capture(), PixelMean()
@@ -116,33 +120,12 @@ def main() -> None:
                     "caption": np.asarray(captions)}
     width = 4 // processes
     local = jax.tree.map(lambda value: value[rank * width:(rank + 1) * width], global_batch)
-    initial = trainer.place()[0]
-    refusal = None
-    if processes > 1:
-        try:
-            rollout(initial, local, jax.random.key(71), objective=objective)
-        except ValueError as error:
-            refusal = type(error).__name__
-    data = Loader(
-        train=lambda partition: itertools.repeat(local),
-        val=lambda partition: iter((local,)),
-        records=4,
-        batch=4,
-    )
+    data = Loader(train=lambda _: iter((local,)), val=lambda _: iter((local,)), records=4, batch=4)
     final = trainer.fit(data, steps=1, log_every=1, eval_every=1, metrics=(metric,), preview=True)
-    # The run's one collection, drawn by the policy it started from: its rows, reassembled, rescored by that
-    # policy beside the densities and the rewards the rollout recorded.
-    [rolled] = collected
-    reassembled = shard_batch(trainer.device_mesh, rolled)
-    scores = objective.log_probs(initial.variables, reassembled)
-    compared = collective_host((scores, reassembled["old_log_probs"], reassembled["rewards"],
-                                reassembled["advantages"]), phase="flow test likelihoods")
-    frozen = all(np.array_equal(np.asarray(a), np.asarray(b))
-                 for a, b in zip(jax.tree.leaves(final.ema), jax.tree.leaves(initial.ema), strict=True))
-    # The update's size on the host, from both trees gathered once: a norm of device arrays compiled an
-    # operation a leaf.
-    params, started = collective_host((final.variables["params"], initial.variables["params"]),
-                                      phase="flow test parameters")
+    [(rolled, (*compared, started, frozen_before))] = collected
+    params, frozen_after = collective_host((final.variables["params"], final.ema), phase="flow result")
+    frozen = all(np.array_equal(a, b) for a, b in zip(
+        jax.tree.leaves(frozen_before), jax.tree.leaves(frozen_after), strict=True))
     moved = [np.asarray(after, np.float64) - np.asarray(before, np.float64)
              for after, before in zip(jax.tree.leaves(params), jax.tree.leaves(started), strict=True)]
     change = float(np.sqrt(sum(np.sum(np.square(step)) for step in moved)))
