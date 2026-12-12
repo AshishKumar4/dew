@@ -1654,8 +1654,12 @@ def test_the_resource_gate_refuses_spills_and_invalid_allocations():
     # Each at the cap its compile states (`compile_mosaic_kernels`'), which these records skip.
     assert len(mosaic_failures([{**record, "kernels": [{**each, "cap": 255} for each in (a, b, c)]}])) == 2
     # An estimate past the shared memory its binary's launch asks for is another kernel's: it raises.
+    binary = assembled.Binary("a", None, 168, 0, "mosaic_gpu", shared=512)
     with pytest.raises(ValueError):
-        reports({"a": complete}, [assembled.Binary("a", None, 168, 0, "mosaic_gpu", shared=512)])
+        reports({"a": complete}, [binary])
+    for evidence in (None, {"a": 16}):
+        with pytest.raises(ValueError):
+            reports({"a": complete.replace("1024", "0")}, [binary], allocated=evidence)
     # A complete estimate and its PTX's compile without a binary: no compiled kernel, read as missing.
     (unbound,) = (inherited(dataclasses.asdict(found), compiled, "sm90")
                   for found in reports({"a": complete}, []))

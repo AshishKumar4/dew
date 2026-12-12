@@ -45,7 +45,9 @@ from dew._builds import generation_builds
 from dew._devices import cuda_builds, nvidia_gpus
 from dew.nn.kernels import grouped_matmul, tuning
 from dew.nn.kernels.generation import assumed, compile_only_gpus, gpu_target
-from dew.nn.kernels.lowered import kernel_callers, kernel_calls, triton_kernels, unsynced_commits
+from dew.nn.kernels.lowered import (
+    kernel_callers, kernel_calls, launch_shared_bytes, triton_kernels, unsynced_commits,
+)
 from dew.nn.kernels.targets import TARGETS, capability
 from dew.nn.kernels.templates import assembled, compiling, report, resources, sass
 
@@ -151,7 +153,8 @@ class Report:
 
 
 def reports(estimates: dict[str, str], binaries: list[assembled.Binary],
-            modules: dict[str, str] | None = None) -> list[Report]:
+            modules: dict[str, str] | None = None, *, allocated: Mapping[str, int | None] | None = None
+            ) -> list[Report]:
     """Join Mosaic resource estimates to binaries by body. A Triton launch has no estimate,
     so its own cubin supplies the register and spill counts and disassembly must rule out TMEM."""
     indexed: dict[tuple[bool, str], assembled.Binary] = {}
@@ -172,7 +175,9 @@ def reports(estimates: dict[str, str], binaries: list[assembled.Binary],
             columns = 0 if binary is not None and binary.uses_tmem is False else None
         elif shared and binary is not None and binary.shared is not None:
             size = int(shared.group(1))
-            if size > binary.shared or (not size and binary.shared):
+            # Zero scratch with a nonzero allocation requires independent launch evidence.
+            if size > binary.shared or (not size and binary.shared
+                                        and (allocated or {}).get(name) != binary.shared):
                 raise ValueError(f"{name}'s estimate of {size} shared bytes cannot describe "
                                  f"a binary asking for {binary.shared}")
         unread = tuple(field for field, read in (
@@ -422,7 +427,10 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
     record["certified"] = {name: module for found in held for name, (module, _) in found.kernels.items()
                            if modules.get(name) == module}
     if directory is not None:
-        record["estimates"] = _estimates(calls, dumps(str(lowering), ".resources.txt"))
+        estimates = record["estimates"] = _estimates(calls, dumps(str(lowering), ".resources.txt"))
+        record["allocated"] = {name: launch_shared_bytes(call.ir) for call in calls
+                               if (name := assembled.launch_name(call.name, call.launch)) in estimates
+                               and (shared := SHARED.search(estimates[name])) and int(shared.group(1)) == 0}
     printing = _dumped(str(compiling)) if compiling is not None else contextlib.nullcontext()
     mesh = _device(generation, expected.axes) if expected is not None else None
 
@@ -608,7 +616,7 @@ def mosaic_kernels(record: dict, judge: report.Judge) -> list[Report]:
         binary = assembled.Binary(**{**item, "notes": notes})
         entries[str(index)] = (modules.get(binary.traced), binary)
     binaries = [binary for _, binary in judge(entries).values()]
-    return reports(record.get("estimates", {}), binaries, modules)
+    return reports(record.get("estimates", {}), binaries, modules, allocated=record.get("allocated"))
 
 
 _DUMPING = threading.Lock()

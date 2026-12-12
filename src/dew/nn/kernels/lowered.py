@@ -92,6 +92,11 @@ class CustomCall:
     operand_types: tuple[str, ...] = ()
 
 
+def _functions(module: ir.Module) -> dict[str, ir.Operation]:
+    return {ir.StringAttr(op.attributes["sym_name"]).value: op.operation
+            for op in module.body.operations if op.operation.name == "func.func"}
+
+
 def _read[T](lowered: jax.stages.Lowered, read: Callable[[ir.Operation], T | None], *,
              unrun: bool = False, every_branch: bool = False, weighted: bool = True,
              calls_only: bool = False) -> list[tuple[T, float]]:
@@ -100,8 +105,7 @@ def _read[T](lowered: jax.stages.Lowered, read: Callable[[ir.Operation], T | Non
     module = lowered.compiler_ir(dialect="stablehlo")
     assert module is not None, "a lowered program always has its StableHLO module"
     with module.context:
-        functions = {ir.StringAttr(op.attributes["sym_name"]).value: op.operation
-                     for op in module.body.operations if op.operation.name == "func.func"}
+        functions = _functions(module)
         walks = _Functions(functions, calls_only, weighted, every_branch)
         for name in functions:
             walks.function(name)
@@ -477,6 +481,17 @@ def _commit(operation: ir.Operation) -> tuple[ir.Value, ir.Value | None] | None:
     return None
 
 
+def launch_shared_bytes(module: bytes) -> int | None:
+    """Total dynamic shared memory stated on a single Mosaic GPU launch, including barriers.
+    The compiler's scratch estimate counts only the arrays in that allocation."""
+    kernel = mgpu.deserialized(module)
+    with kernel.context:
+        launches = [launch for fn in _functions(kernel).values() for launch in _launches(fn)]
+        if len(launches) != 1 or (size := launches[0].dynamicSharedMemorySize) is None:
+            return None
+        return _value(size, None)
+
+
 def unsynced_commits(module: bytes) -> list[str]:
     """Each tensor-core commit (`TENSOR_CORE_COMMIT`) in a Mosaic GPU kernel's `module` (`KernelCall.ir`) that
     arrives at a barrier its thread waited at (`BARRIER_WAIT`), which another warp of its warpgroup waits at
@@ -490,8 +505,7 @@ def unsynced_commits(module: bytes) -> list[str]:
     kernel = mgpu.deserialized(module)
     found: list[str] = []
     with kernel.context:
-        functions = {ir.StringAttr(op.attributes["sym_name"]).value: op.operation
-                     for op in kernel.body.operations if op.operation.name == "func.func"}
+        functions = _functions(kernel)
         if not any(map(_commits, functions.values())):
             return []
         for name, function in functions.items():
