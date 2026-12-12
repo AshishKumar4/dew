@@ -180,7 +180,7 @@ from dew.training.model_flops import TOKENS, TRAINING_FLOPS, model_shapes, prepa
 from dew.training.narrow import HandedCopies
 from dew.training.observe import Observe
 from dew.training.phase_passes import PhasePasses, SampledPasses
-from dew.training.planning import Candidate, Planned, Trials, read_whole, released, splits
+from dew.training.planning import Planned, Trials, read_whole, released, splits
 from dew.training.policy import FitPolicy, Remat, UpdateBatch
 from dew.training.profiling import ProfileWindow, owned_capture, pgle_runs, waited_export
 from dew.training.reading import UNTIMED, reopenable, retimed

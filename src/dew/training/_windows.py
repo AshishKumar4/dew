@@ -34,15 +34,15 @@ _WINDOWS: collections.OrderedDict = collections.OrderedDict()
 """Initializers shared by shape, sharding and donation pattern."""
 
 
-def window_shapes(state: TrainState, batch: Batch, shapes, records: Batch, *, window: int, split: int,
-                  objective: Objective, sampled: bool) -> TrainState:
+def window_shapes[L, E](state: TrainState, batch: Batch, shapes, records: Batch, *, window: int,
+                        split: int, objective: Objective[L, E], sampled: bool) -> TrainState:
     """Pool the loss's statistics and its prepared records on one replica. No device buffers are built."""
     if window == 1:
         return state.with_window(None) if state.window is not None else state
     stats, aux = shapes
     shared = pooled_by_mean(stats)
     shape = jax.ShapeDtypeStruct
-    mean = shape((), jnp.result_type(jnp.float32, *(x.dtype for x in jax.tree.leaves(stats))))
+    mean_dtype = jnp.result_type(jnp.float32, *(x.dtype for x in jax.tree.leaves(stats)))
 
     def summed(leaf):
         dtype = at_least_fp32(leaf.dtype) if jnp.issubdtype(leaf.dtype, jnp.inexact) else leaf.dtype
@@ -62,19 +62,29 @@ def window_shapes(state: TrainState, batch: Batch, shapes, records: Batch, *, wi
             if handed else jax.tree.map(summed, params))
     mutable = None if shared or aux.variables is None else {k: state.variables[k] for k in aux.variables}
     batch_stats = batch_statistics_shapes(objective, state, records, window, split)
-    pooled = None if batch_stats is None else tuple(map(summed, batch_stats))
-    qk = None if aux.qk_stats is None else jax.eval_shape(
-        lambda tree: compact_qk(tree, sampled), jax.tree.map(summed, aux.qk_stats))
-    amax = None if aux.amax is None else jax.eval_shape(largest_recorded, jax.tree.map(summed, aux.amax))
-    pending = Accumulation(
-        gradient=gradient, mass=mean if shared else None,
-        statistics=(mean,) if shared else tuple(map(summed, jax.tree.leaves(stats))),
-        effects=tuple(map(summed, jax.tree.leaves(aux.effects))),
-        qk_stats=qk, amax=amax, batches=None if shared else buffer(records),
-        variables=buffer(mutable), attempts=None if shared else shape((window - 1,), jnp.int32),
-        tokens=shape((2,), jnp.uint32) if TOKENS in batch else None,
-        batch_statistics=pooled, replayed_statistics=None if shared else buffer(pooled),
-        statistics_stamp=None if pooled is None else shape((2,), jnp.int32), fill=shape((), jnp.int32))
+    # Only the small statistics need a trace. The gradient and replay trees follow known shapes.
+    def statistics():
+        def zeros(leaf):
+            return jnp.zeros(leaf.shape, summed(leaf).dtype)
+
+        mean = jnp.zeros((), mean_dtype)
+        pooled = None if batch_stats is None else tuple(map(zeros, batch_stats))
+        return Accumulation(
+            gradient=None, mass=mean if shared else None,
+            statistics=(mean,) if shared else tuple(map(zeros, jax.tree.leaves(stats))),
+            effects=tuple(map(zeros, jax.tree.leaves(aux.effects))),
+            qk_stats=compact_qk(jax.tree.map(zeros, aux.qk_stats), sampled),
+            amax=largest_recorded(jax.tree.map(zeros, aux.amax)),
+            batches=None, variables=None, attempts=None if shared else jnp.zeros((window - 1,), jnp.int32),
+            tokens=jnp.zeros((2,), jnp.uint32) if TOKENS in batch else None,
+            batch_statistics=pooled,
+            replayed_statistics=None if shared or pooled is None else tuple(
+                jnp.zeros((window - 1, *x.shape), x.dtype) for x in pooled),
+            statistics_stamp=None if pooled is None else jnp.full((2,), -1, jnp.int32),
+            fill=jnp.zeros((), jnp.int32))
+
+    pending = jax.eval_shape(statistics).replace(gradient=gradient, variables=buffer(mutable),
+                                                  batches=None if shared else buffer(records))
     return state if kept_window(state.accumulation, pending, read=False) else state.with_window(pending)
 
 

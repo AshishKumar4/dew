@@ -773,12 +773,12 @@ def _admitting[T](mesh: Mesh, phase: str, prepare: Callable[[], T]) -> T:
 
     def admit():
         with collecting() as programs:
-            result = prepare()
+            prepared = prepare()
         if jax.process_count() > 1:
             for executable in programs.live.values():
                 admit_pool_program(executable, mesh)
 
-        return result
+        return prepared
 
     return agreed(phase, admit)
 
