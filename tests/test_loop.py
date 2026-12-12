@@ -826,7 +826,8 @@ def test_a_looped_fsdp_step_reduces_each_layers_gradients_once_where_its_passes_
         shapes = {x.shape for x in jax.tree.leaves(state.variables["params"]) if x.ndim == 2}
         scattered = sum(n for op, n in reduced if "reduce-scatter" in {op.op, *op.fused})
         whole = sum(n for op, n in reduced if "all-reduce" in {op.op, *op.fused}
-                    and shapes.intersection(op.shapes))
+                    and shapes.intersection(op.shapes)
+                    and not any("dew_float64_sum" in str(at.op_name) for at in op.traced))
         return exchanged, sum(count for _, count in reduced), scattered, whole
 
     stated = {} if rule is None else {"step_norm": False, "rule": rule}

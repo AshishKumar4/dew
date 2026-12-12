@@ -90,6 +90,7 @@ from ..sharding import (
     explicit_over,
     gathered_over,
     handed_over,
+    on_shards,
     parameter_path,
     placed_layout,
     splits_beside,
@@ -954,12 +955,17 @@ def summed_reads(loop: Loop, span: tuple[int, int], path: tuple[str, ...], ndim:
 
 
 def handed_copy(leaf: jax.Array, axes: Collection[str],
-                mesh: jax.sharding.Mesh | jax.sharding.AbstractMesh) -> jax.Array:
+                mesh: jax.sharding.Mesh | jax.sharding.AbstractMesh, *, spec=None) -> jax.Array:
     """Hand each shard its own whole matrix. The leading axis partitions the copies
     and their partial gradients, which the caller reduces once after the last read."""
     stacked = stacked_axes(mesh, axes)
+    placement = jax.sharding.PartitionSpec(stacked)
+    if spec is not None:
+        # A query differentiates the gather. Its transpose must scatter partial sums
+        # back to the original shards. A window folds them itself at commit.
+        return on_shards(lambda local: local[None], placement, (leaf,), gathered={0: spec})
     count = math.prod(mesh.shape[name] for name in stacked)
-    stacked_spec = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(stacked))
+    stacked_spec = jax.sharding.NamedSharding(mesh, placement)
     return jax.lax.with_sharding_constraint(jnp.broadcast_to(leaf[None], (count, *leaf.shape)), stacked_spec)
 
 
@@ -1000,10 +1006,15 @@ def _named_leaves(tree):
     return ((parameter_path(path), value) for path, value in jax.tree_util.tree_leaves_with_path(tree))
 
 
-def handed_copies(params, axes, mesh, keep: Callable[[tuple[str, ...], int], bool]) -> dict:
+def handed_copies(params, axes, mesh, keep: Callable[[tuple[str, ...], int], bool], *, scope=()) -> dict:
     """Stack the selected matrices at their paths beneath params."""
-    return unflatten_dict({path: handed_copy(leaf, axes, mesh) for path, leaf in _named_leaves(unboxed(params))
-                           if keep(path, leaf.ndim)})
+    layout, copies = placed_layout() if scope else None, {}
+    for path, leaf in _named_leaves(unboxed(params)):
+        if keep(path, leaf.ndim):
+            keys = tuple(map(jax.tree_util.DictKey, (*scope, *path)))
+            spec = None if layout is None else layout.leaf_spec(mesh, keys, leaf)
+            copies[path] = handed_copy(leaf, axes, mesh, spec=spec)
+    return unflatten_dict(copies)
 
 
 def query_weights(model, variables, token_shape, *, component: str | None = None):
@@ -1018,9 +1029,12 @@ def query_weights(model, variables, token_shape, *, component: str | None = None
     axes = gathered_axes(stream_axes(axis_rules(), token_shape=token_shape, mesh=mesh))
     if splits_beside(mesh, axes):
         return variables
+
     def reads(path, rank):
         return group_layers(path[0]) is not None and model.summed_reads(path, rank)
-    block = handed_copies(thaw(source).get("params", {}), axes, mesh, reads)
+
+    scope = ("params",) if component is None else ("params", component)
+    block = handed_copies(thaw(source).get("params", {}), axes, mesh, reads, scope=scope)
     if not block:
         return variables
     return {**variables, GATHERED_COPY: block if component is None else {component: block}}
