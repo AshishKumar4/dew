@@ -1024,126 +1024,129 @@ def test_an_nvfp4_products_gathered_gradient_in_a_checked_map_is_the_tokens_sum(
 
 
 def test_an_nvfp4_operand_at_a_given_tensor_scale_is_the_rule_at_that_scale():
-    """`NvFp4Block.quantized(x, tensor_scale)`, a delayed-scaling recipe's operand (row 12721).
-    4 an exact power of two through every quotient; below `x`'s scale it clips as delayed scaling does."""
-    from dew.nn.kernels.projections import delayed_tensor_scale
-
+    quantize = formats.NvFp4Block.quantized
     x = jnp.asarray(np.random.default_rng(12721).normal(size=(64, 128)), jnp.float32)
-    own = formats.NvFp4Block.quantized(x)
-    at_own = formats.NvFp4Block.quantized(x, own.scale)
-    quartered = formats.NvFp4Block.quantized(x / 4, own.scale)
-    at_four = formats.NvFp4Block.quantized(x, 4 * own.scale)
-    for got, want in ((at_own, own), (at_four, quartered)):
-        np.testing.assert_array_equal(np.asarray(got.codes).view(np.uint8),
-                                      np.asarray(want.codes).view(np.uint8))
-        np.testing.assert_array_equal(np.asarray(got.scales).view(np.uint8),
-                                      np.asarray(want.scales).view(np.uint8))
+    own = quantize(x)
+    at_four = quantize(x, 4 * own.scale)
+    for got, want in ((quantize(x, own.scale), own), (at_four, quantize(x / 4, own.scale))):
+        for a, b in ((got.codes, want.codes), (got.scales, want.scales)):
+            np.testing.assert_array_equal(np.asarray(a).view(np.uint8), np.asarray(b).view(np.uint8))
     assert float(at_four.scale) == 4 * float(own.scale)
     clipped = formats.NvFp4Block.quantized(x, own.scale / 64)
     assert float(np.max(np.asarray(clipped.scales, np.float32))) == 448.0
     assert float(np.max(np.abs(np.asarray(clipped.codes, np.float32)))) == 6.0
     history = jnp.asarray([0.5, float(jnp.max(jnp.abs(x))), 2.0], jnp.float32)
-    assert float(delayed_tensor_scale(history)) == float(bits.nvfp4_tensor_scale(jnp.max(history)))
-    with pytest.raises(ValueError):  # one scale for the tensor, never one a row
-        formats.NvFp4Block.quantized(x, jnp.full((64,), own.scale))
+    assert projections.delayed_tensor_scale(history) == bits.nvfp4_tensor_scale(jnp.max(history))
+    with pytest.raises(ValueError):
+        quantize(x, jnp.full((64,), own.scale))
+
+
+def _projected(x, w, scale):
+    def project(rows, kernel):
+        weights = kernel if kernel.ndim == 3 else kernel[None]
+        return projections.nvfp4_projection(rows, weights, jnp.array([1], jnp.int32),
+                                             out_dtype=rows.dtype, tensor_scale=scale)
+
+    out, pull = jax.vjp(project, x, w)
+    return out, pull(jnp.ones_like(out))
+
+
+def _same(got, want):
+    np.testing.assert_array_equal(np.asarray(got).view(np.uint16), np.asarray(want).view(np.uint16))
 
 
 def test_an_nvfp4_projection_at_its_rows_own_tensor_scale_is_the_current_recipes_bitwise():
-    """`projections.nvfp4_projection` given its rows' own tensor scale (the delayed recipe's at a history
-    of this step alone, row 12721): its value and both gradients bit for bit the current recipe's."""
     rng = np.random.default_rng(12722)
     x = jnp.asarray(rng.normal(size=(128, 128)), jnp.bfloat16)
     w = jnp.asarray(rng.normal(size=(1, 128, 64)) / 8, jnp.bfloat16)
-    blocks = jnp.asarray([1], jnp.int32)
     scale = bits.nvfp4_tensor_scale(projections.nvfp4_amax(x))
+    jax.tree.map(_same, _projected(x, w, scale), _projected(x, w, None))
 
-    def run(given):
-        def projected(x, w):
-            out = projections.nvfp4_projection(x, w, blocks, out_dtype=jnp.bfloat16, tensor_scale=given)
-            return jnp.sum(out.astype(jnp.float32)), out
-        (_, out), grads = jax.value_and_grad(projected, argnums=(0, 1), has_aux=True)(x, w)
-        return out, *grads
 
-    for got, want in zip(run(scale), run(None), strict=True):
-        np.testing.assert_array_equal(np.asarray(got).view(np.uint16), np.asarray(want).view(np.uint16))
+def test_an_nvfp4_projection_preserves_a_normal_product_across_extreme_tensor_scales():
+    """A single term in the forward and input gradient needs the larger scale first."""
+    tiny = np.finfo(np.float32).tiny
+    rows, kernel = np.zeros((2, 128, 128), np.float32)
+    rows[0, 0], rows[1, 1] = tiny, 2720 * tiny
+    kernel[0, 0], kernel[16, 16] = 2.0 ** 90, 2688 * 2.0 ** 100
+
+    @jax.jit
+    def applied(rows, kernel, given):
+        def one(x):
+            return projections.nvfp4_projection(x, kernel, jnp.asarray([1], jnp.int32),
+                                                out_dtype=x.dtype, tensor_scale=given)
+
+        value, pull = jax.vjp(one, rows)
+        return value, pull(rows)[0]
+
+    def decoded(x, scale=None):
+        blocks = formats.NvFp4Block.quantized(x, scale)
+        return np.asarray(blocks.decoded(), np.float64) * float(blocks.scale)
+
+    target = decoded(kernel.T).T
+    gradient = (decoded(rows) @ target.T).astype(np.float32)
+    for given in (np.float32((1 + 2.0 ** -9) * tiny), None):
+        expected = (decoded(rows, given) @ target).astype(np.float32)
+        for _ in range(2):
+            value, back = applied(rows, kernel, given)
+            np.testing.assert_array_equal(value, expected)
+            np.testing.assert_array_equal(back, gradient)
 
 
 def test_a_delayed_nvfp4_recipe_takes_its_rows_tensor_scale_and_only_it_does():
-    """`LowPrecision.tensor_scaling`, delayed and opt-in (row 12721); a layer's product taking the scale
-    it is given is `a_delayed_layers_product_takes_each_call_its_own_tensor_scale`'s."""
     with pytest.raises(ValueError):
         LowPrecision(recipe="mxfp8", tensor_scaling="delayed")
     rng = np.random.default_rng(12723)
     x = jnp.asarray(rng.normal(size=(100, 128)), jnp.bfloat16)
     w = jnp.asarray(rng.normal(size=(128, 64)) / 8, jnp.bfloat16)
     scale = jnp.float32(0.25)
-    delayed = Numerics(DTYPE_PRESETS["bf16-mixed"],
-                       low_precision=LowPrecision(recipe="nvfp4", tensor_scaling="delayed"))
-    current = NVFP4
-    with generation.run_precision(delayed), projection_role("mlp"):
+    with generation.run_precision(_delayed()), projection_role("mlp"):
         with pytest.raises(ValueError):
             projections.recipe_projection(x, w, out_dtype=jnp.bfloat16)
         got = projections.recipe_projection(x, w, out_dtype=jnp.bfloat16, tensor_scale=scale)
     laid = jnp.pad(x, ((0, 28), (0, 0)))
     want = projections.nvfp4_projection(laid, w[None], jnp.asarray([1], jnp.int32), out_dtype=jnp.bfloat16,
                                         tensor_scale=scale)[:100]
-    np.testing.assert_array_equal(np.asarray(got).view(np.uint16), np.asarray(want).view(np.uint16))
-    with generation.run_precision(current), projection_role("mlp"), pytest.raises(ValueError):
+    _same(got, want)
+    with generation.run_precision(NVFP4), projection_role("mlp"), pytest.raises(ValueError):
         projections.recipe_projection(x, w, out_dtype=jnp.bfloat16, tensor_scale=scale)
 
 
+def _delayed():
+    return Numerics(DTYPE_PRESETS["bf16-mixed"], low_precision=LowPrecision(
+        recipe="nvfp4", tensor_scaling="delayed"))
+
+
 def test_a_delayed_layers_product_takes_each_call_its_own_tensor_scale():
-    """`recipe_general` and a `Dense`'s `dot_general` under delayed NVFP4 scaling take the rows' tensor
-    scale as an operand (row 12721)."""
     rng = np.random.default_rng(12725)
     x = jnp.asarray(rng.normal(size=(128, 128)), jnp.bfloat16)
     w = jnp.asarray(rng.normal(size=(128, 64)) / 8, jnp.bfloat16)
     numbers = (((1,), (0,)), ((), ()))
     scales = jnp.asarray([0.25, 2.0 ** -12], jnp.float32)
-    blocks = jnp.asarray([1], jnp.int32)
-
-    def summed(product):
-        def total(x, w):
-            out = product(x, w)
-            return jnp.sum(out.astype(jnp.float32)), out
-        return total
-
-    def apart(scale):
-        projected = summed(lambda x, w: projections.nvfp4_projection(
-            x, w[None], blocks, out_dtype=jnp.bfloat16, tensor_scale=scale))
-        (_, out), grads = jax.value_and_grad(projected, argnums=(0, 1), has_aux=True)(x, w)
-        return out, grads
-
-    def same(got, want):
-        np.testing.assert_array_equal(np.asarray(got).view(np.uint16), np.asarray(want).view(np.uint16))
-
-    wants = [apart(scale) for scale in scales]
-    # The two scales quantize the rows apart: a program reusing the first scale's would differ.
+    wants = [_projected(x, w, scale) for scale in scales]
     assert not np.array_equal(np.asarray(wants[0][0]), np.asarray(wants[1][0]))
-    delayed = Numerics(DTYPE_PRESETS["bf16-mixed"],
-                       low_precision=LowPrecision(recipe="nvfp4", tensor_scaling="delayed"))
-    with generation.run_precision(delayed), projection_role("mlp"):
-        general = jax.jit(lambda x, w, s: projections.recipe_general(x, w, numbers, jnp.bfloat16,
-                                                                     tensor_scale=s))
+
+    def general(x, w, scale):
+        return projections.recipe_general(x, w, numbers, jnp.bfloat16, tensor_scale=scale)
+
+    def stepped(x, w):
+        def step(total, scale):
+            out = jax.checkpoint(general)(x, w, scale)
+            return total + jnp.sum(out.astype(jnp.float32)), out
+        return jax.lax.scan(step, jnp.float32(0), scales)
+
+    with generation.run_precision(_delayed()), projection_role("mlp"):
+        run = jax.jit(general)
         layered = jax.jit(lambda x, w, s: projections.dot_general(jax.lax.dot_general)(
             x, w, numbers, preferred_element_type=jnp.bfloat16, tensor_scale=s))
         for scale, (want, _) in zip(scales, wants, strict=True):
-            same(general(x, w, scale), want)
-            same(layered(x, w, scale), want)
-
-        def stepped(x, w):
-            def step(total, scale):
-                product = summed(lambda x, w: projections.recipe_general(x, w, numbers, jnp.bfloat16,
-                                                                         tensor_scale=scale))
-                each, out = jax.checkpoint(product)(x, w)
-                return total + each, out
-            return jax.lax.scan(step, jnp.float32(0), scales)
-
+            _same(run(x, w, scale), want)
+            _same(layered(x, w, scale), want)
         (_, outs), grads = jax.jit(jax.value_and_grad(stepped, argnums=(0, 1), has_aux=True))(x, w)
     for step, (want, _) in enumerate(wants):
-        same(outs[step], want)
+        _same(outs[step], want)
     for got, first, second in zip(grads, wants[0][1], wants[1][1], strict=True):
-        same(got, first + second)
+        _same(got, first + second)
 
 
 def test_a_delayed_scale_is_its_records_largest_finite_magnitude():
