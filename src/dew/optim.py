@@ -1767,7 +1767,7 @@ DEFAULT_RATE = 2.7e-4
 (`OptimConfig.lr`)."""
 
 def _moment_options(options: Mapping[str, object], state_dtype: str | tuple[str | None, str | None] | None
-                    ) -> dict[str, object]:
+                    ) -> Mapping[str, object]:
     """Translate moment storage to the solver's options. Encoded moments own their storage."""
     fields = {name: value for name, value in options.items() if name != "state_dtype"}
     if state_dtype is None:
