@@ -1619,83 +1619,63 @@ def test_records_a_failed_process_of_their_own_wrote_are_refused():
         compiled_apart(test, 0)
 
 
+def _scratch_estimate(size=1024):
+    return f"Resources(smem_scratch_bytes={size}, tmem_scratch_cols=0, tmem_collective_scratch_cols=0)"
+
+
 @COMPILES_ON_CPU
 def test_the_resource_gate_refuses_spills_and_invalid_allocations():
-    """A record the gate reads (`mosaic_failures`): a kernel past its shared memory, its tensor memory or
-    spilling fails."""
+    """Read complete, contradictory and incomplete reports through the compile gate."""
     from kernel_compile import inherited, mosaic_failures, reports
 
     within = {"kernel": "k", "unread": [], "shared": 1024, "tmem": 256, "registers": 168, "spilled": 0,
               "cap": 168}
     record = {"name": "case", "limit": 2048, "tmem_limit": 512, "kernels": [within]}
     assert not mosaic_failures([record])
-    for past in ({"shared": 4096}, {"tmem": 513}, {"spilled": 40}):
+    for past in ({"shared": 4096}, {"tmem": 513}, {"spilled": 40},
+                 {"unread": ["shared bytes", "tensor memory columns"], "shared": None, "tmem": None}):
         assert mosaic_failures([{**record, "kernels": [{**within, **past}]}])
-    # A kernel whose reports state no resources, spilling nothing, is no evidence: it fails, as a record
-    # with no kernel does (row 1877: a contract gate read only its shared count and positive spills).
-    unstated = {**within, "unread": ["shared bytes", "tensor memory columns"], "shared": None, "tmem": None}
-    assert mosaic_failures([{**record, "kernels": [unstated]}])
-    assert mosaic_failures([{**record, "kernels": []}])
-    # The program's own refusal of a block past shared memory fails it whatever its Mosaic kernels say.
-    assert mosaic_failures([{**record, "shared": 4096}])
-    # A launch certification could not compile alone fails it, its kernels clean (`report.uncertified`).
-    assert mosaic_failures([{**record, "uncertified": ["Oversized at Rows(1): no block holds it"]}])
-    # A binary without an estimate, an estimate without a field, or a kernel whose PTX no compile covered,
-    # is read as missing, not as within.
-    complete = "Resources(smem_scratch_bytes=1024, tmem_scratch_cols=0, tmem_collective_scratch_cols=0)"
+    for incomplete in ({"kernels": []}, {"shared": 4096}, {"uncertified": ["Oversized at Rows(1)"]}):
+        assert mosaic_failures([{**record, **incomplete}])
+
+    complete = _scratch_estimate()
     compiled = {"a": {"registers": 168, "spilled": 0}, "b": {"registers": 255, "spilled": 40}}
-    a, b, c = (inherited(dataclasses.asdict(found), compiled, "sm90") for found in reports(
-        {"a": complete, "c": "Resources(smem_scratch_bytes=1024)"},
-        [assembled.Binary("a", None, 168, 0, "mosaic_gpu", shared=1024),
-         assembled.Binary("b", None, 255, 40, "mosaic_gpu", shared=1024)]))
+    binary = assembled.Binary("a", None, 168, 0, "mosaic_gpu", shared=1024)
+    partial = reports({"a": complete, "c": "Resources(smem_scratch_bytes=1024)"},
+                      [binary, dataclasses.replace(binary, kernel="b", registers=255, frame=40)])
+    a, b, c = [inherited(dataclasses.asdict(held), compiled, "sm90") for held in partial]
     assert not a["unread"]
     assert set(b["unread"]) == {"shared bytes", "tensor memory columns"}
     assert set(c["unread"]) == {"shared bytes", "tensor memory columns", "binary", "registers", "spills"}
-    # Each at the cap its compile states (`compile_mosaic_kernels`'), which these records skip.
     assert len(mosaic_failures([{**record, "kernels": [{**each, "cap": 255} for each in (a, b, c)]}])) == 2
-    # An estimate past the shared memory its binary's launch asks for is another kernel's: it raises.
-    binary = assembled.Binary("a", None, 168, 0, "mosaic_gpu", shared=512)
-    with pytest.raises(ValueError):
-        reports({"a": complete}, [binary])
-    for evidence in (None, {"a": 16}):
+    for scratch, shared, evidence in ((1024, 512, None), (0, 512, None), (0, 512, 16), (0, 0, 16)):
         with pytest.raises(ValueError):
-            reports({"a": complete.replace("1024", "0")}, [binary], allocated=evidence)
-    # A complete estimate and its PTX's compile without a binary: no compiled kernel, read as missing.
-    (unbound,) = (inherited(dataclasses.asdict(found), compiled, "sm90")
-                  for found in reports({"a": complete}, []))
-    assert "binary" in unbound["unread"]
-    assert mosaic_failures([{**record, "kernels": [unbound]}])
+            reports({"a": _scratch_estimate(scratch)}, [dataclasses.replace(binary, shared=shared)],
+                    allocated={"a": evidence})
+    [missing] = reports({"a": complete}, [])
+    unbound = inherited(dataclasses.asdict(missing), compiled, "sm90")
+    assert "binary" in unbound["unread"] and mosaic_failures([{**record, "kernels": [unbound]}])
 
 
 def test_a_kernel_no_ptx_covers_takes_its_binarys_figures_only_under_every_build_its_gpus_run(monkeypatch):
-    """A kernel whose module this process compiled before the gate, so no PTX of it was dumped, takes its
-    registers and spills from its executable's binary only where this process's CUDA builds are every build
-    the generation's GPUs run, the gate judging a kernel by its worst result under each: cuda13 alone for a
-    B200, which takes them; cuda12 alone for an H100, which runs cuda13 too, whose ptxas spills where
-    cuda12's held and holds where it spilled (rows 5671, 5759, 5761), and for a B200, which runs cuda13
-    alone: unread."""
-    import kernel_compile
-    from kernel_compile import inherited, reports
+    """Only the entire toolchain can stand in for missing PTX. Retain losses on cache hits."""
+    import kernel_compile as kc
 
-    complete = "Resources(smem_scratch_bytes=1024, tmem_scratch_cols=0, tmem_collective_scratch_cols=0)"
-    (found,) = reports({"a": complete}, [assembled.Binary("a", None, 168, 0, "mosaic_gpu", shared=1024)])
-    judged = {}
-    for builds, gpu in ((["cuda13"], "sm100"), (["cuda12"], "sm90"), (["cuda12"], "sm100")):
-        monkeypatch.setattr(kernel_compile, "cuda_builds", lambda builds=builds: builds)
-        judged[builds[0], gpu] = inherited(dataclasses.asdict(found), {}, gpu)
-    taken = judged["cuda13", "sm100"]
+    def judged(build, gpu, notes=()):
+        monkeypatch.setattr(kc, "cuda_builds", lambda: [build])
+        binary = assembled.Binary("a", None, 168, 0, "mosaic_gpu", shared=1024, notes=notes)
+        [read] = kc.reports({"a": _scratch_estimate()}, [binary])
+        return kc.inherited(dataclasses.asdict(read), {}, gpu)
+
+    taken = judged("cuda13", "sm100")
     assert (taken["registers"], taken["spilled"]) == (168, 0) and not taken["unread"], taken
-    # A warm compiler often prints no PTX. Its binary's performance losses must still fail the gate.
-    monkeypatch.setattr(kernel_compile, "cuda_builds", lambda: ["cuda13"])
     for code in (assembled.IGNORED_RAISE, "C7512"):
-        noted = assembled.Binary("a", None, 168, 0, "mosaic_gpu", shared=1024,
-                                 notes=(assembled.AssemblerNote(code, "loss"),))
-        [read] = reports({"a": complete}, [noted])
-        judged_kernel = inherited(dataclasses.asdict(read), {}, "sm100")
-        run = {"name": "decode", "limit": 2048, "tmem_limit": 512, "kernels": [{**judged_kernel, "cap": 168}]}
-        assert kernel_compile.mosaic_failures([run])
-    for record in (judged["cuda12", "sm90"], judged["cuda12", "sm100"]):
-        assert record["registers"] is None and {"registers", "spills"} <= set(record["unread"]), record
+        noted = judged("cuda13", "sm100", (assembled.AssemblerNote(code, "loss"),))
+        run = {"name": "decode", "limit": 2048, "tmem_limit": 512, "kernels": [{**noted, "cap": 168}]}
+        assert kc.mosaic_failures([run])
+    for gpu in ("sm90", "sm100"):
+        held = judged("cuda12", gpu)
+        assert held["registers"] is None and {"registers", "spills"} <= set(held["unread"]), held
 
 
 def test_the_resource_gate_refuses_two_kernels_of_one_name_and_launch():
