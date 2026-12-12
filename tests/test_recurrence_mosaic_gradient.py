@@ -397,7 +397,7 @@ def test_a_saved_fp32_gradient_under_the_highest_precision_runs_the_numbers_its_
     abstract = jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype), arrays)
     with generation.assumed("sm90"), jax.default_matmul_precision("highest"):
         lowered = lowered_for(lambda arrays: ruled(saved, arrays), (abstract,), "sm90")
-    assert any(call.name.startswith("recurrence_values_back") for call in kernel_calls(lowered, unrun=True))
+    assert any(call.name.startswith("recurrence_system_back") for call in kernel_calls(lowered, unrun=True))
 
 
 @INTERPRETS

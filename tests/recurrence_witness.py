@@ -1659,7 +1659,7 @@ class BackRun(NamedTuple):
     its forward's run (`Run`), the output's and final memory's gradients `do` `[N, H, C, Dv]` and `dfinal`
     `[H, Dk, Dv]`, and each launch's records by name (`Kept`'s: `_local_back`'s `local`, `_reverse`'s `dv`
     and `entering`, `_scores_back`'s `ds`, `_query_key`'s `dq`, `dk` and `dw`, `_system_back`'s `d_l`,
-    `_values_back`'s `values` and `_keys_back`'s `keys`), `[N, H, ...]` float64 (the gradient
+    `values` and `_keys_back`'s `keys`), `[N, H, ...]` float64 (the gradient
     of the memory each chunk leaves `dh`, `[N, H, Dk, Dv]`, beside them), with the dtype each is stored in,
     and the step's gradients of its operands `(q, k, v, g, beta, h0)` as the training step returns them."""
 
