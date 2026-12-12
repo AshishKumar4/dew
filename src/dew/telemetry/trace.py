@@ -80,16 +80,9 @@ class Kernel:
 
 def device_events(directory: str | Path, tpu_line: str = "XLA Ops"
                   ) -> tuple[dict[str, list[Kernel]], list[str]]:
-    """The kernel events of the newest JAX trace under `directory`, by device
-    plane (`/device:GPU:0`) in the trace's order, and the names of every
-    device line.
-
-    A GPU plane holds one line per CUDA stream; its `XLA Ops` and `XLA
-    Modules` lines are derived from the same kernels, and a module's span
-    runs across the idle gaps between them, so only stream lines count. A TPU
-    plane runs its HLO ops on one `XLA Ops` line, named after the HLO
-    instruction (`fusion.12`, `convolution.3`); `tpu_line` reads another of its
-    lines instead (`XLA Modules`, a program's runs, each named after its module)."""
+    """The newest trace's kernel events in order by device, and all device line names. On GPU read
+    CUDA streams alone since derived XLA tracks repeat kernels and span idle gaps. On TPU read the
+    named line, `XLA Ops` for instructions or `XLA Modules` for whole programs."""
     return planes_of(newest(directory), tpu_line)
 
 
@@ -98,19 +91,33 @@ def planes_of(capture, tpu_line: str = "XLA Ops") -> tuple[dict[str, list[Kernel
     are read from it alone."""
     planes: dict[str, list[Kernel]] = {}
     lines = set()
-    # The trace's planes, lines and events are views into `capture`, which outlives the loop.
+    for name, line in _device_lines(capture, tpu_line, lines):
+        planes.setdefault(name, []).extend(
+            Kernel(event.name, event.start_ns, event.end_ns, event.duration_ns, tuple(event.stats))
+            for event in line.events)
+    return planes, sorted(lines)
+
+
+def device_counts(capture) -> dict[str, int]:
+    """Count kernel events for a capture's manifest without decoding their stats or keeping them."""
+    counts: dict[str, int] = {}
+    for name, line in _device_lines(capture, "XLA Ops"):
+        counts[name] = counts.get(name, 0) + sum(1 for _ in line.events)
+    return counts
+
+
+def _device_lines(capture, tpu_line: str, lines: set[str] | None = None):
+    """Yield kernel tracks, holding the capture that owns their views for the whole traversal."""
     for plane in capture.planes:
         match = re.match(r"/device:(GPU|TPU):\d+", plane.name)
         if match is None:
             continue
         for line in plane.lines:
-            lines.add(f"{plane.name}:{line.name}")
+            if lines is not None:
+                lines.add(f"{plane.name}:{line.name}")
             if (line.name.lower().startswith("stream") if match.group(1) == "GPU"
                     else line.name == tpu_line):
-                planes.setdefault(plane.name, []).extend(
-                    Kernel(event.name, event.start_ns, event.end_ns, event.duration_ns, tuple(event.stats))
-                    for event in line.events)
-    return planes, sorted(lines)
+                yield plane.name, line
 
 
 TRACE_FILES = ("*.xplane.pb", "*.xplane.riegeli")
