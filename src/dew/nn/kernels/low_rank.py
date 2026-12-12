@@ -181,13 +181,17 @@ def _backward(out_dtype, precision, interpret_on_cpu, residuals, cotangent):
 def _kept(precision: PrecisionLike) -> PrecisionLike:
     """`precision` for a product of fp32 operands: as given (a run's configured one where it states none: TF32
     on a GPU by default, as XLA's own product of the adapter's update takes it, `HIGHEST` under the accurate
-    forms), else `HIGHEST` where JAX refuses fp32 operands for the algorithm it names (an FP8 preset takes FP8
+    forms), `HIGHEST` where the algorithm it names would round fp32 operands to a 16-bit type
+    (`programs.dot_arithmetic`: an F16 or BF16 preset or `jax.lax.DotAlgorithm`, whose fp16 overflows an
+    fp32 cotangent fp32 holds, row 1304) or where JAX refuses fp32 operands for it (an FP8 preset takes FP8
     operands alone)."""
     try:
-        dot_arithmetic(effective_precision(precision), jnp.float32, jnp.float32)
+        arithmetic = dot_arithmetic(effective_precision(precision), jnp.float32, jnp.float32)
     except ValueError:
         return EXACT_FLOAT32
-    return precision
+    narrow = (arithmetic is not None and not arithmetic.tf32
+              and arithmetic.digits < jnp.finfo(jnp.float32).nmant + 1)
+    return EXACT_FLOAT32 if narrow else precision
 
 
 # The launches' derivative glue (`derivative_kinds.KernelGlue`): an operand no reverse pass reaches is a

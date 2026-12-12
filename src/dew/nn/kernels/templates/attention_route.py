@@ -368,8 +368,8 @@ def _attend_backward(config: _Config, saved: Residuals | OutputResiduals, operan
                          rounded=config.operand_dtypes is None, query_only=query_only, interpret=False,
                          offset=offset)
 
-    split = config.out_dtype is not None and not config.stats and _narrows_range(narrow_query.dtype)
-    grads = _by_range(backward, dout, narrow_query.dtype) if split else backward(dout)
+    narrowed = config.out_dtype is not None and not config.stats and narrow_query.dtype != dout.dtype
+    grads = _by_range(backward, dout, narrow_query.dtype) if narrowed else backward(dout)
     if query_only:
         dq = grads.query if isinstance(grads, Gradients) else grads
         # Only q is live: no parameter gradient (including key prologue or initial state) may depend
@@ -398,25 +398,16 @@ def _attend_backward(config: _Config, saved: Residuals | OutputResiduals, operan
     return tuple(leaves[index] for index in live)
 
 
-def _narrows_range(dtype) -> bool:
-    """Whether a launch at `dtype` narrows an fp32 cotangent's exponent range (fp16's), which `_by_range`
-    splits around; one holding fp32's exponents (bf16) rounds its mantissa alone, as FlashAttention's
-    backward takes an fp32 output hook's cotangent, so it launches once."""
-    narrow, wide = jnp.finfo(dtype), jnp.finfo(jnp.float32)
-    return narrow.maxexp < wide.maxexp or narrow.minexp > wide.minexp
-
-
 def _by_range(backward: Callable, dout: jax.Array, dtype):
-    """Split an fp32 hooked `dout` into up to two power-of-two scaled backward passes so narrow `dtype`
-    launches (`_narrows_range`) neither overflow large entries nor flush smaller entries below `dtype`'s
-    smallest normal."""
+    """An fp32 hooked `dout` taken by `dtype` launches with no entry overflowing: lowered by a power of two
+    (`_lift`) where its largest passes `dtype`'s, its gradients raised back. A `dtype` narrower in range than
+    fp32 (fp16's) also flushes entries below its smallest normal, which a second launch takes raised into
+    range; one holding fp32's exponents (bf16) rounds their mantissas alone, as FlashAttention's backward
+    takes an fp32 output hook's cotangent, so it launches once."""
     from dew.nn.kernels.templates.attention_algebra import once
 
     lift = jnp.maximum(_lift(dout, dtype), 0)
     scaled = shifted(dout, -lift)
-    held = jnp.abs(scaled) >= jnp.finfo(dtype).smallest_normal
-    first = backward(jnp.where(held, scaled, 0))
-    active = jnp.any(~held & (dout != 0))
 
     def merge(main, tail=None, *, power=lift):
         if not jnp.issubdtype(main.dtype, jnp.floating):
@@ -426,6 +417,14 @@ def _by_range(backward: Callable, dout: jax.Array, dtype):
         if tail is not None:
             raised = raised + shifted(tail.astype(wide), power)
         return raised.astype(main.dtype)
+
+    narrow, wide = jnp.finfo(dtype), jnp.finfo(dout.dtype)
+    if narrow.maxexp >= wide.maxexp and narrow.minexp <= wide.minexp:
+        # Keep the launch's own buffers where nothing is lowered (`once`: no copy on the common side).
+        return once(lift != 0, lambda tree: jax.tree.map(merge, tree), backward(scaled))
+    held = jnp.abs(scaled) >= narrow.smallest_normal
+    first = backward(jnp.where(held, scaled, 0))
+    active = jnp.any(~held & (dout != 0))
 
     def rest(carried):
         flushed = jnp.where(held, 0, dout)
