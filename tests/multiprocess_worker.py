@@ -720,8 +720,21 @@ def mode_local_made(args, *, lost: bool = False) -> dict:
     write(0)
     with config._reading(args.name) as prepared:
         assert prepared.selected.step == 2
+    if not lost:
+        # Only rank one finished the next save before interruption. Rank zero still covers step 2.
+        local = Path(checkpoints.local_path)
+        backup = local.with_name("previous")
+        if jax.process_index() == 0:
+            local.rename(backup)
+        with config.checkpoints(args.name) as writer:
+            writer.save_local(3, dataclasses.replace(state, step=state.step + 2), None)
+        if jax.process_index() == 0:
+            shutil.rmtree(local)
+            backup.rename(local)
+        multihost_utils.sync_global_devices("partial advance")
     with config._reading(args.name, prepared) as unchanged:
         assert unchanged.checkpoints.control(2)["committed_tokens"] == 0
+        assert unchanged.checkpoints.latest == 2
     write(1)
     failure = PeerFailure if lost and jax.process_index() == 1 else ValueError
     with pytest.raises(failure) as refused, config._reading(args.name, prepared):
@@ -757,41 +770,26 @@ def mode_pool_refusals(args) -> dict:
     rank = jax.process_index()
 
     def corpus(count: int, shift: int, identity: str | None = None) -> Memory:
-        """Records each process holds its own copy of, described by their
-        contents unless `identity` names them."""
         x = np.repeat(np.arange(shift, count + shift, dtype=np.float32)[:, None], FEATURES, axis=1)
         return Memory({"x": x, "y": 2 * x[:, :2]}, identity=identity)
 
-    class Reads:
-        """Batches of this process's rows, failing at the first read, running
-        out after `ends` batches, or missing `y`, where asked."""
-
-        def __init__(self, fail: bool, fields: tuple[str, ...], ends: int | None):
-            self.fail, self.fields, self.ends = fail, fields, ends
-
-        def __iter__(self):
-            return self
-
-        def __next__(self) -> dict:
-            if self.fail:
-                raise ValueError("this process's share holds no rows")
-            if self.ends is not None:
-                if not self.ends:
-                    raise StopIteration
-                self.ends -= 1
+    def batches(fail, fields, ends):
+        if fail:
+            raise ValueError("this process's share holds no rows")
+        while ends is None or ends > 0:
             x = np.ones((BATCH // jax.process_count(), FEATURES), np.float32)
-            return {name: value for name, value in {"x": x, "y": 2 * x[:, :2]}.items() if name in self.fields}
+            yield {name: value for name, value in {"x": x, "y": 2 * x[:, :2]}.items() if name in fields}
+            if ends is not None:
+                ends -= 1
 
     def stream(count: int, shift: int, identity: str | None = None) -> Loader:
         return compile(Pipeline(corpus(count, shift, identity)).shuffle(0).repeat().batch(BATCH), seed=0,
                        loading=Loading(workers=0))
 
     def reads(fail: bool = False, fields: tuple[str, ...] = ("x", "y"), ends: int | None = None) -> Loader:
-        return Loader(lambda partition: Reads(fail, fields, ends), None, batch=BATCH, records=None)
+        return Loader(lambda partition: batches(fail, fields, ends), None, batch=BATCH, records=None)
 
     def trained(data, checkpoints=None, **flags) -> dict:
-        """How the fit ended (the refusal's type, None where it trained) and the steps its tracker heard
-        logged before then, one a step (`log_every=1`)."""
         from recording import RecordingTracker
 
         heard = RecordingTracker()
