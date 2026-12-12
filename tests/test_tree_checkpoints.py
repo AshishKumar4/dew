@@ -1,7 +1,5 @@
 """A mapping saved in place of a train state checkpoints, resumes and is retained as a train state is."""
 import json
-import os
-import pathlib
 import subprocess
 import sys
 import textwrap
@@ -12,6 +10,7 @@ import numpy as np
 import pytest
 from jax.sharding import NamedSharding, PartitionSpec as P
 from placement_parity import assert_same_leaf
+from process_support import fresh_environment
 
 from dew.checkpoints import Checkpoints, Keep, Ranking
 
@@ -222,19 +221,10 @@ def touches(event: str) -> bool:
 
 
 def test_a_listing_after_a_restore_and_close_opens_nothing(tmp_path):
-    """A reader that restored a step and closed lists the committed steps without reopening the store:
-    observed at the interpreter's filesystem boundary in a process of its own (`LISTING`), the listing
-    lists directories and opens no file anywhere, by path or by descriptor, and writes, moves or removes
-    nothing anywhere, as the restore before it did open the step's files. A file's metadata read (a
-    stat) is no audit event and no part of the claim."""
-    import dew
-
-    # The child imports the Dew this process imports, from this checkout's sources.
-    source = str(pathlib.Path(dew.__file__).resolve().parents[1])
-    environment = {**os.environ, "PYTHONPATH": os.pathsep.join(
-        [source, *filter(None, os.environ.get("PYTHONPATH", "").split(os.pathsep))])}
+    """After close, listing may enumerate directories but must never open or write a file.
+    The child audits the restore too as a positive control. Python does not audit stat calls."""
     finished = subprocess.run([sys.executable, "-c", LISTING, str(tmp_path)], capture_output=True,
-                              text=True, timeout=600, check=False, env=environment)
+                              text=True, timeout=600, check=False, env=fresh_environment())
     assert finished.returncode == 0, finished.stderr
     report = json.loads(finished.stdout.splitlines()[-1])
     assert report["listed"] == [1]

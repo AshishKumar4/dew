@@ -1211,8 +1211,7 @@ class _Holds:
         return row
 
 
-def test_a_later_phase_of_its_own_fields_fits_compiles_ahead_and_resumes_through_its_own_steps(
-        tmp_path, monkeypatch):
+def test_a_later_phase_of_its_own_fields_fits_compiles_ahead_and_resumes_through_its_own_steps(tmp_path):
     """Resume inside the second phase with its own inputs. Each reader seeks the saved order once."""
     from dew.training.ahead import first_step_batch, later_phases, phase_key, step_batch
 
@@ -1228,14 +1227,20 @@ def test_a_later_phase_of_its_own_fields_fits_compiles_ahead_and_resumes_through
 
     whole = run("whole").fit(data, steps=5, log_every=100, checkpoint_every=None)
     run("resumed").fit(data, steps=3, log_every=100, checkpoint_every=1)
-    seeks, restore = [], PhasedStream.set_state
+    seeks = []
 
-    def seek(stream, position):
-        seeks.append(stream)
-        restore(stream, position)
+    class Observed(PhasedStream):
+        def set_state(self, state):
+            seeks.append(self)
+            super().set_state(state)
 
-    monkeypatch.setattr(PhasedStream, "set_state", seek)
-    resumed = run("resumed").fit(data, steps=5, log_every=100, checkpoint_every=None)
+    def readers(share):
+        return Observed([(lambda _: data.phases[0].train(share), 16),
+                         (lambda _: data.phases[1].train(share), None)], READ.stop_seconds,
+                        batches=(8, 8), steps=(2, None))
+
+    resumed = run("resumed").fit(dataclasses.replace(data, train=readers), steps=5,
+                                 log_every=100, checkpoint_every=None)
     assert seeks and len(seeks) == len(set(seeks))
     assert int(resumed.step) == 5
     assert_same(parameters(whole), parameters(resumed), "resumed inside the second phase")
