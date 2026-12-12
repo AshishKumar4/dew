@@ -1722,18 +1722,22 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
             return BackwardTiles(**tiles, dkv_family=keys.name, dkv_consumers=keys.consumers,
                                  dkv_blocks=(step, keys.rows))
 
-        # The one launch's own tiles its padding's alone, no launch walking them (`_block`).
-        fused = [keys_first(step, block_q=step, block_k=step, stages=2, consumers=1, fused=True,
-                            family=base.name) for step in steps] if base is not None else []
+        if base is not None:
+            for step in steps:
+                fused = keys_first(step, block_q=step, block_k=step, stages=2, consumers=1, fused=True,
+                                   family=base.name)
+                if self.takes(ba, fused, target):
+                    return fused
+        if queries is None:
+            return None
+        extents = walked_extents(queries, query.dtype, key.shape[1])
         column_pairs = sorted(((dq_cols, dkv_cols) for dq_cols in (1, 2, 4) for dkv_cols in (1, 2, 4)),
                               key=lambda pair: (sum(pair), pair))
-        two = [keys_first(step, block_q=queries.rows, block_k=walked, stages=2, consumers=queries.consumers,
+        two = (keys_first(step, block_q=queries.rows, block_k=walked, stages=2, consumers=queries.consumers,
                           family=queries.name, columns=dq_cols,
                           dkv_columns=None if dkv_cols == dq_cols else dkv_cols)
-               for dq_cols, dkv_cols in column_pairs
-               for walked in walked_extents(queries, query.dtype, key.shape[1])
-               for step in steps] if queries is not None else []
-        return next((config for config in (*fused, *two) if self.takes(ba, config, target)), None)
+               for dq_cols, dkv_cols in column_pairs for walked in extents for step in steps)
+        return next((config for config in two if self.takes(ba, config, target)), None)
 
     def ladder(self, ba: tokamax.BoundArguments, config: Hashable) -> tuple[Hashable, ...]:
         # The query blocks its derivation walks below `config`'s for its consumer's rows (`_query_walk`) on

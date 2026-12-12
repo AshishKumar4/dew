@@ -18,7 +18,7 @@ from jax._src.interpreters import partial_eval
 from jax.core import ShapedArray
 
 from dew.nn.kernels import generation, targets
-from dew.nn.kernels.templates import mosaic, resources, swizzling
+from dew.nn.kernels.templates import attention_algebra, mosaic, resources, swizzling
 from dew.nn.kernels.templates.attention import TILED, Kind
 from dew.nn.kernels.templates.attention_mosaic_program import (
     STATISTICS,
@@ -133,12 +133,14 @@ def forward_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dty
     block_q, block_k = tiles.block_q, tiles.block_k
     logits, weights = (block_q, block_k, jnp.float32), (block_q, block_k, dtype)
     bits = (block_q, block_k, jnp.int32)
+    # seen() adds the runs' predicates as int32 whenever it takes their union.
+    span_mask = [(block_q, block_k, jnp.int8)] if runs else []
+    if runs > 1:
+        span_mask.append(bits)
     if family.places_on_role:
         ed = dtype if block_plan is None or block_plan.out_dtype is None else block_plan.out_dtype
         read = min(value_width, swizzling.swizzle_columns(ed, swizzling.swizzle_for(ed, value_width)))
-        role_step = [logits, weights] + ([(block_q, block_k, jnp.int8)] if runs >= 1 else [])
-        if runs == 2:
-            role_step.append(logits)
+        role_step = [logits, weights, *span_mask]
         role_phases = [role_step, [(block_q, read, jnp.float32)] * 2 + [(block_q, read, ed)]]
         if natural:
             role_phases.append([logits] * 2 + [bits])
@@ -148,7 +150,7 @@ def forward_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dty
     else:
         hooked, vectors = _hook_live(family, block_q, block_k, params, held=True)
         drop_tiles = ([bits, logits] if weight_parts > 1 else [bits]) if dropped else []
-        masks = _mask_places(family, block_q, block_k)
+        masks = _mask_places(family, block_q, block_k) + span_mask
         # Register-operand inference narrows weights one fragment depth at a time beside the logits.
         sliced = (family.operands_in_registers and not (residuals or scaled or dropped)
                   and parts == weight_parts == 1)
@@ -159,22 +161,19 @@ def forward_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dty
             step.append((block_q // 2, block_k, jnp.int32))
             if family.operands_in_registers:
                 step.append((block_k, value_width * family.rhs_copies, dtype))
-        if runs >= 1:
-            step.append((block_q, block_k, jnp.int8))
-        if runs == 2:
-            step.append(logits)
         core = (list(step) if residuals else [logits, weights, *masks]) if parts == 1 else [logits]
         sums = (block_q, value_width, jnp.float32)
-        shared_operands = not (scopes_products(family) or family.operands_in_registers)
+        scoped = scopes_products(family)
+        shared_operands = not (scoped or family.operands_in_registers)
         scaled_terms = []
         if scaled:
-            scaled_terms = [logits] if parts > 1 and scopes_products(family) else [logits, logits]
+            scaled_terms = [logits] if parts > 1 and scoped else [logits, logits]
             step += [*scaled_terms, sums]
             if parts == 1:
                 step += [weights] * (3 if jnp.dtype(dtype).itemsize == 2 else 1)
                 if family.operands_in_registers and not residuals:
                     step.append((block_k, value_width * family.rhs_copies, dtype))
-            elif parts > 1 and scopes_products(family):
+            elif parts > 1 and scoped:
                 step += [sums] * 3
         phases = [step + ([sums] if scaled_products and not scaled else [])]
         if scaled and shared_operands:
@@ -183,12 +182,12 @@ def forward_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dty
         if family.operands_in_registers:
             phases.append([logits, held if sliced else (block_q, block_k * family.lhs_copies, dtype)])
         if natural:
-            nat_logits = 3 if shared_operands or scopes_products(family) else 2
+            nat_logits = 2 if family.operands_in_registers else 3
             phases.append([logits] * nat_logits + [bits] + ([*core, *scaled_terms] if scaled else []))
             if residuals:
                 phases.append([logits, weights, weights, bits, bits, *drop_tiles])
         kept = residuals and family.keeps_sums(value_width)
-        if scopes_products(family):
+        if scoped:
             phases = _scoped_phases(
                 phases, logits, weights, sums, kept=kept, rescaled=scaled, parted=parts > 1 and not scaled,
                 added=scaled or scaled_products or jnp.dtype(dtype) == jnp.dtype(jnp.float16), merged=merged)
@@ -200,6 +199,13 @@ def forward_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dty
                               alone=parts == weight_parts == 1 and not (scaled or scaled_products)),
             narrow=tiles.narrow, lhs_swizzle=query_swizzle(family))
         carried = [] if kept else [sums]
+        if scoped and not residuals:
+            # The register-carried walk converts a chunk of its TMEM logits beside the sums.
+            # The natural exponential keeps its split operands live through the product residual.
+            chunk = (block_q, min(block_k, READ_BACK_COLUMNS), jnp.float32)
+            phases.append([logits, logits, weights, chunk])
+            if natural:
+                phases.append([*_natural_tiles(block_q, block_k), chunk])
         if ahead:
             carried.append((block_q, block_k, dtype))
         scored = resources.live_registers(family, carried, [logits, *hooked]) + vectors
@@ -209,7 +215,8 @@ def forward_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dty
                        for chunk in dict.fromkeys(min(w, limit) for w in (depth, value_width))]
         epilogue = _epilogue_registers(family, carried, block_q, value_width, dtype, residuals=residuals,
                                        plan=block_plan, masked=masked)
-        held_regs = (_held_registers(family, block_q, params, residuals=residuals, natural=natural)
+        held_regs = (_held_registers(family, block_q, params, residuals=residuals,
+                                     natural=natural and (residuals or not scoped))
                      + (2 * family.row_registers(block_q, jnp.float32) if started else 0)
                      + _runs_bounds(family, block_q, runs))
         walked = max(max(resources.live_registers(family, carried, *phases, *products), scored) + held_regs,
@@ -217,6 +224,13 @@ def forward_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dty
     if not positions:
         return walked
     return max(walked, family.scalar_registers() + 4 * min(positions, block_q // per_span + 1))
+
+
+@functools.cache
+def _natural_tiles(rows: int, columns: int) -> tuple:
+    tile = (rows, columns)
+    program = jax.make_jaxpr(attention_algebra.natural_exp)(jax.ShapeDtypeStruct(tile, jnp.float32))
+    return peak_hook_tiles(program.jaxpr, tile)
 
 
 def _scoped_phases(phases: list[list[tuple]], logits: tuple, weights: tuple, sums: tuple, *, kept: bool,
