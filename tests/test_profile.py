@@ -2,6 +2,7 @@
 
 import gzip
 import json
+import logging
 from pathlib import Path
 
 import jax
@@ -104,18 +105,21 @@ def test_a_capture_drains_past_a_live_array_with_a_deleted_buffer(tmp_path, nati
     assert stepped.is_ready() and int(stepped) == 3
 
 
-def test_a_trace_it_cannot_read_fails_its_export_after_its_manifest_says_so(tmp_path):
-    """A GPU capture stopped cleanly whose trace cannot be read (an `OSError` past its absence: its file a
-    link to itself) fails its export, raised as `ExportFailed`, once its manifest names the capture failed
-    and why, as a manifest explains every failed capture (row 13551)."""
+def test_a_trace_it_cannot_read_fails_its_export_after_its_manifest_says_so(tmp_path, caplog):
+    """A native tracer that produced nothing warns. An unreadable file is an export failure."""
     from dew.telemetry.profile import ExportFailed, _export
 
     capture = tmp_path / "capture"
     (capture / "plugins" / "profile" / "run").mkdir(parents=True)
+    metadata = {"backend": "gpu", "device_kinds": ["NVIDIA H100"], "options": {}}
+    with caplog.at_level(logging.WARNING, logger=profile.__name__):
+        _export(capture, None, dict(metadata), [])
+    assert manifest(capture)["capture_status"] == "partial"
+    assert any(row.name == profile.__name__ and row.levelno == logging.WARNING for row in caplog.records)
     looped = capture / "plugins" / "profile" / "run" / "host.xplane.pb"
     looped.symlink_to(looped)
     with pytest.raises(ExportFailed):
-        _export(capture, None, {"backend": "gpu", "device_kinds": ["NVIDIA H100"], "options": {}}, [])
+        _export(capture, None, metadata, [])
     written = manifest(capture)
     assert written["capture_status"] == "failed" and written["capture_errors"], written
 
@@ -207,13 +211,13 @@ def test_a_capture_jax_opened_holds_the_regions_dew_marks(tmp_path):
     assert "input.wait" in event_names(tmp_path)
 
 
-def test_a_runs_window_without_reports_exports_no_executables_hlo(tmp_path):
-    """A run's window written without reports, its trace and manifest alone (`RunProfile`'s), exports no
-    live executable's HLO beside its trace, which nothing it writes reads (row 15450: every live
-    executable's was exported, 15 s and 75 MB for a CPU capture beside 400 programs); a capture a
-    profile-guided compile reads (`dew.Profiler`'s own options) still holds it, the program's source
-    location among its ops' metadata."""
-    from dew.training.profiling import ProfileWindow, owned_capture
+def test_a_runs_window_without_reports_exports_no_executables_hlo(tmp_path, monkeypatch, caplog):
+    """Omit HLO from a run's own trace. If JAX cannot subscribe to CUPTI, keep training."""
+    from affine_run import dataset
+    from test_trainer import make_trainer
+
+    from dew.config.trainer import TrainerConfig
+    from dew.training import RunProfile, TrainerAdvanced, profiling
 
     def held(profiler):
         with profiler:
@@ -223,8 +227,21 @@ def test_a_runs_window_without_reports_exports_no_executables_hlo(tmp_path):
         return Path(__file__).name.encode() in plane.read_bytes()
 
     assert held(dew.Profiler(tmp_path / "guided", reports=False))
-    window = owned_capture(ProfileWindow(str(tmp_path / "window"), steps=1, reports=False))
+    configured = TrainerConfig(run_profile=RunProfile(steps=1, warmup=1))
+    requested = configured.window(str(tmp_path), "window")
+    window = profiling.owned_capture(requested)
     assert window is not None and not held(window)
+    starts = []
+
+    def unavailable(directory, **kwargs):
+        starts.append(directory)
+        raise RuntimeError("cuptiSubscribeV2 error 15: CUPTI_ERROR_NOT_INITIALIZED")
+
+    monkeypatch.setattr(jax.profiler, "start_trace", unavailable)
+    with caplog.at_level(logging.WARNING, logger=profiling.__name__):
+        state = make_trainer(advanced=TrainerAdvanced(profile=requested)).fit(dataset(), steps=4)
+    assert len(starts) == 1 and active_profile() is None and int(state.updates) == 4
+    assert any(row.name == profiling.__name__ and row.levelno == logging.WARNING for row in caplog.records)
 
 
 def test_a_session_holding_a_host_whole_and_chunked_reads_its_chunked_trace_once(tmp_path):

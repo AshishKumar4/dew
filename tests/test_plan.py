@@ -442,15 +442,23 @@ def test_a_provisional_plans_search_is_released_where_the_placed_search_after_it
     assert not trainer._compiler._executables, list(trainer._compiler._executables)
 
 
-def test_a_walk_past_a_fit_finds_a_coarser_split_its_miss_forecast_short():
-    """A step whose whole batch misses, its miss computing four microbatches the first that fit, which XLA
-    fits at two all the same: past the fit at four the walk compiles two, which fits, and takes it, as
-    the run trains on it for hours where the forecast's split would cost it microbatches every step; no
-    forecast is a proof a split misses (row 15751's review: a walk that skipped the forecast-short split
-    settled on four)."""
-    from dew.training.planning import walked
+def test_a_walk_past_a_fit_finds_a_coarser_split_its_miss_forecast_short(monkeypatch):
+    """A predicted miss gets a back-check. An allocator unable even to hold the prefetch does not."""
+    from dew.training.planning import FitSearch, walked
 
     assert walked((1, 2, 4, 8), 0, lambda split: split >= 2, lambda index: 2) == 2
+    free(monkeypatch, LIMIT)
+    trainers = {split: lm(split=split) for split in (1, 2)}
+    plans = {split: run._compiled_plan(run.place()[0], BATCH, None) for split, run in trainers.items()}
+    run = trainers[1]
+    search = FitSearch(lambda split, *_: plans[split].candidate, lambda _: None, run.objective,
+                       run.device_mesh, xla_defaults=False, narrow=True, ns_group=None, base=None,
+                       resumed=None)
+    assert search.fits_here(2)
+    free(monkeypatch, 1)
+    with Compiles("step") as compiles:
+        assert not search.fits_here(1)
+    assert compiles.count == 0 and len(search.probes) == 1
 
 
 def rows_of(x):
