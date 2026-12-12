@@ -10,7 +10,6 @@ from __future__ import annotations
 import collections
 import contextlib
 import contextvars
-import copy
 import dataclasses
 import enum
 import functools
@@ -30,6 +29,8 @@ import numpy as np
 from jax._src import api_util, config as jax_config, core as jax_core
 from jax._src.array import ArrayImpl
 from jax._src.interpreters import pxla
+from jax._src.layout import AutoLayoutSingleton
+from jax._src.sharding_impls import UnspecifiedValue
 from jax.experimental.layout import Format
 from jax.sharding import AbstractMesh, NamedSharding, Sharding
 
@@ -489,6 +490,8 @@ def shapes_of(tree, *, inferred: Sharding | None = None):
         return sharding if layout is None else Format(layout, sharding)
 
     def shaped(leaf):
+        if isinstance(leaf, jax_core.AbstractToken):
+            return leaf
         if not isinstance(leaf, jax.Array):
             layout = _stated_layout(leaf.format.layout, leaf.sharding, leaf.shape, leaf.dtype)
             return jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=placed(leaf, layout),
@@ -786,19 +789,24 @@ class _Accepted(NamedTuple):
 
 
 def _visible_outputs(stage: jax.stages.Lowered | jax.stages.Compiled):
-    """JAX discharges reference writes as extra buffers absent from the user's output tree."""
+    """Keep tokens as abstract tokens and exclude buffers written back to references.
+    JAX's stage.out_info assumes that every result, including a token, has an array shape."""
     if isinstance(stage, jax.stages.Lowered):
-        mutation = stage._lowering.compile_args.get("mut")
+        args = stage._lowering.compile_args
+        avals, mutation = args["global_out_avals"], args.get("mut")
+        formats = (Format(None if isinstance(layout, AutoLayoutSingleton) else layout,
+                          None if isinstance(sharding, UnspecifiedValue) else sharding)
+                   for layout, sharding in zip(args["out_layouts"], args["out_shardings"], strict=True))
     else:
         executable = stage._executable
-        mutation = executable._mut if isinstance(executable, pxla.MeshExecutable) else None
-    if mutation is None:
-        return stage.out_info
-    if not stage.out_tree.num_leaves:
-        return stage.out_tree.unflatten([])
-    flat = copy.copy(stage)
-    flat.out_tree = jax.tree.structure(list(range(len(mutation.out_mut))))
-    return stage.out_tree.unflatten(_ordinary(flat.out_info, mutation))
+        if not isinstance(executable, pxla.MeshExecutable):
+            return stage.out_info
+        avals, mutation = executable.out_avals, executable._mut
+        formats = iter(stage._output_formats_flat)
+    results = [jax.ShapeDtypeStruct(aval.shape, aval.dtype, sharding=placement)
+               if isinstance(aval, jax_core.ShapedArray) else aval
+               for aval, placement in zip(avals, formats, strict=True)]
+    return stage.out_tree.unflatten(results if mutation is None else _ordinary(results, mutation))
 
 
 def _ordinary(leaves, mutation):
@@ -1380,7 +1388,8 @@ class OuterProgram:
             outputs = _visible_outputs(compiled)
             return {name: jax.tree.leaves(tree) for name, tree in (
                 ("inputs", compiled.in_avals), ("input formats", compiled.input_formats),
-                ("outputs", outputs), ("output formats", jax.tree.map(lambda leaf: leaf.format, outputs)))}
+                ("outputs", outputs),
+                ("output formats", jax.tree.map(lambda leaf: getattr(leaf, "format", None), outputs)))}
         differs = {name: (held, guided) for (name, held), guided in zip(
             stated(executable).items(), stated(replacement).values(), strict=True) if held != guided}
         if differs:
@@ -1865,7 +1874,7 @@ def _outputs(out_info, weak_types: tuple[bool, ...]):
     what a pass over shapes returns, so a later call over them keys as one over its arrays does."""
     shapes = shapes_of(out_info)
     # Its whole format kept (`update`), a stated layout among it, as a call over its arrays keys it.
-    leaves = [shape.update(weak_type=weak)
+    leaves = [shape.update(weak_type=weak) if isinstance(shape, jax.ShapeDtypeStruct) else shape
               for shape, weak in zip(jax.tree.leaves(shapes), weak_types, strict=True)]
     return jax.tree.unflatten(jax.tree.structure(shapes), leaves)
 
