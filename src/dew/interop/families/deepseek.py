@@ -325,7 +325,8 @@ def _dense_first_written(model: CausalTransformer) -> Mapping[str, object]:
 
 
 def dense_first(router: tuple[ConfigEntry[Mixture], ...], *,
-                present: Callable[[Mapping[str, object]], bool] | None = None) -> ConfigPart[CausalTransformer]:
+                present: Callable[[Mapping[str, object]], bool] | None = None
+                ) -> ConfigPart[CausalTransformer]:
     """DeepSeek's experts follow the dense prefix, which may cover the entire stack."""
     return scheduled_experts(deepseek_experts(router, present), _dense_first, _dense_first_written,
                              'first_k_dense_replace', 'moe_layer_freq', 'mlp_layer_types')

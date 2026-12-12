@@ -2044,7 +2044,7 @@ class Restacked:
         stacks = {stack.name: stack for stack in self.stacks(config)}
         if missing := sorted(set(stacks) - set(tensors)):
             raise ValueError(f"the release holds none of {missing}, which its record stacks")
-        read = (item for name, tensor in tensors.items() for item in (
+        read = (entry for name, tensor in tensors.items() for entry in (
             stacks[name].split(tensor) if name in stacks else {name: tensor}).items())
         prepared: dict[str, Stored] = {}
         for part, value in itertools.chain(read, self.unstored(config).items()):

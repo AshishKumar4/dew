@@ -1039,8 +1039,9 @@ def query_weights(model, variables, token_shape, *, component: str | None = None
     block = thaw({root: handed_copies(source[root], axes, mesh, reads, scope=(root, *prefix))
                   for root in roots if root == FROZEN or GATHERED_COPY not in source}).get("params")
     # Read tables stay replicated across the walk and its later queries.
-    tables = {(root, *prefix, name): constrained(unboxed(tree), jax.sharding.PartitionSpec())
-              for root in roots for name, tree in source[root].items() if _read_leaf(model.loop, name)}
+    tables: dict[tuple[str, ...], Any] = {
+        (root, *prefix, name): constrained(unboxed(tree), jax.sharding.PartitionSpec())
+        for root in roots for name, tree in source[root].items() if _read_leaf(model.loop, name)}
     if block:
         tables[GATHERED_COPY, *prefix] = block
     return merge(variables, unflatten_dict(tables))
