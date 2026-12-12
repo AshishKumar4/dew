@@ -16,7 +16,6 @@ from dew.interop.decoder_parts import ExportRefused
 from dew.interop.safetensors_io import LazyTensors, tensor_specs
 from dew.interop.streaming import WeightLayout
 from dew.interop.wrappers import refuse_lossy_wrapper
-from dew.nn.backbones.decoder_block import layer_scalar_mode
 from dew.nn.protocols import MediaWrapper
 
 type TowerUnread = Callable[[Mapping[str, unread.Stored]], Mapping[str, unread.Stored]]
@@ -29,46 +28,30 @@ def in_language_model(path: tuple[str, ...]) -> tuple[str, ...]:
 
 
 def wrapper_layouts(tensors, record, variables, language: Sequence[decoder_parts.Reading],
-                    media: tuple[WeightLayout, ...]):
-    """Return one `WeightLayout` per wrapper source tensor, and the tensors no layout reads.
-
-    Each layout keeps the source's own tensor name and points at the leaf path
-    the loader built, so an export writes the names the source shipped. The
-    language model's tensors bind through the readings its load placed
-    (`language`, by its local names; one its family's `prepare` rewrote into others none), an alias of a
-    local name through the same one; the media components' through the layouts their readers placed
-    them by (`media`). A media tensor no component computes with (SigLIP's
-    pooling head, auxiliary tensors the reference ignores) keeps its source
-    bytes for export.
-    """
-    readings = {reading.name: reading for reading in language}
-    # The decoder's own tree, each collection's `language_model` entry, which its readings index.
+                    media: tuple[WeightLayout, ...], names: Mapping[str, str]):
+    """Bind every checked decoder spelling and keep unread media unchanged. A family
+    that reverses its prepare step needs local decoder names until that inverse runs."""
     language_tree = {collection: tree["language_model"] for collection, tree in variables.items()
                      if isinstance(tree, Mapping) and "language_model" in tree}
-    bindings = list(media)
     placed = {layout.name for layout in media}
-    retained = {}
-    if decoders.family_entry(record["text_model_type"]).unprepare is not None:
-        # A family that undoes its `prepare` binds each tensor as `prepare` made it, under its local name,
-        # which a save writes back through `unprepare` (`unprepared_export`).
-        language_layouts, language_retained = decoder_layouts(
-            language, record["text"], record["text_model_type"], language_tree, place=in_language_model)
-        retained = {**language_retained,
-                    **{name: tensor for name, tensor in tensors.items() if name not in placed
-                       and decoders.wrapper_route(name, record)[0] != "language_model"}}
-        return (*bindings, *language_layouts), retained
-    for name, tensor in tensors.items():
-        group, local = decoders.wrapper_route(name, record)
-        if group == "language_model" and local in readings:
+    retained = {name: tensors[name] for name in tensors if name not in placed and name not in names}
+    family = decoders.family_entry(record["text_model_type"])
+    if family.unprepare is not None:
+        bindings, extra = decoder_layouts(language, record["text"], family, language_tree,
+                                          place=in_language_model)
+        return (*media, *bindings), {**extra, **retained}
+    readings = {reading.name: reading for reading in language}
+    layouts = list(media)
+    for name, local in names.items():
+        if local in readings:
+            tensor = tensors[name]
             layout = reading_layout(name, readings[local]._replace(stored=tensor), record["text"],
-                                    record["text_model_type"], language_tree, in_language_model)
+                                    family, language_tree, in_language_model)
             if layout is None:
                 retained[name] = tensor
             else:
-                bindings.append(layout)
-        elif group != "language_model" and name not in placed:
-            retained[name] = tensor
-    return tuple(bindings), retained
+                layouts.append(layout)
+    return tuple(layouts), retained
 
 
 def bundle_media_sections(config: Mapping[str, object]) -> Mapping[str, object]:
@@ -107,11 +90,7 @@ def unprepared_export(unprepare: decoder_parts.WeightPreparer, record: Mapping[s
         changed = sorted(name for name in {*published, *media} if published.get(name) != media.get(name))
         raise ExportRefused(f"{changed} of the config differ from the towers' its language model was loaded "
                             "beside, which it retains unread and no model computes to check")
-    held = LazyTensors(tensor_specs(retained), lambda name: np.asarray(retained[name]))
-    scalars = [layout.paths[0][1:] for layout in layouts if layout.paths[0][-1] == "layer_scalar"]
-    scalar_mode = layer_scalar_mode(variables, scalars[0]) if scalars else None
-    written: Mapping[str, unread.Stored] = decoder_parts.layout_tensors(
-        {layout.name: layout for layout in layouts}, variables, scalar_mode, held)
+    written: Mapping[str, unread.Stored] = decoder_parts.bound_tensors(layouts, variables, retained)
     if tower is not None:
         written = tower(written)
     specs = tensor_specs(written)

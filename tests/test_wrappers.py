@@ -1,17 +1,7 @@
-"""Multimodal wrappers: config translation and weight maps with parity.
-
-translate_wrapper_config turns a gemma3, llama4, gemma4 or qwen3_5 wrapper
-into its decoder, tower and projector records; read_wrapper
-routes the released model.* nesting into the three trees, whose prefixes the
-translation tests write down per family: gemma3's model.vision_tower.* and
-model.multi_modal_projector.*, llama4's bare vision_model.* and
-multi_modal_projector.*, gemma4's model.vision_tower.* and model.embed_vision.*,
-qwen3_5's model.visual.* with the merger under model.visual.merger.*. The
-towers' and projectors' numerics through that read are check 1's in
-tests/test_multimodal_model.py, whose four families' checkpoints load through it.
-"""
+"""Media checkpoint loading, alias handling and export through the public API."""
 
 import json
+import shutil
 from pathlib import Path
 
 import jax
@@ -20,9 +10,11 @@ import numpy as np
 import pytest
 from interop_support import respelled
 from model_support import attending
-from safetensors.numpy import load_file
+from safetensors.numpy import load_file, save_file
 
+from dew.interop import Pretrained, PretrainedDecoder
 from dew.interop.hf_decoders import translate_wrapper_config
+from dew.interop.safetensors_io import read_file, write_file
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "hf"
 
@@ -30,9 +22,6 @@ FIXTURES = Path(__file__).resolve().parent / "fixtures" / "hf"
 @attending("reference")
 @pytest.mark.parametrize("family", ["gemma3-tiny-mm", "gemma4-tiny-mm"])
 def test_a_gemma_wrapper_keeps_image_and_source_block_visibility_together(tmp_path, family):
-
-    from dew.interop import Pretrained
-
     directory = respelled(FIXTURES / family, tmp_path / "source", lambda config: {
         **config, "modeling_overrides": {"attention": {"sliding_attention": "block_bidirectional"}}})
     loaded = Pretrained.load(directory, dtype="float32")
@@ -50,10 +39,6 @@ def test_a_gemma_wrapper_keeps_image_and_source_block_visibility_together(tmp_pa
 
 @attending("reference")
 def test_an_explicit_causal_source_override_exports_through_the_native_decoder(tmp_path):
-
-    from dew.interop import Pretrained
-    from dew.interop.pretrained import PretrainedDecoder
-
     directory = respelled(FIXTURES / "llama-tiny", tmp_path / "source", lambda config: {
         **config, "modeling_overrides": {"attention": {"full_attention": "causal"}}})
     loaded = Pretrained.load(directory, dtype="float32")
@@ -69,7 +54,6 @@ def test_an_explicit_causal_source_override_exports_through_the_native_decoder(t
 def test_a_wrapper_dtype_change_reaches_the_decoder_that_computes_its_logits():
     """Changing the multimodal model's run dtype changes its native text decoder too, while the
     fp32 master variables remain reusable by the original model."""
-    from dew.interop import Pretrained
     from dew.registry import ModelConfig
 
     loaded = Pretrained.load(FIXTURES / "qwen35-tiny-mm", dtype="float32")
@@ -88,10 +72,7 @@ def test_a_wrapper_dtype_change_reaches_the_decoder_that_computes_its_logits():
 def test_released_block_attention_matches_transformers_against_float64():
     """The release's own mask adapter over independent block layouts, including causal-only
     rows, judged against the paired fp32 and float64 transformers recordings."""
-    import jax
     from reference_error import assert_as_exact, declared_seeds, indexed_recording, recording
-
-    from dew.interop import Pretrained
 
     directory = FIXTURES / "qwen35-blocks-tiny"
     source = Pretrained.load(directory, dtype="float32")
@@ -112,8 +93,6 @@ def test_released_block_attention_matches_transformers_against_float64():
 def test_wrapper_block_overrides_survive_export_and_admit_their_future_block_mate(tmp_path):
     """A source declaring block attention changes visibility only where runtime block IDs admit
     it. A future block mate can affect the earlier token, and source export preserves that rule."""
-
-    from dew.interop import Pretrained
 
     directory = respelled(FIXTURES / "qwen35-tiny-mm", tmp_path / "source", lambda config: {
         **config, "modeling_overrides": {"attention": {"full_attention": "block_bidirectional",
@@ -143,8 +122,6 @@ def test_a_wrapper_whose_parts_compute_in_a_dtype_of_their_own_exports_and_reloa
     architecture and the export refused)."""
     import dataclasses
 
-    from dew.interop import Pretrained, PretrainedDecoder
-
     loaded = Pretrained.load(FIXTURES / "qwen38-dense-tiny", dtype="float32")
     model = loaded.model.clone(projection=dataclasses.replace(loaded.model.projection, dtype="float32"))
     bundle = PretrainedDecoder.from_model(model, loaded.variables)
@@ -158,45 +135,35 @@ def test_a_wrapper_whose_parts_compute_in_a_dtype_of_their_own_exports_and_reloa
 
 @attending("reference")
 def test_every_stored_spelling_of_a_media_tensor_writes_back_from_its_one_leaf(tmp_path):
-    """A checkpoint may store a vision tensor under two names that load to one leaf; a trained
-    leaf writes back under both, so the export reloads as the trained model, neither name kept
-    at its stale source value."""
-    import dataclasses
-    from shutil import copyfile
-
-    import jax
-    from safetensors.numpy import save_file
-
-    from dew.interop import Pretrained
-
+    """A trained alias must write through under every spelling, for text as well as vision."""
     source = tmp_path / "source"
     source.mkdir()
-    for name in ("config.json",):
-        copyfile(FIXTURES / "gemma3-tiny-mm" / name, source / name)
-    tensors = load_file(FIXTURES / "gemma3-tiny-mm" / "model.safetensors")
-    spelled = "model.vision_tower.embeddings.patch_embedding.bias"
-    tensors[spelled.removeprefix("model.")] = tensors[spelled]
+    original = FIXTURES / "gemma3-tiny-mm"
+    shutil.copyfile(original / "config.json", source / "config.json")
+    tensors = load_file(original / "model.safetensors")
+    spells = ("model.vision_tower.embeddings.patch_embedding.bias",
+              next(name for name in tensors if name.startswith("model.language_model.layers.")))
+    for name in spells:
+        tensors[name.removeprefix("model.")] = tensors[name]
     save_file(tensors, source / "model.safetensors")
     loaded = Pretrained.load(source, dtype="float32")
-    trained = dataclasses.replace(loaded, variables=jax.tree.map(lambda leaf: leaf + 0.25, loaded.variables))
-    trained.save(tmp_path / "export")
+    loaded.save(tmp_path / "export", variables=jax.tree.map(lambda leaf: leaf + 0.25, loaded.variables))
     written = load_file(tmp_path / "export" / "model.safetensors")
-    np.testing.assert_array_equal(written[spelled], tensors[spelled] + 0.25)
-    np.testing.assert_array_equal(written[spelled.removeprefix("model.")], written[spelled])
+    for name in spells:
+        np.testing.assert_array_equal(written[name], tensors[name] + 0.25)
+        np.testing.assert_array_equal(written[name.removeprefix("model.")], written[name])
     Pretrained.load(tmp_path / "export", dtype="float32")
 
 
-def _without(source: Path, target: Path, dropped) -> Path:
-    """A copy of `source` whose weights omit every tensor `dropped` names."""
-    import shutil
-
-    from safetensors.numpy import save_file
-
+def _edited(source, target, change):
     shutil.copytree(source, target)
-    tensors = load_file(target / "model.safetensors")
-    save_file({name: array for name, array in tensors.items() if not dropped(name)},
-              target / "model.safetensors", metadata={"format": "pt"})
+    for shard in target.glob("*.safetensors"):
+        save_file(change(load_file(shard)), shard, metadata={"format": "pt"})
     return target
+
+
+def _without(source, target, dropped):
+    return _edited(source, target, lambda tensors: {k: v for k, v in tensors.items() if not dropped(k)})
 
 
 @attending("reference")
@@ -204,7 +171,6 @@ def test_a_text_only_load_is_the_wrappers_language_model_as_its_text_checkpoint(
     """`text_only` loads Qwen3.5's language model alone: a checkpoint without its vision tower loads as
     a decoder holding no media part, it computes the wrapper's text logits bit for bit, and it saves as
     Qwen3.5's text checkpoint (`Qwen3_5ForCausalLM`, no tower), which loads back to the same logits."""
-    from dew.interop import Pretrained, PretrainedDecoder
     from dew.nn.backbones.causal_transformer import CausalTransformer
 
     source = FIXTURES / "qwen35-native-tiny"
@@ -254,7 +220,6 @@ def test_the_pipeline_selects_what_a_source_loads(tmp_path):
 def test_a_text_only_load_takes_a_checkpoint_without_its_prediction_depth():
     """A Qwen3.5 release whose config names one prediction depth but whose checkpoint holds the trunk
     alone (re-saved by transformers, which builds no depth) loads text-only as that trunk."""
-    from dew.interop import Pretrained
 
     config = json.loads((FIXTURES / "qwen35-blocks-tiny" / "config.json").read_text())
     assert config["text_config"]["mtp_num_hidden_layers"] == 1
@@ -264,19 +229,16 @@ def test_a_text_only_load_takes_a_checkpoint_without_its_prediction_depth():
     assert not any(str(name).startswith("mtp_") for name in text.variables["params"])
 
 
-def _misshapen_depths(source: Path, target: Path, depth: str) -> Path:
-    """A copy of `source` whose tensors of the prediction depth `depth` names are of a shape no decoder
-    reads, so a load that builds or reads that depth refuses it."""
-    import shutil
+def _nested_predictions(tensors):
+    return {f"model.language_model.{name}" if name.startswith("mtp.") else name: value
+            for name, value in tensors.items()}
 
-    from safetensors.numpy import save_file
 
-    shutil.copytree(source, target)
-    for shard in target.glob("*.safetensors"):
-        tensors = load_file(shard)
-        save_file({name: np.zeros((3,), array.dtype) if name.startswith(depth) else array
-                   for name, array in tensors.items()}, shard, metadata={"format": "pt"})
-    return target
+def _conflicting_predictions(tensors):
+    for name, value in tensors.items():
+        if name.startswith("mtp."):
+            return {**tensors, f"model.language_model.{name}": value + 1}
+    return tensors
 
 
 @attending("reference")
@@ -289,7 +251,6 @@ def test_a_load_builds_and_reads_only_the_prediction_depths_it_keeps(tmp_path, f
     built nor read, so a copy whose depth no decoder could read loads as the source does, to the same
     logits, and saves as a checkpoint of its trunk, reloading to the same model. A count at least the
     checkpoint's keeps every depth it holds."""
-    from dew.interop import Pretrained
 
     def load(directory, **options):
         return Pretrained.load(directory, dtype="float32", text_only=text_only,
@@ -302,89 +263,37 @@ def test_a_load_builds_and_reads_only_the_prediction_depths_it_keeps(tmp_path, f
     whole = load(source)
     assert decoder(whole).num_nextn_predict_layers == 1
     assert load(source, prediction_depths=2).model == whole.model
-    misshapen = _misshapen_depths(source, tmp_path / "misshapen", depth)
+
+    def malformed(tensors):
+        return {name: np.zeros((3,), array.dtype) if name.startswith(depth) else array
+                for name, array in tensors.items()}
+
+    misshapen = _edited(source, tmp_path / "misshapen", malformed)
     with pytest.raises(ValueError):
         load(misshapen)
     loaded = load(misshapen, prediction_depths=0)
     assert decoder(loaded).num_nextn_predict_layers == 0
-    leaves = jax.tree_util.tree_flatten_with_path(loaded.variables)[0]
-    paths = [jax.tree_util.keystr(path) for path, _ in leaves]
-    assert not any("mtp_" in path for path in paths)
+    assert not any("mtp_" in jax.tree_util.keystr(path)
+                   for path, _ in jax.tree_util.tree_leaves_with_path(loaded.variables))
     ids = jnp.arange(8, dtype=jnp.int32)[None] % decoder(loaded).vocab_size
-    np.testing.assert_array_equal(np.asarray(loaded.model.apply(loaded.variables, ids)),
-                                  np.asarray(whole.model.apply(whole.variables, ids)))
+    logits = loaded.model.apply(loaded.variables, ids)
+    np.testing.assert_array_equal(logits, whole.model.apply(whole.variables, ids))
     loaded.save(tmp_path / "saved")
     reloaded = load(tmp_path / "saved")
     assert decoder(reloaded).num_nextn_predict_layers == 0
-    np.testing.assert_array_equal(np.asarray(reloaded.model.apply(reloaded.variables, ids)),
-                                  np.asarray(loaded.model.apply(loaded.variables, ids)))
+    np.testing.assert_array_equal(reloaded.model.apply(reloaded.variables, ids), logits)
 
-
-@attending("reference")
-@pytest.mark.parametrize("text_only", [False, True], ids=["wrapper", "text"])
-def test_a_wrappers_nested_prediction_layer_is_the_depth_a_load_drops(tmp_path, text_only):
-    """Qwen3.5's prediction layer stored under the wrapper's `model.language_model.mtp.*`, a spelling
-    the wrapper reads as its bare `mtp.*`, is the depth `prediction_depths=0` drops: the copy so
-    stored loads to the source's trunk, leaf for leaf."""
-    import shutil
-
-    from safetensors.numpy import save_file
-
-    from dew.interop import Pretrained
-
-    def load(directory, **options):
-        return Pretrained.load(directory, dtype="float32", text_only=text_only,
-                               **options)
-
-    source = FIXTURES / "qwen38-dense-tiny"
-    nested = tmp_path / "nested"
-    shutil.copytree(source, nested)
-    for shard in nested.glob("*.safetensors"):
-        tensors = load_file(shard)
-        assert any(name.startswith("mtp.") for name in tensors)
-        save_file({f"model.language_model.{name}" if name.startswith("mtp.") else name: array
-                   for name, array in tensors.items()}, shard, metadata={"format": "pt"})
-    ours, theirs = load(nested, prediction_depths=0).variables, load(source, prediction_depths=0).variables
-    leaves = [jax.tree_util.tree_flatten_with_path(tree)[0] for tree in (ours, theirs)]
-    assert [path for path, _ in leaves[0]] == [path for path, _ in leaves[1]]
-    assert not any("mtp_" in jax.tree_util.keystr(path) for path, _ in leaves[0])
-    for (_, mine), (_, other) in zip(*leaves, strict=True):
-        np.testing.assert_array_equal(np.asarray(mine), np.asarray(other))
-
-
-@attending("reference")
-@pytest.mark.parametrize("text_only", [False, True], ids=["wrapper", "text"])
-def test_a_discarded_depths_conflicting_spellings_are_never_compared(tmp_path, text_only):
-    """A depth `prediction_depths=0` drops is read by none, its spellings neither: a copy of Qwen3.5
-    spelling one of its prediction layer's tensors twice, as `mtp.*` and `model.language_model.mtp.*`,
-    unequal, is refused where the load keeps the depth, and loads to the source's trunk where it
-    drops it, leaf for leaf."""
-    import shutil
-
-    from safetensors.numpy import save_file
-
-    from dew.interop import Pretrained
-
-    def load(directory, **options):
-        return Pretrained.load(directory, dtype="float32", text_only=text_only,
-                               **options)
-
-    source = FIXTURES / "qwen38-dense-tiny"
-    spelled = tmp_path / "spelled"
-    shutil.copytree(source, spelled)
-    for shard in spelled.glob("*.safetensors"):
-        tensors = load_file(shard)
-        depth = next((name for name in tensors if name.startswith("mtp.")), None)
-        if depth is not None:
-            tensors[f"model.language_model.{depth}"] = tensors[depth] + 1
-            save_file(tensors, shard, metadata={"format": "pt"})
-    with pytest.raises(ValueError):
-        load(spelled)
-    ours, theirs = load(spelled, prediction_depths=0).variables, load(source, prediction_depths=0).variables
-    leaves = [jax.tree_util.tree_flatten_with_path(tree)[0] for tree in (ours, theirs)]
-    assert [path for path, _ in leaves[0]] == [path for path, _ in leaves[1]]
-    for (_, mine), (_, other) in zip(*leaves, strict=True):
-        np.testing.assert_array_equal(np.asarray(mine), np.asarray(other))
+    # Qwen can spell the prediction depth at the root or under its language model. Neither
+    # spelling may be read when dropping it, even when both exist and conflict.
+    if depth == "mtp.":
+        nested = _edited(source, tmp_path / "nested", _nested_predictions)
+        conflict = _edited(source, tmp_path / "conflict", _conflicting_predictions)
+        with pytest.raises(ValueError):
+            load(conflict)
+        trunk = load(source, prediction_depths=0).variables
+        for directory in (nested, conflict):
+            actual = load(directory, prediction_depths=0).variables
+            jax.tree.map(np.testing.assert_array_equal, actual, trunk)
 
 
 @attending("reference")
@@ -393,7 +302,6 @@ def test_a_drafter_is_kept_whole_or_not_at_all(tmp_path, fixture):
     """A DSpark drafter's stages draft as one, its heads on its last: a count of all its stages keeps
     it whole, `prediction_depths=0` builds none of it and saves a checkpoint of the trunk alone, which
     reloads to the trunk, and a count between is refused."""
-    from dew.interop import Pretrained
 
     def load(directory, **options):
         return Pretrained.load(directory, dtype="float32", **options)
@@ -416,8 +324,6 @@ def test_a_drafter_is_kept_whole_or_not_at_all(tmp_path, fixture):
 
 @pytest.mark.parametrize("depths", [-1, True])
 def test_a_prediction_depth_count_below_zero_is_refused(depths):
-    from dew.interop import Pretrained
-
     with pytest.raises(ValueError):
         Pretrained.load(FIXTURES / "glm4-moe-tiny", dtype="float32", prediction_depths=depths)
 
@@ -429,9 +335,6 @@ def test_a_text_only_load_keeps_what_the_wrapper_declares_for_its_language_model
     generation; and a vision tensor stored under two disagreeing names, which the full load refuses,
     is never compared."""
 
-    from safetensors.numpy import save_file
-
-    from dew.interop import Pretrained
     from dew.interop.generation_config import eos_ids
 
     directory = respelled(FIXTURES / "qwen35-tiny-mm", tmp_path / "source", lambda config: {
@@ -463,20 +366,8 @@ def test_a_text_only_load_keeps_what_the_wrapper_declares_for_its_language_model
     ("qwen38-dense-tiny", "mtp.layers.0.mlp.down_proj.weight"),
 ], ids=["tower", "projector", "prediction_depth"])
 def test_a_wrapper_missing_a_tensor_of_a_component_it_builds_is_refused(tmp_path, fixture, dropped):
-    """A wrapper checkpoint lacking one tensor of its tower, its projector, or a prediction depth it
-    holds the rest of is refused at load, rather than loading that component without it."""
-    import shutil
-
-    from safetensors.numpy import save_file
-
-    from dew.interop import Pretrained
-
-    target = tmp_path / fixture
-    shutil.copytree(FIXTURES / fixture, target)
-    tensors = load_file(target / "model.safetensors")
-    assert dropped in tensors
-    kept = {name: array for name, array in tensors.items() if name != dropped}
-    save_file(kept, target / "model.safetensors", metadata={"format": "pt"})
+    """A missing tensor breaks loading if the component that reads it is kept."""
+    target = _without(FIXTURES / fixture, tmp_path / fixture, lambda name: name == dropped)
     with pytest.raises(ValueError):
         Pretrained.load(target, dtype="float32")
 
@@ -486,7 +377,6 @@ def quantized_fp8(directory, prefix: str, modules_to_not_convert: list[str]):
     in FP8 blocks of 16 (`quantize_fp8_blocks`, DeepSeek's `weight_scale_inv` partners), its
     quantization_config naming `modules_to_not_convert`."""
     from dew.interop.codecs import SCALE_SUFFIX, quantize_fp8_blocks
-    from dew.interop.safetensors_io import read_file, write_file
 
     tensors, _ = read_file(directory / "model.safetensors")
     stored = dict(tensors)
@@ -510,9 +400,6 @@ def test_a_quantized_wrapper_loads_text_only_as_its_quantized_text_checkpoint(tm
     """A Qwen3.5 wrapper whose language model is stored in FP8 blocks, one projection and the tower left
     unconverted by name, loads `text_only` as the quantized text checkpoint does: its module selection
     renamed with its tensors, the tower's dropped, its variables that checkpoint's leaf for leaf."""
-    import shutil
-
-    from dew.interop import Pretrained
 
     source = FIXTURES / "qwen35-native-tiny"
     kept = "model.language_model.layers.0.mlp.down_proj"
@@ -557,8 +444,6 @@ def modelopt_fp8(directory, layers: list[str], *, table: dict | None = None, nes
     where `nested`."""
     import ml_dtypes
 
-    from dew.interop.safetensors_io import read_file, write_file
-
     tensors, _ = read_file(directory / "model.safetensors")
     stored = dict(tensors)
     for module in layers:
@@ -594,9 +479,6 @@ def test_a_modelopt_mixed_wrapper_loads_text_only_as_its_text_checkpoint_head_an
     (`model.language_model.lm_head`) beside a longer key under the container, one declared on the
     wrapper's text_config, and one whose tower's layer alone is quantized, whose language model is the
     dense text checkpoint."""
-    import shutil
-
-    from dew.interop import Pretrained
 
     source = FIXTURES / "qwen35-native-tiny"
     tower = "model.visual.blocks.0.attn.qkv"
@@ -610,7 +492,6 @@ def test_a_modelopt_mixed_wrapper_loads_text_only_as_its_text_checkpoint_head_an
     wrapper = modelopt_fp8(Path(shutil.copytree(source, tmp_path / "wrapper")), [*texts, tower],
                            table=tables.get(table), nested=table == "nested")
     if table == "nested head":
-        from dew.interop.safetensors_io import read_file, write_file
 
         stored, _ = read_file(wrapper / "model.safetensors")
         write_file({f"model.language_model.{name}" if name.startswith("lm_head.") else name: value
@@ -634,8 +515,7 @@ def test_a_quantized_wrappers_selections_name_its_text_checkpoints_modules(tmp_p
     language model's modules it matches, the tower's matches dropped, a class target kept as it is; the
     decoder a tool builds reads them so (`decoder_config`, ledger 3138), and DiffusionGemma's decoder,
     its whole model, is no text-only decoder."""
-    from dew.interop.hf_decoders import decoder_config, language_model_quantization, translate_wrapper_config
-    from dew.interop.safetensors_io import read_file
+    from dew.interop.hf_decoders import decoder_config, language_model_quantization
 
     source = FIXTURES / "qwen35-native-tiny"
     config = json.loads((source / "config.json").read_text())
@@ -661,16 +541,16 @@ def test_every_codecs_tensors_beside_a_weight_route_as_the_weight_does():
     shape, scales, zero points and act order, ModelOpt's and GPTQ's) routes where its weight does, the
     head's beside the head and a layer's beside its language model's module, a tower's to the tower."""
     from dew.interop.codecs import SIDECARS
-    from dew.interop.hf_decoders import translate_wrapper_config, wrapper_route
+    from dew.interop.hf_decoders import wrapper_route
 
     config = json.loads((FIXTURES / "qwen35-native-tiny" / "config.json").read_text())
-    record = translate_wrapper_config(config)
+    route = wrapper_route(translate_wrapper_config(config))
     for module in ("lm_head", "model.language_model.layers.0.mlp.down_proj",
                    "model.visual.blocks.0.attn.qkv"):
-        component, weight = wrapper_route(f"{module}.weight", record)
+        component, weight = route(f"{module}.weight")
         stem = weight.removesuffix(".weight")
         for suffix in SIDECARS:
-            assert wrapper_route(module + suffix, record) == (component, stem + suffix)
+            assert route(module + suffix) == (component, stem + suffix)
 
 
 VLM_TEXT = {
@@ -712,7 +592,6 @@ def test_a_vlms_text_decoder_loads_as_the_family_it_follows(tmp_path, model_type
     from transformers import AutoConfig, AutoModelForImageTextToText
 
     from _dew_torch.precision import float64, float64_twin
-    from dew.interop import Pretrained
     from dew.interop.verify import scatter_weights
 
     config = AutoConfig.for_model(model_type, image_token_id=255, video_token_id=254,
@@ -733,7 +612,6 @@ def test_a_vlms_text_decoder_loads_as_the_family_it_follows(tmp_path, model_type
     assert_as_exact(as_given(lambda ids: np.asarray(forward(loaded.variables, ids), np.float64)),
                     torch_logits(model), token_draw(0x3069, 250, (2, 12)), f"{model_type}'s text logits",
                     seeds=VLM_TEXT_SEEDS, truth_fn=torch_logits(wide, float64))
-    import shutil
 
     saved = json.loads((tmp_path / "saved" / "config.json").read_text())
     restated = {key: value for key, value in saved.items() if key != "tie_word_embeddings"}
