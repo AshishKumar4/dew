@@ -48,6 +48,7 @@ from dew.data.analysis import (
     _measures,
     _member_keys,
     _members,
+    _memory_rows,
     _name,
     _once,
     _opened,
@@ -283,15 +284,6 @@ def _cache_references(pipeline: Pipeline, read: Read) -> tuple[str, ...]:
     return tuple(references)
 
 
-@dataclasses.dataclass(eq=False)
-class _PinnedRead:
-    """The memory read source pinning took (`_pin_sources`), which the compile's memory reads of
-    the source take in place of another until it has materialized every branch and lets the read go
-    (`_staged`), so a compile reads each source once and a loader holds only the rows it made."""
-
-    records: Records | None
-
-
 @dataclasses.dataclass(frozen=True)
 class _Facts(View[Source]):
     """`source` as the compile's read of it took it (`_pin_sources`): its name, identity and facts
@@ -309,10 +301,7 @@ class _Facts(View[Source]):
     """The source's description as the compile took it, which every reader the compile makes names its
     corpus by: a store in memory describes itself by a hash of every record it holds, which a reader
     opened outside the compile would take again (row 803)."""
-    held: _PinnedRead | None = None
-    """The memory read pinning took, which the compile's memory reads of the source reuse, so its
-    facts and the rows a run materializes are one read's."""
-    stated_label: str = ""
+    stated_label: str
     """The source's name as it was written, before a read put another in its place (a Hub split's
     Parquet files, `dew.data.sources.base.Consumed`), which the run's metrics go by."""
 
@@ -343,8 +332,7 @@ class _Facts(View[Source]):
         return read == self.read or self.source.supports(read)
 
     def records(self, read: Read) -> Records:
-        held = None if self.held is None else self.held.records
-        return held if read == "memory" and held is not None else self.source.records(read)
+        return _memory_rows(self.source) if read == "memory" else self.source.records(read)
 
     def positioned_manifest(self) -> ShardManifest:
         """Its source's shards for a stream that numbers its rows (`stream_manifest`)."""
@@ -364,16 +352,6 @@ class _Facts(View[Source]):
         if not isinstance(self.source, _Locality):
             raise ValueError(f"{self.describe()} does not state physical shard locality")
         return self.source.locality()
-
-
-def _released(pipelines: Sequence[Pipeline]) -> None:
-    """Let go of the memory reads pinning took for `pipelines` (`_PinnedRead`), once every branch
-    of their preparation is materialized: under each source a memory read made (`materialized`),
-    its preparation's included, down to the pinned one."""
-    for _, leaf in (leaf for pipeline in pipelines for leaf in _leaves(pipeline)):
-        for source in beneath(leaf, ("read", "materialized")):
-            if isinstance(source, _Facts) and source.held is not None:
-                source.held.records = None
 
 
 def _read_together[Result](sources: Iterable[Source], read: Callable[[list[Source]], list[tuple[int, Result]]]
@@ -404,50 +382,50 @@ def _read_together[Result](sources: Iterable[Source], read: Callable[[list[Sourc
         return dict(pair for group in pool.map(lambda task: task(), work) for pair in group)
 
 
+def _requests(pipeline: Pipeline, above: tuple[Measuring, ...] = ()
+              ) -> Iterator[tuple[Pipeline, Source, tuple[Measuring, ...]]]:
+    """One measurement context per leaf occurrence, including the stages above its mixture."""
+    passed = (dataclasses.replace(need, before=(*pipeline.stages, *need.before)) for need in above)
+    needed = (*_measures(pipeline.stages), *passed)
+    if isinstance(pipeline.source, Combined):
+        for child in children(pipeline):
+            yield from _requests(child, needed)
+    else:
+        yield pipeline, pipeline.source, needed
+
+
 def _pin_sources(pipelines: Sequence[Pipeline], read: Read) -> tuple[Pipeline, ...]:
-    sources = {id(source): source for branch in pipelines for _, source in _leaves(branch)}
-    measured: dict[int, dict[str, Measuring]] = {}
-    for branch in pipelines:
-        for key, measuring in _measured(branch).items():
-            measured.setdefault(key, {}).update({each.measure.fact: each for each in measuring})
-    def pinned_group(group: Sequence[Source]) -> list[tuple[int, _Facts]]:
-        stores: dict[int, tuple[Source, Records]] = {}  # each beside its records: no address reused
+    leaves = [request for branch in pipelines for request in _requests(branch)]
+    stores = {id(source): source for _, source, _ in leaves}
+    uses: dict[int, list[int]] = {}
+    for index, (_, source, _) in enumerate(leaves):
+        uses.setdefault(id(source), []).append(index)
 
-        def whole(store: Source) -> Records:
-            if id(store) not in stores:
-                stores[id(store)] = (store, store.records(read))
-            return stores[id(store)][1]
+    def group(sources: list[Source]):
+        occurrences = []
+        for given in sources:
+            source = _consumed(given, read)
+            known = {}
+            for i in uses[id(given)]:
+                needed = leaves[i][2]
+                key = tuple((id(m.measure), tuple(map(id, m.before))) for m in needed)
+                if key not in known:
+                    if isinstance(source, _Facts):
+                        pinned = source
+                    else:
+                        metadata = _stated(source, read, needed)
+                        pinned = _Facts(source, read, source.fingerprint(), metadata, source.describe(),
+                                        given.label())
+                    known[key] = pinned
+                occurrences.append((i, known[key]))
+        return occurrences
 
-        return [(id(source), pin(source, whole)) for source in group]
-
-    def pin(source: Source, whole: Callable[[Source], Records]) -> _Facts:
-        if isinstance(source, _Facts):
-            return source
-        label = source.label()
-        measuring = tuple(measured.get(id(source), {}).values())
-        source = _consumed(source, read)
-        records, metadata = _stated(source, read, measuring, whole)
-        held = None if records is None else _PinnedRead(records)
-        return _Facts(source, read, source.fingerprint(), metadata, source.describe(), held, label)
-
-    pinned = _read_together(sources.values(), pinned_group)
-    return tuple(with_stores(branch, lambda source: pinned[id(source)]) for branch in pipelines)
-
-
-def _measured(pipeline: Pipeline, above: tuple[Measuring, ...] = ()) -> dict[int, tuple[Measuring, ...]]:
-    """The facts each store `pipeline` reads has measured for the configured steps over it, its own
-    and its mixtures' (`Configured.measures`), each after the stages its store's records pass
-    through before that step, by the store's identity."""
-    passed = tuple(dataclasses.replace(each, before=(*pipeline.stages, *each.before)) for each in above)
-    measuring = (*_measures(pipeline.stages), *passed)
-    nested = children(pipeline)
-    if not nested:
-        return {id(pipeline.source): measuring}
-    found: dict[int, tuple[Measuring, ...]] = {}
-    for child in nested:
-        for key, child_measuring in _measured(child, measuring).items():
-            found[key] = (*found.get(key, ()), *child_measuring)
-    return found
+    pinned = _read_together(stores.values(), group)
+    # _requests and with_stores traverse the immutable pipeline's leaves in member order.
+    views = iter(pinned[i] for i in range(len(leaves)))
+    branches = tuple(with_stores(branch, lambda _: next(views)) for branch in pipelines)
+    _tokenizer_contract(branches)
+    return branches
 
 
 def _tokenizer_contract(pipelines: Sequence[Pipeline]) -> None:
@@ -633,7 +611,7 @@ def _prepared(
         # A run's static widths, measured over every branch it reads, bind this one's run-scoped steps
         # (`run_widths`): a validation split takes training's shapes, not its own.
         bound = {**metadata, **(widths or {})}
-        branches = tuple(_configured(branch, bound, read) for branch in branches)
+        branches = tuple(_configured(branch, bound) for branch in branches)
     if objective is not None:
         branches = tuple(_windowed(branch, objective) for branch in branches)
     if any(isinstance(stage, TokenBudget) for branch in branches for stage in branch.stages):
@@ -703,7 +681,6 @@ def _measure(
     _capabilities(branches, read, provision,
                   [branch for branch, scored in zip(branches, held, strict=True) if scored])
     branches = _pin_sources(branches, read)
-    _tokenizer_contract(branches)
     branches = tuple(_automatic(branch, read, automatic) for branch in branches)
     if objective is not None:
         branches = tuple(
@@ -735,31 +712,27 @@ def _measure(
 
         if training and read == "memory" and not stored(branches[0]):
             raise ValueError(f"no accepted rows of {_name(branches[0])}; source is empty")
-        metadata = _metadata(branches, read)
+        metadata = _metadata(branches)
         if read == "memory" and counts is not None:
             branches = tuple(
-                _materialize(_configured(branch, metadata, read, "source"), count, training=not scored,
+                _materialize(_configured(branch, metadata, "source"), count, training=not scored,
                              sealing=sealing)
                 for branch, count, scored in zip(branches, counts, held, strict=True)
             )
             if training and not stored(branches[0]):
                 raise ValueError(f"no accepted rows of {_name(branches[0])}; raise the row budgets")
-            metadata = _metadata(branches, read)
+            metadata = _metadata(branches)
         return _Measured(tuple(branches), metadata, tuple(counts or ()), ahead, counted)
     return _Measured(tuple(branches), None, tuple(counts or ()), ahead, counted)
 
 
 def _made(prepared: Sequence[Pipeline], read: Read, counts: Sequence[dict[str, CorpusCounts]], *,
           training: bool, sealing: bool = False) -> tuple[Pipeline, ...]:
-    """Prepared branches as a memory read makes them, the first training where `training`: their
-    first stages run and their rows held (`_materialize`), counted into `counts`, then the memory
-    reads pinning took let go (`_released`); another read's as they are."""
+    """Materialize memory branches and their counts. Only the compilation retains the raw read."""
     if read != "memory":
         return tuple(prepared)
-    made = tuple(_materialize(branch, count, training=training and not index, sealing=sealing)
+    return tuple(_materialize(branch, count, training=training and not index, sealing=sealing)
                  for index, (branch, count) in enumerate(zip(prepared, counts, strict=True)))
-    _released(prepared)
-    return made
 
 
 def _own_key(branch: Pipeline) -> int | None:
@@ -828,25 +801,11 @@ def compile(
     read = read or train.mode or _preferred_read(branches, provision=provision)
     loading = loading or train._loading or _TRAINING_LOADING
     if isinstance(train.source, Phases) and examples is None:
-        phased = _compile_phases(
-            train,
-            train.source,
-            validation=validation,
-            host=host,
-            objective=objective,
-            read=read,
-            chooser=chooser,
-            provision=provision,
-            loading=loading,
-            seed=seed,
-            rejections=rejections,
-            resume=resume,
-            steps=steps,
-            budget=tokens,
-            widths=widths,
-            measured=measured if isinstance(measured, tuple) else None,
-        )
-        return dataclasses.replace(phased, resume=resume)
+        return _compile_phases(train.stages, train.source, validation=validation, host=host,
+                               objective=objective, read=read, chooser=chooser, provision=provision,
+                               loading=loading, seed=seed, rejections=rejections, resume=resume, steps=steps,
+                               budget=tokens, widths=widths,
+                               measured=measured if isinstance(measured, tuple) else None)
     if isinstance(measured, tuple):
         raise TypeError("a measure of each phase binds a run of phases alone")
     counting = count_passes and examples is None and epochs is None
@@ -854,9 +813,8 @@ def compile(
                      seed=seed, rejections=rejections, examples=examples, widths=widths, measured=measured,
                      epochs=epochs, counting=counting)
     batches = _run_batches(staged, steps=steps, examples=examples, epochs=epochs, tokens=tokens)
-    compiled = _compiled(staged, _coordinated(staged.train), host=host, resume=resume, batches=batches,
-                         chooser=chooser)
-    loader = dataclasses.replace(compiled, resume=resume)
+    loader = _compiled(staged, _coordinated(staged.train), host=host, resume=resume, batches=batches,
+                       chooser=chooser)
     if staged.passes is not None and epochs is not None:
         return dataclasses.replace(loader, examples=epochs * staged.passes, epochs=epochs,
                                    pass_examples=staged.passes, bound_ends=_bound_ends(staged.original))
@@ -1254,7 +1212,7 @@ def _compiled(
         held_out=held_out,
         counts=counts,
         validation_counts=validation_counts,
-        plan=plan,
+        plan=plan, resume=resume,
         stated=functools.partial(_training_stated, pipeline=train, build=build, plan=plan, host=train_host),
         statistics=statistics,
         batch_tokens=staged.batch_tokens,
@@ -1561,8 +1519,18 @@ def _drawn_after(build: _Build, places: pygrain.MapDataset, pipeline: Pipeline, 
     return places
 
 
+def _phase_sources(source: Phases, validation: Pipeline | None) -> Phases:
+    """The immutable frame inputs captured by deferred phases and their shared tokenizer contract."""
+    from dew.data.sources.memory import snapshot_frames
+
+    phases = dataclasses.replace(source, pipelines=tuple(with_stores(phase, snapshot_frames)
+                                                         for phase in source.pipelines))
+    _tokenizer_contract(phases.pipelines if validation is None else (*phases.pipelines, validation))
+    return phases
+
+
 def _compile_phases(
-    train: Pipeline,
+    outer: tuple[Stage, ...],
     source: Phases,
     *,
     validation: Pipeline | None,
@@ -1583,13 +1551,13 @@ def _compile_phases(
     """`train`'s phases (`source`, its source), each compiled on its own, every phase and the validation
     binding the run's `widths` (`run_widths`), measured over every phase and held chain, one program for them
     all, a phase binding its measure among `measured` where it may."""
+    source = _phase_sources(source, validation)
     # In one global order, each corpus by the key it continues by (`_order_keys`), its whole's records a pass
     # counted by index where a chain bounding it is read past its bound.
     ordered = _order_keys(source, lambda chain: held_records(chain, _build(chain, read, loading, batch=1,
                                                                              training=True)))
 
-    _tokenizer_contract((train,) if validation is None else (train, validation))
-
+    @compiling
     def staged_at(index: int, consumed: Mapping[str, _Trained], members: Mapping[str, str] | None = None
                   ) -> _Staged:
         """Phase `index`, each corpus it reads continued past what the phases before it trained of it
@@ -1600,7 +1568,7 @@ def _compile_phases(
         # A phase read from its corpora's start with no validation beside it binds its measure; one continued
         # past an earlier phase is measured as it continues (row 6713: each phase was measured twice).
         fresh = measured is not None and continued is source.pipelines[index] and alone is None
-        phase = _staged(continued._then(*train.stages), alone, objective=objective, read=read,
+        phase = _staged(continued._then(*outer), alone, objective=objective, read=read,
                         provision=provision, loading=loading, seed=seed, rejections=rejections, widths=widths,
                         measured=measured[index] if fresh and measured is not None else None)
         return _skipping(_stamped(phase, members or {}), consumed, source.pipelines[index], ordered)
@@ -2033,10 +2001,9 @@ def _batch_steps_after(branch: Pipeline, objective: ObjectiveData, *, train: boo
     return branch._then(*(MapBatch(step) for step in steps))
 
 
-def _metadata(pipelines: Sequence[Pipeline], read: Read) -> Mapping[str, object]:
-    # A fact a configured step measures binds a mixture's step to the largest of its stores'.
-    measured = frozenset(each.measure.fact for pipeline in pipelines
-                         for each in _measures(tuple(_steps(pipeline))))
+def _metadata(pipelines: Sequence[Pipeline]) -> Mapping[str, object]:
+    measured = frozenset(stage.measures.fact for pipeline in pipelines for stage in _steps(pipeline)
+                         if isinstance(stage, Configured) and stage.measures is not None)
     return merge_facts((source.metadata() for pipeline in pipelines for _, source in _leaves(pipeline)
                         if not (isinstance(source, _Memory) and not source.held)), measured=measured)
 
@@ -2141,6 +2108,7 @@ def run_widths(measured: Sequence[_Measured], objective: ObjectiveData) -> Mappi
     return {name: merged[name] for name in sorted(needs) if name in merged}
 
 
+@compiling
 def fitted[Entry](
     dataset: Dataset | Loader | Handed,
     validation: Dataset | Mapping[str, Dataset | Entry] | None,
@@ -2335,6 +2303,7 @@ def _reads_on(chain: Pipeline) -> bool:
     return reach(chain.stages, unending)[0]
 
 
+@compiling
 def held(dataset: Dataset, *, objective: ObjectiveData | None = None, batch: int | None = None,
          seed: int = 0, widths: Mapping[str, object] | None = None,
          measured: _Measured | None = None) -> Reader:
