@@ -34,7 +34,7 @@ from jax.experimental.layout import Format
 from jax.sharding import AbstractMesh, NamedSharding, Sharding
 
 from dew import _cache, _environment, _facts, _records, _stated, algebra, communicators
-from dew._devices import backend_option, deviceless, run_flag
+from dew._devices import backend_option, deviceless, run_flag, xla_flag
 from dew._facts import Facts, stated
 from dew._stated import Unestablished
 from dew.nn.kernels.generation import Assumption, route_marks, withdrawn
@@ -383,7 +383,7 @@ def pallas_backends_imported() -> None:
     importlib.import_module("jax.experimental.pallas.triton")
 
 
-def _division_context(targeted: bool):
+def _division_context(targeted: bool, options: jax.stages.CompilerOptions | None):
     """Only NVFP4 uses the distinction. Preserve shared traces for other recipes."""
     policy = _cache.NUMERICS.value
     if policy is None or policy.low_precision is None or policy.low_precision.recipe != "nvfp4":
@@ -391,7 +391,10 @@ def _division_context(targeted: bool):
     from dew.nn.kernels.templates.compiling import EXACT_DIVISION
 
     name, required = EXACT_DIVISION
-    return _cache.TARGETED_DIVISION(targeted and backend_option(name) in (None, required))
+    # Rounding to nearest alone does not preserve a subnormal tensor scale.
+    ftz = (options or {}).get("xla_gpu_ftz", xla_flag("xla_gpu_ftz"))
+    gradual = ftz is None or str(ftz).lower() in ("0", "false")
+    return _cache.TARGETED_DIVISION(targeted and gradual and backend_option(name) in (None, required))
 
 
 def compiling(program: OuterProgram, *args, **kwargs) -> Compiling:
@@ -1274,7 +1277,7 @@ class OuterProgram:
         """A call's program traced afresh past a spill's refused config (`report.compiled`'s `relower`), on
         the thread that keeps it, each relowering with its jit and the launches refused as it traced kept in
         `relowered`."""
-        with _division_context(targeted):
+        with _division_context(targeted, self.options):
             traced, refused, fresh, reads = self._stable_trace(args, kwargs, fresh=True)
         relowering = traced.lower()
         relowered.append((fresh, relowering, refused, reads))
@@ -1475,7 +1478,7 @@ class OuterProgram:
         """A call's trace, the launches refused as it traced (`report.refusal_snapshot`) and the facts it
         read, its jit their own call's (`_held_jit`), as JAX's trace cache keys on none of them: a trace
         after a seeded refusal derives past it (row 12165)."""
-        with _division_context(targeted):
+        with _division_context(targeted, self.options):
             traced, refused, made, reads = self._stable_trace(args, kwargs, fresh=False)
             if (key := self._held_key(args, kwargs)) is not None:
                 self._validated(key, made)
