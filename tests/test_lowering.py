@@ -281,10 +281,7 @@ def _attention_step(rows: int):
     return loss, (shape, shape, shape)
 
 
-PER_SHARD_STEPS = {"expert layer": _expert_layer_step, "rms norm": _norm_step,
-                   # Whole tiles, an activation after the norm that Mosaic GPU lowers none of (ELU's `expm1`).
-                   "rms norm then elu": lambda rows: _norm_step(rows, 2048, jax.nn.elu),
-                   "swiglu": _swiglu_step,
+PER_SHARD_STEPS = {"expert layer": _expert_layer_step, "rms norm": _norm_step, "swiglu": _swiglu_step,
                    "short conv": _short_conv_step, "selective scan": _selective_step,
                    "attention": _attention_step}
 """Each op whose kernels run per shard (row 1923; testing.md, Scenarios), its step at a number of rows. Each
@@ -420,6 +417,14 @@ def test_two_layers_of_a_row_kernel_lower_its_launches_once(step):
 
     one = launched(1)
     assert one and len(launched(2)) == len(one)
+
+
+def test_a_norm_then_an_activation_lowers_its_reverse_inside_a_steps_gradient():
+    """A norm with ELU after it, its forward and its reverse lowered for an H100 inside a step's gradient: the
+    reverse launch's trace runs within the step's own backward pass, where a pullback of the activation
+    did not trace."""
+    loss, args = _norm_step(384, 2048, jax.nn.elu)
+    assert _kernel_launches(loss, args, "sm90", 1, ("rms_norm",))[0]
 
 
 def test_two_mamba_layers_lower_the_template_scans_launches_once():

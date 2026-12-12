@@ -61,7 +61,7 @@ from jax.experimental import pallas as pl
 from jax.extend import core
 
 from dew.mesh import logical_spec
-from dew.nn.derivative_kinds import KernelGlue, marked_call_p
+from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import LogicalShape, Realization, Statement, bind, with_gradients_formed
 from dew.nn.kernels import launches
 
@@ -272,26 +272,6 @@ class _Logical:
         return bind(Statement("test_the_fused_norms_and_products_hold_every_order", meaning=self.function),
                     Realization(self.function, kind=KernelGlue(), tile=LogicalShape(self.shape)))(y)
 
-
-
-@functools.lru_cache(maxsize=256)
-def _warpgroup_lowers(epilogue, reverse: bool) -> bool:
-    """Whether Mosaic GPU's warpgroup rules lower a norm launch's `epilogue` (the launch's prepared hook of a
-    `_Logical` activation), or with `reverse` its derivative: each operation at any depth of the activation's
-    graph `elementwise` admitted (`_traced`), or of its derivative's at the same logical shape, a rule's or a
-    marked span's, which lowers as its body (`templates.hooks.lowers`' reading). Where not, the launch's whole
-    tiles take Triton's masked launch too (`rows.reduce_rows`' `mosaic`), whose rules `elementwise` admitted
-    it by (an ELU's `expm1`, which Triton lowers and Mosaic GPU does not). The activation's own function is
-    traced, its derivative forward as the reverse launch takes it (`_reverse_terms`)."""
-    if epilogue is None:
-        return True
-    logical = epilogue.source
-    shaped = jax.ShapeDtypeStruct(logical.shape, jnp.float32)
-    closed = (jax.make_jaxpr(lambda y: jax.jvp(logical.function, (y,), (jnp.ones_like(y),)))(shaped)
-              if reverse else _traced(logical.function, logical.shape))
-    rules = launches.mosaic_gpu_rules()
-    return all(equation.primitive in rules or equation.primitive is marked_call_p
-               for equation in programs.equations(closed.jaxpr))
 
 
 def _placed(operands, spec: jax.sharding.PartitionSpec | None, *, whole_last: int) -> bool:
@@ -594,10 +574,12 @@ def _forward_rows(x, branch, scale, gate, *, row_block: int, warps: int, epsilon
         return (y, stream), mean + epsilon
 
     stream_dtype = x.dtype
+    # Triton's tiles at every width: the template's warpgroup reduction fails Mosaic GPU's layout inference
+    # at whole tiles (an H100's 2048-wide row), and no receipt times it.
     y, stream, mean_square = rows.reduce_rows(
         (x, branch, gate), terms, finish, name="rms_norm_forward",
         dtypes=(out, None if branch is None else stream_dtype), interpret=interpret, weight=scale,
-        row_block=row_block, warps=warps, mosaic=_warpgroup_lowers(epilogue, reverse=False))
+        row_block=row_block, warps=warps, mosaic=False)
     return y, stream, mean_square
 
 
@@ -726,11 +708,12 @@ def _reverse_rows(x, scale, gate, mean_square, dy, ds, *, row_block: int, progra
             dx = dx + ds
         return (dx, dgate), dy * normalized
 
+    # Triton's tiles at every width, as the forward's.
     dx, dgate, partial = rows.reduce_rows(
         (x, gate, dy, ds), terms, finish, name="rms_norm_backward",
         dtypes=(x.dtype, None if gate is None else gate.dtype), interpret=interpret, weight=scale,
         statistics=mean_square, row_block=row_block, warps=warps, programs=programs,
-        mosaic=_warpgroup_lowers(epilogue, reverse=True))
+        mosaic=False)
     return dx, dgate, partial
 
 
@@ -1128,9 +1111,10 @@ def _pointwise(*operands, name: str, parts: tuple, output_parts: tuple, dtypes: 
     from dew.nn.kernels.templates import rows
 
     forward, backward = _swiglu_arithmetic(gate_dtype, up_dtype, interpret)
+    # Triton's tiles at every width, as the norm's: no receipt or lowering check covers the warpgroup map.
     return rows.pointwise(operands, backward if reverse else forward, name=name, parts=parts,
                           output_parts=output_parts, dtypes=dtypes, interpret=interpret, block=config.block,
-                          warps=config.warps)
+                          warps=config.warps, mosaic=False)
 
 
 @dataclasses.dataclass(frozen=True)
