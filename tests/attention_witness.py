@@ -48,7 +48,7 @@ CAPS = {"capped": 3.0, "bounded": 3.0}
 
 
 def walk_factor(width: int) -> float:
-    return float(np.float32(attention_mosaic.logit_scale(width, None) * LOG2E))
+    return float(np.float32(template.logit_scale(width, None) * LOG2E))
 
 
 @functools.cache
