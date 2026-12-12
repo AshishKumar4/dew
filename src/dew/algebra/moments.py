@@ -14,7 +14,7 @@ import jax.numpy as jnp
 
 from dew.algebra import derive, engine, walks
 from dew.algebra.forms import Derived, WalkLaw
-from dew.nn.derivatives import marked
+from dew.nn.derivatives import Realization, Statement, bind, marked
 from dew.nn.float_bits import stored_zero
 
 SATURATION = engine.Saturation(growth=64, depth=4)
@@ -210,11 +210,7 @@ def chunked_moments(x: jax.Array, w: jax.Array, *, tile: int,
             return _cast_back(masked_moments(tiled["x"][0], tiled["mask"][0]), work, out_dtype)
         finished = _eval_derived(derived("masked", tiled["x"].ndim - 1), tiled, mode)
         return _cast_back(finished, work, out_dtype)
-    out_dtype = _floating_dtype(x_arr, w_arr)
-    work = _working_dtype(out_dtype)
-    x_obs, w_obs = _observed(_present(w_arr, x_arr), x_arr, w_arr)
-    tiled = _tiled({"x": x_obs.astype(work), "w": w_obs.astype(work)}, tile)
-    return _cast_back(_eval_derived(derived("weighted", tiled["x"].ndim - 1), tiled, mode), work, out_dtype)
+    return _weighted_walk("weighted", tile, mode)(x_arr, w_arr)
 
 
 def chunked_covariance(x: jax.Array, y: jax.Array, w: jax.Array, *, tile: int,
@@ -223,9 +219,33 @@ def chunked_covariance(x: jax.Array, y: jax.Array, w: jax.Array, *, tile: int,
     chunks using derived Chan-Golub-LeVeque forms. Operands broadcast to a common shape of rank >= 1 and
     positive walked extent divisible by `tile`, with nonnegative `w` promoted to one floating dtype
     (accumulated in at least float32 for narrow float16/bfloat16 inputs and cast back)."""
-    x_arr, y_arr, w_arr = jnp.asarray(x), jnp.asarray(y), jnp.asarray(w)
-    out_dtype = _floating_dtype(x_arr, y_arr, w_arr)
-    work = _working_dtype(out_dtype)
-    x_arr, y_arr, w_arr = _observed(_present(w_arr, x_arr, y_arr), x_arr, y_arr, w_arr)
-    tiled = _tiled({"x": x_arr.astype(work), "y": y_arr.astype(work), "w": w_arr.astype(work)}, tile)
-    return _cast_back(_eval_derived(derived("covariance", tiled["x"].ndim - 1), tiled, mode), work, out_dtype)
+    return _weighted_walk("covariance", tile, mode)(jnp.asarray(x), jnp.asarray(y), jnp.asarray(w))
+
+
+@functools.cache
+def _weighted_walk(kind: Literal["weighted", "covariance"], tile: int, mode: Literal["walk", "merge"]):
+    """A weighted walk of `kind` in `tile`-wide chunks bound to its written law over the operands broadcast
+    to one shape (`weighted_moments`, `weighted_covariance`): its value the derived walk's, its derivatives
+    the law's at every order, so a tile of no weight keeps its observations' one-sided weight derivatives
+    (the limit no walk's state holds where a side's count is zero)."""
+    law = {"weighted": weighted_moments, "covariance": weighted_covariance}[kind]
+
+    def walked(*operands):
+        *values, w = operands
+        out_dtype = _floating_dtype(*operands)
+        work = _working_dtype(out_dtype)
+        *observed, w = _observed(_present(w, *values), *values, w)
+        names = ("x", "w") if kind == "weighted" else ("x", "y", "w")
+        tiled = _tiled({name: value.astype(work) for name, value in zip(names, (*observed, w), strict=True)},
+                       tile)
+        return _cast_back(_eval_derived(derived(kind, tiled["x"].ndim - 1), tiled, mode), work, out_dtype)
+
+    def written(*operands):
+        out_dtype = _floating_dtype(*operands)
+        work = _working_dtype(out_dtype)
+        return _cast_back(law(*(value.astype(work) for value in jnp.broadcast_arrays(*operands))), work,
+                          out_dtype)
+
+    name = {"weighted": "test_the_weighted_moments_walk_holds_every_order",
+            "covariance": "test_the_covariance_merge_holds_every_order"}[kind]
+    return bind(Statement(name, meaning=written), Realization(walked))

@@ -174,16 +174,20 @@ def test_masked_moments_ignore_empty_tiles_and_merge_their_neighbors(mode):
 
 
 @pytest.mark.parametrize("mode", ["walk", "merge"])
-def test_a_zero_mass_tiles_observations_keep_their_one_sided_weight_derivative(mode):
-    """A tile of no weight adds nothing, and its finite observations keep the weight derivative the written
-    law gives them: `x = [2, 2, 3, 3]` under `w = [1, 0, 0, 0]` in tiles of two, the variance's derivative
-    along each of the empty tile's weights `(3 - 2)^2 = 1`."""
+def test_a_zero_mass_tiles_observations_keep_their_one_sided_weight_derivatives(mode):
+    """A tile of no weight adds nothing, and its finite observations keep the weight derivatives the written
+    law gives them at every order: `x = [2, 2, 3, 3]` under `w = [1, 0, v, 0]` in tiles of two has the
+    variance `v / (1 + v)^2`, its derivatives at `v = 0` one and minus four."""
     from dew.algebra import moments
 
     x = jnp.asarray([[2., 2., 3., 3.]], jnp.float32)
-    w = jnp.asarray([[1., 0., 0., 0.]], jnp.float32)
-    found = jax.grad(lambda w: moments.chunked_moments(x, w, tile=2, mode=mode)[1].sum())(w)
-    np.testing.assert_array_equal(found, [[0., 0., 1., 1.]])
+
+    def variance(v):
+        return moments.chunked_moments(x, jnp.zeros((1, 4), jnp.float32).at[0, 0].set(1.0).at[0, 2].set(v),
+                                       tile=2, mode=mode)[1].sum()
+
+    found = (jax.grad(variance)(jnp.float32(0)), jax.grad(jax.grad(variance))(jnp.float32(0)))
+    assert_within_roundings(np.asarray(found), np.asarray([1.0, -4.0]), roundings=8, dtype=np.float32)
 
 
 @pytest.mark.parametrize("mode", ["walk", "merge"])

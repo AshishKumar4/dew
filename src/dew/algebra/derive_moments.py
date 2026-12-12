@@ -464,14 +464,13 @@ def moment_decoupled(slot) -> list:
     and its central sum `t`, each in its own monoid's slot (the counts and first sums walk as the plain sums
     they are), and two sides join as
 
-        t = t_0 + t_1 + sign ((rx_1 - rx_0) (ry_1 - ry_0) (n_0 / n) n_1 - e_0 - e_1),   n = n_0 + n_1,
+        t = t_0 + t_1 + sign (mx_1 - mx_0) (my_1 - my_0) (n_0 / n) n_1,   n = n_0 + n_1,
 
-    each side's mean its first sum over its count (one where the count is zero) and `rx_k` that mean, or the
-    other side's where side `k` holds no mass. An empty side adds nothing, and its recentering `e_k = rx sy_k
-    + ry sx_k - rx ry n_k` about the other side's mean (zero there, its sums zero) gives a finite observation
-    of zero weight the one-sided weight derivative the written law gives it, `(x - rx)(y - ry)`. A tile's own
-    central sum is taken about its own means, a masked entry's centered factors selected out before they
-    multiply, so its NaN reaches no derivative."""
+    each mean its first sum over its count, one where the count is zero (its sums zero), so an empty side adds
+    nothing. A tile's own central sum is taken about its own means, a masked entry's centered factors
+    selected out before they multiply. Its values are the law's; where a side holds no mass a derivative
+    along its weights is the limit the walk's state does not hold, so a walk a program differentiates binds
+    the written law (`dew.algebra.moments`)."""
     t, u, sx, sy, n, x, y, w, mask, z = vars_("t u sx sy n x y w mask z", Term)
     axes = var("axes", Vec[i64])
     to_x, to_n = vars_("to_x to_n", Vec[i64])
@@ -495,31 +494,19 @@ def moment_decoupled(slot) -> list:
     def times(left: Term, right: Term) -> Term:
         return left.binary(String("mul"), right, multiplied)
 
-    def massive(count: Term) -> Term:
-        return count.compare(String("gt"), zero_n, greater)
-
     def mean(total: Term, count: Term) -> Term:
-        return total.binary(String("div"), massive(count).select(one_n, count), divided)
+        held = count.compare(String("gt"), zero_n, greater).select(one_n, count)
+        return total.binary(String("div"), held, divided)
 
     def state(side: int) -> tuple[Term, ...]:
         return tuple(Term.state(at, side) for at in (i, i_n, i_sx, i_sy))
 
     def joined(first: tuple[Term, ...], second: tuple[Term, ...], signs: int) -> Term:
         (t0, n0, x0, y0), (t1, n1, x1, y1) = first, second
-        own0, own1 = (mean(x0, n0), mean(y0, n0)), (mean(x1, n1), mean(y1, n1))
-        r0 = tuple(massive(n0).select(theirs, mine) for mine, theirs in zip(own0, own1, strict=True))
-        r1 = tuple(massive(n1).select(theirs, mine) for mine, theirs in zip(own1, own0, strict=True))
-        dx, dy = (minus(right, left) for left, right in zip(r0, r1, strict=True))
+        dx, dy = (minus(mean(right, n1), mean(left, n0)) for left, right in ((x0, x1), (y0, y1)))
         cross = times(times(dx, dy), times(mean(n0, plus(n0, n1)), n1))
-
-        def recentered(reference: tuple[Term, ...], sum_x: Term, sum_y: Term, count: Term) -> Term:
-            rx, ry = reference
-            return minus(plus(times(rx, sum_y), times(ry, sum_x)), times(times(rx, ry), count))
-
-        empty = plus(massive(n0).select(recentered(r1, x0, y0, n0), zero_n),
-                     massive(n1).select(recentered(r0, x1, y1, n1), zero_n))
-        both, joint = plus(t0, t1), minus(cross, empty)
-        return plus(both, joint) if signs == 1 else minus(both, joint)
+        both = plus(t0, t1)
+        return plus(both, cross) if signs == 1 else minus(both, cross)
 
     def lifted(total: Term) -> Term:
         return mean(total, n).shaped(String("broadcast_in_dim"), lift_x)
