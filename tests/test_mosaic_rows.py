@@ -1,0 +1,127 @@
+"""Whole rows and packed tiles through interpretation and device compilation."""
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+from generation_support import COMPILES_ON_CPU
+from kernel_compile import lowered_for
+
+from dew.nn.kernels import generation, tuning
+from dew.nn.kernels.templates import assembled, outputs, report, rows
+
+pytestmark = [pytest.mark.kernel, COMPILES_ON_CPU]
+
+
+def _check(call, args, expected, chip="sm90"):
+    with generation.assumed(chip, interpreted=True):
+        got = call(*map(jnp.asarray, args), interpret=True)
+    assert jax.tree.structure(got) == jax.tree.structure(expected)
+    for a, b in zip(jax.tree.leaves(got), jax.tree.leaves(expected), strict=True):
+        np.testing.assert_array_equal(a, b, strict=True)
+    with generation.assumed(chip), report.refusals():
+        def lower():
+            return lowered_for(lambda *xs: call(*xs, interpret=False), tuning.shapes(args), chip)
+
+        executable = report.compiled(lower(), relower=lower)
+        assert not report.misses()
+        return assembled.binaries(executable)
+
+
+def test_a_padded_rows_first_two_choices_and_total_share_one_warpgroup():
+    def choose(row, x):
+        indices = row.iota(x.size)
+        empty = row.full(x.size, 0, jnp.int32)
+
+        def step(i, state):
+            scores, ranks = state
+            _, best = row.argmax(scores)
+            return jnp.where(indices == best, -jnp.inf, scores), jnp.where(indices == best, i + 1, ranks)
+
+        _, ranks = jax.lax.fori_loop(0, 2, step, (x, empty))
+        return ranks, x + row.sum(jnp.where(x > 0, x, 0))
+
+    def launch(x, *, interpret):
+        def result(source):
+            return tuple(outputs.output(t, outputs.axis(source, 0), outputs.axis(source, 1))
+                         for t in (jnp.int32, jnp.float32))
+
+        return rows.map_rows(x, choose, out_type=result, name="rank", pad=-jnp.inf)
+
+    x = np.ones((2, 257), np.float32)
+    x[:, (3, 256)] = 7
+    ranks = np.zeros((2, 384), np.int32)
+    ranks[:, (3, 256)] = (1, 2)
+    expected = np.pad(x + x.sum(1, keepdims=True), ((0, 0), (0, 127)), constant_values=-np.inf)
+    kernel, = _check(launch, (x,), (ranks, expected))
+    assert kernel.threads == 128
+
+
+@pytest.mark.parametrize("transpose", [True, False])
+def test_a_block_transform_bounds_each_matrix_before_packing(transpose):
+    def packed(x, scale):
+        value = (x * scale).astype(jnp.uint8)
+        pairs = value.reshape(value.shape[0], -1, 2).astype(jnp.uint32)
+        shifts = jax.lax.broadcasted_iota(jnp.uint32, pairs.shape, 2) * jnp.uint32(4)
+        return (pairs << shifts).sum(-1).astype(jnp.uint8), value.reshape(value.shape[0], -1, 16).max(-1)
+
+    def launch(x, live, scale, *, interpret):
+        settings = dict(block=16, transpose=transpose, interpret=interpret, live=live)
+        codes = rows.map_blocks(x, packed, name="codes", code_dtype=jnp.uint8, pack=2, tensor=scale,
+                                **settings)
+        data = rows.map_blocks(x, lambda v: (2 * v).astype(jnp.bfloat16), name="values", decoded=True,
+                               code_dtype=jnp.bfloat16, **settings)
+        return (*codes, data)
+
+    x = np.random.default_rng(16).integers(0, 8, (2, 48, 160)).astype(np.float32)
+    wanted = (x * 2).astype(np.uint8)
+    wanted[:, 37:] = 0
+    data = wanted.astype(jnp.bfloat16)
+    if transpose:
+        wanted = wanted.swapaxes(-1, -2)
+    codes = wanted[..., ::2] + 16 * wanted[..., 1::2]
+    scales = wanted.reshape(*wanted.shape[:-1], -1, 16).max(-1)
+    _check(launch, (x, np.array(37, np.int32), np.array(2, np.float32)), (codes, scales, data), "sm103")
+
+
+@pytest.mark.parametrize("width", [127, 256])
+def test_a_packed_map_separates_ranges_and_preserves_result_types(width):
+    def launch(x, dy, *, interpret):
+        return rows.pointwise((x, dy), lambda a, b, d: (a * d, b * d, a + b), parts=(2, 1),
+                              results=(2, 1), dtypes=(x.dtype, dy.dtype), name="split", interpret=interpret)
+
+    x = np.random.default_rng(17).integers(-3, 4, (3, 2 * width)).astype(jnp.bfloat16)
+    dy = np.full((3, width), 2, np.float32)
+    a, b = np.split(x, 2, axis=1)
+    _check(launch, (x, dy), (x + x, (a + b).astype(np.float32)))
+
+
+@pytest.mark.parametrize("width", [128, 151, 8192, 8320])
+def test_a_row_reduction_precedes_the_map_and_partials_keep_their_residue(width):
+    def launch(x, weight, *, interpret):
+        def terms(value, *, weight, statistic, mask):
+            return value, value
+
+        def finish(value, total):
+            return (value + total[:, None], None), total
+
+        y, _, stats = rows.reduce_rows((x,), terms, finish, name="total", interpret=interpret,
+                                       dtypes=(x.dtype, None))
+
+        def reverse(value, *, weight, statistic, mask):
+            return value * weight, (value, statistic)
+
+        def gradient(held, total):
+            value, statistic = held
+            return (value - total[:, None], statistic[:, None] + value), value
+
+        dx, dg, partial = rows.reduce_rows((x,), reverse, gradient, weight=weight, statistics=stats,
+                                           name="partials", programs=2, interpret=interpret,
+                                           dtypes=(x.dtype, x.dtype))
+        return y, dx, dg, partial
+
+    x = np.random.default_rng(7).integers(-3, 4, (12, width)).astype(np.float32)
+    weight = np.arange(3, dtype=np.float32)[:, None] * np.ones((3, width), np.float32)
+    total = x.sum(1, keepdims=True)
+    dx = x - (x * np.tile(weight, (4, 1))).sum(1, keepdims=True)
+    _check(launch, (x, weight), (x + total, dx, x + total, x[:6] + x[6:]))
