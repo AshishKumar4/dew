@@ -111,8 +111,8 @@ _COMPILE_MARK = pytest.StashKey[tuple[int, int]]()
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_teardown(item, nextitem):
     """Mark this case cold only for misses this pytest process observed within it
-    (`CompileAccounting.sample`): native compile-cache misses (`compiled`) and stored derivations derived afresh
-    (`derived`)."""
+    (`CompileAccounting.sample`): native compile-cache misses (`compiled`) and stored derivations
+    derived afresh (`derived`)."""
     yield
     if _accounting is not None and (mark := item.stash.get(_COMPILE_MARK, None)) is not None:
         for name, before, after in zip(("compiled", "derived"), mark, _accounting.sample(), strict=True):
