@@ -1897,6 +1897,31 @@ def test_dews_weighted_selection_reads_the_records_grains_mix_reads(weights, len
         ProportionalSelection((*lengths[:-1], 0), weights)
 
 
+@pytest.mark.parametrize("by", ["records", "tokens"])
+def test_a_member_absent_from_a_restored_mix_starts_at_its_first_row(by):
+    """Restoring the same snapshot to a live or a freshly opened mix gives the same suffix, including
+    a new member which the live mix has already opened and read."""
+    from dew.data.mixing import KeyedMix, TokenDeficit
+
+    def reader(keys):
+        parents = [pygrain.MapDataset.source([{"id": f"{key}{i}"} for i in range(12)]).to_iter_dataset()
+                   for key in keys]
+        weights = [1] * len(keys)
+        return iter(KeyedMix(parents, weights, keys) if by == "records" else
+                    TokenDeficit(parents, weights, keys, tokens=lambda row: 1, names=keys, labels=keys,
+                                 streaks=[None] * len(keys)))
+
+    with contextlib.closing(reader(["a"])) as old, contextlib.closing(reader(["a", "b"])) as live:
+        next(old)
+        saved = old.get_state()
+        list(itertools.islice(live, 6))
+        live.set_state(saved)
+        with contextlib.closing(reader(["a", "b"])) as fresh:
+            fresh.set_state(saved)
+            assert [r["id"] for r in itertools.islice(live, 6)] == [
+                r["id"] for r in itertools.islice(fresh, 6)]
+
+
 @pytest.mark.parametrize("weights, sizes", [((1, 10, 15), (50, 200, 400)), ((1.0, 1.0), (300, 40)),
                                             ((0.3, 0.7), (1000, 1000))])
 def test_an_epoch_of_repeated_corpora_ends_where_grains_mix_has_read_every_one_once(weights, sizes):
