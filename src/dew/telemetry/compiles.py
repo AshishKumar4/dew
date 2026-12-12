@@ -9,7 +9,7 @@ import threading
 import time
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
-from typing import ClassVar
+from typing import ClassVar, Self
 
 import jax
 
@@ -259,7 +259,7 @@ class Compiles:
     def count(self) -> int:
         return len(self.seconds)
 
-    def __enter__(self) -> "Compiles":
+    def __enter__(self) -> Self:
         _listening()
         with _open_lock:
             _open.append(self)
