@@ -1,6 +1,4 @@
-"""The MXFP8 operand form (`formats.MxFp8`: E4M3 codes, an E8M0 power-of-two scale every 32 depths, OCP MX)
-and its grouped product's portable arm (`gemm.mxfp8_product`, row 4519), on the CPU."""
-
+"""MXFP8 projection arithmetic, device selection and epilogue identity."""
 
 import jax
 import jax.numpy as jnp
@@ -10,12 +8,21 @@ from reference_error import assert_as_exact, with_gradients
 
 from dew.nn.kernels import formats, gemm, generation, projections, selection
 
-SEEDS = 8
+
+def test_mxfp8_training_selects_both_measured_orientations_on_blackwell_ultra():
+    def project(x, w):
+        return projections.mxfp8_projection(x, w, jnp.array([x.shape[0] // 128]), out_dtype=x.dtype)
+
+    for rows, expected in ((12288, "mosaic"), (4096, "xla")):
+        with generation.assumed("sm103"), generation.routes() as routes:
+            inputs = [jax.ShapeDtypeStruct(shape, jnp.bfloat16)
+                      for shape in ((rows, 4096), (4096, 12288), (rows, 12288))]
+            jax.eval_shape(lambda x, w, g: jax.vjp(project, x, w)[1](g), *inputs)
+        assert [r.kernel for r in routes if r.choice == "mxfp8"] == [expected, expected]
 
 
 def test_an_mxfp8_projections_training_step_is_on_par():
-    """`projections.mxfp8_projection`'s output and both gradients (check 1), against float32 sums of the
-    decoded operands."""
+    """Check both gradients and the output against sums of decoded values."""
     blocks = jnp.asarray([1, 0, 2], jnp.int32)
 
     def projection(x, w):
@@ -24,7 +31,7 @@ def test_an_mxfp8_projections_training_step_is_on_par():
 
     plain = mx_matrix.recipe_truth(blocks, jnp.float32)
     assert_as_exact(jax.jit(with_gradients(projection)), jax.jit(with_gradients(plain)), step_operands,
-                    "mxfp8 training step", seeds=SEEDS,
+                    "mxfp8 training step", seeds=8,
                     truth_fn=with_gradients(mx_matrix.recipe_truth(blocks)))
 
 
@@ -48,22 +55,12 @@ def test_a_block_scaled_products_receipt_cell_runs_the_template_unnamed():
 
 
 def test_a_block_scaled_products_cell_is_its_launch_walk_and_its_epilogues_program():
-    """`gemm.block_scaled_cell` (row 16025): two functions of one program one cell; a constant's values,
-    a nested one's too, and a side's extents in its program; an epilogue closing over a tracer none."""
+    """Match epilogues by computation, including nested constants and side shapes."""
     lhs = formats.NvFp4Block.quantized(jnp.ones((128, 256), jnp.float32))
     matrices = formats.NvFp4Block.quantized(jnp.ones((1, 128, 256), jnp.float32))
 
-    def scaled(acc, scale):
-        return (acc * scale[:, None]).astype(jnp.bfloat16)
-
-    def scaled_again(acc, scale):
-        return (acc * scale[:, None]).astype(jnp.bfloat16)
-
-    def activated(acc, scale):
-        return jax.nn.relu(acc * scale[:, None]).astype(jnp.bfloat16)
-
-    def transposed(acc, scale):
-        return (acc * scale[:, None]).T.astype(jnp.bfloat16)
+    def scale(transform=lambda values: values):
+        return lambda acc, factors: transform(acc * factors[:, None]).astype(jnp.bfloat16)
 
     def cell(**options):
         return gemm.block_scaled_cell(lhs, matrices, sides=(jnp.ones((128,), jnp.float32),),
@@ -74,7 +71,6 @@ def test_a_block_scaled_products_cell_is_its_launch_walk_and_its_epilogues_progr
         return lambda acc, scale: (acc * scale[:, None] + offset[None, :]).astype(jnp.bfloat16)
 
     def nested(by):
-        # A constant captured within a nested program, an equal one made apart each time.
         offset = jnp.full((128,), by, jnp.float32)
 
         @jax.jit
@@ -86,18 +82,17 @@ def test_a_block_scaled_products_cell_is_its_launch_walk_and_its_epilogues_progr
         return (acc + jnp.sum(side, axis=1)[:, None]).astype(jnp.bfloat16)
 
     def summed(columns):
-        # A side's rows summed into each row: a side of other columns sums another count of values.
         return gemm.block_scaled_cell(lhs, matrices, sides=(jnp.ones((128, columns), jnp.float32),),
                                       dtypes=(jnp.dtype(jnp.bfloat16),), dense=True, epilogue=row_summed)
 
-    dense = cell(dense=True, epilogue=scaled)
-    assert cell(dense=True, epilogue=scaled_again) == dense
+    dense = cell(dense=True, epilogue=scale())
+    assert cell(dense=True, epilogue=scale()) == dense
     assert cell(dense=True, epilogue=shifted(1.0)) == cell(dense=True, epilogue=shifted(1.0))
     assert cell(dense=True, epilogue=nested(1.0)) == cell(dense=True, epilogue=nested(1.0))
     assert cell(dense=True, epilogue=nested(1.0)) != cell(dense=True, epilogue=nested(2.0))
     assert summed(32) != summed(64)
-    assert len({dense, cell(dense=False, epilogue=scaled), cell(dense=True, epilogue=activated),
-                cell(dense=True, epilogue=transposed), cell(dense=True),
+    assert len({dense, cell(dense=False, epilogue=scale()), cell(dense=True, epilogue=scale(jax.nn.relu)),
+                cell(dense=True, epilogue=scale(jnp.transpose)), cell(dense=True),
                 cell(dense=True, epilogue=shifted(1.0)), cell(dense=True, epilogue=shifted(2.0))}) == 7
 
     cells = []
