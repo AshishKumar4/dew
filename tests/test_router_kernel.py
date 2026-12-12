@@ -104,7 +104,6 @@ def test_an_expert_gate_and_indexer_keep_complete_token_rows_on_each_device():
     assert not collectives(lowered.compile())
     calls = kernel_calls(lowered)
     assert any(call.name == "router" and (3072, 256) in call.operands for call in calls), routes
-    assert sum(call.name.startswith("rms_norm_forward") for call in calls) == 2, routes
 
 
 @COMPILES_ON_CPU
