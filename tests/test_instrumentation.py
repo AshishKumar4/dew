@@ -18,11 +18,13 @@ import numpy as np
 import optax
 import pytest
 from affine_run import BATCH, FEATURES, TimingRegression as Regression, batches as batches
+from jax import ad_checkpoint
 from jax.sharding import NamedSharding, PartitionSpec as P
 from recording import RecordingTracker
 
 from dew._cache import autotune_dir
 from dew.data.dataset import Loader
+from dew.telemetry import hlo
 from dew.telemetry.instrumentation import StepFlops, hlo_flops, step_flops
 from dew.training import Layout, Observe, Trainer, TrainerAdvanced
 from dew.training.interval import Interval, logged_scalars
@@ -554,3 +556,39 @@ def a_run_prepared_on_a_gpu_keeps_its_picks_where_the_policy_puts_them(tmp_path)
     picks = pathlib.Path(autotune_dir(str(cache)))
     assert any(path.is_file() for path in picks.rglob("*"))
     assert not (cache / "xla_gpu_per_fusion_autotune_cache_dir").exists()
+
+
+def _keyed(module) -> set[tuple[str, str, str]]:
+    """Each frontend attribute of `module`'s instructions, as its instruction's name, its key and its value."""
+    return {(each.name, key, value) for each in hlo.instructions(module)
+            for key, value in each.proto.frontend_attributes.map.items()}
+
+
+def test_a_programs_hlo_text_reads_back_the_checkpoint_names_xla_holds():
+    """A program naming checkpointed values (JAX's keys `checkpoint_name/<result>/<name>`, which XLA's own
+    parser cannot read, a name's space and comma among them) reads back from the HLO text XLA writes of it
+    with every frontend attribute XLA holds (`hlo.module_from_text`)."""
+    def step(x):
+        named = ad_checkpoint.checkpoint_name(jnp.sin(x), "o_proj")
+        return ad_checkpoint.checkpoint_name(named * 3.0, "logits, whole") * 2.0
+
+    lowered = jax.jit(step).lower(jnp.ones(8, jnp.float32))
+    held = _keyed(lowered.compiler_ir("hlo"))
+    assert {key for _, key, _ in held} >= {"checkpoint_name/0/o_proj", "checkpoint_name/0/logits, whole"}, held
+    assert _keyed(hlo.module_from_text(lowered.as_text(dialect="hlo"))) == held
+
+
+def test_hlo_text_keeps_every_frontend_attribute_key_and_all_else_as_written():
+    """`hlo.module_from_text` gives a module and its instructions each frontend attribute under its key as
+    written, whether XLA's parser reads that key (one written with the reader's own encoding prefix among
+    them) or not, and reads all else as XLA does: a string that writes attributes stays that string."""
+    module = hlo.module_proto(hlo.module_from_text(
+        'HloModule m, frontend_attributes={dew-key-="module", run/0="1"}\n\n'
+        "ENTRY e {\n"
+        '  p = f32[2]{0} parameter(0), metadata={op_name="frontend_attributes={a/b=\\"\\"}"}\n'
+        '  ROOT n = f32[2]{0} negate(p), frontend_attributes={b/0/x y="2", plain="3"}\n'
+        "}\n"))
+    assert dict(module.frontend_attributes.map) == {"dew-key-": "module", "run/0": "1"}
+    parameter, negated = module.computations[0].instructions
+    assert parameter.metadata.op_name == 'frontend_attributes={a/b=""}'
+    assert dict(negated.frontend_attributes.map) == {"b/0/x y": "2", "plain": "3"}

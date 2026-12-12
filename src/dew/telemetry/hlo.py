@@ -28,6 +28,7 @@ from __future__ import annotations
 import functools
 import importlib
 import importlib.resources
+import re
 from collections.abc import Iterator, Set as AbstractSet
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
@@ -96,11 +97,92 @@ def message_class(name: str) -> type[Message]:
     return message_factory.GetMessageClass(pool().FindMessageTypeByName(name))
 
 
+_LEXED_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_.\-]*")
+"""A frontend attribute's key XLA's HLO parser reads (hlo_lexer.cc: an identifier followed by `=`)."""
+
+_ENCODED_KEY = "dew-key-"
+"""The prefix of a key `module_from_text` writes for one XLA's parser cannot read, its UTF-8 bytes in hex."""
+
+_STRING_OR_ATTRIBUTES = re.compile(r'"(?:[^"\\]|\\.)*"|(?<![\w.\-])frontend_attributes=\{', re.S)
+_KEY_END = re.compile(r'=(?=["{])')
+_PAST_KEY = re.compile(r"[}\n]")
+_SPACE = re.compile(r"\s*")
+_STRING = re.compile(r'"(?:[^"\\]|\\.)*"', re.S)
+
+
 def module_from_text(text: str) -> NativeModule:
     """The HLO module `text` writes (an XLA dump file, a test's module), parsed by XLA's own HLO parser, which
-    `instructions` reads as it reads a compiled one."""
+    `instructions` reads as it reads a compiled one.
+
+    XLA's printer writes a frontend attribute's key as it is, but its parser reads only a key `_LEXED_KEY`
+    matches, so a module whose keys hold another character reads back from no text XLA writes of it: JAX
+    names a checkpointed value `checkpoint_name/<result>/<name>` (jax/_src/ad_checkpoint.py). Each such key
+    is parsed as `_ENCODED_KEY` and its bytes in hex (`_readable_keys`), and the parsed module is given its
+    own keys back through its proto, so a reader finds the names its program stated."""
     # jaxlib's binding of XLA's parser (`jaxlib._hlo`), which no typed module states.
-    return importlib.import_module("jaxlib._hlo").hlo_module_from_text(text)
+    native = importlib.import_module("jaxlib._hlo")
+    readable, encoded = _readable_keys(text)
+    module = native.hlo_module_from_text(readable)
+    if not encoded:
+        return module
+    proto: Any = module_proto(module)
+    for attributes in (proto.frontend_attributes, *(instruction.frontend_attributes
+                                                    for computation in proto.computations
+                                                    for instruction in computation.instructions)):
+        for key in [key for key in attributes.map if key.startswith(_ENCODED_KEY)]:
+            value = attributes.map[key]
+            del attributes.map[key]
+            attributes.map[bytes.fromhex(key[len(_ENCODED_KEY):]).decode()] = value
+    return native.XlaComputation(proto.SerializeToString()).get_hlo_module()
+
+
+def _readable_keys(text: str) -> tuple[str, bool]:
+    """`text` with each key of its frontend attributes (`frontend_attributes={key="value",key={...}}`, the
+    module's and its instructions') that XLA's parser cannot read written `_ENCODED_KEY` and its UTF-8 bytes in
+    hex, as is a key already so prefixed; all else, a quoted string's contents among it, as it is. And whether
+    any key was. A key ends at its first `="` or `={`, as XLA's printer writes it."""
+    pieces: list[str] = []
+    kept = 0
+    encoded = False
+    found = _STRING_OR_ATTRIBUTES.search(text)
+    while found is not None:
+        at = found.end()
+        if found.group().startswith("frontend_attributes"):
+            while (at := _SPACE.match(text, at).end()) < len(text) and text[at] != "}":
+                equals = _KEY_END.search(text, at)
+                # A key runs to its `=` within its line and its braces; past them, the rest is left as it is.
+                if equals is None or _PAST_KEY.search(text, at, equals.start()):
+                    break
+                key = text[at:equals.start()]
+                if not _LEXED_KEY.fullmatch(key) or key.startswith(_ENCODED_KEY):
+                    pieces += [text[kept:at], _ENCODED_KEY, key.encode().hex()]
+                    kept = equals.start()
+                    encoded = True
+                at = _SPACE.match(text, _value_end(text, equals.end())).end()
+                if not text.startswith(",", at):
+                    break
+                at += 1
+        found = _STRING_OR_ATTRIBUTES.search(text, at)
+    return "".join([*pieces, text[kept:]]), encoded
+
+
+def _value_end(text: str, start: int) -> int:
+    """The index past the frontend attribute value `text` holds at `start`: a quoted string (its escapes
+    skipped) or a JSON dict (its strings skipped, its braces counted)."""
+    if text.startswith('"', start):
+        string = _STRING.match(text, start)
+        return len(text) if string is None else string.end()
+    depth, at = 0, start
+    while at < len(text):
+        if text[at] == '"':
+            string = _STRING.match(text, at)
+            at = len(text) if string is None else string.end()
+            continue
+        depth += {"{": 1, "}": -1}.get(text[at], 0)
+        at += 1
+        if depth == 0:
+            break
+    return at
 
 
 def collective_groups(module: NativeModule | bytes, collectives: AbstractSet[tuple[str, str]]
