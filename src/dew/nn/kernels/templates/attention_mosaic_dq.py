@@ -16,7 +16,6 @@ from dew.nn.kernels.templates import (
     mosaic_sm100,
     outputs,
     placed,
-    resources,
     stores,
     swizzling,
 )
@@ -27,23 +26,19 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     _coords,
     _rows,
     _Spans,
-    alike_places,
     column_share,
     head_layout,
     head_slice,
     head_unlayout,
     held_params,
     issued_into,
-    modelled,
     param_types,
     placed_scratch,
-    reducing,
     riding,
     scheduled_roles,
     score_streams,
     staged_after,
     stages_after_walks,
-    stated,
     transposed_swizzles,
     walk_held,
 )
@@ -205,16 +200,11 @@ def _placed_dq_step(walk: _Backward, stats: tuple, coords_of, tile, index, slots
 def _dq_launch(query, key, value, dout, peak, prior, anchor, delta, key_index, spans: _Spans | None,
                score_params: tuple, drop: Dropout | None, *, walk: _Backward):
     """Launch `_dq_columns` across `walk.program.tiles.columns` and join column shares."""
-    columns = walk.program.tiles.columns
-    launched = column_launches(
-        columns, (query.shape[-1],), DQ_KERNEL,
+    return column_launches(
+        walk.program.tiles.columns, (query.shape[-1],), DQ_KERNEL,
         lambda shares, name: _dq_columns(query, key, value, dout, peak, prior, anchor, delta, key_index,
                                          spans, score_params, drop, walk=walk, share=shares[0], name=name))
-    if columns == 1:
-        return launched[0]
-    dq = jnp.concatenate([out[0] for out in launched], axis=-1)
-    keyed_parts = [out[1] for out in launched if out[1] is not None]
-    return dq, (jnp.concatenate(keyed_parts, axis=-1) if keyed_parts else None), launched[0][2]
+
 
 @tuning.lowered_once(("walk", "share", "name"))
 def _dq_columns(query, key, value, dout, peak, prior, anchor, delta, key_index, spans: _Spans | None,
@@ -311,16 +301,10 @@ def _dq_columns(query, key, value, dout, peak, prior, anchor, delta, key_index, 
                           column_share(query, share[1]))
     stats_shape = outputs.output(jnp.float32, rows_count, rows, heads_of, positions)
     out_type = (sums, sums, stats_shape) if walk.accurate else (sums, stats_shape)
-    launch = family.kernel(
-        entry, out_type=out_type, grid=grid, grid_names=grid_names, consumers=consumers,
-        interpret=walk.interpret, approx_math=walk.approx_math, name=name,
-        reducing_warpgroups=reducing(family, consumers, walk.reduces),
-        registers=resources.Counted(walk.registers(dq=True)),
-        cost=stated(walk.spec, batch, heads,
-                    tile_walk=TileWalk((queries, key.shape[1]), (block_q, block_k), consumers,
-                                       common=family.feeds_itself),
-                    alike=alike_places(family, consumers)),
-        model_flops=modelled(walk.spec, batch, heads, walk.spec.queries or queries, share[1]))
+    launch = walk.kernel(
+        entry, query, out_type=out_type, grid=grid, grid_names=grid_names, name=name, widths=share[1],
+        tile_walk=TileWalk((queries, key.shape[1]), (block_q, block_k), consumers,
+                           common=family.feeds_itself))
     query, key, value, dout = (head_layout(family, arr) for arr in (query, key, value, dout))
     out = launch(query, key, value, dout, peak, prior, anchor, delta, key_index, *leaves)
     dq, keyed, rows = out if walk.accurate else (out[0], None, out[1])

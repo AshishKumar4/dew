@@ -33,7 +33,6 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     _Spans,
     _streamed,
     _views_of,
-    alike_places,
     bounding_keys,
     dq_shared,
     head_first,
@@ -42,11 +41,9 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     head_slice,
     head_unlayout,
     launch_scope,
-    modelled,
     reducing,
     shared_swizzle,
     staged_parts,
-    stated,
     streamed_statistics_order,
     transposed_swizzles,
 )
@@ -69,7 +66,6 @@ from dew.nn.kernels.templates.attention_mosaic_scores import (
 class FusedStaging:
     """Shared-memory staging plan for `_fused_launch` and `MosaicBackward._scopes`."""
 
-    buffers: int
     streamed: int
     typed: bool
     allocations: tuple[list, dict | mosaic_sm80.Pipeline, list]
@@ -110,48 +106,39 @@ class DqShare:
             self.exchange.publish()
 
 
-def fused_reduces(family: mosaic.Family, reduced: int) -> bool:
-    """Whether a fused backward launch passes `reduces=True` to `Family.kernel`: `False` when the family
-    budgets implicit reductions via `warpgroup_reduction_scratch` (so `mma.sync.fed` does not double-charge
-    `reduction_scratch` + `warpgroup_reduction_scratch`), and `bool(reduced)` on single-warpgroup `mma.sync`
-    whose `warpgroup_reduction_scratch` is zero."""
-    return bool(reduced) and not family.warpgroup_reduction_scratch
+def fused_reduces(family: mosaic.Family, config: BackwardTiles, reduced: int) -> bool:
+    """Shared keys need scratch for the exchange. Avoid double-charging implicit warpgroup reductions."""
+    return ((config.shared_keys and not family.operands_in_registers)
+            or (bool(reduced) and not family.warpgroup_reduction_scratch))
 
 
-def _fit_streamed[A: tuple](family: mosaic.Family, limit: int | None, reduced: int, max_streamed: int,
-                            allocate: Callable[[int], A], *, products: tuple | None = None) -> tuple[int, A]:
-    """Largest `streamed` count in `max_streamed..0` whose `allocate(streamed)` fits `limit`."""
-    reduces = fused_reduces(family, reduced)
-    for count in range(max_streamed, 0, -1):
-        allocs = allocate(count)
-        if limit is None or resources.shared_bytes(
-                family, launch_scope(family, allocs, reduced, reduces=reduces, products=products)) <= limit:
-            return count, allocs
+def staging_fits(family: mosaic.Family, config: BackwardTiles, reduced: int,
+                 target: targets.GpuTarget | None, products: tuple | None = None) -> Callable[[tuple], bool]:
+    limit = (generation.gpu_target() if target is None else target).shared_limit
+    reduces = fused_reduces(family, config, reduced)
+
+    def fits(allocations: tuple) -> bool:
+        return limit is None or resources.shared_bytes(
+            family, launch_scope(family, allocations, reduced, reduces=reduces, products=products)) <= limit
+
+    return fits
+
+
+def fit_streamed[A: tuple](count: int, allocate: Callable[[int], A],
+                           fits: Callable[[tuple], bool]) -> tuple[int, A]:
+    """Stream the longest prefix of query statistics the launch can hold."""
+    while count:
+        if fits(allocations := allocate(count)):
+            return count, allocations
+        count -= 1
     return 0, allocate(0)
 
 
-def double_stage_width(chunk: int, columns: int) -> int | None:
-    """Half of a chunked fp32 add stage's `chunk` columns when it still meets the 64-byte TMA swizzle
-    minimum (16 fp32 columns), splitting one buffer into two overlapping buffers at unchanged shared
-    memory (`RingFamily.added`, `stores.buffer_waits`); None when unchunked or narrower than 64 bytes."""
-    half = chunk // 2
-    if chunk < columns and half >= swizzling.swizzle_columns(jnp.float32, 64):
-        return half
-    return None
-
-
-def _coalesced_widths(block_q: int, block_k: int, dq_chunk: int) -> tuple[int | None, ...]:
-    """Candidate fp32 column-chunk widths for element-wise global atomic adds (`CpAsync.added`): 64 then 32
-    columns within `dq_chunk` (whole 128-byte sectors a warp, a whole number of warpgroup lanes for both dQ
-    and dK/dV tiles), else None."""
+def _coalesced_widths(block_q: int, block_k: int, dq_chunk: int) -> tuple[int, ...]:
+    """Whole sectors and whole warpgroup tiles for dQ and dK/dV atomic adds."""
     rows = math.gcd(block_q, block_k)
-    candidates: list[int | None] = []
-    for cap in (64, 32):
-        cols = math.gcd(dq_chunk, cap)
-        if cols >= 16 and (rows * cols) % 128 == 0 and cols not in candidates:
-            candidates.append(cols)
-    candidates.append(None)
-    return tuple(candidates)
+    widths = dict.fromkeys(math.gcd(dq_chunk, cap) for cap in (64, 32))
+    return tuple(cols for cols in widths if cols >= 16 and (rows * cols) % 128 == 0)
 
 
 def _uses_added_across(family: mosaic.Family, consumers: int, block_q: int,
@@ -168,12 +155,7 @@ def fused_staging(family: mosaic.Family, config: BackwardTiles, width: int, dtyp
                   target: targets.GpuTarget | None = None, keys: int | None = None,
                   interpret: bool = False) -> FusedStaging:
     """Resolve fused backward SMEM staging (coalesced/double-buffered dQ, streamed stats, typed dK/dV)."""
-    limit = (generation.gpu_target() if target is None else target).shared_limit
-    reduces = fused_reduces(family, reduced)
-
-    def fits(allocs: tuple[list, dict | mosaic_sm80.Pipeline, list]) -> bool:
-        return limit is None or resources.shared_bytes(
-            family, launch_scope(family, allocs, reduced, reduces=reduces)) <= limit
+    fits = staging_fits(family, config, reduced, target)
     active = streamed_statistics_order(anchored=anchored) if family.copies_vectors else ()
     held = family.adds_through_shared
     stage_width = stores.staged_columns(width, (jnp.float32,)) if held and width <= 128 else width
@@ -181,77 +163,47 @@ def fused_staging(family: mosaic.Family, config: BackwardTiles, width: int, dtyp
     shared = dq_shared(family, config, width, dtype, head=head, keys=keys)
     added = width // config.consumers if shared else width
     dq_chunk = width if shared else dq_strip_width(family, width, dtype)
-    can_double = held and stage_width < added and max(config.block_q, config.block_k) == config.block_q
+
+    def allocate(count: int, *, depth: int = stages, buffers: int = 1, chunk: int = stage_width,
+                 add: int | None = None, typed: bool = False):
+        return _fused_allocations(family, config, width, dtype, depth, shared=shared, streamed=count,
+                                  typed=typed, grouped=grouped, anchored=anchored, buffers=buffers,
+                                  stage_width=chunk, add_width=add, dq_chunk=dq_chunk, interpret=interpret)
+
     buffers, chosen_width = 1, stage_width
     add_width: int | None = None
-    allocs: tuple[list, dict | mosaic_sm80.Pipeline, list] | None = None
+    allocs = None
     streamed = 0
-    if can_double:
-        half = double_stage_width(stage_width, added)
-        candidates = (stage_width, half) if half is not None else (stage_width,)
-        for candidate in candidates:
-            trial = _fused_allocations(family, config, width, dtype, stages, shared=shared,
-                                       streamed=len(active), typed=False, grouped=grouped, anchored=anchored,
-                                       buffers=2, stage_width=candidate, dq_chunk=dq_chunk)
+    if not held:
+        # Pick the coalesced add at base depth so a deeper ring cannot shrink the add to fit.
+        for candidate_add in _coalesced_widths(config.block_q, config.block_k, dq_chunk):
+            trial = allocate(0, depth=min(stages, 2), add=candidate_add)
+            if fits(trial):
+                add_width = candidate_add
+                if stages <= 2:
+                    allocs = trial
+                break
+        if allocs is None:
+            allocs = allocate(0, add=add_width)
+    elif stage_width < added and config.block_q >= config.block_k:
+        # Two half-width buffers still need a 64-byte swizzle for TMA.
+        half = stage_width // 2
+        narrow = half >= swizzling.swizzle_columns(jnp.float32, 64)
+        for candidate in (stage_width, half) if narrow else (stage_width,):
+            trial = allocate(len(active), buffers=2, chunk=candidate)
             if fits(trial):
                 buffers, chosen_width, streamed, allocs = 2, candidate, len(active), trial
                 break
-    if allocs is None and not held:
-        # Resolve the coalesced add staging width once at the base ring depth (`min(stages, 2)`) so
-        # deeper rings never silently drop coalesced whole-sector adds and `staged_bytes` stays strictly
-        # monotonic in `stages`.
-        base_stages = min(stages, 2)
-        for candidate_add in _coalesced_widths(config.block_q, config.block_k, dq_chunk):
-            trial = _fused_allocations(family, config, width, dtype, base_stages, shared=shared, streamed=0,
-                                       typed=False, grouped=grouped, anchored=anchored, buffers=1,
-                                       stage_width=stage_width, add_width=candidate_add, dq_chunk=dq_chunk,
-                                       interpret=interpret)
-            add_width = candidate_add
-            if fits(trial):
-                break
-        allocs = _fused_allocations(family, config, width, dtype, stages, shared=shared, streamed=0,
-                                    typed=False, grouped=grouped, anchored=anchored, buffers=1,
-                                    stage_width=stage_width, add_width=add_width, dq_chunk=dq_chunk,
-                                    interpret=interpret)
     if allocs is None:
-        streamed, allocs = _fit_streamed(
-            family, limit, reduced, len(active),
-            lambda count: _fused_allocations(family, config, width, dtype, stages, shared=shared,
-                                             streamed=count, typed=False, grouped=grouped, anchored=anchored,
-                                             buffers=1, stage_width=stage_width, dq_chunk=dq_chunk,
-                                             interpret=interpret))
+        streamed, allocs = fit_streamed(len(active), allocate, fits)
     typed = False
     if not grouped and rounded:
-        typed_allocs = _fused_allocations(family, config, width, dtype, stages, shared=shared,
-                                          streamed=streamed, typed=True, grouped=grouped, anchored=anchored,
-                                          buffers=buffers, stage_width=chosen_width, add_width=add_width,
-                                          dq_chunk=dq_chunk, interpret=interpret)
+        typed_allocs = allocate(streamed, buffers=buffers, chunk=chosen_width, add=add_width, typed=True)
         if fits(typed_allocs):
             typed, allocs = True, typed_allocs
     fused_across = _uses_added_across(family, config.consumers, config.block_q, add_width)
-    return FusedStaging(buffers=buffers, streamed=streamed, typed=typed, allocations=allocs, shared=shared,
+    return FusedStaging(streamed=streamed, typed=typed, allocations=allocs, shared=shared,
                         dq_chunk=dq_chunk, fused_across=fused_across)
-
-
-def streamed_statistics(family: mosaic.Family, config: BackwardTiles, width: int, dtype, stages: int, *,
-                        reduced: int, allocations_of: Callable[..., tuple[list, dict]] | None = None,
-                        anchored: bool = True, target: targets.GpuTarget | None = None,
-                        head: int | None = None, products: tuple | None = None) -> int:
-    """How many of its query tiles' statistics (`streamed_statistics_order`, `peak`/`total`/`delta` first) a
-    fused or shared-keys launch at `config` streams beside them (`_fit_streamed`), the fused one's
-    plan its consumers' dQ unshared where its caller states no head width (`head`, `dq_shared`)."""
-    if not family.copies_vectors:
-        return 0
-    if allocations_of is None:
-        return fused_staging(family, config, width, dtype, stages, head=head, reduced=reduced,
-                             grouped=True, rounded=False, anchored=anchored, target=target).streamed
-    limit = (generation.gpu_target() if target is None else target).shared_limit
-    active = streamed_statistics_order(anchored=anchored)
-    return _fit_streamed(
-        family, limit, reduced, len(active),
-        lambda count: allocations_of(family, config, width, dtype, stages, streamed=count, reduced=reduced),
-        products=products,
-    )[0]
 
 
 def walked_sums(walk: _Backward, streams, views, reach: tuple, streamed: tuple, index, segments,
@@ -310,9 +262,7 @@ def _fused_allocations(family: mosaic.Family, config: BackwardTiles, width: int,
     held = family.adds_through_shared
     summed = dq_summed(family, consumers)
     fused_across = _uses_added_across(family, consumers, block_q, add_width)
-    # Double-buffer held chunked fp32 add stages (`stores.staged_columns`, or half-width via
-    # `double_stage_width`) when `fused_staging` budgets `buffers == 2`, so `RingFamily.added` overlaps
-    # consecutive chunks' TMA reduces via `stores.buffer_waits` without `wait_smem_to_gmem(0)` stalls.
+    # Double buffering lets RingFamily.added overlap consecutive TMA reductions.
     rows = max(block_q, block_k)
     add_consumers = 1 if summed else consumers
     if held:
@@ -680,16 +630,11 @@ def fused_kernel(walk: _Backward, entry: Callable, operands: tuple, reduced: int
     tile_walk = TileWalk((queries, keys_padded), (block_q, block_k), keyed=True,
                          holders=1 if coop else consumers, sharing=consumers if coop else 1,
                          common=not coop and (family.walks_streamed or shared))
-    launch = family.kernel(
-        entry, out_type=out_type, grid=grid, tmem=tmem,
-        grid_names=grid_names, consumers=consumers, interpret=walk.interpret,
-        approx_math=walk.approx_math, name="attention_dkv_shared" if coop else "attention_dkv_fused",
-        reducing_warpgroups=reduced, registers=resources.Counted(walk.registers(dq=False)),
-        reduces=(coop and not family.operands_in_registers) or fused_reduces(family, reduced),
-        cost=stated(walk.spec, batch, heads, tile_walk=tile_walk,
-                    alike=alike_places(family, consumers, asymmetric=shared or grouped)),
-        model_flops=modelled(walk.spec, batch, heads, walk.spec.queries or queries,
-                             2 * width + 2 * value.shape[-1]))
+    launch = walk.kernel(
+        entry, query, out_type=out_type, grid=grid, grid_names=grid_names, tmem=tmem,
+        name="attention_dkv_shared" if coop else "attention_dkv_fused", reduced=reduced,
+        reduces=fused_reduces(family, program.tiles, reduced), tile_walk=tile_walk,
+        asymmetric=shared or grouped, widths=2 * (width + value.shape[-1]))
     return launch, dq_shape
 
 
