@@ -39,7 +39,7 @@ from dew.nn.kernels.gemm import (
 from dew.nn.kernels.templates.gemm import as_given, as_groups, launched_whole
 from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.nn.kernels.templates.product import MXFP8 as MX_BLOCKS, NVFP4 as NVFP4_BLOCKS, SCALE_DEPTH, declared
-from dew.nn.precision import EXACT_FLOAT32, at_least_fp32, biased, biased_value
+from dew.nn.precision import at_least_fp32, biased, biased_value, twice_scaled
 from dew.nn.residuals import GATHERED_WEIGHTS, keeps_gathered
 from dew.nn.sharding import (
     RESIDUAL,
@@ -736,11 +736,12 @@ def _nvfp4_backward(out_dtype, interpret, residuals, cotangent):
     else:
         rows = NvFp4Block.quantized(x, x_scale, transpose=True)
         cotangents = NvFp4Block.quantized(cotangent, pulled.scale, transpose=True)
-        # Each group's exact fp32 products: the decoded codes times their tensor scales, held whole.
-        d_w = gemm_t((rows.decoded() * rows.scale).T.astype(jnp.float32),
-                     (cotangents.decoded() * cotangents.scale).T.astype(jnp.float32),
-                     (group_blocks * SCALE_DEPTH).astype(jnp.int32),
-                     out_dtype=w.dtype, precision=EXACT_FLOAT32, interpret_on_cpu=interpret)
+        # Each group's products of the decoded values, each exact in bfloat16 (`nvfp4_block_product`'s), so
+        # every product is exact on a 16-bit route; the tensor scales applied once after the sums.
+        summed = gemm_t(rows.decoded(jnp.bfloat16).T, cotangents.decoded(jnp.bfloat16).T,
+                        (group_blocks * SCALE_DEPTH).astype(jnp.int32), out_dtype=jnp.float32,
+                        interpret_on_cpu=interpret)
+        d_w = twice_scaled(summed, rows.scale, cotangents.scale).astype(w.dtype)
     return (*with_gradients_formed(d_x, as_given(d_w, w)), None, None, None)
 
 # The NVFP4 recipe's gradient (`nvfp4_projection`): a derivative of Dew's choosing (`Surrogate`); its tensor

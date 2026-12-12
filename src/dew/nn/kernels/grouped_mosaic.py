@@ -414,7 +414,8 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
 
     def _tf32(self, ba, dtype, family: mosaic.Family) -> bool:
         """Whether an fp32 TF32 call runs here (`product.declared` at DEFAULT precision, `takes_tf32`,
-        row 3428): plain unscaled unhooked call on a family that rounds each fp32 operand to TF32 to nearest
+        row 3428): an unscaled call of no prologue (its epilogue, a bias's, reading the fp32 sums as a
+        16-bit call's does) on a family that rounds each fp32 operand to TF32 to nearest
         first (`rounds_tf32`: mma.sync's), as XLA's TF32 product does, never one that reads it unrounded
         (warpgroup MMA, tcgen05: a device of theirs runs the call on its mma.sync bundle, `_groups`, row
         13735); non-transposing TF32 families require K-major B (`trans_rhs=True`, not `STAGED_ROWS`), while
@@ -422,7 +423,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         k_major = not self.STAGED_ROWS and self._matrix_transposed(ba)
         return (jnp.dtype(dtype) == jnp.float32 and family.takes_tf32 and family.rounds_tf32
                 and not ba.arguments.get('exact_sums') and not self._scaled
-                and ba.arguments['hooks'] == NO_HOOKS and ba.arguments.get('paired') is None
+                and ba.arguments['hooks'].prologue is None and ba.arguments.get('paired') is None
                 and (family.transposes_tf32 or k_major))
 
     def _families(self, ba, target) -> tuple[mosaic.Family, ...]:

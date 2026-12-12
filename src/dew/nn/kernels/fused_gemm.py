@@ -438,15 +438,19 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
     # Its stage and declared derivative, from the consumer's program the algebra pass rewrote
     # (`_rewritten_consumer`), the launch takes as they are (`tuning.prepared_as`), stating what it
     # computes (`hooks.consumer_form`), which a receipt keys the product's cell by.
+    # A dimension of one a captured array broadcasts its side drops, its tiles given it back (`_expanded`).
+    kept = tuple(tuple(dim for dim, axis in enumerate(leaf_axes) if axis is not None) for leaf_axes in axes)
     epilogue = tuning.prepared_as(StatedEpilogue(_declared(
-        functools.partial(_tiled, consumer, treedef, value_types, out_treedef, acc), written, treedef,
-        out_treedef, acc), consumer_form(program, len(leaves))))
+        functools.partial(_tiled, consumer, treedef, value_types, kept, out_treedef, acc), written, treedef,
+        out_treedef, acc, value_types, kept), consumer_form(program, len(leaves))))
     dtypes = tuple(leaf.dtype for leaf in out_leaves)
     several = len(dtypes) > 1
     # Each value the program names (`checkpoint_name`) an output of the launch's, a residual of its
     # derivative under that name (`gemm`'s `named`), the consumer's outputs then the named values (`_named`).
     outputs = len(out_leaves) - len(names)
-    sides = tuple(map(Side, leaves, axes))
+    sides = tuple(Side(leaf.reshape(tuple(leaf.shape[dim] for dim in dims)),
+                       tuple(axis for axis in leaf_axes if axis is not None))
+                  for leaf, leaf_axes, dims in zip(leaves, axes, kept, strict=True))
     if scatter is not None:
         # Epilogue runs before scatter: align post-scatter `'rows'` sides to pre-scatter row order.
         sides = _indexed_rows(sides, scatter)
@@ -600,16 +604,19 @@ def _rewritten_consumer(consumer, values, acc) -> tuple[Callable, Callable, jax_
     return written, inlined, flat
 
 
-def _declared(tiled, written, treedef, out_treedef, whole: jax.ShapeDtypeStruct):
+def _declared(tiled, written, treedef, out_treedef, whole: jax.ShapeDtypeStruct, value_types: tuple,
+              kept: tuple):
     """The epilogue a launch applies: `tiled` (`_tiled`, the consumer's arithmetic with each call read
     through to its body, which the fuser tiles) on a kernel's tiles and on XLA's whole arrays alike, its
     derivative the consumer's as written (`written`, each call kept), bound as its meaning
     (`derivatives.bind`): a marked span's declared tangent, Dew's one logistic's in a gated product, where the
     arithmetic's own derivative is no number past exp's overflow (a gated product's gate and rows gradients
     not finite at some of a draw's entries). The launch's glue (`gemm`'s `KernelGlue`) as the prologue's
-    derivative is (`gemm._prologued`)."""
+    derivative is (`gemm._prologued`). Each side's dimensions of one it dropped given back
+    (`_expanded`)."""
     def as_written(acc, *tiles):
-        outs = jax.tree.leaves(written(jax.tree.unflatten(treedef, list(tiles)), acc.astype(whole.dtype)))
+        outs = jax.tree.leaves(written(jax.tree.unflatten(treedef, _expanded(tiles, value_types, kept)),
+                                       acc.astype(whole.dtype)))
         return tuple(outs) if out_treedef.num_leaves > 1 else outs[0]
 
     return bind(Statement("test_a_fused_gemm_epilogue_holds_every_order", meaning=as_written),
@@ -920,10 +927,10 @@ def _prologue_tile(whole, types: tuple, axes: tuple, tile, *side_tiles):
 
 
 def _axes(consumer, values, acc) -> tuple | Refusal:
-    """The launch axes each captured array follows, one per dimension, from its block spec at a probe
-    tile; the refusal where the product's own block is not the tile at its place (a transpose), a
-    captured array follows no launch axis (a scalar) or its block is not the tile's, or the consumer reads
-    the tile's position."""
+    """The launch axes each captured array follows, one per dimension (None for a dimension of one the tile
+    broadcasts: a routing weight's `[rows, 1]`), from its block spec at a probe tile; the refusal where the
+    product's own block is not the tile at its place (a transpose), a captured array follows no launch axis
+    (a scalar) or its block is not the tile's, or the consumer reads the tile's position."""
     probe = (_probe(acc.shape[0]), _probe(acc.shape[1]))
     pulled = _pulled(consumer, _specs(consumer, values, acc, probe), values, acc)
     if isinstance(pulled, Refusal):
@@ -940,10 +947,15 @@ def _axes(consumer, values, acc) -> tuple | Refusal:
             return Refusal('value_unblocked', f"a captured {leaf.shape} array has no block")
         named = []
         for block, axis, size in zip(block_shape, _followed(index_map), leaf.shape, strict=True):
-            if axis is None or block != probe[axis] or size != acc.shape[axis]:
+            if axis is not None and block == probe[axis] and size == acc.shape[axis]:
+                named.append(AXES[axis])
+            elif size == 1 and block == 1:
+                named.append(None)
+            else:
                 return Refusal(
                     'value_off_axes', f"a captured {leaf.shape} array follows no launch axis tile by tile")
-            named.append(AXES[axis])
+        if all(axis is None for axis in named):
+            return Refusal('value_off_axes', f"a captured {leaf.shape} array follows no launch axis")
         axes.append(tuple(named))
     if _reads_position(tiled, value_specs, values, probe, acc.dtype):
         return Refusal('reads_position', "the consumer reads its tile's position")
@@ -1021,20 +1033,34 @@ def _reads_position(tiled, value_specs, values, probe, dtype) -> bool:
     return any(var in needed for var in closed.jaxpr.invars[:2])
 
 
-def _tiled(consumer, treedef, value_types: tuple, out_treedef, whole: jax.ShapeDtypeStruct, acc, *tiles):
+def _tiled(consumer, treedef, value_types: tuple, kept: tuple, out_treedef, whole: jax.ShapeDtypeStruct, acc,
+           *tiles):
     """The consumer on one fp32 accumulator tile of `acc.shape`, rounded first to the product's declared
-    dtype (`whole`'s, the product it was traced at), and the captured arrays' tiles beside it: its block
-    spec pulled at that block of `whole`, so the same function serves every kernel tile and XLA's whole
-    array, each read as `_on_tiles` reads it."""
+    dtype (`whole`'s, the product it was traced at), and the captured arrays' tiles beside it, each given
+    back the dimensions of one its side dropped (`_expanded`): its block spec pulled at that block of
+    `whole`, so the same function serves every kernel tile and XLA's whole array, each read as `_on_tiles`
+    reads it."""
     on_tiles = _on_tiles()
     values = jax.tree.unflatten(treedef, [_shaped(t, on_tiles) for t in value_types])
     product = _shaped(whole, on_tiles)
     with _unchecked(on_tiles):
         tiled, _, _ = fuser.pull_block_spec(consumer, _specs(consumer, values, product, acc.shape),
                                             grid_len=2)(values, product)
-        outs = tiled((jnp.int32(0), jnp.int32(0)), (), jax.tree.unflatten(treedef, list(tiles)),
-                     acc.astype(whole.dtype))
+        sides = jax.tree.unflatten(treedef, _expanded(tiles, value_types, kept))
+        outs = tiled((jnp.int32(0), jnp.int32(0)), (), sides, acc.astype(whole.dtype))
     return tuple(jax.tree.leaves(outs)) if out_treedef.num_leaves > 1 else jax.tree.leaves(outs)[0]
+
+
+def _expanded(tiles: tuple, value_types: tuple, kept: tuple) -> list:
+    """Each side's tile (a kernel's, or XLA's whole array) as its captured array is shaped (`value_types`):
+    the dimensions of one its side dropped (those not `kept`) given back by a broadcast, for which Mosaic
+    GPU's layout inference finds a layout, where a reshape's it does not."""
+    def given_back(tile, value, dims):
+        shape = tuple(tile.shape[dims.index(dim)] if dim in dims else 1 for dim in range(len(value.shape)))
+        return jax.lax.broadcast_in_dim(tile, shape, dims)
+
+    return [tile if len(dims) == len(value.shape) else given_back(tile, value, dims)
+            for tile, value, dims in zip(tiles, value_types, kept, strict=True)]
 
 
 def _on_tiles() -> bool:

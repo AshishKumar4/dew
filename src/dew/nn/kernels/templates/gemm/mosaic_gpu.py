@@ -128,11 +128,12 @@ APPROX_MATH = False
 forms (`operation_work.ACCURATE_FORMS`, which a fused region's price counts them in, `fused_gemm.priced`)."""
 
 MOVES = True
-"""Dew: whether a GEMM launch's schedule moves registers between its roles (`mosaic.Family.kernel`'s
-`moves`): always, until its register models match ptxas at no move (row 5704: at the entry share ptxas
+"""Dew: whether a GEMM launch's schedule may move registers between its roles (`mosaic.Family.kernel`'s
+`moves`): asked always, until its register models match ptxas at no move (row 5704: at the entry share ptxas
 spilled the wgmma paired forward at 128 x 128 x 64, three stages, a pair, priced 160 against its 176; the
-tcgen05 consumers' 112 to 192 against 64 to 112), where the move rule (`resources.moves_registers`) would
-have its models decide."""
+tcgen05 consumers' 112 to 192 against 64 to 112); the register model (`resources.register_model`) still
+takes no move where a separate tensor-memory issuer's entry share already reaches the hardware's raise
+ceiling."""
 
 
 def gmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array, *, tiles: Tiles, transpose_rhs: bool,

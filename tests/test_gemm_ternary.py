@@ -23,6 +23,7 @@ from dew.nn import precision, sharding
 from dew.nn.dense import QUANTIZATION, Dense
 from dew.nn.kernels import formats, gemm, generation, grouped_matmul, tuning
 from dew.nn.kernels.templates.gemm import packed, ternary, tiling
+from dew.nn.kernels.templates.hooks import Hook, Side
 
 
 def test_ternary_weights_pack_decode_and_stage_match_bitwise():
@@ -360,11 +361,19 @@ def test_fp32_tf32_grouped_and_dense_gemm_derives_and_compiles_on_mosaic(gpu: st
                      "grouped": (forward, (f32((256, 128)), f32((2, 128, 128)), sizes)),
                      "dx": (functools.partial(gemm.gemm, transpose_rhs=True),
                             (f32((256, 128)), f32((2, 128, 128)), sizes)),
-                     "dw": (gemm.gemm_t, (f32((256, 128)), f32((256, 128)), sizes))}
+                     "dw": (gemm.gemm_t, (f32((256, 128)), f32((256, 128)), sizes)),
+                     "bias": (functools.partial(_biased, forward),
+                              (f32((256, 128)), f32((2, 128, 128)), sizes, f32((2, 128))))}
             records = compile_mosaic_kernels([
                 KernelCase(f"tf32_{name}_{gpu}", functools.partial(lambda p, o: (named(p), o), *call))
                 for name, call in calls.items()], gpu)
             assert not (failed := mosaic_failures(records)), "\n".join(failed)
+
+
+def _biased(product, x, w, sizes, bias, **options):
+    """A grouped product with its group's bias added in its epilogue."""
+    return product(x, w, sizes, epilogue=Hook(lambda acc, b: acc + b, (Side(bias, ("groups", "columns")),)),
+                   **options)
 
 
 @pytest.mark.mesh(devices=2)

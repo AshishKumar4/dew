@@ -51,13 +51,14 @@ def fused_activated(epsilon: float, activation, *, axes=None):
                                                  portable=portable, epilogue=activation, axes=axes)
 
 
-def fused_gated(epsilon: float, dtype, activation: str, *, axes=None):
-    """The fused gated norm called itself (`norm_swiglu.gated_rms_norm`), as `fused_seam` is."""
+def fused_gated(epsilon: float, dtype, activation: str, *, axes=None, form: str = "gate after"):
+    """The fused gated norm of `form` called itself (`norm_swiglu.gated_rms_norm`), as `fused_seam` is."""
     def portable(x, gate, scale):
-        return gated_rms_normalized(x, gate, scale, epsilon, dtype, activation, implementation="xla")
+        return gated_rms_normalized(x, gate, scale, epsilon, dtype, activation, implementation="xla",
+                                    form=form)
 
     return lambda x, gate, scale: norm_swiglu.gated_rms_norm(x, gate, scale, epsilon, dtype, activation,
-                                                            portable, axes=axes)
+                                                            portable, axes=axes, form=form)
 
 
 def fused_unweighted(epsilon: float, *, axes=None):
@@ -281,18 +282,18 @@ def every_config_of_the_swiglu_kernels_holds_the_float64_gate(kernel, dtype):
                       SEEDS[(3, 257, 17)])
 
 
-def assert_gated_norm_holds(draw, activation, output, name, seeds):
-    """The fused gated norm keeps XLA's output and gradient dtypes on `draw(0)`, and holds check 1 for its
-    output and its input, gate and weight gradients, in `output`, over `seeds` draws."""
+def assert_gated_norm_holds(draw, activation, output, name, seeds, form: str = "gate after"):
+    """The fused gated norm of `form` keeps XLA's output and gradient dtypes on `draw(0)`, and holds check 1
+    for its output and its input, gate and weight gradients, in `output`, over `seeds` draws."""
     def gated(dtype):
         return lambda x, gate, scale: gated_rms_normalized(x, gate, scale, 1e-6, dtype, activation,
-                                                           implementation="xla")
+                                                           implementation="xla", form=form)
 
     def leaves(result):
         return dict(zip(("y", "x", "gate", "scale"), result, strict=True))
 
     operands, dy = draw(0)
-    fused, reference = fused_gated(1e-6, output, activation), gated(output)
+    fused, reference = fused_gated(1e-6, output, activation, form=form), gated(output)
     # The dtypes alone, traced: the values' check is check 1's below.
     actual, wanted = (jax.eval_shape(functools.partial(evaluated, each), operands, dy)
                       for each in (fused, reference))
@@ -300,27 +301,29 @@ def assert_gated_norm_holds(draw, activation, output, name, seeds):
     assert_drawn_as_exact(fused, reference, gated(jnp.float64), draw, leaves, name, seeds)
 
 
-GATED_NORM_CELLS = [(jnp.float32, (2, 3, 4, 31), "silu", "same"),
-                    (jnp.float32, (2, 64, 16, 128), "sigmoid", jnp.bfloat16),
-                    (jnp.bfloat16, (2, 3, 4, 31), "sigmoid", "same"),
-                    (jnp.bfloat16, (2, 64, 16, 128), "silu", "same"),
-                    (jnp.float16, (2, 3, 4, 31), "silu", jnp.bfloat16),
-                    (jnp.float16, (2, 64, 16, 128), "sigmoid", "same")]
+GATED_NORM_CELLS = [(jnp.float32, (2, 3, 4, 31), "silu", "same", "gate after"),
+                    (jnp.float32, (2, 64, 16, 128), "sigmoid", jnp.bfloat16, "gate first"),
+                    (jnp.bfloat16, (2, 3, 4, 31), "sigmoid", "same", "gate first, rounded"),
+                    (jnp.bfloat16, (2, 64, 16, 128), "silu", "same", "gate after, rounded"),
+                    (jnp.float16, (2, 3, 4, 31), "silu", jnp.bfloat16, "gate first"),
+                    (jnp.float16, (2, 64, 16, 128), "sigmoid", "same", "gate after")]
 """The gated norm's cells: every pair of an input dtype, a shape, an activation and a gate dtype (the input's,
-or bf16 beside another) meets in some cell (a covering of their pairs)."""
+or bf16 beside another) meets in some cell (a covering of their pairs), each form (`norm_swiglu.GATED_FORMS`)
+in some, its rounded ones at 16-bit outputs."""
 
 
-@pytest.mark.parametrize(("dtype", "shape", "activation", "gate_dtype"), GATED_NORM_CELLS)
-def test_gated_norm_and_every_gradient_hold_the_float64_gate(activation, dtype, shape, gate_dtype):
-    """Qwen3-Next's gated norm against XLA's (check 1); the bf16 gate beside an fp32 input is how a
-    decode step's recurrence hands it over."""
+@pytest.mark.parametrize(("dtype", "shape", "activation", "gate_dtype", "form"), GATED_NORM_CELLS)
+def test_gated_norm_and_every_gradient_hold_the_float64_gate(activation, dtype, shape, gate_dtype, form):
+    """Qwen3-Next's gated norm against XLA's (check 1), and Mamba-2's, its gate first and its normalized rows
+    rounded (`OutputNorm.form`); the bf16 gate beside an fp32 input is how a decode step's recurrence hands
+    it over."""
     def draw(seed):
         keys = jax.random.split(jax.random.fold_in(jax.random.key(51), seed), 4)
         x, gate, dy = (jax.random.normal(key, shape).astype(dtype) for key in keys[:3])
         gate = gate if gate_dtype == "same" else gate.astype(gate_dtype)
         return (x, gate, 0.7 + 0.2 * jax.random.normal(keys[3], shape[-1:])), dy
 
-    assert_gated_norm_holds(draw, activation, dtype, "gated norm", SEEDS[shape])
+    assert_gated_norm_holds(draw, activation, dtype, f"gated norm, {form}", SEEDS[shape], form)
 
 
 @pytest.mark.parametrize("activation", ["silu", "sigmoid"])
@@ -354,6 +357,16 @@ def test_the_accurate_swiglu_gate_gradient_holds_where_the_cotangent_times_up_ov
             _, pull = jax.vjp(fused_swiglu(), gate, up)
             dg, _ = pull(dy)
     np.testing.assert_array_equal(dg, jnp.full_like(gate, 2.0 ** 127))
+
+
+@pytest.mark.parametrize("up", [jnp.float32, jnp.float16])
+def test_a_promoted_swiglus_up_gradient_is_the_forwards_coefficient(up):
+    """A bf16 gate times an fp32 or fp16 up, the product fp32: the forward multiplies by SiLU rounded to
+    bf16, so the up's gradient at gate = dy = 1 is that coefficient, 0.73046875, not fp32 SiLU's
+    0.7310586 (fp16's 0.73095703125)."""
+    gate = jnp.ones((1, 32), jnp.bfloat16)
+    _, pull = jax.vjp(fused_swiglu(), gate, gate.astype(up))
+    np.testing.assert_array_equal(pull(jnp.ones((1, 32), jnp.float32))[1], np.full((1, 32), 0.73046875))
 
 
 def a_gpu_hosts_cpu_runs_the_seams_its_placement_chooses(without_deterministic_ops, implementation):

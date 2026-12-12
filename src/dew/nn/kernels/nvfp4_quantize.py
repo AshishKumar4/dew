@@ -1,10 +1,9 @@
 """Dew: an NVFP4 operand quantized in one launch (`launch`) at a supplied tensor scale (a delayed recipe's):
 each 16 values' E4M3 scale and their E2M1 codes, two a byte, the blocks along the source's last axis or, for a
 product that contracts the source's rows (a kernel gradient's tokens, a bank read transposed), along its rows
-with the codes written transposed, by `bits.nvfp4_blocks`' own rule on each tile, whose division is the
-kernel's own fast fp32 division in the run's fast forms and `precision.correctly_rounded_divide`'s (PTX's
-`div.rn.f32`) in its accurate ones (`Numerics.forms`: fast by default, accurate one option away), and whose
-E4M3 candidate is the CUDA convert's. A tensor scale of the source's own is XLA's whole-tensor reduction
+with the codes written transposed, by `bits.nvfp4_blocks`' own rule on each tile, whose division is the run's
+(`precision.divided`: the kernel's own fast fp32 division by default, `div.rn.f32` in the accurate forms) and
+whose E4M3 candidate is the CUDA convert's. A tensor scale of the source's own is XLA's whole-tensor reduction
 first, so its quantization stays XLA's (`formats.NvFp4Block.quantized`). Its selector (`QUANTIZE`) takes the
 launch where a receipt measured it (`RECEIVED`, none yet) or a call names it, else XLA's arithmetic."""
 
@@ -16,13 +15,13 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import triton as plgpu
 
 from dew.algebra import bits
+from dew.nn import precision
 from dew.nn.fake_quant import E4M3_MAX
 from dew.nn.kernels import generation, launches
 from dew.nn.kernels.generation import Choice
 from dew.nn.kernels.mx_quantize import QuantizeCase, interpreted, launched, loaded, supports
 from dew.nn.kernels.selection import Kernel, Op
 from dew.nn.kernels.templates.product import NVFP4
-from dew.nn.precision import correctly_rounded_divide
 
 TILE, WARPS = (64, 128), 4
 """A program's tile of the source (rows, columns: whole 16-value blocks along either axis) and its warps."""
@@ -58,8 +57,9 @@ def launch(x: jax.Array, tensor: jax.Array, *, transpose: bool, interpret: bool,
     a byte (uint8, the even depth's in the low nibble) and E4M3 scales, `[..., depth / 2]` and
     `[..., depth / 16]`, or with `transpose` blocked along its rows, `[..., depth, rows / 2]` and
     `[..., depth, rows / 16]`; interpreted by Pallas where `interpret`. `over`, the per-element quotient
-    (`bits.nvfp4_blocks`' hook): `quotient`'s where None, or a check's own. `live`, an int32 scalar: each
-    matrix's rows (the last axis but one) from it on read as zeros, every row read where None."""
+    (`bits.nvfp4_blocks`' hook): the run's (`precision.divided`) where None, or a check's own. `live`, an
+    int32 scalar: each matrix's rows (the last axis but one) from it on read as zeros, every row read where
+    None."""
     depth = x.shape[-1]
     if transpose:
         groups, rows = math.prod(x.shape[:-2]), x.shape[-2]
@@ -74,7 +74,7 @@ def launch(x: jax.Array, tensor: jax.Array, *, transpose: bool, interpret: bool,
     codes, scales = launches.pallas_call(
         lambda x_ref, tensor_ref, live_ref, codes_ref, scales_ref: _quantize(
             x_ref, tensor_ref, live_ref, codes_ref, scales_ref, transpose=transpose, rows=rows, period=period,
-            tile=tile, over=over or quotient()),
+            tile=tile, over=over or precision.divided),
         out_shape=(jax.ShapeDtypeStruct(codes_shape, jnp.uint8),
                    jax.ShapeDtypeStruct(scales_shape, jnp.uint8)),
         grid=(pl.cdiv(groups * rows, tile[0]), pl.cdiv(depth, tile[1])),
@@ -84,15 +84,6 @@ def launch(x: jax.Array, tensor: jax.Array, *, transpose: bool, interpret: bool,
     stored = jax.lax.bitcast_convert_type(scales, NVFP4.scale)
     return (codes.reshape(*laid[:-1], laid[-1] // 2),
             stored.reshape(*laid[:-1], laid[-1] // NVFP4.depth))
-
-
-def quotient():
-    """The launch's per-element quotient in the run's forms (`Numerics.forms`): the kernel's own fast fp32
-    division in the fast forms, IEEE division's rounded to nearest (`precision.correctly_rounded_divide`,
-    `div.rn.f32` in a Triton kernel) in the accurate ones."""
-    if generation.numerics().forms == "accurate":
-        return correctly_rounded_divide
-    return lambda blocks, tensor: blocks / tensor
 
 
 def _e4m3(ratio: jax.Array) -> jax.Array:

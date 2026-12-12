@@ -51,11 +51,10 @@ class Kernels:
     gemm_epilogue: Literal['fused', 'xla'] | None = None
     gemm_prologue: Literal['fused', 'xla'] | None = None
     grouped_matmul: Literal['apart', 'cutlass', 'mosaic', 'triton', 'xla'] | None = None
-    # Keyword-only: a positional call of the fields before it keeps naming the ones it named.
-    head: Literal['pallas', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     layer_scan: Literal['plain', 'scanned'] | None = None
     linear_ce: Literal['mosaic', 'xla'] | None = None
     low_rank: Literal['fused', 'xla'] | None = None
+    # Keyword-only: a positional call of the fields before it keeps naming the ones it named.
     memory_form: Literal['derived', 'form', 'general'] | None = dataclasses.field(default=None, kw_only=True)
     merge: Literal['mosaic', 'triton'] | None = dataclasses.field(default=None, kw_only=True)
     mx_quantize: Literal['pallas', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
