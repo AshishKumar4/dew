@@ -108,7 +108,8 @@ def test_a_decision_release_exports_every_tensor_it_saves(tmp_path, kind):
             Pretrained.load(source, weights=False)
         save_file({"weight": CODE_ROWS}, weights)
         path = source / "decision_config.json"
-        path.write_text(json.dumps({**json.loads(path.read_text()), "midloop": {"passes": 2, "blocks": [[0]]}}))
+        malformed = {"passes": 2, "blocks": [[0]]}
+        path.write_text(json.dumps({**json.loads(path.read_text()), "midloop": malformed}))
         with pytest.raises(ValueError):
             Pretrained.load(source, weights=False)
         return
