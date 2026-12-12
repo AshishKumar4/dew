@@ -30,10 +30,6 @@ FP4 codecs, these quantizers and the fixture generators all read it."""
 E2M1_MIDPOINTS = (E2M1[:7] + E2M1[1:8]) / 2
 """The magnitudes halfway between neighbouring E2M1 values, 0.25 up to 5."""
 
-E2M1_TIES_UP = np.arange(7) % 2 == 1
-"""Whether a magnitude exactly on each midpoint rounds up, to even: where the
-lower neighbour's mantissa bit, its code's bit 0, is 1 (0.5, 1.5, 3)."""
-
 E4M3_MAX = float(jnp.finfo(jnp.float8_e4m3fn).max)
 """E4M3FN's largest finite value, 448, which a block's amax is scaled to."""
 
@@ -87,25 +83,26 @@ def _e2m1(values):
     return _round(values, 1, 0)
 
 
-def _e2m1_quotient(values, scale):
-    """E2M1 of `values / scale` under an E4M3 scale, ties to even, clamped to
-    +-6, without dividing: |values| is compared with each midpoint times the
-    scale, a product of at most 7 significant bits and so exact, which
-    rounds the exact quotient. For bf16 values that is the rounding of the
-    correctly rounded quotient the kernel divides to, since a bf16 value off
-    a midpoint times the scale lies further from it than half an fp32 ulp of
-    the quotient. A division would not do: XLA divides by a broadcast
-    through its reciprocal, and XLA GPU's division is not correctly rounded,
-    either of which carries a quotient across a tie (-0.146484375 /
-    0.1171875 comes out -1.2500001, rounding to -1.5 where the kernel's
-    -1.25 rounds to -1.0)."""
+def e2m1_quotient(values, scale, *, encoded: bool = False):
+    """Round a quotient under a positive E4M3 scale, either to its code or its value.
+    A midpoint times the scale uses at most seven bits. A float32 input either equals
+    it or divides to a value more than half a float32 ulp from the midpoint: a step
+    in the input spans at least 1 / 1.875 ulps in the quotient. Comparing before the
+    division therefore gives the same E2M1 rounding as a correctly rounded division."""
     magnitude = jnp.abs(values)
-    index = sum(((magnitude > point * scale) | ((magnitude == point * scale) if up else False))
-                .astype(jnp.int32) for point, up in zip(E2M1_MIDPOINTS.tolist(), E2M1_TIES_UP.tolist(),
-                                                        strict=True))
-    return jnp.copysign(jnp.asarray(E2M1[:8])[index], values)
 
+    def pick(first, end):
+        if end == first + 1:
+            return np.uint32(first) if encoded else E2M1[first]
+        middle = (first + end) // 2
+        cut = E2M1_MIDPOINTS[middle - 1] * scale
+        below = magnitude <= cut if middle % 2 else magnitude < cut
+        return jnp.where(below, pick(first, middle), pick(middle, end))
 
+    rounded = pick(0, 8)
+    if encoded:
+        return rounded | (jnp.signbit(values).astype(jnp.uint32) << jnp.uint32(3))
+    return jnp.copysign(rounded, values)
 
 
 def _peak(axis, x):
@@ -137,35 +134,25 @@ def fp8_scaled_blocks(x, block: int):
     return blocks, fp8_block_scale(largest_magnitude(blocks, -1, keepdims=True))
 
 
-def fp8_codes(values, *, transposed: bool = False):
-    """`values` (fp32, a block over its scale) rounded to E4M3FN, ties to even, clamped to +-448: an FP8
-    block's codes (`fp8_rounded`'s, before its scale). On CUDA, float32 values, clipped first, take XLA's own
-    conversion to E4M3FN and back, an optimization barrier between (`lax.platform_dependent`; without it,
-    XLA GPU's excess precision deletes the pair), one hardware rounding to nearest even where the
-    arithmetic took a dozen operations an element (row 14171: a bank's codes pass 6.6 ms on a GH200), the
-    same codes bit for bit (tests/test_gemm_blockwise.py's `fp8_codes_convert_as_the_rounding_does`, a
-    native cell of tests/test_gpu_gemm.py: every code, the midpoints between them and their neighbours, the
-    subnormal codes' range, past 448); a NaN its canonical NaN there, its own payload elsewhere, which no
-    stored code holds. Elsewhere, and at any other width (a float64 truth's), the rounding by arithmetic
-    (`_round_e4m3fn`). `transposed` means the fusion producing `values` transposes them (a K-major
-    bank in `blocks_quantized`). Hold its bytes as codes: packing words after that fusion materialized
-    another bank of 3,758,096,384 bytes at 256 x 7168 x 2048 (row 14171)."""
+def fp8_codes(values, *, transposed: bool = False, stored: bool = False):
+    """Saturate and round to E4M3FN. Return bytes for an MX operand or the rounded values
+    at the input width. CUDA holds a narrow result across the conversion so excess precision
+    cannot delete the rounding. Packing words helps the natural wide path only."""
     clipped = jnp.clip(values, -E4M3_MAX, E4M3_MAX)
+    dtype = jnp.float8_e4m3fn if stored else clipped.dtype
+
+    def rounded(x):
+        return _round_e4m3fn(x).astype(dtype)
+
+    def converted(x):
+        codes = x.astype(jnp.float8_e4m3fn)
+        held = jax.lax.optimization_barrier(codes) if stored or transposed else _held_codes(codes)
+        # A rounding has zero tangent. A straight-through estimate belongs to its caller.
+        return jax.lax.stop_gradient(held.astype(dtype))
+
     if clipped.dtype != jnp.float32:
-        return _round_e4m3fn(clipped)
-    return jax.lax.platform_dependent(clipped, cuda=lambda x: _converted(x, transposed=transposed),
-                                      default=_round_e4m3fn)
-
-
-def _converted(clipped, *, transposed: bool = False):
-    """`fp8_codes`' CUDA branch: float32 `clipped` to E4M3FN and back, the narrow value held past XLA GPU's
-    excess precision, which deletes a bare f32 -> f8 -> f32 pair (row 14171: 1.0625 kept, where E4M3
-    ties it to 1.0); its derivative zero, the rounding's (`_round_e4m3fn`'s `lax.round`), where the casts'
-    own would pass the tangent through (`jvp` of `MxFp8.quantized(x).decoded()`
-    on CUDA gave ones for zeros). A rounding's straight-through estimate is its caller's (`fp8_rounded`)."""
-    codes = clipped.astype(jnp.float8_e4m3fn)
-    held = jax.lax.optimization_barrier(codes) if transposed else _held_codes(codes)
-    return jax.lax.stop_gradient(held.astype(jnp.float32))
+        return rounded(clipped)
+    return jax.lax.platform_dependent(clipped, cuda=converted, default=rounded)
 
 
 def _held_codes(codes):
@@ -226,8 +213,8 @@ def fp4_scaled_blocks(x, block: int, e4m3_scale: bool):
 
 def fp4_rounded(x, blocks, scale, e4m3_scale: bool):
     """`x` as E2M1 of its `blocks` over their `scale` (`fp4_scaled_blocks`), clamped to +-6, times the
-    scale: an E4M3 scale compared against (`_e2m1_quotient`), a power of two divided by exactly."""
-    rounded = _e2m1_quotient(blocks, scale) if e4m3_scale else fp4_codes(blocks / scale)
+    scale: an E4M3 scale compared against (`e2m1_quotient`), a power of two divided by exactly."""
+    rounded = e2m1_quotient(blocks, scale) if e4m3_scale else fp4_codes(blocks / scale)
     return straight_through(x, (rounded * scale).reshape(x.shape))
 
 

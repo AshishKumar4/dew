@@ -147,29 +147,30 @@ def draw(seed):
 
 
 def initials(model, optimizer, variables=None, *, ema: float | None = 0.9):
-    """Each seed's own initial state: one device's (`Trainer.initial_state`), its variables and EMA
-    drawn again by the seed's key, or `variables(seed)`, its optimizer state the one every draw starts
-    from, which no rule here reads parameter values to make. No draw starts where another does, so
-    what one fixed state rounds alike on every draw (an Adam step's few near-tied gradients) is no
-    factor every draw shares. Each seed's is made once, outside float64, by one compiled draw."""
+    """Draw variables once per seed, sharing the optimizer's fixed initial state."""
     with jax.enable_x64(new_val=False):
         one = trainer(model, optimizer, MeshSpec(), 1, variables=None if variables is None else variables(0),
                       ema=ema)
         one.validate(steps=STEPS)
         start = one.initial_state()
-    init = jax.jit(model.init)
+    return drawn_states(start, model.init, jnp.zeros((1, SEQ), jnp.int32), variables=variables)
+
+
+def drawn_states(start, init, *arguments, variables=None):
+    """Reuse each draw across arms. Keep fresh variables and any associated averages in the
+    parameter dtypes of the run, even for a draw requested under float64."""
+    draw = jax.jit(init)
     made = {}
 
-    def initial(seed: int):
+    def initial(seed):
         if seed not in made:
             with jax.enable_x64(new_val=False):
-                drawn = (nn.unbox(init(jax.random.key(seed), jnp.zeros((1, SEQ), jnp.int32)))
-                         if variables is None else variables(seed))
-                # The run's own tree and dtypes, which a draw of the same model holds.
-                drawn = jax.tree.map(lambda held, new: jnp.asarray(new, held.dtype), start.variables, drawn)
-                averaged = None if start.ema is None else {name: jax.tree.map(jnp.copy, drawn[name])
-                                                           for name in start.ema}
-                made[seed] = dataclasses.replace(start, variables=drawn, ema=averaged)
+                tree = (nn.unbox(draw(jax.random.key(seed), *arguments))
+                        if variables is None else variables(seed))
+                tree = jax.tree.map(lambda old, leaf: jnp.asarray(leaf, old.dtype), start.variables, tree)
+                ema = None if start.ema is None else {name: jax.tree.map(jnp.copy, tree[name])
+                                                      for name in start.ema}
+                made[seed] = dataclasses.replace(start, variables=tree, ema=ema)
         return made[seed]
     return initial
 

@@ -21,7 +21,7 @@ from dew.nn.float_bits import exact_power2, largest_magnitude, quiet_nan, raw_fi
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import product as formats_of
 from dew.nn.kernels.templates.gemm import packed
-from dew.nn.precision import at_least_fp32, power2
+from dew.nn.precision import at_least_fp32
 
 NVFP4_STAGE = packed.NVFP4_STEP
 """The depths a stage of the mainloop's NVFP4 decode reads: two groups, so each column's scales are a
@@ -354,6 +354,12 @@ def _staged_words(codes, xp=jnp):
     return xp.swapaxes(bits.packed(xp.swapaxes(nibbles, -1, -2), bits.E2M1, xp), -1, -2)
 
 
+def _source_blocks(x, depth, transpose):
+    """Split the contraction in place and return its within-block axis."""
+    axis = x.ndim - (2 if transpose else 1)
+    return x.reshape(*x.shape[:axis], x.shape[axis] // depth, depth, *x.shape[axis + 1:]), axis + 1
+
+
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class MxFp8:
@@ -366,34 +372,27 @@ class MxFp8:
     scales: jax.Array
 
     @classmethod
-    def quantized(cls, x: jax.Array) -> "MxFp8":
-        """`x` (`[..., depth]`) as MXFP8, by OCP MX's rule: each 32 depths' scale 2 to the power of its
-        largest magnitude's exponent less E4M3's largest's (8), so that magnitude over the scale lies in
-        [256, 512); each value over its scale rounded to E4M3, ties to even, saturating at +-448. A block of
-        zeros takes the least scale. (A scale the ceiling of the largest magnitude over 448, DeepSeek's
-        rule, rounds a code up past the largest float32 at float32's top binade: 256 x 2^120.) The largest
-        magnitude's exponent is its binary exponent read from its bits (`jnp.frexp`), exact where a float32
-        `log2` rounds a magnitude just under a power of two up onto it, and every step is exact or a rounding
-        to E4M3 at the operand's width (`at_least_fp32`): a float64 truth's float32 values quantize to the
-        same operand."""
+    def quantized(cls, x: jax.Array, *, transpose: bool = False) -> "MxFp8":
+        """OCP MX: scale each 32 values by their largest binary exponent less eight,
+        then round and saturate to E4M3. Reduce in source layout, even when the product
+        needs its last two axes transposed, and write the codes in contraction order."""
         from dew.nn import fake_quant
 
         x = jnp.asarray(x)
-        x = x.astype(at_least_fp32(x.dtype))
-        per = formats_of.MXFP8.depth
-        blocks = x.reshape(*x.shape[:-1], x.shape[-1] // per, per)
-        largest = largest_magnitude(blocks, -1, keepdims=True)
-        # Its scale's exponent and E8M0 byte from the largest magnitude's own bits (`mxfp8_scale_bytes`, the
-        # GEMM epilogue's quantizer's too; row 13249).
-        exponent, stored = mxfp8_scale_bytes(largest)
-        scales = jax.lax.bitcast_convert_type(stored.astype(jnp.uint8), formats_of.MXFP8.scale)
-        # Each value over its scale as its exponent (`precision.power2`, the one owner of scaling by a power
-        # of two; row 8971), as `decoded` applies it: the least scale, a block of zeros' or of magnitudes
-        # under 2^-118, is float32's subnormal 2^-127, which a program that flushes subnormals (XLA's CPU, op
-        # by op or with its simplifier off) reads as zero, its zeros over it NaN (row 6931). A subnormal
-        # value a scale below 1 raises is kept where the backend keeps subnormals (`jnp.ldexp` flushed it).
-        codes = fake_quant.fp8_codes(power2(blocks, -exponent)).reshape(x.shape)
-        return cls(codes.astype(jnp.float8_e4m3fn), scales[..., 0])
+        wide = at_least_fp32(x.dtype)
+        if x.dtype not in (jnp.float16, jnp.bfloat16, jnp.float32, jnp.float64):
+            x = x.astype(wide)
+        blocks, axis = _source_blocks(x, formats_of.MXFP8.depth, transpose)
+        peak = largest_magnitude(blocks, axis, keepdims=True)
+        exponent, stored = mxfp8_scale_bytes(peak.astype(wide))
+        # Even the least scale's reciprocal is normal. A float32 peak's exponent is at
+        # most 127, hence its reciprocal scale exponent lies in [-119, 127]. For float64
+        # the entire E8M0 range is normal. Never materialize a subnormal divisor.
+        scaled = (blocks.astype(wide) * exact_power2(-exponent, wide)).reshape(x.shape)
+        scales = jax.lax.bitcast_convert_type(stored.squeeze(axis).astype(jnp.uint8), formats_of.MXFP8.scale)
+        if transpose:
+            scaled, scales = scaled.swapaxes(-1, -2), scales.swapaxes(-1, -2)
+        return cls(fake_quant.fp8_codes(scaled, stored=True), scales)
 
     def decoded(self, dtype=jnp.float32) -> jax.Array:
         """Each E4M3 code times its E8M0 scale in `dtype`, with one destination rounding. A NaN code keeps
@@ -406,7 +405,7 @@ class MxFp8:
 def _mxfp8_scale_arithmetic(dtype, codes, exponents, invalid):
     """Each code times its block's power of two in `dtype` (at least fp32's width), rounded once to `dtype`:
     two normal factors even at the least E8M0 scale, so the product is exact wherever it is normal."""
-    wide = jnp.promote_types(dtype, jnp.float32)
+    wide = at_least_fp32(dtype)
     values = codes.astype(wide)
     values = jnp.where(exponents == -127, values * jnp.asarray(0.5, wide), values)
     powers = exact_power2(jnp.maximum(exponents, -126), jnp.finfo(wide).dtype)
@@ -436,7 +435,7 @@ def _decode_mxfp8(dtype, codes, exponents, invalid):
         return _mxfp8_decoded(dtype, direction, *scales)
 
     def pulled(scales, cotangent):
-        wide = jnp.promote_types(dtype, jnp.float32)
+        wide = at_least_fp32(dtype)
         return _mxfp8_scale_arithmetic(wide, cotangent, *scales).astype(codes.dtype)
 
     return generation.linear_map(applied, pulled, (exponents, invalid), codes)
@@ -522,17 +521,17 @@ class NvFp4Block:
     scale: jax.Array
 
     @classmethod
-    def quantized(cls, x: jax.Array, tensor_scale: jax.Array | None = None) -> "NvFp4Block":
-        """`x` (`[..., depth]`) as NVFP4 along its depth, `bits.nvfp4_quantized`'s rule (one tensor scale,
-        its largest magnitude over 6 x 448; each block's the least E4M3 at or above its largest magnitude
-        over 6 times it; each value rounded to E2M1, ties to even), at the operand's width (`at_least_fp32`:
-        a float64 truth's float32 values quantize to the same operand). `tensor_scale`, the tensor scale in
-        place of `x`'s own (a delayed-scaling recipe's, `bits.nvfp4_coded`'s `tensor`, row 12721)."""
+    def quantized(cls, x: jax.Array, tensor_scale: jax.Array | None = None, *,
+                  transpose: bool = False) -> "NvFp4Block":
+        """Apply the tensor scale and the sixteen-value E4M3 block scales in source layout.
+        Only the codes and scales a transposed product reads change orientation."""
         x = jnp.asarray(x)
-        x = x.astype(at_least_fp32(x.dtype))
-        codes, scales, scale = bits.nvfp4_coded(x.reshape(-1, x.shape[-1]).T, tensor_scale)
-        values = _e2m1_values(codes.T).reshape(x.shape).astype(jnp.float4_e2m1fn)
-        return cls(values, scales.T.reshape(*x.shape[:-1], -1), scale)
+        blocks, axis = _source_blocks(x, formats_of.NVFP4.depth, transpose)
+        values, scales, scale = bits.nvfp4_blocks(blocks.astype(at_least_fp32(x.dtype)), axis, tensor_scale)
+        values = values.reshape(x.shape)
+        if transpose:
+            values, scales = values.swapaxes(-1, -2), scales.swapaxes(-1, -2)
+        return cls(values.astype(jnp.float4_e2m1fn), scales, scale)
 
     @classmethod
     def encoded(cls, codes: jax.Array, scales: jax.Array, scale: jax.Array) -> "NvFp4Block":
@@ -701,7 +700,7 @@ class TernaryWeights(_Packed):
 
 
 def _ternary_arithmetic(dtype, codes, scale):
-    wide = jnp.promote_types(dtype, jnp.float32)
+    wide = at_least_fp32(dtype)
     return (codes.astype(wide) * scale.astype(wide)).astype(dtype)
 
 

@@ -555,8 +555,16 @@ def mxfp8_projection(x: jax.Array, w: jax.Array, group_blocks: jax.Array, *, out
 
 
 def _mx_value(x, w, group_blocks, out_dtype, interpret):
-    return mxfp8_product(MxFp8.quantized(x), MxFp8.quantized(jnp.swapaxes(as_groups(w), 1, 2)),
-                         group_blocks, out_dtype=out_dtype, interpret_on_cpu=interpret)
+    return mxfp8_product(MxFp8.quantized(x), MxFp8.quantized(as_groups(w), transpose=True),
+                         group_blocks, out_dtype=out_dtype, interpret_on_cpu=interpret,
+                         decoded=_mx_decoded(x, w))
+
+
+def _mx_decoded(*sources) -> jnp.dtype:
+    """The dtype an MX product of `sources`' codes decodes in off its template (`mxfp8_product`'s `decoded`):
+    bfloat16, each value exact in it, where every source is 16 bits or narrower, float32 otherwise."""
+    narrow = all(jnp.dtype(each.dtype).itemsize <= 2 for each in sources)
+    return jnp.dtype(jnp.bfloat16 if narrow else jnp.float32)
 
 
 def _mx_forward(x, w, group_blocks, out_dtype, interpret):
@@ -567,12 +575,12 @@ def _mx_backward(out_dtype, interpret, residuals, cotangent):
     del out_dtype
     x, w, group_blocks = residuals
     d_x = mxfp8_product(MxFp8.quantized(cotangent), MxFp8.quantized(as_groups(w)), group_blocks,
-                        out_dtype=x.dtype, interpret_on_cpu=interpret)
+                        out_dtype=x.dtype, interpret_on_cpu=interpret, decoded=_mx_decoded(cotangent, w))
     sizes = (group_blocks * SCALE_DEPTH).astype(jnp.int32)
     # Each group's tokens quantized along the tokens (the kernel gradient's contraction), every 32 of them a
     # scale: a 128-row group's blocks hold whole 32s.
-    rows = MxFp8.quantized(x.T).decoded().T.astype(jnp.bfloat16)
-    cotangents = MxFp8.quantized(cotangent.T).decoded().T.astype(jnp.bfloat16)
+    rows = MxFp8.quantized(x, transpose=True).decoded(jnp.bfloat16).T
+    cotangents = MxFp8.quantized(cotangent, transpose=True).decoded(jnp.bfloat16).T
     d_w = gemm_t(rows, cotangents, sizes, out_dtype=w.dtype, precision=jax.lax.Precision.DEFAULT,
                  interpret_on_cpu=interpret)
     return (*with_gradients_formed(d_x, as_given(d_w, w)), None)
@@ -654,7 +662,7 @@ def _nvfp4_forward(x, w, group_blocks, tensor_scale, weight_scale, out_dtype, in
     backward quantizes the same tensors at again, each scale one reduction of its tensor a step, not one a
     quantization (row 14083)."""
     rows = NvFp4Block.quantized(x, tensor_scale)
-    matrices = NvFp4Block.quantized(jnp.swapaxes(as_groups(w), 1, 2), weight_scale)
+    matrices = NvFp4Block.quantized(as_groups(w), weight_scale, transpose=True)
     value = nvfp4_block_product(rows, matrices, group_blocks, out_dtype=out_dtype, interpret_on_cpu=interpret)
     return value, (x, w, group_blocks, (rows.scale if tensor_scale is None else None, matrices.scale))
 
@@ -672,7 +680,8 @@ def _nvfp4_backward(out_dtype, interpret, residuals, cotangent):
     sizes = (group_blocks * SCALE_DEPTH).astype(jnp.int32)
     # Each group's tokens quantized along the tokens (the kernel gradient's contraction), every 16 a scale,
     # the tensor scales applied: a 128-row group's blocks hold whole 16s.
-    rows, cotangents = NvFp4Block.quantized(x.T, x_scale), NvFp4Block.quantized(cotangent.T, pulled.scale)
+    rows = NvFp4Block.quantized(x, x_scale, transpose=True)
+    cotangents = NvFp4Block.quantized(cotangent, pulled.scale, transpose=True)
     # An FP4 backward's exact fp32 products: the decoded codes times their scales, held whole.
     d_w = gemm_t((rows.decoded() * rows.scale).T.astype(jnp.float32),
                  (cotangents.decoded() * cotangents.scale).T.astype(jnp.float32), sizes, out_dtype=w.dtype,
@@ -699,7 +708,7 @@ def _nvfp4_chain_value(x, w_ins, w_down, group_blocks, tensor_scales, activation
 
     rows_scale, hidden_scale = tensor_scales
     rows = NvFp4Block.quantized(x, rows_scale)
-    *gate, up = (NvFp4Block.quantized(jnp.swapaxes(as_groups(matrix), 1, 2)) for matrix in w_ins)
+    *gate, up = (NvFp4Block.quantized(as_groups(matrix), transpose=True) for matrix in w_ins)
     gated = tuple(nvfp4_block_product(rows, matrix, group_blocks, out_dtype=out_dtype,
                                       interpret_on_cpu=interpret) for matrix in gate)
     product, codes, scales = nvfp4_block_finished(
@@ -712,7 +721,7 @@ def _nvfp4_chain_value(x, w_ins, w_down, group_blocks, tensor_scales, activation
         dense=True, interpret_on_cpu=interpret)
     # The scales cross the launch as their bytes (`quantized.encode_tile`, row 14235), E4M3 past it.
     hidden = NvFp4Block.packed(codes, jax.lax.bitcast_convert_type(scales.T, jnp.float8_e4m3fn), hidden_scale)
-    down = NvFp4Block.quantized(jnp.swapaxes(as_groups(w_down), 1, 2))
+    down = NvFp4Block.quantized(as_groups(w_down), transpose=True)
     out = nvfp4_block_product(hidden, down, group_blocks, out_dtype=out_dtype, interpret_on_cpu=interpret)
     return out, (*gated, product)
 

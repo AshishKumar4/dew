@@ -1,8 +1,4 @@
-"""A looped stack (`Loop`): passes that share the layers' parameters, each
-with its own entries in the decode cache. A loop computes the stack it
-unrolls to as that stack does, to the bit; decoding, scanned runs and
-checkpointed passes, which compute it another way, are on par with it from
-float64 over drawn models and tokens (check 1)."""
+"""Looped stacks share weights, retain separate decode caches and pool gradients across passes."""
 
 import contextlib
 import dataclasses
@@ -652,8 +648,6 @@ def test_decoding_a_loop_that_exits_through_each_passs_coda_matches_its_prefill(
     coda's two earlier passes over its one."""
     looped = _exiting()
     draw = _with_gate(model_draw(looped, (2, 12), looped.vocab_size), looped.emb_features, 0xE82)
-    # A prompt of eight, then four tokens a step: each step's prefix a program of its own (`passes`), so
-    # four steps compile four where eight compiled eight (row 10827).
     prompt = 8
     assert_as_exact(lambda params, ids: decoded(looped, params, ids, prompt)[0],
                     dew_path(prefixes_forward(looped, prompt)), draw,
@@ -665,11 +659,9 @@ def test_decoding_a_loop_that_exits_through_each_passs_coda_matches_its_prefill(
 
 
 COUNTED_SEEDS = 16
-"""Check 1's declared seeds for a count of passes given per call against a loop of that many, sized by
-`seeds_for` paired on an AMD host, the most a host asked."""
+"""Paired draws for a dynamic depth against a fixed loop."""
 COUNTED_TOKENS = (16, 16)
-"""Each draw's rows and their length: 16 of 16, where eight of 16 left a whole stack gated over four passes
-unresolved on AMD hosts; larger draws resolve it, and found the counted loop's exit gate apart (row 15977)."""
+"""The draw size that resolved the gated four-pass comparison."""
 
 COUNTED_CAP = 4
 """The passes the program of a count given per call compiles: its loop's `steps`."""
@@ -722,8 +714,7 @@ def _scored(model, *, counted: bool):
 
 @functools.cache
 def _capped(name: str):
-    """The loop of `COUNTED_CAP` passes over `COUNTED[name]` and the one function the gate compiles for
-    it, every count an argument of its one executable (`_scored`)."""
+    """One compiled loop accepts every pass count through the cap."""
     capped = tiny(num_layers=4, loop=Loop(COUNTED_CAP, **COUNTED[name]), dtype="float32")
     return capped, _scored(capped, counted=True)
 
@@ -731,13 +722,7 @@ def _capped(name: str):
 @pytest.mark.parametrize(("name", "count"), [(name, count) for name, count in zip(
     sorted(COUNTED), (1, 2, COUNTED_CAP), strict=True)] + [(sorted(COUNTED)[1], COUNTED_CAP)])
 def test_a_count_of_passes_given_per_call_runs_as_a_loop_of_that_many(name, count):
-    """A loop of `COUNTED_CAP` passes given a count per call (`loop_passes`, an argument of its one
-    executable, `_capped`) computes what a loop of that many passes does: its logits, the exits it sows
-    (their states and gate logits, a skipped pass's zero by `ran`), the last pass's gate logit, and every
-    gradient of the logits, the exits' states and their gate logits, on par from the loop of that many in
-    float64 (check 1), its passes past the count skipped and those before its cut passing no gradient back
-    through their blocks, their exits still training the coda, the norm and the gate; and it sows whether
-    each later pass ran (`ran`)."""
+    """Check dynamic depth against a fixed loop, including skipped exits, gates and cut gradients."""
     capped, counted = _capped(name)
     loop = capped.loop
     fixed = capped.clone(loop=dataclasses.replace(loop, steps=count, backprop_steps=(
@@ -758,11 +743,7 @@ def test_a_count_of_passes_given_per_call_runs_as_a_loop_of_that_many(name, coun
 
 
 def test_a_loop_whose_every_pass_exits_runs_under_a_capture_of_every_method():
-    """A loop of three passes whose every pass exits, under a capture that keeps every method's output
-    (`capture_intermediates=lambda module, method: True`), whose helpers return no array (a layer's resolved
-    kind, the submodules a block's helper hands it): its later passes run one by one, keeping each capture
-    as Flax keeps it, no scan stacking a non-array; a count of passes given per call, which runs every pass
-    under one scan, refuses such a capture."""
+    """A capture of every method works for unrolled passes but cannot stack non-arrays under a scan."""
     looped = tiny(num_layers=4, loop=Loop(3, layers=(1, 3), exit_gate=True), dtype="float32")
     ids = jnp.zeros((2, 8), jnp.int32)
     variables = looped.init(jax.random.key(0), ids)
@@ -775,12 +756,7 @@ def test_a_loop_whose_every_pass_exits_runs_under_a_capture_of_every_method():
 
 
 def test_a_looped_decoder_states_what_its_gathered_passes_read():
-    """A decoder looping one block answers the planner's gathering (`LoopGathering`): its loop's
-    `gathered`, the layers its passes run, and which parameters they read gathered
-    whole: the block's layers, as their own or as a run within it, and its final norm where a pass norms its
-    state with it; the prelude's layers and its embedding not, but every leaf of the decoder's own where every
-    pass exits through the coda. A decoder with no loop, or a loop of blocks, gathers none; nor a loop passing
-    messages, stated or planned (`looping.gatherable`: a plan gathering one failed its trace, train 1655)."""
+    """Only eligible loop layers gather. Scoring every pass adds the coda and shared embedding."""
     from dew.nn.backbones.looping import gatherable
     from dew.nn.cross_pass import CrossPass
     from dew.nn.protocols import LoopGathering
@@ -800,8 +776,6 @@ def test_a_looped_decoder_states_what_its_gathered_passes_read():
     exiting = model.with_loop(Loop(3, layers=(1, 3), exits=True))
     assert exiting.gathered_span() == (1, 4) and exiting.gathered_reads(("embed_tokens", "embedding"))
     assert tiny(loop=None).loop_gathered() is None
-    # A loop passing messages gathers none, stated or planned: its merges' depth queries are products of
-    # two of its parameters alone, which a gathered copy cannot type.
     messages = CrossPass(block_size=2, rank=4)
     with pytest.raises(ValueError):
         Loop(3, layers=(1, 3), step_norm=False, messages=messages, gathered=True)
@@ -817,23 +791,9 @@ def test_a_looped_decoder_states_what_its_gathered_passes_read():
                          ids=["by state", "by residual reads", "by residual reads, refined"])
 def test_a_looped_fsdp_step_reduces_each_layers_gradients_once_where_its_passes_read_it_gathered(rule,
                                                                                                 refined):
-    """A looped training step under FSDP (four CPU devices) whose passes read their block gathered
-    (`Loop.gathered`) reduces no more of its layers' matrix gradients than the same decoder run once: each
-    layer's once, its passes' partial sums summed before. Reading it sharded, its passes reduce their own
-    besides, each layer's gradient every pass (row 15418). Counted as the matrices' gradients the compiled
-    step's reductions over more than one device carry, each array of rank two of each all-reduce or
-    reduce-scatter (XLA's combiner may join several in one; a layer its decoder stack ties reduce-scatters
-    its own per shard, `sharding.tied_at_layer`): a norm's scale, of rank one, read by each pass apart, is
-    reduced each pass either way, and an activation's cotangent is of rank three. A loop of residual reads
-    gathers alike, its reads' parameters held replicated (`looping.summed_reads`): a product of them and a
-    pass's weights alone, which a reduced copy failed to type, each pass reducing its rank-one gradient. No
-    read exchanges tokens all-to-all. A refinement query's times (`RefinementLoss`) enter the gathered region
-    through a reshard, which ends a fused product's region (`fusion._one_mesh`). At split 2 a window of two
-    microbatches holds the block's copies across them (`narrow.HandedCopies`), its passes' partial sums
-    reduced once, at its commit: each reduction counted as often as it runs a step (the step's program once
-    a microbatch), every other matrix's twice, so fewer than twice split 1's; where a tensor axis splits
-    the block beside FSDP, none is held whole, and the passes gather it a microbatch
-    (`sharding.splits_beside`)."""
+    """A gathered block reduces its matrices once across passes and once per update when
+    multiple microbatches can share copies. Residual reads stay replicated and tensor-sharded
+    weights still gather per microbatch. Also train a nested decoder with a separate readout."""
     import optax
     from token_support import repeated_token_batch
 
@@ -854,10 +814,7 @@ def test_a_looped_fsdp_step_reduces_each_layers_gradients_once_where_its_passes_
         trainer.compile(state, shard_batch(trainer.device_mesh, next(repeated_token_batch(VOCAB, 8, 17))))
         assert trainer.executable is not None
         commit = trainer._compiled.planned.commit
-        # The matrices reduced, as often as each runs a step (the step's program once a microbatch, its
-        # window's commit once), and of the loop's, those reduce-scattered back to their shards and those
-        # all-reduced whole: none (`sharding.gathered_over`), the CPU's wide sums (`dew_float64_sum`) apart;
-        # and the reads' all-to-alls, none, a read's parameters held whole before the tokens meet them.
+        # Count a step's reductions once per microbatch and the commit's once per window.
         programs = ((trainer.executable, split), *(() if commit is None else ((commit.executable, 1),)))
         moving = [(instruction, calls) for program, calls in programs
                   for instruction in hlo_instructions(program).values()
@@ -887,12 +844,75 @@ def test_a_looped_fsdp_step_reduces_each_layers_gradients_once_where_its_passes_
                  *([] if rule else [reductions(loop(gathered=True), split=2, tensor=2)])]
         (_, windowed, _, held), *_ = split
         assert windowed < 2 * gathered and not held and not any(row[0] for row in split), split
+    if rule is None:
+        _decision_window()
+
+
+def _decision_window():
+    """Compare two accumulated decision batches on two FSDP shards with a one-device update."""
+    import optax
+    from decision_support import decision_rows
+    from placement_parity import layouts_agree, widened_start, x64
+    from test_decision_objective import EXAMPLES, SPECIALS, TOKENIZER
+    from test_decision_readout import LAYOUT, backbone, ids
+
+    from dew.batch import leaves_by_path
+    from dew.data.dataset import DataPartition
+    from dew.decision.head import SlotReadout
+    from dew.decision.objective import DecisionObjective
+    from dew.distributed.batches import shard_batch
+    from dew.nn.protocols import GATHERED_COPY
+    from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
+
+    def objective(wide=False, **terms):
+        dtype = jnp.float64 if wide else jnp.float32
+        decoder = backbone().clone(loop=Loop(2, layers=(0, 2), gathered=True), dtype=dtype)
+        head = SlotReadout(32, tuple(row[0] for row in ids()), head_dim=8, dtype=dtype)
+        return DecisionObjective(decoder, tokenizer=TOKENIZER, specials=SPECIALS, layout=LAYOUT, head=head,
+                                 **terms)
+
+    data = decision_rows(EXAMPLES * 4, 4, objective=objective().data())
+    with contextlib.closing(data.train(DataPartition())) as reader:
+        batches = [next(reader), next(reader)]
+
+    def train(devices, seed=0, wide=False, **terms):
+        mesh = MeshSpec(fsdp=devices).build(jax.devices()[:devices])
+        return Trainer(objective(wide, **terms), optax.sgd(.01), mesh=mesh, key=int(seed), accumulation=2,
+                       split=1, advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.),
+                                                       param_dtype="float64" if wide else None))
+
+    def run(devices, seed):
+        trainer = train(devices, seed, x64())
+        state = widened_start(train(devices, seed) if x64() else trainer)
+        first, last = [shard_batch(trainer.device_mesh, batch) for batch in batches]
+        step = trainer.compile(state, first)
+        pending, loss, *_ = step(state, first)
+        if devices > 1:
+            copies = pending.compute[GATHERED_COPY]
+            assert set(copies) == {"backbone"}
+            partials = leaves_by_path(pending.window.gradient)
+            params = leaves_by_path(pending.variables["params"])
+            for path, copy in leaves_by_path(copies).items():
+                assert copy.shape == partials[path].shape == (devices, *params[path].shape)
+        state, final, *_ = step(pending, last)
+        return state.variables["params"], loss, final, state.updates
+
+    layouts_agree(run, lambda seed: (np.int32(seed),), "accumulated decision loop", 2, 1)
+    # A saved unstacked sum must finish on the new layout without discarding its first batch.
+    one, restored = train(1), train(2)
+    initial = one.place()[0]
+    first = shard_batch(one.device_mesh, batches[0])
+    held = one.compile(initial, first)(initial, first)[0]
+    held = jax.device_put(held, restored.shardings(held))
+    last = shard_batch(restored.device_mesh, batches[1])
+    assert int(restored.compile(held, last)(held, last)[0].updates) == 1
+    # The label exits read the coda and embedding. The causal term replays a different block.
+    mixed = train(2, input_lm=.1, pass_weights="mean")
+    assert int(mixed.fit(data, steps=2).updates) == 1
 
 
 UNROLLED_SEEDS = 8
-"""A training step's passes run apart against the scan an inference runs them under: one computation in
-two programs, whose errors from float64 pair draw by draw (each pass's gradient summed in another order),
-resolved at the fewest seeds (`FEWEST_SEEDS`)."""
+"""Paired draws of unrolled training and scanned inference against float64."""
 
 
 @attending("reference")
@@ -933,8 +953,7 @@ def test_a_training_steps_later_passes_stack_no_residuals_and_compute_what_the_s
 
 
 def _first_layer_traces(function, *args) -> int:
-    """How many times a trace of `function(*args)` calls the block's first layer (`layers_1`), by Flax's own
-    interception of module calls."""
+    """Count calls to the first repeated layer during tracing."""
     calls = []
 
     def counted(next_fun, args, kwargs, context):
@@ -974,14 +993,7 @@ def test_a_training_step_traces_its_later_passes_once(form):
 
 
 def test_a_training_step_rounding_its_gradients_stochastically_traces_each_later_pass_apart():
-    """A training step whose quantized products round their gradients stochastically (Qwix's
-    `stochastic_rounding` stream, `Quantization.bwd_stochastic_rounding`) draws its rounding in every pass,
-    its later passes traced apart (`looping._Passes.fixed`), where one program's call would draw from no
-    stream: a trace of the step calls the block's first layer once a pass, and the step's gradients are the
-    same at one rounding key and other at another. A step rounding its head's gradients alone, its block
-    drawing dropout, keeps the block's scan, whose split of the step's key a saved run's exact resume draws
-    its masks by (row 15682): its compiled program holds the passes' loop (row 15800's review: the policy's
-    rounding anywhere traced the passes apart, drawing other masks)."""
+    """Rounding in the loop draws per pass. Head-only rounding preserves the loop's dropout stream."""
     pytest.importorskip("qwix")
     from dew.objectives.base import training_rngs
     from dew.quantization import Quantization
@@ -1014,12 +1026,7 @@ def test_a_training_step_rounding_its_gradients_stochastically_traces_each_later
 
 
 def test_a_training_step_drawing_dropout_masks_keeps_its_passes_under_the_scan():
-    """A training step whose block draws dropout masks, its own or an adapter's branches' on a projection
-    the passes repeat (`LoRA.dropout`, the adapter on the decoder or on a multimodal wrapper holding it),
-    keeps its later passes under the scan, whose split of the step's key (Linen's `split_rngs`, which no
-    public form reproduces) a saved run's exact resume draws its masks by (row 15682): its compiled program
-    holds the passes' loop, and the same key draws the same masks, the same logits bit for bit, another
-    key others. A step drawing none traces each later pass on its own, its program holding no such loop."""
+    """Dropout in the decoder or an adapter retains the scan and its exact mask replay."""
     from block_support import wrapped
 
     from dew.lora import LoRA
@@ -1086,18 +1093,7 @@ def test_each_pass_of_a_shared_cache_step_starts_from_the_cache_the_step_found(r
 @pytest.mark.parametrize("placed", ["within", "returned"])
 @pytest.mark.parametrize("sum_", ["reduced", "unreduced", "handed"])
 def test_a_sum_a_gathered_region_writes_out_is_placed_back_taken(sum_, placed):
-    """A value a gathered loop's Explicit region (`sharding.explicit_over`) writes out as a pass's sown value
-    is (`sharding.typed_on`), whose placement carries a sum over the FSDP axis the step's mesh leaves Auto, is
-    placed back on that mesh with the sum taken: a matrix gathered reduced (`gathered_over`), the copy it
-    is; a product's partial sums over the axis (`unreduced`), their total. Its sum over an Auto axis is no
-    placement there, which JAX refused, with its kind too where no axis was left (the row 12849 review):
-    placed back within the region, as a pass's sown value is, or returned from it, `explicit_over` placing
-    it back outside the region's mesh. A copy of the matrix handed whole on each device, stacked over the axis
-    (`looping.handed_copy`), reads as the gathered one (`handed_over`), no move made, and a product's gradient
-    of it over the region's rows is each device's own rows' share, stacked as the copy is: summed back onto
-    the matrix's shard beside its own gradient, as a window's commit takes them, it is their total
-    (`transaction.with_partials`, `folded_partials`); and a state's copies of another layout hold none of
-    a step's (`narrow.holds_copies`)."""
+    """Return explicit sums to the outer mesh. Partial sums and direct gradients combine once."""
     from dew.nn.backbones.looping import handed_copy
     from dew.nn.protocols import GATHERED_COPY
     from dew.nn.sharding import explicit_over, gathered_over, handed_over, typed_on
@@ -1129,13 +1125,15 @@ def test_a_sum_a_gathered_region_writes_out_is_placed_back_taken(sum_, placed):
             return explicit_over(lambda rows: typed_on(inside(rows), outer) if placed == "within"
                                  else inside(rows), rows)
         out = jax.jit(region)(rows)
+        expected = columns.T @ columns if sum_ == "unreduced" else weight
+        np.testing.assert_array_equal(np.asarray(out), expected)
+        if sum_ != "handed" or placed != "within":
+            return
         shares = jax.jit(jax.grad(lambda copy, rows: jnp.sum(explicit_over(
             lambda rows: rows @ handed_over(copy, {"fsdp"}).T, rows))))(copy, rows)
         handed, laid = HandedCopies((("w",),), ("fsdp",), mesh), {"w": held.sharding}
         total = jax.jit(lambda own, shares: folded_partials(
             with_partials({"w": own}, {"w": shares}, handed, laid), handed, laid))(held, shares)["w"]
-    expected = columns.T @ columns if sum_ == "unreduced" else weight
-    np.testing.assert_array_equal(np.asarray(out), expected)
     np.testing.assert_array_equal(np.asarray(shares), np.broadcast_to(columns[:, None, :], (8, 16, 4)))
     np.testing.assert_array_equal(np.asarray(total), weight + np.asarray(shares).sum(0))
     assert holds_copies({GATHERED_COPY: {"w": copy}}, {}, {"w": copy})

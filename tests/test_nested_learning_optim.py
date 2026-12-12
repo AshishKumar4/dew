@@ -1,49 +1,47 @@
-"""Nested Learning's optimizers (Behrouz et al., arXiv 2512.24695) as Optax transforms: M3, its
-Algorithm 1, and delta gradient descent, its eqs. 56-57, each against its paper's equation."""
+"""M3 matrix iteration over a sharded layout (Behrouz et al., arXiv 2512.24695)."""
 
 from __future__ import annotations
 
 import jax
-import optax
+import numpy as np
 import pytest
+from jax.sharding import NamedSharding, PartitionSpec as P
+from optim_support import decoder_params
+from sharded import collectives
 
+from dew.nn.kernels.generation import run_precision
+from dew.nn.numerics import Numerics
 from dew.optim import scale_by_m3
+from dew.training import MeshSpec
 
 M3_FACTORS = {"beta1": 0.9, "beta2": 0.99, "beta3": 0.5, "alpha": 0.3, "eps": 1e-2, "frequency": 3}
-"""M3's factors in the proofs below: three updates a chunk, so seven updates close two chunks. An `eps`
-of 1e-2 keeps an entry whose early gradients are near zero from dividing its direction by a near-zero
-root, which would let one entry's rounding stand for a draw's whole error."""
-
-
-def m3(**factors) -> optax.GradientTransformation:
-    """`scale_by_m3` whose update traces under the accurate numerics (`test_optim.in_forms`): its
-    Newton-Schulz in float32, which the paper's float32 reference iterates in; the fast forms' bfloat16,
-    Muon's default, Muon's own tests hold."""
-    from test_optim import in_forms
-
-    return in_forms(scale_by_m3(**{**M3_FACTORS, **factors}), "accurate")
 
 
 @pytest.mark.mesh(devices=8)
 def test_m3_iterates_each_matrix_whole_over_a_mesh():
-    """Over four data shards by two fsdp shards, a decoder's matrices split as fully sharded data parallelism
-    splits them (`test_optim.Placed`), M3 orthogonalizes each momentum whole on one device, as Muon does
-    (`orthogonalized`): its compiled update's collectives the same at one Newton-Schulz iteration as at
-    five, where a matrix iterated split would sum its products' partial sums at each (row 2686)."""
-    from optim_support import decoder_params
-    from sharded import collectives
-    from test_optim import Placed, fixed_gradients
-
-    from dew.training import MeshSpec
-
+    """One and five iterations launch the same collectives. A cross-device matrix product
+    would require a reduction at each iteration."""
     mesh = MeshSpec(fsdp=2).build(jax.devices()[:8])
     # The decoder's matrices, each M3's one matrix.
     params = {f"matrix{index}": leaf for index, leaf in enumerate(jax.tree.leaves(decoder_params()))
               if leaf.ndim == 2}
+
+    def place(leaf):
+        spec = [None] * leaf.ndim
+        for axis in np.argsort(leaf.shape)[::-1]:
+            if leaf.shape[axis] % 2 == 0:
+                spec[axis] = "fsdp"
+                break
+        return jax.device_put(leaf, NamedSharding(mesh, P(*spec)))
+
+    grads = jax.tree_util.tree_map_with_path(lambda path, leaf: jax.random.normal(
+        jax.random.key(abs(hash(jax.tree_util.keystr(path))) % 2**31), leaf.shape), params)
+    params, grads = jax.tree.map(place, (params, grads))
     moved = {}
     for steps in (1, 5):
-        placed = Placed(m3(ns_steps=steps), mesh)
-        text = placed.compiled(fixed_gradients(params), placed.init(params), params)
+        solver = scale_by_m3(**M3_FACTORS, ns_steps=steps)
+        with jax.set_mesh(mesh), run_precision(Numerics(forms="accurate")):
+            text = jax.jit(solver.update).lower(grads, solver.init(params), params).compile().as_text()
         moved[steps] = sorted((kind, sorted(map(tuple, shapes))) for kind, shapes in collectives(text))
     assert moved[1] == moved[5]
 
