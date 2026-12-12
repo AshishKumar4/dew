@@ -346,10 +346,10 @@ class _Logical:
                     Realization(self.function, kind=KernelGlue(), tile=LogicalShape(self.shape)))(y)
 
 
-def _placed(operands, spec: jax.sharding.PartitionSpec | None, *, whole_last: bool) -> bool:
+def _placed(operands, spec: jax.sharding.PartitionSpec | None, *, whole_last: int) -> bool:
     """Whether the kernel can run on its `operands`' shards: on a split mesh
-    `spec` places them (`_shard_spec` or `_packed_specs`), with `whole_last`
-    leaving the first operand's last axis whole. In a `shard_map` checking varying
+    `spec` places them (`_shard_spec` or `_packed_specs`), leaving the first
+    operand's last `whole_last` axes whole. In a `shard_map` checking varying
     axes, each shard its own, the launch states its outputs' varying type
     (`sharding.varied_alike`) where a GPU compiles it; Pallas's interpreter evaluates the
     kernel's body on the shards' varying values, whose gathers by unvarying
@@ -359,7 +359,8 @@ def _placed(operands, spec: jax.sharding.PartitionSpec | None, *, whole_last: bo
         return False
     if not automatic_axes():
         return True
-    return spec is not None and (not whole_last or len(spec) < operands[0].ndim or spec[-1] is None)
+    trailing = tuple(spec)[operands[0].ndim - whole_last:operands[0].ndim] if spec is not None else ()
+    return spec is not None and all(each is None for each in trailing)
 
 
 def _shard_spec(axes, first) -> jax.sharding.PartitionSpec | None:
@@ -459,10 +460,13 @@ def norm_case(x, scale, dtype, axes, *, branch=None, gate=None, epilogue=None, f
         dtypes=tuple(jnp.dtype(dtype_of) for dtype_of in (x.dtype, dtype, *(
             operand.dtype for operand in (scale, gate) if operand is not None))),
         width=x.shape[-1] if x.shape else 0, empty=not x.shape or x.size == 0,
-        scale_fits=scale is None or scale.shape == x.shape[-1:],
+        scale_fits=scale is None or scale.shape == x.shape[-1:] or (scale.ndim == 2 and x.ndim >= 2
+                                                                    and scale.shape == x.shape[-2:]),
         branch_fits=branch is None or (branch.shape == x.shape and branch.dtype == x.dtype),
         gate_fits=gate is None or gate.shape == x.shape,
-        placed=_placed((x, scale, branch, gate), _shard_spec(axes, x), whole_last=True),
+        # A periodic weight's rows keep each period of rows whole on a shard, its residues the weight's rows.
+        placed=_placed((x, scale, branch, gate), _shard_spec(axes, x),
+                       whole_last=1 if scale is None else max(1, scale.ndim)),
         activated=epilogue is not None and not elementwise(epilogue, x.shape),
         fp32_statistics=fp32_statistics, activation=activation, form=form)
 
@@ -488,7 +492,8 @@ NORM_SUPPORTS: tuple[Requirement[NormCase], ...] = (
     Requirement('width', lambda case: case.width > 0, "RMSNorm needs a feature axis of some width",
                 row=INHERENT),
     Requirement('scale', lambda case: case.scale_fits,
-                "the kernel takes a vector scale over the features, not a broadcast affine tensor",
+                "the kernel takes a vector scale over the features, or one a row of each period of rows "
+                "(`[groups, features]` over rows laid `[..., groups, features]`), not another broadcast",
                 row=INHERENT),
     Requirement('branch', lambda case: case.branch_fits,
                 "a residual branch must match the normalized input's shape and dtype", row=INHERENT),
@@ -584,7 +589,7 @@ def swiglu_kernel(implementation: str, gate, up, *, axes=None) -> str:
     case = SwigluCase(dtypes=(jnp.dtype(gate.dtype), jnp.dtype(up.dtype)),
                       promotes=jnp.dtype(jnp.result_type(gate, up)),
                       shape_fits=gate.shape == up.shape and bool(gate.shape) and gate.size > 0,
-                      placed=_placed((gate, up), _shard_spec(axes, gate), whole_last=False))
+                      placed=_placed((gate, up), _shard_spec(axes, gate), whole_last=0))
     return _selected(SWIGLU, case, implementation)
 
 
@@ -595,12 +600,18 @@ def packed_swiglu_kernel(implementation: str, gate_up, *, axes=None) -> str:
     specs = _packed_specs(axes, gate_up)
     case = SwigluCase(dtypes=(jnp.dtype(gate_up.dtype),), promotes=jnp.dtype(gate_up.dtype),
                       shape_fits=gate_up.ndim >= 2 and gate_up.shape[-2] == 2 and gate_up.size > 0,
-                      placed=_placed((gate_up,), None if specs is None else specs[0], whole_last=False))
+                      placed=_placed((gate_up,), None if specs is None else specs[0], whole_last=0))
     return _selected(SWIGLU, case, implementation)
 
 
-def _weight(scale_ref, columns, width: int, offset: bool, stored, interpret: bool):
-    weight = plgpu.load(scale_ref.at[columns], mask=columns < width, other=0).astype(jnp.float32)
+def _weight(scale_ref, columns, width: int, offset: bool, stored, interpret: bool, residue=None):
+    """The weight's `columns` in fp32: a vector weight's, or with `residue` (each row's place in a period of
+    rows, `[rows]`) a periodic weight's (`[period, width]`) row of each row's residue, `[rows, columns]`."""
+    if residue is None:
+        weight = plgpu.load(scale_ref.at[columns], mask=columns < width, other=0).astype(jnp.float32)
+    else:
+        weight = plgpu.load(scale_ref.at[residue[:, None], columns[None, :]], mask=(columns < width)[None, :],
+                            other=0).astype(jnp.float32)
     # The offset adds in the stored weight's dtype, including a bf16 weight.
     return _round(weight + 1.0, stored, interpret) if offset else weight
 
@@ -642,8 +653,12 @@ def _rms_forward(x_ref, branch_ref, scale_ref, gate_ref, y_ref, stream_ref, mean
 
     def normed(c, carry):
         columns, at, mask, x = whole if whole is not None else stream(c)
+        # A periodic weight (`[period, width]`): each row's own of its place in the period of rows.
         weight = (None if scale_ref is None
-                  else _weight(scale_ref, columns, width, offset, stored, interpret)[None, :])
+                  else _weight(scale_ref, columns, width, offset, stored, interpret)[None, :]
+                  if len(scale_ref.shape) == 1
+                  else _weight(scale_ref, columns, width, offset, stored, interpret,
+                               row % scale_ref.shape[0]))
         gate = (None if gate_ref is None
                 else plgpu.load(gate_ref.at[at], mask=mask, other=0).astype(jnp.float32))
         # The gate multiplies the weighted norm in fp32, before the one cast.
@@ -774,16 +789,25 @@ def _rms_backward(x_ref, scale_ref, gate_ref, mean_square_ref, dy_ref, stream_re
     wide = width > NARROW_WIDTH
     columns_a_step = WIDE_COLUMNS if wide else pl.next_power_of_2(width)
     steps = pl.cdiv(width, columns_a_step)
-    groups = pl.num_programs(0)
-    group = pl.program_id(0)
+    # A periodic weight's (`[period, width]`) programs each one residue's rows, every period-th, so each
+    # program's sums are its residue's weight row's partial; a vector weight's, every row.
+    period = 1 if scale_ref is None or len(scale_ref.shape) == 1 else scale_ref.shape[0]
+    groups = pl.num_programs(0) // period
+    group, residue = pl.program_id(0) // period, pl.program_id(0) % period
     terms = functools.partial(_reverse_terms, narrow=dy_ref.dtype, after_cast=after_cast,
                               inverse_rounded=inverse_rounded, activation=activation,
                               weight_first=weight_first, epilogue=epilogue, weighted=scale_ref is not None,
                               interpret=interpret)
 
     # A narrow row's weight read once a program, a wide row's a step at a time.
-    held = (None if wide or scale_ref is None
-            else _weight(scale_ref, jnp.arange(columns_a_step), width, offset, stored, interpret))
+    def vector(columns):
+        # The program's weight row: a vector weight's own, a periodic weight's row of its residue.
+        if len(scale_ref.shape) == 1:
+            return _weight(scale_ref, columns, width, offset, stored, interpret)
+        return _weight(scale_ref, columns, width, offset, stored, interpret,
+                       jnp.full((1,), residue, jnp.int32))[0]
+
+    held = None if wide or scale_ref is None else vector(jnp.arange(columns_a_step))
 
     def step(row, start, *, stream: bool):
         # A step's columns of the rows: their places, mask, operands and reverse terms; the stream's own
@@ -797,7 +821,7 @@ def _rms_backward(x_ref, scale_ref, gate_ref, mean_square_ref, dy_ref, stream_re
             return plgpu.load(ref.at[at], mask=mask, other=0, eviction_policy="evict_first")
 
         weight = (jnp.ones((columns_a_step,), jnp.float32) if scale_ref is None else held if held is not None
-                  else _weight(scale_ref, columns, width, offset, stored, interpret))
+                  else vector(columns))
         x, dy = streamed(x_ref).astype(jnp.float32), streamed(dy_ref).astype(jnp.float32)
         ds = streamed(stream_ref) if stream and stream_ref is not None else None
         gate = None if gate_ref is None else streamed(gate_ref).astype(jnp.float32)
@@ -807,7 +831,7 @@ def _rms_backward(x_ref, scale_ref, gate_ref, mean_square_ref, dy_ref, stream_re
                      dgate)
 
     def block(i, accumulated):
-        row = (i * groups + group) * row_block + jnp.arange(row_block)
+        row = ((i * groups + group) * row_block + jnp.arange(row_block)) * period + residue
 
         def reduction(c, total):
             taken = step(row, c * columns_a_step, stream=False)
@@ -840,7 +864,7 @@ def _rms_backward(x_ref, scale_ref, gate_ref, mean_square_ref, dy_ref, stream_re
             # A wide row's sums are the program's partial row in memory, its own: each step's rows met
             # pairwise, then added into it, compensated.
             summed, lost = _pairwise(product, interpret=interpret)
-            place = (group, columns)
+            place = (pl.program_id(0), columns)
             total, kept = _neumaier_add(plgpu.load(partial_ref.at[place], mask=columns < width, other=0),
                                         plgpu.load(correction_ref.at[place], mask=columns < width, other=0),
                                         summed, interpret=interpret)
@@ -855,18 +879,18 @@ def _rms_backward(x_ref, scale_ref, gate_ref, mean_square_ref, dy_ref, stream_re
         def cleared(c, carry):
             columns = c * columns_a_step + jnp.arange(columns_a_step)
             for ref in (partial_ref, correction_ref):
-                plgpu.store(ref.at[group, columns], jnp.zeros((columns_a_step,), jnp.float32),
+                plgpu.store(ref.at[pl.program_id(0), columns], jnp.zeros((columns_a_step,), jnp.float32),
                             mask=columns < width)
             return carry
 
         jax.lax.fori_loop(0, steps, cleared, 0)
-    partial, correction = jax.lax.fori_loop(0, pl.cdiv(rows, groups * row_block), block,
+    partial, correction = jax.lax.fori_loop(0, pl.cdiv(pl.cdiv(rows, period), groups * row_block), block,
                                            (jnp.zeros(shape, jnp.float32), jnp.zeros(shape, jnp.float32)))
     if partial_ref is not None and not wide:
         partial, lost = _pairwise(partial, interpret=interpret)
         columns = jnp.arange(columns_a_step)
-        plgpu.store(partial_ref.at[group, columns], partial, mask=columns < width)
-        plgpu.store(correction_ref.at[group, columns], lost + jnp.sum(correction, axis=0),
+        plgpu.store(partial_ref.at[pl.program_id(0), columns], partial, mask=columns < width)
+        plgpu.store(correction_ref.at[pl.program_id(0), columns], lost + jnp.sum(correction, axis=0),
                     mask=columns < width)
 
 
@@ -1064,8 +1088,9 @@ class RmsBackward(_Relieved):
              dy: jax.Array, ds: jax.Array | None, *, offset: bool, stored: str, after_cast: bool,
              inverse_rounded: bool, activation: str, interpret: bool, config: ReverseConfig,
              weight_first: bool = False, epilogue=None, return_residuals: bool = False):
-        rows = x.shape[0]
-        groups = max(1, min(config.programs, pl.cdiv(rows, config.rows)))
+        rows, period = x.shape[0], 1 if scale is None or scale.ndim == 1 else scale.shape[0]
+        # A periodic weight's programs whole periods of residues, each residue's rows its own programs'.
+        groups = max(1, min(config.programs, pl.cdiv(rows, config.rows * period))) * period
         partial = None if scale is None else _Out(jnp.dtype(jnp.float32), (_Sized(0, 0, groups), (0, 1)))
         return _launched(
             x, scale, gate, mean_square, dy, ds, kernel=_rms_backward, name="rms_norm_backward",
@@ -1139,7 +1164,8 @@ def _rms_backward_call(stream, scale, gate, mean_square, dy, ds, norm: _Norm):
         epilogue=_logical(norm, stream.shape).epilogue)
     # The programs' compensated parts summed over programs as compensated pairs (`precision.summed_total`):
     # the pair rounded once, or the plain sum where that reaches an infinity, whose residual is inf - inf.
-    dscale = None if scale is None else summed_total((partial, correction), (0,))
+    dscale = None if scale is None else summed_total(
+        tuple(part.reshape(-1, *scale.shape) for part in (partial, correction)), (0,))
     return dx.reshape(stream.shape), None if gate is None else dgate.reshape(gate.shape), dscale
 
 

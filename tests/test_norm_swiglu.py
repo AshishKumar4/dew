@@ -192,20 +192,39 @@ def a_norm_with_dews_silu_after_it_holds_the_float64_gate():
             SEEDS[(2, 3, 31)])
 
 
-@pytest.mark.parametrize("rows", ["repeated", "distinct"])
+@pytest.mark.parametrize("rows", ["repeated", "distinct", "periodic"])
 def test_rms_weight_gradient_accumulates_a_full_step_of_rows(rows):
     """`full_step`'s repeated tokens fix the row arithmetic over a Qwen3.5-0.8B-sized column sum, isolating
     partial-sum error from bf16 midpoint flips for the weight gradient's check 1; distinct rows stop
-    at a third of a step: one case for both, or a full distinct step, overran the time bound (row 4458)."""
+    at a third of a step: one case for both, or a full distinct step, overran the time bound (row 4458).
+    Periodic rows, a grouped norm's (`RMSNorm(groups=...)`, a hyper-connection's), each period of rows a
+    row of the weight's, sum each weight row's gradient over its own rows, and the module's call takes the
+    kernel."""
     dtype = jnp.bfloat16
     functions = norm_functions(dtype, offset=True, after_cast=True)
 
     if rows == "repeated":
         compare(functions, lambda draw: full_step(dtype, draw), ("y", "x", "scale"), SEEDS[(24576, 1000)],
                 judged=("scale",))
+    elif rows == "periodic":
+        from kernel_matrix import traced_routes
+
+        compare(functions, functools.partial(periodic_operands, (2048, 4, 1000), dtype), ("y", "x", "scale"),
+                SEEDS["step of distinct rows"])
+        hyper = norms.RMSNorm(epsilon=1e-5, scale_offset=True, groups=4, dtype=dtype)
+        stream = jax.ShapeDtypeStruct((2, 64, 4 * 1000), dtype)
+        routes = traced_routes("sm90", lambda x: hyper.init_with_output(jax.random.key(0), x)[0], stream)
+        assert {(route.choice, route.kernel) for route in routes} == {("rms_norm", "pallas")}, routes
     else:
         compare(functions, functools.partial(norm_operands, (8192, 1000), dtype, jnp.float32),
                 ("y", "x", "scale"), SEEDS["step of distinct rows"])
+
+
+def periodic_operands(shape, dtype, draw: int = 0):
+    """Rows laid `[..., groups, width]` and a weight a row a group (`RMSNorm(groups=...)`'s), about 0.7."""
+    (x, _), seed = norm_operands(shape, dtype, None, draw)
+    scale = (0.7 + 0.2 * jax.random.normal(drawn_key(24, draw), shape[-2:])).astype(jnp.float32)
+    return (x, scale), seed
 
 
 def full_step(dtype, draw: int = 0):
