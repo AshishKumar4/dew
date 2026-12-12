@@ -1126,15 +1126,9 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
         if depths:
             with self._watched(prepared, watched):
                 source = gathered['prediction_inputs']['states'] if stream_depth else hidden
-                states = self.model.apply(params, source, inputs, train=train, rngs=rngs,
-                                          method="mtp_hidden_states", mutable=collections or False, **packing)
-                if collections:
-                    states, depth_sown = states
-                    # Each depth owns its metric trees; the refinement walk belongs to the trunk.
-                    gathered = {**gathered, **{name: {**gathered.get(name, {}), **depth_sown.get(name, {})}
-                                               for name in collections if name != REFINEMENT}}
-                depth_scores = self._depth_scores(params, states, targets, prepared, roles, losses.dtype,
-                                                 table, rows)
+                depth_scores, gathered = self._depth_scores(params, source, inputs, targets, prepared, roles,
+                                                           losses.dtype, table, rows, train, rngs, packing,
+                                                           collections, gathered)
         qk, inspected, recorded = read_observations(gathered, collections)
         sown = gathered.get(ROUTER_COLLECTION, {}) if routing else None
         kls = gathered.get(INDEXER_COLLECTION) if indexer else None
@@ -1197,9 +1191,17 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
         return Scores(losses, weights.astype(losses.dtype), adapted.log_z, correct, hidden, (), None, [],
                       None, None, None, adapted.logits, None, adapted.moved)
 
-    def _depth_scores(self, params, states, targets, prepared, roles, dtype, table, rows):
+    def _depth_scores(self, params, source, inputs, targets, prepared, roles, dtype, table, rows, train,
+                      rngs, packing, collections, gathered):
         """Each prediction depth's `(losses, weights, total)` from its states, depth d's targets the row's
-        from d on, a filled row's (`rows`) at nothing, through the fused head where `table` is given."""
+        from d on, a filled row's (`rows`) at nothing, through the fused head where `table` is given.
+        Its requested collections join the trunk's, except for refinement, which walks the trunk."""
+        states = self.model.apply(params, source, inputs, train=train, rngs=rngs, method="mtp_hidden_states",
+                                  mutable=collections or False, **packing)
+        if collections:
+            states, sown = states
+            gathered = {**gathered, **{name: {**gathered.get(name, {}), **sown.get(name, {})}
+                                       for name in collections if name != REFINEMENT}}
         scores = []
         for depth, state in enumerate(states, start=1):
             depth_weights = self._scored(jnp, prepared.tokens, prepared.token_fields, roles, depth)
@@ -1214,7 +1216,7 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
                 depth_losses, _, _ = self.head_terms(self.model, params, state, targets[:, depth:],
                                                      predict=False)
             scores.append((depth_losses, depth_weights, depth_total))
-        return scores
+        return scores, gathered
 
     def _head_scores(self, params, hidden, targets, weights, prepared, table, *, predict: bool,
                      z_loss: float | None, logits: bool):

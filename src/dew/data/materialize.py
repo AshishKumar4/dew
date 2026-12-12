@@ -29,15 +29,7 @@ from dew.data.concurrent import Concurrently, Pool
 from dew.data.dataset import Ranges, Records
 from dew.data.facts import largest_bounds
 from dew.data.handoff import pool_of
-from dew.data.lowering import (
-    _cache_inputs,
-    _chained,
-    _counts_rows,
-    _fill,
-    _layout,
-    _Locality,
-    _TokenSplit,
-)
+from dew.data.lowering import _cache_inputs, _chained, _counts_rows, _fill, _layout, _Locality, _TokenSplit
 from dew.data.mixing import CorpusCounts
 from dew.data.pipeline import (
     CONSUMED,
@@ -326,7 +318,7 @@ def _memory_layout(stage: Pack | Windows, rows: list[tuple[tuple[int, ...], Reco
                    counter: CorpusCounts, derived: dict[str, str], at: int, most: int | None):
     """Lay out the held documents, carrying each example to its window by the streaming read's rules.
     Record the source identities and placement needed to recognize a saved order."""
-    from dew.data.packing import _FitLaying, LastPieces, packed_documents, refuse_overlong
+    from dew.data.packing import LastPieces, _FitLaying, packed_documents, refuse_overlong
     from dew.data.steps.windows import IndexedWindows
 
     kind = "pack" if isinstance(stage, Pack) else "windows"
