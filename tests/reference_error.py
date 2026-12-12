@@ -147,7 +147,7 @@ from dew.parity import (
     PARITY,
     RECORDED_KINDS,
     RESOLUTION,
-    ROW_FACTOR,
+    ROW_FACTOR as ROW_FACTOR,
     SIZING_FROM,
     UPPER_TAIL,
     WRITTEN,

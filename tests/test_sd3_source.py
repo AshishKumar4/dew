@@ -20,7 +20,6 @@ from interop_support import extract_fixture
 from model_support import attending
 from reference_error import as_given, assert_as_exact
 
-from dew.nn.backbones.sd3 import SD3Transformer
 from dew.nn.inputs import DenoisingCondition
 from dew.nn.kernels import generation
 

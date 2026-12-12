@@ -22,7 +22,6 @@ from reference_error import (
     recording,
     torch_with_gradients,
     widened,
-    with_gradients,
 )
 
 
