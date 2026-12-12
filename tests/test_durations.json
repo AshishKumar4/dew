@@ -23618,72 +23618,72 @@ null,
 null,
 498335744
 ],
-"tests/test_gemm_template.py::test_a_band_walks_every_tile_once_and_a_grouped_walk_reads_each_row_block_once[dense-16]": [
+"tests/test_gemm_template.py::test_a_dense_band_is_a_power_of_two_and_a_grouped_band_reads_each_row_block_once[dense-16]": [
 0.067,
 null,
 2466299904
 ],
-"tests/test_gemm_template.py::test_a_band_walks_every_tile_once_and_a_grouped_walk_reads_each_row_block_once[dense-1]": [
+"tests/test_gemm_template.py::test_a_dense_band_is_a_power_of_two_and_a_grouped_band_reads_each_row_block_once[dense-1]": [
 0.089,
 null,
 2466299904
 ],
-"tests/test_gemm_template.py::test_a_band_walks_every_tile_once_and_a_grouped_walk_reads_each_row_block_once[dense-3]": [
+"tests/test_gemm_template.py::test_a_dense_band_is_a_power_of_two_and_a_grouped_band_reads_each_row_block_once[dense-3]": [
 0.066,
 null,
 2466299904
 ],
-"tests/test_gemm_template.py::test_a_band_walks_every_tile_once_and_a_grouped_walk_reads_each_row_block_once[dense-5]": [
+"tests/test_gemm_template.py::test_a_dense_band_is_a_power_of_two_and_a_grouped_band_reads_each_row_block_once[dense-5]": [
 0.064,
 null,
 2466299904
 ],
-"tests/test_gemm_template.py::test_a_band_walks_every_tile_once_and_a_grouped_walk_reads_each_row_block_once[dense-64]": [
+"tests/test_gemm_template.py::test_a_dense_band_is_a_power_of_two_and_a_grouped_band_reads_each_row_block_once[dense-64]": [
 0.063,
 null,
 2466299904
 ],
-"tests/test_gemm_template.py::test_a_band_walks_every_tile_once_and_a_grouped_walk_reads_each_row_block_once[dense-6]": [
+"tests/test_gemm_template.py::test_a_dense_band_is_a_power_of_two_and_a_grouped_band_reads_each_row_block_once[dense-6]": [
 0.063,
 null,
 2466299904
 ],
-"tests/test_gemm_template.py::test_a_band_walks_every_tile_once_and_a_grouped_walk_reads_each_row_block_once[dense-8]": [
+"tests/test_gemm_template.py::test_a_dense_band_is_a_power_of_two_and_a_grouped_band_reads_each_row_block_once[dense-8]": [
 0.063,
 null,
 2466299904
 ],
-"tests/test_gemm_template.py::test_a_band_walks_every_tile_once_and_a_grouped_walk_reads_each_row_block_once[grouped-16]": [
+"tests/test_gemm_template.py::test_a_dense_band_is_a_power_of_two_and_a_grouped_band_reads_each_row_block_once[grouped-16]": [
 0.023,
 null,
 2466299904
 ],
-"tests/test_gemm_template.py::test_a_band_walks_every_tile_once_and_a_grouped_walk_reads_each_row_block_once[grouped-1]": [
+"tests/test_gemm_template.py::test_a_dense_band_is_a_power_of_two_and_a_grouped_band_reads_each_row_block_once[grouped-1]": [
 0.013,
 null,
 2466299904
 ],
-"tests/test_gemm_template.py::test_a_band_walks_every_tile_once_and_a_grouped_walk_reads_each_row_block_once[grouped-3]": [
+"tests/test_gemm_template.py::test_a_dense_band_is_a_power_of_two_and_a_grouped_band_reads_each_row_block_once[grouped-3]": [
 0.024,
 null,
 2466299904
 ],
-"tests/test_gemm_template.py::test_a_band_walks_every_tile_once_and_a_grouped_walk_reads_each_row_block_once[grouped-5]": [
+"tests/test_gemm_template.py::test_a_dense_band_is_a_power_of_two_and_a_grouped_band_reads_each_row_block_once[grouped-5]": [
 0.021,
 null,
 2466299904
 ],
-"tests/test_gemm_template.py::test_a_band_walks_every_tile_once_and_a_grouped_walk_reads_each_row_block_once[grouped-64]": [
+"tests/test_gemm_template.py::test_a_dense_band_is_a_power_of_two_and_a_grouped_band_reads_each_row_block_once[grouped-64]": [
 0.014,
 null,
 2466299904
 ],
-"tests/test_gemm_template.py::test_a_band_walks_every_tile_once_and_a_grouped_walk_reads_each_row_block_once[grouped-6]": [
+"tests/test_gemm_template.py::test_a_dense_band_is_a_power_of_two_and_a_grouped_band_reads_each_row_block_once[grouped-6]": [
 0.021,
 null,
 2466299904
 ],
-"tests/test_gemm_template.py::test_a_band_walks_every_tile_once_and_a_grouped_walk_reads_each_row_block_once[grouped-8]": [
+"tests/test_gemm_template.py::test_a_dense_band_is_a_power_of_two_and_a_grouped_band_reads_each_row_block_once[grouped-8]": [
 0.013,
 null,
 2466299904
