@@ -799,6 +799,16 @@ def _derived(declaration: Reduction, names: tuple[str, ...], walked_axes: Mappin
     where it runs, `setting.context`, which keys them) and priced for `target` (`setting.target`): its
     class's (`_classed`: the forms derived at the class's canonical sizes, held in `classes` by the class,
     bound at these), where a caller holds its classes, else stored or derived afresh (`_held`)."""
+    tile, admitted = _tile_of(declaration, names, walked_axes, shapes, accurate, saturation, context=context,
+                              target=target, traces=traces)
+    classed = _classed(tile, admitted, classes)
+    return classed if classed is not None else _held(tile, admitted)[0]
+
+
+def _tile_of(declaration: Reduction, names: tuple[str, ...], walked_axes: Mapping[str, int], shapes: Mapping,
+             accurate: bool, saturation: engine.Saturation, *, context: tuple, target: GpuTarget,
+             traces: collections.OrderedDict) -> tuple[_Tile, tuple[rules.Rules, ...]]:
+    """`declaration` traced at `shapes` (`_traced`, held in `traces`) and the rule sets its forms admit."""
     began = time.perf_counter()
     with recording() as facts:
         closed, region = _traced(declaration, names, shapes, context, traces)
@@ -807,10 +817,26 @@ def _derived(declaration: Reduction, names: tuple[str, ...], walked_axes: Mappin
     # (`softmax_of`'s `held`), so its scaled tile is formed anyway and its maximum's taken from it at no cost.
     if declaration.undifferentiated and not accurate and rules.admits(rules.UNDIFFERENTIATED):
         admitted = (*admitted, rules.UNDIFFERENTIATED)
-    tile = _Tile(declaration, names, walked_axes, shapes, closed, region, accurate, saturation, began,
-                 facts, context, target, traces)
-    classed = _classed(tile, admitted, classes)
-    return classed if classed is not None else _held(tile, admitted)[0]
+    return _Tile(declaration, names, walked_axes, shapes, closed, region, accurate, saturation, began, facts,
+                 context, target, traces), admitted
+
+
+def class_key(declaration: Reduction, names: tuple[str, ...], walked_axes: Mapping[str, int], shapes: Mapping,
+              accurate: bool, saturation: engine.Saturation, *, context: tuple, target: GpuTarget,
+              traces: collections.OrderedDict) -> tuple[Hashable, Hashable] | None:
+    """The key `_classed` holds the record of `declaration`'s class at `shapes` by (`_shape_of`'s, beside the
+    context and the rule sets it admits), from its trace alone, and the literals its opaque equations read,
+    which a class's key does not hold (each tile's own, `Opaque.literals`); None where the sizes are no
+    class's (`_classed` derives them on their own)."""
+    tile, admitted = _tile_of(declaration, names, walked_axes, shapes, accurate, saturation, context=context,
+                              target=target, traces=traces)
+    if not rules.sourced(admitted):
+        return None
+    shaped = _shape_of(tile, (tile.context, tuple(sets.name for sets in admitted)))
+    if shaped is None or _canonical(shaped) is None:
+        return None
+    return shaped.key, tuple(tuple(None if value is None else terms.parameter_key(value)
+                                   for value in opaque.literals) for opaque in tile.region.opaque)
 
 
 @dataclasses.dataclass(frozen=True)
