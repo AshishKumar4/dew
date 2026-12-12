@@ -488,8 +488,6 @@ def launching(op, arguments: "tokamax.BoundArguments", config: Hashable) -> Iter
 def called_name(name: str, equation) -> str:
     """Finish a hooked kernel's provisional name with the body Pallas actually traced. This also
     covers staged hooks and their pullbacks, which need not call the original Python function."""
-    from dew.algebra.terms import opaque, parameter_key
-
     pending = _TRACING.get()
     if pending is None or name not in pending.provisional:
         return name
@@ -498,15 +496,14 @@ def called_name(name: str, equation) -> str:
         return name
     bodies = equation.params.get("jaxprs")
     body = equation.params["jaxpr"] if bodies is None else bodies[0]
-    key = parameter_key(body)
-    program = opaque(key)
+    program, portable = kept_lowerings.hooked_program(body)
     final = _digest(f"{digest}|{program!r}")
     took = launch_name(kernel, final, index)
     with _GUARD:
         first = _KERNELS.get(name)
         # An identity-only parameter cannot be kept across processes. Keep its canonical label
         # but let JAX lower it in the context where it was traced.
-        held = None if first is None or program != key else (
+        held = None if first is None or not portable else (
             hashlib.sha256(f"{first[0]}|{program!r}".encode()).hexdigest(), first[1])
         _KERNELS[took] = held if _KERNELS.get(took, held) == held else None
         _LAUNCHES.setdefault(final, _LAUNCHES[digest])
@@ -516,6 +513,7 @@ def called_name(name: str, equation) -> str:
 def kernels_renamed(jaxpr: "jax_core.Jaxpr") -> "jax_core.Jaxpr":
     """Finish kernel names after tracing a launch and before either lowering or replaying it."""
     from dew.nn import programs
+    from dew.nn.kernels.templates import emission
 
     pending = _TRACING.get()
     if pending is None or not pending.provisional:
@@ -524,16 +522,25 @@ def kernels_renamed(jaxpr: "jax_core.Jaxpr") -> "jax_core.Jaxpr":
     def kernel(eqn):
         if eqn.primitive not in programs.NATIVE_KERNELS:
             return None
-        if "meshes" in eqn.params:
-            meshes = tuple(dataclasses.replace(mesh, kernel_name=called_name(mesh.kernel_name, eqn))
-                           for mesh in eqn.params["meshes"])
-            return eqn.replace(params={**eqn.params, "meshes": meshes})
-        if isinstance(name := eqn.params.get("name"), str):
-            return eqn.replace(params={**eqn.params, "name": called_name(name, eqn)})
-        return None
+        name = eqn.params.get("name")
+        if not isinstance(name, str) or name not in pending.provisional:
+            return None
+        final = called_name(name, eqn)
+        params = {**eqn.params, "name": final}
+        if "meshes" not in params:
+            return eqn.replace(params=params)
+        # mpmd_map names the same kernel in its mesh, in the debug info used by the provider
+        # and assembler, and in the named scope the lowered program reports.
+        (mesh,), (body,) = params["meshes"], params["jaxprs"]
+        params["meshes"] = (dataclasses.replace(mesh, kernel_name=final),)
+        params["jaxprs"] = (emission.renamed_body(body, final),)
+        info = eqn.source_info
+        scopes = tuple(scope._replace(name=final) if scope.name == name else scope
+                       for scope in info.name_stack.stack)
+        return eqn.replace(params=params, source_info=info.replace(
+            name_stack=dataclasses.replace(info.name_stack, stack=scopes)))
 
     return _rewritten(jaxpr, kernel)
-
 
 
 @contextlib.contextmanager

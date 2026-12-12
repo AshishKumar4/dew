@@ -7,6 +7,8 @@ import hashlib
 import json
 import logging
 import os
+import weakref
+from collections.abc import Hashable
 
 import jax
 from jax.core import ShapedArray
@@ -26,6 +28,82 @@ def install(directory: str) -> None:
     from jax._src.pallas.mosaic_gpu import lowering_provider
 
     lowering_provider.set_provider(MosaicLowerings(directory))
+
+
+def _operand(value) -> Hashable:
+    """The Pallas-specific parts of a kernel's structural key. Effects refer to operand indices,
+    never to the process's effect objects. Unknown parameters keep a kernel local."""
+    from jax._src.named_sharding import UNSPECIFIED
+    from jax._src.pallas.mosaic_gpu import core as gpu
+    from jax._src.state import types as state
+
+    from dew.algebra import terms
+    from dew.nn import derivative_kinds as marks
+
+    def structural(fields):
+        return terms.opaque(terms.parameter_key(fields), resolve=_operand)
+
+    if value is UNSPECIFIED:
+        return ()
+    if type(value) in (marks.TileVisit, marks.Streamed, marks.Rare, marks.Issued,
+                       gpu.MemoryEffect, gpu.PdlEffect, gpu._WGMMAPipelineEffect):
+        return ()
+    if type(value) in (state.ReadEffect, state.WriteEffect, state.AccumEffect):
+        return structural(value.input)
+    if type(value) in (state.AbstractRef, gpu.WGMMAAbstractAccumulatorRef, gpu.AbstractTMEMRef):
+        placement = (value.layout, value.collective) if isinstance(value, gpu.AbstractTMEMRef) else ()
+        return structural((value.inner_aval, value.memory_space, value.kind, placement))
+    if isinstance(value, jax.tree_util.PyTreeDef):
+        node = value.node_data()
+        if node is None:
+            return ()
+        kind, data = node
+        if kind.__module__.partition(".")[0] in ("builtins", "jax", "dew"):
+            return (kind.__module__, kind.__qualname__, structural(data),
+                    tuple(_operand(child) for child in value.children()))
+    raise TypeError(f"no persistent kernel representation for {type(value)}")
+
+
+_PROGRAMS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def hooked_program(body) -> tuple[str, bool]:
+    """The actual program beside the launch's fixed-tile key. An identity-only parameter or
+    callback can still have a display name, but authorizes no lowering or emission reuse."""
+    if (found := _PROGRAMS.get(body)) is not None:
+        return found
+    key, portable = _hook_key(body)
+    found = hashlib.sha256(repr(key).encode()).hexdigest(), portable
+    if portable:
+        _PROGRAMS[body] = found
+    return found
+
+
+def _hook_key(body) -> tuple[Hashable, bool]:
+    from jax._src.pallas.mosaic_gpu import primitives
+
+    from dew import _code
+    from dew.algebra import terms
+    from dew.nn import programs
+    from dew.nn.kernels import tuning
+
+    key = terms.parameter_key(body)
+    for eqn in programs.equations(body):
+        if eqn.primitive in programs.HOST_CALLS:
+            return terms.opaque(key), False
+        if eqn.primitive is primitives.inline_mgpu_p:
+            # This callable runs during lowering, after the body was keyed. Only a declared
+            # immutable inline form with all its inputs stated can be replayed from the cache.
+            fn = eqn.params["mgpu_fn"]
+            if not (_code.stated_class(type(fn)) and dataclasses.is_dataclass(fn)
+                    and type(fn).__dataclass_params__.frozen and _code.states_its_code([fn])
+                    and tuning.holdable(fn)):
+                return terms.opaque(key), False
+    try:
+        return terms.opaque(key, resolve=_operand), True
+    except TypeError as unknown:
+        _log.debug("A hook's kernel is local: %s", unknown)
+        return terms.opaque(key), False
 
 
 class MosaicLowerings:

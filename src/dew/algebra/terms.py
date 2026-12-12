@@ -1278,14 +1278,19 @@ class _Identity:
         return isinstance(other, _Identity) and other.held is self.held
 
 
-def opaque(key) -> Hashable:
-    """`key` (`parameter_key`'s) with each object no structural key reads as its type's name alone: what a
-    key kept beyond this process reads (`dew.nn.kernels.tuning.program`'s digest), the same in every
-    process, where the object itself would print its process's address."""
+def opaque(key, *, resolve: Callable[[object], Hashable] | None = None) -> Hashable:
+    """Replace identity-only parameters with their type names for a portable description.
+    A consumer with a narrower vocabulary can also supply their values by `resolve`, including
+    those of nested programs. It must decline values it cannot identify."""
     if isinstance(key, tuple) and len(key) == 3 and key[0] == "object":
-        return key[:2]
+        if resolve is None:
+            return key[:2]
+        value = key[2]
+        if isinstance(value, _SubKey):
+            return (*key[:2], value.digest, opaque(value.opaques, resolve=resolve))
+        return (*key[:2], resolve(value.held if isinstance(value, _Identity) else value))
     if isinstance(key, tuple):
-        return tuple(opaque(part) for part in key)
+        return tuple(opaque(part, resolve=resolve) for part in key)
     return key
 
 
