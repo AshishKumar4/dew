@@ -178,12 +178,11 @@ def mosaic_tiles(name: str, dtype) -> set[tuple[int, int, int]]:
 
 def decode_tiles(dtype) -> set[tuple[int, int, int]]:
     """The decode loop's tiles at `dtype`: its packed queries, each power of two head width from 16, and a
-    step's keys (a compensated walk's one chain, else whole `BLOCK`s up to a step's bytes)."""
+    step's keys (whole `BLOCK`s up to a step's bytes)."""
     tiles = set()
     for width in {template.power_of_two(width) for width in range(16, 257)}:
         most = decode_attention.step_keys(dtype, width)
-        steps = ((most,) if attention_algebra.compensates(dtype)
-                 else range(decode_attention.BLOCK, most + 1, decode_attention.BLOCK))
+        steps = range(decode_attention.BLOCK, most + 1, decode_attention.BLOCK)
         tiles |= {(decode_attention.QUERIES, keys, width) for keys in steps}
     return tiles
 

@@ -29,7 +29,7 @@ def _spec(scale: float, power: float, softcap: float | None, dtype, sinks: bool,
                            score_mod=None if softcap is None else Capped(softcap),
                            natural=jnp.dtype(dtype) == jnp.float32,
                            headroom=algebra.headroom(dtype), initial=sinks,
-                           compensated=algebra.compensates(dtype), prescale=power, subtracted=True,
+                           prescale=power, subtracted=True,
                            largest=dtype, narrowed=algebra.narrowed_of(stored))
 
 

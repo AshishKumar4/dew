@@ -172,10 +172,9 @@ def bind_backward(forward: Callable, query, key, value, spans, hooks, dout, resi
 
 def plain_walk(spec: algebra.Forward, lo, hi, keys_at: Callable[[jax.Array], algebra.Keys],
                start: algebra.Partial, *, most: int | None = None) -> algebra.Partial:
-    """Walk key tiles `lo..hi` with `algebra.plain_step` and settle compensated sums."""
-    return algebra.settled(algebra.tiles_walked(
-        lo, hi, lambda index, state: algebra.plain_step(spec, state, keys_at(index)),
-        algebra.compensated(spec, start), most))
+    """Walk key tiles `lo..hi` with `algebra.plain_step`."""
+    return algebra.tiles_walked(lo, hi, lambda index, state: algebra.plain_step(spec, state, keys_at(index)),
+                                start, most)
 
 
 def walk(spec: algebra.Forward, lo, hi, keys_at: Callable[[jax.Array], algebra.Keys],
@@ -187,7 +186,7 @@ def walk(spec: algebra.Forward, lo, hi, keys_at: Callable[[jax.Array], algebra.K
         return plain_walk(spec, lo, hi, keys_at, start, most=most)
     if spec.rounds is None:
         zero = jnp.zeros_like(start.total)
-        initial = (algebra.compensated(spec, start), algebra.no_argmax(block_q, dropping), zero, zero)
+        initial = (start, algebra.no_argmax(block_q, dropping), zero, zero)
 
         def step(index, carry):
             return algebra.training_step(spec, carry, keys_at(index), rows)[0]
@@ -202,8 +201,7 @@ def walk(spec: algebra.Forward, lo, hi, keys_at: Callable[[jax.Array], algebra.K
         def step(index, carry):
             return algebra.anchored_step(spec, carry, keys_at(index))
 
-    state, arg, own, others_total = algebra.tiles_walked(lo, hi, step, initial, most)
-    return algebra.settled(state), arg, own, others_total
+    return algebra.tiles_walked(lo, hi, step, initial, most)
 
 
 def finished(spec: algebra.Forward, walked, rows: Callable[[jax.Array], jax.Array],
