@@ -1343,7 +1343,7 @@ def launch_kernel(program, call: Call, *, out_type, grid, grid_names, blocks: di
                   name: str | None = None, issues: bool = True, ringed: bool = False,
                   together: tuple[int, ...] = (), sums: tuple[int, ...] = (), reducing: bool = False,
                   after_walks: tuple = (), read: Mapping[int, "jax.ShapeDtypeStruct | Rows"] | None = None,
-                  block: int | None = None, holds: int = 0, rows: int | None = None,
+                  block: int | None = None, rows: int | None = None,
                   walks_roles: bool = False):
     """`program(at, *refs, streams, staging, landing)` as a kernel over `grid`, `at` a tile's indices by the
     grid's axis names, run where `live(at, refs, entry)` holds (`entry` the family's read of a table's entry,
@@ -1362,8 +1362,8 @@ def launch_kernel(program, call: Call, *, out_type, grid, grid_names, blocks: di
     `Call.entered`); `model` is the model's FLOPs a tile, which it declares to Dew's FLOP count apart
     (`Family.kernel`'s `model_flops`). Its producer lowers to the registers its call's tiles certified for
     it (`Call.producers`, by its name; `resources.producer_floor` where none), and its programs launch with
-    the registers its products assemble at least (`Held.entry`, `resources.Launch.entry`), or the registers
-    its program `holds` where those are more, the planner's residency read from them. `rows`, where given,
+    the registers its products assemble at least (`Held.entry`, `resources.Launch.entry`), the planner's
+    residency read from them. `rows`, where given,
     is the place among its operands of one laid by the call's tokens (its queries, keys, values or the
     output's gradient), whose leading axis states its outputs' rows (`Rows`, `outputs.OUTPUT_DIMS`).
 
@@ -1407,7 +1407,7 @@ def launch_kernel(program, call: Call, *, out_type, grid, grid_names, blocks: di
     # assembler's to certify (`template.Mosaic._raised`), not the model's.
     found, programs, planning, registers = _walk_laid(call, scope, registers, grid, persistent=persistent,
                                                       stages=stages, consumers=consumers,
-                                                      entry=max(held.entry(family), holds),
+                                                      entry=held.entry(family),
                                                       most_programs=call.residents.of(name))
     # Where no multiprocessor holds the launch, its record says so (`Launch.resident` zero), which the
     # template's legality refuses, and it builds at its shallowest depth, as a probe of the config compiles
@@ -1548,23 +1548,6 @@ def widest_layout(call: Call) -> mosaic.Family:
         return call.family
     layouts = bundles.layouts(call.target.generation, bundle_dtype(call.given.dtype), scoped=True)
     return max((call.family, *layouts), key=lambda layout: layout.programs(1))
-
-
-SOLVE_KEPT_REGISTERS = 250
-"""The registers a thread of tcgen05's chunked solve keeping its inverse without applying it holds (its role
-selector live across its producer's and consumers' common join): at two programs it spills at every rung of
-its producer's ladder, at one program's 250 none. A change to the solve's program measures it again."""
-
-
-def _solve_entry(call: Call, *, keeps: bool, applies: bool) -> int:
-    """The registers a thread of the solve (`_solved`) launches with at least beyond its products' (0 where
-    those are its need): on tcgen05's chunked family keeping its inverse without applying it, what its
-    program holds (`SOLVE_KEPT_REGISTERS`), so the planner holds the programs a multiprocessor's registers
-    give that (`resources.plan`, `entry_registers`, row 15510)."""
-    from dew.nn.kernels.templates import mosaic_sm100
-
-    kept = keeps and not applies and isinstance(call.family, mosaic_sm100.Tcgen05Chunks)
-    return SOLVE_KEPT_REGISTERS if kept else 0
 
 
 def _solved_resources(call: Call, *, keeps: bool, applies: bool, narrow: bool) -> tuple:
@@ -1724,8 +1707,7 @@ def _solved(k, v, hi, lo, beta, taken, call: Call, *, keeps: bool = True, applie
                            | vector_blocks(call, "gate", "low", "write", "column_gate", "column_low"),
                            stages=1, live=chunk_liveness(len(inputs) - 1), steps=1, model=model,
                            held=held_tiles, staging=staging, landing=landing,
-                           persistent=solve_persistent(call), reduces=False,
-                           holds=_solve_entry(call, keeps=keeps, applies=applies))(*inputs)
+                           persistent=solve_persistent(call), reduces=False)(*inputs)
     return solved if keeps else (None, *solved)
 
 

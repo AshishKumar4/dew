@@ -1549,6 +1549,41 @@ def test_a_persistent_launch_walking_many_tiles_holds_within_its_model_on_a_blac
         assert not mosaic_failures([record]), (build, mosaic_failures([record]))
 
 
+@COMPILES_ON_CPU
+@lowers('sm103')
+def test_a_b300s_solve_runs_two_programs_a_multiprocessor_unspilled():
+    """Qwen3.5-4B's gated delta net layer's training over a row of 2048 bf16 tokens on a compile-only B300:
+    its solve keeping its inverse (`mainloop._solved`, tcgen05's chunked family, a consumer and a producer
+    warpgroup) planned at two programs a multiprocessor, its consumers raised past the program's entry
+    share, and compiled without a spill. At one program, one consumer warpgroup a multiprocessor walked each
+    chunk's products alone; at two, the warpgroup index its role schedule held across the consumers' body
+    spilled (`handoffs.Schedule.run`)."""
+    dtype, rows, length = jnp.bfloat16, 1, 2048
+    facts = generation.gpu_target('sm103')
+    family = template.bundle(facts)
+    shapes = (rows, length, 16, 128), (rows, length, 16, 128), (rows, length, 32, 128)
+    args = [*(jax.ShapeDtypeStruct(shape, dtype) for shape in shapes),
+            jax.ShapeDtypeStruct((rows, length, 32), jnp.float32),
+            jax.ShapeDtypeStruct((rows, length, 32), dtype),
+            jax.ShapeDtypeStruct((rows, 32, 128, 128), jnp.float32)]
+    name = 'qwen3.5-27b-gdn'
+    bound = template.MOSAIC.bind(*args, None, max_segments=None, bound=1.0, **_form(name, dtype),
+                                 **_skipped(name))
+    cotangents = [jax.ShapeDtypeStruct(args[2].shape, dtype),
+                  jax.ShapeDtypeStruct(args[5].shape, jnp.float32)]
+    with generation.assumed(facts):
+        tiles = template.MOSAIC.derived(bound, facts)
+        launches = template.MOSAIC.launches(bound, tiles, facts, backward=True)
+    (solve,) = {launch.resident for launch in launches if launch.name.startswith("recurrence_solved")}
+    assert solve == 2, launches
+    call = functools.partial(_gate_call, name, dtype, [*args, *cotangents], None, tiles, family,
+                             training=True)
+    models = _models(launches, family, facts)
+    (record,) = compile_mosaic_kernels([KernelCase(name, call, models)], 'sm103')
+    solved = [kernel for kernel in record["kernels"] if kernel["kernel"].startswith("recurrence_solved")]
+    assert solved and not mosaic_failures([{**record, "kernels": solved}]), solved
+
+
 def stepped_down(target: str, group: tuple, refused: list, build: str) -> tuple:
     """Follow build-specific refusal roles. Recheck the entire program at the settled rung."""
     stepped, spilled = set(), set()

@@ -224,7 +224,11 @@ class Schedule:
             for (start, bound), branch in zip(itertools.pairwise((0, *bounds)), branches, strict=True):
                 pl.when(wg < bound if start == 0 else (wg >= start) & (wg < bound))(branch)
             if lowered:
-                pl.when(wg == first)(lower)
+                # Where registers move, the warpgroup read again past the raised roles' bodies: held across
+                # them it takes one of the consumers' raised registers, which their budget counts none of
+                # (tcgen05's chunked solve at two programs a multiprocessor spilled it). Where none move, the
+                # read held (a B300's attention key-value backward spilled its re-read).
+                pl.when((lax.axis_index(self.axis) if moving else wg) == first)(lower)
             return None
         index = sum((wg >= bound).astype(jnp.int32) for bound in bounds[:-1])
         if lowered:
