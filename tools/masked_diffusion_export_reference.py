@@ -45,7 +45,7 @@ import numpy as np
 from dew.diffusion.discrete import MDLM
 from dew.interop.pretrained import Pretrained
 from dew.interop.sources import load_shards
-from tools.decoder_export_reference import RATE, Trip, logits, stepped, trained_export
+from tools.decoder_export_reference import RATE, Trip, stepped, trained_export
 
 if TYPE_CHECKING:
     from transformers import PretrainedConfig
@@ -178,6 +178,7 @@ class RoundTrip(Trip):
     """A masked family's trip, with the reference's loading report over the export (`report`)."""
 
     case: Case
+    theirs: np.ndarray
     report: Mapping[str, list]
 
 
@@ -255,7 +256,7 @@ def round_trip(case: Case, workspace: Path) -> RoundTrip:
     forward, report = reference_forward(case, export, workspace)
     theirs = forward(ids)
     return RoundTrip(source=source, trained=trained, export=export, ids=ids,
-                     ours=logits(source, trained, ids), reloaded=reloaded, theirs=theirs,
+                     reloaded=reloaded, theirs=theirs,
                      source_tensors=load_shards(directory), exported_tensors=load_shards(export),
                      case=case, report=report)
 

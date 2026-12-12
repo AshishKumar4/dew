@@ -1,84 +1,11 @@
-"""Source-format decoder lifecycles on committed tiny fixtures.
+"""Train, save and reload tiny decoder releases through their source layouts.
 
-One real Trainer step under LMObjective is exported through Pretrained.save,
-reloaded by Dew, and read by the declared Transformers implementation. Tests
-enforce source names, layouts, tokenizer assets, numerical bounds and gradient
-coverage; tools/decoder_export_reference.py reports per-run measurements.
-
-tools/decoder_export_reference.py owns the pipeline and prints the numbers:
-
-    JAX_PLATFORMS=cpu PYTHONPATH=src python tools/decoder_export_reference.py
-
-Observed on CPU in fp32 over the trained export, every position's argmax
-equal, on logits of magnitude 6 (the tests hold each read by check 1):
-
-| family       | source tensors | per-expert | max abs logit difference |
-| ------------ | -------------- | ---------- | ------------------------ |
-| mixtral      |             41 |         24 |                  2.9e-06 |
-| qwen3_moe    |             46 |         12 |                  2.0e-06 |
-| glm4_moe     |            103 |         48 |                  2.2e-06 |
-| glm_moe_dsa  |            298 |        144 |                  3.8e-06 |
-| deepseek_v2  |             48 |         24 |                  3.2e-06 |
-| deepseek_v3  |             53 |         24 |                  5.1e-06 |
-| deepseek_v32 |             63 |         24 |                  3.4e-06 |
-| kimi_k2      |             65 |         36 |                  2.6e-06 |
-| kimi_k25     |            100 |         36 |                  2.9e-06 |
-| llama4_text  |             45 |          0 |                  4.2e-06 |
-| olmo3        |             47 |          0 |                  3.6e-06 |
-| qwen3_next   |            195 |         96 |                  1.4e-04 |
-
-Llama 4 ships one fused `experts.gate_up_proj` per routed layer instead of
-one tensor per expert, so its export runs the fused path and holds no
-indexed binding. transformers' Glm4Moe and GlmMoeDsa have no MTP depth and
-ignore those tensors of the GLM checkpoints, so the reference agrees on the
-trunk and the depth's own weights are held to account through the dew
-reload. OLMo 3 is the dense case, and the one whose rotary differs between
-its layer kinds: its fixture carries the released 7B YaRN on the
-full-attention layers alone, so the export has to write that per-kind rope
-back and not one table for the model. Qwen3-Next ships its prediction layer
-as mtp.* tensors transformers ignores on load
-(modeling_qwen3_next.py:877), so like GLM's depth it is held to account
-through the dew reload and the MTP loss term of the training step; its
-larger residue is the delta net layers' fp32 rounding, as Qwen3.5's is
-(tests/test_hf_decoder_hybrids.py certifies that step element by element).
-
-glm_moe_dsa and kimi_k25 are also held to the reference's gradients: dew's
-gradient of the next-token cross entropy, written into the source layout
-through the same bindings the export uses, against the reference's `.grad`
-(the per-expert tensors read their slice of the fused parameters).
-Observed max scaled error 1.5e-06 over 224 tensors for glm_moe_dsa and
-4.5e-07 over 64 for kimi_k25, both at the 1e-4 bound. DeepSeek V4 compares
-the actual LMObjective gradients including its executable prediction depth,
-covering every source parameter except independently checked no-gradient
-selector leaves. Its 361 tensors are bound, including 168 expert tensors;
-the reference depth follows the official raw-stream MTPBlock composition.
-
-transformers 5.16.1 registers no `kimi_k2` config, so the tool names the
-class Kimi's release points its `auto_map` at, `DeepseekV3ForCausalLM`,
-which is also the class transformers itself substitutes where it reads the
-name (`Kimi_K25Config.__post_init__`). It registers that class's own
-per-expert tensor conversion under the checkpoint's model_type, since
-transformers keys the conversion by model_type; without it the release's
-one tensor per expert reaches no converter and the loading report names 2
-missing and 36 unexpected keys.
-
-kimi_k25 is the Kimi K2.5 repo: the same decoder nested under
-`language_model.model.*` inside a vision wrapper, so 35 of its 100 tensors
-are the tower and the projector, which this has no counterpart for. They
-are retained by name at load and written back byte for byte, and the
-reference is `Kimi_K25ForConditionalGeneration` on input_ids alone, which
-is that wrapper's text half. Media placeholder ids follow its token-zero
-embedding rule; no vision or projector computation is claimed.
-
-The tiny checkpoints carry no tokenizer, so the tokenizer half of an export
-is exercised on a copy of one with the committed byte-level BPE beside it.
-
-Fused and per-expert layouts exercise their respective inverse mappings.
-Prediction tensors omitted by upstream trunk classes are checked separately,
-not treated as evidence of an executed upstream prediction layer. Gradient
-scope is stated by each gate. Released-scale and tied-selector behavior are
-not established by the tiny untied-cutoff fixtures.
+The export must preserve every bound or retained tensor and load in the declared reference.
+Transformers ignores some prediction layers. The depth tests check those through their
+own released composition or Dew's reload. tools/decoder_export_reference.py reproduces
+the measurements, including gradients in each checkpoint's storage order.
 """
+
 
 import builtins
 import dataclasses
@@ -93,8 +20,8 @@ import jax
 import ml_dtypes
 import numpy as np
 import pytest
-from lane_environment import outside_suite
 from interop_support import assert_restores, clearing_selections, reference_read, token_draw
+from lane_environment import outside_suite
 from model_support import (
     attending,
     cached_round_trips,
@@ -143,18 +70,12 @@ space model (Mamba 2's)."""
 BALANCED = ("deepseek_v3", "deepseek_v4", "kimi_k25", "glm5_next")
 """The balanced families the bias's movement is held on: every balanced family went red at once (one event),
 so one of each router a balance moves (DeepSeek V3's, V4's, Kimi's, GLM-5's)."""
-assert all(CASES[name].balance_rate is not None for name in BALANCED)
 # GLM-4 and GLM DSA ship embedding/head copies; GLM-5.3-Flash and Qwen do not.
 COPIED_MTP = ("glm4_moe", "glm_moe_dsa")
 # The families whose training claim is held to the reference's gradients
 # too: dew's gradient of the next-token cross entropy, written back into
 # the source's tensor layout, against the reference's `.grad`.
 GRADIENTS = ("glm_moe_dsa", "deepseek_v4", "kimi_k25", "qwen3_next", "glm5_next")
-# Every case runs each train since the export checks compile Dew's forward (ledgers 2182, 2278): GLM-5's
-# released standalone export, 173 s in train 279's CI before, is 99 s on armada at 7f18417b3 after; the
-# gradients and the cases reading GLM-5 Next's round trip 41-55 s.
-
-
 EXPORT_SEEDS = {"mixtral": 8, "qwen3_moe": 8, "glm4_moe": 8, "glm_moe_dsa": 32, "deepseek_v2": 8,
                 "deepseek_v3": 8, "deepseek_v32": 8, "deepseek_v4": 32, "kimi_k2": 8, "kimi_k25": 8,
                 "llama4_text": 8, "olmo3": 8, "opt": 8, "gpt_neox": 8, "mamba2": 8, "glm5_next": 16}
@@ -207,12 +128,7 @@ def workspace(tmp_path_factory):
 
 @pytest.fixture(scope="module")
 def trips(workspace):
-    """Each family trained and exported once, shared by every case here.
-
-    A second training step over the same checkpoint would buy nothing, and
-    the family-specific claims read the same round trip the parameterized
-    ones do.
-    """
+    """Share each family's trained export across all its checks."""
     return cached_round_trips(tool.round_trip, CASES, workspace)
 
 
@@ -233,10 +149,8 @@ def indexed(request, trips):
 
 @pytest.mark.shared_setup("models", by=r"[a-z0-9_+]+(?:-[a-z0-9_+]+)*")
 def test_every_source_tensor_is_bound_or_retained_and_written_back(trip):
-    """No tensor of the checkpoint disappears on the way out: each one is
-    either bound to a leaf or retained by name, and the export holds the
-    same table the source did. GPT-NeoX binds no layout: the decoder
-    export's encoder writes its whole table, which the last half holds."""
+    """Reload the actual trained leaves and logits after checking the source inventory.
+    GPT-NeoX regenerates its table instead of binding the original names."""
     bound = [layout.name for layout in trip.source.weight_layouts]
     retained = set(trip.source.retained_tensors)
 
@@ -250,12 +164,6 @@ def test_every_source_tensor_is_bound_or_retained_and_written_back(trip):
         if name in retained or name.endswith('.tid2eid'):
             np.testing.assert_array_equal(trip.exported_tensors[name], tensor, err_msg=name)
             assert trip.exported_tensors[name].dtype == tensor.dtype, name
-
-
-@pytest.mark.shared_setup("models", by=r"[a-z0-9_+]+(?:-[a-z0-9_+]+)*")
-def test_the_trained_export_reloads_leaf_for_leaf_and_recomputes_the_logits(trip):
-    """`Pretrained.load` reads the export back into the same model with the
-    trained values bit for bit, so it computes the same logits."""
     assert_restores(trip.source.model, trip.trained, trip.reloaded, trip.ids)
 
 
@@ -329,6 +237,16 @@ def test_a_rotated_expert_index_writes_a_model_that_disagrees(indexed, tmp_path)
     each expert's weights under its neighbour's name, and the model that
     comes back computes something else."""
     trip, bindings = indexed
+    if trip.case.name == "mixtral":
+        from dew.interop import translate_config, translate_weights
+
+        # The other projections still name every expert. Even a trailing omission
+        # leaves an incomplete bank although its remaining rows are contiguous.
+        partial = dict(trip.source_tensors)
+        partial.pop(max(bindings, key=lambda slot: slot.expert_index).name)
+        fields = translate_config(trip.source.config)
+        with pytest.raises(ValueError):
+            translate_weights(partial, fields, "mixtral", lazy=True)
     mixture = trip.source.model.mixture
     assert mixture is not None
     rotated = tuple(

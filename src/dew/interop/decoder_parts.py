@@ -13,7 +13,7 @@ import dataclasses
 import itertools
 import math
 import re
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
@@ -1438,42 +1438,43 @@ def model_record(model: CausalTransformer) -> Mapping[str, object]:
     return record
 
 
+def _native_names(family: "DecoderFamily", record: Mapping[str, object], path: tuple[str, ...], leaf
+                  ) -> str | tuple[str, ...] | None:
+    """A packed leaf has one name. Otherwise resolve every expert or table shard in order."""
+    name = family.tensor_name(path, record)
+    if (name is not None or len(path) < 3 or path[-3] not in SLICED
+            or path[-1] not in ('kernel', 'embedding') or np.ndim(leaf) == 0):
+        return name
+    names = []
+    for index in range(np.shape(leaf)[0]):
+        name = family.tensor_name(expert_path(path, index), record)
+        if name is None:
+            return None
+        names.append(name)
+    return tuple(names)
+
+
+def _export_tree(variables: Mapping[str, object]) -> Mapping[str, object]:
+    tree = unboxed(variables)
+    if 'params' not in tree:
+        return {'params': tree}
+    if not isinstance(tree['params'], Mapping):
+        raise ValueError('params must contain the decoder parameter tree')
+    return tree
+
+
+def _export_leaves(tree):
+    return {(collection, *path): value for collection, held in tree.items()
+            if collection != 'cache' and isinstance(held, Mapping)
+            for path, value in flatten_dict(dict(held)).items()}
+
+
 def unrouted(family: "DecoderFamily", model: CausalTransformer,
              variables: Mapping[str, object]) -> list[tuple[str, ...]]:
-    """The parameters and router state of `variables` (abstract ones will do) no route of `family`
-    writes: what its layout cannot hold of `model`, which an export refuses (`decoder_tensors`) and
-    `source_layout` reports. A leaf of another collection no route names is one its release derives
-    (a rotary table, a token map), which no export writes."""
+    """Parameters and router state with no source name. Other collections may be derived."""
     record = model_record(model)
-    return [path for path, leaf in _export_leaves(model, variables) if path[0] in ('params', 'moe')
-            and family.tensor_name(path, record) is None
-            and (_slices(path, leaf) == (path,)
-                 or any(family.tensor_name(piece, record) is None for piece in _slices(path, leaf)))]
-
-
-def _export_leaves(model: CausalTransformer,
-                   variables: Mapping[str, object]) -> list[tuple[tuple[str, ...], object]]:
-    """Each leaf an export writes, by its path, collection first: every collection's but the decode
-    cache's (Gemma 4's frozen layer scalars among its constants)."""
-    variables = unboxed(variables)
-    tree = variables if 'params' in variables else {'params': variables}
-    if not isinstance(tree.get('params'), Mapping):
-        raise ValueError('params must contain the decoder parameter tree')
-    leaves = []
-    for collection, held in tree.items():
-        if collection == 'cache' or not isinstance(held, Mapping):
-            continue
-        leaves += [((collection, *path), value) for path, value in flatten_dict(dict(held)).items()]
-    return leaves
-
-
-def _slices(path: tuple[str, ...], leaf) -> tuple[tuple[str, ...], ...]:
-    """The paths a stacked leaf is written as where no route names it whole, one a slice on its first
-    axis (`expert_path`): a layer's experts' kernels (the routed MLP's projections, the value experts'),
-    a table's row shards (`SLICED`); any other leaf its own."""
-    if len(path) >= 3 and path[-3] in SLICED and path[-1] in ('kernel', 'embedding') and np.ndim(leaf) >= 1:
-        return tuple(expert_path(path, index) for index in range(np.shape(leaf)[0]))
-    return (path,)
+    return [path for path, leaf in _export_leaves(_export_tree(variables)).items()
+            if path[0] in ('params', 'moe') and _native_names(family, record, path, leaf) is None]
 
 
 def decoder_tensors(family: "DecoderFamily", model: CausalTransformer, variables: Mapping[str, object],
@@ -1486,23 +1487,15 @@ def decoder_tensors(family: "DecoderFamily", model: CausalTransformer, variables
     Gemma 4's layer scalars are read from the collection `model.layer_scalar` names.
     """
     record = model_record(model)
-    missing = unrouted(family, model, variables)
+    tree = _export_tree(variables)
+    leaves = _export_leaves(tree)
+    names = {path: _native_names(family, record, path, leaf) for path, leaf in leaves.items()}
+    missing = ['/'.join(path) for path, name in names.items()
+               if name is None and path[0] in ('params', 'moe')]
     if missing:
-        raise ExportRefused(f"{', '.join('/'.join(path) for path in missing)} has no tensor in the "
-                            f"{family.export_model_type} layout, so the model cannot be written as it")
-
-    leaves = dict(_export_leaves(model, variables))
-
-    def names(path: tuple[str, ...]) -> str | tuple[str, ...] | None:
-        # A stacked leaf a route names whole is one tensor (fused experts); else one tensor a slice.
-        whole = family.tensor_name(path, record)
-        slices = _slices(path, leaves[path])
-        if whole is not None or slices == (path,):
-            return whole
-        named = [family.tensor_name(piece, record) for piece in slices]
-        return tuple(name for name in named if name is not None) if None not in named else None
-
-    layouts = leaf_layouts(leaves, names, family.folded)
+        raise ExportRefused(f"{', '.join(missing)} has no tensor in the {family.export_model_type} layout, "
+                            "so the model cannot be written as it")
+    layouts = leaf_layouts(leaves, names.__getitem__, family.folded)
     for name, path in family.routes.copies(record):
         if name not in layouts and path in leaves:
             layouts[name] = leaf_layouts({path: leaves[path]}, lambda _, name=name: name)[name]
@@ -1511,9 +1504,7 @@ def decoder_tensors(family: "DecoderFamily", model: CausalTransformer, variables
     geometry = {'num_heads': model.num_heads, 'num_kv_heads': model.kv_heads,
                 'head_dim': model.features_per_head, 'value_head_dim': model.value_head_dim}
     packed = family.packed if family.packs(config) else ()
-    tree = unboxed(variables)
-    tensors = layout_tensors(packed_layouts(layouts, packed, geometry),
-                             tree if 'params' in tree else {'params': tree}, model.layer_scalar, derived)
+    tensors = layout_tensors(packed_layouts(layouts, packed, geometry), tree, model.layer_scalar, derived)
     rows = family.head_rows
     if rows is None:
         return tensors
@@ -1555,7 +1546,7 @@ def leaf_layouts(leaves: Mapping[tuple[str, ...], object],
         for target, expert in slices:
             if target in layouts:
                 raise ValueError(f"{'.'.join(path)} and {layouts[target].paths[0]} both write {target}")
-            layouts[target] = PartPlan(path, expert, order).layout(target, stored)
+            layouts[target] = WeightLayout(target, (path,), stored, order, expert_index=expert)
     return layouts
 
 
@@ -1724,6 +1715,18 @@ class Part(NamedTuple):
     name: str
     tensor: Stored
     path: tuple[str, ...] | None
+    expert: int | None
+
+    def layout(self, name: str, stored: Stored, family: "DecoderFamily", place) -> WeightLayout | None:
+        """The prepared part already has the rank of its native leaf past any expert axis.
+        A grouped projection keeps that rank even when the stored matrix folds its groups."""
+        if self.path is None:
+            return None
+        order = stored_order(self.path, stored.ndim, self.tensor.ndim)
+        dtype = None if jnp.issubdtype(stored.dtype, jnp.floating) else stored.dtype
+        padded = stored.shape[0] if self.name.endswith(family.zero_padded) else None
+        return WeightLayout(name, (place(self.path),), stored.shape, order, expert_index=self.expert,
+                            dtype=dtype, padded=padded)
 
 
 class Reading(NamedTuple):
@@ -1746,7 +1749,7 @@ def stored_order(path: tuple[str, ...], stored_ndim: int, leaf_ndim: int) -> tup
     of them (a grouped projection's groups, which DeepSeek V4's stored rows fold); None for any other
     leaf, and for a kernel stored with more axes, which its pack orders (`Packed.transpose`). The one
     orientation a load reads a part by (`hf_decoders.read_decoder`) and both exports write it back by
-    (`decoder_bindings`, `leaf_layouts`)."""
+    (`Part.layout`, `leaf_layouts`)."""
     if path[-1] != 'kernel' or stored_ndim != 2:
         return None
     lead = leaf_ndim - 2
@@ -1761,7 +1764,7 @@ experts, and a table's equal row shards (Qwen4-Exp's n-gram table, `split_ngram_
 def expert_slot(path: tuple[str, ...]) -> tuple[tuple[str, ...], int] | None:
     """The stacked leaf a per-slice `experts/K/<projection>/kernel` (or `shards/K/<table>/embedding`) path
     is a slice of, and K: a load stacks the slices in K's order on the leaf's first axis
-    (`hf_decoders._stack_experts`), and an export writes each back from its slice
+    (`read_decoder`), and an export writes each back from its slice
     (`WeightLayout.expert_index`). None for any other path. `expert_path` is its inverse."""
     if (len(path) >= 4 and path[-4] in SLICED and path[-3].isdigit()
             and path[-1] == ('kernel' if path[-4] == 'experts' else 'embedding')):
@@ -1775,45 +1778,28 @@ def expert_path(stacked: tuple[str, ...], expert: int) -> tuple[str, ...]:
     return (*stacked[:-2], str(expert), *stacked[-2:])
 
 
-class PartPlan(NamedTuple):
-    """How one stored tensor fills its leaf and is written back from it, the one weight plan a load
-    reads by and both exports write by: the leaf (the stacked one, for an expert's slice) and the
-    expert it is (`expert_slot`), the order that writes the leaf back as the stored tensor
-    (`stored_order`), the dtype the checkpoint stores it in where a leaf's would differ (an index
-    table's integer width; a floating weight is written in its leaf's dtype, bfloat16 and FP8
-    included), and the length a zero-padded tensor stores past its leaf (`DecoderFamily.zero_padded`).
-    A load builds its `SourceLeaf` from it, the import-derived bindings and the native export their
-    `WeightLayout`s (`layout`)."""
-
-    path: tuple[str, ...]
-    expert: int | None
-    order: tuple[int, ...] | None
-    dtype: np.dtype | None = None
-    padded: int | None = None
-
-    def layout(self, name: str, shape: tuple[int, ...], place: Callable[[tuple[str, ...]], tuple[str, ...]]
-               = tuple) -> WeightLayout:
-        """The layout that writes the `shape`d stored tensor `name` back from its leaf, placed in the
-        tree that holds it by `place`."""
-        return WeightLayout(name, (place(self.path),), tuple(shape), self.order, None, self.expert,
-                            self.dtype, self.padded)
-
-
-def part_plan(part: Part, stored: Stored, family: "DecoderFamily",
-              leaf_rank: Callable[[tuple[str, ...], int | None], int] | None = None) -> PartPlan | None:
-    """The plan of `part`, stored as `stored` (the part itself, or an unpacked tensor as the checkpoint
-    holds it before `prepare` reshaped it), None where no leaf takes it. `leaf_rank` reads the rank its
-    leaf has past an expert's axis, which a matrix kernel's orientation swaps under (DeepSeek V4's
-    grouped projection holds a group axis its stored rows fold); the stored tensor's rank without it."""
-    if part.path is None:
-        return None
-    path, expert = expert_slot(part.path) or (part.path, None)
-    order = stored_order(path, stored.ndim, stored.ndim)
-    if order is not None and leaf_rank is not None:
-        order = stored_order(path, stored.ndim, leaf_rank(path, expert))
-    dtype = None if jnp.issubdtype(stored.dtype, jnp.floating) else stored.dtype
-    padded = stored.shape[0] if part.name.endswith(family.zero_padded) else None
-    return PartPlan(path, expert, order, dtype, padded)
+def decoder_layouts(readings: Iterable[Reading], record: DecoderFields, family: "DecoderFamily", *,
+                    place: Callable[[tuple[str, ...]], tuple[str, ...]] = tuple
+                    ) -> tuple[tuple[WeightLayout, ...], dict[str, Stored]]:
+    """Bind each stored name to its prepared leaves in the enclosing bundle. Entirely
+    unused tensors stay in their source format, including unused packed depths."""
+    layouts, retained = [], {}
+    for name, stored, packing, parts in readings:
+        if stored is None:
+            continue
+        if packing is None:
+            layout = parts[0].layout(name, stored, family, place)
+        else:
+            bound = [slot for part in parts
+                     if (slot := part.layout(part.name, part.tensor, family, place)) is not None]
+            if bound and len(bound) != len(parts):
+                raise ValueError(f"packed tensor {name!r} has no parameter path")
+            layout = packing.layout(name, bound, record) if bound else None
+        if layout is None:
+            retained[name] = stored
+        else:
+            layouts.append(layout)
+    return tuple(layouts), retained
 
 
 def held_parts(readings: Sequence[Reading]) -> dict[str, Part]:
@@ -1845,13 +1831,17 @@ def packed_readings(tensors: Mapping[str, Stored], packed: Sequence[Packed],
     part with the leaf `path` says it fills (None without one). `stored` holds the tensors as the
     checkpoint stores them where `tensors` are another's reading of them (`DecoderFamily.prepare`'s);
     by default they are."""
+    def held_part(name, value):
+        leaf = None if path is None else path(name)
+        slot = None if leaf is None else expert_slot(leaf)
+        return Part(name, value, *(slot or (leaf, None)))
+
     readings = []
     for name, tensor in tensors.items():
         packing = packing_of(packed, name)
         parts = {name: tensor} if packing is None else packing.split(name, tensor, config)
-        # One read of each: a lazy mapping builds a tensor on every access (`LazyTensors`).
-        readings.append(Reading(name, tensor if stored is None else stored.get(name), packing, tuple(
-            Part(part, value, None if path is None else path(part)) for part, value in parts.items())))
+        readings.append(Reading(name, tensor if stored is None else stored.get(name), packing,
+                                tuple(held_part(part, value) for part, value in parts.items())))
     return tuple(readings)
 
 

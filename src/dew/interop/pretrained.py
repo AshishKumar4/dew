@@ -39,7 +39,6 @@ from dew.interop import decoder_parts, gguf, hf_decoders as decoders, mamba2, qu
 from dew.interop.codecs import SourceQuantization, source_quantization
 from dew.interop.composite import CompositeSource, NativeComponent
 from dew.interop.config_records import NativeFields
-from dew.interop.decoder_bindings import decoder_layouts
 from dew.interop.drawn import extension_drawn, initialized
 from dew.interop.generation_config import (
     audit_masked,
@@ -1861,7 +1860,7 @@ def _wrapper_source(config: Mapping[str, object], record: decoder_parts.WrapperF
     # Every component the record builds holds every leaf it computes with: a tower, projector or
     # prediction-depth tensor the checkpoint lacks is refused here, as a decoder's is.
     axes = decoder_parts.check_decoder_tree(variables, model)
-    layouts, retained = wrapper_layouts(tensors, record, variables, language, media, names)
+    layouts, retained = wrapper_layouts(tensors, record, language, media, names)
     entry = decoders.family_entry(record["text_model_type"])
     export_adapter = None
     if entry.unprepare is not None:
@@ -1938,7 +1937,7 @@ def _decoder_source(config: Mapping[str, object], tensors: Mapping[str, unread.S
     layouts, retained = ((), {})
     if entry.preserve_source_layout or (entry.prepare is decoder_parts.DecoderFamily.prepare
                                         and entry.spelling is decoder_parts.as_stored):
-        layouts, retained = decoder_layouts(readings, record, family, variables)
+        layouts, retained = decoder_parts.decoder_layouts(readings, record, entry)
     if media:
         retained = {**retained, **{name: held[name] for name in sorted(media)}}
     export_adapter = None

@@ -156,7 +156,7 @@ def test_the_markov_heads_packed_projection_writes_its_live_kernels(source):
     context's."""
     from safetensors.numpy import load_file
 
-    # The loader's own layouts of the packed tensors (`decoder_bindings`), which an export writes.
+    # The loader's own layouts of the packed tensors, which an export writes.
     layouts = {layout.name: layout for layout in source.weight_layouts}
     head = source.variables['params']['block_drafter']['markov_head']
     rank = RELEASE['mtp_config']['markov_rank']
