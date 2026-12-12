@@ -1,12 +1,4 @@
-"""Metamorphic properties of the chunked recurrence (row 3711): transformations of a call that leave its
-output and final memory unchanged, judged by check 1 (tests/reference_error.py) of the transformed call
-against the untransformed one, the float64 token recurrence the truth: never bitwise, so a property holds of
-whatever form the route runs. Hypothesis draws each transformation (the suite's derandomized profile,
-docs/design/testing.md): the chunk size the portable math walks, and a sequence split into two calls, the
-second entering the first's final memory. The portable math's distinguishing forms run the properties over
-packed documents; the template's split runs interpreted, as an H100 runs it, on its three kernel paths (the
-gated delta rule, Kimi delta attention, the rated scan), at a fixed split where Hypothesis's draws do not fit
-a group's time."""
+"""Packed calls split inside a document and a chunk, checked against the unsplit call."""
 
 import dataclasses
 import functools
@@ -15,7 +7,7 @@ import jax
 import jax.numpy as jnp
 import pytest
 from reference_error import assert_as_exact
-from test_recurrence_chunk import FORMED, HOOKS, ROWS, chunk_on, draw, formed, token_by_token
+from test_recurrence_chunk import FORMED, HOOKS, ROWS, _bf16, chunk_on, draw, formed, token_by_token
 
 from dew.nn.kernels.recurrence_chunk import Chunk
 
@@ -23,31 +15,14 @@ pytestmark = pytest.mark.kernel
 
 SEEDS = 8
 
-FORMS = [HOOKS[0], HOOKS[3], HOOKS[8], FORMED[4], FORMED[9], FORMED[12]]
-"""The portable math's distinguishing forms (test_recurrence_chunk's): the delta rule without a decay, a decay
-a head with a write gate and the skip, the delta rule under a decay a key dimension, Mamba2's rated scan, a
-readout before its token's write and one apart from it. The prologue's and epilogue's other hooks act on each
-token alone and take no chunk or split (test_recurrence_chunk's token-by-token site covers them)."""
-
 TEMPLATE_SPLIT = 30
 """Where the template's call is split: inside a chunk and inside a document of either row, the second call
 starting off the chunks' grid."""
 
-def ids(forms) -> list[str]:
-    """Each form's test id: its place among `FORMS`."""
-    return [f"form{index}" for index, _ in enumerate(forms)]
-
-
-def _drawn(hooks, packed: bool, length: int, narrow: bool = False):
-    """A seed's draw (test_recurrence_chunk's) of `length` tokens; its queries, keys, values and write gate in
-    bf16 where `narrow`, a 16-bit call as the template's training takes it."""
+def _drawn(hooks, length):
     def drawn(seed):
-        (operands,) = draw(hooks, packed, seed, length=length)
-        if not narrow:
-            return (operands,)
-        return (dataclasses.replace(operands, **{
-            name: getattr(operands, name).astype(jnp.bfloat16) for name in ("query", "key", "value", "beta")
-            if getattr(operands, name) is not None}),)
+        (operands,) = draw(hooks, packed=True, seed=seed, length=length)
+        return (_bf16(operands, 'beta'),)
 
     return drawn
 
@@ -81,7 +56,7 @@ def the_template_carried_across_a_split_is_the_whole_recurrence(hooks):
     length, at = 70, TEMPLATE_SPLIT
     whole = functools.partial(chunk_on, "mosaic_gpu", hooks)
     assert_as_exact(jax.jit(formed("fast", split("mosaic_gpu", hooks, at, length))),
-                    jax.jit(formed("fast", whole)), _drawn(hooks, packed=True, length=length, narrow=True),
+                    jax.jit(formed("fast", whole)), _drawn(hooks, length),
                     f"the template, {hooks}, packed, split at {at}", seeds=SEEDS,
                     truth_fn=functools.partial(token_by_token, hooks))
 

@@ -520,6 +520,15 @@ def test_a_verdict_read_accepted_is_read_refused_once_another_writer_refuses_it(
         assert tuning.stored_verdict("sm90", "launch key") == _certified(64)
 
 
+def test_a_stale_verdict_cannot_accept_a_spilling_launch(tmp_path):
+    """A stale payload in an immutable record must not replace a live assembler's rejection."""
+    with tuning.verdicts_kept_in(str(tmp_path)):
+        directory = tuning._records_dir("sm90")
+        tuning._write_record(directory, tuning.REFUSED, "key", "certified", "verdict", tuning.encoded({}))
+        assert tuning.stored_verdict("sm90", "key") is None
+        assert tuning.store_verdict("sm90", "key", _certified(64)) == _certified(64)
+
+
 def test_a_verdicts_records_are_written_once_by_concurrent_writers(tmp_path):
     """Eight threads storing a launch's acceptance and refusal at once, unlocked: each kind's record written
     once by its first writer, and every refusing writer's verdict and every read after the refusal."""

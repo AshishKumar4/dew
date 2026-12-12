@@ -12,7 +12,6 @@ import contextvars
 import dataclasses
 import functools
 import hashlib
-import inspect
 import json
 import logging
 import operator
@@ -248,37 +247,6 @@ def hooked(op, ba: "tokamax.BoundArguments") -> bool:
                 and any(reaches(getattr(value, field.name, None)) for field in dataclasses.fields(value)))
 
     return any(reaches(ba.arguments.get(name)) or reaches(getattr(op, name, None)) for name in op.HOOKS)
-
-
-def unnamed(value) -> bool:
-    """Whether `value` reaches, as `tuning.holdable` walks it (a partial's parts, a function's defaults, a
-    tuple's or frozenset's items, an unchangeable mapping's, a dataclass's fields, a prepared hook's source),
-    a function its module and qualified name do not name alone: a local function or a lambda (`<` in its
-    name), which a form's structural key (`forming`, `terms.parameter_key`) reads by that name, where its
-    launch's identity reads it by what it computes (`tuning.KernelOp.identified`)."""
-    from dew.nn.kernels.tuning import Prepared
-
-    parts, seen = [value], set()
-    while parts:
-        part = parts.pop()
-        if id(part) in seen:
-            continue
-        seen.add(id(part))
-        if isinstance(part, functools.partial):
-            parts += [part.func, *part.args, *part.keywords.values()]
-        elif inspect.isfunction(part):
-            if "<" in part.__qualname__:
-                return True
-            parts += [*(part.__defaults__ or ()), *(part.__kwdefaults__ or {}).values()]
-        elif type(part) is targets.Frozen:
-            parts += [*part.keys(), *part.values()]
-        elif isinstance(part, (tuple, frozenset)):
-            parts += list(part)
-        elif isinstance(part, Prepared):
-            parts.append(part.source)
-        elif dataclasses.is_dataclass(part) and not isinstance(part, type):
-            parts += [getattr(part, field.name, None) for field in dataclasses.fields(part)]
-    return False
 
 
 _LAUNCHES: dict[str, Launch] = {}
@@ -865,7 +833,7 @@ where its compile read them (`spilled`: `Binary.spilled_in`), kept with it (`Ref
 
 def spilled(binaries: Iterable["Binary"]) -> dict[str, tuple[str, ...] | None]:
     """The refused `binaries` as a refusal names them (`Spilled`): each kernel's name and roles."""
-    return {binary.kernel: binary.spilled_in for binary in binaries}
+    return dict(_joined((binary.kernel, binary.spilled_in) for binary in binaries))
 
 
 def refuse_launch(op, arguments: "tokamax.BoundArguments", config: Hashable, kernels: Spilled) -> None:
@@ -1339,7 +1307,7 @@ def certified(op, arguments: "tokamax.BoundArguments", config: Hashable) -> tupl
     target = verdict_target(device)
     stored = _verdict_key(key[0], config, reverse, provenance, target)
     verdict = None if stored is None else tuning.stored_verdict(target, stored)
-    if isinstance(verdict, dict):
+    if verdict is not None:
         return _kept_certification(key, op, config, reverse, verdict, (), device, read=True).refused
 
     # A refusal's next rung depends on the previous verdict. A judge also owns the process's PTX
@@ -1397,11 +1365,11 @@ def _result(key: tuple, op, device, stored: str | None, future: Future) -> tuple
     return _kept_certification(key, op, config, reverse, kernels, unstored, device, read=read).refused
 
 
-def _blocked(name: str, asked: int) -> "Binary":
+def _blocked(name: str, asked: int, kind: str) -> "Binary":
     """Kernel `name`'s (`launch_name`'s) binary where XLA refused its launch, compiled alone, for asking
     `asked` shared bytes past a block (`certified`): refused for them (`Binary.blocked`)."""
     kernel, launch, index = kernel_of(name)
-    return Binary(kernel, launch, registers=0, frame=0, kind="triton", shared=asked, index=index,
+    return Binary(kernel, launch, registers=0, frame=0, kind=kind, shared=asked, index=index,
                   blocked=asked)
 
 
@@ -1493,8 +1461,11 @@ def _lowered_verdict_key(calls) -> str | None:
                          for call in calls if call.kind in ("mosaic_gpu", "triton"))
         if (assembling := assemblers.named({kind for kind, *_ in kernels})) is None:
             return None
-        # Read in no record written before `_published`, where a tree's refusal was copied in (row 15489).
-        return "lowered standalone", assembling, _verdict_fields(), kernels
+        # Earlier records could collapse indexed Triton binaries or a same-named Mosaic sibling.
+        # Mosaic-only keys are unchanged.
+        indexed = any(kind == "triton" for kind, *_ in kernels)
+        schema = "indexed standalone" if indexed else "lowered standalone"
+        return schema, assembling, _verdict_fields(), kernels
 
     return _sealed_key(stated)
 
@@ -1731,17 +1702,17 @@ def _assembled_launch(lowered: jax.stages.Lowered, device) -> tuple[dict, str | 
     """Read the lowered kernels' verdict, or assemble them under the active judge. A replay and a
     standalone trace share the same IR key even when their enclosing programs differ."""
     from dew.nn.kernels import tuning
-    from dew.nn.kernels.lowered import kernel_bodies, kernel_calls
+    from dew.nn.kernels.lowered import kernel_calls
 
     calls = kernel_calls(lowered, unrun=True)
     key = _lowered_verdict_key(calls)
-    if key is not None and isinstance(verdict := tuning.stored_verdict(verdict_target(device), key), dict):
+    if key is not None and (verdict := tuning.stored_verdict(verdict_target(device), key)) is not None:
         return verdict, key, True
-    modules = kernel_modules(calls) | {name: call.config for name, call in
-                                       kernel_bodies(call for call in calls if call.kind == "triton").items()}
+    modules = kernel_modules(calls)
+    triton = {call.name for call in calls if call.kind == "triton"}
     judged = _cache.KERNEL_JUDGED.value
     with contextlib.nullcontext() if judged is None else judged[1].compiling():
-        return _launch_binaries(lowered, modules), key, False
+        return _launch_binaries(lowered, modules, triton), key, False
 
 
 def awaiting() -> tuple | None:
@@ -1799,14 +1770,28 @@ def compiling_alone(compile_alone: Callable) -> Iterator[None]:
             _COMPILING_ALONE.remove(compile_alone)
 
 
-def _launch_binaries(lowered: jax.stages.Lowered, modules: dict) -> dict[str, tuple[str, "Binary"]]:
+def _add_entry(entries: dict, modules: dict, binary: Binary) -> None:
+    """Keep Mosaic body hashes and distinct Triton entries in one certification.
+
+    Triton has no Mosaic module. Standalone clones can even share the same unsuffixed name,
+    since XLA assigns its indices only within a single executable.
+    """
+    if binary.kind == "triton":
+        entries[f"triton:{len(entries)}:{binary.entry}"] = ("", binary)
+    else:
+        entries[binary.traced] = (modules.get(binary.traced, ""), binary)
+
+
+def _launch_binaries(lowered: jax.stages.Lowered, modules: dict, triton: set[str]
+                     ) -> dict[str, tuple[str, "Binary"]]:
     """A launch `_lowered_launch` lowered, compiled: its kernels' modules (`modules`) and binaries, by name
     and launch, none for a launch of none. A launch XLA refuses for a Pallas-Triton kernel asking more shared
     memory than a block (XLA names Triton's figure, no kernel): each of its kernels refused at those bytes
     (`Binary.blocked`), so its derivation steps down as from a spill before its program's compile, which
     would refuse the whole program."""
-    if not modules:
+    if not modules and not triton:
         return {}
+    entries = {}
     # Compiled to be read, never run (`kernels_read`): states its kernels' binaries; a prepare for untuned
     # devices (`for_devices`) certifies as any compile does, fusions untuned, and an attached GPU's
     # certification is the compile a deviceless build of its generation made (row 8372).
@@ -1821,11 +1806,14 @@ def _launch_binaries(lowered: jax.stages.Lowered, modules: dict) -> dict[str, tu
     except jax.errors.JaxRuntimeError as error:
         if (asked := shared_asked(error)) is None:
             raise
-        return {name: (module, _blocked(name, asked)) for name, module in modules.items()}
-    # Read as `binaries` reads a compiled program's (its roles a spill stands in among them).
-    found = decoded_entries(carried_entries(thunks), decoded=False, spills=True)
-    return {name: (modules[name], binary.with_model(traced)) for binary in found
-            if (name := launch_name(binary.kernel, binary.launch)) in modules}
+        for kind, names in (("mosaic_gpu", modules), ("triton", sorted(triton))):
+            for name in names:
+                _add_entry(entries, modules, _blocked(name, asked, kind))
+        return entries
+    for binary in decoded_entries(carried_entries(thunks), decoded=False, spills=True):
+        if binary.traced in (triton if binary.kind == "triton" else modules):
+            _add_entry(entries, modules, binary.with_model(traced))
+    return entries
 
 
 def _certifying_placement(device) -> tuple[jax.sharding.Mesh, frozenset]:
@@ -2039,7 +2027,7 @@ def _add(*, missed: Sequence["Miss"] = ()) -> None:
             held.missed.extend(miss for miss in missed if miss not in held.missed)
 
 
-def _joined(kernels: frozenset[Refused]) -> frozenset[Refused]:
+def _joined(kernels: Iterable[Refused]) -> frozenset[Refused]:
     """Refused `kernels` (`Refused`) a kernel once: each kernel's roles every record of it read, joined, None
     where none read them."""
     roles: dict[str, set[str] | None] = {}
@@ -2296,9 +2284,8 @@ def _held(found: list, program: jax.stages.Lowered) -> None:
         if refusal is None or launch is None:
             continue
         identity, config = refusal
-        name = launch_name(binary.kernel, binary.launch)
-        verdicts.setdefault((identity, config, launch.reverse, launch.provenance), {})[name] = (
-            modules.get(name, ""), binary)
+        entries = verdicts.setdefault((identity, config, launch.reverse, launch.provenance), {})
+        _add_entry(entries, modules, binary)
     target = verdict_target(device)
     for (identity, config, reverse, provenance), kernels in verdicts.items():
         if (key := _verdict_key(identity, config, reverse, provenance, target)) is not None:
@@ -2352,8 +2339,7 @@ def _shared(program: jax.stages.Lowered, refused: list["Binary"]) -> list["Binar
     callers = kernel_callers(calls)
     found: list[Binary] = []
     for binary in refused:
-        name = launch_name(binary.kernel, binary.launch)
-        owners = callers.get(name, {}) if binary.kind == "mosaic_gpu" else {}
+        owners = callers.get(binary.traced, {}) if binary.kind == "mosaic_gpu" else {}
         found.extend([dataclasses.replace(binary, caller=caller) for caller in sorted(owners)
                       if binary.caller is None or owners[caller] == owners.get(binary.caller)] or [binary])
     return found

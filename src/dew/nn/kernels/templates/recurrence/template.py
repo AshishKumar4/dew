@@ -31,6 +31,7 @@ from dew.nn.kernels import chunked_launch, generation, targets
 from dew.nn.kernels.launches import priced_trace
 from dew.nn.kernels.templates import base, bundles, cost, mosaic, report, resources, sass
 from dew.nn.kernels.templates.recurrence import chunk_forward, mainloop, mainloop_backward
+from dew.nn.nested import nested
 from dew.nn.residuals import Residual
 
 
@@ -132,30 +133,58 @@ def planned(q, k, v, g, beta, h0=None, *, tiles: mainloop.Tiles, family: mosaic.
     planned with the solve and the weights' backward that stream them. An epilogue's gated norm (`normed`, its
     `gate` and `weight` shapes, `chunk_forward.forward`'s) is planned in the output launch, a forward without
     a gradient's alone (a training call's norm follows its launches, `trained_form`)."""
-    found: list[mainloop.Launch] = []
+    # The backward consumes exactly the shapes returned by the training forward. Trace each
+    # half once, even when a candidate asks for its forward before testing the backward.
+    operands = (q, k, v, g, beta, h0, starts, skip, forked, reads, gate, weight)
+    shapes = jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype), operands)
+    training = backward or training_forward
+    traced = tiles if target is None else dataclasses.replace(tiles, stages=1, forward=None)
+    common: dict = {"tiles": traced, "family": family, "max_segments": max_segments, "delta": delta,
+                    "rounded": rounded, "apart": apart, "values_gated": values_gated,
+                    "unit_pairs": unit_pairs, "decay_bound": decay_bound, "ranged": ranged,
+                    "unit_write": unit_write}
 
-    def run(q, k, v, g, beta, h0, starts, skip, forked, reads, gate, weight):
-        token = mainloop.PLANNED.set(found)
+    def forward(q, k, v, g, beta, h0, starts, skip, forked, reads, gate, weight):
+        return chunk_forward.kept_forward(q, k, v, g, beta, h0, starts=starts, skip=skip, forked=forked,
+                                          reads=reads, gate=gate, weight=weight, normed=normed, wide=wide,
+                                          keeps=training, **common)
+
+    def reverse(q, k, v, g, beta, h0, starts, skip, forked, reads, gate, weight, saved):
+        out, final, (inverse, kept) = saved
+        mainloop_backward.gradients(q, k, v, g, beta, h0, out, final, starts=starts, skip=skip,
+                                    forked=forked, reads=reads, inverse=inverse, kept=kept,
+                                    decayed=decayed, **common)
+
+    def phase(fn, *args):
+        launches: list[mainloop.Launch] = []
+        token = mainloop.PLANNED.set(launches)
         try:
-            out, final, (inverse, kept) = chunk_forward.kept_forward(
-                q, k, v, g, beta, h0, tiles=tiles, starts=starts, max_segments=max_segments, delta=delta,
-                family=family, rounded=rounded, apart=apart, values_gated=values_gated, unit_pairs=unit_pairs,
-                decay_bound=decay_bound, unit_write=unit_write, wide=wide, ranged=ranged, skip=skip,
-                keeps=backward or training_forward, forked=forked, reads=reads, normed=normed, gate=gate,
-                weight=weight)
-            if backward:
-                mainloop_backward.gradients(q, k, v, g, beta, h0, out, final, tiles=tiles, starts=starts,
-                                            max_segments=max_segments, family=family, inverse=inverse,
-                                            kept=kept, delta=delta, rounded=rounded, apart=apart,
-                                            values_gated=values_gated, unit_pairs=unit_pairs,
-                                            decay_bound=decay_bound, ranged=ranged, skip=skip, forked=forked,
-                                            reads=reads, decayed=decayed, unit_write=unit_write)
+            with contextlib.nullcontext() if target is None else generation.assumed(target):
+                outputs = jax.eval_shape(fn, *shapes, *args)
         finally:
             mainloop.PLANNED.reset(token)
 
-    with contextlib.nullcontext() if target is None else generation.assumed(target):
-        jax.eval_shape(run, q, k, v, g, beta, h0, starts, skip, forked, reads, gate, weight)
-    return tuple(found)
+        @functools.cache
+        def at_depth(stages):
+            return tuple(launches) if target is None else tuple(
+                launch.deepened(stages, target) for launch in launches)
+
+        return outputs, at_depth
+
+    if target is None:
+        saved, first = phase(forward)
+        issued = first(tiles.stages)
+        return issued + phase(reverse, saved)[1](tiles.stages) if backward else issued
+
+    facts = (target.generation, target.device_kind, target.shared_limit, target.multiprocessors)
+    key = (shapes, tuple(common.items()), facts, training, wide, normed)
+    saved, first = _cache.holding(_PLANS, key, lambda: phase(forward), PLANS_KEPT)
+    issued = first(tiles.stages)
+    if not backward:
+        return issued
+    # The forward key determines every saved shape. Decay gradients affect only the reverse walk.
+    _, last = _cache.holding(_PLANS, (key, decayed), lambda: phase(reverse, saved), PLANS_KEPT)
+    return issued + last(tiles.stages)
 
 
 def _launches_held(launches: tuple[mainloop.Launch, ...], family: mosaic.Family) -> bool:
@@ -177,90 +206,25 @@ def holds(launches: tuple[mainloop.Launch, ...], family: mosaic.Family, shared: 
     return all(launch.shared <= shared for launch in launches) and _launches_held(launches, family)
 
 
-def backward_holds(q, k, v, g, beta, h0=None, *, tiles: mainloop.Tiles, family: mosaic.Family,
-                   target: targets.GpuTarget, starts=None, max_segments: int | None = None,
-                   delta: bool = True, rounded: bool = False, apart: int = 0, values_gated: bool = False,
-                   unit_pairs: bool = False, decay_bound: float | None = None, wide: bool = False,
-                   ranged: bool = False, skip=None,
-                   forked: chunk_forward.ForkedTable | None = None, reads=None,
-                   decayed: bool = True, unit_write: bool = False) -> bool:
-    """Whether the launches a fast backward runs (`mainloop_backward.gradients`'s and the forward it takes,
-    `chunk_forward.kept_forward`'s, its output fp32 where `wide`) hold on `family`'s bundle at `tiles` on
-    `target`, planned there and within
-    its block's shared memory (`holds`); where they do not, the rule's gradient is the portable math's.
-    Planned on the device's own target off a GPU, an interpreted call's states launch held no program at the
-    interpreted target's shared budget (`Launch.resident`). Each plan is the call's cached one (`_planned`):
-    planned afresh at each trace of a step's GDN layers, a compile_ahead made the same plans again at
-    every layer (row 4260)."""
-    *shapes, skip, reads = (None if x is None else jax.ShapeDtypeStruct(x.shape, x.dtype)
-                            for x in (q, k, v, g, beta, h0, starts, skip, reads))
-    both = _planned(tuple(shapes), tiles, family, target, max_segments, delta, backward=True,
-                    rounded=rounded, apart=apart, values_gated=values_gated, unit_pairs=unit_pairs,
-                    decay_bound=decay_bound, wide=wide, ranged=ranged, skip=skip, forked=_shaped(forked),
-                    reads=reads, decayed=decayed, unit_write=unit_write)
+def backward_holds(q, k, v, g, beta, h0=None, *, family: mosaic.Family, target: targets.GpuTarget,
+                   **options) -> bool:
+    """Check the fast backward and the training forward together at their shared tile geometry."""
+    both = planned(q, k, v, g, beta, h0, family=family, target=target, backward=True, **options)
     return holds(both, family, targets.shared_budget(target))
 
 PLANS_KEPT = 1024
-"""The plans `_planned` keeps, the least recently read given way first: a Qwen3.5-4B-width step's
+"""The plans `planned` keeps, the least recently read given way first: a Qwen3.5-4B-width step's
 compile_ahead planned 425 (row 4260's profile), and every plan kept for the process's life held each
 geometry a derivation ever tried (row 4390)."""
 
 _PLANS: collections.OrderedDict = collections.OrderedDict()
-"""`_planned`'s plans by their call, tiles, bundle and target's facts, the most recently read last: each the
+"""`planned`'s plans by their call, tiles, bundle and target's facts, the most recently read last: each the
 call's launches by the depth they were planned at, its trace's at one stage."""
 
 _SPILLED: collections.OrderedDict = collections.OrderedDict()
 """`Mosaic._spilled`'s launches by what a derivation reads (`report.derivation_inputs`), the most recently
 made last."""
 
-
-def _planned(shapes: tuple, tiles: mainloop.Tiles, family: mosaic.Family, target: targets.GpuTarget,
-             max_segments: int | None, delta: bool, backward: bool,
-             rounded: bool = False, wide: bool = False,
-             ranged: bool = False, skip: jax.ShapeDtypeStruct | None = None,
-             forked: chunk_forward.ForkedTable | None = None, training_forward: bool = False,
-             apart: int = 0, values_gated: bool = False, unit_pairs: bool = False,
-             decay_bound: float | None = None, reads: jax.ShapeDtypeStruct | None = None,
-             normed: norms.OutputNorm | None = None, gate: jax.ShapeDtypeStruct | None = None,
-             weight: jax.ShapeDtypeStruct | None = None, decayed: bool = True, unit_write: bool = False
-             ) -> tuple[mainloop.Launch, ...]:
-    """`planned` of a call over `shapes` (`jax.ShapeDtypeStruct`s or None) by `family`'s
-    bundle on `target`, cached by the facts a plan reads of it (two targets of one family share no plan: an
-    sm87's and an sm80's multiprocessors and shared memory differ), `PLANS_KEPT` of them. A ring's depth
-    (`Tiles.stages`) moves only the launches whose ring is the tiles' (`mainloop.Launch.ring`): the call is
-    traced once at one stage and those launches planned at the tiles' depth (`Launch.deepened`), not a trace a
-    depth; each depth's launches are kept beside the trace's, as a derivation asks one tiles' plan again for
-    every rule it reads (row 6551)."""
-    facts = (target.generation, target.device_kind, target.shared_limit, target.multiprocessors)
-    # A backward's plan holds the training call's forward: one key for it.
-    training_forward = training_forward and not backward
-    # A plan is for one product. Its caller has already selected that product's tiles.
-    traced = dataclasses.replace(tiles, stages=1, forward=None)
-    key = (shapes, traced, family, facts, max_segments, delta, backward, training_forward, rounded, apart,
-           values_gated, unit_pairs, decay_bound, wide, ranged, skip, forked, reads, normed, gate, weight,
-           decayed, unit_write)
-
-    def make():
-        *operands, starts = shapes
-        launches = planned(*operands, tiles=traced, family=family, starts=starts, max_segments=max_segments,
-                           delta=delta, backward=backward, training_forward=training_forward, target=target,
-                           rounded=rounded, apart=apart, values_gated=values_gated, unit_pairs=unit_pairs,
-                           decay_bound=decay_bound, wide=wide, ranged=ranged, skip=skip, forked=forked,
-                           reads=reads, normed=normed, gate=gate, weight=weight, decayed=decayed,
-                           unit_write=unit_write)
-
-        @functools.cache
-        def at_depth(stages):
-            return tuple(launch.deepened(stages, target) for launch in launches)
-
-        return at_depth
-
-    return _cache.holding(_PLANS, key, make, PLANS_KEPT)(tiles.stages)
-
-
-def _shaped(forked: chunk_forward.ForkedTable | None) -> chunk_forward.ForkedTable | None:
-    """A forked call's table (`chunk_forward.ForkedTable`) as its arrays' shapes, a plan's key."""
-    return jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype), forked)
 
 def ranged(dtype, delta: bool, bound: float | None) -> bool:
     """Whether a call's solve holds its chunk inverse at fp32's range (`mainloop.Call.ranged`): an fp16
@@ -362,63 +326,54 @@ def mosaic_rule(query, key, value, g, beta, state=None, *, tiles, starts=None,
     if family is None and device is None and not interpret:
         raise NotImplementedError(f"the recurrence template has no bundle for the "
                                   f"{targets.family(generation.device_generation())!r} family")
-    run = {"family": issuing, "interpret": interpret, "tiles": tiles,
-           "ranged": ranged(dtype, delta, bound)}
     table = None
     if forked is not None:
-        batch, length = query.shape[:2]
-        table, starts, firsts, max_segments = forked_table(state, forked, batch, length, tiles.chunk)
+        table, starts, firsts, max_segments = forked_table(state, forked, query.shape[1], tiles.chunk)
         state = None
-    # The call's forms every launch it plans or runs reads, beside its geometry (a forked call's documents'
-    # bound its table's).
-    forms = {"max_segments": max_segments, "delta": delta, "wide": wide, "rounded": rounded, "apart": apart,
+    forms = {"max_segments": max_segments, "delta": delta, "rounded": rounded, "apart": apart,
              "values_gated": values_gated, "unit_pairs": unit_pairs, "decay_bound": decay_bound,
-             "unit_write": unit_write}
-    # The fast backward where its launches hold on the device (a derived launch spills nothing), else none.
-    fast = (trained_form(delta, rounded, dtype, per_key=g.ndim == 4, wide=wide, normed=normed)
-            and backward_holds(query, key, value, g, beta, state, tiles=tiles, family=issuing,
-                               target=Mosaic.launched(), starts=starts, ranged=run["ranged"], skip=skip,
-                               forked=table, reads=reads, decayed=decayed, **forms))
+             "unit_write": unit_write, "family": issuing, "ranged": ranged(dtype, delta, bound)}
+    run = {"interpret": interpret, "scale": scale, **forms}
+    target = Mosaic.launched()
+    trainable = trained_form(delta, rounded, dtype, per_key=g.ndim == 4, wide=wide, normed=normed)
 
     # The launch tracing the forward (`report.launch_digest`), whose name the fast backward's kernels carry
     # too (`report.relaunched`): JAX traces the backward after that launch's scope ended.
     launch = report.launch_digest()
 
-    # The documents' starts and firsts operands, not closed over (a custom VJP's function closes over no
-    # tracer).
-    def primal(query, key, value, g, beta, state, starts, firsts, skip, table, reads, gate, weight):
-        # A forward without a gradient at its own tiles, no fast backward narrowing them (`Tiles.forward`).
-        alone = {**run, "tiles": tiles.forward or tiles}
+    def execute(operands, *, keeps):
+        # A standalone forward may have wider tiles. Training and replay share the same layout.
+        sides = dict(zip(_KEYED, operands[6:], strict=True))
+        config = tiles if keeps else tiles.forward or tiles
         with report.relaunched(launch):
-            return chunk_forward.forward(query, key, value, g, beta, state, starts=starts, firsts=firsts,
-                                         scale=scale, skip=skip, forked=table, reads=reads, normed=normed,
-                                         gate=gate, weight=weight, **forms, **alone)
+            return chunk_forward.kept_forward(*operands[:6], **sides, normed=normed, wide=wide,
+                                              keeps=keeps, tiles=config, **run)
+
+    def primal(*operands):
+        return execute(operands, keeps=False)[:2]
 
     def forward(*operands):
-        if not fast:
-            return primal(*operands), (operands, (None, None))
-        # The chunks' inverses kept for the fast backward, as fla's keeps its `A`, and the launches' memories,
-        # weighted keys and corrected values, as the port keeps its memory, but where the block's remat rung
-        # recomputes them (`recomputed`). Each is named as the port names its own, so a rung that saves names
-        # keeps them rather than replaying the forward's launches for them (`residuals.DELTA_RESIDUALS`).
-        with report.relaunched(launch):
-            out, final, (inverse, kept) = chunk_forward.kept_forward(
-                *operands[:6], scale=scale, **dict(zip(_KEYED, operands[6:], strict=True)), **forms, **run)
+        # Resource planning belongs to the product which actually runs the reverse walk.
+        starts, _, skip, table, reads = operands[6:11]
+        if not trainable or not backward_holds(
+                *operands[:6], tiles=tiles, target=target, starts=starts, skip=skip, forked=table,
+                reads=reads, wide=wide, decayed=decayed, **forms):
+            return primal(*operands), (operands, None)
+        out, final, (inverse, kept) = execute(operands, keeps=True)
         kept = None if recomputed else checkpoint_name(kept, Residual.DELTA_MEMORY)
         return (out, final), (operands, (checkpoint_name(inverse, Residual.DELTA_INVERSE), kept))
 
     def backward(saved, grads):
-        operands, (inverse, kept) = saved
-        out_grad, final_grad = grads
+        operands, residuals = saved
         query, key, value, g, beta, state, starts, firsts, skip, table, reads = operands[:11]
-        if not fast:
+        if residuals is None:
             raise _refused_backward(dtype, delta, g)
+        inverse, kept = residuals
         with report.relaunched(launch):
             *grads, dh0, dskip, dentries, dreads = mainloop_backward.gradients(
-                query, key, value, g, beta, state, out_grad, final_grad, starts=starts, firsts=firsts,
-                scale=scale, inverse=inverse, kept=kept, skip=skip, forked=table, reads=reads,
-                decayed=decayed,
-                **{name: value for name, value in forms.items() if name != "wide"}, **run)
+                query, key, value, g, beta, state, *grads, starts=starts, firsts=firsts,
+                inverse=inverse, kept=kept, skip=skip, forked=table, reads=reads, decayed=decayed,
+                tiles=tiles, **run)
         # A forked call's given memories' gradient its table's first, its slots' none.
         tabled_grads = None if table is None else dataclasses.replace(table, given=dh0, loads=None, rows=None,
                                                                        stores=None, entries=dentries)
@@ -434,18 +389,27 @@ def mosaic_rule(query, key, value, g, beta, state=None, *, tiles, starts=None,
     return rule(query, key, value, g, beta, state, starts, firsts, skip, table, reads, gate, weight)
 
 
-def forked_table(given, forked: chunked_launch.Forked, batch: int, length: int, chunk: int) -> tuple:
+def forked_table(given, forked: chunked_launch.Forked, length: int, chunk: int) -> tuple:
     """A forked call (`mosaic_rule`'s) as a packed call of its documents: its table as the walks take it,
     `(given, loads, stores, entries, turning)` on its documents' chunks with its memories fp32
     (`chunk_forward.ForkedTable`, `chunked_launch.ForkedChunks`), its documents' first tokens, their firsts
     and its documents' bound, the packed call's `starts`, `firsts` and `max_segments`."""
-    chunks = chunked_launch.ForkedChunks.of(forked, batch, length, chunk)
+    starts = forked.tokens(length)[0] >= 0
+    chunks = chunked_launch.ForkedChunks.of(forked, starts, chunk)
     entries = chunks.entries(forked)
     table = chunk_forward.ForkedTable(given.astype(jnp.float32), chunks.loads, chunks.stores,
                                       None if entries is None else entries.astype(jnp.float32), chunks.rows,
                                       forked.held, adds=chunks.added(forked),
                                       turning=chunks.turning(forked))
-    return table, forked.tokens(length)[0] >= 0, forked.firsts, forked.loads.shape[1]
+    return table, starts, forked.firsts, forked.loads.shape[1]
+
+
+# The table layout depends on chunk length, not the candidate's block size or ring depth.
+_layout = nested(forked_table, static_argnums=(2, 3))
+
+
+def table_shapes(state, forked, length: int, chunk: int):
+    return jax.eval_shape(functools.partial(_layout, length=length, chunk=chunk), state, forked)
 
 
 def walk_roles(family: mosaic.Family) -> int:
@@ -616,45 +580,23 @@ class Mosaic(base.Template[mainloop.Tiles]):
         form (`mainloop_backward.fast_backward_form`); with `training_forward`, that forward alone, a training
         call's (the forward without a gradient's where the fast backward takes no such form)."""
         arguments = ba.arguments
-        names = ("query", "key", "value", "g", "beta", "state", "starts")
-        given = [arguments.get(name) for name in names]
-        shapes = tuple(None if x is None else jax.ShapeDtypeStruct(x.shape, x.dtype) for x in given)
         dtype = _dtype(ba)
         family = bundle(target, dtype)
         assert family is not None, f"no bundle of the mainloop claims {target.generation}"
-        delta = arguments.get("delta", True)
-        # An epilogue's norm in the output launch, a forward without a gradient's (`trained_form`).
-        normed = arguments.get("normed")
-        fast = (backward or training_forward) and trained_form(
-            delta, arguments.get("rounded", False), dtype, per_key=arguments["g"].ndim == 4,
-            wide=arguments.get("wide", False), normed=normed)
-        # The skip fused into the output and reverse walk where given (its tiles their registers'), and the
-        # reads the keys erase along, streamed by the solve and the weights' backward.
-        skip, reads = arguments.get("skip"), arguments.get("reads")
-        sides = {name: None if normed is None else jax.ShapeDtypeStruct(arguments[name].shape,
-                                                                        arguments[name].dtype)
-                 for name in ("gate", "weight")}
+        fast = (backward or training_forward) and _trains_form(ba)
+        state, starts = arguments.get("state"), arguments.get("starts")
         forked, table, max_segments = arguments.get("forked"), None, arguments.get("max_segments")
         if forked is not None:
-            # A forked call's walks over its documents laid as a packed call's at the config's chunk, and
-            # its table.
-            batch, length = arguments["query"].shape[:2]
-            table, starts, _, _ = jax.eval_shape(
-                functools.partial(forked_table, batch=batch, length=length, chunk=config.chunk), given[5],
-                forked)
-            shapes, max_segments = (*shapes[:5], None, starts), forked.loads.shape[1]
-        return _planned(shapes, config, family, target, max_segments, delta, bool(fast) and backward,
-                        arguments.get("rounded", False), arguments.get("wide", False),
-                        ranged(dtype, delta, arguments.get("bound")),
-                        None if skip is None else jax.ShapeDtypeStruct(skip.shape, skip.dtype), forked=table,
-                        training_forward=bool(fast), apart=arguments.get("apart", 0),
-                        values_gated=arguments.get("values_gated", False),
-                        unit_pairs=arguments.get("unit_pairs", False),
-                        decay_bound=arguments.get("decay_bound"),
-                        reads=None if reads is None else jax.ShapeDtypeStruct(reads.shape, reads.dtype),
-                        normed=normed, decayed=arguments.get("decayed", True),
-                        unit_write=arguments.get('unit_write', False), **sides)
-
+            table, starts, _, _ = table_shapes(state, forked, arguments["query"].shape[1], config.chunk)
+            state, max_segments = None, forked.loads.shape[1]
+        return planned(*(arguments[name] for name in _TRAINED), h0=state, starts=starts, tiles=config,
+                       family=family, target=target, max_segments=max_segments, forked=table,
+                       training_forward=fast, backward=fast and backward,
+                       ranged=ranged(dtype, arguments.get("delta", True), arguments.get("bound")),
+                       **{name: arguments[name] for name in (
+                           "delta", "rounded", "wide", "skip", "apart", "values_gated", "unit_pairs",
+                           "decay_bound", "reads", "normed", "gate", "weight", "decayed", "unit_write")
+                          if name in arguments})
 
     def registers(self, ba: tokamax.BoundArguments, config: mainloop.Tiles) -> int | None:
         """The most registers a consumer thread of any of the forwards' launches holds (`Launch.registers`,

@@ -15,6 +15,7 @@ import numpy as np
 import pytest
 from arm_arithmetic import products_held
 from forks_support import LAYOUTS, assert_forks_as_own_rows
+from kernel_compile import lowered_for
 from reference_error import assert_as_exact, assert_rounds_where_the_reference_does, with_gradients
 from test_recurrence_chunk import ROUTES, on_route
 
@@ -218,7 +219,9 @@ def test_the_backward_walks_a_b300_rows_spans_within_a_tenth_of_its_waves_least(
     most registers, a 296-program wave): its waves, each walking a span, within a tenth of the least any
     split of the row's walk takes over that wave (its programs' tokens over the wave's). Its spans the fewest
     programs that filled a wave once, rounded up, ten spans of 32 programs took two waves of a span each,
-    nearly twice the least (row 15422: 0.89 TB/s against the forward's 2.9)."""
+    nearly twice the least. Its program within every GPU's block: lowered for a compile-only sm120 (99 KiB a
+    block, which Mosaic GPU refuses a kernel past as it lowers), whose fp32 gradients at its 512 lanes walk
+    unstaged, where their stage ring and norm sums took 118 KiB, and whose bf16 ones are staged."""
     from dew.nn.kernels.targets import TARGETS
     from dew.nn.kernels.templates.recurrence import conv
 
@@ -228,6 +231,26 @@ def test_the_backward_walks_a_b300_rows_spans_within_a_tenth_of_its_waves_least(
     tokens = conv.span(12288, 1, programs, target)
     walked = -(-(-(-12288 // tokens) * programs) // wave) * tokens
     assert walked <= 1.1 * 12288 * programs / wave, (tokens, walked)
+    # Its normalised pieces' programs staging more than half a multiprocessor's shared memory run one a
+    # multiprocessor: spans planned over that wave, within a twentieth of its least, where a two-a-
+    # multiprocessor plan's 704-token spans took two waves of a span each, six percent past it.
+    normed = 8192 // conv.lanes(((2048, 128), (2048, 128), (4096, None)), jnp.bfloat16)
+    tokens = conv.span(12288, 1, normed, target, shared=120 * 1024)
+    walked = -(-(-(-12288 // tokens) * normed) // target.multiprocessors) * tokens
+    assert walked <= 1.05 * 12288 * normed / target.multiprocessors, (tokens, walked)
+    pieces = ((2048, 128), (2048, 128), (4096, None))
+    for dtype in (jnp.float32, jnp.bfloat16):
+        def gradients(x, taps, *dys, dtype=dtype):
+            def pieced(x, taps):
+                return short_conv.conv(x, taps, None, None, None, pieces, activation=True, eps=1e-6,
+                                       dtype=dtype, interpret=False)
+
+            return jax.vjp(pieced, x, taps)[1](dys)
+
+        shaped = (jax.ShapeDtypeStruct((1, 64, 8192), jnp.bfloat16),
+                  jax.ShapeDtypeStruct((8192, 4), jnp.float32),
+                  *(jax.ShapeDtypeStruct((1, 64, width), dtype) for width, _ in pieces))
+        lowered_for(gradients, shaped, "sm120")
 
 
 FORKED_GRADIENT_SEEDS = {"permuted": 16, "one token each": 32, "tree": 32}

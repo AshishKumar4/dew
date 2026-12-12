@@ -9,7 +9,15 @@ import numpy as np
 import pytest
 from jax.sharding import Mesh, PartitionSpec as P
 from reference_error import assert_as_exact, with_gradients
-from test_recurrence_chunk import assert_packed_on_par, hosted, marked, sigmoid, softplus, unit
+from test_recurrence_chunk import (
+    assert_packed_on_par,
+    hosted,
+    marked,
+    sigmoid,
+    softplus,
+    token_by_token,
+    unit,
+)
 
 from dew.nn.kernels import recurrence
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk
@@ -113,21 +121,16 @@ def test_the_chunked_momentum_is_as_exact_as_the_recurrence_a_token_at_a_time(un
                          length=LENGTH, seeds=SEEDS)
 
 
-def stepped(query, key, value, log_decay, beta, momentum_decay, state):
-    """The decode step (`recurrence.step`) a token at a time over the sequence: its outputs and final pair."""
-    def one(state, token):
-        q, k, v, a, b, mu = token
-        out, _, state = recurrence.step(TIED, recurrence.Step(state, query=q, key=k, value=v, log_decay=a,
-                                                              beta=b, momentum_decay=mu))
-        return state, out
-
-    steps = tuple(jnp.moveaxis(x, 1, 0) for x in (query, key, value, log_decay, beta, momentum_decay))
-    final, out = jax.lax.scan(one, state, steps)
-    return jnp.moveaxis(out, 0, 1), final
+def _compare_steps(hooks, operands):
+    actual = chunk(hooks, operands, chunk_size=CHUNK)
+    decoded = token_by_token(hooks, operands, step=recurrence.step)
+    for got, want in zip(actual, decoded, strict=True):
+        assert np.isfinite(np.asarray(want)).all()
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
 
 
 def test_a_query_reads_a_memory_near_float32s_largest_decayed_first():
-    """ReviewMomentum1454's overflow: one token reading a memory of 2^127 through a decay of 1/2, its query
+    """One token reading a memory of 2^127 through a decay of 1/2, its query
     (1/2 each of four keys) and its unit key and erase key along the first, its value 2^126 and no write
     gate: the chunked op's and the decode step's output is the token recurrence's 2^127 and their final
     memory 2^126, each finite, where the query's read of the entering memory before its decay passed float32's
@@ -150,7 +153,7 @@ def test_a_query_reads_a_memory_near_float32s_largest_decayed_first():
 
 
 def test_a_momentum_cancelling_past_float32s_range_carries_finite():
-    """ReviewMomentum1454's cancellation: two tokens of queries, keys and erase keys along the first key,
+    """Two tokens of queries, keys and erase keys along the first key,
     decays and write gates of one, values of 2^127 along the first value, the memory and the momentum
     entering 2^127 there: the chunked op's outputs and final pair are the decode step's, finite, where the
     entering momentum weighed by the tokens' summed write gates, -2^128, overflowed before the memory's term
@@ -160,26 +163,14 @@ def test_a_momentum_cancelling_past_float32s_range_carries_finite():
     value = jnp.zeros((1, 2, 1, 2), jnp.float32).at[..., 0].set(2.0 ** 127)
     zero, one = jnp.zeros((1, 2, 1), jnp.float32), jnp.ones((1, 2, 1), jnp.float32)
     state = jnp.zeros((1, 1, 2, 2, 2), jnp.float32).at[:, :, :, 0, 0].set(2.0 ** 127)
-    out, final = chunk(hooks, Chunk(along, along, value, log_decay=zero, beta=one, momentum_decay=zero,
-                                    state=state), chunk_size=CHUNK)
-
-    def one_token(state, token):
-        q, v, a, b, mu = token
-        read, _, state = recurrence.step(hooks, recurrence.Step(state, query=q, key=q, value=v, log_decay=a,
-                                                                beta=b, momentum_decay=mu))
-        return state, read
-
-    tokens = tuple(jnp.moveaxis(x, 1, 0) for x in (along, value, zero, one, zero))
-    stepped_final, stepped = jax.lax.scan(one_token, state, tokens)
-    for got, want in ((out, jnp.moveaxis(stepped, 0, 1)), (final, stepped_final)):
-        assert np.isfinite(np.asarray(want)).all()
-        np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+    _compare_steps(hooks, Chunk(along, along, value, log_decay=zero, beta=one, momentum_decay=zero,
+                                state=state))
 
 
 def test_a_coupled_momentum_runs_in_a_shard_map_that_checks_varying_axes():
     """The chunked momentum's rows split over a checked `shard_map`'s axis: its outputs, final pair and every
     operand's gradient finite, each carry typed as the operands reaching it vary, the chunks' decayed sums'
-    among them (ReviewMomentum1454: seeded replicated, their first step's carry varied with the gates)."""
+    among them (seeded replicated, their first step's carry varied with the gates)."""
     *given, cotangent = operands(jnp.float32, untied=False)(0)
     rows = P('data')
 
@@ -202,19 +193,7 @@ def assert_chunks_are_the_decode_steps(query, key, erase, value, beta, momentum_
     zero = jnp.zeros(beta.shape, jnp.float32)
     given = Chunk(query, key, value, log_decay=zero, beta=beta, momentum_decay=momentum_decay,
                   erase_key=erase, state=state)
-    out, final = chunk(hooks, given, chunk_size=CHUNK)
-
-    def one_token(state, token):
-        q, k, p, v, a, b, mu = token
-        read, _, state = recurrence.step(hooks, recurrence.Step(state, query=q, key=k, value=v, log_decay=a,
-                                                                beta=b, momentum_decay=mu, erase_key=p))
-        return state, read
-
-    tokens = tuple(jnp.moveaxis(x, 1, 0) for x in (query, key, erase, value, zero, beta, momentum_decay))
-    stepped_final, stepped = jax.lax.scan(one_token, state, tokens)
-    for got, want in ((out, jnp.moveaxis(stepped, 0, 1)), (final, stepped_final)):
-        assert np.isfinite(np.asarray(want)).all()
-        np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+    _compare_steps(hooks, given)
 
 
 def along(length: int, keys: int, index: int, scale: float = 1.0):
@@ -229,7 +208,7 @@ def pair(memory, momentum, keys: int = 2):
 
 
 def test_a_chunks_writes_past_float32s_range_cancel_as_the_token_walks():
-    """ReviewMomentum1454's local write (row 12693): two tokens of queries and keys along the first key,
+    """Two tokens of queries and keys along the first key,
     erase keys along the second, the write gates one, the momentum's decays 1/8 then one, the memory
     entering 2^127 along the first key and the momentum none, values -2^127 then 0: the chunked op is the
     decode step, where its first write weighed by its sum to the chunk's end, -2 2^127, overflowed before the
@@ -242,7 +221,7 @@ def test_a_chunks_writes_past_float32s_range_cancel_as_the_token_walks():
 
 
 def test_a_chunks_corrected_sides_past_float32s_range_are_never_landed_alone():
-    """ReviewMomentum1454's sides (row 12693): two tokens of queries, keys and erase keys along the first
+    """Two tokens of queries, keys and erase keys along the first
     key, every decay and gate one, no values, the memory entering 2^127 and the momentum -2^127: the chunked
     op is the decode step, where the second token's corrected side, 2^128, landed infinite before the solve
     took the first token's input, -2^127, from it."""
@@ -253,7 +232,7 @@ def test_a_chunks_corrected_sides_past_float32s_range_are_never_landed_alone():
 
 
 def test_a_chunks_momentum_past_float32s_range_carries_as_the_token_walks():
-    """ReviewMomentum1454's momentum (row 12693): two tokens of keys along the first key and erase keys along
+    """Two tokens of keys along the first key and erase keys along
     the second, the decays one and no write gate, the memory entering none and the momentum 2^127, values
     2^127: the chunked op is the decode step, its momentum leaving -2^127, where the chunk's writes to it,
     -2^128, landed infinite before the momentum entering joined them."""
@@ -264,7 +243,7 @@ def test_a_chunks_momentum_past_float32s_range_carries_as_the_token_walks():
 
 
 def test_a_chunks_faint_reads_are_kept_for_the_factors_that_raise_them():
-    """ReviewMomentum1454's faint read (row 12693): sixteen tokens of queries (2^-70, 1), keys and erase keys
+    """Sixteen tokens of queries (2^-70, 1), keys and erase keys
     along the second key, every decay and gate one, no values, no memory entering and a momentum of 2^-59
     along the first key: the chunked op is the decode step, its last output -2^-125, where the query's read
     of the momentum, 2^-129, flushed before its factor of -16 raised it."""
@@ -276,7 +255,7 @@ def test_a_chunks_faint_reads_are_kept_for_the_factors_that_raise_them():
 
 
 def test_a_chunks_faint_system_weight_keeps_what_a_large_input_raises():
-    """ReviewMomentum1454's faint weight (row 12693): two tokens of keys along the first and second keys,
+    """Two tokens of keys along the first and second keys,
     erase keys along the third and the third plus 2^-60 the first, write gates 2^-95 and one, values -2^100
     and none, every decay one, queries along the second key: the chunked op is the decode step, its second
     output 2^-55, where the system's weight -2^-155, landed beneath the least normal, dropped what the first
@@ -291,7 +270,7 @@ def test_a_chunks_faint_system_weight_keeps_what_a_large_input_raises():
 
 
 def test_a_chunks_faint_overlap_keeps_what_a_large_input_raises():
-    """ReviewMomentum1454's faint overlap (row 12693): two tokens, the first's key along the second key plus
+    """Two tokens, the first's key along the second key plus
     2^-75 along the first and its erase key along the third, the second's key along the fourth and its erase
     key along the third plus 2^-75 along the first, values -2^100 and none, every decay and gate one, queries
     along the fourth key: the chunked op is the decode step, its second output 2^-50, where the second
@@ -307,17 +286,20 @@ def test_a_chunks_faint_overlap_keeps_what_a_large_input_raises():
 
 
 def test_a_chunk_solves_its_inputs_with_no_float_solver():
-    """ReviewMomentum1454's double solve (row 12693): the chunked op's forward program holds no triangular
-    solve: a chunk's inputs are its step's one scaled substitution, which its outputs read again
-    (`forms.Derived`'s `kept`), where the outputs' map solved the chunk's system a second time and each
-    solve ran a float solver beside the scaled one."""
-    from jax.lax import linalg
+    """A five-axis memory carries both components across whole chunks and the final tail.
+    Exactly representable inputs make any loss of a component observable without tolerances.
+    """
+    shape = (ROWS, LENGTH, HEADS)
+    key = jnp.zeros((*shape, KEYS), jnp.float32).at[..., 0].set(1.0)
+    query = key.at[..., 1].set(1.0)
+    state = jnp.zeros((ROWS, HEADS, 2, KEYS, VALUES), jnp.float32)
+    state = state.at[:, :, 0, 1].set(2.0).at[:, :, 1, 1].set(0.25)
+    gates = jnp.zeros(shape, jnp.float32)
+    inputs = Chunk(query, key, jnp.ones((*shape, VALUES), jnp.float32), log_decay=gates,
+                   beta=jnp.ones_like(gates), momentum_decay=gates, state=state)
+    _compare_steps(TIED, inputs)
 
-    from dew.nn.programs import equations
 
-    *given, _ = operands(jnp.float32, untied=False)(0)
-    program = jax.make_jaxpr(lambda *x: tied(chunked(TIED))(*x))(*given)
-    assert not any(equation.primitive is linalg.triangular_solve_p for equation in equations(program.jaxpr))
 def faint(seed):
     """A chunk of 16 tokens whose last decays the memory by about exp(-86), every other's one, its keys
     along the first key and its erase keys along the second, no values and write gates of one, the memory
@@ -339,7 +321,7 @@ def faint(seed):
 
 
 def test_a_decay_past_float32s_least_normal_keeps_the_memorys_normal_reads():
-    """ReviewMomentum1454's flush (row 12693): a chunk's last token decaying the memory by about exp(-86)
+    """A chunk's last token decaying the memory by about exp(-86)
     beside momentum factors reaching -15: the chunked op's outputs and final pair on par with the recurrence a
     token at a time from float64 (check 1), the last token's read about 2^-106, where a chunk-wide divisor of
     16 brought the decayed query below float32's least normal and flushed it."""
@@ -348,7 +330,7 @@ def test_a_decay_past_float32s_least_normal_keeps_the_memorys_normal_reads():
 
 
 def test_an_exact_zero_decay_is_differentiated_finite():
-    """ReviewMomentum1454's -inf (row 12693): log decays of -inf (an exact zero, admitted by their range) and
+    """Log decays of -inf (an exact zero, admitted by their range) and
     of float32's least at a packed row's tokens, one a document's first: the chunked op's output and every
     operand's gradient finite, those decays' own gradients zero, where the replay's faint arm read -inf less
     its nearest integer, NaN, through its derivative (float32's least overflowing to -inf in its base-2

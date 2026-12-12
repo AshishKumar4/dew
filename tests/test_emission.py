@@ -131,7 +131,7 @@ SCALAR_PREDICATES = [
     # A logical shift of -1 by 31 is 1; of 0, 0.
     (lambda wg: lax.shift_right_logical(wg - 1, 31) == 1, [128, 0]),
     # A shift past the width is poison where Mosaic GPU computes it (MLIR's `shli` and `shrsi`), whatever
-    # XLA's saturating fold would give: unknown, both branches at every warpgroup (base review bb25f261d F1).
+    # XLA's saturating fold would give. Count both branches at every warpgroup.
     (lambda wg: lax.shift_left(wg + 1, 32) == 0, [128, 128]),
     (lambda wg: lax.shift_right_arithmetic(wg - 1, 40) == -1, [128, 128]),
     # A 4-bit integer's shift within its width folds at its own width (ml_dtypes' int4, which NumPy's
@@ -159,24 +159,22 @@ SCALAR_PREDICATES = [
     (lambda wg: lax.max((wg * 254).astype(jnp.int16) + jnp.int16(1), jnp.int16(1)).astype(jnp.int8) == -1,
      [0, 128]),
     # A clamp of a minimum stated unsigned of signed operands, between unsigned bounds: its minimum unknown,
-    # both branches (Lane's own typing takes the upper bound at both warpgroups, base review 117cc9088 F1;
-    # a product so stated Mosaic GPU no longer lowers).
+    # so count both branches. Lane takes the upper bound at both warpgroups.
     (lambda wg: lax.clamp((wg - 5).astype(jnp.uint32),
                           lax.min_p.bind(wg - 2, jnp.int32(2 ** 30), out_dtype=jnp.dtype(jnp.uint32)),
                           (wg - 4).astype(jnp.uint32)) == (wg - 4).astype(jnp.uint32),
      [128, 128]),
     # A weak literal beside an int16 operand: Lane materializes it at int16, XLA's fold at int32. Unknown,
-    # both branches (base review 7e470364e F1).
+    # so count both branches.
     (lambda wg: lax.mul_p.bind(256, (wg + 256).astype(jnp.int16), out_dtype=jnp.dtype(jnp.int16))
      == jnp.int16(0), [128, 128]),
     # A select of a known arm and a minimum stated unsigned of signed operands: the minimum unknown, so the
-    # select is too, and both warpgroups take the exponential, as Lane's does (base review 7e470364e F2).
+    # select is too, and both warpgroups take the exponential.
     (lambda wg: lax.select_n(wg != 0, jnp.uint32(3),
                              lax.min_p.bind(wg - 1, jnp.int32(2 ** 30), out_dtype=jnp.dtype(jnp.uint32)))
      >= jnp.uint32(2), [128, 128]),
     # Maxima stated boolean of integer operands are integers to Lane (wg + 1's with 2 and with 3, never
-    # equal), not booleans: unknown, both branches, as the GPU's inequality takes it (base review 7e470364e
-    # F3).
+    # equal). The predicate is unknown and the count includes both branches.
     (lambda wg: lax.ne(lax.max_p.bind(wg + 1, jnp.int32(2), out_dtype=jnp.dtype(jnp.bool_)),
                        lax.max_p.bind(wg + 1, jnp.int32(3), out_dtype=jnp.dtype(jnp.bool_))), [128, 128]),
 ]
@@ -203,10 +201,8 @@ leave undefined too."""
 
 @pytest.mark.parametrize("predicate, exponentials", SCALAR_PREDICATES, ids=SCALAR_IDS)
 def test_scalar_arithmetic_on_the_warpgroup_folds_as_the_program_computes_it(predicate, exponentials):
-    """A conditional on integer arithmetic over the warpgroup's index counts the branch each warpgroup takes,
-    folded as `lax` computes it at its own dtype (base review 951e3f9e7 F3: Python's arithmetic floored a
-    quotient); a float predicate counts both branches everywhere, as the fold computes integers and booleans
-    alone (base reviews 127d2d95c to edd99fc1d: IEEE edges held its defects)."""
+    """Count the branch each warpgroup takes under lax integer arithmetic at its own dtype.
+    Float predicates remain unknown, so both branches count."""
     def walk(row):
         wg = lax.axis_index("wg").astype(jnp.int32)
         return lax.cond(predicate(wg), jnp.exp, lambda row: row, row)
@@ -240,7 +236,7 @@ def _known(predicate) -> list[bool | None]:
 def test_a_folds_known_predicates_are_those_each_warpgroup_computes(semantics):
     """Each predicate the fold knows at a warpgroup (`_known`) is the one that warpgroup computes on this GPU,
     every predicate a semantics lowers in one kernel: the fold priced against the GPU, not hand-stated
-    expectations (base review 117cc9088 F4, row 8799). An unknown predicate holds whatever the GPU
+    expectations (row 8799). An unknown predicate holds whatever the GPU
     computes; an undefined one (`UNDEFINED`) runs in none."""
     named = zip(SCALAR_IDS, (predicate for predicate, _ in SCALAR_PREDICATES), strict=True)
     held = [(name, predicate, _known(predicate)) for name, predicate in named
@@ -271,7 +267,7 @@ def test_a_folds_known_predicates_are_those_each_warpgroup_computes(semantics):
 
 @pytest.mark.parametrize("predicate, exponentials", [
     # A minimum stated unsigned of signed operands is one Mosaic GPU types by rules of its own: unknown, both
-    # branches at both warpgroups (Lane keeps its -1 signed, base review 68aa03836 F2).
+    # branches at both warpgroups. Lane keeps its -1 signed.
     (lambda wg: lax.ge(lax.min_p.bind(wg - 1, jnp.int32(2 ** 30), out_dtype=jnp.dtype(jnp.uint32)),
                        jnp.uint32(2)), 256),
     # The second warpgroup's 10 wraps to int4's -6.
@@ -280,11 +276,8 @@ def test_a_folds_known_predicates_are_those_each_warpgroup_computes(semantics):
     (lambda wg: wg.astype(jnp.float32) == jnp.float32(2.0 ** -140), 256),
 ], ids=["minimum-at-another-signedness", "int4-wrap", "float-unknown"])
 def test_a_launchs_cost_counts_a_scalar_predicate_as_the_gpu_computes_it(predicate, exponentials):
-    """A launch's cost (`emission.costed`) states the exponentials of the warpgroups an integer predicate
-    holds for, folded as the GPU computes it (base reviews f9953e23a F1, 0f72bd41c F1), both branches where
-    it is a float's, and compiles no program (row 8707: the fold proved through the launch, not its helper).
-    A uint64's wrap is no cell: Mosaic GPU lowers no uint64 index arithmetic (edd99fc1d F1). Traced
-    uncosted, its registers are counted where read (`launched_of`, `lowered.kernels_live`)."""
+    """Count the exponentials in each warpgroup's branch without compiling. Float predicates
+    charge both branches. The register count is available separately from the launch's price."""
     from dew.telemetry.compiles import Compiles
 
     def body(x_ref, o_ref, row):
@@ -368,7 +361,7 @@ def test_an_mma_sync_product_issues_its_warps_instructions():
 def test_a_cp_async_wait_prices_the_groups_it_drains_and_a_partial_one_none():
     """A wait for every cp.async group (`plgpu.wait_gmem_to_smem(0)`) waits out its one slot's copy whole,
     its bytes; a wait leaving the newest group in flight (`wait_gmem_to_smem(1)`, a prefetching walk's) prices
-    none, never the pending group's landing as waited (the head review of fd38c0da6a9)."""
+    none. The pending group's landing remains outstanding."""
     def drained(o_ref, tile):
         plgpu.copy_gmem_to_smem(o_ref, tile, None)
         plgpu.wait_gmem_to_smem(0)
@@ -482,8 +475,8 @@ def test_one_warpgroups_wait_drains_none_of_anothers_cp_async_groups():
 
 def test_a_one_slot_block_its_consumers_copy_in_shares_waits_out_each_share_whole():
     """Two consumers copying a one-slot block in shares (`gathered.BlockCopies`) and waiting alone
-    (`gathered.WaitGroup(0)`), as an A100's walk does, each wait out their share whole (the head review of
-    fd38c0da6a9); counting alike, the first stands for both; classes partitioning no places are refused."""
+    (`gathered.WaitGroup(0)`), as an A100's walk does, each wait out their share whole.
+    The first stands for both when they count alike. Classes partitioning no places are refused."""
     from dew.nn.kernels.templates import gathered, swizzling
 
     block = jax.ShapeDtypeStruct((64, 64), jnp.bfloat16)
@@ -578,8 +571,7 @@ def test_an_attention_forwards_walk_issues_its_row_reductions_butterflies():
 
 @pytest.mark.parametrize(("platform", "operations"), [("sm90", 0), ("cpu", 128), ("v5e", 256)])
 def test_a_platform_choice_counts_the_branch_its_target_runs(platform, operations):
-    """`lax.platform_dependent` counts the branch the priced platform takes, never the most of them (the
-    reviews of lane/toolkit 2da46a78b and 28af34cca)."""
+    """`lax.platform_dependent` counts the branch the priced platform takes."""
     def chosen(row):
         return lax.platform_dependent(row, cuda=lambda row: row, cpu=lambda row: row * 2.0,
                                       default=lambda row: row * 2.0 + 1.0)
@@ -595,9 +587,8 @@ def test_a_platform_choice_counts_the_branch_its_target_runs(platform, operation
     (lambda x, y, z: (x * y + z) * (x * y), 128)],
     ids=["multiply-add", "maximum", "product-read-twice", "scalar-product-into-a-row", "product-repeated"])
 def test_an_fp32_multiply_whose_one_use_is_an_add_counts_as_one_fused_instruction(body, fused):
-    """An fp32 multiply read by an add alone counts one FFMA with it (ptxas's --fmad); a maximum of a product,
-    a product read twice, or a scalar product added to every element keeps its multiply (review 5cbbe66c586
-    P1); a product computed twice is two, the first fused (review f69e7b74a P1)."""
+    """Only a multiply whose sole use is a matching add counts as an FFMA. A repeated use
+    keeps the multiply. Computing the product twice allows the first one to fuse."""
     row = jax.ShapeDtypeStruct((1, 128), jnp.float32)
     role = _emitted(body, row, row, row).roles[0]
     assert role.fixed.fused_multiply_adds == fused, role.fixed
@@ -665,9 +656,7 @@ def test_a_triton_launch_issues_over_its_warps_and_is_held_by_them():
 
 
 def test_a_barriered_tiles_atomic_add_counts_as_the_tiles_own():
-    """A tile ordered by an optimization barrier keeps its layout through it (`provenance`), so its atomic add
-    requests what the unbarriered tile's does (Train 1536's review F5: an sm80 accumulator raised
-    `Unpriced`)."""
+    """An optimization barrier preserves the tile layout and the price of its atomic add."""
     tile = jax.ShapeDtypeStruct((64, 64), jnp.float32)
 
     def work(barriered: bool):

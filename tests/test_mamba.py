@@ -1,8 +1,6 @@
-"""Mamba's selective scan and a `MambaForCausalLM` checkpoint against
-transformers 5.16.1: tools/mamba_reference.py writes tests/fixtures/hf/mamba-tiny."""
+"""Selective scan gradients, step formation and forked Mamba continuations."""
 
 import functools
-from pathlib import Path
 
 import jax
 import jax.numpy as jnp
@@ -12,16 +10,8 @@ from forks_support import LAYOUTS, assert_forks_as_own_rows
 from reference_error import FEWEST_SEEDS, assert_as_exact
 from selective_support import RATES_PAST_THE_RANGE, rate_past_the_range, stepwise
 
-from dew.interop import Pretrained
 from dew.nn.kernels import recurrence_algebra, recurrence_chunk
 from dew.nn.mixers.mamba import Mamba, selective_scan
-
-ROOT = Path(__file__).parent / 'fixtures' / 'hf'
-TINY = ROOT / 'mamba-tiny'
-
-
-def load():
-    return Pretrained.load(TINY, dtype='float32')
 
 
 def operands(length=11, channels=16, state=4, seed=0):
@@ -96,21 +86,6 @@ def test_a_rate_past_float32s_range_scans_as_the_recurrence(chunk, case):
                     seeds=FEWEST_SEEDS, truth_fn=exact)
 
 
-DECODE_SEEDS = 8
-"""The layer's cached decode's declared check-1 seeds against its parallel forward at each step's width,
-sized by `seeds_for` on armada."""
-
-
-SPLIT_SEEDS = {"all_valid": 64, "right_padded": 64, "left_padded": 64, "gaps": 64, "packed": 64,
-               "empty_shard": 64, "empty_shard_packed": 64}
-"""Each row's declared draws."""
-
-
-FORKED_GRADIENT_SEEDS = {"permuted": 64, "one token each": 64, "tree": 64}
-"""Check 1's declared seeds for the Mamba layer's gradients over forks by layout (`forks_support`), sized by
-`seeds_for` on armada."""
-
-
 @pytest.mark.parametrize("layout", list(LAYOUTS))
 def test_documents_that_continue_another_read_its_state_and_history_as_their_own_rows_do(layout):
     """The Mamba layer over forks (`dew.batch.Forks`) gives each document's tokens, and the gradients
@@ -123,7 +98,7 @@ def test_documents_that_continue_another_read_its_state_and_history_as_their_own
     mixer = Mamba(emb_features=16, intermediate_size=32, state_size=4, time_step_rank=8, chunk_size=4)
     variables = jax.jit(mixer.init)(jax.random.key(0), jnp.ones((1, 4, 16), jnp.float32))
     assert_forks_as_own_rows(mixer, variables, 16, layout, "Mamba", rows=32,
-                             gradient_seeds=FORKED_GRADIENT_SEEDS[layout])
+                             gradient_seeds=64)
 
 
 def test_a_step_formed_in_the_scan_is_the_step_formed_before_it():

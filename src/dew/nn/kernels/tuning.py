@@ -1133,18 +1133,19 @@ def lowered_once(static: tuple[str, ...], *, configured: tuple[str, ...] = (), a
             if builds is not None:
                 given.update({name: given[name].at(builds) for name in configured
                               if given.get(name) is not None})
-            # Each static argument but those its config carries, keyed as a key kept beyond this process is;
-            # where they reach a local function or lambda (`report.unnamed`), which that key reads by its name
-            # alone, with the launch's identity too, which reads each hook by what it computes.
-            stated = tuple((name, given[name]) for name in names if name in given and name not in configured)
-            identified = (stated, report.launch_identity().decode()) if report.unnamed(stated) else stated
+            statics = {name: given[name] for name in names if name in given}
+            stated = tuple((name, value) for name, value in statics.items() if name not in configured)
+            # The form excludes configured fields. A local function also needs the launch's
+            # identity, which keys hooks by what they compute rather than their qualified names.
+            use = _StaticUse()
+            use.visit(stated)
+            identified = (stated, report.launch_identity().decode()) if use.unnamed else stated
             form = opaque(parameter_key(identified))
             with report.forming(form, at=None if at is None else given.get(at)):
-                if unless() or not all(holdable(given[name]) for name in names if name in given):
-                    # Run itself within a trace another launch may hold: that trace reads this launch.
+                if unless() or not use.stable or any(
+                        not holdable(statics[name]) for name in configured if name in statics):
                     report.read_launch()
                     return calling(given)
-                statics = {name: given[name] for name in names if name in given}
                 leaves, operands = jax.tree.flatten({name: value for name, value in given.items()
                                                      if name not in statics})
                 with report.replayed():
@@ -1204,63 +1205,55 @@ def lowered_once(static: tuple[str, ...], *, configured: tuple[str, ...] = (), a
     return decorate
 
 
-def holdable(value: Hashable | jax.Array) -> bool:
-    """Whether a cache may hold `value` without holding an array through it: no array, tracer (a traced
-    ref's too), closure, bound method or callable object but a dataclass (a hook reading an operand's shape
-    may reach the array its call made), mutable container (a hashable static argument's default may hold
-    one, which may change after it is held) or value holding itself, within a partial's arguments, a
-    function's defaults (keyword-only too), a tuple's or frozenset's items, an unchangeable mapping's
-    (`targets.Frozen`) keys and values, a dataclass's fields or a prepared hook's source (`Prepared`)
-    alike."""
-    return _holdable(value, set())
+class _StaticUse:
+    """Decide whether to hold a static and how to name it in one traversal.
 
+    A shared subtree is legal. Only a reference to an active ancestor forms a cycle.
+    Prepared hooks are equal by source, so their rewritten closures are never retained as keys.
+    """
+    def __init__(self):
+        self.path: set[int] = set()
+        self.stable = True
+        self.unnamed = False
 
-def _holdable(value: Hashable | jax.Array, path: set[int]) -> bool:
-    """`holdable` of `value` within the values on the walk's `path`, by identity, those holding it."""
-    if id(value) in path:
-        return False
-    if isinstance(value, (jax.Array, np.ndarray, jax.core.Tracer)) or inspect.ismethod(value):
-        return False
-    if isinstance(value, functools.partial):
-        return _held(value, (value.func, *value.args, *value.keywords.values()), path)
-    if inspect.isfunction(value):
-        return value.__closure__ is None and _held(
-            value, (*(value.__defaults__ or ()), *(value.__kwdefaults__ or {}).values()), path)
-    if type(value) is targets.Frozen:
-        # Its own unchangeable copy: its keys and values.
-        return _held(value, (*value.keys(), *value.values()), path)
-    if isinstance(value, (list, set, bytearray, Mapping)):
-        # Mutable, or a view of what is (a read-only proxy of its caller's dict): what a cache keyed on it
-        # holds may change after, and it may hold itself.
-        return False
-    if isinstance(value, (tuple, frozenset)):
-        return _held(value, value, path)
-    if isinstance(value, Prepared):
-        # Its run its source's rewritten program (`prepared`) or its source itself (`prepared_as`), which
-        # holds nothing its source does not: held as it is equal, as its source. Walked whole, the pass's
-        # closure left every launch of a prepared hook (a softcap's, a paired product's epilogue) traced
-        # again at each call.
-        return _held(value, (value.source,), path)
-    if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        parts = [getattr(value, field.name, _UNSET) for field in dataclasses.fields(value)]
-        # A field left unset (`init=False`, never assigned): no value a cache keys on, the hook run uncached.
-        return not any(part is _UNSET for part in parts) and _held(value, parts, path)
-    # Any other callable object may hold an array its call reads, which no check sees; a class is a value.
-    return isinstance(value, type) or not callable(value)
+    def visit(self, value) -> None:
+        if id(value) in self.path or isinstance(value, (jax.Array, np.ndarray, jax.core.Tracer)):
+            self.stable = False
+            return
+        if isinstance(value, functools.partial):
+            parts = (value.func, *value.args, *value.keywords.values())
+        elif inspect.isfunction(value):
+            self.unnamed |= "<" in value.__qualname__
+            self.stable &= value.__closure__ is None
+            parts = (*(value.__defaults__ or ()), *(value.__kwdefaults__ or {}).values())
+        elif type(value) is targets.Frozen:
+            parts = (*value.keys(), *value.values())
+        elif isinstance(value, (list, set, bytearray, Mapping)) or inspect.ismethod(value):
+            self.stable = False
+            return
+        elif isinstance(value, (tuple, frozenset)):
+            parts = value
+        elif isinstance(value, Prepared):
+            parts = (value.source,)
+        elif dataclasses.is_dataclass(value) and not isinstance(value, type):
+            parts = tuple(getattr(value, field.name, _UNSET) for field in dataclasses.fields(value))
+        else:
+            self.stable &= value is not _UNSET and (isinstance(value, type) or not callable(value))
+            return
+        self.path.add(id(value))
+        for part in parts:
+            self.visit(part)
+        self.path.remove(id(value))
 
 
 _UNSET = object()
-"""A dataclass field's value where it holds none (`_holdable`)."""
 
 
-def _held(value: Hashable | jax.Array, parts: Iterable, path: set[int]) -> bool:
-    """Whether each of `value`'s `parts` is holdable (`_holdable`), `value` on the walk's `path` while they
-    are read, as `terms.py`'s walks keep theirs: one set a walk, a sibling's reference no cycle."""
-    path.add(id(value))
-    try:
-        return all(_holdable(part, path) for part in parts)
-    finally:
-        path.discard(id(value))
+def holdable(value: Hashable | jax.Array) -> bool:
+    """Whether caching this static would retain only immutable values and no arrays or tracers."""
+    use = _StaticUse()
+    use.visit(value)
+    return use.stable
 
 
 def program(function: Callable, *arguments: jax.ShapeDtypeStruct) -> str:
@@ -1797,51 +1790,55 @@ def _stored_record(directory: str, kind: str, key: str) -> _records.JSON:
     return found
 
 
-def _verdict(directory: str, key: str) -> _records.JSON:
-    """A refusal by the enclosing program overrides even a cached standalone acceptance."""
-    refused = _stored_record(directory, REFUSED, key)
-    return _stored_record(directory, ACCEPTED, key) if refused is None else refused
+type _Verdict = dict[str, tuple[str, assembled.Binary]]
 
 
-def _rebuilt(read: Callable[[], _records.JSON], what: str, target: str) -> Rebuilt | None:
-    """The record `read()` returns, rebuilt (`decoded`); none where none is stored, or where this checkout
-    cannot read or rebuild it, which is logged as `what` stored for `target` and decided again."""
+def _rebuilt[T](read: Callable[[], T], what: str, target: str) -> T | None:
+    """Read a stored decision. An unreadable record leaves this checkout to decide it afresh."""
     try:
-        found = read()
-        return None if found is None else decoded(found)
+        return read()
     except (OSError, Unreadable, RecursionError) as unread:
         _log.warning("a %s stored for %s is not this checkout's, so it is decided again: %s", what, target,
                      unread)
         return None
 
 
-def stored_verdict(target: str, key: str) -> Rebuilt | None:
-    """Certification's verdict of the launch `key` names, its kernels assembled for `target`
-    (`report.certified`), an accepted config's or a refused one's, as stored (`_verdict`); none where none
-    is stored, or this checkout cannot rebuild it."""
-    return _rebuilt(lambda: _verdict(_records_dir(target), key), "certification verdict", target)
+def _verdict(target: str, key: str, measured: _Verdict | None = None) -> _Verdict | None:
+    """Publish once per outcome. A program refusal overrides even a cached standalone acceptance."""
+    def decide() -> _Verdict | None:
+        directory = _records_dir(target)
+        outcome, payload = None, None
+        if measured is not None:
+            outcome = REFUSED if any(binary.refused for _, binary in measured.values()) else ACCEPTED
+            payload = encoded(measured)
+            _write_record(directory, outcome, key, *_VERDICT, payload)
+        for kind in (REFUSED, ACCEPTED):
+            if (raw := _stored_record(directory, kind, key)) is None:
+                continue
+            if kind == outcome and raw == payload:
+                return measured
+            kernels = decoded(raw)
+            if not isinstance(kernels, dict) or not all(
+                    isinstance(name, str) and isinstance(pair, tuple) and len(pair) == 2
+                    and isinstance(pair[1], assembled.Binary) for name, pair in kernels.items()):
+                raise Unreadable("a certification must identify the binaries it judged")
+            if any(binary.refused for _, binary in kernels.values()) != (kind == REFUSED):
+                raise Unreadable(f"the kernels do not support the {kind} verdict")
+            return kernels
+        return None
+
+    return _rebuilt(decide, "certification verdict", target)
 
 
-def store_verdict(target: str, key: str, verdict: dict[str, tuple[str, assembled.Binary]]) -> dict:
-    """`verdict` stored for the launch `key` names, its kernels assembled for `target` (`_records_dir`), as
-    the picks are (`encoded`), as a record of its kind, refused where any kernel is (`Binary.refused`), and
-    the verdict the store holds for it then (`_verdict`): another writer's refusal over this acceptance, the
-    first writer's record of a kind. A store that cannot be written or read keeps this one's."""
-    kind = REFUSED if any(binary.refused for _, binary in verdict.values()) else ACCEPTED
-    payload, directory = encoded(verdict), _records_dir(target)
-    try:
-        _write_record(directory, kind, key, *_VERDICT, payload)
-        selected = _verdict(directory, key)
-    except (OSError, Unreadable) as unwritten:
-        _log.warning("a certification verdict for %s could not be stored in %s: %s", target, directory,
-                     unwritten)
-        return verdict
-    if selected is None or selected == payload:
-        return verdict
-    retained = decoded(selected)
-    if not isinstance(retained, dict):
-        raise Unreadable("a stored certification verdict does not hold kernels")
-    return retained
+def stored_verdict(target: str, key: str) -> _Verdict | None:
+    """The prevailing certification, or None when this checkout must decide it afresh."""
+    return _verdict(target, key)
+
+
+def store_verdict(target: str, key: str, verdict: _Verdict) -> _Verdict:
+    """Keep this compiler's evidence if the store cannot supply the winning verdict."""
+    held = _verdict(target, key, verdict)
+    return verdict if held is None else held
 
 
 type _ChoiceBatch = dict[tuple[str, str], dict[str, _records.JSON]]
@@ -1884,7 +1881,7 @@ def _store_choices(target: str, directory: str, written: dict[str, _records.JSON
 def stored_choice(target: str, key: str) -> Rebuilt | None:
     """A derived choice stored for `key` on `target` (`store_choice`), beside its certification verdicts
     (`_records_dir`), read once a process; none where none is stored or this checkout cannot rebuild it."""
-    def unsealed() -> _records.JSON:
+    def unsealed() -> Rebuilt | None:
         directory = _records_dir(target)
         batch = _CHOICE_BATCH.get()
         queued = None if batch is None else batch.get((target, directory))
@@ -1893,7 +1890,7 @@ def stored_choice(target: str, key: str) -> Rebuilt | None:
             return None
         match found:
             case [str(checksum), payload] if _choice_checksum(target, key, payload) == checksum:
-                return payload
+                return decoded(payload)
             case _:
                 raise Unreadable("the sealed choice does not match its key and payload")
 

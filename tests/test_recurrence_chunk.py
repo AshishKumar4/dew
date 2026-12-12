@@ -19,7 +19,7 @@ import tiny_models
 from arm_arithmetic import on_float64_device
 from arm_store import ShapedAlike
 from contract_support import ADDS, CANCELLING_LEVELS, FORKED, GIVEN, HELD, normal_float32
-from delta_rule_support import stacked_documents
+from delta_rule_support import document_spans, joined_documents, stacked_documents
 from flax import linen as nn
 from jax.sharding import Mesh, PartitionSpec as P
 from reference_error import (
@@ -282,55 +282,56 @@ def draw(hooks: recurrence.Hooks, packed: bool, seed: int, *, length: int = LENG
                   state=hosted(state), starts=starts, **gates, **epilogue, **own, **turned),)
 
 
-def token_by_token(hooks: recurrence.Hooks, operands: Chunk, *, segment: int | None = None):
-    """The sequence a token at a time through the decode step's reference, a packed document's first
-    token starting from a zero memory: `(output, final memory)`, the output in the operands' dtype. A
-    token's updates (`Hooks.substeps`) its keys', values' and write gates' in turn, the step's own axis. Host
-    operands are taken as JAX arrays: a float64 truth's first call runs on the gate's widened host arrays,
-    which the scan's traced token can't index. Where `segment` is given, the walk runs that many tokens at a
-    time, each run rematerialized (`jax.checkpoint`) and its memory the next's: the same steps in the same
-    order, the gradient keeping a memory a segment rather than one a token (a model's widths' truth,
-    `recurrence_matrix._truth`)."""
+# A decode step's held convolution history is a row array. A chunk's held slot count
+# has the same name but is static. Only dynamic sequence operands have a token axis.
+_DYNAMIC = {field.name for field in dataclasses.fields(Chunk) if not field.metadata.get("static")}
+_TOKEN_FIELDS = tuple(field.name for field in dataclasses.fields(recurrence.Step)
+                      if field.metadata.get("rows") and field.name != "state" and field.name in _DYNAMIC)
+_PARAMETERS = tuple(field.name for field in dataclasses.fields(recurrence.Gated)
+                    if not field.metadata.get("rows"))
+
+
+def token_by_token(hooks: recurrence.Hooks, operands: Chunk, *, segment: int | None = None,
+                   step=recurrence.step_reference):
+    """Scan the independent decode reference. A document reset precedes its first update.
+    Pass tokens as scan inputs so the transpose writes each gradient at its own position.
+    Model-width calls checkpoint whole segments to keep one boundary state per segment.
+    """
     operands = jax.tree.map(jnp.asarray, operands)
-    work = jnp.promote_types(operands.value.dtype, jnp.float32)
-    state = operands.state.astype(work)
+    state = operands.state.astype(jnp.promote_types(operands.value.dtype, jnp.float32))
     rows, length = operands.query.shape[:2]
-    starts = jnp.zeros((rows, length), bool) if operands.starts is None else jnp.asarray(operands.starts)
+    params = {name: getattr(operands, name) for name in _PARAMETERS}
+    tokens = {name: x for name in _TOKEN_FIELDS if (x := getattr(operands, name)) is not None}
+    if "log_decay" in tokens and tokens["log_decay"].ndim == 1:
+        tokens["log_decay"] = jnp.broadcast_to(tokens["log_decay"], operands.value.shape[:3])
+    if hooks.substeps > 1:
+        for name in ("key", "value", "beta"):
+            if name in tokens:
+                x = tokens[name]
+                tokens[name] = x.reshape(rows, length, hooks.substeps, *x.shape[2:])
+    starts = jnp.zeros((rows, length), bool) if operands.starts is None else operands.starts
+    steps = jax.tree.map(lambda x: jnp.moveaxis(x, 1, 0), (starts, tokens))
 
-    def by_token(x):
-        # A token's updates (`Hooks.substeps`) on an axis of their own, the step's.
-        if x is None or hooks.substeps == 1:
-            return x
-        return x.reshape(rows, length, hooks.substeps, *x.shape[2:])
-
-    key, value, beta = by_token(operands.key), by_token(operands.value), by_token(operands.beta)
-
-    def one_token(state, t):
-        state = jnp.where(starts[:, t, None, None, None], 0.0, state)
-        def at(x):
-            return None if x is None else x[:, t]
-
-        token = recurrence.Step(
-            state, query=operands.query[:, t], key=key[:, t], value=value[:, t],
-            log_decay=at(operands.log_decay), gate=at(operands.gate), log_a=operands.log_a,
-            bias=operands.bias, beta=at(beta), skip=operands.skip, z=at(operands.z),
-            weight=operands.weight, rate=operands.rate, own=operands.own, turn=at(operands.turn),
-            erase_key=at(operands.erase_key), erase_read=at(operands.erase_read),
-            value_decay=at(operands.value_decay))
-        out, _, state = recurrence.step_reference(hooks, token)
+    def one_token(state, inputs):
+        first, fields = inputs
+        state = jnp.where(first.reshape(rows, *([1] * (state.ndim - 1))), 0.0, state)
+        out, _, state = step(hooks, recurrence.Step(state, **fields, **params))
         return state, out
 
     def walked(state, tokens):
         return jax.lax.scan(one_token, state, tokens)
 
-    if segment is None:
-        state, out = walked(state, jnp.arange(length))
-        return jnp.moveaxis(out, 0, 1), state
-    pieces = []
-    for begin in range(0, length, segment):
-        state, piece = jax.checkpoint(walked)(state, jnp.arange(begin, min(begin + segment, length)))
-        pieces.append(piece)
-    return jnp.moveaxis(jnp.concatenate(pieces), 0, 1), state
+    if segment is None or length <= segment:
+        state, out = walked(state, steps)
+    else:
+        full = length // segment * segment
+        blocks = jax.tree.map(lambda x: x[:full].reshape(-1, segment, *x.shape[1:]), steps)
+        state, out = jax.lax.scan(jax.checkpoint(walked), state, blocks)
+        out = out.reshape(full, *out.shape[2:])
+        if full < length:
+            state, tail = jax.checkpoint(walked)(state, jax.tree.map(lambda x: x[full:], steps))
+            out = jnp.concatenate((out, tail))
+    return jnp.moveaxis(out, 0, 1), state
 
 
 def release(hooks: recurrence.Hooks) -> str | None:
@@ -763,14 +764,15 @@ def entered_draw(hooks, seed: int, entries: bool = False, length: int = LENGTH):
     return drawn, (out, final)
 
 
-def entry_write(operands, row: int, document: int):
-    """The entry write `operands` give a row's document (`Chunk.entry_key`), `[Hv, Dk, Dv]`: its weight
-    times its terms' summed outer products, each key head's keys read by its value heads."""
+def _entry_writes(operands):
+    """All documents' independent weighted sums of rank-one entry writes, document-major."""
+    if operands.entry_key is None:
+        return None
     work = jnp.promote_types(operands.entry_value.dtype, jnp.float32)
     group = operands.entry_value.shape[3] // operands.entry_key.shape[3]
-    key = jnp.repeat(operands.entry_key[row, document].astype(work), group, axis=1)
-    written = jnp.einsum('rhk,rhv->hkv', key, operands.entry_value[row, document].astype(work))
-    return operands.entry_weight[row, document][:, None, None] * written
+    key = jnp.repeat(operands.entry_key.astype(work), group, axis=3)
+    written = jnp.einsum('bdrhk,bdrhv->bdhkv', key, operands.entry_value.astype(work))
+    return jnp.swapaxes(operands.entry_weight[..., None, None] * written, 0, 1)
 
 
 def entering_documents(operands, documents=DOCUMENTS, by_firsts: bool = False, added: bool = False, *,
@@ -780,13 +782,10 @@ def entering_documents(operands, documents=DOCUMENTS, by_firsts: bool = False, a
     loads = jnp.asarray([row[0] for row in FORKED] if loads is None else loads, jnp.int32)
     stores = jnp.asarray([row[1] for row in FORKED] if stores is None else stores, jnp.int32)
     adds = jnp.asarray(ADDS if adds is None else adds, jnp.int32) if (added or adds is not None) else None
-    if by_firsts:
-        return dataclasses.replace(operands, starts=None, firsts=jnp.asarray(documents, jnp.int32),
-                                   loads=loads, stores=stores, adds=adds, held=HELD)
-    starts = jnp.zeros(operands.query.shape[:2], bool)
-    for row, begins in enumerate(documents):
-        starts = starts.at[row, jnp.asarray(begins)].set(True)
-    return dataclasses.replace(operands, starts=starts, loads=loads, stores=stores, adds=adds, held=HELD)
+    firsts = jnp.asarray(documents, jnp.int32) if by_firsts else None
+    starts = None if by_firsts else jnp.asarray(marked(documents, operands.query.shape[1]))
+    return dataclasses.replace(operands, starts=starts, firsts=firsts, loads=loads, stores=stores,
+                               adds=adds, held=HELD)
 
 
 def _neutral(hooks: recurrence.Hooks, name: str) -> float:
@@ -802,52 +801,47 @@ def document_by_document(hooks, operands, run=None, documents=DOCUMENTS, added: 
     entering its `loads` table slot (default `FORKED`), plus `adds` (`ADDS` when `added`) and entry write,
     storing into `stores`; k-th documents run padded in one call (`stacked_documents`, `_neutral`)."""
     run = token_by_token if run is None else run
-    named = [name for name in ('query', 'key', 'value', 'log_decay', 'gate', 'beta', 'z', 'turn', 'erase_key',
-                               'erase_read', 'value_decay') if getattr(operands, name) is not None]
-    bounds = [tuple(zip(begins, (*begins[1:], operands.query.shape[1]), strict=True)) for begins in documents]
-    longest = max(end - begin for row in bounds for begin, end in row)
-    # A token's updates (`Hooks.substeps`) its keys', values' and write gates' in turn.
-    every = {name: hooks.substeps if name in ('key', 'value', 'beta') else 1 for name in named}
+    spans = document_spans(documents, operands.query.shape[1])
+    count = len(documents[0])
+    longest = max(end - begin for _, begin, end in spans)
+
+    def padded(name, x):
+        scale = hooks.substeps if name in ("key", "value", "beta") else 1
+        pieces = [(r, lo * scale, hi * scale) for r, lo, hi in spans]
+        fields = stacked_documents(x, pieces, longest * scale, _neutral(hooks, name))
+        return jnp.swapaxes(fields.reshape(len(documents), count, *fields.shape[1:]), 0, 1)
+
+    fields = {name: padded(name, x) for name in _TOKEN_FIELDS if (x := getattr(operands, name)) is not None}
     given = operands.state.shape[1]
-    load_rows = [row[0] for row in FORKED] if loads is None else loads
-    store_rows = [row[1] for row in FORKED] if stores is None else stores
-    add_rows = ADDS if (added and adds is None) else adds
-    # One ordinary recurrence body for all independent documents. Their loads/stores still
-    # occur sequentially, exactly as in the original per-document oracle. An unrolled training
-    # program emitted a copy of the native forward and reverse launches for every document.
-    positions = jnp.arange(len(documents[0]))
-    spans = [[(row, *bounds[row][d]) for row in range(len(documents))] for d in range(len(positions))]
-    operands_by_doc = {name: jnp.stack([stacked_documents(
-        getattr(operands, name), [(r, lo * every[name], hi * every[name]) for r, lo, hi in rows],
-        longest * every[name], _neutral(hooks, name)) for rows in spans]) for name in named}
     rows = jnp.arange(len(documents))
-    load_slots = jnp.asarray(load_rows).T
-    store_slots = jnp.asarray(store_rows).T
+    load_slots = jnp.asarray([row[0] for row in FORKED] if loads is None else loads).T
+    store_slots = jnp.asarray([row[1] for row in FORKED] if stores is None else stores).T
+    add_rows = ADDS if added and adds is None else adds
     add_slots = None if add_rows is None else jnp.asarray(add_rows).T
-    entries = (None if operands.entry_key is None else
-               jnp.stack([jnp.stack([entry_write(operands, r, d) for r in range(len(rows))])
-                          for d in range(len(positions))]))
     # One-based slots, with an immutable zero at slot 0; writing the discard slot cannot alias
     # an entering memory.
     table = jnp.pad(operands.state, ((0, 0), (1, HELD + 1), *((0, 0),) * (operands.state.ndim - 2)))
 
     def step(table, token):
-        d, fields, load, store = token
+        fields, load, store, extra, entry = token
         initial = table[rows, load]
-        if add_slots is not None:
-            initial = initial + table[rows, add_slots[d]]
-        if entries is not None:
-            initial = initial + entries[d]
+        if extra is not None:
+            initial = initial + table[rows, extra]
+        if entry is not None:
+            initial = initial + entry
         piece = dataclasses.replace(operands, **fields, state=initial, starts=None, loads=None, stores=None,
                                     adds=None, held=0, entry_key=None, entry_value=None, entry_weight=None)
         out, final = run(hooks, piece)
         dest = jnp.where(store > 0, given + store, table.shape[1] - 1)
         return table.at[rows, dest].set(final), (out, final)
 
-    _, (outputs, finals) = jax.lax.scan(step, table, (positions, operands_by_doc, load_slots, store_slots))
-    return jnp.stack([jnp.concatenate([outputs[d, r, :end - begin]
-                                       for d, (begin, end) in enumerate(row)])
-                      for r, row in enumerate(bounds)]), finals[-1]
+    inputs = (fields, load_slots, store_slots, add_slots, _entry_writes(operands))
+    _, (outputs, finals) = jax.lax.scan(step, table, inputs)
+
+    def flat(x):
+        return jnp.swapaxes(x, 0, 1).reshape(len(spans), *x.shape[2:])
+
+    return joined_documents(flat(outputs), flat(finals), spans, len(documents))
 
 
 def test_a_decoder_of_equal_gated_delta_net_layers_traces_the_portable_walk_once():
@@ -1069,20 +1063,15 @@ def documents_alone(hooks, kernel: str, documents):
     row's final memory its last document's."""
     def run(operands):
         rows, length = operands.query.shape[:2]
-        pieces = [(row, begin, end) for row in range(rows)
-                  for begin, end in itertools.pairwise((*sorted({0, *documents[row]}), length))]
+        pieces = document_spans(documents, length)
         longest = max(end - begin for _, begin, end in pieces)
         laid = {name: stacked_documents(getattr(operands, name), pieces, longest, _neutral(hooks, name))
-                for name in ('query', 'key', 'value', 'log_decay', 'gate', 'beta')
-                if getattr(operands, name) is not None}
+                for name in _TOKEN_FIELDS if getattr(operands, name) is not None}
         entering = jnp.stack([operands.state[row] if begin == 0 and 0 not in documents[row]
                               else jnp.zeros_like(operands.state[row]) for row, begin, _ in pieces])
         alone = dataclasses.replace(operands, **laid, state=entering, starts=None)
         out, final = chunk_on(kernel, hooks, alone, chunk_size=CHUNK, dtype=jnp.bfloat16)
-        placed = [[i for i, (held, _, _) in enumerate(pieces) if held == row] for row in range(rows)]
-        return (jnp.stack([jnp.concatenate([out[i, :pieces[i][2] - pieces[i][1]] for i in row])
-                           for row in placed]),
-                jnp.stack([final[row[-1]] for row in placed]))
+        return joined_documents(out, final, pieces, rows)
 
     return run
 

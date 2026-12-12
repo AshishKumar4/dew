@@ -162,6 +162,101 @@ def _specs(case: dict, mesh: Mesh) -> list:
     return [PartitionSpec(axis), *kernels, *(PartitionSpec(),) * len(names), PartitionSpec(axis)]
 
 
+@pytest.mark.mesh(devices=2)
+def test_each_pass_uses_local_rows_and_leaves_its_reduced_matrix_gradient_partial():
+    """An exact two-pass product with an already gathered FSDP matrix. Both contributions
+    leave the map as partial sums. Only the transpose of the gather reduces them."""
+    from dew.nn.kernels.projections import shard_placement
+    from dew.nn.sharding import gathered_over, on_shards
+
+    mesh = Mesh(np.asarray(jax.devices()[:2]), ("fsdp",), axis_types=(jax.sharding.AxisType.Explicit,))
+    split = PartitionSpec("fsdp")
+    x, w, dy = (np.arange(64, dtype=np.float32).reshape(8, 8) % modulus - 2 for modulus in (5, 7, 3))
+
+    def step(x, matrix):
+        held = gathered_over(matrix, split, {"fsdp"})
+        assert shard_placement(x, (matrix,), ((),)) is None
+        assert shard_placement(x.T, (held,), ((),)) is None
+        assert shard_placement(x, (held, matrix), ((), ())) is None
+        placement = shard_placement(x, (held,), ((),))
+        assert placement is not None
+        rows, weights, local = placement
+        assert local.shape == (4, 8)
+
+        def project(v):
+            return on_shards(jnp.matmul, rows, (v, held), gathered=weights)
+
+        return project(x) + project(x + 1)
+
+    with jax.set_mesh(mesh), placing(LAYOUT):
+        inputs = tuple(jax.device_put(value, split) for value in (x, w, dy))
+        out, dx, dw = jax.jit(with_gradients(step))(*inputs)
+    np.testing.assert_array_equal(out, (2 * x + 1) @ w)
+    np.testing.assert_array_equal(dx, 2 * dy @ w.T)
+    np.testing.assert_array_equal(dw, (2 * x + 1).T @ dy)
+
+
+class _LoopProjection(nn.Module):
+    form: str
+
+    @nn.compact
+    def __call__(self, x):
+        from dew.nn.gated_mlp import gated_mlp
+        from dew.nn.joined import beside_dense, side_by_side
+
+        def dense(name, width):
+            return Dense(width, use_bias=False, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16, name=name)
+
+        layers = [dense(name, entry["kernel"].shape[1]) for name, entry in self.variables["params"].items()]
+        if self.form == "dense":
+            return layers[0](x)
+        if self.form == "qkv":
+            plan = side_by_side(layers, x)
+            assert plan is not None
+            return jnp.concatenate(beside_dense(plan), axis=-1)
+        out = gated_mlp(x, layers, "swiglu")
+        assert out is not None
+        return out
+
+
+@pytest.mark.parametrize("form", ["dense", "qkv", "gated_mlp"])
+def test_a_gathered_projection_launches_without_per_pass_weight_collectives(form):
+    """Two passes on sm103. Read the emitted calls and count the compiled transfers per weight."""
+    from collections import Counter
+
+    from kernel_compile import _device
+
+    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.sharding import gathered_over
+
+    mesh = _device("sm103", (("fsdp", 2),))
+    mesh = Mesh(mesh.devices, mesh.axis_names, axis_types=(jax.sharding.AxisType.Explicit,))
+    split = PartitionSpec("fsdp")
+    shapes = {"dense": [(256, 512)], "qkv": [(256, 256), (256, 128), (256, 128)],
+              "gated_mlp": [(256, 512), (256, 512), (512, 256)]}[form]
+    layer = _LoopProjection(form)
+
+    def step(x, *weights):
+        params = {f"p{i}": {"kernel": gathered_over(w, split, {"fsdp"})} for i, w in enumerate(weights)}
+        return layer.apply({"params": params}, x) + layer.apply({"params": params}, x + 1)
+
+    def operand(shape):
+        return jax.ShapeDtypeStruct(shape, jnp.bfloat16, sharding=jax.sharding.NamedSharding(mesh, split))
+
+    width = 256 if form == "gated_mlp" else 512
+    given = [operand((512, 256)), *map(operand, shapes), operand((512, width))]
+    with (jax.set_mesh(mesh), generation.assumed("sm103"), placing(LAYOUT), generation.routes() as routes,
+          generation.chosen(grouped_matmul="mosaic", qkv="joined", gated_mlp="fused")):
+        lowered = jax.jit(with_gradients(step)).lower(*given)
+        compiled = lowered.compile()
+    assert any(route.choice == "grouped_matmul" and route.kernel == "mosaic" for route in routes), routes
+    assert {"dew_gmm", "dew_tgmm"} <= {call.name for call in kernel_calls(lowered, unrun=True)}
+    transfers = Counter()
+    for op, arrays in collectives(compiled):
+        transfers[op] += len(arrays)
+    assert transfers == {"all-gather": len(shapes), "reduce-scatter": len(shapes)}, transfers
+
+
 @pytest.mark.parametrize("axis", ["data", "fsdp"])
 def test_a_projections_weight_gradient_leaves_its_map_as_its_placement_states(axis):
     """An up projection on two compile-only H100s. Its weight travels only where split, its rows

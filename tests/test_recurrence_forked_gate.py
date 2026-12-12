@@ -9,8 +9,8 @@ import jax
 import jax.numpy as jnp
 import pytest
 from generation_support import COMPILES_ON_CPU, lowers
-from kernel_compile import compile_mosaic_kernels, each_build, mosaic_failures, spill_roles, spills
-from recurrence_gate_support import probed_case
+from kernel_compile import each_build, mosaic_failures, spill_roles, spills
+from recurrence_gate_support import compiled_rung
 from test_recurrence_mosaic import (
     RATED,
     RESOURCE_SHAPES,
@@ -63,8 +63,7 @@ def forked_case(target: str, name: str, training: bool) -> tuple:
         tiles = template.MOSAIC.derived(bound, facts)
     if tiles is None:
         return None, bound, tiles, unforked
-    table, starts, firsts, _ = jax.eval_shape(
-        lambda given, forked: template.forked_table(given, forked, *q.shape[:2], tiles.chunk), given, forked)
+    table, starts, firsts, _ = template.table_shapes(given, forked, q.shape[1], tiles.chunk)
     segments = forked.loads.shape[1]
     formed = {key: value for key, value in _form(name, jnp.bfloat16).items() if key != 'wide' or not training}
     cotangents = [jax.ShapeDtypeStruct(v.shape, jnp.bfloat16), h0] if training else []
@@ -128,16 +127,14 @@ def _forked_ladder(target: str, name: str, training: bool, build: str) -> None:
                 assert template.MOSAIC.derived(unforked, facts) is None, f"{name}: forked alone derives none"
                 assert not template.MOSAIC.eligible(bound, facts)
             return
-        probe = (probed_case(case, target, prev_owners)
-                 if prev_owners and template._base(tiles) == prev_base else None)
-        probed = probe is not None
-        found = compile_mosaic_kernels([probe if probed else case], target, builds=(build,))
-        spilling = set().union(*spills(found).values())
-        if (not spilling or tiles in stepped) and probed:
-            found = compile_mosaic_kernels([case], target, builds=(build,))
+        owners = prev_owners if prev_owners and template._base(tiles) == prev_base else None
+        for found in compiled_rung([case], target, build, owners):
             spilling = set().union(*spills(found).values())
-        if not spilling or tiles in stepped:
-            break
+            if spilling and tiles not in stepped:
+                break
+        else:
+            assert mosaic_failures(found) == [], build
+            return
         stepped.add(tiles)
         prev_base = template._base(tiles)
         prev_owners = template._owners(spilling, template.MOSAIC.launches(bound, tiles, facts,
@@ -147,7 +144,6 @@ def _forked_ladder(target: str, name: str, training: bool, build: str) -> None:
             roles = spill_roles(found)
             report.refuse_launch(template.MOSAIC, bound, tiles,
                                  {kernel: roles.get(kernel) for kernel in spilling})
-    assert mosaic_failures(found) == [], build
 
 
 @lowers('sm90')
