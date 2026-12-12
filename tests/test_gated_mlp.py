@@ -35,7 +35,8 @@ def _apart(activation, limit, *, truth: bool = False):
 
 
 def test_a_gated_mlps_case_runs_at_the_dtype_its_products_run_and_its_price_routes_it():
-    """Price the arithmetic and retained outputs the layer actually executes."""
+    """Price the actual product dtype and retained outputs. The unbiased H100 layer
+    and ordinary Blackwell training fuse. Bias or an explicit separate route keeps them apart."""
     from dew.nn.backbones.causal_transformer import CausalTransformer
     from dew.nn.gated_mlp import _paired_cheaper, gated_case
     from dew.nn.mlp import GatedMLP

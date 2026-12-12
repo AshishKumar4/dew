@@ -1088,7 +1088,7 @@ def nvfp4_input_qdq(x: jax.Array, spec: InputQuantizer) -> jax.Array:
     """Quantize 16-channel groups with their checkpoint scales and an identity gradient.
 
     ModelOpt uses a reciprocal multiply and always rounds the block scale to E4M3
-    (fp4_kernel_hopper.py:76–99). Compressed-tensors 0.17.1 divides directly, rounds
+    (fp4_kernel_hopper.py:76-99). Compressed-tensors 0.17.1 divides directly, rounds
     the local scale to the input dtype before global scaling and optionally stores
     the result in E4M3. The order matters at E2M1 midpoints.
     """
@@ -1100,25 +1100,32 @@ def nvfp4_input_qdq(x: jax.Array, spec: InputQuantizer) -> jax.Array:
         raise ValueError(f"NVFP4 input width must be divisible by 16, got {x.shape}")
     values = jax.lax.stop_gradient(x)
     modelopt = spec.format == 'modelopt'
+    # The format stores fp32 quotients. A float64 reference divides at its own
+    # precision and rounds once, independently of the backend's fast fp32 divide.
+    compute = at_least_fp32(values.dtype)
+
+    def quotient(a, b):
+        return divided(a.astype(compute), b.astype(compute)).astype(jnp.float32)
+
     groups = (values.astype(jnp.float32) if modelopt else values).reshape(*x.shape[:-1], -1, 16)
     largest = jnp.max(jnp.abs(groups), -1).astype(jnp.float32)
     if modelopt:
         # A zero global scale puts every block below the small-scale guard.
         global_scale = jnp.where(spec.scale > 0, spec.scale, 1e-12).astype(jnp.float32)
-        normalized = largest * divided(jnp.float32(1), jnp.float32(E2M1_MAX) * global_scale)
+        normalized = largest * quotient(jnp.float32(1), jnp.float32(E2M1_MAX) * global_scale)
         scale = fp8_codes(jnp.minimum(normalized, E4M3_MAX)) * global_scale
         scale = jnp.where(scale >= 1e-5, scale, 1)
     else:
-        local = rounded_operand(divided(largest, jnp.float32(E2M1_MAX)), x.dtype)
+        local = rounded_operand(quotient(largest, jnp.float32(E2M1_MAX)), x.dtype)
         overall = jnp.asarray(spec.scale, jnp.float32)
         scale = local.astype(jnp.float32) * overall
         if spec.e4m3_scale:
             scale = fp8_codes(scale)
         eps = jnp.finfo(jnp.float8_e4m3fn if spec.e4m3_scale else jnp.float32).eps
-        scale = divided(jnp.where(scale == 0, jnp.asarray(eps, jnp.float32), scale), overall)
+        scale = quotient(jnp.where(scale == 0, jnp.asarray(eps, jnp.float32), scale), overall)
     expanded = jnp.broadcast_to(scale[..., None], groups.shape).reshape(x.shape)
     wide = values.astype(jnp.float32)
-    quotients = wide * divided(jnp.float32(1), expanded) if modelopt else divided(wide, expanded)
+    quotients = wide * quotient(jnp.float32(1), expanded) if modelopt else quotient(wide, expanded)
     rounded = qwix.dequantize(_cast(qwix, quotients, 'nvfp4').replace(scale=expanded))
     # ModelOpt's fused multiply-add clears every signed zero, CT adds zero to a zero input.
     zero = (rounded if modelopt else values) == 0

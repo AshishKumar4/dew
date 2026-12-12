@@ -73,7 +73,7 @@ def test_a_quantized_checkpoint_computes_its_reference(name):
         # Code 1 exposes the local scale directly. Use the same jitted function in both modes.
         peak = np.linspace(1, 6, 256, dtype=np.float32)
         rows = np.column_stack((peak, np.tile((peak / 6)[:, None], (1, 15))))
-        quantize = jax.jit(InputQuantizer.nvfp4(1.0, False).qdq)
+        quantize = jax.jit(InputQuantizer.nvfp4(1.0, e4m3_scale=False).qdq)
         np.testing.assert_array_equal(quantize(rows)[:, 1], jax.jit(lambda x: x / 6)(peak))
         with run_precision(ACCURATE):
             exact = (peak.astype(np.float64) / 6).astype(np.float32)
@@ -91,14 +91,14 @@ PACKED_ATTENTION = ("q_proj", "k_proj", "v_proj", "o_proj")
 
 
 def _w4a16_qwen3(directory: Path, attention: bool = False, untied: float | None = None,
-                 activations: bool = False) -> Path:
+                 activations: bool = False, *, experts: int = 0) -> Path:
     """Qwen3 with packed MLP weights, optionally packed attention and head.
     When activations are quantized, store a separate scale for every linear input."""
     import ml_dtypes
     from safetensors.numpy import save_file
 
     width, inner, heads, kv, head = 256, 256, 4, 2, 64
-    rng = np.random.default_rng(0x8550)
+    rng = np.random.default_rng(0x11674 if experts else 0x8550)
     bf16 = ml_dtypes.bfloat16
 
     def dense(*shape):
@@ -114,7 +114,10 @@ def _w4a16_qwen3(directory: Path, attention: bool = False, untied: float | None 
                layer + "self_attn.k_proj.weight": dense(kv * head, width),
                layer + "self_attn.v_proj.weight": dense(kv * head, width),
                layer + "self_attn.o_proj.weight": dense(width, heads * head)}
-    packed = {f"mlp.{name}": shape for name, shape in zip(
+    if experts:
+        tensors[layer + "mlp.gate.weight"] = dense(experts, width)
+    scopes = [f"mlp.experts.{i}" for i in range(experts)] if experts else ["mlp"]
+    packed = {f"{scope}.{name}": shape for scope in scopes for name, shape in zip(
         PACKED_MLP, ((inner, width), (inner, width), (width, inner)), strict=True)}
     if attention:
         packed |= {f"self_attn.{name}": tensors[f"{layer}self_attn.{name}.weight"].shape
@@ -152,6 +155,10 @@ def _w4a16_qwen3(directory: Path, attention: bool = False, untied: float | None 
               "quantization_config": {"quant_method": "modelopt",
                                       "quant_algo": "NVFP4" if activations else "W4A16_NVFP4",
                                       "producer": {"name": "modelopt", "version": "0.47.0"}}}
+    if experts:
+        config.update(architectures=["Qwen3MoeForCausalLM"], model_type="qwen3_moe",
+                      moe_intermediate_size=inner, num_experts=experts, num_local_experts=experts,
+                      num_experts_per_tok=2, decoder_sparse_step=1, mlp_only_layers=[], norm_topk_prob=True)
     directory.mkdir(parents=True)
     (directory / "config.json").write_text(json.dumps(config))
     save_file(tensors, str(directory / "model.safetensors"), metadata={"format": "pt"})
@@ -278,60 +285,6 @@ def _decoded_truth(model, dense):
 
 
 EXPERTS = 4
-"""The routed experts of `_w4a16_qwen3_moe`'s one sparse layer."""
-
-
-def _w4a16_qwen3_moe(directory: Path) -> Path:
-    """A one-layer Qwen3-MoE whose routed experts ModelOpt stores as W4A16_NVFP4, one Linear a member
-    (`mlp.experts.<k>.<projection>.weight`): U8 pairs of drawn codes, drawn E4M3 block scales and a float32
-    global scale each member's own, every depth one NVFP4 stage (256); its router, attention, norms and
-    embedding bf16, the embedding its tied head."""
-    import ml_dtypes
-    from safetensors.numpy import save_file
-
-    width, inner, heads, kv, head = 256, 256, 4, 2, 64
-    rng = np.random.default_rng(0x11674)
-    bf16 = ml_dtypes.bfloat16
-
-    def dense(*shape):
-        return (rng.standard_normal(shape) * 0.05).astype(bf16)
-
-    layer = "model.layers.0."
-    tensors = {"model.embed_tokens.weight": dense(96, width), "model.norm.weight": np.ones(width, bf16),
-               layer + "input_layernorm.weight": np.ones(width, bf16),
-               layer + "post_attention_layernorm.weight": np.ones(width, bf16),
-               layer + "self_attn.q_norm.weight": np.ones(head, bf16),
-               layer + "self_attn.k_norm.weight": np.ones(head, bf16),
-               layer + "self_attn.q_proj.weight": dense(heads * head, width),
-               layer + "self_attn.k_proj.weight": dense(kv * head, width),
-               layer + "self_attn.v_proj.weight": dense(kv * head, width),
-               layer + "self_attn.o_proj.weight": dense(width, heads * head),
-               layer + "mlp.gate.weight": dense(EXPERTS, width)}
-    for expert in range(EXPERTS):
-        for name, (outputs, inputs) in zip(PACKED_MLP, ((inner, width), (inner, width), (width, inner)),
-                                           strict=True):
-            stem = f"{layer}mlp.experts.{expert}.{name}.weight"
-            tensors[stem] = rng.integers(0, 256, (outputs, inputs // 2)).astype(np.uint8)
-            tensors[stem + "_scale"] = rng.uniform(0.25, 4, (outputs, inputs // 16)).astype(
-                ml_dtypes.float8_e4m3fn)
-            tensors[stem + "_scale_2"] = np.asarray(rng.uniform(0.002, 0.02), np.float32)
-    config = {"architectures": ["Qwen3MoeForCausalLM"], "model_type": "qwen3_moe", "hidden_size": width,
-              "intermediate_size": inner, "moe_intermediate_size": inner, "num_hidden_layers": 1,
-              "num_attention_heads": heads, "num_key_value_heads": kv, "head_dim": head, "hidden_act": "silu",
-              "vocab_size": 96, "max_position_embeddings": 64, "rms_norm_eps": 1e-6,
-              "tie_word_embeddings": True,
-              "attention_bias": False, "num_experts": EXPERTS, "num_local_experts": EXPERTS,
-              "num_experts_per_tok": 2, "decoder_sparse_step": 1, "mlp_only_layers": [],
-              "norm_topk_prob": True, "rope_parameters": {"rope_theta": 10000.0, "rope_type": "default"},
-              "dtype": "bfloat16",
-              "quantization_config": {"quant_method": "modelopt", "quant_algo": "W4A16_NVFP4",
-                                      "producer": {"name": "modelopt", "version": "0.47.0"}}}
-    directory.mkdir(parents=True)
-    (directory / "config.json").write_text(json.dumps(config))
-    save_file(tensors, str(directory / "model.safetensors"), metadata={"format": "pt"})
-    return directory
-
-
 @attending("reference")
 def test_a_modelopt_sources_w4a16_experts_served_packed_stack_each_members_tensor_scale(tmp_path):
     """A ModelOpt source's W4A16_NVFP4 routed experts, one Linear a member each under its own tensor scale,
@@ -348,7 +301,7 @@ def test_a_modelopt_sources_w4a16_experts_served_packed_stack_each_members_tenso
     from dew.nn.kernels.formats import NvFp4
     from dew.quantization import QUANTIZATION, decoded_packed
 
-    source = _w4a16_qwen3_moe(tmp_path / "source")
+    source = _w4a16_qwen3(tmp_path / "source", experts=EXPERTS)
     packed, shaped = (Pretrained.load(source, dtype="bfloat16", packed_weights=True, weights=read)
                       for read in (True, False))
     banks = {path: bank for path, bank in flatten_dict(

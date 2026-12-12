@@ -45,7 +45,7 @@ from dew.nn.residuals import Residual, recomputing
 
 VOCAB, WIDTH = 256, 128
 SEEDS = 64
-"""The recipe's check-1 seeds, the projection's and the step's (the step's sized by `seeds_for` on armada)."""
+"""Training step draws, sized by `seeds_for`."""
 PROJECTION_SEEDS = 8
 """A recipe's projection's check-1 seeds against its fake-quantized reference, each recipe's MLP and experts
 sized by `seeds_for` on armada (DEW_CHECK1_QUALIFY at f96c2935a6, where they declared `SEEDS`)."""
@@ -817,8 +817,7 @@ def test_a_delayed_nvfp4_expert_layer_quantizes_each_projection_at_its_own_scale
 @pytest.mark.parametrize("recipe", ["blockwise_fp8", "mxfp8"])
 @pytest.mark.parametrize("activation", ["gelu", "swiglu"])
 def test_an_mlps_projections_run_as_one_recipe_chain_bitwise_their_projections_apart(activation, recipe):
-    """`projections.recipe_chain`: ungated, up and down (row 8547); gated, gate, up and down, the gated
-    product in up's epilogue (row 12689). One `Surrogate` region; rows any count, laid in whole blocks."""
+    """The recipe owns one chain, also inside a decoder trained without checkpointing."""
     from jax._src.ad_checkpoint import saved_residuals
     from jax.core import ShapedArray
 
@@ -848,11 +847,17 @@ def test_an_mlps_projections_run_as_one_recipe_chain_bitwise_their_projections_a
         with recomputing((), retained=(Residual.GATED_PRODUCT,)):
             return mlp.apply(variables, x)
 
+    def regions(graph):
+        return [eq for eq in equations(graph) if isinstance(eq.params.get("kind"), Surrogate)]
+
+    if gated:
+        block = mixed().counted_blocks()[0]
+        with generation.run_precision(Numerics(low_precision=LowPrecision(recipe=recipe, roles=("mlp",)))):
+            params = jax.eval_shape(block.init, jax.random.key(0), x[:, :64])
+            graph = jax.make_jaxpr(lambda p, x: block.apply(p, x, train=True))(params, x[:, :64])
+            assert len(regions(graph)) == 1
     with generation.run_precision(fp8), projection_role("mlp"):
-        graph = jax.make_jaxpr(chained)(variables, x)
-        regions = [equation for equation in equations(graph) if equation.primitive.name == "marked_call"
-                   and isinstance(equation.params.get("kind"), Surrogate)]
-        assert len(regions) == 1, len(regions)
+        assert len(regions(jax.make_jaxpr(chained)(variables, x))) == 1
         cotangent = jax.random.normal(jax.random.key(2), (2, 100, 128), jnp.bfloat16)
         ran = [jax.jit(with_gradients(form))(variables, x, cotangent) for form in (chained, apart)]
         if gated:
