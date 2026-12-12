@@ -68,20 +68,33 @@ def agreed(requirements: list[str], names: tuple[str, ...]) -> str:
     return next(iter(found.values()))
 
 
-X86_64 = "platform_machine == 'x86_64'"
-"""The marker of a pin on Linux x86_64 alone, where a native release of Dew's JAX build can come first; its
-negation (`platform_machine != 'x86_64'`) every other machine's."""
+MACHINES = {
+    "Linux x86_64": {"sys_platform": "linux", "platform_system": "Linux", "platform_machine": "x86_64",
+                     "os_name": "posix"},
+    "Linux aarch64": {"sys_platform": "linux", "platform_system": "Linux", "platform_machine": "aarch64",
+                      "os_name": "posix"},
+    "macOS arm64": {"sys_platform": "darwin", "platform_system": "Darwin", "platform_machine": "arm64",
+                    "os_name": "posix"},
+    "Windows x86_64": {"sys_platform": "win32", "platform_system": "Windows", "platform_machine": "AMD64",
+                       "os_name": "nt"},
+}
+"""The machines Dew's JAX build is built for, as an environment marker reads each."""
 
 
-def machines(requirements: list[str], names: tuple[str, ...]) -> tuple[str, str]:
-    """The one release `requirements` pin every one of `names` at on x86_64, and on every other machine
-    (`agreed`, of each machine's requirements: those whose marker selects it, and those with no machine
-    marker), the release's postN alone."""
-    def on(x86: bool) -> str:
-        unmarked = [r for r in requirements if "platform_machine" not in r]
-        selected = [r for r in requirements if "platform_machine" in r and (X86_64 in r) == x86]
-        return agreed(selected + unmarked, names).rpartition(".")[2]
-    return on(True), on(False)
+def machines(requirements: list[str], names: tuple[str, ...], on: tuple[str, ...]) -> dict[str, str]:
+    """The one release `requirements` pin every one of `names` at on each machine of `on` (`MACHINES`), each
+    whole: `agreed`, of the requirements whose marker that machine's environment meets."""
+    from packaging.requirements import Requirement
+
+    def meets(requirement: str, machine: str) -> bool:
+        marker = Requirement(requirement).marker
+        return marker is None or marker.evaluate(MACHINES[machine])
+    return {machine: agreed([r for r in requirements if meets(r, machine)], names) for machine in on}
+
+
+def post(release: str) -> str:
+    """`release`'s postN, as the page names a build of Dew's (0.12.2.post20's postN, post20)."""
+    return release.rpartition(".")[2]
 
 
 def builds_sentence(project: dict) -> list[str]:
@@ -90,15 +103,21 @@ def builds_sentence(project: dict) -> list[str]:
     every machine it is built for, as no JAX release has its version (train 1111's review: the page named
     post114's and post111's while the pins were post117's)."""
     optional, dependencies = project["optional-dependencies"], project["dependencies"]
+    linux = ("Linux x86_64", "Linux aarch64")
     x86, aarch64 = machines(optional["cuda12"] + optional["cuda13"], tuple(
-        f"jax-cuda{cuda}-{part}" for cuda in (12, 13) for part in ("plugin", "pjrt")))
-    plugins = (f"{x86}'s on x86_64 and aarch64 (a GH200's Grace) alike" if x86 == aarch64 else
-               f"{x86}'s on x86_64 and {aarch64}'s on aarch64 (a GH200's Grace)")
-    compiling = agreed(optional["kernel-compile"],
-                       ("jax-cuda12-plugin", "jax-cuda12-pjrt")).rpartition(".")[2]
-    host_x86, host_other = machines(dependencies, ("jaxlib",))
-    hosts = (f"`jaxlib==0.12.2.{host_x86}` on every machine" if host_x86 == host_other else
-             f"{host_x86}'s on Linux x86_64 and {host_other}'s on every other machine")
+        f"jax-cuda{cuda}-{part}" for cuda in (12, 13) for part in ("plugin", "pjrt")), linux).values()
+    plugins = (f"{post(x86)}'s on x86_64 and aarch64 (a GH200's Grace) alike" if x86 == aarch64 else
+               f"{post(x86)}'s on x86_64 and {post(aarch64)}'s on aarch64 (a GH200's Grace)")
+    compiling = post(machines(optional["kernel-compile"], ("jax-cuda12-plugin", "jax-cuda12-pjrt"),
+                              ("Linux x86_64",))["Linux x86_64"])
+    jaxlibs = machines(dependencies, ("jaxlib",), tuple(MACHINES))
+    host_x86, *others = jaxlibs.values()
+    if set(others) == {host_x86}:
+        hosts = f"`jaxlib=={host_x86}` on every machine"
+    elif len(set(others)) == 1:
+        hosts = f"{post(host_x86)}'s on Linux x86_64 and {post(others[0])}'s on every other machine"
+    else:
+        hosts = ", ".join(f"{post(release)}'s on {machine}" for machine, release in jaxlibs.items())
     libtpu = agreed(optional["tpu"], ("libtpu",)).removesuffix(".*")
     return [f"Dew's CUDA and PJRT plugins are {plugins}, and the `kernel-compile` extra's (x86_64 only) are "
             f"{compiling}'s. jaxlib is Dew's build too, {hosts}. These pins cover Linux x86_64 and aarch64, "
