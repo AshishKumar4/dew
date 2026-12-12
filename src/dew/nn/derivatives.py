@@ -1271,9 +1271,9 @@ def formed_outputs(body: jax_core.Jaxpr) -> dict[int, int]:
     inputs = dict(zip(inner.invars, span.invars, strict=True))
     returned = {out: inputs[value] for out, value in zip(span.outvars, inner.outvars, strict=True)
                 if isinstance(value, jax_core.Var) and value in inputs}
-    results = {returned[value]: index for index, value in enumerate(body.outvars)
-               if isinstance(value, jax_core.Var) and value in returned}
-    return {index: results[var] for index, var in enumerate(body.invars) if var in results}
+    positions = {returned[value]: index for index, value in enumerate(body.outvars)
+                 if isinstance(value, jax_core.Var) and value in returned}
+    return {index: positions[var] for index, var in enumerate(body.invars) if var in positions}
 
 
 def formed_together_at(operands: tuple, parameters: Collection[int]) -> tuple:

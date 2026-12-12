@@ -186,7 +186,8 @@ class Stepping[LossT, EffectsT]:
     validation: Callable[[TrainState], Validation]
 
     def transaction(self, shapes, split: int, *, sampled: bool = False, separate: bool = False,
-                    copies: dict | None = None, shardings: Placement[TrainState] | None = None) -> Transaction:
+                    copies: dict | None = None, shardings: Placement[TrainState] | None = None
+                    ) -> Transaction:
         """The host, device and separate commit all apply one update policy."""
         settings = self.settings
         resting = {} if shardings is None else {

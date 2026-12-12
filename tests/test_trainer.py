@@ -373,12 +373,11 @@ def held_counts(mixed, stats=None, increment=0):
     for kind in (dict, frozen_dict, collections.OrderedDict):
         name = kind.__name__
         make = kind if mixed else dict
-        if stats is None:
-            values = (jnp.zeros(()) for _ in range(3))
-        else:
-            values = (leaf + increment for leaf in jax.tree.leaves(stats[name]))
+        slots = (name, name + "_list", name + "_tuple")
+        values = (jnp.zeros(()) if stats is None else jax.tree.leaves(stats[key])[0] + increment
+                  for key in slots)
         direct, listed, paired = (make({"count": value}) for value in values)
-        held[name] = (direct, [listed], (paired,))
+        held.update(zip(slots, (direct, [listed], (paired,)), strict=True))
     return held
 
 
