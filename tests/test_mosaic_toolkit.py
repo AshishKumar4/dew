@@ -394,78 +394,52 @@ class _Call:
     interpret: bool = True
 
 
-def _issued_sums(a, b, c, d, exponent, *, retired: bool):
-    """`restored(a @ b, exponent) + c @ d` by one issuer (`operands.Issuer.summed`) on warpgroup MMA: `a`
-    scaled (`product.Scaled`) in an accumulator of its own, `c` plain, each staged into its product's
-    buffer; `retired`, each product done before the next is formed."""
-    from dew.nn.kernels.templates import mosaic_sm90, operands, product
+def _check_sums(seed: int, *, retired: bool, carried: bool):
+    """Issue two products through one staging slot. The first is either scaled or supplied
+    in registers to a carried sum. The second always reads the slot."""
+    from dew.nn.kernels.templates import mosaic_sm90, operands
 
-    family = mosaic_sm90.FED  # one warpgroup, no producer
-    tile = ((ISSUED, ISSUED), jnp.bfloat16)
-    call = _Call(family)
+    family = mosaic_sm90.FED
+    shape = (ISSUED, ISSUED)
+    tile = plgpu.SMEM(shape, jnp.bfloat16)
 
-    def body(a_gmem, b_gmem, c_gmem, d_gmem, exponent_gmem, out_gmem):
-        def scoped(staged, b_smem, d_smem):
-            b_smem[...], d_smem[...] = b_gmem[...], d_gmem[...]
-            issuer = operands.Issuer(call, {"scaled": (staged,), "plain": (staged,)},
-                                     restored=lambda value, k: value * jnp.exp2(k.astype(jnp.float32)))
-            products = iter([("scaled", product.Scaled(a_gmem[...], exponent_gmem[0]),
-                              operands.Parts((b_smem,), jnp.bfloat16)),
-                             ("plain", c_gmem[...], operands.Parts((d_smem,), jnp.bfloat16))])
-            out_gmem[...] = issuer.summed(products, retired=retired)
+    def body(a, b, c, d, *tail):
+        def scoped(staged, right, last):
+            right[...], last[...] = b[...], d[...]
+            plain = "plain", c[...], operands.Parts((last,), jnp.bfloat16)
+            first = operands.Parts((right,), jnp.bfloat16)
+            if carried:
+                issuer = operands.Issuer(_Call(family), {"registered": 1, "plain": (staged,)})
+                terms = (("registered", a[...], first), plain)
+                total = issuer.summed(terms, retired=retired, into=family.zeros(shape))
+            else:
+                issuer = operands.Issuer(_Call(family), {"scaled": (staged,), "plain": (staged,)},
+                                         restored=lambda value, k: value * jnp.exp2(k.astype(jnp.float32)))
+                scaled = product.Scaled(a[...], tail[0][0])
+                total = issuer.summed(iter((("scaled", scaled, first), plain)), retired=retired)
+            tail[-1][...] = total
 
-        swizzling.run_scoped(scoped, *(plgpu.SMEM(*tile) for _ in range(3)), collective_axes="wg")
+        swizzling.run_scoped(scoped, tile, tile, tile, collective_axes="wg")
 
-    out = jax.ShapeDtypeStruct((ISSUED, ISSUED), jnp.float32)
-    return family.kernel(body, out_type=out, grid=(1,), grid_names=("programs",), consumers=1,
-                         interpret=True, name="issued")(a, b, c, d, exponent)
+    keys = jax.random.split(jax.random.key(seed), 4)
+    values = tuple(jax.random.randint(key, shape, -4, 4).astype(jnp.bfloat16) for key in keys)
+    exponent = () if carried else (jnp.array([3], jnp.int32),)
+    run = family.kernel(body, out_type=jax.ShapeDtypeStruct(shape, jnp.float32), grid=(1,),
+                        grid_names=("programs",), consumers=1, interpret=True,
+                        name="carried" if carried else "issued")
+    a, b, c, d = (np.asarray(x, np.float32) for x in values)
+    np.testing.assert_array_equal(np.asarray(run(*values, *exponent)), (1 if carried else 8) * a @ b + c @ d)
 
 
 @INTERPRETS
 @pytest.mark.parametrize("retired", [False, True])
 def test_a_scaled_operands_product_is_summed_apart_and_restored(retired):
-    """A scaled operand's product restored and a plain one's summed by one issuer through one staging
-    buffer: exactly `2**k a @ b + c @ d`, products retired one at a time or not."""
-    keys = jax.random.split(jax.random.key(2), 4)
-    a, b, c, d = (jax.random.randint(key, (ISSUED, ISSUED), -4, 4).astype(jnp.bfloat16) for key in keys)
-    exponent = jnp.array([3], jnp.int32)
-    summed = _issued_sums(a, b, c, d, exponent, retired=retired)
-    f32 = [np.asarray(x, np.float32) for x in (a, b, c, d)]
-    np.testing.assert_array_equal(np.asarray(summed), 8 * f32[0] @ f32[1] + f32[2] @ f32[3])
-
-
-def _carried_sums(a, b, c, d):
-    """`a @ b + c @ d` issued in place into an accumulator a walk carries (`Issuer.summed`'s `into`): `a`
-    a register left operand (wgmma's register form), `c` staged into a shared buffer."""
-    from dew.nn.kernels.templates import mosaic_sm90, operands
-
-    family = mosaic_sm90.FED  # one warpgroup, no producer
-    call = _Call(family)
-
-    def body(a_gmem, b_gmem, c_gmem, d_gmem, out_gmem):
-        def scoped(staged, b_smem, d_smem):
-            b_smem[...], d_smem[...] = b_gmem[...], d_gmem[...]
-            issuer = operands.Issuer(call, {"registered": 1, "plain": (staged,)})
-            products = (("registered", a_gmem[...], operands.Parts((b_smem,), jnp.bfloat16)),
-                        ("plain", c_gmem[...], operands.Parts((d_smem,), jnp.bfloat16)))
-            out_gmem[...] = issuer.summed(products, retired=True, into=family.zeros((ISSUED, ISSUED)))
-
-        swizzling.run_scoped(scoped, *(plgpu.SMEM((ISSUED, ISSUED), jnp.bfloat16) for _ in range(3)),
-                             collective_axes="wg")
-
-    out = jax.ShapeDtypeStruct((ISSUED, ISSUED), jnp.float32)
-    return family.kernel(body, out_type=out, grid=(1,), grid_names=("programs",), consumers=1,
-                         interpret=True, name="carried")(a, b, c, d)
+    _check_sums(2, retired=retired, carried=False)
 
 
 @INTERPRETS
 def test_products_issue_in_place_into_a_carried_accumulator():
-    """Interpreted: a register-operand product and a staged one, issued into one carried accumulator in
-    place: exactly `a @ b + c @ d`."""
-    keys = jax.random.split(jax.random.key(3), 4)
-    a, b, c, d = (jax.random.randint(key, (ISSUED, ISSUED), -4, 4).astype(jnp.bfloat16) for key in keys)
-    f32 = [np.asarray(x, np.float32) for x in (a, b, c, d)]
-    np.testing.assert_array_equal(np.asarray(_carried_sums(a, b, c, d)), f32[0] @ f32[1] + f32[2] @ f32[3])
+    _check_sums(3, retired=True, carried=True)
 
 
 def _merged(partials, combine, *, exchanged: bool = False):
@@ -617,6 +591,34 @@ def _persisted_expected(x, w, rows: int) -> np.ndarray:
     expected = np.asarray(x, np.float32) @ np.asarray(w, np.float32)
     expected[rows:2 * rows] = 0
     return expected
+
+
+@COMPILES_ON_CPU
+def test_a_kernel_derives_its_registers_and_stage_depth_on_its_target():
+    """Ask a Hopper planner for an Ampere plan and conversely. Vary residency to a boundary
+    at which increasing the ring depth displaces a program."""
+    for chip, ambient in (("sm90", "sm80"), ("sm80", "sm90")):
+        target = generation.gpu_target(chip)
+        family = bundles.of(chip, jnp.bfloat16)
+        assert family is not None
+        one = 32 * 1024
+
+        def operand(depth):
+            return resources.Scope(program=(plgpu.SMEM((depth, 128, 128), jnp.bfloat16),))
+
+        launch = resources.Launch(operand, consumers=1, registers=96, floor=1, most=8)
+        # 164 KiB on Ampere fit four copies of a 32 KiB tile with a 1 KiB reserve each.
+        # Hopper's producer can overlap seven such stages in a single 228 KiB SM.
+        expected = (resources.LaunchPlan(7, 1, 7 * one) if chip == "sm90" else
+                    resources.LaunchPlan(1, 4, one),)
+        with generation.assumed(chip):
+            assert resources.plan([launch], family, target) == expected
+            over = target.multiprocessor.resident_blocks + 1
+            assert resources.plan([launch], family, target, programs=over) is None
+        with generation.assumed(ambient):
+            assert resources.placed(lambda _: (launch,), (family,), target) == (family, expected)
+            assert resources.plan([launch], family, target) == expected
+            assert generation.device_generation() == ambient
 
 
 def test_a_kernels_outputs_stated_as_its_operands_axes_are_stated_on_its_call():

@@ -844,124 +844,92 @@ StatedRegisters = int | Counted | None
 def register_model(family: "Family", consumers: int, registers: StatedRegisters, *,
                    target: "GpuTarget", shared: int | None = None, tmem: int = 0, producer: int | None = None,
                    programs: int = 1, moves: bool | None = None, joined: tuple = ()) -> RegisterModel:
-    """`family`'s register decision on `target` for a launch of `consumers` whose consumer thread holds
-    `registers` (`RegisterModel`): its producer's registers where its layout has one
-    (`Family.warpgroups`), lowered to `producer` (`producer_floor` where None), and the most programs a
-    multiprocessor holds of it at those registers (`register_programs`), its `shared` bytes and its `tmem`
-    columns (`tensor_memory_columns`), as its plan's. Every term reads `target`'s multiprocessor (`facts`),
-    whatever target the call is made under (a derivation for one generation's GPU under another's read the
-    file and setmaxnreg steps of the one in effect, which an sm80 has none of, and raised). A residency its
-    staging forbids is no launch's (a B200's gathered input gradient staging 230,580 bytes runs one
-    program, where its registers held three and its gathering producer spilled at three's raise, row 5523);
-    and whether its program moves registers at its plan's residency, `programs` (`moves_registers`), or as
-    its launch states (`moves`, if given). Its `joined` roles (`Family.role_schedule`'s: a correction
-    warpgroup) take their share beside its consumers. Registers its emission counts (`Counted`) are decided
-    from the count it proposed, the model marked to take its emission's."""
-    emitted = isinstance(registers, Counted)
+    """Evaluate the register proposal on the target, preserving each producer and joined role.
+    Shared and tensor memory can cap residency below the register limit. The allocator rounds
+    TMEM columns to a power of two. A Counted proposal will be replaced by its emitted usage."""
+    live = registers.proposed if isinstance(registers, Counted) else registers
     with generation.as_target(target):
-        model = _register_model(family, consumers, registers.proposed if emitted else registers, target,
-                                shared, tmem, producer, programs, moves, joined)
-    return dataclasses.replace(model, emitted=True) if emitted else model
-
-
-def _register_model(family: "Family", consumers: int, registers: int | None, target: "GpuTarget",
-                    shared: int | None, tmem: int, producer: int | None, programs: int, moves: bool | None,
-                    joined: tuple) -> RegisterModel:
-    """`register_model`'s decision, under `target`."""
-    warpgroups = family.warpgroups(consumers, joined=joined)
-    shares = family.joined_shares(joined)
-    most = family.programs(consumers, registers, producer, joined=joined)
-    if shared is not None or tmem:
+        groups = family.warpgroups(consumers, joined=joined)
+        shares = family.joined_shares(joined)
+        raised = consumers + joined_warpgroups(shares)
+        most = family.programs(consumers, live, producer, joined=joined)
         if shared is not None:
             most = shared_programs(most, shared, targets.shared_budget(target))
         if tmem:
-            # A program allocates its columns' power of two (`tensor_memory_allocated`): 160 columns hold two
-            # programs on a B200's 512, not three.
             most = min(most, (target.tmem_columns or 0) // tensor_memory_allocated(tmem))
-    raised = consumers + joined_warpgroups(shares)
-    return RegisterModel(registers, family.registers(consumers, producer=producer, joined=joined), consumers,
-                         most, family.register_step,
-                         producer_registers(consumers, producer=producer, joined=shares)
-                         if warpgroups > raised else 0,
-                         shared, family, target=target,
-                         moves=(moves_registers(registers, warpgroups, raised, programs) if moves is None
-                                else moves),
-                         joined=shares)
+        if moves is None:
+            moves = moves_registers(live, groups, raised, programs)
+        floor = producer_registers(consumers, producer=producer, joined=shares) if groups > raised else 0
+        budget = family.registers(consumers, producer=producer, joined=joined)
+        return RegisterModel(live, budget, consumers, most, family.register_step, floor, shared, family,
+                             target=target, moves=moves, joined=shares,
+                             emitted=isinstance(registers, Counted))
 
 
 def placed(launches_of: Callable, layouts: tuple["Family", ...], target, *,
            programs: int | None = None) -> tuple["Family", tuple[LaunchPlan, ...]] | None:
-    """The layout a program runs on, and its launches' plans: the first of `layouts` (an instruction family's
-    bundles in `bundles.layouts`' order, a producer's first) whose plan holds every launch it takes there
-    (`launches_of(layout)`, None where the layout takes none of them; `plan`). A program whose consumers'
-    registers a producer's layout holds keeps its producer, whose loads overlap no consumer's issue; one
-    whose consumers need more than a producer leaves them runs on a layout without it, its first consumer
-    issuing the loads (`fed.ConsumerFed`). None where no layout holds them."""
-    for layout in layouts:
-        launches = launches_of(layout)
-        planned = None if launches is None else plan(launches, layout, target, programs=programs)
-        if planned is not None:
-            return layout, planned
+    """Try layouts in preference order. Derive the launches on the same target that prices them."""
+    with generation.as_target(target):
+        for layout in layouts:
+            launches = launches_of(layout)
+            if launches is None:
+                continue
+            if (found := plan(launches, layout, target, programs=programs)) is not None:
+                return layout, found
     return None
 
 
 def hidden(family: "Family", consumers: int) -> Callable[[int, int], tuple[int, int]]:
-    """The order of a launch's plans, the most latency hidden first, each by its programs a multiprocessor
-    runs at once and its stages a program (its ring's depth): residency and depth are one choice.
-
-    A family whose producer issues a program's loads and whose products run asynchronously to its consumers'
-    warps (warpgroup MMA beside a TMA producer) hides its loads' latency by the bytes it holds in flight, its
-    programs times its stages (a stage's bytes are the launch's own at every plan): an H100 ran the 27B gated
-    delta net's states launch one program five deep, where its most programs, two one deep, measured slower
-    on the forward; Nemotron-H 30B's SSD query/key launch, one stage, ran faster at two programs than at one.
-    At as many bytes in flight it takes more programs, whose warps hide the issue latency a deeper ring does
-    not: a B200's 27B gated delta training launches at two programs one deep against one two deep, its solve
-    and Kimi delta attention's output measured faster, each launch latency-bound (row 5720). A family whose
-    consumers issue their own loads and synchronous products (mma.sync, no producer) hides their issue
-    latency by its resident warps, its programs first, then its ring: an A100 held its states launch at three
-    programs where its deepest ring alone held one."""
+    """Rank plans by latency hiding. A separate producer overlaps ring loads with products,
+    so prefer more resident stages, then more programs. Consumers issuing their own loads
+    need resident warps first. See the GH200 and B200 comparisons in row 5720."""
     if family.warpgroups(consumers) > consumers:
         return lambda programs, stages: (programs * stages, programs)
     return lambda programs, stages: (programs, stages)
 
 
 def plan(launches, family: "Family", target, *, programs: int | None = None) -> tuple[LaunchPlan, ...] | None:
-    """Each of `launches`' plan on `target` (a GPU's, or the one a CPU process states), or None where any
-    launch holds at no plan: within its family's registers (`Family.registers`), of the residencies a
-    multiprocessor's registers hold of it at its own registers (`Family.programs`; `programs` where the
-    caller fixes the residency, which its registers must hold), at most its `most_programs`, whose share
-    of its shared memory (`program_shared`) holds the launch at its `floor`, each at the deepest ring that
-    share holds, the one that hides the most latency (`hidden`). Each launch plans at its own residency and
-    depth; a template's legality is that every launch holds."""
-    block = targets.shared_budget(target)
+    """Each launch must fit at some residency. Use the named target for both registers and staging."""
     plans = []
-    for launch in launches:
-        if (family.budgets_registers and launch.registers is not None
-                and launch.registers > family.registers(launch.consumers, producer=launch.producer)):
-            return None
-        most = family.programs(launch.consumers, launch.registers, launch.producer)
-        while most and family.budgets_registers and entry_registers(
-                family.warpgroups(launch.consumers), most) < launch.entry:
-            most -= 1
-        most = most if launch.most_programs is None else min(most, launch.most_programs)
-        residencies = range(most, 0, -1) if programs is None else (programs,) if programs <= most else ()
-        order = hidden(family, launch.consumers)
-        # Each ring depth's shared memory once a launch, however many residencies read it.
-        staged = functools.cache(lambda stages, launch=launch: shared_bytes(family, launch.scope(stages)))
-        found = None
-        for held in residencies:
-            share = program_shared(block, held)
-            if staged(launch.floor) > share:
-                continue
-            stages = launch.floor
-            while stages < launch.most and staged(stages + 1) <= share:
-                stages += 1
-            if found is None or order(held, stages) > order(found.programs, found.stages):
-                found = LaunchPlan(stages, held, staged(stages))
-        if found is None:
-            return None
-        plans.append(found)
+    with generation.as_target(target):
+        block = targets.shared_budget(target)
+        for launch in launches:
+            if (chosen := _plan(launch, family, block, programs)) is None:
+                return None
+            plans.append(chosen)
     return tuple(plans)
+
+
+def _plan(launch: Launch, family: "Family", block: int, programs: int | None) -> LaunchPlan | None:
+    count = launch.consumers
+    most = family.programs(count, launch.registers, launch.producer)
+    if launch.most_programs is not None:
+        most = min(most, launch.most_programs)
+    if not most or (programs is not None and not 0 < programs <= most):
+        return None
+    order = hidden(family, count)
+    best = None
+    # As residency falls, shared memory per program only grows. Carry the depth forward
+    # and read each scope once, including the first one that didn't fit.
+    stages, size, following = launch.floor - 1, 0, None
+    for resident in range(most, 0, -1) if programs is None else (programs,):
+        if (launch.entry and family.budgets_registers
+                and entry_registers(family.warpgroups(count), resident) < launch.entry):
+            continue
+        share = program_shared(block, resident)
+        while stages < launch.most:
+            if following is None:
+                following = shared_bytes(family, launch.scope(stages + 1))
+            if following > share:
+                break
+            stages, size, following = stages + 1, following, None
+        if stages < launch.floor:
+            continue
+        if best is None or order(resident, stages) > order(best.programs, best.stages):
+            best = LaunchPlan(stages, resident, size)
+        if stages == launch.most:
+            break
+    return best
 
 
 def widest_swizzle(dtype, columns: int) -> int:

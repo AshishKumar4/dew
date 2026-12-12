@@ -193,19 +193,17 @@ def prefetch(view) -> None:
 
 
 def viewed(view: "Among | tuple", block: tuple, step):
-    """Step `step`'s tile of a stream's view `(ref, index_map)` (`Family.opened`): the `block`-shaped tile of
-    `ref` at the block indices `index_map(step)` gives, as a `BlockSpec`'s index map does; where it gives
-    `Rows`, each run's view at its table's entry; where it gives `Paired`, the pair's block (`block` twice
-    along its axis) as a `Split`, each CTA's half its own; where `ref` is `Pieces` of refs (an fp32 operand's
-    bf16 parts, each its own array's), each one's tile at the indices, its share of the block's rows, in
-    order; where the view is an `Among`, each source's tile at the step and the one it reads (`Chosen`)."""
+    """Resolve a source at this step. All pieces of a stacked operand share one index lookup."""
     if isinstance(view, Among):
         return Chosen(view.which(step), tuple(viewed(source, block, step) for source in view.sources))
     ref, index_map = view
-    indices = index_map(step)
+    return _at(ref, block, index_map(step))
+
+
+def _at(ref, block: tuple, indices):
     if isinstance(ref, Pieces):
         share = (block[0] // len(ref), *block[1:])
-        return Pieces(viewed((each, index_map), share, step) for each in ref)
+        return Pieces(_at(each, share, indices) for each in ref)
 
     if isinstance(indices, Paired):
         pair = tuple(extent * 2 if axis == indices.along else extent for axis, extent in enumerate(block))
@@ -218,17 +216,11 @@ def viewed(view: "Among | tuple", block: tuple, step):
 
 
 def held_together(rings: dict) -> list[dict]:
-    """`rings` by the barrier pair they hold (`joined`'s rings one pair, every other ring its own), each group
-    its rings by their keys in `rings`' order: a step's slots of a group are loaded once their one slot is
-    free, awaited at its one load barrier and given back at its one release barrier, once each a step."""
-    groups: list[dict] = []
+    """Group by the load barrier itself, retaining group and stream order."""
+    groups: dict[int, dict] = {}
     for key, ring in rings.items():
-        group = next((group for group in groups if _lead(group).full is ring.full), None)
-        if group is None:
-            groups.append({key: ring})
-        else:
-            group[key] = ring
-    return groups
+        groups.setdefault(id(ring.full), {})[key] = ring
+    return list(groups.values())
 
 
 @dataclasses.dataclass(frozen=True)
@@ -255,17 +247,9 @@ def reads_ahead(indices) -> bool:
 
 
 def stepped_in(rings: dict, turn_of: Callable, view_of: Callable, ahead_of: Callable | None = None) -> None:
-    """A step's loads into `rings` (`turn_of(key, ring)` its turn, `view_of(key, ring)` its source,
-    `ahead_of(key, ring)` the next step's where its views read memory: `Ahead`, None otherwise), a barrier
-    pair at a time (`held_together`): a ring holding its own pair by its own load (`Ring.load`, a gathered
-    ring's its own copies, with the next step's view where it reads ahead), a joined pair's slot freed once
-    and each member copied into it (`_joined_loaded`); the one loader a producer's and a loading consumer's
-    walks (`fed.Feed`) take. Every ring's step is started (`Ring.started`: a ring reading its addresses
-    ahead issues a tile's first step's own reads), then the load warp's reads drained once (`Ring.drained`,
-    the first such ring's for all), before any ring loads, so no ring's wait for its own addresses waits on
-    another's next-step reads issued after its load (base reviews 103007773 F4, b68fc2382 F6)."""
+    """Load each barrier group once. Start every gather before a single drain so one wait
+    cannot wait on another stream's next-step reads. Joined streams share one free slot."""
     groups = held_together(rings)
-    # Each lone ring's step formed once, for its await and its load, by its group's place.
     lone = {at: _LoneStep(ring, turn_of(key, ring), view_of(key, ring),
                           None if ahead_of is None else ahead_of(key, ring))
             for at, group in enumerate(groups) if len(group) == 1 for key, ring in group.items()}
@@ -433,12 +417,13 @@ def streamed(rings: tuple, views, lo, hi, *, counted=0) -> None:
     """A producer's loads of steps `lo` to `hi` into `rings`, each ring's step counted from `lo`, `counted`
     turns past the ring's first (a walk of the same steps again, its rotation continuing), and loaded from
     its view of `views(step)`, then each ring drained; each step marked (`stream_index`)."""
+    keyed = _keyed(rings)
+
     @pl.loop(lo, hi)
     def _(index):
         index = stream_index(index)
-        given = dict(zip(_keyed(rings), views(index), strict=True))
-        stepped_in(_keyed(rings), lambda key, ring: ring.turn(index - lo + counted),
-                   lambda key, ring: given[key])
+        given = dict(zip(keyed, views(index), strict=True))
+        stepped_in(keyed, lambda key, ring: ring.turn(index - lo + counted), lambda key, ring: given[key])
 
     drain(rings, counted + hi - lo)
 
@@ -449,9 +434,10 @@ def passed(rings: tuple, lo, hi, *, first: jax.Array | int = 0, between=None) ->
     barrier's next phase, so every consumer waits on every load; `between()` after each step."""
     @pl.loop(lo, hi)
     def _(index):
-        for group in held_together(_keyed(rings)):
-            _lead(group).acquire(_lead(group).turn(index - first))
-            _lead(group).release(_lead(group).turn(index - first))
+        for ring in map(_lead, held_together(_keyed(rings))):
+            turn = ring.turn(index - first)
+            ring.acquire(turn)
+            ring.release(turn)
         if between is not None:
             between()
 
@@ -518,27 +504,14 @@ def opaque(slot) -> jax.Array:
 
 @dataclasses.dataclass(frozen=True)
 class Ring:
-    """A ring of `stages` shared-memory slots one operand streams through: a producer loads step `counter`
-    into slot `counter % stages` (`load`, at its `Turn`), a consumer waits for it (`acquire`) and gives it
-    back (`release`). The counter runs across a persistent kernel's tiles, so a tile's first loads reuse the
-    slots the last tile left, and each tile may take its own number of steps (a causal tile's trip range):
-    a slot is free for its first fill and, after, once every consumer released it; the producer drains the
-    ring after its last load (`drain`). Allocated with `ring`, its slot count the allocation's own.
+    """Persistent shared-memory slots. Turn t uses slot t % stages, alternating the
+    barrier phase each wrap, including across tiles. A producer may reuse a slot only
+    after all consumers release it. The last fill of each slot must drain before exit.
 
-    A ring a cluster's programs share (`ring`'s `multicast`) takes each step's block once between them:
-    every program's producer loads the same view, its share of the block multicast into each program's slot,
-    and each program's load barrier awaits the whole block. A release arrives at each program's barrier, so
-    a slot is free once every consumer of every program has released it (CUTLASS's PipelineTmaAsync), and
-    the producer's drain holds its program until the others' last releases have reached it.
-
-    Its protocol is the one the kernel challenge's Lean model proves safe for every slot, consumer, producer,
-    byte and stage count (`Ring.ring_safe`, okc/notes/gpu-theory.md), on that proof's hypotheses, which
-    `ring` builds and every use keeps: a slot's load barrier expects the arrivals its step's copies make
-    (`copies`, `Pieces`), and its release barrier the arrivals of every consumer that reads it (`consumers`,
-    each program's with `multicast`, or the products' one commit); each wait is at the parity of its turn
-    (`Turn`), which flips once a wrap of the ring. tests/test_ring_protocol.py holds those hypotheses over
-    every interleaving of the toolkit's own walks, and fails a flipped parity, a missing arrival and an
-    early release."""
+    The load barrier counts one arrival per copy. Consumers of a shared cluster release
+    to every CTA in the cluster. A tensor-core commit can release for its consumers.
+    The bounded interleaving checks in test_ring_protocol exercise these preconditions
+    of Ring.ring_safe, including parity, late reads and missing arrivals."""
     smem: jax.Ref | state_types.TransformedRef
     full: jax.Ref
     consumed: jax.Ref
@@ -1094,7 +1067,7 @@ class Loop(NamedTuple):
     """A loop a walk runs in turn (`Family.accumulated`): `step(index, carry, accumulators)` from `lo` to
     `hi`, then, where given, `finish(carry, accumulators) -> (carry, accumulators)` (a deferred walk's
     drain) and `then()` inside the walk's scope (a segment's products done and slots given back,
-    `ring_family.RingFamily._walked`)."""
+    `ring_family.RingFamily.walk`)."""
 
     step: Callable
     lo: Any

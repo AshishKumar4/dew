@@ -79,7 +79,8 @@ def _rewriting(family, names: tuple, wg, consumers: int, *, fenced: bool):
 @functools.cache
 def walked(stages: int, consumers: int, tiles: tuple, in_flight: int, unrolled: bool,
            streams: tuple = STREAMS, products: bool = False, rewritten: bool = False,
-           ahead: bool = False, fenced: bool = True, deferred: bool = False, depths: tuple = ()):
+           ahead: bool = False, fenced: bool = True, deferred: bool = False, depths: tuple = (),
+           logits: bool = False):
     """Trace a persistent walk with plain reads, warpgroup products or a deferred product.
     Either the producer rewrites its slots behind the loads or consumers rewrite a step ahead."""
     family = REWRITING if rewritten else mosaic_sm90.WGMMA
@@ -92,7 +93,8 @@ def walked(stages: int, consumers: int, tiles: tuple, in_flight: int, unrolled: 
                 tile = index[0]
                 steps = tile_value(tile, tiles)
                 view = (x_gmem, lambda step: (tile_value(tile, starts) + step, 0))
-                return steps > 0, steps, dict.fromkeys(names, view), tile, {}
+                held = {"o": (x_gmem, lambda _: (tile, 0))} if logits else {}
+                return steps > 0, steps, dict.fromkeys(names, view), tile, held
 
             def issue(wg, tile, walk, *, active):
                 def step(index, slots, carry, accumulators):
@@ -100,6 +102,15 @@ def walked(stages: int, consumers: int, tiles: tuple, in_flight: int, unrolled: 
                         slots[name][0, 0]
                     return carry, accumulators
 
+                if logits:
+                    held = walk.once()["o"]
+
+                    def score(index, slots, carry, accumulators):
+                        family.scored(LOGITS, held, index, slots, BLOCK, pending=in_flight)
+                        return carry, (family.products(accumulators[0], held, slots["b"]),)
+
+                    family.ahead_scoped(BLOCK, lambda: walk(score, None, (BLOCK,), products=(LOGITS,)))
+                    return
                 stepped = _multiplying(family, *names[:2], interpret=False) if products else step
                 shapes = (BLOCK,) if products else ()
                 if ahead:
@@ -126,22 +137,22 @@ def walked(stages: int, consumers: int, tiles: tuple, in_flight: int, unrolled: 
                     return
                 walk(stepped, None, shapes)
 
-            def finish(*_, **__):
-                pass
-
             def prepared(tile, index, slots):
                 del tile, index
                 for name in names:
                     slots[name][0, 0] = slots[name][0, 0] + 1
 
-            family.persist(streams, (len(tiles),), schedule, issue, finish, consumers=consumers,
-                           axis="programs", outputs=(), interpret=False, in_flight=in_flight,
-                           unrolled=unrolled,
+            family.persist(streams["walked"], (len(tiles),), schedule, issue, lambda *_, **__: None,
+                           consumers=consumers, axis="programs", outputs=(), interpret=False,
+                           in_flight=in_flight, unrolled=unrolled, once=streams.get("once"),
                            **({"prepared": prepared, "producer": REWRITING.rewrite_producer}
                               if rewritten else {}))
 
-        ringed = family.streams(dict.fromkeys(names, (BLOCK, jnp.bfloat16)), stages, consumers,
-                                depths=dict(depths))
+        block = BLOCK, jnp.bfloat16
+        ringed = {"walked": family.streams(dict.fromkeys(names, block), stages, consumers,
+                                            depths=dict(depths))}
+        if logits:
+            ringed["once"] = family.streams({"o": block}, 1, consumers)
         family.scoped(scope, streams=ringed)
 
     kernel = family.kernel(body, out_type=jax.ShapeDtypeStruct((8, 8), jnp.float32), grid=(1,),
@@ -296,47 +307,6 @@ AHEAD_CASES = [case for case in REWRITTEN_CASES if case["stages"] in (2, 3) and 
 past its step or not."""
 
 
-@functools.cache
-def ahead_walked(stages: int, consumers: int, tiles: tuple, in_flight: int, unrolled: bool):
-    """The ring family's persistent walk over streams `a` and `b` and a once block `o`, each step reading its
-    logits (`LOGITS`: issued by the step before it into the walk's one accumulator, `ahead_scoped`, the
-    next step's issued after the read where more follow) and then issuing `o @ b` into its accumulator,
-    which runs past the step where `in_flight` (FlashAttention 3's PV under the next logits): each
-    warpgroup's program and the barriers' arrivals (`ring_protocol.programs`)."""
-    family = mosaic_sm90.WGMMA
-    starts = [sum(tiles[:index]) for index in range(len(tiles))]
-
-    def body(x_gmem, out_gmem):
-        def scope(*, streams):
-            def schedule(index):
-                tile = index[0]
-                view = (x_gmem, lambda step: (tile_value(tile, starts) + step, 0))
-                held = {"o": (x_gmem, lambda step: (tile, 0))}
-                steps = tile_value(tile, tiles)
-                return steps > 0, steps, dict.fromkeys("ab", view), tile, held
-
-            def issue(wg, tile, walk, *, active):
-                held = walk.once()
-
-                def step(index, slots, carry, accumulators):
-                    (acc,) = accumulators
-                    family.scored(LOGITS, held["o"], index, slots, BLOCK, pending=in_flight)
-                    return carry, (family.products(acc, held["o"], slots["b"]),)
-
-                family.ahead_scoped(BLOCK, lambda: walk(step, None, (BLOCK,), products=(LOGITS,)))
-
-            family.persist(streams["walked"], (len(tiles),), schedule, issue, lambda *_, **__: None,
-                           consumers=consumers, axis="programs", outputs=(), interpret=False,
-                           in_flight=in_flight, unrolled=unrolled, once=streams["once"])
-
-        family.scoped(scope, streams={
-            "walked": family.streams(dict.fromkeys("ab", (BLOCK, jnp.bfloat16)), stages, consumers),
-            "once": family.streams({"o": (BLOCK, jnp.bfloat16)}, 1, consumers)})
-
-    kernel = family.kernel(body, out_type=jax.ShapeDtypeStruct((8, 8), jnp.float32), grid=(1,),
-                           grid_names=("programs",), consumers=consumers, interpret=False, name="ring_model")
-    rows = max(sum(tiles), 1) * BLOCK[0]
-    return programs(kernel, jnp.zeros((rows, BLOCK[1]), jnp.bfloat16), threads=consumers + 1)
 
 
 @pytest.mark.parametrize("case", AHEAD_CASES, ids=[
@@ -348,7 +318,7 @@ def test_a_walk_issuing_its_logits_ahead_holds_every_property_in_every_interleav
     logits' stream read a step early, its slot given back by the step that reads its product (`Slots.held`),
     the other a step later (`rings.released`), the last step's settle counting the products every run
     issues (`sure_commits`)."""
-    threads, arrivals = ahead_walked(**case)
+    threads, arrivals = walked(**case, streams=("a", "b"), logits=True)
     # Each step's two slots and each active tile's once block.
     loads = 2 * sum(case["tiles"]) + sum(steps > 0 for steps in case["tiles"])
     assert sum(event.kind == "load" for event in threads[-1]) == loads
@@ -713,6 +683,21 @@ def test_a_gathered_load_warp_skipping_its_slots_release_wait_is_caught():
     assert len(mutated[loaders[1]]) < len(program)
     with pytest.raises(Violation):
         explore(mutated, arrivals)
+
+
+def test_one_async_product_keeps_both_sources_until_its_first_covering_commit():
+    lhs, rhs, out = ("left", 0), ("right", 1), ("result", 0)
+    product = Event("product", out, (lhs, rhs))
+    signal = ("done", 0)
+    ack = ("ack", 0)
+    issue = [product, Event("committed", signal), Event("committed", ack)]
+    finish = [Event("wait", ack, 0), Event("write", rhs), Event("read", out), Event("wait", signal, 0)]
+    arrivals = {"done": 1, "ack": 1}
+    assert explore([issue, finish], arrivals) > 0
+    for source in (lhs, rhs):
+        with pytest.raises(Violation) as found:
+            explore([issue, [Event("write", source), *finish]], arrivals)
+        assert found.value.kind == "unordered"
 
 
 @pytest.mark.parametrize("waits", [True, False], ids=["ordered", "unordered"])

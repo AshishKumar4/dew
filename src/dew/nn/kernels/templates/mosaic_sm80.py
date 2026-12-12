@@ -30,14 +30,10 @@ from jax.extend.mlir import ir
 from dew.nn.kernels import generation, launches
 from dew.nn.kernels.templates import (
     axes,
-    bodies,
-    emission,
     handoffs,
     mosaic,
-    outputs,
     persistent,
     product,
-    report,
     resources,
     rings,
     stores,
@@ -1405,30 +1401,18 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
                reduces: bool = True, producer: int | None = None, shared: int | None = None, tmem: int = 0,
                moves: bool | None = None, joined: tuple = ()) -> Callable:
         handoffs.runs_alone(self.name, joined)
-        # Its warpgroups its consumers (two a thread axis 'wg'), no producer beside them, and no cluster;
-        # its kernels' default parameters reserve the scratch an implicit reduction takes
-        # (`reduction_scratch`), where it `reduces`. Its programs read a table from global memory as any
-        # operand.
-        del reducing_warpgroups, scalars, producer, tmem, moves  # consumers alone: no roles to move registers
+        # The lane-level pipeline owns its copies. Only two consumers need an explicit axis.
+        del reducing_warpgroups, scalars, producer, tmem, moves
         _most(self, consumers, clustered=cluster > 1)
-        threads = {} if consumers == 1 else {"num_threads": consumers, "thread_name": "wg"}
         model = None if registers is None else resources.register_model(
             self, consumers, registers, shared=shared, target=generation.gpu_target())
-        took = report.named(name, model=model, carried=report.launch_tracing())
-        built = launches.kernel(bodies.dependent(entry, interpret, prefetched=prefetched),
-                                name=name or self.name,
-                                out_type=outputs.structs(out_type), grid=grid, grid_names=grid_names,
-                                **threads,
-                                compiler_params=dataclasses.replace(
-                                    self.compiled_with(approx_math=approx_math),
-                                    reduction_scratch_bytes=self.reduction_scratch if reduces else 0,
-                                    min_blocks_per_sm=resident),
-                                interpret=bodies.interpreted(interpret),
-                                kernel_name=took, cost_estimate=emission.built_with(cost))
-        # An interpreted launch's cost is counted by none, as `mosaic.kernel`'s.
-        counting = None if model is None else model.counting(took)
-        return mosaic.checked(built if interpret else emission.costed(built, cost, counting),
-                              name or self.name, resident, model_flops, out_type=out_type)
+        compiled = dataclasses.replace(self.compiled_with(approx_math=approx_math),
+                                       reduction_scratch_bytes=self.reduction_scratch if reduces else 0,
+                                       min_blocks_per_sm=resident)
+        return mosaic.kernel(entry, out_type=out_type, grid=grid, grid_names=grid_names, family=self.name,
+                             warpgroups=None if consumers == 1 else consumers, interpret=interpret,
+                             compiled=compiled, name=name, cost=cost, model_flops=model_flops,
+                             prefetched=prefetched, model=model)
 
     def program_scoped(self, body, *allocations, streams):
         # Collective where its pipelines (`streams`, one or a tree of them) run on two consumers; a tree of
