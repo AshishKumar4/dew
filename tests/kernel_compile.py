@@ -1385,6 +1385,24 @@ def compile_tpu_kernels(cases, generation: str) -> list[dict]:
     return found
 
 
+def paired_projection(launch, x, gate, up, sizes=None):
+    """The same paired SwiGLU in a trained layer, a certification probe and a concurrent compile."""
+    from dew.nn.kernels.templates.gemm.hooks import Hooks
+
+    if sizes is None:
+        sizes = jnp.full((gate.shape[0],), x.shape[0] // gate.shape[0], jnp.int32)
+    return launch(x, gate, sizes, paired=up, out_dtype="bfloat16", trans_rhs=False,
+                  hooks=Hooks(epilogue=lambda g, u: jax.nn.silu(g) * u), interpret=False)
+
+
+def paired_inputs(mesh, rows: int, depth: int, width: int, groups: int):
+    """A tile's tokens and both expert banks on one compiler device."""
+    shaped = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16,
+                               sharding=NamedSharding(mesh, PartitionSpec()))
+    weights = shaped((groups, depth, width))
+    return shaped((rows, depth)), weights, weights
+
+
 class Uncounted(grouped_matmul.MosaicGmm):
     """The grouped forward with a register model that counts nothing, so its derivation takes a tile its
     registers do not hold: a launch whose model misses. Its first tile is a paired product's widest, 128 x

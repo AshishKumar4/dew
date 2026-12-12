@@ -75,8 +75,15 @@ def test_a_program_returning_a_token_compiles_at_the_compile_point():
 
     program = owned_program(lambda x: (x + 1, jax.lax.create_token()))
     x = np.arange(4, dtype=np.float32)
-    value, _ = program(x)
+    value, token = program(x)
+    token.block_until_ready()
     np.testing.assert_array_equal(np.asarray(value), x + 1)
+    with options.compiled_together():
+        shape, abstract = program(x)
+    with options.collecting():
+        prepared, collected = program(x)
+    assert shape.shape == prepared.shape == value.shape
+    assert abstract == collected == jax.typeof(token)
 
 
 @pytest.mark.parametrize("major_to_minor", [(0, 1), (1, 0)], ids=["row-major", "column-major"])
