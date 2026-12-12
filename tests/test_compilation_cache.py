@@ -27,6 +27,20 @@ if Path(sys.argv[1]).name == "warm":
 else:
     assert cost.misses >= len(compiled) and not cost.hits
 assert [float(program(2.0)) for program in compiled] == [2 * k + 7 for k in range(1, 17)]
+# A program compiled, or loaded from the cache, holds no executable once let go: the accounting keeps none.
+# Compiled with options of its own, which JAX keeps on no lowering, its function gone with its trace.
+import gc
+from jax.extend.backend import get_backend
+def released():
+    def released_step(x):
+        return x * 3.0 + 1.0
+    lowered = jax.jit(released_step).lower(jax.ShapeDtypeStruct((), 'float32'))
+    return lowered.compile({"xla_cpu_enable_fast_math": False})
+program = released()
+assert float(program(1.0)) == 4.0
+del program
+gc.collect()
+print("held", sum("released_step" in each.hlo_modules()[0].name for each in get_backend().live_executables()))
 # One stored derivation in the same process, its misses and the compiles' counted by one sample of each.
 import jax.numpy as jnp
 from algebra_support import shaped
@@ -52,7 +66,7 @@ observer.finish()
            "JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES": "-1", "DEW_DERIVED_DIR": str(tmp_path / "derived"),
            "XDG_CACHE_HOME": str(tmp_path / "xdg"),
            "PYTHONPATH": os.pathsep.join(map(str, (Path(__file__).parents[1]/"src", Path(__file__).parent)))}
-    receipts, sampled = [], []
+    receipts, sampled, held = [], [], []
     env.pop("JAX_COMPILATION_CACHE_DIR", None)
     for phase in ("cold", "warm"):
         directory = tmp_path / phase
@@ -60,12 +74,14 @@ observer.finish()
                              timeout=120, capture_output=True, text=True)
         line, = (line for line in ran.stdout.splitlines() if line.startswith("sampled "))
         sampled.append([int(each) for each in line.split()[1:]])
+        held += [int(line.split()[1]) for line in ran.stdout.splitlines() if line.startswith("held ")]
         receipt, = directory.glob("*.json")
         receipts.append(json.loads(receipt.read_text()))
         observed, = (line for line in ran.stdout.splitlines() if line.startswith("observed "))
         _, hits, writes = observed.split()
         assert (int(hits), int(writes)) == (receipts[-1]["cache_hits"], receipts[-1]["cache_write_events"])
     cold, warm = receipts
+    assert held == [0, 0], "a released program's executable is held, compiled cold or loaded warm"
     assert cold["complete"] and warm["complete"] and cold["cache_misses"] > 0 and warm["cache_hits"] > 0
     assert warm["cache_misses"] == 0
     assert sum(cold["native_misses"].values()) == cold["cache_misses"] and not warm["native_misses"]
