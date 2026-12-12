@@ -84,6 +84,8 @@ Library stages are values of these shapes. `images.Resize(256)` is a `RecordFn` 
 
 A torch, Grain or iterator source holds no content version of its own. Given `identity=`, its content version, its plan names it, an exact resume finds the same records, and a cache keys it. Given none, it trains as well, but nothing says a later run reads the same records: a relaxed resume (the default, below) reads on from its position, an exact one refuses it, and a cache of it is refused.
 
+When you hand Grain batches directly to a validation pass, a saved position keeps the widest batch seen so far. A shorter batch after restore has the same padded shape and real-row mask as in the uninterrupted pass. Older provider-only positions still restore their rows; they did not record a width. A training position remains the provider’s own.
+
 Preparing a Hub dataset happens on first use, with one log line naming what is prepared and its size. `.read("memory" | "indexed" | "streamed")` overrides how it is read.
 
 ## 3. Verbs
