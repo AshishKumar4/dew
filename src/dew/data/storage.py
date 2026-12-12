@@ -461,10 +461,12 @@ MIRRORS = "dew_mirrors"
 elastic read's order, `dew.data.elastic_order`) carries their mirror counters, by process."""
 
 
-def without_mirrors[V](held: Mapping[str, V]) -> Mapping[str, V | Mapping[str, JSON]]:
+def without_mirrors[V](held: Mapping[str, V]) -> Mapping[str, V | dict[str, JSON]]:
     """`held`, one level of a position, its loading workers' mirror counters emptied (`MIRRORED`,
     `MIRRORS`): what a position states of where its corpus stands, whichever processes mirrored it."""
-    emptied: dict[str, V | Mapping[str, JSON]] = dict(held)
+    if MIRRORED not in held and MIRRORS not in held:
+        return held
+    emptied: dict[str, V | dict[str, JSON]] = dict(held)
     if isinstance(emptied.get(MIRRORED), Mapping):
         emptied[MIRRORED] = {"process": "saved", "counts": {}}
     if isinstance(emptied.get(MIRRORS), Mapping):
@@ -476,20 +478,25 @@ def carried_mirrors(state: Mapping[str, object] | Sequence[object] | None) -> di
     """Each loading worker's mirror counters a reader's position carries (`MIRRORED`, `MIRRORS`), by the
     worker's process, each its latest: cumulative, so a worker's counters count once."""
     found: dict[str, dict[str, float]] = {}
-    if isinstance(state, Mapping):
-        node = state.get(MIRRORED)
-        if isinstance(node, Mapping) and isinstance(node.get("process"), str):
-            found[str(node["process"])] = _counted(node["counts"])
-        held = state.get(MIRRORS)
-        if isinstance(held, Mapping):
-            found.update({str(process): _counted(counts) for process, counts in held.items()})
-        for value in state.values():
-            if isinstance(value, (Mapping, list, tuple)):
-                found.update(carried_mirrors(value))
-    elif isinstance(state, (list, tuple)):
-        for value in state:
-            if isinstance(value, (Mapping, list, tuple)):
-                found.update(carried_mirrors(value))
+    def visit(part: Mapping[str, object] | Sequence[object]) -> None:
+        if isinstance(part, Mapping):
+            node = part.get(MIRRORED)
+            if isinstance(node, Mapping) and isinstance(node.get("process"), str):
+                found[node["process"]] = _counted(node["counts"])
+            held = part.get(MIRRORS)
+            if isinstance(held, Mapping):
+                found.update((str(process), _counted(counts)) for process, counts in held.items())
+            children = part.values()
+        elif isinstance(part, (list, tuple)):
+            children = part
+        else:
+            return
+        for child in children:
+            if isinstance(child, (Mapping, list, tuple)):
+                visit(child)
+
+    if state is not None:
+        visit(state)
     return found
 
 

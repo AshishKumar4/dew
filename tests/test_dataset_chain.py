@@ -6,7 +6,6 @@ import dataclasses
 import itertools
 from dataclasses import dataclass
 
-import grain.python as grain
 import numpy as np
 import pytest
 from data_support import Questioned, WideDraw
@@ -26,16 +25,6 @@ def rows(origin: str, count: int = 64) -> list[dict]:
 def add_draw(row, rng):
     draw = np.int64(rng.integers(1, 2**16))
     return {**row, "value": row["value"] + draw, "draw": draw}
-
-
-@dataclass(frozen=True)
-class ObjectiveDraw(grain.RandomMapTransform):
-    def random_map(self, row, rng):
-        return {**row, "objective_input": row["value"], "objective_draw": rng.integers(1, 2**16)}
-
-
-def objective_draw(metadata):
-    return ObjectiveDraw()
 
 
 FIRST, SECOND = float("nan"), float("nan")
