@@ -188,7 +188,6 @@ def test_a_tight_looped_start_compiles_its_jump_gathered_only_where_the_place_ho
     climbed = planned(*looped_decoder(room - 180 * 2 ** 20, heavy=True))
     asked = read(climbed)[-1]
     assert asked[1] and climbed.get("loop_gathered", False) is asked[0], read(climbed)
-    # A head's 1000 peak, a loop of 300 a phase: 500 + 200 fit under it, 900 moves it in by 400; none: whole.
     from dew.training.memory import Held, LiveProfile, gathered_rise
     phases = ((1000, "jvp(f)/head", 0), (300, "jvp(f)/layers_1", 3), (300, "transpose(jvp(f))/layers_1", 6))
     profile = LiveProfile(tuple(Held(size, f"jit(f)/{scope}", (), scaled=False, residual=False, trace=0,
@@ -196,6 +195,7 @@ def test_a_tight_looped_start_compiles_its_jump_gathered_only_where_the_place_ho
                                 for index, (size, scope, start) in enumerate(phases)))
     assert [gathered_rise(profile, span, copied, 200) for span, copied in (((1, 2), 500), ((1, 2), 900),
                                                                            ((5, 6), 900))] == [0, 400, 1100]
+    assert gathered_rise(LiveProfile(profile.held[:2]), (1, 2), 500, 200) == 200
 
 
 def test_a_looped_adapters_gathered_copy_prices_the_frozen_base_its_passes_gather(tmp_path, monkeypatch):

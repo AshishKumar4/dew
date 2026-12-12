@@ -1221,7 +1221,9 @@ def gathered_rise(profile: LiveProfile, span: tuple[int, int], copied: int, summ
         return copied + summed
     end = max(buffer.end for buffer in block)
     backward = [buffer.start for buffer in block if backward_made(buffer.op_name)]
-    spans = [(copied, min(forward))] + [(summed, min(backward))] * bool(backward)
+    spans = [(copied, min(forward))]
+    if backward:
+        spans.append((summed, min(backward)))
     added = [Held(held, "", (), scaled=False, residual=False, trace=0, start=first, end=end, buffer=~index,
                   storage=~index) for index, (held, first) in enumerate(spans)]
     apart = {id(buffer) for buffer in block if extent(buffer.shape) in gathered}
