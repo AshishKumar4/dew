@@ -14,10 +14,8 @@ import sys
 from pathlib import Path
 
 import jax
-import jax.numpy as jnp
 import pytest
 
-from dew.nn.autoencoders import AutoencoderKL, StableDiffusionVAE
 
 IMAGE_SIZE = 8
 

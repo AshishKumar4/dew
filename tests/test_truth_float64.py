@@ -28,28 +28,6 @@ def product(x, weight):
     return x @ weight
 
 
-def closing(x):
-    """The product over the closed-over float32 weight, at its rows' dtype where they are wider."""
-    return x @ WEIGHT
-
-
-def rounded(x, weight):
-    """A product that states its rounding: stored bfloat16, read at its operands' dtype."""
-    return (x @ weight).astype(jnp.bfloat16).astype(x.dtype)
-
-
-def selected(x, weight):
-    """The two largest sizes of a product stored bfloat16, negated: its rounding stated once, what is
-    selected and negated of it exact."""
-    stored = jnp.abs((x @ weight).astype(jnp.bfloat16))
-    return (-jax.lax.top_k(stored, 2)[0]).astype(x.dtype)
-
-
-def dequantized(x, weight):
-    """A product over rows their format defines by a division in its own arithmetic."""
-    return (x / jnp.asarray(3, x.dtype)) @ weight
-
-
 def turned(seed):
     """Rows and the weight as complex numbers, each a float32 pair."""
     x, weight = drawn(seed)

@@ -35,40 +35,9 @@ class Target:
         return x, TimeStep(x[None], -jnp.square(x - 1), jnp.abs(x) > 3, jnp.zeros((), bool))
 
 
-@struct.dataclass
-class Seen:
-    """`Target` seen as a 16-pixel-square image, a bright column where the point is on [-3, 3], beside the
-    point's position, privileged (`state`)."""
-
-    action_size: int = struct.field(pytree_node=False, default=1)
-
-    @staticmethod
-    def image(x):
-        column = jnp.clip(jnp.round((x + 3) / 6 * 15), 0, 15).astype(jnp.int32)
-        row = (jnp.arange(16) == column).astype(jnp.uint8) * 255
-        return jnp.broadcast_to(row[None, :, None], (16, 16, 1))
-
-    def reset(self, key):
-        x, step = Target().reset(key)
-        return x, step.replace(observation={"image": self.image(x), "state": step.observation})
-
-    def step(self, x, action):
-        x, step = Target().step(x, action)
-        return x, step.replace(observation={"image": self.image(x), "state": step.observation})
-
-
 def tiny(observation_size=1, action_size=1, **options):
     return WorldModel(observation_size, action_size, deter=16, hidden=8, stoch=4, classes=4, blocks=2,
                       units=8, **options)
-
-
-def transformer():
-    return TSSM(action_size=1, stoch=4, classes=4, width=16, layers=1, heads=2, context=16)
-
-
-def walks(walk):
-    """Eight of `walk`'s episodes cut after 20 steps, batched."""
-    return lambda: Batched(TimeLimit(walk(), episode_length=20), 8)
 
 
 def pretrained_on(objective, replay):
