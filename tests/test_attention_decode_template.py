@@ -227,7 +227,8 @@ def _zero_glue_trace_evidence(traced):
         and isinstance(eq.invars[0].aval, ShapedArray)]
     merge_s_shapes = [
         (tuple(eq.invars[0].aval.shape), tuple(eq.invars[1].aval.shape)) for eq in eqns
-        if eq.primitive is merged.merged_padded_p and isinstance(eq.invars[1].aval, ShapedArray)]
+        if eq.primitive is merged.merged_padded_p and isinstance(eq.invars[0].aval, ShapedArray)
+        and isinstance(eq.invars[1].aval, ShapedArray)]
     pads = [tuple(eq.outvars[0].aval.shape) for eq in eqns
             if eq.primitive is jax.lax.pad_p and isinstance(eq.outvars[0].aval, ShapedArray)
             and eq.outvars[0].aval.dtype == jnp.bfloat16]
