@@ -1142,16 +1142,22 @@ class Checkpoints:
         custom = merged({}, self._custom_of(step), published_for(self.directory, step))[1]
         return copy.deepcopy(dict(record(custom.get('control', {}), 'control')))
 
+    def _header(self, step: int, *, local: bool):
+        path = epath.Path(self.local_path) / str(step) if local else epath.Path(self.path(step))
+        header = step_header(path)
+        if header is None:
+            raise ValueError(f"checkpoint {step} in {self.directory} is no longer available")
+        return header
+
     def _custom_of(self, step: int) -> Mapping[str, object]:
-        """The custom metadata `step` was saved with, alone (`_custom`): the local step's as its process
-        holds it, a committed one's from the persistent directory."""
+        """Use the admitted header or recover a missing replica from its holder."""
         if self._reading_resume is not None and step == self._reading_resume[0].step:
             return self._reading_resume[0].custom
         if step != self._local_latest():
             return self._custom(step)
         if self._recovery is not None:
             return self._step_metadata(step, local=True).custom_metadata or {}
-        return ocp.metadata.get_step_metadata(epath.Path(self.local_path) / str(step)).custom_metadata or {}
+        return self._header(step, local=True).custom_metadata or {}
 
     def _best_step(self, name: str | None) -> int | None:
         retained = self.kept()
@@ -1293,7 +1299,7 @@ class Checkpoints:
         newest = max(step for step in steps if step is not None)
         holders = frozenset(index for index, step in enumerate(steps) if step == newest)
         recorded = self._from_holder(holders, lambda: _grids_recorded(
-            ocp.metadata.get_step_metadata(epath.Path(self.local_path) / str(newest)).custom_metadata or {}))
+            self._header(newest, local=True).custom_metadata or {}))
         grids = tuple(from_record(Grid, grid) for grid in recorded) if isinstance(recorded, list) else None
         if grids is None or not _covered(grids, holders):
             return None
