@@ -143,6 +143,20 @@ def _nvfp4_chain_up():
     return _finished_up_projection()
 
 
+def _mx_gradient():
+    """A mixture of experts' MXFP8 grouped kernel gradient (`gemm.block_scaled_gradient`, Qwen3-30B-A3B's
+    expert up over 8192 tokens in eight groups) and its abstract operands, the template's named."""
+    from dew.nn.kernels import formats
+
+    def gradient(x, dy):
+        quantized = (formats.MxFp8.quantized(each, transpose=True) for each in (x, dy))
+        with generation.chosen(mxfp8="mosaic"):
+            return gemm.block_scaled_gradient(*quantized, jnp.full((8,), 8, jnp.int32), gemm.MXFP8)
+
+    return gradient, (jax.ShapeDtypeStruct((8192, 2048), jnp.bfloat16),
+                      jax.ShapeDtypeStruct((8192, 768), jnp.bfloat16))
+
+
 def _rounded_gated(tile):
     from test_gemm_paired import swiglu
 
@@ -158,12 +172,14 @@ COMPILED = {
     "balanced tail, B300": ("sm103", lambda: _tail_product("sm103", 4096, 4096, 4096)),
     "delayed nvfp4 up projection": ("sm100", lambda: _nvfp4_chain_up()),
     "qkv side by side, pair": ("sm103", lambda: _side_by_side(PAIRED)),
+    "mxfp8 grouped kernel gradient, B300": ("sm103", _mx_gradient),
 }
 """tcgen05 on compile-only Blackwell: the paired gated MLP (once falling to mma.sync at 128 x 64);
 `pricing.hook_staging` (64 columns spilled under JAX 0.12.1.post4); `pricing.dense_tail` (M-HS-60);
 delayed NVFP4 up projection: codes two a byte (row 12743), scales stored transposed (row 12721); the 9B
 attention's q, k and v side by side on the pair, each step's block the column tile's own matrix's
-(`PairedRing.load` of a chosen source; one CTA's 128 x 256 before, row 15424)."""
+(`PairedRing.load` of a chosen source; one CTA's 128 x 256 before, row 15424); a block-scaled kernel
+gradient's scale tiles streamed beside its rings."""
 
 
 @COMPILES_ON_CPU
