@@ -409,18 +409,6 @@ def _head_changes(first: Mapping[str, object], other: Mapping[str, object]) -> l
     return [f"head.{name}" for name in registry.computing_differences(
         registry.imported(str(first["class"])), *stated, kept=(_records.NUMBERS,))]
 
-def _tokenizer_held(settings: "DecideSettings", run: str) -> "Tokenizer | str | None":
-    """The text tokenizer of the run in `run`, which runs compare by (`_same_tokenizer`): whether its record
-    states its files or was saved before records did (`dew.data.text.tokenizer_for`, the copy the run
-    holds); the byte vocabulary, which has no files, by its name."""
-    from dew.data.text import HFTokenizer, tokenizer_for
-
-    if settings.tokenizer is None:
-        return None
-    found = tokenizer_for(settings.tokenizer, files=settings.tokenizer_files, held=run)
-    return found if isinstance(found, HFTokenizer) else settings.tokenizer
-
-
 def _processor_identity(settings: "DecideSettings") -> tuple[Mapping[str, str], str, bool] | None:
     """What the media processor of a run is, which runs compare by: its source's files by their hashes,
     as its record states them (`processor_files`) or, a run saved before records did, as its source holds
@@ -509,6 +497,16 @@ class DecideSettings:
     (`dew.interop.processors.Processor.source_files`), which the run holds a copy of
     (`dew.inference.tasks.hold_sources`) and a load reads, its source gone (row 15383); None where the run
     records no processor, or recorded none of its files, as runs before it did."""
+    tokenizer_subfolder: str | None = field(default=None, metadata={_records.ADDED: True})
+
+    def reader(self, directory: str) -> Tokenizer:
+        """Reopen the run's held files or the pinned folder at the original source."""
+        from dew.data.text import tokenizer_for
+
+        if self.tokenizer is None:
+            raise ValueError("the run records no tokenizer to lay its rows out with")
+        return tokenizer_for(self.tokenizer, files=self.tokenizer_files, held=directory,
+                             subfolder=self.tokenizer_subfolder)
 
 
 CALIBRATIONS = "calibrations"
@@ -725,7 +723,6 @@ class Decide(SavedRunTask, InItsForm):
                   weights: Weights, dtype: DTypeLike | None) -> Self:
         """The task a run's `record` describes over `backbone` and `variables`, the `weights` they are:
         its head, layout, tokenizer, special tokens and processor as the run recorded them."""
-        from dew.data.text import tokenizer_for
         from dew.inference.tasks import saved_settings
 
         settings = saved_settings(record, DecideSettings)
@@ -740,22 +737,10 @@ class Decide(SavedRunTask, InItsForm):
             params=thaw(part(variables, "context"))["params"])
         model = DecisionModel(backbone, head if dtype is None else head.clone(dtype=head_dtype),
                               settings.context_encoder, context)
-        if settings.tokenizer is None:
-            raise ValueError("the run records no tokenizer to lay its rows out with")
         processor = None if settings.processor is None else _held_processor(directory, settings, backbone)
         # Its passes pad to the options the run trained at, so a server compiles their programs up front.
         budget = Budget(options=settings.options)
-        # Its rows laid out as the run recorded them, served as any task serves (`derives_sharing`): a layout
-        # that states no sharing, from a run saved before rows shared a state (data plan version 12), trained
-        # a question a row and serves its questions over one copy of its state where its backbone and head
-        # read each as its own row (`shared_for`), as its export loaded serves them (`of`), the same function;
-        # its declared layout stays the run's (`declared`). One that states its sharing, saved under such a
-        # plan, trained its rows in streams (`SegmentLayout.streamed`, which the plan's version states and no
-        # record holds) and is laid here as documents continuing the shared part: the same tokens at the same
-        # positions, each question reading the shared part and itself (with siblings, the questions before
-        # it), so the same function, each held to its questions' own rows.
-        tokenizer = tokenizer_for(settings.tokenizer, files=settings.tokenizer_files, held=directory)
-        return cls(model, variables, settings.layout, tokenizer, settings.specials,
+        return cls(model, variables, settings.layout, settings.reader(directory), settings.specials,
                    name=str(epath.Path(directory).name), weights=weights, processor=processor, budget=budget)
 
     @classmethod
@@ -868,14 +853,12 @@ class Decide(SavedRunTask, InItsForm):
         pinned = [SavedRun.at(directory, step).here() for directory in runs]
         recorded = [run.record for run in pinned]
         settings = [saved_settings(saved, DecideSettings) for saved in recorded]
-        # A setting its data derives (its padding, `metadata["derived"]`) may differ between the runs, and
-        # their heads by how they run or train alone (`_head_changes`).
-        # Their tokenizers by what they are (`_same_tokenizer`), wherever each found it (`_tokenizer_held`),
-        # and their processors' files alike (`_processor_identity`), a run saved before records stated them
-        # by its source's.
-        tokenizers = [_tokenizer_held(own, run.directory) for own, run in zip(settings, pinned, strict=True)]
+        # Compare executable content, not the path of each pinned source.
+        tokenizers = [own.reader(run.directory) if own.tokenizer not in (None, "byte") else own.tokenizer
+                      for own, run in zip(settings, pinned, strict=True)]
         processors = [_processor_identity(own) for own in settings]
-        compared_apart = ("head", "tokenizer", "tokenizer_files", "processor", "processor_files")
+        compared_apart = ("head", "tokenizer", "tokenizer_files", "tokenizer_subfolder",
+                          "processor", "processor_files")
         for directory, own, held, processor in zip(runs, settings, tokenizers, processors, strict=True):
             differing = [entry.name for entry in fields(DecideSettings)
                          if entry.metadata.get("derived") != "data" and entry.name not in compared_apart

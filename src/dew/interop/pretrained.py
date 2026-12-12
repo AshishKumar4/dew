@@ -1539,13 +1539,14 @@ def source_processor(directory: Path, config: Mapping[str, object], record: Mapp
     media = media_wrapper(config) and processor_files and "tower" in record
     standard = directory / "tokenizer-compat"
     portable = all((standard / name).is_file() for name in ("tokenizer_config.json", "tokenizer.json"))
-    tokenizer_code = False
+    tokenizer_source = None
     if portable or (directory / "tokenizer_config.json").is_file() or (media and gguf_path is None):
         from dew.data.text import load_tokenizer
 
-        tokenizer_code = source.remote_code and not portable
+        tokenizer_source = (replace(source.component(standard.name), remote_code=False)
+                            if portable else source)
         tokenizer = load_tokenizer(str(standard if portable else directory), local_files_only=True,
-                                   trust_remote_code=tokenizer_code)
+                                   trust_remote_code=tokenizer_source.remote_code)
     elif gguf_path is not None:
         tokenizer = gguf.tokenizer(gguf_path)
     else:
@@ -1554,7 +1555,7 @@ def source_processor(directory: Path, config: Mapping[str, object], record: Mapp
         raise TypeError(f"the tokenizer in {directory} lacks a host processor operation")
     return Processor(tokenizer, config, record if media else {}, model.vocab_size,
                      source=source if media or gguf_path is None else None,
-                     directory=directory if media else None, tokenizer_code=tokenizer_code)
+                     directory=directory if media else None, tokenizer_source=tokenizer_source)
 
 
 def load_processor(source: sources.SourceReference, model: nn.Module) -> Processor | None:

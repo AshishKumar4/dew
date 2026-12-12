@@ -11,26 +11,14 @@ import jax
 import numpy as np
 import pytest
 import torch
-from transformers import LlamaConfig, LlamaForCausalLM
+from transformers import AutoConfig, AutoModelForCausalLM, LlamaConfig, LlamaForCausalLM
 
 from dew import _lineage
-from dew.interop import Pretrained
+from dew.interop import Pretrained, verify
 from dew.interop.hf_decoders import section_types, structural_candidates
 
 FIXTURES = Path(__file__).parent / "fixtures" / "hf"
 SOURCE = FIXTURES / "qwen35-native-tiny"
-
-
-class BackwardHalved(torch.autograd.Function):
-    """The identity forward whose backward halves what it is handed."""
-
-    @staticmethod
-    def forward(ctx, logits):
-        return logits.clone()
-
-    @staticmethod
-    def backward(ctx, gradient):
-        return gradient * 0.5
 
 
 class HalvedConfig(LlamaConfig):
@@ -40,22 +28,18 @@ class HalvedConfig(LlamaConfig):
 
 
 class HalvedLlama(LlamaForCausalLM):
-    """Llama whose logits are Llama's and whose gradients are half of Llama's (`BackwardHalved`): a release
-    whose forward a family computes and whose backward it does not."""
+    """Keep the logits but scale gradients before they reach the model."""
 
     config_class = HalvedConfig
 
     def forward(self, *arguments, **keywords):
         output = super().forward(*arguments, **keywords)
-        output.logits = BackwardHalved.apply(output.logits)
+        if output.logits.requires_grad:
+            output.logits.register_hook(lambda gradient: gradient * 0.5)
         return output
 
 
-def renamed(tmp_path: Path, wrapper_fields: dict | None = None, **text_fields) -> Path:
-    return renamed_source(SOURCE, tmp_path, "qwen9_test", wrapper_fields, **text_fields)
-
-
-def renamed_source(source, tmp_path, kind, wrapper_fields=None, **text_fields):
+def renamed(tmp_path, wrapper_fields=None, *, source=SOURCE, kind="qwen9_test", **text_fields):
     directory = Path(shutil.copytree(source, tmp_path / "release"))
     config = json.loads((directory / "config.json").read_text())
     config.update(wrapper_fields or {})
@@ -78,6 +62,13 @@ def verified(tmp_path: Path, monkeypatch, release: Path, family="qwen3_5") -> No
     path = tmp_path / "lineage.json"
     path.write_text(json.dumps({"releases": [entry]}))
     monkeypatch.setenv(_lineage.FILE, str(path))
+
+
+def moe(tmp_path, monkeypatch):
+    source = renamed(tmp_path, source=FIXTURES / "qwen4-exp-native-tiny", kind="qwen4_moe",
+                     mtp_num_hidden_layers=1)
+    verified(tmp_path, monkeypatch, source, "qwen4_exp")
+    return source
 
 
 def test_a_release_whose_lineage_nothing_verified_is_refused_with_its_candidate_named(tmp_path):
@@ -113,9 +104,7 @@ def test_a_release_of_a_verified_lineage_loads_as_its_family_and_saves_as_publis
                                               ("setting", {}, {"rms_norm_eps": 0.125}), ("code", code, {})):
         with pytest.raises(ValueError):
             Pretrained.load(renamed(tmp_path / name, wrapper_fields, **text_fields), dtype="float32")
-    qwen = renamed_source(FIXTURES / "qwen4-exp-native-tiny", tmp_path / "moe", "qwen4_moe",
-                          mtp_num_hidden_layers=1)
-    verified(tmp_path / "moe", monkeypatch, qwen, "qwen4_exp")
+    qwen = moe(tmp_path / "moe", monkeypatch)
 
     def decoded():
         return Pretrained.load(qwen, text_only=True, prediction_depths=0,
@@ -140,9 +129,7 @@ def test_a_decision_run_lowers_the_verified_moe_from_headers_without_loading_its
     from dew.training.ahead import AheadOfTime, CompiledAhead
     from dew.training.targets import AheadTarget
 
-    release = renamed_source(FIXTURES / "qwen4-exp-native-tiny", tmp_path, "qwen4_moe",
-                             mtp_num_hidden_layers=1)
-    verified(tmp_path, monkeypatch, release, "qwen4_exp")
+    release = moe(tmp_path, monkeypatch)
     # A wrong lookup buffer has valid headers. Only a reader of the payload can detect it.
     path = release / "model.safetensors"
     tensors = load_file(path)
@@ -228,7 +215,7 @@ def test_a_source_prefers_its_portable_tokenizer_and_scopes_trust_to_the_reader(
 
     def recorded(tokenizer):
         run = RunProcessor(tokenizer)
-        return recorded_tokenizer(run), recorded_files(run), getattr(tokenizer, "subfolder", None)
+        return recorded_tokenizer(run), recorded_files(run), tokenizer.subfolder
 
     manifest = json.dumps([recorded(custom), recorded(standard)])
     other = cache.rename(tmp_path / "second")
@@ -238,7 +225,7 @@ from dew.data.text import tokenizer_for
 from dew.registry import trust_sources
 def opened(entry):
     name, files, folder = entry
-    return tokenizer_for(name, files=files, **({"subfolder": folder} if folder else {})).encode("hello")
+    return tokenizer_for(name, files=files, subfolder=folder).encode("hello")
 custom, portable = json.loads(sys.argv[1])
 expected = json.loads(sys.argv[3])
 assert opened(portable) == expected
@@ -251,21 +238,20 @@ assert opened(custom) == [13] and opened(portable) == expected
                    env={**os.environ, "HF_HUB_CACHE": str(other), "HF_HUB_OFFLINE": "1"})
 
 
-def test_a_lineage_candidate_computing_a_releases_logits_and_not_its_gradients_is_not_verified():
-    """Tier 2's probe of a release against its lineage's one candidate (tools/lineage_reference.py's
-    `verify`) holds its gradients as well as its logits: Llama's family computes `HalvedLlama`'s logits
-    and not its backward, so no lineage of it is recorded."""
+def _probe(model, **options):
     from interop_support import tiny_config
-    from transformers import AutoConfig, AutoModelForCausalLM
 
-    from dew.interop import verify
+    cls = model.config_class
+    AutoConfig.register(cls.model_type, cls, exist_ok=True)
+    AutoModelForCausalLM.register(cls, model, exist_ok=True)
+    return verify._verified({**tiny_config("llama").to_dict(), "model_type": cls.model_type},
+                            verify.ModelSource(cls.model_type), **options)
+
+
+def test_a_lineage_candidate_computing_a_releases_logits_and_not_its_gradients_is_not_verified():
     from dew.interop.hf_decoders import families
 
-    AutoConfig.register(HalvedConfig.model_type, HalvedConfig, exist_ok=True)
-    AutoModelForCausalLM.register(HalvedConfig, HalvedLlama, exist_ok=True)
-    config = {**tiny_config("llama").to_dict(), "model_type": HalvedConfig.model_type}
-    verdict = verify._verified(config, verify.ModelSource(HalvedConfig.model_type),
-                               conventions=(("llama", families()["llama"]),))
+    verdict = _probe(HalvedLlama, conventions=(("llama", families()["llama"]),))
     assert isinstance(verdict, verify.Unmapped), verdict
 
 
@@ -296,21 +282,10 @@ class TabledLlama(LlamaForCausalLM):
 
 
 def test_a_probe_whose_shrunken_reference_keeps_a_release_sized_tensor_is_refused_before_it_is_built():
-    """Tier 2's probe refuses a type whose shrunken reference still holds a tensor at a size no field its
-    shrink reads states (`_PROBE_TENSOR`), read on the model's meta skeleton: every build of it lies on the
-    meta device, none allocated (Qwen 4's n-gram table took 160 GB in float32 before the shrink read its
-    size)."""
-    from interop_support import tiny_config
-    from transformers import AutoConfig, AutoModelForCausalLM
-
-    from dew.interop import verify
-
-    AutoConfig.register(TabledConfig.model_type, TabledConfig, exist_ok=True)
-    AutoModelForCausalLM.register(TabledConfig, TabledLlama, exist_ok=True)
-    config = {**tiny_config("llama").to_dict(), "model_type": TabledConfig.model_type}
+    """Reject an unshrunk tensor on the meta skeleton, before allocating it."""
     TABLES_BUILT.clear()
     with pytest.raises(verify.ProbeUnavailable):
-        verify._verified(config, verify.ModelSource(TabledConfig.model_type))
+        _probe(TabledLlama)
     assert TABLES_BUILT and set(TABLES_BUILT) == {"meta"}, TABLES_BUILT
 
 
