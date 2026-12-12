@@ -152,6 +152,32 @@ class ObservedPipelineRead(grain.DatasetIterator):
         super().close()
 
 
+
+def test_a_replay_refuses_a_shorter_provider_and_releases_its_read():
+    from dew.data.dataset import replayed
+
+    original, short = Source(end=2), Source(end=1)
+    providers = iter([original, short])
+    with contextlib.closing(replayed(lambda _: next(providers))(DataPartition())) as stream:
+        next(stream)
+        next(stream)
+        with pytest.raises(ValueError, match="ran out after 1 batches"):
+            stream.set_state(stream.get_state())
+        assert original.closed.is_set() and short.closed.is_set()
+
+
+def test_a_native_iterable_with_a_missing_first_batch_closes_its_probe():
+    from dew.data.handed import native_loader
+
+    observed = ObservedRows()
+    missing = grain.MapDataset.source([None]).to_iter_dataset(allow_nones=True)
+    with pytest.raises(ValueError, match="first is missing") as refused:
+        native_loader(observed.observe(missing))
+    # The traceback retains the probe: finalization cannot have been left to collection.
+    assert observed.closed == observed.opened
+    del refused
+
+
 READ = Loading(workers=0, threads=1, read_buffer=1, worker_buffer=1)
 
 

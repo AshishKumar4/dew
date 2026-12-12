@@ -1334,8 +1334,7 @@ def committed_phases(first: int = 10**6, second: int = 10**6 + 1, *, elastic: bo
                   DataPhase(middle.batch(tokens=128), Committed(second)), DataPhase(closing.batch(tokens=64)))
 
 
-@pytest.mark.parametrize("shares", [1, 2])
-def test_phases_on_the_committed_token_clock_read_per_share_end_where_a_commit_reaches_them(shares):
+def test_phases_on_the_committed_token_clock_read_per_share_end_where_a_commit_reaches_them():
     """Phases on the committed-token clock read per share, ended at the step whose commit reaches the first's
     and the second's tokens at once, from the position that step's batch left, after the share had read two
     batches past it (`StepPhases.ending`, as the trainer ends them): on every share the second phase reads
@@ -1345,49 +1344,51 @@ def test_phases_on_the_committed_token_clock_read_per_share_end_where_a_commit_r
     that ended the second at other tokens, where the first's position before the end restores under them."""
     from dew._position import STEP_PHASES, PlanChanged
 
-    loader = compile(committed_phases(), read="indexed", loading=READ)
-    held: list[list[int]] = []
-    for index in range(shares):
-        share = DataPartition(index, shares)
-        with own_streams(loader, share) as stream:
-            before, _ = read(loader, 4, stream)
-            place = stream.get_state()
-            read(loader, 2, stream)  # read past the step the run's commit ends the phases at, never trained
-        with own_streams(loader, share) as ending:
-            ended = ending.ending(ending.ending(place))
-            after, _ = read(loader, 20, ending)
-        saved = json.loads(ended)[STEP_PHASES]
-        assert [saved[name] for name in ("phase", "steps", "ends", "tokens")] == [2, 4, [4, 4],
-                                                                                   [10**6, 10**6 + 1]]
-        assert {phase for _, phase in before} == {Phase(0)} and {phase for _, phase in after} == {Phase(2)}
-        with own_streams(loader, share) as resumed:
-            resumed.set_state(ended)
-            assert json.loads(resumed.get_state()) == json.loads(ended), "saved again before any read"
-            assert read(loader, 20, resumed)[0] == after
-            # Rewound to the boundary on the stream that read on past it, it reads the third phase again.
-            resumed.set_state(ended)
-            assert read(loader, 20, resumed)[0] == after
-        first, _, last = shared_by_phase(first_pass(before + after, len(KEPT) // shares - 4))
-        assert first and last and not set(first) & set(last)
-        held.append(first + last)
-        with own_streams(compile(committed_phases(second=10**6 + 2), read="indexed", loading=READ),
-                         share) as moved, pytest.raises(PlanChanged):
-            moved.set_state(ended)
-        earlier = compile(committed_phases(first=10**5, second=10**5 + 1), read="indexed", loading=READ)
-        with own_streams(earlier, share) as before_its_end:
-            before_its_end.set_state(place)
-        # No reader's position inside a phase it has read, or at a boundary that states no tokens its
-        # finished phases ended by: damaged, whatever its plan.
-        inside, untokened = json.loads(place), json.loads(ended)
-        inside[STEP_PHASES]["position"] = None
-        del untokened[STEP_PHASES]["tokens"]
-        for damage in (inside, untokened):
-            with own_streams(loader, share) as damaged, pytest.raises(_position.MalformedPosition):
-                damaged.set_state(json.dumps(damage).encode())
-    trained = sorted(itertools.chain(*held))
-    assert len(trained) == len(set(trained))
-    if shares == 1:
-        assert trained == KEPT[:len(trained)]
+    def planned(**ends):
+        return compile(committed_phases(**ends), read="indexed", loading=READ)
+
+    loader, moved, earlier = planned(), planned(second=10**6 + 2), planned(first=10**5, second=10**5 + 1)
+    for shares in (1, 2):
+        held: list[list[int]] = []
+        for index in range(shares):
+            share = DataPartition(index, shares)
+            with own_streams(loader, share) as stream:
+                before, _ = read(loader, 4, stream)
+                place = stream.get_state()
+                read(loader, 2, stream)  # read past the step the run's commit ends the phases at, never trained
+            with own_streams(loader, share) as ending:
+                ended = ending.ending(ending.ending(place))
+                after, _ = read(loader, 20, ending)
+            saved = json.loads(ended)[STEP_PHASES]
+            assert [saved[name] for name in ("phase", "steps", "ends", "tokens")] == [2, 4, [4, 4],
+                                                                                       [10**6, 10**6 + 1]]
+            assert {phase for _, phase in before} == {Phase(0)} and {phase for _, phase in after} == {Phase(2)}
+            with own_streams(loader, share) as resumed:
+                resumed.set_state(ended)
+                assert json.loads(resumed.get_state()) == json.loads(ended), "saved again before any read"
+                assert read(loader, 20, resumed)[0] == after
+                # Rewound to the boundary on the stream that read on past it, it reads the third phase again.
+                resumed.set_state(ended)
+                assert read(loader, 20, resumed)[0] == after
+            first, _, last = shared_by_phase(first_pass(before + after, len(KEPT) // shares - 4))
+            assert first and last and not set(first) & set(last)
+            held.append(first + last)
+            with own_streams(moved, share) as changed, pytest.raises(PlanChanged):
+                changed.set_state(ended)
+            with own_streams(earlier, share) as before_its_end:
+                before_its_end.set_state(place)
+            # No reader's position inside a phase it has read, or at a boundary that states no tokens its
+            # finished phases ended by: damaged, whatever its plan.
+            inside, untokened = json.loads(place), json.loads(ended)
+            inside[STEP_PHASES]["position"] = None
+            del untokened[STEP_PHASES]["tokens"]
+            for damage in (inside, untokened):
+                with own_streams(loader, share) as damaged, pytest.raises(_position.MalformedPosition):
+                    damaged.set_state(json.dumps(damage).encode())
+        trained = sorted(itertools.chain(*held))
+        assert len(trained) == len(set(trained))
+        if shares == 1:
+            assert trained == KEPT[:len(trained)]
 
 
 @contextlib.contextmanager
