@@ -809,9 +809,16 @@ def _runs_and_walked_rows() -> list[Row]:
 
         found.append(Row(gen, f"4B-step-{width}", walked_4b))
 
-    def gated_coop_256():
-        from dew.nn.mixers.attention import gated as gate
+    return found
 
+
+def _gated_coop_rows() -> list[Row]:
+    from dew.nn.mixers.attention import gated as gate
+
+    docs12k = jnp.concatenate([jnp.ones((1, 6144), jnp.int32), jnp.full((1, 6144), 2, jnp.int32)], axis=1)
+    sp12k_packed = template.spans(12288, 12288, 1, causal=True, segment_ids=docs12k)
+
+    def gated_coop_256():
         target = generation.gpu_target()
         qw, kw = _sd(1, 12288, 16, 256), _sd(1, 12288, 4, 256)
         fwd = jax.eval_shape(
@@ -868,10 +875,7 @@ def _runs_and_walked_rows() -> list[Row]:
 
         return KernelCase("d256-coop-chunks-gated", lambda: (step, (qw, kw, kw, qw, qw))), judge
 
-    for gen in ("sm100", "sm103"):
-        found.append(Row(gen, "d256-coop-chunks-gated", gated_coop_256, ops="without"))
-
-    return found
+    return [Row(gen, "d256-coop-chunks-gated", gated_coop_256, ops="without") for gen in ("sm100", "sm103")]
 
 
 def _edge_rows() -> list[Row]:
@@ -939,7 +943,7 @@ def _edge_rows() -> list[Row]:
 
 COMPILE_ROWS: list[Row] = [*_forward_rows(), *_backward_rows(), *_decode_rows(), *_wide_rows(),
                            *_schedule_rows(), *_prologue_and_ultra_rows(), *_runs_and_walked_rows(),
-                           *_edge_rows()]
+                           *_gated_coop_rows(), *_edge_rows()]
 ROW_BATCH = 4
 
 
