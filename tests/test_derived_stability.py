@@ -21,7 +21,6 @@ class owes finiteness and exact zeros (docs/design/testing.md)."""
 import contextlib
 import dataclasses
 import functools
-from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
@@ -50,28 +49,6 @@ FORMS = ["fast", "accurate"]
 """The forms each derived walk is held under."""
 
 
-def _assert_finite_arms(arms: list[tuple[str, str, Callable]], truth_fn, draw, *, seeds: int,
-                        empty=None) -> None:
-    """Evaluate one float64 truth per seed and verify every `(label, forms, dew_fn)` arm against it."""
-    truth_of = attention_suite._cached_truth(truth_fn, jax.local_devices(backend="cpu")[0])
-    for seed in range(seeds):
-        inputs = draw(seed)
-        with jax.enable_x64(new_val=True):
-            truth = jax.tree.leaves(truth_of(*widened(jax.device_get(inputs))))
-        for label, forms, dew_fn in arms:
-            with derived(forms):
-                outputs = dew_fn(*inputs)
-            if empty is not None:
-                attention_suite._held_empty(empty, outputs, f"{label} seed {seed}")
-            for (path, mine), wide in zip(jax.tree_util.tree_leaves_with_path(outputs), truth, strict=True):
-                mine = np.asarray(mine)
-                rounded = np.asarray(wide, np.float64).astype(mine.dtype)
-                lost = np.isfinite(rounded.astype(np.float32)) & ~np.isfinite(mine.astype(np.float32))
-                assert not lost.any(), (
-                    f"{label}{jax.tree_util.keystr(path)} seed {seed}: {int(lost.sum())} "
-                    "values not finite where the truth's rounded to their dtype are")
-
-
 DERIVED_FAMILY_BATCHES = attention_suite._bucket_batches(
     attention_suite.TEMPLATE_FAMILIES, attention_suite._structure_key, limit=6,
     weight_fn=lambda name: attention_suite._family_weight(name, factor=3), max_weight=256,
@@ -86,22 +63,22 @@ def test_the_derived_attention_is_finite_where_the_truth_is_on_every_family(batc
     each family's draws, sharing compiled XLA programs and float64 truths across structure-grouped batches."""
     for name in batch:
         base = attention_suite.FAMILIES[name]
-        seeds = attention_suite.SEEDS[name]
+        spans_key, _ = attention_suite._structure_key(name)
         for dtype, forms_list in ((None, FORMS), ("float16", ("fast",))):
             family = base if dtype is None else base.retyped(dtype)
             draw = attention_suite._cast(family, family.draw)
             truth = attention_suite._cached_reference_fn(*attention_suite._reference_key(family),
                                                          anchored=True)
-            spans_key = attention_suite._spans_key(family.spans)
-            arms = []
+            arms = {}
             for forms in forms_list:
                 with derived(forms):
                     natural, accurate = attention_route.run_forms()
                     differentiated = attention_suite._jitted_mainloop(
-                        "portable", spans_key, (("accurate", accurate), ("natural", natural)),
-                        dropping=False)
-                arms.append((f"portable derived {forms} {family.dtype} {name}", forms, differentiated))
-            _assert_finite_arms(arms, truth, draw, seeds=seeds, empty=family.empty)
+                        "portable", spans_key, (("accurate", accurate), ("natural", natural)))
+                arms[forms] = derived(forms)(differentiated)
+            attention_suite.assert_finite(arms, truth, draw, f"portable derived {family.dtype} {name}",
+                                          seeds=attention_suite.SEEDS[name], empty=family.empty)
+
 
 def _rows(rows, dtype, width: int = 8):
     """A call's operand of one batch row and head, `rows` its first components (each row's rest zero)."""

@@ -85,19 +85,18 @@ from dew.nn.kernels.templates.attention_mosaic_forward import (
     SplitOutput,
     _codes_of,
     _forward_allocations,
-    _plain_walk,
+    _inference_walk,
     _training_walk,
     certified_walk,
     column_slices,
     folded_form,
-    forward_block_plan,
     forward_products,
     forward_stream_blocks,
     logits_ahead,
-    rewalks_in_place,
     ring_stages,
     scaled_forward,
     scales_into,
+    uniform_columns,
 )
 from dew.nn.kernels.templates.attention_mosaic_fused import (
     dq_summed,
@@ -118,9 +117,9 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     bounding_keys,
     bundle,
     bundle_of,
-    entrywise_hook,
     extents,
     fewer_rows,
+    forward_block_plan,
     forward_reduces,
     fuses,
     held_walked,
@@ -431,11 +430,14 @@ class MosaicForward(_Mainloop[Tiles]):
                      drop=drop, rounds=self.rounds,
                      query=Hook(self.query_mod, tuple(map(Side, query_params, self.query_kinds))))
 
-    def _walk_setup(self, query, key, value, start, end, query_ids, key_ids, score_params, output_params,
-                    initial, drop, table, sources, scales, query_params, *, residuals: Kept, interpret: bool,
-                    config: Tiles, pricing: bool):
-        """Shared walk setup for `_main_launch` and `_fwd` so pricing and execution pass identical statics
-        to `tuning.lowered_once`."""
+    def _dispatched(self, query, key, value, start, end, query_ids, key_ids, score_params, output_params,
+                    initial, drop=None, table=None, sources=None, scales=None, query_params=(), *,
+                    residuals: Kept, interpret: bool, config: Tiles, pricing: bool = False):
+        """Prepare a single walk shared by certification, pricing and execution.
+
+        Delay its arrays until the chosen branch traces. Pricing emits the main launch only.
+        A scaled rewalk can take over the raw buffers before the call finishes them.
+        """
         hooks = self._hooks(score_params, output_params, initial, drop, query_params)
         spans = self.spans(start, end, query_ids, key_ids)
         target = self.launch_target()
@@ -457,63 +459,34 @@ class MosaicForward(_Mainloop[Tiles]):
                 "counts": True if pricing else not self.scaled, "registered": registered,
                 "tmem_columns": target.tmem_columns}
         scaled = (self.scaled or (self.cached(table, sources, scales) and not self.bounded)) and not decides
-        return hooks, spans, decides, family, products, form, scaled
+        if not pricing and (reason := refused(query.dtype, query.shape[3], value.shape[3], hooks,
+                                             backward=False, family=family)):
+            raise NotImplementedError(reason)
 
-    def _walk_dispatch(self, query, key, value, spans, hooks, *, residuals: Kept, family, products, form,
-                       scaled: bool, decides: bool, table, sources, scales, config: Tiles):
-        """Single residual-dispatch owner returning `(spec, launch, finished, in_place, select)` for both
-        `_main_launch` and `_fwd`."""
-        match residuals:
-            case Kept.SPLIT:
+        def dispatched(*, into=None, active=None, raw=False):
+            if residuals is Kept.SPLIT:
                 if scales is not None:
                     raise NotImplementedError("a quantized cache's keys are read by inference alone")
-                spec, launch, finished, select = _training_walk(
-                    query, key, value, spans, hooks, scaled=scaled,
-                    out_dtype=self.out_dtype or query.dtype, **form)
-                return spec, launch, finished, False, select
-            case Kept.NONE | Kept.OUTPUT:
-                in_place = self.rewalks_in_place(family, config, query, value, self.launch_target())
-                return _plain_walk(query, key, value, spans, hooks, rows=residuals is Kept.OUTPUT,
-                                   out_dtype=self.out_dtype, masked=self.masked, splits=self.splits,
-                                   table=table, sources=sources, subtracted=self.subtracted, scales=scales,
-                                   parts=self.parts, scaled=scaled, decides=decides, in_place=in_place,
-                                   in_key=self.reads_key_slot(family), products=products, **form)
+                walk = _training_walk(query, key, value, spans, hooks, scaled=scaled,
+                                      out_dtype=self.out_dtype or query.dtype, **form)
+            else:
+                walk = _inference_walk(
+                    query, key, value, spans, hooks, rows=residuals is Kept.OUTPUT, out_dtype=self.out_dtype,
+                    masked=self.masked, splits=self.splits, table=table, sources=sources,
+                    subtracted=self.subtracted, scales=scales, parts=self.parts, scaled=scaled,
+                    decides=decides, flagged=self.rewalks_in_place(family, config, query, value, target),
+                    in_key=self.reads_key_slot(family), products=products, **form)
+            spec, launch, finished, in_place, select = walk
+            if pricing:
+                return launch(spec, None)
+            outputs = algebra.walked_launches(spec, launch, in_place=in_place, into=into, active=active,
+                                             select=select)
+            return (outputs, finished) if raw else finished(outputs)
 
-    def _main_launch(self, query, key, value, start, end, query_ids, key_ids, score_params, output_params,
-                     initial, drop=None, table=None, sources=None, scales=None, query_params=(), *,
-                     residuals: Kept, interpret: bool, config: Tiles, pricing: bool = False):
-        """The main forward launch at `config` without its guarded rewalk (`_walk_dispatch`): traced by
-        `price_config` through `tuning.lowered_once` so the winning count's trace is held and reused."""
-        hooks, spans, decides, family, products, form, scaled = self._walk_setup(
-            query, key, value, start, end, query_ids, key_ids, score_params, output_params, initial, drop,
-            table, sources, scales, query_params, residuals=residuals, interpret=interpret, config=config,
-            pricing=pricing)
-        spec, launch, *_ = self._walk_dispatch(
-            query, key, value, spans, hooks, residuals=residuals, family=family, products=products, form=form,
-            scaled=scaled, decides=decides, table=table, sources=sources, scales=scales, config=config)
-        return launch(spec, None)
+        return hooks, decides, family, scaled, dispatched
 
     def _scaled_in_place(self, residuals: Kept, table) -> bool:
         return residuals is not Kept.SPLIT and self.splits == 1 and table is None and not self.in_key
-
-    def _dispatched(self, query, key, value, start, end, query_ids, key_ids, score_params, output_params,
-                    initial, drop=None, table=None, sources=None, scales=None, query_params=(), *,
-                    residuals: Kept, interpret: bool, config: Tiles):
-        hooks, spans, decides, family, products, form, scaled = self._walk_setup(
-            query, key, value, start, end, query_ids, key_ids, score_params, output_params, initial, drop,
-            table, sources, scales, query_params, residuals=residuals, interpret=interpret, config=config,
-            pricing=False)
-        if reason := refused(query.dtype, query.shape[3], value.shape[3], hooks, backward=False,
-                             family=family):
-            raise NotImplementedError(reason)
-
-        def dispatched():
-            return self._walk_dispatch(
-                query, key, value, spans, hooks, residuals=residuals, family=family, products=products,
-                form=form, scaled=scaled, decides=decides, table=table, sources=sources, scales=scales,
-                config=config)
-
-        return hooks, decides, family, scaled, dispatched
 
     def certified_walk(self, ba: tokamax.BoundArguments, config
                        ) -> Callable[[tuple, dict], jax.Array | tuple[jax.Array, ...]] | None:
@@ -529,10 +502,7 @@ class MosaicForward(_Mainloop[Tiles]):
             walk_kwargs = {k: v for k, v in kwargs.items()
                            if k not in ("return_residuals", "into_raw", "active")}
             *_, dispatched = self._dispatched(*args, **walk_kwargs, config=config)
-            spec, launch, finished, in_place, select = dispatched()
-            out = finished(algebra.walked_launches(spec, launch, in_place=in_place,
-                                                   into=kwargs.get("into_raw"), active=kwargs.get("active"),
-                                                   select=select))
+            out = dispatched(into=kwargs.get("into_raw"), active=kwargs.get("active"))
             return tuple(leaf for leaf in jax.tree.leaves(out) if isinstance(leaf, jax.Array))
 
         return walk_only
@@ -546,9 +516,7 @@ class MosaicForward(_Mainloop[Tiles]):
             table, sources, scales, query_params, residuals=residuals, interpret=interpret, config=config)
 
         if scaled or decides or self.bounded or hooks.rounds is not None or not algebra.headroom(value.dtype):
-            spec, launch, finished, in_place, select = dispatched()
-            return finished(algebra.walked_launches(spec, launch, in_place=in_place, into=into_raw,
-                                                    active=active, select=select)), None
+            return dispatched(into=into_raw, active=active), None
         may = algebra.may_scale(product.joined(value, self.parts), keys_axis=1,
                                 initial=None if initial is None else initial.acc,
                                 amplified=1.0 if drop is None else drop.reach)
@@ -592,18 +560,32 @@ class MosaicForward(_Mainloop[Tiles]):
     def tuning_config(self, config: Hashable) -> Hashable:
         return dataclasses.replace(config, mode=None) if isinstance(config, Tiles) and config.mode else config
 
-    def _pointwise_output(self, family: mosaic.Family, config: Tiles, query, value) -> bool:
-        if self.output_mod is None:
-            return False
-        tile = (config.block_q, _width(value.shape[-1], family, query.dtype))
-        return entrywise_hook(self.output_mod, self.output_kinds, self.output_dtypes, tile) is not None
+    @property
+    def _output(self) -> tuple | None:
+        return None if self.output_mod is None else (self.output_mod, self.output_kinds, self.output_dtypes)
 
     def rewalks_in_place(self, family: mosaic.Family, config: Tiles, query, value,
                          target: targets.GpuTarget | None = None) -> bool:
-        return config.mode[1] if config.mode is not None else rewalks_in_place(
-            family, query, value, tiles=config, masked=self.masked,
-            has_output_mod=self.output_mod is not None, in_key=self.reads_key_slot(family), target=target,
-            pointwise_output=self._pointwise_output(family, config, query, value), scaled=self.scaled)
+        """A masked or scaled rewalk uses uniform blocks in place. For a common walk,
+        keep its output buffers where copying them costs more than launching the rewalk.
+        """
+        if config.mode is not None:
+            return config.mode[1]
+        width = _width(value.shape[-1], family, query.dtype)
+        if (not family.rewalks or self.reads_key_slot(family)
+                or not all(uniform_columns(width, at.columns) for at in (config, config.relaunch))):
+            return False
+        if self.masked:
+            return True
+        if self.output_mod is not None and not forward_block_plan(
+                (config.block_q, width), config.columns, self.out_dtype, self._output).pointwise:
+            return False
+        if self.scaled:
+            return True
+        gpu = generation.gpu_target() if target is None else target
+        copied = 2 * math.prod(query.shape[:3]) * value.shape[-1] * jnp.dtype(query.dtype).itemsize
+        return (gpu.memory_rate is not None and gpu.launch_seconds is not None
+                and copied / gpu.memory_rate > 3 * gpu.launch_seconds)
 
     def _with_mode(self, ba, config: Tiles, target: targets.GpuTarget) -> Tiles:
         """Bind the program, not its prices. Another part can reuse its assembler verdict when it
@@ -808,6 +790,14 @@ class MosaicForward(_Mainloop[Tiles]):
                 return candidate
         return config
 
+    def _price_inputs(self, ba: tokamax.BoundArguments):
+        """Price the walk without hook code or hook operands, keeping the launch signature."""
+        op = self._hookless(output_kinds=(), output_dtypes=(), query_kinds=(), query_dtypes=(),
+                            query_widths=(), query_trig=())
+        plain = tokamax.BoundArguments(op, {**ba.arguments, "score_params": (), "output_params": (),
+                                            "query_params": ()})
+        return op, ba, tuning.shapes(plain.args), ba.arguments["residuals"]
+
     def price_config(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget, *,
                      issued: bool = False) -> float | None:
         """Price `config`'s main launch on `target` (`cost.launch_seconds` over `emission.work_of`), traced
@@ -818,18 +808,8 @@ class MosaicForward(_Mainloop[Tiles]):
         multiprocessor = target.architecture.multiprocessor
         if issued and (multiprocessor is None or multiprocessor.issue_interval is None):
             return None
-        hooks = ("score_params", "output_params", "query_params")
-        names = ("query", "key", "value", "start", "end", "query_ids", "key_ids", "score_params",
-                 "output_params", "initial", "drop", "table", "sources", "scales", "query_params")
-        operands = tuple(() if name in hooks else tuning.shapes(ba.arguments[name]) for name in names)
-        residuals = ba.arguments["residuals"]
-        hookless = self._hookless(
-            output_kinds=(), output_dtypes=(), query_kinds=(), query_dtypes=(), query_widths=(),
-            query_trig=())
         proxy = dataclasses.replace(config, mode=None) if config.mode is not None else config
-        # Its launches as their emission counted them (`forward_price_work`, cached across calls and split
-        # counts): None where one is uncounted or under control flow, its price unknown.
-        if not (found := forward_price_work(hookless, ba, operands, residuals, proxy, target)):
+        if not (found := forward_price_work(*self._price_inputs(ba), proxy, target)):
             return None
         # Softmax waits on logits and PV waits on softmax (`serial`) on shared-memory `WgmmaIssuer`, and
         # non-overlapping families (`not products_overlap`, `mma.sync`) complete each product serially before
@@ -1146,11 +1126,8 @@ class MosaicForward(_Mainloop[Tiles]):
         value_width = value_columns(full_v, config.columns)
         training = arguments.get("residuals") is Kept.SPLIT
         out_dtype = None if self.out_dtype is None else jnp.dtype(self.out_dtype)
-        output_spec = (None if self.output_mod is None
-                       else (self.output_mod, self.output_kinds, self.output_dtypes))
-        plan = forward_block_plan(full_v, config.columns, out_dtype,
-                                  has_output_mod=self.output_mod is not None, training=training,
-                                  output=output_spec, rows=config.block_q)
+        plan = forward_block_plan((config.block_q, full_v), config.columns, out_dtype, self._output,
+                                  training=training)
         page = _page(ba)
         deciding = self.deciding(ba, config, target=target) if decides is None else decides
         stages = ring_stages(family, config, self.keys)
@@ -1307,10 +1284,7 @@ class MosaicForward(_Mainloop[Tiles]):
                                     self.query_mod, self.query_kinds, self.query_dtypes, self.query_widths,
                                     self.query_trig)),
                                 prescaled=spec.prescale != 1.0, rewalk_prescaled=taken != 1.0,
-                                out_dtype=self.out_dtype,
-                                has_output_mod=self.output_mod is not None,
-                                output=(None if self.output_mod is None
-                                        else (self.output_mod, self.output_kinds, self.output_dtypes)))
+                                out_dtype=self.out_dtype, output=self._output)
 
     def refusal(self, ba: tokamax.BoundArguments, family: mosaic.Family) -> Refusal | None:
         query, value = ba.arguments["query"], ba.arguments["value"]
@@ -1869,9 +1843,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         """Price `config`'s backward launches on `target` as `(unpriced, seconds)`, or None if uncountable."""
         if ba.arguments["score_params"]:
             return None
-        names = ("query", "key", "value", "dout", "start", "end", "query_ids", "key_ids", "score_params",
-                 "initial", "residuals", "drop")
-        operands = tuple(tuning.shapes(ba.arguments[name]) for name in names)
+        operands = tuning.shapes(ba.args)
         hookless = self._hookless(score_slopes=(0, 0), score_reads=(False, False))
         with generation.assumed(target):
             if not (found := backward_price_work(hookless, ba, operands, config, target, DQ_KERNEL)):

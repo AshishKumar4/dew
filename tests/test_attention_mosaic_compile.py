@@ -314,8 +314,7 @@ def _backward_rows() -> list[Row]:
             if op._has_config(ba, target):
                 if gen == "sm120" and not accurate and hooks == "none" and width in (128, 256):
                     cfg = op.derived(ba, target)
-                    assert cfg and cfg.fused and cfg.columns == 1 and op.legal(ba, cfg, target)
-                    assert width != 256 or cfg.shared_keys
+                    assert cfg and op.legal(ba, cfg, target)
 
                 def backward(q, k, v, do, saved):
                     g = attention_mosaic.backward(q, k, v, spans, hooked, do, residuals=saved,
@@ -831,6 +830,22 @@ def _edge_rows() -> list[Row]:
     found: list[Row] = []
     sp4k = template.spans(4096, 4096, 1, causal=True)
     q_d, k_d = _sd(2, 4096, 16, 256), _sd(2, 4096, 4, 256)
+
+    # Check the fused training schedules at their 4096-token, 16/4-head shape.
+    # Short 512-token probes can be cheaper in two launches.
+    for width in (128, 256):
+        def fused(width=width):
+            q, k = _sd(1, 4096, 16, width), _sd(1, 4096, 4, width)
+            shapes = _abstract_residuals(q.shape)
+            target = generation.gpu_target()
+            op, ba = _bound_backward(q, k, sp4k, shapes)
+            cfg = op.derived(ba, target)
+            assert cfg and cfg.fused and cfg.columns == 1 and op.legal(ba, cfg, target)
+            assert cfg.consumers == attention_mosaic.bundle_of(cfg, q.dtype, target=target).consumers
+            assert width != 256 or cfg.shared_keys
+            return _fast_backward_case(f"fused-{width}", q, k, sp4k, shapes, cfg), _spill_free_binaries
+
+        found.append(Row("sm120", f"fused-{width}", fused, ops="without"))
 
     def ringed_coop():
         from dew.nn import programs

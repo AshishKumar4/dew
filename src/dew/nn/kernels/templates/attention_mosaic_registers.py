@@ -106,7 +106,7 @@ def _epilogue_registers(family: mosaic.Family, carried: list, block_q: int, valu
     if (residuals or not family.budgets_registers or family.places_on_role
             or finishes_whole(family, block_q, value_width)):
         return 0
-    block = plan or BlockPlan(split=False, out_dtype=None, output_hook=False)
+    block = plan or BlockPlan(None)
     ed = dtype if block.out_dtype is None else block.out_dtype
     w = block.epilogue_chunk(family, value_width, dtype, rows=block_q, training=residuals,
                              masked=masked) or value_width
@@ -302,7 +302,6 @@ class ForwardRegisters:
     prescaled: bool = False
     rewalk_prescaled: bool = False
     out_dtype: Any = None
-    has_output_mod: bool = False
     output: tuple | None = None
 
     def __post_init__(self):
@@ -334,9 +333,8 @@ class ForwardRegisters:
             return max(before, peaks_registers(family, tiles, self.dtype, params=self.params, width=width))
         padded_v = _width(self.value_width, family, self.dtype)
         value_width = value_columns(padded_v, columns or tiles.columns)
-        plan = forward_block_plan(padded_v, columns or tiles.columns, self.out_dtype,
-                                  has_output_mod=self.has_output_mod, training=self.residuals,
-                                  output=self.output, rows=tiles.block_q)
+        plan = forward_block_plan((tiles.block_q, padded_v), columns or tiles.columns, self.out_dtype,
+                                  self.output, training=self.residuals)
         from dew.nn.kernels.templates.attention_mosaic_forward import logits_ahead
 
         ahead = tiles.ahead is not False and not scopes_products(family) and logits_ahead(

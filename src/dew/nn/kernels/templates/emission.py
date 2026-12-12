@@ -189,6 +189,7 @@ class _Shared:
     warps' (`triton_warps`), which a value's registers a thread spread over (`liveness.words`)."""
     expansions: dict[jax_core.JaxprEqn, tuple | None] = dataclasses.field(default_factory=dict)
     prices: dict[jax_core.JaxprEqn, Work] = dataclasses.field(default_factory=dict)
+    lifetimes: dict[tuple, tuple] = dataclasses.field(default_factory=dict)
     touched: set[int] = dataclasses.field(default_factory=set)
     numbering: "_Numbering" = dataclasses.field(default_factory=lambda: _Numbering())
     """Its static values' numbers (`_Counting.number`), every count of it numbering alike."""
@@ -612,6 +613,18 @@ Number = int | bool
 False; True a binder's static value it names no number of (`_Counting.mark`)."""
 
 
+class _Live(NamedTuple):
+    """One equation's live outputs, operands handed to callees and local register pressure."""
+    equation: jax_core.JaxprEqn
+    used: tuple = ()
+    handing: tuple = ()
+    around: int = 0
+    peak: int = 0
+    held: tuple | None = None
+    at_peak: tuple | None = None
+    repeated: Sequence | None = None
+
+
 class _Counting:
     """A walk of a jaxpr as a warpgroup at `places` runs it (its concrete index along each axis it holds
     one on: its own along its warpgroups' axis, its CTA's along a cluster's, its warp's among its
@@ -869,56 +882,25 @@ class _Counting:
                 return np.asarray(atom.val)[()] if np.ndim(atom.val) == 0 else atom.val
             return held.get(atom)
 
-        equations, live, own, root, last = self.lifetimes(jaxpr, used)
-
-        def owner(atom):
-            return root.get(atom, atom)
-
-        words = functools.cache(functools.partial(liveness.words, laid=self.scope, threads=self.threads,
-                                                  indexed=self.shared.indexed))
-        around, enclosing, around_held = self.around, self.scope, self.around_held
-        describe = (liveness.descriptions(equations, enclosing, self.threads, self.shared.indexed, words)
-                    if _LIVE_POINTS.get() else None)
-        # The values it holds itself (its own refs, its equations' outputs, the inputs its caller hands it,
-        # `owned`): its other inputs are its caller's, held there, which no reading of them here frees. An
-        # accumulator its scope allocates holds registers from its first store (`liveness.first_stored`).
-        stored = liveness.first_stored(equations, set(own))
-        unwritten = {ref for refs in stored.values() for ref in refs}
-        kept = {variable for variable in own if variable in last and variable not in unwritten}
-        holding = sum(map(words, kept))
-        self.rose(around + holding, None if describe is None else around_held + describe(kept))
+        around, enclosing, held_around = self.around, self.scope, self.around_held
+        live, (initial, inputs), steps = self.lifetimes(jaxpr, used)
+        self.rose(around + initial, None if inputs is None else held_around + inputs)
         products: set = set()
-        views = liveness.Views()
-        # Each reduction's outputs by what it computes (`_computes`): one repeating it computes nothing, as
-        # the lowering's CSE merges it (Mosaic GPU's `canonicalize,cse`).
-        computed: dict = {}
-        for at, equation in enumerate(equations):
-            computes = _computes(equation)
-            if computes is not None and (first := computed.get(computes)) is not None:
-                held.update(zip(equation.outvars, (held.get(variable) for variable in first), strict=True))
-                for variable, original in zip(equation.outvars, first, strict=True):
+        for step in steps:
+            equation = step.equation
+            if step.repeated is not None:
+                for variable, original in zip(equation.outvars, step.repeated, strict=True):
+                    held[variable] = held.get(original)
                     self.mark(variable, self.number(original))
                 continue
-            if computes is not None:
-                computed[computes] = equation.outvars
             values = [read(atom) for atom in equation.invars]
-            # Its operands' value numbers (`number`), and which outputs past it read (`expansion`).
             given = [self.number(atom) for atom in equation.invars]
-            self.used = tuple(live.get(variable, 0) > 0 for variable in equation.outvars)
+            self.used, self.handing = step.used, step.handing
             self.returned = None
             self.sites.append(id(equation))
-            # Everything live here, its operands among them, held around a body it runs.
-            operands = {atom for atom in equation.invars if isinstance(atom, jax_core.Var)}
-            dying = {owner(atom) for atom in operands if last.get(owner(atom)) == at} & kept
-            views.taken(equation, owner)
-            # A value its views outlive held here, none of it handed to a body or written over in place.
-            freed = dying - views.backing(dying, last, at)
-            self.handing, handed = self.handed(equation, freed, owner)
-            handed_words = sum(map(words, handed))
-            self.around = around + holding - handed_words
-            if describe is not None:
-                self.around_held = around_held + describe(var for var in kept if var not in handed)
-            enclosing_values = self.around_held
+            self.around = around + step.around
+            if step.held is not None:
+                self.around_held = held_around + step.held
             if enclosing.regions:
                 self.scope = enclosing.regions.get(id(equation), enclosing)
             try:
@@ -927,27 +909,9 @@ class _Counting:
                 self.scope = enclosing
                 self.sites.pop()
                 self.around, self.handing, self.handed_constants = around, (), ()
-                self.around_held = around_held
-            # Its outputs but aliases' and a store's old value no equation reads (a ref's `swap`), whose
-            # load the lowering drops.
-            made = sum(words(variable) for variable in (*equation.outvars, *stored.get(at, ()))
-                       if not isinstance(variable, jax_core.DropVar) and variable not in root
-                       and variable not in views
-                       and (equation.primitive is not state.swap_p or variable in last))
-            # Its outputs in the registers of operands it reads for the last time where its lowering writes
-            # them in place (`_in_place`).
-            self.rose(around + holding + made - handed_words
-                      - _in_place(equation, {atom for atom in operands if owner(atom) in freed}, words,
-                                  self.scope),
-                      None if describe is None else enclosing_values + describe(
-                          var for var in equation.outvars if var in last))
-            made_here = {variable for variable in (*equation.outvars, *stored.get(at, ()))
-                         if last.get(variable, -1) > at and variable not in root and variable not in views}
-            made_here |= views.released(dying, last, at)
-            holding += sum(map(words, made_here)) - sum(map(words, dying))
-            kept = (kept | made_here) - dying
+                self.around_held = held_around
+            self.rose(around + step.peak, None if step.at_peak is None else held_around + step.at_peak)
             held.update(zip(equation.outvars, outputs, strict=True))
-            # A body it ran here states its outputs' provenance; else the operation's own (`numbered`).
             for variable, known in zip(equation.outvars, self.numbered_outputs(equation, given), strict=True):
                 self.mark(variable, known)
             self.fused(equation, outputs, live, products)
@@ -955,39 +919,81 @@ class _Counting:
         return [read(atom) for atom in jaxpr.outvars]
 
     def lifetimes(self, jaxpr: jax_core.Jaxpr, used: Sequence[bool] | None) -> tuple:
-        """`run`'s reading of `jaxpr`'s values' lifetimes: the equations its lowering emits for the outputs
-        read past it (`used`), how often each variable is read, the values it owns and the names one value
-        goes by (`owned`), and each value's last reader, the reductions the lowering merges reading none."""
-        # The equations the lowering emits (`_emitted_equations`), and how often a later one of them or the
-        # jaxpr's outputs read each variable: a swap's old value is live where read, and a multiply an add
-        # alone reads fuses with it (`fused`).
-        returned = tuple(atom for at, atom in enumerate(jaxpr.outvars) if used is None or used[at])
+        """Register pressure relative to the enclosing caller. Each region and unrolled trip has
+        its own layout. The count holds all those scopes through its root. A different caller can
+        hand the same body different ownership, aliases or live outputs.
+        """
+        allocated, self.allocated = self.allocated, 0
+        handed, self.handing = self.handing, ()
+        constants, self.handed_constants = self.handed_constants, ()
+        mask = None if used is None else tuple(used)
+        key = jaxpr, mask, allocated, handed, constants, id(self.scope), self.threads, _LIVE_POINTS.get()
+        if (found := self.shared.lifetimes.get(key)) is not None:
+            return found
+        returned = tuple(atom for at, atom in enumerate(jaxpr.outvars) if mask is None or mask[at])
         equations = _emitted_equations(jaxpr, returned)
         live = collections.Counter(atom for atoms in (*(equation.invars for equation in equations),
                                                       returned)
                                    for atom in atoms if isinstance(atom, jax_core.Var))
-        # Each value whose registers are another's (`root`: an alias's output its operand's, `_ALIASES`; a
-        # scope's or call's that its body returns as it was given, `liveness.passed`; a reduction repeating
-        # an earlier one's outputs the earlier one's, merged by the lowering's CSE, `_computes`) resolved
-        # before any lifetime is read, so a value lives to the last reader of any name it goes by and is
-        # released once. Its inputs its caller's operands, held there through it (`around`), but the refs
-        # it allocates and those its caller hands it (`owned`), one value where the caller hands one value
-        # at several names.
-        allocated, self.allocated = self.allocated, 0
-        own, root = self.owned(jaxpr, allocated)
-        # The repeated reductions the lowering merges, which read nothing of their own.
+        # Preserve the input order when forming the live set. An extra set conversion can
+        # reorder equal-width entries in a diagnostic when their variable hashes collide.
+        own = list(jaxpr.invars[-allocated:]) if allocated else []
+        root = {}
+        for inputs, groups in ((jaxpr.invars, handed), (jaxpr.constvars, constants)):
+            for group in groups:
+                first = inputs[group[0]]
+                own.append(first)
+                root.update((inputs[index], first) for index in group[1:])
         merged = _rooted(equations, root)
 
         def owner(atom):
             return root.get(atom, atom)
 
-        # Each value's last reader (the outputs' after every equation), and the registers a thread holds its
-        # live values in: its inputs (a loop trip's constants to the end) and constants it reads, each
-        # equation's outputs from it to their last reader.
         last = {owner(atom): at for at, equation in enumerate(equations) if at not in merged
                 for atom in liveness.read(equation) if isinstance(atom, jax_core.Var)}
         last.update((owner(atom), len(equations)) for atom in returned if isinstance(atom, jax_core.Var))
-        return equations, live, own, root, last
+        words = functools.cache(functools.partial(liveness.words, laid=self.scope, threads=self.threads,
+                                                  indexed=self.shared.indexed))
+        describe = (liveness.descriptions(equations, self.scope, self.threads, self.shared.indexed, words)
+                    if _LIVE_POINTS.get() else None)
+        stored = liveness.first_stored(equations, set(own))
+        unwritten = {ref for refs in stored.values() for ref in refs}
+        kept = {variable for variable in own if variable in last and variable not in unwritten}
+        holding = sum(map(words, kept))
+        initial = holding, None if describe is None else describe(kept)
+        views = liveness.Views()
+        steps = []
+        for at, equation in enumerate(equations):
+            if at in merged:
+                steps.append(_Live(equation, repeated=merged[at]))
+                continue
+            operands = {atom for atom in equation.invars if isinstance(atom, jax_core.Var)}
+            dying = {owner(atom) for atom in operands if last.get(owner(atom)) == at} & kept
+            views.taken(equation, owner)
+            # Views retain the original registers until the last reader of their backing value.
+            freed = dying - views.backing(dying, last, at)
+            handing, passed = self.handed(equation, freed, owner)
+            around = holding - sum(map(words, passed))
+            made = (*equation.outvars, *stored.get(at, ()))
+            added = sum(words(variable) for variable in made
+                        if not isinstance(variable, jax_core.DropVar) and variable not in root
+                        and variable not in views and (equation.primitive is not state.swap_p
+                                                       or variable in last))
+            reused = _in_place(equation, {atom for atom in operands if owner(atom) in freed}, words,
+                               self.scope)
+            held = peak = None
+            if describe is not None:
+                held = describe(var for var in kept if var not in passed)
+                peak = held + describe(var for var in equation.outvars if var in last)
+            steps.append(_Live(equation, tuple(live[var] > 0 for var in equation.outvars), handing,
+                               around, around + added - reused, held, peak))
+            made_here = {variable for variable in made
+                         if last.get(variable, -1) > at and variable not in root and variable not in views}
+            made_here |= views.released(dying, last, at)
+            holding += sum(map(words, made_here)) - sum(map(words, dying))
+            kept = (kept | made_here) - dying
+        found = self.shared.lifetimes[key] = live, initial, steps
+        return found
 
     def bind(self, jaxpr: jax_core.Jaxpr, static: Sequence[Number],
              constant_static: Sequence[Number]) -> None:
@@ -1592,22 +1598,6 @@ class _Counting:
             expansions[equation] = _expanded(equation)
         return expansions[equation]
 
-    def owned(self, jaxpr: jax_core.Jaxpr, allocated: int) -> tuple[list, dict]:
-        """A body's inputs it holds itself (`run`'s): the refs its scope allocates (its last `allocated`
-        inputs) and those its caller hands it to free (`handing`, taken here, `handed`), and each handed
-        input its caller handed as one value under another name, by that name (one value, live to the last
-        reading of either, `run`'s `root`)."""
-        handed, self.handing = self.handing, ()
-        constants, self.handed_constants = self.handed_constants, ()
-        names = [*((jaxpr.invars[at] for at in group) for group in handed),
-                 *((jaxpr.constvars[at] for at in group) for group in constants)]
-        root: dict = {}
-        own = list(jaxpr.invars[len(jaxpr.invars) - allocated:] if allocated else [])
-        for group in map(list, names):
-            own.append(group[0])
-            root.update((name, group[0]) for name in group[1:])
-        return own, root
-
     def handed(self, equation, dying: set, owner: Callable) -> tuple[tuple, list]:
         """The operands an equation whose body runs in its caller's registers reads for the last time
         (`dying`, by their owners), its body's to free, each dying at its last reading inside, out of what
@@ -1835,14 +1825,14 @@ _REGIONS = {pallas.run_scoped_p: _Counting.scoped, lax.while_p: _Counting.loop, 
 where it leaves them unknown."""
 
 
-def _rooted(equations: Sequence, root: dict) -> set[int]:
+def _rooted(equations: Sequence, root: dict) -> dict[int, Sequence]:
     """`root` (each value by the value whose registers it is, `_Counting.run`'s) taking `equations`' aliases'
     outputs (`_ALIASES`: each its operand's), the outputs a scope or a call returns as its operands
     (`liveness.passed`) and the outputs of a reduction repeating an earlier one's (the earlier's, as the
     lowering's CSE merges them, `_computes`); the positions of those repeats, which read nothing of their
     own."""
     first_computed: dict = {}
-    merged: set[int] = set()
+    merged: dict[int, Sequence] = {}
     for at, equation in enumerate(equations):
         if equation.primitive in _ALIASES:
             for variable, operand in zip(equation.outvars, equation.invars, strict=False):
@@ -1853,7 +1843,7 @@ def _rooted(equations: Sequence, root: dict) -> set[int]:
         computes = _computes(equation)
         first = None if computes is None else first_computed.setdefault(computes, equation.outvars)
         if first is not None and first is not equation.outvars:
-            merged.add(at)
+            merged[at] = first
             root.update((variable, root.get(original, original))
                         for variable, original in zip(equation.outvars, first, strict=True))
     return merged

@@ -21,6 +21,7 @@ import logging
 import os
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
+from types import ModuleType
 from typing import TYPE_CHECKING
 
 import jax
@@ -144,6 +145,11 @@ def _code(settings: StepSettings, modules: Sequence[object], step: Callable[...,
     if foreign:
         raise Unestablished(f"the optimizer factory {foreign[0]!r} the registry holds is none of Dew's, and "
                             "no identity states it")
+    # A model can state its own implementation. A module alias may call arbitrary user code
+    # outside the import closure, even when its current attributes are serializable.
+    for value in unread:
+        if isinstance(value, ModuleType):
+            raise Unestablished(f"the step reads {value.__name__}, outside its code closure")
     held = [] if stated_class(type(objective)) else [
         json.dumps(stated(type(objective), "the objective's class"), sort_keys=True)]
     # A value of the user's own code nothing of Dew's reads (a model of their own, `reached`'s second) is
