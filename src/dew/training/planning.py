@@ -1458,8 +1458,8 @@ class FitSearch[LossT, EffectsT]:
                 fit: bool, cached: bool) -> None:
         """Only a provisional search can reuse a miss when the state is placed."""
         if not fit and not self.provisional:
-            if cached:
-                self.executables.pop(key, None)
+            # A peer's miss can force a fresh compile despite a local entry.
+            self.executables.pop(key, None)
         elif not cached and executable is not None and not limit_exited(executable):
             self.executables.hold(key, executable, code_bytes(executable))
             self.holding.add(key)
