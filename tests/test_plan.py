@@ -1319,18 +1319,6 @@ LONG = 64
 LONG_BATCH = {"text": jnp.asarray((np.arange(ROWS * (LONG + 1)).reshape(ROWS, LONG + 1) * 7) % 64, jnp.int32)}
 
 
-KEY = """
-import json, sys
-sys.path.insert(0, "tests")
-from test_plan import BATCH, lm
-from dew.training.rungs import rung_key
-trainer = lm()
-state, _, _ = trainer.place()
-print(json.dumps(rung_key(trainer.objective.program_key(), (state, BATCH), [1, 2], trainer.device_mesh,
-                          settings=trainer._settings())))
-"""
-
-
 @dataclasses.dataclass(frozen=True)
 class Displayed:
     """A module configuration whose display is its instance's own, as a custom repr may make it."""
@@ -1343,9 +1331,9 @@ class Displayed:
 
 
 def test_a_rung_key_states_its_modules_configuration_not_their_display():
-    """A rung record's key states its modules as plain data (`dew._stated.stated`), not as they print: two
-    equal configurations whose displays differ name one record, another width another; a module holding an
-    array of JAX's, or a typed PRNG key, by its values, the same values one record and others another."""
+    """Equal settings share a record. A changed value, precision or forced route must search separately."""
+    from dew.nn.kernels.generation import chosen, run_precision
+    from dew.nn.numerics import MXFP8, NVFP4, Numerics
     from dew.training.rungs import rung_key
 
     trainer = lm()
@@ -1354,10 +1342,22 @@ def test_a_rung_key_states_its_modules_configuration_not_their_display():
     def key(module):
         return rung_key([module], (state, BATCH), [1, 2], trainer.device_mesh, settings=trainer._settings())
 
-    assert key(Displayed(4)) == key(Displayed(4)) != key(Displayed(8))
+    baseline = key(Displayed(4))
+    with run_precision(Numerics(MXFP8.dtypes)):
+        assert baseline == key(Displayed(4)) != key(Displayed(8))
+    programs = [baseline]
+    for setting in (run_precision(MXFP8), run_precision(NVFP4), chosen(narrow_copies="off")):
+        with setting:
+            programs.append(key(Displayed(4)))
+    assert len({entry["program"] for entry in programs if entry is not None}) == len(programs)
+    with jax.default_matmul_precision("highest"):
+        higher = key(Displayed(4))
+    with run_precision(Numerics(matmul="float32")):
+        assert higher is not None and key(Displayed(4)) == higher
+    with jax.default_matmul_precision("default"):
+        assert key(Displayed(4)) != higher
     zeros, ones = (key(Displayed(4, held=values)) for values in (jnp.zeros(2), jnp.ones(2)))
     assert zeros is not None and zeros == key(Displayed(4, held=jnp.zeros(2))) != ones
-    # A typed PRNG key by its key data, its key type beside it (train 1019's review, F1).
     first, second = (key(Displayed(4, held=jax.random.key(seed))) for seed in (0, 1))
     assert first is not None and first == key(Displayed(4, held=jax.random.key(0))) != second
 
@@ -1365,6 +1365,7 @@ def test_a_rung_key_states_its_modules_configuration_not_their_display():
 HELD_KEY = """
 import json
 from test_plan import BATCH, lm
+from dew.algebra.program import nameable, passes
 from dew.data.text import ByteTokenizer
 from dew.objectives.lm import LMObjective
 from dew.objectives.lm.objective import Samples
@@ -1372,17 +1373,14 @@ from dew.training.rungs import rung_key
 samples = Samples(prompt=[1, 2], max_new_tokens=2, decode=ByteTokenizer().decode)
 trainer = lm(objective=lambda model, seq_len: LMObjective(model, seq_len=seq_len, samples=samples))
 state, _, _ = trainer.place()
-print(json.dumps(rung_key(trainer.objective.program_key(), (state, BATCH), [1, 2], trainer.device_mesh,
-                          settings=trainer._settings())))
+with passes(without=nameable()):
+    print(json.dumps(rung_key(trainer.objective.program_key(), (state, BATCH), [1, 2], trainer.device_mesh,
+                              settings=trainer._settings())))
 """
 
 
 def test_a_rung_key_reads_the_code_its_steps_callables_run_not_every_file(tmp_path):
-    """An LM whose previews decode through a byte tokenizer's bound `decode`, as `dew train` builds one, keys
-    its rung record on the code its step's values run (`dew._code.reached`): an edit of a module none of it
-    imports keeps its key, one of the tokenizer's module changes it. Keyed on every file of Dew's (the bound
-    method no class of Dew's states), any edit changed it, and every test that trains read every file
-    (train 1598: 1,823 rows ran again for one kernel's edit)."""
+    """A callback keys on its reachable code. Unrelated source edits leave the record usable."""
     import shutil
     from pathlib import Path
 
@@ -1398,7 +1396,7 @@ def test_a_rung_key_reads_the_code_its_steps_callables_run_not_every_file(tmp_pa
         if edited is not None:
             edited.write_text(edited.read_text() + "\n# edited\n")
         return fresh(HELD_KEY, source=tree, platforms="cpu", cache_dir=tmp_path / "xla",
-                     variables={"XDG_CACHE_HOME": str(tmp_path)})
+                     variables={"XDG_CACHE_HOME": str(tmp_path), "PYTHONHASHSEED": "17" if edited else "31"})
 
     before = keyed()
     assert before is not None
@@ -1407,8 +1405,7 @@ def test_a_rung_key_reads_the_code_its_steps_callables_run_not_every_file(tmp_pa
 
 
 def shifted_once(batch):
-    """A device step of a user's (`dew.data.pipeline.DeviceStep`'s contract): each token one place on in the
-    vocabulary, inside the compiled step."""
+    """Shift each token one place inside the compiled step."""
     return {**batch, "text": (batch["text"] + 1) % 64}
 
 
@@ -1418,10 +1415,7 @@ def shifted_twice(batch):
 
 
 def test_two_runs_of_one_batch_shape_under_two_device_steps_keep_two_rung_records(monkeypatch, tmp_path):
-    """A rung record states the device steps its step runs over its batch first (the phase's,
-    `PhasePasses.device`): two fits reading one raw batch shape under two device steps keep a record each,
-    and a third under the first's steps reads its record (row 15197: the compiler's lookup named no device
-    step, so either started at the rung the other recorded)."""
+    """Separate two device transforms over the same input layout, then reuse the first record."""
     from affine_run import Replaying
 
     from dew.data.dataset import Loader
@@ -1475,13 +1469,9 @@ def test_a_compile_refused_for_device_memory_is_a_miss_and_any_other_failure_is_
 ])
 def test_a_tight_start_settles_the_split_beside_one_that_missed_and_compiles_once_warm(monkeypatch, tmp_path,
                                                                                         width, between):
-    """What a run pays at its start where its batch does not fit whole (the contract: a single
-    trace and compile most often): cold, the plan is the split seen to fit beside the next coarser seen
-    to miss, those `between`, each split compiled once at most, no more than the splits there are; warm,
-    the plan its cold start recorded (`keep_rung`, beside the compilation cache) is the first candidate,
-    one compile, its step the one it runs. The devices' memory lies between the fewest's need and the least
-    of the whole batch's and the first's, so both miss: the whole batch's need, its accumulator absent, is
-    not the most of every split's."""
+    """Warm starts compile the recorded split once. Reuse it only under the policy that measured it."""
+    from dew.nn.kernels.generation import chosen
+
     measured = {split: needs(monkeypatch, lm(split=split, width=width)) for split in {1, *between}}
     missing, fewest = min(measured[1], measured[between[0]]), measured[between[1]]
     assert fewest < missing, measured
@@ -1499,6 +1489,11 @@ def test_a_tight_start_settles_the_split_beside_one_that_missed_and_compiles_onc
     with Compiles("step") as compiles:
         trained(warm, steps=0)
     assert compiles.count == 1 and warm.plan["split"] == between[1]
+    if between == (1, 2):
+        free(monkeypatch, LIMIT)
+        with chosen(narrow_copies="off"):
+            cold_run.fit(Pipeline(Memory({"text": np.asarray(BATCH["text"])})).repeat().batch(ROWS), steps=1)
+        assert cold_run.plan["probes"][0]["split"] == 1
 
 
 def lowered_and_compiled(run: Callable[[], object]) -> tuple[int, int]:

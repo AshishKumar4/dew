@@ -34,9 +34,11 @@ from dew._records import JSON, json_value, record
 from dew._stated import Unestablished, stated
 from dew.communicators import loaded_program
 from dew.nn.kernels.generation import assumption, gpu_target
+from dew.nn.kernels.options import compiler_options
 from dew.nn.sharding import trace_context
 from dew.telemetry.instrumentation import StepFlops, step_flops
 from dew.training.ahead import computation_flags
+from dew.training.phase_passes import numerics_record
 
 _log = logging.getLogger(__name__)
 
@@ -54,15 +56,26 @@ def rung_records() -> Path | None:
     return _cache.kept_beside('dew-rungs', variable='DEW_RUNG_RECORDS', configured=True)
 
 
-RECORD_VERSION = 4
+RECORD_VERSION = 5
 """The identity a record names (`rung_key`); a record of another version is another run's."""
+
+
+def search_policy() -> tuple:
+    """Settings that can change a step's memory without changing any input shape.
+    Rule membership is independent of the process's hash seed."""
+    rules = {name: sorted(value) if isinstance(value, frozenset) else value
+             for name, value in vars(_cache.ALGEBRA.value).items()}
+    target = assumption()
+    mode = None if target is None else (target.generation, target.interpreted, target.portable)
+    return (numerics_record(), _cache.KERNEL_CHOICES.value, _cache.KERNEL_PINS.value,
+            rules, _cache.DERIVED.value, sorted(compiler_options().items()), mode)
 
 
 def rung_key(modules: Sequence[object], arguments: tuple[TrainState, Batch], splits: Sequence[int],
              mesh: Mesh, step: Callable[..., StepFn] | None = None, remat: str = "auto", *,
-             settings: StepSettings, device: Sequence[object] = ()) -> dict[str, JSON] | None:
-    """Identify a search before tracing by its full program settings, input layouts and mesh,
-    including the effective flags in order. A step without a stable identity keeps no record."""
+             settings: StepSettings, device: Sequence[object] = (), policy: tuple | None = None
+             ) -> dict[str, JSON] | None:
+    """Identify a search by its program settings, numerical policy, kernel choices and placement."""
     leaves, structure = jax.tree.flatten(arguments)
     configured = _configured(settings)
     if configured is None:
@@ -72,7 +85,8 @@ def rung_key(modules: Sequence[object], arguments: tuple[TrainState, Batch], spl
     try:
         traced = stated([list(modules), list(device), step, structure,
                          [[jax.typeof(leaf), leaf.sharding if isinstance(leaf, jax.Array) else None]
-                          for leaf in leaves], trace_context(), configured],
+                          for leaf in leaves], trace_context(), configured,
+                         search_policy() if policy is None else policy],
                         "the step a rung record names")
     except Unestablished as unstated:
         _log.info("the step keeps no rung record, its rung decided as it compiles: %s", unstated)
@@ -81,13 +95,11 @@ def rung_key(modules: Sequence[object], arguments: tuple[TrainState, Batch], spl
     limits = {f"{device.device_kind}, limit {device_memory(device).get('bytes_limit')}"
               for device in devices}
     devices_seen: list[JSON] = [*sorted(limits)]
-    # In their order, as XLA reads a flag given twice by its last value (row 10797: sorted, two orders of one
-    # flag's two values were one key).
+    # Repeated XLA flags take their last value, so preserve order.
     flags = computation_flags()
     allocator = sorted(f"{name}={value}" for name, value in os.environ.items()
                        if name.startswith(('XLA_PYTHON_CLIENT_', 'TF_GPU_ALLOCATOR')))
-    # The GPU its kernels are chosen for: this process's, or the one a CPU host builds for (`assumed`), so two
-    # builds for two GPUs of a generation (their multiprocessors) never share a record.
+    # Include the actual or compile-only target, including its multiprocessor count.
     target = (repr(gpu_target()) if jax.default_backend() == 'gpu' or assumption() is not None
               else jax.default_backend())
     try:
@@ -102,8 +114,7 @@ def rung_key(modules: Sequence[object], arguments: tuple[TrainState, Batch], spl
 
 
 def _configured(settings: StepSettings) -> Mapping[str, object] | None:
-    """State everything the program reads outside its lowering: the objective's trace settings,
-    optimizer, policy and execution options. Modules and step functions are covered separately."""
+    """The objective, optimizer and execution settings carried by the step itself."""
     from dew.objectives.base import stated_trace
 
     trace = stated_trace(settings.objective)
@@ -147,13 +158,13 @@ def _code(settings: StepSettings, modules: Sequence[object], step: Callable[...,
 
 def recorded_rung(modules: Sequence[object], arguments: tuple[TrainState, Batch], splits: Sequence[int],
                   mesh: Mesh, step: Callable[..., StepFn] | None = None, remat: str = "auto", *,
-                  settings: StepSettings, device: Sequence[object] = ()
+                  settings: StepSettings, policy: tuple, device: Sequence[object] = ()
                   ) -> tuple[Path | None, dict[str, JSON], JSON]:
     """Read the record for this step once. A pool uses it only on unanimous agreement."""
     def read() -> tuple[Path | None, dict[str, JSON], JSON]:
         directory = rung_records()
         key = None if directory is None else rung_key(modules, arguments, splits, mesh, step, remat,
-                                                       settings=settings, device=device)
+                                                       settings=settings, policy=policy, device=device)
         if directory is None or key is None:
             return None, {}, None
         path = directory / f"{hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()}.json"

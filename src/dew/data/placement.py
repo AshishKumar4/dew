@@ -18,7 +18,7 @@ class FirstFit:
     (`grain/_src/python/dataset/transformations/packing.py:250-266`).
 
     The one placement both of Dew's first-fit packers follow: a plan over documents' lengths alone
-    (`first_fit`), and the packer of a stream of them (`dew.data.packing._FittingPacked`)."""
+    (`first_fit`), and the packer of a stream of them (`dew.data.packing._FittingIterator`)."""
 
     def __init__(self, rooms: Sequence[int], bins: int, segments: int | None = None):
         if bins < 1:
@@ -71,18 +71,19 @@ class BestFit(FirstFit):
     most occupied cells summed over the fields, the first on ties. A saturated segment cap admits
     a further empty document only into an otherwise token-empty bin, as Grain's capacity mask does."""
 
-    def __init__(self, room: int, bins: int, segments: int | None = None, *, along: Sequence[int] = ()):
+    def __init__(self, room: int, bins: int, segments: int | None = None, *, along: Sequence[int] = (),
+                 token_fields: int = 1):
         super().__init__((room, *along), bins, segments)
+        self._fields, self._capacity = token_fields, room * token_fields + sum(along)
 
     def _chosen(self, sizes: Sequence[int]) -> int | None:
         size, rest = sizes[0], sizes[1:]
-        capacity = sum(self.rooms) if rest else self.rooms[0]
         chosen, fullest = None, -1
         for window, free in enumerate(self.free):
             other = self.others[window]
             if size > free or (rest and any(n > left for n, left in zip(rest, other, strict=True))):
                 continue
-            used = capacity - free - (sum(other) if rest else 0)
+            used = self._capacity - free * self._fields - (sum(other) if rest else 0)
             if self.segments is not None and self.held[window] >= self.segments and (used or any(sizes)):
                 continue
             if used > fullest:

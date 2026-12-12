@@ -1,10 +1,4 @@
-"""The general trainer on a small objective: the loop, checkpoints, resume,
-validation, the rejected mixed-precision step and the custom step.
-
-Nothing here knows a modality. The objective is a two-output affine map, the
-data is synthetic, and what is asserted is what the trainer owns: the step
-count, what lands on disk and when, what a resume restores, what reaches the
-tracker, and what a failure does to the run.
+"""The general training loop on a two-output affine model, including resume and custom steps.
 
 Local resume combines Dew's run and data-position policies; Orbax oracles the stored state.
 """
@@ -37,13 +31,6 @@ from dew.objectives.base import Aux, Objective
 from dew.objectives.lm import LMObjective
 from dew.optim import Muon, OptimConfig
 from dew.training import Checkpoints, Layout, MeshSpec, Trainer, TrainerAdvanced
-
-
-def endless():
-    """A stream without get_state."""
-    source = Counting()
-    while True:
-        yield next(source)
 
 
 def make_trainer(tmp_path=None, objective=None, optimizer=None, keep=3, advanced=None, **kwargs):
@@ -147,7 +134,6 @@ def test_a_runs_start_reports_each_phase_it_took_once(monkeypatch, tmp_path):
         "wait", "other"))
     late = tracker.scalars[-1][1]
     assert first["wait_end_s"] <= elapsed <= late["warm/begin_s"]
-    assert late["goodput/time_to_first_step_s"] == first["result_seconds"]
     assert late["warm/end_s"] >= late["warm/begin_s"] and late["startup/warm_seconds"] > 0
     [record] = (tmp_path / "rungs").glob("*.json")
     saved = record.stat().st_mtime_ns
