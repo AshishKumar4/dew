@@ -164,15 +164,9 @@ def _specs(case: dict, mesh: Mesh) -> list:
 
 @pytest.mark.parametrize("axis", ["data", "fsdp"])
 def test_a_projections_weight_gradient_leaves_its_map_as_its_placement_states(axis):
-    """A bf16 Dense's step at a 4B model's up projection (8 sequences of 4,096 tokens, 2,560 by 9,728) over
-    rows a two-device mesh splits, under `LAYOUT` with the GEMM template named, lowered for two compile-only
-    H100s: its forward gathers the weight where the layout splits it and moves nothing on a data axis; its
-    step reduce-scatters the weight's gradient back on fsdp and sums it whole on a data axis, moving no
-    activation between devices (the template's kernel an opaque call the partitioner would read whole);
-    and its temporaries are no more than the partitioner's step of the same product (`jnp.dot`, no map),
-    each compiled for H100s stating 128 MiB, below the step's need, so XLA's scheduler holds the least it can
-    and the temporaries are the route's alone (an H100's 80 GB lets it hold the step's twice over, 99.6 MB
-    against the partitioner's 49.8 MB; a compile-only GPU stated 0 bytes before row 8768)."""
+    """An up projection on two compile-only H100s. Its weight travels only where split, its rows
+    stay local and its bias gradient sums in fp32. The small device memory makes both routes minimize
+    temporary storage, exposing a separate output-sized bias add."""
     from dew.telemetry.instrumentation import hlo_instructions
     from dew.telemetry.trace import collective
 
@@ -209,57 +203,42 @@ def test_a_projections_weight_gradient_leaves_its_map_as_its_placement_states(ax
     assert step.memory_analysis().temp_size_in_bytes <= partitioner
 
 
-def test_a_projection_no_launch_takes_reduce_scatters_its_weight_gradient_to_its_placement():
-    """A bf16 Dense's step over rows a two-device fsdp mesh splits, its product one no launch takes (XLA's
-    own, as every product of a GH200's is): the partitioner's product, its kernel's gradient formed where the
-    layout places the kernel (`Realization.placed`, `projections._in_layer_product`), so the step
-    reduce-scatters it there and sums no weight-shaped value whole on every device, where a gradient formed
-    unconstrained before its formation tie was all-reduced whole and sliced past it (row 15877)."""
-    shapes = ((8, 256, 512), (512, 1024), (1024,), (8, 256, 1024))
-    mesh, placed = _placed("fsdp", shapes)
-    assert any(placed[1].sharding.spec)
-    with (generation.assumed("sm90"), generation.chosen(grouped_matmul="xla"), jax.set_mesh(mesh),
-          nn.logical_axis_rules(DEFAULT_RULES), placing(LAYOUT), _declared()):
-        step = jax.jit(with_gradients(_call({"axis": "fsdp"}))).lower(*placed).compile()
-    found = collectives(step)
-    assert "reduce-scatter" in {op for op, _ in found}, found
-    assert all(math.prod(each) < math.prod(shapes[1]) for op, values in found if op == "all-reduce"
-               for each in values), found
-
-
-def test_a_projection_no_launch_takes_in_a_tied_layer_runs_per_shard():
-    """A bf16 Dense's step over rows a two-device fsdp mesh splits, its product one no launch takes (XLA's
-    own), traced in a layer its decoder stack tied a layer early (`sharding.tied_at_layer`, row 15471): it
-    runs per shard as a launch's does (`mapped_shards`), its kernel gathered whole in the map and its partial
-    gradient formed there, the reduce-scatter the gather's transpose past it, which the stack's boundary
-    binds a layer behind; outside a tied layer it is the partitioner's, no map (row 15881), and so is a
-    kernel its layout replicates in a tied layer, which has no gather to defer (row 15908)."""
+def _unlaunched(*, tied=False, split=True):
+    """Count maps in the differentiated program and read the transfers left by the compiler."""
     import contextlib
 
     from reference_error import equations
 
     from dew.nn.sharding import tied_at_layer
 
-    shapes = ((8, 256, 512), (512, 1024), (1024,), (8, 256, 1024))
-    mesh, placed = _placed("fsdp", shapes)
+    mesh, placed = _placed("fsdp", ((8, 256, 512), (512, 1024), (1024,), (8, 256, 1024)))
+    assert any(placed[1].sharding.spec)
+    if not split:
+        placed[1] = placed[1].update(sharding=jax.sharding.NamedSharding(mesh, PartitionSpec()))
+    with (generation.assumed("sm90"), generation.chosen(grouped_matmul="xla"), jax.set_mesh(mesh),
+          nn.logical_axis_rules(DEFAULT_RULES), placing(LAYOUT if split else Layout(min_shard=2**40)),
+          _declared(), jax.numpy_dtype_promotion("strict"),
+          tied_at_layer() if tied else contextlib.nullcontext()):
+        step = jax.jit(with_gradients(_call({"axis": "fsdp"}))).trace(*placed)
+        maps = sum(eq.primitive.name == "shard_map" for eq in equations(step.jaxpr.jaxpr))
+        return maps, collectives(step.lower().compile()), placed[1].size
 
-    def traced(tied: bool, layout=LAYOUT, operands=placed):
-        with (generation.assumed("sm90"), generation.chosen(grouped_matmul="xla"), jax.set_mesh(mesh),
-              nn.logical_axis_rules(DEFAULT_RULES), placing(layout), _declared(),
-              jax.numpy_dtype_promotion("strict"), tied_at_layer() if tied else contextlib.nullcontext()):
-            step = with_gradients(_call({"axis": "fsdp"}))
-            return jax.make_jaxpr(step)(*operands), jax.jit(step).lower(*operands).compile()
 
-    def mapped(closed) -> int:
-        return sum(equation.primitive.name == "shard_map" for equation in equations(closed.jaxpr))
+@pytest.fixture(scope="module")
+def untied():
+    return _unlaunched()
 
-    maps = {}
-    for tied in (True, False):
-        closed, compiled = traced(tied)
-        maps[tied] = mapped(closed)
-        assert "reduce-scatter" in {op for op, _ in collectives(compiled)}, (tied, collectives(compiled))
-    assert maps[True] > 0 == maps[False], maps
-    # Its kernel replicated by a layout that splits no leaf of its size: the partitioner's, tied or not.
-    whole = [jax.ShapeDtypeStruct(each.shape, each.dtype, sharding=jax.sharding.NamedSharding(
-        mesh, PartitionSpec() if index == 1 else each.sharding.spec)) for index, each in enumerate(placed)]
-    assert mapped(traced(tied=True, layout=Layout(min_shard=2**40), operands=whole)[0]) == 0
+
+def test_a_projection_no_launch_takes_reduce_scatters_its_weight_gradient_to_its_placement(untied):
+    """A full sum before slicing would hold every layer's weight gradient (row 15877)."""
+    _, found, weight = untied
+    assert "reduce-scatter" in {op for op, _ in found}, found
+    assert all(math.prod(shape) < weight for op, arrays in found if op == "all-reduce" for shape in arrays)
+
+
+def test_a_projection_no_launch_takes_in_a_tied_layer_runs_per_shard(untied):
+    """Only a tied layer with a split weight defers a reduce-scatter (rows 15471, 15881 and 15908)."""
+    tied = _unlaunched(tied=True)
+    for _, transfers, _ in (tied, untied):
+        assert "reduce-scatter" in {op for op, _ in transfers}, transfers
+    assert tied[0] > 0 == untied[0] == _unlaunched(tied=True, split=False)[0]
