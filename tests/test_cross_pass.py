@@ -169,7 +169,9 @@ def _unrolled(looped, dtype):
 
 @attending("reference")
 @pytest.mark.parametrize("case", [
-    pytest.param(("hybrid", {"steps": 2}), id="two"),
+    pytest.param(("hybrid", {"steps": 2}), id="two",
+                 marks=pytest.mark.check1_shards(seeds=8, per_task=40, conditioning=256,
+                                                conditioning_per_task=128)),
     pytest.param(("hybrid", {"steps": 4}), id="four",
                  marks=pytest.mark.check1_shards(seeds=512, per_task=128)),
     pytest.param(("hybrid", {"steps": 3, "remat": True}), id="recomputed",
@@ -181,7 +183,8 @@ def _unrolled(looped, dtype):
                  marks=pytest.mark.check1_shards(seeds=128, per_task=32))])
 def test_a_loop_passing_messages_computes_its_passes_unrolled(case, request):
     """With nonzero gates, compare logits and every gradient to the passes unrolled by hand.
-    Each sharded case carries its sized count. The remaining cases sized at eight draws."""
+    The two-pass depth gradients stay undecided after eight draws and their redraws. Against
+    the reference as written, `seeds_for` sizes the weighed check at 256 independent draws."""
     form, loop = case
     looped = decoder(form, **loop)
     name = f"{form}, {loop}"
@@ -303,7 +306,8 @@ def test_a_cut_loops_part_is_on_par_with_its_passes_by_hand():
         return lambda *inputs: cut_part(run(*inputs))
 
     assert_as_exact(part(_results(looped.apply)), part(_unrolled(looped, jnp.float32)), _step_draw(looped),
-                    "hybrid cut, its part", seeds=CUT_PART_SEEDS, truth_fn=part(_unrolled(looped, jnp.float64)))
+                    "hybrid cut, its part", seeds=CUT_PART_SEEDS,
+                    truth_fn=part(_unrolled(looped, jnp.float64)))
 
 
 @attending("reference")
