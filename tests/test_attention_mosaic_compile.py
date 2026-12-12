@@ -624,10 +624,9 @@ def _schedule_rows() -> list[Row]:
                     return template.Hooks(output=Hook(lambda o, s: gate(o, s, "sigmoid"),
                                                       (Side(side, template.Kind.OUTPUT),)))
 
-                bound = [(op, op.bind(*a, residuals=kept, interpret=False)) for sc in (False, True)
-                         for op, a in (attention_mosaic._forward_call(
-                             qg, kg, kg, sp, build_hooks(qg), scale=None,
-                             natural=attention_mosaic.NATURAL, residuals=kept, scaled=sc),)]
+                bound = [attention_mosaic.bind_forward(
+                    qg, kg, kg, sp, build_hooks(qg), scale=None, natural=attention_mosaic.NATURAL,
+                    residuals=kept, scaled=sc, in_key=False) for sc in (False, True)]
                 cfg = bound[0][0].derived(bound[0][1], target)
                 assert isinstance(cfg, attention_mosaic.Tiles) and cfg.family == "tcgen05.chunks"
                 assert cfg.columns is None
@@ -808,7 +807,7 @@ def _gated_coop_rows() -> list[Row]:
                                                     dkv_family="tcgen05.keys", dkv_consumers=2,
                                                     dkv_blocks=(64, 128))
         assert not op.legal(ba, fused_keys, target)
-        # Auto selection remains on the walked two-launch schedule until native proof.
+        # The walked backward also covers long uninterrupted causal runs.
         derived = op.derived(ba, target)
         assert (derived is not None and not derived.fused and derived.family == "tcgen05.queries"
                 and derived.columns == 1 and derived.dkv.family == "tcgen05.keys"
@@ -827,6 +826,9 @@ def _gated_coop_rows() -> list[Row]:
 
         def judge(record: dict) -> None:
             _spill_free_binaries(record, primary="attention_forward", carries="attention_dkv_shared")
+            # Two consumers share one key stream. Dropping to one for raw fp32
+            # output rereads the keys for every second query tile.
+            assert _report_of(record, "attention_forward").threads >= 3 * 128
             for run in runs([record]):
                 names = [entry["kernel"] for entry in run.get("binaries", ())]
                 assert not any(n.startswith(("attention_dq", "attention_dkv_columns")) for n in names), names

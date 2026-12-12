@@ -106,11 +106,7 @@ def template_call(case: dict, implementation: str = "template"):
 
 
 def pulled(implementation: str, case: dict):
-    def run(q, k, v, sinks, dout):
-        out, pull = jax.vjp(template_call(case, implementation), q, k, v, sinks)
-        return (out, *pull(dout))
-
-    return run
+    return with_gradients(template_call(case, implementation))
 
 
 def _terms(case: dict):
@@ -308,6 +304,11 @@ def test_output_hook_precision_and_cotangent_scaling_contracts():
     or small cotangents beside large ones in both fast and accurate forms."""
     forms = tuple(attention_route.FORMS)
 
+    def compare(arms, reference, draw, label):
+        assert_as_exact(jax.jit(lambda *xs: {f: fn(*xs) for f, fn in arms.items()}),
+                        jax.jit(lambda *xs: dict.fromkeys(forms, reference(*xs))),
+                        draw, label, seeds=FEWEST_SEEDS)
+
     # bf16 hook reads un-narrowed fp32 output (row 15224).
     sp4 = template.spans(4, 4, 1, causal=False)
     def hook_bf16(gate):
@@ -326,10 +327,7 @@ def test_output_hook_precision_and_cotangent_scaling_contracts():
         return jnp.zeros(shp, jnp.bfloat16), jnp.zeros(shp, jnp.bfloat16), v, gate, jax.random.normal(
             k_c, shp, jnp.bfloat16)
 
-    assert_as_exact(
-        jax.jit(lambda *xs: {f: fn(*xs) for f, fn in arms_bf16.items()}),
-        jax.jit(lambda *xs: dict.fromkeys(forms, ref_bf16(*xs))), draw_bf16,
-        "output hook reads fp32 mean", seeds=FEWEST_SEEDS)
+    compare(arms_bf16, ref_bf16, draw_bf16, "output hook reads fp32 mean")
 
     # fp16 cotangent past fp16 max + small fp16 cotangent beside 2^32-raised column (row 15326).
     sp32 = template.spans(1, 32, 1, causal=False)
@@ -337,13 +335,12 @@ def test_output_hook_precision_and_cotangent_scaling_contracts():
     arms32 = {f: with_gradients(lambda q, k, v, acc=f == "accurate": attention_route.attend(
         q, k, v, sp32, h32, accurate=acc)) for f in forms}
     ref32 = with_gradients(lambda q, k, v: template.reference(q, k, v, sp32, h32))
-    assert_as_exact(
-        jax.jit(lambda *xs: {f: fn(*xs) for f, fn in arms32.items()}),
-        jax.jit(lambda *xs: dict.fromkeys(forms, ref32(*xs))),
+    compare(
+        arms32, ref32,
         lambda seed: (jnp.zeros((1, 1, 1, 16), jnp.float16), jnp.zeros((1, 32, 1, 16), jnp.float16),
                       jax.random.normal(jax.random.key(seed), (1, 32, 1, 16), jnp.float16)
                       .at[0, :, 0, 0].set(1 + 2 ** -10), jnp.ones((1, 1, 1, 16), jnp.float16)),
-        "output hook fp16 cotangent past max", seeds=FEWEST_SEEDS)
+        "output hook fp16 cotangent past max")
 
     sp4_1 = template.spans(1, 4, 1, causal=False)
     h_big = template.Hooks(output=Hook(lambda o: o.at[:, 0].multiply(2.0 ** 32)))
@@ -354,13 +351,12 @@ def test_output_hook_precision_and_cotangent_scaling_contracts():
         return jax.vjp(lambda v_in: template.reference(q, k, v_in, sp4_1, h_big), v)[1](do)[0][..., 1:]
 
     cot_sm = jnp.zeros((1, 1, 1, 16), jnp.float16).at[0, 0, 0, 0].set(1).at[0, 0, 0, 1].set(2 ** -13)
-    assert_as_exact(
-        jax.jit(lambda *xs: {f: fn(*xs) for f, fn in arms_sm.items()}),
-        jax.jit(lambda *xs: dict.fromkeys(forms, ref_sm(*xs))),
+    compare(
+        arms_sm, ref_sm,
         lambda seed: (jnp.zeros((1, 1, 1, 16), jnp.float16), jnp.zeros((1, 4, 1, 16), jnp.float16),
                       jax.random.normal(jax.random.key(seed), (1, 4, 1, 16), jnp.float16)
                       .at[0, :, 0, 0].set(2 ** -24), cot_sm),
-        "output hook small fp16 cotangent beside large", seeds=FEWEST_SEEDS)
+        "output hook small fp16 cotangent beside large")
 
 
 @pytest.mark.mesh(devices=8)
