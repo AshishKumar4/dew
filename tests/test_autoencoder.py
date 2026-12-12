@@ -22,19 +22,6 @@ from dew.nn.autoencoders import AutoencoderKL, StableDiffusionVAE
 IMAGE_SIZE = 8
 
 
-def tiny_vae(channels=(8, 16, 16), latent_shift=0.0, latent_scale=1.0, params=None):
-    model = AutoencoderKL(channels=channels, blocks_per_level=1, norm_groups=4, dtype=jnp.float32)
-    if params is None:
-        params = model.init(jax.random.PRNGKey(0), jnp.zeros((1, IMAGE_SIZE, IMAGE_SIZE, 3)))["params"]
-    return StableDiffusionVAE(model=model, params=params, dtype=jnp.float32,
-                              latent_shift=latent_shift, latent_scale=latent_scale)
-
-
-@pytest.fixture(scope="module")
-def autoencoder():
-    return tiny_vae()
-
-
 @pytest.fixture(scope="module")
 def image():
     return jax.random.uniform(
