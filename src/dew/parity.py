@@ -285,7 +285,7 @@ def _shared_intervals(parts: Sequence["_Draws"], tails: tuple[float, float]
     would draw alone: every part of a seed count resampled by that count's one stream (LOOK_RESAMPLES of
     them from the fixed key), each chunk of it drawn once for every part that reads it."""
     nothing = (float("nan"), float("nan"), float("nan"))
-    prepared, ratios, groups = [], [[] for _ in parts], {}
+    prepared, held, groups = [], [], {}
     for index, draws in enumerate(parts):
         mine, theirs = np.asarray(draws.mine, np.float64), np.asarray(draws.theirs, np.float64)
         # An error past float64 (+inf, a value not finite's) or none (NaN) resampled as an exact one, its
@@ -294,6 +294,7 @@ def _shared_intervals(parts: Sequence["_Draws"], tails: tuple[float, float]
         mine, theirs = np.where(unread, -np.inf, mine), np.where(unread, -np.inf, theirs)
         # Each arm's errors scaled once for the look, every chunk's product taking them as they are.
         prepared.append((mine, theirs, unread, (_Resampled(mine), _Resampled(theirs))))
+        held.append(np.empty((LOOK_RESAMPLES, mine.shape[1])))
         groups.setdefault(len(mine), []).append(index)
     for count, members in groups.items():
         rng = np.random.default_rng(0)
@@ -305,12 +306,12 @@ def _shared_intervals(parts: Sequence["_Draws"], tails: tuple[float, float]
             logged = functools.cache(lambda counts=counts: _logs_of(counts))
             for index in members:
                 arms = prepared[index][3]
-                ratios[index].append(_ratio_of_logs(*(arm.summed(counts, logged) for arm in arms)))
+                held[index][start:start + rows] = _ratio_of_logs(*(arm.summed(counts, logged)
+                                                                   for arm in arms))
     found = []
-    for (mine, theirs, unread, _), resampled in zip(prepared, ratios, strict=True):
-        held = np.concatenate(resampled)
+    for (mine, theirs, unread, _), resampled in zip(prepared, held, strict=True):
         found.append([nothing if unread[leaf] else (_pooled(mine[:, leaf], theirs[:, leaf]),
-                                                    *_quantiles(held[:, leaf], tails))
+                                                    *_quantiles(resampled[:, leaf], tails))
                       for leaf in range(mine.shape[1])])
     return found
 
@@ -535,13 +536,13 @@ def _geometrics(asked: Sequence[tuple[np.ndarray, int]], tails: tuple[float, flo
         if len(ratios):
             groups.setdefault((len(ratios), resamples), []).append(index)
     for (count, resamples), members in groups.items():
-        rng, means = np.random.default_rng(0), {member: [] for member in members}
+        rng, means = np.random.default_rng(0), {member: np.empty(resamples) for member in members}
         for start in range(0, resamples, LOOK_CHUNK):
             picks = rng.integers(0, count, (min(LOOK_CHUNK, resamples - start), count))
             for member in members:
-                means[member].append(asked[member][0][picks].mean(axis=1))
+                means[member][start:start + len(picks)] = asked[member][0][picks].mean(axis=1)
         for member in members:
-            ratios, held = asked[member][0], np.concatenate(means[member])
+            ratios, held = asked[member][0], means[member]
             found[member] = (float(np.exp(ratios.mean())), float(np.exp(np.quantile(held, tails[0]))),
                              float(np.exp(np.quantile(held, 1 - tails[1]))))
     return found
@@ -1780,7 +1781,11 @@ def _judgement(draws: _Draws, label: str, tails: tuple[float, float] = (LOWER_TA
     ratios = {} if ratios is None else ratios
     if bounds is None and looked and len(ratios) < len(draws.names):
         bounds = _look_intervals(ratioed, tails)
-    over, unresolved, pending = [], [], dict[int, _Typical]()
+    over: list[Finding] = []
+    unresolved: list[Finding | None] = []
+    # Each leaf left to its typical draw, with its slot in `unresolved`: that draw passes it or leaves it
+    # inconclusive (`_typical_verdict`), never over.
+    pending: dict[int, tuple[_Typical, int]] = {}
     for index, name in enumerate(draws.names):
         leaf, count = label + name, len(draws.mine)
         a, b = draws.mine[:, index], draws.theirs[:, index]
@@ -1799,11 +1804,8 @@ def _judgement(draws: _Draws, label: str, tails: tuple[float, float] = (LOWER_TA
                 ratioed, index, leaf, tails, contained=contained, typical=typical,
                 judged=None if bounds is None else bounds[index])
             if isinstance(found, _Typical):
-                # Its place in both lists, the one its typical draw decides kept once every such leaf's
-                # is found.
-                pending[index] = found
-                over.append(found)
-                unresolved.append(found)
+                pending[index] = found, len(unresolved)
+                unresolved.append(None)
             else:
                 ratios[index] = found
                 if found is not None:
@@ -1845,22 +1847,11 @@ def _judgement(draws: _Draws, label: str, tails: tuple[float, float] = (LOWER_TA
                                 f"{my_error:.3e} against {their_error:.3e} (`pooled_zero_rows`)"))
     if pending:
         # Every leaf left to its typical draw, its interval found with the others' from one stream
-        # (`_geometrics`), its finding taking the place it was given in the list it belongs to and leaving
-        # the other.
-        intervals = _geometrics([(each.ratios, each.resamples) for each in pending.values()], tails)
-        found_typical = {index: each.settled(interval)
-                         for (index, each), interval in zip(pending.items(), intervals, strict=True)}
-        ratios.update(found_typical)
-        by_typical = {id(pending[index]): found for index, found in found_typical.items()}
-
-        def placed(findings: list, kept: Callable[[Finding], bool]) -> list:
-            return [by_typical[id(each)] if isinstance(each, _Typical) else each for each in findings
-                    if not isinstance(each, _Typical)
-                    or ((found := by_typical[id(each)]) is not None and kept(found))]
-
-        over = placed(over, lambda found: found.rule != "inconclusive")
-        unresolved = placed(unresolved, lambda found: found.rule == "inconclusive")
-    return over, unresolved
+        # (`_geometrics`), its verdict in the slot it was given.
+        intervals = _geometrics([(each.ratios, each.resamples) for each, _ in pending.values()], tails)
+        for (index, (each, slot)), interval in zip(pending.items(), intervals, strict=True):
+            ratios[index] = unresolved[slot] = each.settled(interval)
+    return over, [found for found in unresolved if found is not None]
 
 
 DECIDING = frozenset({"pooled", "not finite"})
