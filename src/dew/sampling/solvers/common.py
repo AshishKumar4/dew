@@ -219,10 +219,11 @@ def _weighed_terms(row: jax.Array, operands: Sequence[Sequence[jax.Array]],
     return terms, powers
 
 
-def _sum(row: jax.Array, terms: Sequence[jax.Array], residuals: Sequence[tuple[int, jax.Array]] = ()
+def _sum(row: jax.Array, terms: Sequence[jax.Array | None], residuals: Sequence[tuple[int, jax.Array]] = ()
          ) -> jax.Array:
     """The step's sum of `terms`, one a column, and `residuals` weighed by `row` (`_formed`)."""
-    return _formed(row, [(term,) for term in terms], residuals)
+    products, powers = _weighed_terms(row, [() if term is None else (term,) for term in terms], residuals)
+    return aligned_sum(products, powers=powers, compensated=True)
 
 
 def _formed(row: jax.Array, operands: Sequence[Sequence[jax.Array]],
@@ -326,7 +327,7 @@ class Apart(NamedTuple):
         return (self.whole == 0) & (self.a != self.b) & self.finite & (weight[0] != 0)
 
 
-Term = jax.Array | Moved | Apart
+Term = jax.Array | Moved | Apart | None
 """A term a solved step weighs (`_weighted`)."""
 
 
@@ -356,7 +357,7 @@ def _weighted(row: jax.Array, terms: Sequence[Term], timed: jax.Array | None = N
     `timed`, where given, is the row's weights as the walk forms them from its times (`_timed_weights`):
     the step's derivatives in them are theirs, at every order."""
     # Each shifted difference's rounding weighed beside it, among the weights' residuals (`Moved.low`).
-    total = _sum(row, [term if isinstance(term, jax.Array) else term.whole for term in terms],
+    total = _sum(row, [term.whole if isinstance(term, (Moved, Apart)) else term for term in terms],
                  [(index, term.low) for index, term in enumerate(terms) if isinstance(term, Moved)])
     # The row's weights of the terms alone, its further columns (a shift, a kept weight) none of them. Every
     # product is formed exact from its factors' bits (`_sum`), so none flushes; a history's difference the
@@ -385,7 +386,8 @@ def _weighted(row: jax.Array, terms: Sequence[Term], timed: jax.Array | None = N
     # x = m = 1, their tangents 2^127 and -2^127) and each history's difference as its two
     # operands; and, where the row moves with the walk's times (`timed`), in them.
     operands = tuple((term.a, term.b) if isinstance(term, Apart) else
-                     (term.x,) if isinstance(term, Moved) else (term,) for term in terms)
+                     (term.x,) if isinstance(term, Moved) else () if term is None else (term,)
+                     for term in terms)
     formed = _formed(partnered, operands)
     if timed is not None:
         moving = _partnered(row, terms, timed)
@@ -562,14 +564,20 @@ def _tabled(x, depth: int, row: Rows, columns: int, orders: Sequence[int], alpha
     float64, `depth` points of rates back, and split in `x`'s dtype (`_split`), so a float64 walk weighs in
     float64 (ledger 2063); a grid of one point's none."""
     dtype = at_least_fp32(x.dtype)
-    ones = np.ones(depth - 1)
-    alphas, sigmas = np.concatenate([ones, alpha]), np.concatenate([ones, sigma])
-    rows = np.zeros((len(orders), columns))
-    with np.errstate(divide="ignore", invalid="ignore"):
-        for i, order in enumerate(orders):
-            rows[i] = row(np, order, alphas[i:i + depth], sigmas[i:i + depth], alpha[i + 1], sigma[i + 1])
+    orders_at = np.asarray(orders, np.int32)
+    rows = np.empty((len(orders), columns), np.float64)
+    if len(orders):
+        def histories(rates):
+            padded = np.pad(rates[:-1], (depth - 1, 0), constant_values=1)
+            return np.lib.stride_tricks.sliding_window_view(padded, depth).T
+
+        alphas, sigmas = histories(alpha), histories(sigma)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            for order in np.unique(orders_at):
+                at = np.flatnonzero(orders_at == order)
+                rows[at] = row(np, int(order), alphas[:, at], sigmas[:, at], alpha[at + 1], sigma[at + 1]).T
     return Tabled(jnp.zeros((depth, *x.shape), x.dtype), jnp.ones((depth,), dtype), jnp.ones((depth,), dtype),
-                  jnp.asarray(_split(rows, dtype)), jnp.asarray(orders, jnp.int32), jnp.zeros((), jnp.int32))
+                  jnp.asarray(_split(rows, dtype)), jnp.asarray(orders_at), jnp.zeros((), jnp.int32))
 
 
 def _timed_weights(state: Tabled, row: Rows, depth: int, alpha_t: jax.Array, sigma_t: jax.Array

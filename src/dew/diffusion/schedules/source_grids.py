@@ -36,6 +36,7 @@ from dew.nn.programs import on_host
 from dew.nn.sharding import rows_taken
 
 if TYPE_CHECKING:
+    from dew.diffusion.schedules.source import SourceSchedule
     from dew.diffusion.schedules.source_policy import FlowShift, Origin, SourcePolicy
 
 
@@ -437,11 +438,12 @@ def _transformed_grid(policy: SourcePolicy, steps: int, log_base: np.ndarray, lo
     return sigmas, times
 
 
-def _lambda_grid(policy: SourcePolicy, betas: np.ndarray, steps: int) -> tuple[np.ndarray, np.ndarray, float]:
+def _lambda_grid(policy: SourcePolicy, levels: tuple[np.ndarray, np.ndarray], steps: int
+                ) -> tuple[np.ndarray, np.ndarray, float]:
     """The paired sigma and model-time tables of a log-SNR class, with the
     terminal sigma its `final_sigmas_type` appends. Model times end as
     integers: the source stores them as int64."""
-    base, log_base = _training_sigmas(betas, policy)
+    base, log_base = levels
     if policy.flow_shift is not None:
         return _flow_sigmas(policy, steps, float(base[0]))
     last = policy.train_steps - policy.lambda_clipped
@@ -493,11 +495,12 @@ def flow_from_noise(shift: float, train_steps: int, steps: int) -> np.ndarray:
     return sigmas
 
 
-def _sigma_grid(policy: SourcePolicy, betas: np.ndarray, steps: int) -> tuple[np.ndarray, np.ndarray, float]:
+def _sigma_grid(policy: SourcePolicy, levels: tuple[np.ndarray, np.ndarray], steps: int
+                ) -> tuple[np.ndarray, np.ndarray, float]:
     """The paired tables of a variance-exploding class: its spacing
     interpolated out of the training table, then whatever sigma
     transformation it applies to that interpolated subset."""
-    base, log_base = _training_sigmas(betas, policy)
+    base, log_base = levels
     times = _spaced_times(policy.spacing, train_steps=policy.train_steps, steps=steps,
                           offset=policy.offset, last=policy.train_steps, extra=0,
                           rounded=False)
@@ -514,7 +517,8 @@ def _sigma_grid(policy: SourcePolicy, betas: np.ndarray, steps: int) -> tuple[np
     return np.append(sigmas, terminal), times, prior
 
 
-def _stage_grid(policy: SourcePolicy, betas: np.ndarray, steps: int) -> tuple[np.ndarray, np.ndarray, float]:
+def _stage_grid(policy: SourcePolicy, levels_at: tuple[np.ndarray, np.ndarray], steps: int
+                ) -> tuple[np.ndarray, np.ndarray, float]:
     """The same tables refined with the stage row each interval evaluates.
 
     KDPM2 reads the geometric mean of the interval's ends, its ancestral
@@ -524,8 +528,8 @@ def _stage_grid(policy: SourcePolicy, betas: np.ndarray, steps: int) -> tuple[np
     inverse of the stage sigma in the training table. The interval that
     lands on zero has no stage evaluation and carries zero.
     """
-    _, log_base = _training_sigmas(betas, policy)
-    sigmas, times, prior = _sigma_grid(policy, betas, steps)
+    _, log_base = levels_at
+    sigmas, times, prior = _sigma_grid(policy, levels_at, steps)
     levels = np.asarray(sigmas, np.float64)
     following = levels[1:]
     if policy.kind == "KDPM2AncestralDiscrete":
@@ -564,7 +568,7 @@ def _flow_grid(policy: SourcePolicy, flow: FlowShift, steps: int, tokens: int | 
         # shifted statically when it is not shifting dynamically; the
         # shift below then lands on this seed a second time, as the
         # source's own two passes do.
-        trained = np.linspace(1, count, count, dtype=np.float32)[::-1].astype(np.float64) / count
+        trained = np.asarray([count, 1], dtype=np.float32).astype(np.float64) / count
         if not flow.dynamic:
             trained = _shifted(flow, trained, tokens)
         times = np.linspace(float(trained[0]) * count, float(trained[-1]) * count, steps)
@@ -597,11 +601,10 @@ def _edm_grid(policy: SourcePolicy, steps: int) -> tuple[np.ndarray, np.ndarray,
             float(np.sqrt(high ** 2 + 1)))
 
 
-def sampling_grid(policy: SourcePolicy, betas: np.ndarray, prediction: PredictionTransform,
-                  steps: int, tokens: int | None, origin: Origin) -> tuple[Process, jax.Array]:
-    """Build one family's native tables and descending times from already resolved controls."""
-    if type(steps) is not int or steps < 1:
-        raise ValueError("The sampling count must be a positive integer")
+def sampling_grid(source: SourceSchedule, steps: int, tokens: int | None, origin: Origin
+                  ) -> tuple[Process, jax.Array]:
+    """Build one inference grid, reusing the training noise levels shared by all step counts."""
+    policy, prediction = source.policy, source.prediction
     if policy.flow is not None:
         sigmas, times, prior = _flow_grid(policy, policy.flow, steps, tokens, origin)
         schedule = FlowGrid(sigmas, np.append(times, 0.0), prior)
@@ -609,19 +612,19 @@ def sampling_grid(policy: SourcePolicy, betas: np.ndarray, prediction: Predictio
     if policy.family in ("tabulated", "lambda") and steps > policy.train_steps:
         raise ValueError("The sampling count must fit the training table")
     if policy.family == "tabulated":
-        return _tabulated(policy, betas, prediction, steps)
+        return _tabulated(policy, source.betas, prediction, steps)
     if policy.family == "edm":
         sigmas, times, prior = _edm_grid(policy, steps)
         schedule: NoiseScheduler = SigmaGrid(sigmas, times, prior)
     elif policy.family == "sigma":
-        sigmas, times, prior = _sigma_grid(policy, betas, steps)
+        sigmas, times, prior = _sigma_grid(policy, source._levels, steps)
         schedule = SigmaGrid(sigmas, np.append(times, times[-1]), prior)
     elif policy.family == "stage":
-        sigmas, times, prior = _stage_grid(policy, betas, steps)
+        sigmas, times, prior = _stage_grid(policy, source._levels, steps)
         schedule = StageSigmaGrid(sigmas, times, prior)
         return Process(schedule, prediction), _descending(len(sigmas) - 1, 2)
     else:
-        sigmas, times, prior = _lambda_grid(policy, betas, steps)
+        sigmas, times, prior = _lambda_grid(policy, source._levels, steps)
         paired = FlowGrid if policy.flow_shift is not None else VPGrid
         schedule = paired(sigmas, np.append(times, times[-1]), prior)
     return Process(schedule, prediction), _descending(len(sigmas) - 1, 1)

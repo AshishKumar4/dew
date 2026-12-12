@@ -114,51 +114,47 @@ def _unipc_tables(alpha: np.ndarray, sigma: np.ndarray, lambdas: np.ndarray,
     def b_h(hh):
         return hh if solver.solver_type == "bh1" else np.expm1(hh)
 
+    # The step out of j and the correction at j+1 read the same interval, shift and history nodes.
     for j in range(intervals):
-        for p in range(1, reach(j - 1) + 1 if j > 0 and j - 1 not in solver.disable_corrector else 1):
-            row = corrector[j, p]
-            row[_CORRECTED.index("x")] = 0.0
-            h = lambdas[j] - lambdas[j - 1]
-            hh = -h if predict_x0 else h
-            rks = [(lambdas[j - 1 - k] - lambdas[j - 1]) / h for k in range(1, p)] + [np.float64(1.0)]
-            B_h = b_h(hh)
-            rhos = _unipc_weights(rks, hh, B_h, p, predictor=False)
-            head = alpha[j] if predict_x0 else sigma[j]
-            (row[_CORRECTED.index("last_x")], row[_CORRECTED.index("previous")], row[-1],
-             row[-2]) = _shifted(
-                np, sigma[j] / sigma[j - 1] if predict_x0 else alpha[j] / alpha[j - 1], -head * np.expm1(hh),
-                alpha[j - 1] if predict_x0 else sigma[j - 1])
-            row[_CORRECTED.index("update")] = -head * B_h * rhos[-1]
-            for k in range(1, p):
-                row[_history(_CORRECTED, k)] = -head * B_h * rhos[k - 1] / rks[k - 1]
-        for q in range(1, reach(j) + 1):
-            row = predictor[j, q - 1]
-            terminal = sigma[j + 1] <= 0
-            if terminal:
-                # The h -> infinity limit, which each prediction proves apart.
-                if predict_x0 or alpha[j] == 0:
-                    row[_PREDICTED.index("denoised")] = alpha[j + 1]
-                else:
-                    (row[_PREDICTED.index("x")], row[_PREDICTED.index("eps")], row[-1],
-                     row[-2]) = _shifted(
-                        np, alpha[j + 1] / alpha[j], -alpha[j + 1] * sigma[j] / alpha[j], sigma[j])
-                continue
-            h = np.float64(1.0) if alpha[j] == 0 else lambdas[j + 1] - lambdas[j]
-            hh = -h if predict_x0 else h
-            B_h = b_h(hh)
-            head = alpha[j + 1] if predict_x0 else sigma[j + 1]
-            if alpha[j] == 0:
-                row[_PREDICTED.index("denoised")] = alpha[j + 1]
-                row[_PREDICTED.index("eps")] = sigma[j + 1]
+        after = j + 1
+        count = reach(j)
+        targets = predictor[j, :count]
+        source, target = alpha if predict_x0 else sigma, sigma if predict_x0 else alpha
+        head = source[after]
+        h = lambdas[after] - lambdas[j]
+        hh = -h if predict_x0 else h
+        B_h = b_h(hh)
+        terminal = sigma[after] <= 0
+        correction = after < intervals and j not in solver.disable_corrector
+        step = _shifted(np, target[after] / target[j], -head * np.expm1(hh), source[j])
+        if terminal:
+            if predict_x0 or alpha[j] == 0:
+                targets[:, _PREDICTED.index("denoised")] = alpha[after]
             else:
-                row[_PREDICTED.index("x")], row[here], row[-1], row[-2] = _shifted(
-                    np, sigma[j + 1] / sigma[j] if predict_x0 else alpha[j + 1] / alpha[j],
-                    -head * np.expm1(hh), alpha[j] if predict_x0 else sigma[j])
-            if q > 1:
-                rks = [(lambdas[j - k] - lambdas[j]) / h for k in range(1, q)] + [np.float64(1.0)]
-                rhos = _unipc_weights(rks, hh, B_h, q, predictor=True)
-                for k in range(1, q):
-                    row[_history(_PREDICTED, k)] = -head * B_h * rhos[k - 1] / rks[k - 1]
+                targets[:, [0, here, -1, -2]] = _shifted(
+                    np, alpha[after] / alpha[j], -alpha[after] * sigma[j] / alpha[j], sigma[j])
+        elif alpha[j] == 0:
+            targets[:, _PREDICTED.index("denoised")] = alpha[after]
+            targets[:, _PREDICTED.index("eps")] = sigma[after]
+        else:
+            targets[:, [0, here, -1, -2]] = step
+        if correction:
+            rows = corrector[after, 1:count + 1]
+            rows[:, 0] = 0
+            rows[:, [1, 2, -1, -2]] = step
+        for level in range(1, count + 1):
+            nodes = [(lambdas[j - k] - lambdas[j]) / h for k in range(1, level)] + [np.float64(1)]
+            if correction:
+                weights = _unipc_weights(nodes, hh, B_h, level, predictor=False)
+                row = corrector[after, level]
+                row[_CORRECTED.index("update")] = -head * B_h * weights[-1]
+                for k in range(1, level):
+                    row[_history(_CORRECTED, k)] = -head * B_h * weights[k - 1] / nodes[k - 1]
+            if not terminal and level > 1:
+                weights = _unipc_weights(nodes, hh, B_h, level, predictor=True)
+                row = targets[level - 1]
+                for k in range(1, level):
+                    row[_history(_PREDICTED, k)] = -head * B_h * weights[k - 1] / nodes[k - 1]
     return corrector, predictor
 
 
@@ -226,22 +222,22 @@ class UniPC:
         history = [state.outputs[-k] for k in range(1, self.order + 1)]
         row = state.corrector[interval, state.last_order]
         previous = history[0]
-        width = row.shape[0]
-        corrected = {"x": x, "last_x": _moved(state.last_x, previous, row, width - 1,
-                                               _CORRECTED.index("previous"), width - 2),
-                     "previous": previous,
-                     "update": _apart(here, previous)}
-        x = _weighted(row, [*(corrected[name] for name in _CORRECTED),
-                           *(_apart(older, previous) for older in history[1:])])
+
+        def correct(sample):
+            moved = _moved(state.last_x, previous, row, row.shape[0] - 1, _CORRECTED.index("previous"),
+                           row.shape[0] - 2)
+            return _weighted(row, [sample, moved, previous, _apart(here, previous),
+                                   *(_apart(older, previous) for older in history[1:])])
+
+        # A disabled or not-yet-started corrector's row is the identity. Its history contributes
+        # neither a value nor a derivative, and needs no compensated evaluation.
+        x = jax.lax.cond(row[0, 0] == 0, correct, lambda sample: sample.astype(row.dtype), x)
         this_order = (jnp.minimum(self.order, state.steps - state.taken) if self.lower_order_final
                       else self.order)
         this_order = jnp.minimum(this_order, state.taken + 1)
         row = state.predictor[interval, this_order - 1]
-        width = row.shape[0]
-        predicted = {"x": _moved(x, here, row, width - 1,
-                                 _PREDICTED.index("denoised" if self.predict_x0 else "eps"), width - 2),
-                     "denoised": denoised, "eps": eps}
-        next_x = _weighted(row, [*(predicted[name] for name in _PREDICTED),
-                                *(_apart(older, here) for older in history[:self.order - 1])])
+        partner = _PREDICTED.index("denoised" if self.predict_x0 else "eps")
+        moved = _moved(x, here, row, row.shape[0] - 1, partner, row.shape[0] - 2)
+        next_x = _weighted(row, [moved, denoised, eps, *(_apart(older, here) for older in history[:-1])])
         return next_x, state._replace(outputs=_push(state.outputs, here), last_x=x, last_order=this_order,
                                       taken=state.taken + 1)

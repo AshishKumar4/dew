@@ -178,10 +178,3 @@ def test_a_task_whose_backbone_is_partly_frozen_releases_its_frozen_weights_too(
             np.testing.assert_array_equal(np.asarray(tensors[name]), np.asarray(tensor), err_msg=name)
 
 
-def logits(checkpoint: Decide, *, parallel: bool) -> dict[str, np.ndarray]:
-    """Each question's option logits, one row per question as Laya runs them."""
-    found = {}
-    for key, _, encoded in rows(checkpoint, parallel=parallel):
-        inputs = DecisionInputs.collate([encoded], checkpoint.specials.pad)
-        found[key] = np.asarray(checkpoint.model.logits(checkpoint.variables, inputs))[0, 0]
-    return found

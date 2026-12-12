@@ -128,7 +128,7 @@ def test_a_thousand_sources_compile_and_step_without_a_cost_per_source(by, recor
         stream = data.train(DataPartition())
         try:
             # Traced from the read's start, so what a step frees of what the read held is counted freed: each
-            # member's position the mix holds is made again as the member is read (`_MixReads.state`), the
+            # member's position the mix holds is made again as the member is read (`_MixRead.get_state`), the
             # same bytes in place of its last, which a trace begun after it would count as the step's own.
             tracemalloc.start()
             drawn(stream, count)

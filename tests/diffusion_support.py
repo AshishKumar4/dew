@@ -79,9 +79,7 @@ def source_final(schedule, process, times, rescale, label, scale):
 
     def final(value):
         rows = value.shape[0]
-        params = nn.unbox(model.init(jax.random.PRNGKey(1), jnp.ones((1, *value.shape[1:])), jnp.ones((1,)),
-                            jnp.ones((1,))))
-        denoise = process.denoiser(model, params, {"label": jnp.full((rows,), label)},
+        denoise = process.denoiser(model, {}, {"label": jnp.full((rows,), label)},
                                    {"label": jnp.zeros((rows,))})
         return sample(denoise, value, solver=schedule.solver, guidance=CFG(scale, rescale=rescale),
                       key=jax.random.PRNGKey(0), times=times, final_denoise=False)
@@ -124,8 +122,7 @@ def walk(solver, process, model, x_T, times, key=0, initial=None):
     """Each solver interval's new state, without the closing denoise, through `sample`'s own walk with
     its folded per-step keys (`sample(record=...)`); over traced `times`, from the solver's state `initial`
     its caller built on the concrete grid (`sample`'s `initial`)."""
-    params = nn.unbox(model.init(jax.random.PRNGKey(1), jnp.ones((1, *x_T.shape[1:])), jnp.ones((1,))))
-    denoise = process.denoiser(model, params, {})
+    denoise = process.denoiser(model, {}, {})
     with jax.ensure_compile_time_eval():
         times = jnp.asarray(times, jnp.float32)
     _, latents = sample(denoise, x_T, solver=solver, key=key, times=times, final_denoise=False,

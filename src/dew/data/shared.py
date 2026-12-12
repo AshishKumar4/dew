@@ -78,7 +78,7 @@ class SharedMapping[V](Mapping[str, V]):
 
     def __deepcopy__(self, memo: dict) -> SharedMapping[V]:
         """Itself: neither it nor the positions it holds are written once held, each a snapshot of its own
-        (a mix's captured positions copied as they are captured, `dew.data.mixing._Captured`, its counts
+        (a mix's captured positions copied as they are captured, `dew.data.mixing._MixIterator`, its counts
         made afresh), so a copy of it holds them as it does. Grain's prefetch copies a read's position
         deep for each element it reads ahead (`ThreadPrefetchDatasetIterator`), which, member by member,
         cost an element a mixture's size (row 4079)."""
