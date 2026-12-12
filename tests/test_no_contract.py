@@ -18,7 +18,8 @@ def float_arithmetic(lowered, *, paired: bool = False) -> list[str | None]:
 
     from dew.nn.kernels.lowered import frontend_attributes, read_operations
 
-    name = no_contract_attribute()
+    # The mark `rounding_alone` sets on a CPU's trace, which every platform's lowering carries.
+    name = no_contract_attribute("cpu")
 
     def in_pairs(operation) -> bool:
         parent = operation.parent
@@ -98,7 +99,7 @@ def a_marked_multiply_add_rounds_each_step():
 
     from dew.nn.precision import no_contract
 
-    name = no_contract()
+    name = no_contract("cuda")
     assert name is not None, "this jaxlib marks no operation to round alone"
     rng = np.random.default_rng(2026_1120)
     a, b, c = (rng.standard_normal(65536).astype(np.float32) for _ in range(3))

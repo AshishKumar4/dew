@@ -1317,16 +1317,17 @@ _MARKING = contextvars.ContextVar("dew.nn.precision.marking", default=False)
 need no barrier (`uncontracted`)."""
 
 
-def no_contract() -> str | None:
-    """The frontend attribute under which a compiler of `MARKED_BACKENDS` rounds a float add, subtract or
-    multiply on its own, never contracted into a fused multiply-add (`jax.extend.backend
-    .no_contract_attribute`, the fork's from post112); None where the suite asks the barrier path
+def no_contract(platform: str) -> str | None:
+    """The frontend attribute under which `platform`'s compiler (one of `MARKED_BACKENDS`) rounds a float add,
+    subtract or multiply on its own, never contracted into a fused multiply-add (`jax.extend.backend
+    .no_contract_attribute`, the fork's from post112, per platform from 0.12.2.post18); None for a platform
+    whose compiler may contract a marked operation, or where the suite asks the barrier path
     (`dew._cache.BARRIERED`)."""
     from jax.extend.backend import no_contract_attribute
 
     from dew import _cache
 
-    return None if _cache.BARRIERED.value else no_contract_attribute()
+    return None if _cache.BARRIERED.value else no_contract_attribute(platform)
 
 
 @contextlib.contextmanager
@@ -1338,8 +1339,9 @@ def rounding_alone():
     from dew.nn.kernels.generation import backend
     from dew.nn.kernels.launches import interpreting
 
-    name = no_contract()
-    if name is None or backend() not in TRACED_MARKED or interpreting() is not None:
+    platform = backend()
+    name = no_contract(platform) if platform in TRACED_MARKED and interpreting() is None else None
+    if name is None:
         yield
         return
     from jax.experimental.xla_metadata import set_xla_metadata
@@ -1357,8 +1359,9 @@ def rounding_as_compiled():
     """Inside a `rounding_alone` block, a block traced as outside any (`uncontracted`), unmarked: code the
     marked arithmetic calls that is not its own (a model a solver's step calls). Outside a marked block,
     nothing changes."""
-    name = no_contract()
-    if name is None or not _MARKING.get():
+    from dew.nn.kernels.generation import backend
+
+    if not _MARKING.get() or (name := no_contract(backend())) is None:
         yield
         return
     from jax.experimental.xla_metadata import set_xla_metadata
