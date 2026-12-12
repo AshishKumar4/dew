@@ -1416,12 +1416,17 @@ def uncontracted(*values):
     them contracts, and no barrier splits the fusions around them (row 8378); the barrier on any other.
 
     In a kernel's body (`launches.interpreting` not None), whose platform is its launch's, the barrier, as
-    the body's lowering takes it: a compiled Pallas TPU kernel's to its operands as they are, Mosaic keeping
-    a kernel's multiply and add apart (the fork's lowering rule from post111, row 7954), Mosaic GPU's and
-    Triton's by their own rules, an interpreted body's as XLA's programs do."""
+    the body's lowering takes it: Mosaic GPU's and Triton's by their own rules, an interpreted body's as
+    XLA's programs do. A compiled Pallas TPU kernel's body reads its operands as they are: Mosaic fences no
+    value (JAX 0.12.2.post18 refuses a barrier on one, where post111 to post17 forwarded it unfenced), and
+    whether Mosaic keeps a kernel's multiply and add apart is the TPU tier's to measure (row 7954)."""
+    from dew.nn.kernels.generation import backend
     from dew.nn.kernels.launches import interpreting
 
-    if interpreting() is not None or not _MARKING.get():
+    body = interpreting()
+    if body is False and backend() == "tpu":
+        return values
+    if body is not None or not _MARKING.get():
         return jax.lax.optimization_barrier(values)
     from dew._cache import unrecorded
 

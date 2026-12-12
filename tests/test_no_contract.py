@@ -115,12 +115,11 @@ def a_marked_multiply_add_rounds_each_step():
     np.testing.assert_array_equal(found.view(np.uint32), stepped.view(np.uint32))
 
 
-def test_a_compiled_tpu_kernels_error_free_transforms_hold_their_operands_behind_a_barrier():
-    """`two_sum` and `two_product` in a compiled Pallas TPU kernel's body, traced for an assumed v5p, hold
-    their operands behind an optimization barrier, as every other kernel body's do, and the launch lowers on
-    any host to a Mosaic kernel: the fork's Mosaic lowering takes the barrier from post111 (its operands as
-    they are, Mosaic keeping a multiply and an add apart), where the body read them unbarriered before it did
-    (row 7954)."""
+def test_a_compiled_tpu_kernels_error_free_transforms_read_their_operands_as_they_are():
+    """`two_sum` and `two_product` in a compiled Pallas TPU kernel's body, traced for an assumed v5p, read
+    their operands as they are, with no optimization barrier, which Mosaic has no fence for (JAX
+    0.12.2.post18 refuses one on a value), and the launch lowers on any host to a Mosaic kernel. Whether
+    Mosaic keeps their multiply and add apart is the TPU tier's measure (row 7954)."""
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
     from jax.sharding import AbstractDevice, AbstractMesh, AxisType
@@ -147,4 +146,4 @@ def test_a_compiled_tpu_kernels_error_free_transforms_hold_their_operands_behind
         traced = jax.jit(call).trace(tile, tile)
         lowered = traced.lower(lowering_platforms=("tpu",))
     assert any(found.target == "tpu_custom_call" for found in custom_calls(lowered))
-    assert any(equation.primitive is jax.lax.optimization_barrier_p for equation in equations(traced.jaxpr))
+    assert not any(equation.primitive is jax.lax.optimization_barrier_p for equation in equations(traced.jaxpr))
