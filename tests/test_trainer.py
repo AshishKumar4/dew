@@ -103,6 +103,10 @@ def test_a_runs_start_reports_each_phase_it_took_once(monkeypatch, tmp_path):
     """Compare phase offsets with the first dispatch and with the first result before warming."""
     from threading import Barrier
 
+    from affine_run import FEATURES
+
+    from dew.inputs import Field, InputSpec
+
     together, first_pass = Barrier(2, timeout=60), iter([True])
 
     def train():
@@ -115,8 +119,9 @@ def test_a_runs_start_reports_each_phase_it_took_once(monkeypatch, tmp_path):
         yield from val_batches(3)()
 
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "rungs"))
-    tracker = RecordingTracker()
-    trainer = make_trainer(objective=Features(), tracker=tracker)
+    tracker, objective = RecordingTracker(), Features()
+    objective.inputs = InputSpec(Field("x", (FEATURES,)))
+    trainer = make_trainer(objective=objective, tracker=tracker)
     trainer.fit(dataset(train=train, val=validate), steps=3, log_every=1, eval_every=2)
     reports = [{name.removeprefix("startup/"): value for name, value in scalars.items()
                 if name.startswith("startup/")} for _, scalars in tracker.scalars]
@@ -132,7 +137,7 @@ def test_a_runs_start_reports_each_phase_it_took_once(monkeypatch, tmp_path):
     [record] = (tmp_path / "rungs").glob("*.json")
     saved = record.stat().st_mtime_ns
     quiet = RecordingTracker()
-    make_trainer(objective=Features(), tracker=quiet).fit(dataset(), steps=2, log_every=100)
+    make_trainer(objective=objective, tracker=quiet).fit(dataset(), steps=2, log_every=100)
     assert sum("startup/compile_seconds" in scalars for _, scalars in quiet.scalars) == 1
     assert record.stat().st_mtime_ns == saved
 

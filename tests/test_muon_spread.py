@@ -106,10 +106,7 @@ def test_a_two_host_pools_muon_update_moves_no_matrix_between_its_hosts_and_is_o
 
 
 def test_a_replica_axis_crosses_the_slow_network_only_between_hosts():
-    """Which replica axes Muon iterates within each replica (`spread_on`, `crosses_granules`): GPU ranks on
-    one host share its slice and its links, however many processes they are, so their data axis crosses
-    nothing; GPUs on two hosts' slices cross; CPU processes stand for hosts; an axis within each process
-    crosses nothing. Devices stand in by the fields the rule reads."""
+    """Two GPU processes on one host still share links. CPU processes stand for separate hosts."""
     from types import SimpleNamespace
 
     import numpy as np

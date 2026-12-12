@@ -7,10 +7,10 @@ import threading
 import jax
 import pytest
 from placement_parity import assert_same_leaf
-from recording import RecordingTracker
 from test_plan import LIMIT, free, token_files, windowed, windows
 
 from dew.data.dataset import DataPartition
+from dew.training.tracker import LocalTracker
 
 
 def test_a_checkpoint_whose_step_climbed_to_recompute_its_layers_resumes_at_that_rung(tmp_path, monkeypatch):
@@ -35,7 +35,6 @@ def test_a_checkpoint_whose_step_climbed_to_recompute_its_layers_resumes_at_that
     whole = run("whole", room)
     expected = whole.fit(data, steps=2, log_every=100, checkpoint_every=1)
     resumed = run("climbed", LIMIT)
-    resumed.tracker = RecordingTracker()
     together = threading.Barrier(2, timeout=60)
     read = resumed.checkpoints.restore
 
@@ -48,8 +47,10 @@ def test_a_checkpoint_whose_step_climbed_to_recompute_its_layers_resumes_at_that
         return data.train(partition)
 
     monkeypatch.setattr(resumed.checkpoints, "restore", load)
-    actual = resumed.fit(dataclasses.replace(data, train=training), steps=2, checkpoint_every=1)
-    metrics = next(values for _, values in resumed.tracker.scalars if "startup/restore_seconds" in values)
+    with LocalTracker(tmp_path / "startup") as tracker:
+        resumed.tracker = tracker
+        actual = resumed.fit(dataclasses.replace(data, train=training), steps=2, checkpoint_every=1)
+    metrics = next(values for _, values in tracker.scalars() if "startup/restore_seconds" in values)
     assert metrics["startup/restore_begin_s"] <= metrics["startup/read_end_s"]
     assert metrics["startup/restore_end_s"] <= metrics["startup/place_end_s"]
     first = resumed.plan["probes"][0]
