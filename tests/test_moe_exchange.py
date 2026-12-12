@@ -54,11 +54,9 @@ def test_capacity_drops_compute_maxtexts_experts(maxtext, case, dispatch, spec):
     gradient = functools.partial(jax.value_and_grad, argnums=(0, 1, 2), has_aux=True)
     names = ["output", "down", "gate", "up", "tokens", "weights"]
 
-    def differentiated(module):
-        return gradient(functools.partial(objective, module, jnp.asarray(indices)))
-
     def run(module, values, given):
-        (_, output), grads = jax.jit(differentiated(module))(*values, given)
+        loss = functools.partial(objective, module, jnp.asarray(indices))
+        (_, output), grads = jax.jit(gradient(loss))(*values, given)
         return [np.asarray(leaf) for leaf in jax.tree.leaves((output, grads))]
 
     def held(leaves):
@@ -93,9 +91,11 @@ def test_capacity_drops_compute_maxtexts_experts(maxtext, case, dispatch, spec):
 
     layer = dropless.clone(dispatch=dispatch, capacity_factor=shape["factor"])
     mesh = spec.build(jax.devices()[:4])
-    if case == "short" and spec.fsdp > 1:
+    if shape["batch"] % mesh.size == 0 and spec.fsdp > 1:
+        # The forward sends bf16 operands. The gather's tangent carries fp32 master directions.
+        params, values = draw(0)
         with jax.set_mesh(mesh):
-            graph = jax.make_jaxpr(differentiated(layer.clone(dtype=jnp.bfloat16)))(*draw(0), weights)
+            graph = jax.make_jaxpr(layer.clone(dtype=jnp.bfloat16).apply)(params, values, weights, indices)
         moves = {eq.invars[0].aval.dtype for eq in equations(graph)
                  if eq.primitive is jax.lax.all_gather_p and eq.invars[0].aval.ndim == 3}
         assert moves == {jnp.dtype(jnp.bfloat16)}
