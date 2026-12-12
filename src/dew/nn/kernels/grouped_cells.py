@@ -844,12 +844,8 @@ ROUTED_DOWN = Blockwise(8192, 2048, 7168, 256, 128)
 """DeepSeek-V3's routed down at 8192 rows (the gate's input gradient's launch extents)."""
 
 class BlockScaled(NamedTuple):
-    """A block-scaled product as a receipt times it (`MX_CELLS`, `NVFP4_BLOCK_CELLS`, `gemm.ScaledCase`): the
-    `rows` its launch walks (each group's whole 128-row blocks, or a gather's), the `depth` its scales block,
-    its `width` and its `groups`' matrices, whether its rows are a table's gather, whether its launch walks
-    one group's rows with no row table (`dense`), and the epilogue that finishes its outputs as its program
-    states it with their dtypes and forms (`gemm.block_scaled_cell`; None for none): each another launch,
-    timed apart."""
+    """One measured block-scaled launch. A gather, a dense walk without a group table and a
+    finishing epilogue each need their own measurement (`gemm.block_scaled_cell`)."""
 
     rows: int
     depth: int
@@ -860,10 +856,12 @@ class BlockScaled(NamedTuple):
     epilogue: tuple | None = None
 
 
-MX_CELLS: dict[tuple[str, BlockScaled], str] = {}
-"""The MXFP8 products (`gemm.mxfp8_product`) a receipt timed Blackwell's block-scaled template faster than
-the decoded operands' product in XLA, each its rows and matrices exactly, to that receipt (`gemm.MXFP8`): none
-yet (row 4519), so the template runs only where named."""
+MX_CELLS: dict[tuple[str, BlockScaled], str] = {
+    ("sm103", BlockScaled(rows, depth, width, 1)): "B300 MXFP8 forward and input gradient"
+    for rows in (8192, 12288)
+    for depth, width in ((2560, 9216), (9216, 2560), (4096, 4096), (4096, 12288), (12288, 4096))
+}
+"""Products measured faster than decoded XLA, including both orientations of each MLP matrix."""
 
 NVFP4_BLOCK_CELLS: dict[tuple[str, BlockScaled], str] = {}
 """`MX_CELLS`' NVFP4 products (`gemm.nvfp4_block_product`, `gemm.NVFP4_BLOCK_OP`): none yet (row 4519)."""

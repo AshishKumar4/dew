@@ -35,16 +35,18 @@ def test_a_block_scaled_products_receipt_cell_runs_the_template_unnamed():
     from dew.nn.kernels.templates.gemm import tiling
 
     timed = BlockScaled(8192, 2560, 9216, 1)
-    others = (BlockScaled(8192, 9216, 2560, 1), timed._replace(gathered=True), timed._replace(dense=True),
-              timed._replace(epilogue=("a finish",)))
-    op = gemm._block_scaled_op(generation.Choice.MXFP8, "an MX product", {("sm100", timed): "a receipt"})
+    others = (timed._replace(rows=4096), timed._replace(groups=2), timed._replace(gathered=True),
+              timed._replace(dense=True), timed._replace(epilogue=("a finish",)))
     tile = tiling.Tiles(128, 128, 64, 4, 1, family="tcgen05")
-    with generation.assumed("sm100"):
-        kernels = [selection.select(op, gemm.ScaledCase(lambda planned=planned: planned, cell)).kernel
-                   for planned, cell in ((tile, timed), *((tile, other) for other in others), (None, timed))]
+
+    def selected(cell, planned=tile):
+        return selection.select(gemm.MXFP8, gemm.ScaledCase(lambda: planned, cell)).kernel
+
     with generation.assumed("sm103"):
-        kernels.append(selection.select(op, gemm.ScaledCase(lambda: tile, timed)).kernel)
-    assert kernels == ["mosaic", "xla", "xla", "xla", "xla", "xla", "xla"]
+        assert selected(timed) == selected(BlockScaled(8192, 9216, 2560, 1)) == "mosaic"
+        assert selected(timed, None) == "xla" and all(selected(cell) == "xla" for cell in others)
+    with generation.assumed("sm100"):
+        assert selected(timed) == "xla"
 
 
 def test_a_block_scaled_products_cell_is_its_launch_walk_and_its_epilogues_program():
