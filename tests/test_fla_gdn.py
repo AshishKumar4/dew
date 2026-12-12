@@ -36,23 +36,6 @@ def drawn_keys(stream: int, seed: int, count: int):
     return jax.random.split(jax.random.fold_in(jax.random.key(stream), seed), count)
 
 
-def rule_seeds(label: str) -> int:
-    """A rule site's declared seeds for check 1 (`RULE_SEEDS`)."""
-    return RULE_SEEDS.get(label, FEWEST_SEEDS)
-
-
-RULE_SEEDS = {"the ported rule float32": 32,
-              "fla_rule at heads, widths and length (1, 2, 64, 64, 100)": 32,
-              "fla_rule at heads, widths and length (1, 3, 64, 64, 64)": 32,
-              "fla_rule at heads, widths and length (2, 6, 32, 96, 70)": 16,
-              "fla_rule at heads, widths and length (1, 2, 96, 160, 64)": 64,
-              "a gated delta net on fla against it on xla, float32": 128,
-              "a gated delta net on fla against it on xla, bfloat16": 64}
-"""The rule sites' declared seeds for check 1 past the fewest, by label: every rule site sized by `seeds_for`
-on armada's CPUs, each the fewest (`FEWEST_SEEDS`) but
-these."""
-
-
 @pytest.mark.mesh(devices=2)
 def test_inside_a_shard_map_that_checks_varying_axes_the_rule_runs():
     """A Pallas call cannot run where a caller's `shard_map` checks varying axes over operands that
@@ -106,14 +89,16 @@ def test_a_gated_delta_net_on_fla_matches_it_on_xla(dtype):
                 return module.apply(params, x)
         return with_gradients(applied)
 
-    def laid(*, port: bool):
-        shapes = jax.eval_shape(on(layer, port=port), *draw(0))
-        return jax.tree.map(lambda leaf: (leaf.shape, leaf.dtype), shapes)
+    port, reference = on(layer, port=True), on(layer, port=False)
+    sample = draw(0)
+    def laid(fn):
+        return jax.tree.map(lambda x: (x.shape, x.dtype), jax.eval_shape(fn, *sample))
 
-    assert laid(port=True)[0][1] == dtype
-    assert laid(port=True) == laid(port=False)
+    shapes = laid(port)
+    assert shapes[0][1] == dtype
+    assert shapes == laid(reference)
     label = f"a gated delta net on fla against it on xla, {jnp.dtype(dtype).name}"
-    assert_as_exact(on(layer, port=True), on(layer, port=False), draw, label, seeds=rule_seeds(label),
+    assert_as_exact(port, reference, draw, label, seeds=128 if dtype == jnp.float32 else 64,
                     truth_fn=on(wide, port=False))
 
 
@@ -142,30 +127,8 @@ def test_dews_fla_rule_takes_wide_keys_up_to_fla_s_256_in_bf16(width):
     def theirs(*args):
         return support.reference_rule(*args, width ** -0.5)
 
-    assert_as_exact(fla_rule, from_zero(theirs), draw, label, seeds=rule_seeds(label),
+    assert_as_exact(fla_rule, from_zero(theirs), draw, label, seeds=FEWEST_SEEDS,
                     truth_fn=from_zero(recurrence))
-
-
-ROUTES = {
-    # label: the queries', keys' and values' dtypes, the key width, the values' heads and width, the
-    # mode, whether the GPU's row names the port, and whether the rule takes the port there.
-    "mixed dtypes": ((jnp.bfloat16, jnp.float32, jnp.bfloat16), 64, (2, 64), "reverse", True, True),
-    "bf16 keys 256 wide": ((jnp.bfloat16,) * 3, 256, (2, 64), "reverse", True, True),
-    "forward mode": ((jnp.bfloat16,) * 3, 64, (2, 64), "forward", True, True),
-    "fp32 keys 256 wide": ((jnp.float32,) * 3, 256, (2, 64), "reverse", True, False),
-    "bf16 keys 512 wide": ((jnp.bfloat16,) * 3, 512, (2, 64), "reverse", True, False),
-    "a row naming XLA": ((jnp.bfloat16,) * 3, 64, (2, 64), "reverse", False, False),
-}
-
-
-def route_cotangents(mode, operands):
-    """The output's and final memory's cotangents, or each operand's tangent under `jax.jvp`."""
-    if mode == "reverse":
-        drawn = jax.random.split(jax.random.key(7), 2)
-        return tuple(jax.random.normal(key, operands[index].shape)
-                     for key, index in zip(drawn, (2, 5), strict=True))
-    return tuple(jax.random.normal(jax.random.fold_in(jax.random.key(7), index), x.shape, x.dtype)
-                 for index, x in enumerate(operands))
 
 
 REMAT_ROWS, REMAT_LENGTH = 4, 256

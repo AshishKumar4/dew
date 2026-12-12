@@ -358,7 +358,7 @@ def _on_par(family: str, case: tuple[str, ...], seeds: int = FEWEST_SEEDS, *, wi
     # One label for its recording, its compiled truths and its verdict: a model's widths' cell its own beside
     # the drawn widths' cell of the same axes (`truths_ahead` refuses two sites of one label).
     site = "-".join(named.values())
-    truth = _truth(named)
+    truth = with_gradients(_truth(named))
 
     step = jax.jit(_step(named, named["kernel"]))
     # A GPU tier part's prepare compiles the cell's sites on a device that computes nothing: the routes' run
@@ -375,16 +375,16 @@ def _on_par(family: str, case: tuple[str, ...], seeds: int = FEWEST_SEEDS, *, wi
     reference = _reference(named)
     upstream = reference.removeprefix("upstream ") if reference.startswith("upstream ") else None
     if _held_to_a_recording(upstream, site):
-        _on_par_recorded(named, step, with_gradients(truth), upstream, seeds)
+        _on_par_recorded(named, step, truth, upstream, seeds)
         return
-    held_to, drawn = ((jax.jit(with_gradients(truth)), functools.partial(_drawn, named)) if upstream is None
+    held_to, drawn = ((jax.jit(truth), functools.partial(_drawn, named)) if upstream is None
                       else _upstream(named, (1 + REDRAW) * seeds))
     if run and named["kernel"] != "xla" and (distance := against_the_portable_math(
-            site, _step(named, named["kernel"]), _step(named, "xla"),
-            functools.partial(_drawn, named), with_gradients(truth), FEWEST_SEEDS)) is not None:
+            site, step, _step(named, "xla"),
+            functools.partial(_drawn, named), truth, FEWEST_SEEDS)) is not None:
         print(f"{site} under the {generation.numerics().forms} forms, its distance against Dew's "
               f"own chunk math's: {distance}", flush=True)
-    assert_as_exact(step, held_to, drawn, site, seeds=seeds, truth_fn=with_gradients(truth))
+    assert_as_exact(step, held_to, drawn, site, seeds=seeds, truth_fn=truth)
 
 
 SEGMENT = 32

@@ -365,17 +365,21 @@ def against_the_portable_math(label: str, dew_fn, portable_fn, draw, truth_fn, s
 
     def distance(start: int, stop: int) -> str:
         del start, stop
-        arms = {"dew": jax.jit(dew_fn), "portable": jax.jit(portable_fn)}
+        def compiled(fn):
+            return fn if hasattr(fn, 'lower') else jax.jit(fn)
+
+        arms = {"dew": compiled(dew_fn), "portable": compiled(portable_fn)}
+        truth = compiled(truth_fn)
         errors: dict[str, dict[str, list[float]]] = {}
         for seed in range(seeds):
             drawn = draw(seed)
             with jax.enable_x64(new_val=True):
-                exact = truth_fn(*widened(drawn))
+                exact = [np.asarray(x, np.float64) for x in jax.tree.leaves(truth(*widened(drawn)))]
             for arm, fn in arms.items():
                 for (path, leaf), true in zip(jax.tree_util.tree_flatten_with_path(fn(*drawn))[0],
-                                             jax.tree.leaves(exact), strict=True):
+                                             exact, strict=True):
                     errors.setdefault(jax.tree_util.keystr(path), {}).setdefault(arm, []).append(
-                        float(np.mean((np.asarray(leaf, np.float64) - np.asarray(true, np.float64)) ** 2)))
+                        float(np.mean((np.asarray(leaf, np.float64) - true) ** 2)))
         return ", ".join(f"{name} {np.sqrt(sum(arms['dew']) / max(sum(arms['portable']), 1e-300)):.3g}"
                          for name, arms in errors.items())
 

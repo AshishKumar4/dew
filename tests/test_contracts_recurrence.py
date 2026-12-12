@@ -100,9 +100,20 @@ def precedent_chunked(query, key, value, g, beta, *, chunk_size: int, starts=Non
     if starts is not None:
         begun = np.flatnonzero(np.asarray(starts)[0])
         cuts = [0, *begun[begun > 0].tolist(), query.shape[1]]
-        pieces = [precedent_chunked(*(x[:, a:b] for x in (query, key, value, g, beta)), chunk_size=chunk_size)
-                  for a, b in itertools.pairwise(cuts) if b > a]
-        return jnp.concatenate(pieces, axis=1)
+        # Each document keeps exactly its original chunk count. A spare all-zero chunk can multiply
+        # an overflowed carry by zero on the largest edge, including through its transpose.
+        groups = {}
+        for start, end in itertools.pairwise(cuts):
+            padded = -(-(end - start) // chunk_size) * chunk_size
+            groups.setdefault(padded, []).append((0, start, end))
+        pieces = {}
+        for padded, spans in groups.items():
+            inputs = (delta_rule_support.stacked_documents(x, spans, padded)
+                      for x in (query, key, value, g, beta))
+            out = precedent_chunked(*inputs, chunk_size=chunk_size)
+            for i, (_, start, end) in enumerate(spans):
+                pieces[start] = out[i, :end - start]
+        return jnp.concatenate([pieces[i] for i in cuts[:-1]])[None]
     batch, length, heads, width = query.shape
     pad = (-length) % chunk_size
     q, k, v = (jnp.pad(jnp.moveaxis(x, 1, 2), [(0, 0), (0, 0), (0, pad), (0, 0)])
@@ -122,17 +133,20 @@ def precedent_chunked(query, key, value, g, beta, *, chunk_size: int, starts=Non
     v, written = system @ v, system @ (keyed * jnp.exp(decay)[..., None])
     memory = jnp.zeros((batch, heads, width, v.shape[-1]))
     strict = jnp.triu(jnp.ones((chunk_size, chunk_size), bool), 1)
-    outputs = []
-    for index in range(chunks):
-        scores = jnp.where(strict, 0.0, (q[:, :, index] @ jnp.swapaxes(k[:, :, index], -1, -2))
-                           * weights[:, :, index])
-        corrected = v[:, :, index] - written[:, :, index] @ memory
-        read = (q[:, :, index] * jnp.exp(decay[:, :, index, :, None])) @ memory
-        outputs.append(read + scores @ corrected)
-        last = decay[:, :, index, -1]
-        memory = memory * jnp.exp(last)[..., None, None] + jnp.swapaxes(
-            k[:, :, index] * jnp.exp(last[..., None] - decay[:, :, index])[..., None], -1, -2) @ corrected
-    out = jnp.stack(outputs, axis=2).reshape(batch, heads, chunks * chunk_size, -1)[:, :, :length]
+
+    def step(memory, part):
+        q, k, v, written, decay, weight = part
+        scores = jnp.where(strict, 0.0, (q @ jnp.swapaxes(k, -1, -2)) * weight)
+        corrected = v - written @ memory
+        read = (q * jnp.exp(decay[..., None])) @ memory
+        last = decay[..., -1]
+        keys = k * jnp.exp(last[..., None] - decay)[..., None]
+        updated = memory * jnp.exp(last)[..., None, None] + jnp.swapaxes(keys, -1, -2) @ corrected
+        return updated, read + scores @ corrected
+
+    parts = tuple(jnp.moveaxis(x, 2, 0) for x in (q, k, v, written, decay, weights))
+    _, outputs = jax.lax.scan(step, memory, parts)
+    out = jnp.moveaxis(outputs, 0, 2).reshape(batch, heads, chunks * chunk_size, -1)[:, :, :length]
     return jnp.moveaxis(out, 1, 2)
 
 
@@ -228,8 +242,8 @@ def _chunked_delta_arms(packed: bool) -> tuple:
     (each order one program: run op by op, an order's eager dispatch compiles thousands of programs of one
     or two ops, row 4433)."""
     rows, length, _, width = CHUNKED_DELTA_GEOMETRY
-    marked = jax.random.bernoulli(jax.random.split(jax.random.key(1861), 8)[5], 0.1, (rows, length))
-    starts = marked if packed else None
+    starts = (jax.random.bernoulli(jax.random.split(jax.random.key(1861), 8)[5], 0.1, (rows, length))
+              if packed else None)
 
     def rule(query, key, value, g, beta):
         return recurrence_chunk.xla_mainloop(recurrence_chunk.Tiles(16), query, key, value, g[..., 0], beta,
@@ -243,16 +257,9 @@ def _chunked_delta_arms(packed: bool) -> tuple:
             jax.jit(functools.partial(precedent_chunked, chunk_size=16, starts=starts)))
 
 
-def plain_delta_rule(query, key, value, g, beta, state, scale):
-    """The gated delta rule a token at a time (`delta_rule_support.recurrence` over `rule_math`, the
-    oracle its kernels' tests share), the query scaled by `scale`: the output `[B, S, Hv, Dv]` and the final
-    memory `[B, Hv, Dk, Dv]`, key heads serving `Hv // Hk` value heads each."""
-    return delta_rule_support.recurrence(query, key, value, g, beta, state,
-                                         rule=functools.partial(delta_rule_support.rule_math, scale=scale))
-
-
 def delta_rule_draw(salt: int, seed: int, scale: float, *, key_heads: int, value_heads: int, width: int,
-                    length: int, per_key: bool, unit_keys: bool = False, fixture: int | None = None):
+                    length: int, per_key: bool, unit_keys: bool = False, fixture: int | None = None,
+                    memory: bool = True):
     """A delta rule's operands `(query, key, value, g, beta, state)`, their direction and the outputs'
     cotangents, a cell's draws 0 to 2 at `seed` (`draw_stream`, its `salt`; seed zero's from `fixture` where
     another cell's fixture is its own): queries, values and memory at `scale`, keys at it or of unit norm, a
@@ -260,18 +267,18 @@ def delta_rule_draw(salt: int, seed: int, scale: float, *, key_heads: int, value
     def stream(at):
         return draw_stream(salt, seed, at, fixture=None if fixture is None else fixture + at)
 
-    query, key, value, decay, gate, state = normal_draw(
-        stream(0), (1, length, key_heads, width), (1, length, key_heads, width),
-        (1, length, value_heads, width), (1, length, value_heads, *((width,) if per_key else ())),
-        (1, length, value_heads),
-        (1, value_heads, width, width))
+    q = (1, length, key_heads, width)
+    v = (1, length, value_heads, width)
+    state = ((1, value_heads, width, width),) if memory else ()
+    query, key, value, decay, gate, *initial = normal_draw(
+        stream(0), q, q, v, v if per_key else v[:-1], v[:-1], *state)
     key = key / jnp.linalg.norm(key, axis=-1, keepdims=True) if unit_keys else key * scale
     primals = (query * scale, key, value * scale, -jax.nn.softplus(decay), jax.nn.sigmoid(gate),
-               state * scale)
+               *(x * scale for x in initial))
     drawn = normal_draw(stream(1), *(x.shape for x in primals))
     direction = tuple(along * (scale if at in (0, 2, 5) or (at == 1 and not unit_keys) else 1.0)
                       for at, along in enumerate(drawn))
-    cotangent = normal_draw(stream(2), value.shape, state.shape)
+    cotangent = normal_draw(stream(2), v, *state) if memory else None
     return primals, direction, cotangent
 
 
@@ -320,13 +327,13 @@ def test_the_template_rule_holds_its_orders(taken):
     edge = "near the least normal"
 
     def draw(seed, scale):
-        (query, key, value, g, beta, _), direction, _ = delta_rule_draw(
+        (query, key, value, g, beta), direction, _ = delta_rule_draw(
             2664, seed, scale, key_heads=1, value_heads=1, width=64, length=64, per_key=False,
-            unit_keys=True)
+            unit_keys=True, memory=False)
         primals = (query.astype(jnp.bfloat16), key.astype(jnp.bfloat16), value.astype(jnp.bfloat16), g,
                    beta.astype(jnp.bfloat16))
         direction = tuple(along.astype(operand.dtype)
-                          for along, operand in zip(direction, primals, strict=False))
+                          for along, operand in zip(direction, primals, strict=True))
         return primals, direction, normal_draw(draw_stream(2664, seed, 3, fixture=2665), value.shape)[0]
 
     rule, recurrent = _delta_arms("mosaic_gpu")
@@ -379,7 +386,7 @@ def _delta_arms(kernel: str):
         query = operands[0]
         memory = (jnp.zeros((1, query.shape[2], 64, 64), query.dtype) if state is None
                   else state.astype(query.dtype))
-        return plain_delta_rule(*operands, memory, 64 ** -0.5)[0]
+        return delta_rule_support.recurrence(*operands, memory)[0]
 
     return jax.jit(run), jax.jit(recurrent)
 
@@ -525,34 +532,14 @@ def _read(h, q, k, v, g, beta):
     return q @ h
 
 
-DERIVED_DELTA_UNITS = tuple((per_key, taken) for per_key in (False, True) for taken in ORDER_SETS)
-"""The derived delta rule's contract cells near float32's least normal, a form (the gated delta rule's, then
-Kimi's) and an order set each: the units of `test_the_derived_delta_rule_chunks_hold_their_orders`."""
-
-
 @pytest.mark.shards(units=16, per_task=2)
 def test_the_derived_delta_rule_chunks_hold_their_orders():
-    """`assert_derived_delta_contract` near float32's least normal, a form and an order set a unit
-    (`DERIVED_DELTA_UNITS`), two units a map task (`map_judge.sharded`): cold, its derivations stored none,
-    a file task compiling a form's order sets one after another ran past its deadline. Run whole, every unit
-    in turn."""
-    assert len(DERIVED_DELTA_UNITS) == 16, "the shards mark counts each unit"
-
-    def held(start: int, stop: int) -> int:
-        for per_key, taken in DERIVED_DELTA_UNITS[start:stop]:
-            assert_derived_delta_contract(per_key, "near the least normal", taken)
-        return stop - start
-
-    sharded("the derived delta rule's chunks", held, len(DERIVED_DELTA_UNITS))
+    """All orders through the scalar and per-key chunk rules near float32's least normal."""
+    _order_cells("the derived delta rule's chunks", DELTA_UNITS, assert_derived_delta_contract)
 
 
-def assert_derived_delta_contract(per_key: bool, edge: str, taken: str, seeds: int | None = None) -> None:
-    """`dew.algebra.scan`'s chunk forms of the delta rule, its decay a scalar (the gated delta rule) or each
-    key's own (Kimi's delta attention), walked over three chunks from a zero state through their custom
-    derivatives (the decays' range sums, `_decays_of`; the solve's inverse, `_lowered`): every order of
-    `taken` (`ORDER_SETS`), forward mode among them, finite wherever float64 is a normal float32 and the
-    token-by-token scan's are, at `edge`: unit queries, keys and values (check 1 over `seeds` draws) or ones
-    whose products near float32's least normal."""
+def assert_derived_delta_contract(per_key: bool, taken: str) -> None:
+    edge = "near the least normal"
     tokens, _, keys_, values = DERIVED_DELTA_GEOMETRY
     def draw(seed, scale):
         draws = jax.random.split(seeded_key(3311 + per_key + 4096 * seed), 7)
@@ -567,7 +554,7 @@ def assert_derived_delta_contract(per_key: bool, edge: str, taken: str, seeds: i
         return primals, direction, jax.random.normal(draws[6], (tokens, values))
     derived, scanned = _derived_delta_arms(per_key)
     assert_drawn_contract(derived, draw, SCALES[edge], f"the derived delta rule {edge}",
-                          truth_fn=scanned, plain_fn=scanned, taking=ORDER_SETS[taken], seeds=seeds)
+                          truth_fn=scanned, plain_fn=scanned, taking=ORDER_SETS[taken])
 
 
 DERIVED_DELTA_GEOMETRY = (24, 8, 4, 6)
@@ -575,23 +562,33 @@ DERIVED_DELTA_GEOMETRY = (24, 8, 4, 6)
 
 
 def _chunks(tree, chunk: int):
-    """`tree`'s leaves cut along their tokens into `[chunks, chunk, ...]`, a scan's steps over a walk's chunks
-    (`_derived_delta_arms`, `_derived_adjoint_arms`): one scan's body a chunk's forms, so each order's program
-    holds one chunk's, where the walk written out held each order's of every chunk (a unit's programs 41 s
-    each to compile cold)."""
+    """Trace one chunk per order, independent of the number of chunks."""
     return jax.tree.map(lambda leaf: leaf.reshape(leaf.shape[0] // chunk, chunk, *leaf.shape[1:]), tree)
 
 
 @functools.cache
-def _derived_delta_arms(per_key: bool) -> tuple:
-    """`assert_derived_delta_contract`'s arms, `(derived, scanned)`: its chunk forms derived and each arm
-    jitted once a process for its decay's form, so the order programs `contract_support` makes once a
-    function (`_mesh_program`) serve every edge and order set."""
-    tokens, chunk, keys_, values = DERIVED_DELTA_GEOMETRY
+def _derived_delta(per_key: bool):
+    """One declaration for the forward and the explicit adjoint over the same chunk geometry."""
+    _, _, keys_, values = DERIVED_DELTA_GEOMETRY
     axes = {"q": ("time", "key"), "k": ("time", "key"), "v": ("time", "value"),
             "g": ("time", "key") if per_key else ("time",), "beta": ("time",)}
-    forms = scan.derive_scan(scan.Scan(_gated, _read, axes, walked="time",
-                                       state=((keys_, values), jnp.float32)), saturation=SATURATION)
+    return scan.derive_scan(scan.Scan(_gated, _read, axes, walked="time",
+                                      state=((keys_, values), jnp.float32)), saturation=SATURATION)
+
+
+def _tokenwise(q, k, v, g, beta):
+    def one(h, token):
+        h = _gated(h, *token)
+        return h, _read(h, *token)
+
+    zero = jnp.zeros((k.shape[-1], v.shape[-1]), q.dtype)
+    return jax.lax.scan(one, zero, (q, k, v, g, beta))[1]
+
+
+@functools.cache
+def _derived_delta_arms(per_key: bool):
+    forms = _derived_delta(per_key)
+    tokens, chunk, _, values = DERIVED_DELTA_GEOMETRY
 
     def derived(q, k, v, g, beta):
         def walked(state, part):
@@ -601,13 +598,7 @@ def _derived_delta_arms(per_key: bool) -> tuple:
         parts = _chunks({"q": q, "k": k, "v": v, "g": g, "beta": beta}, chunk)
         return jax.lax.scan(walked, forms.init({}), parts)[1].reshape(tokens, values)
 
-    def tokenwise(q, k, v, g, beta):
-        def one(h, token):
-            h = _gated(h, *token)
-            return h, _read(h, *token)
-        return jax.lax.scan(one, jnp.zeros((keys_, values), q.dtype), (q, k, v, g, beta))[1]
-
-    return jax.jit(derived), jax.jit(tokenwise)
+    return jax.jit(derived), jax.jit(_tokenwise)
 
 
 @pytest.mark.shards(units=8, per_task=1)
@@ -621,7 +612,7 @@ def assert_derived_adjoint_contract(edge: str, taken: str) -> None:
     three chunks of the gated delta rule: the queries' gradient, and each order of `taken`'s set of it,
     forward mode among them, finite wherever float64 is a normal float32 and the token-by-token scan's
     gradient is, at `edge`."""
-    tokens, _, keys_, values = DERIVED_ADJOINT_GEOMETRY
+    tokens, _, keys_, values = DERIVED_DELTA_GEOMETRY
     draws = jax.random.split(jax.random.key(3312), 6)
     scale = SCALES[edge]
     q, k, v = (jax.random.normal(d, (tokens, n)) * scale for d, n in zip(draws[:3], (keys_, keys_, values),
@@ -636,22 +627,12 @@ def assert_derived_adjoint_contract(edge: str, taken: str) -> None:
                     truth_fn=tokenwise, plain_fn=tokenwise, taking=ORDER_SETS[taken])
 
 
-DERIVED_ADJOINT_GEOMETRY = (24, 8, 4, 6)
-"""The derived chunk adjoint's contract cells' tokens, chunk, keys and values."""
-
-
 @functools.cache
-def _derived_adjoint_arms() -> tuple:
-    """`test_the_derived_delta_rules_chunk_adjoint_holds_its_orders`' arms, `(gradient, tokenwise)`: the
-    queries' gradient through the chunk adjoint and through the token scan, at one output cotangent, made once
-    a process, so the order programs `contract_support` makes once a function (`_mesh_program`) serve every
-    edge."""
-    tokens, chunk, keys_, values = DERIVED_ADJOINT_GEOMETRY
+def _derived_adjoint_arms():
+    """The explicit chunk adjoint and the token walk's query gradients on the same cotangent."""
+    tokens, chunk, keys_, values = DERIVED_DELTA_GEOMETRY
     d_out = jax.random.normal(jax.random.split(jax.random.key(3312), 6)[5], (tokens, values))
-    axes = {"q": ("time", "key"), "k": ("time", "key"), "v": ("time", "value"), "g": ("time",),
-            "beta": ("time",)}
-    forms = scan.derive_scan(scan.Scan(_gated, _read, axes, walked="time",
-                                       state=((keys_, values), jnp.float32)), saturation=SATURATION)
+    forms = _derived_delta(per_key=False)
 
     def gradient(q, k, v, g, beta):
         def entered(state, part):
@@ -668,17 +649,10 @@ def _derived_adjoint_arms() -> tuple:
                                  reverse=True)[1]
         return d_queries.reshape(tokens, keys_)
 
-    def tokenwise(q, k, v, g, beta):
-        def one(h, token):
-            h = _gated(h, *token)
-            return h, _read(h, *token)
+    def loss(*args):
+        return jnp.sum(_tokenwise(*args) * d_out)
 
-        def loss(q):
-            outputs = jax.lax.scan(one, jnp.zeros((keys_, values), q.dtype), (q, k, v, g, beta))[1]
-            return jnp.sum(outputs * d_out)
-        return jax.grad(loss)(q)
-
-    return gradient, tokenwise
+    return gradient, jax.grad(loss)
 
 
 TURNED_STARTS = np.zeros((1, 40), bool)
@@ -1060,18 +1034,14 @@ def test_the_delta_rule_ports_hold_their_orders():
 def assert_delta_rule_port_contract(per_key: bool, edge: str, taken: str, seeds: int) -> None:
     """fla's chunked gated delta rule and Kimi delta attention on the ported kernels
     (`fla_gdn.chunk_gated_delta_rule`, `fla_kda.chunk_kda`, custom VJPs over Triton kernels, interpreted off a
-    GPU) as every caller reaches them: the delta rule's op with the port named
-    (`recurrence_chunk.chunk_gated_delta_rule`), whose products' wrapper takes every order through the
-    portable math (`_per_product`, row 2655), from a zero memory: each order of `taken`'s set finite
-    wherever float64 is a normal float32 and the delta rule a token at a time is (`plain_delta_rule`, in
-    float64 the truth), at `edge`: unit queries, keys and values (check 1 over `seeds` draws) or ones whose
-    products near float32's least normal. Two heads: at one, the vjp's check 1 on the mesh resolved its pooled
-    ratio only at 512 seeds (the gated delta rule's) or not within them (Kimi's)."""
+    GPU) at unit inputs and near float32’s least normal. Each port runs on two heads so its mesh
+    vjp resolves against the independent token recurrence."""
     def draw(seed, scale):
-        (query, key, value, g, beta, _), direction, _ = delta_rule_draw(
-            2661 + per_key, seed, scale, key_heads=2, value_heads=2, width=64, length=64, per_key=per_key)
-        cotangent = normal_draw(draw_stream(2661 + per_key, seed, 3, fixture=2663), value.shape)[0]
-        return (query, key, value, g, beta), direction[:5], cotangent
+        operands, direction, _ = delta_rule_draw(
+            2661 + per_key, seed, scale, key_heads=2, value_heads=2, width=64, length=64, per_key=per_key,
+            memory=False)
+        cotangent = normal_draw(draw_stream(2661 + per_key, seed, 3, fixture=2663), operands[2].shape)[0]
+        return operands, direction, cotangent
 
     ported, recurrent = _delta_arms("fla")
     assert_drawn_contract(ported, draw, SCALES[edge], f"the {'kda' if per_key else 'gdn'} port {edge}",
@@ -1080,81 +1050,49 @@ def assert_delta_rule_port_contract(per_key: bool, edge: str, taken: str, seeds:
 
 @pytest.mark.check1_shards(seeds=8, per_task=8)
 def test_the_chunked_op_holds_every_order(request):
-    """`assert_chunked_op_contract` in the normal domain, check 1 over its declared draws (`SIZED_SEEDS`): a
-    site of its own, apart from the file's tasks (cold, its edges compiled one after another in one ran
-    past a task's deadline)."""
-    assert_chunked_op_contract("normal", marked_seeds(request))
+    """Every order of a scaled delta rule with a skip, from an empty memory, against the token walk."""
+    hooks = recurrence.Hooks(decay="scalar", skip=True, scale=8 ** -0.5)
 
-
-def assert_chunked_op_contract(edge: str, seeds: int) -> None:
-    """The chunked op (`recurrence_chunk.chunk`: its kernel a product, `_per_product`, differentiated
-    through the portable math, and the skip `D v`, `recurrence.skipped`, each through
-    `derivatives.linear_tangent`), the gated delta rule with a decay a head, its queries scaled, and the skip,
-    from a zero memory: every order of its output finite wherever float64 is a normal float32 and the rule a
-    token at a time with its skip is (`plain_delta_rule`, in float64 the truth), at unit queries, keys and
-    values."""
     def draw(seed, scale):
-        # Its own streams past seed zero (2680), its fixture the template cell's (2664).
-        (query, key, value, g, beta, _), direction, _ = delta_rule_draw(
-            2680, seed, scale, key_heads=2, value_heads=2, width=8, length=12, per_key=False, fixture=2664)
-        (skip,) = normal_draw(draw_stream(2680, seed, 3, fixture=2667), (2,))
-        (skip_direction,) = normal_draw(draw_stream(2680, seed, 4, fixture=2668), (2,))
-        return ((query, key, value, g, beta, skip), (*direction[:5], skip_direction),
-                normal_draw(draw_stream(2680, seed, 5, fixture=2669), value.shape)[0])
-    assert_drawn_contract(_chunked_op, draw, SCALES[edge], f"the chunked op {edge}",
-                          truth_fn=_chunked_op_recurrent, plain_fn=_chunked_op_recurrent, seeds=seeds)
+        operands, direction, _ = delta_rule_draw(
+            2680, seed, scale, key_heads=2, value_heads=2, width=8, length=12, per_key=False,
+            fixture=2664, memory=False)
+        skip, along = _skip_draw(2680, seed, 2667)
+        return ((*operands, skip), (*direction, along),
+                normal_draw(draw_stream(2680, seed, 5, fixture=2669), operands[2].shape)[0])
+
+    def chunked(q, k, v, g, beta, skip):
+        inputs = recurrence_chunk.Chunk(q, k, v, log_decay=g, beta=beta, skip=skip)
+        return recurrence_chunk.chunk(hooks, inputs, chunk_size=4)[0]
+
+    def recurrent(q, k, v, g, beta, skip):
+        out, _ = delta_rule_support.recurrence(q, k, v, g, beta, jnp.zeros((1, 2, 8, 8), q.dtype))
+        return out + skip[:, None] * v
+
+    assert_drawn_contract(chunked, draw, SCALES["normal"], "the chunked op normal",
+                          truth_fn=recurrent, plain_fn=recurrent, seeds=marked_seeds(request))
 
 
-CHUNKED_OP_HOOKS = recurrence.Hooks(decay="scalar", skip=True, scale=8 ** -0.5)
-"""The chunked op's contract cells' rule: the gated delta rule with a decay a head, its queries scaled, and
-the skip."""
-
-
-def _chunked_op(query, key, value, g, beta, skip):
-    """The chunked op (`recurrence_chunk.chunk`) of `CHUNKED_OP_HOOKS` from a zero memory: a module function,
-    so the order programs `contract_support` makes once a function (`_mesh_program`) serve every edge."""
-    operands = recurrence_chunk.Chunk(query, key, value, log_decay=g, beta=beta, skip=skip)
-    return recurrence_chunk.chunk(CHUNKED_OP_HOOKS, operands, chunk_size=4)[0]
-
-
-def _chunked_op_recurrent(query, key, value, g, beta, skip):
-    """The rule a token at a time with its skip (`plain_delta_rule`), `_chunked_op`'s truth."""
-    out, _ = plain_delta_rule(query, key, value, g, beta, jnp.zeros((1, 2, 8, 8), query.dtype), 8 ** -0.5)
-    return out + skip[:, None] * value
-
-
-def test_the_decode_step_holds_every_order():
-    """`assert_decode_contract` in the normal domain, check 1 over its declared draws (`SIZED_SEEDS`): the
-    contract the decode step's seams name, which ran no cell once the edges past the normal domain left its
-    cells."""
-    assert_decode_contract("normal", SIZED_SEEDS)
+def _skip_draw(salt, seed, fixture):
+    return tuple(normal_draw(draw_stream(salt, seed, 3 + i, fixture=fixture + i), (2,))[0]
+                 for i in range(2))
 
 
 @pytest.mark.parametrize("taken", list(ORDER_SETS))
 @pytest.mark.parametrize("edge", EDGES)
 def test_the_ssd_port_holds_its_orders(edge, taken):
-    """Mamba2's chunked scan on the port of mamba_ssm's kernels (`mamba_ssd.ssd_scan`, a custom VJP over
-    Triton kernels, interpreted off a GPU) as every caller reaches it: Mamba-2's scan with the port named
-    (`mamba2.chunk_ssd`), whose products' wrapper takes every order through the portable math
-    (`_per_product`, row 2655): each order of `taken`'s set finite wherever float64 is a normal float32 and
-    the recurrence a token at a time is (`plain_ssd`)."""
+    """Every order of Mamba-2's SSD through the port and its portable derivatives."""
     def draw(seed, scale):
         return ssd_draw(2674 + 4096 * seed, scale, heads=1)
 
-    ported, plain = _ssd_port_arms()
-    assert_drawn_contract(ported, draw, SCALES[edge], f"the ssd port {edge}", truth_fn=plain, plain_fn=plain,
-                          taking=ORDER_SETS[taken], seeds=SIZED_SEEDS)
+    assert_drawn_contract(_ported_ssd, draw, SCALES[edge], f"the ssd port {edge}", truth_fn=plain_ssd,
+                          plain_fn=plain_ssd, taking=ORDER_SETS[taken], seeds=SIZED_SEEDS)
 
 
-@functools.cache
-def _ssd_port_arms() -> tuple:
-    """`test_the_ssd_port_holds_its_orders`' arms, `(ported, plain)`, each jitted once a process, so the order
-    programs `contract_support` makes once a function (`_mesh_program`) serve every edge and order set."""
-    def ported(*operands):
-        with generation.chosen(ssd="pallas"):
-            return chunk_ssd(*operands, chunk_size=64)
-
-    return jax.jit(ported), jax.jit(plain_ssd)
+@jax.jit
+def _ported_ssd(*operands):
+    with generation.chosen(ssd="pallas"):
+        return chunk_ssd(*operands, chunk_size=64)
 
 
 @pytest.mark.parametrize("edge", EDGES)
@@ -1187,6 +1125,7 @@ def test_the_tpu_ssd_scan_holds_its_orders(edge):
                           plain_fn=stepwise_scan, without=REVERSE_ONLY, seeds=SIZED_SEEDS)
 
 
+@jax.jit
 def plain_ssd(x, dt, a, b, c, skip, state):
     """Mamba2's state space recurrence a token at a time: `h_t = exp(dt_t a) h_{t-1} + dt_t x_t b_t`,
     `y_t = h_t c_t + skip x_t` (`ssd_support.stepwise_scan` of the inputs scaled by their steps), `x`
@@ -1198,21 +1137,16 @@ def plain_ssd(x, dt, a, b, c, skip, state):
     return y + skip[:, None] * x, final
 
 
-def assert_decode_contract(edge: str, seeds: int | None = None) -> None:
-    """A decode token in one launch (`recurrence.step`, the launch differentiated through its reference by
-    `derivatives.linear_tangent`; interpreted off a GPU), the gated delta rule with a decay a head and the
-    skip: every order of its output and updated memory finite wherever float64 is a normal float32 and the
-    token's update as the rule states it is (`plain_delta_rule` over one token), at queries, keys, values
-    and memory whose products near float32's ends, at a model's 128 keys and values a head (the launch's
-    warpgroup takes a value column a thread)."""
+def test_the_decode_step_holds_every_order():
+    """One 128-channel decode step with a skip, against a single token of the recurrence."""
+    hooks = recurrence.Hooks(decay="scalar", skip=True)
+
     def draw(seed, scale):
         (query, key, value, g, beta, state), direction, cotangent = delta_rule_draw(
             2669, seed, scale, key_heads=1, value_heads=2, width=128, length=1, per_key=False)
-        (skip,) = normal_draw(draw_stream(2669, seed, 3, fixture=2672), (2,))
-        (skip_direction,) = normal_draw(draw_stream(2669, seed, 4, fixture=2673), (2,))
         flat = jnp.concatenate([cotangent[0][:, 0].ravel(), cotangent[1].ravel()])
-        return (query, key, value, g, beta, state, skip), (*direction, skip_direction), flat
-    hooks = recurrence.Hooks(decay="scalar", skip=True)
+        skip, along = _skip_draw(2669, seed, 2672)
+        return (query, key, value, g, beta, state, skip), (*direction, along), flat
 
     def stepped(query, key, value, g, beta, state, skip):
         operands = recurrence.Step(state, query[:, 0], key[:, 0], value[:, 0], log_decay=g[:, 0],
@@ -1221,12 +1155,13 @@ def assert_decode_contract(edge: str, seeds: int | None = None) -> None:
         return out, updated
 
     def plain(query, key, value, g, beta, state, skip):
-        out, final = plain_delta_rule(query, key, value, g, beta, state, 1.0)
+        rule = functools.partial(delta_rule_support.rule_math, scale=1.0)
+        out, final = delta_rule_support.recurrence(query, key, value, g, beta, state, rule=rule)
         return out[:, 0] + skip[:, None] * value[:, 0], final
 
-    assert_drawn_contract(flattened(stepped), draw, SCALES[edge], f"the decode step {edge}",
-                          truth_fn=flattened(plain), plain_fn=flattened(plain), without=INTERPRETED_REMAT,
-                          seeds=seeds)
+    oracle = flattened(plain)
+    assert_drawn_contract(flattened(stepped), draw, SCALES["normal"], "the decode step normal",
+                          truth_fn=oracle, plain_fn=oracle, without=INTERPRETED_REMAT, seeds=SIZED_SEEDS)
 
 
 def test_deltaformers_corrected_values_hold_every_order():

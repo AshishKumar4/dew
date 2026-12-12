@@ -10,7 +10,7 @@ Interpreted, the kernel and XLA's scan are two Dew paths on the CPU, each compil
 XLA:CPU's YNNPACK fusions (`without_ynn`), whose microkernels follow the host's instruction set, so
 that the host geometries' verdicts do not.
 
-One driver (`assert_kernel_parity`) holds every case to the same rule: the
+One driver (`parity_functions`) holds every case to the same rule: the
 kernel's forward, final state and all five gradients finite and, by
 tests/reference_error.py's pooled gate, on par with XLA's distance from the stepwise recurrence in
 float64 (`stepwise_scan`, which shares no line with either chunked path), the XLA path's arithmetic in float64
@@ -22,6 +22,7 @@ NaN); tails one short of and one over a chunk, whole chunks, ragged ones and
 the default chunk at a production width.
 """
 
+import functools
 from pathlib import Path
 
 import jax
@@ -67,12 +68,6 @@ def reference():
     return dict(np.load(FIXTURES / "ssd.npz"))
 
 
-def blocks(x, dt, A, B, C, state, chunk_size: int, dtype=jnp.float32):
-    """The operands as the layer hands them to the chunk scan (`ssd_operands`), with the state, in
-    `dtype`."""
-    return tuple(jnp.asarray(t, dtype) for t in (*ssd_operands(x, dt, A, B, C, chunk_size), state))
-
-
 def cotangents(y, final, seed: int = 0):
     """A loss that reads every output, so no term of the scan drops out of the
     gradients under test."""
@@ -82,8 +77,7 @@ def cotangents(y, final, seed: int = 0):
 
 
 def mixer_operands(shape, seed: int = 0):
-    """Operands in the layout `chunk_ssd` takes them, at a geometry the kernel
-    is selected for: `(batch, steps, heads, head width, state, groups)`."""
+    """Inputs in (batch, steps, heads, head width, state, groups) geometry."""
     batch, steps, heads, head_dim, state_size, groups = shape
     keys = jax.random.split(jax.random.key(seed), 7)
     step = jax.nn.softplus(jax.random.normal(keys[1], (batch, steps, heads), jnp.float32))
@@ -91,7 +85,6 @@ def mixer_operands(shape, seed: int = 0):
             -jnp.exp(jax.random.normal(keys[2], (heads,), jnp.float32)),
             jax.random.normal(keys[3], (batch, steps, groups, state_size), jnp.float32),
             jax.random.normal(keys[4], (batch, steps, groups, state_size), jnp.float32),
-            jax.random.normal(keys[5], (heads,), jnp.float32),
             jax.random.normal(keys[6], (batch, heads, head_dim, state_size), jnp.float32))
 
 
@@ -177,12 +170,13 @@ def evaluated(scan, operands, seeded):
                     (*output, *gradients), strict=True))
 
 
-def parity_functions(chunk_size: int, roundings: int, platform: str = "tpu"):
+@functools.cache
+def parity_functions(chunk_size: int, roundings: int):
     """The kernel's output, final state and all five gradients for `platform` (interpreted off it),
     XLA's, and XLA's independently checked float64 truth. The kernel and the scan, two Dew paths,
     compile without YNNPACK fusions on the CPU lane (`without_ynn`)."""
     mine = without_ynn(lambda operands, seeded: evaluated(
-        lambda *o: _chunk_scan(*o, None, chunk_size, platform), operands, seeded))
+        lambda *o: _chunk_scan(*o, None, chunk_size, "tpu"), operands, seeded))
     xla = without_ynn(lambda operands, seeded: evaluated(
         lambda *o: xla_chunk_scan(*o, chunk_size), operands, seeded))
     recurrence = jax.jit(lambda operands, seeded: evaluated(stepwise_scan, operands, seeded))
@@ -199,81 +193,24 @@ def parity_functions(chunk_size: int, roundings: int, platform: str = "tpu"):
     return mine, xla, truth
 
 
-def assert_kernel_parity(draw, chunk_size: int, *, compiled: bool, roundings: int, seeds: int, label: str):
-    """Every forward and gradient leaf on par over fresh inputs and exact coordinate orbits.
-
-    The float64 XLA scan must still compute the independent recurrence on every draw.
-    """
-    platform = jax.default_backend() if compiled else "tpu"
-    if compiled:
-        # pallas interprets only for a platform the process holds no device of
-        assert any(device.platform == platform for device in jax.devices())
-
-    mine, xla, truth = parity_functions(chunk_size, roundings, platform)
-    assert_as_exact(mine, xla, draw, label, seeds=seeds, truth_fn=truth)
-
-
-def shape_case(shape, chunk_size: int, seed: int = 0):
-    """`mixer_operands` at `shape`: a nonzero entering state, steps that decay a chunk's state by
-    about e (Mamba-2's small steps; at `mixer_operands`' own a chunk's carry vanishes and its gradient
-    with it), and document resets at a chunk's first step and inside one, in chunks apart from ones
-    that carry."""
-    x, dt, A, B, C, _, state = mixer_operands(shape, seed)
-    x, b, c, a, state = blocks(x, dt / chunk_size, A, B, C, state, chunk_size)
-    # A reset zeroes its chunk's carry, so the chunks it misses keep one.
-    if a.shape[0] > 1:
-        a = a.at[-1, 5].set(RESET_DECAY)
-    if a.shape[1] > chunk_size:
-        a = a.at[0, chunk_size].set(RESET_DECAY)
-    return (x, b, c, a, state), chunk_size, shape[1] + shape[3] + shape[4]
-
-
-def case_draw(reference, kind, case):
-    """Fresh inputs at each original geometry; exact joint head, P and N permutations.
-
-    The `fixture` cases use recorded input geometry, but regenerate XLA's outputs on every draw.
-    Their reset positions and padding, and the shape cases' carry-preserving steps, stay unchanged.
-    """
+def case_draw(shape, chunk, *, fixture=False, resets=False):
+    """Fresh draws and joint head, channel and state permutations. Fixture rows keep their recorded
+    geometry. Other rows scale the steps so a chunk's carry and its gradient survive."""
     def draw(seed):
-        if kind == "fixture":
-            chunk, resets = case
-            shape = (*reference["scan.x"].shape, reference["scan.B"].shape[-1],
-                     reference["scan.B"].shape[2])
-            x, dt, A, B, C, _, state = mixer_operands(shape, seed)
-            operands = blocks(x, dt, A, B, C, state, chunk)
-            x, b, c, a, state = operands
-            if resets:
+        x, dt, rate, b, c, state = mixer_operands(shape, seed)
+        x, b, c, a = ssd_operands(x, dt if fixture else dt / chunk, rate, b, c, chunk)
+        if resets:
+            if fixture:
                 a = a.at[0, 7].set(RESET_DECAY).at[1, 20].set(RESET_DECAY)
-                if a.shape[1] > chunk:
-                    a = a.at[0, chunk].set(RESET_DECAY)
-            operands = x, b, c, a, state
-        else:
-            operands, _, _ = shape_case(*case, seed)
-        seeded = cotangents(operands[0], operands[-1], seed)
-        arrays = ssd_orbit(dict(zip(("x", "B", "C", "a", "h0", "dy", "dfinal"),
-                                   (*operands, *seeded), strict=True)), seed)
-        return (tuple(arrays[name] for name in ("x", "B", "C", "a", "h0")),
-                tuple(arrays[name] for name in ("dy", "dfinal")))
+            elif a.shape[0] > 1:
+                a = a.at[-1, 5].set(RESET_DECAY)
+            if a.shape[1] > chunk:
+                a = a.at[0, chunk].set(RESET_DECAY)
+        dy, dfinal = cotangents(x, state, seed)
+        arrays = ssd_orbit(dict(x=x, B=b, C=c, a=a, h0=state, dy=dy, dfinal=dfinal), seed)
+        return tuple(arrays[name] for name in ("x", "B", "C", "a", "h0")), (arrays["dy"], arrays["dfinal"])
 
     return draw
-
-
-SEEDS = {
-    ("fixture", (32, False)): 256,
-    ("fixture", (32, True)): 256,
-    ("fixture", (128, False)): 256,
-    ("fixture", (128, True)): 256,
-    ("shape", ((2, 63, 4, 8, 8, 2), 64)): 128,
-    ("shape", ((2, 64, 4, 8, 8, 2), 64)): 64,
-    ("shape", ((2, 65, 4, 16, 8, 2), 64)): 32,
-    ("shape", ((2, 193, 4, 16, 8, 2), 64)): 32,
-    ("shape", ((2, 257, 2, 64, 128, 1), 256)): 128,
-    ("shape", ((1, 1024, 4, 64, 64, 1), 128)): 64,
-    ("shape", ((1, 4096, 4, 64, 64, 1), 128)): 256,
-}
-"""Sized by seeds_for on XLA's output, final state and all five gradients (on armada), resolving at
-these counts against the TPU's own XLA on a v5e (11 cases) and, interpreted without YNNPACK's
-fusions, the nine host cases on an AMD x86-64-v4 host."""
 
 
 on_device = pytest.mark.tpu(reason="needs a tpu, the one backend the kernel is chosen on")
@@ -281,43 +218,37 @@ host_only = pytest.mark.skipif(
     jax.default_backend() in ("gpu", "tpu"),
     reason="interpreted on the CPU lane; a TPU judges its compiled copies, and no user runs it on a GPU")
 
-# (batch, steps, heads, head width, state, groups), chunk: a tail of one step short, whole chunks, a tail
-# of one step over, four chunks with a ragged tail, at widths the kernel takes and fewer groups than heads;
-# then the default chunk at a production head width and state; compiled on a TPU, 1,024 and 4,096 steps at
-# a chunk of 128 over 4 heads of 64 channels and a state of 64, which `ssd_kernel_runs` takes.
-CASES = [
-    *(pytest.param("fixture", (chunk, resets), False, id=f"fixture-{label}{'-resets' if resets else ''}",
-                   marks=host_only)
+# Each host case runs compiled on TPU too. Only the TPU takes the two production lengths.
+# Sample sizes from seeds_for on all outputs and gradients, including resets and ragged tails.
+_HOST = [
+    *((f"fixture-{label}{'-resets' if resets else ''}", None, chunk, resets, 256)
       for chunk, label in ((32, "three-chunks-ragged"), (128, "one-chunk")) for resets in (False, True)),
-    pytest.param("shape", ((2, 63, 4, 8, 8, 2), 64), False, id="one-short", marks=host_only),
-    pytest.param("shape", ((2, 64, 4, 8, 8, 2), 64), False, id="whole-chunk", marks=host_only),
-    pytest.param("shape", ((2, 65, 4, 16, 8, 2), 64), False, id="one-over", marks=host_only),
-    pytest.param("shape", ((2, 193, 4, 16, 8, 2), 64), False, id="four-chunks-ragged", marks=host_only),
-    pytest.param("shape", ((2, 257, 2, 64, 128, 1), 256), False, id="default-chunk", marks=host_only),
-    *(pytest.param("shape", ((1, length, 4, 64, 64, 1), 128), True, id=f"compiled-{length}-steps",
-                   marks=on_device) for length in (1024, 4096)),
+    ("one-short", (2, 63, 4, 8, 8, 2), 64, True, 128),
+    ("whole-chunk", (2, 64, 4, 8, 8, 2), 64, True, 64),
+    ("one-over", (2, 65, 4, 16, 8, 2), 64, True, 32),
+    ("four-chunks-ragged", (2, 193, 4, 16, 8, 2), 64, True, 32),
+    ("default-chunk", (2, 257, 2, 64, 128, 1), 256, True, 128),
+]
+CASES = [
+    *(pytest.param(*args, id=prefix + name, marks=mark)
+      for prefix, mark in (("", host_only), ("tpu-", on_device)) for name, *args in _HOST),
+    *(pytest.param((1, length, 4, 64, 64, 1), 128, True, seeds, id=f"compiled-{length}-steps",
+                   marks=on_device)
+      for length, seeds in ((1024, 64), (4096, 256))),
 ]
 
 
-# The host geometries compiled on a TPU, marked so that the TPU tier, which selects its tests by mark,
-# runs them.
-TPU_COPIES = [pytest.param(*param.values, id=f"tpu-{param.id}", marks=on_device)
-              for param in CASES if not param.values[2]]
-
-
-@pytest.mark.parametrize(("kind", "case", "compiled"), CASES + TPU_COPIES)
-def test_the_kernel_is_as_exact_as_the_xla_scan(reference, kind, case, compiled):
-    """The kernel, interpreted on the host or compiled on a TPU, against float64: every forward and
-    gradient leaf over declared draws (check 1)."""
-    if kind == "fixture":
-        chunk_size = case[0]
-        _, length, _, width = reference["scan.x"].shape
-        roundings = length + width + reference["scan.B"].shape[-1]
-    else:
-        shape, chunk_size = case
-        roundings = shape[1] + shape[3] + shape[4]
-    assert_kernel_parity(case_draw(reference, kind, case), chunk_size, compiled=compiled,
-                         roundings=roundings, seeds=SEEDS[kind, case], label=f"{kind} {case}")
+@pytest.mark.parametrize(("shape", "chunk", "resets", "seeds"), CASES)
+def test_the_kernel_is_as_exact_as_the_xla_scan(reference, shape, chunk, resets, seeds):
+    """Every output and gradient on par with the XLA scan. Its float64 program must independently
+    reproduce the token walk on every draw."""
+    fixture = shape is None
+    label = f"fixture {(chunk, resets)}" if fixture else f"shape {(shape, chunk)}"
+    if fixture:
+        shape = (*reference["scan.x"].shape, reference["scan.B"].shape[-1], reference["scan.B"].shape[2])
+    draw = case_draw(shape, chunk, fixture=fixture, resets=resets)
+    mine, xla, truth = parity_functions(chunk, shape[1] + shape[3] + shape[4])
+    assert_as_exact(mine, xla, draw, label, seeds=seeds, truth_fn=truth)
 
 
 DOCUMENTS = ((0, 70, 100), (0, 40, 150))
@@ -334,7 +265,7 @@ def documents_draw(seed: int):
     a head's values `[P]`, a weight a head), and cotangents of the output and the row's last memory."""
     rows, documents = len(FORKED), len(FORKED[0][0])
     heads, width = DOCUMENT_HEADS, DOCUMENT_WIDTH
-    x, dt, A, B, C, _, _ = mixer_operands((rows, 190, heads, width, width, 1), seed)
+    x, dt, A, B, C, _ = mixer_operands((rows, 190, heads, width, width, 1), seed)
     x, b, c, a = (jnp.asarray(t, jnp.float32) for t in ssd_operands(x, dt / 64, A, B, C, 1))
     keys = jax.random.split(jax.random.key(seed + 11), 6)
     given = 0.3 * jax.random.normal(keys[0], (rows, GIVEN, heads, width, width), jnp.float32)
@@ -374,29 +305,19 @@ def documents_on_the_kernel(x, b, c, a, given, key, value, weight, added: bool =
 
 
 def documents_one_by_one(x, b, c, a, given, key, value, weight, added: bool = False):
-    """Each document a sequence of its own, a step at a time (`stepwise_scan`), in the row's order from its
-    table slot's memory (a given one, or the final an earlier document stored), its `ADDS` slot's added
-    where `added`, with its entry write added."""
-    rows, lasts = [], []
-    ends = np.concatenate([np.asarray(DOCUMENTS), np.full((2, 1), x.shape[1])], axis=1)
-    for row in range(x.shape[0]):
-        outs, table, final = [], [*given[row], None, None], None
-        loads, stores = FORKED[row]
-        for index, (first, end) in enumerate(zip(ends[row, :-1], ends[row, 1:], strict=True)):
-            span = slice(int(first), int(end))
-            entering = table[loads[index] - 1] if loads[index] else jnp.zeros_like(given[row, 0])
-            if added and ADDS[row][index]:
-                entering = entering + table[ADDS[row][index] - 1]
-            entering = entering + weight[row, index][:, None, None] * jnp.einsum(
-                'rhp,rhn->hpn', value[row, index], key[row, index])
-            y, final = stepwise_scan(x[row:row + 1, span], b[row:row + 1, span], c[row:row + 1, span],
-                                     a[row:row + 1, span], entering[None])
-            outs.append(y[0])
-            if stores[index]:
-                table[given.shape[1] + stores[index] - 1] = final[0]
-        rows.append(jnp.concatenate(outs, axis=0))
-        lasts.append(final[0])
-    return jnp.stack(rows), jnp.stack(lasts)
+    """The independent token scan on each document with its inherited memory. The table walks in
+    dependency order, the two rows in parallel. The shared table uses [key, value] for its memory."""
+    from test_recurrence_chunk import document_by_document
+
+    def walk(_, piece):
+        y, state = stepwise_scan(piece.value, piece.key, piece.query, piece.log_decay,
+                                 jnp.swapaxes(piece.state, -1, -2))
+        return y, jnp.swapaxes(state, -1, -2)
+
+    inputs = recurrence_chunk.Chunk(c, b, x, log_decay=a, state=jnp.swapaxes(given, -1, -2),
+                                    entry_key=key, entry_value=value, entry_weight=weight)
+    y, state = document_by_document(LEVELS_HOOKS, inputs, walk, DOCUMENTS, added)
+    return y, jnp.swapaxes(state, -1, -2)
 
 
 def _documents_arm(scan, added: bool = False):
@@ -415,17 +336,15 @@ heads, each a key head of its own)."""
 
 
 def levels_documents_draw(seed: int):
-    """`documents_draw`'s forked call whose documents' entry writes are `CANCELLING_LEVELS`' on the state's
-    first key (`contract_support.cancelling_entries`, its cotangents too): no input, no decay, and each step's
-    state's first key read by a unit reader, so its output, last state and entry writes' gradients are each
-    a sum float32 holds exactly or rounds once, as float64's is."""
-    (x, b, c, a, given, key, value, _), (out, last) = documents_draw(seed)
-    *_, heads, width = value.shape
-    entries = cancelling_entries(seed, heads, key.shape[-1], heads, width)
-    reader = jnp.zeros_like(c).at[..., 0].set(1.0)
-    operands = (jnp.zeros_like(x), jnp.zeros_like(b), reader, jnp.zeros_like(a), jnp.zeros_like(given),
+    """Cancelling levels in the entry writes, no other writes or decay. A unit reader exposes the
+    first coordinate. Only the sign generator and entry orbits contribute randomness to these draws."""
+    rows, heads, width = len(FORKED), DOCUMENT_HEADS, DOCUMENT_WIDTH
+    entries = cancelling_entries(seed, heads, width, heads, width)
+    x = jnp.zeros((rows, 190, heads, width), jnp.float32)
+    given = jnp.zeros((rows, GIVEN, heads, width, width), jnp.float32)
+    operands = (x, x, x.at[..., 0].set(1.0), jnp.zeros(x.shape[:3], x.dtype), given,
                 *(jnp.asarray(part) for part in (entries.key, entries.value, entries.weight)))
-    return operands, tuple(jnp.asarray(entries.signed(t.shape)) for t in (out, last))
+    return operands, (jnp.asarray(entries.signed(x.shape)), jnp.asarray(entries.signed(given[:, 0].shape)))
 
 
 ENTRY_LEAVES = ("output", "final", "entry keys", "entry values", "entry weights")
@@ -449,11 +368,12 @@ def test_documents_entry_writes_of_cancelling_levels_are_exact_on_the_kernel(req
     at its tie as its negative survived, an ulp here and inf at float32's largest, row 8757; rows 8840,
     9463; sharded per 2 seeds so each task stays within a task's budget, row 15079). The rated scan's
     selector routes the same call to it on a TPU (test_recurrence_chunk's `LEVELS_ROUTES`)."""
-    assert LEVELS_SEEDS == 16, LEVELS_SEEDS
+    seeds = marked_seeds(request)
+    assert seeds >= LEVELS_SEEDS, "the declared draws must visit every value coordinate"
     truth = jax.jit(_entry_arm(documents_one_by_one))
     assert_as_exact(_entry_arm(documents_on_the_kernel), ROUNDED, levels_documents_draw,
                     "the TPU kernel's forked call's entry writes of cancelling levels",
-                    seeds=marked_seeds(request), truth_fn=truth)
+                    seeds=seeds, truth_fn=truth)
 
 
 LEVELS_HOOKS = recurrence.Hooks(decay='scalar', rated=True, delta=False)

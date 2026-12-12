@@ -45,6 +45,7 @@ from test_recurrence_stability import (
     bf16,
     bounded,
     cotangents,
+    layout,
     restarting,
     stressed,
 )
@@ -81,25 +82,7 @@ inverse's fp16 doubling (aligned keys, the write gate near one) and its pairs' c
 and `algebra.decay`'s, zero from a wholes' difference of -127) over chunks spanning tens of e-folds."""
 
 FINITE_SEEDS = 2
-"""The first draws a site holds finite wherever the float64 truth is (`assert_finite`), before its check 1."""
-
-
-@functools.cache
-def _jitted(fn):
-    return jax.jit(fn)
-
-
-def assert_finite(fn, truth, operands, regime: str) -> None:
-    """`fn`'s leaves finite wherever the float64 truth's are, on `operands`, each jitted once by function
-    (`_jitted`, so draws passing the same function share one compile instead of recompiling every draw, row
-    12151)."""
-    mine = jax.tree.leaves((fn if hasattr(fn, 'lower') else _jitted(fn))(*operands))
-    with jax.enable_x64(new_val=True):
-        exact = jax.tree.leaves((truth if hasattr(truth, 'lower') else _jitted(truth))(*widened(operands)))
-    for ours, theirs in zip(mine, exact, strict=True):
-        finite = np.isfinite(np.asarray(theirs))
-        assert np.all(np.isfinite(np.asarray(ours, np.float64))[finite]), (
-            f'{regime}: not finite where float64 is')
+"""Kimi's tiny-gate draws checked for finiteness on the CPU, before the full native Check 1."""
 
 
 def reference_arm(hooks, forms: str | None, **bound):
@@ -157,32 +140,18 @@ def runs(fn, hooks, operands: Chunk, drawn, product: str) -> bool:
     return True
 
 
-RESTARTED = 'resets on chunk edges'
-"""The one regime whose arms are its own (`_arms`): its documents restart on chunk edges (`restarting`), its
-chunked arms bounded by them (`bounded`)."""
-
-
-def _arms_regime(regime: str) -> str:
-    """The regime `_arms` builds a case's arms for: `RESTARTED`'s own, else the first other, every other
-    regime's arms alike, so a form's regimes of one shape trace its arms once."""
-    return regime if regime == RESTARTED else next(other for other in REGIMES if other != RESTARTED)
-
-
 @functools.cache
 def _arms(name: str, regime: str, product: str, forms: str) -> tuple:
-    """A case's arms (`the_template_stays_finite_and_on_par_where_chunked_forms_break`'s) at an arms regime
-    (`_arms_regime`, the cache's key): the template's, its reference arm, the recurrence a token at a time
-    and the portable math's, their gradients' where `product` is, where each case built and traced its own
-    (the GPU tier's 120 traces of the template's at assert_finite; row 7377: keyed on the case's regime,
-    each regime built its own)."""
+    """Build the template, independent reference, float64 recurrence and portable comparison once
+    per layout. The gradient uses the same forward functions, including the recorded cases."""
+    if product == 'gradient':
+        return tuple(with_gradients(restarting(fn, regime)) for fn in _arms(name, regime, 'forward', forms))
     hooks = SITES[name]
     mosaic, portable = (functools.partial(chunk_on, kernel, hooks, **bounded(regime))
                         for kernel in ('mosaic_gpu', 'xla'))
     exact = functools.partial(token_by_token, hooks)
     with under(forms):
         reference = reference_arm(hooks, forms, **bounded(regime))
-    if product == 'gradient':
-        return tuple(with_gradients(restarting(fn, regime)) for fn in (mosaic, reference, exact, portable))
     return mosaic, reference, exact, portable
 
 
@@ -215,9 +184,9 @@ def the_template_stays_finite_and_on_par_where_chunked_forms_break(name, regime,
     # 11010); the refusal probed outside the host's context, as the run's device plans the call (row 12003:
     # probed within it, a native run's template planned for the CPU's interpreted target).
     with jax.default_device(jax.devices("cpu")[0]):
-        operands, drawn = jax.device_get((restarting(lambda given: given, regime)(draws(0)[0]), draws(0)))
-    mosaic = _arms(name, _arms_regime(regime), 'forward', forms)[0]
-    dew, reference, truth, portable = _arms(name, _arms_regime(regime), product, forms)
+        sample = draws(0)
+        operands, drawn = jax.device_get((restarting(lambda given: given, regime)(sample[0]), sample))
+    dew, reference, truth, portable = _arms(name, layout(regime), product, forms)
     with under(forms):
         if not runs(dew, hooks, operands, drawn, product):
             pytest.skip(f"the template refuses {name}'s {product}: a refusal, not numerical coverage")
@@ -232,6 +201,7 @@ def the_template_stays_finite_and_on_par_where_chunked_forms_break(name, regime,
         # math runs outside its sites, skipped during a GPU tier's prepare.
         preparing = tier_wire.preparing()
         if fla_recorded(hooks):
+            mosaic = _arms(name, layout(regime), 'forward', forms)[0]
             the_template_is_as_exact_as_fla(mosaic, f"stability/{name}/{regime}/{product}",
                                             ('out', 'final') if product == 'forward' else LEAVES, label)
             return
@@ -374,10 +344,16 @@ def test_kimis_unit_keys_under_tiny_gates_at_the_floor_stays_finite_interpreted(
     from fla_sites import chunk_of, sites
 
     site = sites()[FLOOR_GATES]
-    mosaic = with_gradients(_arms('vector delta', 'the decay bound', 'forward', None)[0])
-    truth = with_gradients(functools.partial(token_by_token, site.hooks))
+    mosaic = jax.jit(with_gradients(_arms('vector delta', layout('the decay bound'), 'forward', None)[0]))
+    truth = jax.jit(with_gradients(functools.partial(token_by_token, site.hooks)))
     for seed in range(FINITE_SEEDS):
-        assert_finite(mosaic, truth, chunk_of(site.arrays(seed)), FLOOR_GATES)
+        operands = chunk_of(site.arrays(seed))
+        mine = jax.tree.leaves(mosaic(*operands))
+        with jax.enable_x64(new_val=True):
+            exact = jax.tree.leaves(truth(*widened(operands)))
+        for ours, theirs in zip(mine, exact, strict=True):
+            finite = np.isfinite(np.asarray(theirs))
+            assert np.isfinite(np.asarray(ours, np.float64)[finite]).all(), FLOOR_GATES
 
 
 @COMPILES_ON_CPU
