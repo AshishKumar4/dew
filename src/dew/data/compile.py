@@ -1596,12 +1596,17 @@ def _compile_phases(
     """`train`'s phases (`source`, its source), each compiled on its own, every phase and the validation
     binding the run's `widths` (`run_widths`), measured over every phase and held chain, one program for them
     all, a phase binding its measure among `measured` where it may."""
+    from dew.data.sources.memory import snapshot_frames
+
+    outer = train.stages
+    source = dataclasses.replace(source, pipelines=tuple(with_stores(phase, snapshot_frames)
+                                                         for phase in source.pipelines))
     # In one global order, each corpus by the key it continues by (`_order_keys`), its whole's records a pass
     # counted by index where a chain bounding it is read past its bound.
     ordered = _order_keys(source, lambda chain: held_records(chain, _build(chain, read, loading, batch=1,
                                                                              training=True)))
 
-    _tokenizer_contract((train,) if validation is None else (train, validation))
+    _tokenizer_contract(source.pipelines if validation is None else (*source.pipelines, validation))
 
     def staged_at(index: int, consumed: Mapping[str, _Trained], members: Mapping[str, str] | None = None
                   ) -> _Staged:
@@ -1613,7 +1618,7 @@ def _compile_phases(
         # A phase read from its corpora's start with no validation beside it binds its measure; one continued
         # past an earlier phase is measured as it continues (row 6713: each phase was measured twice).
         fresh = measured is not None and continued is source.pipelines[index] and alone is None
-        phase = _staged(continued._then(*train.stages), alone, objective=objective, read=read,
+        phase = _staged(continued._then(*outer), alone, objective=objective, read=read,
                         provision=provision, loading=loading, seed=seed, rejections=rejections, widths=widths,
                         measured=measured[index] if fresh and measured is not None else None)
         return _skipping(_stamped(phase, members or {}), consumed, source.pipelines[index], ordered)

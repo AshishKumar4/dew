@@ -14,8 +14,26 @@ from dew.data.compilation import once
 from dew.data.dataset import Records
 from dew.data.pipeline import Dataset
 
-from .base import Read, ShardManifest, _indexed_manifest, source_record
+from .base import Read, ShardManifest, Source, View, _indexed_manifest, source_record
 from .codec import fingerprint
+
+
+@once
+def snapshot_frames(source: Source) -> Source:
+    """Freeze caller-owned frames for a run that will reopen its original chains (phase changes).
+    Other stores keep their original declaration and provisioning order."""
+    from .concatenate import Concatenate
+
+    if isinstance(source, Memory) and isinstance(source.values, DataFrame):
+        return source._frame_snapshot()
+    if isinstance(source, View) and source.rows in ("selected", "described"):
+        child = snapshot_frames(source.source)
+        return source if child is source.source else source._over_source(child)
+    if isinstance(source, Concatenate):
+        members = tuple(map(snapshot_frames, source.sources))
+        if any(child is not old for child, old in zip(members, source.sources, strict=True)):
+            return replace(source, sources=members)
+    return source
 
 
 class _Interchanged(Protocol):
