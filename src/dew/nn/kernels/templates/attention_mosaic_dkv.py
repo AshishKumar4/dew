@@ -577,15 +577,17 @@ def _dkv_launch(query, key, value, dout, peak, total, anchor, delta, key_index, 
     """Launch `_dkv_columns` across `walk.program.tiles.columns` and join column shares."""
     columns = walk.program.tiles.columns
     name = "attention_dkv_fused" if walk.fused else "attention_dkv"
-    launched = column_launches(
-        columns, (query.shape[-1], value.shape[-1]), name,
-        lambda shares, col_name: _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index,
-                                              spans, score_params, drop, scaled, walk=walk, shares=shares,
-                                              name=col_name))
+    def _run(shares: tuple[tuple[int, int], ...], col_name: str) -> tuple[jax.Array, ...]:
+        return _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index,
+                            spans, score_params, drop, scaled, walk=walk, shares=shares, name=col_name)
+
+    launched = column_launches(columns, (query.shape[-1], value.shape[-1]), name, _run)
     if columns == 1:
         return launched[0]
     dk, dv = (jnp.concatenate([out[place] for out in launched], axis=-1) for place in (0, 1))
-    return dk, dv, *launched[0][2:]
+    joined: list[jax.Array] = [dk, dv]
+    joined.extend(launched[0][2:])
+    return tuple(joined)
 
 def _keys_stored(family: mosaic.Family, sums: tuple, views: tuple, stages: tuple, after: Callable | None, *,
                  index, widths: bool) -> None:

@@ -62,30 +62,35 @@ def recompute_for(scale: float, score_mod, *, natural: bool, initial: bool, pres
 
 def unit_scaled_dq(dout: jax.Array, value: jax.Array, offset: jax.Array | None, *, scale: float,
                    accurate: bool, keys_dtype, score_kinds: tuple[Kind, ...], reach: float = 1.0,
-                   per_head: bool = False):
-    """Prepare `(queried_dout, scaled_offset, restore)` for accurate unit-scaled dQ passes."""
+                   per_head: bool = False, dq_heads_first: bool = False):
+    """Prepare `(queried_dout, scaled_offset, restore, restore_row)` for accurate unit-scaled dQ passes."""
     unit = gradient.unit_exponents(dout, value, scale, accurate=accurate, keys=keys_dtype, reach=reach,
                                    per_head=per_head)
     if unit is None:
-        return dout, offset, None
+        return dout, offset, None, None
     rows = jnp.swapaxes(unit, 1, 2)
     queried = gradient.unit_scaled(dout, unit)
     scaled_offset = None if offset is None else gradient.unit_scaled(offset, rows)
     back = functools.partial(gradient.unit_scaled, sign=1)
     dq_kinds = [kind for kind in score_kinds if kind in DQ_GRADS]
+    dq_unit = rows if dq_heads_first else unit
+
+    def restore_row(x: jax.Array) -> jax.Array:
+        return back(x, rows)
 
     def restore(dq: jax.Array, delta: jax.Array, anchor: jax.Array, lost: jax.Array, grads):
-        return (back(dq, unit), back(delta, rows), back(anchor, rows), back(lost, rows),
-                gradient.unit_restored_grads(grads, dq_kinds, rows))
+        restored_grads = ([back(grad, rows) for grad in grads] if not per_head
+                          else gradient.unit_restored_grads(grads, dq_kinds, rows))
+        return back(dq, dq_unit), back(delta, rows), back(anchor, rows), back(lost, rows), restored_grads
 
-    return queried, scaled_offset, restore
+    return queried, scaled_offset, restore, restore_row
 
 
 def two_pass_backward(dq_fn: Callable, dkv_fn: Callable, dout: jax.Array, value: jax.Array,
                       offset: jax.Array | None, *, scale: float, accurate: bool, keys_dtype,
                       score_kinds: tuple[Kind, ...], reach: float = 1.0, per_head: bool = False) -> tuple:
     """Run unit-scaled dQ pass, restore unit scaling if active, then run dK/dV pass on refined softmax."""
-    queried, scaled_offset, restore = unit_scaled_dq(
+    queried, scaled_offset, restore, _ = unit_scaled_dq(
         dout, value, offset, scale=scale, accurate=accurate, keys_dtype=keys_dtype,
         score_kinds=score_kinds, reach=reach, per_head=per_head)
     dq_out = dq_fn(queried, scaled_offset)

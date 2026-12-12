@@ -545,8 +545,8 @@ def test_counted_registers_and_sass_disassembly_contracts(monkeypatch):
     emitted = [emission.launched_of(eq) for eq in programs.equations(traced.jaxpr)
                if eq.primitive in programs.NATIVE_KERNELS]
     assert len(emitted) == len(kernels) == 1
-    stated = record["stated_models"][assembled.launch_name(kernels[0]["kernel"], kernels[0]["launch"])]
-    assert stated["emitted"] and stated["registers"] == (
+    [stated] = record["stated_models"][assembled.launch_name(kernels[0]["kernel"], kernels[0]["launch"])]
+    assert stated is not None and stated["emitted"] and stated["registers"] == (
         max(emitted[0].live[:stated["consumers"]], default=0) + family.scalar_registers())
 
     tool = sass.disassembler()

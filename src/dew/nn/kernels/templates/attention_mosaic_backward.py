@@ -116,9 +116,10 @@ def _launch_backward(query, key, value, dout, peak0, total0, initial_term, maxim
     `_dkv_launch`) Mosaic backward launches and return the gradient tuple for `attention.gradients`."""
     spec = dataclasses.replace(spec, scale=scale, prescale=prescale)
     width, value_width = query.shape[-1], value.shape[-1]
-    queried, offset, restore_unit = attention_program.unit_scaled_dq(
+    queried, offset, restore_unit, restore_row = attention_program.unit_scaled_dq(
         dout, value, offset, scale=scale * prescale, accurate=accurate and not tiles.fused,
-        keys_dtype=key.dtype, score_kinds=score_kinds, reach=1.0 if drop is None else drop.reach)
+        keys_dtype=key.dtype, score_kinds=score_kinds, reach=1.0 if drop is None else drop.reach,
+        dq_heads_first=True)
     anchor, delta, chosen, state_total = _backward_delta(
         query, queried, peak0, total0, maximum, key_index, anchor_value, shift, others, own, others_total,
         forward_total, value_width=value_width, interpret=interpret, drop=drop)
@@ -186,9 +187,9 @@ def _launch_backward(query, key, value, dout, peak0, total0, initial_term, maxim
     dq, refined, lost, denominator, mass, dq_grads = gradient.dq_finish(
         sums, forward_total, state_total, peak0, (total0, initial_term), maximum, anchor, delta,
         accurate=accurate, offset=offset)
-    if restore_unit is not None:
+    if restore_unit is not None and restore_row is not None:
         dq, refined, anchor, lost, dq_grads = restore_unit(dq, refined, anchor, lost, dq_grads)
-        delta = refined
+        delta = restore_row(delta)
     if query_only:
         return (jnp.swapaxes(dq, 1, 2)[..., :width],)
     dkv_spans, dkv_walk = key_gradient_walk()

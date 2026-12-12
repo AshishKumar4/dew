@@ -248,9 +248,10 @@ def test_trigonometric_prologues_in_kernel_and_signed_zero_interpreted():
     for _, acc in forms:
         seen = []
         with _device(interpret=True, target=target):
-            jax.eval_shape(lambda q, k, v, qw, kw, a=acc, seen=seen: (seen.append(attention_mosaic._forward_call(
-                q, k, v, spans, hooks(qw, kw, width, _rotated_shifted), scale=None, natural=a,
-                residuals=template.Kept.SPLIT)[0]), q)[1], q_s, k_s, k_s, w_s, w_s)
+            jax.eval_shape(
+                lambda q, k, v, qw, kw, a=acc, seen=seen: (seen.append(attention_mosaic._forward_call(
+                    q, k, v, spans, hooks(qw, kw, width, _rotated_shifted), scale=None, natural=a,
+                    residuals=template.Kept.SPLIT)[0]), q)[1], q_s, k_s, k_s, w_s, w_s)
         assert seen[0].query_mod is not None and seen[0].query_trig
 
     def ours_train(q, k, v, qw, kw, dout):
