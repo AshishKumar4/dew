@@ -442,31 +442,42 @@ def _exceptional_products(operands, form: Ratio, rank: int):
 def _wide_products(operands, form: Ratio, rank: int):
     """One binary64 window for a higher derivative of a binary32 contraction on CPU.
 
-    A replay read has up to three factors per term and one common scale. Each factor,
-    including the scale, lies between 2^-149 and 2^128 in magnitude when nonzero.
-    Binary64 holds all four exponents together, even with a machine word of headroom
-    for the reduction, and multiplies two binary32 significands exactly. Keep the
-    compensation through cancellation and multiply the common scale only once.
+    A replay read has up to three factors per term, a per-key decay's pair across
+    sub-chunks four (`scan._pair_factors`: its rows, its keys and the decay before and
+    after the reference), and one common scale. Each factor, including the scale, lies
+    between 2^-149 and 2^128 in magnitude when nonzero. Binary64 holds all five
+    exponents together, within 2^-745 and 2^640, even with a machine word of headroom
+    for the reduction, and multiplies two binary32 significands exactly. A held
+    zero/one mask multiplies exactly and adds no exponent. A reduced form (a forward
+    derivative's of a sum over the keys) sums its states in the same window. Each term
+    lies as the exact sum lays it (`windows._Sum`): over its own extent along `over`,
+    and along every other axis, the states' and `across` among them, over the operands'
+    whole. Keep the compensation through cancellation and multiply the common scale
+    only once.
     """
     with jax.enable_x64():
         wide = [_laid_to(widened_exactly(x, jnp.float64), rank) for x in operands]
+        domain = np.broadcast_shapes(*(x.shape for x in wide))
         products = [functools.reduce(jnp.multiply, (wide[i] for _, i in factors))
                     for _, factors in form.numerator]
-        axes = (*form.over, *form.across)
+        products = [jnp.broadcast_to(product, tuple(product.shape[place] if place in form.over else size
+                                                    for place, size in enumerate(domain)))
+                    for product in products]
+        axes = (*form.over, *form.across, *((form.axis,) if form.reduced else ()))
         pairs = [windows._halved_compensated(product, axes) for product in products]
         high, low = functools.reduce(lambda a, b: scaled.compensated_pair(*a, *b), pairs)
-        value = (high + low) * form.numerator[0][0]
-        return value.astype(jnp.float32)
+        value = ((high + low) * form.numerator[0][0]).astype(jnp.float32)
+        return jnp.squeeze(value, form.axis) if form.reduced else value
 
 
 def _fits_wide(form: Ratio) -> bool:
-    if (form.order < 2 or form.products or form.denominator or form.reduced or form.store_subnormal
-            or not form.numerator or form.owed):
+    if (form.order < 2 or form.products or form.denominator or form.store_subnormal or not form.numerator
+            or form.owed):
         return False
     coefficient = form.numerator[0][0]
     return (2.0 ** -149 <= abs(coefficient) < 2.0 ** 128 and
-            all(scale == coefficient and 1 <= len(factors) <= 3 and all(kind == "v" for kind, *_ in factors)
-                for scale, factors in form.numerator))
+            all(scale == coefficient and 1 <= sum(kind == "v" for kind, *_ in factors) <= 4
+                and all(kind in ("v", "m") for kind, *_ in factors) for scale, factors in form.numerator))
 
 
 def _ratio_value(*operands, form: Ratio, cpu: bool = False):
