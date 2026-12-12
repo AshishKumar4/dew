@@ -2071,12 +2071,9 @@ def _filled(jaxpr: jax_core.Jaxpr, stated: Stated | None, counting: Callable | N
             template = _body(equation)
             body = template.with_consts(template.consts)
             launched = _LAUNCHED[body] = _counted_once(equation, stated)
-            params = dict(equation.params, cost_estimate=_estimate(launched.work))
-            if equation.primitive is mpmd.mpmd_map_p:
-                params["jaxprs"] = (body,)
-            else:
-                params["jaxpr"] = body
-            equation = equation.replace(params=params)
+            owned = {"jaxprs": (body,)} if equation.primitive is mpmd.mpmd_map_p else {"jaxpr": body}
+            equation = equation.replace(params={**equation.params, **owned,
+                                                "cost_estimate": _estimate(launched.work)})
         if counting is not None:
             counting(launched_of(equation))
         return equation
