@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from dew.data import Loading, Memory, mix
+from dew.data import Loading, Memory
 from dew.data.cache import automatic_root
 from dew.data.compile import compile
 from dew.data.dataset import DataPartition
@@ -20,11 +20,8 @@ READS = ["memory", "indexed"]
 
 @dataclass
 class Counted:
-    """A fixed map that counts its calls, rejecting the records `rejects` names and changing what it
-    makes on each call where `volatile`, as a live fetch may; one that costs more to run than to read
-    back where `costly` (`dew.data.pipeline.Costly`), as a decode does."""
+    """A costly map which can reject records and observes whether replay ran it."""
 
-    volatile: bool = False
     rejects: frozenset[int] = frozenset()
     costly: bool = True
     calls: list[int] = field(default_factory=list, compare=False, repr=False)
@@ -33,90 +30,41 @@ class Counted:
         self.calls.append(int(row["id"]))
         if int(row["id"]) in self.rejects:
             return Rejected("odd")
-        made = len(self.calls) if self.volatile else int(row["id"]) + 10
-        return {**row, "value": np.int32(made)}
+        return {**row, "value": np.int32(int(row["id"]) + 10)}
 
 
-@dataclass
-class Tokens:
-    """A fixed map to a document of token ids under "text", as a learned tokenizer's, costly to run."""
-
-    costly: bool = True
-
-    def __call__(self, row):
-        return {"text": np.arange(int(row["id"]), int(row["id"]) + 3 + int(row["id"]) % 4, dtype=np.int32)}
-
-
-def records(offset: int = 0) -> Memory:
-    return Memory([{"id": np.int32(offset + index)} for index in range(RECORDS)])
-
-
-def sharded() -> Memory:
-    """The records in shards of three, which a stream reads one after another."""
-    return Memory([{"id": np.int32(index)} for index in range(RECORDS)], shard_rows=3)
-
-
-def read(chain: Pipeline, how: str, *, cache: bool = True, passes: int = 1) -> list[tuple[int, int]]:
-    """`passes` whole passes of `chain`, batched by two, as `(id, value)` pairs in the order read."""
-    loader = compile(chain.repeat(passes).batch(2, drop_remainder=False), read=how,
-                     loading=Loading(workers=0, threads=1, read_buffer=1, cache=cache))
-    with contextlib.closing(loader.train(DataPartition())) as stream:
-        return [(int(row), int(value)) for batch in stream
-                for row, value in zip(batch["id"], batch["value"], strict=True)]
-
-
-def generations(root: str | None = None) -> list[Path]:
-    """The generations published under the automatic root."""
-    named = Path(automatic_root(Loading()) if root is None else root)
-    return sorted(named.rglob("CURRENT")) if named.exists() else []
+def generations():
+    return list(Path(automatic_root(Loading())).rglob("CURRENT"))
 
 
 @pytest.mark.parametrize("rejects", [frozenset({1, 4}), frozenset()], ids=["rejecting", "keeping"])
 @pytest.mark.parametrize("how", ["indexed", "streamed"])
 @pytest.mark.parametrize("workers", [0, 2])
-@pytest.mark.parametrize("saved_with", [True, False], ids=["saved-cached", "saved-uncached"])
-def test_a_chain_resumes_across_its_automatic_cache_turned_on_or_off(saved_with, workers, how, rejects):
-    """A read by index or a stream of a leading map, one that rejects or keeps every record, saves a
-    position with its automatic cache that a run without it resumes, and the reverse, in the reading
-    process or its loading workers: each reads what the run nobody stopped reads (rows 803, 4217)."""
-    def windowed(step: Counted) -> Pipeline:
-        stored = Pipeline(sharded())
-        verb = stored.filter_map if rejects else stored.map
-        return verb(step, identity="counted@1").shuffle(0, window=4)
+def test_a_chain_resumes_across_its_automatic_cache_turned_on_or_off(workers, how, rejects):
+    def compiled(cache, workers, passes):
+        source = Pipeline(Memory([{"id": np.int32(i)} for i in range(RECORDS)], shard_rows=3))
+        step = Counted(rejects=rejects)
+        chain = (source.filter_map if rejects else source.map)(step, identity="counted@1")
+        return compile(chain.shuffle(0, window=4).repeat(passes).batch(2, drop_remainder=False), read=how,
+                       loading=Loading(workers=workers, threads=1, read_buffer=1, cache=cache)).train
 
-    def loader(cache: bool):
-        chain = windowed(Counted(rejects=rejects)).repeat(2).batch(2, drop_remainder=False)
-        loading = Loading(workers=workers, threads=1, read_buffer=1, cache=cache)
-        return compile(chain, read=how, loading=loading)
+    def batches(stream):
+        return [batch["id"].tolist() for batch in stream]
 
-    def ids(stream) -> list[list[int]]:
-        return [[int(row) for row in batch["id"]] for batch in stream]
-
-    read(windowed(Counted(rejects=rejects)), how)
+    with contextlib.closing(compiled(True, 0, 1)(DataPartition())) as fill:
+        list(fill)
     assert generations()
-    with contextlib.closing(loader(saved_with).train(DataPartition())) as whole:
-        expected = ids(whole)
-    with contextlib.closing(loader(saved_with).train(DataPartition())) as stopped:
-        assert ids(itertools.islice(stopped, 3)) == expected[:3]
-        state = stopped.get_state()
-    with contextlib.closing(loader(not saved_with).train(DataPartition())) as resumed:
-        resumed.set_state(state)
-        assert ids(resumed) == expected[3:]
-
-
-@dataclass(frozen=True)
-class Kept:
-    """The records whose id is no multiple of three."""
-
-    def __call__(self, row) -> bool:
-        return int(row["id"]) % 3 != 0
-
-
-LAYOUTS = {
-    "windows": lambda: Pipeline(records()).map(Tokens(), identity="tokens@1").windows(4),
-    "mixture": lambda: mix([Pipeline(records(offset)).map(Counted(), identity=f"counted-{offset}@1")
-                            .filter(Kept(), identity="kept@1") for offset in (0, 100)]),
-}
+    for cached in (True, False):
+        # Both directions retain their own uninterrupted reference and a fresh, oppositely configured restore.
+        opened = compiled(cached, workers, 2)
+        with contextlib.closing(opened(DataPartition())) as whole:
+            expected = batches(whole)
+        with contextlib.closing(opened(DataPartition())) as stopped:
+            assert batches(itertools.islice(stopped, 3)) == expected[:3]
+            state = stopped.get_state()
+        with contextlib.closing(compiled(not cached, workers, 2)(DataPartition())) as resumed:
+            resumed.set_state(state)
+            assert batches(resumed) == expected[3:]
 
 
 @pytest.mark.parametrize("how", READS)
