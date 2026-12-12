@@ -124,12 +124,11 @@ def test_an_output_norms_form_is_mamba2s_gated_norm_over_its_groups(form, heads)
                                   np.asarray(expected, np.float32))
 
 
-def test_a_norm_form_the_fused_kernel_lacks_is_xlas_alone():
-    """A gate-first norm (`OutputNorm.gate_first`, Mamba-2's form) after a chunked call: XLA's, its route
-    reported with the form's refusal, and refused where a call names the fused kernel for it
-    (`dew.kernels.use(rms_norm='pallas')`), never run as another kernel's arithmetic."""
+def test_a_gate_first_norm_after_a_chunked_call_takes_the_fused_kernel_it_is_named():
+    """A gate-first norm (`OutputNorm.gate_first`, Mamba-2's form) after a chunked call: XLA's off a GPU, and
+    the fused kernel's on an H100 where a call names it (`dew.kernels.use(rms_norm='pallas')`), whose rows
+    gate before the norm as every gated form's do."""
     from dew import kernels
-    from dew.nn.kernels.selection import KernelRefused
 
     norm = norms.OutputNorm(1e-6, 'silu', gate_first=True)
     out, z = (jnp.ones((1, 2, 1, 8), jnp.bfloat16) for _ in range(2))
@@ -137,13 +136,14 @@ def test_a_norm_form_the_fused_kernel_lacks_is_xlas_alone():
     def normed():
         return norms.output_normed(norm, out, z, jnp.ones((8,), jnp.float32), jnp.bfloat16, jnp.float32)
 
-    with generation.routes() as found:
-        jax.eval_shape(normed)
-    assert [route.kernel for route in found if route.choice == generation.Choice.RMS_NORM] == ['xla'], found
-    # On an H100's facts, so the form is the kernel's first refusal (off a GPU its capability's is).
-    with generation.assumed('sm90'), kernels.use(rms_norm='pallas'), pytest.raises(KernelRefused) as refused:
-        jax.eval_shape(normed)
-    assert refused.value.first.code == 'form'
+    def routed() -> list[str]:
+        with generation.routes() as found:
+            jax.eval_shape(normed)
+        return [route.kernel for route in found if route.choice == generation.Choice.RMS_NORM]
+
+    assert routed() == ['xla']
+    with generation.assumed('sm90'), kernels.use(rms_norm='pallas'):
+        assert routed() == ['pallas']
 
 
 def epilogue_truth(form: dict | None = None):
