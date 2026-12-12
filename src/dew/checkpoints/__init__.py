@@ -976,6 +976,7 @@ class Checkpoints:
         self._rank_limits: dict[str, int] = {}
         self._rank_modes: dict[str, str] = {}
         self._pending: tuple[int, dict[str, float]] | None = None
+        self._twin: tuple[int, str] | None = None
         # Each committed step's record, read once: its metrics and custom metadata, which `Kept`
         # views are derived from. A save in flight stages its metadata apart, until it commits.
         self._committed: dict[int, tuple[Mapping[str, float], dict, tuple[str, ...]]] = {}
@@ -1220,15 +1221,8 @@ class Checkpoints:
         return self._manager
 
     def _step_metadata(self, step: int, *, local: bool = False) -> _StepFacts:
-        """The most recently inspected committed step, shared by shape and value reads.
-
-        Orbax's metadata opens every array's TensorStore. A restore following
-        `stored` needs that same immutable metadata, not a second opening of
-        all those arrays. A save invalidates it so a later inspection observes
-        the newly committed step. Only one step's metadata is retained. A
-        local step this process lost is read as the first process holding it
-        read it, which every process hands on alike.
-        """
+        """Share Orbax's array metadata across shape and value reads until a save or close.
+        For a missing local copy, the first surviving holder supplies the metadata to every rank."""
         held = self._metadata
         if held is not None and held[:2] == (local, step):
             return held[2]
@@ -1264,21 +1258,9 @@ class Checkpoints:
 
     def _open_local(self) -> ocp.CheckpointManager:
         if self._local_manager is None:
-            # Each process is a pool of one for its local manager: it writes
-            # its own metadata, and every shard it holds, one copy per
-            # process, so each process's directory is complete for its
-            # devices, and orbax's barriers wait for this process alone. Over
-            # the whole pool, a save that failed in one process's background
-            # thread (FileExistsError creating its tmp directory, a CI shard
-            # on 2026-10-05) left that process's finalize waiting at a
-            # barrier the others had passed, and the pool hung until orbax's
-            # 600 s timeout; alone, the failure reaches the process's next
-            # save, which raises and ends the pool.
-            # Only device arrays are registered, because orbax writes a host
-            # array from process 0 alone whatever the options say; the
-            # position table rides as a replicated device array instead. The
-            # prefix keeps this manager's barriers apart from the persistent
-            # one's and from the other processes' own.
+            # Independent local managers write every local shard and wait only for their own rank.
+            # This keeps a failed background write from stranding peers at Orbax's finalize barrier.
+            # Host arrays are written by rank zero alone, so the position table is replicated on device.
             me = jax.process_index()
             multiprocessing = MultiprocessingOptions(primary_host=me, active_processes={me},
                                                      barrier_sync_key_prefix=f'local{me}')
@@ -1483,12 +1465,12 @@ class Checkpoints:
         scores = {**(metrics or {}), **({'checkpoint/weights_only': 1.0} if weights_only else {})}
         rankings = () if ranking is None else (ranking,) if isinstance(ranking, Ranking) else ranking
         rules = self._ranked(rankings, scores)
+        identity = broadcast_from_process_zero(generation())
         custom = {**step_record(deltas, control, _laid.rung, artifact, _laid.training, _laid.boxed,
                                 state_tree),
                   "profiles": profile_metadata, "rankings": rules,
                   "primary": primary or (rankings[0].metric if rankings else None),
-                  "weights_only": weights_only, "frozen": frozen, "tree": mapping,
-                  "save": broadcast_from_process_zero(generation())}
+                  "weights_only": weights_only, "frozen": frozen, "tree": mapping, "save": identity}
         # The retention policy reads this step's record without waiting for its metadata to commit;
         # a save Orbax refuses leaves the step's committed record as it was, and one it takes replaces it.
         self._staged[step] = (copy.deepcopy(custom),
@@ -1506,6 +1488,7 @@ class Checkpoints:
             raise
         self._committed.pop(step, None)
         self._pending = (step, scores)
+        self._twin = (step, identity)
         self._frozen_pending = {digest for held in frozen.values() for digest in held.values()}
         # Pinned-host state is written before returning (`_landed_in_place` says why).
         _landed_in_place(persistent, state_tree)
@@ -1847,10 +1830,11 @@ class Checkpoints:
         if saved is not None:
             state_tree['position'] = jax.tree.map(
                 lambda leaf: jax.device_put(leaf, state.step.sharding), state_tree['position'])
+        # Only the next local write can be this persistent save's twin. A local-only replacement
+        # at the same number must never inherit its predecessor's scores.
+        twin, self._twin = self._twin, None
+        identity = broadcast_from_process_zero(twin[1] if twin and twin[0] == step else generation())
         local = self._open_local()
-        # A local step at or past this one is the one a run cut short left on this process, where the pool
-        # resumed from an earlier step because another process held none it could recover (`_local_latest`):
-        # the resumed run writes it anew, which Orbax refuses beside it (StepAlreadyExistsError).
         for stale in [held for held in local.all_steps() if held >= step]:
             local.delete(stale)
         self._metadata = None
@@ -1862,9 +1846,7 @@ class Checkpoints:
                 custom_metadata={
                     **step_record(deltas, control, _laid.rung, artifact, _laid.training, _laid.boxed,
                                   state_tree),
-                    # The persistent save's generation beside it, whose published scores it then takes.
-                    "save": self._custom(step).get("save") if step in {*self._staged, *self._committed}
-                    else None,
+                    "save": identity,
                     "processes": jax.process_count(),
                     "placement": written,
                     "grids": None if grids is None else [to_record(grid, Grid) for grid in grids],
@@ -2384,12 +2366,8 @@ class Checkpoints:
         return read if by_payload else _from_payloads(read, at)
 
     def _check_placement(self, step: int, state_tree: Mapping[str, StateLeaf]) -> None:
-        """Refuse a pool's local step written for another placement of the state: each process holds its
-        own shards of it, so another placement would read a shard no process's directory holds. A step one
-        process wrote holds every shard in its directory, and restores onto any placement of this one
-        process's devices (its host's included: `variables(on_host=True)`). Only the leaves the step wrote
-        are read from it: a leaf the template holds made, which the step lacks (a scheduled solver's
-        horizons, of a step written before a state held them), is kept where it is (row 5628)."""
+        """Check the written leaves against their local shard placement. A single writer holds every
+        shard and can restore onto any placement within its process."""
         with region("checkpoint.validate"):
             written = self._open_local().metadata(step).custom_metadata or {}
             processes = written.get('processes')
@@ -2472,6 +2450,9 @@ class Checkpoints:
 
         def detached():
             self._manager, self._local_manager, self._pending = None, None, None
+            self._metadata = self._recovery = self._twin = None
+            self._committed.clear()
+            self._staged.clear()
         # The projection reads the run's steps through its own manager (`_complete`), so it runs attached.
         cut = ([] if self._manager is None else [("Checkpoint projection", self._project)])
         cut.append(("Checkpoint deletion", self._deleted))
