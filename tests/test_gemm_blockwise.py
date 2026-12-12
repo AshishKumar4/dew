@@ -8,6 +8,7 @@ import blockwise_matrix
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 from blockwise_matrix import CUBLASLT_PRECISION, cublaslt_shares
 from low_precision_support import routed
 from reference_error import assert_as_exact, with_gradients
@@ -363,6 +364,24 @@ def _same_codes(converted, rounded):
     np.testing.assert_array_equal(np.isnan(np.asarray(converted)), ~number)
     np.testing.assert_array_equal(np.asarray(converted)[number].view(np.uint32),
                                   np.asarray(rounded)[number].view(np.uint32))
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_blockwise_product_whose_operands_an_automatic_axis_splits_is_xlas():
+    """`gemm.BLOCKWISE_FP8`'s template reads its operands whole (`launched_whole`): a forward traced under a
+    two-device automatic axis is XLA's, refused for its placement, not a launch that would see one device's
+    rows as the whole (its trace raised in `sharding.per_shard`)."""
+    side, codes = 256, jnp.float8_e4m3fn
+    specs = (jax.ShapeDtypeStruct((side, side), codes), jax.ShapeDtypeStruct((1, side, side), codes),
+             jax.ShapeDtypeStruct((1,), jnp.int32), jax.ShapeDtypeStruct((side // 128, side), jnp.float32),
+             jax.ShapeDtypeStruct((1, side // 128, side), jnp.float32))
+    automatic = jax.make_mesh((2,), ("data",), axis_types=(jax.sharding.AxisType.Auto,),
+                              devices=jax.devices()[:2])
+    with generation.assumed("sm90"), jax.set_mesh(automatic), generation.routes() as routes:
+        jax.eval_shape(functools.partial(gemm.blockwise_fp8_product, out_dtype=jnp.float32), *specs)
+    taken = {(route.kernel, None if route.refusal is None else route.refusal.code) for route in routes
+             if route.choice == generation.Choice.BLOCKWISE_FP8}
+    assert taken == {("xla", "placement")}, taken
 
 
 def test_a_dense_step_scaled_kernel_gradient_reads_no_group_sizes():
