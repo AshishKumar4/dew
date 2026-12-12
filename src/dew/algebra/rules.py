@@ -41,7 +41,7 @@ from egglog import (
 from jax.typing import DTypeLike
 
 from dew._cache import ALGEBRA, Same
-from dew.algebra import terms
+from dew.algebra import _bind, terms
 from dew.algebra.terms import Term
 
 
@@ -230,8 +230,9 @@ def dominated(power, name: str) -> list:
 
 
 def made(term: Term, power) -> list:
-    """The action stating a new intermediate's magnitude, for later rules to read."""
-    return [set_(log2_bound(term)).to(power)]
+    """The action stating a new intermediate's magnitude, for later rules to read, its declaration built
+    directly (`_bind.sets`): a rule's and each derivation's every term's (`engine.stated`)."""
+    return [_bind.sets(log2_bound, term, to=power)]
 
 
 def summed_magnitude(left: tuple, right: tuple) -> tuple[list, i64]:
