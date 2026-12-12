@@ -79,7 +79,8 @@ FORWARD_GATE = [(g, w, template.Kept.SPLIT, "none", jnp.bfloat16)
 FORWARD_GATE += [(g, 128, kept, "none", jnp.bfloat16)
                  for g in (*GATED, *ULTRA) for kept in (template.Kept.NONE, template.Kept.OUTPUT)
                  if not (kept is template.Kept.NONE and g in INFERRED)]
-FORWARD_GATE += [("sm90", 128, template.Kept.NONE, h, jnp.bfloat16) for h in INFERENCE_HOOKS]
+# Each hook once a family in its training walk (`Kept.SPLIT`), the representative pair in every walk.
+FORWARD_GATE += [("sm90", 128, template.Kept.NONE, h, jnp.bfloat16) for h in REPRESENTATIVE_HOOKS]
 FORWARD_GATE += [("sm90", 128, template.Kept.SPLIT, h, jnp.bfloat16) for h in SM90_SPLIT_HOOKS]
 FORWARD_GATE += [(g, 128, template.Kept.SPLIT, h, jnp.bfloat16)
                  for g in ("sm80", "sm86", "sm100", "sm120", *ULTRA)
@@ -96,8 +97,10 @@ BACKWARD_GATE = [case for case in (
     *[(g, w, False, "none") for g in _BWD_GPUS for w in (64, 128, 256)],
     *[(g, 128, True, "none") for g in _BWD_GPUS],
     *[("sm90", 128, False, h) for h in SM90_BWD_HOOKS],
+    # The accurate pullback's hooks once a family: sm86 shares sm80's, sm103 sm100's.
     *[(g, 128, acc, h) for g in _BWD_GPUS for acc in (False, True)
-      for h in ("row-indexed", "tile-bias") if (g, acc) != ("sm90", False)],
+      for h in ("row-indexed", "tile-bias")
+      if (g, acc) != ("sm90", False) and not (acc and g in ("sm86", "sm103"))],
     ("sm90", 256, False, "softcap"),
     ("sm89", 128, False, "none"), ("sm89", 128, True, "none"),
 ) if _takes(case[0], case[2], case[3])]
