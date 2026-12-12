@@ -3,12 +3,14 @@
 import jax
 import jax.numpy as jnp
 import mx_matrix
+import numpy as np
 import pytest
 from blockwise_matrix import step_operands
+from generation_support import INTERPRETS
 from reference_error import assert_as_exact, with_gradients
 
 import dew
-from dew.nn.kernels import gemm, generation, projections, selection
+from dew.nn.kernels import formats, gemm, generation, grouped_quantized, projections, selection, tuning
 from dew.nn.numerics import DTYPE_PRESETS, MXFP8, NVFP4, LowPrecision, Numerics, projection_role
 
 
@@ -30,6 +32,16 @@ def test_a_b300_recipe_step_runs_every_planned_product_on_the_template():
                 # The forward, its input gradient and the one-group kernel gradient (its product over the
                 # tokens) each planned, so each the template's, unnamed.
                 assert taken == [("mosaic", None)] * 3, (preset, rows, taken)
+        # A mixture of experts' grouped projection: its kernel gradient over each group's tokens the
+        # template's grouped launch (`MosaicMxTgmm`), unnamed.
+        blocks = jnp.asarray([32, 0, 64], jnp.int32)
+        with generation.routes() as routes, tuning.seen() as seen:
+            jax.eval_shape(lambda x, w, g: jax.vjp(lambda x, w: projections.mxfp8_projection(
+                x, w, blocks, out_dtype=x.dtype), x, w)[1](g), *(jax.ShapeDtypeStruct(shape, jnp.bfloat16)
+                                                                for shape in ((12288, 2560), (3, 2560, 9216),
+                                                                              (12288, 9216))))
+        assert [r.kernel for r in routes if r.choice == generation.Choice.MXFP8] == ["mosaic"] * 3, routes
+        assert any(isinstance(each.op, grouped_quantized.MosaicMxTgmm) for each in seen), seen
         # A gated MLP's chain: its products the template's, its up epilogue too; MXFP8's rows and matrices
         # quantized by the quantizing launch.
         shapes = ((24576, 2560), (2560, 9216), (2560, 9216), (9216, 2560))
@@ -89,3 +101,28 @@ def test_a_block_scaled_product_runs_the_template_unnamed_wherever_it_plans_a_ti
             *(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes))
     assert {(route.choice, route.kernel) for route in routes if route.choice in (
         gemm.MXFP8.choice, generation.Choice.GROUPED_MATMUL)} == {(gemm.MXFP8.choice, "mosaic")}, routes
+
+
+@INTERPRETS
+@pytest.mark.parametrize("recipe", ["mxfp8", "nvfp4"])
+def test_a_recipes_grouped_kernel_gradient_through_the_template_is_its_decoded_product(recipe):
+    """`gemm.block_scaled_gradient` interpreted as a B200's (`grouped_quantized.MosaicMxTgmm`; its native
+    run a Blackwell's): each group's tokens of small integers, so every sum is exact, one group empty, its
+    kernel gradient bitwise the decoded values' grouped product in XLA."""
+    blocks = jnp.asarray([1, 0, 2], jnp.int32)
+    x, dy = (jax.random.randint(jax.random.key(seed), (384, width), -1, 2).astype(jnp.float32)
+             for seed, width in ((0, 256), (1, 128)))
+    op, quantized = {"mxfp8": (gemm.MXFP8, lambda v: formats.MxFp8.quantized(v, transpose=True)),
+                     "nvfp4": (gemm.NVFP4_BLOCK_OP, lambda v: formats.NvFp4Block.quantized(v, transpose=True))
+                     }[recipe]
+    lhs, rhs = quantized(x), quantized(dy)
+
+    def gradient(kernel):
+        with generation.assumed("sm100"), generation.chosen(**{op.choice: kernel}), tuning.seen() as seen:
+            out = jax.jit(lambda lhs, rhs: gemm.block_scaled_gradient(lhs, rhs, blocks, op,
+                                                                     interpret_on_cpu=True))(lhs, rhs)
+        return np.asarray(out), [type(each.op) for each in seen]
+
+    (native, launched), (decoded, _) = gradient("mosaic"), gradient("xla")
+    assert grouped_quantized.MosaicMxTgmm in launched, launched
+    np.testing.assert_array_equal(native, decoded)

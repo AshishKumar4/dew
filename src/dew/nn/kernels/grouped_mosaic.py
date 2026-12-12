@@ -1866,6 +1866,9 @@ class MosaicTgmm(_Mosaic):
 
     EXACT_SUMS: ClassVar[bool] = True
     STAGED_ROWS: ClassVar[bool] = True
+    BLOCK_SCALED: ClassVar[bool] = False
+    """Whether its rows-contiguous operands' block scales stream beside its rings (`MosaicMxTgmm`); a
+    rows-contiguous launch's otherwise its step scales (`MosaicStepScaledTgmm`)."""
 
     def _stores_group_rows(self, ba, family: mosaic.Family) -> bool:
         """A kernel gradient's tile stores its group's gradient whole, from row 0: no group's row."""
@@ -1879,7 +1882,8 @@ class MosaicTgmm(_Mosaic):
             config, family, lhs_dtype=ba.arguments['tokens'].dtype,
             rhs_dtype=ba.arguments['cotangent'].dtype, prologue_axes=ba.arguments['hooks'].prologue_axes,
             prologue_dtypes=tuple(side.dtype for side in ba.arguments['prologue_operands']),
-            out_dtype=ba.arguments['out_dtype'], k_major=self.K_MAJOR, step_scaled=self.K_MAJOR,
+            out_dtype=ba.arguments['out_dtype'], k_major=self.K_MAJOR,
+            step_scaled=self.K_MAJOR and not self.BLOCK_SCALED, block_scaled=self.BLOCK_SCALED,
             unstaged=self.unstaged(ba), interpret=bool(ba.arguments['interpret']),
             gathered=tuple(table is not None for table in ba.arguments.get('gather') or (None, None)),
             whole=allocations.stores_whole(self._generated_extents(ba)[0], config.block_m),

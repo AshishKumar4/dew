@@ -1475,6 +1475,79 @@ def mxfp8_takes(lhs: Laid, matrices: Laid, group_blocks: jax.Array, *, out_dtype
     return selection.decided(MXFP8, case).kernel == 'mosaic'
 
 
+def block_scaled_gradient_takes(lhs: Laid, rhs: Laid, group_blocks: jax.Array, op: selection.Op, *,
+                                whole: bool, interpret_on_cpu: bool = False) -> bool:
+    """Whether `block_scaled_gradient` runs the template on operands laid as `lhs` and `rhs` (their codes and
+    scales abstract, `MxFp8.laid`), placed `whole`, decided as `op` decides and published nowhere, as
+    `mxfp8_takes`: a caller forms its operands' codes only on the route that reads them."""
+    return selection.decided(op, _gradient_case(lhs, rhs, group_blocks, interpret_on_cpu, whole)[1]
+                             ).kernel == 'mosaic'
+
+
+def block_scaled_gradient(lhs, rhs, group_blocks: jax.Array, op: selection.Op, *, decoded=jnp.bfloat16,
+                          interpret_on_cpu: bool = False) -> jax.Array:
+    """Each group's rows of `lhs` and of `rhs`, both block-scaled along their rows (`MxFp8`'s or
+    `NvFp4Block`'s `transpose`: codes `[depth, rows]` and `[width, rows]`, each block of rows a scale),
+    contracted over the group's rows: `[groups, depth, width]` fp32, every product exact, the tensor scales
+    apart (an NVFP4 caller's). Group `g` holds `group_blocks[g]` whole 128-row blocks, in order. Its selector
+    `op` (`MXFP8`, `NVFP4_BLOCK_OP`) runs the template's block-scaled kernel gradient on Blackwell's tensor
+    cores (`grouped_quantized.MosaicMxTgmm`) wherever it plans a tile, else the operands decoded in
+    `decoded` (each value exact in bfloat16 where quantized from 16-bit values) and contracted by `gemm_t`:
+    a recipe's grouped kernel gradient, as `mxfp8_product` over the tokens is its one group's."""
+    from dew.nn.kernels.templates import mosaic_sm100
+
+    launch, case = _gradient_case(lhs, rhs, group_blocks, interpret_on_cpu,
+                                  launched_whole(lhs.codes, rhs.codes, group_blocks))
+    operands = (lhs.codes, lhs.scales, rhs.codes, rhs.scales, (group_blocks * SCALE_DEPTH).astype(jnp.int32))
+
+    def portable(lhs_codes, lhs_scales, rhs_codes, rhs_scales, sizes):
+        pairs = ((lhs, lhs_codes, lhs_scales), (rhs, rhs_codes, rhs_scales))
+        rows, columns = (dataclasses.replace(each, codes=codes, scales=scales).decoded(decoded).T
+                         for each, codes, scales in pairs)
+        return gemm_t(rows, columns, sizes, out_dtype=jnp.float32, interpret_on_cpu=interpret_on_cpu)
+
+    def mosaic(lhs_codes, lhs_scales, rhs_codes, rhs_scales, sizes, *, interpret):
+        tiled = (mosaic_sm100.scales_tiled(lhs_scales), mosaic_sm100.scales_tiled(rhs_scales))
+        return launch(lhs_codes.T, rhs_codes.T, sizes, out_dtype='float32', interpret=interpret,
+                      mx_scales=tiled)
+
+    # Either route's decoded product a protected span the algebra pass keeps whole (`_block_scaled`'s).
+    kept = marked(Protected(), portable)
+    if generation.published(selection.decided(op, case)).kernel != 'mosaic':
+        return kept(*operands)
+    assert case.tile is not None, "the selector names the template where it plans a tile"
+    return xla_products.dispatched(mosaic, kept, interpret_on_cpu, *operands)
+
+
+def _gradient_case(lhs, rhs, group_blocks: jax.Array, interpret: bool, whole: bool) -> tuple:
+    """`block_scaled_gradient`'s launch and the case its selector weighs, from its operands' shapes alone
+    (arrays or `Laid`'s): bound as a kernel gradient states its operands, rows first, where both operands'
+    scales lay out in whole tiles (`mosaic_sm100.scales_tileable`)."""
+    from dew.nn.kernels import grouped_quantized
+    from dew.nn.kernels.templates import mosaic_sm100
+
+    launch = grouped_quantized.MosaicMxTgmm()
+
+    def planned() -> tiling.Tiles | None:
+        if not all(mosaic_sm100.scales_tileable(each.scales) for each in (lhs, rhs)):
+            return None
+        codes = (jax.ShapeDtypeStruct(each.codes.shape[::-1], each.codes.dtype) for each in (lhs, rhs))
+        return _planned(launch, launch.bind(
+            *codes, jax.ShapeDtypeStruct(group_blocks.shape, jnp.int32), out_dtype='float32',
+            interpret=interpret, mx_scales=(_tiled_spec(lhs.scales), _tiled_spec(rhs.scales))))
+
+    return launch, ScaledCase(planned, whole=whole)
+
+
+def _tiled_spec(spec) -> jax.ShapeDtypeStruct:
+    """Block scales `[..., rows, scales]` (an array or its spec) as their tiles' spec
+    (`mosaic_sm100.scale_tiles`, `scales_tiled`)."""
+    from dew.nn.kernels.templates import mosaic_sm100
+
+    *lead, rows, columns = spec.shape
+    return jax.ShapeDtypeStruct((*lead, *mosaic_sm100.scale_tiles(rows, columns)), spec.dtype)
+
+
 class _Scaled(NamedTuple):
     """A block-scaled call's launch, its hooks, stored dtype, row tables and output forms, and the case its
     selector weighs (`_scaled`)."""
@@ -1512,11 +1585,6 @@ def _scaled(lhs, matrices, group_blocks: jax.Array, interpret: bool,
     mat_scales_spec = jax.ShapeDtypeStruct(matrices.scales.shape, matrices.scales.dtype)
     sizes_spec = jax.ShapeDtypeStruct(group_blocks.shape, jnp.int32)
     tileable = all(mosaic_sm100.scales_tileable(each) for each in (rows_scales_spec, mat_scales_spec))
-
-    def _tiled_spec(spec: jax.ShapeDtypeStruct) -> jax.ShapeDtypeStruct:
-        *lead, rows_dim, cols_dim = spec.shape
-        return jax.ShapeDtypeStruct((*lead, *mosaic_sm100.scale_tiles(rows_dim, cols_dim)), spec.dtype)
-
     scales_spec = (None if not tileable else (_tiled_spec(rows_scales_spec), _tiled_spec(mat_scales_spec)))
     codes_spec, sides_spec = _abstract(lhs.codes, matrices.codes), _abstract(*sides)
     tables_spec = _abstract(*tables)

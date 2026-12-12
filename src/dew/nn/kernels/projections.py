@@ -24,6 +24,10 @@ from dew.nn.derivatives import Realization, Reverse, Statement, bind, marked, wi
 from dew.nn.kernels import generation, selection
 from dew.nn.kernels.formats import MxFp8, NvFp4Block
 from dew.nn.kernels.gemm import (
+    MXFP8,
+    NVFP4_BLOCK_OP,
+    block_scaled_gradient,
+    block_scaled_gradient_takes,
     blockwise_fp8_finished,
     blockwise_fp8_kernel_gradient,
     blockwise_fp8_product,
@@ -586,6 +590,13 @@ def _mx_backward(out_dtype, interpret, residuals, cotangent):
         rows, kept = MxFp8.quantized(x, transpose=True), MxFp8.quantized(tokens, transpose=True, live=live)
         d_w = mxfp8_product(rows, kept, blocks, out_dtype=w.dtype, interpret_on_cpu=interpret,
                             decoded=_mx_decoded(x, cotangent))[None]
+    elif one is None and block_scaled_gradient_takes(
+            *(MxFp8.laid(each, transpose=True) for each in (x, cotangent)), group_blocks, MXFP8,
+            whole=launched_whole(x, cotangent), interpret_on_cpu=interpret):
+        # The template's grouped kernel gradient over each group's tokens, its operands alone quantized to
+        # codes along them.
+        d_w = block_scaled_gradient(*(MxFp8.quantized(each, transpose=True) for each in (x, cotangent)),
+                                    group_blocks, MXFP8, interpret_on_cpu=interpret).astype(w.dtype)
     else:
         d_w = decoded_product(jnp.bfloat16 if one is None else _mx_decoded(x, cotangent))
     return (*with_gradients_formed(d_x, as_given(d_w, w)), None)
@@ -736,11 +747,11 @@ def _nvfp4_backward(out_dtype, interpret, residuals, cotangent):
     else:
         rows = NvFp4Block.quantized(x, x_scale, transpose=True)
         cotangents = NvFp4Block.quantized(cotangent, pulled.scale, transpose=True)
-        # Each group's products of the decoded values, each exact in bfloat16 (`nvfp4_block_product`'s), so
-        # every product is exact on a 16-bit route; the tensor scales applied once after the sums.
-        summed = gemm_t(rows.decoded(jnp.bfloat16).T, cotangents.decoded(jnp.bfloat16).T,
-                        (group_blocks * SCALE_DEPTH).astype(jnp.int32), out_dtype=jnp.float32,
-                        interpret_on_cpu=interpret)
+        # Each group's products of the block-scaled values, each exact in bfloat16 (`nvfp4_block_product`'s):
+        # the template's on Blackwell, else the decoded values' on a 16-bit route; the tensor scales applied
+        # once after the sums.
+        summed = block_scaled_gradient(rows, cotangents, group_blocks, NVFP4_BLOCK_OP,
+                                       interpret_on_cpu=interpret)
         d_w = twice_scaled(summed, rows.scale, cotangents.scale).astype(w.dtype)
     return (*with_gradients_formed(d_x, as_given(d_w, w)), None, None, None)
 
