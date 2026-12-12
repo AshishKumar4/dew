@@ -46,6 +46,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     riding,
     score_stream,
     score_views,
+    stated,
     tile_lifetimes,
     tile_values,
 )
