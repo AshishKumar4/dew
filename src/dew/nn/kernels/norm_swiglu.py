@@ -1082,7 +1082,8 @@ def _swiglu_arithmetic(gate_dtype, up_dtype, interpret: bool) -> tuple[Callable,
         return (_product(gate.astype(jnp.float32), up.astype(jnp.float32), gate_dtype, interpret),)
 
     def backward(gate, up, dy):
-        return _gradients(*(each.astype(jnp.float32) for each in (gate, up, dy)), coefficient)
+        widened = (gate.astype(jnp.float32), up.astype(jnp.float32), dy.astype(jnp.float32))
+        return _gradients(*widened, coefficient)
 
     return forward, backward
 

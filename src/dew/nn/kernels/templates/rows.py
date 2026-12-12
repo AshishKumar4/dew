@@ -9,7 +9,7 @@ import dataclasses
 import functools
 import math
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Literal, overload
 
 import jax
 import jax.numpy as jnp
@@ -145,6 +145,15 @@ def block_shape(block: int) -> tuple[int, int]:
     return max(block, min(warp, _capacity(target, 2) // width)), width
 
 
+@overload
+def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool, interpret: bool,
+               code_dtype, pack: int = 1, tensor=None, live=None, decoded: Literal[True],
+               tile: tuple[int, int] | None = None, warps: int | None = None) -> jax.Array: ...
+@overload
+def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool, interpret: bool,
+               code_dtype, pack: int = 1, tensor=None, live=None, decoded: Literal[False] = False,
+               tile: tuple[int, int] | None = None,
+               warps: int | None = None) -> tuple[jax.Array, jax.Array]: ...
 def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool, interpret: bool,
                code_dtype, pack: int = 1, tensor=None, live=None, decoded: bool = False,
                tile: tuple[int, int] | None = None, warps: int | None = None):

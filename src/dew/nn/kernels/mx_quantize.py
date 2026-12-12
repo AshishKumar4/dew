@@ -7,7 +7,6 @@ for the block maximum, another for the scale's select and another for the codes'
 
 import dataclasses
 import math
-import typing
 
 import jax
 import jax.numpy as jnp
@@ -122,11 +121,9 @@ def decoded_launch(x: jax.Array, *, transpose: bool, interpret: bool, dtype, til
     arithmetic, each code times its block's scale) in place of its codes and scales."""
     from dew.nn.kernels.templates import rows
 
-    # A decoded map returns its one array of values (`rows.map_blocks`' `decoded`).
-    return typing.cast(jax.Array, rows.map_blocks(
-        x, lambda values: _decoded(values, dtype=jnp.dtype(dtype)), block=MXFP8.depth,
-        name="mx_dequantize", transpose=transpose, interpret=interpret, code_dtype=jnp.dtype(dtype),
-        decoded=True, tile=tile, warps=warps))
+    return rows.map_blocks(x, lambda values: _decoded(values, dtype=jnp.dtype(dtype)), block=MXFP8.depth,
+                           name="mx_dequantize", transpose=transpose, interpret=interpret,
+                           code_dtype=jnp.dtype(dtype), decoded=True, tile=tile, warps=warps)
 
 
 def _coded(x: jax.Array) -> tuple[jax.Array, jax.Array]:
