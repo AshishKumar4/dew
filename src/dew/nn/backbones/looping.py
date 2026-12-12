@@ -901,10 +901,10 @@ def planned_gathering(gathered: bool = True) -> Iterator[None]:
         yield
 
 
-def loop_gathers(loop: Loop) -> bool:
+def loop_gathers(loop: Loop, planned: bool | None = None) -> bool:
     """Whether a training step's passes of `loop` read its block gathered: as the loop states
     (`Loop.gathered`), or as the step's plan chose (`planned_gathering`)."""
-    return loop.gathered or bool(_cache.LOOP_GATHERED.value)
+    return loop.gathered or (bool(_cache.LOOP_GATHERED.value) if planned is None else planned)
 
 
 def gathered_span(loop: Loop, num_layers: int) -> tuple[int, int]:
@@ -914,13 +914,16 @@ def gathered_span(loop: Loop, num_layers: int) -> tuple[int, int]:
     return first, num_layers if loop.exiting else end
 
 
-def gathered_passes(loop: Loop | None, variables: Mapping[str, Mapping], num_layers: int,
-                    fsdp: int) -> tuple[int, int] | None:
-    """Only one eligible block can use the planned whole-matrix placement."""
-    if loop is None or loop.blocks is not None or not loop_gathers(loop):
+def gathered_passes(model, variables: Mapping[str, Mapping], mesh, *,
+                    planned: bool | None = None) -> tuple[int, int] | None:
+    """The same span serves a training window, the walk and its deferred queries."""
+    if not isinstance(model, LoopGathering) or not isinstance(model, Looped):
         return None
-    span = gathered_span(loop, num_layers)
-    return span if gatherable(loop, variables, span, fsdp) else None
+    loop = model.loop
+    if loop is None or loop.blocks is not None or not loop_gathers(loop, planned):
+        return None
+    span = model.gathered_span()
+    return span if gatherable(loop, variables, span, mesh.shape.get(FSDP_AXIS, 1)) else None
 
 
 def gathered_reads(loop: Loop, span: tuple[int, int], path: tuple[str, ...]) -> bool:
@@ -997,27 +1000,29 @@ def _named_leaves(tree):
     return ((parameter_path(path), value) for path, value in jax.tree_util.tree_leaves_with_path(tree))
 
 
+def handed_copies(params, axes, mesh, keep: Callable[[tuple[str, ...], int], bool]) -> dict:
+    """Stack the selected matrices at their paths beneath params."""
+    return unflatten_dict({path: handed_copy(leaf, axes, mesh) for path, leaf in _named_leaves(unboxed(params))
+                           if keep(path, leaf.ndim)})
+
+
 def query_weights(model, variables, token_shape, *, component: str | None = None):
     """Share a gathered loop's matrices with later queries that need the task's scores.
     A copy handed in by an accumulation window already serves all these reads."""
-    if (GATHERED_COPY in variables or placed_layout() is None or not isinstance(model, LoopGathering)
-            or not isinstance(model, Looped) or model.loop is None or model.loop.blocks is not None
-            or not loop_gathers(model.loop)):
+    if GATHERED_COPY in variables or placed_layout() is None:
         return variables
     mesh = jax.sharding.get_abstract_mesh()
-    # The rule table also names fallbacks. A sequence axis that cannot divide
-    # these tokens is absent from the pass, so it must not own a copy here.
-    axes = gathered_axes(stream_axes(axis_rules(), token_shape=token_shape, mesh=mesh))
     source = variables if component is None else part(variables, component)
-    if splits_beside(mesh, axes) or not gatherable(
-            model.loop, source, model.gathered_span(), mesh.shape.get(FSDP_AXIS, 1)):
+    if gathered_passes(model, source, mesh) is None:
         return variables
-    params = unboxed(thaw(source).get("params", {}))
-    copies = {path: handed_copy(leaf, axes, mesh) for path, leaf in _named_leaves(params)
-              if group_layers(path[0]) is not None and model.summed_reads(path, leaf.ndim)}
-    if not copies:
+    axes = gathered_axes(stream_axes(axis_rules(), token_shape=token_shape, mesh=mesh))
+    if splits_beside(mesh, axes):
         return variables
-    block = unflatten_dict(copies)
+    def reads(path, rank):
+        return group_layers(path[0]) is not None and model.summed_reads(path, rank)
+    block = handed_copies(thaw(source).get("params", {}), axes, mesh, reads)
+    if not block:
+        return variables
     return {**variables, GATHERED_COPY: block if component is None else {component: block}}
 
 
@@ -1026,7 +1031,7 @@ def _block_reader(model, *, decode: bool):
     if decode or model.is_initializing() or layout is None:
         return None
     mesh = jax.sharding.get_abstract_mesh()
-    span = gathered_passes(model.loop, model.variables, model.num_layers, mesh.shape.get(FSDP_AXIS, 1))
+    span = gathered_passes(model, model.variables, mesh)
     return None if span is None else functools.partial(
         _gathered_params, layout=layout, mesh=mesh, scope=('params', *model.scope.path),
         loop=model.loop, span=span)

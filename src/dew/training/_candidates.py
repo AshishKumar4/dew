@@ -29,7 +29,6 @@ from dew.data.pipeline import DeviceStep
 from dew.distributed.batches import PREFETCH_DEPTH, batch_shardings, prefetched_bytes
 from dew.distributed.placement import Placement, Validation, allocation, device_bytes, placed_shapes
 from dew.held_updates import holds_back
-from dew.mesh import FSDP_AXIS
 from dew.nn.backbones.looping import planned_gathering
 from dew.nn.kernels import tuning
 from dew.nn.kernels.generation import Route, assumed, gpu_mesh
@@ -43,7 +42,7 @@ from dew.nn.kernels.options import (
 )
 from dew.nn.kernels.targets import GpuTarget
 from dew.nn.programs import calls_the_host
-from dew.nn.protocols import GATHERED_COPY, Looped
+from dew.nn.protocols import GATHERED_COPY
 from dew.nn.residuals import keeping_gathered
 from dew.nn.sharding import Link, Schedule, splits_beside, spread_axes, spread_over, stacked_axes
 from dew.objectives.drawn import owning
@@ -629,7 +628,7 @@ def handed_of[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Train
     """Gather eligible matrices once per update and reduce their partial sums at commit.
     The decoder selects matrices relative to its own parameters. The window holds them at
     their paths in the objective, so other modules' gradients retain their normal placement."""
-    from dew.nn.backbones.looping import gatherable, gathered_axes, stream_axes
+    from dew.nn.backbones.looping import gathered_axes, gathered_passes, stream_axes
 
     settings = stepping.settings
     watched = None if settings.inspection is None else settings.inspection.watched
@@ -641,9 +640,7 @@ def handed_of[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Train
         return None
     decoder, variables = looped
     mesh = settings.device_mesh
-    loop = decoder.loop if isinstance(decoder, Looped) else None
-    if (loop is None or loop.blocks is not None or not (loop.gathered or settings.loop_gathered)
-            or not gatherable(loop, variables, decoder.gathered_span(), mesh.shape.get(FSDP_AXIS, 1))):
+    if gathered_passes(decoder, variables, mesh, planned=settings.loop_gathered) is None:
         return None
     # The decoder sees shifted, transformed inputs. A sequence axis may not divide this length.
     shape = settings.objective.loop_input_shape(records)
