@@ -1,11 +1,10 @@
-"""Every compile of a step, an evaluation or a serving program reads the kernel templates' reports
-(`dew.nn.kernels.templates.report.compiled`, row 2384): where a launch's kernel spills, its config is
-refused and the program lowered afresh, the launch's derivation taking its next config, and what the
-run keeps, its plan, its step compiled ahead and the executable it runs, is the program it lowered
-then. A program with no template launch compiles as jit compiles it."""
+"""`report.compiled`'s step-down (row 2384): a spilling launch's config refused and its program lowered
+afresh at the next, what the run keeps the program lowered then; a program of no template launch
+compiles as jit does."""
 
 
 import collections
+import contextlib
 import contextvars
 import dataclasses
 import functools
@@ -42,18 +41,14 @@ from dew.telemetry.compiles import Compiles
 from dew.training import Layout as StepLayout, Trainer, TrainerAdvanced
 
 ROWS, FEATURES, WIDTH, EXPERTS = 2048, 1024, 2048, 8
-"""The experts layer's step and paired product (`Experts`, `_paired_step`): its first derived tile, an H100's
-128 x 256 x 64, still spills, and its step compiled ahead fits the device a GPU tier's test process holds
-(at 4096 x 2048 x 4096 it needed more than that pool)."""
+"""The experts layer's step (`Experts`, `_paired_step`): its first derived tile, an H100's 128 x 256 x 64,
+spills, and its step compiled ahead fits a GPU tier process's pool."""
 
 
 class Experts(nn.Module):
-    """An MoE layer's paired SwiGLU up projection, each expert taking an equal share of the rows,
-    through a launch whose register model misses (`kernel_compile.Uncounted`), and a trained scale over its
-    outputs: the launch is the forward kernel alone, so the step differentiates the scale, not the launch. Its
-    initialization, traced for the host, draws the weights without launching it. `nonce`, added to the
-    rows, makes its step a program no compilation cache holds, whose compile runs ptxas and reports
-    what it finds: a cached program reports nothing."""
+    """An MoE layer's paired SwiGLU up projection through a launch whose register model misses
+    (`kernel_compile.Uncounted`), and a trained scale, so the step differentiates the scale alone. `nonce`
+    keeps its step out of every compilation cache, so its compile runs ptxas and reports what it finds."""
 
     nonce: float = 0.0
 
@@ -78,10 +73,8 @@ def squared(outputs, batch):
 
 
 def experts(mesh, nonce: float, ahead=None) -> Trainer:
-    """A trainer of the experts layer (`Experts`) on `mesh`, its layout stated (`dew.training.Layout()`):
-    its step a device step, which its launch's step-down is a subject of, on any GPU, where a fresh run left
-    to choose streamed its parameters from a GH200's host, its loss traced on the CPU companion, where the
-    layer's launch, called without a selector, holds no config (rows 8093, 8095)."""
+    """A trainer of `Experts` on `mesh` with a stated layout, its step a device step on any GPU (rows
+    8093, 8095: a fresh run streamed a GH200's parameters from the host, its launch holding no config)."""
     return Trainer(Supervised(Experts(nonce), squared, inputs=InputSpec(Field("x", (FEATURES,)))),
                    optax.adam(1e-3), key=0, mesh=mesh, advanced=TrainerAdvanced(ahead=ahead,
                                                                                 layout=StepLayout()))
@@ -98,17 +91,14 @@ the CPU lane runs it, and a GPU tier part skips it, its prepare and its run (row
 
 COMPILE_ONLY = pytest.mark.cpu(
     reason="compiles for a compile-only GPU, as the CPU lane does: no GPU part holds a GPU to compile it")
-"""A test whose programs compile for a compile-only GPU (`compile_only_gpus`, a step compiled ahead), which
-any host's CPU does as a GPU host's process does: the CPU lane runs it, and a GPU tier part skips it (rows
-8300-8308)."""
+"""Compiles for a compile-only GPU, as any host's CPU does: the CPU lane runs it, a GPU tier part skips it
+(rows 8300-8308)."""
 
 
 CERTIFIES_AT_RUN = pytest.mark.compiles_at_run(
     reason="certifies its launches as its call traces, beside or on this host's own GPU, no check-1 site")
-"""A GPU test whose subject is its launches' certification on a GPU host (a launch certified on this host's
-GPU, or on a compile-only GPU's beside it, which this host's default device must not take; a run stepping
-its spilling launch down on its GPU): its compiles are its run's, which its part's prepare cannot hold (rows
-8246, 8247, 8252, 8259, 8260, 8302)."""
+"""Certifies its launches as its call traces, on or beside this host's GPU, so no prepare can hold its
+compiles (rows 8246, 8247, 8252, 8259, 8260, 8302)."""
 
 
 @pytest.fixture(name="nonce")
@@ -118,10 +108,9 @@ def fresh_compilation_nonce() -> float:
 
 
 def spilled(tmp_path, script: str, *arguments: str) -> dict:
-    """`script`'s last printed JSON, run by a fresh interpreter over a compilation cache of its own,
-    apart from every other process's: a process keeps each Mosaic kernel it compiled (jaxlib's
-    `KernelHash` cache), and a cache each executable it compiled, either of which runs ptxas again for
-    none, so a spill is reported at a kernel's first compile in a process with an empty cache alone."""
+    """`script`'s last printed JSON from a fresh interpreter over a cache of its own: a process's
+    `KernelHash` cache or a warm compilation cache runs ptxas for nothing, so only a cold first compile
+    reports a spill."""
     cache = tmp_path / f"cache-{len(list(tmp_path.glob('cache-*')))}"
     return fresh(script, *arguments, cache_dir=cache, flags=os.environ.get("XLA_FLAGS", ""))
 
@@ -162,10 +151,9 @@ argv[3] `refused`, another from the refusals that one carries."""
 @COMPILE_ONLY
 @lowers("sm90")
 def test_a_step_whose_launch_spills_is_compiled_ahead_at_its_next_config(tmp_path, nonce):
-    """A step compiled ahead for a compile-only H100 whose derived tile spills is refused that tile and
-    lowered at the next, the miss recorded in its plan and carried by the saved step (`AheadOfTime.refusals`,
-    every field read back, row 6518); a process handed the step derives within those refusals alone (ledger
-    2453)."""
+    """A step compiled ahead whose derived tile spills is lowered at the next, the miss carried by the
+    saved step (`AheadOfTime.refusals`, row 6518); a process handed it derives within those refusals
+    (ledger 2453)."""
     step = str(tmp_path / "step.dew-aot")
     first = spilled(tmp_path, PRELUDE + AHEAD, str(nonce), step, "fresh")
     scoped = spilled(tmp_path, SCOPED, step)
@@ -183,11 +171,9 @@ def test_a_step_whose_launch_spills_is_compiled_ahead_at_its_next_config(tmp_pat
 
 
 def recurrent_ahead(kind: str) -> dict:
-    """A one-layer decoder of Qwen3.5-4B's gated delta net compiled ahead for a compile-only GPU of the
-    generation or the kind `kind` names (`compile_only_gpus`), its kernels the recurrence's and the rest
-    on XLA, in a fresh process (`RECURRENT_AHEAD`): each program it lowered by name, each Mosaic GPU
-    kernel lowered afresh by its module's text, the kind its device reported, and whether each launch it
-    certified read its verdict back from the store (`report.certifications`' `stored`)."""
+    """Qwen3.5-4B's gated delta net layer compiled ahead in a fresh process (`RECURRENT_AHEAD`) for the
+    compile-only GPU `kind` names: each program it lowered, each Mosaic GPU kernel lowered afresh, the
+    device kind, and whether each certification read its stored verdict."""
     import hashlib
 
     from jax._src.pallas.mosaic_gpu import lowering as pallas_lowering
@@ -238,10 +224,8 @@ print(json.dumps(recurrent_ahead(sys.argv[1])))
 @COMPILE_ONLY
 @lowers("sm90")
 def test_a_recurrent_step_is_lowered_once_cold_and_once_warm(tmp_path):
-    """The 4B's gated delta net layer compiled ahead for a compile-only H100 twice over one cache, under
-    deterministic ops: the cold process lowers the step once and certifies each launch's configs once, each
-    kernel lowered once and named by its launch, direction and config; the warm process, a GH200's, reads
-    the stored verdicts and certifies nothing (rows 6717, 7308, 7322)."""
+    """Cold, the step is lowered once and each launch's configs certified once; warm, over the same cache
+    (a GH200's process), the stored verdicts are read and nothing certified (rows 6717, 7308, 7322)."""
     cache = tmp_path / "cache"
     flags = f"{keeping_picks()} {DETERMINISTIC_OPS}"
     warm_on = "NVIDIA GH200 480GB"
@@ -284,9 +268,8 @@ none where it is empty."""
 
 
 def a_cached_spilling_run_trains_its_stepped_program(tmp_path, nonce):
-    """A restart over the same cache reads the cached first program's kernel binaries, finds the spill
-    again and steps down to the stepped program, not the refused one. Different compiler flags compile and
-    judge their own program, without inherited refusals."""
+    """A restart over the same cache finds the cached spill again and runs the stepped program; other
+    compiler flags judge their own program, inheriting no refusal."""
     shared, flags = tmp_path / "cache", os.environ.get("XLA_FLAGS", "")
     first = fresh(PRELUDE + HANDED, str(nonce), "", cache_dir=shared, flags=flags)
     again = fresh(PRELUDE + HANDED, str(nonce), "", cache_dir=shared, flags=flags)
@@ -340,9 +323,9 @@ def pickle_load(path):
 @lowers("sm90")
 def test_a_run_handed_a_step_compiled_ahead_for_the_canonical_h100_takes_it_on_one_of_its_multiprocessors(
         tmp_path, nonce):
-    """A fresh run handed a step compiled ahead for the canonical H100 trains from it where this H100 counts
-    132 multiprocessors, deriving within the step's refusals (ledger 2453); one counting others is refused
-    (row 3606), as is a plan of more memory than its GPU holds (row 12193)."""
+    """A run handed a step compiled ahead for the canonical H100 trains from it where this H100 counts 132
+    multiprocessors (ledger 2453); one counting others refuses it (row 3606), as does a plan of more
+    memory than its GPU holds (row 12193)."""
     from dew._devices import allocator_limit, pool_share
 
     step = str(tmp_path / "step.dew-aot")
@@ -364,11 +347,9 @@ def test_a_run_handed_a_step_compiled_ahead_for_the_canonical_h100_takes_it_on_o
 
 @ALIKE_ON_EVERY_BACKEND
 def test_a_program_runs_the_executable_its_calls_kernel_choice_traces():
-    """A program (`dew.nn.kernels.options.program`) compiled through the reports keys its executables
-    as jit does: called under a run's fast attention forms and its accurate ones in turn
-    (`generation.run_precision`), it compiles each form on its first call (a launch that spills there
-    compiled again a step down, as on a GH200) and nothing on its second, and each call computes what jit
-    computes under that form."""
+    """A program keys its executables as jit does: under the fast forms and then the accurate ones
+    (`generation.run_precision`) it compiles each on its first call (a spilling launch a step down, as on
+    a GH200) and nothing on its second, each computing what jit does."""
     query = jax.random.normal(jax.random.key(0), (1, 16, 2, 8))
 
     def attend(query):
@@ -391,10 +372,8 @@ def test_a_program_runs_the_executable_its_calls_kernel_choice_traces():
 
 @ALIKE_ON_EVERY_BACKEND
 def test_a_released_program_drops_its_executables_and_compiles_again():
-    """`options.release` drops every live program's executables, which jit's cache clearing never reaches
-    (XLA:CPU maps each one's code into the process, and a program keeps them for as long as it lives): the
-    executable a call compiled is freed once nothing else holds it, and the next call takes a new one (a
-    compile, or a load from the persistent compilation cache) and computes what the first did."""
+    """`options.release` frees every live program's executables, which jit's cache clearing never reaches
+    (XLA:CPU maps each into the process); the next call takes a new one and computes what the first did."""
     from dew.nn.kernels import options
 
     def doubled_sine(x):
@@ -412,9 +391,8 @@ def test_a_released_program_drops_its_executables_and_compiles_again():
 
 @ALIKE_ON_EVERY_BACKEND
 def test_a_programs_calls_of_two_shapes_compile_at_once_from_two_threads():
-    """Two threads calling one program at two shapes each lower their own executable while the other
-    does, as jit's calls do: each tracing waits for the other's, which a call that held the program for
-    its whole compile would never reach (`Decide.compile_scoring`'s threads)."""
+    """Two threads' calls at two shapes each lower their own executable while the other does, as jit's
+    calls do (`Decide.compile_scoring`'s threads): a program held for a whole compile never got there."""
     import threading
     from concurrent.futures import ThreadPoolExecutor
 
@@ -432,11 +410,9 @@ def test_a_programs_calls_of_two_shapes_compile_at_once_from_two_threads():
 
 @ALIKE_ON_EVERY_BACKEND
 def test_calls_compiled_together_run_their_executables_after_and_compile_nothing_more():
-    """Calls of programs within `compiled_together` answer with their results' shapes and run nothing,
-    each traced on this thread; as the block ends each is compiled, all at once, and kept by its program,
-    so the same calls after it compile nothing and answer as a call compiled alone does; a call whose
-    executable the program keeps lowers nothing again within a block, a call the block lowered already
-    compiles once, and a block within another is the outer one's, waiting on nothing."""
+    """Within `compiled_together` calls answer their results' shapes and run nothing; as it ends they
+    compile at once and are kept, so the same calls after compile nothing. A kept call lowers nothing
+    again within a block, a call the block lowered compiles once, and a nested block is the outer one's."""
     from dew.nn.kernels.options import collecting, compiled_passes, compiled_together, keeping, shapes_of
 
     run = program(lambda x: x * 2 + 1)
@@ -504,10 +480,8 @@ class Slots:
 
 @ALIKE_ON_EVERY_BACKEND
 def test_a_program_donates_its_state_and_places_it_by_a_tree_of_formats():
-    """A program a server steps its state with (`program`, row 3327) donates the state it is handed
-    (`donate_argnums`, `donate_argnames`), the state's arrays deleted once it ran, and places its arguments
-    and results by a tree of formats of the state's own structure, each array in the layout its format
-    names."""
+    """A server's state program (row 3327) donates its state (`donate_argnums`, `donate_argnames`) and places
+    arguments and results by a tree of formats of the state's structure, each array in its format's layout."""
     sharding = jax.sharding.make_single_device_sharding(jax.devices()[0])
     formats = Slots(Format(Layout((0, 1)), sharding), Format(Layout((1, 0)), sharding))
 
@@ -531,10 +505,9 @@ def test_a_program_donates_its_state_and_places_it_by_a_tree_of_formats():
 
 @ALIKE_ON_EVERY_BACKEND
 def test_a_program_is_its_jit_within_another_trace_and_keys_its_statics_as_jit_does():
-    """Within `jax.grad`, `jax.vmap` or an enclosing jit a program is its jit, traced into theirs, its
-    tracers its arguments or ones its function closes over, and under `jax.disable_jit` Python; called
-    alone, it keys a static argument by its type as its value, as jit does (True and 1 are two programs),
-    and keeps dynamic an argument its jit, given both its static positions and names, takes as one."""
+    """Within `jax.grad`, `jax.vmap` or an enclosing jit a program is its jit, and under `jax.disable_jit`
+    Python; alone it keys a static argument by type and value as jit does (True and 1 are two programs),
+    and keeps dynamic an argument its jit takes as one though named both static position and name."""
     squared = program(lambda x: x * x)
     assert jax.grad(squared)(3.0) == 6.0
     np.testing.assert_array_equal(jax.vmap(squared)(jnp.arange(3.0)), jnp.arange(3.0) ** 2)
@@ -620,10 +593,8 @@ def _templated(**fields):
 
 
 def _drawn_objective(kind: str):
-    """An objective of `kind` over templated decoders (`_templated`), the decoder of its whose forward the
-    premise reads, and that decoder's variables out of the objective's: its own model, a decision model's
-    backbone, PPO's actor (its critic its own init), a distillation's student (its feature probe its own
-    init)."""
+    """An objective of `kind` over templated decoders, the decoder whose forward the premise reads, and its
+    variables: an LM's own, a decision backbone, PPO's actor, a distillation's student."""
     from dew.objectives.lm import LMObjective
 
     if kind == "lm":
@@ -656,9 +627,8 @@ def _drawn_objective(kind: str):
 
 @attending("template")
 def test_an_objectives_draw_of_its_variables_selects_no_kernel():
-    """An objective's draw of its variables (an LM's, a decision model's, PPO's, a distillation's) selects no
-    kernel and reports no route (`generation.drawing`, rows 11803, 12029, 12090), where its decoder's forward
-    over the drawn variables selects its kernels (row 12093)."""
+    """An objective's draw of its variables selects no kernel and reports no route (`generation.drawing`,
+    rows 11803, 12029, 12090); its decoder's forward over them does (row 12093)."""
     from dew.nn.kernels.generation import routes
 
     for kind in ("lm", "decision", "ppo", "distillation"):
@@ -677,12 +647,9 @@ def test_an_objectives_draw_of_its_variables_selects_no_kernel():
 
 @attending("template")
 def test_a_models_abstract_draw_selects_no_kernel():
-    """A model's draw of its variables traced for their shapes alone (`dew.interop.drawn.initialized` under
-    `jax.eval_shape`: a source's layout, `layouts.source_layout`, and a loop's new parameters,
-    `Pretrained.with_model`) runs its forward over a batch no program runs, within a fresh draw: every
-    selector takes its op's generic program, so no launch is derived, traced or certified at the draw's
-    shapes (row 15392: a Qwen3.5-9B's abstract draw certified its launches for an A100, much of a cold
-    start), where the model's forward over the drawn variables selects its kernels."""
+    """A model's abstract draw (`drawn.initialized` under `jax.eval_shape`: `layouts.source_layout`,
+    `Pretrained.with_model`) takes every selector's generic program, so no launch is derived or certified
+    at the draw's shapes (row 15392: a Qwen3.5-9B's abstract draw certified its launches for an A100)."""
     from dew.interop.drawn import initialized
     from dew.nn.kernels.generation import routes
 
@@ -697,10 +664,8 @@ def test_a_models_abstract_draw_selects_no_kernel():
 
 @ALIKE_ON_EVERY_BACKEND
 def test_a_draw_within_a_draw_takes_the_draws_program():
-    """A draw traced within another (`generation.drawing` nested: `drawn.traced_draw` around an objective's
-    own draw) is that draw to JAX's trace and compile caches, which key on whether a thread draws, not how
-    deep: a probe's draw and a trainer start's of one objective take one program (row 12092). A program's
-    mechanics, its run the CPU lane's (row 12256: computed on a GPU tier part, unprepared)."""
+    """A nested draw is the outer draw to JAX's caches, which key on whether a thread draws, not how deep:
+    a probe's draw and a trainer start's take one program (row 12092; row 12256: the CPU lane's)."""
     from dew.nn.kernels.generation import drawing
     from dew.telemetry import compiles
 
@@ -728,18 +693,15 @@ def test_a_thunk_whose_kernel_binary_is_missing_refuses_rather_than_reading_as_n
 
 @COMPILE_ONLY
 def test_a_programs_spilling_triton_launch_is_recorded_with_no_mosaic_kernel_beside_it():
-    """A program of one Pallas-Triton launch, no Mosaic GPU kernel in it, compiled for a compile-only H100:
-    its launch's spill (a row softmax of a 64 x 512 block at one warp, 1024 values a thread) is read from its
-    binary and recorded as any template launch's is (`report.misses`), whatever kernels share its program
-    (row 3960: the compile read binaries only beside a Mosaic kernel)."""
+    """A Pallas-Triton launch's spill is read from its binary and recorded with no Mosaic GPU kernel in its
+    program (row 3960: binaries were read only beside a Mosaic kernel)."""
     def softmax(x_ref, o_ref):
         x = x_ref[...]
         exponentials = jnp.exp(x - jnp.max(x, axis=1, keepdims=True))
         o_ref[...] = exponentials / jnp.sum(exponentials, axis=1, keepdims=True)
 
     lowered, devices = _triton_launch(softmax, (64, 512), "dew_softmax__l0123456789", warps=1)
-    with (report.refusals(), generation.assumed("sm90"),
-          jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90"))):
+    with _on_an_h100(devices, certifying=False):
         report.compiled(lowered(), relower=lowered)
         missed = [(miss.kernel, miss.spilled > 0) for miss in report.misses()]
     assert missed == [("dew_softmax", True)]
@@ -747,10 +709,9 @@ def test_a_programs_spilling_triton_launch_is_recorded_with_no_mosaic_kernel_bes
 
 @COMPILE_ONLY
 def test_a_compiled_program_whose_binaries_cannot_be_read_is_uninspected():
-    """A program XLA compiled whose kernels' binaries its compile cannot read (XLA refusing to serialize an
-    executable past protobuf's 2 GiB, as a large program's did) raises `report.Uninspected`, the reading's
-    error its cause, no miss recorded: neither a program found spilling nothing nor a refusal of its compile,
-    which a caller weighing whether a program fits reads alone (`training.memory.refused_for_memory`)."""
+    """A program whose binaries cannot be read (XLA refusing to serialize past protobuf's 2 GiB) raises
+    `report.Uninspected`, its cause the reading's error and no miss recorded: neither spilling nothing
+    nor refused, as `training.memory.refused_for_memory` reads it."""
     def doubled(x_ref, o_ref):
         o_ref[...] = x_ref[...] * 2
 
@@ -761,8 +722,7 @@ def test_a_compiled_program_whose_binaries_cannot_be_read_is_uninspected():
     def unreadable(executable):
         raise refusal
 
-    with (report.refusals(), generation.assumed("sm90"),
-          jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90"))):
+    with _on_an_h100(devices, certifying=False):
         lowered = lower()
         with pytest.raises(report.Uninspected) as raised:
             report.kept(lowered, relower=lambda: lowered, read=unreadable)
@@ -818,6 +778,24 @@ def _paired_step(launch):
     return devices, lambda: jax.jit(made()).trace(*operands).lower()
 
 
+@contextlib.contextmanager
+def _on_an_h100(devices, *, certifying: bool = True, store: bool = False):
+    """A refusals scope of its own on `devices`' compile-only H100 mesh, its launches certified on that GPU
+    where `certifying`, over a verdict store of its own where `store` (row 12915: a host's store answers)."""
+    from dew.nn.kernels import tuning
+    from dew.nn.kernels.generation import compile_only_gpus
+
+    with contextlib.ExitStack() as stack:
+        if store:
+            stack.enter_context(tuning.verdicts_kept_in(stack.enter_context(tempfile.TemporaryDirectory())))
+        stack.enter_context(report.refusals())
+        stack.enter_context(generation.assumed("sm90"))
+        if certifying:
+            stack.enter_context(report.certifying(compile_only_gpus("sm90")[0]))
+        stack.enter_context(jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90")))
+        yield
+
+
 class TwiceUncounted(Uncounted):
     """`Uncounted`, its widest tiles its only ones until a compile has refused two of its configs: a launch
     whose model misses at two configs in turn."""
@@ -830,19 +808,11 @@ class TwiceUncounted(Uncounted):
 @COMPILE_ONLY
 @lowers("sm90")
 def test_a_launch_spilling_at_two_configs_steps_down_alone_and_its_program_compiles_whole_once_more():
-    """A program of one launch whose kernel spills at its first two configs, compiled for a compile-only H100
-    (`report.compiled`) with its launches certified there (`report.certifying`, as a process on an H100
-    certifies them on its own): each config is refused as the launch compiles alone before its program
-    traces (`report.certified`), and the program compiles whole once, at the config that holds, where a
-    step-down after its compile compiled it whole each step (row 5359: most of a step-down's time on an
-    sm100 step); the program kept spills nothing, as the launch's last step alone did not: a kernel's code
-    alone is its code in the program, the fact certification rests on."""
-    from dew.nn.kernels.generation import compile_only_gpus
-
+    """Certified on a compile-only H100, each spilling config is refused as the launch compiles alone before
+    its program traces, and the program compiles whole once (row 5359: each step-down compiled it whole);
+    the kept program spills nothing: a kernel's code alone is its code in the program."""
     devices, lowered = _paired_step(TwiceUncounted())
-    with (report.refusals(), generation.assumed("sm90"), Compiles("stepped") as compiles,
-          report.certifying(compile_only_gpus("sm90")[0]),
-          jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90"))):
+    with _on_an_h100(devices), Compiles("stepped") as compiles:
         report.compiled(lowered(), relower=lowered)
         misses = report.misses()
     assert [miss.stepped for miss in misses] == [True, True], misses
@@ -851,24 +821,16 @@ def test_a_launch_spilling_at_two_configs_steps_down_alone_and_its_program_compi
 
 
 def _aside(devices, lowered_first, relowered):
-    """`report.lowered_aside` of a lowering's first call `lowered_first` and its retry `relowered` over
-    `devices`, its launches certified aside on a compile-only H100 within a `refusals` scope of its own and
-    over a verdict store of its own (`tuning.verdicts_kept_in`): its misses, its refused launches and the
-    retries it made. A host's store keeps
-    an earlier run's verdict of the same launch, which certification reads in place of compiling it again, so
-    a second run on the host retried nothing (row 12915)."""
-    from dew.nn.kernels import tuning
-    from dew.nn.kernels.generation import compile_only_gpus
-
+    """`report.lowered_aside` of `lowered_first`, retried by `relowered`, certified on a compile-only H100
+    within its own refusals scope and verdict store (row 12915: a host's store answered a second run, which
+    retried nothing): its misses, refused launches and retries."""
     retries: list[int] = []
 
     def retried():
         retries.append(1)
         return relowered()
 
-    with (tempfile.TemporaryDirectory() as store, tuning.verdicts_kept_in(store),
-          report.refusals(), generation.assumed("sm90"), report.certifying(compile_only_gpus("sm90")[0]),
-          jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90"))):
+    with _on_an_h100(devices, store=True):
         report.lowered_aside(lowered_first, retried, lambda value: value)
         return report.misses(), report.refused_launches(), retries
 
@@ -881,11 +843,9 @@ class UncountedTwice(Uncounted):
 @COMPILE_ONLY
 @lowers("sm90")
 def test_a_launch_taken_in_two_recordings_of_one_aside_block_records_its_miss_in_each():
-    """The same program lowered twice within one block certifying aside, each lowering within a recording of
-    its own: the launch the second takes is the one the first queued, its one replay, and its miss is
-    recorded in both recordings, stepped by the retry's certification past the tile (row 12007: the second
-    scope took the queued launch and its recording held no miss). Its launch its own (`UncountedTwice`): with
-    `Uncounted`'s, certified by the test before it in the file, no retry ran."""
+    """A program lowered twice in one aside block, each in its own recording, takes the queued launch's
+    replay the second time and records its stepped miss in both (row 12007). Its launch is its own
+    (`UncountedTwice`), as `Uncounted` was certified by the test before."""
     devices, lowered = _paired_step(UncountedTwice())
     queued: list[report.Recorded] = []
 
@@ -912,17 +872,10 @@ class SpillingOnly(Uncounted):
 @COMPILE_ONLY
 @lowers("sm90")
 def test_a_program_whose_launch_spills_at_every_config_left_is_refused_not_kept():
-    """A program whose launch spills at every config its derivation has, compiled for a compile-only H100
-    (`report.compiled`) with its launches certified there (`report.certifying`, as a process on an H100
-    certifies them on its own): the compile raises (`report.Exhausted`) and keeps no executable, as a derived
-    kernel never spills (docs/design/kernel-templates.md), its misses recorded as not stepped, its launch
-    having no config to step to (audit K2-6: the program found spilling was kept; row 6162: certification
-    recorded them stepped)."""
-    from dew.nn.kernels.generation import compile_only_gpus
-
+    """A launch spilling at every config raises `report.Exhausted` and keeps no executable, its misses not
+    stepped (audit K2-6: kept spilling; row 6162: recorded stepped)."""
     devices, lowered = _paired_step(SpillingOnly())
-    with (report.refusals(), generation.assumed("sm90"), report.certifying(compile_only_gpus("sm90")[0]),
-          jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90"))):
+    with _on_an_h100(devices):
         with pytest.raises(report.Exhausted):
             report.compiled(lowered(), relower=lowered)
         misses = report.misses()
@@ -930,9 +883,8 @@ def test_a_program_whose_launch_spills_at_every_config_left_is_refused_not_kept(
 
 
 class Reoffered(Uncounted):
-    """`Uncounted` whose derivation reads none of its refusals, as a block no refusal is read for
-    (`norm_swiglu._Rows`'): past its first tile's refusal it offers that tile again
-    (`tuning.KernelOp.keeps`)."""
+    """`Uncounted` whose derivation reads no refusal (as `norm_swiglu._Rows`'), so it offers its refused
+    tile again (`tuning.KernelOp.keeps`)."""
 
     def remaining(self, ba):
         # Its offer read under no refusal: the first, spilling tile, whatever a compile refused.
@@ -961,19 +913,11 @@ class ReofferedUntilAnother(Uncounted):
 @COMPILE_ONLY
 @lowers("sm90")
 def test_a_kept_refusal_is_kept_no_longer_once_its_launch_is_refused_at_another_tile():
-    """A program whose launch's first tile spills and whose derivation offers it again
-    (`ReofferedUntilAnother`), lowered with its launches certified aside on a compile-only H100: the refusal
-    is kept, so the program is not lowered afresh past it (`report.refused_in`); once the launch is refused
-    at another tile too (a handed plan's refusal, `report.refuse`), after which its derivation steps past
-    both, the program launching the first tile is lowered afresh past it again (row
-    5556's review: a kept refusal went stale)."""
-    from dew.nn.kernels import tuning
-    from dew.nn.kernels.generation import compile_only_gpus
-
+    """A refusal its derivation offers again is kept (`report.refused_in`) until the launch is refused at
+    another tile too (`report.refuse`), past which the derivation steps over both and the program is lowered
+    afresh (row 5556's review: a kept refusal went stale)."""
     devices, lowered = _paired_step(ReofferedUntilAnother())
-    with (tempfile.TemporaryDirectory() as store, tuning.verdicts_kept_in(store), report.refusals(),
-          generation.assumed("sm90"), report.certifying(compile_only_gpus("sm90")[0]),
-          jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90"))):
+    with _on_an_h100(devices, store=True):
         program = report.lowered_aside(lowered, lowered, lambda value: value)
         [(identity, tile, kernels)] = report.refusal_snapshot()
         assert not report.refused_in(program)
@@ -989,13 +933,9 @@ class UncountedOwned(Uncounted):
 @lowers("sm90")
 @pytest.mark.parametrize("launch", [Reoffered(), UncountedOwned()], ids=["offered-again", "stepping"])
 def test_a_launch_whose_derivation_offers_its_refused_tile_again_traces_its_program_once(launch, caplog):
-    """Where a spilling launch's derivation offers its refused tile again (`Reoffered`), the refusal is kept
-    and its function traced once, its spill the program's one miss (row 5556); where it steps past it
-    (`Uncounted`), its fresh trace takes the next tile."""
+    """A refused tile offered again keeps its refusal and traces once, its spill the one miss (row 5556); a
+    derivation stepping past it traces again at the next tile."""
     import logging
-
-    from dew.nn.kernels import tuning
-    from dew.nn.kernels.generation import compile_only_gpus
 
     devices, made, operands = _paired(launch)
     stepped, traced = made(), []
@@ -1005,9 +945,7 @@ def test_a_launch_whose_derivation_offers_its_refused_tile_again_traces_its_prog
         return stepped(x, gate, up)
 
     caplog.set_level(logging.WARNING)
-    with (tempfile.TemporaryDirectory() as store, tuning.verdicts_kept_in(store), report.refusals(),
-          generation.assumed("sm90"), report.certifying(compile_only_gpus("sm90")[0]),
-          jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90"))):
+    with _on_an_h100(devices, store=True):
         owned_program(counted).compiled(*operands)
         misses = report.misses()
     # The first tile's misses alone, each spilling.
@@ -1029,14 +967,13 @@ class UncountedStepped(Uncounted):
 @lowers("sm90")
 @pytest.mark.parametrize("given", [False, True], ids=["derived", "given-then-derived"])
 def test_a_trace_stepping_past_its_own_launchs_refusal_is_traced_once_unless_it_launched_it(given):
-    """A program traced again within its own refusals scope reads the first trace's verdict, steps past the
-    refused tile in place and is traced once (`report.refusals_held`); a program given the refused tile as its
-    config is traced again, where the call now refuses it (`Unpinnable`)."""
+    """A program traced again in its refusals scope steps past the refused tile in place, traced once
+    (`report.refusals_held`); one given that tile as its config is traced again, and refused
+    (`Unpinnable`)."""
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import triton as pltriton
 
     from dew.nn.kernels import tuning
-    from dew.nn.kernels.generation import compile_only_gpus
 
     def added(x_ref, o_ref):
         o_ref[...] = x_ref[...] + 1.0
@@ -1046,9 +983,7 @@ def test_a_trace_stepping_past_its_own_launchs_refusal_is_traced_once_unless_it_
     traced = []
 
     with tempfile.TemporaryDirectory() as store, tuning.verdicts_kept_in(store):
-        with (report.refusals(), generation.assumed("sm90"),
-              report.certifying(compile_only_gpus("sm90")[0]),
-              jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90"))):
+        with _on_an_h100(devices):
             owned_program(made()).compiled(*operands)
             [(_, tile, _)] = report.refusal_snapshot()
         _, pinned, _ = _paired(op.replace(config=tile))
@@ -1063,9 +998,7 @@ def test_a_trace_stepping_past_its_own_launchs_refusal_is_traced_once_unless_it_
                 jnp.zeros((16, 128), jnp.float32))
             return launched + made()(x, gate, up), unlaunched
 
-        with (report.refusals(), generation.assumed("sm90"),
-              report.certifying(compile_only_gpus("sm90")[0]),
-              jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90"))):
+        with _on_an_h100(devices):
             if given:
                 with pytest.raises(tuning.Unpinnable):
                     owned_program(counted).trace(*operands)
@@ -1078,11 +1011,9 @@ def test_a_trace_stepping_past_its_own_launchs_refusal_is_traced_once_unless_it_
 
 @ALIKE_ON_EVERY_BACKEND
 def test_a_refusal_another_thread_records_as_a_trace_reads_it_retraces_the_program_though_it_launches_none():
-    """A program whose trace reads a launch's refusals to choose its path (`report.refusals_of`, as a fusion
-    reads a plain launch's legality) and launches nothing of that launch, while another thread refuses one
-    of its configs, is traced again under that refusal and runs the path the refusal chooses: a refusal
-    read may choose a path the program launches nothing of, so only a trace answers it
-    (`report.refusals_held`). Kept as traced, it ran the path the refusal no longer chooses."""
+    """A trace reading a launch's refusals to choose a path that launches nothing of it (`report.refusals_of`,
+    as a fusion reads legality) is traced again under another thread's refusal and runs the path it
+    chooses: only a trace answers it (`report.refusals_held`)."""
     identity = "a launch the program reads and never launches"
     traced, asked, refused = [], threading.Event(), threading.Event()
 
@@ -1123,12 +1054,9 @@ class TwoKernels(grouped_matmul.MosaicGmm):
 @COMPILE_ONLY
 @lowers("sm90")
 def test_two_kernels_of_one_launch_are_two_names_each_certified_on_its_own():
-    """A launch of two kernels its template names alike (the grouped forward and its re-launch over half its
-    rows, both `dew_gmm`, as a training call's keys-alone re-forming beside its weighted launch were both
-    `recurrence_weighted`) is two names, each kernel's form apart (`report.forming`: the half call's shape),
-    so a start certifying it on a compile-only H100 reads each kernel's evidence on its own
-    (`report.certified`, whose read of one, the names alike, missed the other's 8-byte spill) and a step-down
-    compiles each alone (`lowered.compiled_alone`)."""
+    """Two kernels one template names alike (`dew_gmm` over all rows and over half, as
+    `recurrence_weighted` beside its keys-alone re-forming) are two names (`report.forming`), each
+    certified on its own evidence (one read missed the other's 8-byte spill) and compiled alone."""
     from dew.nn.kernels.generation import compile_only_gpus
     from dew.nn.kernels.lowered import compiled_alone, kernel_calls
 
@@ -1171,13 +1099,9 @@ def test_two_kernels_of_one_launch_are_two_names_each_certified_on_its_own():
 @lowers("sm90")
 @pytest.mark.parametrize("placed", ["its mesh", "its run's target"])
 def test_a_launch_is_certified_on_the_compile_only_gpu_its_trace_is_placed_on(placed):
-    """A launch traced under a compile-only H100's mesh (`jax.set_mesh`, as a trainer traces its step's
-    programs) or outside it in a run targeting that mesh (`report.targeting`: its start's,
-    `Trainer._started`), no device named to certify on, is certified once, on that mesh's GPU
-    (`report.certified`), the one a start's compile ahead certifies it on, wherever the process runs. Where a
-    host's own GPU of the generation certified it instead, a start compiling ahead on that host certified each
-    launch traced outside its certifying block twice, apart (rows 6791, 6824: the GH200's recurrent step
-    certified some of its programs twice), and a host of no GPU certified none of them."""
+    """A launch traced under a compile-only H100's mesh, or in a run targeting it (`report.targeting`), is
+    certified once, on that mesh's GPU, wherever the process runs (rows 6791, 6824: a host's own GPU
+    certified a GH200's recurrent step twice, and a host of none certified nothing)."""
     # `TwoKernels`, a launch of its own each placement, by its name: certified here, whatever this process
     # certified before, the other placement's case among it (row 10853: run after the file's other tests,
     # `TwoKernels` was certified already and this saw none, as were both placements in one process).
@@ -1193,10 +1117,8 @@ def test_a_launch_is_certified_on_the_compile_only_gpu_its_trace_is_placed_on(pl
 
 
 def test_a_launch_outside_any_mesh_is_certified_on_its_own_processs_device(tmp_path):
-    """In each process of a two-process run, a launch traced outside any mesh and any run's target is
-    certified on the device a plain call runs on there (JAX's default, the process's first local device),
-    never another process's: every process's first device was process 0's, which a second process cannot
-    address (rows 7211, 7224)."""
+    """Outside any mesh and target, each process of a two-process run certifies on its own first local device,
+    never process 0's, which another process cannot address (rows 7211, 7224)."""
     import sys
     from pathlib import Path
 
@@ -1216,10 +1138,8 @@ def test_a_launch_outside_any_mesh_is_certified_on_its_own_processs_device(tmp_p
 @CERTIFIES_AT_RUN
 @pytest.mark.gpu(reason="certifies and runs a kernel on this host's GPU")
 def test_a_plain_jit_on_this_gpu_certifies_its_launch_there_and_runs():
-    """A Dew kernel called under a plain jit on this GPU, no mesh and no run naming a target, is certified
-    on the device the call runs on (JAX's default device) and runs there: a target a run names
-    (`report.targeting`) leaves a plain call's certification where it was. Its arithmetic is
-    test_norm_swiglu's."""
+    """A kernel under a plain jit on this GPU is certified on JAX's default device and runs there: a run's
+    `report.targeting` leaves a plain call's certification alone."""
     from dew.nn.norms import stream_rms_normalized
 
     # Rows of no other test's, so this process certifies the launch here.
@@ -1236,10 +1156,8 @@ def test_a_plain_jit_on_this_gpu_certifies_its_launch_there_and_runs():
 @CERTIFIES_AT_RUN
 @lowers("sm90")
 def test_a_launchs_rungs_traced_under_a_compile_only_gpus_mesh_are_certified_on_that_gpu():
-    """A launch's configs certified in turn (`report.certified`, a ladder's rungs past its first) under a
-    compile-only H100's mesh, no device named to certify on: each certified on that mesh's GPU
-    (`Certification.device`), which the certifying thread reads, and none on another: never the host's own
-    GPU, nor nothing on a host of none, a config no assembler checked kept (row 6791)."""
+    """Each rung of a ladder traced under a compile-only H100's mesh is certified on that mesh's GPU, which
+    the certifying thread reads, never the host's own nor none at all (row 6791)."""
     from dew.nn.kernels.generation import compile_only_gpus
 
     op = TwoKernels()
@@ -1264,12 +1182,9 @@ def test_a_launchs_rungs_traced_under_a_compile_only_gpus_mesh_are_certified_on_
 @lowers("sm90")
 @pytest.mark.parametrize("constant", [False, True], ids=["no-constant", "a-constant"])
 def test_an_executable_carries_each_mosaic_and_triton_kernels_binary_once(constant):
-    """A program of a Pallas-Triton launch feeding a Mosaic GPU kernel and an XLA fusion, compiled for an
-    H100, with or without a constant: `assembled.binaries` reads the launch once, its cubin from its custom
-    kernel's proto (a program holding a constant gives every thunk that constant's module alone as its
-    binary, which states no registers: row 3858), and the Mosaic kernel once, from its kernel proto, each
-    stating its registers; the fusion, whose thunk carries its cubin too, names no launch and is no
-    template's."""
+    """`assembled.binaries` reads a Pallas-Triton launch once, from its custom kernel's proto (row 3858: a
+    program holding a constant gave every thunk that constant's module), and a Mosaic GPU kernel once, each
+    stating its registers; an XLA fusion's cubin names no launch."""
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import triton as pltriton
     from jax.sharding import NamedSharding, PartitionSpec
@@ -1302,10 +1217,9 @@ def test_an_executable_carries_each_mosaic_and_triton_kernels_binary_once(consta
 
 @ALIKE_ON_EVERY_BACKEND
 def test_a_program_its_caller_owns_is_released_with_its_caller():
-    """A program over a closure or a bound method its caller owns (`owned_program`), as a run's placement
-    and its host phases compile, keeps no reference of Dew's: once the caller lets it go, the owner the
-    closure holds (a trainer, its objective and their arrays) is released, as no process-wide cache holds
-    the closure. A program over a module's function (`program`) is kept for every caller alike."""
+    """A program over a closure or bound method its caller owns (`owned_program`) holds no reference of
+    Dew's, so letting it go releases the owner the closure holds; a `program` over a module's function is
+    kept for every caller."""
 
     class Owner:
         """A run's stand-in, holding an array its closure reads."""
@@ -1333,10 +1247,8 @@ def test_a_program_its_caller_owns_is_released_with_its_caller():
 
 @ALIKE_ON_EVERY_BACKEND
 def test_a_fetched_program_runs_the_executable_of_its_first_call():
-    """A program a host loop calls every step (`Fetched`) answers as the program does for arguments of its
-    first call's shapes and dtypes, however their values change; arguments of another shape are refused
-    where the program itself would compile for them; and a program with a static argument, whose
-    executable takes the dynamic arguments alone, is refused at once."""
+    """`Fetched` answers as the program does at its first call's shapes and dtypes; other shapes are refused
+    where the program would compile, and a program of a static argument is refused at once."""
     doubled = owned_program(lambda x: x * 2.0)
     fetched = Fetched(doubled)
     for value in (1.0, 3.0):
@@ -1350,9 +1262,8 @@ def test_a_fetched_program_runs_the_executable_of_its_first_call():
 
 @ALIKE_ON_EVERY_BACKEND
 def test_a_fetched_step_called_in_another_trace_context_runs_that_contexts_program():
-    """A fetched step (`Fetched`) keeps an executable for each trace context it is called in, as the program
-    compiles one for each: a step first run in float32 and then with 64-bit types on runs the program that
-    context traces (its default float the wider one), not the executable it fetched first."""
+    """`Fetched` keeps an executable a trace context, as the program compiles one each: 64-bit types on, it
+    runs the program that context traces, not the one fetched first."""
     # `float`, the default float: float32 with x64 off, float64 with it on (no float64 asked for).
     widened = Fetched(owned_program(lambda x: jnp.asarray(x, float) * 3.0))
     narrow = jnp.ones(3, jnp.float32)
@@ -1363,9 +1274,8 @@ def test_a_fetched_step_called_in_another_trace_context_runs_that_contexts_progr
 
 @ALIKE_ON_EVERY_BACKEND
 def test_a_program_within_another_takes_the_enclosing_programs_options():
-    """A program called within another trace (a kernel's own program inside a step) is the enclosing
-    program's part and compiles under its options, as JAX takes compiler options on the outermost jit
-    alone: a program opened with options is called inside another without refusal."""
+    """Within another trace a program is that program's part and takes its options, as JAX takes options on
+    the outermost jit alone."""
     with compiled_with({"xla_cpu_enable_fast_math": False}):
         inner = owned_program(lambda x: x * 2.0)
         outer = owned_program(lambda x: inner(x) + 1.0)
@@ -1374,9 +1284,8 @@ def test_a_program_within_another_takes_the_enclosing_programs_options():
 
 @ALIKE_ON_EVERY_BACKEND
 def test_a_program_under_an_eager_transformation_compiles_under_its_own_options():
-    """A program called under an eager `jax.vmap` or `jax.grad`, which no enclosing program compiles,
-    compiles under its own options as a direct call does, so an option XLA does not know is refused
-    there too; within another program's trace it is that program's part and takes its options."""
+    """Under an eager `jax.vmap` or `jax.grad` a program compiles under its own options as a direct call does,
+    so an option XLA does not know is refused there too."""
     with compiled_with({"xla_dew_no_such_option": True}):
         unknown = owned_program(lambda x: x * 2.0)
     rows = jnp.ones((2, 3))
@@ -1389,10 +1298,8 @@ def test_a_program_under_an_eager_transformation_compiles_under_its_own_options(
 
 
 def test_the_compile_gate_reads_machine_code_or_fails_a_kernel_it_could_not_read():
-    """The SASS rules' disassembler comes with the compile gate (nvdisasm, the ci extra's, in every lock the
-    suite runs on), and a kernel whose machine code went unread (no disassembler) is no kernel the gate
-    passes: its report names the machine code unread, which fails it as an unread register count does (row
-    4071)."""
+    """The gate's disassembler (nvdisasm, the ci extra's) is in every suite lock, and a kernel whose machine
+    code went unread fails the gate as an unread register count does (row 4071)."""
     import kernel_compile as kc
 
     assert sass.disassembler() is not None
@@ -1424,11 +1331,9 @@ PRODUCER:
 
 
 def test_a_binary_states_its_threads_and_the_registers_its_roles_reconfigure_to(tmp_path):
-    """A kernel of 384 threads whose producer lowers to 40 registers and whose consumers raise to 232
-    (`setmaxnreg`), assembled for an H100 by the gate's ptxas (`kernel_compile.assemblers`): its binary
-    (`assembled.binary_of`, decoded) states its threads from its `.nv.info` and the two counts from its
-    machine code (USETMAXREG), the facts the compile gate reads where no PTX of a kernel was dumped (row
-    7105)."""
+    """A 384-thread kernel whose producer lowers to 40 registers and consumers raise to 232 (`setmaxnreg`):
+    its decoded binary states its threads (`.nv.info`) and both counts (USETMAXREG), what the gate reads
+    where no PTX was dumped (row 7105)."""
     from kernel_compile import assemblers
 
     source = tmp_path / "reconfiguring.ptx"
