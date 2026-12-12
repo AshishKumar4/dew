@@ -1157,7 +1157,7 @@ EXACT_FLOAT32 = jax.lax.Precision.HIGHEST
 (`exact_float32`'s where its call states none): each user names its reason where it reads it (row 12921)."""
 
 
-def exact_float32[P](precision: P) -> P | jax.lax.PrecisionLike:
+def exact_float32[P](precision: P) -> P | jax.lax.Precision | str | None:
     """The precision a float32 product whose rounding decides what follows takes (a vocabulary head's, a
     router's, a codebook's distances, a rotation of a cache's keys), each stating its reason where it calls
     this: the one the call states; else, under the fast forms at the configured default precision
@@ -1173,7 +1173,7 @@ def exact_float32[P](precision: P) -> P | jax.lax.PrecisionLike:
         return precision
     if rounds_products():
         return jax.lax.Precision.HIGH
-    return EXACT_FLOAT32 if asks_default_precision(None, configured=True) else effective_precision(None)
+    return EXACT_FLOAT32 if asks_default_precision(None, configured=True) else _facts.matmul_precision()
 
 
 def configurable_precision(precision: jax.lax.PrecisionLike) -> bool:
