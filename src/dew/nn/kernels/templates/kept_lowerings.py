@@ -15,7 +15,6 @@ import jax
 from jax.core import ShapedArray
 
 from dew import _builds, _files
-from dew._records import JSON
 
 _log = logging.getLogger(__name__)
 
@@ -204,30 +203,19 @@ def lowering_key(request) -> str | None:
     return hashlib.sha256(json.dumps(keyed, sort_keys=True).encode()).hexdigest()
 
 
-def _typed(value) -> JSON:
-    """`value`, given to or read by a Mosaic GPU lowering, as JSON states it exactly (`tuning.encoded`): an
-    abstract value by its shape, dtype, weak type, sharding, manual axes (those it varies, is unreduced and
-    reduced over, each sorted, and the kind of its unreduced) and memory space, a mesh by its axes, their
-    types and its devices. Raises TypeError for a value of no exact form."""
+def _typed(value) -> object:
+    """Key a lowering's types as its traced hook does, with sizes and target devices.
+    Local identities cannot name a lowering for a different process."""
+    from dew.algebra import terms
     from dew.nn.kernels import tuning
 
     if isinstance(value, tuple | list):
         return [_typed(part) for part in value]
-    if isinstance(value, ShapedArray):
-        manual = value.manual_axis_type
-        axes: list[JSON] = [[str(axis) for axis in sorted(map(str, each))]
-                            for each in (manual.varying, manual.unreduced, manual.reduced)]
-        axes.append(repr(manual.unreduced_kind))
-        aval: list[JSON] = [[int(size) for size in value.shape], str(value.dtype), bool(value.weak_type),
-                            repr(value.sharding), axes, repr(value.memory_space)]
-        return {"aval": aval}
-    if isinstance(value, jax.sharding.Mesh | jax.sharding.AbstractMesh):
-        shape: list[JSON] = [[str(name), int(size)] for name, size in value.shape.items()]
-        types: list[JSON] = [str(each) for each in value.axis_types]
-        if isinstance(value, jax.sharding.Mesh):
-            return {"mesh": [shape, types, value.device_ids.tolist()]}
-        device = value.abstract_device
-        held: JSON = None if device is None else [device.platform, device.device_kind, device.num_cores,
-                                                  device.compute_capability]
-        return {"abstract mesh": [shape, types, held]}
+    if isinstance(value, ShapedArray | jax.sharding.Mesh | jax.sharding.AbstractMesh):
+        # Algebra intentionally shares operand types across device kinds. The generated
+        # module also depends on the device in the operand's abstract mesh.
+        given = (value, value.sharding.mesh.abstract_device) if isinstance(value, ShapedArray) else value
+        if (key := terms.plain_key(given, sized=True)) is None:
+            raise TypeError(f"{type(value).__name__} has process-local placement")
+        return key
     return tuning.encoded(value)
