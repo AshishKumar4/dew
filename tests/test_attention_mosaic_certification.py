@@ -95,6 +95,48 @@ with generation.assumed("sm90"), report.certifying(device):
             verdicts.append([binary.blocked for binary in refused])
             counts.append(len(compiles) - before)
 
+    # Distinct launches can lower to the same kernel. Synchronize the two cache
+    # misses before assembly and count actual requests, including failed work.
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    from unittest.mock import patch
+    from dew.nn.kernels.templates import lowerings
+
+    lowered = report._lowered_launch(op, ba, config, report._certifying_placement(device), False)
+    original = lowerings.reserved
+    def simultaneous(fail):
+        waiting = threading.Event()
+        requests = []
+        def reserve(*args, **kwargs):
+            work, owner = original(*args, **kwargs)
+            if not owner:
+                waiting.set()
+            return work, owner
+
+        def assemble(program, compile):
+            requests.append(program)
+            if len(requests) > 1:
+                waiting.set()
+            assert waiting.wait(30), "the other reader did not reach the same assembly"
+            if fail:
+                raise ValueError("unavailable assembly")
+            return compile(program)
+
+        def ask(_):
+            with generation.assumed("sm90"):
+                return report._assembled_launch(lowered, device)[0]
+
+        with (patch.object(lowerings, "reserved", reserve), report.compiling_alone(assemble),
+              patch.object(tuning, "stored_verdict", return_value=None), ThreadPoolExecutor(2) as pool):
+            answers = [pool.submit(ask, n) for n in (0, 1)]
+            if fail:
+                assert all(isinstance(f.exception(), ValueError) for f in answers)
+            else:
+                a, b = (f.result() for f in answers)
+                assert a and a == b and a is not b
+        return len(requests)
+
+    failures, successes = simultaneous(True), simultaneous(False)
     storing, written = tuning.store_verdict, []
     def recorded(target, key, verdict):
         written.append(key)
@@ -119,7 +161,7 @@ with generation.assumed("sm90"), report.certifying(device):
         (own,) = {key for key in written if key != tree}
         held = tuning.stored_verdict(target, own)
 print(json.dumps({
-    "verdicts": verdicts, "compiles": counts,
+    "verdicts": verdicts, "compiles": counts, "requests": [failures, successes],
     "measured": sorted({b.refused for _, b in accepted.values()}),
     "taken": [b.refused for b in taken],
     "kernels": sorted({b.refused for _, b in held.values()}),
@@ -228,6 +270,7 @@ def test_certification_multi_judge_and_concurrent_tree_refusal(tmp_path):
     assert found["compiles"][0] >= 1 and found["compiles"][1] == 0, found
     assert found["measured"] == [False] and found["kernels"] == [False], found
     assert found["taken"] and set(found["taken"]) == {True}, found
+    assert found["requests"] == [1, 1], found
 
 
 @COMPILES_ON_CPU
