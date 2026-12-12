@@ -143,11 +143,12 @@ def test_a_decision_run_lowers_the_verified_moe_from_headers_without_loading_its
 
     from dew.config import SourceOptions
     from dew.decision.config import DecisionRunConfig, RowBudgets
+    from dew.optim import Muon
     from dew.training.ahead import AheadOfTime, CompiledAhead
     from dew.training.targets import AheadTarget
 
     release = moe(tmp_path, monkeypatch)
-    # A wrong lookup buffer has valid headers. Only a reader of the payload can detect it.
+    # Muon must place the sharded lookup in its AdamW group from headers alone.
     path = release / "model.safetensors"
     tensors = load_file(path)
     name = next(key for key in tensors if key.endswith("layer_multipliers"))
@@ -156,6 +157,7 @@ def test_a_decision_run_lowers_the_verified_moe_from_headers_without_loading_its
     base = decision(tmp_path, drawn=False)
     assert isinstance(base, DecisionRunConfig)
     run = dataclasses.replace(base, pretrained=str(release), validation=None, rows=RowBudgets(max_len=128),
+                              optim=dataclasses.replace(base.optim, optimizer=Muon(consistent_rms=0.2)),
                               source=SourceOptions(text_only=True, prediction_depths=0,
                                                    attention={"full_attention": "causal"}),
                               trainer=dataclasses.replace(base.trainer, steps=2, multi_host=False,
