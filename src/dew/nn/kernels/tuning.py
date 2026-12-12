@@ -254,7 +254,7 @@ def _elements(stored: dict, tag: str) -> list:
     return elements
 
 
-def _pairs(entries: JSON) -> Iterator[tuple[Hashable, JSON]]:
+def _pairs(entries: object) -> Iterator[tuple[Hashable, JSON]]:
     """The keyed entries shared by stored mappings and timing tables."""
     if not isinstance(entries, list):
         raise Unreadable(f"expected a stored list of pairs: {entries!r}")
@@ -292,11 +292,13 @@ def _dtype(name: str) -> np.dtype:
 
 def _key(value: Rebuilt) -> Hashable:
     """A tuple or frozen config can contain a field that no longer hashes."""
-    if isinstance(value, Hashable):
-        with contextlib.suppress(TypeError):
-            hash(value)
-            return value
-    raise Unreadable(f"expected a hashable value in a kernel's picks: {value!r}")
+    if isinstance(value, (list, dict)):
+        raise Unreadable(f"expected a hashable value in a kernel's picks: {value!r}")
+    try:
+        hash(value)
+    except TypeError as error:
+        raise Unreadable(f"unhashable field in a stored key: {value!r}") from error
+    return value
 
 
 def _named(cls: type) -> str:
