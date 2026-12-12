@@ -214,7 +214,7 @@ def triton_kernel(operation: Callable, operand, name: str, *, interpret: bool = 
 
 
 @functools.cache
-def staged_copy(shape: tuple[int, ...], dtype):
+def staged_copy(shape: tuple[int, ...], dtype, *, name=None):
     """A Mosaic GPU kernel copying its operand through shared memory by TMA: the least Mosaic kernel a test
     compiles for a generation."""
     from jax.experimental.pallas import mosaic_gpu as plgpu
@@ -226,7 +226,7 @@ def staged_copy(shape: tuple[int, ...], dtype):
         plgpu.wait_smem_to_gmem(0)
 
     return plgpu.kernel(body, out_type=jax.ShapeDtypeStruct(shape, dtype), num_threads=1, thread_name="wg",
-                        scratch_types=[plgpu.SMEM(shape, dtype), plgpu.Barrier(num_barriers=1)])
+                        kernel_name=name, scratch_types=[plgpu.SMEM(shape, dtype), plgpu.Barrier(num_barriers=1)])
 
 
 class Expected(NamedTuple):

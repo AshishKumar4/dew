@@ -101,17 +101,21 @@ def test_a_triton_template_binary_in_compile_mosaic_kernels_reports_shared_regis
     assert len(kc.mosaic_failures([mixed_rec])) == 1
 
 
-def test_a_build_can_reuse_a_refusal_only_when_it_steps_the_same_roles(monkeypatch):
+def test_a_build_can_reuse_a_refusal_only_when_it_steps_the_same_roles():
     """The same refused kernel steps a different rung if the producer spills instead of the consumer."""
     original = assembled.Binary("cell", None, 128, 8, "mosaic_gpu", spilled_in=(sass.PRODUCER,))
-    certified = report.Certification("cell", 1, False, {"cell": ("m", original)}, False, "sm90")
-    judge = kc._Rebuilt("cuda13", "sm90")
+    certified = report.Certification("cell", 1, pulled=False, kernels={"cell": ("m", original)},
+                                     stored=False, device="sm90")
+
+    class Assembler(kc._Rebuilt):
+        def __call__(self, kernels):
+            return {name: (module, measured) for name, (module, _) in kernels.items()}
+
     program = {"lowered": "m"}
-    monkeypatch.setattr(judge, "_assembled", lambda _, binary: binary)
-    assert kc._judged_alike(program, (certified,), judge) is not None
-    moved = dataclasses.replace(original, spilled_in=(sass.CONSUMERS,))
-    monkeypatch.setattr(judge, "_assembled", lambda *_: moved)
-    assert kc._judged_alike(program, (certified,), judge) is None
+    measured = original
+    assert kc._judged_alike(program, (certified,), Assembler("cuda13", "sm90")) is not None
+    measured = moved = dataclasses.replace(original, spilled_in=(sass.CONSUMERS,))
+    assert kc._judged_alike(program, (certified,), Assembler("cuda13", "sm90")) is None
     assert report.spilled([original, moved]) == {"cell": (sass.CONSUMERS, sass.PRODUCER)}
 
 
@@ -139,8 +143,32 @@ def test_compile_mosaic_kernels_reports_both_xla_uniquified_triton_cubins():
     assert kc.mosaic_failures(found) == []
     # Certification must retain both binaries too. One clean sibling cannot clear another's spill.
     lowered = kc.lowered_for(program, (a, b), "sm80")
-    certified = report._launch_binaries(lowered, {"probe__l0123456789": "module"})
+    certified, _, _ = report._assembled_launch(lowered, generation.compile_only_gpus("sm80")[0])
     assert {binary.index for _, binary in certified.values()} == {None, "1"}
+    assert len(_cloned(lowered)) == 2
+
+
+def _cloned(lowered):
+    from dew.nn.kernels.lowered import compiled_alone
+
+    launches = compiled_alone(lowered, None, lambda call: True)
+    assert launches is not None
+    return [binary for launch in launches.values() for binary in launch.binaries]
+
+
+@lowers("sm90")
+def test_a_shared_kernel_name_preserves_both_compilers_binaries():
+    from dew.nn.kernels.generation import compile_only_gpus
+
+    shape = jax.ShapeDtypeStruct((128, 128), jnp.float32)
+    name = "probe__l0123456789"
+    copy = kc.staged_copy(shape.shape, shape.dtype, name=name)
+    add = kc.triton_kernel(lambda row: row + 1.0, shape, name)
+    lowered = kc.lowered_for(lambda x: copy(add(x)), (shape,), "sm90")
+    certified, _, _ = report._assembled_launch(lowered, compile_only_gpus("sm90")[0])
+    for entries in ([binary for _, binary in certified.values()], _cloned(lowered)):
+        assert {(entry.kind, entry.kernel, entry.launch) for entry in entries} == {
+            ("triton", "probe", "0123456789"), ("mosaic_gpu", "probe", "0123456789")}
 
 
 @lowers("sm100")

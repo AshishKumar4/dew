@@ -895,7 +895,7 @@ def test_a_kept_compile_record_serves_the_compile_its_toolchain_makes_and_anothe
     printing = tmp_path / "dumps"
     printing.mkdir()
     monkeypatch.setenv(compile_records.DUMPS, str(printing))
-    live = compile_records._restored(body, None, False)
+    live = compile_records._restored(body, None, routed=False)
     assert live is not None
     rebuilt = []
 
@@ -908,7 +908,9 @@ def test_a_kept_compile_record_serves_the_compile_its_toolchain_makes_and_anothe
     # A record has to carry the whole executable and one unambiguous dump per Mosaic body.
     dumps = body["dumps"]
     doubled = {**dumps, **{f"again-{name}": text for name, text in dumps.items()}}
-    for missing in ({"dumps": {}}, {"dumps": doubled}, {"thunks": [[body["thunks"][0][0], "truncated"]]}):
+    name = body["thunks"][0][0]
+    for missing in ({"dumps": {}}, {"dumps": doubled},
+                    {"thunks": [[name, "truncated"]]}, {"thunks": [[name, "gA=="]]}):
         cache = {stated: {**body, **missing}}
         monkeypatch.setattr(compile_records, "STORE", [cache.get, cache.__setitem__])
         rebuilt.clear()
