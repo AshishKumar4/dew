@@ -139,12 +139,15 @@ def packed_arms(packed: DecisionObjective, alone: DecisionObjective, rows):
         return reads
 
     def arm(model, reads):
-        forward = without_ynn(model.logits)
+        # Each model call still sees its original window; batching independent calls does not
+        # let a reference window read another one's rows or change its segment bounds.
+        inputs = jax.tree.map(lambda *arrays: jnp.stack(arrays), *(value for value, _ in reads))
+        forward = without_ynn(jax.vmap(model.logits, in_axes=(None, 0)))
+
         @as_given
         def score(variables):
-            # Submit every window to the one compiled forward before waiting for any of its scores.
-            scores = jax.device_get(tuple(forward(variables, inputs) for inputs, _ in reads))
-            return {key: logits.ravel()[indices] for logits, (_, picks) in zip(scores, reads, strict=True)
+            scores = np.asarray(forward(variables, inputs)).reshape(len(reads), -1)
+            return {key: logits[indices] for logits, (_, picks) in zip(scores, reads, strict=True)
                     for key, indices in picks.items()}
         return score
 
