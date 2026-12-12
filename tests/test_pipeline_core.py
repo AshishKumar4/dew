@@ -143,12 +143,11 @@ def test_a_memory_mix_with_a_member_that_accepts_no_row_reads_none_of_the_others
 def assert_resumes(data, reader, saved) -> None:
     """A reader of `data` opened again and set to `saved`, where `reader` stood, reads the four
     batches `reader` reads on from there; both are closed."""
-    rest = listed(reader, 4)
-    reader.close()
-    resumed = data.train(DataPartition())
-    resumed.set_state(saved)
-    assert listed(resumed, 4) == rest
-    resumed.close()
+    with contextlib.closing(reader):
+        rest = listed(reader, 4)
+    with contextlib.closing(data.train(DataPartition())) as resumed:
+        resumed.set_state(saved)
+        assert listed(resumed, 4) == rest
 
 
 def test_rejection_iterator_resumes_exactly_and_refuses_topology_change():
@@ -172,14 +171,11 @@ def stated_rows(name, lengths):
 
 def delivered_targets(data, batches: int) -> list[int]:
     """The valid targets the first `batches` batches of `data`'s training read deliver, by corpus."""
-    stream = data.train(DataPartition())
     targets = [0, 0]
-    try:
+    with contextlib.closing(data.train(DataPartition())) as stream:
         for batch in itertools.islice(stream, batches):
             for source, count in zip(batch["source"], batch["targets"], strict=True):
                 targets[int(source)] += int(count)
-    finally:
-        stream.close()
     return targets
 
 
@@ -200,20 +196,6 @@ class Doubled:
         return {**row, "text": np.concatenate([row["text"], row["text"]])}
 
 
-def test_a_memory_read_weighs_a_token_mixture_by_the_targets_of_the_rows_it_holds():
-    """A memory read that runs steps over its stores holds every row a mixture by tokens reads, so it
-    counts their valid targets by the mixture's rule, not by the stores' stated counts of rows the
-    steps changed: the order stays global, an epoch of it has a record count, and the corpora
-    deliver equal targets by what their rows hold."""
-    parts = [Pipeline(stated_rows("long", (2, 10, 10, 10)), name="long").map(Doubled()),
-             Pipeline(stated_rows("short", (2, 2)), name="short")]
-    mixed = mix([part.repeat() for part in parts], by="tokens")
-    data = compile(mixed.map(Counted()).batch(8), read="memory", loading=READ)
-    assert data.plan is not None and data.plan.lowering == "global" and data.steps_per_epoch is not None
-    targets = delivered_targets(data, 8)
-    assert abs(targets[0] - targets[1]) <= 19
-
-
 @dataclasses.dataclass(frozen=True)
 class Halved:
     """A random step that keeps the first half of a token row, as a random crop keeps a part, so the
@@ -223,27 +205,27 @@ class Halved:
         return {**row, "text": row["text"][: len(row["text"]) // 2]}
 
 
-def test_a_token_mixture_weighs_a_corpus_by_the_targets_its_rows_deliver():
-    """A corpus whose rows a step still to run changes, here a random crop to half, delivers other
-    targets than the rows its read holds and its store states: the mixture by tokens counts them as
-    they arrive, so both corpora deliver equal targets, to within one row's."""
-    parts = [Pipeline(stated_rows("long", (20, 20, 20, 20)), name="long").random_map(Halved()),
-             Pipeline(stated_rows("short", (4, 4)), name="short")]
-    mixed = mix([part.repeat() for part in parts], by="tokens")
-    data = compile(mixed.map(Counted()).batch(8), read="memory", loading=READ)
-    targets = delivered_targets(data, 16)
-    assert abs(targets[0] - targets[1]) <= 9
-
-
-def test_a_token_mixture_counts_the_targets_a_corpus_delivers_after_its_repeat_changes_them():
-    """A corpus whose rows a random crop changes after its repeat delivers other targets than its
-    store states: the mixture by tokens weighs it by the targets its rows deliver, so both corpora
-    deliver equal targets, to within one row's."""
-    long = Pipeline(stated_rows("long", (20, 20, 20, 20)), name="long").repeat().random_map(Halved())
-    mixed = mix([long, Pipeline(stated_rows("short", (4, 4)), name="short").repeat()], by="tokens")
-    data = compile(mixed.map(Counted()).batch(8), read="memory", loading=READ)
-    targets = delivered_targets(data, 16)
-    assert abs(targets[0] - targets[1]) <= 9
+@pytest.mark.parametrize("read,change,error", [("indexed", "store", 9), ("memory", "held", 19),
+                                              ("memory", "before", 9), ("memory", "after", 9)])
+def test_a_token_mixture_weighs_the_targets_its_rows_deliver(read, change, error):
+    """A global mixture uses stated or materialized counts; a random crop, on either side of the
+    repeat, must use the targets actually delivered. A difference no larger than one row is possible."""
+    fixed = change in ("store", "held")
+    long = Pipeline(stated_rows("long", (2, 10, 10, 10) if fixed else (20,) * 4), name="long")
+    short = Pipeline(stated_rows("short", (2, 2) if fixed else (4, 4)), name="short")
+    if change == "held":
+        long = long.map(Doubled())
+    elif change == "before":
+        long = long.random_map(Halved())
+    long = long.repeat()
+    if change == "after":
+        long = long.random_map(Halved())
+    chain = mix([long, short.repeat()], by="tokens").map(Counted()).batch(8)
+    data = compile(chain, read=read, loading=READ)
+    if fixed:
+        assert data.plan is not None and data.plan.lowering == "global" and data.steps_per_epoch is not None
+    left, right = delivered_targets(data, 8 if fixed else 16)
+    assert abs(left - right) <= error
 
 
 @dataclasses.dataclass(frozen=True)
@@ -277,18 +259,6 @@ def delivered(corpora, role, read, batches=24):
     at most one row of each."""
     mixed = mix([corpus.repeat() for corpus in corpora], by="tokens")
     return delivered_targets(compile(mixed.map(Scored(role)).batch(8), read=read, loading=READ), batches)
-
-
-def test_a_token_mixture_weighs_its_corpora_by_their_stores_counts():
-    """Mixed by tokens, two corpora whose stores state their counts deliver equal valid targets,
-    in one global order weighed by those counts."""
-    parts = [Pipeline(stated_rows("long", (2, 10, 10, 10)), name="long"),
-             Pipeline(stated_rows("short", (2, 2)), name="short")]
-    mixed = mix([part.repeat() for part in parts], by="tokens")
-    data = compile(mixed.map(Counted()).batch(8), read="indexed", loading=READ)
-    targets = delivered_targets(data, 8)
-    assert abs(targets[0] - targets[1]) <= 9
-    assert data.plan is not None and data.plan.lowering == "global"
 
 
 def test_dependency_change_preserves_global_resume_only_when_derived_order_matches():
