@@ -65,7 +65,8 @@ ro = CompiledTruths(sm90_store, prepare=False, stamp="a")
 if part == "causal":
     assert ro.holds("a bf16 decoder on its GPU kernels"), "causal truths not prepared"
 else:
-    assert ro.holds(armed("ModernBERT bf16 states")), "ModernBERT bf16 dew arm not prepared"
+    deferred = sm90_store / tier_wire.DEFERRED
+    assert ro.holds(armed("ModernBERT bf16 states")), deferred.read_text() if deferred.exists() else part
 
 # 2. Capture the cells' arms this part reads in PREPARE (cpus[0]) and RUN (cpus[1]) and prove every arm
 #    has a statement and keeps the same arm_role across devices: the causal part reads the causal cell's
@@ -178,12 +179,7 @@ assert not (cpu_store / UNPREPARED).exists(), (cpu_store / UNPREPARED).read_text
 
 @pytest.mark.parametrize("part", ["causal", "modernbert"])
 def test_gpu_models_cells_prepare_and_match_arm_roles_across_devices(tmp_path, part):
-    """Both `a_bf16_decoder_trains_and_serves_through_its_gpu_kernels` and
-    `modernbert_states_in_bf16_on_the_gpu_kernels` state every arm without device sharding so prepare
-    (cpu:0) and run (a distinct device) compute identical `arm_role` fingerprints with no MissingTruth.
-    Each `part` prepares one cell for sm90 in its own process, ModernBERT's beside the CPU prepare and run
-    of both cells' arms: one process for both took 163 s past its group's 120 (row 13134), the causal
-    decoder's sm90 prepare 109 s of it."""
+    """Prepare each cell for sm90. A second CPU must find the arms the first one stored."""
     flags = (os.environ.get("XLA_FLAGS", "") + " --xla_force_host_platform_device_count=2").strip()
     proc = subprocess.run(
         [sys.executable, "-c", WORKER, str(tmp_path), part],
