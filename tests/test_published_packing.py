@@ -3,8 +3,10 @@
 
 import contextlib
 
+import grain.python as grain
 import numpy as np
 import pytest
+from grain.experimental import BestFitPackIterDataset
 
 from dew.data.cache import Cache
 from dew.data.compile import publish, validation
@@ -43,9 +45,6 @@ def test_a_published_best_fit_pack_reads_the_windows_grains_best_fit_packer_pack
     emitted in order, less the windows that hold no target, as a memory read of the pack is. A chunk step
     written after the generation, which drops an empty document the plan places, reads as written: the chain
     chunked after the cache packs as the chain chunked before the publication."""
-    import grain
-    from grain.experimental import BestFitPackIterDataset
-
     # Each document its own letter; tokenized, the documents' lengths are certified (`Tokenize`), as a
     # published plan needs.
     texts = tuple(chr(ord("a") + index) * size for index, size in enumerate(sizes))
@@ -74,9 +73,6 @@ def test_a_published_best_fit_pack_reads_the_windows_grains_best_fit_packer_pack
 
 
 def test_a_best_fit_stream_resumes_grains_multi_field_bin_assignment():
-    import grain
-    from grain.experimental import BestFitPackIterDataset
-
     from dew.data.packing import packed_documents
     from dew.data.pipeline import Pack
 

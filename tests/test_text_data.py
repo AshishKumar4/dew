@@ -186,8 +186,8 @@ def test_packed_rows_fill_windows_with_whole_documents(tmp_path):
                    {"text": np.array([120000], np.int32)}])
     for policy in ("first-fit", "best-fit"):
         loader = compile(docs.pack(3, bins=2, policy=policy).batch(1), read="memory", loading=LOADING)
-        rows = resumed_pass(loader, 2, [1], lambda batch: batch["text"].tolist())
-        assert rows == [[[1, 2, 120000]], [[100000, 100001, 100002]]]
+        rows = resumed_pass(loader, 2, [1], lambda batch: (batch["text"].dtype, batch["text"].tolist()))
+        assert rows == [(np.int32, [[1, 2, 120000]]), (np.int32, [[100000, 100001, 100002]])]
 
 
 @pytest.mark.parametrize("width, rows", [(4, 1), (2, 2)], ids=["one-window", "stacked-windows"])
@@ -195,7 +195,7 @@ def test_mixed_integer_tokens_keep_their_table_bounds_when_packed(width, rows):
     from dew.inputs import Field, OutsideTable
     from dew.nn.blocks import TokenTable
 
-    field = Field("text", (width,), table=TokenTable(256, frozenset({-1}), False))
+    field = Field("text", (width,), table=TokenTable(256, frozenset({-1}), media=False))
 
     def tokens(unsigned, signed, policy, read):
         source = Memory([{"text": np.array(unsigned, np.uint64)}, {"text": np.array(signed, np.int32)}])
