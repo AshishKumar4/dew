@@ -165,9 +165,12 @@ def test_the_sparse_latent_kernel_holds_every_order():
 
 
 def test_parallax_holds_every_order():
-    """Parallax attention holds every derivative order across `EDGES`."""
-    shape = (1, 16, 2, 16)
-    spans = template.spans(16, 16, 1)
+    """Parallax attention holds every derivative order across `EDGES`, its keys over two walked tiles
+    (`attention_parallax.KEY_TILE`), the second partial."""
+    queries, keys = 16, attention_parallax.KEY_TILE + 32
+    shape, keyed = (1, queries, 2, 16), (1, keys, 2, 16)
+    shapes = (shape, shape, keyed, keyed, keyed)
+    spans = template.spans(queries, keys, 1)
 
     def plain_parallax(query, second, key, second_key, value):
         logits = jnp.einsum("bqhd,bkhd->bhqk", query, key) * query.shape[-1] ** -0.5
@@ -177,8 +180,8 @@ def test_parallax_holds_every_order():
         return jnp.einsum("bhqk,bkhd->bqhd", weights * (1 + mean - seconds), value)
 
     def p_inputs(seed: int, scale: float) -> tuple:
-        return (normal_draw([13690, seed], *(shape,) * 5, scale=scale),
-                normal_draw([13691, seed], *(shape,) * 5, scale=scale),
+        return (normal_draw([13690, seed], *shapes, scale=scale),
+                normal_draw([13691, seed], *shapes, scale=scale),
                 normal_draw([13692, seed], shape)[0])
 
     def parallax(query, second, key, second_key, value):

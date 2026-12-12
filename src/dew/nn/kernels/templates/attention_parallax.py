@@ -63,9 +63,10 @@ def walk(query, second, key, second_key, value, spans: KeySpans, *, scale: float
         seen = dense(spans, first + jnp.arange(tile))[:, None, None]
         logits = jnp.where(seen, _products("bhgqd,bkhd->bhgqk", q, at(k)) * scale, -jnp.inf)
         seconds = jnp.where(seen, _products("bhgqd,bkhd->bhgqk", r, at(k2)), 0.0)
-        peak = jnp.maximum(m, jnp.max(logits, axis=-1))
-        # The output is the same at any level; its derivative takes none through it.
-        level = jax.lax.stop_gradient(jnp.where(jnp.isfinite(peak), peak, 0.0))
+        # The output is the same at any level, so every level the walk carries is held: a factor's derivative
+        # through one tile's maximum would be the one an earlier tile's held normalization never took.
+        peak = jax.lax.stop_gradient(jnp.maximum(m, jnp.max(logits, axis=-1)))
+        level = jnp.where(jnp.isfinite(peak), peak, 0.0)
         factor = jnp.exp(m - level)
         weights = jnp.exp(logits - level[..., None])
         scaled = weights * seconds
@@ -88,7 +89,7 @@ def reference(query, second, key, second_key, value, spans: KeySpans, *, scale: 
     seen = dense(spans)[:, None, None]
     logits = jnp.where(seen, _products("bhgqd,bkhd->bhgqk", q, key.astype(wide)) * scale, -jnp.inf)
     seconds = jnp.where(seen, _products("bhgqd,bkhd->bhgqk", r, second_key.astype(wide)), 0.0)
-    peak = jnp.max(logits, axis=-1, keepdims=True)
+    peak = jnp.max(logits, axis=-1, keepdims=True, initial=-jnp.inf)
     weights = jnp.exp(logits - jax.lax.stop_gradient(jnp.where(jnp.isfinite(peak), peak, 0.0)))
     scaled, values = weights * seconds, value.astype(wide)
     out = _finished(_products("bhgqk,bkhd->bhgqd", weights, values),
