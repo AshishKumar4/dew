@@ -361,14 +361,10 @@ def test_a_program_runs_the_executable_its_calls_kernel_choice_traces():
 
 @ALIKE_ON_EVERY_BACKEND
 def test_a_released_program_drops_its_executables_and_compiles_again():
-    """`options.release` frees every live program's executables, which jit's cache clearing never reaches
-    (XLA:CPU maps each into the process); the next call takes a new one and computes what the first did."""
+    """A release retires live and pending programs without removing subsequent reservations."""
     from dew.nn.kernels import options
 
-    def doubled_sine(x):
-        return jnp.sin(x) * 2.0
-
-    run = program(doubled_sine)
+    run = program(lambda x: jnp.sin(x) * 2)
     x = jnp.arange(8.0)
     first = run(x)
     held = weakref.ref(run.executable(x))
@@ -377,8 +373,10 @@ def test_a_released_program_drops_its_executables_and_compiles_again():
     assert held() is None
     np.testing.assert_array_equal(run(x), first)
 
-    # An abandoned warm-up must not remove a later owner's reservation of the same shape.
     run.released()
+    with options.keeping(lambda *_: run.released()), options.collecting():
+        run(x)
+    assert not run.keeps()
 
     def warm():
         with options.compiled_together():
@@ -396,9 +394,7 @@ def test_a_released_program_drops_its_executables_and_compiles_again():
 
 @ALIKE_ON_EVERY_BACKEND
 def test_a_programs_calls_of_two_shapes_compile_at_once_from_two_threads():
-    """Two threads' calls at two shapes each lower their own executable while the other does, as jit's
-    calls do (`Decide.compile_scoring`'s threads): a program held for a whole compile never got there."""
-    import threading
+    """A lock over the full compile would stop both traces reaching the barrier."""
     from concurrent.futures import ThreadPoolExecutor
 
     met = threading.Barrier(2, timeout=30)
@@ -407,9 +403,8 @@ def test_a_programs_calls_of_two_shapes_compile_at_once_from_two_threads():
         met.wait()
         return x * 2
 
-    run = program(doubled)
     with ThreadPoolExecutor(2) as pool:
-        outputs = list(pool.map(run, (jnp.ones(2), jnp.ones(3))))
+        outputs = list(pool.map(program(doubled), (jnp.ones(2), jnp.ones(3))))
     np.testing.assert_array_equal(outputs[1], jnp.full(3, 2.0))
 
 
@@ -419,15 +414,19 @@ def test_calls_compiled_together_run_their_executables_after_and_compile_nothing
     from dew import _facts
     from dew.nn.kernels.options import collecting, compiled_passes, compiled_together, keeping, shapes_of
 
-    run = program(lambda x: x * 2 + 1)
-    other = program(lambda x: jnp.sin(x))
-    nested = program(lambda x: x - 1)
-    two, three, four, five = jnp.ones(2), jnp.ones(3), jnp.ones(4), jnp.ones(5)
+    current = 1
+
+    @_facts.traced_fact
+    def offset():
+        return current
+
+    run, other = program(lambda x: x * 2 + 1), program(jnp.sin)
+    nested = program(lambda x: x - offset())
+    two, three, four, five = (jnp.ones(n) for n in range(2, 6))
 
     with Compiles(None) as compiles, compiled_together():
         shapes = [run(two), run(three), other(four), run(two)]
-    assert [(shape.shape, shape.dtype) for shape in shapes] == [((2,), jnp.float32), ((3,), jnp.float32),
-                                                                ((4,), jnp.float32), ((2,), jnp.float32)]
+    assert [(s.shape, s.dtype) for s in shapes] == [((n,), jnp.float32) for n in (2, 3, 4, 2)]
     assert compiles.count == 3
     committed = jax.device_put(two, jax.devices()[0])
     reference = run(committed)
@@ -450,24 +449,16 @@ def test_calls_compiled_together_run_their_executables_after_and_compile_nothing
             nested(five)
     assert joined.count == 1
 
-    current = 0
-
-    @_facts.traced_fact
-    def offset():
-        return current
-
-    shifted = program(lambda x: x + offset())
-
     def warm(amount):
         nonlocal current
         current = amount
-        return shifted(two)
+        return nested(two)
 
     amounts = (1, 2, 1)
     calls = compiled_passes([functools.partial(warm, amount) for amount in amounts])
     for (call,), amount in zip(calls, amounts, strict=True):
-        np.testing.assert_array_equal(call.executable(two), two + amount)
-    assert calls[0][0].executable is calls[2][0].executable is shifted.executable(two)
+        np.testing.assert_array_equal(call.executable(two), two - amount)
+    assert calls[0][0].executable is calls[2][0].executable is nested.executable(two)
 
     def update(cell):
         cell[...] += 1

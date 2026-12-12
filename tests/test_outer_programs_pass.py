@@ -21,25 +21,17 @@ from dew.sampling.text import Sampling
 from dew.training import Trainer
 
 
-@pytest.fixture
-def passed():
-    """The passes the algebra pass records within the test (`report.passes`), apart from the process's."""
-    with report.refusals():
-        yield report.passes
+def _read_by_pass(run, *args, **kwargs):
+    names = []
+    before = len(report.passes())
+    with options.keeping(lambda program, *_: names.append(program.called)):
+        run(*args, **kwargs)
+    passes = len(report.passes()) - before
+    assert names and passes >= len(names), (passes, names)
 
 
-def compiled_in(passed, run) -> tuple[list[str], int]:
-    """The programs `run` compiles at Dew's compile point (`options.keeping`), by their functions' names,
-    and the passes it records, its own window of the test's: each compile traces its program once, through
-    the pass, so a path records at least a pass a program."""
-    names: list[str] = []
-    before = len(passed())
-    with options.keeping(lambda program, *heard: names.append(program.called)):
-        run()
-    return names, len(passed()) - before
-
-
-def test_a_text_generation_and_an_rl_rollout_are_read_by_the_pass_unless_it_is_off(passed):
+@report.refusals()
+def test_a_text_generation_and_an_rl_rollout_are_read_by_the_pass_unless_it_is_off():
     """A generation's programs, then a policy's sampled rollout over prompts; the same generation under
     another key traced with the pass off records none."""
     model = decoder()
@@ -48,13 +40,12 @@ def test_a_text_generation_and_an_rl_rollout_are_read_by_the_pass_unless_it_is_o
     sampling = Sampling(temperature=1.2, eos_token_ids=(3, 7), pad_token_id=12)
     # The init's own program is read by the pass (`Objective.init`, one program outside a trace): what the
     # generation with the pass off records is counted from after it.
-    drawn = len(passed())
+    drawn = len(report.passes())
     with algebra.passes(on=False):
         TextGeneration(model, params, sampling=sampling)([[1, 2, 3]], 3, key=0)
-    assert len(passed()) == drawn
+    assert len(report.passes()) == drawn
     generate = TextGeneration(model, params, sampling=sampling)
-    names, passes = compiled_in(passed, lambda: generate([[1, 2, 3]], 3, key=0))
-    assert names and passes >= len(names), (passes, names)
+    _read_by_pass(generate, [[1, 2, 3]], 3, key=0)
     rollout = RolloutScheduler.sampled(objective, lambda text, record: float(len(text) % 3), groups=2,
                                        max_new_tokens=4, sampling=sampling)
     state = Trainer(objective, optax.sgd(.01), key=jax.random.key(1)).initial_state()
@@ -63,28 +54,25 @@ def test_a_text_generation_and_an_rl_rollout_are_read_by_the_pass_unless_it_is_o
                "data_source": np.array([[97], [98]], np.int32),
                "ground_truth": np.array([[49], [50]], np.int32),
                "extra_info": np.zeros((2, 1), np.int32)}
-    names, passes = compiled_in(passed,
-                                lambda: rollout(state, prompts, jax.random.key(3), objective=objective))
-    assert names and passes >= len(names), (passes, names)
+    _read_by_pass(rollout, state, prompts, jax.random.key(3), objective=objective)
+
+
+def _results(program, argument):
+    with options.compiled_together():
+        warmed = program(argument)
+    with options.collecting():
+        prepared = program(argument)
+    return warmed, prepared, options.compiled_output_shapes(program.executable(argument))
 
 
 def test_a_program_returning_a_token_compiles_at_the_compile_point():
-    """A program that returns a token beside an array (`jax.lax.create_token`) compiles through Dew's compile
-    point and runs: its outputs' weak types read for its arrays alone, the token having none, where reading
-    every output's crashed its compile (row 11786's review, F2)."""
-    from dew.nn.kernels.options import owned_program
-
-    program = owned_program(lambda x: (x + 1, jax.lax.create_token()))
+    program = options.owned_program(lambda x: (x + 1, jax.lax.create_token()))
     x = np.arange(4, dtype=np.float32)
     value, token = program(x)
     token.block_until_ready()
-    np.testing.assert_array_equal(np.asarray(value), x + 1)
-    with options.compiled_together():
-        shape, abstract = program(x)
-    with options.collecting():
-        prepared, collected = program(x)
-    assert shape.shape == prepared.shape == value.shape
-    assert abstract == collected == jax.typeof(token)
+    np.testing.assert_array_equal(value, x + 1)
+    for shape, abstract in _results(program, x):
+        assert shape.shape == value.shape and abstract == jax.typeof(token)
 
 
 @pytest.mark.parametrize("major_to_minor", [(0, 1), (1, 0)], ids=["row-major", "column-major"])
@@ -97,11 +85,5 @@ def test_a_pass_over_shapes_returns_each_result_in_the_layout_its_program_states
     project = options.jit(lambda x: jnp.broadcast_to(x, (8, 128)), out_shardings=placement)
     scalar = jax.device_put(jnp.asarray(1.), sharding)
     stated = jax.ShapeDtypeStruct((8, 128), scalar.dtype, sharding=placement, weak_type=True)
-    with options.compiled_together():
-        warmed = project(scalar)
-    with options.collecting():
-        collected = project(scalar)
-    live = project(scalar)
-    expected = options.abstract_signature(stated)
-    for returned in (warmed, collected, live, options.compiled_output_shapes(project.executable(scalar))):
-        assert options.abstract_signature(returned) == expected, returned
+    for returned in (*_results(project, scalar), project(scalar)):
+        assert options.abstract_signature(returned) == options.abstract_signature(stated), returned
