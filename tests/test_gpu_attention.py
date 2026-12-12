@@ -17,6 +17,7 @@ import test_decode_attention as decode
 import test_kernels as kernels
 import test_local_attention as local
 import test_merged
+from generation_support import here
 from gpu_flow import BF16_PRODUCTS, Cell, cells_of, covering, in_parts, parted, run_cells, when
 from reference_error import assert_as_exact
 
@@ -137,7 +138,7 @@ def _mma_sync_fused_32x32_backward_is_on_par_on_an_a100():
     from dew.nn.kernels.templates import attention_mosaic
 
     pin = attention_mosaic.BackwardTiles(32, 32, 2, 1, fused=True, family="mma.sync")
-    mosaic._check_backward("causal", (1, 128, 4, 2), width=128, form=None, config=pin, interpret=False)
+    mosaic._check_backward("causal", (1, 128, 4, 2), (("sm80", pin),), interpret=False)
 
 
 def _an_inference_forward_256_wide_walks_once_on_par():
@@ -146,7 +147,7 @@ def _an_inference_forward_256_wide_walks_once_on_par():
 
 
 def _a_backward_256_wide_of_one_stage_on_par():
-    mosaic._check_backward("causal", (1, 512, 4, 2), width=256, form=None, interpret=False)
+    mosaic._check_backward("causal", (1, 512, 4, 2), ((here(), None),), width=256, interpret=False)
 
 
 @pytest.mark.parametrize("backward", [False, True], ids=["forward", "backward"])

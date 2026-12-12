@@ -21,6 +21,7 @@ from dew.nn.kernels.templates import (
     attention_gradient as gradient,
     mosaic,
     placed,
+    resources,
 )
 from dew.nn.kernels.templates.attention import DQ_GRADS, Draw, Kind, by_power
 from dew.nn.kernels.templates.attention_backward_algebra import (
@@ -30,17 +31,22 @@ from dew.nn.kernels.templates.attention_backward_algebra import (
 )
 from dew.nn.kernels.templates.attention_mosaic_program import (
     BackwardTiles,
+    TileWalk,
     _param,
     _Program,
     _streamed,
     _views_of,
+    alike_places,
     bundle,
     head_slice,
     indexed_views,
+    modelled,
     params_read,
+    reducing,
     riding,
     score_stream,
     score_views,
+    stated,
     tile_lifetimes,
     tile_values,
 )
@@ -51,12 +57,21 @@ KEY_ROWS = MappingProxyType({Kind.KEY: lambda entries: entries.sum(axis=-1)})
 PART = 16
 
 
-def column_launches[T](columns: int, widths: tuple[int, ...], name: str,
-                       run: Callable[[tuple[tuple[int, int], ...], str], T]) -> list[T]:
-    """Launch `columns` column-sliced backward kernels and return their raw output tuples."""
-    parts = tuple(w // columns for w in widths)
-    return [run(tuple((c * p, p) for p in parts), name if columns == 1 else f"{name}_columns{c}")
-            for c in range(columns)]
+def column_launches(columns: int, widths: tuple[int, ...], name: str,
+                    run: Callable[[tuple[tuple[int, int], ...], str], tuple]) -> tuple:
+    """Join the two column-wise outputs (dQ and optional keyed dQ, or dK and dV).
+    Only the first launch contributes row statistics and parameter gradients.
+    """
+    if columns == 1:
+        return run(tuple((0, width) for width in widths), name)
+    parts = tuple(width // columns for width in widths)
+    launched = [run(tuple((c * p, p) for p in parts), f"{name}_columns{c}") for c in range(columns)]
+    first = launched[0]
+
+    def join(index: int):
+        return None if first[index] is None else jnp.concatenate([out[index] for out in launched], axis=-1)
+
+    return join(0), join(1), *first[2:]
 
 
 def walk_streams(family: mosaic.Family, blocks: dict, hooked: dict, stages: int, consumers: int,
@@ -102,6 +117,25 @@ class _Backward:
         if self.registered is None or not self.program.family.budgets_registers:
             return None
         return self.registered.at(self.program.tiles, dq=dq)
+
+    def kernel(self, entry, query, *, out_type: tuple, grid: tuple, grid_names: tuple, name: str,
+               tile_walk: TileWalk, widths: int, asymmetric: bool = False, group: int = 1,
+               reduced: int | None = None, reduces: bool = True, tmem: int = 0) -> Callable:
+        """Charge each launch for the products it owns and the tiles its programs walk."""
+        family = self.program.family
+        batch, queries, heads, _ = query.shape
+        cost = stated(self.spec, batch, heads, tile_walk=tile_walk,
+                      alike=alike_places(family, self.consumers, asymmetric=asymmetric))
+        # Grouped dK/dV walks query heads serially. Their total step count stays the same.
+        if group > 1 and cost is not None and cost.longest is not None:
+            cost = dataclasses.replace(cost, longest=cost.longest * group)
+        if reduced is None:
+            reduced = reducing(family, self.consumers, self.reduces)
+        return family.kernel(
+            entry, out_type=out_type, grid=grid, grid_names=grid_names, name=name, consumers=self.consumers,
+            interpret=self.interpret, approx_math=self.approx_math, tmem=tmem, reduces=reduces,
+            reducing_warpgroups=reduced, registers=resources.Counted(self.registers(dq=not tile_walk.keyed)),
+            cost=cost, model_flops=modelled(self.spec, batch, heads, self.spec.queries or queries, widths))
 
     def places_read(self, *, masked: bool | None = None) -> tuple[bool, bool]:
         return algebra.places_read(self.spec, masked=masked is not False, hooked=self.hooked,

@@ -2156,7 +2156,7 @@ STATISTICS = MappingProxyType({"peak": jnp.float32, "total": jnp.float32, "ancho
 """The per-query statistics a dK/dV step reads (`attention_mosaic_scores._scores`' `peak`, `total`, `anchor`,
 `delta` and `chosen`, the anchor key's index), in the order of their arrays, and their dtypes: the dK/dV
 launch over a shared dQ streams each beside its queries, and the fused launch the first its block holds
-(`attention_mosaic_fused.streamed_statistics`); row vectors a fused launch's queries first holds
+(`attention_mosaic_fused.fit_streamed`); row vectors a fused launch's queries first holds
 (`backward_registers`), column vectors keys first, one at a time."""
 STATISTICS_STREAM_ORDER: tuple[str, ...] = tuple(dict.fromkeys(("peak", "total", "delta", *STATISTICS)))
 """Stream priority for per-query statistics (`STATISTICS`): `peak`, `total`, and `delta` first so
