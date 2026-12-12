@@ -79,6 +79,8 @@ class GroupedCase:
     paired: bool = False
     """Whether it is several products in one launch (`_compound`): a pair's (`gmm_call`'s `paired`), matrices
     side by side (`beside`) or products chained (`chained`), which Mosaic GPU's launch alone takes."""
+    groups: int = 1
+    """Its group sizes' count (`gmm_call`'s and `tgmm_call`'s third argument), a dense call's one."""
 
     @property
     def gathered(self) -> bool:
@@ -171,6 +173,20 @@ DECLARED_ONLY = _Need('declared', lambda case: DECLARED.get(case.cell, (None,))[
                       row='measured: the fastest measured route (kernel-templates.md §7)', kind='measured')
 """Keeps CUTLASS off non-declared cells (kernel-templates.md §7)."""
 
+FP32_ALONE = frozenset({'sm103'})
+"""The generations whose fp32 product of one group (or dense rows) the launches measured behind XLA's: a
+B300's, whose tcgen05 bundle reads fp32 operands unrounded, so the call runs on its mma.sync bundle, 4 to 5
+times behind XLA's product over 12288 rows at Qwen3.5-4B's MLP shapes; over eight groups 1.7 to 2 times ahead
+of XLA's ragged dot, so it keeps them."""
+
+FP32_MEASURED = _Need('fp32', lambda case: not (
+    case.call.target.generation in FP32_ALONE and case.product.compute == jnp.dtype(jnp.float32)
+    and not case.product.promoted and (case.kind.dense or case.groups == 1)),
+    lambda case: f"{case.call.target.generation}'s launches run an fp32 product on mma.sync, measured behind "
+                 "XLA's over one group", row='measured: the fastest measured route (kernel-templates.md §7)',
+    kind='measured')
+"""Keeps the launches off a B300's fp32 product of one group (`FP32_ALONE`), which XLA's takes."""
+
 DENSE_MEASURED = _Need('dense', lambda case: not case.kind.dense,
                       "Triton's dense launches measured slower than XLA's dot on every generation timed",
                       row='measured: the fastest measured route (kernel-templates.md §7)', kind='measured')
@@ -200,8 +216,8 @@ class Apart:
 
 APART = Apart()
 
-MOSAIC = _launch_kernel(MosaicGmm.name)
-TRITON = _launch_kernel(Gmm.name, DENSE_MEASURED)
+MOSAIC = _launch_kernel(MosaicGmm.name, FP32_MEASURED)
+TRITON = _launch_kernel(Gmm.name, DENSE_MEASURED, FP32_MEASURED)
 """Triton's launches, off the dense products the template's launches cannot run (`DENSE_MEASURED`)."""
 CUTLASS = _launch_kernel(CutlassGmm.name, DECLARED_ONLY)
 """CUTLASS's launches, on their declared cells alone (`DECLARED_ONLY`)."""
@@ -365,7 +381,8 @@ def grouped_case(launches, arguments, options, *, product: Product, whole: bool)
     placed = targets.tpu(call.target) or floor
     # A pair, matrices side by side or chained products: Mosaic GPU's launch alone takes them
     # (`_mosaic_takes`).
-    return GroupedCase(placed, whole, product, call, kind, extents, paired=compound is not None)
+    return GroupedCase(placed, whole, product, call, kind, extents, paired=compound is not None,
+                       groups=groups)
 
 
 def _compound(call) -> tuple[str, tuple] | None:
