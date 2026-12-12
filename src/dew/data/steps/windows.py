@@ -34,6 +34,8 @@ class IndexedWindows:
     length: int
     stride: int
     dtype: str | None = None
+    offset: int = 0
+    credited: int = 0
 
     @classmethod
     def from_records(cls, rows: Sequence[Batch], windows: Windows) -> IndexedWindows:
@@ -49,14 +51,32 @@ class IndexedWindows:
         return len(next(iter(self.tokens.values())))
 
     def __len__(self) -> int:
-        return max(0, (self.size - self.length - 1) // self.stride + 1)
+        return max(0, (self.size - self.offset - self.length - 1) // self.stride + 1)
 
     def __getitem__(self, index: int) -> Batch:
         if not 0 <= index < len(self):
             raise IndexError(index)
-        start = index * self.stride
-        return {name: np.asarray(tokens[start : start + self.length + 1], dtype=self.dtype)
-                for name, tokens in self.tokens.items()}
+        start = self.offset + index * self.stride
+        window = {name: np.asarray(tokens[start:start + self.length + 1], dtype=self.dtype)
+                  for name, tokens in self.tokens.items()}
+        if CONSUMED in self.tokens:
+            span = self.credits(index)
+            for name in ACCOUNTS:
+                if name in self.tokens:
+                    window[name] = int(np.sum(self.tokens[name][span]))
+            if DOCUMENT in self.tokens:
+                ids = np.asarray(self.tokens[DOCUMENT][span])
+                window[DOCUMENT] = np.concatenate([np.abs(window[DOCUMENT]), ids[ids < 0]])
+        return window
+
+    def credits(self, index: int) -> slice:
+        """Tokens assigned to this window, including a gap before it and excluding overlap with the next.
+        The first window of a restored carry starts after the tokens its saved reader already credited."""
+        width = self.length + 1
+        start = self.offset + index * self.stride
+        first = self.credited if not index else start - max(0, self.stride - width)
+        stop = start + (min(width, self.stride) if index + 1 < len(self) else width)
+        return slice(first, max(first, stop))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -139,11 +159,8 @@ class _WindowIterator(grain.DatasetIterator[Batch]):
         overlapping = CONSUMED in self._held and stride < self._windows.seq_len + 1
         ahead = 2 if overlapping else 1
         while True:
-            windows = IndexedWindows(
-                {name: value[self._skip :] for name, value in self._held.items()},
-                self._windows.seq_len,
-                stride,
-            )
+            windows = IndexedWindows(self._held, self._windows.seq_len, stride,
+                                     offset=self._skip, credited=self._credited)
             if len(windows) >= ahead:
                 break
             try:
@@ -159,27 +176,13 @@ class _WindowIterator(grain.DatasetIterator[Batch]):
                 for name in self._windows.fields
             }
         emitted = windows[0]
-        # The window holds its view's first `length + 1` tokens, its inputs and their targets.
-        end, kept = self._skip + windows.length + 1, self._skip + windows.stride
-        if CONSUMED in self._held:
-            # Each token's counts go to the last window that holds it, where windows overlap (a stride
-            # short of a window), so its example counts once every window holding a piece of it is read;
-            # else to the window that holds it, the tokens a stride skips going to the window after them.
-            # A token past every window the stream makes is consumed by none.
-            # Nothing before the tokens already credited is credited again, a position saved where each
-            # token went to the first window holding it among them.
-            upto = max(self._credited, kept if overlapping and len(windows) > 1 else end)
-            emitted = {**emitted, **{name: int(np.sum(self._held[name][self._credited : upto]))
-                                     for name in ACCOUNTS if name in self._held}}
-            if DOCUMENT in self._held:
-                # A mixture's documents (`DOCUMENT`): those the window holds, and those whose last tokens
-                # it is credited, as it is their counts, which end in it.
-                ids = self._held[DOCUMENT]
-                credited = ids[self._credited : upto]
-                emitted[DOCUMENT] = np.concatenate([np.abs(emitted[DOCUMENT]), credited[credited < 0]])
-            self._credited = max(0, upto - kept)
-        self._held = {name: value[kept:] for name, value in self._held.items()}
-        self._skip = max(0, windows.stride - windows.size)
+        following = self._skip + stride
+        upto = windows.credits(0).stop if CONSUMED in self._held else following
+        # Keep a buffered gap before the next window until that window takes its counts.
+        discard = min(following, upto, windows.size)
+        self._held = {name: value[discard:] for name, value in self._held.items()}
+        self._skip = following - discard
+        self._credited = max(0, upto - following)
         return emitted
 
     def get_state(self) -> Mapping[str, object]:

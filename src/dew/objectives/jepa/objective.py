@@ -287,7 +287,7 @@ class JepaObjective(ReleasesModel, Objective[Ratio]):
         # Each part's under the name its variables take (`part`): its logit maxima, which a clip reads by
         # its weights' paths, its watched activations, which its cotangent probes are cut by, and its largest
         # magnitudes, as their histories lie (row 12721).
-        qk, inspected, amax = step.observed_by({CONTEXT_ENCODER: dict(encoder), PREDICTOR: dict(predictor)})
+        qk, inspected, amax = step.observed_by({CONTEXT_ENCODER: encoder, PREDICTOR: predictor})
         health = representation_health(pooled, self.real_rows(batch, batch_size))
         return loss, Aux(health, qk_stats=qk, inspected=inspected, amax=amax)
 

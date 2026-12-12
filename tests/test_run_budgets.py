@@ -11,10 +11,10 @@ import pytest
 from recording import RecordingTracker
 from reference_error import as_given
 
-from dew.batch import EXAMPLES_CONSUMED, VALID_ROWS
+from dew.batch import EXAMPLES_CONSUMED
 from dew.data import Memory
 from dew.data.compile import compile, fitted
-from dew.data.dataset import Closeable, DataPartition, Loader, Loading
+from dew.data.dataset import DataPartition, Loader, Loading
 from dew.data.pipeline import ObjectiveData, Pipeline
 from dew.distributed.batches import batch_signature
 from dew.objectives import Aux, Objective
@@ -98,61 +98,6 @@ def trained(x, directory=None, stops: tuple[Pause | None, ...] = (None,)):
     return {"w": np.asarray(state.variables["params"]["w"]), "loss": np.asarray(stepped)}
 
 
-_LENGTHS = (3, 11, 5, 17, 2, 9, 4, 13, 6, 8, 3, 21)
-"""Documents' lengths, several longer than a window, so a layout cuts them across two, three or more."""
-
-
-def _pieces():
-    """Documents of `_LENGTHS` tokens, each token unique: document `index`'s are `1000 * (index + 1)` on."""
-    return [{"id": np.arange(length, dtype=np.int32) + 1000 * (index + 1)}
-            for index, length in enumerate(_LENGTHS)]
-
-
-_SPLIT = {
-    "concat": (lambda chain: chain.pack(8, fields=("id",), policy="concat").shuffle(seed=1, window=4),
-               "streamed"),
-    "overlap": (lambda chain: chain.pack(8, fields=("id",), policy="concat", overlap=2)
-                .shuffle(seed=2, window=3), "streamed"),
-    "windows": (lambda chain: chain.windows(4, fields=("id",)).shuffle(seed=3, window=5), "streamed"),
-    "strided": (lambda chain: chain.windows(4, stride=2, fields=("id",)).shuffle(seed=8, window=5),
-                "streamed"),
-    "twice": (lambda chain: chain.pack(8, fields=("id",), policy="concat").shuffle(seed=1, window=4)
-              .shuffle(seed=5, window=3), "streamed"),
-    "held": (lambda chain: chain.pack(8, fields=("id",), policy="concat").shuffle(seed=4), "memory"),
-    "held windows": (lambda chain: chain.windows(4, stride=2, fields=("id",)).shuffle(seed=7), "memory"),
-    "held twice": (lambda chain: chain.pack(8, fields=("id",), policy="concat").shuffle(seed=4)
-                   .shuffle(seed=6, window=5), "memory"),
-}
-"""Layouts that cut documents across windows, each with a shuffle after it, or two: read as a stream, its
-window shuffled, or by a memory read, which shuffles them all; windows `stride` apart overlap."""
-
-
-def _drawn(loader, share, shares):
-    """Each batch's tokens, each as often as the batch holds it, and the examples it consumes, as share
-    `share` of `shares` reads them."""
-    stream = loader.train(DataPartition(index=share, count=shares))
-    read = []
-    try:
-        for batch in stream:
-            real = np.asarray(batch.get(VALID_ROWS, np.ones(len(batch["id"]), bool)), bool)
-            held = np.asarray(batch["id"])[real].ravel()
-            tokens = collections.Counter(int(token) for token in held if token)
-            read.append((tokens, int(np.sum(batch[EXAMPLES_CONSUMED]))))
-    finally:
-        if isinstance(stream, Closeable):
-            stream.close()
-    return read
-
-
-def _kept(row):
-    return row
-
-
-POOLED = 3
-"""The shares of the pools a bound in examples is dealt between, which the ten records' passes do not
-split evenly."""
-
-
 @dataclasses.dataclass(frozen=True)
 class Pieced:
     """An objective's expansion of each record `id` into pieces of `lengths` tokens, each token `id`."""
@@ -216,15 +161,6 @@ def test_each_completed_window_credits_its_source_documents_once():
                            for i, credit in enumerate(credits)]
 
 
-@dataclasses.dataclass(frozen=True)
-class Repeated:
-    """An objective's expansion of each record into `id % 3 + 1` copies of its row, read after the bound;
-    a frozen record, so a resumed run knows it for the step it saved."""
-
-    def flat_map(self, element):
-        return tuple({"x": element["x"]} for _ in range(int(element["id"]) % 3 + 1))
-
-
 CLOCKED_RECORDS = 18
 """A clocked run's records: their 36 rows fill five batches, two updates of two and a last window of one."""
 CLOCKED_END = PEAK / 4
@@ -236,19 +172,6 @@ def clocked_chain(x) -> Pipeline:
     rows."""
     ids = np.arange(1, CLOCKED_RECORDS + 1, dtype=np.int32)
     return Pipeline(Memory({"x": x, "id": ids})).read("streamed").batch(BATCH)
-
-
-class DrawingFurther:
-    """A rollout that draws one batch past its step's (`draws_further`) and makes its step of that one,
-    or of the step's where the stream has run out, each its rows as host code reads them (`local_rows`)."""
-
-    draws_further = True
-
-    def __call__(self, state, batch, key, further, *, objective):
-        from dew.nn.inputs import local_rows
-
-        drawn = further()
-        return {name: local_rows(column) for name, column in (batch if drawn is None else drawn).items()}
 
 
 def test_a_window_the_previous_format_saved_restores_the_occupancy_its_contents_hold():
@@ -285,19 +208,6 @@ def test_a_window_the_previous_format_saved_restores_the_occupancy_its_contents_
     assert not kept_window(shortened.window, stacked(shortened.window), read=True)
     with pytest.raises(ValueError):
         kept_window(three.window, stacked(three.window), read=True)
-
-
-class Placed(Pulled):
-    """`Pulled`, keeping the fields of every batch the trainer places for its step, as it reads each placed
-    batch's row geometry (`Objective.row_tokens`)."""
-
-    def __init__(self):
-        super().__init__()
-        self.fields: list[frozenset[str]] = []
-
-    def row_tokens(self, batch):
-        self.fields.append(frozenset(batch))
-        return super().row_tokens(batch)
 
 
 class Signed(Pulled):
@@ -342,29 +252,6 @@ def test_a_clocked_runs_cooldown_and_its_step_compiled_ahead_take_its_batches_as
 def clocked_records(seed: int) -> tuple[np.ndarray]:
     """A clocked run's corpus of one draw: CLOCKED_RECORDS rows of FEATURES coordinates, unit normals."""
     return (np.random.default_rng(seed).normal(size=(CLOCKED_RECORDS, FEATURES)).astype(np.float32),)
-
-
-@dataclasses.dataclass(frozen=True)
-class Encoded:
-    """A random step that encodes a record's `size` as that many tokens of `text` and up to `most` more, the
-    fewest it makes of a record its size (`Shortest`): its records hold no `text` before it, as a decision
-    row holds no tokens before its layout's encoding."""
-
-    most: int = 3
-
-    def __call__(self, row, rng):
-        return {"text": np.zeros(int(row["size"]) + int(rng.integers(0, self.most + 1)), np.int32)}
-
-    def shortest(self, row, field):
-        return int(row["size"])
-
-
-@dataclasses.dataclass(frozen=True)
-class Unstated:
-    """`Encoded`'s draw, stating no floor."""
-
-    def __call__(self, row, rng):
-        return Encoded()(row, rng)
 
 
 def test_a_token_budget_reached_inside_a_split_step_keeps_the_window_its_later_parts_opened():

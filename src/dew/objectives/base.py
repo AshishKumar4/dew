@@ -422,6 +422,18 @@ its watched activations and its delayed-scaling NVFP4 projections' rows' largest
 own, which no state holds (`Objective.init`)."""
 
 
+def observation_collections(qk: bool, watched: bool, amax: bool) -> list[str]:
+    """The model collections requested by a step or a direct token-scoring call."""
+    return [name for name, asked in ((QK, qk), (INSPECTED, watched), (NVFP4_AMAX, amax)) if asked]
+
+
+def read_observations(sown: Variables, opened: Sequence[str]
+                      ) -> tuple[Variables | None, Variables | None, Variables | None]:
+    """Read a requested collection as empty if no module sowed to it; leave an unopened one absent."""
+    return (sown.get(QK, {}) if QK in opened else None, sown.get(INSPECTED, {}) if INSPECTED in opened else None,
+            sown.get(NVFP4_AMAX, {}) if NVFP4_AMAX in opened else None)
+
+
 @struct.dataclass
 class Step:
     """What the trainer tells an objective about the current step.
@@ -497,8 +509,7 @@ class Step:
         objective reads, and those the step asks for, `qk` where the optimizer clips by it,
         `inspected` where the step watches activations and `nvfp4_amax` where the run's projections keep
         amax histories (`amax`). A call opening none returns an empty mapping beside its output."""
-        return [*collections, *([QK] if self.qk_stats else []),
-                *([INSPECTED] if self.watched is not None else []), *([NVFP4_AMAX] if self.amax else [])]
+        return [*collections, *observation_collections(self.qk_stats, self.watched is not None, self.amax)]
 
     def observed(self, sown: Variables) -> tuple[Variables | None, Variables | None, Variables | None]:
         """What a model call that opened `sown()` sowed for the step: the attention logit maxima where
@@ -508,9 +519,7 @@ class Step:
         opens them returns them, as a run whose optimizer clips by the maxima refuses a step returning
         none (row 1608: a decision, supervised or continuous diffusion run under 'muonclip' took no
         update), and a run that keeps amax histories one returning none of its largest magnitudes."""
-        return (sown.get(QK, {}) if self.qk_stats else None,
-                sown.get(INSPECTED, {}) if self.watched is not None else None,
-                sown.get(NVFP4_AMAX, {}) if self.amax else None)
+        return read_observations(sown, self.sown())
 
     def observed_by(self, towers: Mapping[str, Variables]
                     ) -> tuple[Variables | None, Variables | None, Variables | None]:
@@ -518,12 +527,9 @@ class Step:
         collections under the name its variables lie under, `part`): each of the step's observations its
         towers' under their names, as the weights they are read beside lie (a clip's maxima, a probe's cut, an
         amax history); None where the step asked for none."""
-        seen = {name: self.observed(sown) for name, sown in towers.items()}
-        asked = (self.qk_stats, self.watched is not None, self.amax)
-        first, second, third = (
-            {name: parts[index] for name, parts in seen.items()} if wanted else None
-            for index, wanted in enumerate(asked))
-        return first, second, third
+        opened = self.sown()
+        namespaced = {key: {name: sown.get(key, {}) for name, sown in towers.items()} for key in opened}
+        return read_observations(namespaced, opened)
 
     def places(self, rows: int) -> tuple[jax.Array, int]:
         """The places among the update's examples of a batch's `rows` rows (`examples`) and how many

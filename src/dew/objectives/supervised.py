@@ -140,9 +140,9 @@ class Supervised(Objective[Ratio]):
                                             rngs=model_rngs(step.key, training=step.training),
                                             mutable=step.sown(*held, *([REFINEMENT] if refining else [])),
                                             method="__call__", **mode, **progress)
-        qk, sown, amax = step.observed(dict(updates))
+        qk, sown, amax = step.observed(updates)
         # A refining step reads the walk its forward sowed, and refuses a forward that sowed none (`walks`).
-        walked = walks(dict(updates).get(REFINEMENT, {})) if refining else None
+        walked = walks(updates.get(REFINEMENT, {})) if refining else None
         updates = {name: value for name, value in updates.items() if name in held}
         losses = self.criterion(outputs, batch)
         if jnp.ndim(losses) == 0:
@@ -166,7 +166,7 @@ class Supervised(Objective[Ratio]):
             statistics, metrics["refinement"], terms = rows_refined(
                 statistics, query, walked, step, self.row_weights(batch, rows) * math.prod(losses.shape[1:]),
                 self.refinement, self.model)
-        aux = Aux(metrics, variables=dict(updates) if held else None, qk_stats=qk, inspected=sown, amax=amax)
+        aux = Aux(metrics, variables=updates if held else None, qk_stats=qk, inspected=sown, amax=amax)
         return statistics, aux, losses, terms
 
 

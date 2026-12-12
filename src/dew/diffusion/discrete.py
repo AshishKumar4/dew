@@ -237,11 +237,7 @@ class DiscreteProcess:
 
         def check(canonical: ModelInputs, pooled: bool) -> tuple[ModelInputs, tuple, None]:
             prepared = jax.tree.map(lambda leaf: local_rows(leaf, host=False), canonical)
-            _validate_request(model, self, prepared, max_new_tokens, steps, n, eos_token_ids, pad_token_id)
-            if block is not None and max_new_tokens:
-                # The canvas holds the last block whole: room for up to `block - 1` slots past the response.
-                _validate_request(model, self, prepared, max_new_tokens + block - 1, steps, n, eos_token_ids,
-                                  pad_token_id)
+            _validate_request(model, self, prepared, max_new_tokens, steps, n, eos_token_ids, pad_token_id, block)
             controls = (max_new_tokens, steps, n, self, solver, eos_token_ids, pad_token_id, model, block)
             return prepared, controls, None
 
@@ -524,7 +520,8 @@ def refuse_causal(model: nn.Module) -> None:
 
 
 def _validate_request(model: nn.Module, process: DiscreteProcess, inputs: ModelInputs,
-                      budget: int, steps: int, n: int, eos_ids: tuple[int, ...], pad_id: int) -> None:
+                      budget: int, steps: int, n: int, eos_ids: tuple[int, ...], pad_id: int,
+                      block: int | None) -> None:
     from dew.nn.protocols import Bounded, StatesVocabulary
 
     refuse_causal(model)
@@ -535,7 +532,9 @@ def _validate_request(model: nn.Module, process: DiscreteProcess, inputs: ModelI
                       {"max_new_tokens": (budget, 0), "steps": (steps, 1), "n": (n, 1)},
                       {"mask_id": process.mask_id, "pad_token_id": pad_id, "eos_token_ids": eos_ids})
     capacity = model.max_seq_len if isinstance(model, Bounded) else None
-    if capacity is not None and inputs.tokens.shape[1] + budget > capacity:
+    # A block walk holds up to block - 1 slots past a nonempty response, for its last complete block.
+    width = budget + (block - 1 if block is not None and budget else 0)
+    if capacity is not None and inputs.tokens.shape[1] + width > capacity:
         raise ValueError("prompt plus max_new_tokens exceeds max_seq_len")
     unruled = unruled_fields(inputs.token_fields)
     if unruled:

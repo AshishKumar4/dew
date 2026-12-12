@@ -346,9 +346,15 @@ def consumed_by(given: Record, step: Callable[[Record], tuple[Record, ...]]) -> 
     bound's marks, `MarkConsumed`) completes them as its member's."""
     if given is None or isinstance(given, (bytes, Rejected)) or not any(name in given for name in COUNTING):
         return step(given)
-    member = member_of(given)
     unseen = {name: column for name, column in given.items() if name not in COUNTING}
-    outputs = tuple(as_member(made, member) for made in step(unseen))
+    return _assigned(given, step(unseen))
+
+
+def _assigned(given: Batch, outputs: tuple[Record, ...]) -> tuple[Record, ...]:
+    """Tag every output with the input's member and assign its consumption to the final output."""
+    member = member_of(given)
+    if member is not None:
+        outputs = tuple(as_member(output, member) for output in outputs)
     if CONSUMED not in given:
         return outputs
     consumed, refused = accounts(given)
@@ -444,58 +450,48 @@ class BatchedGroups:
 
     def flat_map(self, group: list[Record]) -> Sequence[Record]:
         rows = [record(value, "batched input") for value in group]
-        # The source examples the group's rows consume are the run's accounting, out of the step's sight:
-        # a step that keeps its rows keeps each row's, and one that makes others gives their sum to its
-        # last row, as a record step's expansion does (`consumed_by`).
-        counted = [row for row in rows if CONSUMED in row]
-        held = [accounts(row) for row in counted]
-        consumed, refused = [count for count, _ in held], [part for _, part in held]
-        # The draws of a phase's shared corpora (`DRAWN`), which go where the counts go.
-        drawn = [drawn_of(row) for row in counted]
-        drawing = any(DRAWN in row for row in counted)
-        # Each row's mixture member and its counts by member (`MEMBERS`), and the member every output is
-        # of where the group's rows are all one member's.
-        tags = [member_of(row) for row in rows]
-        members = [members_held(row, tag) for row, tag in zip(rows, tags, strict=True) if CONSUMED in row]
-        alike = bool(tags) and tags[0] is not None and len(set(tags)) == 1
-        common = tags[0] if alike else None
-        counted_by = any(MEMBERS in row or MEMBER in row for row in rows if CONSUMED in row)
-        rows = [{name: value for name, value in row.items() if name not in COUNTING} for row in rows]
-        columns = {name: [row[name] for row in rows] for name in rows[0]}
-        made = dict(self.stage.step(columns))
+        columns = {name: [row[name] for row in rows] for name in rows[0] if name not in COUNTING}
+        made = self.stage.step(columns)
         counts = {len(values) for values in made.values()}
         if len(counts) > 1:
             raise ValueError(f"a batched step returned columns of different lengths, {sorted(counts)}")
         count = counts.pop() if counts else 0
-        if self.stage.same_rows:
-            if count != len(rows):
-                raise ValueError(f"map(batched=True) keeps the {len(rows)} rows it reads, and its step "
-                                 f"returned {count}; flat_map(batched=True) changes the count")
-            kept = [{**row, **{name: values[index] for name, values in made.items()},
-                     **({} if tag is None else {MEMBER: tag})}
-                    for index, (row, tag) in enumerate(zip(rows, tags, strict=True))]
-            return kept if not consumed else [
-                {**row, CONSUMED: held, REFUSED: carried, **({MEMBERS: split} if counted_by else {}),
-                 **({DRAWN: draws} if drawing else {})}
-                for row, held, carried, split, draws in zip(kept, consumed, refused, members, drawn,
-                                                            strict=True)]
+        if self.stage.same_rows and count != len(rows):
+            raise ValueError(f"map(batched=True) keeps the {len(rows)} rows it reads, and its step "
+                             f"returned {count}; flat_map(batched=True) changes the count")
         outputs = [{name: values[index] for name, values in made.items()} for index in range(count)]
-        if common is not None:
-            outputs = [{**row, MEMBER: common} for row in outputs]
-        if not outputs:
-            # A group it makes no rows of is refused as an empty expansion, as a record step's is, counted
-            # where the step stands under each member it held (`dew.data.mixing.Accepted`), its examples on
-            # the marker for the next row kept to carry on, completing no member's.
-            return [Rejected("empty_expansion", consumed=sum(consumed), member=common,
-                             members=joined(*members) if common is None and counted_by else {},
-                             drawn=tuple(itertools.chain.from_iterable(drawn)))]
-        if not consumed:
+        counted = [row for row in rows if CONSUMED in row]
+        split = any(MEMBERS in row or MEMBER in row for row in counted)
+        drawing = any(DRAWN in row for row in counted)
+        if self.stage.same_rows:
+            for row, output in zip(rows, outputs, strict=True):
+                # A same-row map adds the columns it returned; the run's fields remain the input's.
+                for name, value in row.items():
+                    if name not in output or name in COUNTING:
+                        output[name] = value
+                if CONSUMED in row:
+                    output[CONSUMED], output[REFUSED] = accounts(row)
+                    if split:
+                        output[MEMBERS] = members_held(row, member_of(row))
+                    if drawing:
+                        output[DRAWN] = drawn_of(row)
             return outputs
-        none, last = ({MEMBERS: {}}, {MEMBERS: joined(*members)}) if counted_by else ({}, {})
-        if drawing:
-            none, last = {**none, DRAWN: ()}, {**last, DRAWN: tuple(itertools.chain.from_iterable(drawn))}
-        return [*({**row, CONSUMED: 0, REFUSED: 0, **none} for row in outputs[:-1]),
-                {**outputs[-1], CONSUMED: sum(consumed), REFUSED: sum(refused), **last}]
+        owners = {member_of(row) for row in rows}
+        common = owners.pop() if len(owners) == 1 else None
+        given: dict = {} if common is None else {MEMBER: common}
+        if counted:
+            consumed, refused = zip(*(accounts(row) for row in counted), strict=True)
+            given.update({CONSUMED: sum(consumed), REFUSED: sum(refused)})
+            if split:
+                given[MEMBERS] = joined(*(members_held(row, member_of(row)) for row in counted))
+            if drawing:
+                given[DRAWN] = tuple(draw for row in counted for draw in drawn_of(row))
+            # The group's accounts supersede any columns the step returned at their private names.
+            for name in made.keys() & given.keys():
+                for output in outputs:
+                    del output[name]
+        expanded = tuple(outputs) or (Rejected("empty_expansion"),)
+        return _assigned(given, expanded) if given else expanded
 
 
 def consumed_forward(elements: Sequence[Record]) -> list[Record]:

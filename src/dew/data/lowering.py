@@ -252,7 +252,7 @@ def prepared_rows(rows: Records, stages: Sequence[Stage]) -> list[Batch | bytes]
             raise ValueError(f"a fact measured after {_identity(stage).name} reads rows that step makes "
                              "only as the run reads them; give the fact itself")
         current = [(position, output) for position, row in current if row is not None
-                   for output in _outputs(stage, position, row) if not isinstance(output, Rejected)]
+                   for output in _chained((stage,), position, row) if not isinstance(output, Rejected)]
     return [row for _, row in current if isinstance(row, (Mapping, bytes))]
 
 
@@ -451,7 +451,8 @@ def _chained(
     held: tuple[Record, ...] = (value,)
     for stage in stages:
         step = functools.partial(_outputs, stage, position, rng=rng, counts=counts)
-        held = tuple(made for given in held for made in consumed_by(given, step))
+        held = (consumed_by(held[0], step) if len(held) == 1 else
+                tuple(made for given in held for made in consumed_by(given, step)))
     return held
 
 
@@ -919,24 +920,34 @@ class _Ruled(pygrain.IterDataset):
 
     def __iter__(self) -> pygrain.DatasetIterator:
         # Imported where a pack or windows lower, so a chain that packs nothing imports no packer.
-        from dew.data.packing import numbering, packed_documents
+        from dew.data.packing import packed_documents
         from dew.data.steps.windows import CausalWindows
 
         seen = LayoutRule()
-        documents, stage = self._documents.map(seen), self._stage
-        # A numbered pack's documents lay their ids beside their tokens (`numbered`).
-        stage, identify, named = numbering(stage)
-        if identify is not None:
-            documents = documents.map(identify)
         held = Documents() if self._consumed and (self._members or self._drawn) else None
-        if self._consumed:
-            documents = documents.map(_ConsumedAt(stage.fields[0], held))
-            laid = (*ACCOUNTS, *(() if held is None else (DOCUMENT,)))
-            stage = dataclasses.replace(stage, fields=(*stage.fields, *laid))
-        windows = (packed_documents(documents.map(stage.document), stage, consumed=self._consumed)
+        stage, transforms, named = _layout(self._stage, self._consumed, held)
+        documents = self._documents.map(seen)
+        for transform in transforms:
+            documents = documents.map(transform)
+        windows = (packed_documents(documents, stage, consumed=self._consumed)
                    if isinstance(stage, Pack) else CausalWindows(documents, stage, held))
-        return _RuledIterator(iter(windows), seen, stage.fields[0], consumed=self._consumed, documents=held,
-                              drawn=self._drawn, named=named)
+        return _RuledIterator(iter(windows), seen, stage.fields[0], documents=held, drawn=self._drawn,
+                              named=named)
+
+
+def _layout[Layout: Pack | Windows](stage: Layout, counted: bool, held: Documents | None = None):
+    """The fields and transforms a layout applies to its documents and windows, in either read mode."""
+    from dew.data.packing import numbering
+
+    stage, identify, named = numbering(stage)
+    transforms: list[Callable[[Batch], Batch]] = [] if identify is None else [identify]
+    if counted:
+        transforms.append(_ConsumedAt(stage.fields[0], held))
+        fields = (*stage.fields, *ACCOUNTS, *(() if held is None else (DOCUMENT,)))
+        stage = dataclasses.replace(stage, fields=fields)
+    if isinstance(stage, Pack):
+        transforms.append(stage.document)
+    return stage, transforms, named
 
 
 @dataclasses.dataclass(frozen=True)
@@ -970,10 +981,10 @@ class _ConsumedAt:
 
 class _RuledIterator(pygrain.DatasetIterator):
     def __init__(self, windows: pygrain.DatasetIterator, seen: LayoutRule, field: str, *,
-                 consumed: bool = False, documents: Documents | None = None, drawn: bool = False,
+                 documents: Documents | None = None, drawn: bool = False,
                  named: Callable[[Batch], Batch] | None = None):
         super().__init__(windows)
-        self._windows, self._seen, self._field, self._consumed = windows, seen, field, consumed
+        self._windows, self._seen, self._field = windows, seen, field
         self._documents, self._drawn, self._named = documents, drawn, named
 
     def __next__(self) -> Batch:

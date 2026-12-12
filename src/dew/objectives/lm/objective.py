@@ -77,10 +77,9 @@ from dew.inputs import Field, InputSpec
 from dew.nn.backbones.looping import exit_objective, never_exiting
 from dew.nn.continuum import feedforward_levels
 from dew.nn.cross_attention import crosses_alone
-from dew.nn.dense import NVFP4_AMAX
 from dew.nn.flops import MissingFlopsCount, counted_flops, frozen_training_flops, parameter_flops
 from dew.nn.inputs import CONTEXT, CONTEXT_LENGTHS, ModelInputs, pad_token_rows, rotate_rows
-from dew.nn.inspection import INDEXER_COLLECTION, INSPECTED, QK, current_positions, watched_positions
+from dew.nn.inspection import INDEXER_COLLECTION, current_positions, watched_positions
 from dew.nn.mla import INDEXER
 from dew.nn.moe import ROUTER_COLLECTION
 from dew.nn.precision import at_least_fp32
@@ -125,6 +124,8 @@ from dew.objectives.base import (
     ended,
     merge_totals,
     model_rngs,
+    observation_collections,
+    read_observations,
 )
 from dew.objectives.lm.adaptation import (
     CARRIED,
@@ -1091,9 +1092,9 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
         finals = _finals(prepared.token_fields)
         params = thaw(params)
         replay = {} if routes is None else _replayed(routes, finals)
-        collections = [name for name, asked in ((ROUTER_COLLECTION, routing), (QK, qk_stats),
-                       (INDEXER_COLLECTION, indexer), (INSPECTED, watched), (NVFP4_AMAX, amax),
-                       (REFINEMENT, refinement)) if asked]
+        collections = observation_collections(qk_stats, watched, amax)
+        collections.extend(name for name, asked in ((ROUTER_COLLECTION, routing), (INDEXER_COLLECTION, indexer),
+                                                     (REFINEMENT, refinement)) if asked)
         stream_depth = depths and _streamed_depths(self.model)
         opened = [*collections, *(['prediction_inputs'] if stream_depth else []), *([EXITS] if exits else [])]
         adaptation = self.adaptation
@@ -1113,10 +1114,6 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
         if before is not None:
             # Each target's state its predecessor's, a document's first token's its parent's last.
             hidden = _predicted(hidden, before)
-        sown, qk, inspected, recorded, walked = (
-            gathered.get(name, {}) if asked else None for name, asked in ((ROUTER_COLLECTION, routing),
-            (QK, qk_stats), (INSPECTED, watched), (NVFP4_AMAX, amax), (REFINEMENT, refinement)))
-        kls = gathered.get(INDEXER_COLLECTION) if indexer else None
         kept = tuple(self._layer_states().layer_state(gathered, index) for index in layers)
         predict = self.token_accuracy if predict is None else predict
         table = self.fused_head(params) if z_loss is not None else None
@@ -1128,31 +1125,22 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
         depth_scores = []
         if depths:
             with self._watched(prepared, watched):
-                depth_scores, (sown, qk, kls, inspected, recorded) = self._depth_pass(
-                    params, gathered['prediction_inputs']['states'] if stream_depth else hidden, inputs,
-                    targets, prepared, roles, losses.dtype, table, rows, (sown, qk, kls, inspected, recorded),
-                    (routing, qk_stats, indexer, watched, amax), train=train, rngs=rngs,
-                    collections=collections, packing=packing)
+                source = gathered['prediction_inputs']['states'] if stream_depth else hidden
+                states = self.model.apply(params, source, inputs, train=train, rngs=rngs,
+                                          method="mtp_hidden_states", mutable=collections or False, **packing)
+                if collections:
+                    states, depth_sown = states
+                    # Each depth's metrics live under its own module names. The refinement walk is the trunk's.
+                    gathered = {**gathered, **{name: {**gathered.get(name, {}), **depth_sown.get(name, {})}
+                                               for name in collections if name != REFINEMENT}}
+                depth_scores = self._depth_scores(params, states, targets, prepared, roles, losses.dtype, table, rows)
+        qk, inspected, recorded = read_observations(gathered, collections)
+        sown = gathered.get(ROUTER_COLLECTION, {}) if routing else None
+        kls = gathered.get(INDEXER_COLLECTION) if indexer else None
+        walked = gathered.get(REFINEMENT, {}) if refinement else None
         passes = self._exit_scores(params, gathered, targets, (losses, correct), before) if exits else None
         return Scores(losses, weights, log_z, correct, hidden, kept, sown, depth_scores, qk, kls, total,
                       whole, inspected, moved, passes, recorded, walked)
-
-    def _depth_pass(self, params, source, inputs, targets, prepared, roles, dtype, table, rows, records,
-                    asked, *, train, rngs, collections: list[str], packing: dict):
-        """The prediction depths' scores (`_depth_scores`) from the trunk's `source` states, and the
-        trunk's `records` (`(sown, qk, kls, inspected, amax)`) with the depths' added to each the call
-        `asked` for: a routed depth balances, counts and indexes like a trunk layer, a watched one sows its
-        summary under its own path (`mtp_<d>`), over the positions its caller names, and a delayed-scaling
-        NVFP4 one records its projections' largest under theirs. Depth d's state at p
-        scores the target d further out, so its targets are the shifted row's from d on."""
-        states = self.model.apply(params, source, inputs, train=train, rngs=rngs, method="mtp_hidden_states",
-                                  mutable=collections or False, **packing)
-        if collections:
-            states, depth_sown = states
-            names = (ROUTER_COLLECTION, QK, INDEXER_COLLECTION, INSPECTED, NVFP4_AMAX)
-            records = tuple({**(held or {}), **depth_sown.get(name, {})} if wanted else held
-                            for held, name, wanted in zip(records, names, asked, strict=True))
-        return self._depth_scores(params, states, targets, prepared, roles, dtype, table, rows), records
 
     def _predecessors(self, prepared, depths: bool) -> jax.Array | None:
         """Each target's predecessor's slot among the inputs where the rows' coordinates carry forks or a

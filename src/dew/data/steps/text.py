@@ -245,14 +245,6 @@ class LayoutRule:
         self.seen = False
         self.rule: CountRule | None = None
 
-    @classmethod
-    def of(cls, documents: Iterable[Batch]) -> CountRule | None:
-        """The one rule `documents` were counted by, all of them passing."""
-        seen = cls()
-        for document in documents:
-            seen(document)
-        return seen.rule
-
     def __call__(self, document: Batch) -> Batch:
         rule = CountRule.of(document)
         if not self.seen:

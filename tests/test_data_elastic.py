@@ -170,22 +170,32 @@ def test_an_elastic_read_in_loading_workers_reads_one_readers_order_and_resumes_
     check_replay(opener(stream()), whole, saved, resumed)
 
 
-def jsonl_ids(tmp_path, *, elastic: bool = True) -> Pipeline:
-    """A JSON-lines store of ids streamed, endlessly, the odd ones kept."""
-    (tmp_path / "ids.jsonl").write_text("".join(json.dumps({"id": index}) + "\n" for index in range(96)))
-    chain = Pipeline(Files(str(tmp_path / "ids.jsonl"), format="jsonl")).repeat().filter(odd).batch(BATCH)
-    return (chain.elastic() if elastic else chain).read("streamed")
+def jsonl_ids(tmp_path, rows=96, shards=1) -> Pipeline:
+    """An ordinary streamed epoch of the odd ids in consecutive JSON-lines shards."""
+    urls = []
+    for shard in range(shards):
+        path = tmp_path / f"ids-{shard}.jsonl"
+        path.write_text("".join(json.dumps({"id": i}) + "\n" for i in range(shard * rows, (shard + 1) * rows)))
+        urls.append(str(path))
+    return Pipeline(Files(tuple(urls), format="jsonl")).repeat().filter(odd).batch(BATCH).read("streamed")
+
+
+def ids_of(batch):
+    return np.asarray(batch["id"]).tolist()
+
+
+def expected_ids(chain, steps):
+    with contextlib.closing(reader(chain, 0, 1)) as stream:
+        return [ids_of(batch) for batch in itertools.islice(stream, steps)]
 
 
 def test_an_elastic_stream_without_workers_reads_its_share_of_one_readers_batches(tmp_path):
-    """A streamed elastic read without loading workers reads, on each of two readers, its share of
-    the batches one reader of the stream reads."""
-    one = [np.asarray(batch["id"]).tolist() for batch in itertools.islice(
-        reader(jsonl_ids(tmp_path, elastic=False), 0, 1), 3)]
-    shares = [reader(jsonl_ids(tmp_path), index, 2) for index in range(2)]
-    for step in range(3):
-        held = [np.asarray(next(share)["id"]).tolist() for share in shares]
-        assert held == [one[step][0::2], one[step][1::2]]
+    chain = jsonl_ids(tmp_path)
+    one = expected_ids(chain, 3)
+    opened = opener(chain.elastic(), "streamed")
+    with contextlib.ExitStack() as stack:
+        shares = [stack.enter_context(contextlib.closing(opened(i, 2, 0))) for i in range(2)]
+        one_readers(shares, 2, one, range(3), ids_of)
 
 
 @pytest.mark.parametrize(("saved", "resumed"), [((2, 2), (1, 3)), ((1, 3), (2, 0))],
@@ -198,22 +208,8 @@ def test_an_elastic_stream_in_loading_workers_reads_one_readers_order_and_resume
     whatever the count of either; and the position readers save in workers of one count, the stream's own,
     resumes readers of another count in another count of workers in the batches one reader reads from
     there (row 1896)."""
-    # Three shards, which loading workers that dealt a stream's shards between them would read apart.
-    urls = []
-    for shard in range(3):
-        path = tmp_path / f"ids-{shard}.jsonl"
-        path.write_text("".join(json.dumps({"id": 32 * shard + index}) + "\n" for index in range(32)))
-        urls.append(str(path))
-
-    def ids(*, elastic: bool) -> Pipeline:
-        chain = Pipeline(Files(tuple(urls), format="jsonl")).repeat().filter(odd).batch(BATCH)
-        return (chain.elastic() if elastic else chain).read("streamed")
-
-    def ids_of(batch):
-        return np.asarray(batch["id"]).tolist()
-
-    one = [ids_of(batch) for batch in itertools.islice(reader(ids(elastic=False), 0, 1), 5)]
-    check_replay(opener(ids(elastic=True), "streamed"), one, saved, resumed, read=ids_of)
+    chain = jsonl_ids(tmp_path, rows=32, shards=3)
+    check_replay(opener(chain.elastic(), "streamed"), expected_ids(chain, 5), saved, resumed, read=ids_of)
 
 
 def test_an_elastic_stream_of_one_file_reads_one_order_whatever_its_workers(tmp_path):
@@ -221,26 +217,15 @@ def test_an_elastic_stream_of_one_file_reads_one_order_whatever_its_workers(tmp_
     deals in its seed's order, reads an elastic stream in one order on any count of loading workers: every
     worker reads it whole, cut as one reader without workers cuts it, so a position saved in two workers
     resumes in none and in three, past a pass's end, in the rows one reader reads (row 1896)."""
-    path = str(tmp_path / "ids.jsonl")
-    (tmp_path / "ids.jsonl").write_text("".join(json.dumps({"id": index}) + "\n" for index in range(40)))
-
-    def chain(*, elastic: bool) -> Pipeline:
-        read = Pipeline(Files(path, format="jsonl")).repeat().filter(odd).batch(BATCH)
-        return (read.elastic() if elastic else read).read("streamed")
-
-    def opened(loaders: int):
-        loading = Loading(workers=loaders, threads=2, read_buffer=2, worker_buffer=2)
-        return compile(chain(elastic=True), loading=loading, seed=3).train(DataPartition(0, 1))
-
-    one = [np.asarray(batch["id"]).tolist()
-           for batch in itertools.islice(reader(chain(elastic=False), 0, 1), 6)]
-    with contextlib.closing(opened(2)) as saved:
-        assert [np.asarray(next(saved)["id"]).tolist() for _ in range(2)] == one[:2]
+    chain = jsonl_ids(tmp_path, rows=40)
+    opened, one = opener(chain.elastic(), "streamed"), expected_ids(chain, 6)
+    with contextlib.closing(opened(0, 1, 2)) as saved:
+        assert [ids_of(next(saved)) for _ in range(2)] == one[:2]
         state = saved.get_state()
-    for loaders in (0, 3):
-        with contextlib.closing(opened(loaders)) as resumed:
+    for workers in (0, 3):
+        with contextlib.closing(opened(0, 1, workers)) as resumed:
             resumed.set_state(state)
-            assert [np.asarray(next(resumed)["id"]).tolist() for _ in range(4)] == one[2:6], loaders
+            assert [ids_of(next(resumed)) for _ in range(4)] == one[2:]
 
 
 def test_an_elastic_stream_of_a_volatile_source_reads_in_no_loading_workers_alone(tmp_path):
@@ -302,17 +287,17 @@ def test_an_elastic_stream_restored_and_saved_again_resumes_where_it_was(tmp_pat
              .filter(lambda row: int(row["id"]) % 3 != 0, identity="no-thirds").batch(4).elastic()
              .read("streamed"))
     loading = Loading(workers=workers, threads=2, read_buffer=2, worker_buffer=2)
-    whole = [np.asarray(batch["id"]).tolist()
-             for batch in itertools.islice(compile(chain, loading=loading, seed=3).train(DataPartition()), 4)]
-    with contextlib.closing(compile(chain, loading=loading, seed=3).train(DataPartition())) as first:
+    opened = compile(chain, loading=loading, seed=3).train
+    with contextlib.closing(opened(DataPartition())) as first:
         next(first)
         saved = first.get_state()
-    with contextlib.closing(compile(chain, loading=loading, seed=3).train(DataPartition())) as again:
+        suffix = [ids_of(next(first)) for _ in range(3)]
+    with contextlib.closing(opened(DataPartition())) as again:
         again.set_state(saved)
         saved_again = again.get_state()
     with contextlib.closing(compile(chain, loading=loading, seed=3).train(DataPartition())) as last:
         last.set_state(saved_again)
-        assert [np.asarray(next(last)["id"]).tolist() for _ in range(3)] == whole[1:4]
+        assert [ids_of(next(last)) for _ in range(3)] == suffix
 
 
 @pytest.mark.parametrize("within", [False, True], ids=["after-the-stream", "within-each-shard"])
@@ -366,14 +351,13 @@ def test_an_elastic_stream_saved_inside_a_group_resumes_on_another_count_of_work
         loading = Loading(workers=workers, threads=2, read_buffer=2, worker_buffer=2)
         return compile(chain, loading=loading, seed=3).train(DataPartition())
 
-    with contextlib.closing(opened(saved)) as whole:
-        batches = [np.asarray(next(whole)["id"]).tolist() for _ in range(4)]
     with contextlib.closing(opened(saved)) as first:
-        assert np.asarray(next(first)["id"]).tolist() == batches[0]
+        assert ids_of(next(first)) == [1, 2, 3, 4]
         state = first.get_state()
+        suffix = [ids_of(next(first)) for _ in range(3)]
     with contextlib.closing(opened(resumed)) as again:
         again.set_state(state)
-        assert [np.asarray(next(again)["id"]).tolist() for _ in range(3)] == batches[1:]
+        assert [ids_of(next(again)) for _ in range(3)] == suffix
 
 
 def test_elastic_and_per_share_positions_refuse_each_others_read():

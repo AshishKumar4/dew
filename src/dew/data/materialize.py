@@ -5,11 +5,8 @@ stage (`_Lowering.eager`): the record steps, token splits, packing and
 windows, after filling the cache before them when there is one. It keeps
 the accepted rows, each with the source position it came from, as a
 `_Memory` source, which the Grain lowering then reads by index like any
-other. Record steps, token splits, packers and cache reads run by
-the Grain lowering's own definitions (`dew.data.lowering`); first-fit
-packing and windows run by their indexed plans (`plan_windows`, read as
-`PackedSource` reads it, and `IndexedWindows`), so the plan can
-fingerprint them. It counts what it attempted, accepted and rejected, and
+other. Record steps, cache reads and packs use the streamed read's transforms;
+causal windows read the contiguous tokens by index. It counts what it attempted, accepted and rejected, and
 records the derived order facts a resume checks.
 """
 
@@ -17,7 +14,6 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
-import functools
 import itertools
 import logging
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -35,16 +31,15 @@ from dew.data.facts import largest_bounds
 from dew.data.handoff import pool_of
 from dew.data.lowering import (
     _cache_inputs,
-    _ConsumedAt,
+    _chained,
     _counts_rows,
     _fill,
+    _layout,
     _Locality,
-    _outputs,
     _TokenSplit,
 )
 from dew.data.mixing import CorpusCounts
 from dew.data.pipeline import (
-    ACCOUNTS,
     CONSUMED,
     Artifact,
     Batched,
@@ -67,7 +62,6 @@ from dew.data.pipeline import (
     TokenSplit,
     Windows,
     accounts,
-    consumed_by,
     with_children,
 )
 from dew.data.plan import fingerprint
@@ -231,9 +225,10 @@ class _Fetched:
     """What a stage makes of one identified row, run on a fetch's own pool."""
 
     stage: Stage
+    counts: CorpusCounts | None = None
 
     def __call__(self, row: tuple[tuple[int, ...], Record]) -> tuple[Record, ...]:
-        return consumed_by(row[1], functools.partial(_outputs, self.stage, row[0][0]))
+        return _chained((self.stage,), row[0][0], row[1], counts=self.counts)
 
 
 def _memory_stages(
@@ -274,20 +269,9 @@ def _memory_stages(
             split = _TokenSplit(pygrain.MapDataset.source([value for _, value in rows]), stage)
             spans = enumerate(split.spans)
             rows = [((*rows[row][0], first, last), split[index]) for index, (row, first, last) in spans]
-        elif isinstance(stage, Windows):
-            from dew.data.steps.windows import IndexedWindows
-
-            derived[f"accepted_before_windows_{consumed - placed}"] = fingerprint(
-                [list(identifier) for identifier, _ in rows]
-            )
-            records = tuple(record(value, "window document") for _, value in rows)
-            rule = LayoutRule.of(records)
-            windows = IndexedWindows.from_records(records, stage)
-            derived["windows"] = fingerprint([windows.size, stage.seq_len, stage.stride])
-            rows, targets = _targeted([((index,), windows[index]) for index in range(len(windows))], counter,
-                                      stage.fields[0], rule)
-        elif isinstance(stage, Pack):
-            rows, targets, documents = _memory_pack(stage, rows, source, counter, derived, consumed - placed)
+        elif isinstance(stage, (Pack, Windows)):
+            rows, targets, documents = _memory_layout(stage, rows, source, counter, derived,
+                                                      consumed - placed, documents)
         elif isinstance(stage, Batched):
             # A same-rows batched step (`analysis` runs no other here) over the source's own consecutive
             # records, each row keeping its identity, so a global shuffle after it reads them (row 9784).
@@ -306,9 +290,8 @@ def _memory_stages(
             # each is made (`_on_pool`). The examples a row marked consumed (a run counting its passes,
             # `dew.data.bounds._counted`) go to the last row a step makes of it (`consumed_by`), and a
             # dropped row's to the next row kept (`Owed`), the last kept taking what none after holds.
-            made = (_on_pool(pool, _Fetched(stage), rows) if pool is not None else (
-                consumed_by(value, functools.partial(_outputs, stage, identifier[0], counts=counter))
-                for identifier, value in rows))
+            made = (_on_pool(pool, _Fetched(stage), rows) if pool is not None
+                    else map(_Fetched(stage, counter), rows))
             owed = Owed()
             for (identifier, _), outputs in zip(rows, made, strict=True):
                 for child, output in enumerate(outputs):
@@ -339,57 +322,60 @@ def _memory_stages(
                          counted=counted)
 
 
-def _memory_pack(stage: Pack, rows: list[tuple[tuple[int, ...], Record]], source: Source,
-                 counter: CorpusCounts, derived: dict[str, str], at: int,
-                 ) -> tuple[list[tuple[tuple[int, ...], Record]], Mapping[str, int] | None, int]:
-    """A memory read's windows of `rows` as `stage`, the `at`-th stage the chain wrote, packs them, their
-    targets' counts, and the most documents a window holds; the plan's facts go into `derived`."""
-    from dew.data.packing import _Held, _PackedRows, numbering, packed_documents, refuse_overlong
+def _memory_layout(stage: Pack | Windows, rows: list[tuple[tuple[int, ...], Record]], source: Source,
+                   counter: CorpusCounts, derived: dict[str, str], at: int, most: int | None):
+    """Lay out the held documents, carrying each example to its window by the streaming read's rules.
+    Record the source identities and placement needed to recognize a saved order."""
+    from dew.data.packing import _FirstFitLaying, LastPieces, packed_documents, refuse_overlong
+    from dew.data.placement import first_fit
+    from dew.data.steps.windows import IndexedWindows
 
-    derived[f"accepted_before_pack_{at}"] = fingerprint([list(identifier) for identifier, _ in rows])
-    rule = LayoutRule.of(record(value, "layout document") for _, value in rows)
+    kind = "pack" if isinstance(stage, Pack) else "windows"
+    derived[f"accepted_before_{kind}_{at}"] = fingerprint([list(identifier) for identifier, _ in rows])
     marked = any(isinstance(value, Mapping) and CONSUMED in value for _, value in rows)
-    stage, identify, named = numbering(stage)
+    seen = LayoutRule()
+    stage, transforms, named = _layout(stage, marked)
+    documents: Iterable[Batch] = (seen(record(value, "layout document")) for _, value in rows)
+    for transform in transforms:
+        documents = map(transform, documents)
+    held = tuple(documents)
     field = stage.fields[0]
-    mark = _ConsumedAt(field) if marked else None
-    if mark is not None:
-        stage = dataclasses.replace(stage, fields=(*stage.fields, *ACCOUNTS))
-    def document(value):
-        row = record(value, "packing document")
-        if identify is not None:
-            row = identify(row)
-        return stage.document(row if mark is None else mark(row))
-    documents = tuple(document(value) for _, value in rows)
-    sizes = np.asarray([len(value[stage.fields[0]]) for value in documents], np.int64)
-    refuse_overlong(sizes, stage, source.describe())
-    if stage.policy in ("first-fit", "best-fit") and not stage.along:
-        # The plan and windows reader of an indexed read of documents that state
-        # their lengths (`PackedSource.planned`): it reads the windows that hold a
-        # target, and the plan counts the rest as zero_targets.
-        plan = _Held(_Memory(source, documents, sizes, {}), stage)
-        planned = plan.arrays
-        derived["packing"] = fingerprint([planned["order"].tolist(), planned["starts"].tolist()])
-        packed = _PackedRows(documents, plan)
-        counter.rejected.update(["zero_targets"] * plan.at("totals", 1))
-        # The plan counts every target a window holds; windows of documents counted by a
-        # rule are counted by it (`_targeted`), as an indexed or streamed read's are. A window the
-        # plan leaves out passes the examples its documents end to the next it keeps (`_owed`).
-        owed = _owed(planned, documents) if marked else None
-        rows, targets = _targeted([((plan.at("accepted", index),), packed[index] if owed is None
-                                    else _credited(packed[index], owed[index]))
-                                   for index in range(len(packed))], counter, stage.fields[0], rule)
+    if isinstance(stage, Windows):
+        windows = IndexedWindows.from_records(held, stage)
+        derived["windows"] = fingerprint([windows.size, stage.seq_len, stage.stride])
+        laid = (windows[index] for index in range(len(windows)))
     else:
-        # Only first-fit of tokens alone has an indexed plan; the rest is packed once over
-        # the corpus as an indexed read streams it (`packed_documents`).
-        packed = list(packed_documents(pygrain.MapDataset.source(documents).to_iter_dataset(), stage))
-        packed = packed if named is None else [named(window) for window in packed]
-        derived["packing"] = fingerprint(sizes)
-        rows, targets = _targeted([((index,), value) for index, value in enumerate(packed)], counter,
-                                  stage.fields[0], rule)
-    ids = f"{stage.fields[0]}_segment_ids"
-    most = max((int(np.asarray(record(value, "packed window")[ids]).max(initial=0)) for _, value in rows),
-               default=0)
+        sizes = np.fromiter((len(row[field]) for row in held), dtype=np.int64, count=len(held))
+        refuse_overlong(sizes, stage, source.describe())
+        if stage.policy == "first-fit" and not stage.along:
+            laying = _FirstFitLaying(stage, LastPieces(field) if marked else None)
+            laid = _fit_order(laying.over(held), derived)
+        else:
+            if stage.policy == "best-fit" and not stage.along:
+                order, starts = first_fit(sizes, stage.seq_len, stage.bins, stage.segments, policy=stage.policy)
+                derived["packing"] = fingerprint([order.tolist(), starts.tolist()])
+            else:
+                derived["packing"] = fingerprint(sizes)
+            laid = packed_documents(pygrain.MapDataset.source(held).to_iter_dataset(), stage, consumed=marked)
+        if named is not None:
+            laid = map(named, laid)
+    rows, targets = _targeted(laid, counter, field, seen.rule)
+    if isinstance(stage, Pack):
+        ids = f"{field}_segment_ids"
+        most = max((int(np.asarray(record(row, "packed window")[ids]).max(initial=0)) for _, row in rows),
+                   default=0)
     return rows, targets, most
+
+
+def _fit_order(windows: Iterable[tuple[Batch, tuple[int, ...]]], derived: dict[str, str]) -> Iterator[Batch]:
+    """Fingerprint the actual window boundaries and document order without planning a second placement."""
+    order: list[int] = []
+    starts = [0]
+    for window, documents in windows:
+        order.extend(documents)
+        starts.append(len(order))
+        yield window
+    derived["packing"] = fingerprint([order, starts])
 
 
 def _limited(pipeline: Pipeline, at: int, rows: list[tuple[tuple[int, ...], Record]],
@@ -412,44 +398,8 @@ def _limited(pipeline: Pipeline, at: int, rows: list[tuple[tuple[int, ...], Reco
     return list(itertools.islice(cycles, count)) if held else [], pipeline
 
 
-def _owed(planned: Mapping[str, np.ndarray], documents: Sequence[Batch]) -> list[int]:
-    """For each window a first-fit plan keeps (`accepted`), the examples ended by the documents of the
-    windows it leaves out before it (`order`, `starts`), the last kept also owed those of the windows it
-    leaves out after every kept one, so the kept windows consume every example, each owed one refused
-    (`Owed`). A window holds pieces (`order`), each a slice of one document (`documents`, `offsets`,
-    `sizes`), whose counts stand at its document's last token (`_ConsumedAt`)."""
-    kept = [int(window) for window in planned["accepted"]]
-    starts, order = planned["starts"], planned["order"]
-    pieces, offsets, sizes = planned["documents"], planned["offsets"], planned["sizes"]
-    owed, pending, at = [], 0, 0
-    for window in range(len(starts) - 1):
-        if at < len(kept) and window == kept[at]:
-            owed.append(pending)
-            pending, at = 0, at + 1
-            continue
-        for piece in order[int(starts[window]):int(starts[window + 1])]:
-            document, offset = documents[int(pieces[piece])], int(offsets[piece])
-            pending += int(np.sum(np.asarray(document[CONSUMED])[offset:offset + int(sizes[piece])]))
-    if owed:
-        owed[-1] += pending
-    return owed
-
-
-def _credited(window: Batch, owed: int) -> Batch:
-    """`window` owed `owed` more examples, each refused (`_owed`, `Owed`), at its last token, which its
-    sums take (`_targeted`)."""
-    if not owed:
-        return window
-    credited = dict(window)
-    for name in ACCOUNTS:
-        held = np.array(window[name], copy=True)
-        held[-1] += owed
-        credited[name] = held
-    return credited
-
-
 def _targeted(
-    rows: list[tuple[tuple[int, ...], Record]], counter: CorpusCounts, field: str, rule: CountRule | None
+    rows: Iterable[Batch], counter: CorpusCounts, field: str, rule: CountRule | None
 ) -> tuple[list[tuple[tuple[int, ...], Record]], Mapping[str, int]]:
     """The windows a pack or windows stage made that hold a valid target of
     their token `field`, each counted by the rule their documents were (`counted_window`),
@@ -460,11 +410,11 @@ def _targeted(
     example the bound read."""
 
     kept, total, owed = [], 0, Owed()
-    for identifier, value in rows:
-        window = counted_window(record(value, "packed window"), rule, field)
+    for index, value in enumerate(rows):
+        window = counted_window(value, rule, field)
         count = int(window["_dew_valid_targets"])
         if count:
-            kept.append((identifier, owed.paid(window) if CONSUMED in window else window))
+            kept.append(((index,), owed.paid(window) if CONSUMED in window else window))
             total += count
         else:
             counter.rejected["zero_targets"] += 1

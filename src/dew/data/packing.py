@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import ClassVar
 
 import grain.experimental as gx
@@ -275,14 +275,19 @@ class _FirstFitLaying:
         return windows if self._settled is None else self._settled(windows)
 
 
+    def over(self, documents: Iterable[Batch]) -> Iterator[tuple[Batch, tuple[int, ...]]]:
+        for document in documents:
+            yield from self.lay(document)
+        if self.holding():
+            yield from self.emitted()
+
+
 def first_fit_windows(documents: Sequence[Batch], pack: Pack) -> list[tuple[Batch, tuple[int, ...]]]:
     """`documents`, each as `pack` reads one (`Pack.document`), packed first-fit into windows in the
     order given, as the stream's packer packs them (`FirstFitPacked`, `_FirstFitLaying`). Each window,
     its fields by name, with the indices of the documents it holds in the order it laid them, which its
     segment ids number from 1."""
-    laying = _FirstFitLaying(pack)
-    windows = [window for document in documents for window in laying.lay(document)]
-    return windows + laying.emitted() if laying.holding() else windows
+    return list(_FirstFitLaying(pack).over(documents))
 
 
 def placed_windows(documents: Sequence[Batch], windows: Sequence[int], pack: Pack
