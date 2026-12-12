@@ -337,9 +337,10 @@ WIDE = Kernel[GatedCase]('wide', WIDE_SUPPORTS)
 
 def priced(case: GatedCase) -> str:
     """The fused MLP's preference (`GATED_MLP`): fused where the cost model prices the paired gate and up
-    product with the gated product in its epilogue below the two products apart and the gated product after
-    them (`fused_gemm.priced`, on the target's rates, so per family and shape: the down product is plain
-    either way); apart where it does not, and with nothing traced where neither fused form could take the
+    product, in the epilogue and outputs `fused_products` executes under the call's remat policy
+    (`_paired_epilogue`), below the two products apart and the gated product after them (`fused_gemm.priced`,
+    on the target's rates, so per family and shape: the down product is plain either way); apart where it
+    does not, and with nothing traced where neither fused form could take the
     call (grouped, biased, unpaired, of unlike projections, or of no hook made from an activation). Held
     receipts: on par with apart at a 4B MLP's microbatch on a Hopper GPU, the wide form on an Ampere one;
     behind in forward at a larger microbatch, on par in training. The price is shared by every layer of
@@ -351,28 +352,40 @@ def priced(case: GatedCase) -> str:
         return 'apart'
     (rows, depth), hidden = case.rows.shape, case.kernels[0].shape[-1]
     precision = precision_values.effective_precision(case.precision)
-    return 'fused' if _paired_cheaper(case.gated, rows, depth, hidden, case.dtype, precision,
+    activation, limit = case.gated
+    # The epilogue and outputs `fused_products` declares under this call's remat policy, priced as it runs.
+    epilogue, outputs = _paired_epilogue(activations.gated_hook(activation, limit), case.dtype, dense=True,
+                                         unclamped_swiglu=activation == "swiglu" and limit is None)
+    form = (epilogue is not None, isinstance(epilogue, _RetainedPair), len(outputs))
+    return 'fused' if _paired_cheaper(case.gated, form, rows, depth, hidden, case.dtype, precision,
                                       pricing_key(gpu_target())) else 'apart'
 
 
 @functools.lru_cache(maxsize=256)
-def _paired_cheaper(gated: tuple[str, float | None], rows: int, depth: int, hidden: int, dtype: jnp.dtype,
-                    precision: jax.lax.PrecisionLike, target: GpuTarget) -> bool:
-    """Whether the paired product of `rows` over `[depth, hidden]` kernels with `gated`'s product in its
-    epilogue prices below the products apart on `target` (`priced`); false where `target` states no tensor
-    rate, the hook untraced."""
+def _paired_cheaper(gated: tuple[str, float | None], form: tuple[bool, bool, int], rows: int, depth: int,
+                    hidden: int, dtype: jnp.dtype, precision: jax.lax.PrecisionLike,
+                    target: GpuTarget) -> bool:
+    """Whether the paired product of `rows` over `[depth, hidden]` kernels prices below the products apart on
+    `target` (`priced`) in its executed `form`: whether its epilogue forms `gated`'s product (the rounded
+    pair's, `activations.rounded_gated`; none where the gated product runs after it), whether that epilogue
+    keeps the pair as residuals, and how many outputs it writes. False where `target` states no tensor rate,
+    the hook untraced."""
     from dew.nn.kernels import fused_gemm
     from dew.nn.kernels.templates import cost
 
     if cost.rates(target, device=True).tensor is None:
         return False
-    hook = activations.gated_hook(*gated)
-    paired = jax.ShapeDtypeStruct((rows, 2 * hidden), dtype)
-    consumers = jax.make_jaxpr(lambda product: hook(product[:, :hidden], product[:, hidden:]))(paired).jaxpr
+    hooked, _, outputs = form
+    consumers = None
+    if hooked:
+        rounded = activations.rounded_gated(activations.gated_hook(*gated), dtype)
+        paired = jax.ShapeDtypeStruct((rows, 2 * hidden), dtype)
+        consumers = jax.make_jaxpr(lambda product: rounded(product[:, :hidden], product[:, hidden:]))(
+            paired).jaxpr
     region = fused_gemm.Region(
         rows=rows, depth=depth, width=2 * hidden, operands=dtype, result=dtype, precision=precision,
         operand_bytes=float((rows + 2 * hidden) * depth * dtype.itemsize), consumers=consumers,
-        captured_bytes=0.0, output_bytes=float(rows * hidden * dtype.itemsize))
+        captured_bytes=0.0, output_bytes=float(outputs * rows * hidden * dtype.itemsize))
     return fused_gemm.priced(region, target)[2]
 
 

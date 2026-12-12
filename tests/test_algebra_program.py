@@ -332,7 +332,8 @@ def test_a_region_no_rule_may_fire_in_is_recorded_unpriced():
 
 def test_a_program_the_rules_cannot_rewrite_is_kept_as_traced(tmp_path, monkeypatch):
     """A program no rule's left side reads, in its body or a scan's, is kept as traced, unrecorded (row 3279),
-    and each body it leaves is kept in the derivation store for a process holding none of its closings."""
+    and each body it leaves is kept in the derivation store for a process holding none of its closings, its
+    write a stored `miss` and its read a `hit`."""
     from jax.extend.core import Primitive
 
     def stepped(x, step=lambda carry, row: (jnp.tanh(carry + row), carry * 2.0)):
@@ -340,16 +341,20 @@ def test_a_program_the_rules_cannot_rewrite_is_kept_as_traced(tmp_path, monkeypa
 
     monkeypatch.setenv("DEW_DERIVED_DIR", str(tmp_path))
     x = rows(4, (6, 8))[0]
+    counted = dict(report.stored())
     with report.refusals():
         before = jax.make_jaxpr(stepped)(x)
         after = jax.make_jaxpr(algebra.rewritten(stepped))(x)
         assert report.rewrites() == ()
+    wrote = report.stored().get("miss", 0) - counted.get("miss", 0)
     np.testing.assert_array_equal(np.asarray(jax.core.eval_jaxpr(after.jaxpr, after.consts, x)[0]),
                                   np.asarray(jax.core.eval_jaxpr(before.jaxpr, before.consts, x)[0]))
     kept = len(os.listdir(tmp_path / stored.AS_WRITTEN))
     program._STRUCTURAL_CLOSED.clear()
+    counted = dict(report.stored())
     jax.make_jaxpr(algebra.rewritten(lambda x: stepped(x, lambda c, r: (jnp.tanh(c + r), c * 2.0))))(x)
     reread = list(program._STRUCTURAL_CLOSED.values())
+    hits = report.stored().get("hit", 0) - counted.get("hit", 0)
 
     # A user's primitive under a JAX name may leave no decision for a process using JAX's own.
     unsafe = tmp_path / "unsafe"
@@ -362,7 +367,7 @@ def test_a_program_the_rules_cannot_rewrite_is_kept_as_traced(tmp_path, monkeypa
     assert not (unsafe / stored.AS_WRITTEN).exists()
 
     read = [body for body, _ in reread if body is program._AS_WRITTEN]
-    assert kept >= 1 and len(read) == kept, (kept, len(read))
+    assert kept >= 1 and len(read) == kept == hits and wrote >= kept, (kept, len(read), wrote, hits)
 
 
 @jax.jit

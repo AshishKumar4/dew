@@ -36,10 +36,12 @@ def _apart(activation, limit, *, truth: bool = False):
 
 def test_a_gated_mlps_case_runs_at_the_dtype_its_products_run_and_its_price_routes_it():
     """The selector reads the MLP product dtype (fp32 for bf16 rows over fp32 kernels, bf16
-    where the layer states it) and routes by its price (`gated_mlp.priced`): a 4B MLP on an H100 fused, priced
-    once for its layers, a biased one apart unpriced; a `GatedMLP` named apart asks no fused launch."""
+    where the layer states it) and routes by its price (`gated_mlp.priced`) in the epilogue it executes: a 4B
+    MLP on an H100 fused, priced once for its layers, apart where no local remat leaves the gated product
+    after the pair, a biased one apart unpriced; a `GatedMLP` named apart asks no fused launch."""
     from dew.nn.gated_mlp import _paired_cheaper, gated_case
     from dew.nn.mlp import GatedMLP
+    from dew.nn.residuals import recomputing
     from tools.timing_cases import DENSE, TOKENS
 
     x = jnp.zeros((2, 64, FEATURES), jnp.bfloat16)
@@ -69,6 +71,9 @@ def test_a_gated_mlps_case_runs_at_the_dtype_its_products_run_and_its_price_rout
     with jax.default_matmul_precision("highest"):
         routes_of(step, rows, choice="gated_mlp")
     assert _paired_cheaper.cache_info().misses == 2
+    # With no local remat the gated product runs after the pair, so the pair is priced with no epilogue.
+    with jax.default_matmul_precision("default"), recomputing(()):
+        assert routes_of(step, rows, choice="gated_mlp") == [("gated_mlp", "apart")]
 
 
 @pytest.mark.parametrize("products", [fused_products, wide_products], ids=["paired", "wide"])
