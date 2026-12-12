@@ -19,7 +19,6 @@ from reference_error import as_given, assert_as_exact, widened
 from dew.batch import under
 from dew.objectives import Aux, EMASpec, Objective, Ratio
 from dew.optim import OptimConfig
-from dew.state import TrainState
 from dew.training import Trainer, TrainerAdvanced
 
 
@@ -89,15 +88,8 @@ QK_CLIP_SEEDS = 8
 @pytest.mark.parametrize("staged", [False, pytest.param(True, marks=pytest.mark.mesh)],
                          ids=["whole", "staged"])
 def test_a_masked_diffusion_run_clips_its_attention_at_its_pooled_maxima(staged):
-    """An optimizer that holds a QK-Clip, composed however it is (`clips_qk`), has the run ask its
-    objective for the attention logit maxima (`Step.qk_stats`), a masked-diffusion objective's as an
-    LM's, and its update over two pooled microbatches is `scale_by_qk_clip`'s at both microbatches'
-    per-head maximum, on par from float64 over drawn spoken rows (check 1: the step and the clip's own
-    update compile two programs; the step's own update is zero). The second microbatch reads only a
-    token whose embedding, as the mask token's, is zero, so each of its logits is 0, which the run
-    shows reading it first; the first's maxima are the window's after it. A threshold no head reaches
-    moves nothing. Pipelined over two stages, each layer sows its geometry once a microbatch, and the
-    clip reads it as one count (`compact_qk`)."""
+    """Pool QK maxima over both orders of a spoken and a silent batch. Check the real step against
+    the clip alone, including a pipeline that records layer geometry once per microbatch."""
     from dew.diffusion.discrete import MDLM
     from dew.nn.backbones.causal_transformer import CausalTransformer
     from dew.objectives.diffusion.masked import MaskedDiffusionObjective
@@ -122,6 +114,7 @@ def test_a_masked_diffusion_run_clips_its_attention_at_its_pooled_maxima(staged)
     quiet = {"text": jnp.full((rows, 8), silent, jnp.int32)}
     placement = {"mesh": MeshSpec(fsdp=2, stage=2), "microbatches": 2} if staged else {}
 
+    @functools.cache
     def clip(threshold):
         return optax.chain(optax.sgd(0.0), scale_by_qk_clip(threshold))
 
@@ -161,9 +154,11 @@ def test_a_masked_diffusion_run_clips_its_attention_at_its_pooled_maxima(staged)
         """A run over drawn spoken rows: its start, optimizer state, pooled maxima and stepped weights."""
         return trained(.05, said(seed), quiet)
 
+    update = jax.jit(clip(.05).update)
+
     def clipped(start, opt_state, pooled, final):
-        updates, after = jax.jit(clip(.05).update)(jax.tree.map(jnp.zeros_like, start), opt_state, start,
-                                                   qk_stats=heard(pooled))
+        updates, after = update(jax.tree.map(jnp.zeros_like, start), opt_state, start,
+                                qk_stats=heard(pooled))
         return stepped(start, updates, opt_state, after, post_step_order(clip(.05), start))
 
     assert_as_exact(as_given(lambda start, opt_state, pooled, final: final), as_given(clipped), draw,
@@ -197,68 +192,54 @@ def an_accumulating_step_updates_the_optimizer_in_its_commit_alone():
     assert not speculated, speculated
 
 
-def _windowed(skip: bool, seed, *, split: int, steps: int, checked: set, accumulation: int = 1) -> dict:
-    """Read each executable's branch structure once, then check losses, updates and tokens
-    on every draw, including a state handed in mid-window as a restore would."""
+@pytest.mark.parametrize(("split", "accumulation", "steps"), [(2, 1, 3), (1, 2, 4), (2, 2, 4)])
+def test_a_window_commits_once_when_it_fills(split, accumulation, steps):
+    """Compare conditional and separate commits, including a copied mid-window state.
+    Compile once per arithmetic and program. Every draw starts from its own key and fresh buffers."""
     from dew.nn.backbones.causal_transformer import CausalTransformer
     from dew.objectives.lm import LMObjective
     from dew.telemetry.hlo import instructions
     from dew.training.model_flops import prepare_counts
 
-    def built(wide: bool) -> tuple[Trainer, LMObjective]:
-        model = CausalTransformer(vocab_size=64, emb_features=16, num_layers=1, num_heads=2, mlp_features=32,
-                                  max_seq_len=8, dtype=jnp.float64 if wide else jnp.float32)
-        objective = LMObjective(model, 8)
-        return Trainer(objective, optax.adamw(1e-2), key=jax.random.key(int(seed)), split=split,
-                       accumulation=accumulation,
-                       advanced=TrainerAdvanced(skip_nonfinite=skip,
-                                                param_dtype="float64" if wide else None)), objective
-
-    wide = x64()
-    train, objective = built(wide)
+    programs = {}
     rows = split * jax.device_count()
-    drawn = np.random.default_rng([15740, int(seed)])
-    # Each batch's tokens counted as a run counts them (`prepare_counts`), which its commits report.
-    batches = [prepare_counts(objective, {"text": drawn.integers(0, 64, (rows, 9), dtype=np.int32)},
-                              count_model=False) for _ in range(steps)]
-    # The float32 run's own start, drawn narrow and widened where the run is a float64 truth.
-    state = widened_start(built(wide=False)[0] if wide else train)
-    assert isinstance(state, TrainState)
-    step = train.compile(state, batches[0])
-    loaded = train.executable.runtime_executable()
-    if loaded.fingerprint is None or (loaded.fingerprint, skip) not in checked:
-        ops = {op.opcode for module in loaded.hlo_modules() for op in instructions(module)}
-        assert ("conditional" in ops) is skip, (skip, sorted(ops))
-        checked.add((loaded.fingerprint, skip))
-    assert (train._compiled.planned.commit is None) is skip
-    losses, updates, tokens = [], [], []
-    for index, batch in enumerate(batches):
-        if index == 1:
-            # Handed in mid-window: a state its step did not return.
-            state = jax.tree.map(jnp.copy, state)
-        state, loss, _, _, _, committed = step(state, batch)
-        losses.append(np.asarray(loss))
-        updates.append(int(committed.count))
-        tokens.append(np.asarray(committed.tokens))
-    # Each window committed once, at the step that fills it, its tokens counted there and none between.
     closing = ([0] * (accumulation - 1) + [1]) * (steps // accumulation)
-    assert updates == closing, updates
-    assert [bool(np.sum(each)) for each in tokens] == [bool(each) for each in closing], tokens
-    return {"params": state.variables["params"], "losses": np.stack(losses),
-            "updates": np.asarray(updates, np.int32), "tokens": np.stack(tokens)}
+    optimizer = optax.adamw(1e-2)
 
+    def built(seed, skip, wide):
+        model = CausalTransformer(vocab_size=64, emb_features=16, num_layers=1, num_heads=2,
+                                  mlp_features=32, max_seq_len=8, dtype=jnp.float64 if wide else jnp.float32)
+        return Trainer(LMObjective(model, 8), optimizer, key=jax.random.key(int(seed)),
+                       split=split, accumulation=accumulation,
+                       advanced=TrainerAdvanced(skip_nonfinite=skip, param_dtype="float64" if wide else None))
 
-def test_a_split_steps_window_commits_in_a_program_of_its_own():
-    """A split step commits only on its last microbatch and matches the conditional update."""
-    run = functools.partial(_windowed, checked=set(), split=2, steps=3)
-    label = "a split step's window committed in a program of its own"
-    layouts_agree(run, lambda seed: (np.int32(seed),), label, layout=False, reference=True)
+    def run(skip, seed):
+        wide = x64()
+        trainer = built(seed, skip, wide)
+        drawn = np.random.default_rng([15740, int(seed)])
+        batches = [prepare_counts(trainer.objective, {"text": drawn.integers(0, 64, (rows, 9), np.int32)},
+                                  count_model=False) for _ in range(steps)]
+        state = widened_start(built(seed, skip, False) if wide else trainer)
+        key = skip, wide, jax.config.jax_default_matmul_precision
+        if key not in programs:
+            programs[key] = trainer.compile(state, batches[0])
+            loaded = trainer.executable.runtime_executable()
+            ops = {op.opcode for module in loaded.hlo_modules() for op in instructions(module)}
+            assert ("conditional" in ops) is skip, (skip, sorted(ops))
+            assert (trainer._compiled.planned.commit is None) is skip
+        losses, updates, tokens = [], [], []
+        for index, batch in enumerate(batches):
+            if index == 1:
+                state = jax.tree.map(jnp.copy, state)
+            state, loss, _, _, _, committed = programs[key](state, batch)
+            losses.append(np.asarray(loss))
+            updates.append(int(committed.count))
+            tokens.append(np.asarray(committed.tokens))
+        assert updates == closing
+        assert [bool(np.sum(each)) for each in tokens] == list(map(bool, closing))
+        return {"params": state.variables["params"], "losses": np.stack(losses),
+                "updates": np.asarray(updates, np.int32), "tokens": np.stack(tokens)}
 
-
-@pytest.mark.parametrize(("split", "accumulation"), [(1, 2), (2, 2)])
-def test_a_window_spanning_steps_commits_apart_once_it_fills(split, accumulation):
-    """A copied intermediate state must still close its window once, at the correct token count."""
-    run = functools.partial(_windowed, checked=set(), split=split, accumulation=accumulation,
-                            steps=2 * accumulation)
-    label = f"a window of {accumulation} steps at {split} microbatches committed in a program of its own"
+    label = ("a split step's window committed in a program of its own" if accumulation == 1 else
+             f"a window of {accumulation} steps at {split} microbatches committed in a program of its own")
     layouts_agree(run, lambda seed: (np.int32(seed),), label, layout=False, reference=True)
