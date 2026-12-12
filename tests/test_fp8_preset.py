@@ -88,11 +88,13 @@ def test_the_fp8_preset_names_the_recipe_and_keeps_the_runs_dtypes():
 
 def test_a_models_projections_take_the_recipe_or_are_refused_for_their_role_alone():
     """`generation.routes`: `kept_role` refuses the shared expert's gate; the router (fp32 einsum scores)
-    and the untied head (fp32 result kept) reach no recipe product (Train 1223's review F3)."""
+    and the untied head (fp32 result kept) reach no recipe product (Train 1223's review F3). Each projection
+    is counted apart: a join takes one recipe product of several (`test_joined`)."""
     model = mixed()
     tokens = jnp.asarray(np.random.default_rng(0).integers(0, VOCAB, (2, 64)), jnp.int32)
     params = jax.eval_shape(model.init, jax.random.key(0), tokens)
-    with generation.run_precision(FP8), generation.routes() as found:
+    with (generation.run_precision(FP8), generation.chosen(qkv="apart", gate_up="apart"),
+          generation.routes() as found):
         jax.eval_shape(model.apply, params, tokens)
     recipe = [route for route in found if route.choice == "blockwise_fp8"]
     taken = [route for route in recipe if route.kernel != "unquantized"]
@@ -704,8 +706,9 @@ def _summed_recording(module, held, *args):
 
 
 def test_a_delayed_nvfp4_models_every_taken_projection_reads_its_own_history():
-    """Delayed-scaling NVFP4 (row 12721): `joined._recipe_differs` refuses a join the recipe would take,
-    and the recipe chain declines a delayed recipe for the MLPs, each projection then its own."""
+    """Delayed-scaling NVFP4 (row 12721): `joined._recipe_apart` refuses a join under NVFP4, whose tensor
+    scales are each tensor's own, and the recipe chain declines a delayed recipe for the MLPs, each
+    projection then its own."""
     model = mixed()
     tokens = jnp.asarray(np.random.default_rng(0).integers(0, VOCAB, (2, 64)), jnp.int32)
     with generation.run_precision(_delayed_nvfp4()):
@@ -863,7 +866,9 @@ def test_an_mlps_projections_run_as_one_recipe_chain_bitwise_their_projections_a
         return out.reshape(*x.shape[:-1], out.shape[-1])
 
     def retained(variables, x):
-        with recomputing((), retained=(Residual.GATED_PRODUCT,)):
+        # The chain declines a policy keeping the gated product; the projections apart, not joined, are the
+        # ones `apart` writes out (a join's input gradient rounds once, `test_joined`).
+        with recomputing((), retained=(Residual.GATED_PRODUCT,)), generation.chosen(gate_up="apart"):
             return mlp.apply(variables, x)
 
     def regions(graph):
@@ -931,7 +936,8 @@ def _bits(leaf) -> np.ndarray:
 ])
 def test_an_mlp_the_chain_cannot_read_runs_its_projections_apart(kind, activation):
     """`Surrogate`: the chain would pad a custom activation's flattened rows, flatten sequence-split rows
-    past its placement, skip a custom promotion; two kernel dtypes promote apart; no float64 epilogue."""
+    past its placement, skip a custom promotion; two kernel dtypes promote apart; no float64 epilogue. Its
+    gate and up counted apart, not joined (`test_joined`)."""
     from flax.linen.dtypes import promote_dtype as flax_promote_dtype
     from jax.sharding import AbstractMesh, AxisType
 
@@ -960,7 +966,8 @@ def test_an_mlp_the_chain_cannot_read_runs_its_projections_apart(kind, activatio
             jnp.float32 if name == "down_proj" else jnp.bfloat16)} for name in params}}
     placed = (jax.sharding.use_abstract_mesh(AbstractMesh((2,), ("sequence",), axis_types=(AxisType.Auto,)))
               if kind == "a sequence axis" else contextlib.nullcontext())
-    with generation.run_precision(fp8), projection_role("mlp"), placed, widened:
+    with (generation.run_precision(fp8), projection_role("mlp"), generation.chosen(gate_up="apart"), placed,
+          widened):
         graph = jax.make_jaxpr(lambda variables, x: mlp.apply(variables, x))(variables, x)
         out = jax.eval_shape(lambda variables, x: mlp.apply(variables, x), variables, x)
     regions = [equation for equation in equations(graph) if equation.primitive.name == "marked_call"

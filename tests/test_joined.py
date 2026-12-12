@@ -26,6 +26,17 @@ def row_joins(choice: str, *, joins: bool = True):
     return generation.chosen(**{choice: "joined" if joins else "apart"})
 
 
+def recipe_products(recipe: str, function, *args) -> int:
+    """The products the run's `recipe` takes in `function`'s trace over `args` (abstract), forward alone: its
+    routes not unquantized (`projections.RECIPES`)."""
+    from dew.nn.kernels import projections
+
+    with generation.routes() as found:
+        jax.eval_shape(function, *args)
+    choice = projections.RECIPES[recipe].choice
+    return sum(route.choice == choice and route.kernel != "unquantized" for route in found)
+
+
 def dots(function, *args) -> int:
     """The dot products an accelerator's run of `function` executes, its sub-jaxprs' included: of each
     platform choice, the model's own products, where a CPU sums them in float64 and spreads a bias
@@ -180,11 +191,11 @@ def test_a_float32_products_projections_run_apart_where_16_bit_ones_join():
 def test_a_delta_nets_gates_joined_under_a_recipe_are_as_exact_as_apart_from_float64(recipe, request):
     """Under each preset's low-precision recipe, a gated delta net of Qwen3.5-0.8B's 16 value heads, its b
     and a gates 16 wide each and 32 joined, whose row joins them: as exact as the layer with them apart,
-    output and every gradient, from float64 (check 1), every arm quantized as the gates are apart. A join
-    whose product the recipe would quantize where neither gate is (MXFP8's 32-wide blocks), or would not
-    where both are (NVFP4's 16), runs them apart (train 928 F1: joined, MXFP8 took the gates' product
-    on the GPUs whose cells join them); where the recipe takes neither and not their join (the blockwise
-    recipe's 128-wide blocks), they join, one dot fewer."""
+    output and every gradient, from float64 (check 1). A join whose product the recipe would quantize
+    otherwise than the gates apart runs them apart (`joined._recipe_apart`): MXFP8 takes their 32-wide join
+    and neither 16-wide gate (train 928 F1: joined, MXFP8 took the gates' product on the GPUs whose cells
+    join them), NVFP4 takes all three but scales each tensor whole; where the recipe takes neither (the
+    blockwise recipe's 128-wide blocks), they join, one dot fewer."""
     from dew.nn.numerics import NUMERICS_PRESETS, projection_role
 
     numerics = next(each for each in NUMERICS_PRESETS.values()
@@ -203,9 +214,10 @@ def test_a_delta_nets_gates_joined_under_a_recipe_are_as_exact_as_apart_from_flo
 
     x = draw(0)[1]
     with row_joins("delta_gates", joins=False):
-        apart = dots(under(layer.apply), params, x)
+        apart = dots(under(layer.apply), params, x), recipe_products(recipe, under(layer.apply), params, x)
     with row_joins("delta_gates"):
-        assert dots(under(layer.apply), params, x) == apart - (recipe == "blockwise_fp8")
+        joined = dots(under(layer.apply), params, x), recipe_products(recipe, under(layer.apply), params, x)
+    assert joined == ((apart[0] - 1, apart[1]) if recipe == "blockwise_fp8" else apart), (apart, joined)
     assert_joined_as_exact("delta_gates", under(with_gradients(layer.apply)), draw,
                            with_gradients(layer.clone(dtype=jnp.float64).apply),
                            f"the delta net's gates joined under {recipe}",
@@ -332,6 +344,77 @@ def test_an_attention_layers_query_key_and_value_side_by_side_are_as_exact_as_ap
         assert_joined_as_exact("qkv", with_gradients(layer.apply), draw, with_gradients(wide.apply),
                                "query, key and value side by side", seeds=JOINED_SEEDS["qkv", bias])
     assert any(observed.arguments.arguments.get("beside") for observed in launches), launches
+
+
+@pytest.mark.parametrize("recipe", ["blockwise_fp8", "mxfp8", "nvfp4"])
+def test_an_attention_layers_query_key_and_value_under_a_recipe_are_one_product_as_exact_as_apart(recipe):
+    """Under a recipe whose scales are its blocks' alone and which takes an attention layer's query, key and
+    value projections alike (256, 128 and 128 wide, whole blocks of the blockwise recipe's 128 and MXFP8's
+    32), they are one recipe product of their kernels side by side (`joined.concatenated_dense`), their input
+    quantized once: two products fewer than apart, and its output and every gradient on par with apart from
+    float64 (check 1). NVFP4, whose tensor scales are each tensor's own, runs them apart
+    (`joined._recipe_apart`)."""
+    from dew.nn.numerics import NUMERICS_PRESETS, projection_role
+
+    numerics = next(each for each in NUMERICS_PRESETS.values()
+                    if each.low_precision is not None and each.low_precision.recipe == recipe)
+    layer = _attention(bias=False)
+    params = jax.tree.map(lambda leaf: leaf + 0.1 * jax.random.normal(jax.random.key(6), leaf.shape),
+                          layer.init(jax.random.key(4), jnp.zeros((2, 64, 256), jnp.bfloat16)))
+    draw = drawing(params, (2, 64, 256), jnp.bfloat16)
+
+    def under(run):
+        def recipe_run(*operands):
+            with (generation.run_precision(numerics), projection_role("mixer"),
+                  generation.chosen(attention="xla")):
+                return run(*operands)
+        return recipe_run
+
+    x = draw(0)[1]
+    with row_joins("qkv", joins=False):
+        apart = recipe_products(recipe, under(layer.apply), params, x)
+    joined = recipe_products(recipe, under(layer.apply), params, x)
+    assert joined == apart - (0 if recipe == "nvfp4" else 2), (apart, joined)
+    if recipe == "nvfp4":
+        return
+    wide = layer.clone(ctx=dataclasses.replace(layer.ctx, dtype=jnp.float64))
+    assert_joined_as_exact("qkv", under(with_gradients(layer.apply)), draw, with_gradients(wide.apply),
+                           f"query, key and value as one {recipe} product", seeds=JOINED_SEEDS["qkv", False])
+
+
+@pytest.mark.parametrize("recipe", ["blockwise_fp8", "mxfp8"])
+def test_an_mlps_gate_and_up_under_a_recipe_the_chain_declines_are_one_product_as_exact_as_apart(recipe):
+    """A gated MLP's gate and up (256 wide each, 128 deep) under a recipe whose scales are its blocks' alone,
+    where the recipe's chain declines the MLP (a policy keeping its gated product, `GatedMLP._chained`): one
+    recipe product of the two kernels side by side, a product fewer than apart, its output and every gradient
+    on par with apart from float64 (check 1): their input quantized once, each weight block and cotangent
+    block as apart, the input's gradient summed over both before it rounds."""
+    from dew.nn.mlp import GatedMLP
+    from dew.nn.numerics import NUMERICS_PRESETS, projection_role
+    from dew.nn.residuals import Residual, recomputing
+
+    numerics = next(each for each in NUMERICS_PRESETS.values()
+                    if each.low_precision is not None and each.low_precision.recipe == recipe)
+    mlp = GatedMLP(hidden_features=256, out_features=128, activation="swiglu", dtype=jnp.bfloat16)
+    params = mlp.init(jax.random.key(8), jnp.zeros((2, 64, 128), jnp.bfloat16))
+    draw = drawing(params, (2, 64, 128), jnp.bfloat16)
+
+    def under(run):
+        def recipe_run(*operands):
+            with (generation.run_precision(numerics), projection_role("mlp"),
+                  recomputing((), retained=(Residual.GATED_PRODUCT,))):
+                return run(*operands)
+        return recipe_run
+
+    x = draw(0)[1]
+    with row_joins("gate_up", joins=False):
+        apart = recipe_products(recipe, under(mlp.apply), params, x)
+    with row_joins("gate_up"):
+        assert recipe_products(recipe, under(mlp.apply), params, x) == apart - 1
+    assert_joined_as_exact("gate_up", under(with_gradients(mlp.apply)), draw,
+                           with_gradients(mlp.clone(dtype=jnp.float64).apply),
+                           f"a gated MLP's gate and up as one {recipe} product",
+                           seeds=JOINED_SEEDS["recipe gates"])
 
 
 def test_an_attention_layers_training_step_takes_its_input_gradient_chained():
