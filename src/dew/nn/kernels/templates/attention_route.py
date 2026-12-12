@@ -409,7 +409,7 @@ def _by_range(backward: Callable, dout: jax.Array, dtype):
     first = backward(jnp.where(held, scaled, 0))
     active = jnp.any(~held & (dout != 0))
 
-    def merge(main, tail=None, *, power=None):
+    def merge(main, tail=None, *, power=lift):
         if not jnp.issubdtype(main.dtype, jnp.floating):
             return main
         wide = jnp.promote_types(main.dtype, jnp.float32)
