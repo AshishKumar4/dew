@@ -1287,9 +1287,9 @@ class Checkpoints:
             return None
         held: int | None = None
         if self._local_manager is not None or epath.Path(self.local_path).is_dir():
-            manager = self._open_local()
-            if pinned is None or pinned in manager.all_steps():
-                held = pinned if pinned is not None else manager.latest_step()
+            local = self._open_local()
+            if pinned is None or pinned in local.all_steps():
+                held = pinned if pinned is not None else local.latest_step()
         steps = from_every_process(held)
         self._recovery = None
         if len(set(steps)) == 1:
