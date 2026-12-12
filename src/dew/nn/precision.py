@@ -1157,7 +1157,7 @@ EXACT_FLOAT32 = jax.lax.Precision.HIGHEST
 (`exact_float32`'s where its call states none): each user names its reason where it reads it (row 12921)."""
 
 
-def exact_float32[P](precision: P) -> P | jax.lax.Precision | None:
+def exact_float32[P](precision: P) -> P | jax.lax.PrecisionLike:
     """The precision a float32 product whose rounding decides what follows takes (a vocabulary head's, a
     router's, a codebook's distances, a rotation of a cache's keys), each stating its reason where it calls
     this: the one the call states; else, under the fast forms at the configured default precision
@@ -1165,14 +1165,15 @@ def exact_float32[P](precision: P) -> P | jax.lax.Precision | None:
     as IEEE float32 is on an sm100's 12.5%-occupied CUDA cores), three bf16 passes on a TPU, whose
     default's one rounds a router's logits past the references' choice; else IEEE float32 under the
     accurate forms at the default precision, as the references' torch float32 matmul multiplies, and the
-    configured precision where it is above the default (`ACCURATE`'s 'highest'). A product that is a
+    configured precision where it is above the default (`ACCURATE`'s 'highest'), named, never None, so a
+    caller reading which product a head took (`chunked.head_products`) reads it. A product that is a
     reference or an oracle whatever the run (the attention template's reference, the algebra's generation)
     names `EXACT_FLOAT32` itself."""
     if precision is not None:
         return precision
     if rounds_products():
         return jax.lax.Precision.HIGH
-    return EXACT_FLOAT32 if asks_default_precision(None, configured=True) else None
+    return EXACT_FLOAT32 if asks_default_precision(None, configured=True) else effective_precision(None)
 
 
 def configurable_precision(precision: jax.lax.PrecisionLike) -> bool:
