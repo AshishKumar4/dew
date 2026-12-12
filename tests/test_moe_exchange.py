@@ -39,7 +39,6 @@ def expert_loop(x, weights, indices, kept, parameters):
 CAPACITY_SEEDS = 16
 
 
-@pytest.mark.mesh(devices=4)
 # Every pair of a case, a dispatch and a mesh once (each dispatch over each mesh, each case under each
 # dispatch and over each mesh): the three choose apart in the code, and their pairs meet in it.
 CAPACITY_CELLS = [("whole-sequences", "global", "expert2-fsdp2"), ("whole-sequences", "exchange", "expert4"),
@@ -48,6 +47,7 @@ CAPACITY_CELLS = [("whole-sequences", "global", "expert2-fsdp2"), ("whole-sequen
 CAPACITY_MESHES = {"expert2-fsdp2": MeshSpec(expert=2, fsdp=2), "expert4": MeshSpec(expert=4)}
 
 
+@pytest.mark.mesh(devices=4)
 @pytest.mark.parametrize(("case", "dispatch", "mesh"), CAPACITY_CELLS,
                          ids=["-".join(cell) for cell in CAPACITY_CELLS])
 def test_capacity_drops_compute_maxtexts_experts(maxtext, case, dispatch, mesh):
@@ -98,8 +98,9 @@ def test_capacity_drops_compute_maxtexts_experts(maxtext, case, dispatch, mesh):
     layer = dropless.clone(dispatch=dispatch, capacity_factor=shape["factor"])
     spec = CAPACITY_MESHES[mesh]
     mesh = spec.build(jax.devices()[:4])
-    if shape["batch"] % mesh.size == 0 and spec.fsdp > 1:
-        # The forward sends bf16 operands. The gather's tangent carries fp32 master directions.
+    if spec.fsdp > 1 and (shape["batch"] % mesh.size == 0 or dispatch == "exchange"):
+        # The forward sends bf16 operands, the exchange's rows padded to the mesh before they split. The
+        # gather's tangent carries fp32 master directions.
         params, values = draw(0)
         with jax.set_mesh(mesh):
             graph = jax.make_jaxpr(layer.clone(dtype=jnp.bfloat16).apply)(params, values, weights, indices)

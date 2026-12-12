@@ -203,10 +203,11 @@ SETTINGS = {"mla_v3": "v3", "mla_v3n": "v3n", "mla_v32": "v32"}
 
 
 @attending("reference")
-# Each layer unquantized, and each format once beside it: V3's latent cache in float8, V3.2's (its index
-# keys beside it) in int8.
-@pytest.mark.parametrize(("name", "quantized"), [("mla_v3", None), ("mla_v3", "float8_e4m3fn"),
-                                                 ("mla_v32", None), ("mla_v32", "int8")])
+# Each layer unquantized and V3 in each format (int8 unrotates its latent before expanding it, float8 has no
+# rotation); V3.2 (its index keys beside the latent, the query rotated) in int8.
+@pytest.mark.parametrize(("name", "quantized"), [("mla_v3", None), ("mla_v3", "int8"),
+                                                 ("mla_v3", "float8_e4m3fn"), ("mla_v32", None),
+                                                 ("mla_v32", "int8")])
 def test_a_paged_latent_cache_decodes_what_the_compact_cache_decodes(name, quantized):
     """A latent attention's cache takes the layer's layout: paged, it keeps every slot bit for bit as the
     compact cache keeps it at the same format, values moved without arithmetic, and decodes each step on
