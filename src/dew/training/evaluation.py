@@ -1090,7 +1090,7 @@ class Evaluator[L, E]:
         on the host. Previews, episodes and host-staged models warm with their usual scoring pass."""
         return not self.layout.host and not plan.preview and all(
             not episodic(suite.data) and self.objective._reports_by_program(
-                loss=loss, evaluate=bool(suite.metrics) or plan.scored_to is not None)
+                loss=loss, evaluate=bool(suite.metrics) or plan.keep_scores)
             for _, suite, loss in self.scored(plan, plan.midway_suites()))
 
     def warm(self, plan: FitPlan, state: TrainState, shardings: Placement[TrainState],
@@ -1111,8 +1111,8 @@ class Evaluator[L, E]:
         if not plan.evaluates:
             return
         # A warming pass writes nothing; an evaluation writes what it scores where the run says where.
-        both = batches is None and plan.evaluates_midway and plan.scored_to is not None
-        kinds = (False, True) if both else (plan.scored_to is not None,)
+        both = batches is None and plan.evaluates_midway and plan.keep_scores
+        kinds = (False, True) if both else (plan.keep_scores,)
         averaged = self.averaged(state, shardings)
         # The step the objective's schedules read, of the dtype `schedule_step` reads it in.
         counters = {name: np.ones(getattr(state, name).shape, getattr(state, name).dtype)

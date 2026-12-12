@@ -162,7 +162,8 @@ class FitPlan:
     startup: Startup
     """The run's startup phases, timed from its plan's first read of its data on (`run_data`)."""
     scored_to: str | None = None
-    """Where each evaluation writes every validation batch's scoring artifacts (`Evaluation.run`)."""
+    keep_scores: bool = False
+    """Rank zero's decision to write artifacts. Only the writer needs the output path."""
     best: tuple[Best, ...] = ()
     stop: Plateau | None = None
     pause: tuple[int | None, int | None, int | None] = (None, None, None)

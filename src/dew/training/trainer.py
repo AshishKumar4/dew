@@ -1412,10 +1412,9 @@ class Trainer(Generic[Loss, Effects]):
                                                  tokens=tokens, accumulation=self.accumulation,
                                                  checkpointed=self.checkpoints is not None,
                                                  examples=self._shape.examples)
-        # A preview is the tracker's, which rank 0 alone may hold: its ask is the pool's, so every rank
-        # refuses it or none does, where one refusing alone would leave its peers at the next collective
-        # (audit P02).
-        previewed = bool(broadcast_from_process_zero(preview and self.tracker is not None))
+        # Every rank compiles and runs the programs root needs for its tracker and artifact files.
+        previewed, keep_scores = broadcast_from_process_zero(
+            (preview and self.tracker is not None, scored_to is not None))
         # Its refusals each rank's own checks make (an objective's preview refusal, its run tokenizer),
         # agreed: a rank refusing alone leaves its peers at the next collective (train 1421's F1).
         agreed("fit preflight", functools.partial(
@@ -1425,7 +1424,8 @@ class Trainer(Generic[Loss, Effects]):
             dataset=loader, steps=steps, log_every=logged, eval_every=evaluated, tokens=tokens,
             checkpoint_every=saved, checkpoint_final=checkpoint_final, local_every=local,
             metrics=metrics, preview=previewed, best=selection, stop=plateau,
-            suites=suites, pause=pause, scored_to=None if scored_to is None else os.fspath(scored_to),
+            suites=suites, pause=pause, keep_scores=keep_scores,
+            scored_to=None if scored_to is None else os.fspath(scored_to),
             held_best=restore_best and self.checkpoints is None, restore_best=restore_best, observe=observe,
             summaries=tuple(summaries), startup=startup, declared=declared, branches=() if cooldowns is None
             else cooldowns.branches(steps, tokens, self.accumulation, self._shape.examples))
