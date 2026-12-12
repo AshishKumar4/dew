@@ -1502,18 +1502,6 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
     score_slopes: tuple[int, int] = (0, 0)
     score_reads: tuple[bool, bool] = (False, False)
 
-    def completed(self, ba: tokamax.BoundArguments, config: Hashable) -> Hashable:
-        """Equivalent pins need one caller as well as one kernel body. Keep invalid
-        overrides visible to legal(), including every override on a query-only pin.
-        """
-        if not isinstance(config, BackwardTiles) or config.fused or self.query_only:
-            return config
-        defaults = {"dkv_family": config.family, "dkv_consumers": config.consumers,
-                    "dkv_stages": config.stages, "dkv_blocks": (config.block_q, config.block_k),
-                    "dkv_columns": config.columns}
-        implicit = {name: None for name, value in defaults.items() if getattr(config, name) == value}
-        return dataclasses.replace(config, **implicit) if implicit else config
-
     def emitted(self, config: Hashable, kernel: str) -> Hashable:
         """Two separate walks carry their own schedule in the compiled kernel name."""
         if isinstance(config, BackwardTiles) and not config.fused:

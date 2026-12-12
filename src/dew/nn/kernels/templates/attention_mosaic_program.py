@@ -402,6 +402,13 @@ class BackwardTiles:
     def __post_init__(self):
         if self.stages < 1:
             raise ValueError(f"{self}: one stage or more")
+        # Pins enter the JAX trace context before admission. Canonicalize identical
+        # ring and column choices here, keeping invalid overrides on fused pins.
+        if not self.fused:
+            if self.dkv_stages == self.stages:
+                object.__setattr__(self, "dkv_stages", None)
+            if self.dkv_columns == self.columns:
+                object.__setattr__(self, "dkv_columns", None)
 
 
 def _width(width: int, family: mosaic.Family, dtype) -> int:
