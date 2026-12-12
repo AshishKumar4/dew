@@ -397,7 +397,7 @@ def _located(ref, transforms) -> "tuple | frozenset[tuple]":
     one-entry slice of an axis, which keeps it, last: a gathered ring's slot mbarrier, `gathered.Ring`), else
     the ref whole. Two locations share memory where one's indices are a prefix of the other's (`_overlaps`):
     a consumer's two chunk buffers, keyed by its own index alone, read as one buffer, so its double-buffered
-    stores raced (base review f86cb5b03's witness at 128 x 256). Through a gather (an indexer's array of
+    stores raced. Through a gather (an indexer's array of
     indices), the blocks of the ref it reaches (`_reached`)."""
     transforms = list(transforms or ())
     if any(_selects_none(transform) for transform in transforms):
@@ -413,7 +413,7 @@ def _located(ref, transforms) -> "tuple | frozenset[tuple]":
     for transform in transforms:
         if getattr(transform, "indices", None) is None:
             # A transform that moves axes (a transpose, a reshape): later indices are not the base's
-            # coordinates, so the location stops at the prefix known (base review 2e4651b2e F3). A tiling's,
+            # coordinates, so the location stops at the known prefix. A tiling's,
             # a swizzle's or a bitcast's changes the trailing axes alone, the leading ones indexed as before.
             if _moves_axes(transform):
                 return (ref.name, *found) if found else (ref.name, None)
@@ -437,9 +437,7 @@ def _located(ref, transforms) -> "tuple | frozenset[tuple]":
 
 
 def _selects_none(transform) -> bool:
-    """Whether `transform` is an indexer of a static zero extent, a slice of no entry or a gather of no index:
-    an access through it touches nothing, whatever its other indices are (the base review of 369d0ad7b,
-    F2: `ref.at[[0, 1]].at[row, :0]`, at a row the checker does not evaluate, read the ref whole)."""
+    """A static empty slice or gather touches nothing, even when another index is unknown."""
     indices = getattr(transform, "indices", None)
     if indices is None:
         return False
@@ -461,18 +459,9 @@ def _moves_axes(transform) -> bool:
 
 
 def _reached(ref, transforms: list) -> "tuple | frozenset[tuple]":
-    """A gather's location (`_located`): the ref's elements its indexers reach, each indexer's indices
-    applied as NumPy indexes an array (JAX's `NDIndexer` lays a gather's axes out as NumPy's advanced
-    indexing does) to the places of the shape the first reads, so every view axis composes into the ref's
-    coordinates (`ref.at[[[0, 1], [2, 3]]].at[1, 0]`, a `(4,)` ref's element 2), as the blocks of them it
-    reaches whole (`_blocks`): one block's location, a set of several's, and an empty selection's no block,
-    which touches nothing (row 8978 and the base reviews of 2e043406d, 71686face, 8c1c9efca, 31b5fe85b,
-    8a5405c55 and 839bb19de: a gather crashed, lost an alias, located a cell at its row, flattened a
-    rank-two gather, raised on an empty one or on a pick the checker does not evaluate, or read an empty one
-    whole). A transform moving axes, or an indexer of an index or a slice's start the checker does not
-    evaluate (None to it; of 369d0ad7b, F1: `ref.at[[0, 1]].at[pl.ds(row, 1), 0]` raised), leaves the
-    elements reached before it, every one it could reach among them: the ref whole before the first
-    indexer."""
+    """Compose gather indices in NumPy's advanced indexing order and group the selected elements
+    into blocks. An empty selection touches nothing. At an unknown index or an axis transformation,
+    keep every location still reachable from the known prefix."""
     places, shape = None, None
     for transform in transforms:
         indices = getattr(transform, "indices", None)
@@ -755,12 +744,8 @@ def _lowered(body, avals, scalars: dict[int, int]) -> list[tuple[str, int | None
 
 
 def _lowered_reads(body: gathered.Gathers, avals, parity: int) -> list[tuple[str, int | None]]:
-    """A load warp's reads of its step's entries (where it reads them ahead: `gathered.Held.entry`) as the
-    production body's lowered loads state them (`gathered.Gathers.__call__`, lowered whole over its operands'
-    memrefs, `parity` the step's operand): each a `"read"` of the parity its address takes (`_walked`; base
-    review 0991196fb F2: the read was stated from the operand; head review of 0099a4701 F2: read from a Held
-    the checker built, a body handing on another parity passed). Its TMA copies, which `_gathers` counts from
-    the body's tiles, are issued nowhere."""
+    """Read each parity from the lowered load address, including reads ahead. A body's actual
+    address can disagree with its input parity. The TMA copies are counted separately."""
     source, rows, slot, barrier, _, entries, _ = avals
     # One stage's slot and barrier, as a kernel hands the body its ring's step: the walk's avals hold every
     # stage's (`_gathers`' `(slot, stage)`).
@@ -831,14 +816,8 @@ def _element(dtype):
 
 
 def _walked(block, memory, state: dict | None = None) -> list[tuple[str, int | None]]:
-    """The entries' events of `block`'s ops, in order, each with its argument: a cp.async group writing
-    `memory` (`"fill"`: its copies, committed, one a half of `memory`'s two steps its copies' addresses
-    write, `_half`), a wait for such groups seen by the warp's every lane (`"fill_wait"`, the groups it
-    leaves in flight: its `n`, at the warp barrier after it, a lane's copy its own till the warp meets: base
-    review 760be77fe F4), a load from `memory` (`"read"`, the parity its first index takes where a constant
-    states it). An op's regions are walked, a branch on a constant condition down its taken region alone,
-    a copy in any region counted toward the next commit and a wait toward the next barrier (`state`, shared
-    down the walk)."""
+    """Follow lowered copies, commits and reads in order. A fill lands at the warp barrier
+    following its wait. A constant branch contributes only its taken region."""
     state = {"copies": set(), "waited": None} if state is None else state
     found = []
     for op in block.operations:
@@ -872,10 +851,7 @@ def _memref_shape(memory) -> tuple[int, ...]:
 
 
 def _half(pointer, height: int) -> int:
-    """The half of a two-step entries memref (`height` entries a step) a cp.async copy's destination
-    `pointer` (its `llvm.getelementptr` from the memref's base) writes: its index's constant part over the
-    step's entries, its lane's own row below `height` (base review 9d013a4b9 F1: the destination was the
-    operand's parity, so a copy into the other half passed)."""
+    """Find the destination half from the copy's pointer. Each lane's row lies below `height`."""
     [index] = pointer.owner.operands[1:]
     return _constant_part(index) // height
 
@@ -938,8 +914,7 @@ def _started(self: _Interpreter, body: gathered.Started, values, located, extent
     """A load warp's start of its step's entries (`gathered.Started`, every ring's before its one drain and
     any ring's gathers), its events its lowered ops' (`_lowered`): a tile's first step its own fill of them,
     one asynchronous write of the half its copies' addresses take. Each start is the warp's next logical
-    step over the entries (`entry_steps`), which its fills and reads carry (base review 571a5ee10 F2: a read
-    of a parity a stale step filled passed)."""
+    step over the entries (`entry_steps`). Fills and reads must agree on the step as well as parity."""
     del extent_of
     entries, _, parity, held = located
     parity, held = (int(np.asarray(_governing(value, "an entry's parity"))) for value in (parity, held))
@@ -1401,8 +1376,7 @@ def _joined(one: dict, other: dict) -> dict:
 def _drained(program: list, position: int) -> set[int]:
     """The positions of the fills a thread's `fill_wait` at `position` of `program` waits for: cp.async's
     wait for every group but its `n` latest (its argument), each issued before it; the one statement the
-    explorer's hold (`_Protocol.moves`) and the order's landings (`_Order.moved`) read (base review 9d013a4b9
-    F3)."""
+    explorer's hold (`_Protocol.moves`) and the order's landings (`_Order.moved`) read."""
     issued = [at for at in range(position) if program[at].kind == "fill"]
     return set(issued[:max(len(issued) - (program[position].argument or 0), 0)])
 

@@ -898,9 +898,11 @@ def compiled_alone(lowered: jax.stages.Lowered, options: jax.stages.CompilerOpti
                     walk(inner)
 
     walk(module.operation)
-    # Each kernel once, by its name and launch, as its program's evidence names it (`kernel_bodies`), its
-    # binary the launch's its call names (`KernelCall.caller`).
-    bodies = kernel_bodies(operations)
+    # A Mosaic name identifies one body. XLA assigns Triton indices only at compile time,
+    # so clone each distinct call here even when several shapes share the same name.
+    bodies = kernel_bodies(call for call in operations if call.kind == "mosaic_gpu")
+    bodies.update({f"triton:{i}:{call.name}": call for i, call in enumerate(operations)
+                   if call.kind == "triton"})
     calls = {name: operations[call] for name, call in bodies.items()}
     for call in calls.values():
         config = ir.DictAttr(call.attributes["mhlo.backend_config"])
