@@ -630,9 +630,14 @@ def _staged_launches(generation_name: str, dtype, width: int, hooks: tuple, *, s
     fwd = attention_triton.TritonForward(score_kinds=score_kinds)
     bwd = attention_triton.TritonBackward(score_kinds=score_kinds)
     forward, backward = (tokamax.BoundArguments(op, arrays) for op in (fwd, bwd))
-    legal = [tile for tile in STAGED_TILES if fwd.takes(forward, tile, target)
-             and (not step or bwd.takes(backward, joint(tile), target))]
-    configs = legal or [attention_triton.Tiles(32, 32, 8, 2)]
+    def takes(tile):
+        return fwd.takes(forward, tile, target) and (not step or bwd.takes(backward, joint(tile), target))
+
+    configs = [tile for tile in STAGED_TILES if takes(tile)]
+    if not configs:
+        wide = attention_triton.Tiles(32, 32, 8, 2)
+        assert takes(wide), (generation_name, dtype, width, hooks, step)
+        configs.append(wide)
     spans = template.spans(512, 512, 1, causal=True)
     params, initial = jax.eval_shape(lambda: draw(0))
 
@@ -667,17 +672,24 @@ def _staged_launches(generation_name: str, dtype, width: int, hooks: tuple, *, s
     assert "error" not in record and "shared" not in record, record
     staged: dict[tuple[str, object], tuple[int, attention_triton.Staging]] = {}
     for binary in record["binaries"]:
-        if binary["launch"] is None or binary["shared"] is None:
-            continue
-        kernel, launch = binary["kernel"], report.traced(binary["launch"])
+        kernel = binary["kernel"]
+        assert binary["launch"] is not None and binary["shared"] is not None, binary
+        launch = report.traced(binary["launch"])
+        assert launch is not None, binary
         if kernel.startswith("attention_forward"):
             op = attention_triton.TritonForward(score_kinds=score_kinds, scaled=kernel.endswith("_scaled"))
             staging = op.staging(tokamax.BoundArguments(op, arrays), launch.config, target)
         else:
-            counted = (attention_triton._dq_staging if kernel == "attention_dq"
-                       else attention_triton._dkv_staging)
+            counted = {"attention_dq": attention_triton._dq_staging,
+                       "attention_dkv": attention_triton._dkv_staging}[kernel]
             staging = counted(backward, launch.config, target, score_kinds)
         staged[(kernel, launch.config)] = (binary["shared"], staging)
+    forwards = {cfg for kernel, cfg in staged if kernel.startswith("attention_forward")}
+    assert set(configs) <= forwards, (configs, staged)
+    if step:
+        required = {(kernel, joint(tile)) for tile in configs
+                    for kernel in ("attention_dq", "attention_dkv")}
+        assert required <= staged.keys(), required - staged.keys()
     return staged
 
 
@@ -694,7 +706,6 @@ def test_a_triton_launchs_shared_memory_is_what_triton_allocates(names):
         for step in ((False, True) if folded else (True,)):
             staged = _staged_launches(gen, dtype, width, hooks, step=step, natural=not folded,
                                       earlier=earlier)
-            assert staged
             for (kernel, cfg), (launched, staging) in staged.items():
                 if staging.whole:
                     assert staging.bytes >= launched, (name, kernel, cfg, staging, launched)

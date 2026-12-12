@@ -190,6 +190,27 @@ def _launches(fn, *operands) -> set[str]:
     return found
 
 
+def test_qsa_only_ranks_keys_when_a_complete_block_can_be_omitted():
+    """A short packed batch takes ordinary attention. A longer call can discard a key block."""
+    from test_mixers import KIND_FIELDS, packed_row, tiny
+
+    from dew.registry import mixers
+
+    fields, _ = KIND_FIELDS["qsa_attention"]
+    model = tiny(mixer=mixers.build("qsa_attention", **fields))
+    budget, ratio = fields["indexer_budget"], fields["indexer_compress_ratio"]
+    ids = jnp.arange(budget + ratio, dtype=jnp.int32)[None]
+    params = jax.eval_shape(model.init, jax.random.key(0), ids[:, :budget])
+
+    def ranks(row, **kwargs):
+        traced = jax.make_jaxpr(lambda p, x: model.apply(p, x, train=True, **kwargs))(params, row)
+        return any(eq.primitive is jax.lax.top_k_p for eq in equations(traced.jaxpr))
+
+    row, at = packed_row(ids[:, :2], (1, 1))
+    assert not ranks(row, coordinates=at)
+    assert not ranks(ids[:, :-1]) and ranks(ids)
+
+
 @pytest.mark.parametrize("batch", [
     (("causal", jnp.bfloat16), ("key-lengths", jnp.bfloat16),
      ("block-causal-documents-window", jnp.bfloat16), ("valid-documents-window-places", jnp.bfloat16)),
