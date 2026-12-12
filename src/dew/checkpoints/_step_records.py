@@ -54,18 +54,20 @@ class Selected:
         from dew.checkpoints._payloads import RESUME
 
         alone = pool_size() == 1
-        local = checkpoints._local_latest() if prepared is None or prepared.step == prepared.local else None
         if prepared is None or prepared.step is None:
+            local = checkpoints._local_latest()
+
             def newest() -> int | None:
                 return checkpoints._newest(RESUME, local)
 
-            step = newest() if alone else agreed_same("resume checkpoint", newest)
+            step = newest() if alone else agreed_same("newest checkpoint", newest)
             if prepared is not None and step is not None:
                 raise ValueError(f"a checkpoint appeared in {checkpoints.directory} after preparation")
             if step is None:
                 return cls(None, local, {})
         else:
             step = prepared.step
+            local = checkpoints._local_latest(pinned=step) if prepared.local == step else None
             if step == prepared.local and step != local:
                 raise ValueError(f"local checkpoint {step} is no longer available in {checkpoints.directory}")
 
