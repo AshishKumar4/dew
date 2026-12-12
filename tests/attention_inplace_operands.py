@@ -1,19 +1,5 @@
-"""Row 3180: a Mosaic launch that adds into two buffers in place is on par in the route's own program.
-
-The Mosaic backward's one launch (`BackwardTiles.fused`: the queries-first launch, and the shared-keys one at
-width 256) adds each query head's dK and dV into its key head's own, refs it hands the custom call as
-operands aliased to its outputs (`output_to_operand_aliasing`). Two zeroed refs lowered to one `broadcast`,
-and where the route's program gives the call an operand that is a slice (a training forward's stacked rows,
-sliced to the maxima and denominators), XLA's dynamic-slice fusion rewriter wraps the call in a fusion whose
-operands it deduplicates: one parameter for both aliased operands, which copy insertion gives one buffer for
-both outputs, so dK and dV both held dK + dV. A backward alone in its own program is not wrapped, so the
-Mosaic backward's own cells (called with the residuals as arguments) never saw it. The dK/dV launch's hook
-gradients
-(`attention_mosaic_dkv._dkv_launched`) are such refs too: two key parameters, or two tile parameters, of one
-shape were one buffer alike, which the kernel matrix's bias cells hold (tests/attention_matrix.py: two key
-or two tile parameters, the route's training step). The route's training steps through the one launch on an
-H100, on par with the reference path's (check 1), hold the rest.
-"""
+"""GPU-tier cells verifying in-place aliased Mosaic fused backward launches hold Check 1 inside the route's
+full forward+backward XLA program (`output_to_operand_aliasing` / dynamic-slice fusion)."""
 
 import jax
 import jax.numpy as jnp
@@ -43,20 +29,14 @@ CALLS = {
     "producer-128": (128, 8, 2, TILES(64, 64, 2, 2, fused=True, family="wgmma")),
     "shared-256": (256, 8, 4, TILES(64, 64, 2, 2, fused=True, family="wgmma.fed", shared_keys=True)),
 }
-"""The one launch's forms on an H100, by head width: the queries-first launch at widths 64 and 128, on the
-fed layout and on its producer's (`attention_mosaic.producer_raised`), and the shared-keys launch at 256
-(`MosaicBackward.derived`'s picks where it takes one launch), 8 query heads over 2 or 4 key heads, each
-pinned so the check holds wherever the derived default goes."""
-LENGTH = 1024
-HEADS = 8
-SEEDS = 8
+LENGTH, HEADS, SEEDS, WINDOW = 1024, 8, 8, 256
+SPANNED = {"fused-64": 64, "fused-128": 128}
+
+
 def _route(causal: bool, implementation: AttentionImpl = "template"):
-    """The route's training step: the gradients of `sum(attention * dout)` through `implementation`, the sum
-    at least fp32 (`at_least_fp32`), so its float64 twin sums in float64."""
     def step(query, key, value, dout):
-        def loss(query, key, value):
-            out = scaled_dot_product_attention(query, key, value, implementation=implementation,
-                                               causal=causal)
+        def loss(q, k, v):
+            out = scaled_dot_product_attention(q, k, v, implementation=implementation, causal=causal)
             summed = at_least_fp32(out.dtype)
             return (out.astype(summed) * dout.astype(summed)).sum()
 
@@ -66,25 +46,22 @@ def _route(causal: bool, implementation: AttentionImpl = "template"):
 
 
 def _terms(keep, *, output: bool = False):
-    """The float64 terms (`traced_attention_terms`) over the keys each query keeps: traceable under
-    `jax.make_jaxpr` during GPU prepare, returning `(out, dq, dk, dv)` when `output` else `(dq, dk, dv)`."""
     def terms(query, key, value, dout):
         found = traced_attention_terms(query, key, value, dout, jnp.asarray(keep))
         return tuple(found) if output else tuple(found[1:])
+
     return terms
+
 
 @ON_HOPPER
 @pytest.mark.parametrize("causal", [True, False], ids=["causal", "full"])
 @pytest.mark.parametrize("name", CALLS)
 def a_routes_one_launch_backward_is_on_par_on_an_h100(name: str, causal: bool) -> None:
-    """The route's training step through the template on an H100, its backward pinned to the one launch
-    (`CALLS`), on par with the reference path's (check 1): the step's program holds the forward and the
-    backward, whose launch the dynamic-slice fusion wrapped (row 3180)."""
     width, heads, kv_heads, config = CALLS[name]
 
-    def ours(*operands):
+    def ours(*inputs):
         with tuning.pinned({attention_mosaic.MosaicBackward: config}):
-            return _route(causal)(*operands)
+            return _route(causal)(*inputs)
 
     assert_as_exact(jax.jit(ours), jax.jit(_route(causal, "reference")),
                     operands(width, heads, kv_heads, jnp.bfloat16),
@@ -92,19 +69,9 @@ def a_routes_one_launch_backward_is_on_par_on_an_h100(name: str, causal: bool) -
                     terms=_terms(kept(LENGTH, LENGTH, causal=causal)))
 
 
-WINDOW = 256
-SPANNED = {"fused-64": 64, "fused-128": 128}
-"""Spanned call widths: a packed windowed causal call, three documents and padding over 1024 keys (ids from
-1: 0 is padding), a window of 256, 8 query heads over 2."""
-
 def one_launch(width: int, step_operands: tuple) -> TILES:
-    """The one launch on wgmma's fed rings that the backward's derivation gives the spanned call at `width`
-    on this GPU (`MosaicBackward.derived`'s search over the fed layout,
-    `attention_mosaic_derivation._derived`, each config held to this GPU's legality): the config the call's
-    backward is pinned to, whichever the derivation takes over that layout here."""
     query, key, value, dout = step_operands
     spans = _spans()
-    # The residuals' shapes alone: legality reads no value.
     _, *residuals = jax.eval_shape(lambda q, k, v: attention_mosaic.forward(
         q, k, v, spans, None, residuals=template.Kept.SPLIT), query, key, value)
     op, args = attention_mosaic._backward_call(query, key, value, spans, None, dout, tuple(residuals),
@@ -120,36 +87,29 @@ def one_launch(width: int, step_operands: tuple) -> TILES:
                                                  lambda config: op.legal(ba, config, target),
                                                  least_held=attention_mosaic_derivation._role_rows,
                                                  overlapped=True)
-    assert taken is not None, f"no one launch on wgmma's fed rings holds row 3171's call at width {width}"
+    assert taken is not None, f"no one-launch fed-ring config holds packed windowed call at width {width}"
     return taken
 
 
 def _segments() -> np.ndarray:
-    """Row 3171's segment ids `[1, LENGTH]`: three documents, then padding (0)."""
     lengths = (300, 400, 200)
-    padding = np.zeros(LENGTH - sum(lengths), int)
-    return np.concatenate([np.repeat(np.arange(1, 4), lengths), padding])[None]
+    return np.concatenate([np.repeat(np.arange(1, 4), lengths), np.zeros(LENGTH - sum(lengths), int)])[None]
 
 
 def _spans() -> template.KeySpans:
-    """Row 3171's spans: its documents, causal, under a window of WINDOW."""
     return template.spans(LENGTH, LENGTH, 1, causal=True, sliding_window=WINDOW,
                           segment_ids=jnp.asarray(_segments(), jnp.int32))
 
 
 def _spanned(width: int, implementation: str):
-    """Row 3171's training step through the route (`attention_route.attend`) or the template's reference path:
-    the output, and the gradients of `sum(out * dout)` of the query, key and value, and the keys each query
-    keeps."""
     segments = _segments()
 
     def step(query, key, value, dout):
         spans = _spans()
 
-        def attended(query, key, value):
-            if implementation == "reference":
-                return jnp.asarray(template.reference(query, key, value, spans))
-            return jnp.asarray(attention_route.attend(query, key, value, spans))
+        def attended(q, k, v):
+            return jnp.asarray(template.reference(q, k, v, spans) if implementation == "reference"
+                               else attention_route.attend(q, k, v, spans))
 
         out, pull = jax.vjp(attended, query, key, value)
         return (out, *pull(dout))
@@ -160,9 +120,6 @@ def _spanned(width: int, implementation: str):
 @ON_HOPPER
 @pytest.mark.parametrize("name", SPANNED)
 def a_span_calls_one_launch_is_on_par_on_an_h100(name: str) -> None:
-    """Row 3171's packed windowed call through the route on an H100, its backward pinned to the first one
-    launch this GPU takes for it (`one_launch`), on par with the reference path's (check 1): its dK and dV,
-    wrong and unrepeatable there before row 3180's fix, on par with it (ET-SPAN-h100)."""
     width = SPANNED[name]
     step, keep = _spanned(width, "template")
 

@@ -1,6 +1,4 @@
-"""The attention template's Mosaic GPU fused backward queries first (`attention_mosaic_backward`): the fast
-form's one launch of a call whose score hook takes no parameters, each consumer's keys resident over the
-query tiles that read them, its dK and dV, and each tile's dQ added into dQ."""
+"""Mosaic GPU/TPU queries-first fused backward launch (dQ, dK, and dV in one kernel)."""
 
 import dataclasses
 import functools
@@ -35,6 +33,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     _Spans,
     _streamed,
     _views_of,
+    alike_places,
     bounding_keys,
     dq_shared,
     head_first,
@@ -68,42 +67,26 @@ from dew.nn.kernels.templates.attention_mosaic_scores import (
 
 @dataclasses.dataclass(frozen=True)
 class FusedStaging:
-    """The fused launch's shared-memory staging plan for one target's `shared_limit`: its dQ add stage's
-    buffer count, its streamed per-row statistics count, whether dK/dV store typed, and the resulting
-    `(scoped, streams, after)` allocations shared by resource planning (`MosaicBackward._scopes`) and
-    emission (`_fused_launch`)."""
+    """Shared-memory staging plan for `_fused_launch` and `MosaicBackward._scopes`."""
 
     buffers: int
     streamed: int
     typed: bool
     allocations: tuple[list, dict | mosaic_sm80.Pipeline, list]
     shared: bool
-    """Whether its consumers share dQ by its columns (`dq_shared`'s admission of the call), which its
-    allocations' layout holds and its launch's refs, steps and walk follow."""
     dq_chunk: int
-    """Column strip width computed and added per dQ strip (`dq_strip_width`); equals `width` when
-    unstripped."""
     fused_across: bool = False
-    """Whether paired consumers sum and add dQ through one shared tiled staging (`CpAsync.added_across`)."""
 
 
 def dq_summed(family: mosaic.Family, consumers: int) -> bool:
-    """Whether a fused launch's consumers sum each query tile's dQ between them before one add
-    (`across.summed_across`): consumers each holding their own keys and walking every streamed step paired
-    (`Transport.walks_streamed`), on a family whose adds are element-wise atomics in global memory without a
-    shared stage (`Transport.adds_through_shared` false), halving global atomic traffic per query tile (as in
-    FlashAttention 2's 128-key block)."""
+    """Whether paired consumers sum dQ before one atomic add (element-wise add families without shared
+    staging)."""
     return consumers > 1 and family.walks_streamed and not family.adds_through_shared
 
 
 @dataclasses.dataclass(frozen=True)
 class DqShare:
-    """A fused consumer's part in its program's dQ (`_fused_step`'s): the tile its score cotangents stage into
-    (`tile`, `[bq, keys]`) at its own keys' columns (`own`), the keys its dQ's product reads (`keys`,
-    `[keys, columns]`, its share of the head's columns) and the exchange of the tile among its program's
-    consumers (`exchange`): where they share dQ (`dq_shared`), every consumer's keys and its share of the
-    columns, each step's tile claimed and published at the exchange's barriers; elsewhere its own tile and
-    keys, every column, no exchange."""
+    """A fused consumer's score-cotangent tile, key columns, and optional cross-consumer exchange."""
 
     tile: Any
     keys: Any
@@ -112,21 +95,17 @@ class DqShare:
 
     @property
     def cotangents(self):
-        """The consumer's own score cotangents' tile, dK's left operand transposed."""
         return self.tile if self.own is None else self.tile.at[:, self.own]
 
     @property
     def columns(self) -> int:
-        """The columns of dQ the consumer's product takes."""
         return self.keys.shape[-1]
 
     def claim(self) -> None:
-        """Every consumer's reads of the tile's last step done before this one stages its own."""
         if self.exchange is not None:
             self.exchange.claim()
 
     def publish(self) -> None:
-        """Its own cotangents staged, every consumer's awaited before its dQ's product reads them."""
         if self.exchange is not None:
             self.exchange.publish()
 
@@ -140,13 +119,13 @@ def fused_reduces(family: mosaic.Family, reduced: int) -> bool:
 
 
 def _fit_streamed[A: tuple](family: mosaic.Family, limit: int | None, reduced: int, max_streamed: int,
-                            allocate: Callable[[int], A]) -> tuple[int, A]:
+                            allocate: Callable[[int], A], *, products: tuple | None = None) -> tuple[int, A]:
     """Largest `streamed` count in `max_streamed..0` whose `allocate(streamed)` fits `limit`."""
     reduces = fused_reduces(family, reduced)
     for count in range(max_streamed, 0, -1):
         allocs = allocate(count)
         if limit is None or resources.shared_bytes(
-                family, launch_scope(family, allocs, reduced, reduces=reduces)) <= limit:
+                family, launch_scope(family, allocs, reduced, reduces=reduces, products=products)) <= limit:
             return count, allocs
     return 0, allocate(0)
 
@@ -188,15 +167,7 @@ def fused_staging(family: mosaic.Family, config: BackwardTiles, width: int, dtyp
                   head: int | None, reduced: int, grouped: bool, rounded: bool, anchored: bool = True,
                   target: targets.GpuTarget | None = None, keys: int | None = None,
                   interpret: bool = False) -> FusedStaging:
-    """Resolve the fused launch's staging plan once against `target`'s `shared_limit` (defaulting to
-    `generation.gpu_target()`): double-buffered chunked dQ add stage (full chunk width, else half width at
-    unchanged shared memory via `double_stage_width`) when all active streamed statistics still fit, else
-    the most streamed statistics that fit at single-buffered staging; on families whose atomic adds write
-    global memory directly (`adds_through_shared` false), a dQ strip width (`dq_strip_width`) and the widest
-    fp32 column chunk (`_coalesced_widths`) fitting `shared_limit` for coalesced dQ/dK/dV adds; and typed
-    dK/dV stores when ungrouped, rounded, and fitting within the same limit; its consumers
-    sharing dQ where the call of `keys` and its own head width (`head`; `width` the one it stages) admits it
-    (`dq_shared`)."""
+    """Resolve fused backward SMEM staging (coalesced/double-buffered dQ, streamed stats, typed dK/dV)."""
     limit = (generation.gpu_target() if target is None else target).shared_limit
     reduces = fused_reduces(family, reduced)
 
@@ -265,7 +236,7 @@ def fused_staging(family: mosaic.Family, config: BackwardTiles, width: int, dtyp
 def streamed_statistics(family: mosaic.Family, config: BackwardTiles, width: int, dtype, stages: int, *,
                         reduced: int, allocations_of: Callable[..., tuple[list, dict]] | None = None,
                         anchored: bool = True, target: targets.GpuTarget | None = None,
-                        head: int | None = None) -> int:
+                        head: int | None = None, products: tuple | None = None) -> int:
     """How many of its query tiles' statistics (`streamed_statistics_order`, `peak`/`total`/`delta` first) a
     fused or shared-keys launch at `config` streams beside them (`_fit_streamed`), the fused one's
     plan its consumers' dQ unshared where its caller states no head width (`head`, `dq_shared`)."""
@@ -279,16 +250,13 @@ def streamed_statistics(family: mosaic.Family, config: BackwardTiles, width: int
     return _fit_streamed(
         family, limit, reduced, len(active),
         lambda count: allocations_of(family, config, width, dtype, stages, streamed=count, reduced=reduced),
+        products=products,
     )[0]
 
 
 def walked_sums(walk: _Backward, streams, views, reach: tuple, streamed: tuple, index, segments,
                 shapes: tuple, *, scaled: bool, common: bool = False) -> tuple[jax.Array, jax.Array]:
-    """A fused consumer `index`'s dK and dV sums, its walk over `reach` among the tiles its program streams
-    (`Family.walk_own`, `segments(lo, hi)` its steps, `shapes` its sums; `common` where every consumer's
-    segments are the same steps, `_walked_run`'s paired ones, a pipeline a segment); where `scaled`, fp16's
-    running scales carried, dV's and dK's (`_sixteen_step`'s and `attention_mosaic_coop`'s), and its sums
-    taken back by them (`algebra.running_restored`)."""
+    """Run consumer `index`'s fused/coop walk over `reach`, restoring fp16 scales and query prescale."""
     family = walk.program.family
     start = (jnp.float32(-jnp.inf),) * 2 if scaled else ()
     scales, (dk, dv) = family.walk_own(
@@ -337,23 +305,7 @@ def _fused_allocations(family: mosaic.Family, config: BackwardTiles, width: int,
                        typed: bool = False, grouped: bool = False, anchored: bool = True, buffers: int = 1,
                        add_width: int | None = None, interpret: bool = False
                        ) -> tuple[list, dict | mosaic_sm80.Pipeline, list]:
-    """The fused launch's allocations as `Family.scoped` takes them, in `_fused_launch`'s order: its
-    consumers' resident keys and values; a tile's weights and score cotangents staged for the transposed
-    products' left operands and dQ's (fp16's two parts each, `_sixteen_step`); dK's and dV's output stage
-    (fp32, the head widths equal, `MosaicBackward.legal`), held across the walks where a tile's dQ adds read
-    it (`Transport.adds_through_shared`, or a coalesced `add_width`-column fp32 chunk on element-wise global
-    add families); the two loads' barriers; its query and output-cotangent streams in `stages` slots
-    (`Family.streams`), and the first `streamed` of its query tiles' per-row statistics (`STATISTICS`, chosen
-    by `fused_staging`) a stream each beside them, which a step reads from shared memory (elsewhere from
-    global memory, `_rows`), loaded ahead with its tile as FlashAttention 3's producer loads LSE and dPsum
-    (hopper/mainloop_bwd_sm90_tma_gmma_ws.hpp's `smem_lse`, `smem_dpsum`); and the output stage scoped after
-    the walks where no add reads it (chunked at `add_width` columns for grouped atomic adds on element-wise
-    families, or in `dtype` where dK and dV leave `typed`); where the consumers sum each tile's dQ before its
-    add (`dq_summed`), the sum's parts and barriers (`across.summing` of shape `(block_q, dq_chunk)`) held
-    across the walks after the load barriers. Where the consumers share dQ by its columns (`dq_shared`), the
-    program's keys one tile, a consumer's its rows, and its score cotangents one tile, a consumer's its
-    columns, every consumer's read by each one's dQ (`DqShare`), exchanged at its barriers (`Family.exchange`,
-    the last); the bytes the same."""
+    """Scoped shared-memory, stream, and post-walk allocations for `_fused_launch`."""
     consumers, block_q, block_k = config.consumers, config.block_q, config.block_k
     held = family.adds_through_shared
     summed = dq_summed(family, consumers)
@@ -420,48 +372,10 @@ def _fused_allocations(family: mosaic.Family, config: BackwardTiles, width: int,
     return scoped, family.streams(blocks, stages, consumers, swizzles=swizzles, joined=tuple(blocks)), after
 
 
-def dq_and_dkv(walk: _Backward, accumulators: tuple, weights_ref, cotangents_ref,
-               q_rhs, k_rhs, do_rhs, *, looped: bool = False, dq_lhs=None) -> tuple[jax.Array, tuple]:
-    """Issue dQ, dV, and dK for a bf16/fp32 backward query tile: on overlapping shared-memory issuers
-    (wgmma), issue dV and dK inside dQ's product scope and read dQ with their two groups in flight
-    (`Issuer.product_with`) so dQ/dV/dK issue back-to-back with no wait bubble and `add_dq` overlaps dV/dK.
-    dQ's left operand `dq_lhs`, every consumer's score cotangents where a fused program's
-    consumers share its dQ (`DqShare.tile`), else the cotangents dK's reads."""
-    family, tiles = walk.program.family, walk.program.tiles
-    dk_acc, dv_acc = accumulators
-    dq_lhs = cotangents_ref if dq_lhs is None else dq_lhs
-    shape = (tiles.block_q, k_rhs.shape[-1])
-    issue = family.looped_products if looped else family.products
-    if family.products_overlap and not family.operands_in_registers and not walk.interpret:
-        def issue_dkv():
-            issue(dv_acc, weights_ref.transpose((1, 0)), do_rhs)
-            issue(dk_acc, cotangents_ref.transpose((1, 0)), q_rhs)
-
-        _, dq = family.product_with(dq_lhs, k_rhs, shape, issue_dkv)
-    else:
-        dq = (None if family.operands_in_registers
-              else family.product(dq_lhs, k_rhs, shape))
-        dv_acc = issue(dv_acc, weights_ref.transpose((1, 0)), do_rhs)
-        dk_acc = issue(dk_acc, cotangents_ref.transpose((1, 0)), q_rhs)
-        if dq is None:
-            dq = (family.looped_product(dq_lhs, k_rhs, shape) if looped
-                  else family.product(dq_lhs, k_rhs, shape))
-    return dq, (dk_acc, dv_acc)
-
-
 def _fused_step(walk: _Backward, resident: tuple, rows_of, staged, share: DqShare, coords_of, whole, add_dq,
                 dq_chunk: int, release_names: tuple[str, ...], index, slots, carry, accumulators, *,
                 masked: bool | None = None):
-    """A fused dK/dV consumer's query tile `index`, queries first (`[bq, bk]`, the fast form's one
-    launch): its scores and score cotangents from the query and output cotangent slots (`slots`) and its
-    resident keys and values (`resident`), under the tile's queries' statistics (`rows_of(slots, first
-    query)`, their slots' where streamed) and
-    coordinates (`coords_of(first query)`), a tile every query sees whole (`whole(index)`) unmasked, or
-    each tile `masked` or not where the walk's segment says (a run of whole tiles, `whole_run`). Its
-    weights staged in `staged` and its score cotangents in its `share` of the cotangents' tile, whose
-    transposes are dV's and dK's left operands, and the cotangents' tile times the share's keys the tile's dQ
-    (every consumer's cotangents over its columns where its program shares dQ, `dq_shared`), issued and
-    added as `staged_products` orders them."""
+    """Queries-first fused backward step for query tile `index`."""
     family, tiles = walk.program.family, walk.program.tiles
     shape = (tiles.block_q, tiles.block_k)
     dk_acc, dv_acc = accumulators
@@ -491,7 +405,7 @@ def _fused_step(walk: _Backward, resident: tuple, rows_of, staged, share: DqShar
     narrowed, part = _tile_scores(walk, (q_slot, do_slot), resident, rows_of(slots, q_first), coords,
                                   whole(index), shape, masked=masked)
     share.claim()
-    # Stage P and dS under one proxy fence so narrowed and part free before products (`dq_and_dkv`).
+    # Stage P and dS under one proxy fence so narrowed and part free before their products.
     with family.staged_together():
         family.staged(narrowed, staged.at[0])
         family.staged(part, cotangents)
@@ -503,42 +417,53 @@ def _fused_step(walk: _Backward, resident: tuple, rows_of, staged, share: DqShar
 
 def staged_products(walk: _Backward, accumulators: tuple, staged: tuple, operands: tuple, dq: tuple, add_dq,
                     q_first, slots, release_names: tuple[str, ...], *, looped: bool,
-                    whole: pl.Slice | None = None) -> tuple:
-    """A keys-first step's products once its weights and score cotangents are `staged`: dV's and dK's into
-    `accumulators` (`aᵀ @ b` of the slots' queries and output cotangents, `operands`, at the consumer's
-    columns `whole` where its keys are shared), and its dQ (`dq`: the left operand, the keys, their columns
-    and its strips' width) added (`add_dq`). Where dQ's strips are narrower than its columns or
-    `release_names` names streamed slots (a one-slot CpAsync walk), dV and dK first, those slots released,
-    then dQ by strips (`add_dq_strips`); else the three issued together (`dq_and_dkv`, `looped` as the
-    step's products are). Returns dK's and dV's accumulators."""
+                    whole: pl.Slice | None = None, overlap_douts: bool = False) -> tuple:
+    """Issue a fused tile's three products and add dQ as soon as its columns are ready."""
     family = walk.program.family
-    weights, cotangents = staged
+    weights, cotangents = (ref.transpose((1, 0)) for ref in staged)
     q_slot, do_slot = (operand if whole is None else operand.at[:, whole] for operand in operands)
-    dq_lhs, keys, columns, dq_chunk = dq
-    dk_acc, dv_acc = accumulators
-    if dq_chunk < columns or release_names:
-        dv_acc = family.looped_products(dv_acc, weights.transpose((1, 0)), do_slot)
-        dk_acc = family.looped_products(dk_acc, cotangents.transpose((1, 0)), q_slot)
-        for name in release_names:
-            slots.release(name)
-        add_dq_strips(
-            keys, columns, dq_chunk,
-            lambda rhs, cols: family.looped_product(dq_lhs, rhs, (walk.program.tiles.block_q, cols)),
-            add_dq, q_first, whole=whole)
-        return dk_acc, dv_acc
-    dq_tile, accumulators = dq_and_dkv(walk, (dk_acc, dv_acc), weights, cotangents, q_slot,
-                                       keys if whole is None else keys.at[:, whole], do_slot, looped=looped,
-                                       dq_lhs=dq_lhs)
-    add_dq(q_first, dq_tile)
-    return accumulators
+    dq_lhs, keys, columns, chunk = dq
+    dk, dv = accumulators
+    strips = chunk < columns or bool(release_names)
+    issue = family.looped_products if looped or strips else family.products
+    if not strips and family.products_overlap and not family.operands_in_registers and not walk.interpret:
+        # A one-slot dO ring must release its slot once dV finishes. Start dV before dQ
+        # so waiting for all but the newest group releases dO while dQ still runs.
+        if overlap_douts:
+            issue(dv, weights, do_slot)
+
+        def issue_dkv():
+            if overlap_douts:
+                family.settled(1)
+                slots.release("douts")
+            else:
+                issue(dv, weights, do_slot)
+            issue(dk, cotangents, q_slot)
+
+        rhs = keys if whole is None else keys.at[:, whole]
+        _, tile = family.product_with(dq_lhs, rhs, (walk.program.tiles.block_q, columns), issue_dkv)
+        add_dq(q_first, tile)
+        return accumulators
+
+    # On tcgen05, dK and dV stay in tensor memory. Issue them before the fresh dQ
+    # product so its commit and wait cover all three before dQ leaves tensor memory.
+    dv = issue(dv, weights, do_slot)
+    if overlap_douts and not strips:
+        slots.release("douts")
+    dk = issue(dk, cotangents, q_slot)
+    for name in release_names:
+        slots.release(name)
+    # Once dK and dV release their slots, a shared-keys strip can load all its
+    # fragments together without also holding the two other products' operands.
+    product = family.looped_product if looped or (chunk == columns and strips) else family.product
+    add_dq_strips(keys, columns, chunk, lambda rhs, cols: product(
+        dq_lhs, rhs, (walk.program.tiles.block_q, cols)), add_dq, q_first, whole=whole)
+    return dk, dv
+
 
 def _sixteen_step(walk: _Backward, k_smem, staged, add_dq, dq_chunk: int, release_names: tuple[str, ...],
                   slots, carry, accumulators, q_first, operands: tuple[jax.Array, jax.Array]):
-    """`_fused_step`'s for fp16 operands, whose fp32 weights and score cotangents (`operands`) pass fp16's
-    range: each as two fp16 parts at its walk's running scale (`algebra.running_parts`, the carry's
-    exponents, dV's then dK's), dV's and dK's accumulators taken to the new scale before their parts'
-    products issue into them, and the tile's dQ, both cotangent parts times the resident keys, taken back by
-    its scale (`algebra.running_restored`) before its add."""
+    """fp16 fused backward step splitting weights/cotangents into two running-scaled fp16 parts."""
     tiles = walk.program.tiles
     q_slot, do_slot = slots["queries"], slots["douts"]
     (dk_acc, dv_acc), exponents, issued = accumulators, [], []
@@ -561,10 +486,7 @@ def _sixteen_step(walk: _Backward, k_smem, staged, add_dq, dq_chunk: int, releas
 
 def _fused_out(family: mosaic.Family, sums: tuple, views: tuple, index, rows: int, stage, *, grouped: bool,
                interpret: bool) -> None:
-    """A fused consumer `index`'s dK and dV `sums` out to their `views` through its rows of the output
-    `stage`: added into the key heads' sums where query heads share them (`grouped`), else stored in the
-    stage's dtype (`stores_typed`); once the walk's dQ adds have read the stage, whose slots they took
-    (`_dq_added`)."""
+    """Emit a fused consumer's dK and dV sums (atomic add when GQA-grouped, else typed/fp32 store)."""
     if not interpret:
         family.store_wait(0)
     if stage is None:
@@ -582,10 +504,7 @@ def _fused_out(family: mosaic.Family, sums: tuple, views: tuple, index, rows: in
 
 def _statistics(family: mosaic.Family, refs: list, row, head, block_q: int, *, streamed: int,
                 anchored: bool = True) -> tuple[dict, Callable]:
-    """A program's query tiles' statistics (`STATISTICS`, their `refs` at its batch `row` and `head`):
-    the views of the first `streamed` of `_STREAM_ORDER` (omitting dead `chosen` when `not anchored`),
-    streamed beside each tile (`streamed_statistics`), and `rows_of(slots, first query)`, a tile's rows in
-    `STATISTICS` order, streamed ones from their slots and the rest from global memory (`_rows`)."""
+    """Build streamed view map and per-tile `rows_of` loader for per-query `STATISTICS`."""
     by_name = dict(zip(STATISTICS, refs, strict=True))
     chosen = streamed_statistics_order(streamed, anchored=anchored)
     views = {name: (by_name[name].at[row, head], lambda j: (j,)) for name in chosen}
@@ -600,16 +519,22 @@ def _statistics(family: mosaic.Family, refs: list, row, head, block_q: int, *, s
     return views, rows_of
 
 
+def opened_query_streams(family: mosaic.Family, streams, q_ref, do_ref, stat_refs, *, heads: int,
+                         kv_heads: int, grid: tuple[int, ...], grid_names: tuple[str, ...], block_q: int,
+                         streamed: int, anchored: bool) -> tuple:
+    """Resolve `(row, head, key_head, rows_of, views, opened_streams)` shared by fused and coop launches."""
+    row, head = batch_head(family, heads, grid, grid_names)
+    key_head = lax.div(head, heads // kv_heads)
+    statistics, rows_of = _statistics(family, stat_refs, row, head, block_q, streamed=streamed,
+                                      anchored=anchored)
+    views = {**_views_of(family, {"queries": q_ref, "douts": do_ref}, row, head, heads=heads), **statistics}
+    return row, head, key_head, rows_of, views, family.opened(streams, views)
+
+
 @tuning.lowered_once(("walk",))
 def _fused_launch(query, key, value, dout, peak, total, anchor, delta, key_index, spans: _Spans | None,
                   drop: Dropout | None, *, walk: _Backward) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """The fast form's fused backward launch (`BackwardTiles.fused`, unparametrized score hook, optional
-    `drop`): each consumer holds `block_k` keys resident and streams reading query tiles (`_fused_step`),
-    adding dQ atomically (`Family.added`); grouped heads add dK/dV into one stacked ref (`_fused_called`,
-    FlashAttention 3's grouped epilogue, avoiding XLA reduction of per-query-head fp32 copies), while
-    ungrouped heads store directly. Paired element-wise adds sum dQ across consumers (`dq_summed`); shared-dQ
-    launches exchange score cotangents across consumers (`dq_shared`, `DqShare`). Returns fp32 dQ
-    `[B, Qp, H, D]` and dK/dV `[B, Kp, KV, D]` (typed where `fused_staging` admits, else fp32)."""
+    """Queries-first fused backward launch returning fp32 dQ and dK/dV (typed when ungrouped and fitting)."""
     batch, queries, heads, width = query.shape
     keys_padded, kv_heads = key.shape[1], key.shape[2]
     program, consumers = walk.program, walk.consumers
@@ -621,7 +546,7 @@ def _fused_launch(query, key, value, dout, peak, total, anchor, delta, key_index
     # A score hook's warpgroups' scratch, or fp16's running scale's (`staged_parts`).
     reduced = reducing(family, consumers, walk.reduces, scaled=staged_parts(query.dtype) > 1)
     anchored = uses_anchor_key(family, walk.dropped)
-    grouped, group = heads != kv_heads, heads // kv_heads
+    grouped = heads != kv_heads
     plan = fused_staging(family, program.tiles, width, query.dtype, stages, reduced=reduced,
                          grouped=grouped, rounded=walk.rounded, anchored=anchored,
                          head=None if walk.registered is None else walk.registered.width,
@@ -647,14 +572,10 @@ def _fused_launch(query, key, value, dout, peak, total, anchor, delta, key_index
         else:
             dq_ref, dk_ref, dv_ref, *refs = refs
         held = _held_refs(refs, summed=summed, fused_across=plan.fused_across, shared=plan.shared)
-        row, head = batch_head(family, heads, grid, grid_names)
         exchange = held.exchange()
-        key_head = lax.div(head, group)
-        statistics, rows_of = _statistics(family, stat_refs, row, head, block_q, streamed=plan.streamed,
-                                          anchored=anchored)
-        views = {**_views_of(family, {"queries": q_ref, "douts": do_ref}, row, head, heads=heads),
-                 **statistics}
-        streams = family.opened(streams, views)
+        row, head, key_head, rows_of, views, streams = opened_query_streams(
+            family, streams, q_ref, do_ref, stat_refs, heads=heads, kv_heads=kv_heads, grid=grid,
+            grid_names=grid_names, block_q=block_q, streamed=plan.streamed, anchored=anchored)
         pair_first = family.program_index("k_tiles") * pair
         reaches = [program.readers(pair_first + index * block_k, q_steps, spans_of, row)[:2]
                    for index in range(consumers)]
@@ -710,51 +631,37 @@ def _fused_launch(query, key, value, dout, peak, total, anchor, delta, key_index
 
     def entry(*refs):
         family.scoped(functools.partial(body, *refs), *scoped, streams=rings, after_walks=tuple(after))
-    launch, dq_shape = _fused_kernel(walk, entry, (query, key, value), reduced, grid=grid,
+    launch, dq_shape = fused_kernel(walk, entry, (query, key, value), reduced, grid=grid,
                                      grid_names=grid_names, grouped=grouped, typed=plan.typed,
                                      shared=plan.shared)
     query, key, value, dout = (head_layout(family, arr) for arr in (query, key, value, dout))
     operands = (query, key, value, dout, peak, total, anchor, delta, key_index, *leaves)
-    dq, dk, dv = _fused_called(launch, operands, (shapes, groups), copies=consumers if walk.interpret else 1,
+    dq, dk, dv = fused_called(launch, operands, (shapes, groups), copies=consumers if walk.interpret else 1,
                                grouped=grouped, dq_shape=dq_shape)
     return (head_unlayout(family, dq, heads), head_unlayout(family, dk, kv_heads),
             head_unlayout(family, dv, kv_heads))
 
 
 class _Held(NamedTuple):
-    """A fused program's allocations (`_held_refs`)."""
+    """Unpacked scoped refs for `_fused_launch`."""
 
     keys: Any
-    """Its consumers' resident keys: a tile each, or one tile of the pair's where they share dQ."""
     values: Any
-    """Its consumers' resident values, a tile each."""
     staged: Any
-    """Its consumers' staged weights, and score cotangents where each consumer's are its own."""
     cotangents: Any
-    """Its consumers' score cotangents' one tile where they share dQ (`dq_shared`), else None."""
     out: Any
-    """The output stage where the walks' adds read it, else None (the epilogue's own scoped after them)."""
     loads: tuple
-    """The keys' and the values' loads' barriers."""
     summing: dict | None
-    """The dQ sum's parts and barriers where its consumers sum it (`dq_summed`, `across.summing`'s)."""
     exchanged: tuple
-    """The cotangents' tile's exchange barriers where its consumers share dQ (`Family.exchange`'s)."""
 
     def exchange(self) -> mosaic.Exchange | None:
-        """The cotangents' tile's exchange among its consumers (`mosaic.Exchange`), None where they share
-        no dQ."""
         return mosaic.Exchange(*self.exchanged) if self.exchanged else None
 
 
-def _fused_kernel(walk: _Backward, entry: Callable, operands: tuple, reduced: int, *,
-                  grid: tuple[int, int, int], grid_names: tuple[str, str, str],
-                  grouped: bool, typed: bool, shared: bool) -> tuple[Callable, tuple]:
-    """`_fused_launch`'s kernel of `entry` over its `operands` (query, key and value), its warpgroups
-    reserving `reduced`'s reduction scratch, its dK and dV its outputs
-    (`typed` as `fused_staging` says) unless key heads are shared (`grouped`: added into in place beside dQ),
-    its consumers walking every streamed step where they share dQ (`shared`); and dQ's shape
-    (`head_slice`'s order, its width last)."""
+def fused_kernel(walk: _Backward, entry: Callable, operands: tuple, reduced: int, *,
+                 grid: tuple[int, int, int], grid_names: tuple[str, str, str],
+                 grouped: bool, typed: bool, shared: bool, tmem: int = 0) -> tuple[Callable, tuple]:
+    """Build the fused or shared-keys kernel and its dQ shape."""
     query, key, value = operands
     batch, queries, heads, width = query.shape
     program, consumers = walk.program, walk.consumers
@@ -768,16 +675,19 @@ def _fused_kernel(walk: _Backward, entry: Callable, operands: tuple, reduced: in
         return outputs.output(dtype, *((b, h, s) if head_first(family, dtype, width) else (b, s, h)), width)
 
     out_type = () if grouped else (grad_out(key), grad_out(value))
-    dq_shape = (*head_slice(family, batch, heads, queries, jnp.float32), width)
+    coop = program.tiles.shared_keys
+    dq_shape = query.shape if coop else (*head_slice(family, batch, heads, queries, jnp.float32), width)
+    tile_walk = TileWalk((queries, keys_padded), (block_q, block_k), keyed=True,
+                         holders=1 if coop else consumers, sharing=consumers if coop else 1,
+                         common=not coop and (family.walks_streamed or shared))
     launch = family.kernel(
-        entry, out_type=out_type, grid=grid,
+        entry, out_type=out_type, grid=grid, tmem=tmem,
         grid_names=grid_names, consumers=consumers, interpret=walk.interpret,
-        approx_math=walk.approx_math, name="attention_dkv_fused", reducing_warpgroups=reduced,
-        reduces=fused_reduces(family, reduced), registers=walk.registers(dq=False),
-        # (`modelled`): dQ's, dK's, dV's and dP's.
-        cost=stated(walk.spec, batch, heads,
-                    tile_walk=TileWalk((queries, keys_padded), (block_q, block_k), consumers, keyed=True,
-                                       common=family.walks_streamed or shared)),
+        approx_math=walk.approx_math, name="attention_dkv_shared" if coop else "attention_dkv_fused",
+        reducing_warpgroups=reduced, registers=resources.Counted(walk.registers(dq=False)),
+        reduces=(coop and not family.operands_in_registers) or fused_reduces(family, reduced),
+        cost=stated(walk.spec, batch, heads, tile_walk=tile_walk,
+                    alike=alike_places(family, consumers, asymmetric=shared or grouped)),
         model_flops=modelled(walk.spec, batch, heads, walk.spec.queries or queries,
                              2 * width + 2 * value.shape[-1]))
     return launch, dq_shape
@@ -830,12 +740,7 @@ def _resident(family: mosaic.Family, held: _Held, kv_refs: tuple, place: tuple, 
 
 
 def _walked_run(program, consumers: int, firsts: tuple, q_steps: int, spans_of):
-    """The run of query tiles a consumer walks unmasked (`whole_run`, its keys from `firsts[1]`): where its
-    program's consumers meet at every step to sum its dQ (`dq_summed`), the tiles every consumer's key block
-    from `firsts[0]` sees whole (their runs intersected, None where any is), so every consumer walks the same
-    segments and meets the other in the same branch of each step (its masked or its whole one): each
-    consumer's own run put them in different branches at a step (an A100's two consumers, causal: one
-    masked tile before one's run, two before the other's)."""
+    """Unmasked query-tile run for a consumer, intersected across consumers under `dq_summed`."""
     family, block_k = program.family, program.tiles.block_k
     pair_first, k_first = firsts
     if not dq_summed(family, consumers):
@@ -855,10 +760,7 @@ def _walked_run(program, consumers: int, firsts: tuple, q_steps: int, spans_of):
 
 def _dq_summed(walk: _Backward, dq_ref, out_smem, place: tuple, summing: dict, q_first, dq, *,
                columns: tuple[pl.Slice, int] | None = None) -> None:
-    """A query tile's dQ `dq`, a consumer's part, summed across the program's consumers in their order and
-    added into dQ at its queries from `q_first`: through one shared `(8, 8)`-tiled staging across every
-    consumer (`CpAsync.added_across`) where `summing` holds it, else `across.summed_across` plus the first
-    consumer's `_dq_added`, each consumer calling it at every streamed step (`dq_summed`)."""
+    """Sum consumer `dq` tiles across warpgroups and emit one atomic add into `dq_ref`."""
     family = walk.program.family
     if "staging" in summing and isinstance(family, mosaic_sm80.CpAsync):
         row, head = place
@@ -874,18 +776,16 @@ def _dq_summed(walk: _Backward, dq_ref, out_smem, place: tuple, summing: dict, q
                                                  columns=columns))
 
 
-def _fused_called(launch: Callable, operands: tuple, grads: tuple, *, copies: int, grouped: bool,
-                  dq_shape: tuple[int, int, int, int]) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """The fused launch called on its `operands` (`_fused_launch`'s): dQ added into zeros in place, and
-    grouped dK and dV in one ref of both (`stacked.zeros`, `[2, B, Kp, KV, D]`, `grads` their shapes
-    and grouping: preventing XLA dynamic-slice fusion from aliasing two equal zero refs into one buffer):
-    one copy of dQ, or each consumer's own interpreted (`Family.added`, `copies`)."""
-    dq = jax.new_ref(launches.filled((copies, *dq_shape), jnp.float32, *operands[:4]))
-    if not grouped:
+def fused_called(launch: Callable, operands: tuple, grads: tuple, *, copies: int | None, grouped: bool,
+                 dq_shape: tuple) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Allocate each launch's own zeros. Consumers writing disjoint dQ columns need no copy axis."""
+    shape = dq_shape if copies is None else (copies, *dq_shape)
+    dq = jax.new_ref(launches.filled(shape, jnp.float32, *operands[:4]))
+    if grouped:
+        shapes, groups = grads
+        dkv = stacked.zeros(shapes, groups, *operands[:4])
+        launch(*operands, dq, *dkv)
+        dk, dv = stacked.read(dkv, groups)
+    else:
         dk, dv = launch(*operands, dq)
-        return stacked.added(dq), dk, dv
-    shapes, groups = grads
-    dkv = stacked.zeros(shapes, groups, *operands[:4])
-    launch(*operands, dq, *dkv)
-    dk, dv = stacked.read(dkv, groups)
-    return stacked.added(dq), dk, dv
+    return jax.freeze(dq) if copies is None else stacked.added(dq), dk, dv

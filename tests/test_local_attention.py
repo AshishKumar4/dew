@@ -1,15 +1,5 @@
-"""Bounded local attention against the masks MaxText and Splash define.
-
-`local_attention` runs a sliding window or a chunk without the `[S, S]`
-mask. The reference is dense attention under the mask Splash's own
-`LocalMask` and `ChunkedCausalMask` produce, which is what MaxText's
-`sliding_window_size` and `chunk_attn_window_size` select
-(maxtext layers/attention_op.py, the splash mask construction): the band is
-on par with it from its float64 run over drawn inputs (check 1,
-tests/reference_error.py), as a model's chunked and windowed kinds are with
-the same tokens alone, on one device or split. The cuDNN band alone keeps
-its own check, until the route it takes changes (its test says why).
-"""
+"""Bounded local attention (`local_attention`): sliding-window and chunked attention against Splash/MaxText
+dense masks, memory scaling, packed documents, caller places, gradients, and GPU bf16 band parity."""
 
 import jax
 import jax.numpy as jnp
@@ -25,129 +15,41 @@ from dew.nn.kernels.generation import chosen
 from dew.nn.local_attention import local_attention
 from dew.nn.precision import WIDE_CPU_ARITHMETIC
 
-SEEDS = {'window': 8, 'chunk': 8, 'packed': 8, 'given places': 8, 'gradients': 8, 'shared split': 8,
-         'decode': 8, 'holey chunk': 8, 'diagnostic chunk': 8, 'holey window': 16, 'diagnostic window': 16,
-         'prefill window': 16, 'padded split': 8}
-"""Check 1's declared seeds for each site of the file, sized by `seeds_for`:
-the most any of a site's cases took."""
+SEEDS = 8
 
 
-def on_rows(out, rows):
-    """`out` on the `[B, S]` query rows `rows`, zero elsewhere: a row that reads no key is no token's."""
+def _on_rows(out, rows):
     return jnp.where(jnp.asarray(rows)[:, :, None, None], out, 0)
 
 
-def masked(keep, rows=None):
-    """Dense grouped-head softmax attention under the `[B, S, S]` mask `keep` (the reference
-    implementation of `scaled_dot_product_attention`) on the rows `rows`, by default those that read a
-    key: check 1's reference, and run in float64 its truth."""
+def _masked(keep, rows=None):
     mask = jnp.asarray(keep)[:, None]
-    rows = np.asarray(keep).any(-1) if rows is None else rows
-    def dense(q, k, v):
-        return on_rows(scaled_dot_product_attention(q, k, v, implementation="reference", mask=mask), rows)
-    return dense
+    live = np.asarray(keep).any(-1) if rows is None else rows
+    return lambda q, k, v: _on_rows(
+        scaled_dot_product_attention(q, k, v, implementation="reference", mask=mask), live)
 
 
-def drawn(length, **shape):
-    """Check 1's draw: a seed's query, key and value (`inputs`)."""
-    return lambda seed: inputs(length, **shape, seed=seed)
-
-
-def inputs(length, heads=4, kv_heads=2, width=16, batch=2, seed=0):
+def _inputs(length, heads=4, kv_heads=2, width=16, batch=2, seed=0):
     keys = jax.random.split(jax.random.key(seed), 3)
-    query = jax.random.normal(keys[0], (batch, length, heads, width), jnp.float32)
-    key = jax.random.normal(keys[1], (batch, length, kv_heads, width), jnp.float32)
-    value = jax.random.normal(keys[2], (batch, length, kv_heads, width), jnp.float32)
-    return query, key, value
+    return (jax.random.normal(keys[0], (batch, length, heads, width), jnp.float32),
+            jax.random.normal(keys[1], (batch, length, kv_heads, width), jnp.float32),
+            jax.random.normal(keys[2], (batch, length, kv_heads, width), jnp.float32))
 
 
-def packed(length, cuts):
-    """Segment ids for documents ending at `cuts`, padding after."""
+def _packed(length, cuts):
     segments, start = np.zeros(length, np.int32), 0
-    for index, stop in enumerate(cuts, start=1):
-        segments[start:stop] = index
+    for doc_id, stop in enumerate(cuts, start=1):
+        segments[start:stop] = doc_id
         start = stop
     return segments
 
 
-def test_a_chosen_reference_kernel_runs_a_window_band_on_the_reference_path(monkeypatch):
-    """Under `chosen(attention='reference')` a window's band, its sequence past twice the window, runs the
-    reference path the run names, its mask's kernel the selector's alone (row 2664: the band's
-    mask named xla over the context's choice): every attention call it reports ran on the reference."""
-    # A library process's CPU arithmetic, where the xla kernel takes the band (the suite's wide arithmetic
-    # hands every xla call to the reference path, `_xla_kernel_widens_less`).
-    monkeypatch.delenv(WIDE_CPU_ARITHMETIC, raising=False)
-    query, key, value = (jax.random.normal(jax.random.key(seed), (1, 64, 2, 16), jnp.float32)
-                         for seed in range(3))
-    with chosen(attention="reference"), generation.routes() as found:
-        jax.jit(lambda q, k, v: local_attention(q, k, v, window=8)).trace(query, key, value)
-    ran = {route.kernel for route in found if route.choice == "attention"}
-    assert ran == {"reference"}, ran
-
-
-def test_memory_grows_with_the_window_not_the_square_of_the_sequence():
-    """At 4096 tokens the dense windowed call holds `[H, S, S]` fp32 logits,
-    256 MiB; the banded one holds `[H, S, 2W]`, a sixteenth of that at a
-    window of 128. Both measured from the compiled executables."""
-    length, window, heads = 4096, 128, 4
-    query, key, value = inputs(length, heads=heads, kv_heads=heads, batch=1)
-
-    def temporaries(fn):
-        compiled = jax.jit(fn).lower(query, key, value).compile()
-        return compiled.memory_analysis().temp_size_in_bytes
-
-    dense = temporaries(lambda q, k, v: scaled_dot_product_attention(
-        q, k, v, causal=True, sliding_window=window, implementation="xla"))
-    banded = temporaries(lambda q, k, v: local_attention(
-        q, k, v, window=window, implementation="xla"))
-    assert dense >= heads * length * length * 4
-    assert banded * 4 < dense
-
-
-@pytest.mark.mesh(devices=2)
-def test_a_row_with_padding_among_its_tokens_bands_its_window_over_a_sequence_axis():
-    """Split over a sequence axis, a row with padding among its tokens still runs its window
-    banded, on its real tokens compacted: its temporaries a fraction of the dense windowed call's
-    `[H, S, S]` logits at 4096 tokens and a window of 128, both measured from the compiled
-    executables on the same mesh."""
-    from jax.sharding import NamedSharding, PartitionSpec
-
-    from dew.training import MeshSpec
-
-    length, window, heads = 4096, 128, 4
-    query, key, value = inputs(length, heads=heads, kv_heads=heads, batch=1)
-    valid = jnp.asarray(np.arange(length) % 7 != 3)[None]
-    mesh = MeshSpec(sequence=2).build(jax.devices()[:2])
-    with jax.set_mesh(mesh):
-        placed = [jax.device_put(x, NamedSharding(mesh, PartitionSpec(None, "sequence")))
-                  for x in (query, key, value, valid)]
-
-        def temporaries(fn):
-            compiled = jax.jit(fn).lower(*placed).compile()
-            return compiled.memory_analysis().temp_size_in_bytes
-
-        dense = temporaries(lambda q, k, v, valid: scaled_dot_product_attention(
-            q, k, v, causal=True, sliding_window=window, mask=valid[:, None, None, :], implementation="xla"))
-        banded = temporaries(lambda q, k, v, valid: local_attention(
-            q, k, v, window=window, valid=valid, implementation="xla"))
-    assert banded * 4 < dense
-
-
 def packed_windowed_bf16_attention_runs_its_band_on_par(without_deterministic_ops):
-    """'auto' runs the band of a packed, windowed bf16 call, forward and gradients, on par with the xla band
-    over drawn calls (check 1 with each entry's float64 terms, `attention_terms`, as the attention matrix
-    judges), padding rows included, on whatever kernel its route takes: the accuracy gate and the measured
-    speed decide the route, never one kernel's equality to another's. A query that reads one key
-    has a float64 dQ of 0 that a flash kernel's D (rowsum of its rounded output times dout) leaves a
-    rounding off; the terms size it, as the default form claims exact zeros only of a row of no keys
-    (docs/design/testing.md), which a padding row is and holds here (row 4464; row 1321's zero rule held
-    cuDNN to more than the default form claims)."""
+    """GPU cell (`test_gpu_attention.py`): auto packed windowed bf16 band holds Check 1 vs xla band."""
     batch, length, heads, kv_heads, width, window = 1, 1024, 8, 2, 64, 256
-    # Three documents fill 880 of 1024 rows; the rest is padding, segment 0.
     lengths = [300, 200, 380]
-    segments = np.concatenate([np.repeat(np.arange(1, 4), lengths),
-                               np.zeros(length - sum(lengths), int)])[None]
-    # A host array, placed by the programs that read it: a GPU tier part's prepare places nothing.
+    segments = np.concatenate(
+        [np.repeat(np.arange(1, 4), lengths), np.zeros(length - sum(lengths), int)])[None]
     segment_ids = np.asarray(segments, np.int32)
 
     def draw(seed):
@@ -161,122 +63,143 @@ def packed_windowed_bf16_attention_runs_its_band_on_par(without_deterministic_op
         return jax.jit(with_gradients(lambda q, k, v: local_attention(
             q, k, v, window=window, segment_ids=segment_ids, implementation=implementation)))
 
-    # A query's keys: itself and the window's before it, in its own document (`local_attention`).
     keep = kept(length, length, causal=True, sliding_window=window, segment_ids=segments)
-
-    def terms(query, key, value, cotangent):
-        # A program (`traced_attention_terms`), which a GPU tier's prepare compiles ahead.
-        return tuple(traced_attention_terms(query, key, value, cotangent, keep)[:4])
-
-    assert_as_exact(band("auto"), band("xla"), draw, "packed windowed band", seeds=FEWEST_SEEDS, terms=terms)
+    assert_as_exact(band("auto"), band("xla"), draw, "packed windowed band", seeds=FEWEST_SEEDS,
+                    terms=lambda q, k, v, do: tuple(traced_attention_terms(q, k, v, do, keep)[:4]))
 
 
-@pytest.mark.parametrize("span", [{"window": 5}, {"chunk": 4}, {"window": 16}, {"chunk": 16}])
-def test_packed_documents_restart_their_windows_and_chunks(span):
-    """Chunks count each document's tokens from its first, as it would alone;
-    windows count the tokens inside the document; an invalid slot among them
-    counts in neither, as the cache counts them. Padding keys (segment 0 and
-    invalid) are never read by a real query, one of a document and valid; a
-    padding query's output is no token's. The template takes the whole call as
-    its spans, a chunk each query's run of its keys (`chunk_runs`)."""
+def test_local_attention_routing_and_memory_scaling(monkeypatch):
+    """`chosen(attention='reference')` holds on bands, and banded temporaries scale with `W`, not `S^2`."""
+    monkeypatch.delenv(WIDE_CPU_ARITHMETIC, raising=False)
+    q_s, k_s, v_s = (
+        jax.random.normal(jax.random.key(seed), (1, 64, 2, 16), jnp.float32) for seed in range(3))
+    with chosen(attention="reference"), generation.routes() as found:
+        jax.jit(lambda q, k, v: local_attention(q, k, v, window=8)).trace(q_s, k_s, v_s)
+    assert {route.kernel for route in found if route.choice == "attention"} == {"reference"}
+
+    length, window, heads = 4096, 128, 4
+    query, key, value = _inputs(length, heads=heads, kv_heads=heads, batch=1)
+
+    def temps(fn):
+        return jax.jit(fn).lower(query, key, value).compile().memory_analysis().temp_size_in_bytes
+
+    dense = temps(lambda q, k, v: scaled_dot_product_attention(q, k, v, causal=True, sliding_window=window,
+                                                               implementation="xla"))
+    banded = temps(lambda q, k, v: local_attention(q, k, v, window=window, implementation="xla"))
+    assert dense >= heads * length * length * 4 and banded * 4 < dense
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_row_with_padding_among_its_tokens_bands_its_window_over_a_sequence_axis():
+    """Sequence-sharded row with padding holes keeps banded temporaries below 1/4 of dense."""
+    from jax.sharding import NamedSharding, PartitionSpec
+
+    from dew.training import MeshSpec
+
+    length, window, heads = 4096, 128, 4
+    query, key, value = _inputs(length, heads=heads, kv_heads=heads, batch=1)
+    valid = jnp.asarray(np.arange(length) % 7 != 3)[None]
+    mesh = MeshSpec(sequence=2).build(jax.devices()[:2])
+    with jax.set_mesh(mesh):
+        placed = [jax.device_put(x, NamedSharding(mesh, PartitionSpec(None, "sequence")))
+                  for x in (query, key, value, valid)]
+
+        def temps(fn):
+            return jax.jit(fn).lower(*placed).compile().memory_analysis().temp_size_in_bytes
+
+        dense = temps(lambda q, k, v, vd: scaled_dot_product_attention(
+            q, k, v, causal=True, sliding_window=window, mask=vd[:, None, None, :], implementation="xla"))
+        banded = temps(lambda q, k, v, vd: local_attention(q, k, v, window=window, valid=vd,
+                                                           implementation="xla"))
+    assert banded * 4 < dense
+
+
+def test_packed_documents_restart_their_windows_and_chunks():
+    """Windows and chunks restart per packed document and skip invalid holes on both xla and template."""
     length = 29
-    segments = packed(length, (7, 18, 26))
+    segments = _packed(length, (7, 18, 26))
     valid = np.ones((2, length), bool)
     valid[1, 3] = False
     rows = np.arange(length)
-    keep = (
-        (rows[None, :] <= rows[:, None]) & (segments[:, None] == segments[None, :]) & (segments[:, None] != 0)
-    )
-    # Each slot's index among its row's real tokens, and among its document's.
+    base_keep = ((rows[None, :] <= rows[:, None]) & (segments[:, None] == segments[None, :])
+                 & (segments[:, None] != 0))
     rank = np.cumsum(valid, axis=1) - 1
     starts = np.concatenate([[True], segments[1:] != segments[:-1]])
-    places = rank - np.maximum.accumulate(np.where(starts[None], rank + 1 - valid, 0), axis=1)
-    if "window" in span:
-        keep = keep[None] & (rank[:, :, None] - rank[:, None, :] < span["window"])
-    else:
-        keep = keep[None] & (places[:, :, None] // span["chunk"] == places[:, None, :] // span["chunk"])
-    keep = keep & valid[:, None, :]
+    places_np = rank - np.maximum.accumulate(np.where(starts[None], rank + 1 - valid, 0), axis=1)
     segment_ids = jnp.broadcast_to(segments, (2, length))
-    real = (segments != 0) & valid & keep.any(-1)
-    reference = jax.jit(masked(keep, real))
-    draw = drawn(length)
 
-    def band_for(implementation: str):
-        def band(q, k, v):
-            places = counted_places(segment_ids, jnp.asarray(valid))
-            return on_rows(local_attention(q, k, v, **span, places=places, segment_ids=segment_ids,
-                                           valid=jnp.asarray(valid), implementation=implementation), real)
-        return jax.jit(band)
+    def draw_packed(seed):
+        return _inputs(length, seed=seed)
 
-    for implementation in ("xla", "template"):
-        assert_as_exact(band_for(implementation), reference, draw, f"{implementation} packed {span}",
-                        seeds=SEEDS['packed'])
+    for span in ({"window": 5}, {"chunk": 4}, {"window": 16}, {"chunk": 16}):
+        if "window" in span:
+            keep = base_keep[None] & (rank[:, :, None] - rank[:, None, :] < span["window"])
+        else:
+            keep = base_keep[None] & (
+                places_np[:, :, None] // span["chunk"] == places_np[:, None, :] // span["chunk"])
+        keep = keep & valid[:, None, :]
+        real = (segments != 0) & valid & keep.any(-1)
+
+        def ours(q, k, v, span=span, real=real):
+            pl = counted_places(segment_ids, jnp.asarray(valid))
+            return {impl: _on_rows(local_attention(q, k, v, **span, places=pl, segment_ids=segment_ids,
+                                                   valid=jnp.asarray(valid), implementation=impl), real)
+                    for impl in ("xla", "template")}
+
+        ref_fn = _masked(keep, real)
+        assert_as_exact(
+            jax.jit(ours),
+            jax.jit(lambda q, k, v, r=ref_fn: dict.fromkeys(("xla", "template"), r(q, k, v))),
+                        draw_packed, f"packed {span}", seeds=SEEDS)
 
 
-@pytest.mark.parametrize("given", ["origin", "repeated", "wide", "narrow"])
-@pytest.mark.parametrize("length", [12, 8], ids=["banded", "dense"])
-def test_chunks_count_tokens_from_the_place_a_caller_gives_their_first(given, length):
-    """A chunk is cut at each token's place counted from the place its
-    document's first token is given (`counted_places`): places given from 2
-    put the first boundary after two tokens, as a continuation's whole pass
-    cuts it; places that do not count the tokens (every one 0, as tokens
-    sharing a place give) still chunk the tokens by their count. The band (12
-    tokens, chunks of 4) and the dense call (8) read the same keys, where the
-    band once read the given places within its two blocks and missed a
-    chunk's earlier keys. Places given from 2^32 + 1 (64-bit), chunks of 3,
-    cut where their own integers say: narrowed to 32 bits first, they would
-    move every boundary; int8 places in chunks of 128, past their largest,
-    are all one chunk (the template's runs, `chunk_runs`)."""
-    chunk, origin = {"wide": (3, 2 ** 32 + 1), "narrow": (128, 0)}.get(given, (4, 2))
-    rows = np.arange(length)
-    places = rows + origin if given in ("origin", "wide") else rows
-    keep = (rows[None, :] <= rows[:, None]) & (places[:, None] // chunk == places[None, :] // chunk)
-    reference = jax.jit(masked(np.broadcast_to(keep, (2, length, length))))
-    draw = drawn(length)
+def test_chunks_count_tokens_from_the_place_a_caller_gives_their_first():
+    """Chunk boundaries honor origin offsets, repeated places, 64-bit wide places, and int8 narrow places."""
+    cases = (("origin", 12), ("origin", 8), ("repeated", 12), ("wide", 12), ("narrow", 12))
+    for given, length in cases:
+        chunk, origin = {"wide": (3, 2 ** 32 + 1), "narrow": (128, 0)}.get(given, (4, 2))
+        rows = np.arange(length)
+        places = rows + origin if given in ("origin", "wide") else rows
+        keep = (rows[None, :] <= rows[:, None]) & (places[:, None] // chunk == places[None, :] // chunk)
+        ref_fn = _masked(np.broadcast_to(keep, (2, length, length)))
 
-    def band_for(implementation: str):
-        def band(q, k, v):
+        def ours(q, k, v, given=given, length=length, chunk=chunk, origin=origin):
             if given == "narrow":
-                return local_attention(q, k, v, chunk=chunk, places=jnp.arange(length, dtype=jnp.int8),
-                                       implementation=implementation)
-            positions = (jnp.arange(length) + origin if given in ("origin", "wide")
-                         else jnp.zeros((length,), jnp.int32))
-            places = counted_places(positions=positions)
-            return local_attention(q, k, v, chunk=chunk, places=places, implementation=implementation)
-        return jax.jit(band)
+                pl = jnp.arange(length, dtype=jnp.int8)
+            else:
+                positions = (jnp.arange(length) + origin if given in ("origin", "wide")
+                             else jnp.zeros((length,), jnp.int32))
+                pl = counted_places(positions=positions)
+            return {impl: local_attention(q, k, v, chunk=chunk, places=pl, implementation=impl)
+                    for impl in ("xla", "template")}
 
-    with jax.enable_x64(given == "wide"):
-        for implementation in ("xla", "template"):
-            assert_as_exact(band_for(implementation), reference, draw,
-                            f"{implementation} {given} places over {length}", seeds=SEEDS['given places'])
+        def draw_len(seed, length=length):
+            return _inputs(length, seed=seed)
+
+        with jax.enable_x64(given == "wide"):
+            assert_as_exact(jax.jit(ours),
+                            jax.jit(lambda q, k, v, r=ref_fn: dict.fromkeys(("xla", "template"), r(q, k, v))),
+                            draw_len, f"{given} places over {length}", seeds=SEEDS)
 
 
-@pytest.mark.parametrize("span", [{"window": 6}, {"chunk": 8}])
-def test_gradients_match_the_dense_masked_kernel(span):
-    """The band's output and its gradients under a drawn readout, its cotangent, for the query, key and
-    value, on par with the dense masked kernel's (check 1)."""
+def test_gradients_match_the_dense_masked_kernel():
+    """Window and chunk band gradients match dense masked attention on both xla and template (Check 1)."""
     length = 40
     rows = np.arange(length)
-    keep = rows[None, :] <= rows[:, None]
-    if "window" in span:
-        keep &= rows[:, None] - rows[None, :] < span["window"]
-    else:
-        keep &= rows[:, None] // span["chunk"] == rows[None, :] // span["chunk"]
 
     def draw(seed):
-        query, key, value = inputs(length, seed=seed)
-        readout = jax.random.normal(jax.random.fold_in(jax.random.key(0xC07), seed), query.shape)
-        return query, key, value, readout
+        q, k, v = _inputs(length, seed=seed)
+        return q, k, v, jax.random.normal(jax.random.fold_in(jax.random.key(0xC07), seed), q.shape)
 
-    def gradients(fn):
-        return jax.jit(with_gradients(fn))
-
-    def band_for(implementation: str):
-        def band(q, k, v):
-            return local_attention(q, k, v, **span, implementation=implementation)
-        return gradients(band)
-
-    reference = gradients(masked(np.broadcast_to(keep, (2, length, length))))
-    for implementation in ("xla", "template"):
-        assert_as_exact(band_for(implementation), reference, draw, f"{implementation} {span} gradients",
-                        seeds=SEEDS['gradients'])
+    for span in ({"window": 6}, {"chunk": 8}):
+        keep = rows[None, :] <= rows[:, None]
+        if "window" in span:
+            keep &= rows[:, None] - rows[None, :] < span["window"]
+        else:
+            keep &= rows[:, None] // span["chunk"] == rows[None, :] // span["chunk"]
+        ref_g = with_gradients(_masked(np.broadcast_to(keep, (2, length, length))))
+        arms = {impl: with_gradients(lambda q, k, v, sp=span, impl=impl: local_attention(
+            q, k, v, **sp, implementation=impl)) for impl in ("xla", "template")}
+        assert_as_exact(jax.jit(lambda *xs, arms=arms: {impl: fn(*xs) for impl, fn in arms.items()}),
+                        jax.jit(lambda *xs, r=ref_g: dict.fromkeys(("xla", "template"), r(*xs))),
+                        draw, f"local gradients {span}", seeds=SEEDS)

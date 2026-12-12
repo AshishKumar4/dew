@@ -35,8 +35,10 @@ declaration = derive.Reduction(lambda values: jnp.sum(jnp.exp(values), axis=0), 
                                walked="keys")
 tile = {"values": jnp.ones((4, 3), jnp.float32)}
 before = observer.sample()
-forms = walks.derive(declaration, accurate=False, saturation=SATURATION)
-forms.step(forms.init(shaped(tile)), tile)
+# Inside a refusals scope, whose own view keeps its lookups from the registry's: the process counts them.
+with report.refusals():
+    forms = walks.derive(declaration, accurate=False, saturation=SATURATION)
+    forms.step(forms.init(shaped(tile)), tile)
 print("sampled", *before, *observer.sample())
 enable_compilation_cache(str(Path(sys.argv[1]) / 'local'))
 assert jax.config.jax_compilation_cache_max_size == 256

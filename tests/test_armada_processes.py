@@ -226,3 +226,19 @@ def test_a_targeted_run_past_its_deadline_says_where_it_stood_and_is_stopped(ci,
     assert kept.read_text().endswith("STOOD")
     assert ci.stopped_at_deadline([sys.executable, "-c", "raise SystemExit(5)"], dict(os.environ), 60.0,
                                   "3.12") == 5
+
+
+def test_a_tests_progress_is_cold_as_its_row_is_graded(ci, tmp_path, monkeypatch):
+    """A test's progress record, which a recalled attempt's successor sets aside, is cold as its row is graded
+    (`grading.cold`): a case that only derived what the store lacked as well as one that compiled."""
+    from pathlib import Path
+    from types import SimpleNamespace
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "tools" / "armada"))
+    monkeypatch.setitem(ci.progress._session, "artifacts", str(tmp_path))
+    marked = {"t.py::warm": [], "t.py::derived": [("derived", 2)], "t.py::compiled": [("compiled", 1)]}
+    for node, marks in marked.items():
+        for when in ("setup", "call", "teardown"):
+            ci.progress.pytest_runtest_logreport(SimpleNamespace(when=when, passed=True, nodeid=node,
+                                                                 duration=1.0, user_properties=marks))
+    kept = [json.loads(line) for line in (tmp_path / ci.progress.PROGRESS).read_text().splitlines()]
+    assert [entry.get("cold", False) for entry in kept] == [False, True, True]

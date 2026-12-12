@@ -183,41 +183,23 @@ def _gpu_ragged_dot_kernel(
     ridx = (
       start_ridx + r_offset * block.m
     )  # r_offset is 0,1,2,... need to map it to actual row indices
-    lhs_rows_mask = (r_offset * block.m + arange(block.m)) < group_sz
-    lhs_rows_idx = pl.ds(ridx, block.m)
+    lhs_rows_mask = _span_mask(r_offset * block.m, block.m, group_sz)
     rhs_cols_idx = pl.ds(0, block.n)
-    rhs_cols_mask = (block.n * pid.j + arange(block.n)) < size.n
+    rhs_cols_mask = _span_mask(block.n * pid.j, block.n, size.n)
+    # x @ A, or x @ A.T where the matrix is stored transposed.
+    dim_nums = (((1,), (1 if trans_rhs else 0,)), ((), ()))
 
     def inner_compute(k, acc):
       inner_idx = pl.ds(k * block.k, block.k)
-      inner_mask = (k * block.k + arange(block.k)) < size.k
-      _load = partial(plgpu.load, other=0)
-      mask = lhs_rows_mask[:, None] & inner_mask[None, :]
-      x = _load(x_ref.at[lhs_rows_idx, inner_idx], mask=mask)
-      if prologue is not None:
-        # Dew: the prologue, on the loaded tile and its side operands' tiles.
-        tiles = [_side_tile(ref, axes, {'rows': (ridx, block.m), 'depth': (k * block.k, block.k)},
-                            {'rows': lhs_rows_mask, 'depth': inner_mask}, pid.gi)
-                 for ref, axes in zip(prologue_refs, prologue_axes, strict=True)]
-        # Dew: the padding a hook made something of (1 / 0) is zero again before the product.
-        x = jnp.where(mask, prologue(x, *tiles), 0)
+      inner_mask = _span_mask(k * block.k, block.k, size.k)
+      x = _rows_tile(x_ref.at[pl.ds(ridx, block.m), inner_idx], (ridx, block.m, lhs_rows_mask),
+                     (k * block.k, block.k, inner_mask), prologue, prologue_refs, prologue_axes, pid.gi)
       if not trans_rhs:
-        mask = inner_mask[:, None] & rhs_cols_mask[None, :]
-        A = _load(A_ref.at[matrix, inner_idx, rhs_cols_idx], mask=mask)
+        view, mask = A_ref.at[matrix, inner_idx, rhs_cols_idx], inner_mask[:, None] & rhs_cols_mask[None, :]
       else:
-        mask = rhs_cols_mask[:, None] & inner_mask[None, :]
-        A = _load(A_ref.at[matrix, rhs_cols_idx, inner_idx], mask=mask)
-      x, A = x.astype(compute_dtype), A.astype(compute_dtype)
-      dim_nums = (
-          (((1,), (0,)), ((), ()))  # normal matmul product x @ y
-          if not trans_rhs else
-          (((1,), (1,)), ((), ()))  # transposed matmul product x @ y.T
-      )
-      # Dew: the default precision named, so a configured one does not reach the kernel (TF32 for fp32).
-      xA = lax.dot_general(
-          x, A, dimension_numbers=dim_nums, precision=lax.Precision.DEFAULT, preferred_element_type=acc_dtype
-      )
-      return _summed(acc, xA.astype(acc_dtype), group_sz > 0, exact_sums=exact_sums)
+        view, mask = A_ref.at[matrix, rhs_cols_idx, inner_idx], rhs_cols_mask[:, None] & inner_mask[None, :]
+      return _stepped(acc, x, plgpu.load(view, mask=mask, other=0), dim_nums, group_sz > 0,
+                      compute_dtype=compute_dtype, exact_sums=exact_sums)
 
     acc = jnp.zeros((block.m, block.n), dtype=acc_dtype)
     acc = lax.fori_loop(0, pl.cdiv(size.k, block.k), inner_compute, acc)
@@ -229,20 +211,42 @@ def _gpu_ragged_dot_kernel(
   _store_past_routed(stored, group_metadata_ref, pid, block, size, acc_dtype)
 
 
-def _summed(acc, partial_sum, live, *, exact_sums: bool):
-  """Dew: the running fp32 sum plus a step's: with `exact_sums`, an IEEE add of the step's product summed
-  apart, which a tensor core's accumulation (truncating each add) leaves less exact; `live` (true for
-  every computed step, unknown to the compiler) keeps the add from folding into the MMA's accumulator."""
-  if exact_sums:
-    return acc + jnp.where(live, partial_sum, 0)
-  return acc + partial_sum
+def _span_mask(start, block: int, extent):
+  """Dew: which of a block of `block` indices from `start` lie within `extent`."""
+  return (start + arange(block)) < extent
+
+
+def _rows_tile(view, rows, depth, prologue, prologue_refs, prologue_axes, group):
+  """Dew: the `[rows, depth]` tile `view` reads, `rows` and `depth` each the launch's origin, extent and
+  mask along that axis, the prologue applied on it and its side operands' tiles there (`_side_tile`), the
+  padding a hook made something of (1 / 0) zero again before the product, which no hook may bring back."""
+  (row, block_m, rows_mask), (step, block_k, depth_mask) = rows, depth
+  mask = rows_mask[:, None] & depth_mask[None, :]
+  x = plgpu.load(view, mask=mask, other=0)
+  if prologue is None:
+    return x
+  tiles = [_side_tile(side, axes, {'rows': (row, block_m), 'depth': (step, block_k)},
+                      {'rows': rows_mask, 'depth': depth_mask}, group)
+           for side, axes in zip(prologue_refs, prologue_axes, strict=True)]
+  return jnp.where(mask, prologue(x, *tiles), 0)
+
+
+def _stepped(acc, lhs, rhs, dimension_numbers, live, *, compute_dtype, exact_sums: bool):
+  """Dew: the running sum plus one step's product of `lhs` and `rhs` in `compute_dtype`, summed in `acc`'s
+  dtype at the default precision named (so a configured one does not reach the kernel: TF32 for fp32),
+  with `exact_sums` an IEEE add of the step's product summed apart, which a tensor core's accumulation
+  (truncating each add) leaves less exact; `live` (true for every computed step, unknown to the compiler)
+  keeps the add from folding into the MMA's accumulator."""
+  product = lax.dot_general(lhs.astype(compute_dtype), rhs.astype(compute_dtype), dimension_numbers,
+                            precision=lax.Precision.DEFAULT, preferred_element_type=acc.dtype)
+  return acc + jnp.where(live, product, 0) if exact_sums else acc + product
 
 
 def _store_epilogued(out_refs, epilogue, refs, axes_of, column_block, block, size, acc, row, rows_mask,
                      group):
   """Dew: each output of the epilogue on an fp32 accumulator tile at `row` of `group` and its side operands'
   tiles (the accumulator itself without one), stored at its rows and the program's columns."""
-  cols_mask = (column_block * block.n + arange(block.n)) < size.n
+  cols_mask = _span_mask(column_block * block.n, block.n, size.n)
   outs = (acc,)
   if epilogue is not None:
     tiles = [_side_tile(ref, axes, {'rows': (row, block.m), 'columns': (column_block * block.n, block.n)},
@@ -273,7 +277,7 @@ def _store_past_routed(stored, group_metadata_ref, pid, block, size, acc_dtype):
   def _():
     def store_empty(i, _):
       row = last_offset + i * block.m
-      stored(jnp.zeros((block.m, block.n), acc_dtype), row, (row + arange(block.m)) < size.m, size.g - 1)
+      stored(jnp.zeros((block.m, block.n), acc_dtype), row, _span_mask(row, block.m, size.m), size.g - 1)
 
     lax.fori_loop(0, pl.cdiv(size.m - last_offset, block.m), store_empty, None)
 
@@ -314,7 +318,7 @@ def gmm(
   `epilogue(acc, *side_tiles)` each fp32 accumulator tile, returning one output or a tuple of them
   (`out_dtypes`). Each side operand's dimensions follow the launch axes its `*_axes` entry names
   (`_side_tile`): 'rows' and 'depth' for the prologue's, 'rows' and 'columns' for the epilogue's.
-  `exact_sums` adds each depth step's product into the fp32 sum by an IEEE add (`_summed`). `first`, an
+  `exact_sums` adds each depth step's product into the fp32 sum by an IEEE add (`_stepped`). `first`, an
   int32 scalar, makes `A` a stack of more matrices than `group_sizes` has groups, group `g` reading matrix
   `first + g` where it lies (a banked layer's experts); the grid is the groups'."""
 
@@ -425,32 +429,22 @@ def _tgmm_ragged_dot_kernel(
     start_ridx = jnp.where(pid.gi == 0, 0, group_offset_ref[pid.gi])
 
     k_idx = pl.ds(0, block.k)
-    k_mask = (pid.r * block.k + arange(block.k)) < size.k
+    k_mask = _span_mask(pid.r * block.k, block.k, size.k)
     cols_idx = pl.ds(0, block.n)
-    cols_mask = (pid.c * block.n + arange(block.n)) < size.n
+    cols_mask = _span_mask(pid.c * block.n, block.n, size.n)
 
     def inner_compute(r_offset, acc):
       # r_offset is 0,1,2,... need to map it to actual row indices
       ridx = start_ridx + r_offset * block.m
-      xy_rows_mask = (r_offset * block.m + arange(block.m)) < group_sz
+      xy_rows_mask = _span_mask(r_offset * block.m, block.m, group_sz)
       xy_rows_idx = pl.ds(ridx, block.m)
-
-      mask = xy_rows_mask[:, None] & k_mask[None, :]
-      x = plgpu.load(x_ref.at[xy_rows_idx, k_idx], mask=mask, other=0)
-      if prologue is not None:
-        # Dew: the prologue, on the loaded rows of `x` and its side operands' tiles, then the rows
-        # past the group zeroed again, which no hook may bring back.
-        tiles = [_side_tile(ref, axes, {'rows': (ridx, block.m), 'depth': (pid.r * block.k, block.k)},
-                            {'rows': xy_rows_mask, 'depth': k_mask}, pid.gi)
-                 for ref, axes in zip(prologue_refs, prologue_axes, strict=True)]
-        x = jnp.where(mask, prologue(x, *tiles), 0)
-      mask = xy_rows_mask[:, None] & cols_mask[None, :]
-      y = plgpu.load(y_ref.at[xy_rows_idx, cols_idx], mask=mask, other=0)
-      x, y = x.astype(compute_dtype), y.astype(compute_dtype)
-      dim_nums = (((0,), (0,)), ((), ()))
-      partial_sum = lax.dot_general(x, y, dimension_numbers=dim_nums, precision=lax.Precision.DEFAULT,
-                                    preferred_element_type=acc_dtype)
-      return _summed(acc, partial_sum.astype(acc.dtype), group_sz > 0, exact_sums=exact_sums)
+      # Dew: the rows of `x` this program's depth block holds, its side tiles at the launch's own depth.
+      x = _rows_tile(x_ref.at[xy_rows_idx, k_idx], (ridx, block.m, xy_rows_mask),
+                     (pid.r * block.k, block.k, k_mask), prologue, prologue_refs, prologue_axes, pid.gi)
+      y = plgpu.load(y_ref.at[xy_rows_idx, cols_idx], mask=xy_rows_mask[:, None] & cols_mask[None, :],
+                     other=0)
+      return _stepped(acc, x, y, (((0,), (0,)), ((), ())), group_sz > 0, compute_dtype=compute_dtype,
+                      exact_sums=exact_sums)
 
     acc = jnp.zeros((block.k, block.n), dtype=acc_dtype)
     acc = lax.fori_loop(0, pl.cdiv(group_sz, block.m), inner_compute, acc)
@@ -462,8 +456,8 @@ def _tgmm_ragged_dot_kernel(
 
   @pl.when(group_sz == 0)
   def _():
-    rmask = (pid.r * block.k + arange(block.k)) < size.k
-    cmask = (pid.c * block.n + arange(block.n)) < size.n
+    rmask = _span_mask(pid.r * block.k, block.k, size.k)
+    cmask = _span_mask(pid.c * block.n, block.n, size.n)
     plgpu.store(A_bar_ref, jnp.zeros_like(A_bar_ref),
                 mask=rmask[:, None] & cmask[None, :])
 

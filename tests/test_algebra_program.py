@@ -18,7 +18,7 @@ from reference_error import assert_as_exact, assert_computes_the_oracle
 from test_algebra import cheaper_spliced, rows, two_sums
 
 from dew import algebra
-from dew.algebra import cost, engine, program, setting, stored, terms
+from dew.algebra import cost, engine, program, records, setting, stored, terms
 from dew.nn import programs
 from dew.nn.kernels import generation, options, targets
 from dew.nn.kernels.templates import cost as kernel_cost, report
@@ -333,7 +333,7 @@ def test_a_region_no_rule_may_fire_in_is_recorded_unpriced():
 def test_a_program_the_rules_cannot_rewrite_is_kept_as_traced(tmp_path, monkeypatch):
     """A program no rule's left side reads, in its body or a scan's, is kept as traced, unrecorded (row 3279),
     and each body it leaves is kept in the derivation store for a process holding none of its closings, its
-    write a stored `miss` and its read a `hit`."""
+    write a stored `miss` (in the process's whole count too, past the scope) and its read a `hit`."""
     from jax.extend.core import Primitive
 
     def stepped(x, step=lambda carry, row: (jnp.tanh(carry + row), carry * 2.0)):
@@ -341,11 +341,14 @@ def test_a_program_the_rules_cannot_rewrite_is_kept_as_traced(tmp_path, monkeypa
 
     monkeypatch.setenv("DEW_DERIVED_DIR", str(tmp_path))
     x = rows(4, (6, 8))[0]
+    total = records.stored(process=True).get("miss", 0)
     with report.refusals():
         before = jax.make_jaxpr(stepped)(x)
         after = jax.make_jaxpr(algebra.rewritten(stepped))(x)
         assert report.rewrites() == ()
         wrote = report.stored().get("miss", 0)
+    # The scope's writes stay in the process's whole count after the scope drops its own.
+    assert records.stored(process=True).get("miss", 0) - total == wrote
     np.testing.assert_array_equal(np.asarray(jax.core.eval_jaxpr(after.jaxpr, after.consts, x)[0]),
                                   np.asarray(jax.core.eval_jaxpr(before.jaxpr, before.consts, x)[0]))
     kept = len(os.listdir(tmp_path / stored.AS_WRITTEN))
