@@ -24,7 +24,7 @@ from jax._src import util as jax_util
 from jax.extend.mlir import ir
 from jax.extend.mlir.dialects import stablehlo
 
-from dew import _cache, _records
+from dew import _records
 from dew._devices import backend_option, deviceless, xla_flag
 from dew.nn.kernels import generation, targets
 from dew.telemetry import hlo
@@ -657,6 +657,7 @@ def submitted[S, R](sources: Sequence[S], compile_one: Callable[[S], R], *,
                     contexts: Sequence[Enter] | None = None) -> list[Future[R]]:
     """Submit under each source's JAX settings, or this thread's, and a copy of the caller's
     Python context. The tuner reads each candidate's failure separately."""
+    from dew import _cache
     from dew.nn.kernels.options import pallas_backends_imported
 
     if not sources:
