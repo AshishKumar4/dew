@@ -12,10 +12,9 @@ from __future__ import annotations
 
 import dataclasses
 import functools
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import ClassVar
 
-import grain.experimental as gx
 import grain.python as pygrain
 import numpy as np
 
@@ -24,7 +23,7 @@ from dew.batch import DOCUMENTS_FIELD, Batch, document_slots
 from dew.data.dataset import Records
 from dew.data.generation import Generation
 from dew.data.pipeline import ACCOUNTS, DOCUMENT, DOCUMENT_ID, DOCUMENT_INDEX, ExpandStep, Pack, Windows
-from dew.data.placement import FirstFit, first_fit
+from dew.data.placement import BestFit, FirstFit, first_fit
 from dew.data.plan import fingerprint
 from dew.data.sources.base import (
     Read,
@@ -86,7 +85,7 @@ def plan_windows(lengths: np.ndarray, pack: Pack, overlap: int | None = 0) -> Ma
     in packing order and where each window starts in it, each window's
     targets, and the windows that hold one (`accepted`), with their total and
     the count left out. With `overlap` None no chunk step cuts them: each document is one entry, an
-    empty one too, as a stream of them places it (`FirstFitPacked`), counted against the windows'
+    empty one too, as a stream of them places it (`_FittingPacked`), counted against the windows'
     segments (row 6277)."""
     if pack.policy == "concat" or (pack.policy == "best-fit" and overlap is not None):
         # A best-fit pack places documents whole, as grain's packer does: planned for its publication alone.
@@ -146,26 +145,21 @@ def named_window(window: Batch, *, field: str, slots: int) -> Batch:
     return held
 
 
-class FirstFitPacked(pygrain.IterDataset[Batch]):
-    """`documents`, each as `pack` reads one (`Pack.document`), packed first-fit into windows as a
-    stream of them arrives: `pack.bins` windows
-    open at a time, placed as the plan of lengths places them (`FirstFit`) and laid out as it lays
-    them (`packed_window`), the windows of grain's `FirstFitPackIterDataset` with the stage's
-    fields, so a stream and an indexed read of one corpus pack one way. Its position is grain's
-    packer's: where the documents of the windows it emits now began, how many of those windows it
-    emitted and how many in all, so a position either saved resumes on the other."""
+class _FittingPacked(pygrain.IterDataset[Batch]):
+    """A stream's first- or best-fit windows. Its cursor has Grain's packer format: where
+    this set of bins began, the next bin to emit, and how many have been emitted in all."""
 
     def __init__(self, documents: pygrain.IterDataset[Batch], pack: Pack, settled: Settled | None = None):
         super().__init__(documents)
         self._documents, self._pack, self._settled = documents, pack, settled
 
     def __iter__(self) -> pygrain.DatasetIterator[Batch]:
-        return _FirstFitPacking(self._documents.__iter__(), self._pack, self._settled)
+        return _FittingIterator(iter(self._documents), self._pack, self._settled)
 
 
 type Laid = list[tuple[Batch, tuple[int, ...]]]
 """Windows a first-fit laying emits together, in order, each with the places of the documents it holds among
-those laid (`_FirstFitLaying.emitted`)."""
+those laid (`_FitLaying.emitted`)."""
 
 type Settled = Callable[[Laid], Laid]
 """What a reader makes of each set of windows a first-fit laying emits together before it hands them on: the
@@ -225,17 +219,22 @@ class LastPieces:
         return laid
 
 
-class _FirstFitLaying:
-    """Documents, each as `pack` reads one (`Pack.document`), laid first-fit into windows as they come:
+class _FitLaying:
+    """Documents, each as `pack` reads one (`Pack.document`), laid into fitting windows as they come:
     `pack.bins` windows open at a time, a document that fits none emitting every one that holds a
     document and starting afresh. Each window it emits is its fields by name, as grain hands a window
     on, with the places of the documents it holds among those laid, in the order it laid them, which
     its segment ids number from 1."""
 
-    def __init__(self, pack: Pack, settled: Settled | None = None):
+    def __init__(self, pack: Pack, settled: Settled | None = None, *, best_fit: bool = False):
         self._pack, self._settled = pack, settled
         self._lengths, self._paired = window_fields(pack)
-        self._placement = FirstFit([self._lengths[name] for name in self._paired], pack.bins, pack.segments)
+        # Grain scores every occupied field. Aligned token fields have equal lengths, so one
+        # suffices unless an independent axis also contributes to a best-fit score.
+        self._measured = tuple(self._lengths) if best_fit and pack.along else self._paired
+        rooms = [self._lengths[name] for name in self._measured]
+        self._placement = (BestFit(rooms[0], pack.bins, pack.segments, along=rooms[1:]) if best_fit else
+                           FirstFit(rooms, pack.bins, pack.segments))
         self._count = 0
         self.restart()
 
@@ -252,7 +251,7 @@ class _FirstFitLaying:
     def lay(self, document: Batch) -> list[tuple[Batch, tuple[int, ...]]]:
         """`document` laid first-fit: the windows it emitted, where it fit no open one, else none. The
         first of a set lays out the set's windows at its fields' dtypes and shapes, as grain lays them."""
-        sizes = [entries(document[name]) for name in self._paired]
+        sizes = [entries(document[name]) for name in self._measured]
         chosen = self._placement.place(sizes)
         emitted: list[tuple[Batch, tuple[int, ...]]] = []
         if chosen is None:
@@ -274,15 +273,19 @@ class _FirstFitLaying:
         self.restart()
         return windows if self._settled is None else self._settled(windows)
 
+    def over(self, documents: Iterable[Batch]) -> Iterator[tuple[Batch, tuple[int, ...]]]:
+        for document in documents:
+            yield from self.lay(document)
+        if self.holding():
+            yield from self.emitted()
+
 
 def first_fit_windows(documents: Sequence[Batch], pack: Pack) -> list[tuple[Batch, tuple[int, ...]]]:
     """`documents`, each as `pack` reads one (`Pack.document`), packed first-fit into windows in the
-    order given, as the stream's packer packs them (`FirstFitPacked`, `_FirstFitLaying`). Each window,
+    order given, as the stream's packer packs them (`_FittingPacked`, `_FitLaying`). Each window,
     its fields by name, with the indices of the documents it holds in the order it laid them, which its
     segment ids number from 1."""
-    laying = _FirstFitLaying(pack)
-    windows = [window for document in documents for window in laying.lay(document)]
-    return windows + laying.emitted() if laying.holding() else windows
+    return list(_FitLaying(pack).over(documents))
 
 
 def placed_windows(documents: Sequence[Batch], windows: Sequence[int], pack: Pack
@@ -305,11 +308,11 @@ def placed_windows(documents: Sequence[Batch], windows: Sequence[int], pack: Pac
     return [(dict(sorted(window.items())), tuple(held[index])) for index, window in enumerate(laid.windows())]
 
 
-class _FirstFitPacking(pygrain.DatasetIterator[Batch]):
+class _FittingIterator(pygrain.DatasetIterator[Batch]):
     def __init__(self, documents: pygrain.DatasetIterator[Batch], pack: Pack, settled: Settled | None):
         super().__init__(documents)
         self._documents = documents
-        self._laying = _FirstFitLaying(pack, settled)
+        self._laying = _FitLaying(pack, settled, best_fit=pack.policy == "best-fit")
         self._restart(documents.get_state())
         self._counter = 0
 
@@ -353,11 +356,11 @@ class _FirstFitPacking(pygrain.DatasetIterator[Batch]):
         return {"parent": self._began, "next_row": self._next, "counter": self._counter}
 
     def set_state(self, state) -> None:
-        saved = record(state, "first-fit packer position")
-        self._documents.set_state(record(saved["parent"], "first-fit packer's documents"))
+        saved = record(state, "fitting packer position")
+        self._documents.set_state(record(saved["parent"], "fitting packer's documents"))
         self._restart(self._documents.get_state())
-        self._next = integer(saved["next_row"], "first-fit packer's next window")
-        self._counter = integer(saved["counter"], "first-fit packer's windows emitted")
+        self._next = integer(saved["next_row"], "fitting packer's next window")
+        self._counter = integer(saved["counter"], "fitting packer's windows emitted")
 
     def close(self) -> None:
         self._documents.close()
@@ -701,16 +704,7 @@ class _ConcatPacking(pygrain.DatasetIterator[Batch]):
 
 def packed_documents(documents: pygrain.IterDataset, stage: Pack, *, consumed: bool = False
                      ) -> pygrain.IterDataset:
-    """`documents` packed for the stage's policy: first-fit as an indexed read's plan places them
-    (`FirstFitPacked`), each example's counts where its last piece is emitted where the documents carry them
-    (`consumed`, `LastPieces`); concatenated as they come (`ConcatPacked`); best-fit by Grain's packer."""
-    if stage.policy == "first-fit":
-        return FirstFitPacked(documents, stage, LastPieces(stage.fields[0]) if consumed else None)
+    """The stage's windows, fitting whole documents or cutting them in stream order."""
     if stage.policy == "concat":
         return ConcatPacked(documents, stage)
-    sizes, _ = window_fields(stage)
-    # Fields cut alike with the first share its segments and positions, as the indexed planner's
-    # windows do (`packed_window`), so Grain writes no copy of them for the rest.
-    return gx.BestFitPackIterDataset(documents, length_struct=sizes, num_packing_bins=stage.bins,
-                                     shuffle_bins=False, max_sequences_per_bin=stage.segments,
-                                     meta_features=stage.fields[1:])
+    return _FittingPacked(documents, stage, LastPieces(stage.fields[0]) if consumed else None)

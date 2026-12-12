@@ -1,4 +1,5 @@
 {
   "url": "https://github.com/AshishKumar4/nvgpu-lean/releases/download/bundle-94bfcf6cb80a/nvgpu-lean-bundle.tar.gz",
-  "sha256": "a69450d1fe3b15167cbdc654b5b27808cdaa75246368912d24b94572777ad0a5"
+  "sha256": "a69450d1fe3b15167cbdc654b5b27808cdaa75246368912d24b94572777ad0a5",
+  "keyed": true
 }

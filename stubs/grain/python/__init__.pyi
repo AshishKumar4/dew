@@ -19,6 +19,7 @@ from os import PathLike
 from typing import Any, Generic, Protocol, TypeAlias, TypeGuard, TypeVar, overload
 
 import numpy as np
+from grain._src.python.ipc.shared_memory_array import SharedMemoryArray as SharedMemoryArray
 
 T = TypeVar("T")
 S = TypeVar("S")
