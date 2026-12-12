@@ -61,7 +61,7 @@ from jax.experimental import pallas as pl
 from jax.extend import core
 
 from dew.mesh import logical_spec
-from dew.nn.derivative_kinds import KernelGlue
+from dew.nn.derivative_kinds import KernelGlue, marked_call_p
 from dew.nn.derivatives import LogicalShape, Realization, Statement, bind, with_gradients_formed
 from dew.nn.kernels import launches
 
@@ -84,8 +84,6 @@ IMPLEMENTATIONS = ('auto', 'xla', 'pallas')
 DTYPES = (jnp.dtype(jnp.float32), jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
 NARROW_WIDTH = 8192
 """The widest row the kernels hold in one register tile; a wider one walks its columns in steps (row 820)."""
-WIDE_COLUMNS = 4096
-"""A wide row's columns a step (`_forward_rows`, `_reverse_rows`), within the tile a narrow row takes."""
 ROW_ELEMENTS = 2048
 """The heuristic forward's and reverse's register tile, in elements a program holds of a step's rows."""
 ROW_BLOCKS = 12
@@ -273,6 +271,24 @@ class _Logical:
     def __call__(self, y: jax.Array) -> jax.Array:
         return bind(Statement("test_the_fused_norms_and_products_hold_every_order", meaning=self.function),
                     Realization(self.function, kind=KernelGlue(), tile=LogicalShape(self.shape)))(y)
+
+
+
+@functools.lru_cache(maxsize=256)
+def _warpgroup_lowers(epilogue: _Logical | None, reverse: bool) -> bool:
+    """Whether Mosaic GPU's warpgroup rules lower a norm launch's `epilogue` as the launch runs it: its graph
+    `elementwise` admitted, or with `reverse` its derivative's, each operation at any depth a rule's or a
+    marked span's, which lowers as its body (`templates.hooks.lowers`' reading). Where not, the launch's
+    whole tiles take Triton's masked launch too (`rows.reduce_rows`' `mosaic`), whose rules admitted it (an
+    ELU's `expm1`, which Triton lowers and Mosaic GPU does not)."""
+    if epilogue is None:
+        return True
+    shaped = jax.ShapeDtypeStruct(epilogue.shape, jnp.float32)
+    closed = (jax.make_jaxpr(lambda y, dy: jax.vjp(epilogue, y)[1](dy))(shaped, shaped) if reverse
+              else _traced(epilogue.function, epilogue.shape))
+    rules = launches.mosaic_gpu_rules()
+    return all(equation.primitive in rules or equation.primitive is marked_call_p
+               for equation in programs.equations(closed.jaxpr))
 
 
 def _placed(operands, spec: jax.sharding.PartitionSpec | None, *, whole_last: int) -> bool:
@@ -478,8 +494,9 @@ class SwigluCase:
     placed: bool
 
 SWIGLU_SUPPORTS: tuple[Requirement[SwigluCase], ...] = (
-    Requirement('capability', lambda case: generation.triton_runs(),
-                "the SiLU product needs a Pallas Triton lowering", row=INHERENT),
+    Requirement('capability', lambda case: generation.cuda_at_least(8, 0),
+                "the SiLU product's kernels need a CUDA GPU of sm80 or later, whose multiprocessor's "
+                "registers size their tiles", row=INHERENT),
     *_dtype_requirements('SwiGLU', SwigluCase),
     Requirement('shape', lambda case: case.shape_fits,
                 "SwiGLU needs nonempty equal shapes, not broadcasting, or a packed [..., 2, H] gate and up",
@@ -526,12 +543,16 @@ def packed_swiglu_kernel(implementation: str, gate_up, *, axes=None) -> str:
     return _selected(SWIGLU, case, implementation)
 
 
+@tuning.lowered_once(('row_block', 'warps', 'epsilon', 'dtype', 'offset', 'stored', 'after_cast',
+                      'inverse_rounded', 'activation', 'weight_first', 'epilogue', 'interpret', 'gate_first',
+                      'rounded'))
 def _forward_rows(x, branch, scale, gate, *, row_block: int, warps: int, epsilon: float, dtype, offset: bool,
                   stored, after_cast: bool, inverse_rounded: bool, activation: str, weight_first: bool,
                   epilogue, interpret: bool, gate_first: bool = False, rounded: bool = False) -> tuple:
     """The norm's forward over `[rows, width]` as one row reduction (`rows.reduce_rows`): each row's sum of
     squares of the rows it normalizes, then the normed rows, the stream `x + branch` where a branch joins, and
-    each row's mean square with epsilon, whose inverse root the norm multiplies by."""
+    each row's mean square with epsilon, whose inverse root the norm multiplies by. Lowered once a
+    configuration (`tuning.lowered_once`), so a model's same-shape layers call one launch."""
     from dew.nn.kernels.templates import rows
 
     width, out = x.shape[1], jnp.dtype(dtype)
@@ -574,7 +595,7 @@ def _forward_rows(x, branch, scale, gate, *, row_block: int, warps: int, epsilon
     y, stream, mean_square = rows.reduce_rows(
         (x, branch, gate), terms, finish, name="rms_norm_forward",
         dtypes=(out, None if branch is None else stream_dtype), interpret=interpret, weight=scale,
-        row_block=row_block, warps=warps)
+        row_block=row_block, warps=warps, mosaic=_warpgroup_lowers(epilogue, reverse=False))
     return y, stream, mean_square
 
 
@@ -650,6 +671,8 @@ def _input_cotangent(m, x, multiplier, inverse, mean_square, reduced, narrow, wi
     return m * multiplier[:, None] + (2.0 * x) * correction[:, None]
 
 
+@tuning.lowered_once(('row_block', 'programs', 'warps', 'offset', 'stored', 'after_cast', 'inverse_rounded',
+                      'activation', 'weight_first', 'epilogue', 'interpret', 'gate_first', 'rounded'))
 def _reverse_rows(x, scale, gate, mean_square, dy, ds, *, row_block: int, programs: int, warps: int,
                   offset: bool, stored, after_cast: bool, inverse_rounded: bool, activation: str,
                   weight_first: bool, epilogue, interpret: bool, gate_first: bool = False,
@@ -657,7 +680,7 @@ def _reverse_rows(x, scale, gate, mean_square, dy, ds, *, row_block: int, progra
     """The norm's reverse over `[rows, width]` as one row reduction (`rows.reduce_rows`, at the forward's
     mean squares): each row's reduction for its input's cotangent, then the input's cotangent with the
     stream's own `ds` added in fp32, the gate's, and each program's partial sums of the weight's (a periodic
-    weight's program its residue's rows), plain fp32 sums."""
+    weight's program its residue's rows), plain fp32 sums. Lowered once a configuration, as the forward."""
     from dew.nn.kernels.templates import rows
 
     width, narrow = x.shape[1], dy.dtype
@@ -702,7 +725,8 @@ def _reverse_rows(x, scale, gate, mean_square, dy, ds, *, row_block: int, progra
     dx, dgate, partial = rows.reduce_rows(
         (x, gate, dy, ds), terms, finish, name="rms_norm_backward",
         dtypes=(x.dtype, None if gate is None else gate.dtype), interpret=interpret, weight=scale,
-        statistics=mean_square, row_block=row_block, warps=warps, programs=programs)
+        statistics=mean_square, row_block=row_block, warps=warps, programs=programs,
+        mosaic=_warpgroup_lowers(epilogue, reverse=True))
     return dx, dgate, partial
 
 
@@ -858,13 +882,13 @@ class RmsBackward(_Relieved):
             epilogue=epilogue, interpret=interpret, gate_first=gate_first, rounded=rounded), None
 
     def _get_heuristics_config(self, ba) -> ReverseConfig:
-        # Four warps a `ROW_ELEMENTS` of a step's row elements (`_reverse_rows`'s, a wide row's step its
-        # `WIDE_COLUMNS`), the nearest power of two, from four up to `WARPS`' most: four spilled a 4096-wide
-        # row's reverse on an H100 at 255 registers, eight held it in 165 (row 16057); a 2560-wide one four
-        # hold, and four a narrow one's, whose share is a fraction of four (no shift by a negative count).
+        # Four warps a `ROW_ELEMENTS` of a program's row elements, the nearest power of two, from four up to
+        # `WARPS`' most: four spilled a 4096-wide row's reverse on an H100 at 255 registers, eight held it in
+        # 165 (row 16057); a 2560-wide one four hold, and four a narrow one's, whose share is a fraction of
+        # four (no shift by a negative count).
         rows, width = ba.arguments['x'].shape
         block = _row_block(width)
-        share = 4 * block * (WIDE_COLUMNS if width > NARROW_WIDTH else width) / ROW_ELEMENTS
+        share = 4 * block * width / ROW_ELEMENTS
         warps = min(WARPS[1], 1 << round(math.log2(max(4, share))))
         return ReverseConfig(block, max(1, min(MAX_PROGRAMS, pl.cdiv(rows, block * ROW_BLOCKS))), warps)
 
@@ -1088,15 +1112,21 @@ def _swiglu_arithmetic(gate_dtype, up_dtype, interpret: bool) -> tuple[Callable,
     return forward, backward
 
 
-def _pointwise(operands: tuple, arithmetic: Callable, *, name: str, parts: tuple, output_parts: tuple,
-               dtypes: tuple, config: BlockConfig, interpret: bool):
+@tuning.lowered_once(('name', 'parts', 'output_parts', 'dtypes', 'gate_dtype', 'up_dtype', 'reverse',
+                      'config', 'interpret'))
+def _pointwise(*operands, name: str, parts: tuple, output_parts: tuple, dtypes: tuple, gate_dtype, up_dtype,
+               reverse: bool, config: BlockConfig, interpret: bool):
     """A SwiGLU launch (`rows.pointwise`) at `config`'s elements a program and warps: each operand's
-    `parts` column ranges read, `arithmetic` applied, its outputs' `output_parts` ranges written where each
-    operand lies (a packed projection's halves in place)."""
+    `parts` column ranges read, the forward's or with `reverse` the gradients' arithmetic of a `gate_dtype`
+    gate and an `up_dtype` up applied (`_swiglu_arithmetic`), its outputs' `output_parts` ranges written
+    where each operand lies (a packed projection's halves in place). Lowered once a configuration
+    (`tuning.lowered_once`), so a model's same-shape layers call one launch."""
     from dew.nn.kernels.templates import rows
 
-    return rows.pointwise(operands, arithmetic, name=name, parts=parts, output_parts=output_parts,
-                          dtypes=dtypes, interpret=interpret, block=config.block, warps=config.warps), None
+    forward, backward = _swiglu_arithmetic(gate_dtype, up_dtype, interpret)
+    return rows.pointwise(operands, backward if reverse else forward, name=name, parts=parts,
+                          output_parts=output_parts, dtypes=dtypes, interpret=interpret, block=config.block,
+                          warps=config.warps)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1139,9 +1169,9 @@ class SwigluForward(_Rows):
              return_residuals: bool = False):
         # Mixed operands' product in their promoted dtype, as XLA's product promotes them; SiLU rounded to
         # the gate's (`_product`).
-        (y,), _ = _pointwise((gate, up), _swiglu_arithmetic(gate.dtype, up.dtype, interpret)[0],
-                             name="swiglu_forward", parts=(1, 1), output_parts=(1,),
-                             dtypes=(jnp.result_type(gate, up),), config=config, interpret=interpret)
+        (y,) = _pointwise(gate, up, name="swiglu_forward", parts=(1, 1), output_parts=(1,),
+                          dtypes=(jnp.result_type(gate, up),), gate_dtype=gate.dtype, up_dtype=up.dtype,
+                          reverse=False, config=config, interpret=interpret)
         return y, None
 
 
@@ -1153,9 +1183,9 @@ class SwigluBackward(_Rows):
 
     def _fwd(self, gate: jax.Array, up: jax.Array, dy: jax.Array, *, interpret: bool, config: BlockConfig,
              return_residuals: bool = False):
-        return _pointwise((gate, up, dy), _swiglu_arithmetic(gate.dtype, up.dtype, interpret)[1],
-                          name="swiglu_backward", parts=(1, 1, 1), output_parts=(1, 1),
-                          dtypes=(gate.dtype, up.dtype), config=config, interpret=interpret)
+        return _pointwise(gate, up, dy, name="swiglu_backward", parts=(1, 1, 1), output_parts=(1, 1),
+                          dtypes=(gate.dtype, up.dtype), gate_dtype=gate.dtype, up_dtype=up.dtype,
+                          reverse=True, config=config, interpret=interpret), None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1171,9 +1201,9 @@ class PackedSwigluForward(_Rows):
 
     def _fwd(self, gate_up: jax.Array, *, interpret: bool, config: BlockConfig,
              return_residuals: bool = False):
-        (y,), _ = _pointwise((gate_up,), _swiglu_arithmetic(gate_up.dtype, gate_up.dtype, interpret)[0],
-                             name="swiglu_forward", parts=(2,), output_parts=(1,), dtypes=(gate_up.dtype,),
-                             config=config, interpret=interpret)
+        (y,) = _pointwise(gate_up, name="swiglu_forward", parts=(2,), output_parts=(1,),
+                          dtypes=(gate_up.dtype,), gate_dtype=gate_up.dtype, up_dtype=gate_up.dtype,
+                          reverse=False, config=config, interpret=interpret)
         return y, None
 
 
@@ -1186,10 +1216,9 @@ class PackedSwigluBackward(_Rows):
 
     def _fwd(self, gate_up: jax.Array, dy: jax.Array, *, interpret: bool, config: BlockConfig,
              return_residuals: bool = False):
-        (gradient,), _ = _pointwise((gate_up, dy), _swiglu_arithmetic(gate_up.dtype, gate_up.dtype,
-                                                                      interpret)[1],
-                                    name="swiglu_backward", parts=(2, 1), output_parts=(2,),
-                                    dtypes=(gate_up.dtype,), config=config, interpret=interpret)
+        (gradient,) = _pointwise(gate_up, dy, name="swiglu_backward", parts=(2, 1), output_parts=(2,),
+                                 dtypes=(gate_up.dtype,), gate_dtype=gate_up.dtype, up_dtype=gate_up.dtype,
+                                 reverse=True, config=config, interpret=interpret)
         return gradient, None
 
 

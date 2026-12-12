@@ -201,22 +201,24 @@ def _expert_layer_step(rows: int):
     return loss, (variables, x)
 
 
-def _norm_step(rows: int):
-    """A residual stream's fused RMSNorm over `[2, rows / 2, 256]`, its scale replicated."""
+def _norm_step(rows: int, width: int = 256, epilogue=None):
+    """A residual stream's fused RMSNorm over `[2, rows / 2, width]`, its scale replicated, `epilogue` after
+    it where given."""
     from dew.nn.kernels import norm_swiglu
 
     def portable(x, scale):
         wide = x.astype(jnp.float32)
-        return (wide * jax.lax.rsqrt(jnp.mean(wide * wide, -1, keepdims=True) + 1e-6) * scale).astype(x.dtype)
+        normed = wide * jax.lax.rsqrt(jnp.mean(wide * wide, -1, keepdims=True) + 1e-6) * scale
+        return (normed if epilogue is None else epilogue(normed)).astype(x.dtype)
 
     def loss(x, scale):
         y = norm_swiglu.rms_norm(x, scale, 1e-6, jnp.bfloat16, offset=False, after_cast=False,
-                                 portable=portable,
+                                 portable=portable, epilogue=epilogue,
                                  axes=("activation_batch", "activation_length", "activation_embed"))
         return y.astype(jnp.float32).sum()
 
-    return loss, (jax.ShapeDtypeStruct((2, rows // 2, 256), jnp.bfloat16),
-                  jax.ShapeDtypeStruct((256,), jnp.float32))
+    return loss, (jax.ShapeDtypeStruct((2, rows // 2, width), jnp.bfloat16),
+                  jax.ShapeDtypeStruct((width,), jnp.float32))
 
 
 def _swiglu_step(rows: int):
@@ -399,6 +401,24 @@ def _mamba1_lowered(generation_name: str, layers: int = 1):
     mesh = gpu_mesh(Mesh(np.array(jax.devices()[:1]), ('data',)), generation_name)
     with assumed(generation_name), jax.sharding.use_abstract_mesh(mesh), chosen(selective_scan="mosaic_gpu"):
         return tuning.tune(lower)
+
+
+@pytest.mark.parametrize("step", [lambda rows: _norm_step(rows, 2048, jax.nn.elu), _swiglu_step],
+                         ids=["norm with an elu after it", "swiglu"])
+def test_two_layers_of_a_row_kernel_lower_its_launches_once(step):
+    """Two same-shape layers of a fused row op, forward and backward, lowered for an H100: its launches are
+    as many as one layer's, which both layers call (`tuning.lowered_once`). At a width whose tiles are
+    whole, an activation Mosaic GPU lowers none of (ELU's `expm1`) takes Triton's masked launch, which
+    lowers it."""
+    loss, args = step(384)
+
+    def launched(layers: int) -> list:
+        def stacked(*operands):
+            return sum(loss(*(operand * (layer + 1) for operand in operands)) for layer in range(layers))
+        return _kernel_launches(stacked, args, "sm90", 1, ("rms_norm", "swiglu"))[0]
+
+    one = launched(1)
+    assert one and len(launched(2)) == len(one)
 
 
 def test_two_mamba_layers_lower_the_template_scans_launches_once():
