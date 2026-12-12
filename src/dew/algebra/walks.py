@@ -292,9 +292,7 @@ def _binding(declaration: derivation.Reduction, *, accurate: bool, saturation: e
     def init(shapes):
         made = forms(shapes)
         avals = [jax.ShapeDtypeStruct(*shapes[name]) for name in names]
-        slot_terms = (*made.reductions, *made.anchors, *made.scales, *made.scales)
-        slot_floors = (*made.floors, *(math.inf,) * len(made.anchors), *(0.0,) * len(made.scales),
-                       *(1.0,) * len(made.scales))
+        slot_terms, slot_floors = made.reductions, made.floors
         typed = jax.eval_shape(lambda *values: tuple(evaluated(made.region, reduction,
                                                                [*made.consts, *values], {})
                                                      for reduction in slot_terms), *avals)
@@ -368,11 +366,8 @@ def _binding(declaration: derivation.Reduction, *, accurate: bool, saturation: e
 
     def slots(shapes) -> tuple[tuple[str, tuple[int, ...]], ...]:
         made = forms(shapes)
-        return (*((derivation._role(reduction), made.region.shape(reduction))
-                  for reduction in made.reductions),
-                *(("anchor", made.region.shape(term)) for term in made.anchors),
-                *(("hi", made.region.shape(term)) for term in made.scales),
-                *(("scale", made.region.shape(term)) for term in made.scales))
+        return tuple((derivation._role(reduction), made.region.shape(reduction))
+                     for reduction in made.reductions)
 
     return Derived(init, step, merge, finish, mapped,
                    {"rounding": "reorders", "walked": declaration.walked, "exponent": declaration.exponent,

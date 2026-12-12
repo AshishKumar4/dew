@@ -69,18 +69,6 @@ from dew._cache import ALGEBRA, unintercepted
 from dew._facts import Facts, recording, replay
 from dew.algebra import _bind, cost, derive_moments, engine, extract, records, rules, stored, terms
 from dew.algebra.cost import Work
-from dew.algebra.derive_moments import (
-    MOMENT_SSA,
-    anchor_slot,
-    anchored_first,
-    hi_slot,
-    moment_anchor,
-    moment_hi,
-    moment_scale,
-    plain_local,
-    scale_slot,
-    scaled_second,
-)
 from dew.algebra.forms import Refused, inlined
 from dew.algebra.terms import Term
 from dew.nn.kernels.targets import GpuTarget
@@ -544,22 +532,22 @@ def _decoupled(rescaling: bool = False):
     # A walked sum of local products states its weights and values as it writes them (no factor: it takes no
     # rescale), which a mainloop's own accumulator takes (`Accumulated`).
     stepped, merged = vars_("stepped merged", Term)
-    derived.append(rule(eq(stepped).to(t.stepped()), eq(t).to(x.dot(y, p)), summed(t), plain_local(t),
+    derived.append(rule(eq(stepped).to(t.stepped()), eq(t).to(x.dot(y, p)), summed(t), local_of(t),
                         slotted).then(set_(weighed(stepped)).to(x.stepped()),
                                       set_(weighted(stepped)).to(y.stepped())))
     for combined, which, index in (("max", peaked, largest), ("add", summed, added)):
         stocked = eq(index).to(stock(combined))
         derived += [
-            rewrite(t.stepped()).to(Term.state(i, 0).binary(combined, t, index), which(t), plain_local(t),
+            rewrite(t.stepped()).to(Term.state(i, 0).binary(combined, t, index), which(t), local_of(t),
                                     stocked, slotted),
             rewrite(t.merged()).to(Term.state(i, 0).binary(combined, Term.state(i, 1), index), which(t),
-                                   plain_local(t), stocked, slotted),
+                                   local_of(t), stocked, slotted),
         ]
     derived += [
         rewrite(t.finished()).to(Term.state(i, 0), peaked(t), slotted),
-        rewrite(t.finished()).to(Term.state(i, 0), summed(t), plain_local(t), slotted),
+        rewrite(t.finished()).to(Term.state(i, 0), summed(t), local_of(t), slotted),
         rewrite(t.held(side)).to(Term.state(i, side), peaked(t), slotted),
-        rewrite(t.held(side)).to(Term.state(i, side), summed(t), plain_local(t), slotted),
+        rewrite(t.held(side)).to(Term.state(i, side), summed(t), local_of(t), slotted),
     ]
 
     # A sum along the walked axis of values that scale with an anchor `k`: its carried value rescaled by
@@ -692,8 +680,7 @@ def _schedule_for(region: terms.Region, *, rescaled: bool) -> _DerivationSchedul
 
 _REDUCE = terms.ref(Term.reduce)
 _DOT = terms.ref(Term.dot)
-_READINGS = frozenset(map(terms.ref, (Term.stepped, Term.merged, Term.finished, Term.held, moment_anchor,
-                                       moment_hi, moment_scale, *MOMENT_SSA)))
+_READINGS = frozenset(map(terms.ref, (Term.stepped, Term.merged, Term.finished, Term.held)))
 """The derivation's readings by constructor (`terms.made_by`): a form that keeps one is no form."""
 
 
@@ -765,10 +752,6 @@ class _Forms:
     floors: tuple[float | None, ...] = ()
     """Each reduction's floor, the identity it is carried from where the declaration reads it only floored
     (`_floors`); None for every other."""
-    anchors: tuple[Term, ...] = ()
-    """First-moment reductions carrying a companion base-mean anchor slot (`moment_anchor`)."""
-    scales: tuple[Term, ...] = ()
-    """Central second-moment reductions carrying a companion zero-mass scale slot (`moment_scale`)."""
 
 
 FORMS_HELD = 64
@@ -923,20 +906,14 @@ def _derived_on(graph: EGraph, tile: _Tile, admitted: tuple[rules.Rules, ...],
     _register_local_opaques(graph, region, derivation.walking, bound)
     graph.run(_sets().plain.saturate())
     reductions = _walked_reductions(graph, region, ref)
-    if derivation.moments:
-        anchors = tuple(term for term in reductions if _holds(graph, anchored_first(ref(term))))
-        scales = tuple(term for term in reductions if _holds(graph, scaled_second(ref(term))))
-    else:
-        anchors = scales = ()
-    _register_reduction_slots(graph, region, reductions, anchors, scales, bound, moments=derivation.moments)
+    _register_reduction_slots(graph, region, reductions, bound, moments=derivation.moments)
     outputs = list(region.outputs)
     along = [term is not None and _walked(graph, ref(term)) for term in outputs]
     for term, is_along in zip(outputs, along, strict=True):
         if is_along and term is not None and not _holds(graph, local(ref(term))):
             raise Refused("an output along the walked axis reads a walked reduction: no tile holds it")
     def derivation_roots(sub: Callable[[Term], Term]) -> list[Term]:
-        states = [*map(sub, reductions), *(moment_anchor(sub(term)) for term in anchors),
-                  *(moment_hi(sub(term)) for term in scales), *(moment_scale(sub(term)) for term in scales)]
+        states = list(map(sub, reductions))
         return [*(state.stepped() for state in states), *(state.merged() for state in states),
                 *(sub(term).finished() for term, is_along in zip(outputs, along, strict=True)
                   if term is not None and not is_along)]
@@ -987,8 +964,7 @@ def _derived_on(graph: EGraph, tile: _Tile, admitted: tuple[rules.Rules, ...],
         raise Refused(f"no rule writes {unwritten} in the language: a walked reduction read other than by a "
                       "monoid or a decoupled exponent")
     report = engine.reported(graph, region.equations, saturated, tile.began, after.value)
-    extra_pad = (None,) * (len(anchors) + 2 * len(scales))
-    count = len(reductions) + len(anchors) + 2 * len(scales)
+    count = len(reductions)
     steps, merges, finished = chosen[:count], chosen[count:2 * count], iter(chosen[2 * count:])
     finishes = tuple(None if term is None or is_along else next(finished)
                      for term, is_along in zip(outputs, along, strict=True))
@@ -996,8 +972,8 @@ def _derived_on(graph: EGraph, tile: _Tile, admitted: tuple[rules.Rules, ...],
     if (unread := _unread(finishes, merges, walked_leaves)) is not None:
         raise Refused(unread)
     return _Forms(region, reductions, tuple(steps), tuple(merges), finishes, tuple(along), tuple(outputs),
-                  walked_leaves, tuple(closed.consts), report, (*accumulated, *extra_pad),
-                  (*added, *extra_pad), (*merged, *extra_pad), floors, anchors, scales)
+                  walked_leaves, tuple(closed.consts), report, tuple(accumulated), tuple(added),
+                  tuple(merged), floors)
 
 
 def _walked_leaves(closed, names: tuple[str, ...], walked_axes: Mapping[str, int]) -> frozenset[int]:
@@ -1017,7 +993,7 @@ def _unread(finishes: Sequence[Term | None], merges: Sequence[Term],
     return None
 
 
-_TERMS = ("reductions", "steps", "merges", "anchors", "scales")
+_TERMS = ("reductions", "steps", "merges")
 """The forms' fields of terms (`_Forms`), each a tuple of them."""
 _PARTS = ("accumulated", "added", "merged")
 """The forms' fields of a reduction's mainloop parts (`_Forms`), each a tuple of a part's terms or None."""
@@ -1052,7 +1028,7 @@ def _assembled(record: Mapping, *, decoded: stored._Decoded, value: Callable, re
     one) and no finish or merge reading a walked operand (`_unread`, of `walked_leaves`), as a derivation
     holds them (`ValueError` otherwise); its report the derivation's as stored, reused
     (`AlgebraReport.reused`), its seconds the reading's."""
-    count = len(record["reductions"]) + len(record["anchors"]) + 2 * len(record["scales"])
+    count = len(record["reductions"])
     outputs = len(region.outputs)
     counts = (len(record["steps"]), len(record["merges"]), *(len(record[field]) for field in _PARTS))
     if (counts != (count,) * 5 or (len(record["finishes"]), len(record["mapped"])) != (outputs, outputs)
@@ -1086,8 +1062,7 @@ def _assembled(record: Mapping, *, decoded: stored._Decoded, value: Callable, re
                 for at, form in enumerate(part)))
         return tuple(made)
 
-    held = {field: tuple(decoded(form, sides=()) for form in record[field])
-            for field in ("reductions", "anchors", "scales")}
+    reductions = tuple(decoded(form, sides=()) for form in record["reductions"])
     merges = tuple(decoded(form, sides=(0, 1)) for form in record["merges"])
     finishes = tuple(decoded.maybe(form, sides=(0,)) for form in record["finishes"])
     if any((form is None) != (output is None or mapped)
@@ -1095,11 +1070,11 @@ def _assembled(record: Mapping, *, decoded: stored._Decoded, value: Callable, re
         raise ValueError("an entry whose finishes are not its outputs'")
     if (unread := _unread(finishes, merges, walked_leaves)) is not None:
         raise ValueError(unread)
-    return _Forms(region, held["reductions"], tuple(decoded(form, sides=(0,)) for form in record["steps"]),
+    return _Forms(region, reductions, tuple(decoded(form, sides=(0,)) for form in record["steps"]),
                   merges, finishes, tuple(record["mapped"]), tuple(region.outputs), walked_leaves,
                   tuple(closed.consts), report, parts("accumulated", (0,), 3, frozenset({0})),
                   parts("added", (0,), 3, frozenset()), parts("merged", (0, 1), 2, frozenset()),
-                  floors, held["anchors"], held["scales"])
+                  floors)
 
 
 SIZED_PARAMETERS = ("shape", "new_sizes", "slice_sizes")
@@ -1357,35 +1332,28 @@ def _decoupled_through(graph: EGraph, region: terms.Region, facts: Schedule, dec
 
 
 def _register_reduction_slots(graph: EGraph, region: terms.Region, reductions: tuple[Term, ...],
-                              anchors: tuple[Term, ...], scales: tuple[Term, ...],
                               bound: Mapping[Hashable, Term], *, moments: bool = True) -> None:
-    """Assign state slots, companion anchor/scale slots, retypes, state shapes, and broadcast layouts."""
+    """Assign each walked reduction its state slot, retype, state shapes and broadcast layouts, and the moment
+    rules' resources where a walked sum reads the walk beyond its tile (a central moment)."""
     def ref(term: Term) -> Term:
         return bound.get(terms.key(term), term)
 
-    anchored_keys = {terms.key(term) for term in anchors}
     facts: list = []
     sides = (_bind.int_lit(0), _bind.int_lit(1))
-    groups = ((slot, reductions), (anchor_slot, anchors), (hi_slot, scales), (scale_slot, scales))
-    slots = ((assigned, term) for assigned, group in groups for term in group)
-    for index, (assigned, term) in enumerate(slots):
+    for index, term in enumerate(reductions):
         handle, place = ref(term), _bind.int_lit(index)
-        facts.append(_bind.sets(assigned, handle, to=place))
-        if assigned is slot:
-            if _holds(graph, local_of(handle)) and terms.key(term) not in anchored_keys:
-                facts.append(_bind.holds(plain_local, handle))
-            region.params.append((jax.lax.convert_element_type_p, {
-                "new_dtype": region.dtypes[terms.key(term)], "weak_type": False, "sharding": None}))
-            facts.append(_bind.sets(retype, place, to=len(region.params) - 1))
+        facts.append(_bind.sets(slot, handle, to=place))
+        region.params.append((jax.lax.convert_element_type_p, {
+            "new_dtype": region.dtypes[terms.key(term)], "weak_type": False, "sharding": None}))
+        facts.append(_bind.sets(retype, place, to=len(region.params) - 1))
         extent = _bind.shape_vec(region.shape(term))
         facts.extend(_bind.sets(rules.shape, Term.state(place, side), to=extent) for side in sides)
     facts.extend(_lift_facts(graph, region, reductions, bound))
     if facts:
         graph.register(*facts)
-    if moments and (anchors or scales or any(_holds(graph, summed(ref(reduction)))
-                                             and not _holds(graph, local_of(ref(reduction)))
-                                             and graph.lookup_function_value(anchored(ref(reduction))) is None
-                                             for reduction in reductions)):
+    if moments and any(_holds(graph, summed(ref(reduction))) and not _holds(graph, local_of(ref(reduction)))
+                       and graph.lookup_function_value(anchored(ref(reduction))) is None
+                       for reduction in reductions):
         derive_moments.register_moment_resources(graph, region, reductions, walked, bound)
 
 

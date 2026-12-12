@@ -7,7 +7,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from algebra_support import shaped, walked
-from reference_error import assert_as_exact
+from reference_error import assert_as_exact, assert_within_roundings
 
 from dew.algebra import SATURATION, derive, walks
 from dew.algebra.forms import Derived
@@ -171,6 +171,36 @@ def test_masked_moments_ignore_empty_tiles_and_merge_their_neighbors(mode):
     mean, variance = moments.chunked_moments(rows, mask, tile=2, mode=mode)
     np.testing.assert_array_equal(mean, [4., 0.])
     np.testing.assert_array_equal(variance, [5., 0.])
+
+
+@pytest.mark.parametrize("mode", ["walk", "merge"])
+def test_a_zero_mass_tiles_observations_keep_their_one_sided_weight_derivative(mode):
+    """A tile of no weight adds nothing, and its finite observations keep the weight derivative the written
+    law gives them: `x = [2, 2, 3, 3]` under `w = [1, 0, 0, 0]` in tiles of two, the variance's derivative
+    along each of the empty tile's weights `(3 - 2)^2 = 1`."""
+    from dew.algebra import moments
+
+    x = jnp.asarray([[2., 2., 3., 3.]], jnp.float32)
+    w = jnp.asarray([[1., 0., 0., 0.]], jnp.float32)
+    found = jax.grad(lambda w: moments.chunked_moments(x, w, tile=2, mode=mode)[1].sum())(w)
+    np.testing.assert_array_equal(found, [[0., 0., 1., 1.]])
+
+
+@pytest.mark.parametrize("mode", ["walk", "merge"])
+def test_a_masked_nan_reaches_no_moments_gradient(mode):
+    """A NaN under a false mask reaches no gradient of the masked moments: each live observation's is the
+    written law's, the masked one's zero."""
+    from dew.algebra import moments
+
+    rows = jnp.asarray([[1., np.nan, 3., 5., 7., np.nan]], jnp.float32)
+    mask = jnp.asarray([[True, False, True, True, True, False]])
+
+    def total(walk):
+        return lambda rows: sum(jnp.sum(each) for each in walk(rows))
+
+    found = jax.grad(total(lambda r: moments.chunked_moments(r, mask, tile=2, mode=mode)))(rows)
+    expected = jax.grad(total(lambda r: moments.masked_moments(r, mask)))(rows)
+    assert_within_roundings(np.asarray(found), np.asarray(expected), roundings=8, dtype=np.float32)
 
 
 def test_a_walk_reducing_different_ranks_along_the_same_axis():

@@ -208,9 +208,10 @@ as glue (§6.2). The dominance rule governs reorderings over its values (§6.3).
     a division head's radicand or divisor into the window;
   - **decoupled reductions** (declared forms and dev-time rules): dependent nonlinear reductions broken
     with correction terms. Stateful softmax and log-sum-exp merges use their own rescale; weighted or
-    masked variance and bilinear covariance use the declared Chan–Golub–LeVeque merge in `moments.py`
-    (row 9036), with independently ranged directional sums carried as described in §6.12. A Boolean
-    mask excludes a sample before the centered square, including in its derivative;
+    masked variance and bilinear covariance walk as Chan, Golub and LeVeque join them
+    (`derive_moments`, row 9036): each side's count, first sums and central sum, two sides joined as
+    `t_0 + t_1 + (mx_1 - mx_0)(my_1 - my_0) (n_0 / n) n_1`, an empty side adding nothing, as references
+    join them. A Boolean mask excludes a sample before the centered square, including in its derivative;
   - **stable forms** (`stable`, dev time; §1.5; row 9037): `log1p` and `expm1`, a sum's logarithm taken out
     of its exponent (the log-sum-exp fold), logarithms of exponentials in log space (`log(exp(a) / exp(b))`
     as `a - b`, a KL's divergence of two softmaxes; `log(exp(a) exp(b))`, `log(exp(a))`), differences of
