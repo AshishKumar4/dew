@@ -93,15 +93,15 @@ def test_differential_attention_holds_check_1_against_its_two_softmaxes_written_
 
 
 def test_parallax_walked_over_two_key_tiles_holds_check_1_against_its_softmax_written_out():
-    """Parallax attention walked a key tile at a time (`attention_parallax.KEY_TILE`), over two tiles the
-    second partial, holds Check 1 for its output and every gradient against its dense formula: each tile's
-    change of maximum rescales what the earlier tiles summed, and no derivative passes through that
-    rescaling."""
-    keys = attention_parallax.KEY_TILE + 32
-    spans = template.spans(LENGTH, keys, ROWS)
+    """Causal parallax attention walked a key tile at a time (`attention_parallax.KEY_TILE`), over two tiles
+    the second partial, holds Check 1 for its output and every gradient against its dense formula: each
+    tile's change of maximum rescales what the earlier tiles summed, no derivative passes through that
+    rescaling, and the first query, seeing one key alone, takes no softmax gradient."""
+    length = attention_parallax.KEY_TILE + 32
+    spans = template.spans(length, length, ROWS, causal=True)
 
     def draw(seed):
-        shape, kv_shape = (ROWS, LENGTH, HEADS, WIDTH), (ROWS, keys, KV_HEADS, WIDTH)
+        shape, kv_shape = (ROWS, length, HEADS, WIDTH), (ROWS, length, KV_HEADS, WIDTH)
         query, key, value = qkv(shape, jnp.float32, seed=seed, kv_shape=kv_shape)
         second, second_key, _ = qkv(shape, jnp.float32, seed=seed + 100, kv_shape=kv_shape)
         return query, second, key, second_key, value, _cotangent(seed, shape).astype(jnp.float32)
@@ -113,13 +113,13 @@ def test_parallax_walked_over_two_key_tiles_holds_check_1_against_its_softmax_wr
         group = query.shape[2] // key.shape[2]
         key, second_key, value = (jnp.repeat(x, group, axis=2) for x in (key, second_key, value))
         logits = jnp.einsum("bqhd,bkhd->bhqk", query, key) * query.shape[-1] ** -0.5
-        weights = jax.nn.softmax(logits, axis=-1)
+        weights = jax.nn.softmax(jnp.where(jnp.tri(length, dtype=bool), logits, -jnp.inf), axis=-1)
         seconds = jnp.einsum("bqhd,bkhd->bhqk", second, second_key)
         mean = jnp.sum(weights * seconds, axis=-1, keepdims=True)
         return jnp.einsum("bhqk,bkhd->bqhd", weights * (1 + mean - seconds), value)
 
     assert_as_exact(jax.jit(with_gradients(ours)), jax.jit(with_gradients(written_out)), draw,
-                    "parallax over two key tiles", seeds=SEEDS)
+                    "causal parallax over two key tiles", seeds=SEEDS)
 
 
 def test_parallaxs_reverse_holds_one_key_tile_at_a_time():

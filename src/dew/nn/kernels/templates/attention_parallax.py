@@ -52,7 +52,8 @@ def _operands(query, second, key, second_key, value, tile: int):
 
 
 def _tile(q, r, k, k2, spans: KeySpans, index, tile: int, scale: float):
-    """Key tile `index`'s logits and second products, an unseen key's `-inf` and 0, and its slicer."""
+    """Key tile `index`'s logits and second products, an unseen key's `-inf` and 0, its visibility
+    `[B, 1, 1, Q, tile]` and its slicer."""
     first = index * tile
 
     def at(x):
@@ -61,19 +62,21 @@ def _tile(q, r, k, k2, spans: KeySpans, index, tile: int, scale: float):
     seen = dense(spans, first + jnp.arange(tile))[:, None, None]
     logits = jnp.where(seen, _products("bhgqd,bkhd->bhgqk", q, at(k)) * scale, -jnp.inf)
     seconds = jnp.where(seen, _products("bhgqd,bkhd->bhgqk", r, at(k2)), 0.0)
-    return logits, seconds, at
+    return logits, seconds, seen, at
 
 
 def _state(q, r, k, k2, v, spans: KeySpans, *, scale: float, tile: int):
-    """The walk's final state `(peak, d1, d2, O1, O2)`: a running maximum, the two denominators and the two
-    accumulators a key tile at a time, each rescaled by its tile's change of maximum."""
+    """The walk's final state `(peak, d1, d2, O1, O2, seen)`: a running maximum, the two denominators and the
+    two accumulators a key tile at a time, each rescaled by its tile's change of maximum, and the keys each
+    row sees."""
     rows, wide = q.shape[:-1], q.dtype
     start = (jnp.full(rows, -jnp.inf, wide), jnp.zeros(rows, wide), jnp.zeros(rows, wide),
-             jnp.zeros((*rows, v.shape[-1]), wide), jnp.zeros((*rows, v.shape[-1]), wide))
+             jnp.zeros((*rows, v.shape[-1]), wide), jnp.zeros((*rows, v.shape[-1]), wide),
+             jnp.zeros((rows[0], 1, 1, rows[-1]), jnp.int32))
 
     def step(state, index):
-        m, d1, d2, o1, o2 = state
-        logits, seconds, at = _tile(q, r, k, k2, spans, index, tile, scale)
+        m, d1, d2, o1, o2, count = state
+        logits, seconds, seen, at = _tile(q, r, k, k2, spans, index, tile, scale)
         # The output is the same at any level, so no level the walk carries takes a derivative.
         peak = jax.lax.stop_gradient(jnp.maximum(m, jnp.max(logits, axis=-1)))
         level = _level(peak)
@@ -83,7 +86,8 @@ def _state(q, r, k, k2, v, spans: KeySpans, *, scale: float, tile: int):
         values = at(v)
         return (peak, factor * d1 + jnp.sum(weights, axis=-1), factor * d2 + jnp.sum(scaled, axis=-1),
                 factor[..., None] * o1 + _products("bhgqk,bkhd->bhgqd", weights, values),
-                factor[..., None] * o2 + _products("bhgqk,bkhd->bhgqd", scaled, values)), None
+                factor[..., None] * o2 + _products("bhgqk,bkhd->bhgqd", scaled, values),
+                count + jnp.sum(seen, axis=-1, dtype=jnp.int32)), None
 
     state, _ = jax.lax.scan(step, start, jnp.arange(k.shape[1] // tile))
     return state
@@ -98,18 +102,19 @@ def walk(query, second, key, second_key, value, spans: KeySpans, *, scale: float
          tile: int = KEY_TILE) -> jax.Array:
     """The tiled forward (`_state`), finished."""
     q, r, k, k2, v = _operands(query, second, key, second_key, value, tile)
-    _, d1, d2, o1, o2 = _state(q, r, k, k2, v, spans, scale=scale, tile=tile)
+    _, d1, d2, o1, o2, _ = _state(q, r, k, k2, v, spans, scale=scale, tile=tile)
     return _ungrouped(_finished(o1, o2, d1, d2)).astype(query.dtype)
 
 
 def _statistics(state) -> tuple[jax.Array, ...]:
     """What the pullback reads of a row from the walk's final state: its level, its denominator's inverse
-    (0 seeing no key), `c = d2 / d1`, and the two means `A = O1 / d1` and `B = O2 / d1`, each a row's
-    alone."""
-    peak, d1, d2, o1, o2 = state
+    (0 seeing no key), `c = d2 / d1`, the two means `A = O1 / d1` and `B = O2 / d1`, each a row's alone, and
+    whether the row sees one key alone."""
+    peak, d1, d2, o1, o2, count = state
     held = d1 > 0
     inverse = jnp.where(held, 1.0 / jnp.where(held, d1, 1.0), 0.0)
-    return _level(peak), inverse, d2 * inverse, o1 * inverse[..., None], o2 * inverse[..., None]
+    return (_level(peak), inverse, d2 * inverse, o1 * inverse[..., None], o2 * inverse[..., None],
+            count == 1)
 
 
 def _pullback(q, r, k, k2, v, spans: KeySpans, statistics, cotangent, *, scale: float, tile: int):
@@ -117,20 +122,24 @@ def _pullback(q, r, k, k2, v, spans: KeySpans, statistics, cotangent, *, scale: 
     rows' `statistics`, so it holds one tile's weights at a time. With `p` the softmax, `t` the second
     products and `g` the output's cotangent, `out = A (1 + c) - B` gives `dv = p (1 + c - t) g`,
     `dt = p (g·A - g·v)` and `dp = t g·A + (1 + c - t) g·v`, whose softmax pullback is `p (dp - Σ p dp)` with
-    `Σ p dp = (1 + 2c) g·A - g·B`; `(dq, dr, dk, dk2, dv)` in the walk's layout, over its padded keys."""
-    level, inverse, mean, along, beside = statistics
+    `Σ p dp = (1 + 2c) g·A - g·B`; `(dq, dr, dk, dk2, dv)` in the walk's layout, over its padded keys. A row
+    seeing one key alone has `p = 1` there, whose softmax and `c - t` take no derivative: its `dl` and `dt`
+    are exactly 0 and its `dv` is `g`, which the sums' differing orders would leave a rounding off."""
+    level, inverse, mean, along, beside, single = statistics
     taken = jnp.sum(cotangent * along, axis=-1)
     centre = (1.0 + 2.0 * mean) * taken - jnp.sum(cotangent * beside, axis=-1)
 
     def step(carry, index):
         dq, dr = carry
-        logits, seconds, at = _tile(q, r, k, k2, spans, index, tile, scale)
+        logits, seconds, _, at = _tile(q, r, k, k2, spans, index, tile, scale)
         p = jnp.exp(logits - level[..., None]) * inverse[..., None]
         read = _products("bhgqd,bkhd->bhgqk", cotangent, at(v))
-        dt = p * (taken[..., None] - read)
-        dl = seconds * dt + p * ((1.0 + mean)[..., None] * read - centre[..., None])
+        alone = single[..., None]
+        dt = jnp.where(alone, 0.0, p * (taken[..., None] - read))
+        dl = jnp.where(alone, 0.0, seconds * dt + p * ((1.0 + mean)[..., None] * read - centre[..., None]))
+        spread = jnp.where(alone, p, p * ((1.0 + mean)[..., None] - seconds))
         tiles = (_products("bhgqk,bhgqd->bkhd", dl, q) * scale, _products("bhgqk,bhgqd->bkhd", dt, r),
-                 _products("bhgqk,bhgqd->bkhd", p * ((1.0 + mean)[..., None] - seconds), cotangent))
+                 _products("bhgqk,bhgqd->bkhd", spread, cotangent))
         return (dq + _products("bhgqk,bkhd->bhgqd", dl, at(k)) * scale,
                 dr + _products("bhgqk,bkhd->bhgqd", dt, at(k2))), tiles
 
@@ -170,7 +179,7 @@ def attend(query: jax.Array, second: jax.Array, key: jax.Array, second_key: jax.
     def forward(query, second, key, second_key, value, spans):
         q, r, k, k2, v = _operands(query, second, key, second_key, value, KEY_TILE)
         state = _state(q, r, k, k2, v, spans, scale=scale, tile=KEY_TILE)
-        _, d1, d2, o1, o2 = state
+        _, d1, d2, o1, o2, _ = state
         return _ungrouped(_finished(o1, o2, d1, d2)).astype(query.dtype), _statistics(state)
 
     def backward(saved, operands, dout, live):
