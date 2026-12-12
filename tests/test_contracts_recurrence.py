@@ -562,7 +562,9 @@ DERIVED_DELTA_GEOMETRY = (24, 8, 4, 6)
 
 
 def _chunks(tree, chunk: int):
-    """Trace one chunk per order, independent of the number of chunks."""
+    """`tree`'s leaves cut along their tokens into `[chunks, chunk, ...]`, a scan's steps over a walk's chunks
+    (`_derived_delta_arms`, `_derived_adjoint_arms`): one scan's body a chunk's forms, so each order's program
+    holds one chunk's, where the walk written out held each order's of every chunk."""
     return jax.tree.map(lambda leaf: leaf.reshape(leaf.shape[0] // chunk, chunk, *leaf.shape[1:]), tree)
 
 
