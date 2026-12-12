@@ -202,21 +202,6 @@ def ieee_fixture(path) -> dict[str, np.ndarray]:
     return arrays
 
 
-def upstream_fixture(path) -> dict[str, np.ndarray]:
-    """The arrays of a port's upstream recording, refused unless its generator recorded the upstream at its
-    own default precision (`_dew_torch.precision.UPSTREAM_DEFAULT`): a port multiplies as its upstream does
-    at the default precision (fla's Triton dots an fp32 product as one TF32), so its reference is the
-    upstream's own arithmetic, like with like, never one a switch made IEEE (`ieee_fixture`'s, every other
-    reference's)."""
-    from _dew_torch.precision import UPSTREAM_DEFAULT
-
-    arrays, recorded = _stored_precision(path)
-    if not recorded.startswith(UPSTREAM_DEFAULT):
-        raise ValueError(f"{path} records {recorded!r} for its matmuls, not its upstream at its own default "
-                         "precision; regenerate it with no precision switch set")
-    return arrays
-
-
 def _stored_precision(path) -> tuple[dict[str, np.ndarray], str]:
     """A reference's array file's arrays and what its generator recorded of its matmuls (`PRECISION`)."""
     with np.load(path) as stored:

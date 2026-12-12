@@ -44,10 +44,6 @@ def test_blocks_dequantize_as_v3s_weight_dequant_kernel_does(shape):
     assert np.array_equal(bits(out), bits(expected))
 
 
-DEEPSEEK_V3 = {"activation_scheme": "dynamic", "fmt": "e4m3", "quant_method": "fp8",
-               "weight_block_size": [128, 128]}
-
-
 def deepgemm():
     """DeepGEMM's casts of the fixture's operands (tools/deepgemm_fp8_reference.py)."""
     with np.load(Path(__file__).resolve().parent / "fixtures" / "codecs" / "deepgemm_fp8.npz") as loaded:

@@ -11,7 +11,6 @@ import optax
 import pytest
 from flax import struct
 from reference_error import as_given, assert_as_exact, dew_path
-from test_env_rollout import kept_as_left
 
 from dew.objectives.rl.dreamer import DreamerRollout, DreamerV3Objective, WorldModel
 from dew.objectives.rl.tssm import TSSM
@@ -67,68 +66,9 @@ def transformer():
     return TSSM(action_size=1, stoch=4, classes=4, width=16, layers=1, heads=2, context=16)
 
 
-class HostTarget:
-    """`Target`'s walks, eight of them cut after 20 steps, simulated on the host in NumPy as a simulator
-    outside JAX simulates them, restarting the episodes it is told to (`dew.rl.simulator.Simulator`)."""
-
-    action_size, count = 1, 8
-
-    def reset(self, seed: int) -> np.ndarray:
-        self.rng = np.random.default_rng(seed)
-        self.x, self.steps = self.rng.uniform(-1, 1, self.count).astype(np.float32), np.zeros(self.count, int)
-        return self.x[:, None].copy()
-
-    def step(self, action) -> TimeStep:
-        self.x = (self.x + 0.5 * np.from_dlpack(action)[:, 0]).astype(np.float32)
-        self.steps += 1
-        terminated = np.abs(self.x) > 3
-        truncated = ~terminated & (self.steps >= 20)
-        return TimeStep(self.x[:, None].copy(), -np.square(self.x - 1), terminated, truncated)
-
-    def restart(self, mask) -> np.ndarray:
-        mask = np.asarray(mask)
-        self.x = np.where(mask, self.rng.uniform(-1, 1, self.count), self.x).astype(np.float32)
-        self.steps = np.where(mask, 0, self.steps)
-        return self.x[:, None].copy()
-
-    def branch(self):
-        """A cooldown branch's steps, after which the targets stand as the run left them (`kept_as_left`)."""
-        return kept_as_left(self)
-
-
 def walks(walk):
     """Eight of `walk`'s episodes cut after 20 steps, batched."""
     return lambda: Batched(TimeLimit(walk(), episode_length=20), 8)
-
-
-AGENTS = {"gru": (walks(Target), lambda: tiny()), "gru-simulator": (HostTarget, lambda: tiny()),
-          "transformer": (walks(Target), lambda: tiny(dynamics=transformer())),
-          "transformer-pixels": (walks(Seen), lambda: tiny(0, image=(16, 16, 1), conv_depth=2,
-                                                           reads="image", auxiliary=(("state", 1, 8),),
-                                                           dynamics=transformer()))}
-"""Each agent's environments and world model: the block GRU's and TransDreamer's dynamics over the walk's
-position, the GRU's again over the walks simulated on the host, and TransDreamer's over the walk seen as
-pixels alone, its position predicted from the latent by an auxiliary head."""
-
-
-def demonstrations(count: int, length: int, seed: int) -> list[dict]:
-    """`count` target walks of `length` steps each, a scripted pilot steering toward 1, recorded in the
-    agent's convention: each row's observation, the reward that came with it, and the action taken at
-    it."""
-    rng = np.random.default_rng(seed)
-    episodes = []
-    for _ in range(count):
-        x, rows = rng.uniform(-1, 1), {"observation": [], "action": [], "reward": []}
-        reward = 0.0
-        for _ in range(length):
-            action = float(np.clip(2 * (1 - x), -1, 1))
-            rows["observation"].append([x])
-            rows["action"].append([action])
-            rows["reward"].append(reward)
-            x = x + 0.5 * action
-            reward = -(x - 1) ** 2
-        episodes.append({name: np.asarray(value, np.float32) for name, value in rows.items()})
-    return episodes
 
 
 def pretrained_on(objective, replay):
