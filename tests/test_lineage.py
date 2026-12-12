@@ -177,7 +177,11 @@ def test_a_release_naming_code_of_its_own_is_refused_though_a_lineage_states_its
 
 
 def test_a_source_prefers_its_portable_tokenizer_and_scopes_trust_to_the_reader(tmp_path):
+    import subprocess
+    import sys
+
     from dew.data.text import load_tokenizer
+    from dew.decision.objective import tokenizer_of
 
     root = Path(shutil.copytree(SOURCE, tmp_path / "source"))
     config = root / "tokenizer_config.json"
@@ -201,11 +205,34 @@ def test_a_source_prefers_its_portable_tokenizer_and_scopes_trust_to_the_reader(
     custom = Pretrained.load(root, text_only=True, weights=False, trust_remote_code=True).processor
     trusted = load_tokenizer(str(root), local_files_only=True, trust_remote_code=True)
     assert custom is not None and custom.reference is trusted and trusted.encode("hello") == [13]
+    reader = tokenizer_of(custom)
+    assert reader is not None and reader.encode("hello") == [13]
     # Transformers can still load tokenizer.json with its generic backend, without the subclass.
     standard = load_tokenizer(str(root), local_files_only=True)
     safe = Pretrained.load(root, text_only=True, weights=False, trust_remote_code=False).processor
     assert safe is not None and safe.reference is standard
     assert standard.encode("hello") == expected.encode("hello") != [13]
+    tokenized = tokenizer_of(safe)
+    assert tokenized is not None and tokenized.encode("hello") == standard.encode("hello")
+
+    from dew.inference.tasks import RunProcessor, recorded_files
+
+    reload = """import json, sys
+from dew.data.text import tokenizer_for
+from dew.registry import trust_sources
+name, record = sys.argv[1:]
+files = json.loads(record)
+try:
+    tokenizer_for(name, files=files).encode("hello")
+except ValueError:
+    pass
+else:
+    raise AssertionError("a saved file list alone authorized the tokenizer")
+trust_sources((name,))
+assert tokenizer_for(name, files=files).encode("hello") == [13]
+"""
+    subprocess.run([sys.executable, "-c", reload, str(root), json.dumps(recorded_files(RunProcessor(reader)))],
+                   check=True)
 
 
 def test_a_lineage_candidate_computing_a_releases_logits_and_not_its_gradients_is_not_verified():
@@ -364,6 +391,7 @@ def _transformers_site(site: Path, revision: str | None, fault: str):
 
 def test_lineage_reference_refuses_unverified_or_mismatched_transformers_and_writes_no_record(tmp_path):
     """Both CLI paths verify provenance before any import or Hub call and bypass stale bytecode."""
+    import hashlib
     import os
     import subprocess
     import sys
@@ -384,8 +412,9 @@ def test_lineage_reference_refuses_unverified_or_mismatched_transformers_and_wri
 
     commit = "a" * 40
     command = (str(script), "org/fake-repo", "--transformers")
-    verify = ("--verify", json.dumps(dict(revision="0" * 40, model_type="unknown_fake_family",
-                                          candidate="llama", text_model_type=None, candidate_text=None)))
+    digest = hashlib.sha256(sentinel).digest()
+    verify = ("--verify", json.dumps({"revision": "0" * 40, "model_type": "unknown_fake_family",
+                                      "candidate": "llama", "text_model_type": None, "candidate_text": None}))
     for fault in ("no-vcs", "mismatch", "no-record", "tampered", "ambiguous", "verify-mismatch"):
         site = tmp_path / fault
         revision = None if fault == "no-vcs" else "b" * 40 if fault.endswith("mismatch") else commit
@@ -393,7 +422,7 @@ def test_lineage_reference_refuses_unverified_or_mismatched_transformers_and_wri
         args = verify if fault == "verify-mismatch" else ("--write",)
         refused = run(site, *command, commit, *args)
         assert refused.returncode and not imported.exists() and not hub.exists(), fault
-        assert record.read_bytes() == sentinel, fault
+        assert hashlib.sha256(record.read_bytes()).digest() == digest, fault
 
     site = tmp_path / "matched"
     imported, hub = _transformers_site(site, commit, "stale")
