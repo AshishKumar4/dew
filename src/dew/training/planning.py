@@ -1975,10 +1975,9 @@ class FitSearch[LossT, EffectsT]:
         return place
 
     def gathered_beside(self, start: Rung, split: int) -> int:
-        """`split`, where `start`, the rung the search fit at (its start's, or its climb's), fits there at its
-        last compile: its looped block read gathered (`gathered_copy`) asked beside it, one compile more,
-        where every process's headroom holds the copy, and taken where it fits (row 15418). A checkpoint's
-        rung asks none, its run trained so; nor a rung read gathered already, or asked."""
+        """Try one gathered read at the winning split, then use the measured executable's fit.
+        When the entire copy exceeds current headroom, estimate its incremental scheduled peak
+        instead. Neither estimate admits a program. A saved gathered fit starts there directly."""
         fit, rung = self.fits_at.get(self.rung()), self.current()
         gathered = dataclasses.replace(start, loop_gathered=True)
         if (fit is None or fit[0] != split or self.resumed is not None or start.loop_gathered
@@ -1988,7 +1987,8 @@ class FitSearch[LossT, EffectsT]:
         headroom = next((probe.headroom for probe in reversed(self.probes)
                          if probe.fits and probe.split == split and probe.rung == rung), None)
         # Its copy quoted only where a compile at the rung measured its room (a probe that fitted there).
-        copy = None if headroom is None else self.gathered_copy(candidate)
+        full = None if headroom is None else self.gathered_copy(candidate)
+        copy = full
         if copy is not None and headroom is not None and 0 <= headroom < copy * self.factor:
             # Past its whole charge, priced where it lives in the schedule its headroom was measured on.
             judged = executable if sampled is None else sampled.executable
@@ -1996,12 +1996,16 @@ class FitSearch[LossT, EffectsT]:
             copy = copy if live is None else self.gathered_copy(candidate, live.profile)
         # Each process's headroom against its copy, temporaries its allocator holds `factor` times.
         holds = copy is not None and headroom is not None and headroom >= copy * self.factor
+        if full is not None:
+            self.kernels["loop_gather"] = {"full": full, "peak_rise": copy, "headroom": headroom,
+                                           "factor": self.factor}
         if not all(self.gather(holds)):
             return split
         self.at(gathered)
         self.asked.append(gathered)
-        _log.info("the step fits with %.2f GiB to spare; compiling it again reading its looped block "
-                  "gathered, %.2f GiB more", (headroom or 0) / 2 ** 30, (copy or 0) / 2 ** 30)
+        _log.info("the step fits with %s to spare; trying the looped block gathered "
+                  "(%s full copy and partial sum, %s estimated peak rise before allocator margin)",
+                  gib(headroom), gib(full), gib(copy))
         if not self.fits_here(split):
             self.at(start)
         return split

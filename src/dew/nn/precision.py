@@ -1548,49 +1548,35 @@ def vanishing(dtype, base2: bool = False) -> float:
 
 
 def twice_scaled(product: jax.Array, first: jax.Array, second: jax.Array) -> jax.Array:
-    """`product` times two scales, each entry in the order whose intermediate is finite: an input's block
-    scale near float32's largest (2**113 for inputs near 2**122) overflows the codes' product the kernel's
-    scale (2**-9) brings back in range, so the result overflows only where the product does. Its test is a
-    comparison alone (finite: a magnitude below infinity), so a kernel's epilogue runs it as XLA does: Mosaic
-    GPU lowers no `is_finite` (`gemm.nvfp4_block_finished`, row 12721)."""
+    """Multiply by both scales in an order that keeps the intermediate in range."""
     left, right = twice_scaled_operands(product, first, second)
     return left * right
 
 
 def twice_scaled_operands(product: jax.Array, first: jax.Array,
                           second: jax.Array) -> tuple[jax.Array, jax.Array]:
-    """`twice_scaled`'s last multiply's two operands, in its order: the product times the scale whose
-    intermediate is finite, and the other scale; a caller rounding that multiply itself takes them."""
-    once = product * first
-    # Not `jnp.isfinite`: Mosaic GPU lowers no is_finite, and the fused NVFP4 epilogue runs this in a kernel.
-    kept = jnp.abs(once) < np.inf
-    return jnp.where(kept, once, product * second), jnp.where(kept, second, first)  # no cotangent unchosen
+    """Prepare the factors for the final multiply. Prefer the original order, but avoid
+    underflow as well as overflow. A subnormal intermediate can lose bits that the other
+    scale would restore. Pick operands before multiplying so the unused order contributes
+    no infinite intermediate to the pullback. Comparisons also lower in Mosaic epilogues."""
+    tiny = jnp.finfo(product.dtype).tiny
 
-
-def scaled_partial(partial: jax.Array, row: jax.Array, column: jax.Array) -> jax.Array:
-    """A block-scaled step's `partial` times its `row` and `column` scales, each entry in its own order
-    (the row scale first where that intermediate is normal or the partial zero, else the column's),
-    or the scales' own product first where neither intermediate is normal and it is: a subnormal row scale
-    beside a column scale near the largest (2**-128 and 2**127 of a 2.25 partial: 1.125, row 13274), which
-    a recipe's block scales may be, as no NVFP4 tensor scale is. The one rule a blockwise product's every
-    arm scales its own partials by, a kernel's step and XLA's (`step_scales.scaled_step`,
-    `xla_products.step_scaled`), whatever its codes' format (row 13291): the same partial and scales give
-    the same value in each, though a step's partial itself is each arm's (Hopper's tensor cores align
-    within a step where XLA's fp32 sum does not, docs/design/testing.md). Each order's operands are chosen
-    before they multiply, so no cotangent reaches an unchosen product; its tests are comparisons alone."""
-    tiny = jnp.finfo(partial.dtype).tiny
-
-    def normal(value):  # Not `jnp.isfinite`, which Mosaic GPU lowers none of.
+    def normal(value):
         magnitude = jnp.abs(value)
         return (magnitude < np.inf) & (magnitude >= tiny)
 
-    kept = normal(partial * row) | (partial == 0)
-    # The first two orders' first product one multiplication by the scale `kept` chose: a kernel holds one
-    # tile of it, and where `kept` fails, the column-first intermediate whose failure joins the scales.
-    once = partial * jnp.where(kept, row, column)
-    scales = row * column
-    joined = ~normal(once) & (partial != 0) & normal(scales)
-    return jnp.where(joined, partial, once) * jnp.where(joined, scales, jnp.where(kept, column, row))
+    keep = normal(product * first) | (product == 0)
+    once = product * jnp.where(keep, first, second)
+    scales = first * second
+    # Two unsuccessful orders can still have a normal product of the scales. A zero
+    # scale also belongs here when the reversed order would multiply infinity by zero.
+    join = ~normal(once) & (product != 0) & (normal(scales) | (first == 0))
+    return jnp.where(join, product, once), jnp.where(join, scales, jnp.where(keep, second, first))
+
+
+def scaled_partial(partial: jax.Array, row: jax.Array, column: jax.Array) -> jax.Array:
+    """Apply each row and column scale to the step's partial, as in a tensor-scaled epilogue."""
+    return twice_scaled(partial, row, column)
 
 
 @_protected

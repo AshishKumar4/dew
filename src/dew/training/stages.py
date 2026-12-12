@@ -1003,11 +1003,8 @@ def _step_rows(rows: tuple, lead: int, step: int, length: int) -> tuple:
 
 
 def _moved(equation, operands: list, leads: list) -> tuple | None:
-    """A stack's rows moved whole, each row as it was: a reshape that keeps every row's own shape after
-    its rows' axes (merging, splitting or adding them, a value of no stack becoming a stack of one row,
-    one row its value again), a squeeze of its rows' axes of one row, a slice along its first axis of rows,
-    each index of it the rows of its other axes of rows, or a concatenation of stacks alike along it (a
-    remainder `lax.map` maps apart). None for any other equation."""
+    """Recognize movements of complete rows, including M3's joined matrices.
+    Leading singleton axes preserve their order. Multiple replicas would interleave them."""
     primitive, params = equation.primitive, equation.params
     if primitive not in (jax.lax.reshape_p, jax.lax.squeeze_p, jax.lax.slice_p, jax.lax.concatenate_p):
         return None
@@ -1031,18 +1028,22 @@ def _moved(equation, operands: list, leads: list) -> tuple | None:
         return ((number,) if lead is None else number), len(rows)
     if lead is None:
         return None
-    # Each index of the first axis of rows holds the rows of the others, in order.
-    inner = math.prod(shape[1:lead])
     if primitive is jax.lax.slice_p:
         strides = params["strides"]
-        start, limit = tuple(params["start_indices"]), tuple(params["limit_indices"])
-        whole = start[1:] == (0,) * (len(shape) - 1) and limit[1:] == shape[1:]
-        if (strides is not None and any(stride != 1 for stride in strides)) or not whole:
+        if strides is not None and any(stride != 1 for stride in strides):
             return None
-        return number[start[0] * inner:limit[0] * inner], lead
-    if primitive is jax.lax.concatenate_p and params["dimension"] == 0 and all(
-            isinstance(operand, tuple) for operand in operands) and all(held == lead for held in leads):
-        return tuple(row for operand in operands for row in operand), lead
+        start, limit = params["start_indices"], params["limit_indices"]
+        cuts = [i for i, size in enumerate(shape) if start[i] or limit[i] != size]
+        if not cuts:
+            return number, lead
+        axis = cuts[0]
+        if len(cuts) == 1 and axis < lead and math.prod(shape[:axis]) == 1:
+            inner = math.prod(shape[axis + 1:lead])
+            return number[start[axis] * inner:limit[axis] * inner], lead
+    if primitive is jax.lax.concatenate_p:
+        axis = params["dimension"]
+        if axis < lead and math.prod(shape[:axis]) == 1 and all(depth == lead for depth in leads):
+            return tuple(row for operand in operands for row in operand), lead
     return None
 
 

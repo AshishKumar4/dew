@@ -399,6 +399,8 @@ class DevicePrefetchIterator:
         # them, on an enqueue, a dequeue, a stop and the worker's end, so neither side polls.
         self._queued: collections.deque[tuple[Batch, _position.Place]] = collections.deque()
         self._depth = depth
+        self.full_reads = 0
+        """Consecutive reads that found the prefetch queue full before asking the worker for a batch."""
         self._ready = threading.Condition()
         self._stop = threading.Event()
         self._done = threading.Event()
@@ -697,6 +699,7 @@ class DevicePrefetchIterator:
         if self._stop.is_set():
             raise StopIteration
         with self._ready:
+            self.full_reads = self.full_reads + 1 if len(self._queued) == self._depth else 0
             self._placing = True
             self._notify()
         self.begin()
