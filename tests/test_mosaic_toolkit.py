@@ -430,9 +430,8 @@ def _check_sums(seed: int, *, retired: bool, carried: bool):
     keys = jax.random.split(jax.random.key(seed), 4)
     values = tuple(jax.random.randint(key, shape, -4, 4).astype(jnp.bfloat16) for key in keys)
     exponent = () if carried else (jnp.array([3], jnp.int32),)
-    run = family.kernel(body, out_type=jax.ShapeDtypeStruct(shape, jnp.float32), grid=(1,),
-                        grid_names=("programs",), consumers=1, interpret=True,
-                        name="carried" if carried else "issued")
+    out = jax.ShapeDtypeStruct(shape, jnp.float32)
+    run = _one_program(family, "carried" if carried else "issued", body, out, interpret=True)
     a, b, c, d = (np.asarray(x, np.float32) for x in values)
     np.testing.assert_array_equal(np.asarray(run(*values, *exponent)), (1 if carried else 8) * a @ b + c @ d)
 
@@ -1168,77 +1167,58 @@ def a_quantized_stage_converts_natively(generation_name, dtype, scaled):
 CHUNK_DEPTH = 64
 
 
-def _chunks_products(x, w, *, interpret):
-    """`x @ w` on tcgen05's chunks from one walk step's slots: from shared memory (`product`), `x` from
-    registers staged into the issuer's tile (`registers_product`), and into a sum the walk carries in
-    registers (`register_products`)."""
-    from dew.nn.kernels.templates import mosaic_sm100
-    family = mosaic_sm100.CHUNKS
-    rows, columns = family.rows, w.shape[1]
+def _chunk_shapes(steps):
+    depth = steps * CHUNK_DEPTH
+    return jax.ShapeDtypeStruct((64, depth), jnp.bfloat16), jax.ShapeDtypeStruct((depth, 128), jnp.bfloat16)
 
-    def body(x_gmem, w_gmem, ss_gmem, staged_gmem, carried_gmem):
-        allocated = family.streams({'x': ((rows, CHUNK_DEPTH), jnp.bfloat16),
-                                    'w': ((CHUNK_DEPTH, columns), jnp.bfloat16)}, 2, 1)
+
+def _chunk_operands(steps, seed):
+    keys = jax.random.split(jax.random.key(seed))
+    return tuple(jax.random.randint(key, spec.shape, -4, 4).astype(spec.dtype)
+                 for key, spec in zip(keys, _chunk_shapes(steps), strict=True))
+
+
+def _chunk_walk(x, w, *, keep):
+    """Read each product from its slot or accumulate both seeded sums in tensor memory."""
+    from dew.nn.kernels.templates import mosaic_sm100
+
+    family = mosaic_sm100.CHUNKS
+    rows, columns = shape = family.rows, w.shape[1]
+    steps = x.shape[1] // CHUNK_DEPTH
+    blocks = {"x": ((rows, CHUNK_DEPTH), x.dtype), "w": ((CHUNK_DEPTH, columns), w.dtype)}
+    staging = ((CHUNK_DEPTH, x.dtype),)
+    products = (1, (), staging, (), (columns, columns)) if keep else (1, (columns,), staging)
+    outputs = (jax.ShapeDtypeStruct(shape, jnp.float32),) * (2 if keep else 3)
+
+    def body(x_gmem, w_gmem, *out):
+        views = {"x": (x_gmem, lambda j: (0, j)), "w": (w_gmem, lambda j: (j, 0))}
 
         def scope(*, streams):
-            rings = family.opened(streams)
-            views = {'x': (x_gmem, lambda j: (0, j)), 'w': (w_gmem, lambda j: (j, 0))}
+            opened = family.opened(streams)
 
             def step(index, slots, carry, accumulators):
-                del index
-                held, ones = family.tile_of(slots['x']), jnp.ones((rows, columns), jnp.float32)
-                ss_gmem[...] = family.product(slots['x'], slots['w'], (rows, columns))
-                staged_gmem[...] = family.registers_product(held, slots['w'])
-                carried_gmem[...] = family.register_products(ones, (held,), slots['w'])
+                held = family.tile_of(slots["x"])
+                if keep:
+                    return carry, (family.register_products(accumulators[0], (held,), slots["w"]),
+                                   family.register_products(accumulators[1], (held * 2,), slots["w"]))
+                out[0][...] = family.product(slots["x"], slots["w"], shape)
+                out[1][...] = family.registers_product(held, slots["w"])
+                out[2][...] = family.register_products(jnp.ones(shape, jnp.float32), (held,), slots["w"])
                 return carry, accumulators
 
-            family.scheduled(1, lambda wg: family.walk(rings, ((step, 0, 1),), None, (), interpret),
-                              lambda: family.stream(rings, views, 0, 1))
-
-        # The issuer's scratch, its staged left operand's tile among it (`Family.scoped`'s `products`).
-        family.scoped(scope, streams=allocated, products=(1, (columns,), ((CHUNK_DEPTH, jnp.bfloat16),)))
-
-    out = jax.ShapeDtypeStruct((rows, columns), jnp.float32)
-    return _one_program(family, "chunks_left", body, (out, out, out), interpret)(x, w)
-
-
-def _kept_sums(x, w, *, interpret):
-    """`3 + sum_j x_j @ w_j` and `5 + sum_j 2 x_j @ w_j` over a walk on tcgen05's chunks, each sum kept in
-    its own accumulator of tensor memory (`accumulated`), each step's register product added in place."""
-    from dew.nn.kernels.templates import mosaic_sm100
-    family = mosaic_sm100.CHUNKS
-    rows, columns = family.rows, w.shape[1]
-    steps = x.shape[1] // CHUNK_DEPTH
-
-    def body(x_gmem, w_gmem, out_gmem, twice_gmem):
-        allocated = family.streams({'x': ((rows, CHUNK_DEPTH), jnp.bfloat16),
-                                    'w': ((CHUNK_DEPTH, columns), jnp.bfloat16)}, 2, 1)
-
-        def scope(*, streams):
-            rings = family.opened(streams)
-            views = {'x': (x_gmem, lambda j: (0, j)), 'w': (w_gmem, lambda j: (j, 0))}
-
-            def step(index, slots, carry, accumulators):
-                del index
-                held = family.tile_of(slots['x'])
-                return carry, (family.register_products(accumulators[0], (held,), slots['w']),
-                               family.register_products(accumulators[1], (held * 2,), slots['w']))
-
             def walked(wg):
-                del wg
-                _, (sums, twice) = family.walk(rings, ((step, 0, steps),), None, ((rows, columns),) * 2,
-                                               interpret, initial=(family.zeros((rows, columns)) + 3.0,
-                                                                   family.zeros((rows, columns)) + 5.0))
-                out_gmem[...] = sums
-                twice_gmem[...] = twice
+                initial = tuple(family.zeros(shape) + n for n in (3.0, 5.0)) if keep else None
+                _, sums = family.walk(opened, ((step, 0, steps),), None, (shape,) * 2 if keep else (),
+                                      INTERPRETED, initial=initial)
+                if keep:
+                    out[0][...], out[1][...] = sums
 
-            family.scheduled(1, walked, lambda: family.stream(rings, views, 0, steps))
+            family.scheduled(1, walked, lambda: family.stream(opened, views, 0, steps))
 
-        family.scoped(scope, streams=allocated,
-                      products=(1, (), ((CHUNK_DEPTH, jnp.bfloat16),), (), (columns, columns)))
+        family.scoped(scope, streams=family.streams(blocks, 2, 1), products=products)
 
-    out = jax.ShapeDtypeStruct((rows, columns), jnp.float32)
-    return _one_program(family, "chunks_kept", body, (out, out), interpret)(x, w)
+    name = "chunks_kept" if keep else "chunks_left"
+    return _one_program(family, name, body, outputs, INTERPRETED)(x, w)
 
 
 def _together(x, w, *, interpret, parts, groups, issue, scratch=()):
@@ -1293,9 +1273,7 @@ def _summed_together(x, w, *, interpret, awaiting: bool = False):
 def test_groups_summed_together_in_tcgen05s_tensor_memory_are_each_its_own_sum():
     """Interpreted: on tcgen05's chunks, three groups of one width summed together (`summed_together`: each
     its own accumulator, one commit and one wait for all) are exactly each group's product, none another's."""
-    keys = jax.random.split(jax.random.key(5))
-    x = jax.random.randint(keys[0], (64, 2 * CHUNK_DEPTH), -4, 4).astype(jnp.bfloat16)
-    w = jax.random.randint(keys[1], (2 * CHUNK_DEPTH, 128), -4, 4).astype(jnp.bfloat16)
+    x, w = _chunk_operands(2, 5)
     first, second, crossed = (np.asarray(out) for out in _summed_together(x, w, interpret=INTERPRETED))
     x32, w32 = np.asarray(x, np.float32), np.asarray(w, np.float32)
     np.testing.assert_array_equal(first, x32[:, :CHUNK_DEPTH] @ w32[:CHUNK_DEPTH])
@@ -1303,15 +1281,22 @@ def test_groups_summed_together_in_tcgen05s_tensor_memory_are_each_its_own_sum()
     np.testing.assert_array_equal(crossed, x32[:, :CHUNK_DEPTH] @ w32[CHUNK_DEPTH:])
 
 
-def test_groups_summed_together_on_tcgen05_issue_every_product_before_one_commit_and_wait():
-    """Groups summed together issue every product before their one commit and one wait, so no group's wait
-    stands between another's issue and its own."""
-    x = jax.ShapeDtypeStruct((64, 2 * CHUNK_DEPTH), jnp.bfloat16)
-    w = jax.ShapeDtypeStruct((2 * CHUNK_DEPTH, 128), jnp.bfloat16)
+def _chunk_events(run, parts, **options):
     with generation.assumed("sm100"):
-        traced = jax.make_jaxpr(lambda x, w: _summed_together(x, w, interpret=False))(x, w)
-    order = [equation.primitive.name for equation in equations(traced.jaxpr)
-             if equation.primitive.name in ("tcgen05_mma", "tcgen05_commit_arrive", "barrier_wait")]
+        traced = jax.make_jaxpr(functools.partial(run, interpret=False, **options))(*_chunk_shapes(parts))
+    names = []
+    for equation in equations(traced.jaxpr):
+        op = equation.primitive.name
+        if op in ("tcgen05_mma", "tcgen05_commit_arrive", "barrier_wait"):
+            names.append(op)
+        elif op == "swap" and getattr(equation.invars[0].aval, "memory_space", None) == plgpu.SMEM:
+            names.append("staged")
+    return names
+
+
+def test_groups_summed_together_on_tcgen05_issue_every_product_before_one_commit_and_wait():
+    """Issue every product before the groups' single commit and wait."""
+    order = [op for op in _chunk_events(_summed_together, 2) if op != "staged"]
     first = order.index("tcgen05_mma")
     issued = [index for index, name in enumerate(order) if name == "tcgen05_mma"]
     assert len(issued) == 3 and issued == list(range(first, first + 3)), order
@@ -1339,15 +1324,7 @@ def test_groups_summed_together_stage_no_operand_into_a_tile_a_product_in_flight
     """No staging stands between a summed-together product's issue and the wait retiring it: a tcgen05
     product reads its operands until its commit's barrier, so a group staged while another's is in flight
     overwrites that operand."""
-    x = jax.ShapeDtypeStruct((64, CHUNK_DEPTH), jnp.bfloat16)
-    w = jax.ShapeDtypeStruct((CHUNK_DEPTH, 128), jnp.bfloat16)
-    with generation.assumed("sm100"):
-        traced = jax.make_jaxpr(lambda x, w: _staged_together(x, w, interpret=False, shared=shared))(x, w)
-    order = [equation.primitive.name if equation.primitive.name != "swap" else "staged"
-             for equation in equations(traced.jaxpr)
-             if equation.primitive.name in ("tcgen05_mma", "barrier_wait")
-             or (equation.primitive.name == "swap"
-                 and getattr(equation.invars[0].aval, "memory_space", None) == plgpu.SMEM)]
+    order = _chunk_events(_staged_together, 1, shared=shared)
     assert order.count("tcgen05_mma") == 2 and order.count("staged") >= 2, order
     in_flight = False
     for event in order:
@@ -1376,20 +1353,16 @@ def test_groups_summed_together_from_staged_operands_are_each_its_own_sum(shared
 def test_a_group_summed_together_that_awaits_its_own_products_is_refused():
     """A group summed together whose issue awaits its own products (`added_into`) is refused as it traces:
     its wait would leave the groups' one commit behind nothing pending (row 5671)."""
-    x = jax.ShapeDtypeStruct((64, 2 * CHUNK_DEPTH), jnp.bfloat16)
-    w = jax.ShapeDtypeStruct((2 * CHUNK_DEPTH, 128), jnp.bfloat16)
-    with generation.assumed("sm100"), pytest.raises(ValueError):
-        jax.make_jaxpr(lambda x, w: _summed_together(x, w, interpret=False, awaiting=True))(x, w)
+    with pytest.raises(ValueError):
+        _chunk_events(_summed_together, 2, awaiting=True)
 
 
 @INTERPRETS
 def test_a_walks_sums_kept_in_tcgen05s_tensor_memory_are_its_products_onto_its_initial_value():
     """Two sums kept in tcgen05's tensor memory across a walk (`Issuer.accumulated`), none read before its
     end, are exactly each initial value plus its products."""
-    keys = jax.random.split(jax.random.key(4))
-    x = jax.random.randint(keys[0], (64, 3 * CHUNK_DEPTH), -4, 4).astype(jnp.bfloat16)
-    w = jax.random.randint(keys[1], (3 * CHUNK_DEPTH, 128), -4, 4).astype(jnp.bfloat16)
-    sums, twice = (np.asarray(out) for out in _kept_sums(x, w, interpret=INTERPRETED))
+    x, w = _chunk_operands(3, 4)
+    sums, twice = map(np.asarray, _chunk_walk(x, w, keep=True))
     product_ = np.asarray(x, np.float32) @ np.asarray(w, np.float32)
     np.testing.assert_array_equal(sums, 3 + product_)
     np.testing.assert_array_equal(twice, 5 + 2 * product_)
@@ -1399,10 +1372,8 @@ def test_a_walks_sums_kept_in_tcgen05s_tensor_memory_are_its_products_onto_its_i
 def test_a_register_left_product_on_tcgen05s_chunks_is_its_shared_memory_product():
     """On tcgen05's chunks, which take no register left operand, a register value staged into the issuer's
     tile gives exactly its shared-memory product, alone and into a carried sum."""
-    keys = jax.random.split(jax.random.key(3))
-    x = jax.random.randint(keys[0], (64, CHUNK_DEPTH), -4, 4).astype(jnp.bfloat16)
-    w = jax.random.randint(keys[1], (CHUNK_DEPTH, 128), -4, 4).astype(jnp.bfloat16)
-    ss, staged, carried = (np.asarray(out) for out in _chunks_products(x, w, interpret=INTERPRETED))
+    x, w = _chunk_operands(1, 3)
+    ss, staged, carried = map(np.asarray, _chunk_walk(x, w, keep=False))
     expected = np.asarray(x, np.float32) @ np.asarray(w, np.float32)
     np.testing.assert_array_equal(ss, expected)
     np.testing.assert_array_equal(staged, expected)
