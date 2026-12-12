@@ -22,8 +22,11 @@ from dew.interop.decoder_config import (
     flag,
     integer,
     kind_mixer,
+    mlp_layer_types,
     partial_rope_part,
+    scheduled_experts,
     single_depth,
+    sparse_layers,
 )
 from dew.interop.decoder_parts import (
     DECODER_ROUTES,
@@ -52,7 +55,6 @@ from dew.interop.layouts import (
     unread,
 )
 from dew.nn.backbones.causal_transformer import CausalTransformer
-from dew.nn.backbones.decoder_block import Mixture
 from dew.nn.dsa_kpool import KPoolSparseAttentionMixer
 from dew.nn.hyper_connections import HyperConnections
 from dew.nn.kda import KimiDeltaAttentionMixer
@@ -184,41 +186,23 @@ _KPOOL = ConfigLayout(
 """The k-pool sparse attention's fields, both ways."""
 
 
-def _glm5_schedule(hf_config: Mapping[str, object]) -> tuple[str, ...]:
-    """Each layer's feed-forward, dense or sparse: GLM reads the explicit schedule, not DeepSeek's
-    dense-prefix rule (modeling_glm5_next.py:1270-1272; configuration_glm5_next.py:160-163)."""
-    layers = _records.integer(hf_config['num_hidden_layers'], 'num_hidden_layers')
-    stated = hf_config.get('mlp_layer_types')
-    schedule = (('dense',) * min(3, layers) + ('sparse',) * max(layers - 3, 0) if stated is None
-                else _records.strings(stated, 'mlp_layer_types'))
-    if len(schedule) != layers or set(schedule) - {'dense', 'sparse'}:
-        refuse('mlp_layer_types', 'one dense or sparse entry per layer is required')
-    return schedule
-
-
-def _glm5_routed(hf_config: Mapping[str, object], used: set[str], record: DecoderFields) -> DecoderFields:
-    """The routed layers, the schedule's sparse ones; the prediction depth a routed sparse-attention block
-    past the last of them."""
+def _glm5_routed(hf_config: Mapping[str, object], used: set[str], record: DecoderFields) -> tuple[int, ...]:
+    """GLM-5's explicit schedule defaults to three dense layers before the routed ones."""
     used.add('mlp_layer_types')
-    routed = tuple(index for index, kind in enumerate(_glm5_schedule(hf_config)) if kind == 'sparse')
-    if record.get('mixture') is not None:
-        record['mixture'] = NativeFields(Mixture, {**_records.record(record['mixture'], 'mixture'),
-                                                   'layers': routed})
     layers = _records.integer(record['num_layers'], 'num_layers')
+    routed = sparse_layers(hf_config, layers, dense=3)
     if record.get('num_nextn_predict_layers') and (
             'full_attention' not in _records.strings(record['layer_types'], 'layer_types')
             or layers - 1 not in routed):
         refuse('num_nextn_predict_layers', 'the prediction depth requires a routed sparse-attention block')
-    return record
+    return routed
 
 
 def _glm5_routed_written(model: CausalTransformer) -> Mapping[str, object]:
     mixture = model.mixture
     if mixture is not None and mixture.shared_features < (mixture.expert_features or model.hidden_features):
         refuse_export("mixture.shared_features", "GLM5 needs a positive count of shared expert widths")
-    routed = set(model.sparse_layers)
-    return {'mlp_layer_types': ['sparse' if index in routed else 'dense'
-                                for index in range(model.num_layers)]}
+    return mlp_layer_types(model)
 
 
 def _mean_streams(model: CausalTransformer) -> HyperConnections:
@@ -365,8 +349,8 @@ GLM5_NEXT_CONFIG = ConfigLayout(
         _glm5_linear, _glm5_linear_written,
         keys=('linear_attn_config', *(target for target, _ in _LINEAR_FIELDS.values()))))),
     kind_mixer('full_attention', 'kpool_sparse_attention', KPoolSparseAttentionMixer, _KPOOL),
-    deepseek_experts(GLM_ROUTER, lambda hf_config: 'sparse' in _glm5_schedule(hf_config)),
-    ConfigPart(_glm5_routed, _glm5_routed_written, keys=('mlp_layer_types',)),
+    scheduled_experts(deepseek_experts(GLM_ROUTER, None), _glm5_routed, _glm5_routed_written,
+                      'mlp_layer_types'),
     Nested('hyper_connections', HyperConnections, ConfigLayout(
         integer('hc_mult', 'hc_mult'), ConfigField('hc_eps', 'hc_eps', parse=_records.number),
         integer('hc_sinkhorn_iters', 'hc_sinkhorn_iters'), constant('head', value='mean')), _mean_streams),

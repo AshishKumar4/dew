@@ -18,7 +18,9 @@ from dew.interop.decoder_config import (
     flag,
     inert,
     integer,
+    moe_layer_freq,
     plain_rope_part,
+    scheduled_experts,
     unwritten,
 )
 from dew.interop.decoder_parts import (
@@ -39,7 +41,7 @@ from dew.interop.decoder_parts import (
     refuse_export,
     spelled,
 )
-from dew.interop.families.deepseek import DENSE_FIRST, V3_ROUTER, deepseek_experts, routes_some
+from dew.interop.families.deepseek import V3_ROUTER, dense_first
 from dew.interop.families.gemma import GEMMA4_DEFAULTS, GEMMA4_ROUTES, gemma4_layout
 from dew.interop.families.qwen import QWEN2_CONFIG
 from dew.interop.layouts import (
@@ -267,23 +269,15 @@ def _moe_decoder(*, keys: Mapping[str, str], spelling: RopeSpelling | None,
         constant('causal', value=False), _mask(_MOE_MASK_ID))
 
 
-def _llada_moe_routed(hf_config: Mapping[str, object]) -> tuple[int, ...]:
+def _llada_moe_routed(hf_config: Mapping[str, object], used: set[str], record: DecoderFields
+                      ) -> tuple[int, ...]:
     """The routed layers, those `moe_layer_freq` enables, one entry a decoder layer."""
-    layers = record_int(hf_config, 'num_hidden_layers')
+    used.add('moe_layer_freq')
+    layers = record_int(record, 'num_layers')
     pattern = _records.integers(hf_config['moe_layer_freq'], 'moe_layer_freq')
     if len(pattern) < layers:
         refuse('moe_layer_freq', 'it must name each decoder layer')
     return tuple(index for index, enabled in enumerate(pattern[:layers]) if enabled != 0)
-
-
-def _llada_moe_schedule(hf_config: Mapping[str, object], used: set[str],
-                        record: DecoderFields) -> DecoderFields:
-    used.add('moe_layer_freq')
-    routed = _llada_moe_routed(hf_config)
-    if record.get('mixture') is not None:
-        record['mixture'] = NativeFields(Mixture, {**_records.record(record['mixture'], 'mixture'),
-                                                   'layers': routed})
-    return record
 
 
 def _llada_moe_router(*, v2: bool) -> ConfigPart[Mixture]:
@@ -332,7 +326,9 @@ def _llada_moe(*, v2: bool) -> ConfigLayout[CausalTransformer]:
         ConfigField('pad_token_id', 'padding_idx', 1,
                     parse=lambda value, key: None if value is None else _records.integer(value, key)),
         inert('clip_qkv', 'clipping normalized queries, keys and values is not configured'),
-        experts(integer('num_experts', 'experts'), integer('num_experts_per_tok', 'top_k'),
+        scheduled_experts(
+            experts(
+                integer('num_experts', 'experts'), integer('num_experts_per_tok', 'top_k'),
                 integer('expert_intermediate_size', 'expert_features'),
                 ConfigField('shared_expert_intermediate_size', 'shared_features', -1, parse=_shared_width,
                             spell=lambda width: width or None),
@@ -340,11 +336,8 @@ def _llada_moe(*, v2: bool) -> ConfigLayout[CausalTransformer]:
                 else unread('routed_scaling_factor'),
                 _llada_moe_router(v2=v2),
                 unread('router_num_group', 'router_topk_group', 'output_router_logits',
-                       'router_aux_loss_coef'),
-                present=lambda hf_config: bool(_llada_moe_routed(hf_config))),
-        ConfigPart(_llada_moe_schedule, lambda model: {'moe_layer_freq': [
-            int(model.mixture is not None and index in model.sparse_layers)
-            for index in range(model.num_layers)]}, keys=('moe_layer_freq',)))
+                       'router_aux_loss_coef')),
+            _llada_moe_routed, moe_layer_freq, 'moe_layer_freq'))
 
 
 def _llada2_walk(config: Mapping[str, object], generation: Mapping[str, object],
@@ -457,10 +450,10 @@ LLADA2_CONFIG = ConfigLayout(
                 value=lambda model: model.attention_bias if model.o_proj_bias is None else model.o_proj_bias),
     # These names differ, but the inference gate and dense-first layout are DeepSeek V3's.
     Restated(ConfigLayout(
-        deepseek_experts(
+        dense_first(
             (V3_ROUTER[0], ConfigPart(_renormalized, lambda mixture: {}, keys=('norm_topk_prob',))),
-            lambda hf_config: hf_config.get('n_routed_experts') is not None and routes_some(hf_config)),
-        DENSE_FIRST), own={'n_routed_experts': 'num_experts', 'n_shared_experts': 'num_shared_experts'},
+            present=lambda source: source.get('n_routed_experts') is not None)),
+        own={'n_routed_experts': 'num_experts', 'n_shared_experts': 'num_shared_experts'},
         # LLaDA2MoeConfig declares no router choice: its router is the sigmoid one alone.
         undeclared=frozenset({'scoring_func', 'topk_method'})),
     ConfigPart(_block_routing, _block_routing_written),

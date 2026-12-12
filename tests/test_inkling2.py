@@ -36,12 +36,14 @@ def draw(seed):
     return np.random.default_rng(seed).integers(0, vocabulary, SHAPE).astype(np.int32)
 
 
-def decoded(model, variables, ids):
-    """`ids`' logits from a cached decode: the first `STEPPED` prefilled, then a token a call."""
+def decoded(model, variables, ids, places=None):
+    """Prefill, then scan one token at a time with the same position convention."""
     cache = allocated_cache(model, variables, ids.shape[0])
+    prefix = {} if places is None else {'positions': places[:, :STEPPED]}
     prefilled, state = model.apply({**variables, 'cache': cache}, ids[:, :STEPPED], decode=True,
-                                   mutable=['cache'])
-    steps, _ = steps_from(model, variables, state['cache'], ids[:, STEPPED:])
+                                   mutable=['cache'], **prefix)
+    steps, _ = steps_from(model, variables, state['cache'], ids[:, STEPPED:],
+                          positions=None if places is None else places[:, STEPPED:])
     return jnp.concatenate([prefilled, steps], axis=1)
 
 
@@ -49,14 +51,8 @@ def decoded(model, variables, ids):
 @pytest.mark.parametrize('leaf', ['logits', 'stepped_logits'])
 @pytest.mark.parametrize('fixture', ['inkling2-tiny', 'inkling2-tiny-nvfp4', 'inkling2-small-tiny'])
 def test_its_logits_are_on_par_with_transformers(fixture, leaf):
-    """The release-layout load's fp32 logits, whole (`logits`) and through its cache (`stepped_logits`: 24
-    ids prefilled, then one a call through the loop's per-pass caches, the depth reads' blocks and the
-    short convolutions' histories), on par with transformers' fp32 run from its float64 twin (check 1),
-    over its recording's seeds: Dew's own float64 whole forward is the truth, held at every seed to the
-    recording's sketch. The head scores the release's unpadded rows alone; the NVFP4 and MXFP8 experts
-    decode as transformers dequantizes them (`codecs.inkling2_experts`). Inkling 2 Small's
-    (`inkling2-small-tiny`, its own code, models/inkling2, which builds no first layer's attention input and
-    a head of its unpadded rows alone) is read as Mini's release is (`INKLING2_SMALL`)."""
+    """Compare unpadded logits to the recorded reference for the whole sequence and cached steps.
+    Both use the wide forward as truth, checked against each recorded sketch."""
     loaded = load(fixture)
     wide = loaded.model.clone(dtype=jnp.float64)
     path = FIXTURES / fixture / 'recorded_logits.npz'
@@ -83,20 +79,7 @@ def test_a_cached_decode_at_given_places_scores_as_its_whole_call():
     places = jnp.broadcast_to(jnp.arange(SHAPE[1]) + 100, SHAPE)
 
     def stepped(variables, ids):
-        cache = allocated_cache(model, variables, ids.shape[0])
-        prefilled, state = model.apply({**variables, 'cache': cache}, ids[:, :STEPPED], decode=True,
-                                       positions=places[:, :STEPPED], mutable=['cache'])
-
-        def step(cache, column):
-            token, place = column
-            logits, state = model.apply({**variables, 'cache': cache}, token[:, None], decode=True,
-                                        positions=place[:, None], mutable=['cache'])
-            return state['cache'], logits[:, 0]
-
-        # The steps one program under a scan (`steps_from`'s), where unrolled they compiled 16 decodes.
-        _, steps = jax.lax.scan(step, state['cache'], (jnp.moveaxis(ids[:, STEPPED:], 1, 0),
-                                                       jnp.moveaxis(places[:, STEPPED:], 1, 0)))
-        return jnp.concatenate([prefilled, jnp.moveaxis(steps, 0, 1)], axis=1)
+        return decoded(model, variables, ids, places)
 
     wide = model.clone(dtype=jnp.float64)
     whole = jax.jit(lambda variables, ids: model.apply(variables, ids, positions=places))
@@ -107,15 +90,20 @@ def test_a_cached_decode_at_given_places_scores_as_its_whole_call():
 
 
 def test_a_source_whose_loop_changed_is_refused_its_save():
-    """A save writes the release's config as published, so a loaded source whose loop computes otherwise
-    than its config states is refused before a tensor is written (row 13561): one whose
-    messages mix their summaries as they are, where the release's normalize them. One run at another pass
-    count is refused before that, as a model: its draft's taps name the loop's visits."""
+    """An unchanged release exports all its tensors, but a different loop needs a new layout."""
     import dataclasses
 
+    from safetensors.numpy import load_file
+
     from dew.interop.decoder_parts import ExportRefused
+    from dew.interop.sources import load_shards
 
     loaded = load('inkling2-tiny')
+    original, written = load_shards(TINY), loaded.export()
+    original.update({'mtp.' + name: value for name, value in load_file(TINY / 'mtp.safetensors').items()})
+    assert set(written) == set(original)
+    for name in written:
+        np.testing.assert_array_equal(written[name], original[name], err_msg=name)
     loop = loaded.model.loop
     plain = dataclasses.replace(loop, messages=dataclasses.replace(
         loop.messages, normalize_values=not loop.messages.normalize_values))
