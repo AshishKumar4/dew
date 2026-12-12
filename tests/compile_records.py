@@ -30,6 +30,7 @@ import functools
 import hashlib
 import importlib.metadata
 import json
+import logging
 import os
 import re
 from collections.abc import Callable, Mapping
@@ -142,7 +143,10 @@ def _restored(body: object, directory: str | None, routed: bool) -> Compile | No
     try:
         kept = Compile([(name, base64.b64decode(proto, validate=True)) for name, proto in thunks],
                        base64.b64decode(module, validate=True) if routed else None)
-    except ValueError:
+    except ValueError as error:
+        logging.getLogger(__name__).warning("unreadable compiler record: %s", error)
+        return None
+    if any(not assembled.proto_fields(proto) for _, proto in kept.thunks):
         return None
     if directory is not None:
         if not kept.covered(dumps):

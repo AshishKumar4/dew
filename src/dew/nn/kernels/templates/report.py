@@ -1365,11 +1365,11 @@ def _result(key: tuple, op, device, stored: str | None, future: Future) -> tuple
     return _kept_certification(key, op, config, reverse, kernels, unstored, device, read=read).refused
 
 
-def _blocked(name: str, asked: int) -> "Binary":
+def _blocked(name: str, asked: int, kind: str) -> "Binary":
     """Kernel `name`'s (`launch_name`'s) binary where XLA refused its launch, compiled alone, for asking
     `asked` shared bytes past a block (`certified`): refused for them (`Binary.blocked`)."""
     kernel, launch, index = kernel_of(name)
-    return Binary(kernel, launch, registers=0, frame=0, kind="triton", shared=asked, index=index,
+    return Binary(kernel, launch, registers=0, frame=0, kind=kind, shared=asked, index=index,
                   blocked=asked)
 
 
@@ -1461,10 +1461,10 @@ def _lowered_verdict_key(calls) -> str | None:
                          for call in calls if call.kind in ("mosaic_gpu", "triton"))
         if (assembling := assemblers.named({kind for kind, *_ in kernels})) is None:
             return None
-        # Older records collapsed repeated Triton entries into one verdict. Keep independent
-        # programs' keys unchanged, including those with several distinct kernels.
-        triton = [name for kind, name, *_ in kernels if kind == "triton"]
-        schema = "indexed standalone" if len(set(triton)) != len(triton) else "lowered standalone"
+        # Earlier records could collapse indexed Triton binaries or a same-named Mosaic sibling.
+        # Mosaic-only keys are unchanged.
+        indexed = any(kind == "triton" for kind, *_ in kernels)
+        schema = "indexed standalone" if indexed else "lowered standalone"
         return schema, assembling, _verdict_fields(), kernels
 
     return _sealed_key(stated)
@@ -1702,17 +1702,17 @@ def _assembled_launch(lowered: jax.stages.Lowered, device) -> tuple[dict, str | 
     """Read the lowered kernels' verdict, or assemble them under the active judge. A replay and a
     standalone trace share the same IR key even when their enclosing programs differ."""
     from dew.nn.kernels import tuning
-    from dew.nn.kernels.lowered import kernel_bodies, kernel_calls
+    from dew.nn.kernels.lowered import kernel_calls
 
     calls = kernel_calls(lowered, unrun=True)
     key = _lowered_verdict_key(calls)
     if key is not None and (verdict := tuning.stored_verdict(verdict_target(device), key)) is not None:
         return verdict, key, True
-    bodies = kernel_bodies(call for call in calls if call.kind in ("mosaic_gpu", "triton"))
-    modules = {name: call.config for name, call in bodies.items()}
+    modules = kernel_modules(calls)
+    triton = {call.name for call in calls if call.kind == "triton"}
     judged = _cache.KERNEL_JUDGED.value
     with contextlib.nullcontext() if judged is None else judged[1].compiling():
-        return _launch_binaries(lowered, modules), key, False
+        return _launch_binaries(lowered, modules, triton), key, False
 
 
 def awaiting() -> tuple | None:
@@ -1770,14 +1770,28 @@ def compiling_alone(compile_alone: Callable) -> Iterator[None]:
             _COMPILING_ALONE.remove(compile_alone)
 
 
-def _launch_binaries(lowered: jax.stages.Lowered, modules: dict) -> dict[str, tuple[str, "Binary"]]:
+def _add_entry(entries: dict, modules: dict, binary: Binary) -> None:
+    """Keep Mosaic body hashes and distinct Triton entries in one certification.
+
+    Triton has no Mosaic module. Standalone clones can even share the same unsuffixed name,
+    since XLA assigns its indices only within a single executable.
+    """
+    if binary.kind == "triton":
+        entries[f"triton:{len(entries)}:{binary.entry}"] = ("", binary)
+    else:
+        entries[binary.traced] = (modules.get(binary.traced, ""), binary)
+
+
+def _launch_binaries(lowered: jax.stages.Lowered, modules: dict, triton: set[str]
+                     ) -> dict[str, tuple[str, "Binary"]]:
     """A launch `_lowered_launch` lowered, compiled: its kernels' modules (`modules`) and binaries, by name
     and launch, none for a launch of none. A launch XLA refuses for a Pallas-Triton kernel asking more shared
     memory than a block (XLA names Triton's figure, no kernel): each of its kernels refused at those bytes
     (`Binary.blocked`), so its derivation steps down as from a spill before its program's compile, which
     would refuse the whole program."""
-    if not modules:
+    if not modules and not triton:
         return {}
+    entries = {}
     # Compiled to be read, never run (`kernels_read`): states its kernels' binaries; a prepare for untuned
     # devices (`for_devices`) certifies as any compile does, fusions untuned, and an attached GPU's
     # certification is the compile a deviceless build of its generation made (row 8372).
@@ -1792,12 +1806,14 @@ def _launch_binaries(lowered: jax.stages.Lowered, modules: dict) -> dict[str, tu
     except jax.errors.JaxRuntimeError as error:
         if (asked := shared_asked(error)) is None:
             raise
-        return {name: (module, _blocked(name, asked)) for name, module in modules.items()}
-    # Read as `binaries` reads a compiled program's (its roles a spill stands in among them).
-    found = decoded_entries(carried_entries(thunks), decoded=False, spills=True)
-    # One traced call can yield several Triton entries. Each is judged and can refuse the launch.
-    return {binary.entry: (modules[binary.traced], binary.with_model(traced)) for binary in found
-            if binary.traced in modules}
+        for kind, names in (("mosaic_gpu", modules), ("triton", sorted(triton))):
+            for name in names:
+                _add_entry(entries, modules, _blocked(name, asked, kind))
+        return entries
+    for binary in decoded_entries(carried_entries(thunks), decoded=False, spills=True):
+        if binary.traced in (triton if binary.kind == "triton" else modules):
+            _add_entry(entries, modules, binary.with_model(traced))
+    return entries
 
 
 def _certifying_placement(device) -> tuple[jax.sharding.Mesh, frozenset]:
@@ -2268,8 +2284,8 @@ def _held(found: list, program: jax.stages.Lowered) -> None:
         if refusal is None or launch is None:
             continue
         identity, config = refusal
-        verdicts.setdefault((identity, config, launch.reverse, launch.provenance), {})[binary.entry] = (
-            modules.get(binary.traced, ""), binary)
+        entries = verdicts.setdefault((identity, config, launch.reverse, launch.provenance), {})
+        _add_entry(entries, modules, binary)
     target = verdict_target(device)
     for (identity, config, reverse, provenance), kernels in verdicts.items():
         if (key := _verdict_key(identity, config, reverse, provenance, target)) is not None:

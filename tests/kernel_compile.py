@@ -225,8 +225,9 @@ def staged_copy(shape: tuple[int, ...], dtype, *, name=None):
         plgpu.copy_smem_to_gmem(staged, out)
         plgpu.wait_smem_to_gmem(0)
 
-    return plgpu.kernel(body, out_type=jax.ShapeDtypeStruct(shape, dtype), num_threads=1, thread_name="wg",
-                        kernel_name=name, scratch_types=[plgpu.SMEM(shape, dtype), plgpu.Barrier(num_barriers=1)])
+    return plgpu.kernel(body, out_type=jax.ShapeDtypeStruct(shape, dtype), kernel_name=name,
+                        num_threads=1, thread_name="wg",
+                        scratch_types=[plgpu.SMEM(shape, dtype), plgpu.Barrier(num_barriers=1)])
 
 
 class Expected(NamedTuple):
@@ -946,8 +947,8 @@ def _compiled_here(cases, generation: str, builds: tuple[str, ...] | None = None
                 scope = contextlib.nullcontext() if reuse else _compiling_case(build, generation, judge)
                 with scope as directory:
                     if first is not None and alike is not None:
-                        run.update({k: v for k, v in first.items() if k not in
-                                    ("name", "builds", "build", "kernels", "stated_models", "certifications")})
+                        local = {"name", "builds", "build", "kernels", "stated_models", "certifications"}
+                        run.update({k: v for k, v in first.items() if k not in local})
                         run.update(same=first["name"], certifications=_certifications_read(alike))
                     else:
                         earlier = {each["lowered"]: each for each in runs.values() if "lowered" in each}
@@ -1316,8 +1317,7 @@ def _run_failures(record: dict, *, traced_models: bool = False) -> list[str]:
             if model is not None and model["producer"]:
                 lowered = model["producer"] if model.get("moves", True) else None
                 if kernel.decreased != lowered:
-                    failed.append(f"{where}: its schedule lowers its producer to {kernel.decreased} registers, "
-                                  f"its model {lowered}")
+                    failed.append(f"{where}: producer has {kernel.decreased} registers, expected {lowered}")
         if check:
             for model in ([case] if case is not None else plans if traced_models else []):
                 shared = None if model is None else model["shared"]

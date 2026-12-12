@@ -145,6 +145,9 @@ def evidence(stated_key: str, made: Callable[[], Evidence]) -> Evidence:
     if (kept := _read(read(stated_key))) is not None:
         return kept
     fresh = made()
-    write(stated_key, lambda: {"schema": SCHEMA, "text": fresh.text, "listing": fresh.listing,
-                               "cubin": None if fresh.cubin is None else base64.b64encode(fresh.cubin).decode()})
+    def body():
+        cubin = None if fresh.cubin is None else base64.b64encode(fresh.cubin).decode()
+        return {"schema": SCHEMA, "text": fresh.text, "listing": fresh.listing, "cubin": cubin}
+
+    write(stated_key, body)
     return fresh
