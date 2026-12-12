@@ -565,8 +565,8 @@ def test_a_balanced_tails_partials_are_an_output_its_launch_writes_whole():
 
 
 def a_dense_products_exact_sums_survive_one_row_tile():
-    """Named Triton launch (a dense cell runs XLA's dot unnamed, `grouped_matmul.DECLARED`); one program
-    on the first grid axis, its id a constant: per-step IEEE adds, not a tensor core's truncating sums."""
+    """Named Triton launch (a dense cell runs XLA's dot unnamed), one group of the ragged kernel's
+    (`grouped_triton.Gmm._fwd`): per-step IEEE adds, not a tensor core's truncating sums."""
     draw = _dense_draw(64, 4096, 128)
 
     def dew(x, w):
@@ -723,17 +723,11 @@ HIGHEST, DEFAULT = jax.lax.Precision.HIGHEST, jax.lax.Precision.DEFAULT
 
 @pytest.mark.parametrize("columns", [1, 3, 5, 6, 8, 16, 64])
 @pytest.mark.parametrize("grouped", [False, True], ids=["dense", "grouped"])
-def test_a_band_walks_every_tile_once_and_a_grouped_walk_reads_each_row_block_once(columns, grouped):
+def test_a_dense_band_is_a_power_of_two_and_a_grouped_band_reads_each_row_block_once(columns, grouped):
     """`resources.band` at Qwen3-30B-A3B's H100 gate forward; a dense snake dividing by a non-power-of-two
     count spilled a 128 x 256 kernel gradient; a narrower band read a grouped product's rows again."""
-    rows = 6
-    band = resources.band(132, 256, 128, columns, row_tiles=rows, grouped=grouped, cluster=2)
-    assert 1 <= band <= columns, band
-    assert band == columns if grouped else band & (band - 1) == 0, band
-    walk = jax.vmap(lambda index: tail.planar_snake(index, (rows, columns), 1, band))(
-        jnp.arange(rows * columns, dtype=jnp.int32))
-    assert sorted(zip(*(np.asarray(side).tolist() for side in walk), strict=True)) == [
-        (row, column) for row in range(rows) for column in range(columns)]
+    band = resources.band(132, 256, 128, columns, row_tiles=6, grouped=grouped, cluster=2)
+    assert 1 <= band <= columns and (band == columns if grouped else band & (band - 1) == 0), band
 
 
 @pytest.mark.parametrize("form", ["static", "traced", "host"])

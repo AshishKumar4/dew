@@ -476,7 +476,7 @@ The same holds for a launch that joins several products' contractions end to end
   - `decode_attention.py`'s dense kernel: deleted, the decode mainloop its GPU default; its paged arm with the paged arms below;
   - the hand Triton attention and the paged arms;
   - `fla_gdn.py`, `fla_kda.py`, `mamba_ssd.py`, `ssd.py`, and the portable chunk math as a separate algebra;
-  - `ragged_dot.py`, `triton_dense.py`, `norm_swiglu.py` (once its callers outside GEMM move), and the per-template cost formulas;
+  - `ragged_dot.py`, `norm_swiglu.py` (once its callers outside GEMM move), and the per-template cost formulas;
   - `KeySpans`, when MaskInfo takes over;
   - each external route when its row is met, and with the last of them the typed selector itself: one implementation per operation remains, the template, with XLA by a fixed capability rule on a GPU outside every family it claims (§7).
 

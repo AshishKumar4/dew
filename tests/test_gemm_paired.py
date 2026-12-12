@@ -174,8 +174,6 @@ def _plain_gradient(x, wq, wk, wv, dq, dk, dv):
 def _chained_taken() -> Iterator[None]:
     """On leaving, the input gradient's products one chained call (`gemm_route._one_launch`), as recorded
     by `tuning.seen` in a GPU tier's prepare scope or its `truths_ahead.CompiledTruths.ran` replay."""
-    from dew.nn.kernels import tuning
-
     with tuning.seen() as launches:
         yield
     # Every input-gradient launch one of the three products with the other two chained to it: a product
