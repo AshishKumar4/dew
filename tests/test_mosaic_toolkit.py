@@ -431,7 +431,7 @@ def _check_sums(seed: int, *, retired: bool, carried: bool):
     values = tuple(jax.random.randint(key, shape, -4, 4).astype(jnp.bfloat16) for key in keys)
     exponent = () if carried else (jnp.array([3], jnp.int32),)
     out = jax.ShapeDtypeStruct(shape, jnp.float32)
-    run = _one_program(family, "carried" if carried else "issued", body, out, True)
+    run = _one_program(family, "carried" if carried else "issued", body, out, interpret=True)
     a, b, c, d = (np.asarray(x, np.float32) for x in values)
     np.testing.assert_array_equal(np.asarray(run(*values, *exponent)), (1 if carried else 8) * a @ b + c @ d)
 

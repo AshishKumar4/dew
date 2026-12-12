@@ -11,7 +11,7 @@ import functools
 import math
 import operator
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from typing import Any, NamedTuple, Self, cast
+from typing import Any, NamedTuple, Self
 
 import jax
 from jax import lax, numpy as jnp
@@ -2178,7 +2178,8 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
         model = None if registers is None else resources.register_model(
             self, consumers, registers, shared=shared, joined=joined, **budget,
             target=generation.gpu_target())
-        compiled = cast(plgpu.CompilerParams, self.compiled_with(approx_math=approx_math))
+        compiled = self.compiled_with(approx_math=approx_math)
+        assert isinstance(compiled, plgpu.CompilerParams), "GPU launches use Mosaic GPU compiler parameters"
         scratch = ((self.reduction_scratch if reduces else 0)
                    + self.warpgroup_reduction_scratch * reducing_warpgroups)
         compiled = dataclasses.replace(compiled, min_blocks_per_sm=resident, reduction_scratch_bytes=scratch)
