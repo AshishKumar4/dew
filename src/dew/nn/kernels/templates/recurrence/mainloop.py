@@ -1343,7 +1343,7 @@ def launch_kernel(program, call: Call, *, out_type, grid, grid_names, blocks: di
                   name: str | None = None, issues: bool = True, ringed: bool = False,
                   together: tuple[int, ...] = (), sums: tuple[int, ...] = (), reducing: bool = False,
                   after_walks: tuple = (), read: Mapping[int, "jax.ShapeDtypeStruct | Rows"] | None = None,
-                  block: int | None = None, holds: int = 0, rows: int | None = None,
+                  block: int | None = None, rows: int | None = None,
                   walks_roles: bool = False):
     """`program(at, *refs, streams, staging, landing)` as a kernel over `grid`, `at` a tile's indices by the
     grid's axis names, run where `live(at, refs, entry)` holds (`entry` the family's read of a table's entry,
@@ -1362,8 +1362,8 @@ def launch_kernel(program, call: Call, *, out_type, grid, grid_names, blocks: di
     `Call.entered`); `model` is the model's FLOPs a tile, which it declares to Dew's FLOP count apart
     (`Family.kernel`'s `model_flops`). Its producer lowers to the registers its call's tiles certified for
     it (`Call.producers`, by its name; `resources.producer_floor` where none), and its programs launch with
-    the registers its products assemble at least (`Held.entry`, `resources.Launch.entry`), or the registers
-    its program `holds` where those are more, the planner's residency read from them. `rows`, where given,
+    the registers its products assemble at least (`Held.entry`, `resources.Launch.entry`), the planner's
+    residency read from them. `rows`, where given,
     is the place among its operands of one laid by the call's tokens (its queries, keys, values or the
     output's gradient), whose leading axis states its outputs' rows (`Rows`, `outputs.OUTPUT_DIMS`).
 
@@ -1407,7 +1407,7 @@ def launch_kernel(program, call: Call, *, out_type, grid, grid_names, blocks: di
     # assembler's to certify (`template.Mosaic._raised`), not the model's.
     found, programs, planning, registers = _walk_laid(call, scope, registers, grid, persistent=persistent,
                                                       stages=stages, consumers=consumers,
-                                                      entry=max(held.entry(family), holds),
+                                                      entry=held.entry(family),
                                                       most_programs=call.residents.of(name))
     # Where no multiprocessor holds the launch, its record says so (`Launch.resident` zero), which the
     # template's legality refuses, and it builds at its shallowest depth, as a probe of the config compiles
