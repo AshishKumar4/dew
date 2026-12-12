@@ -84,6 +84,12 @@ class LiveBuffer:
     stack: tuple[int, int] | None = None
     filling: bool = False
 
+    def scales(self, rows: frozenset[tuple[int, int]]) -> bool | None:
+        """A known row dimension suffices even when a kernel leaves another dimension opaque."""
+        if any(dimension and dimension & rows for dimension in self.dims):
+            return True
+        return None if None in self.dims else False
+
 
 class Fused(NamedTuple):
     """A checkpoint-named value a fusion makes inside its body from a buffer it reads, which no buffer of its
@@ -1162,7 +1168,7 @@ _SAME_POSITIONS = frozenset((
     "fft", "slice", "dynamic-slice", "pad", "dynamic-update-slice", "concatenate", "set-dimension-size",
     "add-dependency", "domain", "reduce-window", "select-and-scatter", "all-reduce", "all-reduce-start",
     "all-reduce-done", "all-gather", "reduce-scatter", "all-to-all", "collective-permute",
-    "collective-broadcast", "all-gather-done", "collective-permute-done", "copy-done", "async-update",
+    "collective-broadcast",
 ))
 """Ops each of whose output dimensions descends from its array operands' dimensions at the same position
 (every operand of the output's rank): those computing elementwise, slicing, padding, joining, reversing, or
@@ -1174,8 +1180,6 @@ _DESCENDED_FROM_NONE = frozenset((
 ))
 """Ops whose outputs' sizes descend from no parameter's axis."""
 
-_PER_OPERAND = frozenset(("sort", "scatter"))
-"""Ops whose outputs are their leading operands', one each, as they are."""
 
 def provenance(module, argument: Callable[[int], int | None] | None = None):
     """Each instruction's provenance in `HloModuleProto` `module`, by its id: an array's `Dims`, a tuple's a
@@ -1219,14 +1223,14 @@ def _of(instruction, operands, operand_shapes, parameters,
         return _filled(shape, frozenset())
     if opcode == "tuple":
         return list(operands)
-    if opcode == "opt-barrier":
+    if opcode in ("opt-barrier", "async-update"):
         return operands[0]
     if opcode == "get-tuple-element":
         return operands[0][instruction.tuple_index]
     if opcode in _SAME_POSITIONS:
         return _same_positions(shape, operands)
-    if opcode in _PER_OPERAND:
-        return operands[0] if not shape.tuple_shapes else list(operands[:len(shape.tuple_shapes)])
+    if opcode in ("sort", "scatter"):
+        return _reordered(opcode, shape, operands)
     if opcode == "broadcast":
         dims: list[Any] = [frozenset()] * len(shape.dimensions)
         for axis, placed in enumerate(instruction.dimensions):
@@ -1264,11 +1268,22 @@ def _of(instruction, operands, operand_shapes, parameters,
         # (its operand, its output, its context...), the output its operand's.
         head = operands[0] if len(operands) == 1 else list(operands)
         return [head, head, *(_filled(element, frozenset()) for element in shape.tuple_shapes[2:])]
-    if opcode == "async-done":
+    if opcode in ("async-done", "all-gather-done", "collective-permute-done", "copy-done"):
+        # The result lives in the start tuple, even when it is itself a tuple of arrays.
         return operands[0][1]
     if opcode == "custom-call":
         return _custom(instruction, operands, shape)
     return _filled(shape, None)
+
+
+def _reordered(opcode, shape, operands):
+    """Scatter updates each destination independently. Sort permutes arrays of a common shape.
+    An argsort's iota and every gather it indexes shrink with the keys."""
+    if not shape.tuple_shapes:
+        return operands[0]
+    if opcode == "scatter":
+        return list(operands[:len(shape.tuple_shapes)])
+    return [_same_positions(shape.tuple_shapes[0], operands)] * len(shape.tuple_shapes)
 
 
 def _parameter(number: int | None, shape, index: tuple[int, ...]):
@@ -1432,6 +1447,11 @@ def _gathered(instruction, operands) -> Dims:
     dropped = set(numbers.collapsed_slice_dims) | set(numbers.operand_batching_dims)
     kept = [axis for axis in range(len(operand)) if axis not in dropped]
     batched = dict(zip(numbers.start_indices_batching_dims, numbers.operand_batching_dims, strict=True))
+    # Packed calls index the tokens through a generated slot table. Its iotas carry no argument
+    # dimensions even when the number of slots is computed from the indexed axis at trace time.
+    # An empty index lineage therefore leaves that extent unknown. Only a proven row axis can
+    # earn a rematerialization saving.
+    generated = any(operand[axis] != frozenset() for axis in numbers.start_index_map)
     indexed = [axis for axis in range(len(indices)) if axis != numbers.index_vector_dim]
     rank = len(offsets) + len(indexed)
     dims: list[frozenset[tuple[int, int]] | None] = [frozenset()] * rank
@@ -1444,6 +1464,8 @@ def _gathered(instruction, operands) -> Dims:
             dims[axis] = indices[index]
             if index in batched:
                 dims[axis] = _union(dims[axis], operand[batched[index]])
+            elif generated and not dims[axis]:
+                dims[axis] = None
     return tuple(dims)
 
 

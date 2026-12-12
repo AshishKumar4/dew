@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import sys
 from collections.abc import Hashable, Mapping, Sequence
-from dataclasses import dataclass
-from functools import cached_property
+from dataclasses import dataclass, replace
 from typing import Protocol, runtime_checkable
 
 import numpy as np
@@ -15,8 +14,26 @@ from dew.data.compilation import once
 from dew.data.dataset import Records
 from dew.data.pipeline import Dataset
 
-from .base import Read, ShardManifest, _indexed_manifest, source_record
+from .base import Read, ShardManifest, Source, View, _indexed_manifest, source_record
 from .codec import fingerprint
+
+
+@once
+def snapshot_frames(source: Source) -> Source:
+    """Freeze caller-owned frames for a run that will reopen its original chains (phase changes).
+    Other stores keep their original declaration and provisioning order."""
+    from .concatenate import Concatenate
+
+    if isinstance(source, Memory) and isinstance(source.values, DataFrame):
+        return source._frame_snapshot()
+    if isinstance(source, View) and source.rows in ("selected", "described"):
+        child = snapshot_frames(source.source)
+        return source if child is source.source else source._over_source(child)
+    if isinstance(source, Concatenate):
+        members = tuple(map(snapshot_frames, source.sources))
+        if any(child is not old for child, old in zip(members, source.sources, strict=True)):
+            return replace(source, sources=members)
+    return source
 
 
 class _Interchanged(Protocol):
@@ -106,12 +123,9 @@ class Memory(Dataset):
     def describe(self) -> str:
         return f"memory:{self.identity or self.fingerprint()['sha256']}"
 
+    @once
     def fingerprint(self) -> Mapping[str, object]:
-        """Its content, hashed once a compilation (`dew.data.plan.once`), which a plan, a cache key and
-        a description each read, its records the caller's to change between two."""
-        return once(self, self._fingerprinted)
-
-    def _fingerprinted(self) -> Mapping[str, object]:
+        """Hash the current contents once per compilation, not once per mutable source."""
         rows = self.records("indexed")
         return {
             "store": "memory",
@@ -125,9 +139,9 @@ class Memory(Dataset):
         return True
 
     def records(self, read: Read) -> Records:
-        return self._held
+        return self._held()
 
-    @cached_property
+    @once
     def _held(self) -> Records:
         """Its records: the rows given, the rows of columns or a table's rows, read once."""
         if isinstance(self.values, DataFrame):
@@ -136,19 +150,24 @@ class Memory(Dataset):
             return _Columns(self.values)
         return self.values
 
+    def consumed(self, read: Read) -> Memory:
+        # A dataframe hands over a row snapshot. Every shard of this compiled read must see that one,
+        # even if the caller subsequently edits the frame and starts a second run.
+        return self._frame_snapshot() if isinstance(self.values, DataFrame) else self
+
+    @once
+    def _frame_snapshot(self) -> Memory:
+        return replace(self, values=self._held())
+
     def manifest(self) -> ShardManifest:
-        return _indexed_manifest(self, "memory", self.shard_rows)
+        return _indexed_manifest(self.consumed("streamed"), "memory", self.shard_rows)
 
+    @once
     def metadata(self) -> Mapping[str, object]:
-        return {"rows": len(self.records("indexed")), "count_rules": self._count_rules}
-
-    @cached_property
-    def _count_rules(self) -> list[list[int | None]]:
-        """The rules its rows' targets were counted by, read off the rows it holds."""
         from dew.data.steps.text import count_rules
 
         records = self.records("indexed")
-        return count_rules(records[index] for index in range(len(records)))
+        return {"rows": len(records), "count_rules": count_rules(records[i] for i in range(len(records)))}
 
     def lengths(self) -> np.ndarray | None:
         if isinstance(self.values, Mapping) and "length" in self.values:

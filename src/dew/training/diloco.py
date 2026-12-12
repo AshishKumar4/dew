@@ -88,7 +88,7 @@ class DiLoCo:
                                    opt_state=self.outer.init(params), deferred=None, inner=inner)
 
     def step(self, body: Callable, mesh: Mesh, split: int) -> Callable:
-        """`body`, a step over one group's state and rows (`Trainer._step_body`), run by every group on its
+        """`body`, a step over one group's state and rows (`step_program`), run by every group on its
         own share of the batch under `jax.shard_map` over the diloco axis alone, then the groups met where
         the step closes their `every`th window (`synced`). Its loss, floating metrics and commit telemetry
         are the groups' mean, the rest the first group's (`_agreed`): its commits' count and tokens, which

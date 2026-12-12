@@ -29,10 +29,7 @@ test_a_real_token_budget_agrees_across_processes_after_logging_ticks = (
 test_four_processes_build_the_same_mesh_as_two = single.test_four_processes_build_the_same_mesh_as_two
 test_processes_read_disjoint_shards_that_cover_the_corpus = (
     single.test_processes_read_disjoint_shards_that_cover_the_corpus)
-test_the_global_batch_is_the_union_of_the_process_slices = (
-    single.test_the_global_batch_is_the_union_of_the_process_slices)
 test_the_mesh_covers_every_process_in_the_pool = single.test_the_mesh_covers_every_process_in_the_pool
-two_processes = single.two_processes
 
 RANK, WORLD = int(os.environ.get("ARMADA_RANK", "0")), int(os.environ.get("ARMADA_WORLD", "1"))
 MODELS = ("dense", "moe")

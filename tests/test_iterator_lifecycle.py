@@ -831,18 +831,19 @@ def test_a_killed_program_leaves_no_loading_worker_running():
     parent asked it to stop, so a killed parent left them reading into a queue no one empties,
     holding their memory until the host was rebooted."""
     program = (
-        "import multiprocessing, sys, time\n"
+        "import os, sys, time\n"
         "import numpy as np\n"
         "from dew.data import Loading, Memory\n"
         "from dew.data.compile import compile\n"
         "from dew.data.dataset import DataPartition\n"
         "from dew.data.pipeline import Pipeline\n"
         "rows = Memory(tuple({'x': np.full(4096, int(sys.argv[1]), np.int64)} for _ in range(64)))\n"
+        "def produced(row): return {**row, 'producer': np.int64(os.getpid())}\n"
         "loading = Loading(workers=2, threads=1, read_buffer=1, worker_buffer=1)\n"
-        "stream = compile(Pipeline(rows).repeat().batch(2), read='memory', loading=loading)"
-        ".train(DataPartition())\n"
-        "next(stream)\n"
-        "print(' '.join(str(child.pid) for child in multiprocessing.active_children()), flush=True)\n"
+        "chain = Pipeline(rows).repeat().map(produced, identity='producer@1').batch(2)\n"
+        "stream = compile(chain, read='memory', loading=loading).train(DataPartition())\n"
+        "batches = [next(stream) for _ in range(loading.worker_count)]\n"
+        "print(*sorted({int(batch['producer'][0]) for batch in batches}), flush=True)\n"
         "time.sleep(600)\n")
     # Every batch is two records of 4096 copies of this run's own token, 64 KiB, large enough to cross
     # in shared memory (`dew.data.dataset.SHARED_BYTES`), so its segments begin with the token.
@@ -856,7 +857,7 @@ def test_a_killed_program_leaves_no_loading_worker_running():
     try:
         assert parent.stdout is not None
         workers = [int(pid) for pid in parent.stdout.readline().split()]
-        assert len(workers) >= 2, "the program started no loading workers"
+        assert len(workers) == 2 and parent.pid not in workers, f"expected two batch producers, got {workers}"
         assert _segments_marked(mark), "the program's workers handed over no batch in shared memory"
         parent.send_signal(signal.SIGKILL)
         parent.wait(timeout=30)

@@ -263,20 +263,11 @@ def held_objects() -> Iterator[None]:
 
 def walked(candidates: Sequence[int], first: int, fits: Callable[[int], bool],
            after: Callable[[int], int | None], *, coarsest: int | None = None) -> int | None:
-    """The split a step reads its batch in at the rung the objective stands on, or None where none of
-    `candidates` (ascending: the batch read in that many equal microbatches) fits there.
+    """Start at the saved or forecast split and follow each measured miss up the ladder.
 
-    `fits(split)`, a compile at the rung, is asked of `candidates[first]` first (the batch whole, a plan
-    recorded or one a search before it found); past a miss, of the split that compile computes as the first
-    that can fit (`after`, an index into `candidates`, from what it read: `MemoryMiss`), the finest where they
-    compute none, and so on from each compile that misses, upward, until one fits or the finest misses. A
-    split that fits past one not asked is asked of the split before it, down to one that misses; the split
-    before `first` is taken as missed, by the record the start read or the miss that computed `first`, unless
-    `coarsest` names the coarsest the walk may descend to past a fit at `first` (a place asked first at the
-    split its pricing read, none coarser asked there). XLA fuses and schedules each split's program again, so
-    its temporaries can fall faster than its rows and a coarser split fit that the figures said would not; no
-    figure bounds what a split frees, and the compile at each is the judge. A tight start at one rung is two
-    compiles where the split computed is the fewest that fit.
+    A fit can expose a coarser fit because XLA reschedules each shape. Descend to the first
+    measured miss or the start's lower bound. A jump from another rung has no measured lower
+    bound on this rung and sets `coarsest` to zero.
     """
     index, missed = first, (first if coarsest is None else coarsest) - 1
     while index is not None:
@@ -1326,18 +1317,22 @@ class FitSearch[LossT, EffectsT]:
             return None, False
         rung = self.rung()
         miss = self.misses.get((rung, candidates[index]))
-        above = range(index + 1, len(candidates))
-        found = None if miss is None else next((at for at in above if miss.fits_at(candidates[at])), None)
-        computed = index + 1 if miss is None else len(candidates) - 1 if found is None else found
-        read = self.gather([computed, found is not None])
+        computed, room = index + 1, None
+        if miss is not None:
+            for computed in range(index + 1, len(candidates)):
+                room = miss.room_at(candidates[computed])
+                if room >= 0:
+                    break
+        read = self.gather([computed, room is not None and room >= 0])
         chosen, predicted = max(each[0] for each in read), all(each[1] for each in read)
         # The pool chooses one split. The room at it is local to the rank that made this probe.
         probe = self.last_probe(rung, candidates[index])
         if probe is not None and not probe.fits:
             split = candidates[chosen]
+            if chosen != computed and miss is not None:
+                room = miss.room_at(split)
             probe.work["forecast"] = {"split": split, "fits": predicted, "factor": self.factor,
-                                       "scaled": None if miss is None else miss.scaled,
-                                       "headroom": None if miss is None else miss.room_at(split)}
+                                       "scaled": None if miss is None else miss.scaled, "headroom": room}
         return chosen, predicted
 
     def current(self) -> dict[str, JSON]:
@@ -1534,7 +1529,8 @@ class FitSearch[LossT, EffectsT]:
             # Its temporaries a microbatch's rows scale, as its live set states them, those it states no
             # provenance of among them (the most a split can free of them); every one where it states none.
             scaled = probe.temp if live is None else live.scaled + live.unknown
-            self.misses[(key[1], split)] = MemoryMiss(split, scaled, -headroom, self.factor)
+            self.misses[(key[1], split)] = MemoryMiss(split, scaled, -headroom, self.factor,
+                                                      None if live is None else live.profile)
             if live is not None:
                 self.live[(key[1], split)] = live
                 work["temporary_bytes"] = {**live.allocation,
@@ -2015,7 +2011,7 @@ class FitSearch[LossT, EffectsT]:
         """The split the start's rung fits at from `candidates[first]` (`walked`, `after`), or None and where
         its walk goes on. The policy: split first, no recomputation before remat. A finer split of the start's
         rung recomputes nothing (a remat rung pays about a third of a forward again), so where every process's
-        miss computes a split above it as fitting (`MemoryMiss.fits_at`), that split is the next compile,
+        miss computes a split above it as fitting (`MemoryMiss.room_at`), that split is the next compile,
         itself a predicted fit; at its first miss that some process computes none so, the walk stops there for
         the place the start's schedule reads as fitting (`jumped`: its remat, tile and copies priced jointly),
         its next split (`after`'s) left to ask past that place's miss, with the index that missed; None where

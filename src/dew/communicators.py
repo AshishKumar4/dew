@@ -695,55 +695,32 @@ def loaded_program(executable: jax.stages.Compiled) -> LoadedProgram | None:
 
 def admit(executable: jax.stages.Compiled, free: Callable[[int], int | None] = gpu_free_bytes,
           probe: RuntimeProbe = runtime_probe) -> None:
-    """Admit a compiled or loaded program's communicators and load against the room the process's sizing left
-    them and its GPUs have free outside XLA's pool now (`Resident`), refusing one that would not fit before it
-    runs on any of its GPUs. A pool defers admission to the step or evaluation's agreement
-    (`admit_pool_program`), where every rank can hear a refusal. A program compiled for devices this
-    process has not (`dew.nn.kernels.generation.compile_only_gpus`) is never loaded here, so it takes none of
-    this host's room, as does a program on the host's CPU. Every program Dew compiles passes here
-    (`dew.nn.kernels.templates.report`), the RL rollouts' among them (`dew.nn.kernels.options.OuterProgram`),
-    and every executable it loads compiled ahead (`dew.training.ahead`); each of a fingerprint is charged as
-    not run until a call of it returns (`dispatched`) or it is released (`Resident.watch`), one of none by
-    its communicators alone. On every host, a single GPU's included, the runtime's handles its library
-    calls take are made first (`dew.runtime_calls.runtime_started`, by `probe`, in the types its own calls
-    read, `program_calls`), so no first run makes them past this; where it holds a sizing, alone, a program
-    calling one the runtime could not make ahead is refused (`RuntimeUnmade`), as it is admitted on room it
-    reads before them."""
-    program = loaded_program(executable)
-    if program is None:
-        return
-    devices = program.devices
-    if not devices or any(device.platform != "gpu" for device in devices):
-        # A program on the host's CPU makes no NCCL communicator and holds no GPU code.
-        return
-    # The runtime's handles its library calls take made before what its GPUs have free is read, on any host
-    # (`runtime_started`): its own calls, in the types they read, read off it only where one is not made yet.
-    unmade = runtime_started(devices, lambda: program_calls(executable), probe)
-    # Compilers can finish in different orders. Only the caller of a whole step can agree a refusal.
-    if _HELD is None or jax.process_count() > 1:
-        return
-    if unmade:
-        raise RuntimeUnmade(unmade)
-    _admit(executable, program, _HELD, assigned(devices), free)
+    """Warm the program's library handles and admit it against the remaining driver memory.
+    A sized pool admits a step or evaluation inside its agreement (`admit_pool_program`).
+    Compilers can finish in different orders, so they must not coordinate a refusal here."""
+    if _HELD is None or jax.process_count() == 1:
+        _admit(executable, _HELD, None, free, probe)
 
 
 def admit_pool_program(executable: jax.stages.Compiled, mesh: Mesh) -> None:
-    """Charge a pool's executable inside the caller's existing agreement, without a collective here.
+    """Check the handles and the global device assignment inside the caller's agreement."""
+    if _HELD is not None and jax.process_count() > 1:
+        _admit(executable, _HELD, mesh, gpu_free_bytes, runtime_probe)
 
-    The HLO groups index the global assignment. A remote device must distinguish two groups
-    sharing local GPUs, but only local ordinals incur charges on this process. Cross-host groups
-    take the largest measured local cost when they exceed the local group sizes.
-    """
-    if _HELD is None or jax.process_count() == 1:
-        return
+
+def _admit(executable: jax.stages.Compiled, sizing: Sizing | None, mesh: Mesh | None,
+           free: Callable[[int], int | None], probe: RuntimeProbe) -> None:
     program = loaded_program(executable)
-    if program is None or not program.devices or program.devices[0].platform != "gpu":
+    if program is None or not program.devices or any(d.platform != "gpu" for d in program.devices):
         return
-    _admit(executable, program, _HELD, _assignment(mesh.devices.flat), gpu_free_bytes)
-
-
-def _admit(executable: jax.stages.Compiled, program: LoadedProgram, sizing: Sizing,
-           assignment: tuple[int, ...], free: Callable[[int], int | None]) -> None:
+    # The first real dispatch must not create a handle outside XLA's pool after we sampled free bytes.
+    unmade = runtime_started(program.devices, lambda: program_calls(executable), probe)
+    if sizing is None:
+        return
+    if unmade:
+        raise RuntimeUnmade(unmade)
+    # HLO group indices span the mesh. Only local ordinals incur charges on this host.
+    assignment = assigned(program.devices) if mesh is None else _assignment(mesh.devices.flat)
     if program.fingerprint is None:
         _RESIDENT.admit(collectives_of(executable, assignment), sizing.needs, sizing.room, free)
         return

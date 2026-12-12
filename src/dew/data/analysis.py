@@ -34,6 +34,7 @@ import grain.python as pygrain
 import numpy as np
 
 from dew._records import JSON, json_value, record
+from dew.data.compilation import once
 from dew.data.completion import cuts
 from dew.data.dataset import Records
 from dew.data.pipeline import (
@@ -114,6 +115,8 @@ def _opened(store: Source) -> set[int]:
     """The stores a whole read of `store` opens, by identity: those its fields hold (a concatenation's, a
     view's source), each in turn, else itself (`dew.data.compile._pin_sources` reads apart only stores no
     other read opens)."""
+    if type(store) is Memory:
+        return {id(store)}  # Its tuple of example records is not a collection of child stores.
     held = [] if not dataclasses.is_dataclass(store) else [
         each for field in dataclasses.fields(store) for value in [getattr(store, field.name)]
         for each in (value if isinstance(value, tuple) else (value,)) if isinstance(each, Source)]
@@ -135,41 +138,29 @@ class Measuring:
     before: tuple[Stage, ...]
 
 
-def _stated(source: Source, read: Read, measuring: Sequence[Measuring] = (),
-            whole: Callable[[Source], Records] | None = None
-            ) -> tuple[Records | None, Mapping[str, object] | None]:
-    """The records a memory read of `source` holds, then its metadata, with each fact `measuring`
-    measures in place of any the store states, in a memory read: over the whole store's records,
-    below any holdout (a generation's part's over the generation's rows for every input,
-    `SelectedGeneration.whole`), so each part of it binds alike, as the stages before the measuring
-    step make them (`dew.data.lowering.prepared_rows`). `whole` reads the store once for every part
-    of it."""
+@once
+def _memory_rows(source: Source) -> Records:
+    """One physical memory read per compilation, with each holdout selected from its parent's rows."""
+    if isinstance(source, View) and isinstance(source, Selection):
+        return source.part(_memory_rows(source.source))
+    return source.records("memory")
+
+
+def _stated(source: Source, read: Read, measuring: Sequence[Measuring] = ()) -> Mapping[str, object] | None:
+    """Pin this view's facts after reading its rows; measure transformed prefixes below its holdouts."""
     from dew.data.holdout import SelectedGeneration
     from dew.data.lowering import prepared_rows
 
-    if read != "memory" and not measuring:
-        # Its facts read where they are asked (`dew.data.compile._Facts.metadata`; row 9009).
-        return None, None
     if read != "memory":
-        return None, source.metadata()
-    store = _store(source)
-    views = list(beneath(source, SAME_ROWS))[:-1]
-    parts = [view for view in views if isinstance(view, Selection)]
-    if measuring and whole is not None and views and len(parts) == len(views):
-        # Parts of one store measured over it whole take their parts of the one read of it (`whole`).
-        rows = whole(store)
-        held = functools.reduce(lambda records, part: part.part(records), reversed(parts), rows)
-    else:
-        held = source.records(read)
-        measured = store.whole if isinstance(store, SelectedGeneration) else store
-        rows = (held if measured is source or not measuring else whole(measured) if whole is not None
-                else measured.records(read))
-    # Its metadata after its read, which states what a read infers (a decision table's options).
+        return source.metadata() if measuring else None
+    _memory_rows(source)  # Some stores infer facts during the read.
     metadata = source.metadata()
     if not measuring:
-        return held, metadata
-    return held, {**metadata, **{each.measure.fact: each.measure(prepared_rows(rows, each.before))
-                                 for each in measuring}}
+        return metadata
+    store = _store(source)
+    rows = _memory_rows(store.whole if isinstance(store, SelectedGeneration) else store)
+    return {**metadata, **{need.measure.fact: need.measure(prepared_rows(rows, need.before))
+                         for need in measuring}}
 
 
 def _measures(stages: Sequence[Stage]) -> tuple[Measuring, ...]:
@@ -189,9 +180,9 @@ def _prefix_manifest(source: Source, prefix: Sequence[Stage], read: Read) -> Man
     consumed = _consumed(source, read)
     pipeline = Pipeline(consumed, tuple(prefix))
     if any(isinstance(stage, Configured) for stage in prefix):
-        held = _stated(consumed, read, _measures(prefix))[1]
+        held = _stated(consumed, read, _measures(prefix))
         stated = consumed.metadata() if held is None else held
-        pipeline = _configured(pipeline, stated, read, stated=stated)
+        pipeline = _configured(pipeline, stated, stated=stated)
     return _cache_manifest(consumed, pipeline.stages, read)
 
 
@@ -598,7 +589,6 @@ def _identity(stage: Stage, *, cache: bool = False) -> StepIdentity:
 def _configured(
     pipeline: Pipeline,
     shared: Mapping[str, object],
-    read: Read,
     scope: Literal["source", "run"] | None = None,
     *,
     stated: Mapping[str, object] | None = None,
@@ -606,7 +596,7 @@ def _configured(
     """`pipeline` with its configured steps bound: a source-scoped one to the facts its source
     states, or `stated` (what `_stated` reads of it, measured facts included), a run-scoped one to
     the run's (`shared`)."""
-    pipeline = with_children(pipeline, functools.partial(_configured, shared=shared, read=read, scope=scope))
+    pipeline = with_children(pipeline, functools.partial(_configured, shared=shared, scope=scope))
     source = pipeline.source
     local = shared if isinstance(source, Combined) else source.metadata() if stated is None else stated
     stages: list[Stage] = []
@@ -699,15 +689,6 @@ def _cache_key(source: Source, prefix: Sequence[Stage], read: Read) -> Manifest 
               **({"shards": "files"} if read == "streamed"
                  and streams_parquet(json_value(stated, "source")) else {})},
     )
-
-
-def _check_batch(stage: Stage, *, batched: bool, name: str) -> bool:
-    """Whether the pipeline is batched once `stage` is read, refusing a second batch."""
-    if isinstance(stage, (BatchStage, TokenBudget)):
-        if batched:
-            raise ValueError(f"pipeline {name} is already batched")
-        return True
-    return batched
 
 
 _EAGER = (Map, MapWithIndex, Filter, FlatMap, Pack, Windows, TokenSplit)
@@ -1249,6 +1230,26 @@ def _once(lowering: _Lowering) -> _Lowering:
                                records_unending=records_unending, onward=onward)
 
 
+def _cache_constraints(pipeline: Pipeline, read: Read, index: int, prefix: Sequence[Stage],
+                       random: str | None) -> None:
+    if random is not None:
+        raise ValueError(f"cache prefix in {_name(pipeline)} contains random step {random}; "
+                         "cache before stochastic steps")
+    for earlier in _cache_steps(prefix):
+        _identity(earlier, cache=True)
+    refused = None if isinstance(pipeline.source, Combined) else _cache_view(pipeline.stages[:index])
+    if refused is None and read == "streamed" and any(isinstance(stage, _VIEWS) for stage in prefix):
+        refused = "a streamed cache fills shard by shard; read views by index or put them after the cache"
+    if refused is not None:
+        raise ValueError(f"cache prefix in {_name(pipeline)} must hold deterministic record steps and views "
+                         f"of the inputs: {refused}")
+    processes = [_identity(stage).name for stage in prefix
+                 if isinstance(stage, (Map, FlatMap)) and stage.pool == "processes"]
+    if processes:
+        raise ValueError(f"cache prefix in {_name(pipeline)} holds {processes} on processes of their own; "
+                         "declare the pool after the cache, or run those steps on threads (pool='threads')")
+
+
 def _checked(
     pipeline: Pipeline,
     read: Read,
@@ -1277,23 +1278,25 @@ def _checked(
     ran = _written(source, ())
     laid = False
     for index, stage in enumerate(pipeline.stages):
-        name = _name(pipeline)
         if not isinstance(stage, _STAGES):
-            raise ValueError(f"{type(stage).__name__} in {name} is not a pipeline stage and has no lowering")
+            raise ValueError(f"{type(stage).__name__} in {_name(pipeline)} is not a pipeline stage "
+                             "and has no lowering")
         if isinstance(stage, TokenSplit) and not (indexed and finite):
             raise ValueError(
-                f"token split in {name} needs a finite indexed order: read='memory' or 'indexed', "
+                f"token split in {_name(pipeline)} needs a finite indexed order: read='memory' or 'indexed', "
                 "before repeat and any streaming stage"
             )
         if isinstance(stage, MapWithIndex) and combined is not None:
             raise ValueError(
-                f"map_with_index in {name} follows {combined}, whose rows have no single source position"
+                f"map_with_index in {_name(pipeline)} follows {combined}, whose rows have no single "
+                "source position"
             )
         if isinstance(stage, Interleave) and (
             read != "streamed" or any(not isinstance(step, (*_LOCAL, Artifact)) for step in prefix)
         ):
             raise ValueError(
-                f"interleave in {name} needs a shard-manifest source and only record steps before it, "
+                f"interleave in {_name(pipeline)} needs a shard-manifest source and only record steps "
+                "before it, "
                 "which run inside each shard"
             )
         layout = isinstance(stage, (Pack, Windows, BatchStage, TokenBudget))
@@ -1307,35 +1310,14 @@ def _checked(
         reorders = isinstance(stage, (Shuffle, Repeat, Slice, Limit)) or drops
         canonical = canonical and not reorders
         if isinstance(stage, Artifact):
-            if random is not None:
-                raise ValueError(
-                    f"cache prefix in {name} contains random step {random}; cache before stochastic steps"
-                )
-            for earlier in _cache_steps(prefix):
-                _identity(earlier, cache=True)
-            mixed = isinstance(pipeline.source, Combined)
-            refused = None if mixed else _cache_view(pipeline.stages[:index])
-            viewed = any(isinstance(earlier, _VIEWS) for earlier in prefix)
-            if refused is None and read == "streamed" and viewed:
-                refused = ("a streamed read fills its cache shard by shard, and a view of the inputs "
-                           "before it reads them by index: read='indexed' or 'memory', or write the view "
-                           "after the cache (streamed views before a cache: roadmap 803b)")
-            if refused is not None:
-                raise ValueError(f"cache prefix in {name} must hold deterministic record steps and views of "
-                                 f"the inputs: {refused}")
-            declared = [_identity(step).name for step in prefix
-                        if isinstance(step, (Map, FlatMap)) and step.pool == "processes"]
-            if declared:
-                raise ValueError(f"cache prefix in {name} holds {declared} on processes of their own, and a "
-                                 "cache fills in its reading process, writing each input as its steps make "
-                                 "it; declare the pool after the cache, or run them on threads "
-                                 "(pool='threads')")
+            _cache_constraints(pipeline, read, index, prefix, random)
         laid = laid or (read == "memory" and cuts((stage,)) and examples_bound((*ran, *prefix)) is not None)
         if (isinstance(stage, Shuffle) and stage.window is None and stage.streamed is None and not indexed
                 and not promotion and not laid):
-            raise ValueError(f"global shuffle in {name} needs an indexed pipeline; give window= or streamed=")
+            raise ValueError(f"global shuffle in {_name(pipeline)} needs an indexed pipeline; "
+                             "give window= or streamed=")
         if isinstance(stage, Slice) and not indexed and not promotion:
-            raise ValueError(f"{type(stage).__name__} in {name} needs an indexed pipeline")
+            raise ValueError(f"{type(stage).__name__} in {_name(pipeline)} needs an indexed pipeline")
         # A stage on a pool of its own hands its records on as its pool makes them: a stream, cut per
         # share.
         on_pool = pooled(stage) and index >= eager
@@ -1348,17 +1330,20 @@ def _checked(
         indexed = indexed and not (streams or (streamed_cache and read != "memory"))
         shared = drops or isinstance(stage, (Interleave, TokenBudget)) or streamed_cache or on_pool
         per_share = per_share or shared or (isinstance(stage, Workers) and not batched)
-        batched = _check_batch(stage, batched=batched, name=name)
+        if isinstance(stage, (BatchStage, TokenBudget)):
+            if batched:
+                raise ValueError(f"pipeline {_name(pipeline)} is already batched")
+            batched = True
         if isinstance(stage, Workers):
             if workers:
-                raise ValueError(f"pipeline {name} contains workers more than once")
+                raise ValueError(f"pipeline {_name(pipeline)} contains workers more than once")
             workers = True
         if isinstance(stage, MapBatch):
             if not batched:
-                raise ValueError(f"the host batch step in {name} must follow batch")
+                raise ValueError(f"the host batch step in {_name(pipeline)} must follow batch")
             host = True
         elif host and not isinstance(stage, (Workers, Prefetch)):
-            raise ValueError(f"{type(stage).__name__} in {name} follows a host batch step")
+            raise ValueError(f"{type(stage).__name__} in {_name(pipeline)} follows a host batch step")
         prefix.append(stage)
     return per_share
 

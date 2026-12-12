@@ -83,7 +83,8 @@ GRADIENT_COVERING: dict[str, tuple[str, int]] = {
     "dense attention": ("causal_transformer", 8),
     "GQA and latent attention": ("causal_transformer+mla", 8),
     "MoE router": ("causal_transformer+moe", 8),
-    "linear and recurrent mixers": ("mamba2-tiny", 8),
+    # The skip gradient's paired sizing needs 256 draws on CPU.
+    "linear and recurrent mixers": ("mamba2-tiny", 256),
     "hybrid stacks": ("qwen35-tiny", 8),
     "vision towers": ("gemma4-unified-native-tiny", 8),
     "hyper-connections": ("deepseek-v4-tiny", 8),
