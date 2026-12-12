@@ -598,6 +598,85 @@ def decision_objective(refinement: RefinementLoss | None, *, scored=False, sibli
                              specials=Specials(None, 10, 0, "\x00", 255))
 
 
+def test_first_and_output_passes_keep_their_weights_at_every_drawn_depth():
+    from dew.objectives.passes import PassWeights, weighed
+
+    weights = PassWeights.of({"first": 0.25})
+    values = jnp.asarray([2., 11., 17., 31.])
+
+    def loss(x, count):
+        ran = tuple(j < count - 1 for j in range(len(x) - 1))
+        exits = (*(jnp.where(active, x[j], -9.) for j, active in enumerate(ran)), x[count - 1])
+        return weighed(weights.ran(ran, x.dtype), exits)
+
+    score = jax.jit(jax.value_and_grad(loss))
+    for count in (1, 2, 3, 4):
+        grad = np.zeros(4, np.float32)
+        grad[0] += 0.25
+        grad[count - 1] += 0.75
+        got, slopes = score(values, jnp.int32(count))
+        np.testing.assert_array_equal(slopes, grad)
+        assert float(got) == float(np.dot(values, grad))
+        static = weights.over(count)
+        assert static == (None if count == 1 else tuple(grad[:count]))
+
+
+def test_shortcut_loss_selects_local_chords_and_detaches_the_saved_memory():
+    from dew.nn.pass_rules import MemoryBank
+    from dew.objectives.refinement import refinement_sums, walks
+
+    # One window, four documents: first half, second half, ordinary chord, and a halted endpoint.
+    docs = jnp.asarray(halves(31, 7, 12, 4)[None])
+    segments = jnp.arange(1, 5)[None]
+    at = jnp.asarray([[0., 0.25, 0.75, 0.25, 0.75]])
+    run = step(1).replace(tape={"refinement shortcut mode": jnp.asarray([[True, True, False, True]])})
+    model = decoder(Loop(5, horizon=6, step_norm=False, sampler="spread",
+                         rule=ResidualReads(1, TimeReads(3, shortcut=True), memory_lanes=1)))
+    term = RefinementLoss(1., target="endpoints")
+    first = jnp.ones((1, 1, 4, 1), jnp.float32)
+
+    def sums(scale, midpoint):
+        held = {"anchor": first[0] * 0, "first": first, "last": first * 9,
+                "mid": midpoint.astype(jnp.bfloat16), "mid_step": jnp.int32(2), "total_passes": jnp.int32(5),
+                "lanes_last": (first * 5).astype(jnp.bfloat16), "lanes_mid": (midpoint + 1).astype(jnp.bfloat16)}
+        captured = walks({k: (v,) for k, v in held.items()})
+
+        def query(site, anchor, bank, when):
+            predicted = scale * (bank.point + bank.lanes + (when.tau + when.step)[None, ..., None])
+            return MemoryBank(predicted, bank.lanes)
+
+        return refinement_sums(query, captured, run, rows=1, documents=docs, segments=segments, query_times=at,
+                               term=term, model=model, best=jnp.asarray([1, 1, 1, 0])).errors
+
+    g = np.asarray([2.5, 7.75, 6.25, 3.75], np.float32)
+    residual = g - np.asarray([3., 9., 9., 1.])
+    np.testing.assert_array_equal(sums(1., first * 3), residual**2)
+    slope, teacher = jax.grad(lambda s, m: jnp.sum(sums(s, m)), argnums=(0, 1))(1., first * 3)
+    assert float(slope) == float(np.sum(2 * g * residual))
+    np.testing.assert_array_equal(teacher, np.zeros_like(first))
+
+
+def test_refinement_on_a_memory_mixture_keeps_stable_rows_through_exact_resume():
+    from contextlib import closing
+
+    from dew.data import Memory, mix
+    from dew.decision import Choice, Example, decisions
+
+    objective = decision_objective(RefinementLoss(0.5))
+    examples = [Example(f"ticket {i}", {"team": Choice("Which?", ["a", "b"])}, {"team": i % 2})
+                for i in range(12)]
+    members = [Memory([{"example": ex} for ex in part]).pipe(decisions) for part in (examples[:6], examples[6:])]
+    chain = mix(members, seed=1).batch(2)
+    data = compile(chain, objective=objective.data(), read="memory", loading=READ, resume="exact")
+    with closing(data.train(DataPartition())) as original, closing(data.train(DataPartition())) as restored:
+        batch = next(original)
+        restored.set_state(original.get_state())
+        np.testing.assert_array_equal(next(restored)[DOCUMENTS_FIELD], next(original)[DOCUMENTS_FIELD])
+    variables = moved_reads(objective.init(jax.random.key(0)), 15)
+    result = reported(objective.loss(variables, batch, step(2))[1])
+    assert float(result.mass) > 0 and np.isfinite(float(result.total))
+
+
 def test_a_decision_rows_id_is_its_questions_however_its_options_are_drawn():
     """An ordinary example and two siblings from one record take distinct IDs before their options shuffle."""
     from decision_support import decision_rows

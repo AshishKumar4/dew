@@ -18,7 +18,38 @@ SCHEMAS_READ: list[str] = []
 
 
 class SchemaCounted(Files):
-    """A file store that notes each read of its files' schema (`SCHEMAS_READ`)."""
+@dataclasses.dataclass(frozen=True)
+class CastField:
+    dtype: object
+
+    def __call__(self, row):
+        import numpy as np
+
+        return {"x": np.asarray(row["x"], self.dtype)}
+
+
+def test_an_exact_data_resume_reconstructs_the_saved_dtype():
+    import numpy as np
+    import pytest
+
+    from dew.data.plan import PlanChanged
+    from dew.registry import resolve_dtype
+
+    def opening(dtype):
+        chain = Memory({"x": np.arange(4)}).map(CastField(dtype), identity="cast-field@1").repeat().batch(2)
+        return compile(chain, read="indexed", loading=Loading(workers=0), resume="exact").train(DataPartition())
+
+    with contextlib.closing(opening(np.dtype("bfloat16"))) as stream:
+        next(stream)
+        saved, expected = stream.get_state(), next(stream)["x"]
+    with contextlib.closing(opening(resolve_dtype("bfloat16"))) as resumed:
+        resumed.set_state(saved)
+        np.testing.assert_array_equal(next(resumed)["x"], expected)
+    with contextlib.closing(opening(resolve_dtype("float32"))) as changed, pytest.raises(PlanChanged):
+        changed.set_state(saved)
+
+
+class SchemaCounted(Files):
 
     @property
     def arrow(self):
