@@ -36,6 +36,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     query_swizzle,
     scopes_products,
     split_queries,
+    streamed_runs,
     tile_lifetimes,
     tile_values,
     value_columns,
@@ -96,8 +97,9 @@ def _mask_places(family: mosaic.Family, block_q: int, block_k: int) -> list:
 
 
 def _runs_bounds(family: mosaic.Family, block_q: int, runs: int) -> int:
-    """Held per-query span bound registers (`2 * runs` int32 rows)."""
-    return 2 * runs * family.row_registers(block_q, jnp.int32)
+    """Streamed lists keep only the current interval's two vectors live."""
+    held = 1 if streamed_runs(family, runs) else runs
+    return 2 * held * family.row_registers(block_q, jnp.int32)
 
 
 def _epilogue_registers(family: mosaic.Family, carried: list, block_q: int, value_width: int, dtype, *,

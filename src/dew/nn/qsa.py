@@ -36,11 +36,12 @@ from flax.typing import Dtype, PrecisionLike
 
 from dew.nn.dense import Dense
 
+from .documents import document_windows
 from .flops import real_lengths
 from .norms import RMSNorm
 from .precision import float32_dot_general
 from .sharding import HEADS, RESIDUAL
-from .sparse_selection import index_agreements, top_k_keys
+from .sparse_selection import index_agreements, selected_runs, top_k_keys, top_k_selection
 
 
 @dataclasses.dataclass(frozen=True)
@@ -111,6 +112,37 @@ class QSAIndexer(nn.Module):
         return self.k_layernorm(keys, axes=(*RESIDUAL[:2], None))
 
 
+def _scores(spec, query, mean, first, turn, indexer):
+    block_keys = turn(indexer.pooled(mean), first)
+    agreements = index_agreements(query, block_keys)
+    return jnp.sum(jnp.maximum(agreements, 0), axis=-2) * spec.indexer_head_dim ** -0.5
+
+
+def qsa_runs(spec: QSA, query, keys, documents, valid, turn, indexer: QSAIndexer):
+    """Complete windows selected in document order, followed by the unfinished prefix.
+    The ordinary attention spans still apply document IDs and key validity.
+    """
+    from .block_sparse import window_runs
+
+    batch, length = query.shape[:2]
+    docs = jnp.ones((batch, length), jnp.int32) if documents is None else jnp.asarray(documents)
+    real = docs != 0
+    if valid is not None:
+        real = real & jnp.broadcast_to(valid, real.shape)
+    windows = document_windows(docs, real, spec.indexer_compress_ratio)
+    mean = windows.gathered(keys.astype(jnp.promote_types(keys.dtype, jnp.float32))).mean(axis=2)
+    scores = _scores(spec, query, mean.astype(keys.dtype), windows.sources[..., 0], turn, indexer)
+    bounds = window_runs(windows)
+    stop = bounds[:, None, :, 1]
+    slots = jnp.arange(length, dtype=jnp.int32)[None, :, None]
+    complete = windows.live[:, None] & (stop <= slots + 1) & (windows.document[:, None] == docs[..., None])
+    selected = top_k_selection(scores, complete, spec.blocks)
+    # The tail starts after the last complete window, even when that window was discarded.
+    start = jnp.max(jnp.where(complete, stop, 0), axis=-1)
+    own = jnp.stack((start, jnp.broadcast_to(slots[..., 0] + 1, start.shape)), axis=-1)
+    return selected_runs(selected, bounds, own=own, causal=False)
+
+
 def qsa_selection(spec: QSA, query, keys, visible, turn, indexer: QSAIndexer):
     """Each query's selected keys `[B, S, T]`, a subset of the `visible` ones `[B, S, T]` (the module doc).
 
@@ -139,9 +171,7 @@ def qsa_selection(spec: QSA, query, keys, visible, turn, indexer: QSAIndexer):
         return summed / jnp.maximum(count, 1)[:, None], count, first, last_slot
 
     mean, count, first, last_slot = jax.vmap(pooled)(keys, block, seen)
-    block_keys = turn(indexer.pooled(mean.astype(keys.dtype)), jnp.minimum(first, total - 1))
-    agreements = index_agreements(query, block_keys)  # [B, S, heads, G]
-    scores = jnp.sum(jnp.maximum(agreements, 0), axis=-2) * spec.indexer_head_dim ** -0.5
+    scores = _scores(spec, query, mean.astype(keys.dtype), jnp.minimum(first, total - 1), turn, indexer)
     # A block is a candidate for a query that sees its last key, whole.
     complete = (count == ratio)[:, None, :] & jnp.take_along_axis(
         visible, jnp.broadcast_to(jnp.maximum(last_slot, 0)[:, None, :], (batch, length, total)), axis=-1)

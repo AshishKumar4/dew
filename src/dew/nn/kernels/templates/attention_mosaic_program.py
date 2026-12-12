@@ -1782,6 +1782,11 @@ def _coords(family: mosaic.Family, spans: _Spans | None, row, first, k_first, sh
                           drop_at=drop_at)
 
 
+def streamed_runs(family: mosaic.Family, runs: int) -> bool:
+    """Keep the resident interval vectors within a single score tile's column count."""
+    return family.budgets_registers and 2 * runs > family.rows
+
+
 def _query_bounds(family: mosaic.Family, spans: _Spans, row, first, count: int, *, keys_first: bool = False
                   ) -> tuple[tuple, jax.Array | None]:
     """A query block's intervals (one vector of bounds a call's run, `_spans_of`) and its ids, read from the
@@ -1793,11 +1798,13 @@ def _query_bounds(family: mosaic.Family, spans: _Spans, row, first, count: int, 
     def bounds_of(*run):
         return of_queries(spans.start.at[(row, *run, rows)]), of_queries(spans.end.at[(row, *run, rows)])
 
-    runs = [(run,) for run in range(spans.start.shape[1])] if spans.start.ndim == 3 else [()]
-    ids = None
-    if spans.query_ids is not None and spans.key_ids is not None:
-        ids = of_queries(spans.query_ids.at[row, rows])
-    return tuple(bounds_of(*run) for run in runs), ids
+    ids = None if spans.query_ids is None else of_queries(spans.query_ids.at[row, rows])
+    if spans.start.ndim == 2:
+        return (bounds_of(),), ids
+    runs = spans.start.shape[1]
+    if streamed_runs(family, runs):
+        return algebra.RunStream(runs, bounds_of), ids
+    return tuple(bounds_of(run) for run in range(runs)), ids
 
 
 def _rows(family: mosaic.Family, ref, row, head, first, count: int):

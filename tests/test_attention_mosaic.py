@@ -740,6 +740,30 @@ def test_sparse_fp8_tcgen05_fp32_parts_and_relaunch_interpreted():
                       (("sm90", "default"), ("sm90", "fused"), ("sm80", "default")),
                       interpret=True, backward=True, width=64)
 
+    # Each query ranks complete four-key windows and keeps the incomplete tail.
+    # More windows than fit in a tile exercise the streamed interval walk.
+    from dew.nn.qsa import QSA, QSAIndexer, qsa_runs, qsa_selection
+
+    spec = QSA(2, 16, 256, 4)
+    docs = jnp.where(jnp.arange(512)[None] < 101, 1, 2).astype(jnp.int32)
+
+    def choose(indexer, x):
+        qi, ki = indexer(x)
+        def turn(keys, first):
+            return keys
+
+        visible = template.dense(template.spans(512, 512, 1, causal=True, segment_ids=docs))
+        return (qsa_runs(spec, qi, ki, docs, None, turn, indexer),
+                qsa_selection(spec, qi, ki, visible, turn, indexer))
+
+    x = jax.random.normal(jax.random.key(22), (1, 512, 64))
+    (runs, expected), _ = QSAIndexer(spec).init_with_output(jax.random.key(9), x, method=choose)
+    selected = template.spans(512, 512, 1, causal=True, segment_ids=docs, runs=runs)
+    np.testing.assert_array_equal(template.dense(selected), expected)
+    _check_spans("selected windows", selected, (1, 512, 2, 1),
+                 (("sm80", "default"), ("sm90", "default")), interpret=True, backward=True,
+                 include_forward=True)
+
     # FP8 block-mask sparse prefill.
     def draw_fp8(seed: int):
         streams = jax.random.split(jax.random.key(seed), 3)

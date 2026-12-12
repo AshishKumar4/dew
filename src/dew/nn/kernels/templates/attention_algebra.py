@@ -200,12 +200,19 @@ def across(x: jax.Array, like: jax.Array) -> jax.Array:
     return jax.lax.broadcast_in_dim(x, like.shape, tuple(range(like.ndim - x.ndim, like.ndim)))
 
 
+class RunStream(NamedTuple):
+    """Read each interval on demand when the list is wider than the working tile."""
+
+    count: int
+    read: Callable[[jax.Array], tuple[jax.Array, jax.Array]]
+
+
 class Coords(NamedTuple):
     """Per-tile coordinates, optional span intervals, document IDs, and dropout draw."""
 
     q_pos: jax.Array
     k_pos: jax.Array
-    spans: tuple[tuple[jax.Array, jax.Array], ...] | None = None
+    spans: tuple[tuple[jax.Array, jax.Array], ...] | RunStream | None = None
     ids: tuple[jax.Array, jax.Array] | None = None
     drop: Draw | None = None
     keys_first: bool = False
@@ -235,9 +242,11 @@ class Coords(NamedTuple):
         return layout.transposed(score_mod) if self.keys_first and score_mod is not None else score_mod
 
 
-def intervals(start: jax.Array, end: jax.Array) -> tuple[tuple[jax.Array, jax.Array], ...]:
+def intervals(start: jax.Array, end: jax.Array) -> tuple[tuple[jax.Array, jax.Array], ...] | RunStream:
     if start.ndim == 1:
         return ((start, end),)
+    if start.shape[-1] > start.shape[0]:
+        return RunStream(start.shape[-1], lambda i: (start[:, i], end[:, i]))
     return tuple((start[:, run], end[:, run]) for run in range(start.shape[-1]))
 
 
@@ -809,9 +818,17 @@ def seen(spec: Forward, coords: Coords, like: jax.Array) -> jax.Array | None:
     if coords.spans is not None:
         ids = None if coords.ids is None else (coords.queries(coords.ids[0], like),
                                                coords.keys(coords.ids[1], like))
-        runs = [within(coords.k_pos, coords.queries(start, like), coords.queries(end, like), ids)
-                for start, end in coords.spans]  # counted, not or-ed: one select an entry
-        visible = runs[0] if len(runs) == 1 else jnp.asarray(sum(r.astype(jnp.int32) for r in runs)) > 0
+        def matches(bounds):
+            start, end = bounds
+            return within(coords.k_pos, coords.queries(start, like), coords.queries(end, like), ids)
+
+        if isinstance(coords.spans, RunStream):
+            count, read = coords.spans
+            visible = jax.lax.fori_loop(1, count, lambda i, seen: seen | matches(read(i)),
+                                        matches(read(jnp.int32(0))))
+        else:
+            runs = [matches(bounds) for bounds in coords.spans]
+            visible = runs[0] if len(runs) == 1 else sum(r.astype(jnp.int32) for r in runs) > 0
     elif spec.form == "causal":
         visible = _keys_before(coords, coords.q_pos + 1)
     if spec.form != "spans" and (spec.keys % coords.key_count(like) or spec.walked_keys is not None):

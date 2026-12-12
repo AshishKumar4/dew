@@ -81,8 +81,10 @@ def within(keys: jax.Array, start: jax.Array, end: jax.Array,
            ids: tuple[jax.Array, jax.Array] | None = None) -> jax.Array:
     """Visibility predicate for `keys` against `[start, end)` (or multi-run union) and document `ids`."""
     if start.ndim > keys.ndim:
-        held = [(keys >= start[..., run]) & (keys < end[..., run]) for run in range(start.shape[-1])]
-        seen = functools.reduce(operator.or_, held)
+        def sees(i):
+            return (keys >= start[..., i]) & (keys < end[..., i])
+
+        seen = jax.lax.fori_loop(1, start.shape[-1], lambda i, mask: mask | sees(i), sees(0))
     else:
         seen = (keys >= start) & (keys < end)
     return seen if ids is None else seen & (ids[0] == ids[1])
