@@ -56,8 +56,8 @@ from dew import _cache
 from dew._facts import Held
 from dew.algebra import bits
 from dew.nn import float_bits
-from dew.nn.derivative_kinds import KernelGlue
-from dew.nn.derivatives import Realization, Statement, Tiling, bind, with_gradients_formed
+from dew.nn.derivative_kinds import KernelGlue, Protected
+from dew.nn.derivatives import Realization, Statement, Tiling, bind, marked, with_gradients_formed
 from dew.nn.kernels import generation, selection, targets, xla_products
 from dew.nn.kernels.formats import PACKED_FORMATS, Bf16Window, MxFp8, NvFp4, NvFp4Block, TernaryWeights
 from dew.nn.kernels.gemm_xla import XlaConfig, as_tuple, direct_dtype, xla_mainloop
@@ -1560,7 +1560,9 @@ def _block_scaled(lhs, matrices, group_blocks: jax.Array, op: selection.Op, inte
                        for where, kind in op.declared) else None)
     case = _scaled_case(launch, cell, bound, whole=launched_whole(*operands))
     if selection.select(op, case).kernel != 'mosaic':
-        return portable(*operands)
+        # XLA's product as the selector chose it: a protected span the algebra pass keeps whole, which would
+        # otherwise hand its bare decoded dot to the grouped template the selector did not choose.
+        return marked(Protected(), portable)(*operands)
     assert case.tile is not None, "the selector names the template where it plans a tile"
     return xla_products.dispatched(mosaic, portable, interpret, *operands)
 
