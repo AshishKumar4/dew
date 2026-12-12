@@ -120,6 +120,32 @@ def test_a_deferred_phase_uses_the_frame_its_run_compiled():
             assert next(stream)["x"].tolist() == [start + 2, start + 3]
 
 
+def test_a_deferred_phase_reopens_its_file_only_once(tmp_path):
+    from dew.data import Phase, Tokens, phases
+    from dew.data.dataset import PhasedStream
+
+    opened = []
+
+    class CountReads(Files):
+        def records(self, read):
+            if read == "memory":
+                opened.append(self.url)
+            return super().records(read)
+
+    path = tmp_path / "rows.jsonl"
+    path.write_text("".join(json.dumps({"x": i}) + "\n" for i in range(8)))
+    store = CountReads(str(path), format="jsonl")
+    chain = phases(Phase(store, Tokens(2)), Phase(store)).batch(2)
+    data = compile(chain, read="memory", loading=Loading(workers=0))
+    with contextlib.closing(data.train(DataPartition())) as stream:
+        assert isinstance(stream, PhasedStream)
+        assert next(stream)["x"].tolist() == [0, 1]
+        opened.clear()
+        stream.ending(stream.get_state())
+        assert next(stream)["x"].tolist() == [2, 3]
+        assert opened == [str(path)]
+
+
 def test_a_memory_source_states_the_target_rule_of_its_current_rows():
     from dew.data.steps.text import CountTargets
 
