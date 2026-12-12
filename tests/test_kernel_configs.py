@@ -20,7 +20,6 @@ import numpy as np
 import pytest
 from fla_gdn_support import kda_training_cases
 from generation_support import COMPILES_FOR_TPU, COMPILES_ON_CPU, generations, lowers
-from jax.sharding import PartitionSpec
 from kernel_compile import TPU_TOPOLOGIES, Uncounted, compile_kernels, failures, gate_generations, lowered_for
 from process_support import fresh
 
@@ -174,29 +173,12 @@ def test_a_kernel_gradients_planner_sizes_the_ring_its_kernel_allocates():
     _compile_tiles("sm80", launch, ba, [(f"tgmm no tables {tile}", tile)])
 
 
-def _spilling_forward(launch, rows: int, devices):
-    """A paired SwiGLU forward of `launch` at `rows` rows, its abstract operands placed on `devices`."""
-    placed = jax.sharding.NamedSharding(devices, PartitionSpec())
-    shapes = [jax.ShapeDtypeStruct(shape, dtype, sharding=placed)
-              for shape, dtype in (((rows, 2048), jnp.bfloat16), ((8, 2048, 4096), jnp.bfloat16),
-                                   ((8, 2048, 4096), jnp.bfloat16), ((8,), jnp.int32))]
+def _spilling_forward(rows: int, devices):
+    from kernel_compile import paired_inputs, paired_projection
 
-    def forward(x, gate, up, sizes):
-        return launch(x, gate, sizes, paired=up, hooks=Hooks(
-            epilogue=lambda g, u: jax.nn.silu(g) * u), out_dtype="bfloat16", trans_rhs=False, interpret=False)
-
-    return forward, shapes
-
-
-def _lowering(forward, shapes, traced: list):
-    """`forward` lowered at `shapes` afresh at each call, the config its launch takes added to `traced`."""
-    def lowered():
-        with tuning.seen() as seen:
-            program = jax.jit(forward).trace(*shapes).lower()
-        traced.append(seen[0].config)
-        return program
-
-    return lowered
+    args = paired_inputs(devices, rows, 2048, 4096, 8)
+    sizes = jax.ShapeDtypeStruct((8,), jnp.int32, sharding=args[0].sharding)
+    return functools.partial(paired_projection, Uncounted()), (*args, sizes)
 
 
 @lowers("sm90")
@@ -207,9 +189,9 @@ def test_a_compile_beside_other_threads_mosaic_compiles_reads_only_its_own_kerne
     removed under the other thread's writes, and the other thread's kernels read as the compile's own."""
     from concurrent.futures import ThreadPoolExecutor
 
-    from dew.nn.kernels.generation import compile_only_gpus
+    from kernel_compile import _device
 
-    devices = jax.sharding.Mesh(np.array(compile_only_gpus("sm90")), ("data",))
+    devices = _device("sm90")
     mesh = generation.gpu_mesh(devices, "sm90")
     started, stop = threading.Event(), threading.Event()
 
@@ -221,7 +203,7 @@ def test_a_compile_beside_other_threads_mosaic_compiles_reads_only_its_own_kerne
             with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(mesh):
                 while not stop.is_set():
                     rows += 64
-                    forward, shapes = _spilling_forward(Uncounted(), rows, devices)
+                    forward, shapes = _spilling_forward(rows, devices)
                     lowered = jax.jit(forward).trace(*shapes).lower()
                     started.set()
                     lowered.compile()
@@ -229,7 +211,13 @@ def test_a_compile_beside_other_threads_mosaic_compiles_reads_only_its_own_kerne
             started.set()
 
     traced = []
-    lowered = _lowering(*_spilling_forward(Uncounted(), 4096, devices), traced)
+    forward, shapes = _spilling_forward(4096, devices)
+
+    def lowered():
+        with tuning.seen() as seen:
+            program = jax.jit(forward).trace(*shapes).lower()
+        traced.append(seen[0].config)
+        return program
 
     with ThreadPoolExecutor(1) as pool:
         other = pool.submit(others)
