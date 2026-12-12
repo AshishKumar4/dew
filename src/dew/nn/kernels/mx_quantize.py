@@ -129,6 +129,8 @@ def _run(x: jax.Array, transpose: bool, interpret: bool, tile: tuple[int, int], 
     `x`'s own layout where given."""
     depth = x.shape[-1]
     groups, rows = (math.prod(x.shape[:-2]), x.shape[-2]) if transpose else (1, math.prod(x.shape[:-1]))
+    # The live bound counts each matrix's rows (the last axis but one), whichever way its blocks lie.
+    period = x.shape[-2] if x.ndim >= 2 else 1
     if decoded is not None:
         out_shape = (jax.ShapeDtypeStruct((groups * rows, depth), decoded),)
     elif transpose:
@@ -137,27 +139,27 @@ def _run(x: jax.Array, transpose: bool, interpret: bool, tile: tuple[int, int], 
     else:
         out_shape = (jax.ShapeDtypeStruct((rows, depth), jnp.float8_e4m3fn),
                      jax.ShapeDtypeStruct((rows, depth // MXFP8.depth), jnp.uint8))
-    bound = jnp.reshape(jnp.asarray(rows if live is None else live, jnp.int32), (1,))
+    bound = jnp.reshape(jnp.asarray(period if live is None else live, jnp.int32), (1,))
     return launches.pallas_call(
         lambda x_ref, live_ref, *out_refs: _quantize(x_ref, live_ref, *out_refs, transpose=transpose,
-                                                     rows=rows, tile=tile),
+                                                     rows=rows, period=period, tile=tile),
         out_shape=out_shape, grid=(pl.cdiv(groups * rows, tile[0]), pl.cdiv(depth, tile[1])),
         compiler_params=plgpu.CompilerParams(num_warps=warps, num_stages=1), interpret=interpret,
         name="mx_quantize" if decoded is None else "mx_dequantize",
     )(x.reshape(groups * rows, depth), bound)
 
 
-def _quantize(x_ref, live_ref, codes_ref, scales_ref=None, *, transpose: bool, rows: int,
+def _quantize(x_ref, live_ref, codes_ref, scales_ref=None, *, transpose: bool, rows: int, period: int,
               tile: tuple[int, int]):
     """One program's tile: its blocks' scales and codes, stored where `launch` lays them (a transposed
-    source's row `n` of group `n // rows` at column `n % rows` of that group's rows of `depth`), each group's
-    rows past `live_ref`'s bound read as zeros; with no `scales_ref`, `codes_ref` the values'
-    (`decoded_launch`), stored where the source lies."""
+    source's row `n` of group `n // rows` at column `n % rows` of that group's rows of `depth`), each matrix's
+    rows (`period` of them) past `live_ref`'s bound read as zeros; with no `scales_ref`, `codes_ref` the
+    values' (`decoded_launch`), stored where the source lies."""
     total, depth = x_ref.shape
     n = pl.program_id(0) * tile[0] + jnp.arange(tile[0])
     c = pl.program_id(1) * tile[1] + jnp.arange(tile[1])
     held = (n[:, None] < total) & (c[None, :] < depth)
-    live = held & ((n % rows) < live_ref[0])[:, None]
+    live = held & ((n % period) < live_ref[0])[:, None]
     x = plgpu.load(x_ref.at[n[:, None], c[None, :]], mask=live, other=0).astype(jnp.float32)
     if scales_ref is None:
         values = _decoded(x, along=0 if transpose else 1, dtype=codes_ref.dtype)

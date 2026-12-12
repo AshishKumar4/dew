@@ -415,15 +415,18 @@ def test_an_mxfp8_operand_of_zero_blocks_quantizes_to_its_values(program):
             decoded = mx_quantize.decoded_launch(jnp.asarray(source), transpose=transpose, interpret=True,
                                                  dtype=jnp.float32)
             np.testing.assert_array_equal(decoded, values.swapaxes(-1, -2) if transpose else values)
-        rows = x.swapaxes(-1, -2)
-        with generation.chosen(mx_quantize="xla"):
-            zeroed = MxFp8.quantized(np.where(np.arange(64)[:, None] < 32, rows, 0), transpose=True)
-            bounded = MxFp8.quantized(rows, transpose=True, live=jnp.int32(32))
-        launched = MxFp8(*mx_quantize.launch(jnp.asarray(rows), transpose=True, interpret=True,
-                                             live=jnp.int32(32)))
-        for got in (bounded, launched):
-            for a, b in ((got.codes, zeroed.codes), (got.scales, zeroed.scales)):
-                np.testing.assert_array_equal(np.asarray(a).view(np.uint8), np.asarray(b).view(np.uint8))
+        # Each matrix's rows past the bound, whichever way its blocks lie: 32 of each group's 64 blocked
+        # along them, 2 of each matrix's 3 blocked along the depth.
+        for transpose, source, live in ((True, x.swapaxes(-1, -2), 32), (False, x, 2)):
+            kept = np.arange(source.shape[-2])[:, None] < live
+            with generation.chosen(mx_quantize="xla"):
+                zeroed = MxFp8.quantized(np.where(kept, source, 0), transpose=transpose)
+                bounded = MxFp8.quantized(source, transpose=transpose, live=jnp.int32(live))
+            launched = MxFp8(*mx_quantize.launch(jnp.asarray(source), transpose=transpose, interpret=True,
+                                                 live=jnp.int32(live)))
+            for got in (bounded, launched):
+                for a, b in ((got.codes, zeroed.codes), (got.scales, zeroed.scales)):
+                    np.testing.assert_array_equal(np.asarray(a).view(np.uint8), np.asarray(b).view(np.uint8))
 
 
 def test_a_recipe_projection_on_a_data_parallel_mesh_lowers_for_cuda():

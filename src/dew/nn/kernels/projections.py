@@ -32,6 +32,7 @@ from dew.nn.kernels.gemm import (
     gemm_t,
     mxfp8_finished,
     mxfp8_product,
+    mxfp8_takes,
     nvfp4_block_finished,
     nvfp4_block_product,
 )
@@ -575,15 +576,17 @@ def _mx_backward(out_dtype, interpret, residuals, cotangent):
         return gemm_t(rows, cotangents, sizes, out_dtype=w.dtype, precision=jax.lax.Precision.DEFAULT,
                       interpret_on_cpu=interpret)
 
-    if (one := _one_group_tokens(x, group_blocks)) is not None:
+    one = _one_group_tokens(x, group_blocks)
+    tokens = cotangent[None]
+    if one is not None and mxfp8_takes(MxFp8.laid(x, transpose=True), MxFp8.laid(tokens, transpose=True),
+                                       one[1], whole=launched_whole(x, tokens), interpret_on_cpu=interpret):
+        # The template's product over the tokens, whose operands alone are quantized to codes.
         live, blocks = one
-        decoded = _mx_decoded(x, cotangent)
-        d_w = mxfp8_product(MxFp8.quantized(x, transpose=True),
-                            MxFp8.quantized(cotangent[None], transpose=True, live=live), blocks,
-                            out_dtype=w.dtype, interpret_on_cpu=interpret, decoded=decoded,
-                            apart=lambda: decoded_product(decoded)[0])[None]
+        rows, kept = MxFp8.quantized(x, transpose=True), MxFp8.quantized(tokens, transpose=True, live=live)
+        d_w = mxfp8_product(rows, kept, blocks, out_dtype=w.dtype, interpret_on_cpu=interpret,
+                            decoded=_mx_decoded(x, cotangent))[None]
     else:
-        d_w = decoded_product(jnp.bfloat16)
+        d_w = decoded_product(jnp.bfloat16 if one is None else _mx_decoded(x, cotangent))
     return (*with_gradients_formed(d_x, as_given(d_w, w)), None)
 
 # The MXFP8 recipe's gradient (`mxfp8_projection`): a derivative of Dew's choosing (`Surrogate`).

@@ -377,13 +377,19 @@ class MxFp8:
         then round and saturate to E4M3. Reduce in source layout, even when the product
         needs its last two axes transposed, and write the codes in contraction order.
         `live`, an int32 scalar: the rows (the last axis but one) from it on read as zeros."""
-        from dew.nn import fake_quant
         from dew.nn.kernels import mx_quantize
 
         x = jnp.asarray(x)
         # One launch where its selector takes the call (`mx_quantize.QUANTIZE`): the same bytes.
         if (launched := mx_quantize.quantized(x, transpose=transpose, live=live)) is not None:
             return cls(*launched)
+        return cls._arithmetic(x, transpose=transpose, live=live)
+
+    @classmethod
+    def _arithmetic(cls, x: jax.Array, *, transpose: bool, live: jax.Array | None = None) -> "MxFp8":
+        """`quantized`'s arithmetic in XLA, no selector asked."""
+        from dew.nn import fake_quant
+
         if live is not None:
             x = jnp.where((jnp.arange(x.shape[-2], dtype=jnp.int32) < live)[:, None], x, 0)
         wide = at_least_fp32(x.dtype)
@@ -402,6 +408,15 @@ class MxFp8:
         return cls(fake_quant.fp8_codes(scaled, stored=True), scales)
 
     @classmethod
+    def laid(cls, x, *, transpose: bool = False) -> "MxFp8":
+        """`quantized`'s operand of `x` abstract: its codes and scales as shapes and dtypes alone, what a
+        product's selector weighs before any quantization runs (`gemm.mxfp8_takes`)."""
+        shape = (*x.shape[:-2], x.shape[-1], x.shape[-2]) if transpose else tuple(x.shape)
+        return cls(jax.ShapeDtypeStruct(shape, jnp.float8_e4m3fn),
+                   jax.ShapeDtypeStruct((*shape[:-1], shape[-1] // formats_of.MXFP8.depth),
+                                        formats_of.MXFP8.scale))
+
+    @classmethod
     def dequantized(cls, x: jax.Array, *, transpose: bool = False, dtype=jnp.float32) -> jax.Array:
         """`x`'s values quantized (`quantized`'s, along its rows with `transpose`) and decoded (`decoded`'s in
         `dtype`), in `x`'s own layout: one launch where its selector takes the call, the codes never stored
@@ -413,7 +428,7 @@ class MxFp8:
             # Its derivative zero, a rounding's: the launch reads `x` past a gradient stop.
             return mx_quantize.decoded_launch(jax.lax.stop_gradient(x), transpose=transpose,
                                               interpret=mx_quantize.interpreted(), dtype=dtype)
-        values = cls.quantized(x, transpose=transpose).decoded(dtype)
+        values = cls._arithmetic(x, transpose=transpose).decoded(dtype)
         return values.swapaxes(-1, -2) if transpose else values
 
     def decoded(self, dtype=jnp.float32) -> jax.Array:
