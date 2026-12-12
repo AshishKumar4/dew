@@ -52,7 +52,7 @@ from flax.linen.transforms import lift_direct_transform
 from flax.traverse_util import unflatten_dict
 
 from dew import _cache
-from dew.batch import FROZEN, part, sows_appended, thaw, unboxed
+from dew.batch import FROZEN, merge, part, sows_appended, thaw, unboxed
 from dew.mesh import FSDP_AXIS, LogicalAxisRules, axis_rules, logical_spec, mesh_axes, spec_axes
 from dew.nn.dense import captures_any_method, watched_or_owned
 
@@ -87,6 +87,7 @@ from ..protocols import (
 )
 from ..sharding import (
     RESIDUAL,
+    constrained,
     explicit_over,
     gathered_over,
     handed_over,
@@ -1020,7 +1021,7 @@ def handed_copies(params, axes, mesh, keep: Callable[[tuple[str, ...], int], boo
 def query_weights(model, variables, token_shape, *, component: str | None = None):
     """Share a gathered loop's matrices with later queries that need the task's scores.
     A copy handed in by an accumulation window already serves all these reads."""
-    if GATHERED_COPY in variables or placed_layout() is None:
+    if placed_layout() is None:
         return variables
     mesh = jax.sharding.get_abstract_mesh()
     source = variables if component is None else part(variables, component)
@@ -1035,11 +1036,17 @@ def query_weights(model, variables, token_shape, *, component: str | None = None
 
     # Choose the storage layout before merging frozen and trainable leaves.
     prefix = () if component is None else (component,)
-    block = thaw({root: handed_copies(source[root], axes, mesh, reads, scope=(root, *prefix))
-                  for root in ("params", FROZEN) if root in source}).get("params")
-    if not block:
-        return variables
-    return {**variables, GATHERED_COPY: block if component is None else {component: block}}
+    roots = [root for root in ("params", FROZEN) if root in source]
+    if GATHERED_COPY not in variables:
+        block = thaw({root: handed_copies(source[root], axes, mesh, reads, scope=(root, *prefix))
+                      for root in roots}).get("params")
+        if not block:
+            return variables
+        variables = {**variables, GATHERED_COPY: block if component is None else {component: block}}
+    # Read tables stay replicated across the walk and its later queries.
+    tables = {(root, *prefix, name): constrained(unboxed(tree), jax.sharding.PartitionSpec())
+              for root in roots for name, tree in source[root].items() if _read_leaf(model.loop, name)}
+    return merge(variables, unflatten_dict(tables))
 
 
 def _block_reader(model, *, decode: bool):
@@ -1097,6 +1104,8 @@ def _gathered_params(variables: Mapping[str, Mapping], *, layout, mesh, scope: t
         summed = summed_reads(loop, span, path, raw.ndim)
         if path in handed and summed:
             return handed_over(handed.pop(path), axes)
+        if GATHERED_COPY in variables and _read_leaf(loop, path[0]):
+            return jax.sharding.reshard(raw, jax.sharding.PartitionSpec())
         if not gathered_reads(loop, span, path):
             return raw
         return gathered_over(raw, layout.leaf_spec(mesh, keys, raw), axes, reduced=summed)
