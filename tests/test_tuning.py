@@ -1,7 +1,6 @@
-"""The kernel configs' whole path: a step's launches recorded as it traces,
-keyed by bucketed shape, resolved from a pin, a stored pick or a
-heuristic, stored and read back in a fresh process, and measured once on a
-GPU that a process has to itself (dew.nn.kernels.tuning)."""
+"""`dew.nn.kernels.tuning`: a step's launches recorded as it traces, keyed by bucketed shape, resolved from
+a pin, a stored pick or a heuristic, stored and read back in a fresh process, and measured on a GPU a
+process has to itself."""
 
 import dataclasses
 import functools
@@ -98,9 +97,8 @@ FOREIGN = "dew.nn.kernels.another_branch:Kernel"
 
 
 def with_foreign(text: str) -> str:
-    """A store's JSON with two more launches this checkout cannot read: one of a kernel it lacks, and
-    one of a kernel it has whose stored arguments lack an operand (another checkout's signature of
-    it, as before a launch gained an operand). The first is last."""
+    """A store's JSON with two more launches this checkout cannot read: a kernel it lacks, and one whose
+    stored arguments lack an operand (another checkout's signature), the first last."""
     stored = json.loads(text)
     entry = json.loads(json.dumps(stored["data"][0]))
     entry["op"]["dataclass"] = FOREIGN
@@ -126,20 +124,12 @@ print(json.dumps([found, settled, path]))
 
 
 def test_a_steps_launches_take_pins_stored_picks_and_heuristics(tmp_path):
-    """The four launches of a norm seam and SwiGLU step are recorded as it
-    traces (`tuning.seen`), keyed with their token axis at a power of two. Each
-    takes its heuristic, a pinned config of its type (one of another type
-    raises, naming the config and why, or within `pinned_where_taken` is
-    set aside), and in a fresh
-    process reading picks as an opt-in tuning run does (`tuning.reading`)
-    the picks stored for its device beside its compilation cache (each a
-    variant of its launch, `KernelOp.variants`), for every token count in
-    the bucket, and at a token count of a bucket nothing stores its
-    heuristic, a pick serving its own key alone, beside a launch of a kernel
-    only another checkout has. Nothing measures on a CPU or beside other
-    work on a GPU.
-    A process under deterministic ops reads none of them and launches its
-    heuristics, the same in every process while other runs store picks."""
+    """A norm seam and SwiGLU step's four launches are recorded as it traces (`tuning.seen`), keyed at a
+    power-of-two token axis. Each takes its heuristic, a pinned config of its type (another type raises,
+    naming why, or is set aside within `pinned_where_taken`), and in a fresh process reading picks
+    (`tuning.reading`) its device's stored picks for every token count in the bucket, a bucket nothing
+    stores its heuristic, beside another checkout's kernel. Nothing measures on a CPU or beside other work;
+    under deterministic ops a process reads none and launches its heuristics."""
     found, thirteen = recorded(step(), *operands(15)), recorded(step(), *operands(13))
     ops = {type(ba.op): ba for ba in found}
     assert set(ops) == {norm_swiglu.RmsForward, norm_swiglu.RmsBackward, norm_swiglu.SwigluForward,
@@ -252,11 +242,8 @@ print(json.dumps([two, one, [list(launch) for launch in distinct]]))
 
 
 def test_a_step_settles_each_distinct_launch_once(tmp_path):
-    """Two layers of one shape launch the same kernels at the same keys.
-    Tuned as on a GPU, the two-layer step's launches are the one layer's,
-    and the one layer's are the distinct launches its trace makes, each
-    once: the pool decides each distinct launch once, and a measuring pass
-    measures it once, not once a layer."""
+    """Two layers of one shape launch the same kernels at the same keys, so the pool decides and measures each
+    distinct launch once, not once a layer."""
     two, one, distinct = fresh(DISTINCT, cache_dir=tmp_path / "cache", flags=keeping_picks())
     assert one == distinct and two == one
 
@@ -291,10 +278,9 @@ def test_only_competing_compiles_need_the_host_slot_count(capacity):
 
 
 def test_a_process_allowed_three_cpus_compiles_one_at_a_time_reading_no_quota(tmp_path):
-    """A process allowed three CPUs or fewer (its affinity, `_cgroups.allowed_cpus`) compiles one program at a
-    time (`compiling.compile_threads`), whatever quota its cgroup states, and reads none: half of at most
-    three is one, which a quota can only lower. Its cgroup's quota there is no quota a read could parse. One
-    allowed more reads its quota: eight CPUs under a quota of four compile two at a time."""
+    """A process allowed three CPUs or fewer (`_cgroups.allowed_cpus`) compiles one program at a time
+    (`compiling.compile_threads`) and reads no quota, which can only lower it; one allowed eight under a
+    quota of four compiles two at a time."""
     from dew.nn.kernels.templates import compiling
 
     unread, limited = tmp_path / "unread", tmp_path / "limited"
@@ -365,9 +351,8 @@ print(json.dumps([path, picks, len(foreign)]))
 
 
 def test_a_checkout_whose_kernel_drops_an_operand_keeps_the_others_picks_of_it(tmp_path):
-    """Two checkouts share a store, each with its version of one launch: another branch's, whose kernel
-    takes an operand more, and this one's. Each stores its pick of the launch through the store's writer
-    and reads back only its own, and each write leaves the other's entry as it was."""
+    """Two checkouts sharing a store, one's kernel taking an operand more, each store and read back only their
+    own pick, each write leaving the other's entry as it was."""
     flags = keeping_picks()
     cache_dir = tmp_path / "cache"
     wide = str(versioned_op(tmp_path / "wide", ("x", "shift")))
@@ -385,9 +370,8 @@ def test_a_checkout_whose_kernel_drops_an_operand_keeps_the_others_picks_of_it(t
 
 
 def test_a_launch_is_chosen_for_the_gpu_its_mesh_names():
-    """`tuning._mesh_kind` of the context's placement, read through public jax as tokamax reads a launch's GPU
-    for its cache: a launch traced under a mesh of abstract A100s (`generation.gpu_mesh`, `Trainer.lower_for`)
-    is the A100's, whatever this host is; under none, the default device's."""
+    """`tuning._mesh_kind` reads the context's placement through public jax, as tokamax keys its cache: under
+    a mesh of abstract A100s (`generation.gpu_mesh`) a launch is the A100's, whatever this host is."""
     mesh = jax.make_mesh((1,), ("data",), axis_types=(jax.sharding.AxisType.Explicit,))
     with jax.sharding.use_abstract_mesh(generation.gpu_mesh(mesh, "sm80")):
         assert tuning._mesh_kind(tuning.Placement.current()) == generation.gpu_target("sm80").device_kind
@@ -408,11 +392,9 @@ def _rtx_4080_placements() -> tuple[tuning.Placement, tuning.Placement]:
 
 
 class _Facted(norm_swiglu.RmsForward):
-    """The norm's forward, its space and its configs read at the GPU in effect: on a GPU of 76
-    multiprocessors its space lacks one of its configs (`UNSPACED`) and it refuses another (`REFUSED`) as a
-    pin, a tile one GPU's budget holds and another's of the same model does not, and it derives another
-    config (`DERIVED`, half the rows), so a derivation states the GPU it was read at; each GPU its space and
-    its configs were read at recorded (`asked`)."""
+    """The norm's forward read at the GPU in effect: on 76 multiprocessors its space lacks a config
+    (`UNSPACED`), refuses another as a pin (`REFUSED`) and derives another (`DERIVED`), each GPU it was read
+    at recorded (`asked`)."""
 
     REFUSED: ClassVar = None
     UNSPACED: ClassVar = None
@@ -461,11 +443,9 @@ def _facted_calls(*placements: tuning.Placement, rows: int = 15) -> list[tuning.
 
 
 def test_a_launchs_candidates_are_read_taken_and_compiled_at_its_placement():
-    """A launch measured at its call's placement (`tuning._candidate_compiles`, `_measured`'s): its space is
-    read there and each candidate asked of there (`KernelOp.pinnable`), against its GPU's facts, so a config
-    that GPU's space lacks or refuses is not timed; and each compile runs on a worker of the compile pool at
-    it, the placement's target assumed and its mesh in context, where they were read at the caller's
-    context and compiled with none."""
+    """A launch measured at its call's placement (`tuning._candidate_compiles`) reads its space and asks each
+    candidate there (`KernelOp.pinnable`), timing no config that GPU lacks or refuses, and compiles each on
+    a pool worker under that target and mesh, where they were read at the caller's context."""
     catalog, own = _rtx_4080_placements()
     [call] = _facted_calls(own)
     _Facted.asked.clear()
@@ -485,11 +465,9 @@ def test_a_launchs_candidates_are_read_taken_and_compiled_at_its_placement():
 
 @pytest.mark.parametrize("viewed", [False, True], ids=["list", "read-only view of a dict"])
 def test_a_launch_whose_hooks_mutable_default_changes_computes_it_as_it_is_then(viewed):
-    """A hook function of no closure reading a default that may change (a list, or a read-only view of a
-    dict its caller keeps), changed after the launch's first call (`tuning.lowered_once`): the second call
-    computes with it as it is then, the launch run itself at each call (`holdable` refuses what may change
-    after it is held), where a held trace computed the first call's value (a walk admitting a list's
-    values, or a view's, held it)."""
+    """A hook reading a mutable default (a list, a read-only dict view) changed after the launch's first call
+    computes with it as it is then: `holdable` refuses to hold what may change, where a held trace computed
+    the first call's value."""
     scales = {0: 2.0} if viewed else [2.0]
     default = MappingProxyType(scales) if viewed else scales
 
@@ -514,11 +492,9 @@ def _certified(spilled: int) -> dict:
 
 @pytest.mark.parametrize("first", ["accepted", "refused"])
 def test_a_verdicts_refusal_wins_over_its_acceptance_whichever_arrives_first(tmp_path, first):
-    """A launch's certification stored as accepted and as refused, by two writers in either order
-    (`tuning.store_verdict`): each record written once, none replaced, and every read of the launch's verdict
-    (`stored_verdict`), the second writer's own among them, takes the refusal, as a later enclosing
-    executable's refusal won over an earlier standalone success when the store was one file rewritten under
-    a lock (row 15328), which the fleet's shared mount serialized and failed to read (ESTALE, 165d03f2b)."""
+    """A launch's certification stored accepted and refused by two writers in either order
+    (`tuning.store_verdict`): each record written once, and every read takes the refusal (row 15328: one
+    file rewritten under a lock, which the fleet's shared mount failed to read, ESTALE, 165d03f2b)."""
     accepted, refused = _certified(0), _certified(64)
     order = [accepted, refused] if first == "accepted" else [refused, accepted]
     with tuning.verdicts_kept_in(str(tmp_path)):
@@ -530,9 +506,8 @@ def test_a_verdicts_refusal_wins_over_its_acceptance_whichever_arrives_first(tmp
 
 
 def test_a_verdict_read_accepted_is_read_refused_once_another_writer_refuses_it(tmp_path):
-    """A process that read a launch's acceptance (`stored_verdict`, held for the process) reads its refusal
-    once another writer stores one (its record written by that process, not through this one's store):
-    an acceptance is read again past a refusal; a refusal is final (row 15328)."""
+    """A process that read a launch's acceptance reads its refusal once another process stores one: an
+    acceptance is read again past a refusal; a refusal is final (row 15328)."""
     with tuning.verdicts_kept_in(str(tmp_path)):
         tuning.store_verdict("sm90", "launch key", _certified(0))
         assert tuning.stored_verdict("sm90", "launch key") == _certified(0)
@@ -544,9 +519,8 @@ def test_a_verdict_read_accepted_is_read_refused_once_another_writer_refuses_it(
 
 
 def test_a_verdicts_records_are_written_once_by_concurrent_writers(tmp_path):
-    """Eight threads storing a launch's acceptance and refusal at once, with no lock: each kind's record
-    written once and never replaced (its file the one the first writer linked, kept past a later writer of
-    its kind), every refusing writer's returned verdict and every read after them the refusal."""
+    """Eight threads storing a launch's acceptance and refusal at once, unlocked: each kind's record written
+    once by its first writer, and every refusing writer's verdict and every read after the refusal."""
     barrier = threading.Barrier(8)
     returned: dict = {}
 
@@ -573,9 +547,8 @@ def test_a_verdicts_records_are_written_once_by_concurrent_writers(tmp_path):
 
 
 def _derivation_call():
-    """The first declared attention cell (`kernel_matrix.covered`) whose Mosaic backward derives a config:
-    its op, bound arguments and target, the contexts a derivation reads and its own derivation
-    (`Template.derived` unheld), under the cell's generation: what `base._kept_derivation` takes."""
+    """The first declared attention cell whose Mosaic backward derives a config: its op, bound arguments and
+    target, the contexts a derivation reads, and its unheld derivation (`base._kept_derivation`'s input)."""
     from attention_matrix import _backward_op
     from kernel_matrix import covered
 
@@ -607,14 +580,10 @@ def _counted(derive, calls: list, *, reading: str | None = None):
 
 
 def test_a_launchs_derived_config_is_kept_by_what_its_key_states_it_read(tmp_path, monkeypatch):
-    """A template's derivation of a launch's config (`base._kept_derivation`), kept in the tuning store by
-    what decides it, is read by a start after, its derivation unrun and its config the same (row 15392: a
-    Qwen3.5-9B scoring program's pricing took about half its lowering on every start); another context (a
-    kernel choice held) derives it again. A setting its key states (the tests' wide CPU arithmetic,
-    `base.SETTINGS`) keeps it per setting (row 15490: 13 of 78 attention derivations read it, kept by no
-    start); a fact its key omits (another launch's refusals) keeps it for no start; its own refusals moved
-    as it derived, past the snapshot its key states (`report.derivation_inputs`), step it to a config no
-    start takes, a start after deriving the config again (row 15491)."""
+    """A derivation kept in the tuning store by what decides it is read by a later start, unrun (row 15392:
+    half a Qwen3.5-9B scoring program's lowering); another context derives again. A setting its key states
+    (`base.SETTINGS`) keeps it per setting (row 15490); a fact it omits keeps it for no start; refusals moved
+    past its snapshot (`report.derivation_inputs`) keep it for no start (row 15491)."""
     from dew.nn.kernels.templates import base, report
     from dew.nn.precision import WIDE_CPU_ARITHMETIC, wide_cpu_arithmetic
 
@@ -669,10 +638,8 @@ def test_a_launchs_derived_config_is_kept_by_what_its_key_states_it_read(tmp_pat
 
 
 def test_a_derivation_kept_under_one_matmul_precision_answers_no_start_under_another(tmp_path):
-    """A launch's derivation reads JAX's matmul precision (an fp32 attention call's parts sum in the tensor
-    cores' accumulator, which refuses the Mosaic mainloop above the default), so a start under another
-    precision derives its own config, never the one kept under the first: a B200's fp32 forward kept under
-    the default answered a call under HIGHEST with a tcgen05 config its derivation refuses (row 15468)."""
+    """A derivation reads JAX's matmul precision, so a start under another precision derives its own config
+    (row 15468: a B200 fp32 forward kept under the default answered HIGHEST with a refused tcgen05 config)."""
     from dew.nn.kernels.templates import attention as template, attention_mosaic, base
 
     spans = template.spans(512, 512, 1, causal=True)

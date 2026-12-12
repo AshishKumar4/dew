@@ -63,11 +63,9 @@ def _kernel(body, predicate):
 
 @pytest.mark.parametrize("operation", [jnp.exp, jnp.log, jnp.tanh, jax.nn.sigmoid], ids=lambda f: f.__name__)
 def test_a_kernel_counts_a_special_function_in_the_form_its_approx_math_lowers_it_to(operation):
-    """A kernel's special function counts as its compile lowers it: the hardware's approximate form where
-    the kernel asks `approx_math` (an exp one MUFU beside its scaling multiply), and the accurate form
-    elsewhere, every GEMM launch's (an exp the MUFU beside seven fp32 instructions, a saturating convert and
-    a shift; a log a polynomial with no MUFU; row 10824, sm90 and sm100 alike). The accurate form issues
-    more fp32 work an element than the approximate one."""
+    """A special function counts as its compile lowers it: approximate where the kernel asks `approx_math`
+    (an exp one MUFU and its scaling multiply), accurate elsewhere, every GEMM launch's (an exp a MUFU and
+    seven fp32 instructions, a convert and a shift; a log a polynomial; row 10824, sm90 and sm100 alike)."""
     def work(*, approx: bool):
         def body(row, out, staged):
             staged[...] = operation(row[...])
@@ -175,13 +173,10 @@ leave undefined too."""
 
 @pytest.mark.parametrize("predicate, exponentials", SCALAR_PREDICATES, ids=SCALAR_IDS)
 def test_scalar_arithmetic_on_the_warpgroup_folds_as_the_program_computes_it(predicate, exponentials):
-    """A conditional on integer arithmetic over the warpgroup's index (a quotient by either sign, a
-    remainder, a narrower integer's wrap, shifts within the width) counts the branch each warpgroup's program
-    takes, folded as `lax` computes it at its own dtype, where Python's arithmetic floored
-    an integer quotient (base review 951e3f9e7 F3); a float predicate, which no warpgroup's index arithmetic
-    is, counts both branches at every warpgroup, never one dropped: the fold computes integers and booleans
-    alone, where IEEE semantics' edges (subnormals, signed zeros, float64, a complex value) were where its
-    defects lived (base reviews 127d2d95c to edd99fc1d)."""
+    """A conditional on integer arithmetic over the warpgroup's index counts the branch each warpgroup takes,
+    folded as `lax` computes it at its own dtype (base review 951e3f9e7 F3: Python's arithmetic floored a
+    quotient); a float predicate counts both branches everywhere, as the fold computes integers and booleans
+    alone (base reviews 127d2d95c to edd99fc1d: IEEE edges held its defects)."""
     def walk(row):
         wg = lax.axis_index("wg").astype(jnp.int32)
         return lax.cond(predicate(wg), jnp.exp, lambda row: row, row)
@@ -213,14 +208,10 @@ def _known(predicate) -> list[bool | None]:
 @pytest.mark.parametrize("semantics", [plgpu.LoweringSemantics.Lane, plgpu.LoweringSemantics.Warpgroup],
                          ids=["lane", "warpgroup"])
 def test_a_folds_known_predicates_are_those_each_warpgroup_computes(semantics):
-    """Each predicate the fold knows at a warpgroup (`_known`: its branch alone priced, or the other's alone)
-    is the one that warpgroup computes on this GPU, every predicate a semantics lowers (`_semantics`) in one
-    kernel, each warpgroup writing each predicate to its own part of the predicate's row of the output:
-    the fold priced against the GPU, not against expectations stated by hand (base review 117cc9088 F4, row
-    8799). An unknown predicate, both branches priced, holds whatever the GPU computes; an undefined one
-    (`UNDEFINED`) runs in none, its lowering compiled by
-    `test_scalar_arithmetic_on_the_warpgroup_folds_as_the_program_computes_it`. Its program compiled in a
-    tier's prepare (`ahead_arm`), one a semantics where each predicate compiled one of its own."""
+    """Each predicate the fold knows at a warpgroup (`_known`) is the one that warpgroup computes on this GPU,
+    every predicate a semantics lowers in one kernel: the fold priced against the GPU, not hand-stated
+    expectations (base review 117cc9088 F4, row 8799). An unknown predicate holds whatever the GPU
+    computes; an undefined one (`UNDEFINED`) runs in none."""
     named = zip(SCALAR_IDS, (predicate for predicate, _ in SCALAR_PREDICATES), strict=True)
     held = [(name, predicate, _known(predicate)) for name, predicate in named
             if name not in UNDEFINED and _semantics(predicate).lowering_semantics == semantics]
@@ -259,17 +250,11 @@ def test_a_folds_known_predicates_are_those_each_warpgroup_computes(semantics):
     (lambda wg: wg.astype(jnp.float32) == jnp.float32(2.0 ** -140), 256),
 ], ids=["minimum-at-another-signedness", "int4-wrap", "float-unknown"])
 def test_a_launchs_cost_counts_a_scalar_predicate_as_the_gpu_computes_it(predicate, exponentials):
-    """A kernel of two warpgroups exponentiating its row where a predicate on the warpgroup's index holds:
-    its launch's cost (`emission.costed`, the estimate XLA and Dew's FLOP count read) states the
-    exponentials of the warpgroups an integer predicate holds for, folded as the GPU computes it (a product
-    at the output dtype it names, base review f9953e23a F1; int4's wrap, 0f72bd41c F1), and both branches of
-    each warpgroup where the predicate is a float's, which the fold computes none of. Each kernel lowered for
-    a GPU: a uint64's wrap (edd99fc1d F1) is no cell, as Mosaic GPU lowers no uint64 arithmetic of a
-    warpgroup's index (std::bad_cast, Lane's and Warpgroup's alike). Its cost, JAX's in-memory caches
-    cleared before it, compiles no program (`Compiles`: no backend compile within its trace; row 8707, the
-    fold proved through the launch that consumes it, not its helper alone). Traced uncosted (a launch stating
-    no walk: a spans call's), its registers are counted where they are read (`launched_of`,
-    `lowered.kernels_live`)."""
+    """A launch's cost (`emission.costed`) states the exponentials of the warpgroups an integer predicate
+    holds for, folded as the GPU computes it (base reviews f9953e23a F1, 0f72bd41c F1), both branches where
+    it is a float's, and compiles no program (row 8707: the fold proved through the launch, not its helper).
+    A uint64's wrap is no cell: Mosaic GPU lowers no uint64 index arithmetic (edd99fc1d F1). Traced
+    uncosted, its registers are counted where read (`launched_of`, `lowered.kernels_live`)."""
     from dew.telemetry.compiles import Compiles
 
     def body(x_ref, o_ref, row):
@@ -325,20 +310,16 @@ def _loaded(o_ref, tile):
 
 @pytest.mark.parametrize("body", [_indexed, _loaded], ids=["indexed", "loaded"])
 def test_a_kernels_reads_and_writes_of_shared_memory_move_their_bytes_through_it(body):
-    """A warpgroup's read of a shared-memory tile into registers and its write of one back (`tile[...]`,
-    `plgpu.load` and `plgpu.store`: an mma.sync operand's fragments as ldmatrix reads them, a relay's stores)
-    each move the tile's bytes through shared memory (`Work.shared_bytes`), as a copy's do, and issue each
-    thread's instructions, its 4 bytes one (`Work.control`). They moved and issued none: an A100 walk of
-    narrow tiles, bound by its fragment reads and their issue, priced none of them."""
+    """A warpgroup's read of a shared tile into registers and its write back each move the tile's bytes
+    through shared memory (`Work.shared_bytes`) and issue each thread's instructions (`Work.control`): an
+    A100 walk of narrow tiles, bound by its fragment reads, priced none of them."""
     (role,) = _kernel_counted(body, plgpu.SMEM(_ROW.shape, _ROW.dtype)).roles
     assert (role.fixed.shared_bytes, role.fixed.control) == (2 * 128 * 4, 2 * 128), role.fixed
 
 
 def test_an_mma_sync_product_issues_its_warps_instructions():
-    """An mma.sync product (`plgpu.mma`) of a 64 x 64 bf16 tile by another issues 128 `mma.sync` m16n8k16
-    instructions over its warpgroup's warps, each its warp's 32 threads' (`Work.control`): a second product
-    on the same operands adds exactly those. Uncounted, an A100 walk issued far fewer instructions than its
-    kernels did, a product each."""
+    """A 64 x 64 bf16 mma.sync product issues 128 m16n8k16 instructions over its warps (`Work.control`), a
+    second product exactly as many again: uncounted, an A100 walk issued far fewer than its kernels did."""
     def issued(count: int) -> float:
         def body(o_ref, a, b):
             del o_ref
@@ -400,11 +381,9 @@ def _refilled(products: int):
 
 
 def test_a_one_slot_copy_waits_out_only_what_it_outlasts_the_work_issued_before_its_wait():
-    """A one-slot ring's cp.async copy runs under the products the warpgroup issues past its commit, so its
-    wait exposes only what its latency outlasts them by (`Chain.exposed`): an A100's 64 KiB copy past one
-    64 x 64 product some of it, past 64 products none; waited at once, its latency whole. Priced whole past
-    any work, an A100 walk refilling its one slot under its step's last products paid each copy's latency
-    every step, where it waited almost none."""
+    """A one-slot cp.async copy runs under the products issued past its commit, so its wait exposes only
+    what its latency outlasts them by (`Chain.exposed`): an A100 walk refilling under its step's last
+    products, priced whole, paid a copy's latency every step where it waited almost none."""
     ((one,),), ((many,),) = _one_slot(_refilled(1)), _one_slot(_refilled(64))
     assert one.exposed > 0 and not one.whole_copies, one
     assert many == Chain(), many
@@ -418,12 +397,9 @@ def test_a_one_slot_copy_waits_out_only_what_it_outlasts_the_work_issued_before_
 
 
 def test_a_walk_refilling_its_one_slot_waits_its_own_last_copy_and_not_its_prologues():
-    """A walk that waits its one slot's copy atop each trip and refills it under a conditional before the
-    trip's products, after a prologue that fills it (a loop of copies alone, as `mosaic_sm80._Walk.prologue`
-    fills a ring over traced trips): each trip's wait reads its own loop's last copy, which ran under those
-    products, and none of the prologue's, which ran under nothing. Read beside its own, the prologue's fills
-    put every trip's wait on a path of copies waited whole: an A100's walk of one stage priced each step a
-    copy's latency."""
+    """A walk waiting its slot atop each trip and refilling it under a conditional after a prologue that
+    fills it (as `mosaic_sm80._Walk.prologue`): each trip's wait reads its own loop's last copy, never the
+    prologue's, which put an A100's one-stage walk on a path of copies waited whole."""
     def body(o_ref, slot, a, b):
         def filled(_, carry):
             plgpu.copy_gmem_to_smem(o_ref, slot, None)
@@ -450,11 +426,9 @@ def test_a_walk_refilling_its_one_slot_waits_its_own_last_copy_and_not_its_prolo
 
 
 def test_one_warpgroups_wait_drains_none_of_anothers_cp_async_groups():
-    """Two warpgroups walking alike, the first refilling a one-slot ring at each trip's end and waiting it
-    atop the next, the second waiting at the same place and committing none: cp.async groups are a thread's
-    own, so the second's wait drains nothing and waits on no copy, where the first waits on its own. Read
-    as one kernel's groups, the second waited on the first's copies. Stated alike (`Stated.alike`), the two
-    count as the first: a class whose places count apart misprices, which counting every place shows."""
+    """cp.async groups are a thread's own: a warpgroup waiting where another commits drains nothing (read as
+    one kernel's groups, it waited on the other's copies). Stated alike (`Stated.alike`), the two count as
+    the first, so a class whose places count apart misprices, which counting every place shows."""
     def body(o_ref, slot, a, b):
         del a, b
 
@@ -477,11 +451,9 @@ def test_one_warpgroups_wait_drains_none_of_anothers_cp_async_groups():
 
 
 def test_a_one_slot_block_its_consumers_copy_in_shares_waits_out_each_share_whole():
-    """A one-slot block two consumers copy in shares by Dew's own swizzled copies (`gathered.BlockCopies`,
-    each share its group) and wait on alone before they meet (`gathered.WaitGroup(0)`), as an A100's walk of
-    several consumers does: each consumer waits out its share's copy whole, as one consumer's native copy of
-    the block waits out the block's (the head review of fd38c0da6a9). The two consumers counting alike, a
-    count of the first stands for both (`Stated.alike`); classes partitioning no places are refused."""
+    """Two consumers copying a one-slot block in shares (`gathered.BlockCopies`) and waiting alone
+    (`gathered.WaitGroup(0)`), as an A100's walk does, each wait out their share whole (the head review of
+    fd38c0da6a9); counting alike, the first stands for both; classes partitioning no places are refused."""
     from dew.nn.kernels.templates import gathered, swizzling
 
     block = jax.ShapeDtypeStruct((64, 64), jnp.bfloat16)
@@ -508,10 +480,9 @@ def test_a_one_slot_block_its_consumers_copy_in_shares_waits_out_each_share_whol
 @pytest.mark.parametrize(("part", "overlapped"),
                          [("NVIDIA GH200 480GB", False), ("NVIDIA A100-SXM4-40GB", True)])
 def test_a_serial_launchs_programs_overlap_their_turns_only_on_a_die_that_measured_it(part, overlapped):
-    """A serial launch (its products and its issue in turn) prices two programs held on a multiprocessor below
-    the same two one at a time only on a die that measured their overlap (`Clocked.copy`, on an A100);
-    elsewhere each its turns as before (a Hopper's WGMMA forward at two resident programs priced at half its
-    floor, unmeasured)."""
+    """A serial launch prices two resident programs below twice one only on a die that measured their overlap
+    (`Clocked.copy`, an A100's): a Hopper's WGMMA forward at two programs priced at half its floor,
+    unmeasured."""
     from dew.nn.kernels.templates import cost
 
     target = generation.gpu_target(part)
@@ -523,11 +494,9 @@ def test_a_serial_launchs_programs_overlap_their_turns_only_on_a_die_that_measur
 
 
 def test_an_a100s_resident_programs_hide_a_sixth_of_each_others_issue_intervals():
-    """A launch whose issue slots wait out its warps' intervals (one warp a scheduler, `cost.latency_bound`)
-    prices two programs held on an A100 multiprocessor at their calibrated hiding: another program's warps
-    hide part of a program's intervals (`Multiprocessor.resident_issue_share`), so two held together take
-    less than two one at a time, where the parent priced them at no hiding, and more than an H100's, whose
-    programs, unmeasured, hide them whole."""
+    """Two programs on an A100 multiprocessor hide part of each other's issue intervals at their calibrated
+    share (`Multiprocessor.resident_issue_share`): less than twice one, where none was hidden, and more than
+    an H100's, which, unmeasured, hide them whole."""
     from dew.nn.kernels.templates import cost
 
     def held_over_alone(part: str) -> float:
@@ -549,11 +518,9 @@ def _read_twice(product, z):
 
 
 def test_an_attention_forwards_walk_issues_its_row_reductions_butterflies():
-    """The attention forward's walk, traced for an H100 at 64 x 128 tiles with two consumers and for an A100
-    at 64 x 64 (its scaled kernel, the one each compiles), issues 12 shuffles a thread a step, as their SASS
-    does: three distinct row reductions of a product's accumulator (WGMMA's or mma.sync's layout, by
-    provenance), two rows a thread, two rounds each, the scaled kernel's repeated max and sum merged as the
-    lowering's CSE merges them."""
+    """The attention forward's walk, for an H100 at 64 x 128 with two consumers and an A100 at 64 x 64,
+    issues 12 shuffles a thread a step as their SASS does: three row reductions, two rows a thread, two rounds
+    each, the scaled kernel's repeated max and sum merged as the lowering's CSE does."""
     from dew.nn.attention import scaled_dot_product_attention
     from dew.nn.kernels import tuning
     from dew.nn.kernels.templates import attention_mosaic
@@ -581,10 +548,8 @@ def test_an_attention_forwards_walk_issues_its_row_reductions_butterflies():
 
 @pytest.mark.parametrize(("platform", "operations"), [("sm90", 0), ("cpu", 128), ("v5e", 256)])
 def test_a_platform_choice_counts_the_branch_its_target_runs(platform, operations):
-    """A body choosing its work by the platform it lowers for (`lax.platform_dependent`) counts the branch the
-    priced platform takes, never the most of the branches: a CUDA GPU's `cuda` branch (none), a CPU's `cpu`
-    (one operation an element), a TPU's the default (two) (the reviews of lane/toolkit 2da46a78b and
-    28af34cca)."""
+    """`lax.platform_dependent` counts the branch the priced platform takes, never the most of them (the
+    reviews of lane/toolkit 2da46a78b and 28af34cca)."""
     def chosen(row):
         return lax.platform_dependent(row, cuda=lambda row: row, cpu=lambda row: row * 2.0,
                                       default=lambda row: row * 2.0 + 1.0)
@@ -600,23 +565,19 @@ def test_a_platform_choice_counts_the_branch_its_target_runs(platform, operation
     (lambda x, y, z: (x * y + z) * (x * y), 128)],
     ids=["multiply-add", "maximum", "product-read-twice", "scalar-product-into-a-row", "product-repeated"])
 def test_an_fp32_multiply_whose_one_use_is_an_add_counts_as_one_fused_instruction(body, fused):
-    """An fp32 multiply whose result an add alone reads is one FFMA with it (ptxas's --fmad, its default):
-    the body counts the pair fused (`Work.fused_multiply_adds`), an element each; a maximum of a product, a
-    product read twice, or one scalar product added to a row's every element (the review of lane/toolkit
-    5cbbe66c586, P1) keeps its multiply an instruction of its own. A product computed twice, once into an add,
-    once read alone, is two products, the first fused (the review of lane/toolkit f69e7b74a, P1)."""
+    """An fp32 multiply read by an add alone counts one FFMA with it (ptxas's --fmad); a maximum of a product,
+    a product read twice, or a scalar product added to every element keeps its multiply (review 5cbbe66c586
+    P1); a product computed twice is two, the first fused (review f69e7b74a P1)."""
     row = jax.ShapeDtypeStruct((1, 128), jnp.float32)
     role = _emitted(body, row, row, row).roles[0]
     assert role.fixed.fused_multiply_adds == fused, role.fixed
 
 
 def test_a_launch_can_hold_as_many_programs_as_its_registers_blocks_and_threads_allow():
-    """A Mosaic GPU launch compiled for one program a multiprocessor (`mosaic.compiler_params`'s default) can
-    hold, by its registers, blocks and threads, as many as the target's register file holds at the most
-    registers its compile lets a thread take (`emission.held_of`): one warpgroup's 128 threads two on an A100
-    even at 255 registers a thread, three warpgroups' 384 one on an H100 (168 registers a thread at most); so
-    a plan's two programs a multiprocessor price at two for the first and at one for the second
-    (`emission.resident_at`, row 14308: an H100's d64 forward planned at two compiled to one)."""
+    """A launch compiled for one program a multiprocessor can hold as many as its registers, blocks and
+    threads allow at the most registers its compile lets a thread take (`emission.held_of`), so a plan's two
+    programs price at two for the first and one for the second (`emission.resident_at`, row 14308: an H100's
+    d64 forward planned at two compiled to one)."""
     from dew.nn.kernels.templates import mosaic as mosaic_templates
 
     row = jax.ShapeDtypeStruct((128,), jnp.float32)
@@ -637,14 +598,10 @@ def test_a_launch_can_hold_as_many_programs_as_its_registers_blocks_and_threads_
 
 
 def test_a_triton_launch_issues_over_its_warps_and_is_held_by_them():
-    """A Pallas Triton program issues its body over its warps (`CompilerParams.num_warps`,
-    `emission.triton_warps`): one warp's dependent instructions leave a multiprocessor's schedulers idle
-    between them where eight hide each other's intervals, and a multiprocessor holds as many programs as
-    its threads leave room for. So one program's chain of work prices slower at one warp than at eight,
-    and a multiprocessor holds fewer programs of eight warps than of one, on an H100, whose warps' issue
-    interval is measured (the fused norm launches' price against XLA's, row 15429). Counted as no backend's,
-    its warps were none and its residency unknown. Where its registers peak (`emission.live_points`) its
-    program holds its row, at twice the registers in a row twice as long (`liveness.Held.at`)."""
+    """A Pallas Triton program issues over its warps (`emission.triton_warps`): one warp's chain prices
+    slower than eight's, whose intervals hide each other, and fewer eight-warp programs fit a multiprocessor,
+    on an H100 (row 15429: counted as no backend's, its warps were none). At its register peak
+    (`emission.live_points`) it holds its row, twice the registers at twice the row (`liveness.Held.at`)."""
     from jax.experimental.pallas import triton as pltriton
 
     from dew.nn.kernels.templates import cost
@@ -686,10 +643,9 @@ def test_a_triton_launch_issues_over_its_warps_and_is_held_by_them():
 
 
 def test_a_barriered_tiles_atomic_add_counts_as_the_tiles_own():
-    """A loaded tile ordered by an optimization barrier before its atomic add into global memory keeps the
-    load's layout through the barrier (`provenance`: a barrier holds its operands as they are), so its add
-    makes the requests the unbarriered tile's does, at whatever width its layout's reductions take (Train
-    1536's review, F5: unlaid past the barrier, an sm80 accumulator's sum raised `Unpriced`)."""
+    """A tile ordered by an optimization barrier keeps its layout through it (`provenance`), so its atomic add
+    requests what the unbarriered tile's does (Train 1536's review F5: an sm80 accumulator raised
+    `Unpriced`)."""
     tile = jax.ShapeDtypeStruct((64, 64), jnp.float32)
 
     def work(barriered: bool):
@@ -718,12 +674,9 @@ def _thread_hash(i, rounds: int = 6):
 @pytest.mark.parametrize("rounds", [6, 40])
 @pytest.mark.parametrize("nesting", ["inline", "nested"])
 def test_a_helpers_static_work_counts_once_for_each_value_it_computes(nesting, rounds):
-    """A helper's static work (of a thread's index alone) counted as an A100's compile computes it: called
-    twice on the same index, once, its second call's merged with its first (the compile's CSE: an A100's
-    SASS of the two calls held one call's integer instructions, row 15676), inline or as a nested program,
-    and in a loop's every trip once for the launch (hoisted); called on two indices, twice (the SASS twice
-    one call's); at 40 rounds as at 6, its numbering keyed shallow (each round's two operations read the
-    round before's value, which a key naming its operands' whole keys would repeat twice a round)."""
+    """A helper's static work counts as the compile computes it: twice on one index once (CSE, row 15676), in
+    a loop's every trip once (hoisted), on two indices twice, inline or nested; at 40 rounds as at 6, its
+    numbering keyed shallow."""
     hashed = functools.partial(_thread_hash, rounds=rounds)
     helper = nested(hashed) if nesting == "nested" else hashed
     vector = jax.ShapeDtypeStruct((128,), jnp.float32)
@@ -757,10 +710,8 @@ def _low_and_high(x):
 
 @pytest.mark.parametrize("nesting", ["inline", "nested"])
 def test_a_helpers_folded_and_unread_work_counts_none(nesting):
-    """What an A100's compile drops of a helper counts none, inline or as a nested program, as it inlines the
-    nested one into its caller: its work on a literal alone, which the compile folds (the SASS of such a
-    call held a bare kernel's, row 15676), and a field its caller reads none of (a nested call's body
-    counted toward the outputs its caller reads, as an inline one's dead code is dropped)."""
+    """What the compile drops of a helper counts none, inline or nested: work on a literal alone, which it
+    folds (row 15676), and a field its caller never reads."""
     helper = nested(_thread_hash) if nesting == "nested" else _thread_hash
     fields = nested(_low_and_high) if nesting == "nested" else _low_and_high
     vector = jax.ShapeDtypeStruct((128,), jnp.float32)
@@ -786,12 +737,9 @@ def test_a_helpers_folded_and_unread_work_counts_none(nesting):
 @pytest.mark.parametrize(("staging", "tiled"), [(64, False), (128, False), (64, True)],
                          ids=["chunked", "whole", "tiled"])
 def test_an_sm80_accumulators_adds_through_shared_memory_request_half_the_sectors(staging, tiled):
-    """An sm80 accumulator's atomic adds into global memory (`mosaic_sm80.CpAsync.added`) through a shared
-    staging of its rows, a chunk of its columns at a time or all of them, plain or in 8 x 8 tiles
-    (`mosaic_sm80.ADDED_TILE`): a warp's add reads a row's consecutive floats, or a tile's 4 rows of 8,
-    half the 32-byte sectors the accumulator's own fragments request (8 rows of 4 lanes' adjacent pairs a
-    warp's add), each filled whole where each of theirs is filled in half (`Work.partial_reductions`), and
-    the staged kernel compiles for an A100."""
+    """An sm80 accumulator's atomic adds through a shared staging (`mosaic_sm80.CpAsync.added`), by column
+    chunks or 8 x 8 tiles, request half the 32-byte sectors its fragments' own adds do, each filled whole
+    (`Work.partial_reductions`), and compile for an A100."""
     fragments, staged = (_sm80_added_work(choice, staging, tiled) for choice in (False, True))
     assert fragments.global_reductions == fragments.partial_reductions == 2 * staged.global_reductions > 0, (
         fragments, staged)
@@ -801,10 +749,8 @@ def test_an_sm80_accumulators_adds_through_shared_memory_request_half_the_sector
 
 
 def test_an_sm80_conditionals_adds_price_as_its_costlier_arm():
-    """A conditional the count cannot decide between an sm80 accumulator's adds through a staging (whole
-    sectors) and its fragments' own (twice the sectors, each filled in half) prices its reductions on an
-    A100 as its costlier arm's, where pricing each arm's whole and half-filled requests apart would add the
-    one arm's whole ones to the other's half-filled ones (`cost.most`'s envelope of a total and its part)."""
+    """An undecided conditional between staged and fragment adds prices as its costlier arm (`cost.most`), not
+    one arm's whole requests beside the other's half-filled ones."""
     a100 = cost.rates(generation.gpu_target("sm80"), device=False)
     seconds = [cost.units(_sm80_added_work(choice, 64, tiled=False), a100)[0].reductions
                for choice in (False, True, None)]
@@ -812,10 +758,9 @@ def test_an_sm80_conditionals_adds_price_as_its_costlier_arm():
 
 
 def _sm80_added(staged: bool | None, staging: int, tiled: bool):
-    """A kernel adding an sm80 accumulator (`mosaic_sm80.Mma`'s layout, 64 x 128 fp32) into global memory
-    (`mosaic_sm80.CpAsync.added`) through a shared staging `staging` columns wide (in `ADDED_TILE`s where
-    `tiled`) where `staged`, else from its fragments; where `staged` is None, a conditional between the two
-    on a float predicate of its program's index, which the count takes both arms of."""
+    """An sm80 accumulator (64 x 128 fp32) added into global memory through a staging `staging` columns wide
+    (in `ADDED_TILE`s where `tiled`) where `staged`, else from its fragments; None, a conditional between the
+    two on a float predicate."""
     family = mosaic_sm80.Mma(jnp.dtype(jnp.bfloat16), m_warps=4)
     shape = (64, 128)
     kind = plgpu.SMEM((shape[0], staging), jnp.float32, transforms=(
@@ -869,13 +814,9 @@ _BROADCASTS = (((8,), ()), ((4, 8), (1, 8)), ((), (8,)), ((8,), (8,)))
 
 
 def test_a_correctly_rounded_divisions_stated_price_is_its_software_forms_count():
-    """`operation_work.SOFTWARE_DIVISION`, the price of a correctly rounded division's software form the
-    algebra's keyed derivation reads without tracing it, is the kernels' counter's count of that form's traced
-    program (row 12886): at every target, with each form a kernel's division takes (none, or a Mosaic GPU
-    kernel's approximate or accurate forms), over fp32 operands of one shape; and, at a CUDA target and a TPU
-    (the table's two classes), over every pair of the fp32 and 16-bit operands it widens and every broadcast
-    it takes, a narrower operand widened on its own elements. A division the table states no price for raises:
-    an unstated kernel's forms, an operand it does not widen."""
+    """`operation_work.SOFTWARE_DIVISION`, read untraced by the algebra's keyed derivation, is the counter's
+    count of the software form's program (row 12886) at every target and division form, and at a CUDA
+    target and a TPU over every widened operand pair and broadcast; a division it prices none of raises."""
     for target in targets.TARGETS.values():
         operands = (((8,), np.dtype(np.float32)), ((8,), np.dtype(np.float32)))
         for forms in _DIVISION_FORMS:
@@ -952,13 +893,9 @@ Pallas Triton body of one name at one warp and at eight, the warps each count is
 
 
 def test_a_launchs_count_is_kept_for_the_next_start_by_its_kernels_identity(tmp_path):
-    """The kernels an H100's attention forward names and counts as it traces are kept in the tuning store for
-    what decides each count: a next start, a process of its own over the same store, traces the forward
-    again and reads each count from the store, counting none, its kernels' estimates those the first start
-    counted (row 15557: a GEMM-heavy model's start counted its kernels afresh), keyed on each kernel's
-    identity (`report.kernel_identity`: its launch, all its body is traced from and Dew's code it runs). A
-    Triton launch's warps, its parameters' and no part of its body, keep two counts of one name and body
-    apart. One process pair holds them all."""
+    """An H100 attention forward's counts are kept in the tuning store by each kernel's identity
+    (`report.kernel_identity`), so a next start reads them, counting none (row 15557); a Triton launch's
+    warps keep two counts of one name and body apart."""
     from process_support import fresh
 
     first, second = fresh(KEPT_COUNTS, str(tmp_path)), fresh(KEPT_COUNTS, str(tmp_path))
