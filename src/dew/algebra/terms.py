@@ -578,7 +578,7 @@ def plain_key(value, *, sized: bool | None = None) -> Hashable | None:
     """The structural key of plain data, or None if any part is held by local identity.
     An explicit `sized` overrides the surrounding scope, including `unsized()`."""
     if sized is not None and sized != keys_are_sized():
-        with _records.scoped(_SIZED, True) if sized else unsized():
+        with _records.scoped(_SIZED, sized) if sized else unsized():
             return plain_key(value)
     opaques: list[Hashable] = []
     key = _collect_opaque(parameter_key(value), opaques)
@@ -605,7 +605,7 @@ def unsized() -> Iterator[None]:
     placement (`unplaced_equation`, a tangent sum's add: whether an axis is explicit or manual), so a stored
     derivation's key (`dew.algebra.stored.key`) is one on a mesh of one device and of eight, beside how its
     region interns its parameters (`dew.algebra.stored._interned`). Each program's digest once within it."""
-    with _records.scoped(_SIZED, False), _records.scoped(_UNSIZED_DIGESTS, {}):
+    with _records.scoped(_SIZED, value=False), _records.scoped(_UNSIZED_DIGESTS, {}):
         yield
 
 

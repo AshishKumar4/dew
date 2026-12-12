@@ -15,6 +15,7 @@ import jax
 from jax.core import ShapedArray
 
 from dew import _builds, _files
+from dew._records import JSON
 
 _log = logging.getLogger(__name__)
 
@@ -203,14 +204,14 @@ def lowering_key(request) -> str | None:
     return hashlib.sha256(json.dumps(keyed, sort_keys=True).encode()).hexdigest()
 
 
-def _typed(value) -> object:
+def _typed(value) -> JSON | Hashable:
     """Key a lowering's types as its traced hook does, with sizes and target devices.
     Local identities cannot name a lowering for a different process."""
     from dew.algebra import terms
     from dew.nn.kernels import tuning
 
     if isinstance(value, tuple | list):
-        return [_typed(part) for part in value]
+        return tuple(_typed(part) for part in value)
     if isinstance(value, ShapedArray | jax.sharding.Mesh | jax.sharding.AbstractMesh):
         # Algebra intentionally shares operand types across device kinds. The generated
         # module also depends on the device in the operand's abstract mesh.
