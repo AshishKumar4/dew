@@ -1698,6 +1698,11 @@ def _certification_name(op: str, identity: str, config: Hashable, reverse: bool)
     return f"certified_{op}_l{_digest(identity)}_c{_digest(repr(config))}{'_reverse' if reverse else ''}"
 
 
+def is_certification(called: str) -> bool:
+    """Recognize the whole launch and configuration identity in a JAX program name."""
+    return re.fullmatch(r"certified_\w+_l[0-9a-f]{10}_c[0-9a-f]{10}(?:_reverse)?", called) is not None
+
+
 def _assembled_launch(lowered: jax.stages.Lowered, device) -> tuple[dict, str | None, bool]:
     """Read the lowered kernels' verdict, or assemble them under the active judge. A replay and a
     standalone trace share the same IR key even when their enclosing programs differ."""

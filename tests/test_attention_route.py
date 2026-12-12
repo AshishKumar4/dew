@@ -106,11 +106,7 @@ def template_call(case: dict, implementation: str = "template"):
 
 
 def pulled(implementation: str, case: dict):
-    def run(q, k, v, sinks, dout):
-        out, pull = jax.vjp(template_call(case, implementation), q, k, v, sinks)
-        return (out, *pull(dout))
-
-    return run
+    return with_gradients(template_call(case, implementation))
 
 
 def _terms(case: dict):
@@ -188,6 +184,27 @@ def _launches(fn, *operands) -> set[str]:
             name = str(eqn.params.get("name") or eqn.params.get("name_and_src_info"))
             found.add("template" if name.startswith("attention_") else name)
     return found
+
+
+def test_qsa_only_ranks_keys_when_a_complete_block_can_be_omitted():
+    """A short packed batch takes ordinary attention. A longer call can discard a key block."""
+    from test_mixers import KIND_FIELDS, packed_row, tiny
+
+    from dew.registry import mixers
+
+    fields, _ = KIND_FIELDS["qsa_attention"]
+    model = tiny(mixer=mixers.build("qsa_attention", **fields))
+    budget, ratio = fields["indexer_budget"], fields["indexer_compress_ratio"]
+    ids = jnp.arange(budget + ratio, dtype=jnp.int32)[None]
+    params = jax.eval_shape(model.init, jax.random.key(0), ids[:, :budget])
+
+    def ranks(row, **kwargs):
+        traced = jax.make_jaxpr(lambda p, x: model.apply(p, x, train=True, **kwargs))(params, row)
+        return any(eq.primitive is jax.lax.top_k_p for eq in equations(traced.jaxpr))
+
+    row, at = packed_row(ids[:, :2], (1, 1))
+    assert not ranks(row, coordinates=at)
+    assert not ranks(ids[:, :-1]) and ranks(ids)
 
 
 @pytest.mark.parametrize("batch", [
@@ -287,6 +304,11 @@ def test_output_hook_precision_and_cotangent_scaling_contracts():
     or small cotangents beside large ones in both fast and accurate forms."""
     forms = tuple(attention_route.FORMS)
 
+    def compare(arms, reference, draw, label):
+        assert_as_exact(jax.jit(lambda *xs: {f: fn(*xs) for f, fn in arms.items()}),
+                        jax.jit(lambda *xs: dict.fromkeys(forms, reference(*xs))),
+                        draw, label, seeds=FEWEST_SEEDS)
+
     # bf16 hook reads un-narrowed fp32 output (row 15224).
     sp4 = template.spans(4, 4, 1, causal=False)
     def hook_bf16(gate):
@@ -305,10 +327,7 @@ def test_output_hook_precision_and_cotangent_scaling_contracts():
         return jnp.zeros(shp, jnp.bfloat16), jnp.zeros(shp, jnp.bfloat16), v, gate, jax.random.normal(
             k_c, shp, jnp.bfloat16)
 
-    assert_as_exact(
-        jax.jit(lambda *xs: {f: fn(*xs) for f, fn in arms_bf16.items()}),
-        jax.jit(lambda *xs: dict.fromkeys(forms, ref_bf16(*xs))), draw_bf16,
-        "output hook reads fp32 mean", seeds=FEWEST_SEEDS)
+    compare(arms_bf16, ref_bf16, draw_bf16, "output hook reads fp32 mean")
 
     # fp16 cotangent past fp16 max + small fp16 cotangent beside 2^32-raised column (row 15326).
     sp32 = template.spans(1, 32, 1, causal=False)
@@ -316,13 +335,12 @@ def test_output_hook_precision_and_cotangent_scaling_contracts():
     arms32 = {f: with_gradients(lambda q, k, v, acc=f == "accurate": attention_route.attend(
         q, k, v, sp32, h32, accurate=acc)) for f in forms}
     ref32 = with_gradients(lambda q, k, v: template.reference(q, k, v, sp32, h32))
-    assert_as_exact(
-        jax.jit(lambda *xs: {f: fn(*xs) for f, fn in arms32.items()}),
-        jax.jit(lambda *xs: dict.fromkeys(forms, ref32(*xs))),
+    compare(
+        arms32, ref32,
         lambda seed: (jnp.zeros((1, 1, 1, 16), jnp.float16), jnp.zeros((1, 32, 1, 16), jnp.float16),
                       jax.random.normal(jax.random.key(seed), (1, 32, 1, 16), jnp.float16)
                       .at[0, :, 0, 0].set(1 + 2 ** -10), jnp.ones((1, 1, 1, 16), jnp.float16)),
-        "output hook fp16 cotangent past max", seeds=FEWEST_SEEDS)
+        "output hook fp16 cotangent past max")
 
     sp4_1 = template.spans(1, 4, 1, causal=False)
     h_big = template.Hooks(output=Hook(lambda o: o.at[:, 0].multiply(2.0 ** 32)))
@@ -333,13 +351,12 @@ def test_output_hook_precision_and_cotangent_scaling_contracts():
         return jax.vjp(lambda v_in: template.reference(q, k, v_in, sp4_1, h_big), v)[1](do)[0][..., 1:]
 
     cot_sm = jnp.zeros((1, 1, 1, 16), jnp.float16).at[0, 0, 0, 0].set(1).at[0, 0, 0, 1].set(2 ** -13)
-    assert_as_exact(
-        jax.jit(lambda *xs: {f: fn(*xs) for f, fn in arms_sm.items()}),
-        jax.jit(lambda *xs: dict.fromkeys(forms, ref_sm(*xs))),
+    compare(
+        arms_sm, ref_sm,
         lambda seed: (jnp.zeros((1, 1, 1, 16), jnp.float16), jnp.zeros((1, 4, 1, 16), jnp.float16),
                       jax.random.normal(jax.random.key(seed), (1, 4, 1, 16), jnp.float16)
                       .at[0, :, 0, 0].set(2 ** -24), cot_sm),
-        "output hook small fp16 cotangent beside large", seeds=FEWEST_SEEDS)
+        "output hook small fp16 cotangent beside large")
 
 
 @pytest.mark.mesh(devices=8)
@@ -440,15 +457,14 @@ def test_route_selection_receipts_prologues_key_columns_and_forms():
     # `Numerics.forms` matches explicit arguments bitwise; invalid form refused.
     spans = template.spans(QUERIES, KEYS, ROWS, causal=True)
     q0, k0, v0, _, do0 = drawing(QUERIES, KEYS, jnp.float32, sinks=False)(0)
+    def run(**options):
+        step = with_gradients(lambda q, k, v: attention_route.attend(q, k, v, spans, **options))
+        return jax.tree.leaves(jax.jit(step)(q0, k0, v0, do0))
+
     for form, named in (("accurate", {"natural": True, "accurate": True}), ("fast", {})):
         with generation.run_precision(Numerics(forms=form)):
-            got = jax.tree.leaves(jax.jit(lambda q, k, v: (
-                lambda o, p: (o, p(do0)))(*jax.vjp(lambda a, b, c: attention_route.attend(a, b, c, spans),
-                                                   q, k, v)))(q0, k0, v0))
-        want = jax.tree.leaves(jax.jit(lambda q, k, v, kw=named: (
-            lambda o, p: (o, p(do0)))(*jax.vjp(lambda a, b, c: attention_route.attend(a, b, c, spans, **kw),
-                                               q, k, v)))(q0, k0, v0))
-        for mine, theirs in zip(got, want, strict=True):
+            got = run()
+        for mine, theirs in zip(got, run(**named), strict=True):
             np.testing.assert_array_equal(np.asarray(mine), np.asarray(theirs))
     with pytest.raises(ValueError):
         Numerics(forms="exact")
@@ -488,6 +504,11 @@ def test_route_selection_receipts_prologues_key_columns_and_forms():
         fwd_obs, bwd_obs = observed
         assert fwd_obs.config == fwd_obs.op.tuning_config(fwd_obs.op.completed(fwd_obs.arguments, pin))
     assert isinstance(bwd_obs.op, attention_mosaic.MosaicBackward) and prepared == [(), ("mosaic",)]
+    prepared.clear()
+    with (generation.assumed("sm90"), generation.chosen(attention_mainloop="triton"),
+          generation.routes() as routes):
+        jax.eval_shape(lambda q, k, v: attention_route.attend(q, k, v, sp128, kh), q_p, k_p, k_p)
+    assert len(prepared) == 1
 
     q64 = jnp.zeros((1, 64, 1, 64), jnp.bfloat16)
     sp64 = template.spans(64, 64, 1)

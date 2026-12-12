@@ -7,19 +7,13 @@ reads the detached weights; the rollout's advantages and the old policy's update
 arithmetic on the values the run produced, bit for bit where they are one computation.
 """
 
-import itertools
-
 import jax
 import jax.numpy as jnp
 import numpy as np
-import optax
 
 from dew.diffusion import FlowMatchingScheduler, FlowMatchPredictionTransform, Process
 from dew.inputs import CharTable, Condition, Field, InputSpec
 from dew.objectives.rl.nft import DiffusionNFTObjective, NFTRollout
-from dew.training import Trainer, TrainerAdvanced
-
-ROWS, SHAPE = 16, (4, 4, 2)
 
 
 def objective(dtype=jnp.float32, **options):
@@ -31,27 +25,6 @@ def objective(dtype=jnp.float32, **options):
     model = SimpleDiT(output_channels=1, patch_size=2, emb_features=8, num_layers=1, num_heads=2,
                       mlp_ratio=2, dtype=dtype)
     return DiffusionNFTObjective(model, process, inputs, steps=5, **{"kl": 0.0, **options})
-
-
-def nudged(variables, key):
-    """`variables` with every weight moved off its start, so the DiT's zeroed output moves with them."""
-    leaves, tree = jax.tree.flatten(variables["params"])
-    keys = jax.random.split(key, len(leaves))
-    return {**variables, "params": jax.tree.unflatten(tree, [
-        leaf + 0.1 * jax.random.normal(key, leaf.shape, leaf.dtype)
-        for leaf, key in zip(leaves, keys, strict=True)])}
-
-
-def fitted(nft, reward, prompts, **rollout):
-    """A rollout over `nft` and the state before and after one update a fit takes from its batch."""
-    from dew.data.dataset import Loader
-
-    sampled = NFTRollout(nft, reward, **rollout)
-    trainer = Trainer(nft, optax.sgd(1e-2), key=jax.random.key(21), advanced=TrainerAdvanced(rollout=sampled))
-    initial = trainer.place()[0]
-    count = len(next(iter(prompts.values())))
-    data = Loader(train=lambda partition: itertools.repeat(prompts), val=None, records=count, batch=count)
-    return sampled, initial, trainer.fit(data, steps=1, log_every=1)
 
 
 PROMPTS = ["red", "blue", "gold", "teal", "pink", "gray", "jade", "plum"]

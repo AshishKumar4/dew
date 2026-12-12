@@ -992,6 +992,8 @@ def test_an_nvfp4_projection_at_its_rows_own_tensor_scale_is_the_current_recipes
     w = jnp.asarray(rng.normal(size=(1, 128, 64)) / 8, jnp.bfloat16)
     scale = bits.nvfp4_tensor_scale(projections.nvfp4_amax(x))
     jax.tree.map(_same, _projected(x, w, scale), _projected(x, w, None))
+    with jax.enable_x64(new_val=True), jax.numpy_dtype_promotion("strict"):  # the one-group dW's row mask
+        jax.eval_shape(_projected, x.astype(jnp.float32), w.astype(jnp.float32), None)
 
 
 def test_an_nvfp4_projection_preserves_a_normal_product_across_extreme_tensor_scales():

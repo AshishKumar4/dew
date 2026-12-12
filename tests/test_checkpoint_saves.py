@@ -84,3 +84,10 @@ def test_a_run_that_meets_a_non_finite_state_keeps_its_good_checkpoints(tmp_path
                                  ranking=Ranking("train/loss", 0.0, weights_only=True))
     resumed.checkpoints.wait()
     assert resumed.checkpoints.latest == 2
+    if tier == "local":
+        from pathlib import Path
+
+        header = Path(resumed.checkpoints.local_path) / "2" / "_CHECKPOINT_METADATA"
+        header.unlink()
+        with pytest.raises(ValueError):
+            resumed.checkpoints.control(2)

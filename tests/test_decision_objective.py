@@ -4,7 +4,6 @@ import itertools
 from dataclasses import replace
 from pathlib import Path
 
-import jax
 import numpy as np
 import optax
 import pytest
@@ -76,12 +75,6 @@ HELD = [Example(f"{index}" if index % 3 == 0 else f"{index} " + "x" * (12 + inde
 def tiny_backbone() -> CausalTransformer:
     return CausalTransformer(vocab_size=256, emb_features=32, num_layers=2, num_heads=2, mlp_features=48,
                              max_seq_len=128)
-
-
-def leaves(tree, *path):
-    for name in path:
-        tree = tree[name]
-    return jax.tree.leaves(tree)
 
 
 @attending("xla")

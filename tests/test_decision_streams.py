@@ -60,16 +60,14 @@ JOINT_QUESTIONS = {"pick": Choice("Which one?", ["a", "b", "c"]), "close": Choic
 ROWS = ["one two three", "four five", "six seven eight nine", "ten eleven", "twelve", "thirteen fourteen"]
 
 
-def in_streams(layout: Layout, segments: int = 1, **options) -> DecisionObjective:
-    """A decision over the tiny Llama whose rows stand in `layout`'s streams, at most `segments` rows a
-    window: a joint row's head, or a lettered row's readout of its letters, with the objective's other
-    `options` (`input_lm`)."""
+def stream_objectives(layout: Layout):
+    """Both real packing geometries over one loaded source and head."""
     source = Pretrained.load(LLAMA, dtype="float32", max_seq_len=1024)
     width, dtype = DecisionModel.head_size(source.model)
     head = (JointSchemaHead(width, width=16, routing_layers=1, layers=1, heads=2, feedforward=32)
             if layout is JOINT else LabelReadout(features=width, label_ids=(), dtype=dtype, count=4))
-    return DecisionObjective(source, tokenizer=TOKENIZER, specials=SPECIALS, layout=layout, head=head,
-                             segments=segments, **options)
+    return tuple(DecisionObjective(source, tokenizer=TOKENIZER, specials=SPECIALS, layout=layout, head=head,
+                                   segments=n) for n in (3, 1))
 
 
 def examples(layout: Layout) -> list[Example]:
@@ -102,7 +100,7 @@ def test_packed_rows_in_two_streams_decide_each_row_as_the_row_alone(layout, req
     real options' logits on par from float64 (check 1, over drawn parameters)."""
     name = "joint" if layout is JOINT else "lettered"
     seeds = marked_seeds(request) if layout is JOINT else LETTERED_STREAM_SEEDS
-    assert_packed_as_alone(in_streams(layout, segments=3), in_streams(layout, segments=1), examples(layout),
+    assert_packed_as_alone(*stream_objectives(layout), examples(layout),
                            f"packed {name} rows in two streams", seeds)
 
 

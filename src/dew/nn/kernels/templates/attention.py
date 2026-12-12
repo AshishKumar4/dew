@@ -1762,16 +1762,12 @@ def launch_arguments(query: jax.Array, key: jax.Array, value: jax.Array, call: P
 
 
 def value_shift(dout: jax.Array, value: jax.Array, hooks: Hooks) -> jax.Array:
-    """The power of two `gradients` takes each batch row's and key head's values beneath, int32 `[B, Hk]`: 0
-    wherever `sum_d max|dO_d| max|V_d|` over that row and head (the largest `|dP|` and `|D|` it can form, its
-    channels' maxima paired, an initial state's mean among the values) stays under fp32's `2^127`, else the
-    binades it passes by, so `dP = dO V^T`, `D = dO . O` and their difference form finite; a row's own, so
-    one past the format takes no other's small values beneath it, whatever hook parameters the rows share
-    (`gradients` sums a shared one's parts across rows at their own scales, `raised_sum`). `dout` the
-    launch's own cotangent (`launch_cotangent`): a query no key reaches asks for no shift. Within a row and
-    head the shift is its keys' and queries' together: a query of small values beside a key at the format's
-    edge is taken beneath it too, and a key head's for each of its query heads. Its sum taken at
-    each factor's own largest binade, finite whatever their product."""
+    """Scale each row and key head by the excess binades of its dO·V bound over 2^126.
+    A channel contributes its largest absolute cotangent across grouped heads and queries
+    times its largest absolute value across keys and the initial mean. Normalize both
+    vectors before their dot so computing the bound itself cannot overflow. The shift is
+    common to a key head's queries, allowing one restoration after their gradients sum.
+    """
     batch, queries, heads, width = dout.shape
     kv_heads = value.shape[2]
     group = heads // kv_heads
@@ -1878,15 +1874,11 @@ def hook_gradient(grad: jax.Array, shift: jax.Array, param: Side) -> jax.Array:
 def beneath_shift(dout: jax.Array, value: jax.Array,
                   residuals: tuple[jax.Array, jax.Array, jax.Array, Split] | OutputResiduals,
                   hooks: Hooks) -> tuple[jax.Array, jax.Array, tuple, Hooks]:
-    """The values at an exact power of two beneath them (`value_shift`), each batch row's and key head's,
-    with the split sums and the initial state's sums they weigh: a call whose `dO V` stays within fp32
-    shifts by 0 and rounds as it did; one past it forms `dP`, D and their difference finite (values at fp32's
-    largest: each 2^130, `inf - inf` where its truth is 0). `(shift [B, H], value, residuals, hooks)`, each
-    taken beneath it; `OutputResiduals` untouched, their output's shift taken in the launch
-    (`attention_gradient.output_delta`)."""
+    """Scale values and saved sums together, once per key head. A compact
+    output is scaled inside its row reduction (`attention_gradient.output_delta`).
+    """
     shift = value_shift(dout, value, hooks)
-    heads = dout.shape[2]
-    by_head = jnp.repeat(shift, heads // shift.shape[1], axis=1)
+    by_head = jnp.repeat(shift, dout.shape[2] // shift.shape[1], axis=1)
     if not isinstance(residuals, OutputResiduals):
         maxima, totals, anchors, split = residuals
         residuals = (maxima, totals, anchors,
@@ -1894,7 +1886,7 @@ def beneath_shift(dout: jax.Array, value: jax.Array,
     if hooks.initial is not None:
         hooks = dataclasses.replace(hooks, initial=dataclasses.replace(
             hooks.initial, acc=shifted(hooks.initial.acc, -by_head[:, :, None, None])))
-    return by_head, shifted(value, -shift[:, None, :, None]), residuals, hooks
+    return by_head, _shifted_heads(-shift, value)[0], residuals, hooks
 
 
 def _initial_gradients(state: Initial, starts: tuple[jax.Array, jax.Array, jax.Array], peak: jax.Array,
@@ -1969,12 +1961,15 @@ def _launched_gradients(launch, query, key, value, spans, hooks, dout, residuals
     offset = None if offset is None else shifted(offset.astype(jnp.float32), -shift[..., None])
     arrays, params, (starts, cotangent) = launch_arguments(query, key, value, call, hooks, dout, residuals,
                                                            scale=scale, output_shift=shift, offset=offset)
-    return launch(*arrays, **params), shift, hooks, call, params["score_kinds"], starts, cotangent
+    return launch(*arrays, **params), shift, hooks, params["score_kinds"], starts, cotangent
 
 
-def _restored_qk(grad, shift):
-    heads = shift if grad.shape[2] == shift.shape[1] else shift[:, ::shift.shape[1] // grad.shape[2]]
-    return shifted(grad, heads[:, None, :, None])
+def _shifted_heads(shift, *arrays):
+    """Scale [B, T, H, D] arrays only when some head needs it. Grouped keys share one exponent."""
+    def rescale():
+        return tuple(shifted(x, shift[:, None, ::shift.shape[1] // x.shape[2], None]) for x in arrays)
+
+    return jax.lax.cond(jnp.any(shift != 0), rescale, lambda: arrays)
 
 
 def query_gradient(launch, query, key, value, spans, hooks, dout, residuals, *, block, scale, prepare,
@@ -1982,7 +1977,7 @@ def query_gradient(launch, query, key, value, spans, hooks, dout, residuals, *, 
     out, shift, *_ = _launched_gradients(launch, query, key, value, spans, hooks, dout, residuals,
                                         block=block, scale=scale, prepare=prepare, compact=compact,
                                         offset=offset)
-    return _restored_qk(out[0], shift)[:, :query.shape[1], :, :query.shape[-1]].astype(query.dtype)
+    return _shifted_heads(shift, out[0])[0][:, :query.shape[1], :, :query.shape[-1]].astype(query.dtype)
 
 
 @overload
@@ -2011,8 +2006,7 @@ def gradients(launch: Callable, query: jax.Array, key: jax.Array, value: jax.Arr
               offset: jax.Array | None = None) -> Gradients | tuple[Gradients, BackwardRows]:
     """Run backward mainloop `launch`, restore per-head shifts, reduce score-hook and initial gradients,
     and slice outputs back to unpadded shapes."""
-    hooks = Hooks() if hooks is None else hooks
-    outputs, shift, hooks, call, kinds, starts, cotangent = _launched_gradients(
+    outputs, shift, hooks, kinds, starts, cotangent = _launched_gradients(
         launch, query, key, value, spans, hooks, dout, residuals, block=block, scale=scale, prepare=prepare,
         compact=compact, offset=offset)
     state = hooks.initial
@@ -2021,30 +2015,27 @@ def gradients(launch: Callable, query: jax.Array, key: jax.Array, value: jax.Arr
     group = heads // kv_heads
     # A certify form's launch returns last the D `split_delta` took (`BackwardRows.prior`).
     outputs, prior = (outputs[:-1], outputs[-1]) if certify else (outputs, None)
-    dq, softmax = _restored_qk(outputs[0], shift), outputs[1:7]
-    grads_out = list(outputs[8:])
-    dq_grads = [grads_out.pop(0) for kind in kinds if kind in DQ_GRADS]
-    dk, dv, *key_grads = grads_out
+    dq, *softmax, chosen = outputs[:8]
+    split = 8 + sum(kind in DQ_GRADS for kind in kinds)
+    dq_grads = iter(outputs[8:split])
+    dk, dv, *key_grads = outputs[split:]
     delta, anchor, peak, total, mass, lost = (array[:, :, :queries] for array in softmax)
-    rows = None if prior is None else BackwardRows(anchor, prior[:, :, :queries], outputs[7][:, :, :queries],
-                                                   delta, lost, total)
+    rows = None if prior is None else BackwardRows(
+        anchor, prior[:, :, :queries], chosen[:, :, :queries], delta, lost, total)
     # D and what its two roundings lost, its refinement's (`lost`, `gradient.dq_finish`) and its anchor's sum.
     delta, low = two_sum(anchor, delta)
-    padded_k, padded_d, padded_dv = call.key.shape[1], call.key.shape[-1], call.value.shape[-1]
     if dk.shape[2] != kv_heads:
-        # A launch's gradients a query head's each, a key head's summed here (in a fixed order), beneath the
-        # shift its query heads share, then raised once; a launch that adds them into the key head's own
-        # returns them summed.
-        dk = dk.reshape(batch, padded_k, kv_heads, group, padded_d).sum(axis=3)
-        dv = dv.reshape(batch, padded_k, kv_heads, group, padded_dv).sum(axis=3)
-    dk = _restored_qk(dk, shift)
+        # Sum each group's parts in their shared units, then raise dK once.
+        dk, dv = (g.reshape(batch, g.shape[1], kv_heads, group, g.shape[-1]).sum(axis=3)
+                  for g in (dk, dv))
+    dq, dk = _shifted_heads(shift, dq[:, :queries, :, :width], dk[:, :keys, :, :width])
     grads = []
     for param in hooks.score.sides:
         match kind_of(param):
             case Kind.HEAD:
-                part = dq_grads.pop(0)
+                part = next(dq_grads)
             case Kind.QUERY:
-                part = dq_grads.pop(0)[:, :, :queries]
+                part = next(dq_grads)[:, :, :queries]
             case Kind.TILE:
                 part = key_grads.pop(0)[:, :, :queries, :keys]
             case Kind.BAND:
@@ -2067,8 +2058,7 @@ def gradients(launch: Callable, query: jax.Array, key: jax.Array, value: jax.Arr
     # shards first and rounds once (`attention_route.attend`'s `operand_dtypes`).
     key_dtype, value_dtype = ((key.dtype, value.dtype) if rounded
                               else (at_least_fp32(key.dtype), at_least_fp32(value.dtype)))
-    found = Gradients(dq[:, :queries, :, :width].astype(query.dtype),
-                      dk[:, :keys, :, :width].astype(key_dtype),
+    found = Gradients(dq.astype(query.dtype), dk.astype(key_dtype),
                       dv[:, :keys, :, :value_width].astype(value_dtype),
                       tuple(grad.astype(param.value.dtype) for grad, param in zip(grads, hooks.score.sides,
                                                                                   strict=True)),

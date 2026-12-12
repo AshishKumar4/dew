@@ -17,7 +17,6 @@ from dew.nn.kernels.templates.recurrence import template as recurrence
 
 pytestmark = pytest.mark.kernel
 QUERIES = 8192
-FAMILY_GPUS = frozenset(("sm80", "sm86", "sm90", "sm100", "sm120"))
 
 
 def deepest(op, ba, config, target):
@@ -73,13 +72,11 @@ def _takes(name: str):
     return needs
 
 
-ATTENTION = tuple(g for g in gate_generations(
-    scoped=True, tpu=True, by_facts=True,
-    needs=lambda family, _: attention_mosaic_program.qualified(family)) if g in FAMILY_GPUS)
-ATTENTION_BACKWARD = tuple(g for g in gate_generations(
-    tpu=True, by_facts=True,
-    needs=lambda family, _: attention_mosaic_program.runs_backward(family)) if g in FAMILY_GPUS)
-RECURRENCE = {name: tuple(g for g in gate_generations(scoped=True, needs=_takes(name)) if g in FAMILY_GPUS)
+ATTENTION = gate_generations(scoped=True, tpu=True, by_facts=True,
+                             needs=lambda family, _: attention_mosaic_program.qualified(family))
+ATTENTION_BACKWARD = gate_generations(tpu=True, by_facts=True,
+                                      needs=lambda family, _: attention_mosaic_program.runs_backward(family))
+RECURRENCE = {name: gate_generations(scoped=True, needs=_takes(name))
               for name in ("qwen3.5-27b-gdn", "kimi-linear-kda")}
 CELLS = {
     "attention forward 128": (lambda: _attention("forward", 128), ATTENTION),

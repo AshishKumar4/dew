@@ -22,7 +22,6 @@ from test_attention_triton import (
     SCORE_HOOKS,
     floating,
     gate_of,
-    gradient_terms,
     score_hooks,
     score_reference,
 )
@@ -122,19 +121,36 @@ def _form_tiles(generation_name: str | None = None) -> attention_mosaic.Tiles:
 
 
 def _drawn(shape: tuple[int, int, int, int], dtype, width: int = 128, keys: int | None = None,
-           value_width: int | None = None):
+           value_width: int | None = None, *, gate: bool = False):
     rows, tokens, heads, kv_heads = shape
     keys = tokens if keys is None else keys
     value_width = width if value_width is None else value_width
 
     def draw(seed):
-        streams = jax.random.split(jax.random.key(seed), 4)
+        streams = jax.random.split(jax.random.key(seed), 5 if gate else 4)
         dims = ((heads, tokens, width), (kv_heads, keys, width), (kv_heads, keys, value_width),
-                (heads, tokens, value_width))
+                *((heads, tokens, value_width),) * (2 if gate else 1))
         return tuple(jax.random.normal(stream, (rows, count, heads_, depth), jnp.float32).astype(dtype)
                      for stream, (heads_, count, depth) in zip(streams, dims, strict=True))
 
     return draw
+
+
+def gated_step(attend, spans):
+    """Differentiate the output gate with the attention it wraps, including its own cotangent."""
+    from reference_error import with_gradients
+
+    from dew.nn.mixers.attention import gated
+
+    def forward(q, k, v, gate):
+        hook = Hook(lambda o, s: gated(o, s, "sigmoid"), (Side(gate, template.Kind.OUTPUT),))
+        return attend(q, k, v, spans, template.Hooks(output=hook))
+
+    def run(*args):
+        with generation.chosen(attention_mainloop="mosaic"):
+            return with_gradients(forward)(*args)
+
+    return run
 
 
 @pytest.fixture(autouse=True)
@@ -189,9 +205,8 @@ def _bound_backward(q, k, spans, saved=None, *, hooks=None, natural=attention_mo
                     accurate: bool = False, scale=None):
     if saved is None:
         saved = _abstract_residuals(q.shape)
-    op, args = attention_mosaic._backward_call(q, k, k, spans, hooks, q, saved, scale=scale,
-                                               natural=natural, accurate=accurate)
-    return op, op.bind(*args, interpret=False)
+    return attention_mosaic.bind_backward(q, k, k, spans, hooks, q, residuals=saved, scale=scale,
+                                          natural=natural, accurate=accurate)
 
 
 def _check_arms(ours, reference, terms, keys, draw, label, seeds):
@@ -202,12 +217,13 @@ def _check_arms(ours, reference, terms, keys, draw, label, seeds):
                     terms=None if terms is None else repeated(terms))
 
 
-def _check_forward_each(call: str, dtype, shape,
-                        arms: Sequence[tuple[targets.GpuTarget | str, template.Kept,
-                                             attention_mosaic.Tiles | None]], *,
-                        natural: bool, interpret: bool, width: int = 128, value_width: int = 128,
-                        drop: bool = False, query_scale: float = 1.0, sinks: bool = False,
-                        rounds: float | None = None):
+def _check_forward(call: str, dtype, shape,
+                   arms: Sequence[tuple[targets.GpuTarget | str, template.Kept,
+                                        attention_mosaic.Tiles | None]] = (), *,
+                   natural: bool, interpret: bool, width: int = 128, value_width: int = 128,
+                   drop: bool = False, query_scale: float = 1.0, sinks: bool = False,
+                   rounds: float | None = None):
+    arms = arms or ((_INTERPRETED.get(), template.Kept.NONE, None),)
     unscaled = _drawn(shape, dtype, width=width, value_width=value_width)
 
     def draw(seed):
@@ -252,34 +268,25 @@ def _check_forward_each(call: str, dtype, shape,
     _check_arms(ours, reference, None, arm_keys, draw, label, SEEDS)
 
 
-def _check_forward(call: str, dtype, shape, *, natural: bool, interpret: bool, width: int = 128,
-                   value_width: int = 128, tiles: attention_mosaic.Tiles | None = None,
-                   training: template.Kept = template.Kept.NONE, target: targets.GpuTarget | None = None,
-                   drop: bool = False, query_scale: float = 1.0, sinks: bool = False,
-                   rounds: float | None = None):
-    where = target or _INTERPRETED.get()
-    _check_forward_each(
-        call, dtype, shape, ((where, training, tiles),), natural=natural, interpret=interpret, width=width,
-        value_width=value_width, drop=drop, query_scale=query_scale, sinks=sinks, rounds=rounds)
-
-
-def _check_spans_each(label: str, spans: template.KeySpans | Callable[[], template.KeySpans], shape,
-                      arms: Sequence[tuple[targets.GpuTarget | str, str]], *,
-                      interpret: bool, backward: bool = False, include_forward: bool = False,
-                      score: tuple = (), gate: bool = False, dtype=jnp.bfloat16, natural: bool = False,
-                      seeds: int | None = None, width: int = 64, param_rows: int | None = None,
-                      pins: tuple | None = None, routed: bool = True, keys: int | None = None,
-                      precision: str | None = None):
+def _check_spans(label: str, spans: template.KeySpans | Callable[[], template.KeySpans], shape,
+                 arms: Sequence[tuple[targets.GpuTarget | str,
+                                      str | attention_mosaic.BackwardTiles | None]] = (), *,
+                 interpret: bool, backward: bool = False, include_forward: bool = False,
+                 form: str = "default", score: tuple = (), gate: bool = False, dtype=jnp.bfloat16,
+                 natural: bool = False, seeds: int | None = None, width: int = 64,
+                 param_rows: int | None = None, pins: tuple | None = None,
+                 target: targets.GpuTarget | None = None, routed: bool = True,
+                 keys: int | None = None, precision: str | None = None,
+                 value_width: int | None = None, drop: bool = False,
+                 kept: template.Kept = template.Kept.SPLIT):
     rows, queries, heads, _ = shape
+    arms = arms or ((target or _INTERPRETED.get(), form),)
     make_spans = spans if callable(spans) else (lambda: spans)
-    if keys is not None:
-        keys_count = keys
-    else:
-        assert isinstance(spans, template.KeySpans)
-        keys_count = spans.keys
+    keys_count = make_spans().keys if keys is None else keys
     score_mod, kinds, draw_hooks = score_hooks(
-        score, queries, keys_count, width, rows=rows if param_rows is None else param_rows, heads=heads)
-    draw_operands = _drawn(shape, dtype, width=width, keys=keys_count)
+        score, queries, keys_count, value_width or width, rows=rows if param_rows is None else param_rows,
+        heads=heads)
+    draw_operands = _drawn(shape, dtype, width=width, keys=keys_count, value_width=value_width)
 
     def draw(seed):
         return *draw_operands(seed), *draw_hooks(seed)
@@ -287,6 +294,8 @@ def _check_spans_each(label: str, spans: template.KeySpans | Callable[[], templa
     gate_value = gate_of(queries, width) if gate else None
 
     def hooked(params, initial):
+        if drop:
+            return _dropping(shape)
         output = hooks_for(HOOKS["gate"], queries, width, gate_value).output if gate else NO_HOOK
         sides = tuple(Side(value, kind) for value, kind in zip(params, kinds, strict=True))
         return template.Hooks(score=Hook(score_mod, sides), initial=initial, output=output)
@@ -295,14 +304,18 @@ def _check_spans_each(label: str, spans: template.KeySpans | Callable[[], templa
     grouped: dict[targets.GpuTarget | str, list[tuple]] = {}
     for key_name, (where, form) in zip(arm_keys, arms, strict=True):
         gen_name = where if isinstance(where, str) and where in INTERPRETED_ON else _INTERPRETED.get()
-        accurate, config = _backward_form(form, gen_name)
-        fwd_pin = (pins[0] if pins is not None
-                   else (_form_tiles(gen_name) if width == 64 and not (backward and score) else None))
-        bwd_pin = pins[1] if pins is not None else config
+        accurate, config = _backward_form(form, gen_name) if isinstance(form, str) else (False, form)
+        if pins is None:
+            fwd_pin = _form_tiles(gen_name) if routed and width == 64 and not (backward and score) else None
+            bwd_pin = config
+        else:
+            fwd_pin, bwd_pin = pins
         grouped.setdefault(where, []).append((key_name, accurate, fwd_pin, bwd_pin))
 
     def ours(query, key, value, dout, params, initial):
         built_spans, hooks = make_spans(), hooked(params, initial)
+        forward = functools.partial(attention_mosaic.forward, query, key, value, built_spans, hooks,
+                                    natural=natural, interpret=interpret)
         stated = contextlib.nullcontext() if precision is None else jax.default_matmul_precision(precision)
         outputs = {}
         for where, entries in grouped.items():
@@ -310,20 +323,17 @@ def _check_spans_each(label: str, spans: template.KeySpans | Callable[[], templa
                 if not backward:
                     for key_name, _, fwd_pin, bwd_pin in entries:
                         with _pinned(fwd_pin, bwd_pin):
-                            outputs[key_name] = attention_mosaic.forward(
-                                query, key, value, built_spans, hooks, natural=natural, interpret=interpret)
+                            outputs[key_name] = forward()
                 else:
                     with _pinned(entries[0][2]):
-                        fwd_out = (attention_mosaic.forward(
-                            query, key, value, built_spans, hooks, natural=natural, interpret=interpret)
-                            if include_forward else None)
-                        kept = attention_mosaic.forward(
-                            query, key, value, built_spans, hooks, natural=natural,
-                            residuals=template.Kept.SPLIT, interpret=interpret)[1:]
+                        fwd_out = forward() if include_forward else None
+                        out, *saved = forward(residuals=kept)
+                        residuals = (template.OutputResiduals(out, *saved[:2])
+                                     if kept is template.Kept.OUTPUT else tuple(saved))
                     pulled = attention_route.backward if routed else attention_mosaic.backward
                     for key_name, accurate, fwd_pin, bwd_pin in entries:
                         with _pinned(fwd_pin, bwd_pin):
-                            grads = pulled(query, key, value, built_spans, hooks, dout, residuals=kept,
+                            grads = pulled(query, key, value, built_spans, hooks, dout, residuals=residuals,
                                            accurate=accurate, interpret=interpret)
                         got = (grads.query, grads.key, grads.value,
                                floating(grads.score_params, params), grads.initial)
@@ -346,20 +356,6 @@ def _check_spans_each(label: str, spans: template.KeySpans | Callable[[], templa
     _check_arms(ours, reference_one, terms_one, arm_keys, draw, name, seeds)
 
 
-def _check_spans(label: str, spans: template.KeySpans | Callable[[], template.KeySpans], shape, *,
-                 interpret: bool, backward: bool = False, include_forward: bool = False,
-                 form: str = "default", score: tuple = (), gate: bool = False, dtype=jnp.bfloat16,
-                 natural: bool = False, seeds: int | None = None, width: int = 64,
-                 param_rows: int | None = None, pins: tuple | None = None,
-                 target: targets.GpuTarget | None = None, routed: bool = True,
-                 keys: int | None = None, precision: str | None = None):
-    where = target or _INTERPRETED.get()
-    _check_spans_each(
-        label, spans, shape, ((where, form),), interpret=interpret, backward=backward,
-        include_forward=include_forward, score=score, gate=gate, dtype=dtype, natural=natural, seeds=seeds,
-        width=width, param_rows=param_rows, pins=pins, routed=routed, keys=keys, precision=precision)
-
-
 def _document_spans(case: dict, queries: int, keys: int, rows: int) -> template.KeySpans:
     called = {name: value[:rows] if hasattr(value, "shape") else value
               for name, value in arguments(case).items()}
@@ -373,7 +369,7 @@ def _check_hooks(hooks: str, dtype, natural: bool, *, interpret: bool,
     score, gate = FORWARD_HOOKS[hooks]
     rows = 1 if interpret and len(score) + gate > 1 else ROWS
     targets_ = generations or (_INTERPRETED.get(),)
-    _check_spans_each(
+    _check_spans(
         "causal-documents-window", functools.partial(_document_spans, case, queries, keys, rows),
         (rows, queries, 4, 2), [(gen, "default") for gen in targets_], interpret=interpret, score=score,
         gate=gate, dtype=dtype, natural=natural, keys=keys)
@@ -388,7 +384,7 @@ def _check_hooked_backward(hooks: str, *, form: str = "default", interpret: bool
     (rows, heads, kv_heads), seeds = sites[hooks] if interpret else ((ROWS, 4, 2), None)
     rows = 2 if shared else rows
     chosen = arms or ((_INTERPRETED.get(), form),)
-    _check_spans_each(
+    _check_spans(
         "causal-documents-window", functools.partial(_document_spans, case, queries, keys, rows),
         (rows, queries, heads, kv_heads), chosen, interpret=interpret, backward=True,
         score=SCORE_HOOKS[hooks], seeds=seeds, width=width, param_rows=1 if shared else None,
@@ -402,7 +398,7 @@ def _check_call_form(case: str, *, interpret: bool, backward: bool = False, form
     heads = (2, 1) if interpret else (4, 2)
     chosen = arms or ((_INTERPRETED.get(), form),)
     resolved_width = width if width is not None else FORM_WIDTHS.get(chosen[0][1], 64)
-    _check_spans_each(
+    _check_spans(
         case, lambda: template.spans(queries, keys, ROWS, **arguments(call)),
         (ROWS, queries, *heads), chosen, interpret=interpret, backward=backward, width=resolved_width,
         keys=keys)
@@ -417,40 +413,9 @@ def _check_backward(call: str, shape,
     keys = shape[1] if keys is None else keys
     make_spans = ((lambda: template.spans(shape[1], keys, shape[0], **CALLS[call])) if spans is None
                   else (lambda: spans))
-    draw = _drawn(shape, dtype, width, keys=keys, value_width=value_width)
-    arm_keys = [f"{_where_name(where)}-{form}" for where, form in arms]
-    grouped: dict[targets.GpuTarget | str, list[tuple]] = {}
-    for key_name, (where, form) in zip(arm_keys, arms, strict=True):
-        gen_name = where if isinstance(where, str) and where in INTERPRETED_ON else _INTERPRETED.get()
-        accurate, bwd_pin = _backward_form(form, gen_name) if isinstance(form, str) else (False, form)
-        grouped.setdefault(where, []).append((key_name, accurate, bwd_pin))
-
-    def ours(query, key, value, dout):
-        built_spans, hooks = make_spans(), (_dropping(shape) if drop else None)
-        outputs = {}
-        for where, entries in grouped.items():
-            with _device_at(interpret, where):
-                out, *kept_rows = attention_mosaic.forward(
-                    query, key, value, built_spans, hooks, residuals=kept, interpret=interpret)
-                residuals = (template.OutputResiduals(out, *kept_rows[:2])
-                             if kept is template.Kept.OUTPUT else tuple(kept_rows))
-                for key_name, accurate, bwd_pin in entries:
-                    with _pinned(backward=bwd_pin):
-                        grads = attention_mosaic.backward(
-                            query, key, value, built_spans, hooks, dout, residuals=residuals,
-                            accurate=accurate, interpret=interpret)
-                    outputs[key_name] = (grads.query, grads.key, grads.value)
-        return outputs[arm_keys[0]] if len(arms) == 1 else outputs
-
-    def reference_one(query, key, value, dout):
-        built_spans, hooks = make_spans(), (_dropping(shape) if drop else None)
-        _, pull = jax.vjp(lambda q, k, v: template.reference(q, k, v, built_spans, hooks),
-                          query, key, value)
-        return pull(dout)
-
-    form_tag = arms[0][1] if len(arms) == 1 else "+".join(arm_keys)
-    _check_arms(ours, reference_one, gradient_terms(make_spans), arm_keys, draw,
-                f"mosaic backward {call} {form_tag} {kept.name}", SEEDS)
+    _check_spans(call, make_spans, shape, arms, interpret=interpret, backward=True, routed=False,
+                 width=width, value_width=value_width, dtype=dtype, drop=drop, kept=kept, keys=keys,
+                 seeds=SEEDS)
 
 
 def _forward_call(shape, width: int, value_width: int, residuals: template.Kept, *,
@@ -458,13 +423,10 @@ def _forward_call(shape, width: int, value_width: int, residuals: template.Kept,
     rows, tokens, heads, kv_heads = shape
     key_len = tokens if keys is None else keys
     spans = template.spans(tokens, key_len, rows, causal=keys is None)
-    query = jax.ShapeDtypeStruct((rows, tokens, heads, width), jnp.bfloat16)
-    key = jax.ShapeDtypeStruct((rows, key_len, kv_heads, width), jnp.bfloat16)
-    value = jax.ShapeDtypeStruct((rows, key_len, kv_heads, value_width), jnp.bfloat16)
-    op = attention_mosaic.MosaicForward(form="causal" if keys is None else "full", keys=key_len,
-                                        scale=width ** -0.5)
-    return op, op.bind(query, key, value, spans.start, spans.end, None, None, (), (), None,
-                       residuals=residuals, interpret=False)
+    return attention_mosaic.bind_forward(
+        _sd(rows, tokens, heads, width), _sd(rows, key_len, kv_heads, width),
+        _sd(rows, key_len, kv_heads, value_width), spans, None, scale=None, natural=False,
+        residuals=residuals, in_key=False)
 
 
 def block_selected(tokens: int, block: int) -> np.ndarray:
@@ -748,11 +710,11 @@ def test_dropout_forward_and_backward_are_on_par_interpreted():
         *((gen, kept, None) for gen in INTERPRETED_ON for kept in (template.Kept.NONE, template.Kept.SPLIT)),
         ("sm90", template.Kept.NONE, attention_mosaic.Tiles(64, 80, 2, 2, family=WGMMA)),
     ]
-    _check_forward_each("causal", jnp.bfloat16, SHAPES["interpreted"], fwd_arms, natural=False,
+    _check_forward("causal", jnp.bfloat16, SHAPES["interpreted"], fwd_arms, natural=False,
                         interpret=True, drop=True)
-    _check_forward_each("causal", jnp.float16, SHAPES["interpreted"], fwd_arms[:4], natural=False,
+    _check_forward("causal", jnp.float16, SHAPES["interpreted"], fwd_arms[:4], natural=False,
                         interpret=True, drop=True)
-    _check_forward_each("full", jnp.bfloat16, SHAPES["interpreted"], fwd_arms[:2], natural=False,
+    _check_forward("full", jnp.bfloat16, SHAPES["interpreted"], fwd_arms[:2], natural=False,
                         interpret=True, drop=True)
     _check_backward(
         "causal", SHAPES["interpreted"],
@@ -822,7 +784,7 @@ def test_sparse_fp8_tcgen05_fp32_parts_and_relaunch_interpreted():
 
     # Block-selected causal forward+backward on sm90+sm80.
     sp512 = template.spans(512, 512, 1, causal=True, runs=jnp.asarray(block_selected(512, 64)))
-    _check_spans_each("block-selected", sp512, (1, 512, 2, 1),
+    _check_spans("block-selected", sp512, (1, 512, 2, 1),
                       (("sm90", "default"), ("sm90", "fused"), ("sm80", "default")),
                       interpret=True, backward=True, width=64)
 
@@ -850,7 +812,7 @@ def test_sparse_fp8_tcgen05_fp32_parts_and_relaunch_interpreted():
     for width, modes in ((64, (template.Kept.NONE, template.Kept.SPLIT)), (256, (template.Kept.SPLIT,))):
         arms = [(sm100, mode, attention_mosaic.Tiles(
             64, 64, 2, 3 if mode == template.Kept.NONE else 2, family="tcgen05.chunks")) for mode in modes]
-        _check_forward_each("causal", jnp.bfloat16, (1, 192, 2, 1), arms, natural=False, interpret=True,
+        _check_forward("causal", jnp.bfloat16, (1, 192, 2, 1), arms, natural=False, interpret=True,
                             width=width, value_width=width)
 
     # fp32 bf16-parts forward under default precision (plain + softcap).
@@ -862,7 +824,7 @@ def test_sparse_fp8_tcgen05_fp32_parts_and_relaunch_interpreted():
     # 256-wide training relaunch past FOLD_REACH (with and without sinks) on sm90+sm80.
     split_arms = [(gen, template.Kept.SPLIT, None) for gen in INTERPRETED_ON]
     for sinks in (False, True):
-        _check_forward_each("causal", jnp.bfloat16, SHAPES["interpreted"], split_arms, natural=False,
+        _check_forward("causal", jnp.bfloat16, SHAPES["interpreted"], split_arms, natural=False,
                             interpret=True, width=256, value_width=256, query_scale=2.0 ** 16, sinks=sinks)
 
     # Unseen Hopper-class target derives legal tiles and passes forward+backward.
@@ -871,7 +833,7 @@ def test_sparse_fp8_tcgen05_fp32_parts_and_relaunch_interpreted():
         op, ba = _forward_call(SHAPES["interpreted"], 128, 128, residuals=template.Kept.SPLIT)
         picked = op.derived(ba, unseen)
         assert picked is not None and op.legal(ba, picked, unseen)
-    _check_forward_each("causal", jnp.bfloat16, SHAPES["interpreted"],
+    _check_forward("causal", jnp.bfloat16, SHAPES["interpreted"],
                         ((unseen, template.Kept.NONE, None), (unseen, template.Kept.SPLIT, None)),
                         natural=False, interpret=True)
     _check_backward("causal", SHAPES["interpreted"], ((unseen, None),), interpret=True)
@@ -1326,8 +1288,9 @@ def the_forward_runs_back_to_back_at_128_key_tiles_on_a_b200():
 @ON_HOPPER
 @pytest.mark.parametrize(("width", "value_width"), HEAD_WIDTHS)
 def the_forward_is_on_par_at_head_widths_on_an_h100(width, value_width):
-    _check_forward("causal", jnp.bfloat16, SHAPES["compiled"], natural=False, interpret=False,
-                   width=width, value_width=value_width, tiles=_form_tiles("sm90"))
+    _check_forward("causal", jnp.bfloat16, SHAPES["compiled"],
+                   (("sm90", template.Kept.NONE, _form_tiles("sm90")),),
+                   natural=False, interpret=False, width=width, value_width=value_width)
 
 
 @ON_HOPPER

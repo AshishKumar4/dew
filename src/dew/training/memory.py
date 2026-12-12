@@ -725,13 +725,7 @@ def temporaries_factor(mesh: Mesh) -> int:
 
 @dataclasses.dataclass(frozen=True)
 class MemoryMiss:
-    """What a compile of the step at `split` microbatches that did not fit says of the splits above it,
-    every number its own: the bytes a microbatch's rows scale (`scaled`: those its live set states descend
-    from a batch row axis, with those it states no provenance of, `LiveSet`; every temporary where it states
-    no live set, which errs toward a split too coarse, which its compile refuses, never one too fine, which
-    every step would pay for) and the bytes it was short (`shortfall`, its stranding counted, `factor`). A
-    split above it holds its share of them; the next program is XLA's to fuse and schedule again, so the
-    compile at the split this names is its judge."""
+    """A measured shortfall and its estimate of bytes that split with the rows."""
 
     split: int
     scaled: int
@@ -739,13 +733,11 @@ class MemoryMiss:
     factor: int
 
     def fits_at(self, split: int) -> bool:
-        """Whether the temporaries this miss read leave room at `split` microbatches, held at their share,
-        `scaled * self.split / split`."""
+        """Would the smaller batch cover the measured shortfall?"""
         return self.room_at(split) >= 0
 
     def room_at(self, split: int) -> int:
-        """The bytes this miss reads as left at `split` microbatches, its temporaries held at their share
-        (`fits_at`), each byte of temporaries `factor` of them; negative where it reads them short."""
+        """Predicted headroom with scaled buffers at their new share and allocator stranding included."""
         return self.factor * (self.scaled - self.scaled * self.split // split) - self.shortfall
 
 
@@ -938,15 +930,23 @@ class LiveSet:
         scaled = unknown = 0
         made = []
         live, allocation = read.peak()
+        allocation.update(scaled=0, unknown=0, fixed=0)
         for buffer in live:
             if buffer.kind == "parameter":
                 continue
             if buffer.role != "workspace":
                 made.append((buffer.bytes, buffer.op_name, tuple(buffer.names)))
             if any(dimension is None for dimension in buffer.dims):
+                category = "unknown"
                 unknown += buffer.bytes
             elif any(dimension is not None and dimension & rows for dimension in buffer.dims):
+                category = "scaled"
                 scaled += buffer.bytes
+            else:
+                category = "fixed"
+            # Outputs can also scale, but only temporaries reconcile to the assignment's array bytes.
+            if buffer.kind == "temporary":
+                allocation[category] += buffer.bytes
         profile = LiveProfile.of(read.intervals(), rows) if profiled else None
         return LiveSet(scaled, unknown, tuple(made), profile, allocation)
 

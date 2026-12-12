@@ -462,8 +462,9 @@ def _sampled[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], candidate: Ca
                            replicated, split, sampled=True)
     part = jax.ShapeDtypeStruct((), jnp.int32, sharding=replicated)
     given = placed_shapes(batch, placement)
-    return functools.partial(lambda *arguments: watched.trace(*arguments).lower(lowering_platforms=platforms),
-                             *apart(candidate.prepared), given, part)
+    return functools.partial(
+        lambda *arguments: watched._targeted_trace(*arguments).lower(lowering_platforms=platforms),
+        *apart(candidate.prepared), given, part)
 
 
 def _committed[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], candidate: Candidate, placement,
@@ -480,7 +481,7 @@ def _committed[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], candidate: 
     loss, finite = (jax.ShapeDtypeStruct(output.shape, output.dtype, sharding=replicated)
                     for output in operator.itemgetter(1, 3)(candidate.lowered.out_info))
     return functools.partial(
-        lambda *arguments: committing.trace(*arguments).lower(lowering_platforms=platforms),
+        lambda *arguments: committing._targeted_trace(*arguments).lower(lowering_platforms=platforms),
         *apart(candidate.prepared), loss, finite)
 
 
@@ -560,7 +561,7 @@ def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Trai
     programs: list[jcore.Jaxpr] = []
 
     def kept_trace(*arguments):
-        made = jitted.trace(*arguments)
+        made = jitted._targeted_trace(*arguments)
         programs[:] = [made.jaxpr.jaxpr.replace()]
         return made
 
@@ -606,14 +607,14 @@ def prepared_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Tr
     with group_of(state, batch) as (view, rows):
         traced, shapes, records = stepping.loss_shape(view, rows, window, split)
         stepping.staging.refuse_unpipelined(schedule, settings.objective)
-    copies = state_reads(state, traced).casts if narrow and copies_narrow(settings, state) else {}
-    handed = handed_of(stepping, state, records, window, shared=pooled_by_mean(shapes[0]))
-    compute = jax.eval_shape(lambda variables: forward_copies(variables, copies, handed),
-                             state.variables) if copies or handed is not None else None
-    prepared = dataclasses.replace(state, compute=compute)
-    single = view if state.inner is not None else prepared
-    held = window_shapes(single, rows, shapes, records, window=window, split=split,
-                         objective=settings.objective, sampled=stepping.sampled_passes)
+        copies = state_reads(state, traced).casts if narrow and copies_narrow(settings, state) else {}
+        handed = handed_of(stepping, state, records, window, shared=pooled_by_mean(shapes[0]))
+        compute = jax.eval_shape(lambda variables: forward_copies(variables, copies, handed),
+                                 state.variables) if copies or handed is not None else None
+        prepared = dataclasses.replace(state, compute=compute)
+        single = view if state.inner is not None else prepared
+        held = window_shapes(single, rows, shapes, records, window=window, split=split,
+                             objective=settings.objective, sampled=stepping.sampled_passes)
     if state.inner is None:
         prepared = held
     elif held.window is not view.window:

@@ -176,6 +176,9 @@ def test_source_grids_walk_repeated_initial_model_times(kind, extra):
               "use_karras_sigmas": True, **extra}
     schedule = SourceSchedule.from_config(config)
     process, times = schedule.sampling(6)
+    # A JSON number written as 6.0 does not become a valid step count after the integer grid was cached.
+    with pytest.raises(ValueError):
+        schedule.sampling(json.loads("6.0"))
     model_times = np.asarray(process.sampler_schedule.model_time(times[:-1]))
     assert np.count_nonzero(model_times == model_times[0]) > 1
     sigmas = process.sampler_schedule.sigmas(times)
@@ -197,9 +200,13 @@ def test_source_grids_walk_repeated_initial_model_times(kind, extra):
     published.set_timesteps(6)
     published = published.timesteps.clone()
 
-    def source_walk(initial, dtype):
+    @functools.cache
+    def scheduler(dtype):
         library = getattr(module, kind + "Scheduler").from_config(config)
-        source = oracles.oracle_of(library) if dtype == torch.float64 else library
+        return oracles.oracle_of(library) if dtype == torch.float64 else library
+
+    def source_walk(initial, dtype):
+        source = scheduler(dtype)
         source.set_timesteps(6)
         # A pipeline can choose its first sigma by index, without a model-time lookup.
         source.set_begin_index(0)

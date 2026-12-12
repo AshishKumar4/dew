@@ -11,7 +11,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from dew.algebra import rewritten
-from dew.nn.kernels.templates.attention import TILED, Kind, differentiable, floating_params
+from dew.nn.kernels.templates.attention import TILED, Kind, differentiable, floating_params, shifted
 from dew.nn.kernels.templates.attention_algebra import (
     PLAIN,
     WEIGHT_SHIFT,
@@ -260,9 +260,12 @@ def output_delta(out: jax.Array, dout: jax.Array, shift: jax.Array, *,
     transposed fp32 `output_split` buffer (`split_delta`)."""
     o = out.astype(jnp.float32)
     d = dout.astype(jnp.float32)
-    head_shift = shift[:, None, :, None]
-    o = jnp.where(head_shift == 0, o, power2(o, -head_shift))
-    return jnp.swapaxes(rows(read(o, d), d), 1, 2)
+
+    def dot(values):
+        return jnp.swapaxes(rows(read(values, d), d), 1, 2)
+
+    return jax.lax.cond(jnp.any(shift != 0), lambda: dot(shifted(o, -shift[:, None, :, None])),
+                        lambda: dot(o))
 
 
 def split_mass(own: jax.Array, others_total: jax.Array, total: jax.Array, shift: jax.Array) -> jax.Array:

@@ -828,7 +828,6 @@ def test_a_division_asked_to_round_to_nearest_is_stated_through_every_transforma
 EXACTLY_DIVIDED_COMPILES = """
 import json, pathlib, sys
 import jax
-# The backend opened before Dew is imported, as a run's may be.
 jax.devices()
 import jax.numpy as jnp
 from kernel_compile import lowered_for
@@ -845,11 +844,9 @@ for name, divided in (("divided_exactly", divided_exactly), ("plainly", plainly)
     lowered = lowered_for(divided, (spec, spec), "sm90")
     compiling.xla_compiled(lowered, None)
     options = compiling.targeted(lowered, {BACKEND_OPTIONS: "-held=1"})[BACKEND_OPTIONS]
-    # The PTX XLA dumped for its module (`--xla_dump_to`), its divisions' instructions.
     dumped = pathlib.Path(sys.argv[1])
     ptx = "".join(path.read_text() for path in dumped.rglob("*.ptx") if f"jit_{name}" in path.name)
     found[name] = [options, sorted({each for each in ("div.rn.f32", "div.full.f32") if each in ptx})]
-    # What was dumped, where no PTX names the module: the witness's own diagnosis.
     found[name] += [] if ptx else [sorted(path.name.split(".", 2)[-1] for path in dumped.rglob("*")
                                           if path.is_file() and name in path.name)]
 print(json.dumps(found))
@@ -857,17 +854,9 @@ print(json.dumps(found))
 
 
 def test_a_cuda_program_dividing_exactly_compiles_with_fp32_division_rounded_to_nearest(tmp_path):
-    """A program holding a division it asks the GPU to round to nearest (`divided_exactly`), compiled for a
-    compile-only H100 through Dew's one compile (`compiling.xla_compiled`), compiles with XLA:GPU's fp32
-    division rounded to nearest (`compiling.EXACT_DIVISION` among its backend's options,
-    `compiling.targeted`): its PTX divides by `div.rn.f32`, where one dividing plainly keeps XLA:GPU's
-    own `div.full.f32`, and the backend options it was given stay beside it (`options.merged`). Run in a
-    process whose import of Dew names no backend option, as one will once programs state their
-    division."""
+    """A marked division changes rounding in its own program and preserves other backend options."""
     from process_support import fresh
 
-    # A cache of its own: one JAX's persistent cache answered would compile nothing to dump.
-    # XLA dumps a module's PTX where its emitters' dumps take it (`--xla_dump_emitter_re`).
     dumped = tmp_path / "dumped"
     found = fresh(EXACTLY_DIVIDED_COMPILES, str(dumped), cache_dir=tmp_path / "cache",
                   flags=f"--xla_dump_to={dumped} --xla_dump_emitter_re=ptx")
@@ -881,11 +870,14 @@ import jax
 jax.devices()
 import jax.numpy as jnp
 import numpy as np
-from kernel_compile import lowered_for
+from kernel_compile import compiling_for, lowered_for
+from dew import jit
 from dew.diffusion import EpsilonPredictionTransform, MinSNR, Process
 from dew.diffusion.schedules import DiscreteNoiseScheduler
 from dew.nn.division import divided_exactly
+from dew.nn.kernels import formats, generation, options
 from dew.nn.kernels.templates import compiling
+from dew.nn.numerics import NVFP4
 from dew.sampling.guidance import _clipped, _projected_components
 
 process = Process(DiscreteNoiseScheduler(np.linspace(1e-4, 0.02, 1000)), EpsilonPredictionTransform(),
@@ -909,30 +901,38 @@ def divided_gradient(x, y):
 image = jax.ShapeDtypeStruct((2, 4, 8, 8), jnp.float32)
 steps = jax.ShapeDtypeStruct((16,), jnp.int32)
 rows = jax.ShapeDtypeStruct((8, 128), jnp.float32)
+@jax.jit
+def block(x):
+    return formats.NvFp4Block.quantized(x, jnp.float32(2.0 ** -127))
+
+def quantize(x):
+    return block(x)
+
+mesh = jax.sharding.Mesh(generation.compile_only_gpus("sm90"), ("data",))
+with compiling_for("sm90", mesh), generation.run_precision(NVFP4):
+    inputs = jax.ShapeDtypeStruct(rows.shape, rows.dtype, sharding=jax.sharding.NamedSharding(
+        mesh, jax.sharding.PartitionSpec()))
+    program = jit(quantize)
+    assert not compiling.exactly_divided(program.lower(inputs))
+    program.compiled(inputs)
+    ftz = options.owned_program(quantize, step={"xla_gpu_ftz": True})
+    assert not compiling.exactly_divided(ftz._targeted_trace(inputs).lower())
 sites = {apg_projection: (image, image), apg_clip: (image,), min_snr_weight: (steps,),
-         schedule_snr: (steps,), divided_gradient: (rows, rows)}
+         schedule_snr: (steps,), divided_gradient: (rows, rows), quantize: None}
 dumped = pathlib.Path(sys.argv[1])
 found = {}
 for site, specs in sites.items():
-    compiling.xla_compiled(lowered_for(site, specs, "sm90"), None)
+    if specs is not None:
+        compiling.xla_compiled(lowered_for(site, specs, "sm90"), None)
     ptx = "".join(path.read_text() for path in dumped.rglob("*.ptx") if f"jit_{site.__name__}" in path.name)
-    # None where XLA dumped no PTX of the program, so a missing dump never reads as dividing nothing.
     instructions = re.findall(r"\\b(?:div|rcp|r?sqrt)\\.[a-z.]*f(?:32|64)\\b", ptx)
     found[site.__name__] = sorted(set(instructions)) if ptx else None
 print(json.dumps(found))
 """
-"""Each site whose division Dew asks the GPU to round to nearest, compiled for a compile-only H100, by the
-instructions its PTX divides, takes reciprocals and takes square roots with."""
 
 
 def test_each_division_dew_rounds_to_nearest_compiles_so_in_its_own_program(tmp_path):
-    """Each division Dew's numerics ask the GPU to round to nearest (`divided_exactly`): APG's projection and
-    clip (`sampling.guidance`), min-SNR's weight and the schedule's SNR it reads (`diffusion`), and a
-    division's own gradient, compiled for a compile-only H100 in a process whose import of Dew names no
-    backend option: each program's PTX divides fp32 and takes fp32 reciprocals rounded to nearest alone
-    (`div.rn.f32`, `rcp.rn.f32`), the modes every division took under the process flag those sites leaned
-    on; the clip's norm, its square root held apart from the quotient, takes it in float64 rounded to
-    nearest (`sqrt.rn.f64`), never the approximate fp32 root; a program whose PTX went undumped fails it."""
+    """Inspect CUDA rounding in the real callers, including a subnormal NVFP4 tensor scale."""
     from process_support import fresh
 
     dumped = tmp_path / "dumped"
@@ -941,7 +941,7 @@ def test_each_division_dew_rounds_to_nearest_compiles_so_in_its_own_program(tmp_
     rounded = ["div.rn.f32"]
     assert found == {"apg_projection": rounded, "apg_clip": [*rounded, "sqrt.rn.f64"],
                      "min_snr_weight": rounded, "schedule_snr": rounded,
-                     "divided_gradient": [*rounded, "rcp.rn.f32"]}, found
+                     "divided_gradient": [*rounded, "rcp.rn.f32"], "quantize": rounded}, found
 
 
 def test_a_division_asked_to_round_to_nearest_differentiates_as_jax_s_own_division():

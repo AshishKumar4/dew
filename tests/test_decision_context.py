@@ -2,6 +2,7 @@
 pretrained backbone: trained as an adapter, counted in its training work, and served, each request's
 answer read from its own context."""
 
+import contextlib
 import dataclasses
 import functools
 import itertools
@@ -79,8 +80,14 @@ def opened(variables, value: float = 1.0):
 def windows_of(objective: DecisionObjective, rows, count: int = 6) -> list[dict]:
     """The first `count` windows `objective`'s data packs of `rows` as its evaluation reads them, in
     order, each window as many rows as its bounds allow."""
-    reader = decision_rows(rows, None, rows, objective=objective.data(), tokens=objective.layout.max_len)
-    return list(itertools.islice(reader.val(DataPartition()), count))
+    from dew.data import Memory
+    from dew.data.compile import held
+    from dew.decision import decisions
+
+    chain = Memory([{"example": row} for row in rows]).read("memory").pipe(decisions)
+    read = held(chain.batch(tokens=objective.layout.max_len), objective=objective.data())
+    with contextlib.closing(read(DataPartition())) as stream:
+        return list(itertools.islice(stream, count))
 
 
 PACKED_CONTEXT_SEEDS = 128
@@ -120,8 +127,7 @@ def packed_arms(packed: DecisionObjective, alone: DecisionObjective, rows):
                 for row in range(1, int(segments.max()) + 1):
                     own = np.asarray(batch["tokens"])[window][segments == row]
                     note = context[window][contexts[window] == row]
-                    parts = (bytes(part.astype(np.uint8)) for part in (own, note))
-                    key = b"\0".join(parts).decode(errors="replace")
+                    key = f"{own.tobytes().hex()}:{note.tobytes().hex()}"
                     if key not in seen:
                         seen.add(key)
                         mask = (owners[window] == row)[:, None] & options[window]

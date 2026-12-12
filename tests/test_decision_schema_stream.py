@@ -63,10 +63,6 @@ def labelled() -> list[Example]:
             for (state, label), schema in zip(ROWS, itertools.cycle(SCHEMAS))]
 
 
-def text(tokens) -> str:
-    return TOKENIZER.decode(list(tokens))
-
-
 PACKED_SCHEMA_SEEDS = 256
 """Check 1's declared seeds for packed rows reading their own schemas against each row alone, sized
 paired (`seeds_for` with the packed windows as `dew_fn`) on armada at its windows (`PACKED_SCHEMA_WINDOWS`,

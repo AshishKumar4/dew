@@ -1292,6 +1292,13 @@ def token_trainer(directory: Path, tracker: RecordingTracker | None = None,
                    checkpoints=Checkpoints(str(directory), keep=8), tracker=tracker)
 
 
+def token_phases_of_records(end=None, first_end=50):
+    first, second = (Pipeline(Memory(Indexed(tag, 64))).shuffle(seed).repeat()
+                     for tag, seed in ((1, 0), (2, 1)))
+    until = Tokens(end) if end is not None else None
+    return phases(Phase(first, Tokens(first_end)), Phase(second, until)).batch(8)
+
+
 def test_a_cooldown_branch_ends_a_schedules_stage_where_a_run_decayed_there_does(tmp_path):
     """A cooldown branch from before a schedule's first stage ends trains on across its end, the stage
     ending at the step whose commit brings the branch's own committed tokens to its 50, as a run's
@@ -1299,9 +1306,7 @@ def test_a_cooldown_branch_ends_a_schedules_stage_where_a_run_decayed_there_does
     same steps scores, and the run it left trains on as one with no cooldown."""
     from dew.training.cooldown import Cooldowns
 
-    first = Pipeline(Memory(Indexed(1, 64))).shuffle(0).repeat()
-    second = Pipeline(Memory(Indexed(2, 64))).shuffle(1).repeat()
-    data = phases(Phase(first, Tokens(50)), Phase(second)).batch(8)
+    data = token_phases_of_records()
     held_out = Pipeline(Memory(Indexed(3, 16))).batch(8)
 
     def run(optimizer, steps: int, tracker=None, cooldowns=None):
@@ -1334,9 +1339,7 @@ def test_a_cooldown_branch_past_a_schedules_last_tokens_records_no_score(tmp_pat
     runs out does, and the run ends at its own end as one with no cooldown."""
     from dew.training.cooldown import Cooldowns
 
-    first = Pipeline(Memory(Indexed(1, 64))).shuffle(0).repeat()
-    second = Pipeline(Memory(Indexed(2, 64))).shuffle(1).repeat()
-    data = phases(Phase(first, Tokens(30)), Phase(second, Tokens(60))).batch(8)
+    data = token_phases_of_records(60, first_end=30)
     held_out = Pipeline(Memory(Indexed(3, 16))).batch(8)
 
     def run(tracker=None, cooldowns=None):
@@ -1397,9 +1400,7 @@ def test_a_configured_run_on_a_schedule_ends_where_its_data_does(tmp_path):
     from dew.config import RunConfig, TrainerConfig
     from dew.optim import OptimConfig
 
-    first = Pipeline(Memory(Indexed(1, 64))).shuffle(0).repeat()
-    second = Pipeline(Memory(Indexed(2, 64))).shuffle(1).repeat()
-    data = phases(Phase(first, Tokens(50)), Phase(second, Tokens(80))).batch(8)
+    data = token_phases_of_records(80)
     fitted = token_trainer(tmp_path / "fitted").fit(data)
     config = RunConfig(optim=OptimConfig(optimizer=AdamW(), lr=1e-3),
                        trainer=TrainerConfig(checkpoint_dir=str(tmp_path / "configured"),
@@ -1450,19 +1451,17 @@ def test_a_ramped_run_lands_where_the_fixed_batch_runs_stitched_together_land(tm
 def test_a_ramped_run_killed_mid_ramp_lands_where_the_run_nobody_stopped_lands(tmp_path):
     """The ramp's position is the data position, so a restart continues the
     schedule where it was: same stage, same records, same parameters."""
-    records, seed, steps = 4096, 5, 8
+    from scenario_contract import kept_until
 
-    whole = regression_trainer(tmp_path / "whole").fit(
-        ramped(indexed_data(records, FINAL, seed), RAMP), steps=steps, log_every=100,
-        checkpoint_every=None)
+    directory = tmp_path / "whole"
+    steps = 8
+    def data():
+        return ramped(indexed_data(4096, FINAL, 5), RAMP)
 
-    # Killed inside the second stage, two steps past its last checkpoint.
-    regression_trainer(tmp_path / "resumed").fit(
-        ramped(indexed_data(records, FINAL, seed), RAMP), steps=5, log_every=100,
-        checkpoint_every=3)
-    resumed = regression_trainer(tmp_path / "resumed").fit(
-        ramped(indexed_data(records, FINAL, seed), RAMP), steps=steps, log_every=100,
-        checkpoint_every=3)
+    whole = regression_trainer(directory).fit(data(), steps=steps, log_every=100, checkpoint_every=5)
+    # The retained checkpoint is inside the second stage, at the same five-step stop as the killed run.
+    resumed = regression_trainer(kept_until(directory, "resumed")).fit(data(), steps=steps, log_every=100,
+                                                                       checkpoint_every=3)
 
     assert int(resumed.step) == steps
     assert_same(parameters(whole), parameters(resumed),
@@ -1897,6 +1896,31 @@ def test_dews_weighted_selection_reads_the_records_grains_mix_reads(weights, len
         ProportionalSelection((*lengths[:-1], 0), weights)
 
 
+@pytest.mark.parametrize("by", ["records", "tokens"])
+def test_a_member_absent_from_a_restored_mix_starts_at_its_first_row(by):
+    """Restoring the same snapshot to a live or a freshly opened mix gives the same suffix, including
+    a new member which the live mix has already opened and read."""
+    from dew.data.mixing import KeyedMix, TokenDeficit
+
+    def reader(keys):
+        parents = [pygrain.MapDataset.source([{"id": f"{key}{i}"} for i in range(12)]).to_iter_dataset()
+                   for key in keys]
+        weights = [1] * len(keys)
+        return iter(KeyedMix(parents, weights, keys) if by == "records" else
+                    TokenDeficit(parents, weights, keys, tokens=lambda row: 1, names=keys, labels=keys,
+                                 streaks=[None] * len(keys)))
+
+    with contextlib.closing(reader(["a"])) as old, contextlib.closing(reader(["a", "b"])) as live:
+        next(old)
+        saved = old.get_state()
+        list(itertools.islice(live, 6))
+        live.set_state(saved)
+        with contextlib.closing(reader(["a", "b"])) as fresh:
+            fresh.set_state(saved)
+            assert [r["id"] for r in itertools.islice(live, 6)] == [
+                r["id"] for r in itertools.islice(fresh, 6)]
+
+
 @pytest.mark.parametrize("weights, sizes", [((1, 10, 15), (50, 200, 400)), ((1.0, 1.0), (300, 40)),
                                             ((0.3, 0.7), (1000, 1000))])
 def test_an_epoch_of_repeated_corpora_ends_where_grains_mix_has_read_every_one_once(weights, sizes):
@@ -2126,19 +2150,16 @@ def test_a_finite_mixture_resumed_after_a_member_ends_reads_what_the_uninterrupt
     chain = mix([first.repeat(1), second.repeat(1)], weights=[1, 3], by=by).batch(1)
     data = compile(chain, read=read, loading=READ)
 
-    def ids(stream) -> list[int]:
-        return [int(batch["id"][0]) for batch in stream]
-
     with contextlib.closing(data.train(DataPartition())) as whole:
-        expected = ids(whole)
+        expected, states = [], []
+        for batch in whole:
+            expected.append(int(batch["id"][0]))
+            states.append(whole.get_state())
     assert len(expected) > 1
-    for step in range(1, len(expected)):
-        with contextlib.closing(data.train(DataPartition())) as stopped:
-            assert ids(itertools.islice(stopped, step)) == expected[:step]
-            state = stopped.get_state()
+    for step, state in enumerate(states[:-1], 1):
         with contextlib.closing(data.train(DataPartition())) as resumed:
             resumed.set_state(state)
-            assert ids(resumed) == expected[step:]
+            assert [int(batch["id"][0]) for batch in resumed] == expected[step:]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2287,79 +2308,33 @@ def test_a_token_mixture_recurring_in_a_phase_the_token_clock_opens_continues_ea
 
 
 @pytest.mark.parametrize("read", ["memory", "indexed", "streamed"])
-@pytest.mark.parametrize("short", ["one row", "a hundred taken to one"])
-def test_a_mix_ends_after_its_first_exhausted_members_last_record_whatever_its_read(read, short):
-    """A mix's rows do not depend on how it is read: it ends at the position after its first exhausted
-    member's last record, as Grain's map mix does (data.md §3). Corpora of 100 rows and 1 at weights 2
-    and 1 read A, A, B, and end, the one row a corpus of one or a hundred taken to one (`Pipeline.take`,
-    counted as an epoch is, `dew.data.epochs.held_records`); a streamed read went on to A, A, until B's
-    second pull failed (spec alignment 2026-11-15, data.md's first finding), and past a member a take
-    bounds (train 898's review, row 6701)."""
-    many = Memory([{"id": index} for index in range(100)])
-    one = (Memory([{"id": 1000}]) if short == "one row"
-           else Pipeline(Memory([{"id": 1000 + index} for index in range(100)])).take(1))
-    passed = held(mix([many, one], weights=[2, 1]).batch(1).read(read).loading(READ))(DataPartition())
-    try:
-        read_ids = [value for batch in ids(passed) for value in batch]
-    finally:
-        passed.close()
-    assert read_ids == [0, 1, 1000]
+def test_a_mix_ends_after_its_first_exhausted_members_last_record_whatever_its_read(read, tmp_path):
+    many, one = ([{"id": start + i} for i in range(size)] for start, size in ((0, 100), (1000, 1)))
 
+    def mixed(left, right):
+        return mix([left, right], weights=[2, 1]).batch(1).read(read).loading(READ)
 
-def test_a_streamed_training_read_of_a_mix_reads_each_member_on_without_end():
-    """A training read of a streamed mix reads each of its members on without end, past the mix's one end
-    where the indexed selection stops: corpora of 100 rows and 1 at weights 2 and 1 read
-    A, A, B, A, A, B. So no position a training read saves meets that end, and one saved before it was
-    made the mix's (spec alignment 2026-11-15) continues as it did (row 6702)."""
-    many = Memory([{"id": index} for index in range(100)])
-    one = Memory([{"id": 1000}])
-    reader = compile(mix([many, one], weights=[2, 1]).batch(1), read="streamed",
-                     loading=READ).train(DataPartition())
-    try:
-        assert [int(batch["id"][0]) for batch in itertools.islice(reader, 6)] == [0, 1, 1000, 2, 3, 1000]
-    finally:
-        reader.close()
+    def assert_pass(chain):
+        with contextlib.closing(held(chain)(DataPartition())) as reader:
+            assert ids(reader) == [[0], [1], [1000]]
 
-
-@pytest.mark.parametrize("read", ["indexed", "streamed"])
-def test_an_unseeded_mix_of_indexed_files_ends_at_its_share_spans_whatever_its_read(tmp_path, read):
-    """An unseeded mix of JSON-lines files indexed by their provisioned offsets, 100 rows and 1 at weights 2
-    and 1, ends at its members' share-spans, A, A, B, read by index or streamed: a streamed read counts each
-    indexed member's rows at the start, from its offset index, where it read on to A, A until the short
-    file's next pull failed (train 921's review, F3)."""
-    sources = []
-    for name, count, first in (("many", 100, 0), ("one", 1, 1000)):
-        rows = "".join(f'{{"id": {first + index}}}\n' for index in range(count))
-        (tmp_path / f"{name}.jsonl").write_text(rows)
-        source = Files(str(tmp_path / f"{name}.jsonl"), format="jsonl")
-        source.provision()
-        sources.append(Pipeline(source))
-    many, one = sources
-    passed = held(mix([many, one], weights=[2, 1]).batch(1).read(read).loading(READ))(DataPartition())
-    try:
-        read_ids = [value for batch in ids(passed) for value in batch]
-    finally:
-        passed.close()
-    assert read_ids == [0, 1, 1000]
-
-
-def test_a_streamed_unseeded_mix_of_a_file_with_no_length_is_refused_or_provisioned(tmp_path):
-    """An unseeded mix ends at its members' share-spans, so its streamed read requires each member's length
-    (data.md §10's length rule): a JSON-lines file with no provisioned index is refused, naming the
-    preparation, where it read on to a different end than its indexed read; provisioned, as a pass read
-    once and `fit` provision it, the mix reads to its share-spans."""
-    for name, count, first in (("many", 100, 0), ("one", 1, 1000)):
-        rows = "".join(f'{{"id": {first + index}}}\n' for index in range(count))
-        (tmp_path / f"{name}.jsonl").write_text(rows)
-
-    def chain():
-        many, one = (Pipeline(Files(str(tmp_path / f"{name}.jsonl"), format="jsonl"))
-                     for name in ("many", "one"))
-        return mix([many, one], weights=[2, 1]).batch(1)
-
-    with pytest.raises(ValueError):
-        compile(Pipeline(Memory([{"id": 0}])).repeat().batch(1), validation=chain(), read="streamed",
-                loading=READ)
-    # A pass read once provisions what its read needs, as `fit` does.
-    with contextlib.closing(held(chain().read("streamed").loading(READ))(DataPartition())) as reader:
-        assert [value for batch in ids(reader) for value in batch] == [0, 1, 1000]
+    memory = mixed(Memory(many), Memory(one))
+    assert_pass(memory)
+    assert_pass(mixed(Memory(many), Pipeline(Memory([{"id": 1000 + i} for i in range(100)])).take(1)))
+    if read == "streamed":
+        with contextlib.closing(compile(memory).train(DataPartition())) as reader:
+            assert taken(reader, 6) == [[0], [1], [1000], [2], [3], [1000]]
+    if read != "memory":
+        sources = []
+        for name, records in (("many", many), ("one", one)):
+            path = tmp_path / f"{name}.jsonl"
+            path.write_text("".join(json.dumps(row) + "\n" for row in records))
+            sources.append(Files(str(path), format="jsonl"))
+        files = mixed(*sources)
+        if read == "streamed":
+            with pytest.raises(ValueError):
+                compile(Pipeline(Memory(one)).repeat().batch(1), validation=files, read=read, loading=READ)
+            assert_pass(files)  # An ordinary held-out pass provisions the missing offsets.
+        for source in sources:
+            source.provision()
+        assert_pass(mixed(*sources))

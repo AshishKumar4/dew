@@ -88,6 +88,11 @@ def owning() -> contextlib.AbstractContextManager[Owner]:
     return _held_as(_OWNER, Owner())
 
 
+def called_name(name: str) -> str:
+    """JAX names a trace directly and wraps a backend call in jit(...)."""
+    return name[4:-1] if name.startswith("jit(") and name.endswith(")") else name
+
+
 @dataclass(frozen=True)
 class Program:
     """One trace, lowering or backend operation with its caller, thread and compile scope.
@@ -104,8 +109,7 @@ class Program:
 
     @property
     def called(self) -> str:
-        """Its function's name as its trace names it, a backend compile's `jit(<name>)` unwrapped."""
-        return self.name[4:-1] if self.name.startswith("jit(") and self.name.endswith(")") else self.name
+        return called_name(self.name)
 
 
 BACKEND = "/jax/core/compile/backend_compile_duration"
@@ -231,16 +235,7 @@ def executable_only() -> Iterator[None]:
 
 
 class Compiles:
-    """Counts the programs jitted functions named `name` need while it is open (every function's with
-    None), each compiled or fetched from the persistent compilation cache, as JAX reports them
-    (`EVENTS`' backend compile, which names a function `jit(<name>)`): what a warm-up costs, or a compile
-    a measured run should not have paid. `programs` holds every program it heard, the ones traced beside
-    the ones compiled.
-
-        with Compiles("_stepped") as compiles:
-            server.run()
-        assert compiles.count == 0
-    """
+    """Record JAX trace and backend events for one function, or all functions when given None."""
 
     COUNTED: ClassVar[frozenset[str]] = frozenset({"traced", "compiled"})
     """The kinds of `EVENTS` it holds a program for."""
@@ -273,8 +268,8 @@ class Compiles:
               cache: str | None = None) -> None:
         """An event of kind `kind` (`EVENTS`') that took `duration_secs`, as JAX's metadata names it, a
         compile's read of the persistent cache `cache` (`Program.cache`)."""
-        # A trace names its function bare, a backend compile `jit(<name>)`.
-        named = self.name is None or metadata.get("fun_name") in (self.name, f"jit({self.name})")
+        function = str(metadata.get("fun_name"))
+        named = self.name is None or self.name in (function, called_name(function))
         if kind in self.COUNTED and named:
             # Its callers' frames walked bare from this one's caller, no source line read for any
             # (`traceback.extract_stack` stats each frame's file and reads its line: up to 0.9 s a step of
@@ -285,7 +280,7 @@ class Compiles:
                                          or name == __file__ or "contextlib" in name):
                 frame = frame.f_back
             where = "?" if frame is None else f"{frame.f_code.co_filename}:{frame.f_lineno}"
-            self.programs.append(Program(kind, str(metadata.get("fun_name")), duration_secs, where,
+            self.programs.append(Program(kind, function, duration_secs, where,
                                          threading.current_thread().name, _SPAN.get(), _OWNER.get(), cache))
 
 
@@ -310,11 +305,14 @@ class Costs(Ledger):
             return
         self.elapsed[kind] = self.elapsed.get(kind, 0.) + duration_secs
         if kind == "compiled":
-            self.hits += cache == "loaded"
-            self.misses += cache == "missed"
-            self.built += cache != "loaded"
-            route = "loaded" if cache == "loaded" else "built"
-            self.elapsed[route] = self.elapsed.get(route, 0.) + duration_secs
+            self.backend_call(duration_secs, metadata, cache)
+
+    def backend_call(self, seconds: float, metadata: Mapping[str, str | int], cache: str | None) -> None:
+        self.hits += cache == "loaded"
+        self.misses += cache == "missed"
+        self.built += cache != "loaded"
+        route = "loaded" if cache == "loaded" else "built"
+        self.elapsed[route] = self.elapsed.get(route, 0.) + seconds
 
     @property
     def totals(self) -> dict[str, float]:

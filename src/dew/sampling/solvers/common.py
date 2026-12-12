@@ -192,83 +192,40 @@ def _split(weights: np.ndarray, dtype) -> np.ndarray:
     return np.stack([high, (scaled - high.astype(np.float64)).astype(dtype), powers.astype(dtype)], axis=-1)
 
 
-def _weighed_terms(row: jax.Array, operands: Sequence[Sequence[jax.Array]],
-                   residuals: Sequence[tuple[int, jax.Array]] = ()
-                   ) -> tuple[list[tuple[jax.Array, jax.Array]], list[jax.Array]]:
-    """A solved step's sum of `operands`, each column's weighed by its entry of `row` (`[columns, 3]`, each
-    weight as the triple `_split` makes), as `dew.nn.aligned`'s terms and their powers: each column's weight
-    two terms, its pair's parts, beside its operand (a history's difference's second negated), under the
-    weight's power, and each of `residuals` (what a term's own rounding dropped, `Moved.low`) its column's
-    high part's. An operand the row weighs by zero is read as zero: one the step does not take (an unused
-    conversion's overflow, a history slot not yet filled) adds nothing, not its zero product's NaN."""
+def _summed(row: jax.Array, operands: Sequence[Sequence[jax.Array]],
+            residuals: Sequence[tuple[int, jax.Array]] = ()) -> jax.Array:
+    """Sum the products under each split weight's exponent. Only the primal carries residuals
+    from the shifted differences. A column of weight zero ignores even an overflowing operand."""
     terms: list[tuple[jax.Array, jax.Array]] = []
     powers: list[jax.Array] = []
 
-    def weighed(index: int, part: jax.Array, parts: Sequence[jax.Array]) -> None:
-        weight = row[index]
-        held = jnp.where(weight[0] == 0, jnp.zeros_like(part), part)
-        power = weight[2].astype(jnp.int32)
-        terms.extend((one, held) for one in parts)
-        powers.extend([power] * len(parts))
+    def weighed(index, part, weights):
+        held = jnp.where(row[index, 0] == 0, jnp.zeros_like(part), part)
+        terms.extend((weight, held) for weight in weights)
+        powers.extend([row[index, 2].astype(jnp.int32)] * len(weights))
 
-    for index, operand in enumerate(operands):
-        for sign, part in zip((1, -1), operand, strict=False):
-            weighed(index, part, [sign * row[index, 0], sign * row[index, 1]])
+    for index, parts in enumerate(operands):
+        for sign, part in zip((1, -1), parts, strict=False):
+            weighed(index, part, (sign * row[index, 0], sign * row[index, 1]))
     for index, residual in residuals:
-        weighed(index, residual, [row[index, 0]])
-    return terms, powers
-
-
-def _sum(row: jax.Array, terms: Sequence[jax.Array], residuals: Sequence[tuple[int, jax.Array]] = ()
-         ) -> jax.Array:
-    """The step's sum of `terms`, one a column, and `residuals` weighed by `row` (`_formed`)."""
-    return _formed(row, [(term,) for term in terms], residuals)
-
-
-def _formed(row: jax.Array, operands: Sequence[Sequence[jax.Array]],
-            residuals: Sequence[tuple[int, jax.Array]] = ()) -> jax.Array:
-    """The step's linear form in `operands` (a history's difference two, weighed by its weight and its
-    negation, so the two cancel before any rounding: their tangents of 2^127 cancel beside a least normal's)
-    and `residuals`, weighed by `row` (`_weighed_terms`), every product exact and aligned to the largest under
-    its weight's power, summed with every rounding carried and added back once (`aligned.aligned_sum`'s
-    compensated form; Dot2): no product or partial sum leaves the float's range where the sum does not, and a
-    product left once larger ones cancel keeps its digits (2^100, -2^100 and 2^-100 over unit terms read
-    2^-100; a weight below the format's normals keeps its digits; a weight past its top, -2^141 over a zero
-    difference, reads 0). A plain float32 sum rounds each term onto the grid of the largest so far, where a
-    shifted difference's rounding is lost (a UniPC step summed plainly errs more than compensated). A map
-    linear in its operands (`linear_map`): its tangent the same sum of the tangents, its transpose each part's
-    weight times the cotangent summed back to the part's type (`_spread_to`, compensated), so
-    `jax.linear_transpose` reads it (a clean prediction of one pixel beside a sample of two pulled back to its
-    own shape)."""
-    columns = tuple(index for index, _ in residuals)
-    moving = (tuple(tuple(operand) for operand in operands), tuple(residual for _, residual in residuals))
-    return linear_map(functools.partial(_summed, columns=columns),
-                      functools.partial(_sum_pulled, types=jax.tree.map(_typed, moving), columns=columns),
-                      row, moving)
-
-
-def _summed(row: jax.Array, moving, *, columns: tuple[int, ...]) -> jax.Array:
-    """`_sum`'s value of its operands and residuals (`moving`), each residual beside its column of
-    `columns`."""
-    operands, residuals = moving
-    terms, powers = _weighed_terms(row, operands, tuple(zip(columns, residuals, strict=True)))
+        weighed(index, residual, (row[index, 0],))
     return aligned_sum(terms, powers=powers, compensated=True)
 
 
-def _sum_pulled(row: jax.Array, cotangent: jax.Array, *, types, columns: tuple[int, ...]):
-    """`_sum`'s transpose: each operand's parts' weight (its pair, a history's second negated) times
-    `cotangent`, each residual's its column's high part's, summed to the part's type (`_spread_to`,
-    compensated), zero where the row weighs its column by zero."""
-    def pulled(index: int, like: jax.ShapeDtypeStruct, weights: list[jax.Array]) -> jax.Array:
-        spread = _spread_to(cotangent, weights, like, row[index, 2].astype(jnp.int32))
+def _sum(row: jax.Array, terms: Sequence[jax.Array | None], residuals: Sequence[tuple[int, jax.Array]] = ()
+         ) -> jax.Array:
+    return _summed(row, [() if term is None else (term,) for term in terms], residuals)
+
+
+def _sum_pulled(row: jax.Array, cotangent: jax.Array, *, types):
+    """Transpose each weighted operand back to its own (possibly broadcast or sharded) shape."""
+    def pulled(index, sign, like):
+        spread = _spread_to(cotangent, (sign * row[index, 0], sign * row[index, 1]), like,
+                            row[index, 2].astype(jnp.int32))
         return jnp.where(row[index, 0] == 0, jnp.zeros_like(spread), spread)
 
-    operands, residuals = types
-    return (tuple(tuple(pulled(index, like, [sign * row[index, 0], sign * row[index, 1]])
-                        for sign, like in zip((1, -1), operand, strict=False))
-                  for index, operand in enumerate(operands)),
-            tuple(pulled(index, like, [row[index, 0]])
-                  for index, like in zip(columns, residuals, strict=True)))
+    return tuple(tuple(pulled(i, sign, like) for sign, like in zip((1, -1), parts, strict=False))
+                 for i, parts in enumerate(types))
 
 
 def _spread_to(cotangent: jax.Array, weights: Sequence[jax.Array], like: jax.ShapeDtypeStruct,
@@ -326,7 +283,7 @@ class Apart(NamedTuple):
         return (self.whole == 0) & (self.a != self.b) & self.finite & (weight[0] != 0)
 
 
-Term = jax.Array | Moved | Apart
+Term = jax.Array | Moved | Apart | None
 """A term a solved step weighs (`_weighted`)."""
 
 
@@ -356,7 +313,7 @@ def _weighted(row: jax.Array, terms: Sequence[Term], timed: jax.Array | None = N
     `timed`, where given, is the row's weights as the walk forms them from its times (`_timed_weights`):
     the step's derivatives in them are theirs, at every order."""
     # Each shifted difference's rounding weighed beside it, among the weights' residuals (`Moved.low`).
-    total = _sum(row, [term if isinstance(term, jax.Array) else term.whole for term in terms],
+    total = _sum(row, [term.whole if isinstance(term, (Moved, Apart)) else term for term in terms],
                  [(index, term.low) for index, term in enumerate(terms) if isinstance(term, Moved)])
     # The row's weights of the terms alone, its further columns (a shift, a kept weight) none of them. Every
     # product is formed exact from its factors' bits (`_sum`), so none flushes; a history's difference the
@@ -385,8 +342,10 @@ def _weighted(row: jax.Array, terms: Sequence[Term], timed: jax.Array | None = N
     # x = m = 1, their tangents 2^127 and -2^127) and each history's difference as its two
     # operands; and, where the row moves with the walk's times (`timed`), in them.
     operands = tuple((term.a, term.b) if isinstance(term, Apart) else
-                     (term.x,) if isinstance(term, Moved) else (term,) for term in terms)
-    formed = _formed(partnered, operands)
+                     (term.x,) if isinstance(term, Moved) else () if term is None else (term,)
+                     for term in terms)
+    formed = linear_map(_summed, functools.partial(_sum_pulled, types=jax.tree.map(_typed, operands)),
+                        partnered, operands)
     if timed is not None:
         moving = _partnered(row, terms, timed)
         # The weights as the walk forms them from its times, in a term of no value: its derivatives at every
@@ -562,14 +521,20 @@ def _tabled(x, depth: int, row: Rows, columns: int, orders: Sequence[int], alpha
     float64, `depth` points of rates back, and split in `x`'s dtype (`_split`), so a float64 walk weighs in
     float64 (ledger 2063); a grid of one point's none."""
     dtype = at_least_fp32(x.dtype)
-    ones = np.ones(depth - 1)
-    alphas, sigmas = np.concatenate([ones, alpha]), np.concatenate([ones, sigma])
-    rows = np.zeros((len(orders), columns))
-    with np.errstate(divide="ignore", invalid="ignore"):
-        for i, order in enumerate(orders):
-            rows[i] = row(np, order, alphas[i:i + depth], sigmas[i:i + depth], alpha[i + 1], sigma[i + 1])
+    orders_at = np.asarray(orders, np.int32)
+    rows = np.empty((len(orders), columns), np.float64)
+    if len(orders):
+        def histories(rates):
+            padded = np.pad(rates[:-1], (depth - 1, 0), constant_values=1)
+            return np.lib.stride_tricks.sliding_window_view(padded, depth).T
+
+        alphas, sigmas = histories(alpha), histories(sigma)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            for order in np.unique(orders_at):
+                at = np.flatnonzero(orders_at == order)
+                rows[at] = row(np, int(order), alphas[:, at], sigmas[:, at], alpha[at + 1], sigma[at + 1]).T
     return Tabled(jnp.zeros((depth, *x.shape), x.dtype), jnp.ones((depth,), dtype), jnp.ones((depth,), dtype),
-                  jnp.asarray(_split(rows, dtype)), jnp.asarray(orders, jnp.int32), jnp.zeros((), jnp.int32))
+                  jnp.asarray(_split(rows, dtype)), jnp.asarray(orders_at), jnp.zeros((), jnp.int32))
 
 
 def _timed_weights(state: Tabled, row: Rows, depth: int, alpha_t: jax.Array, sigma_t: jax.Array

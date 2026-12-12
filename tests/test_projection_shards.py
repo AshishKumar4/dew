@@ -167,13 +167,16 @@ def test_each_pass_uses_local_rows_and_leaves_its_reduced_matrix_gradient_partia
     """An exact two-pass product with an already gathered FSDP matrix. Both contributions
     leave the map as partial sums. Only the transpose of the gather reduces them."""
     from dew.nn.kernels.projections import shard_placement
+    from dew.nn.precision import biased
     from dew.nn.sharding import gathered_over, on_shards
 
     mesh = Mesh(np.asarray(jax.devices()[:2]), ("fsdp",), axis_types=(jax.sharding.AxisType.Explicit,))
     split = PartitionSpec("fsdp")
     x, w, dy = (np.arange(64, dtype=np.float32).reshape(8, 8) % modulus - 2 for modulus in (5, 7, 3))
 
-    def step(x, matrix):
+    bias = np.arange(8, dtype=np.float32)
+
+    def step(x, matrix, bias):
         held = gathered_over(matrix, split, {"fsdp"})
         assert shard_placement(x, (matrix,), ((),)) is None
         assert shard_placement(x.T, (held,), ((),)) is None
@@ -184,14 +187,16 @@ def test_each_pass_uses_local_rows_and_leaves_its_reduced_matrix_gradient_partia
         assert local.shape == (4, 8)
 
         def project(v):
-            return on_shards(jnp.matmul, rows, (v, held), gathered=weights)
+            return biased(on_shards(jnp.matmul, rows, (v, held), gathered=weights), bias)
 
         return project(x) + project(x + 1)
 
     with jax.set_mesh(mesh), placing(LAYOUT):
-        inputs = tuple(jax.device_put(value, split) for value in (x, w, dy))
-        out, dx, dw = jax.jit(with_gradients(step))(*inputs)
-    np.testing.assert_array_equal(out, (2 * x + 1) @ w)
+        inputs = [jax.device_put(value, split if value.ndim == 2 else PartitionSpec())
+                  for value in (x, w, bias, dy)]
+        out, dx, dw, db = jax.jit(with_gradients(step))(*inputs)
+    np.testing.assert_array_equal(out, (2 * x + 1) @ w + 2 * bias)
+    np.testing.assert_array_equal(db, 2 * dy.sum(axis=0))
     np.testing.assert_array_equal(dx, 2 * dy @ w.T)
     np.testing.assert_array_equal(dw, (2 * x + 1).T @ dy)
 
@@ -205,10 +210,11 @@ class _LoopProjection(nn.Module):
         from dew.nn.joined import beside_dense, side_by_side
 
         def dense(name, width):
-            return Dense(width, use_bias=False, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16, name=name)
+            return Dense(width, use_bias=self.form == "biased", dtype=jnp.bfloat16,
+                         param_dtype=jnp.bfloat16, name=name)
 
         layers = [dense(name, entry["kernel"].shape[1]) for name, entry in self.variables["params"].items()]
-        if self.form == "dense":
+        if self.form in ("dense", "biased"):
             return layers[0](x)
         if self.form == "qkv":
             plan = side_by_side(layers, x)
@@ -219,7 +225,15 @@ class _LoopProjection(nn.Module):
         return out
 
 
-@pytest.mark.parametrize("form", ["dense", "qkv", "gated_mlp"])
+def _transfers(compiled):
+    from dew.telemetry.instrumentation import hlo_instructions
+    from dew.telemetry.trace import collective
+
+    return [(kind, op) for op in hlo_instructions(compiled).values()
+            if (kind := collective(op.op)) and not op.op.endswith("-start")]
+
+
+@pytest.mark.parametrize("form", ["dense", "biased", "qkv", "gated_mlp"])
 def test_a_gathered_projection_launches_without_per_pass_weight_collectives(form):
     """Two passes on sm103. Read the emitted calls and count the compiled transfers per weight."""
     from collections import Counter
@@ -232,12 +246,15 @@ def test_a_gathered_projection_launches_without_per_pass_weight_collectives(form
     mesh = _device("sm103", (("fsdp", 2),))
     mesh = Mesh(mesh.devices, mesh.axis_names, axis_types=(jax.sharding.AxisType.Explicit,))
     split = PartitionSpec("fsdp")
-    shapes = {"dense": [(256, 512)], "qkv": [(256, 256), (256, 128), (256, 128)],
-              "gated_mlp": [(256, 512), (256, 512), (512, 256)]}[form]
+    shapes = {"qkv": [(256, 256), (256, 128), (256, 128)],
+              "gated_mlp": [(256, 512), (256, 512), (512, 256)]}.get(form, [(256, 512)])
     layer = _LoopProjection(form)
 
     def step(x, *weights):
-        params = {f"p{i}": {"kernel": gathered_over(w, split, {"fsdp"})} for i, w in enumerate(weights)}
+        params = {f"p{i}": {"kernel": gathered_over(w, split, {"fsdp"})}
+                  for i, w in enumerate(weights[:len(shapes)])}
+        if form == "biased":
+            params["p0"]["bias"] = weights[-1]
         return layer.apply({"params": params}, x) + layer.apply({"params": params}, x + 1)
 
     def operand(shape):
@@ -245,16 +262,25 @@ def test_a_gathered_projection_launches_without_per_pass_weight_collectives(form
 
     width = 256 if form == "gated_mlp" else 512
     given = [operand((512, 256)), *map(operand, shapes), operand((512, width))]
+    if form == "biased":
+        given.insert(-1, jax.ShapeDtypeStruct((width,), jnp.bfloat16,
+                                              sharding=jax.sharding.NamedSharding(mesh, PartitionSpec())))
     with (jax.set_mesh(mesh), generation.assumed("sm103"), placing(LAYOUT), generation.routes() as routes,
           generation.chosen(grouped_matmul="mosaic", qkv="joined", gated_mlp="fused")):
         lowered = jax.jit(with_gradients(step)).lower(*given)
         compiled = lowered.compile()
     assert any(route.choice == "grouped_matmul" and route.kernel == "mosaic" for route in routes), routes
     assert {"dew_gmm", "dew_tgmm"} <= {call.name for call in kernel_calls(lowered, unrun=True)}
-    transfers = Counter()
-    for op, arrays in collectives(compiled):
-        transfers[op] += len(arrays)
-    assert transfers == {"all-gather": len(shapes), "reduce-scatter": len(shapes)}, transfers
+    transfers = Counter((kind, math.prod(shape), dtype) for kind, op in _transfers(compiled)
+                        for shape, dtype in zip(op.shapes, op.arrays or (op.element,), strict=True))
+    if form == "biased":
+        # XLA may combine the two passes' fp32 column sums in one collective.
+        vectors = transfers.pop(("all-reduce", width, "f32"), 0)
+        vectors += 2 * transfers.pop(("all-reduce", 2 * width, "f32"), 0)
+        assert vectors in (1, 2), transfers
+    expected = Counter((kind, math.prod(s) // divisor, "bf16") for s in shapes
+                       for kind, divisor in (("all-gather", 1), ("reduce-scatter", 2)))
+    assert transfers == expected
 
 
 @pytest.mark.parametrize("axis", ["data", "fsdp"])
@@ -262,9 +288,6 @@ def test_a_projections_weight_gradient_leaves_its_map_as_its_placement_states(ax
     """An up projection on two compile-only H100s. Its weight travels only where split, its rows
     stay local and its bias gradient sums in fp32. The small device memory makes both routes minimize
     temporary storage, exposing a separate output-sized bias add."""
-    from dew.telemetry.instrumentation import hlo_instructions
-    from dew.telemetry.trace import collective
-
     shapes = ((8, 4096, 2560), (2560, 9728), (9728,), (8, 4096, 9728))
     mesh, placed = _placed(axis, shapes, memory=2**27)
     dense = _call({"axis": axis})
@@ -281,8 +304,7 @@ def test_a_projections_weight_gradient_leaves_its_map_as_its_placement_states(ax
     forward = collectives(compiled(dense, placed[:3]))
     assert {op for op, _ in forward} == ({"all-gather"} if split else set())
     step = compiled(with_gradients(dense), placed)
-    transfers = [(kind, op) for op in hlo_instructions(step).values()
-                 if (kind := collective(op.op)) and not op.op.endswith("-start")]
+    transfers = _transfers(step)
     expected = {"all-gather", "reduce-scatter", "all-reduce"} if split else {"all-reduce"}
     assert {kind for kind, _ in transfers} == expected
     # The bias's gradient is summed across the devices once in fp32, before its final rounding.

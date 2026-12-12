@@ -20,10 +20,6 @@ SPECIALS = Specials(begin=None, separator=10, marker=0, marker_text="\x00", pad=
 TOKENIZER = ByteTokenizer()
 
 
-def text(tokens) -> str:
-    return TOKENIZER.decode(list(tokens))
-
-
 HEADERS = dict.fromkeys(("choice", "noul", "score"), "Q: {}\n")
 """A question row's header of each kind, its instructions in its place."""
 
