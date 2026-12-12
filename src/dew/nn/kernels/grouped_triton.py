@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import abc
 import dataclasses
 from typing import ClassVar
 
@@ -69,27 +68,6 @@ class _Triton(_GroupedLaunch[Tile]):
         return dense_fits(ba.arguments['hooks'], (extents['rows'], extents['depth']),
                           (extents['rows'], extents.get('columns', config.block_n)))
 
-    @staticmethod
-    @abc.abstractmethod
-    def steps(ba) -> tuple[int, ...]:
-        """The contraction steps the launch tries, in order."""
-
-    @staticmethod
-    @abc.abstractmethod
-    def tile(output: tuple[int, int], step: int, stages: int) -> Tile:
-        """The tile of an `output` (rows, columns) tile, a contraction `step` deep, at `stages`, eight
-        warps."""
-
-    @staticmethod
-    @abc.abstractmethod
-    def output(tile: Tile) -> tuple[int, int]:
-        """The rows and columns of a program's output tile, the dot's M and N."""
-
-    @staticmethod
-    @abc.abstractmethod
-    def contraction(tile: Tile) -> int:
-        """The contraction one step of `tile` takes, the dot's K."""
-
     def staged_bytes(self, ba, config: Tile, target) -> int:
         # Pallas Triton's pipeline holds `stages - 1` depth steps where its MMA reads its operands from
         # registers, and `stages` where it reads them from shared memory as it runs (the device's family's
@@ -121,16 +99,60 @@ class _Triton(_GroupedLaunch[Tile]):
         """The contraction a call's every tile steps over, None where its groups' rows set it."""
         return None
 
-    @staticmethod
-    @abc.abstractmethod
-    def extents(tile: Tile) -> dict:
+    WALK: ClassVar[Walk]
+    """How the launch's tile maps onto its product (`Walk`)."""
+
+    def steps(self, ba) -> tuple[int, ...]:
+        """The contraction steps the launch tries, in order."""
+        del ba
+        return self.WALK.steps
+
+    def tile(self, output: tuple[int, int], step: int, stages: int) -> Tile:
+        """The tile of an `output` (rows, columns) tile, a contraction `step` deep, at `stages`, eight
+        warps."""
+        (rows, columns), along = self.WALK.output, self.WALK.contraction
+        return Tile(**{rows: output[0], columns: output[1], along: step}, warps=8, stages=stages)
+
+    def output(self, tile: Tile) -> tuple[int, int]:
+        """The rows and columns of a program's output tile, the dot's M and N."""
+        rows, columns = self.WALK.output
+        return getattr(tile, rows), getattr(tile, columns)
+
+    def contraction(self, tile: Tile) -> int:
+        """The contraction one step of `tile` takes, the dot's K."""
+        return getattr(tile, self.WALK.contraction)
+
+    def extents(self, tile: Tile) -> dict:
         """The block each launch axis takes at `tile`."""
+        return {axis: getattr(tile, field) for axis, field in self.WALK.axes}
+
+    def loaded(self, tile: Tile) -> int:
+        """The elements of both operand tiles one depth step loads: the output's rows' and columns' each a
+        step deep."""
+        return sum(self.output(tile)) * self.contraction(tile)
 
 
-    @staticmethod
-    @abc.abstractmethod
-    def loaded(tile: Tile) -> int:
-        """The elements of both operand tiles one depth step loads."""
+@dataclasses.dataclass(frozen=True)
+class Walk:
+    """How a Triton launch's tile (`Tile`'s block fields) maps onto its product: the fields its output's rows
+    and columns take, the one its contraction steps over, the steps it tries (deepest first), and the field
+    each launch axis takes (`extents`, its hooks' sides read by them)."""
+
+    output: tuple[str, str]
+    contraction: str
+    steps: tuple[int, ...]
+    axes: tuple[tuple[str, str], ...]
+
+
+PRODUCT = Walk(('block_m', 'block_n'), 'block_k', (128, 64, 32, 16),
+               (('rows', 'block_m'), ('depth', 'block_k'), ('columns', 'block_n')))
+"""A product's walk (`Gmm`): its rows by the matrix's columns, stepping over the depth, the deepest first (a
+dense depth, read a step at a time, synchronizes its pipeline fewer times a tile the deeper the step: at 128 x
+256 on an H100, a step of 64 ran faster than 32)."""
+
+GRADIENT = Walk(('block_k', 'block_n'), 'block_m', (64, 32, 16), (('rows', 'block_m'), ('depth', 'block_k')))
+"""A kernel gradient's walk (`Tgmm`): the tokens' depth by the cotangent's columns, stepping over a group's
+rows, each group's padded to whole steps (a step of 64 rows keeps that padding to half of 64 a group)."""
 
 
 def _product_sides(ba) -> tuple[int, int]:
@@ -151,6 +173,7 @@ class Gmm(_Triton):
     `kernel` `[groups, in, out]`, or of its transpose with `trans_rhs`."""
 
     HANDED_EPILOGUE: ClassVar[bool] = True
+    WALK: ClassVar[Walk] = PRODUCT
 
     ROWS: ClassVar[tuple[str, ...]] = ('tokens',)
 
@@ -161,34 +184,6 @@ class Gmm(_Triton):
     def _contracted(ba) -> int | None:
         # Every tile's depth: its matrix's.
         return ba.arguments['kernel'].shape[2 if ba.arguments['trans_rhs'] else 1]
-
-    @staticmethod
-    def steps(ba) -> tuple[int, ...]:
-        # The deepest first: a dense depth, read a step at a time, synchronizes its pipeline fewer times a
-        # tile the deeper the step (at 128 x 256 on an H100, a step of 64 ran faster than 32).
-        del ba
-        return 128, 64, 32, 16
-
-    @staticmethod
-    def tile(output: tuple[int, int], step: int, stages: int) -> Tile:
-        return Tile(output[0], output[1], step, 8, stages)
-
-    @staticmethod
-    def loaded(tile: Tile) -> int:
-        return (tile.block_m + tile.block_n) * tile.block_k
-
-    @staticmethod
-    def output(tile: Tile) -> tuple[int, int]:
-        return tile.block_m, tile.block_n
-
-    @staticmethod
-    def contraction(tile: Tile) -> int:
-        return tile.block_k
-
-    @staticmethod
-    def extents(tile: Tile) -> dict:
-        return {'rows': tile.block_m, 'depth': tile.block_k, 'columns': tile.block_n}
-
 
     def _fwd(self, tokens: jax.Array, kernel: jax.Array, sizes: jax.Array,
              prologue_operands: tuple = (), epilogue_operands: tuple = (), paired: jax.Array | None = None,
@@ -218,38 +213,11 @@ class Tgmm(_Triton):
     """Each group's `tokens` rows transposed times its `cotangent` rows: the
     kernel gradient `[groups, in, out]`."""
 
+    WALK: ClassVar[Walk] = GRADIENT
     ROWS: ClassVar[tuple[str, ...]] = ('tokens', 'cotangent')
 
     def output_sides(self, ba) -> tuple[int, int]:
         return _gradient_sides(ba)
-
-    @staticmethod
-    def loaded(tile: Tile) -> int:
-        return tile.block_m * (tile.block_k + tile.block_n)
-
-    @staticmethod
-    def steps(ba) -> tuple[int, ...]:
-        # Its steps run over a group's rows, each group's padded to whole steps: a step of 64 rows keeps
-        # that padding to half of 64 a group.
-        del ba
-        return 64, 32, 16
-
-    @staticmethod
-    def tile(output: tuple[int, int], step: int, stages: int) -> Tile:
-        return Tile(step, output[1], output[0], 8, stages)
-
-    @staticmethod
-    def output(tile: Tile) -> tuple[int, int]:
-        return tile.block_k, tile.block_n
-
-    @staticmethod
-    def contraction(tile: Tile) -> int:
-        return tile.block_m
-
-    @staticmethod
-    def extents(tile: Tile) -> dict:
-        return {'rows': tile.block_m, 'depth': tile.block_k}
-
 
     def _fwd(self, tokens: jax.Array, cotangent: jax.Array, sizes: jax.Array,
              prologue_operands: tuple = (), gather: tuple | None = None, beside: tuple = (), *,
