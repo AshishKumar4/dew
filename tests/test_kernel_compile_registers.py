@@ -4,12 +4,13 @@ fails it."""
 
 import dataclasses
 
+import compile_evidence
 import jax
 import jax.numpy as jnp
 import kernel_compile as kc
 import pytest
 from fla_gdn_support import KernelCase
-from generation_support import lowers
+from generation_support import COMPILES_ON_CPU, lowers
 
 from dew.nn.kernels.templates import assembled, report, sass
 
@@ -89,6 +90,34 @@ def test_a_build_can_reuse_a_refusal_only_when_it_steps_the_same_roles():
     measured = moved = dataclasses.replace(original, spilled_in=(sass.CONSUMERS,))
     assert kc._judged_alike(program, (certified,), Assembler("cuda13", "sm90")) is None
     assert report.spilled([original, moved]) == {"cell": (sass.CONSUMERS, sass.PRODUCER)}
+
+
+@COMPILES_ON_CPU
+def test_a_cold_mosaic_program_is_assembled_once_by_each_toolchain(monkeypatch):
+    """Force a cold build. Compare the executable's own report to an independent verbose assembly."""
+    native, = kc.cuda_builds()
+    paths = []
+    assemble = kc._ptxas_cubin
+
+    def counted(ptx, generation, relocatable, ptxas):
+        paths.append(ptxas)
+        return assemble(ptx, generation, relocatable, ptxas)
+
+    monkeypatch.setattr(kc, "_ptxas_cubin", counted)
+    monkeypatch.setattr(compile_evidence, "read", lambda _: None)
+    monkeypatch.setattr(compile_evidence, "write", lambda *_: None)
+    kc._assembly.cache_clear()
+    tile = jax.ShapeDtypeStruct((64, 128), jnp.float32)
+    copy = kc.staged_copy(tile.shape, tile.dtype, name="cold_copy")
+    case = KernelCase("copy", lambda: (copy, (tile,)))
+    records = kc._compiled_here([case], "sm90")
+    assert not kc.mosaic_failures(records), records
+    assert paths == [kc.ptxas_of(build) for build in kc.judged_builds("sm90") if build != native]
+    record, = records
+    explicit, = kc._compiled_reports(record["modules"], "sm90", native).values()
+    actual, = record["kernels"]
+    assert all(actual[key] == explicit[key] for key in ("registers", "spilled", "losses"))
+    assert paths[-1] == kc.ptxas_of(native)
 
 
 @lowers("sm80")
