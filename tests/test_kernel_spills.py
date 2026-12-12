@@ -1082,27 +1082,55 @@ class TwoKernels(grouped_matmul.MosaicGmm):
 
 @COMPILE_ONLY
 @lowers("sm90")
-def test_two_kernels_of_one_launch_are_two_names_each_certified_on_its_own():
+def test_two_kernels_of_one_launch_are_two_names_each_certified_on_its_own(tmp_path):
     """A launch of two kernels its template names alike (the grouped forward and its re-launch over half its
     rows, both `dew_gmm`, as a training call's keys-alone re-forming beside its weighted launch were both
     `recurrence_weighted`) is two names, each kernel's form apart (`report.forming`: the half call's shape),
     so a start certifying it on a compile-only H100 reads each kernel's evidence on its own
     (`report.certified`, whose read of one, the names alike, missed the other's 8-byte spill) and a step-down
     compiles each alone (`lowered.compiled_alone`)."""
-    from dew.nn.kernels.lowered import compiled_alone, kernel_calls
+    from jax._src.pallas.mosaic_gpu import lowering_provider
 
-    op = TwoKernels()
-    devices, lowered = _paired_step(op)
+    from dew.algebra import terms
+    from dew.nn.kernels.lowered import compiled_alone, kernel_calls
+    from dew.nn.kernels.templates.kept_lowerings import MosaicLowerings
+
+    written = []
+
+    class Kept(MosaicLowerings):
+        def store(self, request, artifact):
+            super().store(request, artifact)
+            written.append((request, artifact))
+
+    cache = Kept(str(tmp_path))
+    devices, lowered = _paired_step(TwoKernels())
     with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90")):
-        with report.certifying(devices.devices.flat[0]):
-            program = lowered()
+        previous = lowering_provider.set_provider(cache)
+        try:
+            with report.certifying(devices.devices.flat[0]):
+                program = lowered()
+        finally:
+            lowering_provider.set_provider(previous)
         names = [assembled.launch_name(call.name, call.launch) for call in kernel_calls(program, unrun=True)
                  if call.kind == "mosaic_gpu"]
         alone = compiled_alone(program, None, lambda call: True)
     # Certification lowers the launch in a program of its own, whose launch it names by its own placement.
-    [certified] = [each for each in report.certifications() if each.op == type(op).__name__]
+    [certified] = [each for each in report.certifications() if each.op == TwoKernels.__name__]
     assert len(set(names)) == len(names) == len(certified.kernels) == 2, (names, certified.kernels)
     assert set(alone) == set(names), alone
+
+    # The same kernel compiled for an operand laid out differently cannot read this lowering.
+    request, artifact = next(pair for pair in written if pair[0].name in names)
+    first, *rest = request.in_shapes
+    changed = first.update(layout=Layout(tuple(reversed(range(first.ndim)))))
+    assert cache.lookup(request) == artifact
+    assert cache.lookup(dataclasses.replace(request, in_shapes=(changed, *rest))) is None
+    sized = terms.plain_key(first)
+    with terms.unsized():
+        assert sized is not None and terms.plain_key(first, sized=True) == sized
+        assert cache.lookup(request) == artifact
+        other = dataclasses.replace(request.inputs, arch=(10, 0))
+        assert cache.lookup(dataclasses.replace(request, inputs=other)) is None
     # Padded calls share a kernel at one placement, but pricing outside a manual map
     # must not alias the body inside it.
     def two(x, narrow, wide):
