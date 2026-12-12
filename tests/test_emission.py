@@ -905,6 +905,7 @@ from dew.nn import programs
 from dew.nn.attention import scaled_dot_product_attention
 from dew.nn.kernels import generation, tuning
 from dew.nn.kernels.templates import attention_mosaic, emission
+from dew.nn.kernels.templates.hooks import Hook
 
 counting, counted = emission._launched, []
 def launched(*arguments):
@@ -912,15 +913,18 @@ def launched(*arguments):
     return counting(*arguments)
 emission._launched = launched
 
-def forward(q, k, v):
+def forward(q, k, v, hook=None):
     tiles = attention_mosaic.Tiles(64, 128, 2, 2, family="wgmma")
     with tuning.pinned({attention_mosaic.MosaicForward: tiles}):
-        return scaled_dot_product_attention(q, k, v, causal=False, implementation="template")
+        return scaled_dot_product_attention(q, k, v, implementation="template", output_hook=hook)
 
 operand = jax.ShapeDtypeStruct((1, 1536, 4, 64), jnp.bfloat16)
 with tuning.verdicts_kept_in(sys.argv[1]), generation.assumed("sm90"):
-    traced = jax.make_jaxpr(forward)(operand, operand, operand)
-estimates = sorted(str(equation.params.get("cost_estimate")) for equation in programs.equations(traced.jaxpr)
+    def variants(q, k, v):
+        return forward(q, k, v), forward(q, k, v, Hook(lambda tile: tile * 0.25))
+    traced = jax.make_jaxpr(variants)(operand, operand, operand)
+estimates = sorted((equation.params["name"], str(equation.params.get("cost_estimate")))
+                   for equation in programs.equations(traced.jaxpr)
                    if equation.primitive in programs.NATIVE_KERNELS)
 kept = {"counted": list(counted), "estimates": estimates}
 
@@ -958,6 +962,6 @@ def test_a_launchs_count_is_kept_for_the_next_start_by_its_kernels_identity(tmp_
     from process_support import fresh
 
     first, second = fresh(KEPT_COUNTS, str(tmp_path)), fresh(KEPT_COUNTS, str(tmp_path))
-    assert first["counted"] and first["estimates"], first
+    assert len(set(first["counted"])) >= 2 and len(first["estimates"]) >= 2, first
     assert (second["counted"], second["estimates"]) == ([], first["estimates"]), second
     assert first["warps"] == second["warps"] == [1, 8], (first, second)

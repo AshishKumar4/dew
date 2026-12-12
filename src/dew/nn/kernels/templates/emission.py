@@ -2361,6 +2361,14 @@ def _body(kernel) -> jax_core.Jaxpr:
     return kernel.params["jaxprs"][0] if kernel.primitive is mpmd.mpmd_map_p else kernel.params["jaxpr"]
 
 
+def renamed_body(body: jax_core.Jaxpr, name: str) -> jax_core.Jaxpr:
+    """The same costed Pallas body under its final name, as the Mosaic lowering provider reads it."""
+    named = body.replace(debug_info=body.debug_info.replace_func_name(name))
+    if (counted := _LAUNCHED.get(body)) is not None:
+        _LAUNCHED[named] = counted
+    return named
+
+
 def live_points(kernel) -> tuple[tuple[liveness.Point, ...], ...]:
     """Each warpgroup's live set at each program point its count passes, in order (`liveness.Point`: the
     registers a thread holds there and the values holding them, `liveness.Held`), the kernel counted again

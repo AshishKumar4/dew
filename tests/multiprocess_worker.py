@@ -1,12 +1,4 @@
-"""One process of a real multi-process run, driven by tests/test_multiprocess.py.
-
-This is a file and not an argument to `python -c` because grain's worker
-processes re-exec the path they were started from, and "<stdin>" is not a path
-they can import. Every mode records what it saw into --out and asserts nothing,
-so the invariants stay in the test that reads the files back. The test imports
-this module as well, so its single-process reference run and the spawned
-processes are the same run in two topologies.
-"""
+"""The same run on one host or many. Grain workers re-execute this module by file path."""
 
 from __future__ import annotations
 
@@ -152,14 +144,7 @@ def jepa_objective():
 
 
 def as_numpy(tree):
-    """A pytree of plain arrays.
-
-    In a multi-process run no single process addresses every shard, so values
-    have to be gathered before numpy can read them. A global array only
-    gathers with tiled=True, which replicates it and keeps its shape; a fully
-    addressable one would be stacked or concatenated instead, so a single
-    process takes the other branch.
-    """
+    """Gather distributed arrays tiled, preserving their shape. Local arrays need no gather."""
     import jax
     import jax.numpy as jnp
 
@@ -295,9 +280,7 @@ def mode_topology(args) -> dict:
 
 
 def token_data(args, *, packed: bool, loading: Loading) -> Loader:
-    """`--tokens` as a run reads it, shuffled and repeated, and `--held-tokens` where given, each cut
-    into windows of `--seq-len` (packed first-fit where `packed`, by the documents' ends the store
-    states) and read in memory in batches of BATCH."""
+    """Build training and held-out windows over the same committed token store."""
     from dew.data import presets
     from dew.data.compile import compile
     from dew.data.sources.tokens import TokenFiles
@@ -473,16 +456,7 @@ def mode_reads(args) -> dict:
 
 
 def mode_packed_fit(args) -> dict:
-    """`--steps` steps of a real fit over the packed training stream, with
-    the windows this process read.
-
-    The packing is planned over the whole corpus ahead of the shard, so the
-    windows a step holds are the same windows at any process count and the
-    saved position is one global window count. What the test reads back is
-    the windows themselves, per step, and the parameters they trained.
-    """
-    import dataclasses
-
+    """Record packed windows beside the weights they trained. Their cursor is a global count."""
     import jax
 
     searched = Heard("the step's search starts", "the step keeps no rung record")  # (`searched_from`)
@@ -690,17 +664,21 @@ def mode_fit(args) -> dict:
 
 def mode_local_made(args, *, lost: bool = False) -> dict:
     """Reopen a scored save on both tiers. A lost local copy reads rank zero's replica."""
-    import shutil
+    import json
 
     import jax
     import jax.numpy as jnp
+    import pytest
     from jax.experimental import multihost_utils
 
+    from dew._coordination import PeerFailure
     from dew.checkpoints import Checkpoints
+    from dew.config import TrainerConfig
 
-    trainer = build_trainer(args.name, args.run_dir, args.fsdp_size, local_dir=args.local_dir, local_every=1)
-    checkpoints = trainer.checkpoints
-    assert checkpoints is not None
+    config = TrainerConfig(checkpoint_dir=args.run_dir, name=args.name,
+                           local_directory=args.local_dir, local_every=1)
+    checkpoints = config.checkpoints(args.name)
+    trainer = build_trainer(args.name, args.run_dir, args.fsdp_size)
     placed, _, _ = trainer.place()
     state = dataclasses.replace(placed, step=placed.step + 1)
     progress = {"consumed_examples": BATCH}
@@ -710,21 +688,59 @@ def mode_local_made(args, *, lost: bool = False) -> dict:
         checkpoints.scored(1, {"val/loss": 0.5}, control={"patience": 3})
     if lost:
         if jax.process_index() == 1:
-            shutil.rmtree(Path(args.local_dir) / "process1")
+            shutil.rmtree(Path(checkpoints.local_path))
         multihost_utils.sync_global_devices("local copy lost")
     with Checkpoints(checkpoints.directory) as persistent:
         expected = persistent.control(1)
     assert expected == {**progress, "patience": 3}
-    checkpoints = Checkpoints(checkpoints.directory, local_directory=args.local_dir, local_every=1)
+    checkpoints = config.checkpoints(args.name)
     made = jax.device_put(jnp.arange(3.0), jax.local_devices()[0])
     shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=leaf.sharding),
                           state)
-    # The variables, a dict, with a collection of the made array beside its own: the step's paths as written.
     template = dataclasses.replace(shapes, variables={**shapes.variables, "made": {"leaf": made}})
-    try:
+    with checkpoints:
         restored, _ = checkpoints.restore(template, 1)
-    except ValueError as refused:
-        return {"refused": str(refused)}
+        report = {"control": checkpoints.control(1), "window": checkpoints.window_size(1)}
+    newer = dataclasses.replace(state, step=state.step + 1)
+
+    def write(value):
+        with config.checkpoints(args.name) as writer:
+            writer.save_local(2, dataclasses.replace(newer, microstep=newer.microstep + value), None,
+                              control={"committed_tokens": value})
+        if lost:
+            # Earlier local writers recorded no save identifier.
+            path = Path(writer.local_path) / "2" / "_CHECKPOINT_METADATA"
+            metadata = json.loads(path.read_text())
+            metadata["custom_metadata"].pop("save")
+            path.write_text(json.dumps(metadata))
+            if jax.process_index() == 1:
+                shutil.rmtree(Path(writer.local_path))
+        multihost_utils.sync_global_devices("local step replaced")
+
+    write(0)
+    with config._reading(args.name) as prepared:
+        assert prepared.selected.step == 2
+    if not lost:
+        # Only rank one finished the next save before interruption. Rank zero still covers step 2.
+        local = Path(checkpoints.local_path)
+        backup = local.with_name("previous")
+        if jax.process_index() == 0:
+            local.rename(backup)
+        with config.checkpoints(args.name) as writer:
+            writer.save_local(3, dataclasses.replace(state, step=state.step + 2), None)
+        if jax.process_index() == 0:
+            shutil.rmtree(local)
+            backup.rename(local)
+        multihost_utils.sync_global_devices("partial advance")
+    with config._reading(args.name, prepared) as unchanged:
+        assert unchanged.checkpoints.control(2)["committed_tokens"] == 0
+        assert unchanged.checkpoints.latest == 2
+    write(1)
+    failure = PeerFailure if lost and jax.process_index() == 1 else ValueError
+    with pytest.raises(failure) as refused, config._reading(args.name, prepared):
+        pytest.fail("reopened a replaced local checkpoint")
+    if isinstance(refused.value, PeerFailure):
+        assert refused.value.rank == 0 and refused.value.phase == "resume metadata"
 
     def own(tree) -> list[np.ndarray]:
         return [np.asarray(shard.data) for leaf in jax.tree.leaves(tree) for shard in leaf.addressable_shards]
@@ -732,23 +748,14 @@ def mode_local_made(args, *, lost: bool = False) -> dict:
     written = own((state.variables, state.opt_state, state.ema))
     kept = {name: tree for name, tree in restored.variables.items() if name != "made"}
     read = own((kept, restored.opt_state, restored.ema))
-    return {"refused": None, "control": checkpoints.control(1), "window": checkpoints.window_size(1),
+    return {"refused": None, **report,
             "made": np.asarray(restored.variables["made"]["leaf"]).tolist(),
             "as_written": len(written) == len(read) and all(
                 np.array_equal(left, right) for left, right in zip(written, read, strict=True))}
 
 
 def mode_pool_refusals(args) -> dict:
-    """What a pool refuses on every process before any trains on it, each a
-    fit of the affine regression over a stream that differs on process 1
-    only: other records of the same length, the same with one name for both
-    copies, another length, a first read that fails there, a stream that
-    runs out after one batch there, and a batch without a field. A resume
-    from a newest checkpoint the processes list differently is refused as
-    well, and streams that run out after one batch on both end the fit
-    there. Each outcome is what the fit ended in: the refusal it was refused with (its type, the agreement
-    and the process it names: `refusal`) and the steps it took first, or None and its steps for a fit that
-    trained; then every process passes one more agreement, which a rank left behind would block."""
+    """Report inconsistent data shards on every process before training starts."""
     import jax
     import optax
     from affine_run import FEATURES, Regression
@@ -763,41 +770,26 @@ def mode_pool_refusals(args) -> dict:
     rank = jax.process_index()
 
     def corpus(count: int, shift: int, identity: str | None = None) -> Memory:
-        """Records each process holds its own copy of, described by their
-        contents unless `identity` names them."""
         x = np.repeat(np.arange(shift, count + shift, dtype=np.float32)[:, None], FEATURES, axis=1)
         return Memory({"x": x, "y": 2 * x[:, :2]}, identity=identity)
 
-    class Reads:
-        """Batches of this process's rows, failing at the first read, running
-        out after `ends` batches, or missing `y`, where asked."""
-
-        def __init__(self, fail: bool, fields: tuple[str, ...], ends: int | None):
-            self.fail, self.fields, self.ends = fail, fields, ends
-
-        def __iter__(self):
-            return self
-
-        def __next__(self) -> dict:
-            if self.fail:
-                raise ValueError("this process's share holds no rows")
-            if self.ends is not None:
-                if not self.ends:
-                    raise StopIteration
-                self.ends -= 1
+    def batches(fail, fields, ends):
+        if fail:
+            raise ValueError("this process's share holds no rows")
+        while ends is None or ends > 0:
             x = np.ones((BATCH // jax.process_count(), FEATURES), np.float32)
-            return {name: value for name, value in {"x": x, "y": 2 * x[:, :2]}.items() if name in self.fields}
+            yield {name: value for name, value in {"x": x, "y": 2 * x[:, :2]}.items() if name in fields}
+            if ends is not None:
+                ends -= 1
 
     def stream(count: int, shift: int, identity: str | None = None) -> Loader:
         return compile(Pipeline(corpus(count, shift, identity)).shuffle(0).repeat().batch(BATCH), seed=0,
                        loading=Loading(workers=0))
 
     def reads(fail: bool = False, fields: tuple[str, ...] = ("x", "y"), ends: int | None = None) -> Loader:
-        return Loader(lambda partition: Reads(fail, fields, ends), None, batch=BATCH, records=None)
+        return Loader(lambda partition: batches(fail, fields, ends), None, batch=BATCH, records=None)
 
     def trained(data, checkpoints=None, **flags) -> dict:
-        """How the fit ended (the refusal's type, None where it trained) and the steps its tracker heard
-        logged before then, one a step (`log_every=1`)."""
         from recording import RecordingTracker
 
         heard = RecordingTracker()

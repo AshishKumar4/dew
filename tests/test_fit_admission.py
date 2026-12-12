@@ -62,12 +62,7 @@ def test_a_trainer_opens_no_backend_until_its_key_is_read():
 @pytest.mark.parametrize("eval_every", [None, 2], ids=["at-the-end", "midway"])
 def test_a_validation_split_holding_no_field_its_metric_reads_is_refused_before_the_run_trains(eval_every,
                                                                                                 metric):
-    """A metric that reads a field beside its scores (`Mean.fields`, as a CLIP score reads the captions it
-    compares, or a metric of a user's own that states it, as FID states its images) over a validation split
-    whose records hold none: the split's first batch is read before the run updates, whether it is scored
-    every two steps or only at the end, and the run is refused there, on every process at once, before it
-    completes a step. Before, an end-only split met the missing field at its first scoring, after training
-    (row 9063), and a metric no `Mean` was never asked (row 10561)."""
+    """Missing captions refuse both end-only and periodic evaluations before training compiles."""
     from dew.artifacts import TokenScores
     from dew.eval.common import Mean
     from dew.nn.backbones.causal_transformer import CausalTransformer
@@ -96,11 +91,11 @@ def test_a_validation_split_holding_no_field_its_metric_reads_is_refused_before_
         lambda scores, batch: [len(caption) for caption in batch["caption"]], name="captioned",
         better="higher", reads=TokenScores, fields=("caption",))
     stepped = Observe(1, lambda state: int(state.step))
+    trainer = Trainer(LMObjective(model, seq_len=4, ema_decay=None), optax.adam(.05), key=0)
     with pytest.raises(ValueError):
-        Trainer(LMObjective(model, seq_len=4, ema_decay=None), optax.adam(.05), key=0).fit(
-            rows.shuffle().repeat().batch(8), steps=4, log_every=1, eval_every=eval_every,
-            metrics=[captioned], validation=rows.batch(8), observe=stepped)
-    assert stepped.values == []
+        trainer.fit(rows.shuffle().repeat().batch(8), steps=4, log_every=1, eval_every=eval_every,
+                    metrics=[captioned], validation=rows.batch(8), observe=stepped)
+    assert stepped.values == [] and trainer.executable is None
 
 
 @dataclasses.dataclass(frozen=True)
