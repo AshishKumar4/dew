@@ -277,16 +277,18 @@ class _Logical:
 @functools.lru_cache(maxsize=256)
 def _warpgroup_lowers(epilogue, reverse: bool) -> bool:
     """Whether Mosaic GPU's warpgroup rules lower a norm launch's `epilogue` (the launch's prepared hook of a
-    `_Logical` activation) as the launch runs it, or with `reverse` its derivative: each operation at any
-    depth a rule's or a marked span's, which lowers as its body (`templates.hooks.lowers`' reading), traced
-    at the activation's logical shape. Where not, the launch's whole tiles take Triton's masked launch too
-    (`rows.reduce_rows`' `mosaic`), whose rules `elementwise` admitted it by (an ELU's `expm1`, which Triton
-    lowers and Mosaic GPU does not)."""
+    `_Logical` activation), or with `reverse` its derivative: each operation at any depth of the activation's
+    graph `elementwise` admitted (`_traced`), or of its derivative's at the same logical shape, a rule's or a
+    marked span's, which lowers as its body (`templates.hooks.lowers`' reading). Where not, the launch's whole
+    tiles take Triton's masked launch too (`rows.reduce_rows`' `mosaic`), whose rules `elementwise` admitted
+    it by (an ELU's `expm1`, which Triton lowers and Mosaic GPU does not). The activation's own function is
+    traced, not the bound hook, whose derivative the reverse launch's trace is already inside."""
     if epilogue is None:
         return True
-    shaped = jax.ShapeDtypeStruct(epilogue.source.shape, jnp.float32)
-    closed = (jax.make_jaxpr(lambda y, dy: jax.vjp(epilogue, y)[1](dy))(shaped, shaped) if reverse
-              else jax.make_jaxpr(epilogue)(shaped))
+    logical = epilogue.source
+    shaped = jax.ShapeDtypeStruct(logical.shape, jnp.float32)
+    closed = (jax.make_jaxpr(lambda y, dy: jax.vjp(logical.function, y)[1](dy))(shaped, shaped) if reverse
+              else _traced(logical.function, logical.shape))
     rules = launches.mosaic_gpu_rules()
     return all(equation.primitive in rules or equation.primitive is marked_call_p
                for equation in programs.equations(closed.jaxpr))
