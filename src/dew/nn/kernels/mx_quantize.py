@@ -14,16 +14,16 @@ import numpy as np
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import triton as plgpu
 
-from dew.nn.kernels import generation, launches
 from dew.nn.float_bits import exact_power2
+from dew.nn.kernels import generation, launches
 from dew.nn.kernels.formats import mxfp8_scale_bytes
 from dew.nn.kernels.generation import INHERENT, Choice
 from dew.nn.kernels.selection import Kernel, Op, Requirement, select
 from dew.nn.kernels.templates.gemm import launched_whole
 from dew.nn.kernels.templates.product import MXFP8
 
-ROWS, COLUMNS = 64, 128
-"""A program's tile of the source: whole 32-value blocks along either axis."""
+TILE, WARPS = (64, 128), 4
+"""A program's tile of the source (rows, columns: whole 32-value blocks along either axis) and its warps."""
 
 DTYPES = (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16), jnp.dtype(jnp.float32))
 """The sources the launch reads, each exact in float32, its arithmetic's width."""
@@ -88,10 +88,11 @@ def quantized(x: jax.Array, *, transpose: bool) -> tuple[jax.Array, jax.Array] |
     return launch(jax.lax.stop_gradient(x), transpose=transpose, interpret=interpret)
 
 
-def launch(x: jax.Array, *, transpose: bool, interpret: bool) -> tuple[jax.Array, jax.Array]:
-    """The launch over `x` (`[..., rows, depth]`): codes float8_e4m3fn and scales float8_e8m0fnu, `x`'s
-    shape and `[..., depth / 32]`, or with `transpose` blocked along its rows, `[..., depth, rows]` and
-    `[..., depth, rows / 32]`; interpreted by Pallas where `interpret`."""
+def launch(x: jax.Array, *, transpose: bool, interpret: bool, tile: tuple[int, int] = TILE,
+           warps: int = WARPS) -> tuple[jax.Array, jax.Array]:
+    """The launch over `x` (`[..., rows, depth]`) at `tile` and `warps`: codes float8_e4m3fn and scales
+    float8_e8m0fnu, `x`'s shape and `[..., depth / 32]`, or with `transpose` blocked along its rows,
+    `[..., depth, rows]` and `[..., depth, rows / 32]`; interpreted by Pallas where `interpret`."""
     depth = x.shape[-1]
     if transpose:
         groups, rows = math.prod(x.shape[:-2]), x.shape[-2]
@@ -104,27 +105,27 @@ def launch(x: jax.Array, *, transpose: bool, interpret: bool) -> tuple[jax.Array
     source = x.reshape(groups * rows, depth)
     codes, scales = launches.pallas_call(
         lambda x_ref, codes_ref, scales_ref: _quantize(x_ref, codes_ref, scales_ref, transpose=transpose,
-                                                       rows=rows),
+                                                       rows=rows, tile=tile),
         out_shape=(jax.ShapeDtypeStruct(codes_shape, jnp.float8_e4m3fn),
                    jax.ShapeDtypeStruct(scales_shape, jnp.uint8)),
-        grid=(pl.cdiv(groups * rows, ROWS), pl.cdiv(depth, COLUMNS)),
-        compiler_params=plgpu.CompilerParams(num_warps=4, num_stages=1), interpret=interpret,
+        grid=(pl.cdiv(groups * rows, tile[0]), pl.cdiv(depth, tile[1])),
+        compiler_params=plgpu.CompilerParams(num_warps=warps, num_stages=1), interpret=interpret,
         name="mx_quantize")(source)
     stored = jax.lax.bitcast_convert_type(scales, MXFP8.scale)
     return codes.reshape(laid), stored.reshape(*laid[:-1], laid[-1] // MXFP8.depth)
 
 
-def _quantize(x_ref, codes_ref, scales_ref, *, transpose: bool, rows: int):
+def _quantize(x_ref, codes_ref, scales_ref, *, transpose: bool, rows: int, tile: tuple[int, int]):
     """One program's tile: its blocks' scales and codes, stored where `launch` lays them (a transposed
     source's row `n` of group `n // rows` at column `n % rows` of that group's rows of `depth`)."""
     total, depth = x_ref.shape
-    n = pl.program_id(0) * ROWS + jnp.arange(ROWS)
-    c = pl.program_id(1) * COLUMNS + jnp.arange(COLUMNS)
+    n = pl.program_id(0) * tile[0] + jnp.arange(tile[0])
+    c = pl.program_id(1) * tile[1] + jnp.arange(tile[1])
     held = (n[:, None] < total) & (c[None, :] < depth)
     x = plgpu.load(x_ref.at[n[:, None], c[None, :]], mask=held, other=0).astype(jnp.float32)
     codes, scales = _coded(x, along=0 if transpose else 1)
     if not transpose:
-        b = pl.program_id(1) * (COLUMNS // MXFP8.depth) + jnp.arange(COLUMNS // MXFP8.depth)
+        b = pl.program_id(1) * (tile[1] // MXFP8.depth) + jnp.arange(tile[1] // MXFP8.depth)
         plgpu.store(codes_ref.at[n[:, None], c[None, :]], codes, mask=held)
         plgpu.store(scales_ref.at[n[:, None], b[None, :]], scales,
                     mask=(n[:, None] < total) & (b[None, :] < depth // MXFP8.depth))
@@ -132,7 +133,7 @@ def _quantize(x_ref, codes_ref, scales_ref, *, transpose: bool, rows: int):
     # Each source row's group and its place there; the codes' rows are each group's depth.
     out = (n // rows)[None, :] * depth + c[:, None]
     plgpu.store(codes_ref.at[out, (n % rows)[None, :]], codes.T, mask=held.T)
-    starts = pl.program_id(0) * ROWS + jnp.arange(ROWS // MXFP8.depth) * MXFP8.depth
+    starts = pl.program_id(0) * tile[0] + jnp.arange(tile[0] // MXFP8.depth) * MXFP8.depth
     blocks = (starts // rows)[None, :] * depth + c[:, None]
     plgpu.store(scales_ref.at[blocks, (starts % rows // MXFP8.depth)[None, :]], scales.T,
                 mask=(c[:, None] < depth) & (starts[None, :] < total))
