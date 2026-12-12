@@ -15,7 +15,6 @@ from typing import Literal
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 import optax
 
 from dew import _cache
@@ -146,11 +145,16 @@ def headed(stack: jax.Array, width: int | None) -> tuple[jax.Array, Callable[[ja
     if width is None:
         return stack, lambda matrices: matrices
     batch, reduction, output = stack.shape
+    count = _heads(output, width)
+    heads = jnp.transpose(stack.reshape(batch, reduction, count, width), (0, 2, 1, 3))
+    return heads.reshape(batch * count, reduction, width), lambda matrices: jnp.transpose(
+        matrices.reshape(batch, output // width, reduction, width), (0, 2, 1, 3)).reshape(stack.shape)
+
+
+def _heads(output: int, width: int) -> int:
     if output % width:
         raise ValueError(f"an output side of {output} is no stack of heads {width} wide (`per_head`)")
-    heads = jnp.transpose(stack.reshape(batch, reduction, output // width, width), (0, 2, 1, 3))
-    return heads.reshape(batch * (output // width), reduction, width), lambda matrices: jnp.transpose(
-        matrices.reshape(batch, output // width, reduction, width), (0, 2, 1, 3)).reshape(stack.shape)
+    return output // width
 
 
 # `_axes`, `fans` and `as_matrices` port optax v0.2.8's `_normalize_axes`, `_get_shape_products` and
@@ -166,18 +170,8 @@ def _axes(x: jax.Array, numbers: optax.contrib.MuonDimensionNumbers
     return counted(numbers.reduction_axis), counted(numbers.output_axis)
 
 
-def fans(x: jax.Array, numbers: optax.contrib.MuonDimensionNumbers) -> tuple[int, int]:
-    """The fan in and fan out of each of `x`'s matrices (`as_matrices`): its reduction axes' sizes' product
-    and its output axes'."""
-    reduction, output = _axes(x, numbers)
-    return math.prod(x.shape[axis] for axis in reduction), math.prod(x.shape[axis] for axis in output)
-
-
-def as_matrices(x: jax.Array, numbers: optax.contrib.MuonDimensionNumbers
-                ) -> tuple[jax.Array, Callable[[jax.Array], jax.Array]]:
-    """`x` as a stack of its matrices, `[batch, reduction, output]`, and the reshape back: optax's layout for
-    its Newton-Schulz (optax 0.2.8's `_compute_muon_reshape`, which it does not export), the axes `numbers`
-    names neither reduction nor output the batch's, in order."""
+def matrix_layout(x, numbers: optax.contrib.MuonDimensionNumbers, width: int | None = None):
+    """Axis order and [batch, reduction, output] shape shared by placement and FLOP accounting."""
     if x.ndim < 2:
         raise ValueError(f"Muon orthogonalizes matrices, and a leaf of rank {x.ndim} holds none")
     reduction, output = _axes(x, numbers)
@@ -186,8 +180,17 @@ def as_matrices(x: jax.Array, numbers: optax.contrib.MuonDimensionNumbers
                          f"{x.shape} as both reduction and output axes")
     batch = tuple(sorted(set(range(x.ndim)) - set(reduction) - set(output)))
     order = batch + reduction + output
+    count, rows, cols = (math.prod(x.shape[axis] for axis in axes) for axes in (batch, reduction, output))
+    if width is not None:
+        count, cols = count * _heads(cols, width), width
+    return order, (count, rows, cols)
+
+
+def as_matrices(x: jax.Array, numbers: optax.contrib.MuonDimensionNumbers
+                ) -> tuple[jax.Array, Callable[[jax.Array], jax.Array]]:
+    """Optax's matrix view of this tensor and its inverse."""
+    order, flat = matrix_layout(x, numbers)
     laid = tuple(x.shape[axis] for axis in order)
-    flat = tuple(math.prod(x.shape[axis] for axis in axes) for axes in (batch, reduction, output))
     back = tuple(sorted(range(x.ndim), key=order.__getitem__))
     return x.transpose(order).reshape(flat), lambda matrices: matrices.reshape(laid).transpose(back)
 
@@ -196,21 +199,10 @@ def orthogonalized(updates: optax.Updates, numbers, coeffs, steps: int, eps: flo
                    preconditioning: Preconditioning = "frobenius",
                    algorithm: jax.lax.DotAlgorithmPreset | None = None, widths=None,
                    group: int | None = None) -> optax.Updates:
-    """Each update `numbers` makes a stack of matrices of (`as_matrices`) orthogonalized by optax's
-    Newton-Schulz on the matrices as they are stored (`newton_schulz`), in the run's numerics or `algorithm`
-    (`ns_operands`), as Moonlight distributes it (arXiv 2502.16982, 3): each stack spread across the mesh's
-    devices whole, each device iterating its own share, and handed back as the update lies. A matrix split
-    across devices would exchange partial products at each of the iteration's products; spread whole, a
-    step moves each matrix twice, there and back. The stacks of one shape are joined `group` at a time, all
-    where None (`spread_stacks`), and padded so no device idles on a remainder: on a GH200 a 4B decision
-    step's update ran its 222 TFLOP of products as 31 joined stacks at 0.74 of peak and as 317 stacks one at
-    a time (`group=1`) at 0.58, 82 ms a step slower, where the joined copies held 11.3 GB more at the step's
-    peak (row 5669); a run states its `group` (`OptimConfig`'s `ns_group`), else its plan does, joining
-    them all unless the step fits only one at a time (`released`, row 5889). On a mesh
-    with Explicit axes the spreading runs with them Auto (`jax.sharding.auto_axes`), where a constraint may
-    name them and a split stack slices, each update leaving where it came; on one device, or none in
-    context, each stack iterates whole. A tree of head `widths` (`head_widths`) splits an update's output
-    side into heads, each one matrix."""
+    """Send whole matrices to devices for Newton-Schulz and move them back once, following Moonlight
+    (arXiv 2502.16982, §3). A stated group bounds the number of stacks joined in one batched
+    operation. Otherwise the planner can split a group to reduce memory. Preserve explicit input
+    shardings on return."""
     mesh = jax.sharding.get_abstract_mesh()
     # A run's own group stands; else the plan's (`released`), whose joins a trace notes (`joining`).
     stated, group = group is not None, _RELEASED.get() if group is None else group
@@ -235,21 +227,9 @@ def _spread_orthogonalized(updates, *, numbers, coeffs, steps: int, eps: float,
                            algorithm: jax.lax.DotAlgorithmPreset | None, widths,
                            preconditioning: Preconditioning, group: int | None,
                            stated: bool) -> optax.Updates:
-    """`orthogonalized`'s iteration over the mesh's Auto axes but a pipeline's stages: each replica's matrices
-    (`REPLICA_AXES`, as a stack's first axis lies over them) joined, padded and split across that replica's
-    devices, every other axis, each device iterating its own share within a `jax.shard_map`, so the
-    iteration exchanges nothing and no matrix leaves its replica. A set whose stacks the replicas do not
-    divide, which every replica holds alike (a layer's own matrix, replicated over the data axis as fully
-    sharded data parallelism holds it), is spread over every device where the replicas share a host's links,
-    and where they sit on hosts apart (`spread_on`) is iterated whole by each replica, spread over its other
-    axes: no matrix moves across the hosts, whose replicas compute it alike, where the spread exchanged each
-    device's share across them (an all-gather within each fsdp group and an all-to-all and permutes between
-    the replicas, more bytes a device than a spread within one fsdp group of all the devices; row 15427).
-    Across hosts, stacks joined and padded across the replicas were replicated on every device of both
-    hosts (XLA's involuntary full rematerialization of a joined stack), and a narrow iteration's
-    polynomial, mapped over the batch (`symmetric_polynomial`), gathered each step's Gram products across them
-    (tests/test_muon_spread.py). The stacks of one shape are joined `group` at a time (`spread_stacks`), a
-    join of two or more where the run `stated` no group noted for a plan's release (`joining`)."""
+    """Spread groups within each model replica when a network boundary separates them.
+    If replica axes split the matrices, preserve that split. Replicated weights may otherwise use
+    the whole host. Each device's shard_map body iterates its local matrices without collectives."""
     mesh = jax.sharding.get_abstract_mesh()
     axes = () if mesh.empty else tuple(axis for axis in mesh.auto_axes
                                        if mesh.shape[axis] > 1 and axis != STAGE_AXIS)
@@ -315,11 +295,16 @@ def _spread_orthogonalized(updates, *, numbers, coeffs, steps: int, eps: float,
             sizes.append(joined_bytes(parts, math.prod(mesh.shape[axis] for axis in (*lying, *over)),
                                       ns_operands(parts[0].dtype, preconditioning, algorithm)))
         apart = math.prod(mesh.shape[axis] for axis in lying)
-        starts = np.cumsum([0, *(part.shape[0] // apart for part in parts)])
+        if len(parts) == 1:
+            only = parts[0]
+            result = iterated(only.reshape(apart, -1, *only.shape[1:]), lying, over)
+            done[members[0]] = stacks[members[0]][1](result.reshape(only.shape))
+            continue
+        starts = itertools.accumulate((part.shape[0] // apart for part in parts), initial=0)
         # Keep a replica axis even for one replica. Joining and slicing along the matrix axis
         # leaves every replica's matrices in place.
         mine = [part.reshape(apart, -1, *part.shape[1:]) for part in parts]
-        whole = mine[0] if len(mine) == 1 else jnp.concatenate(mine, axis=1)
+        whole = jnp.concatenate(mine, axis=1)
         orthogonal = iterated(whole, lying, over)
         for index, part, (start, end) in zip(members, parts, itertools.pairwise(starts), strict=True):
             done[index] = stacks[index][1](orthogonal[:, start:end].reshape(part.shape))
@@ -336,6 +321,8 @@ def spread_stacks(stacks: Sequence[jax.Array | jax.ShapeDtypeStruct], group: int
     the products and the more the copies hold (row 5669)."""
     if group is not None and group < 1:
         raise ValueError(f"Muon groups at least one stack, got {group}")
+    if group == 1:
+        return [[index] for index in range(len(stacks))]
     alike: dict[tuple[tuple[int, ...], str], list[int]] = {}
     for index, stack in enumerate(stacks):
         alike.setdefault((tuple(stack.shape[1:]), str(stack.dtype)), []).append(index)
@@ -357,7 +344,7 @@ def joined_bytes(stacks: Sequence[jax.Array | jax.ShapeDtypeStruct], devices: in
     rows, columns = stacks[0].shape[1:]
     side, wide = min(rows, columns), jnp.dtype(work).itemsize
     each = rows * columns * (3 * jnp.dtype(stacks[0].dtype).itemsize + 3 * wide) + 3 * side * side * wide
-    return -(-(matrices + -matrices % devices) // devices) * each
+    return -(-matrices // devices) * each
 
 
 def newton_schulz_flops(matrices: int, rows: int, columns: int, steps: int) -> float:

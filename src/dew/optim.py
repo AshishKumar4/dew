@@ -58,8 +58,8 @@ from dew.newton_schulz import (
     Preconditioning,
     as_matrices,
     dot_algorithm,
-    fans,
     headed,
+    matrix_layout,
     muon_leaf,
     newton_schulz_flops,
     orthogonalized,
@@ -156,28 +156,10 @@ def _shifted(numbers: optax.contrib.MuonDimensionNumbers, stacked: int) -> optax
 
 
 def muon_partition(params) -> dict[str, str]:
-    """Where Muon's parameter split sends each parameter (`muon_weight_dimension_numbers`), by its path
-    (`jax.tree_util.keystr`): 'muon', or 'adamw' and why, the record a run keeps of the split.
-
-    AdamW takes a parameter of rank below two, a bias, and a parameter that
-    maps into or out of a discrete index: the vocabulary, the model's output
-    space, or the expert a router picks. That is the split four labs
-    cross-confirmed. It takes too a per-channel filter, rank 3 with an input
-    dimension of 1 (a depthwise convolution's `[channels, 1, taps]`, Gated
-    DeltaNet's conv1d), a vector a channel. Everything else is a matrix, its
-    stacked axes (an expert's) batched and its head axes one side, and goes to
-    Muon through optax's dimension numbers; a parameter that is none of these,
-    declared axes that are not one contracted and one output side or an
-    undeclared tensor of rank above two, is refused, as which of its axes form
-    the matrix is what the split cannot guess.
-
-    Which group a parameter lands in is read off the logical axes its module
-    declares (`dew.nn.sharding`), the same table the sharding derivation
-    reads, so one declaration answers both questions. An undeclared matrix of
-    rank two, or one declared with no axis named (replicated, as Gemma 3n's
-    AltUp matrices are), takes Linen's kernel convention, contracting axis 0
-    into axis 1.
-    """
+    """Map every parameter path to its optimizer. AdamW takes biases, vectors, depthwise filters
+    and weights addressing a discrete vocabulary, output or expert. Muon uses the logical axes
+    to batch layers and experts and identify contraction and output axes. A plain rank-two leaf
+    follows Linen's kernel convention. Higher ranks require an explicit layout."""
     return {jax.tree_util.keystr(path): _placement(path, param)[1]
             for path, param in jax.tree_util.tree_leaves_with_path(params)}
 
@@ -376,29 +358,17 @@ def _scale_by_shape(consistent_rms: float | None, per_head: Mapping[str, int] | 
     matrix's fans its dimension numbers' (`fans`), a head's matrix's its own where `per_head` names its width
     (`head_widths`): Jordan's width transfer, `sqrt(max(1, out / in))`, or Moonlight's consistent RMS where
     `consistent_rms` is given, `sqrt(max(in, out)) * consistent_rms`."""
-    def by_shape(update, numbers):
-        fan_in, fan_out = fans(update, numbers)
+    def scaled(update, numbers, width):
+        # Every head of a leaf uses the same fans. Apply the scalar in the original layout.
+        _, (_, fan_in, fan_out) = matrix_layout(update, numbers, width)
         if consistent_rms is None:
             return jnp.sqrt(jnp.maximum(1, fan_out / fan_in)) * update
         return jnp.sqrt(jnp.maximum(fan_in, fan_out)) * consistent_rms * update
 
-    def scaled(update, numbers, width):
-        if width is None:
-            return by_shape(update, numbers)
-        # A head's matrix is its stack's `[batch, reduction, width]` (`headed`), scaled by its own fans.
-        stack, back = as_matrices(update, numbers)
-        heads, apart = headed(stack, width)
-        each = optax.contrib.MuonDimensionNumbers(reduction_axis=1, output_axis=2)
-        return back(apart(by_shape(heads, each)))
-
     def update_fn(updates, state, params=None):
         del params
-        numbers = muon_weight_dimension_numbers(updates)
-        widths = jax.tree.leaves(head_widths(updates, per_head), is_leaf=lambda node: node is None)
-        leaves, structure = jax.tree.flatten(updates)
-        scaled_leaves = [scaled(leaf, shape, width) for leaf, shape, width in zip(
-            leaves, jax.tree.leaves(numbers, is_leaf=muon_leaf), widths, strict=True)]
-        return jax.tree.unflatten(structure, scaled_leaves), state
+        return jax.tree.map(scaled, updates, muon_weight_dimension_numbers(updates),
+                            head_widths(updates, per_head)), state
     return optax.GradientTransformation(lambda params: optax.EmptyState(), update_fn)
 
 
@@ -408,21 +378,21 @@ def muon_update_flops(params, steps: int, per_head: Mapping[str, int] | None = N
     `per_head` names its width (`head_widths`), at `steps` iterations."""
     numbers = jax.tree.leaves(muon_weight_dimension_numbers(params), is_leaf=muon_leaf)
     widths = jax.tree.leaves(head_widths(params, per_head), is_leaf=lambda node: node is None)
-    stacks = [jax.eval_shape(lambda held, shape=shape, width=width: headed(as_matrices(held, shape)[0],
-                                                                         width)[0], leaf)
-              for leaf, shape, width in zip(jax.tree.leaves(params), numbers, widths, strict=True)
-              if shape is not None]
-    return sum(newton_schulz_flops(matrices, rows, columns, steps)
-               for matrices, rows, columns in (stack.shape for stack in stacks))
+    return sum(newton_schulz_flops(*matrix_layout(leaf, shape, width)[1], steps)
+               for leaf, shape, width in zip(jax.tree.leaves(params), numbers, widths, strict=True)
+               if shape is not None)
 
 
 def head_widths(updates, per_head: Mapping[str, int] | None):
     """Each update's head width where `per_head` names its parameter by a pattern (`parameter_name`), the
     first that matches, else None: a tree of the updates' shape. A stage-local run's leaf takes its stored
     layers' width, which they must agree on (`layers_of`)."""
+    if not per_head:
+        return jax.tree.map(lambda _: None, updates)
+
     def named(path: jax.tree_util.KeyPath) -> int | None:
         name = parameter_name(path)
-        return next((given for pattern, given in (per_head or {}).items()
+        return next((given for pattern, given in per_head.items()
                      if fnmatch.fnmatchcase(name, pattern)), None)
 
     def width(path: jax.tree_util.KeyPath, _) -> int | None:
@@ -444,31 +414,24 @@ def scale_by_neuron_norm(beta2: float = 0.95, eps: float = 1e-10, per_head: Mapp
     each matrix (a head's, where `per_head` names it) scaled back to the orthogonal update's own Frobenius
     norm, as its code keeps it, so the shape scaling after it (`_scale_by_shape`) sets its size: Jordan's
     as its code, or Moonlight's consistent RMS of 0.2 as its paper's `0.2 sqrt(mn) / ||O||_F`."""
-    def stacks(tree) -> list[tuple[jax.Array, Callable[[jax.Array], jax.Array]]]:
-        # Each leaf's matrices by its own declared dimension numbers, read over the whole tree.
-        return [as_matrices(leaf, numbers) for leaf, numbers in zip(
-            jax.tree.leaves(tree), jax.tree.leaves(muon_weight_dimension_numbers(tree), is_leaf=muon_leaf),
-            strict=True)]
-
     def init_fn(params):
         # Each leaf's moment a row a matrix, its stage-local layers' stacking dimensions kept ahead of them
         # (`layers_of`), so the stage boundary converts it as the parameter it mirrors.
-        def moment(path: jax.tree_util.KeyPath, leaf: jax.Array, matrices: jax.Array) -> jax.Array:
+        def moment(path: jax.tree_util.KeyPath, leaf: jax.Array, numbers) -> jax.Array:
+            _, (count, _, width) = matrix_layout(leaf, numbers)
             layers = leaf.shape[:layers_of(path)[1]]
-            return jnp.zeros((*layers, matrices.shape[0] // math.prod(layers), matrices.shape[2]),
-                             jnp.float32)
-        held = jax.tree_util.tree_flatten_with_path(params)[0]
-        return jax.tree.unflatten(jax.tree.structure(params), [
-            moment(path, leaf, matrices)
-            for (path, leaf), (matrices, _) in zip(held, stacks(params), strict=True)])
+            return jnp.zeros((*layers, count // math.prod(layers), width), jnp.float32)
+        return jax.tree_util.tree_map_with_path(moment, params, muon_weight_dimension_numbers(params))
 
     def update_fn(updates, state, params=None):
         del params
         widths = jax.tree.leaves(head_widths(updates, per_head), is_leaf=lambda node: node is None)
-        structure = jax.tree.structure(updates)
+        numbers = jax.tree.leaves(muon_weight_dimension_numbers(updates), is_leaf=muon_leaf)
+        leaves, structure = jax.tree.flatten(updates)
         moments = jax.tree.leaves(state)
         normed, kept = [], []
-        for (matrices, back), moment, width in zip(stacks(updates), moments, widths, strict=True):
+        for leaf, axes, moment, width in zip(leaves, numbers, moments, widths, strict=True):
+            matrices, back = as_matrices(leaf, axes)
             # In float32 at least, so a neuron's guard and a block's squared sums hold in a half dtype.
             working = matrices.astype(jnp.promote_types(matrices.dtype, jnp.float32))
             flat = moment.reshape(matrices.shape[0], matrices.shape[2])
