@@ -359,14 +359,18 @@ def test_the_accurate_swiglu_gate_gradient_holds_where_the_cotangent_times_up_ov
     np.testing.assert_array_equal(dg, jnp.full_like(gate, 2.0 ** 127))
 
 
+@pytest.mark.parametrize("gpu", ["sm90", "sm75"])
 @pytest.mark.parametrize("up", [jnp.float32, jnp.float16])
-def test_a_promoted_swiglus_up_gradient_is_the_forwards_coefficient(up):
+def test_a_promoted_swiglus_up_gradient_is_the_forwards_coefficient(up, gpu):
     """A bf16 gate times an fp32 or fp16 up, the product fp32: the forward multiplies by SiLU rounded to
     bf16, so the up's gradient at gate = dy = 1 is that coefficient, 0.73046875, not fp32 SiLU's
-    0.7310586 (fp16's 0.73095703125)."""
-    gate = jnp.ones((1, 32), jnp.bfloat16)
-    _, pull = jax.vjp(fused_swiglu(), gate, gate.astype(up))
-    np.testing.assert_array_equal(pull(jnp.ones((1, 32), jnp.float32))[1], np.full((1, 32), 0.73046875))
+    0.7310586 (fp16's 0.73095703125). Interpreted for a GPU whose whole tiles take Mosaic warpgroups and for
+    one with no Mosaic family (an sm75's), whose take Triton's masked launch."""
+    gate = jnp.ones((1, 2048), jnp.bfloat16)
+    with generation.assumed(gpu, interpreted=True):
+        _, pull = jax.vjp(fused_swiglu(), gate, gate.astype(up))
+        d_up = pull(jnp.ones_like(gate, jnp.float32))[1]
+    np.testing.assert_array_equal(d_up, np.full(gate.shape, 0.73046875))
 
 
 def a_gpu_hosts_cpu_runs_the_seams_its_placement_chooses(without_deterministic_ops, implementation):
