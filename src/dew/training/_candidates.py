@@ -372,10 +372,7 @@ def candidate_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: T
                                    schedule: Schedule, placement, replicated, split: int, narrow: bool, *,
                                    mesh: Mesh | AbstractMesh | None = None,
                                    platforms: tuple[str, ...] | None = None) -> Candidate:
-    """`_candidate`'s step, or the one an equal trainer traced in this process over the same shapes
-    (`Trainer._step_key`; row 3873: each fit of a resumed run traced its step again, 6.5 to 12.9 s, and
-    lowered it, 9 s), its pipeline's schedule the one its microbatches make; a trainer whose step no value
-    states traces its own."""
+    """Reuse an equal trainer's lowering over the same shapes, schedule and mesh when the step has a key."""
     # Read as the candidate is made, at the rung the search put the objective at (row 3873).
     stated = stepping.step_key()
     # What the state's and batch's arrays hold where they lie, the step's arguments XLA counts; a step
@@ -629,7 +626,7 @@ def prepared_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Tr
     narrows = narrow and copies_narrow(settings, state)
     reads = state_reads(state, traced) if traced is not None and narrows else None
     copies = reads.casts if reads is not None else {}
-    handed = handed_of(stepping, state, window)
+    handed = handed_of(stepping, state, window, shared=shapes is not None and pooled_by_mean(shapes[0]))
     compute = jax.eval_shape(lambda variables: forward_copies(variables, copies, handed),
                              state.variables) if copies or handed is not None else None
     # Its window over its own copies, whose handed ones' stacked partial sums it pools (`empty_window`).
@@ -639,8 +636,8 @@ def prepared_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Tr
     return Prepared(shapes, copies, prepared, traced)
 
 
-def handed_of[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: TrainState, window: int
-                               ) -> HandedCopies | None:
+def handed_of[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: TrainState, window: int, *,
+                               shared: bool) -> HandedCopies | None:
     """Gather eligible matrices once per update and reduce their partial sums at commit.
     The decoder selects matrices relative to its own parameters. The window holds them at
     their paths in the objective, so other modules' gradients retain their normal placement."""
@@ -671,6 +668,14 @@ def handed_of[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Train
         state.variables["params"], is_leaf=lambda tree: tree is params) if tree is params]
     if len(roots) != 1:
         return None
+    if roots[0]:
+        # A replayed loss may call the same decoder with different exits. Its readers
+        # need different matrices. A saved ordinary sum must also keep its layout.
+        held = state.window
+        if not shared or (held is not None and held.gradient is not None and all(
+                g.ndim == p.ndim for g, p in zip(jax.tree.leaves(held.gradient),
+                                                jax.tree.leaves(state.variables["params"]), strict=True))):
+            return None
     paths = tuple(roots[0] + keys for path, leaf in jax.tree_util.tree_leaves_with_path(params)
                   if decoder.summed_reads(keys := dict_keys(path), leaf.ndim))
     return HandedCopies(paths, axes, mesh) if paths else None
