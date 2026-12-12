@@ -352,8 +352,7 @@ def _online_softmax_predicted(first, second):
     return (*combined, jnp.where(keep, first[3], second[3]))
 
 
-def _row_terms(logits, predict: bool, labels) -> tuple[
-        jax.Array, tuple[jax.Array, jax.Array] | None, tuple[jax.Array, jax.Array, jax.Array]]:
+def _row_terms(logits, predict: bool, labels, *, picked: bool = False):
     """Each row's logsumexp, with `predict` its maximum and the first
     column that holds it, and its maximum, the sum of exponentials scaled to
     it and the sum over the rest of the row (`labels`' column left out) scaled
@@ -378,15 +377,17 @@ def _row_terms(logits, predict: bool, labels) -> tuple[
         operands.append(columns)
         starts.append(jnp.iinfo(jnp.int32).max)
 
-    def reduced(*operands):
+    def reduced(labels, *operands):
         initial = tuple(jnp.array(start, operand.dtype)
                         for start, operand in zip(starts, operands, strict=True))
-        return jax.lax.reduce(operands, initial, combine, (operands[0].ndim - 1,))
+        peak, mass, rest, *columns = jax.lax.reduce(operands, initial, combine, (operands[0].ndim - 1,))
+        target = label_logit(operands[0], labels)
+        first = target if picked else target_loss(peak, mass, target)
+        return first, peak + jnp.log(mass), peak, mass, rest, *columns
 
     # Dew's CPU test setting takes the row's sums in float64 (`widened_reduction`); a run, one fused pass.
-    terms = widened_reduction(reduced, *operands)
-    maximum, total, rest = terms[:3]
-    return maximum + jnp.log(total), ((maximum, terms[3]) if predict else None), (maximum, total, rest)
+    first, log_z, peak, mass, rest, *best = widened_reduction(reduced, labels, *operands)
+    return first, log_z, ((peak, best[0]) if predict else None), (peak, mass, rest)
 
 
 class _ChunkTerms(NamedTuple):
@@ -408,8 +409,7 @@ def _chunk_terms(hidden, head_chunk, targets, start: int,
     """One tile's `_ChunkTerms`, its columns from `start` on."""
     logits = _without(capped_logits(columns.logits(_tile_logits(hidden, head_chunk, precision)),
                                     softcap, temperature), start, excluded)
-    picked = label_logit(logits, targets - start)
-    _, top, normalizer = _row_terms(logits, predict, targets - start)
+    picked, _, top, normalizer = _row_terms(logits, predict, targets - start, picked=True)
     if top is None:
         return _ChunkTerms(picked, None, None, *normalizer)
     return _ChunkTerms(picked, top[0], top[1] + start, *normalizer)
@@ -771,12 +771,8 @@ def _whole_head_terms(hidden, table, targets, excluded, softcap, precision, pred
     with jax.named_scope(HEAD_SCOPE):
         raw = checkpoint_name(_whole_logits(flat, table, precision), WHOLE_LOGITS)
         logits = _without(capped_logits(columns.logits(_widened(raw)), softcap, temperature), 0, excluded)
-    log_z, top, normalizer = _row_terms(logits, predict, labels)
-    # The vocabulary-split head shifts each shard's targets by its first row
-    # and sums the picked logit over shards, so only the owner may add one.
-    picked_logits = label_logit(logits, labels)
+    first, log_z, top, normalizer = _row_terms(logits, predict, labels, picked=picked)
     best = None if top is None else top[1].reshape(targets.shape)
-    first = picked_logits if picked else target_loss(normalizer[0], normalizer[1], picked_logits)
     return raw, normalizer, (first.reshape(targets.shape), best, log_z.reshape(targets.shape))
 
 
@@ -1028,8 +1024,8 @@ def _fused_terms(hidden, table, labels, weights, z_loss: float, cap, columns: _C
         # One masked row for the partition and the target: a target at the excluded column scores
         # +inf, as the chunked heads score it, and its gradient moves no logit.
         kept = _without(logits, 0, excluded)
-        log_z, top, (peaks, masses, rests) = _row_terms(kept, predict, targets)
-        values = [target_loss(peaks, masses, label_logit(kept, targets)), log_z]
+        loss, log_z, top, (peaks, masses, rests) = _row_terms(kept, predict, targets)
+        values = [loss, log_z]
         if predict:
             assert top is not None
             values.append(top[1])

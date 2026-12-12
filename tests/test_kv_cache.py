@@ -52,84 +52,60 @@ def logits(queries, keys):
     return jnp.einsum("bqhd,bkhd->bhqk", queries, keys)
 
 
-def the_paged_decode_kernel_decodes_on_par_with_the_gathered_attention():
-    """The native paged decode kernel in one flow on a GPU, every case judged together by check 1:
-
-    - over reordered and shared pages and distinct key counts, at heads 64 and 256 wide, from each row's
-      first key or under a window, with or without a softcap and sinks, the Pallas kernel's value,
-      gradients (the sinks' among them) and jvp are as exact as the gathered attention's
-      (`_gathered_attention`, which its derivatives delegate to, in forward mode by `_gathered_tangent`),
-      each from the gathered attention in float64 over the declared draws (row 1931): at 256-wide heads
-      too, which cuDNN's backward does not take before Hopper, as the derivative's own kernel needs
-      nothing of cuDNN;
-    - a bf16 decoder with a logit softcap decodes a paged cache (where the step used to raise), its logits
-      step by step on par with the compact cache's, the compact cache's reference decode in float64 the
-      truth."""
-    # The cell's constants on the host, so its GPU tier prepare computes nothing before its sites (rows 7858,
-    # 7859: an array made on a compile-only GPU left the cell unprepared).
+def the_paged_decode_kernel_decodes_on_par_with_the_gathered_attention(width, softcap):
+    """Compare values, gradients and query tangents for shared and reordered pages.
+    Each width and cap owns one prepare. All four window/sink combinations use the same draw."""
     table = np.asarray([[2, 0], [0, 3]], np.int32)
     lengths = np.asarray([21, 32], np.int32)
-    cases = {f"width {width}{' window' if windowed else ''}{' softcap' if softcap else ''}"
-             f"{' sinks' if sunk else ''}": (width, windowed, softcap, sunk)
-             for width in (64, 256) for windowed in (False, True) for softcap in (None, 0.5)
-             for sunk in (False, True)}
 
     def draw(seed):
-        inputs = {}
-        for width in (64, 256):
-            keys = jax.random.split(jax.random.fold_in(jax.random.key(3 + width), seed), 5)
-            q = jax.random.normal(keys[0], (2, 4, width), jnp.bfloat16)
-            k = jax.random.normal(keys[1], (2, 4, 16, width), jnp.bfloat16)
-            v = jax.random.normal(keys[2], k.shape, jnp.bfloat16)
-            s = jax.random.normal(keys[3], (4,), jnp.float32)
-            inputs[width] = (q, k, v, s, jax.random.normal(keys[4], q.shape, jnp.bfloat16))
-        return (inputs,)
+        keys = jax.random.split(jax.random.fold_in(jax.random.key(3 + width), seed), 5)
+        q = jax.random.normal(keys[0], (2, 4, width), jnp.bfloat16)
+        k = jax.random.normal(keys[1], (2, 4, 16, width), jnp.bfloat16)
+        v = jax.random.normal(keys[2], k.shape, jnp.bfloat16)
+        s = jax.random.normal(keys[3], (4,), jnp.float32)
+        return q, k, v, s, jax.random.normal(keys[4], q.shape, jnp.bfloat16)
 
-    def native(windowed, softcap, sunk):
-        def run(q, k, v, s):
+    def native(*args):
+        return gpu_paged(softcap)(*args)
+
+    def gathered(q, k, v, table, lengths, starts, sinks):
+        return _gathered_attention(q, k, v, table, lengths, starts, sinks, softcap=softcap)
+
+    def wide(q, k, v, table, lengths, starts, sinks):
+        return scaled_dot_product_attention(
+            q[:, None], _gather_pages(k, table, 1), _gather_pages(v, table, 1),
+            implementation="reference", key_value_seq_lengths=lengths, key_value_seq_starts=starts,
+            softcap=softcap, sinks=sinks, precision=jax.lax.Precision.HIGHEST,
+            force_fp32_for_softmax=False)[:, 0]
+
+    def derivatives(form, windowed, sunk):
+        def attend(q, k, v, s):
             starts = jnp.asarray([5, 17], jnp.int32) if windowed else None
-            return gpu_paged(softcap)(q, k, v, table, lengths, starts, s if sunk else None)
-        return run
+            return form(q, k, v, table, lengths, starts, s if sunk else None)
 
-    def gathered(windowed, softcap, sunk):
-        def run(q, k, v, s):
-            starts = jnp.asarray([5, 17], jnp.int32) if windowed else None
-            return _gathered_attention(q, k, v, table, lengths, starts, s if sunk else None, softcap=softcap)
-        return run
+        def loss(*inputs):
+            out = attend(*inputs)
+            wide = out if out.dtype == jnp.float64 else out.astype(jnp.float32)
+            return jnp.sum(wide ** 2), out
 
-    def wide(windowed, softcap, sunk):
-        def run(q, k, v, s):
-            starts = jnp.asarray([5, 17], jnp.int32) if windowed else None
-            return scaled_dot_product_attention(
-                q[:, None], _gather_pages(k, table, 1), _gather_pages(v, table, 1),
-                implementation="reference", key_value_seq_lengths=lengths, key_value_seq_starts=starts,
-                softcap=softcap, sinks=s if sunk else None, precision=jax.lax.Precision.HIGHEST,
-                force_fp32_for_softmax=False)[:, 0]
-        return run
-
-    def derivatives(attention, sunk):
-        """`attention`'s value, the gradients of its squared sum and its jvp along the drawn direction."""
-        argnums = (0, 1, 2, 3) if sunk else (0, 1, 2)
+        gradient = jax.grad(loss, argnums=(0, 1, 2, 3) if sunk else (0, 1, 2), has_aux=True)
 
         @jax.jit
         def run(q, k, v, s, direction):
-            def loss(*inputs):
-                out = attention(*inputs)
-                wide = out.astype(jnp.float32) if out.dtype != jnp.float64 else out
-                return jnp.sum(wide ** 2)
-            gradients = jax.grad(loss, argnums=argnums)(q, k, v, s)
-            tangent = jax.jvp(lambda q: attention(q, k, v, s), (q,), (direction,))[1]
-            return (attention(q, k, v, s), *gradients, tangent)
+            gradients, value = gradient(q, k, v, s)
+            _, tangent = jax.jvp(lambda q: attend(q, k, v, s), (q,), (direction,))
+            return (value, *gradients, tangent)
         return run
 
     def every(form):
-        runs = {name: (width, derivatives(form(windowed, softcap, sunk), sunk))
-                for name, (width, windowed, softcap, sunk) in cases.items()}
-        return lambda inputs: {name: run(*inputs[width]) for name, (width, run) in runs.items()}
+        runs = {f"window={window} sinks={sinks}": derivatives(form, window, sinks)
+                for window in (False, True) for sinks in (False, True)}
+        return lambda *inputs: {case: run(*inputs) for case, run in runs.items()}
 
-    assert_as_exact(every(native), every(gathered), draw, "paged decode kernel", seeds=PAGED_DERIVATIVE_SEEDS,
+    assert_as_exact(every(native), every(gathered), draw,
+                    f"paged decode width {width} softcap {softcap}", seeds=PAGED_DERIVATIVE_SEEDS,
                     truth_fn=every(wide))
-    a_softcapped_model_decodes_a_paged_cache_on_par_with_its_compact_cache()
 
 
 def greedy(layout):
