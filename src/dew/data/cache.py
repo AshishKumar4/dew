@@ -270,19 +270,22 @@ class Cache:
         # Only a writer needs the number of shards before it can seal the generation.
         if replay is None and source is not None and shard_count is None:
             shard_count = len(source.manifest().shards)
-        return _CachedReader(reader, self, key, transform, replay, source, transparent, shard_count, pool=pool)
+        return _CachedReader(reader, self, key, transform, replay, source, transparent, shard_count,
+                             pool=pool)
 
-    def _lookup(self, key: DependencyManifest, transform: Transform | None, inputs: grain.MapDataset | None = None
-                ) -> _Published | _Computed | None:
-        """Replay a published generation, fill a missing one, or compute if optional storage is unavailable."""
+    def _lookup(self, key: DependencyManifest, transform: Transform | None,
+                inputs: grain.MapDataset | None = None) -> _Published | _Computed | None:
+        """Replay a generation, fill a missing one, or compute if optional storage is unavailable."""
         try:
             published = self.generation(key)
         except (OSError, sqlite3.Error) as error:
             if not self.read_on(error, "looks up nothing"):
                 raise
             return _Computed()
-        return (None if published is None else _Published(published, transform, self if self.optional else None,
-                                                          inputs if self.optional else None))
+        if published is None:
+            return None
+        return (_Published(published, transform, self, inputs) if self.optional
+                else _Published(published, transform))
 
     def generation(self, key: DependencyManifest) -> Generation | None:
         root = self._root(key)

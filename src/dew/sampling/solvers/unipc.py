@@ -97,7 +97,8 @@ def _unipc_tables(alpha: np.ndarray, sigma: np.ndarray, lambdas: np.ndarray,
         base[at] = 0
         base[np.ix_(at, [0, partner, -1, -2])] = np.column_stack(
             _shifted(np, scale, -alpha[at + 1] * sigma[at] / alpha[at], sigma[at]))
-    corrects = ~np.isin(np.arange(intervals), solver.disable_corrector) & (np.arange(intervals) + 1 < intervals)
+    indices = np.arange(intervals)
+    corrects = (indices + 1 < intervals) & ~np.isin(indices, solver.disable_corrector)
     for level in range(1, min(order, intervals) + 1):
         at = np.arange(level - 1, intervals - (level - 1 if solver.lower_order_final else 0))
         predictor[at, level - 1] = base[at]

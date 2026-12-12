@@ -687,6 +687,7 @@ def test_solver_matches_diffusers_latents_and_gradient(name):
     assert_as_exact(dew_programs(lambda index, inputs: walked(inputs)), recorded, draw, name, seeds=seeds,
                     truth_fn=truth)
 
+
 def test_a_unipc_walk_started_inside_its_grid_tapers_at_the_same_endpoint():
     process, model = flow_process()
     solver = UniPC(order=3)
@@ -700,6 +701,8 @@ def test_a_unipc_walk_started_inside_its_grid_tapers_at_the_same_endpoint():
                       record=lambda latent, state, clean: latent)[1]
 
     np.testing.assert_array_equal(walked(grid), walked(suffix))
+
+
 @pytest.mark.parametrize("solver", [DPMSolverMultistep(order=1), DPMSolverSinglestep(order=1), DEIS(order=1)],
                          ids=["multistep", "singlestep", "deis"])
 def test_a_tabled_steps_derivative_in_its_sample_moves_with_its_target(solver):
