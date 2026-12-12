@@ -546,14 +546,7 @@ class Loop:
             # one evaluation spaces none, and the first count of two or more a run sets fixes them.
             object.__setattr__(self, "horizon", self.steps)
         if isinstance(self.exits, (tuple, list)):
-            named = tuple(int(step) for step in self.exits)
-            if list(named) != sorted(set(named)) or not all(0 <= step < self.steps - 1 for step in named):
-                raise ValueError(f"exits names earlier passes, each once, in order, from 0 to "
-                                 f"{self.steps - 2}: got {self.exits} for a loop of {self.steps} passes")
-            if named and self.exit_gate:
-                raise ValueError("an exit gate weighs every pass's exit (exits=True), not some of them: "
-                                 f"got exits={named}")
-            object.__setattr__(self, "exits", named or False)
+            self._check_exits()
         if self.reinject and (not self.step_norm or self.exiting):
             raise ValueError("a reinjecting loop norms each pass's state (step_norm) and exits at "
                              "the last pass")
@@ -611,6 +604,18 @@ class Loop:
         if (self.exit_at, self.exit_by) != ("coda", "token") and not self.exit_gate:
             raise ValueError(f"exit_at={self.exit_at!r} and exit_by={self.exit_by!r} place and pool the exit "
                              "gate, which the loop does not draw (exit_gate)")
+
+    def _check_exits(self) -> None:
+        """Hold a tuple of `exits` to earlier passes, each once, in order (an empty one is False), and refuse
+        one beside an exit gate, which weighs every pass's exit."""
+        named = tuple(int(step) for step in self.exits)
+        if list(named) != sorted(set(named)) or not all(0 <= step < self.steps - 1 for step in named):
+            raise ValueError(f"exits names earlier passes, each once, in order, from 0 to {self.steps - 2}: "
+                             f"got {self.exits} for a loop of {self.steps} passes")
+        if named and self.exit_gate:
+            raise ValueError(f"an exit gate weighs every pass's exit (exits=True), not some of them: got "
+                             f"exits={named}")
+        object.__setattr__(self, "exits", named or False)
 
     def _check_residual_reads(self) -> None:
         """Refuse what a residual-read loop (`ResidualReads`) does not run with: another way of moving the

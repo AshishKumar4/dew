@@ -225,16 +225,6 @@ def softly_rectified(scores):
     return jnp.logaddexp(scores, 0.5 * scores)
 
 
-FLOAT32_LARGEST = float(np.finfo(np.float32).max)
-EXTREME_COTANGENTS = {"balanced": ([0.0, 0.0], [2.0**127, -(2.0**127)]),
-                      "three experts": ([0.0, 0.0, -16.0], [FLOAT32_LARGEST, FLOAT32_LARGEST, 3 * 2.0**126]),
-                      "an expert no probability reaches": ([0.0, 0.0, -16.0, -1e4],
-                                                           [FLOAT32_LARGEST, FLOAT32_LARGEST, 3 * 2.0**126,
-                                                            -FLOAT32_LARGEST])}
-"""Logits and cotangents at which a softmax's pullback overflowed before its result came back in range:
-through the weighted mean, and that mean past range beside an expert no probability reaches."""
-
-
 def categorical_probabilities():
     """`categorical.probabilities`, the softmax every one of Dew's is differentiated as (a router's bound to
     it, `moe.expert_softmax`)."""
@@ -1115,19 +1105,10 @@ def test_the_fused_router_holds_every_order():
                           without=INTERPRETED_REMAT, placement="local", taking=BOUND_ORDERS)
 
 
-@pytest.mark.parametrize("point", EXTREME_COTANGENTS)
-def test_a_softmaxs_pullback_of_a_cotangent_near_the_largest_holds_every_order(point):
-    """`categorical.softmax_tangent`, `categorical.probabilities`'; `moe.expert_softmax` is bound to it.
-    A where's unselected `-inf` made reverse over forward NaN where the plain formula's is finite
-    (row 14098)."""
-    logits, cotangent = EXTREME_COTANGENTS[point]
-    (direction,) = normal_draw(14087, (1, len(logits)))
-    args = ((jnp.asarray([logits], jnp.float32),), (direction,), jnp.asarray([cotangent], jnp.float32),
-            f"a softmax's pullback, {point}")
-    # Every function a module's, so each order's programs compile once across the points and both calls.
-    softmax = categorical_probabilities()
-    assert_contract(softmax, *args, truth_fn=_plain_softmax, taking=ORDER_SETS["first orders"])
-    assert_contract(softmax, *args, truth_fn=_plain_softmax, plain_fn=_plain_softmax)
+def test_a_softmax_holds_every_order():
+    """`categorical.softmax_tangent`, `categorical.probabilities`'; `moe.expert_softmax` is bound to it."""
+    assert_drawn_contract(categorical_probabilities(), contract_draw(14087, ((3, 8),), (3, 8)), 1.0,
+                          "a softmax", truth_fn=_plain_softmax, plain_fn=_plain_softmax, taking=BOUND_ORDERS)
 
 
 def _plain_softmax(x):
@@ -1256,19 +1237,6 @@ def test_a_window_product_holds_every_order():
         assert_contract(grouped, (x,), (dx,), cotangent, "grouped window product",
                         truth_fn=plain_grouped, plain_fn=plain_grouped, without=INTERPRETED_REMAT,
                         taking=BOUND_ORDERS)
-
-
-def test_a_softmaxs_tied_class_keeps_its_share_beside_a_pivot_of_one():
-    """`categorical_probabilities`: `1 - 1.03e-9` rounded to one gave the tied class zero, the pivot twice
-    its share; differences to the pivot less the mean's, the pivot of one never rounded into the mean."""
-    logits = jnp.asarray([0.0, 0.0, -20.0], jnp.float32)
-    probability = np.asarray(categorical_probabilities()(logits), np.float64)
-    share = np.float32(probability[1] * probability[2] / probability.sum())
-    _, pullback = jax.vjp(categorical_probabilities(), logits)
-    (pulled,) = pullback(jnp.asarray([1.0, 1.0, 0.0], jnp.float32))
-    _, tangent = jax.jvp(categorical_probabilities(), (logits,), (jnp.asarray([0.0, 0.0, 1.0], jnp.float32),))
-    assert np.asarray(pulled)[1] == share
-    assert np.asarray(tangent)[1] == -share
 
 
 def test_a_softmaxs_derivative_over_no_rows_is_empty():

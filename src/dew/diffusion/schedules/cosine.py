@@ -6,7 +6,6 @@ import math
 import jax.numpy as jnp
 import numpy as np
 
-
 from .common import ContinuousNoiseScheduler, GeneralizedNoiseScheduler, times
 from .discrete import BetaTable
 

@@ -1879,7 +1879,7 @@ class _Passes:
         model, loop = self.model, self.loop
         rows = _theta(model, loop, steps, rows=True)
         program = _traced_once(self, exit_stop=exit_stop, enter_stop=enter_stop, exits=exits)
-        exits = []
+        passed = []
         for index, step in enumerate(steps):
             view, mapped = self.pass_stack(range(step, step + 1), stacked=False)
             theta = (_theta(model, loop, steps) if rows is None
@@ -1887,12 +1887,12 @@ class _Passes:
             run = nn.map_variables(program, mapped_collections=mapped, trans_in_fn=view.inside,
                                    trans_out_fn=view.outside, mutable=True)
             (x, bank), exited = run(model, (x, bank), theta, (self.inputs, self.prelude, self.injected))
-            exits.append(exited)
+            passed.append(exited)
             self.remember(bank, step)
         # Each pass's exit sown in pass order as an unrolled pass sows its own (`sown`), its gate reading
         # that pass's states alone: a stack of every pass's, as a scan's outputs are, sets a pass axis
         # before a batch split over a mesh, whose rows the gate's projection cannot merge with it.
-        for leaving, output, gated in exits:
+        for leaving, output, gated in passed:
             if output is not None or gated is not None:  # an exit a head, gate or threshold reads
                 self.sown(model, output, gated, leaving)
         return x, bank
@@ -1946,16 +1946,16 @@ class _Passes:
             # history contains the points that a best-pass target compares.
             def keeping(module, carry, step_inputs):
                 state, mid = carry
-                ran, exits = later(module, state, step_inputs)
+                ran, exited = later(module, state, step_inputs)
                 current = jax.lax.stop_gradient(ran[1] if walk is None else ran[1][0])
                 if mid is not None:
                     take = step_inputs[1] == self.mid_step
                     mid = jax.tree.map(lambda new, old: jnp.where(take, new, old), current, mid)
-                return (ran, mid), (exits, current if self.estimates is not None else None)
-            ((x, bank), self.mid), (exits, estimates) = self.scan(keeping, steps, ((x, bank), self.mid), xs)
+                return (ran, mid), (exited, current if self.estimates is not None else None)
+            ((x, bank), self.mid), (exited, estimates) = self.scan(keeping, steps, ((x, bank), self.mid), xs)
             if self.estimates is not None:
                 self.estimates.append(estimates)
-            leavings, outputs, gated = exits
+            leavings, outputs, gated = exited
         else:
             (x, bank), (leavings, outputs, gated) = self.scan(later, steps, (x, bank), xs)
         if exits and (self.exit_outputs or gated is not None):

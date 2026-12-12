@@ -221,8 +221,7 @@ SOFTMAX_PLACEMENTS = ("a checked map's rows", "an explicit class split",
 """Where `categorical.softmax_tangent`'s probabilities lie beside its direction, each a stated mechanism of
 its typing the direction as the probabilities vary and placing it: in a checked `shard_map` whose rows split
 across two devices beside a direction held whole (`varying_like`: its unsummed pullback reached JAX's
-replicated accumulator); classes an Explicit axis splits in both (its pivot: a concatenation of the
-class-split terms with their replicated pivot was refused); and rows an Explicit axis splits beside a
+replicated accumulator); classes an Explicit axis splits in both; and rows an Explicit axis splits beside a
 replicated direction (`placed_like`: the pullback's split placement reached the replicated accumulator)."""
 
 

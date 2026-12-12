@@ -1166,8 +1166,8 @@ def exact_float32[P](precision: P) -> P | jax.lax.Precision | None:
     default's one rounds a router's logits past the references' choice; else IEEE float32 under the
     accurate forms at the default precision, as the references' torch float32 matmul multiplies, and the
     configured precision where it is above the default (`ACCURATE`'s 'highest'). A product that is a
-    reference or an oracle whatever the run (a kernel's portable math, the algebra's generation) names
-    `EXACT_FLOAT32` itself."""
+    reference or an oracle whatever the run (the attention template's reference, the algebra's generation)
+    names `EXACT_FLOAT32` itself."""
     if precision is not None:
         return precision
     if rounds_products():
