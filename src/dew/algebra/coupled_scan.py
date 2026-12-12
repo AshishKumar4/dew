@@ -164,13 +164,13 @@ def _decayed(state, exponent, base2: bool, cut) -> tuple:
     walk's rounding, its expression the walk's; beneath float32's least normal the factor zero and the term
     the remainder's exponential times the state scaled by the base-2 exponent's nearest integer power of
     two first (`precision.power2`), so the product and its derivative in the exponent stay what the decay of
-    a large state leaves (exp(-120) over 2^100, ReviewMomentum1454), as the chunk's forms keep them
+    a large state leaves (exp(-120) over 2^100), as the chunk's forms keep them
     (`_exponential`), never the decay landed alone, nor a cotangent scaled beneath the least normal before
     the state it meets (power2's pullback scales its cotangent first)."""
     decay = _exp(base2, exponent)
     # A faint decay's exponent above the least any finite state outlives (beneath it, an exact zero's -inf
     # or float32's least, the decay of the largest state underflows, read as none): neither arm reads -inf
-    # less its own nearest integer, NaN, nor differentiates through it (ReviewMomentum1454).
+    # less its own nearest integer, NaN, nor differentiates through it.
     limits = np.finfo(decay.dtype)
     outlived = -(limits.maxexp - limits.minexp + limits.nmant + 2) * (1.0 if base2 else math.log(2.0))
     faint = (jnp.abs(decay) < limits.tiny) & (exponent > outlived) & ~cut
@@ -416,7 +416,7 @@ def _prepared(first, second, lam, b, u, c, q, r, cut, *, base2: bool,
     g, last, kept = _decayed_sums(alpha, mu, lam)
     before = _shifted(g, 0.0)
     # Each overlap `C_t . B_s` a key at a time in scaled arithmetic, never rounded alone beneath the least
-    # normal before its weight (2^-150 over 2^100, ReviewMomentum1454).
+    # normal before its weight (2^-150 over 2^100).
     overlaps = _summed(_outer, (c.T, b.T), (c.shape[0], b.shape[0]))
     lower = scaled.mul(overlaps, _sliced(before, (..., slice(1, None))))
     ends = _sliced(g, -1)
@@ -437,7 +437,7 @@ def _prepared(first, second, lam, b, u, c, q, r, cut, *, base2: bool,
 def _sum(first, *rest) -> scaled.Scaled:
     """The terms' sum in scaled arithmetic, each a float or a scaled value: a term past the format's range
     where the sum is not cancels before it is rounded (2^127 entering both states under decays and write
-    gates of one: `b_2 M_0` is -2^128 where the memory leaving is -2^127, ReviewMomentum1454)."""
+    gates of one: `b_2 M_0` is -2^128 where the memory leaving is -2^127)."""
     total = first if isinstance(first, scaled.Scaled) else scaled.scaled(first)
     for term in rest:
         total = scaled.add(total, term if isinstance(term, scaled.Scaled) else scaled.scaled(term))
@@ -469,7 +469,7 @@ def _summed(factors, operands: tuple, shape: tuple[int, ...], weights: scaled.Sc
     `factors(*operands_s)` over the operands' and the weights' first axis, a term at a time in scaled
     arithmetic. A factor of None is the identity when only one operand accompanies its held weight.
     The sum keeps products past the format's range where
-    the total is not kept (ReviewMomentum1454: `g(1, 2) w_1` -2^128 where the memory leaving is -2^127),
+    the total is not kept (`g(1, 2) w_1` -2^128 where the memory leaving is -2^127),
     and a product beneath its least normal kept for the weight that raises it (`q M` 2^-129 under a weight
     of -16, -2^-125), its carry typed as its operands vary (a checked `shard_map`'s)."""
     def term(total, step):
@@ -503,7 +503,7 @@ def _read(vectors, state) -> scaled.Scaled:
     arithmetic (`_summed`), weighed after by a decayed sum: no read overflows before its decay where the
     token walk's of the decayed state does not, and none flushes after it where the read is normal (a query
     of 1/2 each of four keys over a memory of 2^127 under a decay of 1/2; a decay of exp(-86) over a memory
-    of 2^20, ReviewMomentum1454)."""
+    of 2^20)."""
     return _summed(_outer, (vectors.T, state), (vectors.shape[0], state.shape[-1]))
 
 
@@ -513,7 +513,7 @@ def _substituted(lower: scaled.Scaled, sides: scaled.Scaled):
     (`_total`) and landed once: a side past the format's range that the correction brings back (2^127
     entering the memory and -2^127 the momentum under decays and write gates of one: a side 2^128 where the
     input is 2^127) and a weight beneath its least normal that a large earlier row raises (`L_21 = -2^-155`
-    over `w_1 = 2^100`, -2^-55) each kept (ReviewMomentum1454)."""
+    over `w_1 = 2^100`, -2^-55) each kept."""
     def row(w, t):
         weights = scaled.Scaled(lower.significand[t][:, None], lower.exponent[t][:, None], lower.reach)
         products = scaled.mul(weights, scaled.scaled(w))

@@ -26,6 +26,7 @@ from dew.data.sources.base import (
     View,
     _indexed_manifest,
     _uncounted,
+    records_of,
     stated,
 )
 from dew.data.sources.codec import content_fingerprint
@@ -67,13 +68,10 @@ class RecordSlice(View[Source]):
     def fingerprint(self) -> Mapping[str, object]:
         return _selected(self.source, "slice", {"slice": [self.start, self.stop]})
 
-    def records(self, read: Read):
-        return self.part(self.source.records(read))
-
-    def part(self, records: Records) -> Records:
-        """Its part of `records`, its source's: a Grain slice of them (row 4145)."""
+    def records(self, read: Read) -> Records:
         import grain.python as grain
 
+        records = super().records(read)
         start, stop = self.bounds(len(records))
         return grain.MapDataset.source(records)[start:stop]
 
@@ -150,13 +148,10 @@ class HashPart(View[Source]):
                 "content_hash": "sha256:sorted-mappings-v1"}
         return _selected(self.source, "hash", part)
 
-    def records(self, read: Read):
-        return self.part(self.source.records(read))
-
-    def part(self, records: Records) -> Records:
-        """Its part of `records`, its source's: those whose identity it holds."""
+    def records(self, read: Read) -> Records:
         import grain.python as grain
 
+        records = super().records(read)
         keys = tuple(index for index in range(len(records)) if self.keeps(records[index]))
         return grain.MapDataset.source(keys).map(_SelectedRow(records))
 
@@ -373,7 +368,7 @@ class SelectedGeneration(View[Source]):
         inner = self.selections[::-1]
         hashed = any(isinstance(selection, HashPart) for selection in inner)
         if self.placing != "streamed":
-            records = self.source.records(self.placing)
+            records = records_of(self.source, self.placing)
             inputs: Iterator[tuple[RowId, Batch | bytes | None]] = (
                 (index, records[index] if hashed else None) for index in range(len(records)))
         elif hashed:

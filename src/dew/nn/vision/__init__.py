@@ -40,7 +40,7 @@ Each family lives in its own module of this package (`siglip`, `llama4`,
 `gemma4`, `qwen35`, `mimo`, `muse_glimmer`, `lfm3`, `deepseek_v41`, `gemma3n`) over the
 bases in `common` and the shared trunk in `vit`,
 and the kinds `dew.registry` names are the one list of them. Where a release stores a kind's tensors and
-config, both ways, is `dew.interop.towers`' (`tower_variables`, `projector_variables`). The package
+config, both ways, is `dew.interop.towers`' (`tower_layout`, `projector_layout`). The package
 exports the classes a caller constructs or subclasses. Each name is imported from its own module when
 first read, so a caller of one family's tower reads no other family's.
 """

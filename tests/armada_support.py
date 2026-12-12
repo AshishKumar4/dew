@@ -11,6 +11,21 @@ from pathlib import Path
 from tool_support import git, load
 
 ROOT = Path(__file__).resolve().parents[1]
+TASK = json.loads((ROOT / ".armada.json").read_text())["task"]
+"""armada's task as .armada.json gives it: the command a plan entry fills, and its red exit."""
+
+
+def task_argv(entry: dict, out: Path) -> list[str]:
+    """ci.py's argv for plan entry `entry` as armada starts its task: .armada.json's command filled from the
+    entry, its verdict at `out`."""
+    values = {**entry, "out": out}
+    filled = [re.sub(r"\{(\w+)\}", lambda field: str(values[field[1]]), word) for word in TASK["command"]]
+    return ["ci.py", *filled[2:]]
+
+
+def graded_exit(code: int, rows: list[dict]) -> bool:
+    """Whether a task's exit `code` says what its `rows` are: its red exit where one is red, else 0."""
+    return code == (TASK["redExit"] if any(row["exitCode"] for row in rows) else 0)
 
 
 def loaded(tmp_path: Path, monkeypatch):
@@ -119,7 +134,6 @@ def armada_task(ci, monkeypatch, out: Path, policy: str = "on", target: float = 
     starts it: .armada.json's command filled from its plan entry, in .armada.json's environment, which the
     plan's DEW_TEST_CACHE is not part of; with `ended`, to its process's end (`ci.entry`), not `ci.main`'s
     return alone. Their rows, in the plan's order."""
-    command = json.loads((ROOT / ".armada.json").read_text())["task"]["command"]
     # Run in an environment holding every pin its checkout names, as one built at that checkout does: a
     # scratch checkout's pins name payloads no store holds, and fetching them is no part of what these show.
     monkeypatch.setattr(ci.digests.fetched, "absent", lambda root: {})
@@ -128,15 +142,11 @@ def armada_task(ci, monkeypatch, out: Path, policy: str = "on", target: float = 
     monkeypatch.delenv("DEW_TEST_CACHE")
     rows = []
     for entry in entries:
-        values = {**entry, "out": out}
-        filled = [re.sub(r"\{(\w+)\}", lambda field, values=values: str(values[field[1]]), word)
-                  for word in command]
-        monkeypatch.setattr(sys, "argv", ["ci.py", *filled[2:]])
+        monkeypatch.setattr(sys, "argv", task_argv(entry, out))
         code = (ci.entry if ended else ci.main)()
         written = json.loads(out.read_text())["rows"]
         # Its exit says whether a row it wrote is red (.armada.json's task.redExit), and nothing else.
-        red_exit = json.loads((ROOT / ".armada.json").read_text())["task"]["redExit"]
-        assert code == (red_exit if any(row["exitCode"] for row in written) else 0)
+        assert graded_exit(code, written)
         rows += written
     return rows
 

@@ -57,7 +57,7 @@ from dew.data.pipeline import (
     with_children,
 )
 from dew.data.plan import fingerprint
-from dew.data.sources.base import Read, Rows, ShardManifest, Source, Stated, View, _uncounted
+from dew.data.sources.base import Read, Rows, ShardManifest, Source, Stated, View, _uncounted, memory_records
 from dew.data.steps.text import CountRule, CountTargets, LayoutRule, ValidTargets, counted_window
 
 _log = logging.getLogger(__name__)
@@ -140,7 +140,7 @@ def _materialize(
     if isinstance(pipeline.source, Combined):
         return _memory_mixture(pipeline, pipeline.source, counts, training=training, sealing=sealing)
     source = pipeline.source
-    stored = source.records("memory")
+    stored = memory_records(source)
     name = _name(pipeline)
     if name not in counts:
         counts[name] = CorpusCounts(name, _label(pipeline))
@@ -450,7 +450,7 @@ def _memory_mixture(
     # a member that accepted no row ends it before its first row, every member kept with its weight
     # (row 9008: the member and its weight were dropped, and the read went on past that end).
     empty = [child for child in children
-             if not isinstance(child.source, Combined) and not len(child.source.records("memory"))]
+             if not isinstance(child.source, Combined) and not len(memory_records(child.source))]
     if empty and training:
         raise ValueError(f"no accepted row of {', '.join(_name(child) for child in empty)}: a mix ends at "
                          "its first exhausted member, so it reads none; raise the row budgets, or mix "

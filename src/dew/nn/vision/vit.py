@@ -45,6 +45,7 @@ from dew.nn.rope import sinusoid_frequencies, sinusoids
 from dew.nn.scatter import gather_positions
 from dew.nn.sharding import declared
 from dew.nn.text_encoders import clip_layer
+from dew.nn.vision.common import TowerBase, TowerGeometry
 
 Attention = Literal["full", "band", "window", "conv", "item"]
 Order = Literal["patches", "columns", "windows"]
@@ -330,6 +331,21 @@ def _gather(x, index):
     if x is None or index is None:
         return x
     return gather_positions(x, index)
+
+
+class ViTTower(TowerBase):
+    """Build each tower and its initial patch grid from the same transformer layout."""
+
+    def layout(self) -> ViTLayout:
+        raise NotImplementedError
+
+    def build(self) -> VisionTransformer:
+        return VisionTransformer(self.layout())
+
+    def geometry(self) -> TowerGeometry:
+        layout = self.layout()
+        return TowerGeometry(patch_size=layout.patch_size, block_size=layout.spatial_merge_size,
+                             channels=layout.in_channels, pools_frames=layout.pool_frames)
 
 
 class VisionTransformer(nn.Module):

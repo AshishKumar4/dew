@@ -310,27 +310,30 @@ def source_layouts(component: str, shapes: Mapping[str, tuple[int, ...]], path_o
 
 
 def _binding(component: str, name: str, shape: tuple[int, ...], path: tuple[str, ...],
-             prefix: tuple[str, ...]) -> tuple[tuple[int, ...] | None, WeightLayout]:
+             prefix: tuple[str, ...], *, kept: bool = False,
+             folded: bool = False) -> tuple[tuple[int, ...] | None, WeightLayout]:
     """The tensor's read order and the layout that writes it back, for payload and header reads alike."""
     from dew.interop.streaming import WeightLayout
 
-    order, inverse = orders(path, len(shape))
+    order, inverse = (None, None) if kept else orders(path, 2 if folded else len(shape))
     return order, WeightLayout(f"{component}/{name}" if component else name, ((*prefix, *path),),
                                tuple(shape), inverse)
 
 
 def placed[A: (np.ndarray, Stored)](tensors: Mapping[str, A], path_of: TensorPath,
-                                    param_dtype: str = "float32") -> tuple[Tree[A], tuple[WeightLayout, ...]]:
+                                    param_dtype: str = "float32", *, kept: Container[str] = (),
+                                    folded: Container[str] = ()) -> tuple[Tree[A], tuple[WeightLayout, ...]]:
     """Host-built parameters, read with no deferred placement recipe (repeated paths compare at
     their storage precision), and the layout that writes each tensor placed back under its own
-    name from its path in that tree; a tensor `path_of` leaves out has none. It is
-    `record_layouts`' binding pass (`_bound`) with each tensor read whole, under no component."""
-    return _bound("", tensors, path_of, (), param_dtype, copied)
+    name from its path in that tree. A kept kernel already has its native orientation.
+    Folded kernels flatten their input axes and folded tables flatten their row axes."""
+    return _bound("", tensors, path_of, (), param_dtype, copied, kept=kept, folded=folded)
 
 
 def _bound[LeafT](component: str, tensors: Mapping[str, Stored], path_of: TensorPath,
                   prefix: tuple[str, ...], param_dtype: str,
-                  read: Callable[[Stored, np.dtype, tuple[int, ...] | None], LeafT]
+                  read: Callable[[Stored, np.dtype, tuple[int, ...] | None], LeafT], *,
+                  kept: Container[str] = (), folded: Container[str] = ()
                   ) -> tuple[dict, tuple[WeightLayout, ...]]:
     """Bind each native leaf once. Equal source aliases keep their own export layouts."""
     parameters: dict = {}
@@ -342,8 +345,12 @@ def _bound[LeafT](component: str, tensors: Mapping[str, Stored], path_of: Tensor
             continue
         source_alias(tensors, owners, path, name)
         stored = held(tensor)
-        order, layout = _binding(component, name, stored.shape, path, prefix)
+        order, layout = _binding(component, name, stored.shape, path, prefix,
+                                 kept=name in kept, folded=name in folded)
         if owners[path] == name:
+            if name in folded:
+                stored = (stored.reshape(stored.shape[0], -1) if path[-1] == "kernel"
+                          else stored.reshape(-1, stored.shape[-1]))
             dtype = checkpoint_dtype(stored.dtype, param_dtype, path=path)
             insert(parameters, path, read(stored, dtype, order), name)
         layouts.append(layout)

@@ -944,78 +944,38 @@ def _texts(stream, steps: int) -> list[list[int]]:
     return [np.asarray(batch["text"])[:, 0].tolist() for batch in itertools.islice(stream, steps)]
 
 
-def resumes_at_its_boundary(loader, first, then):
-    with contextlib.closing(loader.train(DataPartition())) as stopped:
-        assert _texts(stopped, 1) == first
-        saved = stopped.get_state()
-        assert _texts(stopped, 1) == then
-    with contextlib.closing(loader.train(DataPartition())) as resumed:
-        resumed.set_state(saved)
-        assert _texts(resumed, 1) == then
-
-
 @pytest.mark.parametrize("read", ["memory", "indexed"])
-@pytest.mark.parametrize("split", ["tokens", "records"])
-def test_a_named_corpus_held_out_in_halves_continues_each_half_in_its_own_places(read, split):
-    """Eight named one-token records (each record its token, 0 to 7) held out in halves, by their tokens
-    or by their records, the held half the first, and a phase of one step reading a half `.repeat().batch(2)`:
-    the trained half, then the held, reads 4 5 then 0 1, none of the held half's places the trained half's
-    (row 14641: one name and one store, the held half was continued past the trained half's two places and
-    read 2 3); the trained half read in both phases continues its own places, 4 5 then 6 7. Each read saved
-    at the boundary resumes there."""
-    named = Pipeline(Memory([{"text": np.array([place], np.int32)} for place in range(8)]), name="a")
-    trained, held = named.holdout(tokens=0.5) if split == "tokens" else named.holdout(records=4)
-
-    def loader(first, second):
-        return compile(phases(DataPhase(first.repeat().batch(2), Steps(1)),
-                              DataPhase(second.repeat().batch(2))), read=read, loading=READ)
-
-    for second, read_on in ((held, [0, 1]), (trained, [6, 7])):
-        both = loader(trained, second)
-        resumes_at_its_boundary(both, [[4, 5]], [read_on])
-
-
-@pytest.mark.parametrize("read", ["memory", "indexed"])
-def test_a_token_holdout_of_a_prefix_is_a_view_apart_from_the_wholes_holdout(read):
-    """Eight named one-token records (each record its token, 0 to 7): a phase of one step reading the trained
-    half of the first four's tokens (`take(4).holdout(tokens=0.5)`, records 2 and 3) `.repeat().batch(1)`,
-    and the next the trained half of the whole's (records 4 to 7): the first reads 2 and the next 4, its own
-    start, the prefix's cut another order's tokens than the whole's (train 1573's F1: keyed by the holdout
-    alone, the two halves were one view and the next went on at 5); a read saved at the boundary resumes
-    there."""
-    named = Pipeline(Memory([{"text": np.array([place], np.int32)} for place in range(8)]), name="a")
-    loader = compile(phases(DataPhase(named.take(4).holdout(tokens=0.5)[0].repeat().batch(1), Steps(1)),
-                            DataPhase(named.holdout(tokens=0.5)[0].repeat().batch(1))),
-                     read=read, loading=READ)
-    resumes_at_its_boundary(loader, [[2]], [[4]])
-
-
-def lengthened(times: int):
-    """A step on each record that writes the records 0 and 1 `times` tokens long, each its token repeated,
-    and every other record as it is: a function this factory makes, over what it closes over."""
-    def wide(row):
-        text = np.asarray(row["text"])
-        return {**row, "text": np.repeat(text, times if int(text[0]) < 2 else 1)}
-    return wide
-
-
-@pytest.mark.parametrize("read", ["memory", "indexed"])
-@pytest.mark.parametrize(("second", "read_on"), [(1, 4), (3, 3)], ids=["other lengths", "rebuilt alike"])
-def test_a_holdout_after_a_step_of_one_factory_is_one_view_where_its_steps_are_one(read, second, read_on):
-    """Eight named one-token records (each record its token, 0 to 7), a phase of one step reading the
-    trained half of their tokens once the records 0 and 1 are 3 tokens long (`lengthened(3)`, the half from
-    record 2) `.repeat().batch(1)`, and the next the trained half once they are `second` long, its step built
-    anew from the factory: at 1 the half from record 4, another view, read from its own start, 4 (train
-    1575's F1: the two steps told apart by a description that leaves out what they close over, the next went
-    on at 5); at 3 the same view, its step's identity stating its code and what it closes over alike, read on
-    past the first's record, 3. A read saved at the boundary resumes there."""
+def test_a_named_corpus_held_out_in_halves_continues_each_half_in_its_own_places(read):
+    """A phase continues an equal view; another selection, prefix or upstream transform starts afresh."""
     named = Pipeline(Memory([{"text": np.array([place], np.int32)} for place in range(8)]), name="a")
 
-    def half(times: int):
-        return named.map(lengthened(times)).holdout(tokens=0.5)[0].repeat().batch(1)
+    def boundary(first, second, before, after):
+        batch = len(before)
+        loader = compile(phases(DataPhase(first.repeat().batch(batch), Steps(1)),
+                                DataPhase(second.repeat().batch(batch))), read=read, loading=READ)
+        with contextlib.closing(loader.train(DataPartition())) as stream:
+            assert _texts(stream, 1) == [before]
+            saved = stream.get_state()
+            assert _texts(stream, 1) == [after]
+        with contextlib.closing(loader.train(DataPartition())) as resumed:
+            resumed.set_state(saved)
+            assert _texts(resumed, 1) == [after]
 
-    loader = compile(phases(DataPhase(half(3), Steps(1)), DataPhase(half(second))), read=read, loading=READ)
-    resumes_at_its_boundary(loader, [[2]], [[read_on]])
+    for trained, held in (named.holdout(records=4), named.holdout(tokens=0.5)):
+        boundary(trained, held, [4, 5], [0, 1])
+        boundary(trained, trained, [4, 5], [6, 7])
+    half = named.holdout(tokens=0.5)[0]
+    boundary(named.take(4).holdout(tokens=0.5)[0], half, [2], [4])
+
+    def lengthened(times):
+        def wide(row):
+            text = np.asarray(row["text"])
+            return {**row, "text": np.repeat(text, times if int(text[0]) < 2 else 1)}
+        return named.map(wide).holdout(tokens=0.5)[0]
+
+    # A rebuilt closure with the same captured lengths is the same view; another length changes its cut.
+    boundary(lengthened(3), lengthened(1), [2], [4])
+    boundary(lengthened(3), lengthened(3), [2], [3])
 
 
 @pytest.mark.parametrize("read", ["memory", "indexed"])
@@ -1334,8 +1294,7 @@ def committed_phases(first: int = 10**6, second: int = 10**6 + 1, *, elastic: bo
                   DataPhase(middle.batch(tokens=128), Committed(second)), DataPhase(closing.batch(tokens=64)))
 
 
-@pytest.mark.parametrize("shares", [1, 2])
-def test_phases_on_the_committed_token_clock_read_per_share_end_where_a_commit_reaches_them(shares):
+def test_phases_on_the_committed_token_clock_read_per_share_end_where_a_commit_reaches_them():
     """Phases on the committed-token clock read per share, ended at the step whose commit reaches the first's
     and the second's tokens at once, from the position that step's batch left, after the share had read two
     batches past it (`StepPhases.ending`, as the trainer ends them): on every share the second phase reads
@@ -1345,49 +1304,52 @@ def test_phases_on_the_committed_token_clock_read_per_share_end_where_a_commit_r
     that ended the second at other tokens, where the first's position before the end restores under them."""
     from dew._position import STEP_PHASES, PlanChanged
 
-    loader = compile(committed_phases(), read="indexed", loading=READ)
-    held: list[list[int]] = []
-    for index in range(shares):
-        share = DataPartition(index, shares)
-        with own_streams(loader, share) as stream:
-            before, _ = read(loader, 4, stream)
-            place = stream.get_state()
-            read(loader, 2, stream)  # read past the step the run's commit ends the phases at, never trained
-        with own_streams(loader, share) as ending:
-            ended = ending.ending(ending.ending(place))
-            after, _ = read(loader, 20, ending)
-        saved = json.loads(ended)[STEP_PHASES]
-        assert [saved[name] for name in ("phase", "steps", "ends", "tokens")] == [2, 4, [4, 4],
-                                                                                   [10**6, 10**6 + 1]]
-        assert {phase for _, phase in before} == {Phase(0)} and {phase for _, phase in after} == {Phase(2)}
-        with own_streams(loader, share) as resumed:
-            resumed.set_state(ended)
-            assert json.loads(resumed.get_state()) == json.loads(ended), "saved again before any read"
-            assert read(loader, 20, resumed)[0] == after
-            # Rewound to the boundary on the stream that read on past it, it reads the third phase again.
-            resumed.set_state(ended)
-            assert read(loader, 20, resumed)[0] == after
-        first, _, last = shared_by_phase(first_pass(before + after, len(KEPT) // shares - 4))
-        assert first and last and not set(first) & set(last)
-        held.append(first + last)
-        with own_streams(compile(committed_phases(second=10**6 + 2), read="indexed", loading=READ),
-                         share) as moved, pytest.raises(PlanChanged):
-            moved.set_state(ended)
-        earlier = compile(committed_phases(first=10**5, second=10**5 + 1), read="indexed", loading=READ)
-        with own_streams(earlier, share) as before_its_end:
-            before_its_end.set_state(place)
-        # No reader's position inside a phase it has read, or at a boundary that states no tokens its
-        # finished phases ended by: damaged, whatever its plan.
-        inside, untokened = json.loads(place), json.loads(ended)
-        inside[STEP_PHASES]["position"] = None
-        del untokened[STEP_PHASES]["tokens"]
-        for damage in (inside, untokened):
-            with own_streams(loader, share) as damaged, pytest.raises(_position.MalformedPosition):
-                damaged.set_state(json.dumps(damage).encode())
-    trained = sorted(itertools.chain(*held))
-    assert len(trained) == len(set(trained))
-    if shares == 1:
-        assert trained == KEPT[:len(trained)]
+    def planned(**ends):
+        return compile(committed_phases(**ends), read="indexed", loading=READ)
+
+    loader, moved, earlier = planned(), planned(second=10**6 + 2), planned(first=10**5, second=10**5 + 1)
+    for shares in (1, 2):
+        held: list[list[int]] = []
+        for index in range(shares):
+            share = DataPartition(index, shares)
+            with own_streams(loader, share) as stream:
+                before, _ = read(loader, 4, stream)
+                place = stream.get_state()
+                read(loader, 2, stream)  # Read-ahead after the commit is never trained.
+            with own_streams(loader, share) as ending:
+                ended = ending.ending(ending.ending(place))
+                after, _ = read(loader, 20, ending)
+            saved = json.loads(ended)[STEP_PHASES]
+            assert [saved[name] for name in ("phase", "steps", "ends", "tokens")] == [2, 4, [4, 4],
+                                                                                       [10**6, 10**6 + 1]]
+            assert {phase for _, phase in before} == {Phase(0)}
+            assert {phase for _, phase in after} == {Phase(2)}
+            with own_streams(loader, share) as resumed:
+                resumed.set_state(ended)
+                assert json.loads(resumed.get_state()) == json.loads(ended), "saved again before any read"
+                assert read(loader, 20, resumed)[0] == after
+                # Rewound to the boundary on the stream that read on past it, it reads the third phase again.
+                resumed.set_state(ended)
+                assert read(loader, 20, resumed)[0] == after
+            first, _, last = shared_by_phase(first_pass(before + after, len(KEPT) // shares - 4))
+            assert first and last and not set(first) & set(last)
+            held.append(first + last)
+            with own_streams(moved, share) as changed, pytest.raises(PlanChanged):
+                changed.set_state(ended)
+            with own_streams(earlier, share) as before_its_end:
+                before_its_end.set_state(place)
+            # No reader's position inside a phase it has read, or at a boundary that states no tokens its
+            # finished phases ended by: damaged, whatever its plan.
+            inside, untokened = json.loads(place), json.loads(ended)
+            inside[STEP_PHASES]["position"] = None
+            del untokened[STEP_PHASES]["tokens"]
+            for damage in (inside, untokened):
+                with own_streams(loader, share) as damaged, pytest.raises(_position.MalformedPosition):
+                    damaged.set_state(json.dumps(damage).encode())
+        trained = sorted(itertools.chain(*held))
+        assert len(trained) == len(set(trained))
+        if shares == 1:
+            assert trained == KEPT[:len(trained)]
 
 
 @contextlib.contextmanager

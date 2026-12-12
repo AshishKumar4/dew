@@ -104,15 +104,17 @@ _LEXED_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_.\-]*")
 _ENCODED_KEY = "dew-key-"
 """The prefix of a key `module_from_text` writes for one XLA's parser cannot read, its UTF-8 bytes in hex."""
 
+_STRING = re.compile(r'"(?:[^"\\]|\\.)*"', re.S)
+"""A quoted string, its escapes within it."""
+
 _COMMENT = re.compile(r"/\*.*?\*/|//[^\n\r]*", re.S)
 """An HLO comment, which XLA's lexer skips between any two tokens: `/*...*/`, or `//` to its line's end."""
 
 _SKIPPED_OR_ATTRIBUTES = re.compile(
-    r'"(?:[^"\\]|\\.)*"|/\*.*?\*/|//[^\n\r]*|(?<![\w.\-])frontend_attributes=', re.S)
+    rf"{_STRING.pattern}|{_COMMENT.pattern}|(?<![\w.\-])frontend_attributes=", re.S)
 """A quoted string or a comment, skipped whole, or a frontend attribute map's name, lexed with its `=` (no
 space between, as XLA's lexer reads an attribute's name)."""
 _PAST_KEY = re.compile(r"[}\n]")
-_STRING = re.compile(r'"(?:[^"\\]|\\.)*"', re.S)
 
 
 def module_from_text(text: str) -> NativeModule:

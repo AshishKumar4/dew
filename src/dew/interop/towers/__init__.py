@@ -9,9 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from types import MappingProxyType
-from typing import TYPE_CHECKING
 
-from dew.batch import Variables
 from dew.interop.towers import (
     deepseek_v41,
     gemma3n,
@@ -28,12 +26,8 @@ from dew.interop.towers import (
     siglip,
 )
 from dew.interop.towers.common import ProjectorLayout, TowerLayout
-from dew.interop.unread import Stored
 from dew.nn.vision.common import ProjectorBase, TowerBase
 from dew.registry import projectors, towers
-
-if TYPE_CHECKING:
-    from dew.interop.streaming import WeightLayout
 
 _PROJECTED = (deepseek_v41, gemma3n, gemma4, inkling, lfm3, llama4, mimo, moonvit, muse_glimmer, qwen35,
               siglip)
@@ -73,17 +67,3 @@ def projector_layout(kind: str) -> ProjectorLayout:
     `dew.registry.projectors`)."""
     return _held(layout_of(PROJECTOR_LAYOUTS, projectors[kind]) if kind in projectors else None, "projector",
                  kind)
-
-
-def tower_variables(kind: str, hf_tensors: Mapping[str, Stored], param_dtype: str
-                    ) -> tuple[Variables, tuple[WeightLayout, ...]]:
-    """One vision tower's variables, in the requested storage (`tower_layout`), and the layouts
-    that write its tensors back from them."""
-    return tower_layout(kind).variables(hf_tensors, param_dtype)
-
-
-def projector_variables(kind: str, hf_tensors: Mapping[str, Stored], param_dtype: str
-                        ) -> tuple[Variables, tuple[WeightLayout, ...]]:
-    """One projector kind's parameters, in the requested storage (`projector_layout`), and the
-    layouts that write its tensors back from them."""
-    return projector_layout(kind).variables(hf_tensors, param_dtype)
