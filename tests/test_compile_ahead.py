@@ -750,7 +750,7 @@ def _cpu_fit(path, count, *, build):
     """A real CPU executable, with only the planning target's hardware facts supplied by the test."""
     import time
 
-    from affine_run import Counting, Regression, dataset, val_batches
+    from affine_run import Counting, Regression, dataset
     from test_host_training import assumed_on_cpu
 
     from dew.nn.kernels.generation import gpu_target
@@ -759,7 +759,13 @@ def _cpu_fit(path, count, *, build):
     from dew.training.distributed import under_numerics
 
     fit = dict(steps=3, eval_every=2, log_every=1)
-    data = dataset(val=val_batches(count))
+    def validation():
+        # A one-shot generator per pass. The second, smaller batch needs its own program.
+        yield next(Counting())
+        if count == 2:
+            yield next(Counting(4))
+
+    data = dataset(val=validation)
     with assumed_on_cpu("sm90"), ahead.stand_in_gpus(jax.devices("cpu")[:1], 2**34) as devices:
         trainer = Trainer(Regression(), optax.sgd(.001), key=0, split=2, mesh=MeshSpec().build(devices),
                           advanced=TrainerAdvanced(ahead=None if build else ahead.AheadOfTime.load(path)))
@@ -776,12 +782,14 @@ def _cpu_fit(path, count, *, build):
                 saved = ahead._packaged(trainer, spec, planned, starts, ahead.BuildTarget.of(devices),
                                         gpu_target(), time.perf_counter())
                 saved.save(path)
+                assert saved.built is not None and saved.built.memory is not None
                 assert saved.built.memory >= saved.peak_bytes
             return
         with Ledger(None) as ledger:
             state = trainer.fit(data, **fit)
         return [int(state.updates), trainer.plan["probes"][0]["ahead"],
-                [event.called for event in ledger.programs if event.kind == "compiled"]]
+                [(event.called, event.where, None if event.span is None else event.span.called)
+                 for event in ledger.programs if event.kind == "compiled"]]
 
 
 @pytest.mark.mesh(devices=2)
@@ -819,8 +827,7 @@ def test_programs_built_for_the_host_cpu_load_onto_it_whatever_the_process_lists
             str(path), str(count), platforms="cpu", flags=process_support.device_flags(1),
             variables={"JAX_ENABLE_COMPILATION_CACHE": "false"})
         assert updates == 3 and loaded
-        assert not [name for name in compiled if any(part in name for part in (
-            "jit_step", "committing", "_summed", "validated_loss", "reduce_loss"))], compiled
+        assert not compiled, compiled
 
 
 def at_its_plan(plan, probes) -> None:
