@@ -1230,11 +1230,17 @@ class _Build:
         mixed = any(isinstance(chain.source, Mixture) for chain in chains(pipeline))
         shuffled = any(isinstance(stage, Shuffle) for stage in _steps(pipeline))
         batched = any(isinstance(stage, Batched) for stage in _steps(pipeline))
+        # Held layouts have already left the stage list. Both readers previously scored the private
+        # columns of a counted or numbered multi-axis best-fit as if the caller had declared them.
+        ranked = any(isinstance(stage, Pack) and stage.along and stage.policy == "best-fit"
+                     and (stage.numbered or _consumes(chain) or (chain is pipeline and self.stamped))
+                     for chain in chains(pipeline) for stage in _written(chain.source, chain.stages))
         drawn = self.in_order and draws_after_expansion(pipeline)[1]
         return {"identity": IDENTITY, **({"shuffle": self.SHUFFLE} if shuffled else {}),
                 **({"mix": MIX} if mixed else {}), **({"dealing": DEALING} if self.in_order else {}),
                 **({"phases": self.DRAWN} if self.skipped else {}),
                 **({"batched": BatchedGroups.REFUSALS} if batched else {}),
+                **({"best_fit": Pack.RANKING} if ranked else {}),
                 **({"expanded_draws": EXPANDED_DRAWS} if drawn else {})}
 
     def accepted(self, parent: pygrain.IterDataset, name: str, label: str, **counter: Unpack[_Counter]

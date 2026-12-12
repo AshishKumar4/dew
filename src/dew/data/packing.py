@@ -85,7 +85,7 @@ def plan_windows(lengths: np.ndarray, pack: Pack, overlap: int | None = 0) -> Ma
     in packing order and where each window starts in it, each window's
     targets, and the windows that hold one (`accepted`), with their total and
     the count left out. With `overlap` None no chunk step cuts them: each document is one entry, an
-    empty one too, as a stream of them places it (`_FittingPacked`), counted against the windows'
+    empty one too, as a stream of them places it (`_FittingIterator`), counted against the windows'
     segments (row 6277)."""
     if pack.policy == "concat" or (pack.policy == "best-fit" and overlap is not None):
         # A best-fit pack places documents whole, as grain's packer does: planned for its publication alone.
@@ -145,16 +145,18 @@ def named_window(window: Batch, *, field: str, slots: int) -> Batch:
     return held
 
 
-class _FittingPacked(pygrain.IterDataset[Batch]):
-    """A stream's first- or best-fit windows. Its cursor has Grain's packer format: where
-    this set of bins began, the next bin to emit, and how many have been emitted in all."""
+class _PackedDocuments(pygrain.IterDataset[Batch]):
+    """A read of laid-out windows, with its cursor owned by the chosen placement policy."""
 
-    def __init__(self, documents: pygrain.IterDataset[Batch], pack: Pack, settled: Settled | None = None):
+    def __init__(self, documents: pygrain.IterDataset[Batch], pack: Pack, settled: Settled | None):
         super().__init__(documents)
         self._documents, self._pack, self._settled = documents, pack, settled
 
     def __iter__(self) -> pygrain.DatasetIterator[Batch]:
-        return _FittingIterator(iter(self._documents), self._pack, self._settled)
+        documents = iter(self._documents)
+        if self._pack.policy == "concat":
+            return _ConcatPacking(documents, self._pack)
+        return _FittingIterator(documents, self._pack, self._settled)
 
 
 type Laid = list[tuple[Batch, tuple[int, ...]]]
@@ -229,12 +231,15 @@ class _FitLaying:
     def __init__(self, pack: Pack, settled: Settled | None = None, *, best_fit: bool = False):
         self._pack, self._settled = pack, settled
         self._lengths, self._paired = window_fields(pack)
-        # Grain scores every occupied field. Aligned token fields have equal lengths, so one
-        # suffices unless an independent axis also contributes to a best-fit score.
-        self._measured = tuple(self._lengths) if best_fit and pack.along else self._paired
-        rooms = [self._lengths[name] for name in self._measured]
-        self._placement = (BestFit(rooms[0], pack.bins, pack.segments, along=rooms[1:]) if best_fit else
-                           FirstFit(rooms, pack.bins, pack.segments))
+        rooms = [self._lengths[name] for name in self._paired]
+        # Aligned fields have one length. Only declared fields vote for the most occupied bin;
+        # document IDs and example credits ride beside the tokens without changing the placement.
+        if best_fit:
+            carried = (*ACCOUNTS, DOCUMENT, DOCUMENT_INDEX)
+            fields = sum(name not in carried for name in pack.fields) if pack.along else 1
+            self._placement = BestFit(rooms[0], pack.bins, pack.segments, along=rooms[1:], token_fields=fields)
+        else:
+            self._placement = FirstFit(rooms, pack.bins, pack.segments)
         self._count = 0
         self.restart()
 
@@ -244,14 +249,10 @@ class _FitLaying:
         self._laid: PackedWindows | None = None
         self._held: list[list[int]] = [[] for _ in range(self._pack.bins)]
 
-    def holding(self) -> bool:
-        """Whether an open window holds a document."""
-        return self._placement.holding() > 0
-
     def lay(self, document: Batch) -> list[tuple[Batch, tuple[int, ...]]]:
         """`document` laid first-fit: the windows it emitted, where it fit no open one, else none. The
         first of a set lays out the set's windows at its fields' dtypes and shapes, as grain lays them."""
-        sizes = [entries(document[name]) for name in self._measured]
+        sizes = [entries(document[name]) for name in self._paired]
         chosen = self._placement.place(sizes)
         emitted: list[tuple[Batch, tuple[int, ...]]] = []
         if chosen is None:
@@ -267,7 +268,8 @@ class _FitLaying:
 
     def emitted(self) -> list[tuple[Batch, tuple[int, ...]]]:
         """Every window that holds a document, in order, none open after."""
-        assert self._laid is not None
+        if self._laid is None:
+            return []
         windows: Laid = [(dict(sorted(window.items())), tuple(self._held[index]))
                          for index, window in enumerate(self._laid.windows())]
         self.restart()
@@ -276,13 +278,12 @@ class _FitLaying:
     def over(self, documents: Iterable[Batch]) -> Iterator[tuple[Batch, tuple[int, ...]]]:
         for document in documents:
             yield from self.lay(document)
-        if self.holding():
-            yield from self.emitted()
+        yield from self.emitted()
 
 
 def first_fit_windows(documents: Sequence[Batch], pack: Pack) -> list[tuple[Batch, tuple[int, ...]]]:
     """`documents`, each as `pack` reads one (`Pack.document`), packed first-fit into windows in the
-    order given, as the stream's packer packs them (`_FittingPacked`, `_FitLaying`). Each window,
+    order given, as the stream's packer packs them (`_FittingIterator`, `_FitLaying`). Each window,
     its fields by name, with the indices of the documents it holds in the order it laid them, which its
     segment ids number from 1."""
     return list(_FitLaying(pack).over(documents))
@@ -295,16 +296,15 @@ def placed_windows(documents: Sequence[Batch], windows: Sequence[int], pack: Pac
     (`PackedWindows`): one set of windows, allocated once for as many as the plan fills, each its fields by
     name with the indices of the documents it holds in the order it laid them, which its segment ids number
     from 1. The plan's windows are FirstFit's (`placement`), filled in order from the first."""
-    count = max(windows, default=-1) + 1
-    held: list[list[int]] = [[] for _ in range(count)]
-    for index, window in enumerate(windows):
-        held[window].append(index)
     if not documents:
         return []
+    count = max(windows) + 1
+    held: list[list[int]] = [[] for _ in range(count)]
     lengths, paired = window_fields(pack)
     laid = PackedWindows(documents[0], lengths, paired, count)
-    for document, window in zip(documents, windows, strict=True):
+    for index, (document, window) in enumerate(zip(documents, windows, strict=True)):
         laid.add(window, document)
+        held[window].append(index)
     return [(dict(sorted(window.items())), tuple(held[index])) for index, window in enumerate(laid.windows())]
 
 
@@ -323,31 +323,24 @@ class _FittingIterator(pygrain.DatasetIterator[Batch]):
         self._emitting: list[Batch] | None = None
         self._next = 0
 
-    def _emitted(self, windows: list[tuple[Batch, tuple[int, ...]]],
-                 ending: Mapping[str, object]) -> list[Batch]:
-        """`windows`, to emit in order, the windows after them beginning where `ending` stands."""
-        self._ending = ending
-        self._emitting = [window for window, _ in windows]
-        return self._emitting
-
     def __next__(self) -> Batch:
-        emitting = self._emitting
-        while emitting is None:
+        while self._emitting is None:
             before = self._documents.get_state()
             try:
                 document = next(self._documents)
             except StopIteration:
-                if not self._laying.holding():
+                windows = self._laying.emitted()
+                if not windows:
                     raise
-                emitting = self._emitted(self._laying.emitted(), before)
-                break
-            emitted = self._laying.lay(document)
-            if emitted:
-                emitting = self._emitted(emitted, before)
-        window = emitting[self._next]
+            else:
+                windows = self._laying.lay(document)
+            if windows:
+                self._ending = before
+                self._emitting = [window for window, _ in windows]
+        window = self._emitting[self._next]
         self._next += 1
         self._counter += 1
-        if self._next == len(emitting):
+        if self._next == len(self._emitting):
             # The windows after these begin with the document that did not fit them.
             self._began, self._emitting, self._next = self._ending, None, 0
         return window
@@ -577,7 +570,12 @@ class PackedSource(View[Source]):
         return _indexed_manifest(self, self.plan.location, 1024)
 
 
-class ConcatPacked(pygrain.IterDataset[Batch]):
+
+type _Begun = tuple[Mapping[str, object], Batch, int]
+"""A document a window begins with: the documents' position before it, the document, and where in it."""
+
+
+class _ConcatPacking(pygrain.DatasetIterator[Batch]):
     """`documents`, each as `pack` reads one (`Pack.document`), laid end to end in windows of `pack.seq_len`
     tokens and cut where a window ends, the next window starting again `pack.overlap` tokens before the cut,
     as Grain's concatenating packer lays them (`ConcatThenSplitIterDataset`, `PackedWindows`). A window
@@ -587,19 +585,6 @@ class ConcatPacked(pygrain.IterDataset[Batch]):
     document's do not fit what is left of theirs, and a document whose entries outgrow an empty window is
     refused. Its position is where the next window begins: the document read then, and how far into it."""
 
-    def __init__(self, documents: pygrain.IterDataset[Batch], pack: Pack):
-        super().__init__(documents)
-        self._documents, self._pack = documents, pack
-
-    def __iter__(self) -> pygrain.DatasetIterator[Batch]:
-        return _ConcatPacking(self._documents.__iter__(), self._pack)
-
-
-type _Begun = tuple[Mapping[str, object], Batch, int]
-"""A document a window begins with: the documents' position before it, the document, and where in it."""
-
-
-class _ConcatPacking(pygrain.DatasetIterator[Batch]):
     def __init__(self, documents: pygrain.DatasetIterator[Batch], pack: Pack):
         super().__init__(documents)
         self._documents, self._pack = documents, pack
@@ -705,6 +690,5 @@ class _ConcatPacking(pygrain.DatasetIterator[Batch]):
 def packed_documents(documents: pygrain.IterDataset, stage: Pack, *, consumed: bool = False
                      ) -> pygrain.IterDataset:
     """The stage's windows, fitting whole documents or cutting them in stream order."""
-    if stage.policy == "concat":
-        return ConcatPacked(documents, stage)
-    return _FittingPacked(documents, stage, LastPieces(stage.fields[0]) if consumed else None)
+    settled = LastPieces(stage.fields[0]) if consumed and stage.policy != "concat" else None
+    return _PackedDocuments(documents, stage, settled)

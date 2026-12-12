@@ -2,6 +2,7 @@
 
 
 import contextlib
+import json
 
 import grain.python as grain
 import numpy as np
@@ -74,8 +75,11 @@ def test_a_published_best_fit_pack_reads_the_windows_grains_best_fit_packer_pack
 
 
 def test_a_best_fit_stream_resumes_grains_multi_field_bin_assignment():
+    from dew import _position
+    from dew.data.dataset import Checkpointable
     from dew.data.packing import packed_documents
     from dew.data.pipeline import Pack
+    from dew.data.plan import PlanChanged
 
     # The last document fits all three bins. Scoring one, two or four token fields prefers
     # the first, second or third bin respectively. Only text and role were declared.
@@ -96,7 +100,13 @@ def test_a_best_fit_stream_resumes_grains_multi_field_bin_assignment():
     chain = Memory(docs).pack(7, fields=pack.fields, bins=3, policy="best-fit", along=pack.along).repeat(1)
     loader = compile(chain.batch(1), read="streamed", count_passes=True, steps=3, loading=READ)
     with contextlib.closing(loader.train(DataPartition())) as counted:
+        assert isinstance(counted, Checkpointable)
         batches = [(b["text"][0].tolist(), int(np.sum(b[EXAMPLES_CONSUMED]))) for b in counted]
+        previous = json.loads(counted.get_state())
+        del previous[_position.PLAN]["rules"]["best_fit"]
+        with pytest.raises(PlanChanged) as changed:
+            counted.set_state(json.dumps(previous).encode())
+        assert "rules.best_fit" in changed.value.differs
     assert batches == [([1, 1, 0, 0, 0, 0, 0], 1), ([2, 2, 2, 2, 4, 0, 0], 2), ([3, 3, 3, 3, 3, 3, 0], 1)]
 
 
