@@ -1862,8 +1862,9 @@ class CausalTransformer(LinearProducts):
         count = steps or self.loop.steps
         if exits is None and isinstance(self.loop.exits, tuple) and count != self.loop.steps:
             # The scored passes it keeps are the earlier passes of its new count (a phased fit's phase of
-            # fewer passes, `training.phase_passes`); `exits` stated is held to that count as given.
-            options['exits'] = tuple(step for step in self.loop.exits if step < count - 1) or False
+            # fewer passes, `training.phase_passes`), none of them `False` (`Loop`); `exits` stated is held
+            # to that count as given.
+            options['exits'] = tuple(step for step in self.loop.exits if step < count - 1)
         return self.clone(loop=dataclasses.replace(self.loop, steps=count, layers=layers or self.loop.layers,
                                                    **options))
 
