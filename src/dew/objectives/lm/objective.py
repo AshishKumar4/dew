@@ -1624,7 +1624,8 @@ class LMObjective(TokenScorer):
                                  "finite nonnegative weight on a loop that gates its exits, got "
                                  f"{exit_entropy}")
         self.exit_entropy = exit_entropy
-        self.pass_weights = PassWeights.of(pass_weights)
+        score_first = refinement is not None and refinement.target == "endpoints"
+        self.pass_weights = PassWeights.of(pass_weights, score_first=score_first)
         if self.pass_weights is not None:
             if exit_entropy is not None:
                 raise ValueError("pass_weights and exit_entropy each weigh a looped decoder's passes; "

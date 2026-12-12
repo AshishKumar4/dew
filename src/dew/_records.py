@@ -574,7 +574,7 @@ def earlier_described_fields(value: JSON, *, scalar_class: tuple[str, Callable[[
                     return replacement
             if set(held) == {"step", "configured"} and isinstance(binding := held["configured"], Mapping):
                 return {"step": described(held["step"]), "configured": {
-                    k: identity(v) if k == "factory" else described(v) for k, v in binding.items()}}
+                    k: identity(v) if k == "factory" else v for k, v in binding.items()}}
             return {key: described(entry) for key, entry in kept(held).items()}
         return held
 
@@ -583,7 +583,8 @@ def earlier_described_fields(value: JSON, *, scalar_class: tuple[str, Callable[[
         if isinstance(held, list):
             return [planned(entry) for entry in held]
         if isinstance(held, Mapping):
-            return {key: ([identity(step) for step in entry] if key == "steps" and isinstance(entry, list)
+            return {key: ([identity(step) for step in entry]
+                          if key in ("steps", "ran") and isinstance(entry, list)
                           else described(entry) if key == "stages" and isinstance(entry, list)
                           else planned(entry)) for key, entry in kept(held).items()}
         return held

@@ -1130,15 +1130,15 @@ def _compiled(
                  if not isinstance(stage, (Workers, Prefetch))]
     shuffles_named = build.named is not None and any(
         isinstance(stage, Shuffle) for stage in build.lowering.stages)
-    def member_digests() -> dict[str, str]:
-        return {key: fingerprint(value) for key, value in _member_manifests(train, build, host).items()}
+
+    member_records = functools.partial(_member_manifests, train, build, host)
 
     def planned() -> Plan:
         """The plan, its steps described under the field rule in force (`dew.data.plan.described_under`),
         which a position saved under an earlier version is compared with (`Plan.under`)."""
         manifest = _manifest({"sources": [source.fingerprint() for source in sources]}, sources,
                              (*map(_identity, described), *map(StepIdentity.of, host)))
-        members = member_digests()
+        members = {key: fingerprint(value) for key, value in member_records().items()}
         return Plan(
             "global" if global_order else "per-share",
             manifest,
@@ -1149,7 +1149,7 @@ def _compiled(
              **build.lowering.order},
             _derived(train, build),
             cache=_cache_references(original, read),
-            members=members, rehashed=member_digests if members else None,
+            members=members, member_records=member_records if members else None,
             rules=build.rules(train),
             volatile=any(_volatile(stage) for stage in (*_steps(original), *(
                 stage for source in sources for stage in _written(source, ())))),

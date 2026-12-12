@@ -599,14 +599,15 @@ def decision_objective(refinement: RefinementLoss | None, *, scored=False, sibli
                              specials=Specials(None, 10, 0, "\x00", 255))
 
 
-def test_sampled_language_model_endpoints_follow_the_actual_decoder_outputs():
+@pytest.mark.parametrize("share", [0., 0.25])
+def test_sampled_language_model_endpoints_follow_the_actual_decoder_outputs(share):
     from dew.batch import LOOP_PASSES
 
     loop = Loop(4, horizon=6, step_norm=False, sampler="spread",
                 rule=ResidualReads(1, TimeReads(3, shortcut=True), memory_lanes=2))
     model = decoder(loop)
     refining = LMObjective(model, 6, refinement=RefinementLoss(0.5, target="endpoints"),
-                           pass_weights={"first": 0.25}, token_accuracy=False)
+                           pass_weights={"first": share}, token_accuracy=False)
     variables = moved_reads(refining.init(jax.random.key(0)), 7)
     tokens = {TEXT_KEY: ids(2, 7, seed=5)}
     at = step(2)
@@ -619,7 +620,7 @@ def test_sampled_language_model_endpoints_follow_the_actual_decoder_outputs():
     for count in (1, 3, 4):
         stats, aux = refining.loss(variables, {**tokens, LOOP_PASSES: jnp.int32(count)}, at)
         penalty = reported(aux)
-        want = 0.25 * first + 0.75 * label(count) + 0.5 * penalty.total
+        want = share * first + (1 - share) * label(count) + 0.5 * penalty.total
         assert_fp32_reduction_bound(float(ratio(stats).total), float(want), float(want), 2 * 6)
         if count == 1:
             assert float(penalty.total) == 0

@@ -67,7 +67,8 @@ class CastFactory:
         return self.setting
 
 
-def test_a_saved_configured_mixture_and_published_generation_restore_under_the_same_dtype(tmp_path, monkeypatch):
+def test_a_saved_configured_mixture_and_published_generation_restore_under_the_same_dtype(
+        tmp_path, monkeypatch):
     import jax.numpy as jnp
     import numpy as np
     import pytest
@@ -79,9 +80,9 @@ def test_a_saved_configured_mixture_and_published_generation_restore_under_the_s
     left, right = (Memory({"x": np.arange(i, i + 8)}, identity=str(i)) for i in (0, 100))
     loading = Loading(workers=0)
 
-    def opened(dtype):
-        members = [source.map(Configured(CastFactory(CastField(dtype)), needs=(), one_to_one=True)).repeat()
-                   for source in (left, right)]
+    def opened(dtype, other=None):
+        members = [source.map(Configured(CastFactory(CastField(dt)), needs=(), one_to_one=True)).repeat()
+                   for source, dt in ((left, dtype), (right, dtype if other is None else other))]
         return compile(mix(members, seed=1).batch(2), read="streamed", loading=loading,
                        resume="exact").train(DataPartition())
 
@@ -91,7 +92,7 @@ def test_a_saved_configured_mixture_and_published_generation_restore_under_the_s
     # Drive the actual previous writer: scalar classes followed the ordinary class-description branch.
     with monkeypatch.context() as old:
         old.setattr(plan, "_dtype_class", lambda name: None)
-        with contextlib.closing(opened(jnp.bfloat16)) as source:
+        with contextlib.closing(opened(jnp.bfloat16, np.dtype("bfloat16"))) as source:
             next(source)
             cursor, expected = source.get_state(), next(source)["x"]
         generation = publish(prefix(jnp.bfloat16), Cache(str(tmp_path / "cast")),
@@ -102,7 +103,9 @@ def test_a_saved_configured_mixture_and_published_generation_restore_under_the_s
             np.testing.assert_array_equal(next(restored)["x"], expected)
         data = compile(prefix(dtype).cache(generation).batch(2), read="indexed", loading=loading)
         with contextlib.closing(data.train(DataPartition())) as cached:
-            np.testing.assert_array_equal(next(cached)["x"], [0, 1])
+            x = next(cached)["x"]
+            np.testing.assert_array_equal(x, [0, 1])
+            assert x.dtype == np.dtype("bfloat16")
     with contextlib.closing(opened(jnp.float32)) as changed, pytest.raises(plan.PlanChanged):
         changed.set_state(cursor)
     with pytest.raises(ValueError):

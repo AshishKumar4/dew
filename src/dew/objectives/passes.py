@@ -46,9 +46,10 @@ class PassWeights:
     """
 
     stated: Literal["mean"] | tuple[float, ...] | float
+    score_first: bool = False
 
     @classmethod
-    def of(cls, stated: PassWeighting | None) -> PassWeights | None:
+    def of(cls, stated: PassWeighting | None, *, score_first: bool = False) -> PassWeights | None:
         """`stated` checked (`PassWeighting`), None where it is None: the last pass alone."""
         if stated is None:
             return None
@@ -57,18 +58,18 @@ class PassWeights:
             if (set(stated) != {"first"} or isinstance(first, bool) or not isinstance(first, (float, int))
                     or not 0 <= first < 1):
                 raise ValueError("pass_weights={'first': w} requires one finite share 0 <= w < 1")
-            return cls(float(first))
+            return cls(float(first), score_first)
         if isinstance(stated, str):
             if stated != "mean":
                 raise ValueError(f"pass_weights is 'mean' or one weight a pass, got {stated!r}")
-            return cls("mean")
+            return cls("mean", score_first)
         weights = tuple(float(weight) for weight in stated)
         if not weights or not all(0.0 <= weight <= 1.0 for weight in weights):
             raise ValueError(f"pass_weights weighs each pass by a share in [0, 1], got {list(weights)}")
         if abs(math.fsum(weights) - 1.0) > len(weights) * 2.0 ** -53:
             raise ValueError(f"pass_weights' shares sum to one, got {list(weights)} "
                              f"(summing to {math.fsum(weights)!r})")
-        return cls(weights)
+        return cls(weights, score_first)
 
     def over(self, steps: int) -> tuple[float, ...] | None:
         """Each of `steps` passes' weight in order, None where every weight is the last pass's: the loss of
@@ -76,13 +77,15 @@ class PassWeights:
         if self.stated == "mean":
             weights = (1.0 / steps,) * steps
         elif isinstance(self.stated, (int, float)):
-            if steps == 1 or self.stated == 0:
+            if steps == 1:
                 return None
-            return (self.stated, *(0.0,) * (steps - 2), 1.0 - self.stated)
+            weights = (self.stated, *(0.0,) * (steps - 2), 1.0 - self.stated)
         elif len(self.stated) != steps:
             raise ValueError(f"pass_weights weighs {len(self.stated)} passes, and the loop runs {steps}")
         else:
             weights = self.stated
+        if len(weights) > 1 and self.score_first:
+            return weights
         return None if all(weight == 0.0 for weight in weights[:-1]) else weights
 
     def ran(self, ran: Sequence[jax.Array | bool], dtype: jax.typing.DTypeLike = jax.numpy.float32

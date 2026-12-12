@@ -540,7 +540,8 @@ class DecisionObjective(Objective[Ratio | Weighted]):
                       else {"context": self.model.context_condition(self.layout.spans_in_context)})
         self.inputs = InputSpec(sample=Field.indexing("tokens", (self.layout.max_len,), self.model),
                                 conditions=conditions)
-        self.pass_weights = self._passes_weighed(PassWeights.of(pass_weights))
+        score_first = refinement is not None and refinement.target == "endpoints"
+        self.pass_weights = self._passes_weighed(PassWeights.of(pass_weights, score_first=score_first))
         self.exit_entropy = self._exit_weighed(exit_entropy)
         if refinement is not None and refinement.target != "last":
             refinement.require_scores(self._exits(self.model) is not self.model, self.model.backbone.loop)

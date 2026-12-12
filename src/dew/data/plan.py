@@ -99,17 +99,35 @@ def earlier_readers(stages: Sequence[Stage],
     return tuple(held.values())
 
 
-_FORMER_DTYPES: contextvars.ContextVar[Mapping[str, str] | None] = contextvars.ContextVar(
-    "dew_previous_dtype_descriptions", default=None)
+def _former_steps(raw: Mapping[str, object], saved: Mapping[str, object]) -> list[tuple[str, str, str]]:
+    """Name, normalized config and prior config, in the order the saved manifest attests."""
+    before, after = (record(plan["manifest"], "saved manifest") for plan in (raw, saved))
+    entries = [(str(b["name"]), str(b["config"]), str(a["config"])) for field in ("ran", "steps")
+               for a, b in zip(_identities(before.get(field, [])), _identities(after.get(field, [])), strict=True)]
+    changed = {(n, config) for n, config, old in entries if config != old and "jax.numpy." in old}
+    return [entry for entry in entries if entry[:2] in changed]
 
 
-def _former_configs(before: Mapping[str, object], now: Mapping[str, object]) -> dict[str, str]:
-    """Prior spellings attested by the saved step descriptors, indexed by their normalized forms."""
-    old = _identities(record(before["manifest"], "saved manifest").get("steps", []))
-    new = _identities(record(now["manifest"], "saved manifest").get("steps", []))
-    return {current: previous for a, b in zip(old, new, strict=True)
-            if isinstance(previous := a.get("config"), str) and "jax.numpy." in previous
-            and isinstance(current := b.get("config"), str) and current != previous}
+def _former_member(member: JSON, digest: str, spellings: Sequence[tuple[str, str, str]]) -> bool:
+    """Verify the complete live member's digest, at spellings attested in the saved manifest's order."""
+    if not isinstance(member, dict):
+        raise TypeError("a mixture member manifest is a record")
+    steps = _identities(member["steps"])
+    named = {(name, config) for name, config, _ in spellings}
+    places = [(i, str(s["name"]), str(s["config"])) for i, s in enumerate(steps)
+              if (str(s["name"]), str(s["config"])) in named]
+    if not places:
+        return False
+    # Equal canonical steps can have different historical spellings, within or between members.
+    # Check only sequences seen in the manifest, never a product of hypothetical substitutions.
+    for start in range(len(spellings) - len(places) + 1):
+        old = spellings[start:start + len(places)]
+        if all((name, config) == pair[:2] for (_, name, config), pair in zip(places, old, strict=True)):
+            for (i, _, _), (_, _, written) in zip(places, old, strict=True):
+                steps[i]["config"] = written
+            if fingerprint({**member, "steps": steps}) == digest:
+                return True
+    return False
 
 
 def _dtype_class(named: str) -> dict[str, JSON] | None:
@@ -356,10 +374,7 @@ class StepIdentity:
     def semantic(self) -> dict[str, JSON]:
         """What the step computes, on any host: its identity without its
         modules' bytes, which only a manifest's environment records."""
-        semantic = {name: value for name, value in self.record().items() if name != "modules"}
-        if (former := _FORMER_DTYPES.get()) and self.config != self.declared:
-            semantic["config"] = former.get(self.config, self.config)
-        return semantic
+        return {name: value for name, value in self.record().items() if name != "modules"}
 
 
 def _code_digest(holder: Callable | type) -> str | Unestablished:
@@ -594,8 +609,7 @@ def _described(value, walking: tuple[int, ...] = ()) -> tuple[JSON, bool]:
             return {"dtype": str(value)}, True
     if isinstance(value, type):
         named = f"{value.__module__}.{value.__qualname__}"
-        dtype = _dtype_class(named) if _FORMER_DTYPES.get() is None else None
-        return dtype or {"class": named}, True
+        return _dtype_class(named) or {"class": named}, True
     if inspect.ismethod(value):
         # A bound method computes what its object's configuration says.
         of, alone = _described(value.__self__, walking)
@@ -1093,7 +1107,7 @@ class Plan:
     """The rules deciding which rows come next that its read reads by, by name, each its owner's value
     (`dew.data.lowering._Build.rules`, and `grain` for a per-share read's Grain-owned state,
     `dew.data.readers.GRAIN`), compared by name where a position resumes (`check`)."""
-    rehashed: Callable[[], Mapping[str, str]] | None = dataclasses.field(
+    member_records: Callable[[], Mapping[str, JSON]] | None = dataclasses.field(
         default=None, compare=False, repr=False, kw_only=True)
     earlier: tuple[Callable[[JSON], JSON], ...] = dataclasses.field(default=(), compare=False, repr=False)
     """The readers of earlier descriptions its live steps hold (`earlier_readers`), which a saved plan it
@@ -1237,9 +1251,7 @@ class Plan:
         # The saved order described, as this plan's is (`spelled_order`), whichever version recorded it.
         saved_order = _resolved(json_value(saved.get("order"), "saved order"), saved_steps)
         order = self.spelled_order()
-        former = (_former_configs(raw_saved, saved)
-                  if self.members and saved.get("members") != self.members else {})
-        edited = self._edited_members(saved, saved_order, former)
+        edited = self._edited_members(saved, saved_order, raw_saved)
         # A mix whose members changed is compared member by member (`_edited_members`): each kept
         # member's order, sources, steps, facts and caches are its digest's, and the rest is the
         # mixture's.
@@ -1362,7 +1374,7 @@ class Plan:
                               f"the saved data position read by other rules ({read}), which decide other "
                               f"rows next (docs/design/data.md, the rules): {_RESUMED}")
 
-    def _edited_members(self, saved: Mapping[str, object], order: JSON, former: Mapping[str, str]
+    def _edited_members(self, saved: Mapping[str, object], order: JSON, raw: Mapping[str, object]
                         ) -> tuple[str, ...] | None:
         """How a streamed mix's members changed from `saved`'s, its order `order` (described), which a
         resume takes: members that
@@ -1375,21 +1387,12 @@ class Plan:
         before = {name: str(value) for name, value in members.items()}
         if self.lowering != "per-share" or not before or not self.members:
             return None
-        if former and self.rehashed is not None:
-            # A digest itself cannot be normalized. Prove it from the full current member under the
-            # former writer, also allowing equivalent field spellings actually present in the saved steps.
-            for spelling in ({}, former):
-                different = [k for k in before.keys() & self.members.keys() if before[k] != self.members[k]]
-                if not different:
-                    break
-                token = _FORMER_DTYPES.set(spelling)
-                try:
-                    old = self.rehashed()
-                finally:
-                    _FORMER_DTYPES.reset(token)
-                for key in different:
-                    if old.get(key) == before[key]:
-                        before[key] = self.members[key]
+        if (self.member_records is not None and before != self.members
+                and (former := _former_steps(raw, saved))):
+            current = self.member_records()
+            for key in self.members.keys() & before.keys():
+                if self.members[key] != before[key] and _former_member(current[key], before[key], former):
+                    before[key] = self.members[key]
         match order:
             case {"weights": weights} if before != self.members or weights != self.order.get("weights"):
                 pass

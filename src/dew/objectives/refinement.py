@@ -104,9 +104,9 @@ class RefinementLoss:
             return self
         from dew.nn.pass_rules import answers_refined
 
-        if (not every_pass or loop is None or not answers_refined(loop)
-                or loop.steps < 2 or not loop.walk.latest):
-            raise ValueError("the best refinement target needs an objective that scores every pass; "
+        if (not every_pass or not answers_refined(loop) or loop.steps < 2
+                or (self.target == "best" and not loop.walk.latest)):
+            raise ValueError(f"the {self.target} refinement target needs scores from its candidate passes; "
                              "use pass_weights on a decision or language model")
         return self
 
