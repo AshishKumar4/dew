@@ -88,9 +88,7 @@ def _cotangents(keys_first: bool, dropped: bool, masked: bool):
 
 
 def _recurrence(name: str):
-    axes = {"products": ("rows", "columns"), "decays": ("rows", "columns"),
-            "scales": ("rows",) if name == "pairs" else ("columns",)}
-    return _tiles(derive.Reduction(recurrence_algebra.TILES[name], axes, walked="columns"))
+    return _tiles(recurrence_algebra.tile_declaration(name))
 
 
 def _pattern(tile: tuple[int, ...]) -> tuple[tuple[int, ...], ...]:

@@ -1270,73 +1270,67 @@ def selective_scan(x, dt, A, B, C, D, state=None, starts=None, *, family: mosaic
     stepped = dt_bias is not None
     if stepped and forked is not None:
         raise ValueError("a forked call's walk takes its step formed (`algebra.selective_step`)")
-    if blocked:
-        if forked is not None:
-            raise ValueError('a token-blocked selective scan cannot walk a fork table')
-        # Unforked calls transpose and pad once to backward's `[R, D/N, T]` layout (row 7878), to the blocks
-        # every launch of the scan reads (`split_blocks`).
-        split = split_blocks(length, positions, affine=affine)
-        forward_len, padded = split.forward, split.padded
-
-        native_io = affine and generation.numerics().forms != 'accurate'
-
-        def laid(t):
-            return zero_padded(jnp.moveaxis(t, 1, -1), axis=t.ndim - 1, size=padded)
-
-        resets = (jnp.zeros((rows, padded), jnp.int8) if starts is None
-                  else zero_padded(jnp.asarray(starts, jnp.int8), axis=1, size=padded))
-        entering = (jnp.zeros((rows, states, channels), jnp.float32) if state is None
-                    else jnp.swapaxes(jnp.asarray(state, jnp.float32), 1, 2))
-        fwd_res = (backward_programs(128, target) if native_io else
-                   forward_programs(forward_len // block_scan.THREADS, target, packed=starts is not None))
-        scan = Scan(rows, padded, channels, states, CHUNK, block, family, positions, resident, interpret,
-                    packed=starts is not None, launch=report.launch_digest(),
-                    owned=deterministic_ops_requested(), forward_resident=fwd_res, blocked=True,
-                    affine=affine, native_io=native_io, stepped=stepped, priced=priced)
-        x, b, c = laid(x), laid(B), laid(C)
-        dt = _step_padded(jnp.moveaxis(dt, 1, -1), axis=2, size=padded, stepped=stepped)
-        rates, skip = jnp.asarray(A, jnp.float32), jnp.asarray(D, jnp.float32)
-        flags = ()
-        if affine and not native_io:
-            # The flags read the step the walks form (`Scan.stepped`), its bias along the laid channels.
-            steps = (algebra.selective_step_value(dt, jnp.asarray(dt_bias, jnp.float32)[:, None]) if stepped
-                     else dt)
-            flags = (_exceptional_blocks(x, steps, rates, b, c, skip, entering, forward_len),)
-        y, final = scanned(x, dt, rates, b, c, skip, dt_bias, entering, resets, scan, *flags)
-        return jnp.moveaxis(y[..., :length], -1, 1), jnp.swapaxes(final, 1, 2)
-
-    if block_scan.THREADS * positions % chunk:
+    if blocked and forked is not None:
+        raise ValueError('a token-blocked selective scan cannot walk a fork table')
+    if not blocked and block_scan.THREADS * positions % chunk:
         raise ValueError(f"a chunk of {chunk} tokens divides no backward block of "
                          f"{block_scan.THREADS * positions}: its blocks start at no kept state")
-    padded = whole(length, chunk)
-    table, count, held = (), 0, 0
+
+    split = split_blocks(length, positions, affine=affine) if blocked else None
+    padded = split.padded if split is not None else whole(length, chunk)
+    extra, count, held = (), 0, 0
     if forked is not None:
-        # The given states `[B, S', D, N]` as the walk reads a slot, `[N, D]`, rows leading; each token's
-        # load and store (`Forked.tokens`), a padded token's none.
+        # The forward takes slots per token. The reverse asks for whole documents per block.
         given = jnp.swapaxes(jnp.asarray(state, jnp.float32), 2, 3)
         count, held, state = given.shape[1], forked.held, None
         loads, stores = (jnp.pad(t, ((0, 0), (0, padded - length)), constant_values=fill)
                          for t, fill in zip(forked.tokens(length)[:2], (-1, 0), strict=True))
-        # Each document's first token (past the padded row where it holds none), slot and stored slot, the
-        # backward's (`DocumentsBack`).
-        documents = (jnp.where(forked.firsts < length, forked.firsts, padded).astype(jnp.int32),
-                     jnp.asarray(forked.loads, jnp.int32), jnp.asarray(forked.stores, jnp.int32))
-        table = (given.reshape(rows * count, states, channels), loads, stores, *documents)
-        # A forked call's documents' first tokens: the backward's isolation, the forward's take its table's
-        # (`scan.packed` off).
+        extra = (given.reshape(rows * count, states, channels), loads, stores,
+                 jnp.where(forked.firsts < length, forked.firsts, padded).astype(jnp.int32),
+                 jnp.asarray(forked.loads, jnp.int32), jnp.asarray(forked.stores, jnp.int32))
         starts = loads[:, :length] >= 0
 
-    pad = functools.partial(zero_padded, axis=1, size=padded)
-    resets = (jnp.zeros((rows, padded, RESET_WIDTH), jnp.int8) if starts is None else
-              jnp.broadcast_to(pad(jnp.asarray(starts, jnp.int8))[..., None], (rows, padded, RESET_WIDTH)))
     entering = (jnp.zeros((rows, states, channels), jnp.float32) if state is None
                 else jnp.swapaxes(jnp.asarray(state, jnp.float32), 1, 2))
-    scan = Scan(rows, padded, channels, states, chunk, block, family, positions, resident, interpret,
-                packed=starts is not None and forked is None, launch=report.launch_digest(),
-                owned=deterministic_ops_requested(), count=count, held=held, stepped=stepped, priced=priced)
-    y, final = scanned(pad(x), _step_padded(dt, 1, padded, stepped=stepped), jnp.asarray(A, jnp.float32),
-                       pad(B), pad(C), jnp.asarray(D, jnp.float32), dt_bias, entering, resets, scan, *table)
-    return y[:, :length], jnp.swapaxes(final, 1, 2)
+    resets = (jnp.zeros((rows, padded), jnp.int8) if starts is None
+              else zero_padded(jnp.asarray(starts, jnp.int8), axis=1, size=padded))
+    rates, skip = jnp.asarray(A, jnp.float32), jnp.asarray(D, jnp.float32)
+    native_io = blocked and affine and generation.numerics().forms != 'accurate'
+    if split is None:
+        resets = jnp.broadcast_to(resets[..., None], (rows, padded, RESET_WIDTH))
+        x, b, c = (zero_padded(t, axis=1, size=padded) for t in (x, B, C))
+        dt = _step_padded(dt, 1, padded, stepped=stepped)
+        fwd_res = 1
+    else:
+        x, dt, b, c = _channels_first(x, dt, B, C, padded, stepped)
+        fwd_res = (backward_programs(128, target) if native_io else
+                   forward_programs(split.forward // block_scan.THREADS, target, packed=starts is not None))
+        if affine and not native_io:
+            steps = (algebra.selective_step_value(dt, jnp.asarray(dt_bias, jnp.float32)[:, None])
+                     if stepped else dt)
+            extra = (_exceptional_blocks(x, steps, rates, b, c, skip, entering, split.forward),)
+
+    scan = Scan(rows, padded, channels, states, CHUNK if blocked else chunk, block, family, positions,
+                resident, interpret, packed=starts is not None and forked is None, count=count, held=held,
+                launch=report.launch_digest(), owned=deterministic_ops_requested(), forward_resident=fwd_res,
+                blocked=blocked, affine=blocked and affine, native_io=native_io, stepped=stepped,
+                priced=priced)
+    y, final = scanned(x, dt, rates, b, c, skip, dt_bias, entering, resets, scan, *extra)
+    return _tokens_first(y, length) if blocked else y[:, :length], jnp.swapaxes(final, 1, 2)
+
+
+def _channels_first(x, dt, b, c, padded, stepped):
+    """The split forward and both reverse walks take whole blocks with time last."""
+    return (_leading(x, padded), _step_padded(jnp.moveaxis(dt, 1, -1), 2, padded, stepped=stepped),
+            _leading(b, padded), _leading(c, padded))
+
+
+def _leading(x, padded):
+    return zero_padded(jnp.moveaxis(x, 1, -1), axis=x.ndim - 1, size=padded)
+
+
+def _tokens_first(x, length):
+    return jnp.moveaxis(x[..., :length], -1, 1)
 
 
 def _step_padded(dt, axis: int, size: int, *, stepped: bool):
@@ -1390,63 +1384,40 @@ def _pre_activation_back(dt, bias, ddt, channel_axis: int):
 
 
 def _scan_backward(scan: Scan, residuals, grads):
+    """The two forwards supply the same block adjoint with different layouts and checkpoints."""
     x, dt, A, B, C, D, bias, entered, resets, table, stored = residuals
     dy, dfinal = grads
+    dy = dy.astype(x.dtype)
     if scan.blocked:
-        # Under the fast forms the backward replays the blocks the forward flagged (`blocked_forward`).
-        if scan.native_io:
-            table = (stored,)
-        params = _parameters(A, D, bias, scan.channels)
-        with report.relaunched(scan.launch):
-            dx, ddt, db, dc, da, dd, dstate, _ = backward(
-                x, dt, B, C, params, entered, resets, dy.astype(x.dtype), dfinal.astype(jnp.float32), scan,
-                table)
-        ddt, dbias = _pre_activation_back(dt, bias, ddt, 1) if scan.stepped else (ddt, None)
-        inputs = (dx, ddt, db.astype(B.dtype), dc.astype(C.dtype), dstate)
-        (dx, ddt, db, dc, dstate), (da, dd, dbias) = derivatives.with_gradients_formed(
-            inputs, (da.sum(0).T.astype(A.dtype), dd.sum(0).astype(D.dtype), dbias))
-        return (dx, ddt, da, db, dc, dd, dbias, dstate, None,
-                *(None for _ in (() if scan.native_io else table)))
+        # Native IO takes the repair flags from the forward, other scans pass them as operands.
+        tabled = (stored,) if scan.native_io else table
+    else:
+        positions = block_positions(scan.length, scan.positions)
+        padded = whole(scan.length, positions)
+        x, dt, B, C = _channels_first(x, dt, B, C, padded, scan.stepped)
+        resets, dy = _leading(resets[..., 0], padded), _leading(dy, padded)
+        tabled = ()
+        if table:
+            given, _, _, firsts, loads, stores = table
+            edges = jnp.arange(padded // positions + 1, dtype=jnp.int32) * positions
+            ranges = jax.vmap(lambda row: jnp.searchsorted(row, edges, side='left'))(firsts).astype(jnp.int32)
+            slots = stored if stored is not None else jnp.zeros((1, *given.shape[1:]), jnp.float32)
+            tabled = (given, slots, firsts, loads, stores, ranges)
 
-    # A forked call's table as the backward reads it: given, stored (one slot of zeros where none is held),
-    # then its documents' firsts, slots and stored slots, and each block's documents (`DocumentsBack`).
-    positions = block_positions(scan.length, scan.positions)
-    padded = whole(scan.length, positions)
-    tabled = ()
-    if table:
-        given, _, _, firsts, loads, stores = table
-        edges = jnp.arange(padded // positions + 1, dtype=jnp.int32) * positions
-        ranges = jax.vmap(lambda row: jnp.searchsorted(row, edges, side='left'))(firsts).astype(jnp.int32)
-        tabled = (given, stored if stored is not None else jnp.zeros((1, *given.shape[1:]), jnp.float32),
-                  firsts, loads, stores, ranges)
-
-    def leading(t):
-        """`t` `[R, T, ...]` with its tokens last, padded to whole blocks: a zero token decays nothing,
-        writes nothing and reads nothing."""
-        return zero_padded(jnp.moveaxis(t, 1, -1), axis=t.ndim - 1, size=padded)
-
-    # Its kernel named for the launch that traced the forward (`report.relaunched`), as JAX traces it after
-    # that launch's scope ended: a spill of it refuses the launch and steps its tokens down (`Selective`).
-    steps = _step_padded(jnp.moveaxis(dt, 1, -1), 2, padded, stepped=scan.stepped)
     with report.relaunched(scan.launch):
         dx, ddt, db, dc, da, dd, dstate, dgiven = backward(
-            leading(x), steps, leading(B), leading(C), _parameters(A, D, bias, scan.channels), entered,
-            leading(resets[..., 0]), leading(dy.astype(x.dtype)), dfinal.astype(jnp.float32), scan, tabled)
-
-    def trailing(t):
-        """A gradient `[R, ..., T]` back as `[R, T, ...]`, the padding's tokens dropped."""
-        return jnp.moveaxis(t[..., :scan.length], -1, 1)
-
-    # A stepped call's step gradient pulled back as the walk laid it, its fp32 laid back in no pass of its
-    # own: the pre-activation's, in its own dtype, laid back.
-    ddt, dbias = _pre_activation_back(steps, bias, ddt, 1) if scan.stepped else (ddt, None)
-    ddt = trailing(ddt)
-    # `A`'s, `D`'s and the step bias's gradients formed in their dtypes before the inputs' cotangents leave
-    # (row 6027).
-    inputs = (trailing(dx), ddt, trailing(db).astype(B.dtype), trailing(dc).astype(C.dtype), dstate, dgiven)
+            x, dt, B, C, _parameters(A, D, bias, scan.channels), entered, resets, dy,
+            dfinal.astype(jnp.float32), scan, tabled)
+    # Form the pre-activation gradient before restoring the layout so the fp32 step never
+    # needs a transpose of its own. The parameter gradients finish before the inputs leave.
+    ddt, dbias = _pre_activation_back(dt, bias, ddt, 1) if scan.stepped else (ddt, None)
+    if not scan.blocked:
+        dx, ddt, db, dc = (_tokens_first(t, scan.length) for t in (dx, ddt, db, dc))
+    inputs = (dx, ddt, db.astype(B.dtype), dc.astype(C.dtype), dstate, dgiven)
     (dx, ddt, db, dc, dstate, dgiven), (da, dd, dbias) = derivatives.with_gradients_formed(
         inputs, (da.sum(0).T.astype(A.dtype), dd.sum(0).astype(D.dtype), dbias))
-    return (dx, ddt, da, db, dc, dd, dbias, dstate, None, *(() if not table else (dgiven, *(None,) * 5)))
+    sides = (dgiven, *(None,) * (len(table) - 1)) if scan.forked else (None,) * len(table)
+    return dx, ddt, da, db, dc, dd, dbias, dstate, None, *sides
 
 
 _scan = derivatives.bind(

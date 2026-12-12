@@ -8,7 +8,7 @@ which XLA sums over a key head's value heads and cumulates over each chunk (`gra
 import dataclasses
 import functools
 from collections.abc import Callable
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -17,7 +17,7 @@ from jax.experimental import pallas as pl
 from dew.nn.kernels import recurrence_algebra as algebra, tables
 from dew.nn.kernels.templates import mosaic, operands, resources, swizzling
 from dew.nn.kernels.templates.operands import Issuer
-from dew.nn.kernels.templates.recurrence import own_pairs
+from dew.nn.kernels.templates.recurrence import intra, own_pairs
 from dew.nn.kernels.templates.recurrence.mainloop import (
     FAST_PARTS,
     Call,
@@ -53,6 +53,9 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
 )
 from dew.nn.kernels.templates.recurrence.table import turn_load_scale
 from dew.nn.kernels.templates.resources import largest_live_set
+
+if TYPE_CHECKING:
+    from dew.nn.kernels.templates.recurrence.chunk_forward import _Run
 
 
 def _parted(call: Call) -> Operand:
@@ -552,7 +555,7 @@ def _key_pairs_back(q, k, prefix, beta, d_scores, d_system, taken, call: Call, *
         keyed, squares, gated_rows, referenced = staging
         n, h = at["chunks"], at["heads"]
         row, span = n * chunk, pl.ds(n * chunk, chunk)
-        views = own_pairs.pairs_back_views(call, row, h, q_ref, k_ref, prefix_refs, reads_ref=reads_ref)
+        views = intra.pair_views(call, row, h, k_ref, prefix_refs, q_ref=q_ref, reads_ref=reads_ref)
 
         def pairs_gradients():
             """Each pairs' gradient, the same every key block, read once from the program's chunk and staged
@@ -701,7 +704,7 @@ class KeyKept(NamedTuple):
     """Each launch of a decay a key dimension's backward's outputs as it stores them (`gradients`), nothing
     computed again for them: what check 2's witness holds each launch to (tests/recurrence_witness.py)."""
 
-    run: object
+    run: "_Run"
     """The prepared call (`chunk_forward.prepared`): its laid operands, intra scores, inverse, gated keys,
     corrected values and stored memories."""
     d_scores: jax.Array

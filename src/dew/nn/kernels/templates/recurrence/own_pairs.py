@@ -33,6 +33,7 @@ from dew.nn.kernels.templates.recurrence.intra import (
     intra_rows,
     inverse_form,
     pair_streams,
+    pair_views,
     placed_form,
 )
 from dew.nn.kernels.templates.recurrence.mainloop import (
@@ -50,7 +51,6 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     launch_kernel,
     limb_blocks,
     limb_tiles,
-    limb_views,
     masks,
     resident_key_block,
     stream_blocks,
@@ -144,7 +144,7 @@ def own_bands(queries, staged: tuple, betas, bands, *, products: tuple[str, ...]
     loop of `SUB + 1` steps over both rows' pairs at or before them alone (`p + 1` and `SUB - p`, so every
     thread steps alike), its pair's decay the product of its tokens' own formed back from its own token as the
     token recurrence forms it, each term the row times the key, then times the decay (or, `unit_pairs`, the
-    row times the key decayed once for every output, `algebra.decayed_key`), summed over its columns and then
+    row times the key decayed once for every output, `algebra.gated`), summed over its columns and then
     the quad's (`utils.shfl_bfly`), the warpgroup met once when done. fla_kda's token-parallel diagonal
     (chunk_kda_fwd_intra_token_parallel) walks the pairs at or before a token alone, where a tile in the
     accumulator's layout takes every offset of every row, its shifted reads whole tiles and its sums over a
@@ -260,20 +260,22 @@ def _own_span(row_words, staged, bands_ref, short, long, p, columns, leader, one
         row, on_short, e, first, _, _ = placed(step)
         key, factor = words[:run], words[run:2 * run]
         # The pair's decay, one for every output, restarting at a row's own pair; under `unit_pairs` the key
-        # decayed by it once for every output (`algebra.decayed_key`).
+        # decayed by it once for every output (`algebra.gated`).
         decays = [arith.select(first, one, arith.mulf(b, a)) for b, a in zip(before, factor, strict=True)]
         after = decays
+        key = [native.Word(k) for k in key]
+        pairs = [native.Word(d) for d in decays]
         if unit_pairs:
-            key = [algebra.decayed_key(native.Word(k), native.Word(d)).value
-                   for k, d in zip(key, decays, strict=True)]
-        pairs = [None if unit_pairs else native.Word(d) for d in decays]
+            key = [algebra.gated(k, d) for k, d in zip(key, pairs, strict=True)]
         for o in range(outputs):
             values = [arith.select(on_short, a, b) for a, b in zip(held_short[o * run:(o + 1) * run],
                                                                     held_long[o * run:(o + 1) * run],
                                                                     strict=True)]
-            # The algebra's own term (`algebra.band_term`), emitted a word at a time.
-            terms = [algebra.band_term(native.Word(r), native.Word(k), d, unit_pairs=unit_pairs).value
-                     for r, k, d in zip(values, key, pairs, strict=True)]
+            if unit_pairs:
+                terms = [algebra.gated(native.Word(r), k).value for r, k in zip(values, key, strict=True)]
+            else:
+                terms = [algebra.band_term(native.Word(r), k, d).value
+                         for r, k, d in zip(values, key, pairs, strict=True)]
             total = terms[0]
             for term in terms[1:]:
                 total = arith.addf(total, term)
@@ -343,13 +345,8 @@ def intra_own(q, k, prefix, beta, taken, call: Call, *, scale: float, products: 
         prefix_refs, (beta_ref, _taken_ref, *outs) = refs[:len(prefix)], refs[len(prefix):]
         n, h = at["chunks"], at["heads"]
         row, span = n * chunk, pl.ds(n * chunk, chunk)
-        keyed = h // call.group * width
-        views = stream_views(lambda i: (0, i), keys=call.given.views(k_ref, row, chunk, keyed, width),
-                             **limb_views(call, prefix_refs, row, chunk, h * width, width),
-                             **({"queries": call.given.views(q_ref, row, chunk, keyed, width)}
-                                if scored else {}),
-                             **({"reads": call.given.views(reads_ref, row, chunk, keyed, width)}
-                                if reading else {}))
+        views = pair_views(call, row, h, k_ref, prefix_refs, q_ref=q_ref if scored else None,
+                           reads_ref=reads_ref)
         # The anchored products' staged operands last where the call takes them (`_own_staged`).
         scaled, staging = (staging[-1], staging[:-1]) if anchors else ((), staging)
         shifts, *threaded = staging if not by_thread(call) else ((), *staging)
@@ -635,20 +632,6 @@ def _own_held(call: Call, block: int, outputs: int = 1, anchors: bool = False) -
         [f32(chunk, algebra.SUB)] * 2, *scaled))
 
 
-def pairs_back_views(call: Call, row: int, h, q_ref, k_ref, prefix_refs: tuple, *, reads_ref=None) -> dict:
-    """The key-block streams of a key pairs backward's program at chunk `row` and value head `h`
-    (`key_pairs_own`'s, `key_backward._key_pairs_back`'s): the queries, keys (and the reads, where the call
-    erases along them) and the prefix (`intra._prefix`) a key block a step."""
-    chunk, width, given = call.chunk, call.width, call.given
-    keyed = h // call.group * width
-    return stream_views(lambda i: (0, i),
-                        queries=given.views(q_ref, row, chunk, keyed, width),
-                        keys=given.views(k_ref, row, chunk, keyed, width),
-                        **({} if reads_ref is None else {"reads": given.views(reads_ref, row, chunk, keyed,
-                                                                              width)}),
-                        **limb_views(call, prefix_refs, row, chunk, h * width, width))
-
-
 def pairs_back_stored(call: Call, refs: tuple, at: tuple, keys: int, smem, operands: tuple, grads: tuple,
                       diagonal=None, added: tuple = ((), (), ()), forms: tuple | None = None,
                       finished: tuple = (None, None, None), read=None, decayed: bool = True):
@@ -741,7 +724,7 @@ def key_pairs_own(q, k, prefix, beta, d_scores, d_system, taken, factored, memor
         views = {**stream_views(lambda i: (0, 0),
                                 scores=square.views(ds_ref, h * algebra.SUB, algebra.SUB, row, chunk),
                                 system=square.views(da_ref, h * algebra.SUB, algebra.SUB, row, chunk)),
-                 **pairs_back_views(call, row, h, q_ref, k_ref, prefix_refs, reads_ref=reads_ref)}
+                 **pair_views(call, row, h, k_ref, prefix_refs, q_ref=q_ref, reads_ref=reads_ref)}
 
         def step(index, slots, d_betas, accumulators):
             slots.acquire_all()
