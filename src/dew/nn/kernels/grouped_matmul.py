@@ -6,10 +6,9 @@ Three products, in MaxText's megablox shape: the forward `gmm`, the input gradie
 transposed kernel, and the kernel gradient `tgmm`. Each is a template launch (`templates.base`) with
 its implementations taken per call in a fixed order among those that run it: the template's Pallas Mosaic
 kernels (`templates.gemm.mosaic_gpu`, route 'mosaic') on their instruction family's bundle, a GPU's or a
-TPU core's (`templates.mosaic_tpu.MXU`), then JAX's Pallas Triton kernels (`ragged_dot.py`, vendored), on
-every CUDA GPU from sm80 and on a CPU that interprets them, for a call the template does not take; and
-CUTLASS's grouped GEMMs (`kernels/cutlass`, the dew-cutlass wheel) where it is installed, a vendored
-kernel that runs on its declared cells (`DECLARED`) and by name (`generation.chosen`). The grouped
+TPU core's (`templates.mosaic_tpu.MXU`), and CUTLASS's grouped GEMMs (`kernels/cutlass`, the dew-cutlass
+wheel) where it is installed, a vendored kernel that runs on its declared cells (`DECLARED`) and by name
+(`generation.chosen`); a call neither takes is XLA's (`jax.lax.ragged_dot`). The grouped
 selector (`GROUPED`) reads which products they compute exactly (the product's declaration,
 `templates.product.declared`) and which launch takes a call. They run only for their target's
 lowering, CUDA's or a TPU's (`xla_products._on_platform`), chosen where the call lowers
@@ -17,8 +16,7 @@ lowering, CUDA's or a TPU's (`xla_products._on_platform`), chosen where the call
 explicit request interprets them on the CPU, as the CPU suite checks them.
 
 Each launch's config is the one it derives for the GPU from facts, the same on every run; nothing ranks
-configs. JAX's one tile for every shape left a wide expert's products at half an A100's cuBLAS
-rate, its forward and kernel gradient each far behind the derived tile's.
+configs.
 """
 
 from __future__ import annotations
@@ -52,7 +50,6 @@ from .grouped_cells import (
 from .grouped_cutlass import CutlassGmm, CutlassTgmm
 from .grouped_launch import _GroupedLaunch, tgmm_gather, walked_rows
 from .grouped_mosaic import MosaicGmm, MosaicTgmm, _Mosaic
-from .grouped_triton import Gmm, Tgmm
 from .templates import base
 from .templates.gemm.hooks import NO_HOOKS, Hooks, StatedEpilogue, StatedPrologue, given_hook
 from .templates.product import Product
@@ -188,12 +185,7 @@ FP32_MEASURED = _Need('fp32', lambda case: not (
 """Keeps the launches off a B300's and an A100's fp32 product of one group (`FP32_ALONE`), which XLA's
 takes."""
 
-DENSE_MEASURED = _Need('dense', lambda case: not case.kind.dense,
-                      "Triton's dense launches measured slower than XLA's dot on every generation timed",
-                      row='measured: the fastest measured route (kernel-templates.md §7)', kind='measured')
-"""Keeps Triton off dense products where XLA dot is faster."""
-
-IMPLEMENTATIONS = ((MosaicGmm(), MosaicTgmm()), (Gmm(), Tgmm()), (CutlassGmm(), CutlassTgmm()))
+IMPLEMENTATIONS = ((MosaicGmm(), MosaicTgmm()), (CutlassGmm(), CutlassTgmm()))
 """Grouped implementations in `GROUPED` order: `(gmm, tgmm)` pairs."""
 
 _GMMS = tuple(product for product, _ in IMPLEMENTATIONS)
@@ -218,8 +210,6 @@ class Apart:
 APART = Apart()
 
 MOSAIC = _launch_kernel(MosaicGmm.name, FP32_MEASURED)
-TRITON = _launch_kernel(Gmm.name, DENSE_MEASURED, FP32_MEASURED)
-"""Triton's launches, off the dense products the template's launches cannot run (`DENSE_MEASURED`)."""
 CUTLASS = _launch_kernel(CutlassGmm.name, DECLARED_ONLY)
 """CUTLASS's launches, on their declared cells alone (`DECLARED_ONLY`)."""
 XLA = selection.Kernel[GroupedCase]('xla', (), generic=True)
@@ -293,9 +283,9 @@ call the template cannot run (its legality) takes the next route in `GROUPED`'s 
 this list."""
 
 GROUPED: selection.Op[GroupedCase] = selection.Op(generation.Choice.GROUPED_MATMUL, (
-    MOSAIC, TRITON, CUTLASS, PRODUCTS_APART, XLA), declared=DECLARED)
+    MOSAIC, CUTLASS, PRODUCTS_APART, XLA), declared=DECLARED)
 """The grouped selector, in a fixed order, the template first: Mosaic GPU's launch
-where it takes the call, the TPU's launch on a TPU, Triton's where they refuse, else XLA's program, but a
+where it takes the call, the TPU's launch on a TPU, else XLA's program, but a
 declared cell runs its old route (`DECLARED`); CUTLASS's launches on their declared cells and by name
 alone (`DECLARED_ONLY`). Every implementation shares the template's signature, so each binds the call's
 own arguments, `_GMMS`' for a product, `_TGMMS`' for a kernel gradient."""
@@ -486,7 +476,7 @@ def launched(launches, arguments, options, *, product: Product, whole: bool,
             selected.kernel in case.call.bound and not case.tiled_hooks(selected.kernel)):
         selected = selection.decided(GROUPED, case)
     finish = None
-    if visible_epilogue and selected.kernel in ('mosaic', 'triton'):
+    if visible_epilogue and selected.kernel == MosaicGmm.name:
         selected, finish = _output_launch(case.call, selected, arguments, options)
     route = generation.published(selected)
     if (collected := _cache.KERNEL_WEIGHED.value) is not None:
@@ -497,7 +487,7 @@ def launched(launches, arguments, options, *, product: Product, whole: bool,
         return APART
     if route.kernel == 'xla':
         # A hook no tiled launch takes runs on the complete call, its original row tables kept (row 13734).
-        untiled = any(name in case.call.bound and not case.tiled_hooks(name) for name in ('mosaic', 'triton'))
+        untiled = MosaicGmm.name in case.call.bound and not case.tiled_hooks(MosaicGmm.name)
         return XLA if untiled else None
     implementation, bound = case.call.bound[route.kernel]
     return functools.partial(implementation, *bound.args, **bound.kwargs)
@@ -533,8 +523,8 @@ def gmm_call(tokens, kernel, sizes, prologue_operands: tuple = (), epilogue_oper
     """The launches, arguments and options of each group's rows of `tokens` times its matrix of `kernel`, both
     of one dtype, with the template's hooks (`gemm.gemm`). `promoted`, the declared product's
     (`templates.product.Product`), adds each depth step's partial apart (`exact_sums`), which an unpromoted
-    fp32 output leaves to its launch (`_summed`); `dense`, one group of every row (a dense product), the plain
-    tiled kernel where Triton runs it; `paired`, a second matrix of `kernel`'s shape multiplied by the same
+    fp32 output leaves to its launch (`_summed`); `dense`, one group of every row (a dense product);
+    `paired`, a second matrix of `kernel`'s shape multiplied by the same
     rows (Mosaic GPU's launch alone takes it); `first`, an int32 scalar, the matrix of `kernel`, a stack of
     more matrices than `sizes` has groups, that the first group reads, group `g` reading `first + g` where it
     lies (a banked layer's experts, `gemm.gemm`'s `layer`); `gather`, int32 `[rows]`, the rows of `tokens` the

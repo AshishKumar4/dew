@@ -37,7 +37,7 @@ def test_unforced_syrk_skips_mosaic_certification_while_forced_certifies():
                for c in report.certifications())
 
 
-@pytest.mark.parametrize("other", ["mosaic", "cutlass", "triton"])
+@pytest.mark.parametrize("other", ["mosaic", "cutlass"])
 def test_naming_the_grouped_products_kernel_leaves_muons_symmetric_products_their_own(other):
     """`symmetric.SYRK` selects under its own choice, `syrk` (row 12485)."""
     x = jax.ShapeDtypeStruct((4, 128, 256), jnp.bfloat16)

@@ -7,8 +7,8 @@ mark, so a row is one process.
   backward, at lm-moe's shape (8192 rows, 8 experts, bf16 compute, Dirichlet
   routing), against a float64 oracle of the rounded operands, its grouped
   matmul the selector's own (`--kernel auto`) or one of its kernels by name
-  (`generation.chosen(grouped_matmul=...)`: 'mosaic', 'triton', 'cutlass',
-  'xla'); with `--against`, that kernel against another in role-swapped pairs
+  (`generation.chosen(grouped_matmul=...)`: 'mosaic', 'cutlass', 'xla'); with
+  `--against`, that kernel against another in role-swapped pairs
   (`dew.telemetry.benchmark.compared`), each call at the next of a pool of
   routings, with its own A/A, which is the comparison to read across arms.
 - `adam`: one AdamW update over the lm-dense parameter tree, fp32, bf16 or
@@ -20,7 +20,7 @@ mark, so a row is one process.
 The docs/performance.md section "Kernel choices per generation" was measured
 with these commands, for example:
 
-    PYTHONPATH=src python tools/benchmark_kernels.py projection --kernel triton
+    PYTHONPATH=src python tools/benchmark_kernels.py projection --kernel mosaic
     PYTHONPATH=src python tools/benchmark_kernels.py projection --kernel mosaic --against cutlass
     PYTHONPATH=src python tools/benchmark_kernels.py adam --state-dtype bfloat16
     PYTHONPATH=src python tools/benchmark_kernels.py step --path lm-moe --batch 4 \\

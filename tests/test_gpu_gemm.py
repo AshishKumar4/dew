@@ -24,7 +24,7 @@ import test_gemm_widths as gemm_widths
 import test_grouped_gemm as grouped_gemm
 import test_mosaic_toolkit as mosaic_toolkit
 import test_warpgroup_scan as warpgroup_scan
-from gpu_flow import Cell, cells_of, covering, in_parts, parted, run_cells, when
+from gpu_flow import Cell, cells_of, covering, in_parts, parted, run_cells
 from jax.experimental.pallas import fuser
 from kernel_compile import gate_generations
 from reference_error import ahead_arm, assert_as_exact
@@ -406,10 +406,6 @@ def test_the_gemm_kernels_run_on_this_gpu(part):
         Cell("a fused projection trains its producer and epilogue",
              a_fused_projection_trains_its_producer_and_epilogue, "sm90",
              native={"launch": "fused prologue and epilogue", "pass": "training"}),
-        Cell("a dense product's exact sums survive one row tile",
-             when(generation.triton_runs(), "needs a GPU the Pallas kernels compile for",
-                  gemm_template.a_dense_products_exact_sums_survive_one_row_tile),
-             native={"launch": "dense", "pass": "forward"}),
         *_cutlass_cells(),
         *(Cell(f"the template sums 16-bit products into fp32 as exactly as XLA: depth {depth}",
                functools.partial(grouped_gemm.the_template_sums_16_bit_products_into_fp32_as_exactly_as_xla,

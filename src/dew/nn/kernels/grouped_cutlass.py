@@ -143,7 +143,8 @@ def _formed(tokens: jax.Array, prologue_operands: tuple, hooks: Hooks) -> jax.Ar
 
 @dataclasses.dataclass(frozen=True)
 class CutlassGmm(_Cutlass):
-    """`Gmm` through CUTLASS (the wheel's grouped GEMM target, `dew_cutlass.TARGETS`)."""
+    """A grouped product (`grouped_matmul.gmm_call`'s) through CUTLASS (the wheel's grouped GEMM target,
+    `dew_cutlass.TARGETS`)."""
 
     ROWS: ClassVar[tuple[str, ...]] = ('tokens',)
 
@@ -173,7 +174,8 @@ class CutlassGmm(_Cutlass):
 
 @dataclasses.dataclass(frozen=True)
 class CutlassTgmm(_Cutlass):
-    """`Tgmm` through CUTLASS (the wheel's weight-gradient target, `dew_cutlass.TARGETS`): each group's
+    """A kernel gradient (`grouped_matmul.tgmm_call`'s) through CUTLASS (the wheel's weight-gradient target,
+    `dew_cutlass.TARGETS`): each group's
     gradient a GEMM over its rows, an empty group's zero, its pair splitting the gradient's rows."""
 
     ROWS: ClassVar[tuple[str, ...]] = ('tokens', 'cotangent')

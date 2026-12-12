@@ -20,8 +20,8 @@ routed ones sums nothing, so `gemm(..., epilogue=Hook(e))` is `e` of the plain p
 `jax.experimental.pallas.fuser` hands over keeps its value (`fused`).
 
 Each call runs the first of the implementations that takes it, in a fixed order
-(`grouped_matmul.GROUPED`: its Mosaic GPU launches, the TPU's on Megablox's schedule, then Triton's;
-CUTLASS's only by name) where it lowers for its target's platform, interpreted on the CPU where
+(`grouped_matmul.GROUPED`: its Mosaic GPU launches, the TPU's on Megablox's schedule; CUTLASS's
+on its declared cells and by name) where it lowers for its target's platform, interpreted on the CPU where
 `interpret_on_cpu` asks, and XLA's ragged dot with the hooks applied around it everywhere else, for a
 product no launch takes (the route says why), or where `generation.chosen` names XLA; a launch it
 names that does not take the call raises (`selection.KernelRefused`).
@@ -837,7 +837,7 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
         lambda lf, rf, s, pa, *, dense: _gemm_t(lf, rf, None if dense else s, prologue, pa, prologue_axes,
                                                      out_dtype=out_dtype, precision=precision,
                                                      interpret_on_cpu=interpret_on_cpu),
-        portable, dense=dense, interpret_on_cpu=interpret_on_cpu, prologue=(prologue, prologue_axes))
+        portable, dense=dense, prologue=(prologue, prologue_axes))
     return _differentiable_gemm_t(call, portable, lhs, rhs, group_sizes, prologue_arrays, tables)
 
 
@@ -1852,8 +1852,8 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
             lf, ri, s, prologue, pa, prologue_axes, epilogue, ea, epilogue_axes, dtypes, several=several,
             transpose_rhs=transpose_rhs, interpret_on_cpu=interpret_on_cpu, precision=precision,
             dense=dense, summed_as=summed_as, selected=selected),
-        portable, dense=dense, interpret_on_cpu=interpret_on_cpu,
-        hooks=(prologue, prologue_axes, epilogue, epilogue_axes), named=selected is not None)
+        portable, dense=dense, hooks=(prologue, prologue_axes, epilogue, epilogue_axes),
+        named=selected is not None)
     return call(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
                 joined, beside, chained)
 
