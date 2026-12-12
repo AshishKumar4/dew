@@ -993,11 +993,12 @@ def nvfp4_quantized(x: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
 
 def nvfp4_tensor_scale(largest: jax.Array, quotient=None) -> jax.Array:
     """NVFP4's tensor scale of a tensor whose largest magnitude is `largest` (`nvfp4_coded`'s rule): it over
-    6 * 448, at least fp32's least normal, 1 where it is zero, each quotient `nvfp4_quotient`'s or
-    `quotient`'s. A delayed-scaling
-    recipe's scale of the largest magnitude its amax history holds
-    (`dew.nn.kernels.projections.delayed_tensor_scale`, row 12721)."""
-    quotient = nvfp4_quotient(jnp.float32) if quotient is None else quotient
+    6 * 448, at least fp32's least normal, 1 where it is zero, the quotient correctly rounded under every
+    forms (`correctly_rounded_divide`: one scalar's division, free, and the reference's IEEE scale, which a
+    backend's division by a constant, XLA's product with its rounded reciprocal, misses by an ulp) or
+    `quotient`'s (a float64 truth's, `nvfp4_quotient`). A delayed-scaling recipe's scale of the largest
+    magnitude its amax history holds (`dew.nn.kernels.projections.delayed_tensor_scale`, row 12721)."""
+    quotient = correctly_rounded_divide if quotient is None else quotient
     least_normal = np.float32(np.finfo(np.float32).tiny)
     over = quotient(largest, np.float32(E2M1_MAX * E4M3_MAX))
     held, _, _, _ = raw_fields(largest)
@@ -1060,7 +1061,9 @@ def nvfp4_blocks(blocks: jax.Array, axis: int, tensor: jax.Array | None, *, enco
     rounded to nearest even. `_scale_ceiling` corrects a candidate one step low alone; a NaN never
     reaches it (the peak masks it), and an infinite peak clips to 448, never to NaN."""
     quotient = nvfp4_quotient(blocks.dtype)
-    tensor = (nvfp4_tensor_scale(largest_peak(None, blocks), quotient) if tensor is None
+    # The scalar scale correctly rounded at fp32 (`nvfp4_tensor_scale`'s), a truth's at its own width.
+    wider = None if blocks.dtype == jnp.float32 else quotient
+    tensor = (nvfp4_tensor_scale(largest_peak(None, blocks), wider) if tensor is None
               else nvfp4_given_scale(tensor))
     quotients = quotient(blocks, tensor) if over is None else over(blocks, tensor)
     # Keep subnormal maxima on flushing backends. A finite value yielding NaN does
