@@ -515,6 +515,10 @@ ALGEBRA = _context(Passes())
 """The algebra pass's switch (`Passes`), keyed on as `KERNEL_TUNES` is: a program a switch traced is never run
 under another, and the accuracy gate opens it per arm (docs/design/algebra.md §6.7)."""
 
+INLINE_DEFAULT = _context(default_value=False)
+"""An algebra declaration whose platform choices `forms.inlined` resolves to their default arms.
+Keep its nested traces separate from calls that execute the CPU wide sums."""
+
 DERIVED = _context(default_value=False)
 """Whether the templates take their algebra's derived forms (`dew.algebra.forms.derived`) in place of their
 hand-written ones, keyed on as `ALGEBRA` is: a program traced under one set of forms is never run under the

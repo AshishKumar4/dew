@@ -43,7 +43,7 @@ from jax.extend import core
 from jax.typing import DTypeLike
 from numpy.lib.array_utils import normalize_axis_tuple
 
-from dew import _environment, _facts
+from dew import _cache, _environment, _facts
 from dew.algebra import tangents
 from dew.nn.derivative_kinds import Protected
 from dew.nn.derivatives import (
@@ -346,7 +346,8 @@ def _spread(value, shape, out_sharding):
     axes = tuple(axis for axis, (size, total) in enumerate(zip(value.shape, shape, strict=True))
                  if size == 1 and total != 1)
     placed = explicit_spec(value)
-    if (not axes or (placed is not None and any(placed.spec[axis] is not None for axis in axes))
+    if (_cache.INLINE_DEFAULT.value or not axes
+            or (placed is not None and any(placed.spec[axis] is not None for axis in axes))
             or not _float32_products(value)):
         return broadcast(value)
     kept = tuple(axis for axis in range(len(shape)) if axis not in axes)
@@ -360,7 +361,7 @@ def _spread(value, shape, out_sharding):
     def outer(value: jax.Array) -> jax.Array:
         # Only the size-one axes are dropped, so a sharded kept axis keeps its own sharding.
         squeezed = jnp.squeeze(value, axes)
-        if _sums_in_float64(value):
+        if sums_in_float64(value):
             product = accumulated(outer_product, jnp.ones(sizes, value.dtype), squeezed)
         else:
             product = _blocked_spread(squeezed, sizes, outer_product)
@@ -680,7 +681,7 @@ def products_dtype(*operands) -> jnp.dtype | None:
 def _intercepted() -> bool:
     """Whether this thread traces a quantized model's method (`dew._cache.QUANTIZED_TRACE`, which jit's
     cache keys on), whose sums are Qwix's products' fp32 ones throughout: Dew's wide CPU test arithmetic
-    takes none of them in float64 (`_sums_in_float64`, `compensates_loops`), so the quantized model compares
+    takes none of them in float64 (`sums_in_float64`, `compensates_loops`), so the quantized model compares
     bitwise with the unquantized one under `FP32_SUMS`."""
     from dew._cache import QUANTIZED_TRACE
 
@@ -745,23 +746,11 @@ def _float32_products(*operands) -> bool:
             and products_dtype(*operands) == jnp.dtype(jnp.float32))
 
 
-def _wide_cpu_products(*operands) -> bool:
-    """Whether these operands' products are the ones Dew's wide CPU arithmetic sums (`accumulated`): in a
-    process running it (`WIDE_CPU_ARITHMETIC`), float32 products (`_float32_products`)."""
-    return wide_cpu_arithmetic() and _float32_products(*operands)
-
-
-def _sums_in_float64(*operands) -> bool:
-    """Whether a CPU sums these operands' products in float64 (`accumulated`): Dew's wide CPU arithmetic's
-    products (`_wide_cpu_products`), in no scope that states fp32 sums (`FP32_SUMS`)."""
-    return _wide_cpu_products(*operands) and _facts.matmul_precision() != FP32_SUMS
-
-
 def sums_in_float64(*operands) -> bool:
     """Whether a CPU takes these operands' product as one sum in float64, rounded once (`accumulated`):
     Dew's wide CPU arithmetic's float32 products, in no scope that states fp32 sums (`FP32_SUMS`). A product
     that sums them otherwise in fp32 (any other process or scope) reads this to choose its own order."""
-    return _sums_in_float64(*operands)
+    return wide_cpu_arithmetic() and _float32_products(*operands) and _facts.matmul_precision() != FP32_SUMS
 
 
 def float64_sum(product: Callable[..., jax.Array], *operands, dtype: DTypeLike, counts: int = 0) -> jax.Array:
@@ -798,7 +787,8 @@ def widened_reduction(reduction: Callable[..., Sequence[jax.Array]],
     The widened path is a protected span of its own (`_protected`), whatever span its caller is in: a
     rewrite that moved its casts or reordered its sum would undo the widening. The plain reduction is the
     caller's math, rewritten as any other."""
-    if not wide_cpu_arithmetic() or not any(operand.dtype == jnp.float32 for operand in operands):
+    if (_cache.INLINE_DEFAULT.value or not wide_cpu_arithmetic()
+            or not any(operand.dtype == jnp.float32 for operand in operands)):
         return tuple(reduction(*operands))
 
     @_protected
@@ -814,15 +804,9 @@ def widened_reduction(reduction: Callable[..., Sequence[jax.Array]],
 
 
 def float64_summed(product: Callable[..., jax.Array], *operands) -> jax.Array:
-    """`product(*operands)`, a sum of products (a dot, an einsum, a matmul), as `accumulated` takes it under
-    Dew's wide CPU arithmetic, in every process: a CPU sums its float32 products in float64 and rounds the sum
-    once, its derivatives the same sums (`_summed_wide`), at about twice a CPU product's time; every
-    accelerator, a wider product and one whose library states its own backward take the plain product. The
-    product's own arithmetic, not a test's: XLA:CPU's float32 order, which varies with a CPU's instruction
-    set, left some products' sums past check 1's bound from float64 on some instruction sets
-    (`recurrence_algebra.portable`: the portable math's state and readout products, row 15976). Float32
-    operands alone (`_float32_products`), as `accumulated`'s wide sum takes them, each contraction traced
-    once (`_wide`)."""
+    """Sum float32 products in float64 on CPUs, including derivatives and in user processes.
+    Accelerators, wider operands and custom pullbacks keep their own arithmetic. The portable
+    recurrence uses this for sums sensitive to the order of CPU instructions."""
     if not _float32_products(*operands):
         return product(*operands, preferred_element_type=None)
     return _wide(product, None, *operands)
@@ -830,38 +814,17 @@ def float64_summed(product: Callable[..., jax.Array], *operands) -> jax.Array:
 
 def accumulated(product: Callable[..., jax.Array], *operands,
                 preferred_element_type: DTypeLike | None = None) -> jax.Array:
-    """`product(*operands, preferred_element_type=...)`, a sum of products of `operands` (a dot, an
-    einsum, a matmul): the plain product, XLA's own sum on every platform (row 5448), but in a process
-    running wide CPU arithmetic (`WIDE_CPU_ARITHMETIC`, Dew's tests), where they multiply in float32
-    (`products_dtype`) a CPU sums the products in float64 and rounds the sum once to the dtype the
-    product returns.
-    Each fp32 product is exact in float64, so the result is within half an fp32 ulp of the float64
-    sum at every shape, where XLA's CPU dot chooses its fp32 accumulation by shape, instruction set
-    and release (jax 0.12's sums twice numpy's error from float64 at widths where jax 0.11's summed
-    0.6 of it). It costs a CPU product about twice the time (2048-cubed 56 to 126 ms on armada's
-    EPYC); a GPU or TPU product, and any whose products are 16-bit, are the product itself. float64
-    runs on these ops alone, under `jax.enable_x64` for their own trace, which nothing outside
-    reads, and their gradients and tangents are float64 sums too. An operand that is not an array (a
-    quantized one, Qwix's `QArray`) leaves the product to its own library, whose dequantized sum
-    keeps XLA's accumulation.
+    """Run the product at its requested precision. Under `WIDE_CPU_ARITHMETIC`, a test
+    process sums float32 products on the CPU in float64, rounding once to the output dtype.
+    The same rule applies to tangents and cotangents. Leave custom derivatives, quantized
+    products and explicit `FP32_SUMS` scopes to the caller.
 
-    A library that swaps JAX's products for its own while a model runs (Qwix, quantizing) owns them:
-    the product is its, as flax's own layers' would be. One whose trace calls a backward of its own
-    (a `jax.custom_vjp`, Qwix's when it quantizes a model directly) is left to it whole, its forward
-    and its backward, read from the trace that gives the product's dtype (`_own_backward`).
-
-    The wide sum is Dew's test setting, not a user option: a process without `WIDE_CPU_ARITHMETIC`
-    traces the plain product. Under it, it is real CPU execution's policy alone, chosen by the platform
-    the program is lowered for
-    (`platform_dependent`), which keys every compiled program: a step a CPU lowers for a GPU target
-    (`dew.training.trainer.Trainer.lower_for`, `lowering_platforms=('cuda',)`) takes the target's
-    fp32 sum, and a Pallas kernel's body, interpreted on a CPU to stand in for a GPU, never forms its
-    products here. A computation that stands for such a target, a reference for a kernel interpreted
-    on a CPU, states its fp32 sums with JAX's dot algorithm for them, `with
-    jax.default_matmul_precision(FP32_SUMS)`, which jit's cache keys as it keys every precision."""
+    The lowering platform chooses the sum. A CPU compiling for an accelerator must still
+    emit its native contraction. A declaration being inlined needs only that default arm.
+    """
     if _ragged(product):
         return ragged(product, *operands, preferred_element_type=preferred_element_type, summed_wide=True)
-    if not _sums_in_float64(*operands):
+    if not sums_in_float64(*operands):
         return product(*operands, preferred_element_type=preferred_element_type)
     return _wide(product, preferred_element_type, *operands)
 
@@ -869,8 +832,10 @@ def accumulated(product: Callable[..., jax.Array], *operands,
 def _wide(product: Callable[..., jax.Array], preferred_element_type, *operands) -> jax.Array:
     """`_summed_wide` of `product`, a contraction of JAX's traced once for its operands' types
     (`_traced_once`), any other product traced here: `accumulated`'s and `float64_summed`'s wide sum."""
+    if _cache.INLINE_DEFAULT.value:
+        return product(*operands, preferred_element_type=preferred_element_type)
     if (key := _contraction(product, preferred_element_type)) is not None:
-        return _traced_once(key, _summed_wide)(*operands)
+        return _traced_once(key)(*operands)
     return _summed_wide(product, preferred_element_type, *operands)
 
 
@@ -892,7 +857,7 @@ def ragged(product: Callable[..., jax.Array], *operands, preferred_element_type:
             *operands)
         if _counts_groups(traced, product):
             return _no_groups(traced, operands)
-    if summed_wide and _sums_in_float64(*multiplied):
+    if summed_wide and not _cache.INLINE_DEFAULT.value and sums_in_float64(*multiplied):
         return _summed_wide(product, preferred_element_type, *operands, counts=1, traced=traced)
     return product(*operands, preferred_element_type=preferred_element_type)
 
@@ -984,17 +949,12 @@ def _contraction(product: Callable, preferred_element_type) -> tuple | None:
 
 
 @functools.lru_cache(maxsize=1024)
-def _traced_once(key: tuple, summed: Callable) -> Callable:
-    """`summed` (`_summed_wide`) of the contraction `key` names (`_contraction`) as one
-    program JAX traces once for its operands' types: a gated delta net layer's portable chunked math sums
-    some 64 contractions a call, each traced afresh at about 6.6 ms (the wide sum, its derivative and the
-    narrow one each traced again), 130 s of a decision witness's trace under Dew's test arithmetic (row
-    3142). Its arithmetic is the product's own, the call a nested program XLA inlines. The most recent 1024
-    contractions are kept, a model's working set many times over."""
+def _traced_once(key: tuple) -> Callable:
+    """Cache a contraction's wide and narrow sums and their derivatives by operand types."""
     function, tree, leaves = key
     arguments, keywords, preferred_element_type = jax.tree.unflatten(tree, leaves)
     product = functools.partial(function, *arguments, **keywords)
-    return nested(functools.partial(summed, product, preferred_element_type))
+    return nested(functools.partial(_summed_wide, product, preferred_element_type))
 
 
 def _summed_wide(product: Callable, preferred_element_type, *operands, counts: int = 0,
@@ -1341,8 +1301,6 @@ def no_contract(platform: str) -> str | None:
     whose compiler may contract a marked operation, or where the suite asks the barrier path
     (`dew._cache.BARRIERED`)."""
     from jax.extend.backend import no_contract_attribute
-
-    from dew import _cache
 
     return None if _cache.BARRIERED.value else no_contract_attribute(platform)
 

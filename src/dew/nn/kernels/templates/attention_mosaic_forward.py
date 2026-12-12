@@ -13,7 +13,7 @@ import numpy as np
 from jax.experimental import pallas as pl
 
 from dew.nn.float_bits import TWO_FACTOR_REACH
-from dew.nn.kernels import generation, launches, targets, tuning
+from dew.nn.kernels import launches, targets, tuning
 from dew.nn.kernels.templates import (
     across,
     after_walk,
@@ -325,16 +325,6 @@ def _output_spec(hooks: Hooks) -> tuple[Callable, tuple[Kind, ...], tuple[str, .
             tuple(kept_dtype(side.value.dtype) for side in hooks.output.sides))
 
 
-def _plain_walk(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks, *,
-                masked: bool = False, in_place: bool = False, **walk):
-    if masked and hooks.output.fn is not None:
-        raise ValueError("a masked walk rewalks in place, which an output hook formed past its launch does "
-                         "not take")
-    spec, launch, finished, select = _inference_walk(query, key, value, spans, hooks, masked=masked,
-                                                     flagged=in_place, **walk)
-    return spec, launch, finished, in_place, select
-
-
 class _WalkPlan(NamedTuple):
     """Prepared walk's fold spec, prescale power, active geometry, and padded extents: shared by `_prepared`
     and `scales_into` so fold, padding, layout, and in-place column admission come from one place."""
@@ -350,12 +340,8 @@ class _WalkPlan(NamedTuple):
         blocks (`uniform_columns`) and keeps any output hook in-kernel."""
         output = _output_spec(hooks)
         walks = (tiles, tiles.relaunch) if self.spec.reaches else (tiles,)
-        return all(
-            uniform_columns(self.value_width, at.columns)
-            and (output is None or not forward_block_plan(
-                self.value_width, at.columns, out_dtype, has_output_mod=True, training=False,
-                output=output, rows=at.block_q).split)
-            for at in walks)
+        return all(uniform_columns(self.value_width, at.columns) and not forward_block_plan(
+            (at.block_q, self.value_width), at.columns, out_dtype, output).split for at in walks)
 
     def raw_types(self, family: mosaic.Family, batch: int, heads: int, out_dtype, *,
                   rows: bool) -> tuple[tuple[tuple[int, ...], jnp.dtype], ...]:
@@ -423,8 +409,7 @@ def scaled_forward(scaled_op, scaled_ba, arguments: tuple, *, residuals: Kept, i
     device `active` predicate when eligible and an in-place-legal config holds, else `jax.lax.cond`."""
     query = arguments[0]
     if in_place_eligible and family.rewalks:
-        spec, launch, finished, in_place, select = dispatched()
-        raw = algebra.walked_launches(spec, launch, in_place=in_place, select=select)
+        raw, finished = dispatched(raw=True)
         in_place_ba = scaled_op.bind(*arguments, residuals=residuals, interpret=interpret,
                                      into_raw=raw, active=may.astype(jnp.int32)[None])
         with tuning.pinned_where_taken(scaled_op, scaled_ba) as taken:
@@ -452,38 +437,7 @@ def scaled_forward(scaled_op, scaled_ba, arguments: tuple, *, residuals: Kept, i
         with tuning.pinned_where_taken(scaled_op, scaled_ba) as taken:
             return taken(*call_args, residuals=residuals, interpret=interpret)
 
-    def launched():
-        spec, launch, finished, in_place, select = dispatched()
-        return finished(algebra.walked_launches(spec, launch, in_place=in_place, select=select))
-
-    return jax.lax.cond(may, rare, launched)
-
-
-def rewalks_in_place(family: mosaic.Family, query, value, *, tiles: Tiles, masked: bool = False,
-                     has_output_mod: bool = False, in_key: bool = False,
-                     target: targets.GpuTarget | None = None,
-                     pointwise_output: bool = False, scaled: bool = False) -> bool:
-    """Whether an inference forward walk's natural rewalk runs in place (`masked=True`): owned by
-    `MosaicForward.rewalks_in_place` so emission, `scales_into`, and register planning agree. A scaled launch
-    (`scaled`) rewalks in place whenever structurally legal so device-active `scales_into` never allocates a
-    second output buffer or runs an outer select when inactive."""
-    if not family.rewalks or in_key:
-        return False
-    dvp = _width(value.shape[-1], family, query.dtype)
-    if not (uniform_columns(dvp, tiles.columns) and uniform_columns(dvp, tiles.relaunch.columns)):
-        return False
-    if masked:
-        return True
-    if has_output_mod and not pointwise_output:
-        return False
-    if scaled:
-        return True
-    gpu = generation.gpu_target() if target is None else target
-    if gpu.memory_rate is None or gpu.launch_seconds is None:
-        return False
-    rows = query.shape[0] * query.shape[1] * query.shape[2]
-    copied = 2 * rows * value.shape[-1] * jnp.dtype(query.dtype).itemsize
-    return copied / gpu.memory_rate > 3 * gpu.launch_seconds
+    return jax.lax.cond(may, rare, dispatched)
 
 
 class _Flags(NamedTuple):
@@ -512,7 +466,10 @@ def _inference_walk(query: jax.Array, key: jax.Array, value: jax.Array, spans: K
                     parts: int = 1, scaled: bool = True, counts: bool = True,
                     registered: ForwardRegisters | None = None, in_key: bool = False, decides: bool = False,
                     tmem_columns: int | None = None, products: tuple | None = None):
-    """Return `(spec, launch, finished, select)` for an inference (or `Kept.OUTPUT` training) forward walk."""
+    """Prepare an inference or output-only walk, including its natural rewalk when flagged."""
+    if masked and hooks.output.fn is not None:
+        raise ValueError("a masked walk rewalks in place, which an output hook formed past its launch does "
+                         "not take")
     family = bundle_of(tiles, query.dtype)
     call, spec, (raw, k, v), (spans_of, hooked), taken, hooks = _prepared(
         query, key, value, spans, hooks, scale=scale, natural=natural, tiles=tiles, family=family,
@@ -553,7 +510,7 @@ def _inference_walk(query: jax.Array, key: jax.Array, value: jax.Array, spans: K
 
     return (spec, launch, functools.partial(_walked_outputs, queries=call.queries, heads=query.shape[2],
                                             width=value.shape[3], rows=rows, splits=splits, family=family),
-            select)
+            flagged, select)
 
 
 class _InferenceWalk(NamedTuple):
@@ -588,8 +545,7 @@ def _plain_launches(walk: _InferenceWalk, q: jax.Array, form: algebra.Forward, a
     family, spec, hooks, hooked, k, v = walk.family, walk.spec, walk.hooks, walk.hooked, walk.k, walk.v
     interpret, rows, out_dtype, splits = walk.interpret, walk.rows, walk.out_dtype, walk.splits
     paged, sources, parts = walk.paged, walk.sources, walk.parts
-    plan = forward_block_plan(v.shape[-1], at.columns, out_dtype, has_output_mod=hooks.output.fn is not None,
-                              training=False, output=_output_spec(hooks), rows=at.block_q)
+    plan = forward_block_plan((at.block_q, v.shape[-1]), at.columns, out_dtype, _output_spec(hooks))
     split = plan.split
     blocks = _column_blocks(v, hooked, at.columns,
                             output_kinds=kinds_of(hooks.output.sides) if not split and into is None else None)
@@ -725,7 +681,7 @@ def _training_walk(query: jax.Array, key: jax.Array, value: jax.Array, spans: Ke
                    scale: float, natural: bool, tiles: Tiles, interpret: bool, scaled: bool = False,
                    counts: bool = True, registered: ForwardRegisters | None = None,
                    tmem_columns: int | None = None, out_dtype):
-    """Two-pass anchored training forward walk (peaks then split sums) -> `(spec, launch, finish, sel)`."""
+    """Two-pass anchored training forward walk (peaks then split sums), always out of place."""
     family = bundle_of(tiles, query.dtype)
     call, spec, (raw, k, v), (spans_of, hooked), taken, hooks = _prepared(
         query, key, value, spans, hooks, scale=scale, natural=natural, tiles=tiles, family=family,
@@ -801,7 +757,7 @@ def _training_walk(query: jax.Array, key: jax.Array, value: jax.Array, spans: Ke
                             natural[1:], folded[1:])
         return (out, *rest)
 
-    return spec, launch, finished, select
+    return spec, launch, finished, False, select
 
 
 def _unpadded_query(query: jax.Array, hooks: Hooks, plan: _WalkPlan, family: mosaic.Family,
@@ -1612,10 +1568,11 @@ def _with_settled[T](spec: algebra.Forward, state: algebra.Partial, run: Callabl
 
 def _store_chunked_output(program: _Program, spec: algebra.Forward, state: algebra.Partial, out_view,
                           chunk: int, out_stage: Callable, out_params: Callable, *,
-                          initial: bool, hooked: bool) -> tuple[jax.Array, jax.Array]:
+                          initial: bool, hook: Callable | None) -> tuple[jax.Array, jax.Array]:
     family = program.family
     assert program.block_plan is not None
-    sliced = program.block_plan.sliced() if hooked else None
+    hooked = hook is not None
+    sliced = None if hook is None else program.block_plan.replay(hook, (state.acc.shape[0], chunk))
     width, held = state.acc.shape[-1], program.parts > 1
     maximum, denominator = algebra.finished_rows(spec, state, initial=initial)
 
@@ -1680,13 +1637,11 @@ def _stored_walk(program: _Program, spec: algebra.Forward, state: algebra.Partia
                 kept=False)):
             maximum, denominator = _store_chunked_output(
                 program, spec, state, out_view, chunk, out_stage, out_params,
-                initial=hooked.initial is not None, hooked=hooks.output.fn is not None)
+                initial=hooked.initial is not None, hook=hooks.output.fn)
         else:
             hook = hooks.output.fn
             if hook is not None and program.block_plan is not None:
-                hook = (program.block_plan.sliced()
-                        if program.block_plan.pointwise and tuple(state.acc.shape) != program.block_plan.tile
-                        else program.block_plan.whole(hook))
+                hook = program.block_plan.replay(hook, state.acc.shape)
             initial, held = hooked.initial is not None, program.parts > 1
             maximum, denominator = algebra.finished_rows(spec, state, initial=initial)
             output = _with_settled(

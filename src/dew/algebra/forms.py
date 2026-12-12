@@ -18,6 +18,7 @@ import jax.numpy as jnp
 from jax.core import ShapedArray
 from jax.extend import core as jcore
 
+from dew import _cache
 from dew.algebra import terms
 from dew.nn import programs
 from dew.nn.derivative_kinds import Protected, marked_call_p, stated_operation
@@ -216,7 +217,8 @@ def inlined(
     (a sharding constraint in a declaration traced under a mesh: a tile is placed already); a form
     evaluates products as Dew's (`evaluated`). Only a monoid walk may request a named `WalkLaw`."""
     def run(*values):
-        closed = jax.make_jaxpr(function)(*values)
+        with _cache.INLINE_DEFAULT(new_value=True):
+            closed = jax.make_jaxpr(function)(*values)
         given = None
         if ranges is not None and any(_walk_law(eq) is not None for eq in programs.equations(closed.jaxpr)):
             given = {}

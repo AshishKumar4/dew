@@ -377,8 +377,12 @@ class MxFp8:
         then round and saturate to E4M3. Reduce in source layout, even when the product
         needs its last two axes transposed, and write the codes in contraction order."""
         from dew.nn import fake_quant
+        from dew.nn.kernels import mx_quantize
 
         x = jnp.asarray(x)
+        # One launch where its selector takes the call (`mx_quantize.QUANTIZE`): the same bytes.
+        if (launched := mx_quantize.quantized(x, transpose=transpose)) is not None:
+            return cls(*launched)
         wide = at_least_fp32(x.dtype)
         if x.dtype not in (jnp.float16, jnp.bfloat16, jnp.float32, jnp.float64):
             x = x.astype(wide)

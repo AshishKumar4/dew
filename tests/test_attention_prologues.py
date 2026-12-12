@@ -99,11 +99,12 @@ def drawing(dtype, width: int, tokens: int = TOKENS):
     return draw
 
 
-def qwen3_hooks(query_weight, key_weight, cos, sin, tokens: int, width: int) -> template.Hooks:
+def qwen3_hooks(query_weight, key_weight, cos, sin, tokens: int, width: int, *,
+                dtype=jnp.bfloat16) -> template.Hooks:
     from dew.nn.norms import RowNorm
     from dew.nn.rope import rotation_prologue
 
-    norm = RowNorm(epsilon=EPSILON, dtype="bfloat16", scale_offset=False, scale_after_cast=True)
+    norm = RowNorm(epsilon=EPSILON, dtype=jnp.dtype(dtype).name, scale_offset=False, scale_after_cast=True)
     q_hook, k_hook = (rotation_prologue(cos, sin, width, tokens, norm=norm, weight=w)
                       for w in (query_weight, key_weight))
     return template.Hooks(query=q_hook, key=k_hook)
@@ -151,7 +152,8 @@ def test_mosaic_forward_and_certified_prologues_interpreted():
                                                          interpret=True)[0]}
 
     def ref_qwen3(q, k, v, qw, kw):
-        ref = template.reference(q, k, v, spans128, qwen3_hooks(qw[0], kw[0], cos128, sin128, 128, 128))
+        h = qwen3_hooks(qw[0], kw[0], cos128, sin128, 128, 128, dtype=q.dtype)
+        ref = template.reference(q, k, v, spans128, h)
         return {"plain": ref, "training": ref}
 
     assert_as_exact(jax.jit(ours_qwen3), jax.jit(ref_qwen3), lambda s: drawing(jnp.bfloat16, 128, 128)(s)[:5],

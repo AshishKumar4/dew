@@ -732,17 +732,23 @@ def test_a_helpers_folded_and_unread_work_counts_none(nesting):
             x = x_ref[...]
             if arm == "literal":
                 o_ref[...] = x + helper(jnp.int32(3))
-            elif arm == "low":
-                o_ref[...] = x + fields(x)[0].astype(jnp.float32)
             else:
-                bits = lax.bitcast_convert_type(x, jnp.uint32)
-                o_ref[...] = x + (bits & jnp.uint32(0xFF)).astype(jnp.float32)
+                # One caller discards the high field. The next invocation of the same body needs both.
+                low = (fields(x)[0] if arm.startswith("called") else
+                       lax.bitcast_convert_type(x, jnp.uint32) & jnp.uint32(0xFF))
+                y = x + low.astype(jnp.float32)
+                if arm.endswith("twice"):
+                    a, b = (fields if arm.startswith("called") else _low_and_high)(y)
+                    y = y + (a ^ b).astype(jnp.float32)
+                o_ref[...] = y
 
         launch = plgpu.kernel(body, out_type=vector, compiler_params=plgpu.CompilerParams())
         return emission.work_of(_costed_kernel(launch, vector)).integer_operations
 
     assert counted("literal") == 0, nesting
-    assert counted("low") == counted("direct") > 0, nesting
+    once = counted("direct")
+    assert counted("called") == once > 0, nesting
+    assert counted("called twice") == counted("direct twice") > once, nesting
 
 
 @pytest.mark.parametrize(("staging", "tiled"), [(64, False), (128, False), (64, True)],
