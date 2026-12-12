@@ -61,7 +61,7 @@ from .derivatives import Realization, Statement, bind
 from .flops import projection_flops
 from .norms import unweighted_rmsnorm
 from .precision import at_least_fp32, computed_einsum
-from .sharding import constrained
+from .sharding import constrained, declared
 
 
 @dataclasses.dataclass(frozen=True)
@@ -265,6 +265,7 @@ class DepthAttention(nn.Module):
     """The weight the stream gives each source, where the site reads their departure from it."""
     rows: int = 1
     """The rows an anchored site's query and biases hold (`anchored`)."""
+    adapter_rank: int = 0
 
     def setup(self):
         if self.anchored is not None:
@@ -275,6 +276,16 @@ class DepthAttention(nn.Module):
                                             jnp.float32) for row in range(self.rows))
             self.bias = self.param('bias', nn.initializers.zeros,
                                    (self.rows, self.sources, self.emb_features), jnp.float32)
+            if self.adapter_rank:
+                # Each row is a separate matrix for matrix optimizers. A zero output
+                # factor leaves the initial trajectory unchanged.
+                width, rank = self.emb_features, self.adapter_rank
+                self.adapter_a = self.param(
+                    'adapter_a', declared(nn.initializers.normal(width ** -0.5), ('groups', 'embed', None)),
+                    (self.rows, width, rank), jnp.float32)
+                self.adapter_b = self.param(
+                    'adapter_b', declared(nn.initializers.zeros, ('groups', None, 'embed')),
+                    (self.rows, rank, width), jnp.float32)
             return
         # An ungained query (`gained=False`) is its kernel alone, its gain none rather than a held one.
         self.scale = (self.param('scale', nn.initializers.ones, (self.emb_features,), jnp.float32)
@@ -299,14 +310,17 @@ class DepthAttention(nn.Module):
 
     @nn.nowrap
     def depth_parameter_flops(self, lengths, num_sources: int) -> float:
-        """Only the score contracts a learned matrix; value mixing uses its weights."""
-        return projection_flops(lengths, self.emb_features, num_sources)
+        """The score and, for an adapted read, both projections in each row."""
+        return projection_flops(lengths, self.emb_features, num_sources + 2 * self.rows * self.adapter_rank)
 
-    def read_parameters(self) -> tuple[jax.Array, jax.Array]:
+    def read_parameters(self) -> tuple[jax.Array, ...]:
         """Keep these small tables whole before contracting with row-sharded token weights.
         Splitting the width over the same axes would exchange a vector at every token."""
         whole = jax.sharding.PartitionSpec()
-        return constrained(jnp.stack(self.queries), whole), constrained(self.bias, whole)
+        tables = (jnp.stack(self.queries), self.bias)
+        if self.adapter_rank:
+            tables += (self.adapter_a, self.adapter_b)
+        return tuple(constrained(table, whole) for table in tables)
 
     def __call__(self, values, at=None):
         # The values' cotangent leaves only with the query's scale and kernel gradients formed, the
@@ -339,7 +353,7 @@ class ReadBank:
     sources: tuple[jax.Array, ...]
     opened: jax.Array
     weights: jax.Array
-    parameters: tuple[jax.Array, jax.Array]
+    parameters: tuple[jax.Array, ...]
     first: int = struct.field(pytree_node=False)
     starts: tuple[float, ...] = struct.field(pytree_node=False)
     eps: float = struct.field(pytree_node=False)
@@ -436,7 +450,8 @@ def _read(read, values, parameters, **options):
     return read(values, *parameters, **options)
 
 
-def anchored_departure(values, starts, at, queries, bias, *, norm_eps: float) -> jax.Array:
+def anchored_departure(values, starts, at, queries, bias, adapter_a=None, adapter_b=None, *,
+                       norm_eps: float) -> jax.Array:
     """An anchored site's departure (`DepthAttention.anchored`) from the stream that gives each of its sources
     `values` (a tuple of `[B, S, D]` arrays) the weight `starts` (`ω`), in at least float32:
 
@@ -459,4 +474,12 @@ def anchored_departure(values, starts, at, queries, bias, *, norm_eps: float) ->
         weight = jnp.asarray(start, wide) + jnp.einsum('...r,rd->...d', at, bias[:, index].astype(wide))
         moved = weight * shares[..., index, None] - jnp.asarray(start, wide)
         departed = departed + moved * value.astype(wide)
+    if adapter_a is not None:
+        # Interpolate the low-rank maps' results. Multiplying interpolated factors
+        # instead would introduce cross terms between neighbouring rows.
+        stream = sum(jnp.asarray(start, wide) * value.astype(wide)
+                     for value, start in zip(values, starts, strict=True))
+        normalized = unweighted_rmsnorm(stream, norm_eps, implementation='xla')
+        low = jnp.einsum('...d,rdk->...rk', normalized, adapter_a.astype(wide))
+        departed += jnp.einsum('...rk,rkd->...d', low * at[..., None], adapter_b.astype(wide))
     return departed

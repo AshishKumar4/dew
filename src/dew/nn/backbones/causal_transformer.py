@@ -891,9 +891,8 @@ class CausalTransformer(LinearProducts):
         if residual_reads(self.loop) is not None:
             # A read at each layer of the block (`ResidualReads`), drawn at zero (`looping.read_modules`).
             computed = jnp.dtype(self.dtype or jnp.float32)
-            self.loop_reads, self.loop_shift = read_modules(
-                self.loop, self.num_layers, self.emb_features, self.norm_eps,
-                at_least_fp32(computed) if self.residual_in_fp32 else computed)
+            read_modules(self, self.num_layers, self.emb_features, self.norm_eps,
+                         at_least_fp32(computed) if self.residual_in_fp32 else computed)
         if self.loop is not None and self.loop.exit_gate:
             # Drawn at zero, every pass's hazard a half, where a loaded decoder gains the gate
             # (`Pretrained.with_model`); Ouro's release stores its own.
