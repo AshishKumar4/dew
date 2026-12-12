@@ -325,7 +325,8 @@ def test_a_padded_merge_lowers_on_triton_where_mosaic_measured_slower(where):
             records += compile_kernels([KernelCase("hooked", lambda: (hooked, small))], where)
         assert len(records) == 3
         for record in records:
-            assert "error" not in record and sorted(record["thunks"]) == ["merged_padded"], record
+            assert "error" not in record and (len(record["thunks"]), record["launches"]) == (
+                1, {"merged_padded": 1}), record
         return
     with generation.assumed("sm90"):
         def named_hooked(p, s):
@@ -339,8 +340,7 @@ def test_a_padded_merge_lowers_on_triton_where_mosaic_measured_slower(where):
 
         records = compile_mosaic_kernels([
             KernelCase("hooked", lambda: (named_hooked, small)),
-            KernelCase("named", lambda: (named, (padded, stacked))),
-        ], "sm90")
+            KernelCase("named", lambda: (named, (padded, stacked)))], "sm90")
     assert len(records) == 2
     for record in records:
         assert not mosaic_failures([record]), record

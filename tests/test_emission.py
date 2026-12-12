@@ -11,7 +11,7 @@ import pytest
 from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
-from kernel_compile import lowered_for
+from kernel_compile import lowered_for, triton_kernel
 from reference_error import ahead_arm
 
 from dew.nn import division, programs
@@ -85,7 +85,7 @@ def test_a_kernel_counts_a_special_function_in_the_form_its_approx_math_lowers_i
 
 def test_a_fused_product_rounds_its_accumulator_without_changing_storage():
     """A rank-64 projection rounds to bf16 in fp32, including ties and the original NaN bits."""
-    from dew.nn.kernels import fused_gemm, launches, norm_swiglu
+    from dew.nn.kernels import fused_gemm, norm_swiglu
     from dew.nn.precision import rounded_to
 
     def region(x, weight):
@@ -95,14 +95,12 @@ def test_a_fused_product_rounds_its_accumulator_without_changing_storage():
     with generation.assumed("sm90"), generation.chosen(gemm_epilogue="fused"):
         price = fused_gemm.analysis(region, *operands)
         assert price.fused_seconds is not None and price.fused_seconds > 0, price
-    assert norm_swiglu.elementwise(functools.partial(rounded_to, dtype=jnp.bfloat16), _ROW.shape)
+    rounded = functools.partial(rounded_to, dtype=jnp.bfloat16)
+    assert norm_swiglu.elementwise(rounded, _ROW.shape)
     with generation.chosen(grouped_matmul="mosaic", gemm_epilogue="fused"):
         lowered_for(functools.partial(fused_gemm.fused, region), operands, "sm90").compile()
 
-    def rounded(row, out):
-        out[...] = rounded_to(row[...], jnp.bfloat16)
-
-    lowered_for(launches.pallas_call(rounded, name="rounded", out_shape=_ROW), (_ROW,), "sm90").compile()
+    lowered_for(triton_kernel(rounded, _ROW, "rounded"), (_ROW,), "sm90").compile()
     # The adjacent halfway cases round in opposite directions. Include the narrower exponent's
     # overflow and signed underflow, a subnormal and a NaN whose low bits a cast would discard.
     words = np.array([0x3F808000, 0x3F818000, 0x47800000, 0xB8000000, 0x00018000, 0x7FC12345], np.uint32)
