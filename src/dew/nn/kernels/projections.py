@@ -555,7 +555,7 @@ def mxfp8_projection(x: jax.Array, w: jax.Array, group_blocks: jax.Array, *, out
 
 
 def _mx_value(x, w, group_blocks, out_dtype, interpret):
-    return mxfp8_product(MxFp8.quantized(x), MxFp8.quantized(jnp.swapaxes(as_groups(w), 1, 2)),
+    return mxfp8_product(MxFp8.quantized(x), MxFp8.quantized(as_groups(w), transpose=True),
                          group_blocks, out_dtype=out_dtype, interpret_on_cpu=interpret)
 
 
@@ -571,8 +571,8 @@ def _mx_backward(out_dtype, interpret, residuals, cotangent):
     sizes = (group_blocks * SCALE_DEPTH).astype(jnp.int32)
     # Each group's tokens quantized along the tokens (the kernel gradient's contraction), every 32 of them a
     # scale: a 128-row group's blocks hold whole 32s.
-    rows = MxFp8.quantized(x.T).decoded().T.astype(jnp.bfloat16)
-    cotangents = MxFp8.quantized(cotangent.T).decoded().T.astype(jnp.bfloat16)
+    rows = MxFp8.quantized(x, transpose=True).decoded(jnp.bfloat16).T
+    cotangents = MxFp8.quantized(cotangent, transpose=True).decoded(jnp.bfloat16).T
     d_w = gemm_t(rows, cotangents, sizes, out_dtype=w.dtype, precision=jax.lax.Precision.DEFAULT,
                  interpret_on_cpu=interpret)
     return (*with_gradients_formed(d_x, as_given(d_w, w)), None)

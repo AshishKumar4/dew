@@ -425,23 +425,23 @@ def test_joined_projections_under_a_recipe_are_each_its_own(recipe):
 
 @pytest.mark.parametrize("program", ["jitted", "op by op"])
 def test_an_mxfp8_operand_of_zero_blocks_quantizes_to_its_values(program):
-    """`formats.MxFp8.quantized` on a padded row's block of zeros: dividing by its least scale read the
-    scale as zero and the zeros over it NaN (row 6931)."""
+    """Padded blocks and non-square grouped matrices agree in both storage orders."""
     from dew.nn.kernels.formats import MxFp8
 
-    x = np.zeros((1, 64), np.float32)
-    x[0, 32:] = np.linspace(-448.0, 448.0, 32, dtype=np.float32)
+    x = np.zeros((2, 3, 64), np.float32)
+    x[..., 32:] = np.linspace(-448, 448, 32) * np.exp2(np.arange(6).reshape(2, 3, 1) - 8)
+    def quantized(x, *, transpose=False):
+        operand = MxFp8.quantized(x, transpose=transpose)
+        return operand, operand.decoded()
 
-    def decoded(x):
-        return MxFp8.quantized(x).decoded()
-
-    if program == "jitted":
-        out = jax.jit(decoded)(x)
-    else:
-        with jax.disable_jit():
-            out = decoded(x)
-    np.testing.assert_array_equal(np.asarray(out), np.asarray(jax.jit(decoded)(x)))
-    np.testing.assert_array_equal(np.asarray(out)[0, :32], x[0, :32])
+    run = jax.jit(quantized, static_argnames="transpose")
+    expected, values = run(x)
+    with jax.disable_jit(program != "jitted"):
+        got, out = run(x.swapaxes(-1, -2), transpose=True)
+    for a, b in ((got.codes, expected.codes), (got.scales, expected.scales)):
+        np.testing.assert_array_equal(np.asarray(a).view(np.uint8), np.asarray(b).view(np.uint8))
+    np.testing.assert_array_equal(out, values)
+    np.testing.assert_array_equal(np.asarray(out)[..., :32], x[..., :32])
 
 
 def test_a_recipe_projection_on_a_data_parallel_mesh_lowers_for_cuda():
