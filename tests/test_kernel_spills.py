@@ -906,8 +906,7 @@ def test_a_program_whose_launch_spills_at_every_config_left_is_refused_not_kept(
     (`report.compiled`) with its launches certified there (`report.certifying`, as a process on an H100
     certifies them on its own): the compile raises (`report.Exhausted`) and keeps no executable, as a derived
     kernel never spills (docs/design/kernel-templates.md), its misses recorded as not stepped, its launch
-    having no config to step to (audit K2-6: the program found spilling was kept; row 6162: certification
-    recorded them stepped)."""
+    having no config to step to (row 6162)."""
     devices, lowered = _paired_step(SpillingOnly())
     with _on_an_h100(devices):
         with pytest.raises(report.Exhausted):
@@ -955,8 +954,7 @@ def test_a_kept_refusal_is_kept_no_longer_once_its_launch_is_refused_at_another_
     (`ReofferedUntilAnother`), lowered with its launches certified aside on a compile-only H100: the refusal
     is kept, so the program is not lowered afresh past it (`report.refused_in`); once the launch is refused
     at another tile too (a handed plan's refusal, `report.refuse`), after which its derivation steps past
-    both, the program launching the first tile is lowered afresh past it again (row
-    5556's review: a kept refusal went stale)."""
+    both, the program launching the first tile is lowered afresh past it again (row 5556)."""
     devices, lowered = _paired_step(ReofferedUntilAnother())
     with _on_an_h100(devices, store=True):
         program = report.lowered_aside(lowered, lowered, lambda value: value)

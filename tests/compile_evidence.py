@@ -12,6 +12,7 @@ or one that cannot reach it, assembles.
 """
 
 import base64
+import contextlib
 import functools
 import hashlib
 import json
@@ -107,6 +108,20 @@ def _token(writing: bool) -> str | None:
     return os.environ.get(WRITE_TOKEN) or (None if writing else os.environ.get(READ_TOKEN))
 
 
+def read(key: str) -> object:
+    """Optional raw compiler or assembler record. A cache outage cannot decide a verdict."""
+    if (token := _token(writing=False)) is not None:
+        with contextlib.suppress(OSError, ValueError, records.Unread):
+            return records.recorded(key, token)
+    return None
+
+
+def write(key: str, body: Callable[[], dict]) -> None:
+    """Serialize only when this run may publish evidence."""
+    if (token := _token(writing=True)) is not None:
+        WRITES.put(key, token, json.dumps(body()).encode())
+
+
 def _read(found: object) -> Evidence | None:
     """A kept body read, None (a miss, made again) where it is not this schema's whole form: an object of
     this schema, ptxas's report a string, its cubin present as null (a refusal, kept as one) or as strict
@@ -126,20 +141,10 @@ def _read(found: object) -> Evidence | None:
 
 
 def evidence(stated_key: str, made: Callable[[], Evidence]) -> Evidence:
-    """The evidence `stated_key` names, read from the test cache where it is kept, else `made` and kept there
-    where this run may write; a cache that cannot be read or written is a miss, never a failure of the
-    gate."""
-    unreachable = (OSError, ValueError, records.Unread)
-    if (token := _token(writing=False)) is not None:
-        try:
-            found = records.recorded(stated_key, token)
-        except unreachable:
-            found = None
-        if found is not None and (kept := _read(found)) is not None:
-            return kept
+    """A cached assembler run, or its fresh output including any refusal."""
+    if (kept := _read(read(stated_key))) is not None:
+        return kept
     fresh = made()
-    if (token := _token(writing=True)) is not None:
-        body = {"schema": SCHEMA, "text": fresh.text, "listing": fresh.listing,
-                "cubin": None if fresh.cubin is None else base64.b64encode(fresh.cubin).decode()}
-        WRITES.put(stated_key, token, json.dumps(body).encode())
+    write(stated_key, lambda: {"schema": SCHEMA, "text": fresh.text, "listing": fresh.listing,
+                               "cubin": None if fresh.cubin is None else base64.b64encode(fresh.cubin).decode()})
     return fresh

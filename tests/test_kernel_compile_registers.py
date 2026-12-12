@@ -98,7 +98,7 @@ def test_a_triton_template_binary_in_compile_mosaic_kernels_reports_shared_regis
                                                                        "moves": True}]}}
     assert kc.mosaic_failures([mixed_rec]) == []
     mixed_rec["stated_models"]["attention_forward__l0123456789"].insert(0, {"shared": 1024, "producer": 32})
-    assert len(kc.producer_failures([mixed_rec])) == 1
+    assert len(kc.mosaic_failures([mixed_rec])) == 1
 
 
 def test_a_build_can_reuse_a_refusal_only_when_it_steps_the_same_roles(monkeypatch):

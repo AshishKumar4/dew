@@ -465,11 +465,7 @@ def _compile_tiles(generation_name, launch, ba, tiles):
 
 
 def _model(launch, ba, config) -> resources.RegisterModel:
-    """What a launch's model decides at `config` for the call `ba` at its residency (`Tiles.programs`, where
-    the launch's own model, `mosaic_gpu.gmm`'s `registers`, decides its register moves, which the gate holds
-    its producer to, `producer_failures`), and the shared memory the planner sized it by
-    (`resources.shared_bytes` of `launch_of`'s allocations, including barriers), against the kernel's
-    own."""
+    """The planner's shared bytes, producer register moves and residency at this tile."""
     family = pricing.family_of(config, ba.arguments['tokens'].dtype)
     planned = launch.launch_of(ba, config)
     shared = resources.shared_bytes(family, planned.scope(config.stages))
@@ -894,36 +890,35 @@ def test_a_kept_compile_record_serves_the_compile_its_toolchain_makes_and_anothe
     assert lacking["made"] == {"launches": 0, "programs": fill["made"]["programs"]}, lacking["made"]
     assert lacking["kernels"] == fill["kernels"]
 
-    stated, body = next((key, each) for key, each in json.loads(store.read_text()).items() if each["dumps"])
-    printing, written, compiles = tmp_path / "dumps", {}, []
+    stated, body = next((key, value) for key, value in json.loads(store.read_text()).items()
+                        if value["dumps"] and value["thunks"])
+    printing = tmp_path / "dumps"
     printing.mkdir()
-
-    def compiled(*, prints: bool):
-        def made() -> dict:
-            compiles.append(prints)
-            for name, text in body["dumps"].items() if prints else ():
-                (printing / name).write_text(text)
-            return {key: value for key, value in body.items() if key not in ("dumps", "schema")}
-        return made
-
     monkeypatch.setenv(compile_records.DUMPS, str(printing))
-    monkeypatch.setattr(compile_records, "STORE", [{stated: {**body, "dumps": {}}}.get, written.__setitem__])
-    compile_records.kept(stated, compiled(prints=False), printing=True)
-    assert compiles == [False] and not written, (compiles, written)
-    compile_records.kept(stated, compiled(prints=True), printing=True)
-    assert compiles == [False, True] and written[stated]["dumps"] == body["dumps"], compiles
-    # A record holding each kernel's PTX twice, two dumps of one name the gate binds neither of
-    # (`compile_records.usable_dumps`), serves no reader that prints: its compile runs again (row 15662).
-    doubled = {**body["dumps"], **{f"again-{name}": text for name, text in body["dumps"].items()}}
-    monkeypatch.setattr(compile_records, "STORE", [{stated: {**body, "dumps": doubled}}.get,
-                                                   written.__setitem__])
-    compile_records.kept(stated, compiled(prints=True), printing=True)
-    assert compiles == [False, True, True], compiles
-    # A torn thunk is a miss, just like an incomplete dump. It cannot serve a partial executable.
-    invalid = {**body, "thunks": [[body["thunks"][0][0], "truncated"]]}
-    monkeypatch.setattr(compile_records, "STORE", [{stated: invalid}.get, written.__setitem__])
-    compile_records.kept(stated, compiled(prints=True), printing=True)
-    assert compiles == [False, True, True, True], compiles
+    live = compile_records._restored(body, None, False)
+    assert live is not None
+    rebuilt = []
+
+    def compiled():
+        rebuilt.append(True)
+        for name, text in body["dumps"].items():
+            (printing / name).write_text(text)
+        return live
+
+    # A record has to carry the whole executable and one unambiguous dump per Mosaic body.
+    dumps = body["dumps"]
+    doubled = {**dumps, **{f"again-{name}": text for name, text in dumps.items()}}
+    for missing in ({"dumps": {}}, {"dumps": doubled}, {"thunks": [[body["thunks"][0][0], "truncated"]]}):
+        cache = {stated: {**body, **missing}}
+        monkeypatch.setattr(compile_records, "STORE", [cache.get, cache.__setitem__])
+        rebuilt.clear()
+        compile_records.kept(stated, compiled)
+        assert rebuilt and cache[stated]["dumps"] == dumps
+
+    # A fresh compile that found no new PTX must not publish partial evidence either.
+    cache.clear()
+    compile_records.kept(stated, lambda: live)
+    assert not cache
 
 
 ROUTED_KEPT = STORED_COMPILE + """

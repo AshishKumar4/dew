@@ -1596,11 +1596,8 @@ def test_a_walks_prologue_loads_before_it_waits_on_its_once_streams(bundle):
 
 @pytest.mark.parametrize(("bundle", "variant"), ONCE_WALKS)
 def test_a_walks_once_streams_are_read_by_every_step(bundle, variant):
-    """A once stream, its index map moving with the step, read by every step on each way a family holds one
-    (`fed.ConsumerFed.taken_once`, a TPU core's `folded`): exactly its block times every step's. With a
-    prologue its read is added to every row (row 6657; base review 584d4776f F1: a prologue no step read
-    held only the emitted order); `all_once` rotates no ring. On the host's CPU. (mma.sync refuses a once
-    stream, `test_a_cp_async_walk_refuses_a_once_stream`.)"""
+    """Every step multiplies by the block held once, following its changing index map.
+    The prologue contributes to every row. An all-once walk rotates no ring."""
     family, target, interpret = _once_bundle(bundle)
     x, w = _persisted_operands(family.rows)
     x = x[:family.rows]
@@ -1781,12 +1778,11 @@ SKIPPED = (STAGED[0], 0, STAGED[0])
 
 SKIPPED_WAITS = stores.buffer_waits(2, 2)
 """`SKIPPED`'s waits, one group in flight before each tile, so a zero-row share staged anyway writes a buffer
-another tile's store may still read (base review 68e1f210f F3)."""
+another tile's store may still read."""
 
 
 def test_a_share_storing_no_rows_stages_no_chunk_between_stored_tiles():
-    """A share storing no rows is staged nothing by `stores.staged_chunks`: no race named, the output the
-    other tiles'. The race staging it anyway makes is the protocol checker's (base review 5028c8148 F2)."""
+    """Skipping a zero-row share leaves the neighboring tiles' stores intact."""
     rows, width, _ = STAGED
     chunks = len(SKIPPED_WAITS)
     assert SKIPPED_WAITS == (1, 1)
@@ -1800,10 +1796,8 @@ def test_a_share_storing_no_rows_stages_no_chunk_between_stored_tiles():
 
 @pytest.mark.parametrize("staging", [stores.staged_chunks, stores.staged], ids=["skipped", "staged"])
 def test_a_share_storing_no_rows_issues_no_write_and_no_group(staging):
-    """Through the group-aware protocol checker, a skipped share writes no buffer and issues no group, every
-    interleaving holding; staged anyway, its chunks write with no group, so a wait counted in groups lets
-    a buffer be rewritten under a store, which the interpreter, ignoring commits, missed (base review
-    3150e8dfc F6)."""
+    """A skipped share writes no buffer and issues no group. Staging it anyway lets a wait
+    counted in groups release the buffer while another store still reads it."""
     from ring_protocol import Violation, commits_group, explore, programs
 
     chunks = len(SKIPPED_WAITS)

@@ -152,6 +152,16 @@ class Binary:
     """The bytes it spills a thread (`spilled_bytes`)."""
 
     @property
+    def traced(self) -> str:
+        """The kernel name in the program, before XLA assigns distinct Triton entry points."""
+        return launch_name(self.kernel, self.launch)
+
+    @property
+    def entry(self) -> str:
+        """A binary's key within its compiler's inventory."""
+        return launch_name(self.kernel, self.launch, self.index if self.kind == "triton" else None)
+
+    @property
     def launched(self) -> str | None:
         """The digest of the launch that traced it: its caller's, else its name's, which is its launch's where
         the launch states no kernel's part (`named`)."""
