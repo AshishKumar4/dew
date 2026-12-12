@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from typing import Literal
 
 import grain.python as grain
@@ -11,7 +11,7 @@ import numpy as np
 
 from dew._records import boolean, integer, json_value, text
 from dew.batch import Batch
-from dew.data.pipeline import Rejected, cut
+from dew.data.pipeline import ACCOUNTS, CONSUMED, Rejected, cut
 
 
 @dataclasses.dataclass(frozen=True)
@@ -105,7 +105,7 @@ def _bound(row: Batch) -> tuple[str, ...]:
     return tuple(row.get(_BOUND, _COUNTED))
 
 
-def rebound(element: Batch, kept: Batch, renamed: Mapping[str, str]) -> Batch:
+def rebound(element: Batch, kept: Collection[str], renamed: Mapping[str, str]) -> Batch:
     """Where a projection of a counted `element` (`Fields`) leaves the fields its count was counted
     from: renamed where it renames one, empty where it drops one, which no step can count from
     again; nothing for a record no count rides on."""
@@ -123,13 +123,13 @@ def targets_changed(given: Batch, output: Batch) -> bool:
     before the step and where `output` names it after (`rebound`), so a projection that moves a field, or
     names another field as it was, changes nothing; a field the step removed pins the count, which nothing it
     still holds could give again."""
-    pairs = list(zip(_bound(given), _bound(output), strict=True))
-    held = [(before, after) for before, after in pairs if before in given]
-    if "" in _bound(output) or any(after not in output for _, after in held):
-        return False
-    replaced = any(output[after] is not given[before] for before, after in held)
-    arrived = any(before not in given and after in output for before, after in pairs)
-    return replaced or arrived
+    changed = False
+    for before, after in zip(_bound(given), _bound(output), strict=True):
+        if not after or (before in given and after not in output):
+            return False
+        if after in output and (before not in given or output[after] is not given[before]):
+            changed = True
+    return changed
 
 
 def recounted(given: Batch, output: Batch) -> Batch:
@@ -184,7 +184,7 @@ class CountRule:
         return cls(None if role is None else int(role), None if pad_id is None else int(pad_id),
                    "" if role is None else _bound(element)[2])
 
-    def counted(self, window: Batch, field: str) -> Batch:
+    def counted(self, window: Batch, field: str) -> dict:
         """`window`, made of records counted by this rule from its token `field`, its own targets
         counted by the rule and carrying it, so a later step or layout counts them by it again."""
         if self.role is not None and self.roles not in window:
@@ -195,7 +195,11 @@ class CountRule:
                 if value is not None}
         held = {**window, **rule, _BOUND: (field, f"{field}_segment_ids", self.roles or f"{field}_roles",
                                           f"{field}_block_groups")}
-        return {**held, "_dew_valid_targets": _scored(held)}
+        held["_dew_valid_targets"] = _scored(held)
+        return held
+
+
+_ALL_TARGETS = CountRule(None, None, "")
 
 
 def count_rules(rows: Iterable[Batch | bytes | None]) -> list[list[int | None]]:
@@ -225,7 +229,11 @@ def counted_window(window: Batch, rule: CountRule | None, field: str) -> Batch:
     scores them and carried on it, by the rule its documents were counted by (`CountRule`), or every
     target's where nothing counted them: a later step, the read that accepts it (a memory read's,
     `dew.data.lowering._Build.targeted`) and a mixture by tokens read them as a counted record's."""
-    return (rule or CountRule(None, None, "")).counted(window, field)
+    counted = (rule or _ALL_TARGETS).counted(window, field)
+    if CONSUMED in counted:
+        for name in ACCOUNTS:
+            counted[name] = int(np.sum(counted[name]))
+    return counted
 
 
 class LayoutRule:

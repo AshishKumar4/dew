@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import functools
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 
@@ -64,7 +65,11 @@ class Iterated(Dataset):
         return ShardManifest((Shard(self.describe(), self.describe()),), self._read_shard)
 
     def _read_shard(self, shard: Shard, options: grain.ReadOptions | None = None) -> grain.IterDataset:
-        return _Stream(self)
+        return _Stream(self._open_rows)
+
+    def _open_rows(self) -> grain.DatasetIterator:
+        return _StreamIterator(self.factory, self.describe(), state=self.state,
+                               load_state=self.load_state, replay=self.replay)
 
     def metadata(self) -> Mapping[str, object]:
         return {}
@@ -74,14 +79,14 @@ class Iterated(Dataset):
 
 
 class _Stream(grain.IterDataset):
-    def __init__(self, source: Iterated):
+    """A fresh checkpointable source iterator for each reader of this shard."""
+
+    def __init__(self, open_rows, *args):
         super().__init__()
-        self._source = source
+        self._open = functools.partial(open_rows, *args)
 
     def __iter__(self) -> grain.DatasetIterator:
-        source = self._source
-        return _StreamIterator(source.factory, source.describe(), state=source.state,
-                               load_state=source.load_state, replay=source.replay)
+        return self._open()
 
 
 class _StreamIterator[Rows: Iterator[Batch]](grain.DatasetIterator):

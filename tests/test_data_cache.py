@@ -1,5 +1,6 @@
 """Artifact coverage, crash boundaries, duplicate records and bounded admission."""
 
+import contextlib
 import json
 from dataclasses import dataclass, field
 from uuid import uuid4
@@ -126,13 +127,10 @@ def share(data, index: int, count: int, steps: int, state=None):
     and where it stops."""
     from dew.data.dataset import DataPartition
 
-    reader = data.train(DataPartition(index=index, count=count))
-    try:
+    with contextlib.closing(data.train(DataPartition(index=index, count=count))) as reader:
         if state is not None:
             reader.set_state(state)
         return _ids(next(reader) for _ in range(steps)), reader.get_state()
-    finally:
-        reader.close()
 
 
 def first_batches(chain, read, loading):
@@ -239,5 +237,3 @@ def test_a_stream_into_a_root_with_room_for_one_shard_seals_it_and_writes_no_mor
     assert len(list(tmp_path.rglob("segments/*/seal.json"))) == 1
     assert len(list(tmp_path.rglob("shards/*/*.array_record"))) == 1
     assert len([record for record in caplog.records if record.levelno >= logging.WARNING]) == 1
-
-

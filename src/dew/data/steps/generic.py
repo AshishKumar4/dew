@@ -40,26 +40,30 @@ class Fields(grain.MapTransform):
 
     def declared(self, facts: Mapping[str, object]) -> Mapping[str, object]:
         """The shapes of the fields kept, under their new names."""
-        shapes = record(facts.get("fields", {}), "fields")
-        names = tuple(shapes) if self.names is None else self.names
-        kept = {name: shapes[name] for name in names if name in shapes and name not in self.remove}
+        return {**facts, "fields": self._project(record(facts.get("fields", {}), "fields"), known=True)}
+
+    def _project(self, row: Mapping, *, known: bool = False) -> dict:
+        # Facts may be partial; a real row must have every requested/renamed field.
+        names = row if self.names is None else self.names
+        kept = {name: row[name] for name in names if name not in self.remove and (not known or name in row)}
+        if not self.rename:
+            return kept
         renamed = dict(self.rename)
-        return {**facts, "fields": {**{name: shape for name, shape in kept.items() if name not in renamed},
-                                    **{new: kept[old] for old, new in self.rename if old in kept}}}
+        projected = {name: value for name, value in kept.items() if name not in renamed}
+        projected.update((new, kept[old]) for old, new in self.rename if not known or old in kept)
+        return projected
 
     def map(self, element: Batch) -> Batch:
-        renamed = dict(self.rename)
-        names = tuple(element) if self.names is None else self.names
-        kept = {name: element[name] for name in names if name not in self.remove}
-        projected = {**{name: value for name, value in kept.items() if name not in renamed},
-                     **{new: kept[old] for old, new in self.rename}}
-        if not self.bookkeeping:
-            return projected
-        from dew.data.steps.text import rebound
+        projected = self._project(element)
+        if self.bookkeeping:
+            from dew.data.steps.text import rebound
 
-        held = {name: value for name, value in element.items()
-                if name.startswith("_dew_") and name not in projected}
-        return {**projected, **held, **rebound(element, kept, renamed)}
+            projected.update((k, v) for k, v in element.items() if k.startswith("_dew_")
+                             and k not in projected)
+            names = element.keys() if self.names is None else self.names
+            kept = {key for key in names if key not in self.remove}
+            projected.update(rebound(element, kept, dict(self.rename)))
+        return projected
 
 
 @dataclasses.dataclass(frozen=True)

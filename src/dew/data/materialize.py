@@ -18,8 +18,9 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import functools
+import itertools
 import logging
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import ClassVar
 
 import grain.python as pygrain
@@ -45,7 +46,6 @@ from dew.data.mixing import CorpusCounts
 from dew.data.pipeline import (
     ACCOUNTS,
     CONSUMED,
-    DOCUMENT_INDEX,
     Artifact,
     Batched,
     BatchedGroups,
@@ -155,7 +155,10 @@ def _materialize(
         return _memory_mixture(pipeline, pipeline.source, counts, training=training, sealing=sealing)
     source = pipeline.source
     stored = source.records("memory")
-    counter = counts.setdefault(_name(pipeline), CorpusCounts(_name(pipeline), _label(pipeline)))
+    name = _name(pipeline)
+    if name not in counts:
+        counts[name] = CorpusCounts(name, _label(pipeline))
+    counter = counts[name]
     if not isinstance(source, _Memory):
         counter.attempted = len(stored)
     # A sealing pass's draws stand as its records do (`compile._prepared`'s `sealing`).
@@ -277,10 +280,9 @@ def _memory_stages(
             derived[f"accepted_before_windows_{consumed - placed}"] = fingerprint(
                 [list(identifier) for identifier, _ in rows]
             )
-            rule = LayoutRule.of(record(value, "layout document") for _, value in rows)
-            windows = IndexedWindows.from_records(
-                tuple(record(value, "window document") for _, value in rows), stage
-            )
+            records = tuple(record(value, "window document") for _, value in rows)
+            rule = LayoutRule.of(records)
+            windows = IndexedWindows.from_records(records, stage)
             derived["windows"] = fingerprint([windows.size, stage.seq_len, stage.stride])
             rows, targets = _targeted([((index,), windows[index]) for index in range(len(windows))], counter,
                                       stage.fields[0], rule)
@@ -290,15 +292,14 @@ def _memory_stages(
             # A same-rows batched step (`analysis` runs no other here) over the source's own consecutive
             # records, each row keeping its identity, so a global shuffle after it reads them (row 9784).
             groups = BatchedGroups(stage)
-            rows = [(identifier, value) for start in range(0, len(rows), stage.size)
-                    for (identifier, _), value in zip(
-                        rows[start:start + stage.size],
-                        groups.flat_map([value for _, value in rows[start:start + stage.size]]), strict=True)]
+            rows = [(identifier, value) for group in itertools.batched(rows, stage.size)
+                    for (identifier, _), value in zip(group, groups.flat_map([row for _, row in group]),
+                                                      strict=True)]
         else:
             if isinstance(stage, FlatMap) and stage.examples and examples is None:
                 # The corpus counts its source examples, so its counts are taken here, before an
                 # objective's step makes rows of them (`FlatMap.examples`), and not of the rows after.
-                examples = list(rows)
+                examples = rows
             expanded: list[tuple[tuple[int, ...], Record]] = []
             pool = pool_of((stage,))
             # A stage with a pool of its own runs that many records at once, handed on in their order as
@@ -323,8 +324,10 @@ def _memory_stages(
                 expanded[-1] = (identifier, owed.paid(record(last, "kept row")))
             rows = expanded
         consumed += 1
-    if counting:
-        targets = {"valid_targets": sum(ValidTargets()(record(value, "counted row")) for _, value in rows)}
+    if counting and not (consumed > 0 and isinstance(pipeline.stages[consumed - 1], (Pack, Windows))
+                         and targets is not None):
+        valid = ValidTargets()
+        targets = _target_totals(valid(record(value, "counted row")) for _, value in rows)
     if targets is not None and targets["valid_targets"] == 0 and training:
         raise ValueError(f"corpus {_name(pipeline)} has zero valid target tokens")
     inputs = source.inputs if isinstance(source, _Memory) else len(stored)
@@ -341,26 +344,22 @@ def _memory_pack(stage: Pack, rows: list[tuple[tuple[int, ...], Record]], source
                  ) -> tuple[list[tuple[tuple[int, ...], Record]], Mapping[str, int] | None, int]:
     """A memory read's windows of `rows` as `stage`, the `at`-th stage the chain wrote, packs them, their
     targets' counts, and the most documents a window holds; the plan's facts go into `derived`."""
-    from dew.data.packing import (
-        _Held,
-        _PackedRows,
-        identified,
-        named_window,
-        packed_documents,
-        refuse_overlong,
-    )
+    from dew.data.packing import _Held, _PackedRows, numbering, packed_documents, refuse_overlong
 
     derived[f"accepted_before_pack_{at}"] = fingerprint([list(identifier) for identifier, _ in rows])
     rule = LayoutRule.of(record(value, "layout document") for _, value in rows)
     marked = any(isinstance(value, Mapping) and CONSUMED in value for _, value in rows)
-    named = None
-    if stage.numbered:
-        # A numbered pack's documents lay their ids beside their tokens, as a streamed read's (`identified`).
-        rows = [(identifier, identified(record(value, "numbered document"), stage.fields[0]))
-                for identifier, value in rows]
-        named = functools.partial(named_window, field=stage.fields[0], slots=stage.slots)
-        stage = dataclasses.replace(stage, fields=(*stage.fields, DOCUMENT_INDEX))
-    stage, documents = _documents(stage, rows, marked=marked)
+    stage, identify, named = numbering(stage)
+    field = stage.fields[0]
+    mark = _ConsumedAt(field) if marked else None
+    if mark is not None:
+        stage = dataclasses.replace(stage, fields=(*stage.fields, *ACCOUNTS))
+    def document(value):
+        row = record(value, "packing document")
+        if identify is not None:
+            row = identify(row)
+        return stage.document(row if mark is None else mark(row))
+    documents = tuple(document(value) for _, value in rows)
     sizes = np.asarray([len(value[stage.fields[0]]) for value in documents], np.int64)
     refuse_overlong(sizes, stage, source.describe())
     if stage.policy in ("first-fit", "best-fit") and not stage.along:
@@ -409,9 +408,8 @@ def _limited(pipeline: Pipeline, at: int, rows: list[tuple[tuple[int, ...], Reco
                                                          *pipeline.stages[at + 1:]))
     if cycled is None:
         return rows[:count], pipeline
-    turns = -(-count // len(held)) if held else 0
-    passes = [((*identifier, turn), value) for turn in range(turns) for identifier, value in held]
-    return passes[:count], pipeline
+    cycles = (((*identifier, turn), value) for turn in itertools.count() for identifier, value in held)
+    return list(itertools.islice(cycles, count)) if held else [], pipeline
 
 
 def _owed(planned: Mapping[str, np.ndarray], documents: Sequence[Batch]) -> list[int]:
@@ -450,19 +448,6 @@ def _credited(window: Batch, owed: int) -> Batch:
     return credited
 
 
-def _documents(stage: Pack, rows: list[tuple[tuple[int, ...], Record]], *, marked: bool,
-               ) -> tuple[Pack, tuple[Batch, ...]]:
-    """The documents a held pack lays out, and the pack that lays them: where a bound marked the rows
-    (`analysis._held_bound`), each document's marks ride its last token (`_ConsumedAt`), packed beside
-    its fields, which the window that holds it sums."""
-    if not marked:
-        return stage, tuple(stage.document(record(value, "packing document")) for _, value in rows)
-    laid = _ConsumedAt(stage.fields[0])
-    carried = dataclasses.replace(stage, fields=(*stage.fields, *ACCOUNTS))
-    return carried, tuple(carried.document(record(laid(record(value, "packing document")), "marked document"))
-                          for _, value in rows)
-
-
 def _targeted(
     rows: list[tuple[tuple[int, ...], Record]], counter: CorpusCounts, field: str, rule: CountRule | None
 ) -> tuple[list[tuple[tuple[int, ...], Record]], Mapping[str, int]]:
@@ -477,9 +462,7 @@ def _targeted(
     kept, total, owed = [], 0, Owed()
     for identifier, value in rows:
         window = counted_window(record(value, "packed window"), rule, field)
-        if CONSUMED in window:
-            window = {**window, **{name: int(np.sum(window[name])) for name in ACCOUNTS}}
-        count = ValidTargets(field)(window)
+        count = int(window["_dew_valid_targets"])
         if count:
             kept.append((identifier, owed.paid(window) if CONSUMED in window else window))
             total += count
@@ -489,7 +472,15 @@ def _targeted(
     if owed.examples and kept:
         identifier, last = kept[-1]
         kept[-1] = (identifier, owed.paid(last))
-    return kept, {"valid_targets": total}
+    return kept, {"valid_targets": total, "zero_target_windows": 0}
+
+
+def _target_totals(counts: Iterable[int]) -> dict[str, int]:
+    total = empty = 0
+    for count in counts:
+        total += count
+        empty += count == 0
+    return {"valid_targets": total, "zero_target_windows": empty}
 
 
 def _measured_targets(child: Pipeline, mixture: Mixture) -> Pipeline:
@@ -502,9 +493,8 @@ def _measured_targets(child: Pipeline, mixture: Mixture) -> Pipeline:
     if (mixture.tokens is None or not isinstance(source, _Memory) or "valid_targets" in source.metadata()
             or any(isinstance(value, bytes) for value in source.held)):
         return child
-    counted = sum(mixture.tokens(record(value, "mixed row")) for value in source.held)
-    return dataclasses.replace(child, source=dataclasses.replace(source, facts={**source.facts,
-                                                                              "valid_targets": counted}))
+    totals = _target_totals(mixture.tokens(record(value, "mixed row")) for value in source.held)
+    return dataclasses.replace(child, source=dataclasses.replace(source, facts={**source.facts, **totals}))
 
 
 def _memory_mixture(
@@ -545,15 +535,13 @@ def _memory_order(
     *,
     counted: Sequence[tuple[tuple[int, ...], Record]] | None,
 ) -> Pipeline:
-    rows = [
-        (identifier, value if isinstance(value, bytes) else record(value, "materialized record"))
-        for identifier, value in collected
-    ]
-    remaining = pipeline.stages[consumed:]
+    held = tuple(value if isinstance(value, bytes) else record(value, "materialized record")
+                 for _, value in collected)
+    identifiers = tuple(identifier for identifier, _ in collected)
     lengths = source.lengths() if consumed == 0 else None
     fanouts = np.zeros(inputs, np.int64)
-    for identifier, _ in rows:
-        if identifier[0] < len(fanouts):
+    for identifier in identifiers:
+        if identifier[0] < inputs:
             fanouts[identifier[0]] += 1
     derived["fanouts"] = fingerprint(fanouts)
     if lengths is not None:
@@ -562,30 +550,26 @@ def _memory_order(
         counter.counted_anew()
         for _, value in counted:
             counter.delivered(value if isinstance(value, bytes) else record(value, "counted record"))
-    facts: Batch = _measured_bounds(
-        [record(value, "measured row") for _, value in rows if not isinstance(value, bytes)]
-    )
+    facts = largest_bounds(record(row.get("_dew_bounds", {}), "record bounds")
+                           for row in held if not isinstance(row, bytes))
     if packed is not None:
         facts = {**facts, **packed}
-        derived["valid_targets"] = fingerprint(facts)
-    derived["accepted_ids"] = fingerprint([list(identifier) for identifier, _ in rows])
+        # The saved target digest predates the count of empty rows. Changes to the drawn schedule
+        # are identified by the mixture's order; unchanged saved orders retain their fingerprint.
+        derived["valid_targets"] = fingerprint({k: v for k, v in facts.items() if k != "zero_target_windows"})
+    derived["accepted_ids"] = fingerprint([list(identifier) for identifier in identifiers])
     return dataclasses.replace(
         pipeline,
         source=_Memory(
             source,
-            tuple(value for _, value in rows),
+            held,
             lengths,
             derived,
             facts,
-            tuple(identifier for identifier, _ in rows),
+            identifiers,
             inputs,
             written(pipeline.stages[:consumed]),
             documents,
         ),
-        stages=remaining,
+        stages=pipeline.stages[consumed:],
     )
-
-
-def _measured_bounds(rows: Sequence[Batch]) -> Mapping[str, object]:
-    """The bounds the rows state, each the largest of theirs (`largest_bounds`)."""
-    return largest_bounds(record(row.get("_dew_bounds", {}), "record bounds") for row in rows)

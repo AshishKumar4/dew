@@ -1,6 +1,7 @@
 """A dataset's facts (`Dataset.facts`), read without opening a reader: what its stores state, then what
 each step makes of them, in order. They say what the first batch the chain makes holds."""
 
+import contextlib
 import dataclasses
 import itertools
 import json
@@ -91,11 +92,8 @@ def test_a_seeded_streamed_mix_of_raw_parquet_stores_reads_no_schema_to_compile(
     SCHEMAS_READ.clear()
     loader = compile(mix(members, seed=3).batch(2), read="streamed", loading=Loading(workers=0))
     assert SCHEMAS_READ == []
-    stream = loader.train(DataPartition())
-    try:
+    with contextlib.closing(loader.train(DataPartition())) as stream:
         next(stream)
-    finally:
-        stream.close()
     assert SCHEMAS_READ
 
 
@@ -140,21 +138,14 @@ def test_a_position_saved_under_plan_16_of_a_store_stating_lengths_resumes_under
         return [int(value) for batch in itertools.islice(stream, count) for value in batch["x"]]
 
     # Its plan described as plan 16 describes it, every store's lengths among its facts, and saved as 16's.
-    with described_under(DECIDED):
-        saving = loader().train(DataPartition())
-        try:
-            assert read(saving, 2) == [0, 1, 2, 3]
-            position = json.loads(saving.get_state())
-        finally:
-            saving.close()
+    with described_under(DECIDED), contextlib.closing(loader().train(DataPartition())) as saving:
+        assert read(saving, 2) == [0, 1, 2, 3]
+        position = json.loads(saving.get_state())
     position["dew_data_plan"]["version"] = DECIDED
     saved = json.dumps(position).encode()
-    resumed = loader().train(DataPartition())
-    try:
+    with contextlib.closing(loader().train(DataPartition())) as resumed:
         resumed.set_state(saved)
         assert read(resumed, 2) == [4, 5, 6, 7]
-    finally:
-        resumed.close()
 
 
 @dataclasses.dataclass(frozen=True)

@@ -68,11 +68,8 @@ def test_a_compiled_reader_hashes_its_store_in_memory_no_more_to_name_it(read):
     data = compile(kept.repeat().batch(2), read=read, loading=READ)
     before = len(store.hashed)
     for _ in range(3):
-        reader = data.train(DataPartition())
-        try:
+        with contextlib.closing(data.train(DataPartition())) as reader:
             listed(reader, 2)
-        finally:
-            reader.close()
     assert len(store.hashed) == before
 
 
@@ -97,12 +94,9 @@ def test_a_mixture_members_draws_stay_as_they_were_when_another_member_joins():
     name draw apart."""
     def draws(members):
         data = compile(mix(members).batch(4), read="indexed", loading=READ, seed=5)
-        stream = data.train(DataPartition())
-        try:
+        with contextlib.closing(data.train(DataPartition())) as stream:
             return {(int(index), int(of)): int(draw) for batch in stream
                     for index, of, draw in zip(batch["id"], batch["member"], batch["draw"], strict=True)}
-        finally:
-            stream.close()
 
     alone = draws([member("kept", 1)])
     joined = draws([member("joining", 0), member("kept", 1)])
@@ -117,13 +111,10 @@ def test_a_member_named_as_a_place_keeps_its_draws_when_an_unnamed_one_joins():
     unnamed member keeps its own when that named member joins ahead of it."""
     def draws(members, of):
         data = compile(mix(members).batch(4), read="indexed", loading=READ, seed=5)
-        stream = data.train(DataPartition())
-        try:
+        with contextlib.closing(data.train(DataPartition())) as stream:
             return {int(index): int(draw) for batch in stream
                     for index, at, draw in zip(batch["id"], batch["member"], batch["draw"], strict=True)
                     if at == of}
-        finally:
-            stream.close()
 
     for name in ("place:0", "#0", "0"):
         alone = draws([member(name, 1)], 1)
@@ -152,12 +143,11 @@ def test_a_memory_mix_with_a_member_that_accepts_no_row_reads_none_of_the_others
 def assert_resumes(data, reader, saved) -> None:
     """A reader of `data` opened again and set to `saved`, where `reader` stood, reads the four
     batches `reader` reads on from there; both are closed."""
-    rest = listed(reader, 4)
-    reader.close()
-    resumed = data.train(DataPartition())
-    resumed.set_state(saved)
-    assert listed(resumed, 4) == rest
-    resumed.close()
+    with contextlib.closing(reader):
+        rest = listed(reader, 4)
+    with contextlib.closing(data.train(DataPartition())) as resumed:
+        resumed.set_state(saved)
+        assert listed(resumed, 4) == rest
 
 
 def test_rejection_iterator_resumes_exactly_and_refuses_topology_change():
@@ -181,14 +171,11 @@ def stated_rows(name, lengths):
 
 def delivered_targets(data, batches: int) -> list[int]:
     """The valid targets the first `batches` batches of `data`'s training read deliver, by corpus."""
-    stream = data.train(DataPartition())
     targets = [0, 0]
-    try:
+    with contextlib.closing(data.train(DataPartition())) as stream:
         for batch in itertools.islice(stream, batches):
             for source, count in zip(batch["source"], batch["targets"], strict=True):
                 targets[int(source)] += int(count)
-    finally:
-        stream.close()
     return targets
 
 
@@ -209,20 +196,6 @@ class Doubled:
         return {**row, "text": np.concatenate([row["text"], row["text"]])}
 
 
-def test_a_memory_read_weighs_a_token_mixture_by_the_targets_of_the_rows_it_holds():
-    """A memory read that runs steps over its stores holds every row a mixture by tokens reads, so it
-    counts their valid targets by the mixture's rule, not by the stores' stated counts of rows the
-    steps changed: the order stays global, an epoch of it has a record count, and the corpora
-    deliver equal targets by what their rows hold."""
-    parts = [Pipeline(stated_rows("long", (2, 10, 10, 10)), name="long").map(Doubled()),
-             Pipeline(stated_rows("short", (2, 2)), name="short")]
-    mixed = mix([part.repeat() for part in parts], by="tokens")
-    data = compile(mixed.map(Counted()).batch(8), read="memory", loading=READ)
-    assert data.plan is not None and data.plan.lowering == "global" and data.steps_per_epoch is not None
-    targets = delivered_targets(data, 8)
-    assert abs(targets[0] - targets[1]) <= 19
-
-
 @dataclasses.dataclass(frozen=True)
 class Halved:
     """A random step that keeps the first half of a token row, as a random crop keeps a part, so the
@@ -232,27 +205,27 @@ class Halved:
         return {**row, "text": row["text"][: len(row["text"]) // 2]}
 
 
-def test_a_token_mixture_weighs_a_corpus_by_the_targets_its_rows_deliver():
-    """A corpus whose rows a step still to run changes, here a random crop to half, delivers other
-    targets than the rows its read holds and its store states: the mixture by tokens counts them as
-    they arrive, so both corpora deliver equal targets, to within one row's."""
-    parts = [Pipeline(stated_rows("long", (20, 20, 20, 20)), name="long").random_map(Halved()),
-             Pipeline(stated_rows("short", (4, 4)), name="short")]
-    mixed = mix([part.repeat() for part in parts], by="tokens")
-    data = compile(mixed.map(Counted()).batch(8), read="memory", loading=READ)
-    targets = delivered_targets(data, 16)
-    assert abs(targets[0] - targets[1]) <= 9
-
-
-def test_a_token_mixture_counts_the_targets_a_corpus_delivers_after_its_repeat_changes_them():
-    """A corpus whose rows a random crop changes after its repeat delivers other targets than its
-    store states: the mixture by tokens weighs it by the targets its rows deliver, so both corpora
-    deliver equal targets, to within one row's."""
-    long = Pipeline(stated_rows("long", (20, 20, 20, 20)), name="long").repeat().random_map(Halved())
-    mixed = mix([long, Pipeline(stated_rows("short", (4, 4)), name="short").repeat()], by="tokens")
-    data = compile(mixed.map(Counted()).batch(8), read="memory", loading=READ)
-    targets = delivered_targets(data, 16)
-    assert abs(targets[0] - targets[1]) <= 9
+@pytest.mark.parametrize("read,change,error", [("indexed", "store", 9), ("memory", "held", 19),
+                                              ("memory", "before", 9), ("memory", "after", 9)])
+def test_a_token_mixture_weighs_the_targets_its_rows_deliver(read, change, error):
+    """A global mixture uses stated or materialized counts; a random crop, on either side of the
+    repeat, must use the targets actually delivered. A difference no larger than one row is possible."""
+    fixed = change in ("store", "held")
+    long = Pipeline(stated_rows("long", (2, 10, 10, 10) if fixed else (20,) * 4), name="long")
+    short = Pipeline(stated_rows("short", (2, 2) if fixed else (4, 4)), name="short")
+    if change == "held":
+        long = long.map(Doubled())
+    elif change == "before":
+        long = long.random_map(Halved())
+    long = long.repeat()
+    if change == "after":
+        long = long.random_map(Halved())
+    chain = mix([long, short.repeat()], by="tokens").map(Counted()).batch(8)
+    data = compile(chain, read=read, loading=READ)
+    if fixed:
+        assert data.plan is not None and data.plan.lowering == "global" and data.steps_per_epoch is not None
+    left, right = delivered_targets(data, 8 if fixed else 16)
+    assert abs(left - right) <= error
 
 
 @dataclasses.dataclass(frozen=True)
@@ -273,26 +246,6 @@ class Scored:
                 "targets": np.int32(ValidTargets(role=self.role, measured=False)(scored))}
 
 
-@dataclasses.dataclass(frozen=True)
-class Encoded(grain.MapTransform):
-    """A step that stores a record as the artifact codec's bytes, which `Restored` reads back."""
-
-    def map(self, element):
-        from dew.data.sources.codec import encode
-
-        return encode(element)
-
-
-@dataclasses.dataclass(frozen=True)
-class Restored(grain.MapTransform):
-    """A step that reads back the record `Encoded` stored."""
-
-    def map(self, element):
-        from dew.data.sources.codec import decode
-
-        return decode(element)
-
-
 def roled(source, length, scored, count=4):
     """`count` token rows of `length`, the first `scored` of each row's targets in role 1."""
     roles = np.asarray([1] * (scored + 1) + [0] * (length - scored - 1), np.int32)
@@ -306,18 +259,6 @@ def delivered(corpora, role, read, batches=24):
     at most one row of each."""
     mixed = mix([corpus.repeat() for corpus in corpora], by="tokens")
     return delivered_targets(compile(mixed.map(Scored(role)).batch(8), read=read, loading=READ), batches)
-
-
-def test_a_token_mixture_weighs_its_corpora_by_their_stores_counts():
-    """Mixed by tokens, two corpora whose stores state their counts deliver equal valid targets,
-    in one global order weighed by those counts."""
-    parts = [Pipeline(stated_rows("long", (2, 10, 10, 10)), name="long"),
-             Pipeline(stated_rows("short", (2, 2)), name="short")]
-    mixed = mix([part.repeat() for part in parts], by="tokens")
-    data = compile(mixed.map(Counted()).batch(8), read="indexed", loading=READ)
-    targets = delivered_targets(data, 8)
-    assert abs(targets[0] - targets[1]) <= 9
-    assert data.plan is not None and data.plan.lowering == "global"
 
 
 def test_dependency_change_preserves_global_resume_only_when_derived_order_matches():
@@ -439,27 +380,17 @@ def test_an_edit_to_a_configured_factorys_module_alone_is_environment(tmp_path, 
         pipeline = Pipeline(source(8)).map(configured).shuffle(0).repeat().batch(2)
         return compile(pipeline, read=read, loading=READ).train(DataPartition())
 
-    first = reader(1)
-    try:
+    with contextlib.closing(reader(1)) as first:
         next(first)
         state = first.get_state()
         expected = listed(first, 2)
-    finally:
-        first.close()
     module.write_text(factory + "# an edit that changes no code\n")
-    edited = reader(1)
-    try:
+    with contextlib.closing(reader(1)) as edited:
         edited.set_state(state)
         assert edited.manifest_changes == ()
         assert listed(edited, 2) == expected
-    finally:
-        edited.close()
-    other = reader(2)
-    try:
-        with pytest.raises(ValueError):
-            other.set_state(state)
-    finally:
-        other.close()
+    with contextlib.closing(reader(2)) as other, pytest.raises(ValueError):
+        other.set_state(state)
 
 
 @dataclasses.dataclass(frozen=True)
