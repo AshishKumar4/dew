@@ -154,7 +154,9 @@ def test_a_residual_read_loop_of_one_pass_is_its_decoder_whatever_its_reads():
     with jax.enable_x64(new_val=True):
         initial, middle, end = (counted(moved, tokens, jnp.int32(k)) for k in (1, 3, 5))
     np.testing.assert_array_equal(initial["first"][0], initial["last"][0])
-    assert "estimates" not in end
+    assert end["mid_time"][0] == np.float32(1 / 3) and not {"estimates", "lanes_history"} & end.keys()
+    fixed = many.apply(moved, tokens, mutable=[REFINEMENT])[1][REFINEMENT]
+    np.testing.assert_array_equal(fixed["lanes_mid"][0], fixed["lanes_history"][0][1])
     np.testing.assert_array_equal(end["mid"][0], middle["last"][0])
     np.testing.assert_array_equal(end["lanes_mid"][0], middle["lanes_last"][0])
     start = MemoryBank(end["mid"][0], end["lanes_mid"][0])
@@ -164,17 +166,16 @@ def test_a_residual_read_loop_of_one_pass_is_its_decoder_whatever_its_reads():
         assert isinstance(updated, MemoryBank)
         return updated
 
-    step = jnp.zeros(tokens.shape).at[1].set(1.0)
-    split = query(step)
-    for row in (0, 1):
-        same = query(jnp.full(tokens.shape, float(row)))
+    split = query(jnp.zeros(tokens.shape).at[1].set(1.0))
+    zero, one = (query(jnp.full(tokens.shape, h)) for h in (0.0, 1.0))
+    for row, same in enumerate((zero, one)):
         np.testing.assert_array_equal(split.point[:, row], same.point[:, row])
         np.testing.assert_array_equal(split.lanes[:, row], same.lanes[:, row])
-    assert not np.array_equal(query(0.0).point, query(1.0).point)
+    assert not np.array_equal(zero.point, one.point)
 
 
-SPREAD_SEEDS = 8
-"""Check 1's declared seeds for a spread walk's passes against its refined queries at their times."""
+WALK_SEEDS = 8
+"""Paired sizing for the spread walk against queries and the cached walk against prefixes."""
 
 
 @pytest.mark.parametrize("moved", [False, True], ids=["reads at zero", "reads moved"])
@@ -213,7 +214,7 @@ def test_a_walks_sown_ends_are_what_its_refined_query_reads(moved):
             def draw(seed, model=model):
                 return moved_reads(model.init(jax.random.key(seed), ids(seed=seed)), seed), ids(seed=seed)
             assert_as_exact(walked(queried=False), dew_path(walked(queried=True)), draw,
-                            f"a spread walk of {steps} passes", seeds=SPREAD_SEEDS,
+                            f"a spread walk of {steps} passes", seeds=WALK_SEEDS,
                             truth_fn=walked(queried=True, model=model.clone(dtype=jnp.float64)))
     for sampler, steps in (("spread", 1), ("rising", 2), ("euler", 2)):
         # Each rebuilt from its record (a spread walk's at one evaluation) and run at two.
@@ -277,10 +278,6 @@ def test_an_anchored_departure_reads_its_formula():
                     truth_fn=as_given(lambda *drawn: _numpy_departure(*drawn, starts, np.float64)))
 
 
-DECODE_SEEDS = 8
-"""Check 1's declared draws of a residual-read loop's cached decode against its prefixes' forwards."""
-
-
 def test_a_residual_read_loops_cached_decode_is_its_prefills():
     looped = decoder(Loop(3, step_norm=False, rule=ResidualReads(1, PassReads(3), previous_weight=0.5)))
     drawn = model_draw(looped, (2, 12), VOCAB)
@@ -300,7 +297,7 @@ def test_a_residual_read_loops_cached_decode_is_its_prefills():
         return jnp.concatenate(steps, axis=1)
 
     assert_as_exact(decoded, dew_path(prefixes_forward(looped, prompt)), draw,
-                    "a residual-read loop's decode", seeds=DECODE_SEEDS,
+                    "a residual-read loop's decode", seeds=WALK_SEEDS,
                     truth_fn=prefixes_forward(looped.clone(dtype=jnp.float64), prompt))
 
 
