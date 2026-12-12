@@ -249,4 +249,5 @@ def _weighted_walk(kind: Literal["weighted", "covariance"], tile: int, mode: Lit
     if kind == "weighted":
         return bind(Statement("test_the_weighted_moments_walk_holds_every_order", meaning=written),
                     Realization(walked))
-    return bind(Statement("test_the_covariance_merge_holds_every_order", meaning=written), Realization(walked))
+    return bind(Statement("test_the_covariance_merge_holds_every_order", meaning=written),
+                Realization(walked))
