@@ -474,7 +474,7 @@ def anchored_departure(values, starts, at, queries, bias, adapter_a=None, adapte
         weight = jnp.asarray(start, wide) + jnp.einsum('...r,rd->...d', at, bias[:, index].astype(wide))
         moved = weight * shares[..., index, None] - jnp.asarray(start, wide)
         departed = departed + moved * value.astype(wide)
-    if adapter_a is not None:
+    if adapter_a is not None and adapter_b is not None:
         # Interpolate the low-rank maps' results. Multiplying interpolated factors
         # instead would introduce cross terms between neighbouring rows.
         stream = sum(jnp.asarray(start, wide) * value.astype(wide)

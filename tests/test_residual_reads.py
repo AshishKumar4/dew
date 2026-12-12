@@ -23,8 +23,8 @@ from dew.nn.pass_rules import (
     MemoryBank,
     PassReads,
     ResidualReads,
-    TimeReads,
     TimedStep,
+    TimeReads,
     evaluation_plan,
     knot_weights,
     walk,
@@ -145,13 +145,14 @@ def test_a_residual_read_loop_of_one_pass_is_its_decoder_whatever_its_reads():
         assert spec.reduction_axis == (1,) and spec.output_axis == (2,)
     assert not jax.tree.leaves((axes["loop_step_gate"], axes["loop_memory"]))
 
-    many = looped.with_passes(5)
+    many = looped.with_passes(5).clone(dtype=jnp.bfloat16, residual_in_fp32=False)
 
     @jax.jit
     def counted(variables, tokens, count):
         return many.apply(variables, tokens, loop_passes=count, mutable=[REFINEMENT])[1][REFINEMENT]
 
-    initial, middle, end = (counted(moved, tokens, k) for k in (1, 3, 5))
+    with jax.enable_x64(new_val=True):
+        initial, middle, end = (counted(moved, tokens, jnp.int32(k)) for k in (1, 3, 5))
     np.testing.assert_array_equal(initial["first"][0], initial["last"][0])
     assert "estimates" not in end
     np.testing.assert_array_equal(end["mid"][0], middle["last"][0])
@@ -159,7 +160,9 @@ def test_a_residual_read_loop_of_one_pass_is_its_decoder_whatever_its_reads():
     start = MemoryBank(end["mid"][0], end["lanes_mid"][0])
 
     def query(step):
-        return many.apply(moved, end["anchor"][0], start, TimedStep(0.5, step), tokens, method="refined")
+        updated = many.apply(moved, end["anchor"][0], start, TimedStep(0.5, step), tokens, method="refined")
+        assert isinstance(updated, MemoryBank)
+        return updated
 
     step = jnp.zeros(tokens.shape).at[1].set(1.0)
     split = query(step)
