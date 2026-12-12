@@ -749,20 +749,20 @@ def divides_as_ieee_division_at_its_edges(divider: str = "", divide=None):
     each's."""
     from reference_error import ahead_arm
 
-    correctly_rounded_divide = divide or correctly_rounded_divide
+    divide = divide or correctly_rounded_divide
     numerator, denominator = division_edges()
     # A finite nonzero operand, a subnormal one too: its quotient its value's (row 13163).
     valued = (numerator != 0) & np.isfinite(numerator) & (denominator != 0) & np.isfinite(denominator)
     # Programs with no check-1 site, each prepared as an arm is in a GPU tier part (`ahead_arm`), every one
     # run before any is judged: a prepare's arm gives zeros.
-    actual = np.asarray(ahead_arm(jax.jit(correctly_rounded_divide), EDGES + divider)(numerator, denominator))
+    actual = np.asarray(ahead_arm(jax.jit(divide), EDGES + divider)(numerator, denominator))
     # A constant divisor, which XLA takes as a product by its rounded reciprocal (on a CPU and a GPU alike),
     # so the first quotient is off and the correction and the last move decide: the edges' normal numerators
     # over divisors just below a power of two, odd ones and the ones the callers divide by.
     held = numerator[(np.abs(numerator) >= np.finfo(np.float32).tiny) & np.isfinite(numerator)]
     divisors = [np.array(bits, np.uint32).view(np.float32) for bits in (
         0x3FFFFFFF, 0x3F7FFFFF, 0x40400000, 0x42FE0000, 0x43E00000, 0x3F400000, 0x7F000000, 0x00800000)]
-    quotients = [np.asarray(ahead_arm(jax.jit(lambda values, divisor=divisor: correctly_rounded_divide(
+    quotients = [np.asarray(ahead_arm(jax.jit(lambda values, divisor=divisor: divide(
         values, divisor)), f"a correctly rounded division by {hex(divisor.view(np.uint32))}{divider}")(held))
         for divisor in divisors]
     with np.errstate(divide="ignore", invalid="ignore", over="ignore", under="ignore"):

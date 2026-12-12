@@ -1463,7 +1463,7 @@ def _export_tree(variables: Mapping[str, object]) -> Mapping[str, object]:
     return tree
 
 
-def _export_leaves(tree):
+def _export_leaves(tree) -> dict[tuple[str, ...], object]:
     return {(collection, *path): value for collection, held in tree.items()
             if collection != 'cache' and isinstance(held, Mapping)
             for path, value in flatten_dict(dict(held)).items()}

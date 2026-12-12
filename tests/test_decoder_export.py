@@ -20,8 +20,8 @@ import jax
 import ml_dtypes
 import numpy as np
 import pytest
-from interop_support import assert_restores, clearing_selections, reference_read, token_draw
 from lane_environment import outside_suite
+from interop_support import assert_restores, clearing_selections, reference_read, token_draw
 from model_support import (
     attending,
     cached_round_trips,
