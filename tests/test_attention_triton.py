@@ -701,16 +701,16 @@ def _staged_launches(generation_name: str, dtype, width: int, hooks: tuple, *, s
 def test_a_triton_launchs_shared_memory_is_what_triton_allocates(names):
     """Triton staging model matches or upper-bounds Triton's actual compiled shared-memory bytes."""
     earlier: dict = {}
+    mismatches = []
     for name in names:
         gen, dtype, width, hooks, folded = STAGED_CALLS[name]
         for step in ((False, True) if folded else (True,)):
             staged = _staged_launches(gen, dtype, width, hooks, step=step, natural=not folded,
                                       earlier=earlier)
             for (kernel, cfg), (launched, staging) in staged.items():
-                if staging.whole:
-                    assert staging.bytes >= launched, (name, kernel, cfg, staging, launched)
-                else:
-                    assert staging.bytes == launched, (name, kernel, cfg, staging, launched)
+                if staging.bytes < launched or (not staging.whole and staging.bytes != launched):
+                    mismatches.append((name, step, kernel, cfg, staging, launched))
+    assert not mismatches, "\n".join(map(str, mismatches))
 
 
 def _pinned_step(spans, hooks=None, score=None, *, natural: bool = False, pins: bool = True):
