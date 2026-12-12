@@ -394,7 +394,10 @@ def on_the_mainloop(hooks: recurrence.Hooks, case: str, dtype, forms: str = 'fas
         *given, starts = [None if x is None else jax.ShapeDtypeStruct(x.shape, x.dtype) for x in (
             operands.query, operands.key, operands.value, operands.log_decay, operands.beta, operands.state,
             operands.starts)]
-        launches = template.planned(*given, tiles=narrowest, family=family, starts=starts)
+        # Planned at the forms the rule runs (`formed`): an fp32 call's decay a key dimension the mainloop
+        # takes under the fast forms alone (`mainloop.per_key_refusal`).
+        launches = template.planned(*given, tiles=narrowest, family=family, starts=starts,
+                                    rounded=forms == 'fast')
         if max(launch.shared for launch in launches) > targets.shared_budget(template.Mosaic.launched()):
             return None
 
