@@ -2,6 +2,7 @@
 runs out before its length."""
 
 import collections
+import contextlib
 import dataclasses
 
 import jax.numpy as jnp
@@ -175,27 +176,44 @@ def test_an_example_first_fit_lays_apart_completes_in_the_window_emitted_after_i
 
     chain = Pipeline(Memory({"id": np.arange(1, 7, dtype=np.int32)}))
     objective = ObjectiveData(train=(Pieced(lengths),), pack=Pack(5, fields=("text",), bins=2))
-    loader = compile(chain.batch(1), read="streamed", objective=objective, examples=6,
-                     loading=Loading(workers=0))
-    seen: collections.Counter[int] = collections.Counter()
-    counted, total = set(), 0
-    stream = loader.train(DataPartition())
-    try:
-        for batch in stream:
-            held = np.asarray(batch["text"])
-            # The documents each window holds, numbered from 1 (a window of one states none: its tokens).
-            laid = batch["text_coordinates"].segments
-            segments = (held > 0).astype(np.int32) if laid is None else np.asarray(laid)
-            for segment in set(segments[segments > 0].tolist()):
-                seen[int(held[segments == segment][0])] += 1
-            done = {example for example, pieces in seen.items() if pieces == 3} - counted
-            assert int(np.sum(batch[EXAMPLES_CONSUMED])) == len(done), (seen, counted)
-            counted |= done
-            total += len(done)
-    finally:
-        if isinstance(stream, Closeable):
-            stream.close()
-    assert total == 6
+    for read in ("streamed", "memory"):
+        loader = compile(chain.batch(1), read=read, objective=objective, examples=6,
+                         loading=Loading(workers=0))
+        seen: collections.Counter[int] = collections.Counter()
+        counted, total = set(), 0
+        stream = loader.train(DataPartition())
+        try:
+            for batch in stream:
+                held = np.asarray(batch["text"])
+                # The documents each window holds, numbered from 1 (a window of one states none: its tokens).
+                laid = batch["text_coordinates"].segments
+                segments = (held > 0).astype(np.int32) if laid is None else np.asarray(laid)
+                for segment in set(segments[segments > 0].tolist()):
+                    seen[int(held[segments == segment][0])] += 1
+                done = {example for example, pieces in seen.items() if pieces == 3} - counted
+                assert int(np.sum(batch[EXAMPLES_CONSUMED])) == len(done), (seen, counted)
+                counted |= done
+                total += len(done)
+        finally:
+            if isinstance(stream, Closeable):
+                stream.close()
+        assert total == 6
+
+
+def test_each_completed_window_credits_its_source_documents_once():
+    """An overlapping window defers its shared tokens; a gapped one takes the skipped tokens before it.
+    Counts follow the last window using a token, not the size of the document read into the buffer."""
+    chain = Pipeline(Memory([{"id": np.arange(a, b, dtype=np.int32)} for a, b in
+                             ((0, 4), (4, 5), (5, 9), (9, 15))]))
+    for stride, credits in ((2, [0, 1, 1, 0, 1, 0, 1]), (5, [0, 2, 1])):
+        for read in ("memory", "streamed"):
+            loader = compile(chain.windows(2, stride=stride, fields=("id",)).batch(1), read=read,
+                             examples=4, loading=Loading(workers=0))
+            with contextlib.closing(loader.train(DataPartition())) as stream:
+                got = [(np.asarray(batch["id"])[0].tolist(), int(np.sum(batch[EXAMPLES_CONSUMED])))
+                       for batch in stream]
+            assert got == [(list(range(i * stride, i * stride + 3)), credit)
+                           for i, credit in enumerate(credits)]
 
 
 @dataclasses.dataclass(frozen=True)
