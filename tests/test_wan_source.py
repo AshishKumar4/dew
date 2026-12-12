@@ -386,10 +386,12 @@ def test_the_scheduler_steps_as_the_source_on_the_same_model_outputs(pipeline, w
         return (generator.standard_normal(shape).astype(np.float32),
                 generator.standard_normal((steps, *shape)).astype(np.float32))
 
+    model_times = tuple(int(time) for time in timesteps)
+
     @as_given
+    @jax.jit
     def stepped(x_T, outputs):
-        model = Replay(tuple(int(time) for time in timesteps), jnp.asarray(outputs))
-        return np.asarray(step_by_step(pipeline.solver, process, model, jnp.asarray(x_T), times))
+        return step_by_step(pipeline.solver, process, Replay(model_times, outputs), x_T, times)
 
     def scheduled(pipe, dtype, x_T, outputs):
         library = UniPCMultistepScheduler.from_config(config)

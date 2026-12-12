@@ -2,6 +2,7 @@
 pretrained backbone: trained as an adapter, counted in its training work, and served, each request's
 answer read from its own context."""
 
+import contextlib
 import dataclasses
 import functools
 import itertools
@@ -79,8 +80,14 @@ def opened(variables, value: float = 1.0):
 def windows_of(objective: DecisionObjective, rows, count: int = 6) -> list[dict]:
     """The first `count` windows `objective`'s data packs of `rows` as its evaluation reads them, in
     order, each window as many rows as its bounds allow."""
-    reader = decision_rows(rows, None, rows, objective=objective.data(), tokens=objective.layout.max_len)
-    return list(itertools.islice(reader.val(DataPartition()), count))
+    from dew.data import Memory
+    from dew.data.compile import held
+    from dew.decision import decisions
+
+    chain = Memory([{"example": row} for row in rows]).read("memory").pipe(decisions)
+    read = held(chain.batch(tokens=objective.layout.max_len), objective=objective.data())
+    with contextlib.closing(read(DataPartition())) as stream:
+        return list(itertools.islice(stream, count))
 
 
 PACKED_CONTEXT_SEEDS = 128
@@ -110,38 +117,37 @@ def packed_arms(packed: DecisionObjective, alone: DecisionObjective, rows):
 
     def plan(objective, batches):
         """The inputs and output positions actually judged, independent of the drawn weights."""
-        seen, reads = set(), []
+        reads, picks = [], {}
         for batch in batches:
             options, owners = np.asarray(batch["options"]), np.asarray(batch["question_rows"])
             contexts = np.asarray(batch.get("context_segments", np.zeros((len(owners), 0), np.int32)))
             context = np.asarray(batch.get("context", contexts))
-            picks = {}
+            added = len(picks)
             for window, segments in enumerate(np.asarray(batch["segments"])):
                 for row in range(1, int(segments.max()) + 1):
                     own = np.asarray(batch["tokens"])[window][segments == row]
                     note = context[window][contexts[window] == row]
-                    parts = (bytes(part.astype(np.uint8)) for part in (own, note))
-                    key = b"\0".join(parts).decode(errors="replace")
-                    if key not in seen:
-                        seen.add(key)
+                    key = f"{own.tobytes().hex()}:{note.tobytes().hex()}"
+                    if key not in picks:
                         mask = (owners[window] == row)[:, None] & options[window]
-                        picks[key] = window * options[window].size + np.flatnonzero(mask)
-            if picks:
+                        picks[key] = len(reads), window * options[window].size + np.flatnonzero(mask)
+            if len(picks) > added:
                 inputs = laid_out(batch, objective.bounds.segments, attention=objective.layout.attention,
                                   spans_in_context=objective.spans_in_context)
-                reads.append((inputs, picks))
-        return reads
+                reads.append(inputs)
+        return jax.tree.map(lambda *parts: jnp.stack(parts), *reads), picks
 
-    def arm(model, reads):
-        forward = without_ynn(model.logits)
-        @as_given
-        def score(variables):
-            result = {}
-            for inputs, picks in reads:
-                logits = np.asarray(forward(variables, inputs)).ravel()
-                result.update((key, logits[indices]) for key, indices in picks.items())
-            return dict(sorted(result.items()))
-        return score
+    def arm(model, layout):
+        inputs, picks = layout
+
+        @without_ynn
+        def read(variables, batches):
+            # Each original window keeps its own attention and reduction geometry; only host
+            # dispatch and the transfer of each row's selected scores are shared across the draw.
+            logits = jax.lax.map(lambda batch: model.logits(variables, batch).ravel(), batches)
+            return {key: logits[window, indices] for key, (window, indices) in picks.items()}
+
+        return as_given(lambda variables: read(variables, inputs))
 
     # Draw every parameter (init with a held checkpoint would give one draw at every seed).
     initialized = jax.jit(lambda key: opened(unboxed(packed.init(key, variables={}))))

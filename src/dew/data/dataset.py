@@ -2010,7 +2010,6 @@ class StepPhases(Forwarding):
             self._left()
             self._source, self._current = self._reader(phase), phase
             if carry:
-                self._carry_into(phase, self._source)
                 self._started(phase, self._source)
             self._opened(phase)
         assert self._source is not None
@@ -2058,7 +2057,8 @@ class StepPhases(Forwarding):
                                      "at its start names not: read the phases that share a corpus in the "
                                      "same loading workers")
                 frontier.add(pull, position)
-        return {**batch, PHASE: Phase(phase)}
+        batch[PHASE] = Phase(phase)
+        return batch
 
     def _carry_from(self, phase: int) -> None:
         """Each corpus phase `phase`, just left, shares with a later phase, as the run left it
@@ -2074,37 +2074,21 @@ class StepPhases(Forwarding):
     def _started(self, phase: int, reader: Iterator[Batch]) -> None:
         """The draws phase `phase`, opening, continues each corpus it shares from (`trained`), by mix read
         and member: each read's position of it at the start (`dew.data.mixing.mix_reads`)."""
-        from dew.data.mixing import mix_reads
+        from dew.data.mixing import _Frontier, mix_reads
 
         members = self._shared[phase]
         if not members:
             return
         if not isinstance(reader, Checkpointable):
-            raise TypeError(f"phase {phase}'s stream keeps no position, which its shared corpora "
-                            "continue from")
+            raise TypeError(f"phase {phase}'s stream keeps no position for its shared corpora")
         own = reader.get_state()
-        state = json_value(json.loads(own) if isinstance(own, bytes) else own, "a phase's position")
-        from dew.data.mixing import _Frontier
-
+        state = json.loads(own) if isinstance(own, bytes) else json_value(own, "a phase's position")
+        reads = mix_reads(state, members, self._carried)
+        if any(corpus in self._carried for corpus in members.values()):
+            reader.set_state(json.dumps(state).encode() if isinstance(own, bytes)
+                             else record(state, "phase position"))
         self._trained = {(node, member): _Frontier.started(left)
-                         for node, held in mix_reads(state, members).items() for member, left in held.items()}
-
-    def _carry_into(self, phase: int, reader: Iterator[Batch]) -> None:
-        """Phase `phase`'s reader with each corpus it shares with an earlier phase where that phase left it
-        (`dew.data.mixing.continued`)."""
-        from dew.data.mixing import continued
-
-        members = self._shared[phase]
-        if not any(corpus in self._carried for corpus in members.values()):
-            return
-        if not isinstance(reader, Checkpointable):
-            raise TypeError(f"phase {phase}'s stream keeps no position, which its shared corpora "
-                            "continue into")
-        own = reader.get_state()
-        held = json_value(json.loads(own) if isinstance(own, bytes) else own, "a phase's position")
-        state = continued(held, members, self._carried)
-        reader.set_state(json.dumps(state).encode() if isinstance(own, bytes)
-                         else record(state, "a phase's position"))
+                         for node, held in reads.items() for member, left in held.items()}
 
     def _phase(self) -> int:
         """The phase its position stands in: that of the last step read, as at a boundary nothing of the

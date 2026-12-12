@@ -18,7 +18,7 @@ from dew.diffusion.process import Process
 from dew.diffusion.schedules.discrete import DiscreteNoiseScheduler
 from dew.diffusion.schedules.flow import FlowMatchingScheduler
 from dew.diffusion.schedules.karras import EDMNoiseScheduler
-from dew.diffusion.schedules.source_grids import sampling_grid
+from dew.diffusion.schedules.source_grids import _training_sigmas, sampling_grid
 from dew.diffusion.schedules.source_policy import Origin as Origin, SourcePolicy, resolve_config
 from dew.diffusion.transforms import PredictionTransform
 from dew.sampling.solvers import Solver
@@ -81,6 +81,10 @@ class SourceSchedule:
             return Process(schedule, self.prediction)
         return Process(DiscreteNoiseScheduler(self.betas, p2_loss_weight_gamma=0), self.prediction)
 
+    @functools.cached_property
+    def _levels(self) -> tuple[np.ndarray, np.ndarray]:
+        return _training_sigmas(self.betas, self.policy)
+
     def sampling(self, steps: int, *, tokens: int | None = None,
                  origin: Origin = "scheduler") -> tuple[Process, jax.Array]:
         """Return the process and the explicit descending grid for sampling in `steps` steps.
@@ -92,11 +96,13 @@ class SourceSchedule:
         it is larger than the training table of a `tabulated` or `lambda`
         class.
         """
-        held = self._grids.get((steps, tokens, origin))
-        if held is None:
-            held = self._grids[(steps, tokens, origin)] = sampling_grid(
-                self.policy, self.betas, self.prediction, steps, tokens, origin)
-        return held
+        if type(steps) is not int or steps < 1:
+            raise ValueError("The sampling count must be a positive integer")
+        flow = self.policy.flow
+        key = (steps, tokens if flow is not None and flow.dynamic else None, origin if flow else "scheduler")
+        if key not in self._grids:
+            self._grids[key] = sampling_grid(self, *key)
+        return self._grids[key]
 
 
 @dataclass(frozen=True, eq=False)

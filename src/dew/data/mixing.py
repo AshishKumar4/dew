@@ -529,9 +529,42 @@ def token_weights(
     return tuple(adjusted)
 
 
-class _DeficitIterator(pygrain.DatasetIterator[Batch]):
+class _MixIterator(pygrain.DatasetIterator[Batch]):
+    """The member readers and cursor shared by both selection policies. An omitted member opens afresh."""
+
+    def __init__(self, reads: Mapping[str, _MixRead], stamping: Stamping | None):
+        super().__init__(tuple(reads.values()))
+        self._reads, self._keys = reads, tuple(reads)
+        self._stamping = stamping
+        self._held: SharedMapping[Mapping[str, object]] | None = None
+        self._moved = set(reads)
+
+    def _draw(self, index: int) -> Batch:
+        key = self._keys[index]
+        self._moved.add(key)
+        return next(self._reads[key])
+
+    def _snapshot(self, **values) -> Mapping[str, object]:
+        stamped = {} if self._stamping is None else {STAMPING: self._stamping.state()}
+        changed = {key: copy.deepcopy(self._reads[key].get_state()) for key in self._moved}
+        self._held = SharedMapping.of(changed) if self._held is None else self._held.replaced(changed)
+        self._moved.clear()
+        return {"parents": self._held, **values, **stamped}
+
+    def _restore(self, state: Mapping[str, object], parents: Mapping[str, object]) -> None:
+        self._moved = set(self._keys)
+        for key, read in self._reads.items():
+            read.set_state(record(parents[key], "mixed corpus") if key in parents else {_UNOPENED: None})
+        restamped(self._stamping, state)
+
+    def close(self) -> None:
+        for read in self._reads.values():
+            read.close()
+
+
+class _DeficitIterator(_MixIterator):
     """Each row from the corpus furthest below its share of the targets delivered, each corpus read
-    as it is drawn (`_MixReads`)."""
+    as it is drawn (`_MixRead`)."""
 
     def __init__(
         self,
@@ -540,16 +573,12 @@ class _DeficitIterator(pygrain.DatasetIterator[Batch]):
         tokens: Callable[[Batch], int],
         stamping: Stamping | None = None,
     ):
-        parents = tuple(reads.values())
-        super().__init__(parents)
-        self._reads, self._weights, self._tokens, self._keys = parents, weights, tokens, tuple(reads)
-        self._stamping, self._scale = stamping, sum(weights)
+        super().__init__(reads, stamping)
+        self._weights, self._tokens, self._scale = weights, tokens, sum(weights)
         self._delivered = [0] * len(reads)
         self._total = 0
         # The targets each corpus delivered as a position holds them, the one corpus a row read replaced.
         self._sent: SharedMapping[int] = SharedMapping(self._keys, self._delivered)
-        self._positions = _Captured(reads)
-
     def __next__(self) -> Batch:
         total = self._total
         scale = self._scale
@@ -558,8 +587,7 @@ class _DeficitIterator(pygrain.DatasetIterator[Batch]):
         deficits = [weight * total - delivered * scale
                     for weight, delivered in zip(self._weights, self._delivered, strict=True)]
         chosen = deficits.index(max(deficits))
-        self._positions.moved(self._keys[chosen])
-        value = next(self._reads[chosen])
+        value = self._draw(chosen)
         tokens = self._tokens(value)
         if tokens <= 0:
             raise RuntimeError(
@@ -571,8 +599,7 @@ class _DeficitIterator(pygrain.DatasetIterator[Batch]):
         return value
 
     def get_state(self) -> Mapping[str, object]:
-        stamped = {} if self._stamping is None else {STAMPING: self._stamping.state()}
-        return {"parents": self._positions.captured(), "delivered": self._sent, **stamped}
+        return self._snapshot(delivered=self._sent)
 
     def set_state(self, state: Mapping[str, object]) -> None:
         """Restore each corpus the state keeps by its key, and start one it keeps none of where its
@@ -587,21 +614,13 @@ class _DeficitIterator(pygrain.DatasetIterator[Batch]):
         if any(count < 0 for count in delivered.values()):
             raise ValueError("token deficit state has negative delivered targets")
         kept = [key in parents for key in self._keys]
-        self._positions.restored()
-        for key, read in zip(self._keys, self._reads, strict=True):
-            if key in parents:
-                read.set_state(record(parents[key], "corpus iterator"))
+        self._restore(state, parents)
         restored = [delivered[key] for key in self._keys if key in parents]
         total, weight = sum(restored), sum(w for w, held in zip(self._weights, kept, strict=True) if held)
         self._delivered = [delivered[key] if held else (w * total // weight if weight else 0)
                            for key, w, held in zip(self._keys, self._weights, kept, strict=True)]
         self._total = sum(self._delivered)
         self._sent = SharedMapping(self._keys, self._delivered)
-        restamped(self._stamping, state)
-
-    def close(self) -> None:
-        for read in self._reads:
-            read.close()
 
 
 MIX = "declared-order"
@@ -833,10 +852,10 @@ class _MemberMix(pygrain.IterDataset[Batch]):
             sliced(corpus, selection, sequential_slice)
 
     def _reads(self) -> tuple[dict[str, _MixRead], Stamping | None]:
-        group = _MixReads(self._corpora)
         stamping = (Stamping(self._stamped.intersection(self._keys), node_of(self._slice))
                     if self._stamped else None)
-        return {key: _MixRead(group, i, key, stamping) for i, key in enumerate(self._keys)}, stamping
+        return {key: _MixRead(parent, key, stamping)
+                for key, parent in zip(self._keys, self._corpora, strict=True)}, stamping
 
 
 class TokenDeficit(_MemberMix):
@@ -861,70 +880,6 @@ class TokenDeficit(_MemberMix):
 
 _UNOPENED = "unopened"
 """The key of a mix's corpus's position where the mix has not opened it (`_MixRead`)."""
-
-
-class _MixReads:
-    """Every corpus of a mix, each opened and read only as the mix draws from it: a corpus the mix has
-    not drawn holds no iterator, so no reader's threads, buffers or files, and no position but its
-    start and the counts it carries there (`state`). A mix captures every corpus's position for each
-    record it gives (a packer captures it before each record), and only the corpus it read moved, so
-    a corpus's position is captured again only after the mix reads it or it is restored."""
-
-    def __init__(self, corpora: Sequence[pygrain.IterDataset[Batch]]):
-        self.corpora = tuple(corpora)
-        self.opened: dict[int, pygrain.DatasetIterator[Batch]] = {}
-        # Each opened corpus's captured position, until a read or a restore moves it.
-        self.states: dict[int, Mapping[str, object]] = {}
-        # A position whose counters a corpus back at its start, unopened, takes on as it opens, every
-        # counter its stages keep (`rewound`): a pass a repeat reads again goes on counting each corpus.
-        self.counted: dict[int, Mapping[str, object]] = {}
-
-    def parent(self, index: int) -> pygrain.DatasetIterator[Batch]:
-        """Corpus `index`'s iterator, opened as the mix first draws from or restores it. It runs
-        under its own Grain options: the only ones Dew sets above a mix are its loading workers'
-        shared-memory floor (`min_shm_size`), which the worker boundary reads, not a corpus."""
-        if index not in self.opened:
-            opened = iter(self.corpora[index])
-            if index in self.counted:
-                opened.set_state(rewound(opened.get_state(), self.counted.pop(index)))
-            self.opened[index] = opened
-        return self.opened[index]
-
-    def read(self, index: int) -> Batch:
-        self.states.pop(index, None)
-        return next(self.parent(index))
-
-    def state(self, index: int) -> Mapping[str, object] | None:
-        """The position of corpus `index`, None where it is unopened (`counts`)."""
-        if index not in self.opened:
-            return None
-        if index not in self.states:
-            self.states[index] = self.opened[index].get_state()
-        return self.states[index]
-
-    def counts(self, index: int) -> Mapping[str, object] | None:
-        """The position whose counters corpus `index`, unopened, carries (None before it counted)."""
-        return self.counted.get(index)
-
-    def restore(self, index: int, state: Mapping[str, object]) -> None:
-        """Corpus `index` at `state`."""
-        self.states.pop(index, None)
-        self.parent(index).set_state(state)
-
-    def started(self, index: int, counted: Mapping[str, object] | None) -> None:
-        """Corpus `index` back at its start, unopened, carrying the counters of `counted`, a position
-        it held (none where it is None): a repeat's rewind hands it the corpus's live position to go on
-        counting from (`rewound`), a restore the counts it saved."""
-        self.states.pop(index, None)
-        self.close(index)
-        if counted is not None:
-            self.counted[index] = counted
-
-    def close(self, index: int) -> None:
-        self.counted.pop(index, None)
-        opened = self.opened.pop(index, None)
-        if opened is not None:
-            opened.close()
 
 
 class Stamping:
@@ -1075,90 +1030,61 @@ class _Frontier:
                    set(integers(saved["trained"], "its trained pulls")), held)
 
 
-def _stamped_mixes(state: JSON) -> list[dict[str, JSON]]:
-    """Every saved position of a mix that stamps its draws in `state`, a reader's position: each mix read's
-    own (a loading worker's slice's, `node_of`), and the copies of it a stage downstream keeps to replay from
-    (a packer's open group's start, a shuffle's window's), in the order a walk meets them."""
-    found: list[dict[str, JSON]] = []
-    stack: list[JSON] = [state]
-    while stack:
-        match stack.pop():
-            case dict() as node:
-                if STAMPING in node and "parents" in node:
-                    found.append(node)
-                stack.extend(reversed(list(node.values())))
-            case list() as nodes:
-                stack.extend(reversed(nodes))
-    return found
+def mix_reads(state: JSON, members: Mapping[str, str], carried: Mapping[str, Sequence[Left]]
+              ) -> dict[str, dict[str, Left]]:
+    """Continue each shared member in every saved copy of its mix, and return its starting frontier.
+    Copies under a packer or shuffle replay the same node; node order is the saved reader order."""
+    def fields(section: JSON, name: str) -> dict[str, JSON]:
+        if not isinstance(section, dict):
+            raise ValueError(f"{name} must be a record of named fields")
+        return section
 
-
-def _drawing(mix: Mapping[str, JSON]) -> tuple[str, dict[str, JSON], dict[str, JSON]]:
-    """A mix position's node, its pulls by member and its skips by member (`Stamping.state`)."""
-    stamping = record(mix[STAMPING], "a mix's draws")
-    pulled = record(stamping["pulled"], "a mix's pulls")
-    skips = record(stamping["skips"], "a mix's skipped pulls")
-    return (text(stamping["node"], "a mix's node"),
-            {member: json_value(count, f"member {member}'s pulls") for member, count in pulled.items()},
-            {member: json_value(held, f"member {member}'s skips") for member, held in skips.items()})
-
-
-def mix_reads(state: JSON, members: Mapping[str, str]) -> dict[str, dict[str, Left]]:
-    """Where each mix read in `state`, a phase's position, stands on each of `members` (mix member key:
-    corpus), by node (`Stamping.node`) in the order the position names them: the member's position, its
-    pulls, and the pulls past them it is yet to draw past (`Stamping.skips`). Read where a phase opens, the
-    start its draws continue from (`dew.data.dataset.StepPhases`)."""
-    reads: dict[str, dict[str, Left]] = {}
-    for mix in _stamped_mixes(state):
-        node, pulled, skips = _drawing(mix)
-        if node in reads:
-            continue
-        parents = record(mix["parents"], "a mix's corpora")
-        reads[node] = {member: Left(json_value(parents[member], f"member {member}'s position"),
-                                    integer(pulled[member], f"member {member}'s pulls"),
-                                    tuple(integers(skips.get(member, []),
-                                                   f"member {member}'s skipped pulls")))
-                       for member in members}
+    groups: dict[str, list[dict[str, JSON]]] = {}
+    pending = [state]
+    while pending:
+        match pending.pop():
+            case dict() as mix:
+                if STAMPING in mix and "parents" in mix:
+                    stamp = fields(mix[STAMPING], "a mix's draws")
+                    groups.setdefault(text(stamp["node"], "a mix's node"), []).append(mix)
+                pending.extend(reversed(mix.values()))
+            case list() as children:
+                pending.extend(reversed(children))
+    continuing = {member: carried[corpus] for member, corpus in members.items() if corpus in carried}
+    for member, positions in continuing.items():
+        if len(positions) != len(groups):
+            raise ValueError(f"this phase reads its shared corpora in {len(groups)} mix reads and the phase "
+                             f"that left corpus {members[member]} read it in {len(positions)}: read the phases "
+                             "that share a corpus in the same loading workers")
+    reads = {}
+    for index, (node, copies) in enumerate(groups.items()):
+        for mix in copies:
+            stamp = fields(mix[STAMPING], "a mix's draws")
+            parents = fields(mix["parents"], "a mix's corpora")
+            pulled, skips = fields(stamp["pulled"], "a mix's pulls"), fields(stamp["skips"], "a mix's skips")
+            if continuing:
+                for member, held in continuing.items():
+                    where = held[index]
+                    parents[member] = uncounted(where.position)
+                    pulled[member], skips[member] = where.low, list(where.past)
+            if node not in reads:
+                reads[node] = {member: Left(parents[member],
+                                            integer(pulled[member], "a member's pulls"),
+                                            tuple(integers(skips.get(member, []), "a member's skipped pulls")))
+                               for member in members}
+            if not continuing:
+                break
     return reads
 
 
-def continued(state: JSON, members: Mapping[str, str], left: Mapping[str, Sequence[Left]]) -> JSON:
-    """`state`, a fresh phase's saved position, with each of its `members` (mix member key: corpus) that
-    `left` holds at where the run left it (`dew.data.dataset.StepPhases`), in every copy of each mix read,
-    the i-th mix read taking the corpus's i-th: its position, its pulls counted from the low pull and drawn
-    past the trained ones, its counts its own from here (`uncounted`). Refused where the phase reads the
-    corpus in another count of mix reads than the phase that left it."""
-    mixes = _stamped_mixes(state)
-    nodes = list(dict.fromkeys(_drawing(mix)[0] for mix in mixes))
-    for corpus, held in left.items():
-        if corpus in members.values() and len(held) != len(nodes):
-            raise ValueError(f"this phase reads its shared corpora in {len(nodes)} mix reads and the phase "
-                             f"that left corpus {corpus} read it in {len(held)}: read the phases that "
-                             "share a corpus in the same loading workers")
-    for mix in mixes:
-        node, pulled, skips = _drawing(mix)
-        at = nodes.index(node)
-        parents = {member: json_value(position, f"member {member}'s position")
-                   for member, position in record(mix["parents"], "a mix's corpora").items()}
-        for member, corpus in members.items():
-            if corpus in left:
-                where = left[corpus][at]
-                parents[member] = uncounted(where.position)
-                pulled[member], skips[member] = where.low, list(where.past)
-        mix["parents"] = parents
-        mix[STAMPING] = {"node": node, "pulled": pulled, "skips": skips}
-    return state
-
-
-def unmirrored(position: JSON) -> JSON:
-    """`position`, a corpus's, without the mirror counters its loading workers' positions carry by process
-    (`dew.data.storage.without_mirrors`): a draw's position names where the corpus stands, alike on
-    every share of an elastic read, and a phase continuing it counts its own mirrors."""
-    match position:
-        case list():
-            return [unmirrored(part) for part in position]
-        case dict():
-            return {key: unmirrored(json_value(part, key)) for key, part in without_mirrors(position).items()}
-    return position
+def unmirrored(position: object) -> JSON:
+    """Snapshot a member's position as JSON, omitting process-local mirror counters in the same traversal."""
+    if isinstance(position, Mapping):
+        return {text(key, "data position record key"): unmirrored(part)
+                for key, part in without_mirrors(position).items()}
+    if isinstance(position, (tuple, list)):
+        return [unmirrored(part) for part in position]
+    return json_value(position, "a corpus's position")
 
 
 def uncounted(position: JSON) -> JSON:
@@ -1179,45 +1105,60 @@ def uncounted(position: JSON) -> JSON:
 
 
 class _MixRead(pygrain.DatasetIterator[Batch]):
-    """One corpus of a mix (`_MixReads`): its parent's position, or, unopened, the counters it carries
-    (`_UNOPENED`). A position a mix saved while it read each corpus's first row ahead holds the
-    corpus before that row, which a restore reads next; one that held a corpus's counts alone in its
-    parent's place is a corpus at its start carrying them."""
+    """One lazy member and its cached checkpoint. An unopened member can carry the counters of a rewind."""
 
-    def __init__(self, group: _MixReads, index: int, key: str = "", stamping: Stamping | None = None):
+    def __init__(self, parent: pygrain.IterDataset[Batch], key: str, stamping: Stamping | None):
         super().__init__()
-        self._group, self._index, self._key, self._stamping = group, index, key, stamping
+        self._source, self._key, self._stamping = parent, key, stamping
+        self._opened: pygrain.DatasetIterator[Batch] | None = None
+        self._cached: Mapping[str, object] | None = None
+        self._counted: Mapping[str, object] | None = None
+
+    def _open(self) -> pygrain.DatasetIterator[Batch]:
+        if self._opened is None:
+            self._opened = iter(self._source)
+            if self._counted is not None:
+                self._opened.set_state(rewound(self._opened.get_state(), self._counted))
+                self._counted = None
+        return self._opened
+
+    def _read(self) -> Batch:
+        self._cached = None
+        return next(self._open())
 
     def __next__(self) -> Batch:
         if self._stamping is None:
-            return self._group.read(self._index)
-        return self._stamping.read(self._key, lambda: self._group.read(self._index),
-                                   lambda: unmirrored(json_value(copy.deepcopy(self.get_state()),
-                                                                 "a corpus's position")))
+            return self._read()
+        return self._stamping.read(self._key, self._read, lambda: unmirrored(self.get_state()))
 
     def get_state(self) -> Mapping[str, object]:
-        state = self._group.state(self._index)
-        if state is None:
-            return {_UNOPENED: self._group.counts(self._index)}
-        return {"parent": state}
+        if self._opened is None:
+            return {_UNOPENED: self._counted}
+        if self._cached is None:
+            self._cached = self._opened.get_state()
+        return {"parent": self._cached}
 
     def set_state(self, state: Mapping[str, object]) -> None:
         if _UNOPENED in state:
-            counted = state[_UNOPENED]
-            self._group.started(self._index, None if counted is None else record(counted, "mixed corpus"))
-            return
-        parent = record(state["parent"], "mixed corpus")
-        if set(parent) <= {COUNTER}:
-            self._group.started(self._index, parent if parent.get(COUNTER) is not None else None)
+            held = state[_UNOPENED]
         else:
-            self._group.restore(self._index, parent)
+            parent = record(state["parent"], "mixed corpus")
+            if not set(parent) <= {COUNTER}:
+                self._open().set_state(parent)
+                self._cached = None
+                return
+            held = parent if parent.get(COUNTER) is not None else None
+        self.close()
+        self._counted = None if held is None else record(held, "mixed corpus")
 
     def close(self) -> None:
-        self._group.close(self._index)
+        if self._opened is not None:
+            self._opened.close()
+        self._opened, self._cached, self._counted = None, None, None
 
 
 class KeyedMix(_MemberMix):
-    """Grain's weighted mix of corpora, each read as it is drawn (`_MixReads`), and
+    """Grain's weighted mix of corpora, each read as it is drawn (`_MixRead`), and
     each keyed by its member's key (`keys`): its positions saved by key as Grain saves a keyed mix's,
     restoring those it finds, so a member that joins starts at its first row and one that left is
     dropped while the others resume where they were. The corpus each position reads is
@@ -1236,46 +1177,16 @@ class KeyedMix(_MemberMix):
         return _ProportionalMix(reads, self._proportions, stamping, self._end)
 
 
-class _Captured:
-    """A mix's corpora's positions by key, captured before each record the mix gives: the corpus it read
-    since the last capture captured again, every other's shared with it (`SharedMapping`), so a capture costs
-    a record the corpus it read, not every corpus (row 4079)."""
-
-    def __init__(self, reads: Mapping[str, pygrain.DatasetIterator[Batch]]):
-        self._reads = reads
-        self._held: SharedMapping[Mapping[str, object]] | None = None
-        self._moved: set[str] = set(reads)
-
-    def moved(self, key: str) -> None:
-        """Corpus `key` read, its position captured again at the next capture."""
-        self._moved.add(key)
-
-    def restored(self) -> None:
-        """Every corpus restored, each captured again at the next capture."""
-        self._moved = set(self._reads)
-
-    def captured(self) -> SharedMapping[Mapping[str, object]]:
-        # Each moved corpus's position copied whole as it is captured, a snapshot no read of it moves on
-        # (Grain's iterators may hand back what they keep), which the shared mapping holds as it is, and a
-        # copy of it with it (`SharedMapping.__deepcopy__`).
-        changed = {key: copy.deepcopy(self._reads[key].get_state()) for key in self._moved}
-        self._held = SharedMapping.of(changed) if self._held is None else self._held.replaced(changed)
-        self._moved.clear()
-        return self._held
-
-
-class _ProportionalMix(pygrain.DatasetIterator[Batch]):
+class _ProportionalMix(_MixIterator):
     """A keyed mix's reads (`KeyedMix`) in the corpus order its `Proportions` gives each position,
     its position saved as Grain saves its own mix's: each corpus's under its key, the positions read
     and whether a corpus ended the mix, so a restore finds the corpora it holds and starts the rest."""
 
     def __init__(self, reads: Mapping[str, _MixRead], proportions: Proportions,
                  stamping: Stamping | None = None, end: int | None = None):
-        super().__init__()
-        self._reads, self._keys, self._proportions, self._end = dict(reads), tuple(reads), proportions, end
+        super().__init__(reads, stamping)
+        self._proportions, self._end = proportions, end
         self._index, self._stop = 0, False
-        self._positions = _Captured(self._reads)
-        self._stamping = stamping
 
     def __next__(self) -> Batch:
         # A mix whose members' lengths are known ends where its indexed selection ends; one of a
@@ -1284,31 +1195,19 @@ class _ProportionalMix(pygrain.DatasetIterator[Batch]):
             raise StopIteration
         corpus, _ = self._proportions.at(self._index)
         self._index += 1
-        key = self._keys[corpus]
-        self._positions.moved(key)
         try:
-            return next(self._reads[key])
+            return self._draw(corpus)
         except StopIteration:
             self._stop = True
             raise
 
     def get_state(self) -> Mapping[str, object]:
-        stamped = {} if self._stamping is None else {STAMPING: self._stamping.state()}
-        return {"parents": self._positions.captured(), "index": self._index, "stop": self._stop, **stamped}
+        return self._snapshot(index=self._index, stop=self._stop)
 
     def set_state(self, state: Mapping[str, object]) -> None:
-        parents = record(state["parents"], "seeded mix")
-        self._positions.restored()
-        for key, read in self._reads.items():
-            if (held := parents.get(key)) is not None:
-                read.set_state(record(held, "mixed corpus"))
+        self._restore(state, record(state["parents"], "seeded mix"))
         self._index = integer(state["index"], "seeded mix index")
         self._stop = boolean(state["stop"], "seeded mix stop")
-        restamped(self._stamping, state)
-
-    def close(self) -> None:
-        for read in self._reads.values():
-            read.close()
 
 
 @runtime_checkable
@@ -1329,29 +1228,18 @@ def rewound(start: Mapping[str, object], current: Mapping[str, object]) -> Mappi
     now, open or not, whose counters, every one its stages keep, it takes on as it opens again."""
     if _UNOPENED in start:
         return {_UNOPENED: current.get("parent", current.get(_UNOPENED))}
-    shared = [key for key in start if key in current]
-    parts = _rewound_parts([start[key] for key in shared], [current[key] for key in shared])
-    kept = {**start, **dict(zip(shared, parts, strict=True))}
-    if COUNTER in start and COUNTER in current:
-        kept[COUNTER] = current[COUNTER]
-    return kept
+    return {key: (value if key not in current else current[key] if key == COUNTER else
+                  _rewound_part(value, current[key])) for key, value in start.items()}
 
 
-def _rewound_parts(start: Sequence[object], current: Sequence[object]) -> Sequence[object]:
-    """Each part of a position rewound against its place in `current` (`rewound`): the mappings and
-    the lists and tuples of one length are walked, rebuilt as what they were, and anything else
-    is the iterator's own and kept."""
-    parts: list[object] = []
-    for value, now in zip(start, current, strict=True):
-        if isinstance(value, Mapping) and isinstance(now, Mapping):
-            parts.append(rewound(value, now))
-        elif isinstance(value, (list, tuple)) and isinstance(now, (list, tuple)) and len(value) == len(now):
-            inner = _rewound_parts(value, now)
-            parts.append(list(inner) if isinstance(value, list)
-                         else value._make(inner) if isinstance(value, _NamedTuple) else tuple(inner))
-        else:
-            parts.append(value)
-    return parts
+def _rewound_part(start: object, current: object) -> object:
+    if isinstance(start, Mapping) and isinstance(current, Mapping):
+        return rewound(start, current)
+    if isinstance(start, (list, tuple)) and isinstance(current, (list, tuple)) and len(start) == len(current):
+        parts = [_rewound_part(value, now) for value, now in zip(start, current, strict=True)]
+        return (parts if isinstance(start, list) else start._make(parts) if isinstance(start, _NamedTuple)
+                else tuple(parts))
+    return start
 
 
 def state_counts(state: Mapping[str, object]) -> dict[str, CorpusCounts]:

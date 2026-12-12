@@ -1,6 +1,5 @@
 """Artifact coverage, crash boundaries, duplicate records and bounded admission."""
 
-import contextlib
 import json
 from dataclasses import dataclass, field
 from uuid import uuid4
@@ -120,17 +119,6 @@ class Offset:
     def __call__(self, row):
         self.calls.append(int(row["id"]))
         return {**row, "value": int(row["id"]) + self.offset}
-
-
-def share(data, index: int, count: int, steps: int, state=None):
-    """The ids of `steps` batches share `index` of `count` reads of `data`, from `state` where given,
-    and where it stops."""
-    from dew.data.dataset import DataPartition
-
-    with contextlib.closing(data.train(DataPartition(index=index, count=count))) as reader:
-        if state is not None:
-            reader.set_state(state)
-        return _ids(next(reader) for _ in range(steps)), reader.get_state()
 
 
 def first_batches(chain, read, loading):

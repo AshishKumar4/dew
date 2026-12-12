@@ -4,29 +4,15 @@ and questions: each question's span its instructions, each option's span its mar
 cut to what the row leaves and counted, the question's declared budgets kept, and a position main saved
 under a layout class resuming exactly under the segment layout it is now."""
 
-import itertools
 import json
 from pathlib import Path
 
 import pytest
 
 from dew.data.text import ByteTokenizer
-from dew.decision import Media, Schema, State, Text
 from dew.decision.layout import SegmentLayout, Specials
 
 TOKENIZER = ByteTokenizer()
-
-# One byte each: a label is one token (`ByteTokenizer`).
-
-
-def joint() -> dict[str, SegmentLayout]:
-    """Each joint layout configuration, by name."""
-    schema_first = (Schema(), Text("\n\nSTATE:\n"), Media(), State(render="compact"), Text("\n"))
-    return {f"joint {max_len} {name}{' state ' + str(cap) if cap else ''}": SegmentLayout.joint_row(
-        max_len=max_len, max_state_tokens=cap, **({} if segments is None else {"segments": segments}))
-        for max_len, (name, segments), cap in itertools.product(
-            (16384, 220), (("release", None), ("schema first", schema_first)), (None, 24))}
-
 
 PLANS = Path(__file__).with_name("decision_layout_plans.json")
 """The data plans main wrote, as a position holds them, for a decision chain under each of the three

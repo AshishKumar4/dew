@@ -78,12 +78,6 @@ def tiny_backbone() -> CausalTransformer:
                              max_seq_len=128)
 
 
-def leaves(tree, *path):
-    for name in path:
-        tree = tree[name]
-    return jax.tree.leaves(tree)
-
-
 @attending("xla")
 def test_a_saved_one_question_head_refuses_multi_question_requests(tmp_path):
     """A joint layout may train and batch many one-question rows, but neither the live

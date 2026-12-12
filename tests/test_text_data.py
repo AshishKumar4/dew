@@ -72,22 +72,6 @@ def _documents_corpus(directory, documents, eos_id=0):
 
 
 # ---------------------------------------------------------------------------------
-# The windows of a token stream
-# ---------------------------------------------------------------------------------
-
-DECODED: list[str] = []
-"""The reads a `DecodeCounted` store was asked for its records by."""
-
-
-class DecodeCounted(TokenFiles):
-    """A token store that notes each read its records are asked for (`DECODED`)."""
-
-    def records(self, read):
-        DECODED.append(read)
-        return super().records(read)
-
-
-# ---------------------------------------------------------------------------------
 # Produced token stores
 
 def _exported(text: str) -> np.ndarray:
