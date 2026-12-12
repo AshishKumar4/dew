@@ -34,11 +34,11 @@ from dew.nn.kernels.generation import linear_map
 from dew.nn.kernels.options import program
 from dew.nn.kernels.templates.product import Blocks, Exact, Support, Transposed
 from dew.nn.precision import (
+    EXACT_FLOAT32,
     at_least_fp32,
     biased,
     compensated_add,
     compensated_sum,
-    exact_float32,
     float32_einsum,
     float64_summed,
     power2,
@@ -56,9 +56,9 @@ Issue = Callable[[str, "Operand", "Operand"], jax.Array]
 """A mainloop's product: `issue(name, left, right)` is `left @ right` over the last two axes, in the
 mainloop's own dot, `name` the product its launch's issuer stages it as."""
 
-STATE_PRECISION = exact_float32(None)
+STATE_PRECISION = EXACT_FLOAT32
 """The precision the portable math's products take: a chunk's products carry the recurrent state, whose
-rounding every later chunk reads compounded, so IEEE float32 (`dew.nn.precision.exact_float32`) whatever JAX's
+rounding every later chunk reads compounded, so IEEE float32 (`dew.nn.precision.EXACT_FLOAT32`) whatever JAX's
 configured precision, whose default runs an fp32 product as TF32 on a GPU, far coarser than the fp32
 recurrence. It is the reference the template's
 forms are held to; TF32 stays where the run's default numerics put it, in the ports and the fast forms. A

@@ -233,18 +233,18 @@ def test_a_ternary_weight_product_quantizes_its_activations_as_bitnet_does():
     x_f32 = x_bit.astype(jnp.float32)
     peak = jnp.max(jnp.abs(x_f32), axis=-1)
     safe_peak = jnp.where(peak > 0, peak, jnp.float32(1.0))
-    x_q = jnp.clip(jnp.round(precision.divided(x_f32, safe_peak[:, None]) * jnp.float32(127.0)),
-                   -128.0, 127.0)
+    quotient = precision.correctly_rounded_divide(x_f32, safe_peak[:, None])
+    x_q = jnp.clip(jnp.round(quotient * jnp.float32(127.0)), -128.0, 127.0)
     w_bf16 = w_bit.unscaled(jnp.bfloat16)
     dot_int = jax.lax.dot(x_q.astype(jnp.bfloat16), w_bf16, preferred_element_type=jnp.float32)
-    ref_bit = precision.twice_scaled(precision.divided(dot_int, jnp.float32(127.0)),
+    ref_bit = precision.twice_scaled(precision.correctly_rounded_divide(dot_int, jnp.float32(127.0)),
                                      peak[:, None], w_bit.scale)
     max_col = int(jnp.argmax(jnp.abs(x_bit[1])))
     tan_x = jnp.zeros_like(x_bit).at[1, max_col].set(jnp.bfloat16(1.0))
     dx_exact = (jax.lax.dot(jnp.ones((32, 64), jnp.bfloat16), w_bf16.T,
                             preferred_element_type=jnp.float32) * w_bit.scale).astype(jnp.bfloat16)
-    dscale_exact = jnp.sum(precision.twice_scaled(precision.divided(dot_int, jnp.float32(127.0)),
-                                                  peak[:, None], jnp.float32(1.0)))
+    dscale_exact = jnp.sum(precision.twice_scaled(
+        precision.correctly_rounded_divide(dot_int, jnp.float32(127.0)), peak[:, None], jnp.float32(1.0)))
     jvp_exact = jax.lax.dot(tan_x, w_bf16, preferred_element_type=jnp.float32) * w_bit.scale
     assert np.asarray(dx_exact[1, max_col]) != 0.0
     for interpret in (False, True):
@@ -600,7 +600,7 @@ def test_a_dense_layer_serves_a_packed_ternary_kernel_as_its_ternary_product(use
     # unpacked codes, then the row's largest over 127 and the matrix's scale.
     exact = jax.lax.dot(jnp.asarray(codes, jnp.bfloat16), weights.unscaled(jnp.bfloat16),
                         preferred_element_type=jnp.float32)
-    summed = precision.twice_scaled(precision.divided(exact, jnp.float32(127.0)),
+    summed = precision.twice_scaled(precision.correctly_rounded_divide(exact, jnp.float32(127.0)),
                                     jnp.full((16, 1), 127 * 2.0 ** -7, jnp.float32), jnp.float32(0.5))
     expected = (summed + (bias if use_bias else 0)).astype(jnp.bfloat16).reshape(2, 8, 64)
     np.testing.assert_array_equal(np.asarray(out), np.asarray(expected))

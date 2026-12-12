@@ -26,9 +26,9 @@ from dew.nn.kernels.templates.hooks import NO_HOOK, FieldHook, Hook, Side
 from dew.nn.kernels.templates.narrowing import narrowing_settled
 from dew.nn.nested import nested
 from dew.nn.precision import (
+    EXACT_FLOAT32,
     at_least_fp32,
-    compensated_spread,
-    exact_float32,
+    broadcast_summed,
     float32_einsum,
     lowered_divide,
     power2,
@@ -698,7 +698,7 @@ def walked_initial(initial: "Initial | None") -> "Initial | None":
 def sinks(values: jax.Array, batch: int, queries: int, width: int) -> Initial:
     """Build a valueless `Initial` from per-head `[H]` or per-query `[B, Q, H]` sink logits."""
     wide = at_least_fp32(values.dtype)
-    m = (compensated_spread(values.astype(wide), (batch, values.shape[0], queries), (1,)) if values.ndim == 1
+    m = (broadcast_summed(values.astype(wide), (batch, values.shape[0], queries), (1,)) if values.ndim == 1
          else jnp.swapaxes(values, -1, -2).astype(wide))
     return Initial(m, jnp.ones_like(m), jnp.zeros((*m.shape, width), wide), valueless=True)
 
@@ -1086,10 +1086,10 @@ def prescaled(query: jax.Array, scale: float | None) -> tuple[jax.Array, float, 
     return by_power(query, power), left, power
 
 
-REFERENCE_PRECISION = exact_float32(None)
+REFERENCE_PRECISION = EXACT_FLOAT32
 """The precision the template's reference arithmetic multiplies at (`scores`, `reference` and the algebra's
 declarations, `attention_algebra.softmax_of` and `attention_backward_algebra.softmax_gradients`): the arm
-every gate holds the template's kernels to, so IEEE float32 (`dew.nn.precision.exact_float32`) whatever JAX's
+every gate holds the template's kernels to, so IEEE float32 (`dew.nn.precision.EXACT_FLOAT32`) whatever JAX's
 configured precision, whose default runs an fp32 product as TF32 on an A100 where its compiler fuses the
 product into Triton (drifting far from fp32/float64). The mainloops' own products (`interpreted_dot`, each
 kernel's) follow the run's precision, as every product Dew's runs issue does."""

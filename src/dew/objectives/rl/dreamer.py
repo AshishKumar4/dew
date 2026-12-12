@@ -42,7 +42,7 @@ from dew.inference.models import ReleasesModel
 from dew.nn.activations import logistic, silu
 from dew.nn.categorical import kl_divergence
 from dew.nn.kernels.options import program
-from dew.nn.precision import at_least_fp32, divided
+from dew.nn.precision import at_least_fp32
 from dew.objectives.base import (
     Aux,
     EMASpec,
@@ -154,7 +154,7 @@ class ConvEncoder(nn.Module):
     @nn.compact
     def __call__(self, image: jax.Array) -> jax.Array:
         lead = image.shape[:-3]
-        x = divided(image.reshape(-1, *image.shape[-3:]).astype(self.dtype), 255) - 0.5
+        x = image.reshape(-1, *image.shape[-3:]).astype(self.dtype) / 255 - 0.5
         for stage, mult in enumerate(self.mults):
             x = nn.Conv(self.depth * mult, (self.kernel, self.kernel), padding="SAME", kernel_init=_init(),
                         dtype=self.dtype, param_dtype=at_least_fp32(self.dtype), name=f"cnn{stage}")(x)
@@ -405,7 +405,7 @@ class WorldModel(nn.Module):
         decoded = self.decode(deter, stoch).astype(at_least_fp32(self.dtype))
         if self.image is None:
             return jnp.sum(jnp.square(decoded - symlog(read)), -1)
-        return jnp.sum(jnp.square(decoded - divided(read.astype(decoded.dtype), 255)), (-3, -2, -1))
+        return jnp.sum(jnp.square(decoded - read.astype(decoded.dtype) / 255), (-3, -2, -1))
 
     def reward(self, feature: jax.Array) -> jax.Array:
         return self.reward_logits(self.reward_layers(feature)).astype(at_least_fp32(self.dtype))

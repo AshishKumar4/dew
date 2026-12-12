@@ -59,13 +59,7 @@ from dew.nn.kv_cache import (
 from dew.nn.mixer_base import MixerBase, MixerContext
 from dew.nn.mixers.attention import call_visibility, dense_visibility, group_fields
 from dew.nn.norms import LayerNorm, RMSNorm
-from dew.nn.precision import (
-    at_least_fp32,
-    compensated_add,
-    compensated_sum,
-    float32_dot_general,
-    float32_einsum,
-)
+from dew.nn.precision import at_least_fp32, compensated_add, float32_dot_general, float32_einsum, fp32_sum
 
 # dsa_kpool reads INDEXER and the expanded cache below. Reading the registry
 # contracts from base avoids importing the kind hub back during this module's
@@ -239,14 +233,14 @@ def indexer_kl(scores, query, key, keep, scale: float):
     wide = at_least_fp32(jnp.result_type(scores, query, key))
     summed = indexer_target(query, key, keep, scale, dtype=wide)
     keep = jnp.broadcast_to(keep, summed.shape)
-    target = summed / (compensated_sum(summed, (summed.ndim - 1,))[..., None] + INDEXER_EPS)
+    target = summed / (fp32_sum(summed, (summed.ndim - 1,))[..., None] + INDEXER_EPS)
     # The indexer's softmax over the allowed keys alone, a hidden key no score at all (the least finite score
     # tied an allowed key's there and took its share, train 1345's F1); a row that allows none uniform over
     # every key, as the teacher's (`indexer_log_target`) and the reference's.
     seen = jnp.any(keep, axis=-1, keepdims=True)
     indexer = jax.nn.softmax(jnp.where(seen, jnp.where(keep, scores.astype(wide), -jnp.inf), 0), axis=-1)
     divergence = target * (jnp.log(target + INDEXER_EPS) - jnp.log(indexer + INDEXER_EPS))
-    return compensated_sum(divergence, (divergence.ndim - 1,))
+    return fp32_sum(divergence, (divergence.ndim - 1,))
 
 
 def _rotate(interleave: bool, part, freqs_cos, freqs_sin):

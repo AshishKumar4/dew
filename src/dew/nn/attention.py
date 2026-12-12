@@ -90,11 +90,11 @@ from .precision import (
     at_least_fp32,
     at_precision,
     capped_logits,
-    compensated_sum,
     configurable_precision,
     configured_precision,
     exact_products,
     float32_einsum,
+    fp32_sum,
     sums_in_float64,
 )
 from .precision_values import asks_default_precision
@@ -633,9 +633,8 @@ def weighted_values(equation, weights, value, *, precision=None) -> jax.Array:
     `equation` is flax's value product, '...hqk,...khd->...qhd'; a CPU under
     Dew's tests sums an fp32 one in float64 and rounds once (`precision.accumulated`).
     A CPU's fp32 product over more keys than `VALUE_BLOCK`, summed in fp32, sums
-    each block of keys apart and joins the blocks' sums once, compensated
-    (`compensated_sum`): one dot over a long fp32 sum accumulates more rounding
-    error than blocked CPU summation. The one dot stays where its sum is already one
+    each block of keys apart and joins the blocks' sums (`fp32_sum`): one dot over a long fp32 sum
+    accumulates more rounding error than blocked CPU summation. The one dot stays where its sum is already one
     float64 sum rounded once (`precision.sums_in_float64`), on an accelerator,
     for a 16-bit product, and where a mesh's Explicit axes split the keys (a
     block of them need not divide the split). jax.nn's xla attention, which
@@ -660,7 +659,7 @@ def weighted_values(equation, weights, value, *, precision=None) -> jax.Array:
         sums = [float32_einsum(equation, weights[..., start:start + VALUE_BLOCK],
                                value[..., start:start + VALUE_BLOCK, :, :], precision=precision)
                 for start in range(0, keys, VALUE_BLOCK)]
-        return compensated_sum(jnp.stack(sums), (0,))
+        return fp32_sum(jnp.stack(sums), (0,))
 
     # Called eagerly, dispatch on the operands' committed platform rather than the ambient default.
     with committed_context((weights, value)):

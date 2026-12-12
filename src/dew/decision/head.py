@@ -45,7 +45,6 @@ from dew.nn.precision import (
     at_least_fp32,
     capped_logits,
     computed_einsum,
-    divided,
     scaled_logits,
     span_means,
 )
@@ -751,9 +750,8 @@ class SlotReadout(_TypedHead):
         score = computed_einsum("bqd,kd->bqk", answers, slots[:real], dtype=compute)
         query = computed_einsum("bqd,hd->bqh", answers, q, dtype=compute)
         key = computed_einsum("bqkd,hd->bqkh", pooled, k, dtype=compute)
-        # IEEE division: XLA takes a division by a constant as a product with its rounded reciprocal.
-        scores = score + divided(computed_einsum("bqh,bqkh->bqk", query, key, dtype=compute),
-                                 math.sqrt(self.head_dim))
+        scores = score + (computed_einsum("bqh,bqkh->bqk", query, key, dtype=compute)
+                          / math.sqrt(self.head_dim))
         return _past_labels(scores, width)
 
 
