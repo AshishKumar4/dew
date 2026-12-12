@@ -107,7 +107,6 @@ _ENCODED_KEY = "dew-key-"
 _STRING_OR_ATTRIBUTES = re.compile(r'"(?:[^"\\]|\\.)*"|(?<![\w.\-])frontend_attributes=\{', re.S)
 _KEY_END = re.compile(r'=\s*(?=["{])')
 _PAST_KEY = re.compile(r"[}\n]")
-_SPACE = re.compile(r"\s*")
 _STRING = re.compile(r'"(?:[^"\\]|\\.)*"', re.S)
 
 
@@ -156,7 +155,7 @@ def _readable_keys(text: str) -> tuple[str, bool]:
     while found is not None:
         at = found.end()
         if found.group().startswith("frontend_attributes"):
-            while (at := _SPACE.match(text, at).end()) < len(text) and text[at] != "}":
+            while (at := _past_space(text, at)) < len(text) and text[at] != "}":
                 lexed = _LEXED_KEY.match(text, at)
                 if lexed is not None and text.startswith("=", lexed.end()):
                     end = lexed.end()
@@ -171,15 +170,22 @@ def _readable_keys(text: str) -> tuple[str, bool]:
                     pieces += [text[kept:at], _ENCODED_KEY, key.encode().hex()]
                     kept = end
                     encoded = True
-                value = _SPACE.match(text, end + 1).end()
+                value = _past_space(text, end + 1)
                 if not text.startswith(('"', "{"), value):
                     break
-                at = _SPACE.match(text, _value_end(text, value)).end()
+                at = _past_space(text, _value_end(text, value))
                 if not text.startswith(",", at):
                     break
                 at += 1
         found = _STRING_OR_ATTRIBUTES.search(text, at)
     return "".join([*pieces, text[kept:]]), encoded
+
+
+def _past_space(text: str, at: int) -> int:
+    """The index of the first character of `text` at or past `at` that is no whitespace."""
+    while at < len(text) and text[at].isspace():
+        at += 1
+    return at
 
 
 def _value_end(text: str, start: int) -> int:
