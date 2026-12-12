@@ -158,9 +158,8 @@ def held_lm_trainer(container=dict, advanced=None, **settings):
                    **settings), objective, weights
 
 
-def trained_lm(container, directory, steps):
+def trained_lm(container, directory, batch, steps):
     trainer, _, _ = held_lm_trainer(container, checkpoints=Checkpoints(str(directory)))
-    batch = {"text": jnp.tile(jnp.arange(1, 6, dtype=jnp.int32)[None], (jax.device_count(), 1))}
     state = trainer.place()[0]
     step = trainer.compile(state, batch)
     for _ in range(steps):
@@ -181,10 +180,11 @@ def test_native_frozen_variables_train_save_and_resume_as_plain_ones(tmp_path):
     shaped, _, _ = held_lm_trainer(lambda weights: jax.eval_shape(source, weights))
     concrete, _, _ = held_lm_trainer(source)
     assert shaped.validate(batch).device_bytes == concrete.validate(batch).device_bytes
-    frozen = trained_lm(frozen_dict, tmp_path / "frozen", 2)
+    frozen = trained_lm(frozen_dict, tmp_path / "frozen", batch, 2)
     assert type(frozen.variables) is dict and type(frozen.variables["params"]) is dict
-    resumed = trained_lm(frozen_dict, tmp_path / "frozen", 2)
-    plain = trained_lm(dict, tmp_path / "plain", 4)
+    assert_orbax_read(tmp_path / "frozen", frozen)
+    resumed = trained_lm(frozen_dict, tmp_path / "frozen", batch, 2)
+    plain = trained_lm(dict, tmp_path / "plain", batch, 4)
     assert int(resumed.step) == 4
     for got, want in zip(jax.tree.leaves((resumed.variables, resumed.opt_state)),
                          jax.tree.leaves((plain.variables, plain.opt_state)), strict=True):
@@ -195,18 +195,18 @@ def test_native_frozen_variables_train_save_and_resume_as_plain_ones(tmp_path):
         variables=frozen_dict(supplied.variables))).step) == 1
 
 
-def test_a_runs_checkpoint_opens_with_orbax_alone(tmp_path):
+def assert_orbax_read(directory, state):
     """Restore both items with plain Orbax and decode the typed key and EMA bit for bit."""
     import orbax.checkpoint as ocp
 
-    state = trained_lm(dict, tmp_path, 2)
     items = ("model", "resume")
-    manager = ocp.CheckpointManager(str(tmp_path), item_handlers={
+    manager = ocp.CheckpointManager(str(directory), item_handlers={
         name: ocp.PyTreeCheckpointHandler() for name in items})
     read = manager.restore(manager.latest_step(), args=ocp.args.Composite(**{
         name: ocp.args.PyTreeRestore() for name in items}))
     tree = {name: value for item in items for name, value in dict(read[item]).items()}
     custom = manager.metadata(manager.latest_step()).custom_metadata
+    manager.close()
     deltas = custom["deltas"]["ema"]
     assert int(tree["step"]) == int(state.step) == 2
     (impl,) = custom["keys"].values()
@@ -367,66 +367,54 @@ class Counted(Objective):
         return loss, Aux({}, variables={"stats": {"seen": variables["stats"]["seen"] + 1}})
 
 
-MAPPINGS = {"dict": dict, "frozen": frozen_dict, "ordered": collections.OrderedDict}
-"""The kinds of mapping a caller's tree may hold its collections in."""
-
-
-def held_count(kind: str, container: str, count) -> dict:
-    """A `stats` collection of `count`, `{"count": count}` in a mapping of `kind`, as `container` holds
-    it: the mapping itself, or in a list or a tuple."""
-    node = MAPPINGS[kind]({"count": count})
-    return {"seen": node if container == "mapping" else [node] if container == "list" else (node,)}
-
-
-def counted(stats):
-    """The count `held_count` holds."""
-    seen = stats["seen"]
-    return (seen if isinstance(seen, Mapping) else seen[0])["count"]
+def held_counts(mixed, stats=None, increment=0):
+    """Exercise each mapping directly and nested in a sequence in the same mutable collection."""
+    held = {}
+    for kind in (dict, frozen_dict, collections.OrderedDict):
+        name = kind.__name__
+        make = kind if mixed else dict
+        if stats is None:
+            values = (jnp.zeros(()) for _ in range(3))
+        else:
+            values = (leaf + increment for leaf in jax.tree.leaves(stats[name]))
+        direct, listed, paired = (make({"count": value}) for value in values)
+        held[name] = (direct, [listed], (paired,))
+    return held
 
 
 class Kinded(Counted):
-    """`Counted`, its count starting in mappings of `started`'s kind and written back in `written`'s,
-    each held as `container` holds it (`held_count`)."""
-
-    def __init__(self, started: str, written: str, container: str):
-        self.started, self.written, self.container = started, written, container
+    def __init__(self, entry):
+        self.entry = entry
 
     def fresh_variables(self, key, held):
-        stats = held_count(self.started, self.container, jnp.zeros(()))
-        return {"params": {"w": jnp.ones((2,))}, "stats": stats}
+        return {"params": {"w": jnp.ones((2,))}, "stats": held_counts(self.entry == "init")}
 
     def loss(self, variables, batch, step):
         loss = jnp.sum(variables["params"]["w"] ** 2)
-        stats = held_count(self.written, self.container, counted(variables["stats"]) + 1)
+        stats = held_counts(self.entry == "write-back", variables["stats"], 1)
         return loss, Aux({}, variables={"stats": stats})
 
 
-@pytest.mark.parametrize("container", ["mapping", "list", "tuple"])
-@pytest.mark.parametrize("kind", list(MAPPINGS))
 @pytest.mark.parametrize("entry", ["init", "supplied", "write-back"])
-def test_a_tree_of_any_kind_of_mapping_is_held_as_dicts_where_it_enters(tmp_path, entry, kind, container):
-    """A tree a run is handed holds its collections in any kind of mapping (a dict, a Flax
-    `FrozenDict`, an `OrderedDict`), under a list or a tuple too: where the objective's init returns
-    it, where a supplied state holds it and where the loss writes it back, the state holds it as
-    dicts, so every step's tree has one structure and the run counts every step; the collection is no
-    parameter the optimizer holds moments of, and its checkpoint restores its count."""
-    objective = Kinded(kind if entry == "init" else "dict", kind if entry == "write-back" else "dict",
-                       container)
+def test_a_tree_of_any_kind_of_mapping_is_held_as_dicts_where_it_enters(tmp_path, entry):
+    """All three entry paths normalize mutable mappings, including those in lists and tuples."""
+    objective = Kinded(entry)
     trainer = make_trainer(tmp_path, objective=objective, optimizer=optax.adamw(1e-2, weight_decay=1.0))
     supplied = None
     if entry == "supplied":
         initial = trainer.initial_state()
-        stats = held_count(kind, container, counted(initial.variables["stats"]))
-        supplied = dataclasses.replace(initial, variables={**initial.variables, "stats": stats})
+        stats = held_counts(True, initial.variables["stats"])
+        supplied = initial.replace(variables={**initial.variables, "stats": stats})
     state = trainer.fit(dataset(), steps=3, log_every=1, state=supplied)
     others = [node for node in jax.tree.leaves(
         state, is_leaf=lambda node: isinstance(node, Mapping) and type(node) is not dict)
         if isinstance(node, Mapping)]
-    assert not others and float(counted(state.variables["stats"])) == 3.0
+    assert not others
     assert set(state.opt_state[0].mu) == {"w"}
     trainer.checkpoints.wait()
     restored, _ = trainer.checkpoints.restore()
-    assert float(counted(restored["variables"]["stats"])) == 3.0
+    for variables in (state.variables, restored["variables"]):
+        assert [float(x) for x in jax.tree.leaves(variables["stats"])] == [3.0] * 9
 
 
 @jax.tree_util.register_pytree_node_class

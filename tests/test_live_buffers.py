@@ -167,13 +167,15 @@ def test_each_result_of_an_op_of_several_is_named_by_its_own_names():
 
     from dew.training.live_buffers import _value_named
 
-    def ordered(keys, values):
-        k, v = jax.lax.sort_key_val(keys, values)
-        return k, ad_checkpoint.checkpoint_name(ad_checkpoint.checkpoint_name(v, "values"), "rows,cols")
+    def ordered(keys, table):
+        k, v = jax.lax.sort_key_val(keys, jnp.arange(keys.size))
+        v = ad_checkpoint.checkpoint_name(ad_checkpoint.checkpoint_name(v, "values"), "rows,cols")
+        return k, v, table[v]
 
     # Integer names are placed directly on sort results, with no floating-point precision anchor.
     x = jax.ShapeDtypeStruct((8,), jnp.int32)
-    lowered = jax.jit(ordered).lower(x, x).compiler_ir(dialect="hlo")
+    table = jax.ShapeDtypeStruct((16, 4), jnp.float32)
+    lowered = jax.jit(ordered).lower(x, table).compiler_ir(dialect="hlo")
     assignment = read(empty_assignment(), lowered.as_serialized_hlo_module_proto())
 
     def names(loaded, instruction):
@@ -182,6 +184,9 @@ def test_each_result_of_an_op_of_several_is_named_by_its_own_names():
     projected = {op.tuple_index: names(assignment, op) for op in assignment.instructions.values()
                  if op.opcode == "get-tuple-element"}
     assert projected == {0: (), 1: ("rows,cols", "values")}
+    # Expert dispatch gathers one row per sorted slot, even when the permutation starts as an iota.
+    gathered, = (op for op in assignment.instructions.values() if op.opcode == "gather")
+    assert assignment.descended[gathered.id] == ({(0, 0)}, {(1, 1)})
 
     module = module_bytes(
         "HloModule outputs\n\nmade {\n  x = f32[8]{0} parameter(0)\n  y = f32[8]{0} parameter(1)\n"
