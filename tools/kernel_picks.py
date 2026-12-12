@@ -26,7 +26,6 @@ import json
 import jax
 import jax.numpy as jnp
 import optax
-import tokamax
 from benchmark_cases import checkpoint_fields
 
 from dew import _cache
@@ -88,17 +87,16 @@ def main() -> None:
     # A store exists once a launch has been measured on this GPU model: a step with no Pallas launch
     # there (the dense 1.1B on an RTX PRO 6000 Blackwell) leaves none, read as none (a bucket's too).
     path = _cache.kernel_picks_path(jax.devices()[0].device_kind)
-    stored = list(tuning._read(path)[0].values())
-    for ba, timings in stored:
-        fastest = timings.prune()
-        print(json.dumps({"kernel": type(ba.op).__name__, "key": str(dict(ba.autotuning_cache_key)),
-                          "config": str(fastest.fastest_config),
-                          "ms": min(data.median_evaluation_time_ms for data in fastest.values()
-                                    if isinstance(data, tokamax.BenchmarkData))}))
+    stored, _ = tuning._read(path)
+    for ba, _, timings in stored.values():
+        if timings:
+            config = timings.fastest_config
+            print(json.dumps({"kernel": type(ba.op).__name__, "key": str(dict(ba.autotuning_cache_key)),
+                              "config": str(config), "ms": timings[config].median_evaluation_time_ms}))
     # The step's launches beside the store's: a launch none of whose configs ran is in the first count
     # alone, and takes its heuristic config in every run.
     print(json.dumps({"store": path, "launches": len(stored), "step_launches": len(launches)}))
-    for gap in tuning.gaps(jax.devices()[0].device_kind):
+    for gap in tuning._gaps(stored):
         print(json.dumps({"gap": gap.kernel, "key": gap.key, "derived": str(gap.derived),
                           "picked": str(gap.picked), "derived_ms": gap.derived_ms, "picked_ms": gap.picked_ms,
                           "gain": gap.gain}))

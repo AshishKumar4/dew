@@ -82,16 +82,18 @@ class Timings(dict):
     @property
     def fastest_config(self) -> Hashable:
         """The config of least median time; a mapping with none that ran raises naming its failures."""
-        ran = [(config, timing) for config, timing in self.items()
-               if isinstance(timing, tokamax.BenchmarkData)]
-        if not ran:
+        best = min(self._ran(), key=lambda pair: pair[1].median_evaluation_time_ms, default=None)
+        if best is None:
             raise ValueError(f"no config ran: {list(self.values())}")
-        return min(ran, key=lambda pair: pair[1].median_evaluation_time_ms)[0]
+        return best[0]
+
+    def _ran(self) -> Iterator[tuple[Hashable, tokamax.BenchmarkData]]:
+        return ((config, timing) for config, timing in self.items()
+                if isinstance(timing, tokamax.BenchmarkData))
 
     def prune_errors(self) -> Timings:
         """The configs that ran."""
-        return Timings({config: timing for config, timing in self.items()
-                        if isinstance(timing, tokamax.BenchmarkData)})
+        return Timings(self._ran())
 
     def prune(self) -> Timings:
         """The fastest config alone."""
@@ -245,28 +247,21 @@ def _dataclass(stored: dict) -> Rebuilt:
     return cls(**{name: decoded(field) for name, field in fields.items()})
 
 
-def _collected(tag: str, made: Callable[[Iterable], Rebuilt]) -> Callable[[dict], Rebuilt]:
-    """A stored collection of `tag` rebuilt by `made` from its elements, each decoded (a tuple's, a
-    frozenset's)."""
-    def rebuilt(stored: dict) -> Rebuilt:
-        elements = stored.get(tag)
-        if not isinstance(elements, list):
-            raise Unreadable(f"a stored {tag} is no list: {elements!r}")
-        return made(decoded(element) for element in elements)
-
-    return rebuilt
+def _elements(stored: dict, tag: str) -> list:
+    elements = stored.get(tag)
+    if not isinstance(elements, list):
+        raise Unreadable(f"a stored {tag} is no list: {elements!r}")
+    return elements
 
 
-def _mapping(stored: dict) -> dict:
-    pairs = stored.get("mapping")
-    if not isinstance(pairs, list):
-        raise Unreadable(f"a stored mapping is no list of pairs: {pairs!r}")
-    rebuilt = {}
-    for pair in pairs:
+def _pairs(entries: object) -> Iterator[tuple[Hashable, JSON]]:
+    """The keyed entries shared by stored mappings and timing tables."""
+    if not isinstance(entries, list):
+        raise Unreadable(f"expected a stored list of pairs: {entries!r}")
+    for pair in entries:
         if not isinstance(pair, list) or len(pair) != 2:
-            raise Unreadable(f"a stored mapping's entry is no pair: {pair!r}")
-        rebuilt[_key(decoded(pair[0]))] = decoded(pair[1])
-    return rebuilt
+            raise Unreadable(f"expected a stored pair: {pair!r}")
+        yield _key(decoded(pair[0])), pair[1]
 
 
 def _field[T](reader: Callable[[_records.JSON, str], T], value: _records.JSON, key: str) -> T:
@@ -295,10 +290,12 @@ def _dtype(name: str) -> np.dtype:
         raise Unreadable(f"no dtype {name!r} in this checkout") from error
 
 
-def _key(value: Rebuilt) -> Hashable:
-    """`value` as a mapping's key or a config, which hash: a list or a mapping does not."""
-    if isinstance(value, (list, dict)):
-        raise Unreadable(f"expected a hashable value in a kernel's picks: {value!r}")
+def _key(value: object) -> Hashable:
+    """A tuple or frozen config can contain a field that no longer hashes."""
+    try:
+        hash(value)
+    except TypeError as error:
+        raise Unreadable(f"expected a hashable value in a kernel's picks: {value!r}") from error
     return value
 
 
@@ -371,13 +368,15 @@ _KINDS = (
          beside=lambda value: {"fields": {field.name: encoded(getattr(value, field.name))
                                           for field in dataclasses.fields(value) if field.init}}),
     _Kind("tuple", lambda value: isinstance(value, tuple), lambda value: [encoded(e) for e in value],
-          _collected("tuple", tuple)),
+         lambda stored: tuple(map(decoded, _elements(stored, "tuple")))),
     # A frozenset by its members in one order (their JSON's), so equal sets write equal JSON.
     _Kind("frozenset", lambda value: isinstance(value, frozenset),
          lambda value: sorted((encoded(member) for member in value), key=lambda member: json.dumps(
-             member, sort_keys=True)), _collected("frozenset", frozenset)),
+             member, sort_keys=True)),
+         lambda stored: frozenset(_key(decoded(e)) for e in _elements(stored, "frozenset"))),
     _Kind("mapping", lambda value: isinstance(value, Mapping),
-         lambda value: [[encoded(key), encoded(entry)] for key, entry in value.items()], _mapping),
+         lambda value: [[encoded(key), encoded(entry)] for key, entry in value.items()],
+         lambda stored: {key: decoded(value) for key, value in _pairs(stored.get("mapping"))}),
 )
 """Each kind of value the picks' JSON holds but a scalar's and a list's, in the order a value is matched
 against them (`encoded`) and a stored object read by its tag (`decoded`)."""
@@ -443,28 +442,24 @@ if {field.name for field in dataclasses.fields(tokamax.BenchmarkData)} != _TIMIN
 def _timings_json(timings: Timings) -> list[JSON]:
     """The configs that ran and every field of their times, as JSON (`_timing_json`), which `_timings`
     reads back."""
-    return [[encoded(config), _timing_json(timing)] for config, timing in timings.prune_errors().items()]
+    return [[encoded(config), _timing_json(timing)] for config, timing in timings._ran()]
 
 
 def _timings(entries: object) -> Timings:
     """The timings `_timings_json` wrote (`_timing`); `Unreadable` where they are not."""
-    if not isinstance(entries, list):
-        raise Unreadable(f"stored timings are no list: {entries!r}")
-    measured: dict[Hashable, tokamax.BenchmarkData | Exception] = {}
-    for pair in entries:
-        if not (isinstance(pair, list) and len(pair) == 2 and isinstance(pair[1], dict)
-                and set(pair[1]) == _TIMING_FIELDS):
-            raise Unreadable(f"a stored timing is not this checkout's: {pair!r}")
-        config, fields = pair
-        measured[_key(decoded(config))] = _timing(fields)
-    return Timings(measured)
+    measured = Timings()
+    for config, fields in _pairs(entries):
+        if not isinstance(fields, dict) or set(fields) != _TIMING_FIELDS:
+            raise Unreadable(f"a stored timing is not this checkout's: {fields!r}")
+        measured[config] = _timing(fields)
+    return measured
 
 
 def dumps_picks(device_kind: str, picks) -> str:
     """`picks`, `(launch, Timings)` pairs measured on GPUs of `device_kind`, as the JSON Dew stores
     them (`_read`): each launch with its derived config (`gaps`) and the configs that ran, in its jax's
     own file (`cache.kernel_picks_path`)."""
-    return _picks_json(device_kind, [_entry(ba, timings) for ba, timings in picks])
+    return _picks_json(device_kind, [_entry(_described(ba), timings) for ba, timings in picks])
 
 
 def _picks_json(device_kind: str, entries: list[dict[str, JSON]]) -> str:
@@ -472,10 +467,9 @@ def _picks_json(device_kind: str, entries: list[dict[str, JSON]]) -> str:
     return json.dumps({"device_kind": device_kind, "data": entries})
 
 
-def _entry(ba: tokamax.BoundArguments, timings: Timings) -> dict[str, JSON]:
-    """One launch's stored entry (`dumps_picks`): the launch, its derived config (`_described`) and its
-    timings."""
-    return {**_described(ba), "timings": _timings_json(timings)}
+def _entry(description: dict[str, JSON], timings: Timings) -> dict[str, JSON]:
+    """One described launch with all its successful measurements."""
+    return {**description, "timings": _timings_json(timings)}
 
 
 def _described(ba: tokamax.BoundArguments, admission: tuning_evidence.Admission | None = None
@@ -512,16 +506,26 @@ class Gap:
 def gaps(device_kind: str) -> list[Gap]:
     """The launches stored for GPUs of `device_kind` under this jax whose derived config lost
     (`Gap`), each named once."""
+    return _gaps(_read(_cache.kernel_picks_path(device_kind))[0])
+
+
+def _gaps(stored: _Store) -> list[Gap]:
     found = []
-    ours, _ = _looked_up(_cache.kernel_picks_path(device_kind))
-    for _, entry, (ba, timings) in ours:
-        derived, fastest = _key(decoded(entry["derived"])), timings.fastest_config
-        if fastest == derived:
+    for launch, entry, timings in stored.values():
+        if not timings or "derived" not in entry:
             continue
-        time = timings.get(derived)
-        found.append(Gap(type(ba.op).__name__, str(dict(ba.autotuning_cache_key)), derived, fastest,
-                         time.median_evaluation_time_ms if isinstance(time, tokamax.BenchmarkData) else None,
-                         timings[fastest].median_evaluation_time_ms))
+        try:
+            derived = _key(decoded(entry["derived"]))
+        except Unreadable:
+            # A previous checkout's derivation may have retired while its measurements are still usable.
+            continue
+        fastest = timings.fastest_config
+        if fastest != derived:
+            time = timings.get(derived)
+            key = str(dict(launch.autotuning_cache_key))
+            found.append(Gap(type(launch.op).__name__, key, derived, fastest,
+                             None if time is None else time.median_evaluation_time_ms,
+                             timings[fastest].median_evaluation_time_ms))
     return found
 
 
@@ -1525,22 +1529,30 @@ def _benchmarks(read: Mapping, programs: Mapping) -> dict[Hashable, tokamax.Benc
             for config, (runs, lowering, compiled_ms) in read.items()}
 
 
-Keyed = dict[tuple[tokamax.Op, Hashable], tuple[tokamax.BoundArguments, Timings]]
-"""Launches by their op and cache key, each with its timings (`_keyed`)."""
-
 Launch = tuple[KernelOp, tokamax.BoundArguments]
 """One launch a lowering traced, its op and keyed arguments (`seen`)."""
 
-
-def _keyed(timed) -> Keyed:
-    """Each of the `(launch, timings)` pairs `timed` by its key (`_launch_key`)."""
-    return {_launch_key(ba): (ba, timings) for ba, timings in timed}
+type _LaunchKey = tuple[tokamax.Op, Hashable]
+type _Fresh = Mapping[_LaunchKey, tuple[dict[str, JSON], Timings]]
 
 
-def _stored_key(ba: tokamax.BoundArguments) -> tuple[tokamax.Op, Hashable]:
-    """A stored launch's key (`_launch_key`), hashed as the store's lookups hash it; `Unreadable` where its
-    arguments key as no launch of this checkout's: an operand its kernel's key here refuses or a value no key
-    holds, as another checkout's entry may hold. A fresh launch's key raises its own error (`_keyed`)."""
+class _Pick(NamedTuple):
+    """Preserve a launch's exact JSON when another launch is remeasured, including its original hooks."""
+    launch: tokamax.BoundArguments
+    entry: dict[str, JSON]
+    timings: Timings
+
+
+type _Store = dict[_LaunchKey, _Pick]
+
+
+def _launch_key(ba: tokamax.BoundArguments) -> _LaunchKey:
+    """A launch's key in the picks store, a stored launch's and a fresh one's alike."""
+    return ba.op, ba.autotuning_cache_key
+
+
+def _stored_key(ba: tokamax.BoundArguments) -> _LaunchKey:
+    """Only a saved launch can carry another checkout's operand types or unhashable fields."""
     try:
         key = _launch_key(ba)
         hash(key)
@@ -1550,53 +1562,24 @@ def _stored_key(ba: tokamax.BoundArguments) -> tuple[tokamax.Op, Hashable]:
                          f"{error}") from error
 
 
-def _launch_key(ba: tokamax.BoundArguments) -> tuple[tokamax.Op, Hashable]:
-    """A launch's key in the picks store, a stored launch's and a fresh one's alike: its op and cache key,
-    which binds its arguments to this checkout's signature of its kernel (ValueError where they do not)."""
-    return ba.op, ba.autotuning_cache_key
-
-
-def _kernel_launches(launches: Keyed):
-    """`launches`' launches of Dew's kernels, each `(op, key, timings)`: every config of it that ran, so a
-    settlement takes the fastest each of its calls takes (`_usable`), its launch the fastest of all."""
-    for (op, key), (_, timings) in launches.items():
-        if isinstance(op, KernelOp) and (ran := timings.prune_errors()):
-            yield op, key, ran
-
-
-def _read(path: str) -> tuple[Keyed, list]:
-    """The launches stored at `path` that this checkout's kernels read (`_keyed`), and, as JSON, the stored
-    entries they do not (another checkout's launches), which a write keeps as they are. An entry is read
-    only where its argument names are exactly its kernel's parameters; each launch is read alone, so one
-    this checkout cannot read leaves the others readable. A missing or non-JSON file holds nothing."""
-    ours, foreign = _looked_up(path)
-    return {key: launch for key, _, launch in ours}, foreign
-
-
-def _looked_up(path: str) -> tuple[list[tuple[tuple, dict, tuple[tokamax.BoundArguments, Timings]]], list]:
-    """`_partitioned` as a lookup reads it: none where this process cannot read the store; `_store` raises."""
+def _read(path: str) -> tuple[_Store, list]:
+    """A failed lookup measures anew. A writer must read its predecessor or fail."""
     try:
         return _partitioned(path, _contents(path))
     except OSError as unread:
         _log.warning("the kernel picks at %s cannot be read, so they are measured anew: %s", path, unread)
-        return [], []
+        return {}, []
 
 
-def _partitioned(path: str, held: bytes | None
-                 ) -> tuple[list[tuple[tuple, dict, tuple[tokamax.BoundArguments, Timings]]], list]:
-    """The entries of the store at `path` holding `held` (`_contents`) this checkout reads, each with its key
-    (`_launch_key`), as written and its launch and timings, and the entries it does not (`_read`), another
-    checkout's."""
-    ours, foreign = [], []
+def _partitioned(path: str, held: bytes | None) -> tuple[_Store, list]:
+    """Read each launch independently. Keep a foreign entry intact for the checkout that wrote it."""
+    ours: _Store = {}
+    foreign = []
     for entry in _stored(path, held):
-        if not isinstance(entry, dict):
-            foreign.append(entry)
-            continue
         try:
-            # Its timings read before its key: an entry of another checkout's timings is another's, whatever
-            # its arguments key as here.
-            launch, timings = _launch(entry), _timings(entry.get("timings"))
-            ours.append((_stored_key(launch), entry, (launch, timings)))
+            launch = _launch(entry)
+            timings = _timings(entry.get("timings"))
+            ours[_stored_key(launch)] = _Pick(launch, entry, timings)
         except Unreadable:
             foreign.append(entry)
     return ours, foreign
@@ -1670,46 +1653,38 @@ def _stored_picks(kind: str) -> dict[tuple[tokamax.Op, str], _Picks]:
         return {}
     stored, _ = _read(_cache.kernel_picks_path(kind))
     picks: dict[tuple[tokamax.Op, str], _Picks] = {}
-    for op, key, fastest in _kernel_launches(stored):
-        picks.setdefault((_identity(op), kind), _Picks())[key] = fastest
+    for (op, key), pick in stored.items():
+        if isinstance(op, KernelOp) and pick.timings:
+            picks.setdefault((_identity(op), kind), _Picks())[key] = pick.timings
     return picks
 
 
-def _store(device_kind: str, fresh: Mapping[tuple[tokamax.Op, Hashable], tuple[dict[str, JSON], Timings]]
-           ) -> None:
-    """Merge the `fresh` launches (each as its `_described` entry with the timings just measured), keyed by
-    `_launch_key`, into the stored picks for GPUs of `device_kind`, one writer at a time: fresh timings merged
-    into those the store holds when written (each config measured again replaced), encoded once, so a writer
-    that measured a narrower space keeps what another stored since it read. Every other entry is kept as
-    written: one this checkout does not read (`_read`), and one it reads, whose derived config is the one its
-    timings were measured beside and whose hooks are their traced keys, which no derivation takes. The file
-    is replaced whole (`write_atomically`), so no reader on the shared filesystem sees a part of it. A
-    bucket, which holds no lock, keeps a merge only over the version it was read from (`_published`): one
-    another writer replaced since is read and merged again."""
+def _store(device_kind: str, fresh: _Fresh) -> None:
+    """Merge into the latest version under a file lock or the bucket's conditional write. If another
+    writer wins a bucket race, recompute the merge against the new version."""
     path = _cache.kernel_picks_path(device_kind)
+
+    def merged(held: bytes | None) -> str:
+        stored, foreign = _partitioned(path, held)
+        entries = []
+        for key, (description, timings) in fresh.items():
+            # A failed rerun never erases a timing. Narrow searches keep other configs' measurements.
+            previous = stored.pop(key, None)
+            ran = timings.prune_errors()
+            if previous is not None:
+                ran = Timings({**previous.timings, **ran})
+            entries.append(_entry(description, ran))
+        return _picks_json(device_kind, [*(pick.entry for pick in stored.values()), *entries, *foreign])
+
     if is_uri(path):
         while True:
             held = _versioned(path)
-            merged = _merged(device_kind, fresh, _partitioned(path, None if held is None else held[0]))
-            if _published(path, merged.encode(), None if held is None else held[1]):
+            data, version = (None, None) if held is None else held
+            if _published(path, merged(data).encode(), version):
                 return
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with filelock.FileLock(path + '.lock'):
-        write_atomically(path, _merged(device_kind, fresh, _partitioned(path, _contents(path))))
-
-
-def _merged(device_kind: str, fresh: Mapping[tuple[tokamax.Op, Hashable], tuple[dict[str, JSON], Timings]],
-            stored: tuple[list[tuple[tuple, dict, tuple[tokamax.BoundArguments, Timings]]], list]) -> str:
-    """The picks store for `device_kind` of the `stored` entries (`_partitioned`) with the `fresh` launches
-    merged in (`_store`)."""
-    ours, foreign = stored
-    kept = {key: (entry, timings) for key, entry, (_, timings) in ours}
-    # Only what ran merges: a config that failed again never erases its stored timing.
-    merged = [{**described, "timings": _timings_json(Timings({**kept[key][1], **timings.prune_errors()})
-                                                     if key in kept else timings.prune_errors())}
-              for key, (described, timings) in fresh.items()]
-    entries = [*(entry for key, (entry, _) in kept.items() if key not in fresh), *merged, *foreign]
-    return _picks_json(device_kind, entries)
+        write_atomically(path, merged(_contents(path)))
 
 
 _RECORDS: dict[tuple[str, str, str], _records.JSON] = {}
@@ -2056,10 +2031,9 @@ def tuned(lower: Callable[[], jax.stages.Lowered], *, measure: bool = False) -> 
             lowered = lower()
         reached = reach(found, lowered)
         # Every process the same reach before any returns or raises: one settles only beside its peers.
-        _agreed_reach(reached)
-        if measure and not reached.launches and reached.foreign:
+        _settle(reached, measurer=measurer)
+        if measure and not reached.observed and reached.foreign:
             raise Untunable(reached.foreign)
-        _settle(reached.observed, measurer=measurer)
         if _cache.KERNEL_TUNES.get_global() != tunes:
             # A config changed: the program lowered again, its reach its own.
             with seen() as found:
@@ -2086,9 +2060,11 @@ class Reach(NamedTuple):
 
     @property
     def launches(self) -> list[Observed]:
-        """Each distinct launch reached (`_distinct`), as first traced: the launches `tune` settles and
-        `tools/kernel_picks.py` counts."""
-        return _distinct(self.observed)
+        """The first call of every launch, in trace order, as counted by `tools/kernel_picks.py`."""
+        distinct = {}
+        for call in self.observed:
+            distinct.setdefault(_distinct_key(call), call)
+        return list(distinct.values())
 
 
 def reach(found: Seen, lowered: jax.stages.Lowered) -> Reach:
@@ -2118,64 +2094,31 @@ def reach(found: Seen, lowered: jax.stages.Lowered) -> Reach:
     return Reach(tuple(reached), tuple(foreign))
 
 
-def _agreed_reach(reached: Reach, agree: Callable[[str, Callable[[], list]], list] = _coordination.agreed_same
-                  ) -> None:
-    """Refuse, on every process alike (`_coordination.PoolDiffers`, `agree`'s), a reach the pool's processes
-    do not share: each launch's store name (`_launch_json`) with its call's signature (`_call_signature`) and
-    placement facts (`_placement_facts`) its pick is held to (`_takes`); the GPU models its placements name
-    (`_mesh_kind`); the foreign kernels. A process's cached picks may lower a different arm of a decided
-    conditional: one reaching no launch would skip its peers' `_settle` agreement; a launch no JSON names
-    fails every process. Agreed, what follows (`_one_kind`, `Untunable`) raises on every process or none."""
-    def stated() -> list:
-        calls = _calls(reached.observed)
-
-        def named(observed: Observed) -> list:
-            called = calls[_distinct_key(observed)]
-            return [_launch_json(observed.keyed),
-                    sorted({(signature, _placement_facts(placed)) for placed, signature in called})]
-
-        return [[named(observed) for observed in reached.launches],
-                sorted({_mesh_kind(observed.placed) for observed in reached.launches}), list(reached.foreign)]
-
-    agree("a tuning run's reach", stated)
-
-
-def _one_kind(placements: Iterable[Placement]) -> str | None:
-    """The GPU model launches traced at `placements` key their picks by (`_mesh_kind`), one store's (`tune`
-    settles each at its own placement, its facts its own); none of none, several refused."""
-    kinds = {_mesh_kind(placed) for placed in placements}
-    if len(kinds) > 1:
-        raise ValueError(f"a lowering's reached launches were chosen for GPUs of several models: "
-                         f"{sorted(kinds)}")
-    return next(iter(kinds), None)
-
-
-def _distinct(found: Sequence[Observed]) -> list[Observed]:
-    """Each keyed launch of `found` once a GPU model (`_mesh_kind`, its store's), as first traced: a decoder's
-    same-shape layers launch the same kernels at the same keys, which one decision and measurement settle;
-    one launch traced for two models is two, which `_one_kind` refuses."""
-    distinct: dict[tuple[str, tokamax.Op, Hashable], Observed] = {}
-    for observed in found:
-        distinct.setdefault(_distinct_key(observed), observed)
-    return list(distinct.values())
-
-
 def _distinct_key(observed: Observed) -> tuple[str, tokamax.Op, Hashable]:
-    """A launch's key once a GPU model (`_distinct`): its store's model, its op as its picks name it and its
-    cache key."""
+    """A launch is shared only within one GPU model's store."""
     return _mesh_kind(observed.placed), _identity(observed.keyed.op), observed.keyed.autotuning_cache_key
 
 
-def _calls(found: Sequence[Observed]) -> dict[tuple[str, tokamax.Op, Hashable], dict[tuple[Placement, str],
-                                                                                    Observed]]:
-    """Each distinct launch's calls (`_distinct_key`), as first traced, one of each placement and call
-    signature (`_call_signature`), by them: a launch of one key called at several, whose pick each must
-    take (`_takes`)."""
+def _agreed_reach(reached: Reach) -> tuple[str | None, list[list[Observed]]]:
+    """Agree on the launch order and every call a pick must satisfy before any rank settles or leaves.
+    Construct the groups inside the agreement so that a failure to name a launch reaches all ranks."""
     calls: dict[tuple[str, tokamax.Op, Hashable], dict[tuple[Placement, str], Observed]] = {}
-    for observed in found:
-        key = observed.placed, _call_signature(observed)
-        calls.setdefault(_distinct_key(observed), {}).setdefault(key, observed)
-    return calls
+
+    def stated() -> list:
+        for call in reached.observed:
+            group = calls.setdefault(_distinct_key(call), {})
+            group.setdefault((call.placed, _call_signature(call)), call)
+        launches = []
+        for group in calls.values():
+            first = next(iter(group.values()))
+            signatures = {(signature, _placement_facts(placed)) for placed, signature in group}
+            launches.append([_launch_json(first.keyed), sorted(signatures)])
+        return [launches, sorted({kind for kind, _, _ in calls}), list(reached.foreign)]
+
+    _, kinds, _ = _coordination.agreed_same("a tuning run's reach", stated)
+    if len(kinds) > 1:
+        raise ValueError(f"a lowering's reached launches were chosen for GPUs of several models: {kinds}")
+    return (kinds[0] if kinds else None), [list(group.values()) for group in calls.values()]
 
 
 def _call_signature(observed: Observed) -> str:
@@ -2283,7 +2226,7 @@ class Measurer(NamedTuple):
     kind: str
     target: targets.GpuTarget
     measured: Callable[[KernelOp, tokamax.BoundArguments, Sequence[Observed]], Timings]
-    store: Callable[[str, Mapping[tuple[tokamax.Op, Hashable], tuple[dict[str, JSON], Timings]]], None]
+    store: Callable[[str, _Fresh], None]
 
 
 def _measurer(measure: bool) -> Measurer | None:
@@ -2306,27 +2249,22 @@ def _chosen_for(placed: Placement, target: targets.GpuTarget) -> bool:
     return (placed.assumption is None or not placed.assumption.interpreted) and chosen == target
 
 
-def _settle(found: Sequence[Observed], *, measurer: Measurer | None) -> int:
-    """Take process 0's configs for the keyed launches `found` on every process, each read, checked and
-    stored at its placement (`Observed.placed`: mesh and traced target its picks are held to), keyed by its
-    GPU's model (`_one_kind`; no other GPU's picks are its). Process 0 measures a pickless launch if
-    `measurer`'s GPU is its model; one still pickless takes the heuristic, launched by every process, stored
-    by none. Each distinct launch is decided and measured once; every call of it takes its pick (`_usable` or
-    `_measured`), relowered where it changed (`_effective`). Returns how many still have a pickless call."""
-    calls = {key: list(group.values()) for key, group in _calls(found).items()}
-    found = _distinct(found)
-    kind = _one_kind(observed.placed for observed in found)
+def _settle(reached: Reach, *, measurer: Measurer | None) -> int:
+    """Install rank zero's choices for the agreed launches and count those with a pickless call.
+    Every call must accept the chosen config at its own placement. A change on any rank relowers all."""
+    kind, calls = _agreed_reach(reached)
     if kind is None:
         return 0
 
-    def decided() -> str | None:
+    def decided() -> list[JSON] | None:
         if jax.process_index() != 0:
             return None
-        decisions, timed = [], {}
+        decisions: list[JSON] = [None] * len(calls)
+        timed = {}
         measuring = measurer if measurer is not None and measurer.kind == kind else None
-        for observed in found:
+        for index, group in enumerate(calls):
+            observed = group[0]
             op, ba = observed.launch
-            group = calls[_distinct_key(observed)]
             fastest = None if (held := _timings_of(observed)) is None else _usable(held, group)
             # Timed only at the placement of the first-traced call choosing it for the attached GPU, where its
             # candidates compile (`_candidate_compiles`), with each call's legality checked there.
@@ -2347,40 +2285,34 @@ def _settle(found: Sequence[Observed], *, measurer: Measurer | None) -> int:
                 _TIMINGS.setdefault((identity, kind), _Picks())[key] = timings
                 # Stored at the placement they were measured at, its derivation theirs.
                 with _placed_in(timing.placed):
-                    timed[_launch_key(ba)] = _described(timing.keyed, timing.admission), fresh
+                    timed[identity, key] = _described(timing.keyed, timing.admission), fresh
                 fastest = _usable(timings, group)
-            if fastest is None:
-                continue
-            # Each entry made at its launch's placement, the derived config it carries its GPU's (`_entry`).
-            with _placed_in(observed.placed):
-                decisions.append({**_described(observed.keyed, observed.admission),
-                                  "timings": _timings_json(fastest)})
+            if fastest is not None:
+                decisions[index] = _timings_json(fastest)
         if timed and measuring is not None:
             measuring.store(kind, timed)
-        return _picks_json(kind, decisions)
+        return decisions
 
-    text = _coordination.broadcast_from_process_zero(_coordination.agreed("settling kernel configs", decided))
-    picked = _keyed([(_launch(entry), _timings(entry["timings"])) for entry in json.loads(text)["data"]])
-    settled: dict[tuple[tokamax.Op, Hashable], Timings] = {
-        (op, key): fastest for op, key, fastest in _kernel_launches(picked)}
+    # All ranks already agreed on the ordered launch identities. Only the chosen timings cross the wire.
+    _, votes = _coordination.agreed_values("settling kernel configs", decided, lambda choices: choices)
+    settled = _records.listed(votes[0], "decisions", what="one decision per launch",
+                              read=lambda choice, _: None if choice is None else _timings(choice))
 
-    def launched() -> list[Hashable]:
-        # The config every reached call takes, as the trace read it; tokamax's ignore-cache setting keeps
-        # the picks None.
-        return [_effective(call) for group in calls.values() for call in group]
+    def launched() -> list[list[Hashable | None]]:
+        return [[_effective(call) for call in group] for group in calls]
 
     traced = launched()
-    for op, ba in (observed.launch for observed in found):
-        launch = _launch_key(ba)
-        picks, key = op.get_autotuning_cache(kind), launch[1]
-        picks.pop(key, None)
-        if (fastest := settled.get(launch)) is not None:
+    for group, fastest in zip(calls, settled, strict=True):
+        op, ba = group[0].launch
+        picks, key = op.get_autotuning_cache(kind), ba.autotuning_cache_key
+        if fastest is None:
+            picks.pop(key, None)
+        else:
             picks[key] = fastest
-    changed = launched() != traced
-    if any(_coordination.from_every_process(changed)):
-        # A program lowered again traces again, with the picks it now reads.
+    installed = launched()
+    if any(_coordination.from_every_process(installed != traced)):
         _cache.KERNEL_TUNES.set_global(_cache.KERNEL_TUNES.get_global() + 1)
-    return sum(any(_effective(call) is None for call in group) for group in calls.values())
+    return sum(any(config is None for config in group) for group in installed)
 
 
 @contextlib.contextmanager

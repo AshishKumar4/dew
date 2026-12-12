@@ -55,7 +55,7 @@ def test_a_steps_launches_and_their_timings_round_trip_through_dews_json(tmp_pat
     assert not tuning.gaps(kind)
     read, foreign = tuning._read(str(path))
     assert not foreign and set(read) == set(expected)
-    for (op, _), (ba, timings) in read.items():
+    for (op, _), (ba, _, timings) in read.items():
         [config] = timings
         assert config == ba.heuristics_config and timings.fastest_config == config
         assert timings[config] == timing
