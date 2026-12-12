@@ -255,11 +255,8 @@ def test_two_microbatches_of_unequal_mass_pool_to_the_whole_update():
 
 @pytest.mark.mesh(devices=2)
 def test_the_term_costs_one_query_of_the_field():
-    """A refinement term's training work is one query of the loop's field, its forward and both backward
-    products (`refined_flops` thrice), beside the objective's own: no rollout is replayed. A loop that reads
-    its block gathered once (`Loop.gathered`) answers the query in its own forward, under the copy its passes
-    read (`loop_refining`): its step moves the decoder's matrices in no more collectives than without the
-    term, where a second call of the model asking it gathered and reduced each of them again."""
+    """The trained query costs a forward and backward. A teacher continuation runs
+    forward alone. Neither needs another transfer of the gathered block matrices."""
     rows = ids(2, 13, seed=7)
     batch = {TEXT_KEY: np.asarray(rows)}
     refined, plain = lm(RefinementLoss(1.0)), lm()
@@ -283,11 +280,7 @@ def test_the_term_costs_one_query_of_the_field():
         objective = LMObjective(looped, 12, pad_id=0, refinement=refinement, token_accuracy=False)
         variables = unboxed(objective.init(jax.random.key(0)))
         with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), placing(layout):
-            def placed(path, leaf):
-                keys = (jax.tree_util.DictKey("params"), *path)
-                return jax.device_put(leaf, layout.leaf_spec(mesh, keys, leaf))
-            params = jax.tree_util.tree_map_with_path(placed, variables["params"])
-
+            params = jax.device_put(variables["params"], layout.shardings(mesh, variables)["params"])
             def loss(params):
                 return objective.reduce_loss(objective.loss({**variables, "params": params}, batch, at)[0])[0]
             compiled = jax.jit(jax.grad(loss)).lower(params).compile()
@@ -296,7 +289,9 @@ def test_the_term_costs_one_query_of_the_field():
                    if {"all-gather", "reduce-scatter", "all-reduce"} & {instruction.op, *instruction.fused}
                    and matrices & {tuple(shape) for shape in instruction.shapes})
 
-    assert moved(RefinementLoss(0.5)) == moved(None)
+    baseline = moved(None)
+    assert moved(RefinementLoss(0.5)) == baseline
+    assert moved(RefinementLoss(0.5, target_passes=4)) <= baseline
 
 
 def test_a_packed_batch_that_names_no_documents_is_refused():
