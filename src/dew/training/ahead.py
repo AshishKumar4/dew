@@ -1793,8 +1793,6 @@ def _targeted[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Batch, 
 def _planned_ahead[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Batch, *, frontier: bool,
                                     plan: FitPlan | None, topology: bytes | None) -> AheadOfTime:
     """`_compiled_ahead`'s planning and compile: the step's plan, its programs and their record."""
-    from dew.distributed.placement import placed_shapes
-
     if trainer.host_master or trainer.rollout is not None or trainer.lower_for is not None:
         raise ValueError("compile-ahead needs a device-resident step over its loader, with no lower_for")
     began = time.perf_counter()
@@ -1816,7 +1814,17 @@ def _planned_ahead[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Ba
                 starts = started(trainer, start, planned, plan)
     except Unlowerable as refused:
         raise refused.refusing("step") from refused
-    # The sampled step as the search compiled it (`_sampled_ahead`).
+    built = BuildTarget.built(target, len(devices), None, topology=topology, chips=tpu_chips(devices),
+                              device_kind=kind)
+    return _packaged(trainer, targeted, planned, starts, built, target, began)
+
+
+def _packaged[L, E](trainer: Trainer[L, E], targeted: _Targeted, planned: Planned, starts: Started,
+                    built: BuildTarget, target: GpuTarget, began: float) -> AheadOfTime:
+    """Size and save the same executable inventory. A split window commits inside its step."""
+    from dew.distributed.placement import placed_shapes
+
+    devices, generation, capacity, start, _ = targeted
     sampled = _sampled_ahead(planned)
     seconds = time.perf_counter() - began
     lowered, compiled = planned.candidate.lowered, planned.executable
@@ -1834,8 +1842,7 @@ def _planned_ahead[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Ba
         temp_bytes=memory.temp, code_bytes=memory.generated_code, live_bytes=memory.live, plan=trainer.plan,
         planned_seconds=seconds,
         capacity=capacity, links=dict(trainer.links), target=target,
-        built=BuildTarget.built(target, len(devices), need, topology=topology, chips=tpu_chips(devices),
-                                device_kind=kind),
+        built=dataclasses.replace(built, memory=need),
         refusals=report.refused_launches(), sampled=sampled,
         at_run=any(compiling.left_at_run(executable) for executable, _, _ in programs),
         starts={digest: Executable.of(executable) for digest, (executable, _) in starts.items()})

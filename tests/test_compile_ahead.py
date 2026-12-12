@@ -746,8 +746,46 @@ def a_run_takes_the_saved_offline_split_before_loading_its_executable(tmp_path):
     assert plan["split"] == 2 and first["ahead"] is True
 
 
+def _cpu_fit(path, count, *, build):
+    """A real CPU executable, with only the planning target's hardware facts supplied by the test."""
+    import time
+
+    from affine_run import Counting, Regression, dataset, val_batches
+    from test_host_training import assumed_on_cpu
+
+    from dew.nn.kernels.generation import gpu_target
+    from dew.telemetry.compiles import Ledger
+    from dew.training import ahead
+    from dew.training.distributed import under_numerics
+
+    fit = dict(steps=3, eval_every=2, log_every=1)
+    data = dataset(val=val_batches(count))
+    with assumed_on_cpu("sm90"), ahead.stand_in_gpus(jax.devices("cpu")[:1], 2**34) as devices:
+        trainer = Trainer(Regression(), optax.sgd(.001), key=0, split=2, mesh=MeshSpec().build(devices),
+                          advanced=TrainerAdvanced(ahead=None if build else ahead.AheadOfTime.load(path)))
+        if build:
+            with under_numerics(trainer.numerics), ahead.stepping_whole():
+                plan = trainer._fit_plan(data, **fit)
+                trainer._reading(data, steps=3)
+                start = trainer._started()
+                batch = ahead.step_batch(trainer, next(Counting()))
+                planned = trainer._compiled_plan(start.abstract, batch, None, placed=start.placed_variables)
+                assert planned.commit is None
+                starts = ahead.started(trainer, start, planned, plan)
+                spec = ahead._Targeted(list(devices), "sm90", 2**34, start, None)
+                saved = ahead._packaged(trainer, spec, planned, starts, ahead.BuildTarget.of(devices),
+                                        gpu_target(), time.perf_counter())
+                saved.save(path)
+                assert saved.built.memory >= saved.peak_bytes
+            return
+        with Ledger(None) as ledger:
+            state = trainer.fit(data, **fit)
+        return [int(state.updates), trainer.plan["probes"][0]["ahead"],
+                [event.called for event in ledger.programs if event.kind == "compiled"]]
+
+
 @pytest.mark.mesh(devices=2)
-def test_programs_built_for_the_host_cpu_load_onto_it_whatever_the_process_lists_first(monkeypatch):
+def test_programs_built_for_the_host_cpu_load_onto_it_whatever_the_process_lists_first(monkeypatch, tmp_path):
     """Programs compiled ahead for the host's CPU (`BuildTarget.cpu`) load onto the host's first CPU
     (`BuildTarget.own_devices`) in a process whose devices list another first, as a GPU's process lists its
     GPUs before the CPUs it holds beside them: loaded onto the process's first devices, a CPU's program went
@@ -770,6 +808,19 @@ def test_programs_built_for_the_host_cpu_load_onto_it_whatever_the_process_lists
     monkeypatch.setattr(jax, "devices", lambda backend=None: listed(backend) if backend else listed()[1:])
     ran = programs.loaded()["doubled"](x)
     assert ran.devices() == {host[0]} and np.asarray(ran).tolist() == [0.0, 2.0, 4.0, 6.0]
+    monkeypatch.undo()
+    for count in (1, 2):
+        path = tmp_path / f"step-{count}"
+        with uncached():
+            _cpu_fit(path, count, build=True)
+        updates, loaded, compiled = process_support.fresh(
+            "import json, sys; from test_compile_ahead import _cpu_fit; "
+            "print(json.dumps(_cpu_fit(sys.argv[1], int(sys.argv[2]), build=False)))",
+            str(path), str(count), platforms="cpu", flags=process_support.device_flags(1),
+            variables={"JAX_ENABLE_COMPILATION_CACHE": "false"})
+        assert updates == 3 and loaded
+        assert not [name for name in compiled if any(part in name for part in (
+            "jit_step", "committing", "_summed", "validated_loss", "reduce_loss"))], compiled
 
 
 def at_its_plan(plan, probes) -> None:
