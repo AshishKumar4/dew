@@ -100,7 +100,7 @@ class Row:
         return scan.summed(values.astype(jnp.float32), self.held, interpret=self.interpret)
 
 
-def map_rows(x, transform: Callable, *, out_type: Callable, name: str, pad=0):
+def map_rows(x, transform: Callable, *, out_type: Callable, name: str, pad: float = 0):
     """Map one warpgroup per row. `out_type` receives the padded operand for axis provenance.
     A vector result is a whole-program output, so exactly one row can write it."""
     rows, size = x.shape
