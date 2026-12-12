@@ -262,12 +262,12 @@ def test_the_term_costs_one_query_of_the_field():
     assert refined.training_flops(None, batch) == plain.training_flops(None, batch) + query
 
     from flax import linen as nn
+    from sharded import between_devices
 
     from dew.batch import FROZEN, freeze, unboxed
     from dew.distributed.placement import Layout
     from dew.mesh import DEFAULT_RULES
     from dew.nn.sharding import placing
-    from dew.telemetry.instrumentation import hlo_instructions
     from dew.training import MeshSpec
 
     mesh, layout = MeshSpec(fsdp=2).build(jax.devices()[:2]), Layout(min_shard=1, frozen_whole=True)
@@ -286,8 +286,8 @@ def test_the_term_costs_one_query_of_the_field():
             tree = jax.device_put(variables, layout.shardings(mesh, variables))
             compiled = jax.jit(jax.grad(loss)).lower(tree.pop("params"), tree).compile()
         moves = {"all-gather"} if frozen else {"all-gather", "reduce-scatter", "all-reduce"}
-        return sum(1 for op in hlo_instructions(compiled).values()
-                   if moves.intersection({op.op, *op.fused}) and matrices.intersection(op.shapes))
+        return sum(shape in matrices for op in between_devices(compiled)
+                   if moves & {op.op, *op.fused} for shape in op.shapes)
 
     baseline = moved(None)
     assert moved(RefinementLoss(0.5)) == baseline

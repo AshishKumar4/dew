@@ -787,15 +787,13 @@ def test_a_looped_decoder_states_what_its_gathered_passes_read():
                          ids=["by state", "by residual reads", "by residual reads, refined"])
 def test_a_looped_fsdp_step_reduces_each_layers_gradients_once_where_its_passes_read_it_gathered(rule,
                                                                                                 refined):
-    """A gathered block reduces its matrices once across passes and once per update when
-    multiple microbatches can share copies. Residual reads stay replicated and tensor-sharded
-    weights still gather per microbatch. Also train a nested decoder with a separate readout."""
+    """A gathered block reduces matrices once per window. Residual reads stay replicated."""
     import optax
+    from sharded import between_devices
     from token_support import repeated_token_batch
 
     from dew.distributed.batches import shard_batch
     from dew.objectives.refinement import RefinementLoss
-    from dew.telemetry.instrumentation import hlo_instructions
     from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
 
     def reductions(loop: Loop | None, split: int = 1, tensor: int = 1) -> tuple[int, ...]:
@@ -813,13 +811,9 @@ def test_a_looped_fsdp_step_reduces_each_layers_gradients_once_where_its_passes_
         commit = trainer._compiled.planned.commit
         # Count a step's reductions once per microbatch and the commit's once per window.
         programs = ((trainer.executable, split), *(() if commit is None else ((commit.executable, 1),)))
-        moving = [(instruction, calls) for program, calls in programs
-                  for instruction in hlo_instructions(program).values()
-                  if not (instruction.groups and all(len(group) == 1 for group in instruction.groups))]
-        reduced = [(instruction,
-                    calls * round(instruction.runs) * sum(len(shape) == 2 for shape in instruction.shapes))
-                   for instruction, calls in moving
-                   if {"all-reduce", "reduce-scatter"} & {instruction.op, *instruction.fused}]
+        moving = [(op, calls) for program, calls in programs for op in between_devices(program)]
+        reduced = [(op, calls * round(op.runs) * sum(len(shape) == 2 for shape in op.shapes))
+                   for op, calls in moving if {"all-reduce", "reduce-scatter"} & {op.op, *op.fused}]
         exchanged = sum("all-to-all" in {instruction.op, *instruction.fused} and any(
             "loop_read" in str(at.op_name) or "loop_shift" in str(at.op_name) for at in instruction.traced)
             for instruction, _ in moving)
