@@ -51,7 +51,6 @@ critical path summed along its chains, and the cheapest is the chunk's form, whi
 
 from __future__ import annotations
 
-import contextlib
 import dataclasses
 import functools
 import math
@@ -361,11 +360,7 @@ def parts(update: Program, readout: Program, saturation: engine.Saturation) -> P
     chain, the saturation reported with the kernels' rewrites (`engine.reported`); refused where either
     reaches no affine form (the refusal says so where a limit stopped the saturation first), or reads the
     state through an equation whose algebra no constructor states."""
-    atoms: list = []
-    made, read = _translated(update, atoms), _translated(readout, atoms)
-    with _saturated(made, read, update, readout, saturation, _token_rules(), "a scan's token") as (
-            graph, stopped):
-        made, read = graph.extract(form_of(made)), graph.extract(form_of(read))
+    made, read, atoms, stopped = _extracted(update, readout, saturation, pair=False)
     erase = None
     if (erased := terms.args_of(made, Affine.erased_before)) is not None:
         base2, per_key, exponent, erase, correction, left, right = erased
@@ -387,10 +382,7 @@ def parts(update: Program, readout: Program, saturation: engine.Saturation) -> P
     if found is None:
         raise Refused("the readout is not the state contracted with a vector over its keys or its values "
                       f"plus a part free of it{stopped}")
-    from dew.nn.precision import at_least_fp32
-
-    reader, free = found
-    reader, reader_scale = _reader_scale(reader, atoms, at_least_fp32(aval(update.jaxpr.invars[0]).dtype))
+    reader, free, reader_scale = _reader(found, atoms, update)
     base2, per_key, exponent, left, right, *correction = args
     if across is not None and values_read:
         raise Refused("a decay along the values beside a readout along them has no chunk form here")
@@ -400,13 +392,13 @@ def parts(update: Program, readout: Program, saturation: engine.Saturation) -> P
                  reader_scale=reader_scale, across=across, before=before is not None, erase=erase)
 
 
-@contextlib.contextmanager
-def _saturated(made: Token, read: Token, update: Program, readout: Program, saturation: engine.Saturation,
-               rules, name: str) -> Iterator[tuple[EGraph, str]]:
-    """An e-graph of a token's update `made` and readout `read` saturated by `rules` within `saturation`'s
-    limits for its size and the programs' longer chain, reported as `name`, and the refusal's note where a
-    limit stopped it short of its fixpoint: the saturation's own (`engine.fresh_graph`, `rules` declared
-    once a thread), read within the block."""
+def _extracted(update: Program, readout: Program, saturation: engine.Saturation, *, pair: bool):
+    """Translate both programs against one set of operands and extract their affine forms together."""
+    atoms: list = []
+    made = _translated(update, atoms, pair=pair, outputs=2 if pair else 1)
+    read = _translated(readout, atoms, pair=pair)
+    rules = _coupled_rules() if pair else _token_rules()
+    name = "a coupled scan's token" if pair else "a scan's token"
     began = time.perf_counter()
     with engine.fresh_graph(rules) as graph:
         graph.register(made, read)
@@ -416,7 +408,15 @@ def _saturated(made: Token, read: Token, update: Program, readout: Program, satu
         records.record_rewrite(engine.reported(graph, sized, saturated, began))
         stopped = (f" (its saturation stopped at its limits, {limits[0]} nodes and {limits[1]} iterations, "
                    f"short of its fixpoint)" if saturated.limited else "")
-        yield graph, stopped
+        return graph.extract(form_of(made)), graph.extract(form_of(read)), atoms, stopped
+
+
+def _reader(found, atoms: list, update: Program):
+    from dew.nn.precision import at_least_fp32
+
+    reader, free = found
+    reader, scale = _reader_scale(reader, atoms, at_least_fp32(aval(update.jaxpr.invars[0]).dtype))
+    return reader, free, scale
 
 
 @dataclasses.dataclass(frozen=True)
@@ -449,11 +449,7 @@ def coupled_parts(update: Program, readout: Program, saturation: engine.Saturati
     saturated as `parts`' is under `_coupled_rules`; refused, named, where the update reaches no coupled form
     (any other pair's), or the readout is not the first state contracted with a vector over its keys plus a
     part free of the states."""
-    atoms: list = []
-    made, read = _translated(update, atoms, pair=True, outputs=2), _translated(readout, atoms, pair=True)
-    with _saturated(made, read, update, readout, saturation, _coupled_rules(), "a coupled scan's token") as (
-            graph, stopped):
-        made, read = graph.extract(form_of(made)), graph.extract(form_of(read))
+    made, read, atoms, stopped = _extracted(update, readout, saturation, pair=True)
     args = terms.args_of(made, Affine.coupled)
     if args is None:
         raise Refused("a pair's update is not its second state decayed by a scalar plus a rank-one input "
@@ -463,10 +459,7 @@ def coupled_parts(update: Program, readout: Program, saturation: engine.Saturati
     if found is None:
         raise Refused("a pair's readout is not its first state contracted with a vector over its keys plus a "
                       f"part free of the states{stopped}")
-    from dew.nn.precision import at_least_fp32
-
-    reader, free = found
-    reader, reader_scale = _reader_scale(reader, atoms, at_least_fp32(aval(update.jaxpr.invars[0]).dtype))
+    reader, free, reader_scale = _reader(found, atoms, update)
     base2, first, lam, second, left, right, correction = args
     return Coupled(update, readout, tuple(atoms), bool(terms.integer(base2)), first, second, lam, left, right,
                    correction, reader, free, reader_scale)

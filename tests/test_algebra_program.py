@@ -929,11 +929,3 @@ def test_a_products_mode_prices_it():
     # An FP8 dot algorithm's products are the 8-bit mode's, as FP8 operands' are.
     eight = jax.lax.DotAlgorithm(jnp.float8_e4m3fn, jnp.float8_e4m3fn, jnp.float32)
     assert product(eight, jnp.float8_e4m3fn).fp8_flops == flops
-
-
-def _priced(fn, *shapes, schedule=None):
-    """`fn`'s program over fp32 ones of `shapes`, its price (`cost.model`, under XLA's schedule on an H100
-    where none is given) and its traced program."""
-    traced = jax.make_jaxpr(fn)(*(jnp.ones(shape, jnp.float32) for shape in shapes))
-    region = terms.region(traced)
-    return written_price(region, schedule or cost.fused(targets.TARGETS["sm90"])), traced

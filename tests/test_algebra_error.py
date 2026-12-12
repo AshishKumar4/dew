@@ -94,34 +94,3 @@ def test_a_form_an_equation_outside_the_language_reads_is_the_one_its_candidate_
     admits = gate(sliced, small)
     choice = choose(sliced, OPERANDS, accurate=True, saturation=algebra.SATURATION, admits=admits)
     assert not admits(sliced, choice.chosen.function)
-
-
-def _factors(shape: tuple[int, int, int], seed: int) -> tuple[np.ndarray, np.ndarray]:
-    """A seed's fp32 factors of a `[rows, depth] @ [depth, columns]` product, standard normal."""
-    rng = np.random.default_rng(seed)
-    return (rng.standard_normal(shape[:2]).astype(np.float32),
-            rng.standard_normal(shape[1:]).astype(np.float32))
-
-
-def _product(preset: jax.lax.DotAlgorithmPreset):
-    """A product of two factors in the dot algorithm `preset`, compiled."""
-    return jax.jit(lambda x, y: jnp.dot(x, y, precision=preset))
-
-
-def cancelled(seed):
-    """Terms near a hundred million, a term of unit size, and the first's negation: a sum whose large terms
-    cancel exactly, leaving the small one, which float32 rounds away beside the large."""
-    rng = np.random.default_rng(seed)
-    large = (rng.uniform(1e7, 1e8, SHAPE) * rng.choice([-1.0, 1.0], SHAPE)).astype(np.float32)
-    small = rng.standard_normal(SHAPE).astype(np.float32)
-    return jnp.asarray(large), jnp.asarray(small), jnp.asarray(-large)
-
-
-def ranged(seed):
-    """Operands whose product rounds in range and is brought back by its divisor, `a = c` of `1e-20`, `b`
-    of `1e20`: the form as written, `(a b) / c`, is finite, where the regrouped `a (b / c)` passes float32's
-    largest."""
-    rng = np.random.default_rng(seed)
-    small = (rng.uniform(1.0, 2.0, SHAPE) * 1e-20).astype(np.float32)
-    large = (rng.uniform(1.0, 2.0, SHAPE) * 1e20).astype(np.float32)
-    return jnp.asarray(small), jnp.asarray(large), jnp.asarray(small)

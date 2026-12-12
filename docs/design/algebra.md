@@ -462,14 +462,17 @@ All accuracy checks are the [accuracy gate](testing.md)'s, with no tolerance of 
 
   The rule's left side is the reference arm, the left side at float64 the truth, and the right side the
   candidate; `assert_certified` is added where a bound applies. Each rule's check 1 site names the rule.
-  Each rule of the registered sets and of the carried set, every layout and direction a rule of its own, is
-  held to check 1 at the first instantiation its conditions admit over shapes taken largest first, its two
-  sides computed from the rule as egglog holds it, and is proven an identity over the reals at every
-  instantiation its conditions admit over a universe of shapes, its stated magnitudes at least the bound the
-  magnitude table proves (itself proven, tests/test_algebra_bounds.py) at its first 64 instantiations and
-  each assignment of its operands' stated powers 2^3, 2^5 and 2^0
-  (tests/test_algebra_rules_sound.py). A registered rewrite's adversarial families and its check 2 are its
-  family's instance's (`rules.instances`), one a family. (Today the decoupled set's rules, a derivation's
+  Each rule of the registered and carried sets must hold in each layout and direction. Check 1 applies
+  to its first admissible instantiation over shapes taken largest first. Its two sides, read from
+  egglog's declaration, must be equal over the reals at every admissible instantiation in the shape
+  universe. Each stated magnitude must cover the table's bound at the first 64 instantiations and
+  each assignment of the input bounds 2^3, 2^5 and 2^0.
+
+  `tests/test_algebra_rules_sound.py` checks shape facts throughout that universe. For rewrites it
+  checks an admissible symbolic instance and a representative assignment of bounds per rule.
+  `tests/test_algebra_bounds.py` checks the finite-input requirement and interval corners. These
+  checks leave the full range and layout matrices open. The adversarial families and check 2 use each
+  registered family's instance (`rules.instances`). (Today the decoupled set's rules, a derivation's
   own, are held through the forms they derive (tests/algebra_laws.py), not rule by rule.)
 - **Each program site the pass changes,** in one of two ways:
   - at a site the gate compiles itself: `assert_as_exact(rewritten(fn), fn, draw, label, seeds=...)`, its truth

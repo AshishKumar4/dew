@@ -88,15 +88,6 @@ def test_each_rewrites_right_side_holds_check_2():
         assert_certified(right, rows, name, seeds=2)
 
 
-LARGEST = float(np.finfo(np.float32).max)
-
-
-def filled(*given):
-    """Float32 operands, each a shape and its fill or its rows."""
-    return tuple(jnp.full(shape, value, jnp.float32) if np.ndim(value) == 0
-                 else jnp.broadcast_to(jnp.asarray(value, jnp.float32), shape) for shape, value in given)
-
-
 EXTRACTED_IN_A_PROCESS = """import dataclasses, hashlib, json, os, sys
 import scipy.optimize
 from egglog import DagCostModel, EGraph, Expr, StringLike, union
