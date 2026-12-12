@@ -116,6 +116,7 @@ def test_a_release_of_a_verified_lineage_loads_as_its_family_and_saves_as_publis
     qwen = renamed_source(FIXTURES / "qwen4-exp-native-tiny", tmp_path / "moe", "qwen4_moe",
                           mtp_num_hidden_layers=1)
     verified(tmp_path / "moe", monkeypatch, qwen, "qwen4_exp")
+
     def decoded():
         return Pretrained.load(qwen, text_only=True, prediction_depths=0,
                                modeling_overrides={"attention": {"full_attention": "causal"}})
@@ -129,7 +130,8 @@ def test_a_release_of_a_verified_lineage_loads_as_its_family_and_saves_as_publis
         decoded()
 
 
-def test_a_decision_run_lowers_the_verified_moe_from_headers_without_loading_its_weights(tmp_path, monkeypatch):
+def test_a_decision_run_lowers_the_verified_moe_from_headers_without_loading_its_weights(
+        tmp_path, monkeypatch):
     from run_kinds import decision
     from safetensors.numpy import load_file, save_file
 

@@ -48,7 +48,7 @@ if TYPE_CHECKING:
 
 
 _load_lock = threading.Lock()
-_loaded: dict[tuple[str, str | None, bool, str | None, str | None], PreTrainedTokenizerBase] = {}
+_loaded: dict[tuple[str, str | None, bool, str | None, str | None, bool], PreTrainedTokenizerBase] = {}
 
 RENAMED_TOKENIZERS: Mapping[str, str] = {
     # Dream-org/Dream-v0-Base-7B's tokenization_dream.py at 6572adb5 is transformers 4.46's
@@ -153,23 +153,20 @@ def pin_files(name: str, patterns: Sequence[str], *,
 
 
 def load_tokenizer(name: str, *, revision: str | None = None, local_files_only: bool = False,
-                   contents: str | None = None, cls: str | None = None) -> PreTrainedTokenizerBase:
+                   contents: str | None = None, cls: str | None = None,
+                   trust_remote_code: bool = False) -> PreTrainedTokenizerBase:
     """The HF tokenizer of a hub repo or local directory, loaded once per process, or once per
     `contents`, the digest of a directory's files where a caller pinned them (`PinnedTokenizer`).
 
-    Every Dew path that needs an HF tokenizer loads it here, so one name at
-    one revision is one object however many readers share it. A release whose
-    tokenizer is a transformers class renamed in its own remote code loads as
-    that class (`RENAMED_TOKENIZERS`); a reader that needs one class of
-    transformers' own names it (`cls`, a CLIP tower's slow `CLIPTokenizer`,
-    ledger 3013), a load of its own.
+    Readers share a tokenizer only under the same trust decision. A named `cls` or a known
+    rename (`RENAMED_TOKENIZERS`) uses the library class directly.
     """
     repo, separator, pinned = name.rpartition("@")
     if separator and not Path(name).exists():
         if revision is not None and revision != pinned:
             raise ValueError(f"tokenizer {name} and revision={revision!r} disagree")
         name, revision = repo, pinned
-    key = (name, revision, local_files_only, contents, cls)
+    key = (name, revision, local_files_only, contents, cls, trust_remote_code)
     held = _loaded.get(key)
     if held is not None:
         return held
@@ -187,6 +184,7 @@ def load_tokenizer(name: str, *, revision: str | None = None, local_files_only: 
             renamed = cls if cls is not None else RENAMED_TOKENIZERS.get(str(stated.get("tokenizer_class")))
             loaded = (AutoTokenizer.from_pretrained(
                 name, revision=revision, local_files_only=local_files_only,
+                trust_remote_code=trust_remote_code,
                 config=_dispatch_config(name, revision, local_files_only)) if renamed is None
                 else getattr(transformers, renamed).from_pretrained(name, revision=revision,
                                                                     local_files_only=local_files_only))

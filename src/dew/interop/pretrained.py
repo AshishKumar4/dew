@@ -76,7 +76,6 @@ from dew.interop.routes import (
     WrapperRoute,
     lazy_route,
     media_wrapper,
-    native_config,
     routed_source,
     unread_overrides,
 )
@@ -1533,38 +1532,30 @@ def source_processor(directory: Path, config: Mapping[str, object], record: Mapp
                       ) -> Processor | None:
     """Build the host preprocessing a source ships, or None where it ships none.
 
-    Only a media source, a wrapper whose config names towers beside its
-    decoder (`media_wrapper`), reads images or audio, and only through the
-    processor its repo ships; a text decoder takes its tokenizer whatever
-    processor files sit beside it (DiffusionGemma publishes a Gemma 4
-    processor config beside a text-only model), and a tiny multimodal
-    fixture without processor files tokenizes text only.
-
-    `source` records the directory or Hub repository, commit and selected folder
-    the loader resolved, the identity a run records to reload the processor
-    (`load_processor`). A GGUF file's text processor keeps none, since the
-    source alone does not name the file it read. Only the media branch reads media
-    files from its directory and keeps the wrapper's translated `record`, and runs
-    the source's own processor code where the load ran its code
-    (`SourceReference.remote_code`).
+    Prefer a complete standard tokenizer shipped beside custom code. Its files can live
+    below the source, but the media processor and the recorded source stay at the root.
     """
     # A bundle may state its processing in its own config instead (MiMo-V2.6's `processor_config`).
     processor_files = config.get("processor_config") is not None or any(
         (directory / name).exists() for name in ("processor_config.json", "preprocessor_config.json"))
     # A bundle's language model alone (`text_only`) translates to a decoder's record, which reads no media.
     media = media_wrapper(config) and processor_files and "tower" in record
-    if media or (directory / "tokenizer_config.json").exists() or gguf_path is not None:
+    standard = directory / "tokenizer-compat"
+    portable = all((standard / name).is_file() for name in ("tokenizer_config.json", "tokenizer.json"))
+    if portable or (directory / "tokenizer_config.json").is_file() or (media and gguf_path is None):
         from dew.data.text import load_tokenizer
-        # A GGUF repo ships none; the file carries its tokenizer.
-        tokenizer = (gguf.tokenizer(gguf_path) if gguf_path is not None
-                     and not (directory / "tokenizer_config.json").exists()
-                     else load_tokenizer(str(directory), local_files_only=True))
-        if not hosts(tokenizer):
-            raise TypeError(f"the tokenizer in {directory} lacks a host processor operation")
-        return Processor(tokenizer, config, record if media else {}, model.vocab_size,
-                         source=source if media or gguf_path is None else None,
-                         directory=directory if media else None)
-    return None
+
+        tokenizer = load_tokenizer(str(standard if portable else directory), local_files_only=True,
+                                   trust_remote_code=source.remote_code and not portable)
+    elif gguf_path is not None:
+        tokenizer = gguf.tokenizer(gguf_path)
+    else:
+        return None
+    if not hosts(tokenizer):
+        raise TypeError(f"the tokenizer in {directory} lacks a host processor operation")
+    return Processor(tokenizer, config, record if media else {}, model.vocab_size,
+                     source=source if media or gguf_path is None else None,
+                     directory=directory if media else None)
 
 
 def load_processor(source: sources.SourceReference, model: nn.Module) -> Processor | None:
@@ -2110,7 +2101,7 @@ def _load_composite_source(source: sources.SourceReference, root: Path,
     if component is not None:
         pinned = source.component(component.config_folder)
         remote = None if code is None else pinned.directory(code)
-        routed = routed_source(native_config(component.config, overrides), remote=remote, pinned=pinned,
+        routed = routed_source(component.config, remote=remote, pinned=pinned,
                                text_only=False, overrides=overrides, prediction_depths=prediction_depths)
         forwarded = isinstance(routed.route, TorchRoute)
         reads_shared = not forwarded or bool(head_source.weight_file is None and component.tensor_prefix)
@@ -2360,9 +2351,6 @@ def _load_native_source(source: sources.SourceReference, root: Path, *,
         config = component.config
         directory = configured.directory(root)
     mamba_ssm = mamba2.is_mamba_ssm(config)
-    config = native_config(config, overrides)
-    # A bundle's folders' configs beside its own, which its media read (`DecoderFamily.wrapper_folders`).
-    config = _with_folders(config, configured, root)
     family = config.get("model_type")
     if routed is None:
         listed = tensors
@@ -2372,7 +2360,8 @@ def _load_native_source(source: sources.SourceReference, root: Path, *,
             return None if held is None else held.keys()
 
         routed = routed_source(config, remote=remote, pinned=pinned, text_only=text_only,
-                               overrides=overrides, prediction_depths=prediction_depths, inventory=inventory)
+                               overrides=overrides, prediction_depths=prediction_depths, inventory=inventory,
+                               folders=lambda raw: _with_folders(raw, configured, root))
     config, route, language, released = routed
     if isinstance(route, TorchRoute):
         from dew.interop import torchax_fallback
