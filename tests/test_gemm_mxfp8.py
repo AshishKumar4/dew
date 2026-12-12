@@ -7,18 +7,23 @@ from blockwise_matrix import step_operands
 from reference_error import assert_as_exact, with_gradients
 
 from dew.nn.kernels import formats, gemm, generation, projections, selection
+from dew.nn.numerics import MXFP8, NVFP4, projection_role
 
 
 def test_mxfp8_training_selects_both_measured_orientations_on_blackwell_ultra():
-    def project(x, w):
-        return projections.mxfp8_projection(x, w, jnp.array([x.shape[0] // 128]), out_dtype=x.dtype)
+    """Use the recipe's dense entry so both padding and the per-device row count affect dispatch."""
+    def train(x, w, g):
+        y, pull = jax.vjp(lambda x, w: projections.recipe_projection(x, w, out_dtype=x.dtype), x, w)
+        return y, pull(g)
 
-    for rows, expected in ((12288, "mosaic"), (4096, "xla")):
-        with generation.assumed("sm103"), generation.routes() as routes:
-            inputs = [jax.ShapeDtypeStruct(shape, jnp.bfloat16)
-                      for shape in ((rows, 4096), (4096, 12288), (rows, 12288))]
-            jax.eval_shape(lambda x, w, g: jax.vjp(project, x, w)[1](g), *inputs)
-        assert [r.kernel for r in routes if r.choice == "mxfp8"] == [expected, expected]
+    mesh = jax.sharding.AbstractMesh((2,), ("fsdp",), axis_types=(jax.sharding.AxisType.Auto,))
+    with generation.assumed("sm103"), jax.sharding.use_abstract_mesh(mesh), projection_role("mlp"):
+        for preset, choice in ((MXFP8, generation.Choice.MXFP8), (NVFP4, generation.Choice.NVFP4_BLOCK)):
+            for rows, expected in ((12288, "mosaic"), (8192, "mosaic"), (4096, "xla")):
+                with generation.run_precision(preset), generation.routes() as routes:
+                    operands = ((rows * 2, 2560), (2560, 9216), (rows * 2, 9216))
+                    jax.eval_shape(train, *(jax.ShapeDtypeStruct(s, jnp.bfloat16) for s in operands))
+                assert [(r.kernel, r.forced) for r in routes if r.choice == choice] == [(expected, None)] * 2
 
 
 def test_an_mxfp8_projections_training_step_is_on_par():
