@@ -8,6 +8,7 @@ entry."""
 from __future__ import annotations
 
 import collections
+import functools
 import math
 from collections.abc import Callable, Hashable, Mapping, Sequence
 from typing import NamedTuple
@@ -260,25 +261,30 @@ def derive(declaration: derivation.Reduction, *, accurate: bool, saturation: eng
     return _binding(declaration, accurate=accurate, saturation=saturation)[0]
 
 
-def _held_class(declaration: derivation.Reduction, shapes: Mapping, accurate: bool,
-                saturation: engine.Saturation, classes: collections.OrderedDict,
-                traces: collections.OrderedDict) -> tuple[Hashable, Hashable] | None:
-    """The class `shapes`' forms are bound from (`derive.class_key`) where a walk holds its record in
-    `classes`, every size of it taking that record's forms, beside its opaque equations' literals; None where
-    none is held (no size of the class derived yet, or its canonical sizes' trace refused: each size derives
-    its own)."""
-    key = derivation.class_key(declaration, tuple(declaration.operands), declaration.walked_axes, shapes,
-                               accurate, saturation, context=setting.context(), target=setting.target(),
-                               traces=traces)
-    held = None if key is None else classes.get(key[0])
-    return key if held is not None and held[0] is not None else None
+def _class_of(declaration: derivation.Reduction, accurate: bool, saturation: engine.Saturation,
+              traces: collections.OrderedDict, shapes: Mapping) -> tuple[Hashable, Hashable] | None:
+    """The key `shapes`' class record is held by in a walk (`derive.class_key`) beside its opaque equations'
+    literals; None where the sizes are no class's."""
+    return derivation.class_key(declaration, tuple(declaration.operands), declaration.walked_axes, shapes,
+                                accurate, saturation, context=setting.context(), target=setting.target(),
+                                traces=traces)
+
+
+def _holds(classes: collections.OrderedDict, key: tuple[Hashable, Hashable]) -> bool:
+    """Whether a walk holds the record of the class `key` (`_class_of`'s) names in `classes`: every size of it
+    then takes that record's forms; none where no size of it derived yet, or its canonical sizes' trace
+    refused (each size derives its own)."""
+    held = classes.get(key[0])
+    return held is not None and held[0] is not None
 
 
 def _binding(declaration: derivation.Reduction, *, accurate: bool, saturation: engine.Saturation
              ) -> tuple[Derived, Callable[[Mapping], derivation._Forms],
-                        Callable[[Mapping], tuple[Hashable, Hashable] | None]]:
-    """The executable walk, its forms by shape, and the class each shape's forms are bound from where its
-    record is held (`classed`). The law proofs read the same forms the walk runs."""
+                        Callable[[Mapping], tuple[Hashable, Hashable] | None],
+                        Callable[[tuple[Hashable, Hashable]], bool]]:
+    """The executable walk, its forms by shape, the class each shape's forms are bound from (`class_of`) and
+    whether the walk holds that class's record (`holds`). The law proofs read the same forms the walk
+    runs."""
     names = tuple(declaration.operands)
     walked_axes = declaration.walked_axes
     traces: collections.OrderedDict = collections.OrderedDict()
@@ -305,8 +311,8 @@ def _binding(declaration: derivation.Reduction, *, accurate: bool, saturation: e
     def shaped(values):
         return {name: (value.shape, value.dtype) for name, value in values.items()}
 
-    def classed(shapes: Mapping) -> tuple[Hashable, Hashable] | None:
-        return _held_class(declaration, shapes, accurate, saturation, classes, traces)
+    class_of = functools.partial(_class_of, declaration, accurate, saturation, traces)
+    holds = functools.partial(_holds, classes)
 
     def init(shapes):
         made = forms(shapes)
@@ -390,7 +396,7 @@ def _binding(declaration: derivation.Reduction, *, accurate: bool, saturation: e
 
     return Derived(init, step, merge, finish, mapped,
                    {"rounding": "reorders", "walked": declaration.walked, "exponent": declaration.exponent,
-                    "rules": ("walking", "decoupled")}, slots=slots), forms, classed
+                    "rules": ("walking", "decoupled")}, slots=slots), forms, class_of, holds
 
 
 def forms_value(region_: terms.Region, forms: Sequence[Term], values: Sequence) -> list[jax.Array]:

@@ -116,21 +116,23 @@ def _greedy():
 def _certify_every_structure(declaration, shapes, tiles, walked: tuple[int, ...] = WALKED) -> None:
     """Each structure `declaration`'s forms take over the kernel `tiles` (the forms `walks.derive` binds
     there, one derivation a size class: a tile's skeleton read for each class whose record the walk holds,
-    every size of it bound from that record, beside its opaque literals, `classed`, and every other tile's
-    own), with each pattern of equal extents it takes it at, certified at its witness of each of `walked`
-    keys a tile; and its greedy extraction held to the exact optimum (the oracle, `exact_oracle`) at the
-    first kernel tile that takes it."""
+    every size of it bound from that record, beside its opaque literals, each tile's class read once,
+    `class_of`, `holds`, and every other tile's own), with each pattern of equal extents it takes it at,
+    certified at its witness of each of `walked` keys a tile; and its greedy extraction held to the exact
+    optimum (the oracle, `exact_oracle`) at the first kernel tile that takes it."""
     structures: dict = {}
-    made, at, classed = walks._binding(declaration, accurate=False, saturation=SATURATION)
+    made, at, class_of, holds = walks._binding(declaration, accurate=False, saturation=SATURATION)
     skeleton = functools.cache(lambda tile: laws.skeletons(declaration, shapes(*tile), at))
     read: set = set()
     with _greedy():
         for tile in tiles:
-            if (key := classed(shapes(*tile))) is not None and (key, _pattern(tile)) in read:
+            key = class_of(shapes(*tile))
+            grouped = None if key is None else (key, _pattern(tile))
+            if grouped in read:
                 continue
             structures.setdefault((skeleton(tile), _pattern(tile)), tile)
-            if (key := classed(shapes(*tile))) is not None:
-                read.add((key, _pattern(tile)))
+            if grouped is not None and holds(key):
+                read.add(grouped)
         witnesses = [witness(skeleton, tile, found, keys) for (found, _), tile in structures.items()
                      for keys in walked]
     for tile in structures.values():
@@ -323,7 +325,7 @@ def test_forms_whose_window_or_opaque_literal_differs_share_no_structure():
     place is no shape's, `laws.SHAPES`); and a declaration adding a bias through a custom JVP's equation
     whose literal scale changes with the tile's width takes two, an opaque equation's literal its own slot's,
     so the small tile's certificate is not the kernel tile's, and two kernel tiles of one class whose literal
-    differs are read apart (`classed`)."""
+    differs are read apart (`class_of`)."""
     (first, sliced), (second, _) = _biased(0), _biased(1)
     assert laws.skeletons(first, sliced(64, 64, 128)) != laws.skeletons(second, sliced(64, 64, 128))
 
@@ -347,15 +349,15 @@ def test_forms_whose_window_or_opaque_literal_differs_share_no_structure():
         held, scale = jax.lax.optimization_barrier((bias, jnp.float32(2 if values.shape[-1] > 64 else 1)))
         return (p @ values) / jnp.sum(p, axis=-1)[:, None] + held * scale
 
-    _, at, classed = walks._binding(derive.Reduction(barred, {"logits": ("rows", "keys"),
+    _, at, class_of, holds = walks._binding(derive.Reduction(barred, {"logits": ("rows", "keys"),
                                                               "values": ("keys", "width"), "bias": ()},
                                                      walked="keys", exponent="e"),
                                     accurate=False, saturation=SATURATION)
     tiles = [shapes(16, 32, width) for width in (64, 128)]
     for tile in tiles:
         at(tile)
-    narrow, wide = map(classed, tiles)
-    assert narrow is not None and wide is not None
+    narrow, wide = map(class_of, tiles)
+    assert narrow is not None and wide is not None and holds(narrow) and holds(wide)
     assert narrow[0] == wide[0] and narrow[1] != wide[1]
 
 
