@@ -394,7 +394,7 @@ class _Reduction:
                     else:
                         triton.store(extra.at[row], other, mask=row < self.size)
                 elif partial:
-                    contribution = other if self.direct else jnp.where(mask, other, 0)
+                    contribution = other if mask is None else jnp.where(mask, other, 0)
                     if single is not None:
                         return held + contribution
                     earlier = self.load(extra, index, start)
