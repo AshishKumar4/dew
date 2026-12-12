@@ -1036,7 +1036,7 @@ def test_the_delta_rule_ports_hold_their_orders():
 def assert_delta_rule_port_contract(per_key: bool, edge: str, taken: str, seeds: int) -> None:
     """fla's chunked gated delta rule and Kimi delta attention on the ported kernels
     (`fla_gdn.chunk_gated_delta_rule`, `fla_kda.chunk_kda`, custom VJPs over Triton kernels, interpreted off a
-    GPU) at unit inputs and near float32’s least normal. Each port runs on two heads so its mesh
+    GPU) at unit inputs and near float32's least normal. Each port runs on two heads so its mesh
     vjp resolves against the independent token recurrence."""
     def draw(seed, scale):
         operands, direction, _ = delta_rule_draw(

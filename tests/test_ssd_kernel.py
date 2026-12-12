@@ -172,7 +172,7 @@ def evaluated(scan, operands, seeded):
 
 @functools.cache
 def parity_functions(chunk_size: int, roundings: int):
-    """The kernel's output, final state and all five gradients for `platform` (interpreted off it),
+    """The TPU kernel's output, final state and all five gradients (interpreted on the host),
     XLA's, and XLA's independently checked float64 truth. The kernel and the scan, two Dew paths,
     compile without YNNPACK fusions on the CPU lane (`without_ynn`)."""
     mine = without_ynn(lambda operands, seeded: evaluated(
@@ -207,7 +207,7 @@ def case_draw(shape, chunk, *, fixture=False, resets=False):
             if a.shape[1] > chunk:
                 a = a.at[0, chunk].set(RESET_DECAY)
         dy, dfinal = cotangents(x, state, seed)
-        arrays = ssd_orbit(dict(x=x, B=b, C=c, a=a, h0=state, dy=dy, dfinal=dfinal), seed)
+        arrays = ssd_orbit({"x": x, "B": b, "C": c, "a": a, "h0": state, "dy": dy, "dfinal": dfinal}, seed)
         return tuple(arrays[name] for name in ("x", "B", "C", "a", "h0")), (arrays["dy"], arrays["dfinal"])
 
     return draw
