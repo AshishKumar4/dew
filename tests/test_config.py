@@ -3,9 +3,7 @@
 import dataclasses
 import functools
 import json
-from collections.abc import Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
 
 import jax
 import jax.numpy as jnp
@@ -15,12 +13,11 @@ import pytest
 from diffusion_support import images_of
 
 from dew import registry
-from dew.config import RunConfig, TrainerConfig
-from dew.data.dataset import Loader
+from dew.config import RunConfig
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.uvit import UViT
 from dew.optim import Adam, AdamW, OptimConfig
-from dew.registry import Aliases, ModelConfig
+from dew.registry import ModelConfig
 from dew.training import Checkpoints, Layout, MeshSpec, TrainerAdvanced
 
 
@@ -39,76 +36,6 @@ def test_the_cli_parses_the_mesh_and_the_layout_over_a_runs_model_and_chain():
 # --------------------------------------------------------------------------
 # A record builds a value
 # --------------------------------------------------------------------------
-if TYPE_CHECKING:
-    class Unavailable:
-        pass
-
-
-@dataclasses.dataclass(frozen=True)
-class Kind:
-    window: int | None = None
-    rope_theta: float = 10_000.0
-
-
-@dataclasses.dataclass(frozen=True)
-class Shape:
-    width: int = 8
-    mix: Kind | None = None
-    kinds: Mapping[str, Kind] = dataclasses.field(default_factory=dict)
-    layers: tuple[Kind, ...] = ()
-    size: tuple[int, int] = (1, 1)
-    stages: tuple = ()
-    dtype: Any = None
-
-
-def shapes() -> Aliases:
-    return Aliases("shape", {"shape": f"{__name__}:Shape"})
-
-
-def _data(records=48, batch=8):
-    """A Loader value with nothing behind it: the intervals read only its
-    record count and its batch."""
-    return Loader(train=lambda partition: iter(()), val=None, records=records, batch=batch)
-
-
-class _Bucket:
-    """The calls a run record makes on a path, recorded, and backed by a local
-    directory: a real gs:// write needs credentials and a network, and what is
-    under test is that a URI is never taken apart with os.path."""
-
-    def __init__(self, uri, root, seen):
-        self.uri, self.root, self.seen = str(uri), root, seen
-
-    def __truediv__(self, name):
-        return _Bucket(f"{self.uri}/{name}", self.root, self.seen)
-
-    def _local(self):
-        return self.root / self.uri.replace("gs://", "")
-
-    def mkdir(self, parents=False, exist_ok=False):
-        self.seen.append(("mkdir", self.uri))
-        self._local().mkdir(parents=parents, exist_ok=exist_ok)
-
-    def exists(self):
-        self.seen.append(("exists", self.uri))
-        return self._local().exists()
-
-    def write_text(self, text):
-        self.seen.append(("write", self.uri))
-        self._local().write_text(text)
-
-    def read_text(self):
-        self.seen.append(("read", self.uri))
-        return self._local().read_text()
-
-    def unlink(self, missing_ok=False):
-        self.seen.append(("unlink", self.uri))
-        self._local().unlink(missing_ok=missing_ok)
-
-    def __str__(self):
-        return self.uri
-
-
 def test_every_kind_of_run_scores_its_own_metrics_unless_it_names_each_splits(tmp_path):
     """`val_metrics` and `suites` are every run's (`RunConfig`). Where neither names any, each split
     scores the kind's own (`default_metrics`): a language model its perplexity, a decision run its
@@ -276,25 +203,8 @@ def _saved_optimizer(tmp_path, earlier):
     return LMRunConfig.load(str(path)).optim
 
 
-def _named(directory) -> TrainerConfig:
-    """A trainer whose run is `directory`, its name and its checkpoints' directory, which a resume of it
-    reads (`RunConfig.resumed`)."""
-    return TrainerConfig(name=directory.name, checkpoint_dir=str(directory.parent))
-
-
-def _typed(step) -> None:
-    """Mark the saved step `step` as an intermediate Dew saved it, its optimizer state its typed optimizer's
-    (`typed_optimizer`)."""
-    written = step / "_CHECKPOINT_METADATA"
-    metadata = json.loads(written.read_text())
-    metadata["custom_metadata"] = {**(metadata.get("custom_metadata") or {}), "typed_optimizer": True}
-    written.write_text(json.dumps(metadata))
-
-
-def _checkpointed(directory, optimizer, steps, local=None, persistent: bool = True):
-    """A tiny language run of `optimizer` fitted to `steps`, checkpointed each step in `directory` where
-    `persistent`, and on this host in `local` where given (`local_every`), which resumes from its latest
-    checkpoint in either."""
+def _checkpointed(directory, optimizer, steps):
+    """Resume a tiny decoder from its saved optimizer and next record."""
     from dew.data.dataset import Loader, replayed
     from dew.objectives.lm import LMObjective
     from dew.training import Trainer
@@ -302,13 +212,11 @@ def _checkpointed(directory, optimizer, steps, local=None, persistent: bool = Tr
     model = CausalTransformer(vocab_size=32, emb_features=8, num_layers=2, num_heads=1, mlp_features=16,
                               max_seq_len=8)
     batch = {"text": jnp.arange(40, dtype=jnp.int32).reshape(8, 5) % 32}
-    tiers = {} if local is None else {"local_directory": str(local), "local_every": 1}
     trainer = Trainer(LMObjective(model, seq_len=4), optimizer, key=jax.random.key(0),
                       advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)),
-                      checkpoints=Checkpoints(str(directory), **tiers))
+                      checkpoints=Checkpoints(str(directory)))
     state = trainer.fit(Loader(train=replayed(lambda partition: iter([batch] * 4)), val=None, records=8,
-                               batch=8), steps=steps, log_every=1, checkpoint_every=1 if persistent else None,
-                        checkpoint_final=persistent)
+                               batch=8), steps=steps, log_every=1, checkpoint_every=1)
     trainer.checkpoints.wait()
     return state
 

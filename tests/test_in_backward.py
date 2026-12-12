@@ -18,7 +18,6 @@ from token_support import token_rows
 from dew.distributed.batches import shard_batch
 from dew.nn.backbones.layer_names import group_layers
 from dew.nn.kernels.generation import compile_only_gpus
-from dew.nn.kernels.options import program
 from dew.nn.precision import at_least_fp32, rounding_alone
 from dew.objectives.base import Objective, Ratio
 from dew.objectives.lm import LMObjective
@@ -39,15 +38,6 @@ def decoder(*, dtype: str = "float32", num_layers: int = 3, **wider):
     `unrolled`)."""
     fields = {**TINY_DECODER, "vocab_size": VOCAB, "max_seq_len": SEQ, "num_layers": num_layers, **wider}
     return models.build("causal_transformer", **fields, dtype=dtype)
-
-
-def trainer(model, optimizer: OptimConfig, *, key: int = 0) -> Trainer:
-    run = Trainer(LMObjective(model, SEQ), optimizer, key=jax.random.key(key), mesh=MeshSpec(fsdp=2),
-                  advanced=TrainerAdvanced(layout=Layout(min_shard=TINY_SHARD)), checkpoints=None,
-                  tracker=None)
-    run.device_mesh = MeshSpec(fsdp=2).build(jax.devices()[:2])
-    run.validate(steps=1)
-    return run
 
 
 ADAMW = OptimConfig(optimizer=AdamW(weight_decay=0.1), lr=1e-2)
@@ -130,10 +120,6 @@ def test_a_run_updating_in_its_backward_moves_as_the_whole_steps_update_would(ba
                         draw, "a run updating in its backward", seeds=RUN_SEEDS,
                         truth_fn=unrolled(jax.jit(whole_step(wide, widened(layered)))),
                         conditioning=RUN_CONDITIONING)
-
-
-SHARED_SEEDS = 64
-"""Check 1's declared seeds for a shared input's gradient through a run updating in its backward."""
 
 
 @pytest.mark.usefixtures("scanned_stacks")
@@ -301,61 +287,6 @@ class _Transposed(LMObjective):
             return jnp.swapaxes(leaf, -1, -2) if square else leaf
         return super().loss(_layer_weights(variables, transposed), batch, step)
 
-def _walked(e, *, finite: bool = True, top: float = 1.0, runs: int = 1, through_context: bool = False):
-    """Three layers, each `y = a x + sqrt(0 x + s - s' + e) + c k` with `s'` the stop-gradient of `s` and
-    `k` a constant: a finite forward, whose gradient is not finite at a layer whose `e` is zero, in its own
-    weights and in the input it hands the layer below (0 times infinity), and whose `c` takes the gradient
-    `k`, 1 at every layer but the walk's first (the top of the upper run), whose is `top`. Updated in their
-    backward (`dew.nn.in_backward`) by an Adam-like rule that counts its steps per layer, under a step whose
-    loss is `finite`, as a run that skips steps not finite walks it: the weights, moments and per-layer
-    non-finite counts the walk leaves. Given `runs` of
-    two, the same three layers run twice, the upper reading the lower's output: each run's own; through
-    `through_context`, the upper reading the lower's output as a context every layer reads (`shared`, an
-    encoder's to a decoder's cross-attention), its own input a constant."""
-    from dew.nn import in_backward
-
-    count = 3
-
-    def weights_of(run):
-        first = jnp.arange(count) == count - 1 if run == runs - 1 else jnp.zeros((count,), bool)
-        return {"a": jnp.full((count,), 0.5), "s": jnp.ones((count,)), "e": jnp.asarray(e, jnp.float32),
-                "c": jnp.zeros((count,)), "k": jnp.where(first, top, 1.0).astype(jnp.float32)}
-
-    weights = [weights_of(run) for run in range(runs)]
-    moments = [{"mu": jax.tree.map(jnp.zeros_like, held), "nu": jax.tree.map(jnp.zeros_like, held),
-                "count": {name: jnp.zeros((count,)) for name in held}} for held in weights]
-    norms = [{"sumsq": jnp.zeros((count,)), "nonfinite": jnp.zeros((count,))} for _ in range(runs)]
-
-    def layer(w, x, per_layer, *context):
-        read = x if not context else x + context[0]
-        return (w["a"] * read + jnp.sqrt(0 * x + w["s"] - jax.lax.stop_gradient(w["s"]) + w["e"])
-                + w["c"] * jax.lax.stop_gradient(w["k"]))
-
-    def update(path, index, gradient, held, moments):
-        mu = jax.tree.map(lambda m, g: 0.9 * m + g, moments["mu"], gradient)
-        nu = jax.tree.map(lambda v, g: 0.99 * v + 0.01 * jnp.square(g), moments["nu"], gradient)
-        moved = jax.tree.map(lambda w, m, v: w - 0.1 * m / (jnp.sqrt(v) + 1.0), held, mu, nu)
-        return moved, {"mu": mu, "nu": nu, "count": jax.tree.map(lambda c: c + 1, moments["count"])}
-
-    def loss(weights, moments, norms):
-        x = jnp.ones(())
-        for run in range(runs):
-            if through_context and run:
-                x = in_backward.scanned_run((f"run{run}",), layer, weights[run], None, moments[run],
-                                            norms[run], jnp.ones(()), None, (x,))
-            else:
-                x = in_backward.scanned_run((f"run{run}",), layer, weights[run], None, moments[run],
-                                            norms[run], x, None, ())
-        return x
-
-    with in_backward.planned(in_backward.InBackward(update=update, moments=("mu", "nu", "count"))), \
-            in_backward.gated(jnp.asarray(a=True), jnp.asarray(finite)):
-        # Compiled, as a step is: each run's backward traced on its own (`marked`), so the latch crosses
-        # runs as data the walk carries, not as a value one trace leaves another.
-        walked = program(jax.grad(loss, argnums=(0, 1, 2)))(weights, moments, norms)
-    return walked if runs > 1 else tuple(each[0] for each in walked)
-
-
 @pytest.mark.parametrize("grouped, input_lm, context_backbone, seeds", [
     pytest.param(False, 0.0, False, 32, id="decision",
                  marks=pytest.mark.check1_shards(seeds=32, per_task=32)),
@@ -369,25 +300,16 @@ def _walked(e, *, finite: bool = True, top: float = 1.0, runs: int = 1, through_
 ])
 def test_a_decision_step_over_a_scanned_backbone_trains_as_its_ordinary_backward(grouped, input_lm,
                                                                                    context_backbone, seeds):
-    """A decision objective's scanned backbone, which its step updates in its backward
-    (`dew.nn.in_backward`), runs inside `component('backbone')`, so its plan keys its run under
-    `backbone/stages/...` (row 12076: the run's path lacked `backbone`, raising `KeyError: 'stages'`), and two
-    steps leave every parameter on par with the same steps through the ordinary backward of an unscanned
-    backbone (check 1, against one device's float64), its parameters grouped or not. With `input_lm` or a
-    context the backbone encodes in its own pass, the loss differentiates the backbone twice a step, so the
-    step updates none in its backward (`Transaction._read_once`) and trains as the ordinary scan
-    does, on par alike (review of row 12076's fix: finite values alone were checked); a loss that
-    scoring a run twice updates it as unscanned too
-    (`test_a_scanned_step_planned_in_its_backward_but_no_once_read_run_updates_as_unrolled`)."""
-    from arm_forms import as_given, dew_programs
+    """Measure two updates and the backbone's moments against the unrolled float64 reference.
+    The grouped head must keep its own optimizer rate. A second read by another loss or the
+    context branch prevents updating that shared backbone in its backward."""
     from decision_support import decision_rows
-    from test_stage_local import wide
+    from test_stage_local import drawn_states
 
     from dew.data.dataset import DataPartition
     from dew.data.text import ByteTokenizer
     from dew.decision import Choice, DecisionObjective, Example, Specials
     from dew.decision.layout import SegmentLayout
-    from dew.distributed.batches import shard_batch
     from dew.nn.cross_attention import CrossAttention
 
     team = Choice("Which team?", ["billing", "technical"])
@@ -431,50 +353,9 @@ def test_a_decision_step_over_a_scanned_backbone_trains_as_its_ordinary_backward
 
     with jax.enable_x64(new_val=False):
         start = unrolled(built)().initial_state()
-    init, made = jax.jit(seed.init), {}
-
-    def initial(drawn: int):
-        # Each seed's own variables, the optimizer state every draw starts from.
-        if drawn not in made:
-            with jax.enable_x64(new_val=False):
-                variables = nn.unbox(init(jax.random.key(drawn)))
-                variables = jax.tree.map(lambda held, new: jnp.asarray(new, held.dtype), start.variables,
-                                         variables)
-                made[drawn] = dataclasses.replace(start, variables=variables)
-        return made[drawn]
-
-    def stepped(*, scan: bool, exact: bool = False):
-        # Its stack scanned or a layer at a time, compiled and stepped under that choice (`stacked_as`); the
-        # float64 truth as given, each other arm one of Dew's own programs, which the gate compiles beside the
-        # other under the same CPU compiler options (`dew_programs`).
-        compiled = []
-
-        @(as_given if exact else dew_programs)
-        @stacked_as("scanned" if scan else "plain")
-        def run(drawn):
-            if not compiled:
-                compiled.append(built(exact=exact))
-            steps = compiled[0]
-            first = initial(int(drawn))
-            state = steps._as_step(wide(first) if exact else jax.tree.map(jnp.copy, first))
-            placed = shard_batch(steps.device_mesh, batch)
-            if len(compiled) == 1:
-                compiled.append(steps.compile(state, placed))
-            for _ in range(2):
-                state, *_ = compiled[1](state, placed)
-            # The backbone's moments beside the weights: an update in its backward writes them apart. The
-            # head's, which both arms update alike, include a shift-invariant bias's second moment, the
-            # square of rounding noise its gradient is, which no draw resolves.
-            stored = steps.stored(state)
-            moments = jax.tree_util.tree_map_with_path(
-                lambda path, leaf: leaf if "backbone" in jax.tree_util.keystr(path) else None,
-                stored.opt_state)
-            return jax.device_get({"params": stored.variables["params"], "opt_state": moments})
-        return run
-
-    assert_as_exact(stepped(scan=True), dew_path(stepped(scan=False)), lambda drawn: (np.int64(drawn),),
-                    "a decision step over a scanned backbone", seeds=seeds,
-                    truth_fn=stepped(scan=False, exact=True))
+    initial = drawn_states(start, seed.init)
+    compared_steps(built, initial, lambda _: [batch, batch], lambda seed: (np.int64(seed),),
+                   "a decision step over a scanned backbone", seeds=seeds, updates=2, backbone=True)
 
 
 @pytest.mark.usefixtures("scanned_stacks")
@@ -704,9 +585,7 @@ def _on_par_unrolled(dtype: str, clip: float, objective: str, *, periodic: bool,
     every `batches` of them each split in `split`, `objective`'s loss (`OBJECTIVES`), in `dtype`, clipped
     at `clip`, over a periodic stack where `periodic`, on two devices splitting its parameters, against
     one device's float64 unrolled step."""
-    from arm_forms import as_given, dew_programs
-    from test_stage_local import wide
-
+    from test_stage_local import drawn_states
 
     extra = ({"num_layers": 4, "layer_types": ("sliding_attention", "full_attention") * 2,
               "kinds": {"sliding_attention": {"window": 4}}}
@@ -726,42 +605,7 @@ def _on_par_unrolled(dtype: str, clip: float, objective: str, *, periodic: bool,
 
     with jax.enable_x64(new_val=False):
         start = unrolled(built)().initial_state()
-    init, made = jax.jit(decoder(dtype=dtype, **extra).init), {}
-
-    def initial(drawn: int):
-        # Each seed's own variables, the optimizer state every draw starts from.
-        if drawn not in made:
-            with jax.enable_x64(new_val=False):
-                variables = nn.unbox(init(jax.random.key(drawn), jnp.zeros((1, SEQ), jnp.int32)))
-                variables = jax.tree.map(lambda held, new: jnp.asarray(new, held.dtype), start.variables,
-                                         variables)
-                made[drawn] = dataclasses.replace(start, variables=variables)
-        return made[drawn]
-
-    def stepped(*, scan: bool, exact: bool = False):
-        # Its stack scanned or a layer at a time, a bf16 step reading narrow copies, compiled and stepped
-        # under those choices (`under_kernels`); the float64 truth as given, each other arm one of Dew's own
-        # programs (`dew_programs`), as the decision step's are.
-        compiled = []
-
-        @(as_given if exact else dew_programs)
-        @under_kernels(layer_scan="scanned" if scan else "plain",
-                       narrow_copies="on" if dtype == "bfloat16" and not exact else "off")
-        def run(tokens, drawn):
-            if not compiled:
-                compiled.append(built(exact=exact))
-            steps = compiled[0]
-            first = initial(int(drawn))
-            state = steps._as_step(wide(first) if exact else jax.tree.map(jnp.copy, first))
-            placed = [shard_batch(steps.device_mesh, {"text": rows}) for rows in tokens]
-            if len(compiled) == 1:
-                compiled.append(steps.compile(state, placed[0]))
-            for batch in placed:
-                state, *_ = compiled[1](state, batch)
-            stored = steps.stored(state)
-            assert int(stored.updates) == 4 // batches, int(stored.updates)
-            return jax.device_get({"params": stored.variables["params"], "opt_state": stored.opt_state})
-        return run
+    initial = drawn_states(start, decoder(dtype=dtype, **extra).init, jnp.zeros((1, SEQ), jnp.int32))
 
     def draw(seed):
         # Four batches of four rows, two updates of two batches each, no token the padding one. Each batch
@@ -777,9 +621,46 @@ def _on_par_unrolled(dtype: str, clip: float, objective: str, *, periodic: bool,
             batches.append(rows)
         return np.stack(batches), np.int64(seed)
 
-    assert_as_exact(stepped(scan=True), dew_path(stepped(scan=False)), draw,
-                    f"a scanned step over {objective}",
-                    seeds=seeds, truth_fn=stepped(scan=False, exact=True))
+    compared_steps(built, initial, lambda rows, _: ({"text": row} for row in rows), draw,
+                   f"a scanned step over {objective}", seeds=seeds, updates=4 // batches, dtype=dtype)
+
+
+def compared_steps(build, initial, data, draw, label, *, seeds, updates, dtype=None, backbone=False):
+    """One executable per arm. Give every arm its own copy of the same draw before donation."""
+    from arm_forms import as_given, dew_programs
+    from test_stage_local import wide
+
+    def stepped(scan, *, exact=False):
+        stack = "scanned" if scan else "plain"
+        copies = "on" if dtype == "bfloat16" and not exact else "off"
+        mode = stacked_as(stack) if dtype is None else under_kernels(layer_scan=stack, narrow_copies=copies)
+        trainer = program = None
+
+        @(as_given if exact else dew_programs)
+        @mode
+        def run(*inputs):
+            nonlocal trainer, program
+            if trainer is None:
+                trainer = build(exact=exact)
+            first = initial(int(inputs[-1]))
+            state = trainer._as_step(wide(first) if exact else jax.tree.map(jnp.copy, first))
+            for batch in data(*inputs):
+                placed = shard_batch(trainer.device_mesh, batch)
+                if program is None:
+                    program = trainer.compile(state, placed)
+                state, *_ = program(state, placed)
+            saved = trainer.stored(state)
+            moments = saved.opt_state
+            if backbone:
+                # The head's shift-invariant bias has only rounding noise in its second moment.
+                moments = jax.tree_util.tree_map_with_path(
+                    lambda path, leaf: leaf if "backbone" in jax.tree_util.keystr(path) else None, moments)
+            assert int(saved.updates) == updates
+            return jax.device_get({"params": saved.variables["params"], "opt_state": moments})
+        return run
+
+    assert_as_exact(stepped(True), dew_path(stepped(False)), draw, label, seeds=seeds,
+                    truth_fn=stepped(False, exact=True))
 
 
 def test_an_accumulating_scanned_step_that_watches_its_layers_logs_what_they_made():

@@ -14,6 +14,7 @@ from test_trainer import PaddedTokenRegression, Targeted, TokenRegression, make_
 from dew.data.dataset import Loader
 from dew.objectives.base import Aux
 from dew.training import Trainer
+from dew.training.observe import Observe
 
 
 def held_optimizer(held: str, rate: float = 0.1):
@@ -40,55 +41,48 @@ class Drawing(TokenRegression):
         return loss, Aux({**aux.metrics, "draw": drawn})
 
 
+def logged(tracker, name):
+    return [row[name] for _, row in tracker.scalars if name in row]
+
+
+@pytest.fixture(scope="module")
+def accumulated():
+    tracker = RecordingTracker()
+    state = make_trainer(objective=Drawing(), tracker=tracker, accumulation=2).fit(
+        dataset(), tokens=30, log_every=1)
+    return int(state.step), int(state.updates), logged(tracker, "train/committed_tokens")
+
+
 @pytest.mark.parametrize("held", ["multi_steps", "chained", "named", "injected", "apply_every"])
-def test_an_optimizer_that_holds_updates_back_counts_its_clocks_by_the_updates_it_applies(held):
-    """An optimizer that holds every other update back (row 1870) moves the run's clocks as the trainer's
-    own window of two does: a held call moves no weight, no average and no update count, and the tokens
-    it trains on wait for the update that applies them, so a budget of 30 tokens ends at the fourth step,
-    the second update, which commits 24 and then 56; and each call draws its examples afresh. A hold
-    before a later transform in its chain is refused (`held_updates.refuse_untold`)."""
-    tracker, window = RecordingTracker(), RecordingTracker()
-    state = make_trainer(objective=Drawing(), optimizer=held_optimizer(held), tracker=tracker).fit(
-        dataset(), tokens=30, log_every=1)
-    pooled = make_trainer(objective=Drawing(), tracker=window, accumulation=2).fit(
-        dataset(), tokens=30, log_every=1)
-    assert int(state.step) == int(pooled.step) == 4 and int(state.updates) == int(pooled.updates) == 2
-
-    def logged(recorded, name):
-        return [scalars[name] for _, scalars in recorded.scalars if name in scalars]
-
-    assert (logged(tracker, "train/committed_tokens") == logged(window, "train/committed_tokens")
-            == [0, 24, 0, 56])
-    assert len(set(logged(tracker, "train/draw"))) == 4
-
-    trainer = make_trainer(objective=Drawing(), optimizer=held_optimizer(held))
-    batch = next(iter(Counting()))
-    stepped = trainer.initial_state()
-    step = trainer.compile(stepped, batch)
-    for call in range(4):
-        before = jax.tree.map(np.asarray, (stepped.variables, stepped.ema))
-        stepped, *_ = step(stepped, batch)
-        after = jax.tree.map(np.asarray, (stepped.variables, stepped.ema))
-        moved = [not np.array_equal(old, new) for old, new in zip(jax.tree.leaves(before),
-                                                                     jax.tree.leaves(after), strict=True)]
-        applied = call % 2 == 1
-        assert (any(moved), int(stepped.updates)) == (applied, (call + 1) // 2)
-    # The same hold before a later transform in its chain does not hold the whole update: refused.
-    refused = make_trainer(objective=Drawing(), optimizer=optax.chain(optax.apply_every(2), optax.sgd(0.1)))
-    with pytest.raises(ValueError):
-        refused.compile(refused.initial_state(), batch)
+def test_an_optimizer_that_holds_updates_back_counts_its_clocks_by_the_updates_it_applies(held, accumulated):
+    """Apply every other call. Neither weights nor EMA may change before the update, and the token
+    budget must include both calls. Compare against the same job using the trainer's accumulation."""
+    tracker = RecordingTracker()
+    trainer = make_trainer(objective=Drawing(), optimizer=held_optimizer(held), tracker=tracker)
+    snapshots = Observe(1, lambda state: (state.variables, state.ema, state.updates))
+    initial = trainer.initial_state()
+    before = jax.device_get((initial.variables, initial.ema))
+    state = trainer.fit(dataset(), tokens=30, log_every=1, observe=snapshots)
+    clocks = int(state.step), int(state.updates), logged(tracker, "train/committed_tokens")
+    assert clocks == accumulated == (4, 2, [0, 24, 0, 56])
+    assert len(set(logged(tracker, "train/draw"))) == len(snapshots.values) == 4
+    for step, (params, ema, count) in snapshots.values:
+        after = params, ema
+        for old, new in zip(before, after, strict=True):
+            same = jax.tree.all(jax.tree.map(np.array_equal, old, new))
+            assert same == bool(step % 2) and int(count) == step // 2
+        before = after
 
 
 def test_a_token_budget_ends_at_the_update_whose_held_tokens_reach_it():
-    """Rows of four token positions, of which step k's score k + 1, under an optimizer that applies every
-    third update: its first update, at step 3, commits 8 + 16 + 24 = 48, past a budget of 40, so the run
-    ends there, as the trainer's own window of three does. The clock's bound counts the tokens the
-    optimizer holds back (`TrainState.deferred`) as pending, where it dropped them at its read after step 2
-    and stepped once more past the budget (row 3930)."""
+    """The third input crosses 40 tokens only when the first two have been retained."""
+    # A transform that follows a held update can still change a parameter on a held call.
+    refused = make_trainer(objective=Drawing(), optimizer=optax.chain(optax.apply_every(2), optax.sgd(0.1)))
+    with pytest.raises(ValueError):
+        refused.compile(refused.initial_state(), next(Counting()))
     multi = optax.MultiSteps(optax.sgd(0.1), every_k_schedule=3).gradient_transformation()
     held = make_trainer(objective=PaddedTokenRegression(), optimizer=multi).fit(dataset(), tokens=40)
-    window = make_trainer(objective=PaddedTokenRegression(), accumulation=3).fit(dataset(),
-                                                                                              tokens=40)
+    window = make_trainer(objective=PaddedTokenRegression(), accumulation=3).fit(dataset(), tokens=40)
     assert (int(held.step), int(held.updates)) == (int(window.step), int(window.updates)) == (3, 1)
 
 

@@ -39,13 +39,6 @@ from dew.optim import Muon, OptimConfig
 from dew.training import Checkpoints, Layout, MeshSpec, Trainer, TrainerAdvanced
 
 
-def endless():
-    """A stream without get_state."""
-    source = Counting()
-    while True:
-        yield next(source)
-
-
 def make_trainer(tmp_path=None, objective=None, optimizer=None, keep=3, advanced=None, **kwargs):
     checkpoints = None if tmp_path is None else Checkpoints(str(tmp_path / "run"), keep=keep)
     return Trainer(

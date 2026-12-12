@@ -19,16 +19,12 @@ from model_support import attending
 from run_kinds import cli_settings, decision, lm, saved_record, trained, trained_record
 from test_block_sft import assert_tree_equal
 from test_eval_harness import instance
-from test_lm_recipe import SEQ, recipe_run
 from test_run_option_matrix import recorded
 
 from dew import registry
 from dew._cli.main import main
 from dew.checkpoints import Checkpoints
 from dew.config import RunConfig
-from dew.config.lm import LMRunConfig
-from dew.data import Loading, presets
-from dew.data.sources.tokens import TokenFiles
 from dew.nn.numerics import DTYPE_PRESETS, Numerics
 from dew.registry import ModelConfig
 from dew.training import Keep
@@ -36,23 +32,6 @@ from dew.training._lowering import Lowered
 from dew.training.targets import LowerFor
 
 pytestmark = pytest.mark.mesh
-
-
-TINY = '{"emb_features": 16, "num_layers": 1, "num_heads": 2}'
-
-
-def descending(tokens, *flags: str, pretrained=None) -> LMRunConfig:
-    """A language model's run from its command line whose every batch and whole validation split are
-    the training store's first eight windows: each step descends the loss its next evaluation scores,
-    at a rate small enough that the step lowers it, so the first evaluation scores the highest
-    perplexity and a ranking of the highest keeps the first step, whatever the draw."""
-    windows = TokenFiles(tokens.train).pipe(presets.lm, None, seq_len=SEQ, batch=None, pack=None).take(8)
-    default = LMRunConfig(data=windows.repeat().batch(8).loading(Loading(workers=0)),
-                          validation=windows.batch(8).loading(Loading(workers=0)))
-    source = () if pretrained is None else ("--pretrained", str(pretrained))
-    return recipe_run(LMRunConfig, tokens, *source, *flags, "--trainer.best.metric", "val/perplexity",
-                      "--trainer.best.mode", "max",
-                      model_config="{}" if pretrained else TINY, default=default)
 
 
 ACCURATE_FORMS = Numerics(forms="accurate")

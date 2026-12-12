@@ -1,28 +1,19 @@
-"""The optimizer parameter groups: which parameters Muon steps and which AdamW.
+"""Optimizer compatibility, QK clipping and schedule precision."""
 
-The split is the production Muon recipe (docs/research/frontier-training.md:183):
-AdamW keeps the embeddings, the head and the norms, Muon takes the matrices.
-Each group's update is asserted against the transform it is supposed to be,
-because a parameter in the wrong group still trains, only worse.
-"""
 import dataclasses
 import json
 
 import jax
-import jax.flatten_util
 import jax.numpy as jnp
 import numpy as np
 import optax
 import pytest
 from flax import linen as nn
-from jax.sharding import NamedSharding, PartitionSpec as P
-from optim_support import LR, drawn_tree
+from optim_support import LR
 from reference_error import as_given, assert_as_exact
-from torch_layout import node
 
 from dew.nn.backbones.causal_transformer import CausalTransformer
-from dew.nn.kernels.generation import run_precision
-from dew.nn.numerics import ACCURATE, Numerics
+from dew.nn.numerics import ACCURATE
 from dew.optim import (
     Adam,
     Cosine,
@@ -39,53 +30,6 @@ from dew.optim import (
 )
 from dew.optim_schedules import learning_rate, rates_of
 from tools.muonclip_reference import clip_scale
-
-
-def in_forms(solver: optax.GradientTransformation, forms: str, dtypes=None) -> optax.GradientTransformation:
-    """`solver` whose update traces under numerics in `forms` (`generation.run_precision`), as a run's
-    step traces its optimizer's, at `dtypes` where given (a float64 truth's)."""
-    numerics = Numerics(forms=forms) if dtypes is None else Numerics(forms=forms, dtypes=dtypes)
-
-    def update(updates, state, params=None, **extra):
-        with run_precision(numerics):
-            return solver.update(updates, state, params, **extra)
-    return optax.GradientTransformationExtraArgs(solver.init, update)
-
-
-def fixed_gradients(params):
-    """A different gradient per parameter, the same one on every call."""
-    return jax.tree_util.tree_map_with_path(
-        lambda path, x: jax.random.normal(
-            jax.random.key(abs(hash(jax.tree_util.keystr(path))) % 2**31), x.shape),
-        params)
-
-
-UPDATE_SEEDS = 8
-"""Check 1's declared seeds for a group's update against optax's transform on the parameter alone
-(`seeds_for`)."""
-
-
-def assert_updates_as(solver, reference, params, paths, label, *, flatten=None, seeds=UPDATE_SEEDS,
-                      given=False):
-    """Check 1: `solver`'s update of drawn parameters under drawn gradients, at each of `paths`, on par with
-    `reference`'s update of each parameter alone, both from `reference`'s float64 run. `flatten` reshapes a
-    path's gradient to the matrix the reference steps, and the update back. `given` runs `solver`'s arm as
-    it is (`as_given`), for a solver that places and compiles its own step over a mesh."""
-    shape = flatten or (lambda path, value: value)
-
-    def dew(params, grads):
-        updates, _ = solver.update(grads, solver.init(params), params)
-        return [shape(path, node(updates, path)) for path in paths]
-
-    def alone(params, grads):
-        steps = []
-        for path in paths:
-            grad, param = shape(path, node(grads, path)), shape(path, node(params, path))
-            steps.append(reference.update(grad, reference.init(param), param)[0])
-        return steps
-
-    assert_as_exact(as_given(dew) if given else dew, alone, lambda seed: drawn_tree(params, seed), label,
-                    seeds=seeds, truth_fn=alone)
 
 
 @pytest.mark.parametrize(("recorded", "forms", "stated"), [
@@ -118,60 +62,6 @@ def test_a_run_saved_with_a_newton_schulz_level_loads_with_its_dot_algorithm(rec
     muon = loaded.optim.optimizer
     assert isinstance(muon, Muon) and muon.ns_precision == stated
     loaded.optim.build(10)
-
-
-class Placed:
-    """`solver` stepped over `mesh`, its parameters and gradients placed as fully sharded data parallelism
-    places them, each matrix's largest even side over fsdp where the mesh splits it, its step compiled
-    there."""
-
-    def __init__(self, solver, mesh):
-        self.solver, self.mesh = solver, mesh
-
-    def placed(self, tree):
-        def split(leaf):
-            sides = [axis for axis in np.argsort(leaf.shape)[::-1] if leaf.shape[axis] % 2 == 0]
-            spec = [None] * leaf.ndim
-            if sides and self.mesh.shape["fsdp"] > 1:
-                spec[sides[0]] = "fsdp"
-            return jax.device_put(leaf, NamedSharding(self.mesh, P(*spec)))
-        return jax.tree.map(split, tree)
-
-    def init(self, params):
-        return self.solver.init(self.placed(params))
-
-    def update(self, grads, state, params):
-        with jax.set_mesh(self.mesh):
-            return jax.jit(self.solver.update)(self.placed(grads), state, self.placed(params))
-
-    def compiled(self, grads, state, params) -> str:
-        """The optimized program of one step's update, as the mesh's devices run it."""
-        with jax.set_mesh(self.mesh):
-            return jax.jit(self.solver.update).lower(self.placed(grads), state, self.placed(params)).compile(
-            ).as_text()
-
-
-# --------------------------------------------------------------------------
-# MuonClip: Muon plus the QK-Clip (Kimi K2, arXiv 2507.20534)
-# --------------------------------------------------------------------------
-
-
-def qk_stats(layers=1, heads=4, rows=3, values=None, nope=None, kv_heads=None, head_dim=8):
-    """The `qk` collection with per-layer maxima, as the model sows it: the
-    latent query's nope width, or the key-head count (`heads` unless given)
-    and the head width."""
-    stats = {}
-    for layer in range(layers):
-        sown = {'max_logits': (jnp.asarray(
-            np.full((rows, heads), 10.0, np.float32) if values is None
-            else np.asarray(values, np.float32).reshape(rows, heads), jnp.float32),)}
-        if nope is not None:
-            sown['qk_nope'] = jnp.asarray(nope)
-        else:
-            sown['kv_heads'] = jnp.asarray(heads if kv_heads is None else kv_heads)
-            sown['head_dim'] = jnp.asarray(head_dim)
-        stats[f'layers_{layer}'] = {'self_attn': sown}
-    return stats
 
 
 GATED_CLIP_SEEDS = 128
