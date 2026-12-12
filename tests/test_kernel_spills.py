@@ -1082,7 +1082,7 @@ class TwoKernels(grouped_matmul.MosaicGmm):
 
 @COMPILE_ONLY
 @lowers("sm90")
-def test_two_kernels_of_one_launch_are_two_names_each_certified_on_its_own(tmp_path):
+def test_two_kernels_of_one_launch_are_two_names_each_certified_on_its_own(tmp_path, monkeypatch):
     """A launch of two kernels its template names alike (the grouped forward and its re-launch over half its
     rows, both `dew_gmm`, as a training call's keys-alone re-forming beside its weighted launch were both
     `recurrence_weighted`) is two names, each kernel's form apart (`report.forming`: the half call's shape),
@@ -1099,7 +1099,6 @@ def test_two_kernels_of_one_launch_are_two_names_each_certified_on_its_own(tmp_p
 
     class Kept(MosaicLowerings):
         def store(self, request, artifact):
-            super().store(request, artifact)
             written.append((request, artifact))
 
     cache = Kept(str(tmp_path))
@@ -1123,14 +1122,19 @@ def test_two_kernels_of_one_launch_are_two_names_each_certified_on_its_own(tmp_p
     request, artifact = next(pair for pair in written if pair[0].name in names)
     first, *rest = request.in_shapes
     changed = first.update(layout=Layout(tuple(reversed(range(first.ndim)))))
-    assert cache.lookup(request) == artifact
-    assert cache.lookup(dataclasses.replace(request, in_shapes=(changed, *rest))) is None
+    # TwoKernels is defined outside Dew. Fix its code identity for the isolated store,
+    # leaving the actual program's types, device facts and artifact unchanged.
+    monkeypatch.setattr(report, "kernel_identity", lambda name: name)
+    stored = MosaicLowerings(str(tmp_path))
+    stored.store(request, artifact)
+    assert stored.lookup(request) == artifact
+    assert stored.lookup(dataclasses.replace(request, in_shapes=(changed, *rest))) is None
     sized = terms.plain_key(first)
     with terms.unsized():
         assert sized is not None and terms.plain_key(first, sized=True) == sized
-        assert cache.lookup(request) == artifact
+        assert stored.lookup(request) == artifact
         other = dataclasses.replace(request.inputs, arch=(10, 0))
-        assert cache.lookup(dataclasses.replace(request, inputs=other)) is None
+        assert stored.lookup(dataclasses.replace(request, inputs=other)) is None
     # Padded calls share a kernel at one placement, but pricing outside a manual map
     # must not alias the body inside it.
     def two(x, narrow, wide):
