@@ -274,9 +274,8 @@ def test_epilogue_caching_and_sharded_xla_hook(without_deterministic_ops):
     out_v, gate_v = (jax.random.normal(jax.random.key(seed), shape) for seed in (0, 1))
     assert (xla_gated(out_v, gate_v) == out_v * jax.nn.sigmoid(gate_v)).all()
 
-    # A gated pullback should fit two wide Q/K/V trees, the fp32 output and its
-    # cotangent, plus one narrow Q-sized temporary. A branch returning the wide
-    # gradients kept a further 192 MiB live on this packed training call.
+    # Two wide Q/K/V trees plus the output and its cotangent. A zero-filled
+    # second pullback on the common path exceeds that budget.
     length = 12288
     spans = template.spans(length, length, 1, causal=True, block_groups=jnp.arange(length)[None] // 384)
     q, k = _sd(1, length, 16, 256), _sd(1, length, 4, 256)
@@ -284,4 +283,4 @@ def test_epilogue_caching_and_sharded_xla_hook(without_deterministic_ops):
     with _pinned(backward=tile):
         step = gated_step(attention_route.attend, spans)
         memory = lowered_for(step, (q, k, k, q, q), "sm80").compile().memory_analysis()
-    assert memory.temp_size_in_bytes <= 4 * (q.size + 2 * k.size) * 2 + 10 * q.size
+    assert memory.temp_size_in_bytes <= 2 * 4 * (q.size + 2 * k.size + q.size)
