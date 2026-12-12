@@ -99,6 +99,27 @@ def test_recompiling_a_changed_frame_reads_its_current_rows():
             assert next(stream)["x"].tolist() == values
 
 
+def test_a_deferred_phase_uses_the_frame_its_run_compiled():
+    import pandas as pd
+
+    from dew.data import Phase, Tokens, phases
+    from dew.data.dataset import PhasedStream
+
+    frame = pd.DataFrame({"x": list(range(8))})
+    train, _ = Memory(frame).holdout(records=1)
+    chain = phases(Phase(train, Tokens(2)), Phase(train)).batch(2)
+    loading = Loading(workers=0)
+    first = compile(chain, read="memory", loading=loading)
+    frame["x"] += 100
+    second = compile(chain, read="memory", loading=loading)
+    for data, start in ((first, 1), (second, 101)):
+        with contextlib.closing(data.train(DataPartition())) as stream:
+            assert isinstance(stream, PhasedStream)
+            assert next(stream)["x"].tolist() == [start, start + 1]
+            stream.ending(stream.get_state())
+            assert next(stream)["x"].tolist() == [start + 2, start + 3]
+
+
 def test_a_memory_source_states_the_target_rule_of_its_current_rows():
     from dew.data.steps.text import CountTargets
 
