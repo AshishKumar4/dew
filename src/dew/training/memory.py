@@ -923,6 +923,8 @@ class LiveSet:
     profile: LiveProfile | None = None
     """Its compile's whole schedule (`LiveProfile`), where it was read (`of`'s `profiled`) and its backend
     states one: what a rung frees of its peak wherever that peak moves (`frees`)."""
+    allocation: Mapping[str, int] = dataclasses.field(default_factory=dict)
+    """Physical temporary reservation and logical peaks. Only traced arrays inform a remat saving."""
 
     @staticmethod
     def of(executable: jax.stages.Compiled, rows: frozenset[tuple[int, int]], *,
@@ -935,7 +937,8 @@ class LiveSet:
             return None
         scaled = unknown = 0
         made = []
-        for buffer in read.live():
+        live, allocation = read.peak()
+        for buffer in live:
             if buffer.kind == "parameter":
                 continue
             if buffer.role != "workspace":
@@ -945,7 +948,7 @@ class LiveSet:
             elif any(dimension is not None and dimension & rows for dimension in buffer.dims):
                 scaled += buffer.bytes
         profile = LiveProfile.of(read.intervals(), rows) if profiled else None
-        return LiveSet(scaled, unknown, tuple(made), profile)
+        return LiveSet(scaled, unknown, tuple(made), profile, allocation)
 
     def forward_bytes(self, dropped: Callable[[str, tuple[str, ...]], bool]) -> int:
         """The bytes of the values its step's forward made (its op name's first scope under the step and the

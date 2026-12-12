@@ -434,8 +434,8 @@ class DevicePrefetchIterator:
         # particular, an interrupt during restoration must unwind through
         # this iterator's close, never the caller's untransferred-source path.
 
-    def _start(self) -> None:
-        """Start the worker on first use, finalizing here if it cannot start."""
+    def begin(self) -> None:
+        """Start reading after ownership transfers. Only next enables device placement."""
         with self._start_lock:
             if self._done.is_set():
                 return
@@ -637,7 +637,7 @@ class DevicePrefetchIterator:
         except BaseException as failure:
             error = failure
         self._discard()
-        self._start()  # Even an unused iterator finalizes on its worker.
+        self.begin()  # Even an unused iterator finalizes on its worker.
         if self._thread.ident is not None:
             self._thread.join(timeout)
         self._discard()
@@ -674,7 +674,7 @@ class DevicePrefetchIterator:
         before it places its state (`dew.distributed.batches.placed_abstract`); the first `next`
         places this batch and reads on, after which the peeked batch's buffers are the reader's
         again."""
-        self._start()
+        self.begin()
         with self._ready:
             self._waited(lambda: self._first is not None or bool(self._placing) or bool(self._queued)
                          or self._done.is_set() or self._stop.is_set())
@@ -691,7 +691,7 @@ class DevicePrefetchIterator:
         with self._ready:
             self._placing = True
             self._notify()
-        self._start()
+        self.begin()
         with self._ready:
             self._waited(lambda: bool(self._queued) or self._done.is_set() or self._stop.is_set())
             if self._stop.is_set():

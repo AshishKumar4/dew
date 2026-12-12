@@ -1107,9 +1107,7 @@ class StepCompiler[L, E]:
                                    planned=kept)
 
     def abandoned(self) -> None:
-        """Release every search this compiler holds for a plan no compile will take (`_settles`, the plan
-        made before the state was placed, a provisional search's), with no winner: a layout its run turned
-        from (`dew.training.streaming.laid_start`), whose programs and admission charges are held no more."""
+        """Drop all pending plans when this compiler loses the layout decision."""
         if self._unplaced is not None:
             self._settles.append(self._unplaced.release)
             self._unplaced = None
@@ -1118,21 +1116,16 @@ class StepCompiler[L, E]:
         self._settled(None)
 
     def _provisional(self) -> Callable[[Planned | None], None] | None:
-        """The release of the provisional search the last plan was made in (`_settle`), handed to its one
-        owner and held here no more."""
+        """Transfer the provisional plan's release callback to its caller."""
         settle, self._settle = self._settle, None
         return settle
 
     def settle_with(self, release: Callable[[Planned | None], None]) -> None:
-        """Release a search made off the loop for the step the next compile plans (a later phase's,
-        `dew.training.ahead.LaterPlans.waited`) once that compile takes its plan, every program it kept but
-        the plan's dropped (`FitSearch.released_unplanned`), before the plan's own programs are let go."""
+        """Settle this background search when the next compile chooses a step."""
         self._settles.append(release)
 
     def anew(self) -> StepCompiler[L, E]:
-        """A compiler of this one's objective, links, step compiled ahead and pass counts, nothing planned:
-        where a run lays its state out otherwise than the plans this one made were for
-        (`dew.training.streaming.laid_start`), whose ladder climbs and plans read no step of that layout."""
+        """Reuse the trace settings under another layout without carrying over its plan."""
         return StepCompiler(self.objective, self._stated_links, self.ahead, self.phase_passes, self.remat,
                             remat_stated=self.remat_stated)
 
@@ -1571,14 +1564,15 @@ class StepCompiler[L, E]:
         # The state the chosen plan holds between steps, its accumulator and copies included; the
         # plan's fit check counted them before any is built (`Candidate.held`).
         validation = stepping.validation(planned.candidate.prepared)
-        chosen = {**self.rung(), 'split': planned.split}
+        rung = self.rung()
         layout, passes = self._plan_key(batch)
         # This process's plan of the step, in place of a resumed checkpoint's rung for its layout.
         self._plans.pop((layout, None), None)
-        self._plans[(layout, passes)] = Plan(self.rung(), planned.split)
+        self._plans[(layout, passes)] = Plan(rung, planned.split)
         flops, counted = plan_flops(recorded, planned.executable)
-        keep = (functools.partial(keep_rung, record_path, key, {**chosen, 'flops': counted})
-                if record_path is not None else lambda: None)
+        chosen = {**rung, 'split': planned.split, 'flops': counted}
+        keep = (functools.partial(keep_rung, record_path, key, chosen)
+                if record_path is not None and recorded != chosen else lambda: None)
         plan = settled(planned, probes, search, above, below)
         if stepping.staging.read_whole:
             # A transformation given built that kept every layer whole on every stage (`StageLocal.of`).

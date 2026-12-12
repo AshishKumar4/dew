@@ -16,9 +16,13 @@ from dew._cache import enable_compilation_cache, default_compilation_cache_dir
 enable_compilation_cache(default_compilation_cache_dir())
 assert jax.config.jax_compilation_cache_max_size == -1
 from dew.nn.kernels.templates import report
+from dew.telemetry.compiles import Costs
 # Compiled at once through the real compile pool, so misses overlap across its threads.
 lowered = [jax.jit(lambda x, k=k: x * k + 7).lower(jax.ShapeDtypeStruct((), 'float32')) for k in range(1, 17)]
-compiled = report.compiled_at_once([(low, None, lambda low=low: low) for low in lowered])
+with Costs() as cost:
+    compiled = report.compiled_at_once([(low, None, lambda low=low: low) for low in lowered])
+assert cost.hits + cost.built >= len(compiled)
+assert cost.totals['loaded_seconds'] > 0 if Path(sys.argv[1]).name == "warm" else cost.hits == 0
 assert [float(program(2.0)) for program in compiled] == [2 * k + 7 for k in range(1, 17)]
 enable_compilation_cache(str(Path(sys.argv[1]) / 'local'))
 assert jax.config.jax_compilation_cache_max_size == 256
@@ -40,8 +44,6 @@ observer.finish()
     assert cold["complete"] and warm["complete"]
     assert cold["cache_misses"] > 0 and warm["cache_hits"] > 0 and warm["cache_misses"] == 0
     assert sum(cold["native_misses"].values()) == cold["cache_misses"] and not warm["native_misses"]
-    # Each missed key's fields hashed alone, overlapping misses each their own, so a key that moved names its
-    # field: the 16 programs differ in their computation alone.
     fields = list(cold["miss_fields"].values())
     assert set(cold["miss_fields"]) == set(cold["native_misses"]) and not warm["miss_fields"]
     assert len({f["computation"] for f in fields}) == len(fields)
