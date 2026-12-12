@@ -146,8 +146,9 @@ to slow paths or call a division's, which a static count misstates: one exponent
 
 
 ELEMENTWISE = (OPERATIONS | SPECIAL_FUNCTIONS
-               | {lax.convert_element_type_p, lax.reduce_precision_p, lax.atan2_p})
-"""All elementwise prices, including changes to a value's format with or without a change of dtype."""
+               | {lax.convert_element_type_p, lax.reduce_precision_p, lax.atan2_p, lax.erfc_p})
+"""Elementwise work, including exact GELU's erfc. Its unmeasured form counts as unpriced
+per output element so a hook cannot claim a saving from it."""
 
 
 FREE = frozenset({

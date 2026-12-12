@@ -29,7 +29,7 @@ import optax
 
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.float_bits import exact_power2
-from dew.nn.precision import at_least_fp32
+from dew.nn.precision import at_least_fp32, widened_reduction
 
 __all__ = ["brier", "cross_entropy", "entropy", "group_divergence", "kl_divergence", "label_derivative",
            "label_entry", "label_logit", "label_terms", "log_probs", "partition", "probabilities",
@@ -331,16 +331,19 @@ def _label_terms(logits: jax.Array, labels: jax.Array) -> tuple[jax.Array, jax.A
     this. `cross_entropy` and the whole-logits head (`dew.objectives.lm.chunked.logits_cross_entropy`) read
     it.
     A label outside the row (`label_logit`) takes the log partition, its derivative the probabilities."""
-    peak, mass, _ = partition(logits)
-    return target_loss(peak, mass, label_logit(logits, labels)), peak + jnp.log(mass)
+    return _label_forward(logits, labels)[0]
 
 
 def _label_forward(logits: jax.Array, labels: jax.Array):
     """`label_terms`' value and what its reverse reads: the row's probabilities, from its partition taken
     once, and the labels."""
-    peak, mass, shifted = partition(logits)
-    value = target_loss(peak, mass, label_logit(logits, labels)), peak + jnp.log(mass)
-    return value, (shifted / mass[..., None], labels)
+    def reduced(rows, targets):
+        peak, mass, shifted = partition(rows)
+        loss = target_loss(peak, mass, label_logit(rows, targets))
+        return loss, peak + jnp.log(mass), shifted / mass[..., None]
+
+    loss, log_z, probability = widened_reduction(reduced, logits, labels)
+    return (loss, log_z), (probability, labels)
 
 
 def _label_pulled(saved, operands, cotangent, live: tuple[int, ...]) -> tuple:
