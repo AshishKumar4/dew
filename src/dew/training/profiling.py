@@ -377,9 +377,9 @@ class ProfileReport:
         kernels = plan.get("kernels") if isinstance(plan, dict) else None
         manifest = json.loads((capture / "manifest.json").read_text())
         reasons = manifest.get("capture_reasons") or []
-        planes, _ = device_events(capture)
+        planes = {} if reasons else device_events(capture)[0]
         figures = device_figures([[(event.name, event.start_ns, event.end_ns) for event in events]
-                                  for events in ([] if reasons else planes.values())], steps)
+                                  for events in planes.values()], steps)
         device = (f"the capture holds less than the window ran: {'; '.join(reasons)}" if reasons
                   else None if figures["device_window_ms"] is not None
                   else "the capture holds no device track (a CPU run, or its trace has none)")

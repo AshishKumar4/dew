@@ -403,7 +403,8 @@ def test_terminal_outcome_finalizes_with_a_full_data_queue(failure):
         assert int(np.asarray(next(stream)["x"])[0, 0]) == 1
         # Finalization must not depend on a consumer making room for EOF/error.
         assert source.closed.wait(5)
-        assert [int(np.asarray(next(stream)["x"])[0, 0]) for _ in range(2)] == [2, 3]
+        assert int(np.asarray(next(stream)["x"])[0, 0]) == 2 and stream.full_reads == 1
+        assert int(np.asarray(next(stream)["x"])[0, 0]) == 3 and stream.full_reads == 0
         if failure is not None:
             with pytest.raises(ValueError) as raised:
                 next(stream)

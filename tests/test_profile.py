@@ -136,10 +136,7 @@ def test_a_capture_without_reports_keeps_its_trace_and_manifest_and_needs_no_xpr
 
 
 def test_a_profile_counts_overlapped_collectives_once_and_the_gaps_as_idle():
-    """Two steps, each 10 ms of compute with an all-reduce over the same 10 ms, 5 ms apart, on each of two
-    devices: the window runs 25 ms, 12.5 ms a step, of which 10 ms is compute, 10 ms communication, none of
-    it exposed, and 2.5 ms the gap no kernel ran in: the overlap counted once (row 1853, where summed self
-    times made 20 ms of device time a step and so no idle). The report's lines say the same."""
+    """Two 10 ms steps with fully overlapped communication and a 5 ms gap span 25 ms on both devices."""
     from dew.training.profiling import ProfileReport, device_figures
 
     step = [("gemm_fusion_dot", 0, 10_000_000), ("ncclDevKernel_AllReduce_Sum_f32_RING_LL", 0, 10_000_000)]
@@ -150,29 +147,32 @@ def test_a_profile_counts_overlapped_collectives_once_and_the_gaps_as_idle():
                        "host_idle_ms": 2.5}
     report = ProfileReport("profile", 2, 2, (2, 3), "capture", 15.0, 1.0, 3.0, **figures, flops=None,
                            mfu=None, hfu=None, tokens_per_s=None, device=None)
-    # The lines carry the figures: the idle gap, and compute's share of a step, the largest.
     text = report.text()
     assert "2.50 ms" in text and "67%" in text
     assert device_figures([[], []], steps=2)["device_idle_ms"] is None
 
 
 def test_a_capture_that_holds_less_than_its_run_says_why():
-    """A capture's status comes from what its trace holds (row 1893): a local device with no kernel track, or
-    as many GPU activity events as CUPTI's cap (within the buffer CUPTI drops whole), is a partial capture
-    with its reason; a full one has none. A CPU run, with no device track to hold, is never partial."""
-    from dew.telemetry.profile import held_back, missing_tracks
+    """Count streams without decoding events. Missing tracks and CUPTI drops both imply a partial trace."""
+    from types import SimpleNamespace
 
-    assert missing_tracks({"/device:GPU:0": 19160, "/device:GPU:1": 18800}, 2, 2_097_152) == []
-    [untracked] = missing_tracks({"/device:GPU:0": 7451}, 2, 2_097_152)
-    assert "1 of 2" in untracked
-    # No device plane at all: the device profiler's whole contribution was lost (a 2 GiB XSpace's).
-    [lost] = missing_tracks({}, 2, 2_097_152)
+    from dew.telemetry.profile import held_back, missing_tracks
+    from dew.telemetry.trace import device_counts
+
+    def plane(name, **tracks):
+        return SimpleNamespace(name=name, lines=[SimpleNamespace(name=k, events=iter(range(n)))
+                                                 for k, n in tracks.items()])
+
+    counts = device_counts(SimpleNamespace(planes=[
+        plane("/host:CPU", Stream=99), plane("/device:GPU:0", Stream1=960, stream2=1027, **{"XLA Ops": 1987}),
+        plane("/device:TPU:0", **{"XLA Ops": 0, "XLA Modules": 100})]))
+    assert counts == {"/device:GPU:0": 1987, "/device:TPU:0": 0}
+    [untracked, capped] = missing_tracks(counts, 2, 2000)
+    assert "1 of 2" in untracked and "1987" in capped and "2000" in capped
+    [lost] = missing_tracks({}, 2, None)
     assert "2 GiB" in lost
-    # The cap's boundary: within 1% of it is reached (CUPTI drops whole buffers), below that is whole.
-    [capped] = missing_tracks({"/device:GPU:0": 1987}, 1, 2000)
-    assert "2000" in capped and "1987" in capped
+    assert missing_tracks({"/device:GPU:0": 19160, "/device:GPU:1": 18800}, 2, 2_097_152) == []
     assert missing_tracks({"/device:GPU:0": 1979}, 1, 2000) == []
-    # XLA's no-limit cap (-1) drops nothing, however many events the capture holds.
     assert missing_tracks({"/device:GPU:0": 19160}, 1, -1) == []
     assert held_back(Path("absent"), {"backend": "cpu", "device_kinds": ["cpu"]}) == []
 
