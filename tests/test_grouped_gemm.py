@@ -790,7 +790,9 @@ def test_mma_sync_grouped_gemm_suppresses_ragged_rows_via_bounded():
                 return gemm.gemm(x, w, s, out_dtype=jnp.bfloat16)
 
         def kernel_gradient(x, dy):
-            with generation.chosen(grouped_matmul="mosaic"):
+            # The 40 GB SKU's own rates, the A100 the failure ran on, where the trace derives its tile.
+            with (generation.assumed(generation.gpu_target("NVIDIA A100-SXM4-40GB")),
+                  generation.chosen(grouped_matmul="mosaic")):
                 return gemm.gemm_t(x, dy, jnp.asarray([12288], jnp.int32), out_dtype=jnp.float32,
                                    precision=jax.lax.Precision.DEFAULT)
 
@@ -798,10 +800,8 @@ def test_mma_sync_grouped_gemm_suppresses_ragged_rows_via_bounded():
         with generation.assumed("sm80"):
             records = compile_mosaic_kernels(
                 [KernelCase("sm80_row_idle_grouped",
-                            lambda: (compiled, (bf16((192, 64)), bf16((3, 64, 128)), s_spec)))], "sm80")
-        with generation.assumed(generation.gpu_target("NVIDIA A100-SXM4-40GB")):
-            records += compile_mosaic_kernels(
-                [KernelCase("sm80_tf32_kernel_gradient",
+                            lambda: (compiled, (bf16((192, 64)), bf16((3, 64, 128)), s_spec))),
+                 KernelCase("sm80_tf32_kernel_gradient",
                             lambda: (kernel_gradient, (f32((12288, 2560)), f32((12288, 9216)))))], "sm80")
         assert not (failed := mosaic_failures(records)), "\n".join(failed)
 
