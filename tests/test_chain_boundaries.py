@@ -70,6 +70,29 @@ def test_batch_keeps_ragged_object_columns_for_host_steps_and_resumes(read, pres
             np.testing.assert_array_equal(restored[name], values)
 
 
+@pytest.mark.parametrize("library", ["torch", "hf"])
+def test_provider_rows_keep_their_identity_and_every_named_column(library):
+    if library == "torch":
+        import torch
+        from dew.data import from_torch
+
+        dataset = torch.utils.data.TensorDataset(torch.tensor([1, 2]), torch.tensor([10, 20]))
+        rows = from_torch(dataset, fields=("x", "y"), identity="pairs").records("memory")
+        assert [(int(row["x"]), int(row["y"])) for row in rows] == [(1, 10), (2, 20)]
+        with pytest.raises(ValueError):
+            from_torch(dataset, fields=("x", "x"), identity="pairs").records("memory")
+    else:
+        from datasets import IterableDataset
+        from dew.data import from_hf
+
+        dataset = IterableDataset.from_generator(lambda: iter([{"x": 1}, {"x": 2}]))
+        data = compile(from_hf(dataset, identity="rows@1").repeat(1).batch(2), read="streamed", loading=READ)
+        with contextlib.closing(data.train(DataPartition())) as stream:
+            assert next(stream)["x"].tolist() == [1, 2]
+        with pytest.raises(ValueError):
+            from_hf(dataset, identity="")
+
+
 def test_standalone_validation_uses_the_declared_read_unless_overridden():
     from dew.data.compile import validation
 
