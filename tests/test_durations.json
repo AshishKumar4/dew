@@ -36324,7 +36324,7 @@ null,
 7.356,
 3189870592
 ],
-"tests/test_no_contract.py::test_a_compiled_tpu_kernels_error_free_transforms_hold_their_operands_behind_a_barrier": [
+"tests/test_no_contract.py::test_a_compiled_tpu_kernels_error_free_transforms_lower_to_a_mosaic_kernel": [
 0.717,
 null,
 764809216

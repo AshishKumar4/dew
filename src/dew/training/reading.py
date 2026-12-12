@@ -1,16 +1,11 @@
-"""A fit's training read kept to the step it feeds.
+"""Keep an automatic training read to the workers its measured step needs.
 
-Automatic loading sizes a read's workers as it opens, before any step runs (`dew.data.Loading.resolved`),
-for a step of no time, so a slow step is read by many more workers than keep up with it, each a process.
-So a fit whose read can reopen exactly (`reopenable`) opens it in one worker (`DataPartition.step` of
-`UNTIMED`, `Trainer._stream_partition`), times `TIMED_STEPS` of its steps once its first compiles are past
-(`TIMED_AFTER`), each drained before the next is read, so the wait on its batch overlaps no step, and
-reopens the read at its position in as many workers as keep up with that step
-(`dew.data.explained.TrainingRead.kept`), exactly where it stood, as a resume restores it
-(`Trainer._prefetched`). A read that cannot reopen opens in the workers automatic loading sized. The pool
-times its step only where any of its processes' reads may take another count, and every process votes at
-the same step: the pool reopens where any of them keeps another count and every one holds its position,
-since each reopen agrees its streams across the pool. The reopen is said and reported (`ReadTimed`)."""
+Where a read can reopen exactly, start it in one worker. Time the steps past the first compiles,
+draining each before the next read so its wait overlaps no step. If the worker keeps the prefetch
+queue full and its slowest sample fits the step, it stays. Otherwise `Loading.kept_up` sizes the
+read for that step. A pool votes together and reopens together at the consumed position if any
+count changes and every process has a position. A read that cannot reopen keeps its initial sizing.
+"""
 
 from __future__ import annotations
 
@@ -20,15 +15,14 @@ import statistics
 import time
 from typing import TYPE_CHECKING
 
-import jax
-
 from dew import _position
+from dew._coordination import from_every_process
+from dew.data.dataset import SAMPLED_BATCHES
 from dew.telemetry.records import ReadTimed
 
 if TYPE_CHECKING:
     from dew._position import Place
     from dew.data.dataset import Loader
-    from dew.data.explained import TrainingRead
     from dew.training._fit import FitPlan, FitRun
     from dew.training.trainer import Trainer
 
@@ -65,18 +59,13 @@ class Timing:
 
 
 def retimed[L, E](trainer: Trainer[L, E], plan: FitPlan, run: FitRun, place: Place) -> None:
-    """After the run's step, where its read waits on a timed step (`UNTIMED`): time its steps and, at the
-    step every process votes at, reopen its training read at `place` in the automatic workers that keep up
-    with them, the run's partition naming its step from then on."""
+    """Time the steps feeding the automatic read. Reopen at `place` only on a change agreed by the pool."""
     partition = run.partition
     if partition is None or partition.step != UNTIMED or run.train is None or run.loss is None:
         return
     if run.timed is None:
         # Agreed once: a pool times its steps alike, or none of them, so each votes at one step.
-        timed = any(reading.kept(None) > 1 for reading in _readings(plan.dataset))
-        if jax.process_count() > 1:
-            from dew._coordination import from_every_process
-            timed = any(from_every_process(timed))
+        timed = any(from_every_process(bool(_changes(plan.dataset, None, 0))))
         run.timed = Timing(run.current + TIMED_AFTER + TIMED_STEPS if timed else None)
         return
     timing = run.timed
@@ -89,19 +78,14 @@ def retimed[L, E](trainer: Trainer[L, E], plan: FitPlan, run: FitRun, place: Pla
         return
     timing.votes = None
     step = statistics.median(timing.seconds)
-    run.partition = dataclasses.replace(partition, step=step)
-    # Each read whose count changes, its count and the Python a batch of it takes.
-    changed = [(reading.kept(step), reading.loading.sized.python) for reading in _readings(plan.dataset)
-               if reading.kept(step) != reading.kept(UNTIMED) and reading.loading.sized is not None]
-    stored = _position.stored(place)
-    votes = [(bool(changed), stored is not None)]
-    if jax.process_count() > 1:
-        from dew._coordination import from_every_process
-        votes = from_every_process((bool(changed), stored is not None))
-    if not any(vote[0] for vote in votes) or not all(vote[1] for vote in votes) or stored is None:
+    changed = _changes(plan.dataset, step, run.train.full_reads)
+    votes = from_every_process((bool(changed), place is not None))
+    if not any(change for change, _ in votes) or not all(saved for _, saved in votes):
         return
+    stored = _position.stored(place)
     # The read of most workers, its count and its Python together: this process's (none changed: its one).
     workers, python = max(changed, default=(1, 0.0))
+    run.partition = dataclasses.replace(partition, step=step) if changed else partition
     trainer._display.note(
         f"The training read reopens at step {run.current} in {workers} workers, as many as keep up with "
         f"its {step * 1e3:.1f} ms step at {python * 1e3:.1f} ms of Python a batch, where it read in one")
@@ -120,9 +104,17 @@ def reopenable(loader: Loader) -> bool:
                for read in (loader, *loader.phases))
 
 
-def _readings(loader: Loader) -> list[TrainingRead]:
-    """The training reads `loader` opens whose workers automatic loading sized and their chain does not
-    write (`TrainingRead.kept`): each of its phases', else its own."""
-    readings = [phase.reading for phase in loader.phases] if loader.phases else [loader.reading]
-    return [reading for reading in readings
-            if reading is not None and reading.loading.sized is not None and not reading.written]
+def _changes(loader: Loader, step: float | None, full: int) -> list[tuple[int, float]]:
+    """Automatic workers and Python seconds where the count can change (step None) or will change.
+    A phase yet to open has proved nothing by the current phase's queue."""
+    changed: list[tuple[int, float]] = []
+    for phase in loader.phases or (loader,):
+        read = phase.reading
+        if read is None or read.written or (sample := read.loading.sized) is None:
+            continue
+        if (not loader.phases and step is not None and full >= TIMED_STEPS
+                and sample.sampled == SAMPLED_BATCHES and sample.slowest <= step):
+            continue
+        if (workers := read.kept(step)) != read.kept(UNTIMED):
+            changed.append((workers, sample.python))
+    return changed

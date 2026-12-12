@@ -2301,7 +2301,8 @@ def compensated_primitives_hold_under_jit(shape: str) -> None:
 @pytest.mark.parametrize("shape", COMPENSATED_SHAPES)
 def test_a_compensated_primitive_under_jit_on_a_tpu_is_its_eager_arithmetic(shape):
     """`compensated_primitives_hold_under_jit` on a TPU, its XLA programs' (a compiled Pallas TPU kernel's
-    body takes the barrier once the fork's post111 lowers it there, row 7954)."""
+    body reads its operands as they are, Mosaic fencing no value: whether it keeps their multiply and add
+    apart is row 7954's measure)."""
     compensated_primitives_hold_under_jit(shape)
 
 

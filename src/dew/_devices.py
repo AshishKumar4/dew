@@ -278,6 +278,16 @@ def unpartition_gpu_pool() -> None:
                  "--xla_gpu_enable_allocator_spatial_partitioning=false")
 
 
+def graph_loops() -> None:
+    """Have XLA's GPU compiler run a while loop as a CUDA command buffer's node (`WHILE` beside XLA's default
+    kinds), unless the run named the kinds: outside one, each trip's predicate is read back to the host
+    before the next trip launches, the GPU idle meanwhile (row 15421). A graph prepared while a peer device's
+    collective waited deadlocked a two-H100 process (row 12714); JAX 0.12.2.post18 prepares a program's
+    graphs before it submits its work. `import dew` applies it before the backend opens, as
+    `unpartition_gpu_pool`."""
+    _gpu_default("xla_gpu_enable_command_buffer", "--xla_gpu_enable_command_buffer=+WHILE")
+
+
 ASYNC_DISPATCH = "PJRT_GPU_ENABLE_ASYNC_DISPATCH"
 """XLA's GPU client's switch, read as it opens: "1" runs each call's work from a thread of the client's own,
 anything else from the calling thread (xla/pjrt/gpu/se_gpu_pjrt_client.cc)."""

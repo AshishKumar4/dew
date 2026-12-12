@@ -319,7 +319,7 @@ def _rounding_as_traced():
     from jax.experimental.xla_metadata import set_xla_metadata
     from jax.extend.backend import no_contract_attribute
 
-    name = no_contract_attribute()
+    name = no_contract_attribute("cuda")
     if launches.interpreting() is not False or name is None:
         return contextlib.nullcontext()
     return set_xla_metadata(**{name: True})

@@ -315,11 +315,8 @@ def compiling_for(generation: str, mesh: Mesh) -> Iterator[None]:
     # cache keys both), where an abstract mesh alone left certification a mesh of its own and the program
     # lowered every kernel again (a GEMM gate node's lowerings 33 missed and 1 hit, now 20 and 14; 118.9 s
     # to 111.0 s). Many devices' certification lowers on a mesh of its own whatever the program's.
-    # The mesh's first compile-only device the default one: Pallas's Triton lowering reads a GPU its JAX build
-    # names no version of (an RTX PRO 6000 Blackwell's, at 0.12.2.post17) from the default device
-    # (`gpu_info.get_gpu_info`), which is otherwise this host's CPU.
     placing = jax.set_mesh(mesh) if mesh.size == 1 else jax.sharding.use_abstract_mesh(mesh.abstract_mesh)
-    with (assumed(generation), placing, jax.default_device(mesh.devices.flat[0]),
+    with (assumed(generation), placing,
           mgpu_core.artificial_shared_memory_limit(gpu_target(generation).shared_limit)):
         yield
 
