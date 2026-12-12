@@ -648,8 +648,6 @@ def test_decoding_a_loop_that_exits_through_each_passs_coda_matches_its_prefill(
     coda's two earlier passes over its one."""
     looped = _exiting()
     draw = _with_gate(model_draw(looped, (2, 12), looped.vocab_size), looped.emb_features, 0xE82)
-    # A prompt of eight, then four tokens a step: each step's prefix a program of its own (`passes`), so
-    # four steps compile four where eight compiled eight (row 10827).
     prompt = 8
     assert_as_exact(lambda params, ids: decoded(looped, params, ids, prompt)[0],
                     dew_path(prefixes_forward(looped, prompt)), draw,
@@ -661,11 +659,9 @@ def test_decoding_a_loop_that_exits_through_each_passs_coda_matches_its_prefill(
 
 
 COUNTED_SEEDS = 16
-"""Check 1's declared seeds for a count of passes given per call against a loop of that many, sized by
-`seeds_for` paired on an AMD host, the most a host asked."""
+"""Paired draws for a dynamic depth against a fixed loop."""
 COUNTED_TOKENS = (16, 16)
-"""Each draw's rows and their length: 16 of 16, where eight of 16 left a whole stack gated over four passes
-unresolved on AMD hosts; larger draws resolve it, and found the counted loop's exit gate apart (row 15977)."""
+"""The draw size that resolved the gated four-pass comparison."""
 
 COUNTED_CAP = 4
 """The passes the program of a count given per call compiles: its loop's `steps`."""
@@ -718,8 +714,7 @@ def _scored(model, *, counted: bool):
 
 @functools.cache
 def _capped(name: str):
-    """The loop of `COUNTED_CAP` passes over `COUNTED[name]` and the one function the gate compiles for
-    it, every count an argument of its one executable (`_scored`)."""
+    """One compiled loop accepts every pass count through the cap."""
     capped = tiny(num_layers=4, loop=Loop(COUNTED_CAP, **COUNTED[name]), dtype="float32")
     return capped, _scored(capped, counted=True)
 
@@ -727,13 +722,7 @@ def _capped(name: str):
 @pytest.mark.parametrize(("name", "count"), [(name, count) for name, count in zip(
     sorted(COUNTED), (1, 2, COUNTED_CAP), strict=True)] + [(sorted(COUNTED)[1], COUNTED_CAP)])
 def test_a_count_of_passes_given_per_call_runs_as_a_loop_of_that_many(name, count):
-    """A loop of `COUNTED_CAP` passes given a count per call (`loop_passes`, an argument of its one
-    executable, `_capped`) computes what a loop of that many passes does: its logits, the exits it sows
-    (their states and gate logits, a skipped pass's zero by `ran`), the last pass's gate logit, and every
-    gradient of the logits, the exits' states and their gate logits, on par from the loop of that many in
-    float64 (check 1), its passes past the count skipped and those before its cut passing no gradient back
-    through their blocks, their exits still training the coda, the norm and the gate; and it sows whether
-    each later pass ran (`ran`)."""
+    """Check dynamic depth against a fixed loop, including skipped exits, gates and cut gradients."""
     capped, counted = _capped(name)
     loop = capped.loop
     fixed = capped.clone(loop=dataclasses.replace(loop, steps=count, backprop_steps=(
@@ -875,27 +864,27 @@ def _decision_window():
     from dew.nn.protocols import GATHERED_COPY
     from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
 
-    def objective(wide):
+    def objective(wide=False, **terms):
         dtype = jnp.float64 if wide else jnp.float32
         decoder = backbone().clone(loop=Loop(2, layers=(0, 2), gathered=True), dtype=dtype)
         head = SlotReadout(32, tuple(row[0] for row in ids()), head_dim=8, dtype=dtype)
-        return DecisionObjective(decoder, tokenizer=TOKENIZER, specials=SPECIALS, layout=LAYOUT, head=head)
+        return DecisionObjective(decoder, tokenizer=TOKENIZER, specials=SPECIALS, layout=LAYOUT, head=head,
+                                 **terms)
 
-    data = decision_rows(EXAMPLES * 4, 4, objective=objective(False).data())
+    data = decision_rows(EXAMPLES * 4, 4, objective=objective().data())
     with contextlib.closing(data.train(DataPartition())) as reader:
         batches = [next(reader), next(reader)]
 
-    def run(devices, seed):
+    def train(devices, seed=0, wide=False, **terms):
         mesh = MeshSpec(fsdp=devices).build(jax.devices()[:devices])
+        return Trainer(objective(wide, **terms), optax.sgd(.01), mesh=mesh, key=int(seed), accumulation=2,
+                       split=1, advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.),
+                                                       param_dtype="float64" if wide else None))
 
-        def train(wide):
-            return Trainer(objective(wide), optax.sgd(.01), mesh=mesh, key=int(seed), accumulation=2,
-                           split=1, advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.),
-                                                           param_dtype="float64" if wide else None))
-
-        trainer = train(x64())
-        state = widened_start(train(False) if x64() else trainer)
-        first, last = [shard_batch(mesh, batch) for batch in batches]
+    def run(devices, seed):
+        trainer = train(devices, seed, x64())
+        state = widened_start(train(devices, seed) if x64() else trainer)
+        first, last = [shard_batch(trainer.device_mesh, batch) for batch in batches]
         step = trainer.compile(state, first)
         pending, loss, *_ = step(state, first)
         if devices > 1:
@@ -909,6 +898,17 @@ def _decision_window():
         return state.variables["params"], loss, final, state.updates
 
     layouts_agree(run, lambda seed: (np.int32(seed),), "accumulated decision loop", 2, 1)
+    # A saved unstacked sum must finish on the new layout without discarding its first batch.
+    one, restored = train(1), train(2)
+    initial = one.place()[0]
+    first = shard_batch(one.device_mesh, batches[0])
+    held = one.compile(initial, first)(initial, first)[0]
+    held = jax.device_put(held, restored.shardings(held))
+    last = shard_batch(restored.device_mesh, batches[1])
+    assert int(restored.compile(held, last)(held, last)[0].updates) == 1
+    # The label exits read the coda and embedding. The causal term replays a different block.
+    mixed = train(2, input_lm=.1, pass_weights="mean")
+    assert int(mixed.fit(data, steps=2).updates) == 1
 
 
 UNROLLED_SEEDS = 8
