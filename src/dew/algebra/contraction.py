@@ -19,12 +19,11 @@ def portable_einsum(subscripts: str, *operands):
 
 def contracted(axes: Sequence[str], output: str, operands: tuple, scale, dtype, *,
                einsum: Mapping | None = None):
-    """The contraction of `operands` (each along its `axes`) to `output`, times `scale` on its first operand,
-    in `dtype`, at `einsum`'s keywords where given (the site's own dot's precision and preferred element
-    type)."""
-    first, *rest = (jnp.asarray(operand, dtype) for operand in operands)
-    return jnp.einsum(f"{','.join(axes)}->{output}", first * jnp.asarray(scale, dtype), *rest,
-                      **dict(einsum or {}))
+    """The contraction of `operands` (each along its `axes`) to `output` in `dtype`, at `einsum`'s keywords
+    where given (the site's own dot's precision and preferred element type), times `scale` after it, as the
+    site's own product takes it: every derivative its operations to the bit."""
+    return jnp.einsum(f"{','.join(axes)}->{output}", *(jnp.asarray(operand, dtype) for operand in operands),
+                      **dict(einsum or {})) * scale
 
 
 @functools.cache
