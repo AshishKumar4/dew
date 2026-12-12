@@ -466,8 +466,6 @@ def test_a_gated_mixer_gives_the_template_its_gate_where_no_derivative_is_taken(
     (its gradients, its deferred norm's and rotation's among them, the prologued mixer test's); its
     inference output holds Check 1 against the same layer in float64 beside the xla route's. No logits are
     sown, so the mixer defers its heads' norm and rotation into the template (`_sows`)."""
-    from dew.nn.kernels.templates import attention_route
-
     layer = MIXER_LAYERS["qwen3.5"]()
     params = nn.unbox(layer.init(jax.random.key(0), jnp.zeros((2, TOKENS, 128), jnp.bfloat16)))
     taken = []
@@ -502,6 +500,24 @@ def test_a_gated_mixer_gives_the_template_its_gate_where_no_derivative_is_taken(
         lambda s: (params, jax.random.normal(jax.random.key(s), (2, TOKENS, 128)).astype(jnp.bfloat16)),
         "a gated mixer's inference on the template", seeds=SEEDS,
         truth_fn=wide.apply)
+
+
+def test_an_undeclared_output_hook_takes_a_grouped_decode_steps_output_as_its_call_returns_it():
+    """An output hook no one declared entrywise (`attention_route.epilogue_hook`) takes a grouped decode
+    step's output in the call's own layout, every route's: a hook over its rows, which the step's grouping of
+    four query heads into two key heads' rows would mix, is the hook applied past the call."""
+    def across_rows(out):
+        return out - jnp.mean(out, axis=0, keepdims=True)
+
+    q = jax.random.normal(jax.random.key(0), (2, 1, 4, 32), jnp.bfloat16)
+    k, v = (jax.random.normal(jax.random.key(n), (2, 64, 2, 32), jnp.bfloat16) for n in (1, 2))
+    lengths = jnp.asarray([40, 64], jnp.int32)
+    for route in ("template", "xla"):
+        with generation.chosen(attention=route):
+            hooked = scaled_dot_product_attention(q, k, v, key_value_seq_lengths=lengths,
+                                                  output_hook=Hook(across_rows))
+            plain = scaled_dot_product_attention(q, k, v, key_value_seq_lengths=lengths)
+        assert jnp.array_equal(hooked, template.output_hooked_rows(plain, across_rows, ())), route
 
 
 def test_prologue_routing_wide_norm_and_dead_value_pruning():
