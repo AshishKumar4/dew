@@ -129,20 +129,20 @@ class ExecutableOnly(RuntimeError):
     """A trace, lowering or compile in a process held to running loaded programs alone (`executable_only`)."""
 
 
-class _Held(threading.local):
-    """How many `executable_only` blocks this thread is within."""
-
+class _CompileThread(threading.local):
+    """The per-thread state of a compile listener."""
     depth = 0
+    outcome: str | None = None
 
 
-_held = _Held()
+_held = _CompileThread()
 
 
 class CacheReads:
     """Count JAX cache requests, hits and writes, retaining each thread's pending lookup outcome."""
 
     def __init__(self):
-        self._current = threading.local()
+        self._current = _CompileThread()
         self._lock = threading.Lock()
         self._counts = dict.fromkeys(CACHE_EVENTS.values(), 0)
 
@@ -154,7 +154,7 @@ class CacheReads:
                 self._current.outcome = kind
 
     def take(self) -> str | None:
-        outcome = getattr(self._current, "outcome", None)
+        outcome = self._current.outcome
         self._current.outcome = None
         return outcome
 

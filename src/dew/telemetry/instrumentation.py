@@ -28,8 +28,10 @@ import numpy as np
 
 from dew.nn.kernels.generation import gpu_target
 from dew.telemetry import hlo
-from dew.telemetry.compiles import compilation_cache_counts as compilation_cache_counts
-from dew.telemetry.compiles import count_compilation_cache as count_compilation_cache
+from dew.telemetry.compiles import (
+    compilation_cache_counts as compilation_cache_counts,
+    count_compilation_cache as count_compilation_cache,
+)
 from dew.telemetry.trace import collective
 
 # A multiply-add is two FLOPs.

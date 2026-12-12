@@ -15,7 +15,6 @@ from jax._src import cache_key
 
 from dew.telemetry.compiles import BACKEND, CacheReads
 
-
 FIELD = "get_cache_key hash of serialized %s: %s"
 """JAX's debug record of one field of a cache key, hashed alone (`cache_key._log_cache_key_hash`)."""
 ASKED = 4
