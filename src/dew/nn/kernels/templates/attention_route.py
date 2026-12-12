@@ -401,29 +401,35 @@ def _attend_backward(config: _Config, saved: Residuals | OutputResiduals, operan
 def _by_range(backward: Callable, dout: jax.Array, dtype):
     """Split an fp32 hooked `dout` into up to two power-of-two scaled backward passes so narrow `dtype`
     launches neither overflow large entries nor flush smaller entries below `dtype`'s smallest normal."""
+    from dew.nn.kernels.templates.attention_algebra import once
+
     lift = jnp.maximum(_lift(dout, dtype), 0)
     scaled = shifted(dout, -lift)
     held = jnp.abs(scaled) >= jnp.finfo(dtype).smallest_normal
     first = backward(jnp.where(held, scaled, 0))
-    flushed = jnp.where(held, 0, dout)
-    active = jnp.any(flushed != 0)
+    active = jnp.any(~held & (dout != 0))
 
-    def rest():
-        power = _lift(flushed, dtype)
-        return backward(shifted(flushed, -power)), power
-
-    # Keep each launch's own dtypes across the branch. Carrying the wide first
-    # gradients through it holds a second full tree until the merge.
-    extra, power = jax.lax.cond(active, rest, lambda: jax.tree.map(jnp.zeros_like, (first, lift)))
-
-    def combine(main, tail):
+    def merge(main, tail=None, *, power=None):
         if not jnp.issubdtype(main.dtype, jnp.floating):
             return main
         wide = jnp.promote_types(main.dtype, jnp.float32)
         raised = shifted(main.astype(wide), lift)
-        return jnp.where(active, raised + shifted(tail.astype(wide), power), raised)
+        if tail is not None:
+            raised = raised + shifted(tail.astype(wide), power)
+        return raised.astype(main.dtype)
 
-    return jax.tree.map(combine, first, extra)
+    def rest(carried):
+        flushed = jnp.where(held, 0, dout)
+        power = _lift(flushed, dtype)
+        tail = backward(shifted(flushed, -power))
+        return jax.tree.map(functools.partial(merge, power=power), carried, tail)
+
+    def correct(carried):
+        return jax.lax.cond(active, rest, lambda tree: jax.tree.map(merge, tree), carried)
+
+    # Keep the launch's own buffers when nothing needs rescaling. A conditional
+    # returning an empty tail still writes a full tree of zeros on that path.
+    return once(active | (lift != 0), correct, first)
 
 
 def _lift(dout: jax.Array, dtype) -> jax.Array:
