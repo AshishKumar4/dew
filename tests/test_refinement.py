@@ -255,43 +255,44 @@ def test_two_microbatches_of_unequal_mass_pool_to_the_whole_update():
 
 @pytest.mark.mesh(devices=2)
 def test_the_term_costs_one_query_of_the_field():
-    """The trained query costs a forward and backward. A teacher continuation runs
-    forward alone. Neither needs another transfer of the gathered block matrices."""
-    rows = ids(2, 13, seed=7)
-    batch = {TEXT_KEY: np.asarray(rows)}
+    """Teacher continuations reuse block matrices. Frozen whole matrices never move."""
+    batch = {TEXT_KEY: np.asarray(ids(2, 13, seed=7))}
     refined, plain = lm(RefinementLoss(1.0)), lm()
     query = 3 * plain.model.refined_flops(plain.real_lengths(batch))
     assert refined.training_flops(None, batch) == plain.training_flops(None, batch) + query
 
     from flax import linen as nn
+    from sharded import between_devices
 
-    from dew.batch import unboxed
+    from dew.batch import FROZEN, freeze, unboxed
     from dew.distributed.placement import Layout
     from dew.mesh import DEFAULT_RULES
     from dew.nn.sharding import placing
-    from dew.telemetry.instrumentation import hlo_instructions
     from dew.training import MeshSpec
 
-    mesh, layout = MeshSpec(fsdp=2).build(jax.devices()[:2]), Layout(min_shard=1)
-    at = step(2)
+    mesh, layout = MeshSpec(fsdp=2).build(jax.devices()[:2]), Layout(min_shard=1, frozen_whole=True)
 
-    def moved(refinement: RefinementLoss | None) -> int:
-        looped = decoder(Loop(2, step_norm=False, rule=ResidualReads(1, TimeReads(3)), gathered=True))
-        objective = LMObjective(looped, 12, pad_id=0, refinement=refinement, token_accuracy=False)
+    def moved(refinement, frozen=False):
+        objective = LMObjective(decoder(Loop(2, step_norm=False, rule=LOOP.rule, gathered=True)), 12,
+                                refinement=refinement, pad_id=0, token_accuracy=False)
         variables = unboxed(objective.init(jax.random.key(0)))
+        if frozen:
+            variables = freeze(variables, lambda path: not path[1].startswith("layers_"))
+        held = variables[FROZEN if frozen else "params"]
+        matrices = {x.shape for x in jax.tree.leaves(held) if x.ndim >= 2}
+        def loss(params, other):
+            return objective.reduce_loss(objective.loss({**other, "params": params}, batch, step(2))[0])[0]
         with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), placing(layout):
-            params = jax.device_put(variables["params"], layout.shardings(mesh, variables)["params"])
-            def loss(params):
-                return objective.reduce_loss(objective.loss({**variables, "params": params}, batch, at)[0])[0]
-            compiled = jax.jit(jax.grad(loss)).lower(params).compile()
-        matrices = {tuple(leaf.shape) for leaf in jax.tree.leaves(variables["params"]) if leaf.ndim >= 2}
-        return sum(1 for instruction in hlo_instructions(compiled).values()
-                   if {"all-gather", "reduce-scatter", "all-reduce"} & {instruction.op, *instruction.fused}
-                   and matrices & {tuple(shape) for shape in instruction.shapes})
+            tree = jax.device_put(variables, layout.shardings(mesh, variables))
+            compiled = jax.jit(jax.grad(loss)).lower(tree.pop("params"), tree).compile()
+        moves = {"all-gather"} if frozen else {"all-gather", "reduce-scatter", "all-reduce"}
+        return sum(shape in matrices for op in between_devices(compiled)
+                   if moves & {op.op, *op.fused} for shape in op.shapes)
 
     baseline = moved(None)
     assert moved(RefinementLoss(0.5)) == baseline
-    assert moved(RefinementLoss(0.5, target_passes=4)) <= baseline
+    teacher = RefinementLoss(0.5, target_passes=4)
+    assert moved(teacher) <= baseline and not moved(teacher, frozen=True)
 
 
 def test_a_packed_batch_that_names_no_documents_is_refused():

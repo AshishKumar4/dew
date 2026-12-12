@@ -33,7 +33,7 @@ from jax._src.interpreters import pxla
 from jax.experimental.layout import Format
 from jax.sharding import AbstractMesh, NamedSharding, Sharding
 
-from dew import _cache, _environment, _facts, _records, _stated, algebra, communicators
+from dew import _cache, _environment, _facts, _records, _stated, _xla_flags, algebra, communicators
 from dew._devices import backend_option, deviceless, run_flag, xla_flag
 from dew._facts import Facts, stated
 from dew._stated import Unestablished
@@ -394,7 +394,10 @@ def _division_context(targeted: bool, options: jax.stages.CompilerOptions | None
     # Rounding to nearest alone does not preserve a subnormal tensor scale.
     ftz = (options or {}).get("xla_gpu_ftz", xla_flag("xla_gpu_ftz"))
     gradual = ftz is None or str(ftz).lower() in ("0", "false")
-    return _cache.TARGETED_DIVISION(targeted and gradual and backend_option(name) in (None, required))
+    # An explicit process mode leaves the program's own backend settings untouched.
+    program = _xla_flags.backend_entries(str((options or {}).get(BACKEND_OPTIONS, "")))
+    nearest = all(mode in (None, required) for mode in (backend_option(name), program.get(name)))
+    return _cache.TARGETED_DIVISION(targeted and gradual and nearest)
 
 
 def compiling(program: OuterProgram, *args, **kwargs) -> Compiling:

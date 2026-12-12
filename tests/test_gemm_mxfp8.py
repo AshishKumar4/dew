@@ -24,7 +24,11 @@ def test_mxfp8_training_selects_both_measured_orientations_on_blackwell_ultra():
                 with generation.run_precision(preset), generation.routes() as routes:
                     operands = ((rows * 2, 2560), (2560, 9216), (rows * 2, 9216))
                     jax.eval_shape(train, *(jax.ShapeDtypeStruct(s, jnp.bfloat16) for s in operands))
-                assert [(r.kernel, r.forced) for r in routes if r.choice == choice] == [(expected, None)] * 2
+                taken = [(r.kernel, r.forced) for r in routes if r.choice == choice]
+                # The forward's and input gradient's cells measured; NVFP4's one-group kernel gradient, its
+                # product over the tokens, at a cell no receipt timed.
+                unmeasured = [("xla", None)] * (choice == generation.Choice.NVFP4_BLOCK)
+                assert taken == [(expected, None)] * 2 + unmeasured, (preset, rows, taken)
 
 
 def test_an_mxfp8_projections_training_step_is_on_par():
