@@ -60,7 +60,7 @@ class Selected:
             def newest() -> int | None:
                 return checkpoints._newest(RESUME, local)
 
-            step = newest() if alone else agreed_same("resume checkpoint", newest)
+            step = newest() if alone else agreed_same("newest checkpoint", newest)
             if prepared is not None and step is not None:
                 raise ValueError(f"a checkpoint appeared in {checkpoints.directory} after preparation")
             if step is None:
