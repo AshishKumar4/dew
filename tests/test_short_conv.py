@@ -215,30 +215,62 @@ def computes_causal_conv1d(dtype, out, shape, parts, taps, bias, valid, packed):
 
 def test_the_backward_walks_a_b300_rows_spans_within_a_tenth_of_its_waves_least():
     """The short conv backward's spans (`conv.span`) for a row of Qwen3.5-9B's 12,288 tokens and its 8,192
-    bf16 channels on a B300 (sm103: 148 multiprocessors, each holding two of its warpgroups at a thread's
-    most registers, a 296-program wave): its waves, each walking a span, within a tenth of the least any
-    split of the row's walk takes over that wave (its programs' tokens over the wave's). Its spans the fewest
+    bf16 channels on a B300 (sm103: 148 multiprocessors), at two programs a multiprocessor (a 296-program
+    wave) and at one: its waves, each walking a span, within a tenth and a twentieth of the least any split
+    of the row's walk takes over that wave (its programs' tokens over the wave's). Its spans the fewest
     programs that filled a wave once, rounded up, ten spans of 32 programs took two waves of a span each,
-    nearly twice the least. Its program within every GPU's block: lowered for a compile-only sm120 (99 KiB a
-    block, which Mosaic GPU refuses a kernel past as it lowers), whose fp32 gradients at its 512 lanes walk
-    unstaged, where their stage ring and norm sums took 118 KiB, and whose bf16 ones are staged."""
+    nearly twice the least; and at one a multiprocessor a two-a-multiprocessor plan's 704-token spans took
+    two waves of a span each, six percent past it. Its plan (`conv._planned`) holds on an H100 and a B300 as
+    they compile it (compile-only): no spill, its registers within a thread's share of the file at its
+    programs a multiprocessor, its shared memory within a program's share. Its program within every GPU's
+    block: lowered for a compile-only sm120 (99 KiB a block, which Mosaic GPU refuses a kernel past as it
+    lowers), whose fp32 gradients at its 512 lanes walk unstaged, where their stage ring and norm sums took
+    118 KiB, and whose bf16 ones are staged."""
+    from fla_gdn_support import KernelCase
+    from kernel_compile import compile_mosaic_kernels, mosaic_failures
+
+    from dew.nn.kernels import generation, targets
     from dew.nn.kernels.targets import TARGETS
+    from dew.nn.kernels.templates import bundles, resources, scan
     from dew.nn.kernels.templates.recurrence import conv
 
     target = TARGETS["sm103"]
-    wave = 2 * target.multiprocessors
     programs = 8192 // conv.lanes(((8192, None),), jnp.bfloat16)
-    tokens = conv.span(12288, 1, programs, target)
-    walked = -(-(-(-12288 // tokens) * programs) // wave) * tokens
-    assert walked <= 1.1 * 12288 * programs / wave, (tokens, walked)
-    # Its normalised pieces' programs staging more than half a multiprocessor's shared memory run one a
-    # multiprocessor: spans planned over that wave, within a twentieth of its least, where a two-a-
-    # multiprocessor plan's 704-token spans took two waves of a span each, six percent past it.
     normed = 8192 // conv.lanes(((2048, 128), (2048, 128), (4096, None)), jnp.bfloat16)
-    tokens = conv.span(12288, 1, normed, target, shared=120 * 1024)
-    walked = -(-(-(-12288 // tokens) * normed) // target.multiprocessors) * tokens
-    assert walked <= 1.05 * 12288 * normed / target.multiprocessors, (tokens, walked)
+    for count, resident, bound in ((programs, 2, 1.1), (normed, 1, 1.05)):
+        wave = resident * target.multiprocessors
+        tokens = conv.span(12288, 1, count, target, resident)
+        walked = -(-(-(-12288 // tokens) * count) // wave) * tokens
+        assert walked <= bound * 12288 * count / wave, (resident, tokens, walked)
     pieces = ((2048, 128), (2048, 128), (4096, None))
+    x = jax.ShapeDtypeStruct((1, 1536, 8192), jnp.bfloat16)
+
+    def case(name):
+        def call():
+            def gradients(x, taps, *dys):
+                def pieced(x, taps):
+                    return short_conv.conv(x, taps, None, None, None, pieces, activation=True, eps=1e-6,
+                                           dtype=jnp.bfloat16, interpret=False)
+
+                return jax.vjp(pieced, x, taps)[1](dys)
+
+            return gradients, (x, jax.ShapeDtypeStruct((8192, 4), jnp.float32),
+                               *(jax.ShapeDtypeStruct((1, 1536, width), jnp.bfloat16) for width, _ in pieces))
+        return KernelCase(f"short conv backward on {name}", call)
+
+    for name in ("sm90", "sm103"):
+        facts = TARGETS[name]
+        family = bundles.of(name, jnp.bfloat16)
+        _, staged, staging, resident = conv._planned(x, jnp.bfloat16, 4, conv.lanes(pieces, jnp.bfloat16),
+                                                     family, facts, normed=True)
+        (record,) = compile_mosaic_kernels([case(name)], name)
+        assert not mosaic_failures([record]), mosaic_failures([record])
+        (kernel,) = [k for k in record["kernels"] if "short_conv_backward" in k["kernel"]]
+        held = facts.multiprocessor
+        assert kernel["registers"] * scan.THREADS * resident <= held.registers, (name, kernel, resident)
+        with generation.as_target(facts):
+            share = resources.program_shared(targets.shared_budget(facts), resident)
+        assert kernel["shared"] <= share, (name, kernel, staged, resident)
     for dtype in (jnp.float32, jnp.bfloat16):
         def gradients(x, taps, *dys, dtype=dtype):
             def pieced(x, taps):
