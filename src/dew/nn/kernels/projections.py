@@ -24,13 +24,10 @@ from dew.nn.derivatives import Realization, Reverse, Statement, bind, marked, wi
 from dew.nn.kernels import generation, selection
 from dew.nn.kernels.formats import MxFp8, NvFp4Block
 from dew.nn.kernels.gemm import (
-    MXFP8,
-    NVFP4_BLOCK_OP,
     blockwise_fp8_finished,
     blockwise_fp8_kernel_gradient,
     blockwise_fp8_product,
     epilogue_capable,
-    finishes,
     gemm,
     gemm_t,
     mxfp8_finished,
@@ -595,11 +592,11 @@ def _mx_chain_value(x, w_ins, w_down, group_blocks, tensor_scales, activation, o
     """The MXFP8 `chain`'s value and its first projections' rounded products: an ungated MLP's up, or a gated
     one's gate and up (the gate's its side tile), the up projection's epilogue quantizing their activation
     as the down projection's rows (`_rows_hook`: E4M3 codes and E8M0 scales `[width / 32, rows]`), read by
-    the down projection as they are stored, where the template takes that epilogue (`gemm.finishes`: a
-    receipt names its cell, or the call names the template). Elsewhere the up product apart at its own
-    cell's route and the activation quantized by its own selector (`MxFp8.quantized`), as the projections
-    apart run: XLA's product and epilogue in place of a measured product and quantizer would be no receipt's
-    route. No tensor scales: each block's is its own."""
+    the down projection as they are stored, where the template takes that epilogue (a receipt names its
+    cell, or the call names the template). Elsewhere the up product apart at its own cell's route and the
+    activation quantized by its own selector (`MxFp8.quantized`), as the projections apart run
+    (`gemm.mxfp8_finished`'s `apart`): XLA's product and epilogue in place of a measured product and
+    quantizer would be no receipt's route. No tensor scales: each block's is its own."""
     from dew.nn.kernels.templates.gemm import quantized
 
     del tensor_scales
@@ -609,20 +606,22 @@ def _mx_chain_value(x, w_ins, w_down, group_blocks, tensor_scales, activation, o
                                 out_dtype=out_dtype, interpret_on_cpu=interpret,
                                 decoded=_mx_decoded(x, matrix))
                   for matrix in gate)
-    up = MxFp8.quantized(as_groups(w_up), transpose=True)
-    hook, dtypes = _rows_hook("mxfp8", activation, out_dtype, gated), (out_dtype, jnp.uint8, jnp.uint8)
-    forms = (None, None, quantized.Form(MX_BLOCKS.depth, transposed=True))
-    if finishes(MXFP8, rows, up, epilogue=hook, out_dtypes=dtypes, out_forms=forms, dense=True):
-        product, codes, scales = mxfp8_finished(rows, up, group_blocks, epilogue=hook, out_dtypes=dtypes,
-                                                out_forms=forms, dense=True, interpret_on_cpu=interpret,
-                                                decoded=_mx_decoded(x, w_up))
-        # The codes and scales cross the launch as their bytes (`quantized.encode_tile`, row 14235).
-        hidden = MxFp8(jax.lax.bitcast_convert_type(codes, jnp.float8_e4m3fn),
-                       jax.lax.bitcast_convert_type(scales.T, MX_BLOCKS.scale))
-    else:
+    up, decoded = MxFp8.quantized(as_groups(w_up), transpose=True), _mx_decoded(x, w_up)
+
+    def apart():
         product = mxfp8_product(rows, up, group_blocks, out_dtype=out_dtype, interpret_on_cpu=interpret,
-                                decoded=_mx_decoded(x, w_up))
+                                decoded=decoded)
         hidden = MxFp8.quantized(activation(*gated, product).astype(out_dtype))
+        return product, *(jax.lax.bitcast_convert_type(each, jnp.uint8)
+                          for each in (hidden.codes, hidden.scales.T))
+
+    product, codes, scales = mxfp8_finished(
+        rows, up, group_blocks, epilogue=_rows_hook("mxfp8", activation, out_dtype, gated),
+        out_dtypes=(out_dtype, jnp.uint8, jnp.uint8), dense=True, interpret_on_cpu=interpret, decoded=decoded,
+        out_forms=(None, None, quantized.Form(MX_BLOCKS.depth, transposed=True)), apart=apart)
+    # The codes and scales cross the launch as their bytes (`quantized.encode_tile`, row 14235).
+    hidden = MxFp8(jax.lax.bitcast_convert_type(codes, jnp.float8_e4m3fn),
+                   jax.lax.bitcast_convert_type(scales.T, MX_BLOCKS.scale))
     out = mxfp8_product(hidden, MxFp8.quantized(as_groups(w_down), transpose=True), group_blocks,
                         out_dtype=out_dtype, interpret_on_cpu=interpret,
                         decoded=_mx_decoded(jax.ShapeDtypeStruct((), out_dtype), w_down))
@@ -749,8 +748,8 @@ def _nvfp4_chain_value(x, w_ins, w_down, group_blocks, tensor_scales, activation
     projection's epilogue (`gemm.nvfp4_block_finished`: its sums times both tensor scales) quantizing their
     activation at the hidden activation's (`_rows_hook`: E2M1 codes stored two a byte, the
     form's `packed`, row 12743, and E4M3 block scales `[width / 16, rows]`), read by the down projection as
-    they are stored (`NvFp4Block.packed`), where the template takes that epilogue (`gemm.finishes`); else
-    the up product apart and the activation quantized at its scale by its own pass, as `_mx_chain_value`'s."""
+    they are stored (`NvFp4Block.packed`), where the template takes that epilogue; else the up product apart
+    and the activation quantized at its scale by its own pass (`apart`), as `_mx_chain_value`'s."""
     from dew.nn.kernels.templates.gemm import quantized
 
     rows_scale, hidden_scale = tensor_scales
@@ -758,19 +757,21 @@ def _nvfp4_chain_value(x, w_ins, w_down, group_blocks, tensor_scales, activation
     *gate, up = (NvFp4Block.quantized(as_groups(matrix), transpose=True) for matrix in w_ins)
     gated = tuple(nvfp4_block_product(rows, matrix, group_blocks, out_dtype=out_dtype,
                                       interpret_on_cpu=interpret) for matrix in gate)
-    hook, dtypes = _rows_hook("nvfp4", activation, out_dtype, gated), (out_dtype, jnp.uint8, jnp.uint8)
-    forms = (None, quantized.Form(2, packed=True), quantized.Form(NVFP4_BLOCKS.depth, transposed=True))
-    if finishes(NVFP4_BLOCK_OP, rows, up, epilogue=hook, out_dtypes=dtypes, out_forms=forms, dense=True,
-                epilogue_scalars=(hidden_scale,)):
-        product, codes, scales = nvfp4_block_finished(
-            rows, up, group_blocks, epilogue=hook, out_dtypes=dtypes, epilogue_scalars=(hidden_scale,),
-            out_forms=forms, dense=True, interpret_on_cpu=interpret)
-        # The scales cross the launch as their bytes (`quantized.encode_tile`, row 14235), E4M3 past it.
-        hidden = NvFp4Block.packed(codes, jax.lax.bitcast_convert_type(scales.T, jnp.float8_e4m3fn),
-                                   hidden_scale)
-    else:
+
+    def apart():
         product = nvfp4_block_product(rows, up, group_blocks, out_dtype=out_dtype, interpret_on_cpu=interpret)
         hidden = NvFp4Block.quantized(activation(*gated, product).astype(out_dtype), hidden_scale)
+        # Two codes a byte, the even depth's in its low nibble, as the epilogue's packed form stores them.
+        pairs = hidden.codes.reshape(*hidden.codes.shape[:-1], -1, 2)
+        return product, *(jax.lax.bitcast_convert_type(each, jnp.uint8) for each in (pairs, hidden.scales.T))
+
+    product, codes, scales = nvfp4_block_finished(
+        rows, up, group_blocks, epilogue=_rows_hook("nvfp4", activation, out_dtype, gated),
+        out_dtypes=(out_dtype, jnp.uint8, jnp.uint8), epilogue_scalars=(hidden_scale,), dense=True,
+        out_forms=(None, quantized.Form(2, packed=True), quantized.Form(NVFP4_BLOCKS.depth, transposed=True)),
+        interpret_on_cpu=interpret, apart=apart)
+    # The scales cross the launch as their bytes (`quantized.encode_tile`, row 14235), E4M3 past it.
+    hidden = NvFp4Block.packed(codes, jax.lax.bitcast_convert_type(scales.T, jnp.float8_e4m3fn), hidden_scale)
     down = NvFp4Block.quantized(as_groups(w_down), transpose=True)
     out = nvfp4_block_product(hidden, down, group_blocks, out_dtype=out_dtype, interpret_on_cpu=interpret)
     return out, (*gated, product)
