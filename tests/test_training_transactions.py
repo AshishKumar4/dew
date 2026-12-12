@@ -19,6 +19,7 @@ from reference_error import as_given, assert_as_exact, widened
 from dew.batch import under
 from dew.objectives import Aux, EMASpec, Objective, Ratio
 from dew.optim import OptimConfig
+from dew.state import TrainState
 from dew.training import Trainer, TrainerAdvanced
 
 
@@ -219,7 +220,8 @@ def test_a_window_commits_once_when_it_fills(split, accumulation, steps):
         drawn = np.random.default_rng([15740, int(seed)])
         batches = [prepare_counts(trainer.objective, {"text": drawn.integers(0, 64, (rows, 9), np.int32)},
                                   count_model=False) for _ in range(steps)]
-        state = widened_start(built(seed, skip, False) if wide else trainer)
+        state = widened_start(built(seed, skip, wide=False) if wide else trainer)
+        assert isinstance(state, TrainState)
         key = skip, wide, jax.config.jax_default_matmul_precision
         if key not in programs:
             programs[key] = trainer.compile(state, batches[0])
