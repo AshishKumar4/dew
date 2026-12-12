@@ -59,7 +59,7 @@ from dew.nn import float_bits
 from dew.nn.derivative_kinds import KernelGlue, Protected
 from dew.nn.derivatives import Realization, Statement, Tiling, bind, marked, with_gradients_formed
 from dew.nn.kernels import generation, selection, targets, xla_products
-from dew.nn.kernels.formats import PACKED_FORMATS, Bf16Window, MxFp8, NvFp4, NvFp4Block, TernaryWeights
+from dew.nn.kernels.formats import PACKED_FORMATS, Bf16Window, Laid, MxFp8, NvFp4, NvFp4Block, TernaryWeights
 from dew.nn.kernels.gemm_xla import XlaConfig, as_tuple, direct_dtype, xla_mainloop
 from dew.nn.kernels.grouped_cells import (
     MX_CELLS,
@@ -1478,7 +1478,7 @@ def mxfp8_product(lhs: MxFp8, matrices: MxFp8, group_blocks: jax.Array, *, out_d
     return out
 
 
-def mxfp8_takes(lhs: MxFp8, matrices: MxFp8, group_blocks: jax.Array, *, whole: bool,
+def mxfp8_takes(lhs: Laid, matrices: Laid, group_blocks: jax.Array, *, whole: bool,
                 interpret_on_cpu: bool = False) -> bool:
     """Whether `mxfp8_product` runs the template on operands laid as `lhs` and `matrices` (their codes and
     scales abstract, `MxFp8.laid`), placed `whole` (`launched_whole` of their sources), decided as its
@@ -1492,7 +1492,7 @@ class _Scaled(NamedTuple):
     """A block-scaled call's launch, its hooks, stored dtype, row tables and output forms, and the case its
     selector weighs (`_scaled`)."""
 
-    launch: "grouped_quantized.MosaicMxGmm"
+    launch: grouped_quantized.MosaicMxGmm
     hooks: Hooks
     stored: str
     tables: tuple

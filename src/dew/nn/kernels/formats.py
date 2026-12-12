@@ -9,7 +9,7 @@ import functools
 import hashlib
 import math
 from collections.abc import Sequence
-from typing import ClassVar
+from typing import ClassVar, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -407,14 +407,14 @@ class MxFp8:
             scaled, scales = scaled.swapaxes(-1, -2), scales.swapaxes(-1, -2)
         return cls(fake_quant.fp8_codes(scaled, stored=True), scales)
 
-    @classmethod
-    def laid(cls, x, *, transpose: bool = False) -> "MxFp8":
+    @staticmethod
+    def laid(x, *, transpose: bool = False) -> "Laid":
         """`quantized`'s operand of `x` abstract: its codes and scales as shapes and dtypes alone, what a
         product's selector weighs before any quantization runs (`gemm.mxfp8_takes`)."""
         shape = (*x.shape[:-2], x.shape[-1], x.shape[-2]) if transpose else tuple(x.shape)
-        return cls(jax.ShapeDtypeStruct(shape, jnp.float8_e4m3fn),
-                   jax.ShapeDtypeStruct((*shape[:-1], shape[-1] // formats_of.MXFP8.depth),
-                                        formats_of.MXFP8.scale))
+        return Laid(jax.ShapeDtypeStruct(shape, jnp.float8_e4m3fn),
+                    jax.ShapeDtypeStruct((*shape[:-1], shape[-1] // formats_of.MXFP8.depth),
+                                         formats_of.MXFP8.scale))
 
     @classmethod
     def dequantized(cls, x: jax.Array, *, transpose: bool = False, dtype=jnp.float32) -> jax.Array:
@@ -437,6 +437,13 @@ class MxFp8:
         exponent, invalid = e8m0_exponents(self.scales)
         exponent, invalid = (jnp.repeat(x, formats_of.MXFP8.depth, axis=-1) for x in (exponent, invalid))
         return _decode_mxfp8(jax.dtypes.canonicalize_dtype(dtype), self.codes, exponent, invalid)
+
+
+class Laid(NamedTuple):
+    """A block-scaled operand's codes and scales as shapes and dtypes alone (`MxFp8.laid`)."""
+
+    codes: jax.ShapeDtypeStruct
+    scales: jax.ShapeDtypeStruct
 
 
 def _mxfp8_scale_arithmetic(dtype, codes, exponents, invalid):
