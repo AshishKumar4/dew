@@ -30,7 +30,7 @@ from jax._src import api_util, config as jax_config, core as jax_core
 from jax._src.array import ArrayImpl
 from jax._src.interpreters import pxla
 from jax._src.layout import AutoLayoutSingleton
-from jax._src.sharding_impls import UnspecifiedValue
+from jax._src.named_sharding import UnspecifiedValue
 from jax.experimental.layout import Format
 from jax.sharding import AbstractMesh, NamedSharding, Sharding
 
@@ -803,10 +803,10 @@ def _visible_outputs(stage: jax.stages.Lowered | jax.stages.Compiled):
             return stage.out_info
         avals, mutation = executable.out_avals, executable._mut
         formats = iter(stage._output_formats_flat)
-    results = [jax.ShapeDtypeStruct(aval.shape, aval.dtype, sharding=placement)
+    outputs = [jax.ShapeDtypeStruct(aval.shape, aval.dtype, sharding=placement)
                if isinstance(aval, jax_core.ShapedArray) else aval
                for aval, placement in zip(avals, formats, strict=True)]
-    return stage.out_tree.unflatten(results if mutation is None else _ordinary(results, mutation))
+    return stage.out_tree.unflatten(outputs if mutation is None else _ordinary(outputs, mutation))
 
 
 def _ordinary(leaves, mutation):
@@ -1389,7 +1389,8 @@ class OuterProgram:
             return {name: jax.tree.leaves(tree) for name, tree in (
                 ("inputs", compiled.in_avals), ("input formats", compiled.input_formats),
                 ("outputs", outputs),
-                ("output formats", jax.tree.map(lambda leaf: getattr(leaf, "format", None), outputs)))}
+                ("output formats", [leaf.format for leaf in jax.tree.leaves(outputs)
+                                    if isinstance(leaf, jax.ShapeDtypeStruct)]))}
         differs = {name: (held, guided) for (name, held), guided in zip(
             stated(executable).items(), stated(replacement).values(), strict=True) if held != guided}
         if differs:
