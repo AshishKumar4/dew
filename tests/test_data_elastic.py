@@ -573,25 +573,25 @@ REFUSED, READ_A_BATCH = 3, 4
 """How a starved read's process ends (`first_batch`): refused, or with a batch."""
 
 
-def first_batch(chain: Pipeline, index: int, count: int, workers: int, access: str) -> None:
-    """Read share `index` of `count` of `chain` in `workers` loading workers to its first batch, in a
-    process of its own, its end its exit code (`REFUSED`, `READ_A_BATCH`)."""
-    opened = opener(chain, access)(index, count, workers)
-    try:
-        next(opened)
-    except ValueError:
-        sys.exit(REFUSED)
-    finally:
-        opened.close()
-    sys.exit(READ_A_BATCH)
+def first_batch(chains: tuple[Pipeline, ...], index: int, count: int, workers: int, access: str) -> None:
+    exits = set()
+    for chain in chains:
+        with contextlib.closing(opener(chain, access)(index, count, workers)) as reader:
+            try:
+                next(reader)
+            except ValueError:
+                exits.add(REFUSED)
+            else:
+                exits.add(READ_A_BATCH)
+    result, = exits  # Different orderings of this share must agree on whether it can supply a batch.
+    sys.exit(result)
 
 
-def starved(chain: Pipeline, index: int, count: int, *, workers: int = 0, access: str = "indexed") -> bool:
-    """Whether share `index` of `count` of `chain` is refused before its first batch, read in a
-    process held to a minute's deadline and killed past it, with its loading workers, so a reader
-    that reads on forever fails the test that reads it and leaves nothing running behind it."""
+def starved(chain: Pipeline, index: int, count: int, *same_share: Pipeline, workers: int = 0,
+            access: str = "indexed") -> bool:
+    """Bound the first read of each ordering of this share in a spawned process, reaped on timeout."""
     spawned = multiprocessing.get_context("spawn")
-    process = spawned.Process(target=first_batch, args=(chain, index, count, workers, access))
+    process = spawned.Process(target=first_batch, args=((chain, *same_share), index, count, workers, access))
     process.start()
     process.join(60)
     alive = process.is_alive()

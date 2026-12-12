@@ -2061,8 +2061,9 @@ def test_a_streamed_token_mix_of_stated_counts_draws_as_its_indexed_read(tmp_pat
     # On rank 0 the first member contains only singleton rows; on rank 1 it contributes targets.
     from test_data_elastic import starved
 
-    assert starved(chain.batch(2), 0, 2, access="memory")
-    assert not starved(chain.batch(2), 1, 2, access="memory")
+    shuffled = mix([members[0].shuffle(5, window=2), members[1]], by="tokens").filter(_positive_id)
+    for rank in range(2):
+        assert starved(chain.batch(2), rank, 2, shuffled.batch(2), access="memory") == (rank == 0)
 
 
 TEXTS = {"short": " ".join(["short"] * 3), "long": " ".join(["long"] * 10)}
