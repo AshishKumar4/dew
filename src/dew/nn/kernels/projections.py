@@ -34,7 +34,6 @@ from dew.nn.kernels.gemm import (
     nvfp4_block_finished,
     nvfp4_block_product,
 )
-from dew.nn.kernels.templates import axes
 from dew.nn.kernels.templates.gemm import as_given, as_groups, launched_whole
 from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.nn.kernels.templates.product import MXFP8 as MX_BLOCKS, NVFP4 as NVFP4_BLOCKS, SCALE_DEPTH, declared
@@ -176,25 +175,34 @@ def recipe_projection(rows: jax.Array, matrix: jax.Array, group_sizes: jax.Array
         return _projected_apart(rows, matrix, group_sizes, out_dtype=out_dtype, bias=bias, along=along,
                                 tensor_scale=tensor_scale, weight_scale=weight_scale)
     groups, count = (1 if matrix.ndim == 2 else matrix.shape[0]), rows.shape[0]
-    sizes = (jnp.full((1,), count, jnp.int32) if group_sizes is None
-             else jnp.asarray(group_sizes, jnp.int32))
-    # Each row's group (`groups` past their sum) and its place in its group's padded run of whole blocks.
-    ends = jnp.cumsum(sizes)
-    group = jnp.searchsorted(ends, jnp.arange(count), side="right")
-    blocks = -(-sizes // edge)
-    padded = axes.whole(count + groups * (edge - 1), edge)
-    held_group = jnp.minimum(group, groups - 1)
-    place = jnp.where(group < groups, (jnp.cumsum(blocks) - blocks)[held_group] * edge
-                      + jnp.arange(count) - (ends - sizes)[held_group], padded)
-    laid = jnp.zeros((padded, rows.shape[1]), rows.dtype).at[place].set(rows, mode="drop")
-    # The run's slack, zero rows, as the last group's further blocks: the recipe's rows are whole blocks.
-    group_blocks = blocks.at[-1].add(padded // edge - blocks.sum())
     # A biased product's sums stay fp32 through the bias, as the template's epilogue adds it (moe's
     # `_biased`): one rounding of the whole.
     summed_dtype = out_dtype if bias is None else jnp.float32
     scaled = {name: jnp.asarray(scale, jnp.float32) for name, scale in (("tensor_scale", tensor_scale),
                                                                         ("weight_scale", weight_scale))
               if scale is not None}
+    if group_sizes is None and groups == 1:
+        # A dense projection's rows its one group's, laid in whole blocks as `recipe_chain` lays them: the
+        # product at its own rows, its padding dropped.
+        laid = jnp.pad(rows, ((0, -count % edge), (0, 0)))
+        product = taken.projection(laid, matrix, jnp.asarray([laid.shape[0] // edge], jnp.int32),
+                                   out_dtype=summed_dtype, **scaled)[:count]
+        return (product if bias is None else product + bias[0].astype(jnp.float32)).astype(out_dtype)
+    sizes = (jnp.full((1,), count, jnp.int32) if group_sizes is None
+             else jnp.asarray(group_sizes, jnp.int32))
+    # Each row's group (`groups` past their sum) and its place in its group's padded run of whole blocks.
+    ends = jnp.cumsum(sizes)
+    group = jnp.searchsorted(ends, jnp.arange(count), side="right")
+    blocks = -(-sizes // edge)
+    # Each group's padded run is whole blocks, so their sum is too: at most the whole blocks within every row
+    # and each group's padding, one block at least (an empty call's).
+    padded = max(edge, (count + groups * (edge - 1)) // edge * edge)
+    held_group = jnp.minimum(group, groups - 1)
+    place = jnp.where(group < groups, (jnp.cumsum(blocks) - blocks)[held_group] * edge
+                      + jnp.arange(count) - (ends - sizes)[held_group], padded)
+    laid = jnp.zeros((padded, rows.shape[1]), rows.dtype).at[place].set(rows, mode="drop")
+    # The run's slack, zero rows, as the last group's further blocks: the recipe's rows are whole blocks.
+    group_blocks = blocks.at[-1].add(padded // edge - blocks.sum())
     # The matrix as held, grouped inside the recipe's derivative (`as_groups`, row 14192).
     product = taken.projection(laid, matrix, group_blocks, out_dtype=summed_dtype, **scaled)
     out = product.at[place].get(mode="fill", fill_value=0)
