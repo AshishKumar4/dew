@@ -45,9 +45,7 @@ from dew._builds import generation_builds
 from dew._devices import cuda_builds, nvidia_gpus
 from dew.nn.kernels import grouped_matmul, tuning
 from dew.nn.kernels.generation import assumed, compile_only_gpus, gpu_target
-from dew.nn.kernels.lowered import (
-    kernel_callers, kernel_calls, launch_shared_bytes, triton_kernels, unsynced_commits,
-)
+from dew.nn.kernels.lowered import kernel_callers, kernel_calls, mosaic_launch, triton_kernels
 from dew.nn.kernels.targets import TARGETS, capability
 from dew.nn.kernels.templates import assembled, compiling, report, resources, sass
 
@@ -176,8 +174,8 @@ def reports(estimates: dict[str, str], binaries: list[assembled.Binary],
         elif shared and binary is not None and binary.shared is not None:
             size = int(shared.group(1))
             # Zero scratch with a nonzero allocation requires independent launch evidence.
-            if size > binary.shared or (not size and binary.shared
-                                        and (allocated or {}).get(name) != binary.shared):
+            expected = (allocated or {}).get(name)
+            if size > binary.shared or (not size and (expected or 0) != binary.shared):
                 raise ValueError(f"{name}'s estimate of {size} shared bytes cannot describe "
                                  f"a binary asking for {binary.shared}")
         unread = tuple(field for field, read in (
@@ -417,8 +415,8 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
         record["trace_evidence"] = evidence(kept[0])
     calls = [call for call in kernel_calls(lowered, unrun=True) if call.kind == "mosaic_gpu"]
     # Synchronization is a property of the module, independent of which launch called it.
-    bodies = dict.fromkeys(call.ir for call in calls)
-    if unsynced := [found for body in bodies for found in unsynced_commits(body)]:
+    bodies = {body: mosaic_launch(body) for body in dict.fromkeys(call.ir for call in calls)}
+    if unsynced := [issue for _, issues in bodies.values() for issue in issues]:
         record["error"] = "its tensor-core commits pass another warp's wait: " + "; ".join(unsynced)
         return None
     modules = record["modules"] = report.kernel_modules(calls)
@@ -427,10 +425,9 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
     record["certified"] = {name: module for found in held for name, (module, _) in found.kernels.items()
                            if modules.get(name) == module}
     if directory is not None:
-        estimates = record["estimates"] = _estimates(calls, dumps(str(lowering), ".resources.txt"))
-        record["allocated"] = {name: launch_shared_bytes(call.ir) for call in calls
-                               if (name := assembled.launch_name(call.name, call.launch)) in estimates
-                               and (shared := SHARED.search(estimates[name])) and int(shared.group(1)) == 0}
+        record["estimates"] = _estimates(calls, dumps(str(lowering), ".resources.txt"))
+        record["allocated"] = {assembled.launch_name(call.name, call.launch): bodies[call.ir][0]
+                               for call in calls}
     printing = _dumped(str(compiling)) if compiling is not None else contextlib.nullcontext()
     mesh = _device(generation, expected.axes) if expected is not None else None
 

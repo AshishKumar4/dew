@@ -9,7 +9,7 @@ from jax._src.lib.mlir.dialects import nvvm
 from jax.experimental.mosaic.gpu import utils as mgpu_utils
 from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.extend.mlir import ir
-from kernel_compile import compile_mosaic_kernels, failures, lowered_for
+from kernel_compile import compile_mosaic_kernels, failures, lowered_for, mosaic_failures
 
 from dew.nn.kernels.lowered import kernel_calls, unsynced_commits
 
@@ -57,10 +57,10 @@ def _committed_after_its_wait(between: str, slot: int = 0):
                                                                              orders_tensor_core=True)])
 
 
-def _found(kernel) -> list[str]:
-    lowered = lowered_for(kernel, (OPERAND,), "sm100")
+def _found(between, slot=0, *, edge=False):
+    lowered = lowered_for(_committed_after_its_wait(between, slot), (OPERAND,), "sm100")
     (call,) = [call for call in kernel_calls(lowered) if call.kind == "mosaic_gpu"]
-    return unsynced_commits(call.ir)
+    return unsynced_commits(_through_an_edge(call.ir) if edge else call.ir)
 
 
 @COMPILES_ON_CPU
@@ -71,7 +71,7 @@ def test_a_commit_after_its_wait_is_found_unless_a_warpgroup_sync_lies_between(b
     while loop's body, which its condition may leave unturned, and not past the warpgroup's sync, in a loop
     that turns once among them (row 12144: any `nvvm.barrier` read as a sync; its review: a loop of constant
     bounds read as one that may not turn)."""
-    found = _found(_committed_after_its_wait(between))
+    found = _found(between)
     assert (found == []) == (between in SYNCED), found
 
 
@@ -80,7 +80,7 @@ def test_a_commit_after_its_wait_is_found_unless_a_warpgroup_sync_lies_between(b
 def test_a_commit_at_another_slot_of_the_waited_array_is_not_found(slot):
     """A commit after a wait at one slot of a barrier array is found at that slot and not at another a
     constant names: the array's slots are barriers apart (row 12144: every slot read as the array)."""
-    assert (_found(_committed_after_its_wait("nothing", slot)) == []) == (slot == 1)
+    assert (_found("nothing", slot) == []) == (slot == 1)
 
 
 @COMPILES_ON_CPU
@@ -89,8 +89,6 @@ def test_the_compile_gate_fails_a_case_whose_commit_passes_a_wait():
     whose commit passes another warp's wait, before it reads its kernels, where only the template gates' own
     collector read it (row 12144: the SYRK gate's cases)."""
     from fla_gdn_support import KernelCase
-
-    from kernel_compile import mosaic_failures
 
     def case(between):
         return KernelCase(between, lambda: (_committed_after_its_wait(between), (OPERAND,)))
@@ -135,6 +133,4 @@ def test_a_barrier_passed_along_a_branchs_edge_is_the_barrier_passed(between):
     """A commit whose barrier a branch passes its block (`cf.br`'s operand, the block's argument) commits at
     the barrier passed: found after a wait at it with nothing between, not past the warpgroup's sync (row
     12144's review: a block's argument read as a barrier of its own)."""
-    lowered = lowered_for(_committed_after_its_wait(between), (OPERAND,), "sm100")
-    (call,) = [call for call in kernel_calls(lowered) if call.kind == "mosaic_gpu"]
-    assert (unsynced_commits(_through_an_edge(call.ir)) == []) == (between in SYNCED)
+    assert (_found(between, edge=True) == []) == (between in SYNCED)
