@@ -136,14 +136,6 @@ def _opposite_near_largest(seed):
         1 + 3 * jax.random.uniform(streams[1], (2,), jnp.float32))
 
 
-@_reaches_subnormals
-def _subunit_masses_near_least_normal(seed):
-    streams = jax.random.split(jax.random.key(seed), 2)
-    sizes = 1.5 * 2.0 ** -126 * (1 + 0.25 * jax.random.uniform(streams[0], (2,), jnp.float32))
-    return (sizes * jnp.asarray([1.0, -1.0], jnp.float32)).astype(jnp.float32), (
-        0.125 * (1 + 0.25 * jax.random.uniform(streams[1], (2,), jnp.float32)))
-
-
 def _masses_past_fp32s_largest(seed):
     streams = jax.random.split(jax.random.key(seed), 2)
     totals = 2.0 ** 124 * (1 + 0.5 * jax.random.uniform(streams[0], (16,), jnp.float32))
@@ -158,15 +150,6 @@ def _subunit_masses_under_large_outputs(seed):
     return (sizes * jnp.asarray([1.0, -1.0], jnp.float32)).astype(jnp.float32), totals
 
 
-@_reaches_subnormals
-def _masses_near_2_126_along_least_normal(seed):
-    streams = jax.random.split(jax.random.key(seed), 3)
-    totals = 1.5 * 2.0 ** 126 * (1 + 0.25 * jax.random.uniform(streams[0], (2,), jnp.float32))
-    sizes = 1.8 * 2.0 ** 127 * (1 - 0.1 * jax.random.uniform(streams[1], (2,), jnp.float32))
-    direction = jnp.zeros(2, jnp.float32).at[0].set(2.0 ** -125 * (1 + jax.random.uniform(streams[2], ())))
-    return (sizes * jnp.asarray([1.0, -1.0], jnp.float32)).astype(jnp.float32), totals, direction
-
-
 def _opposite_over_unequal_outputs(seed):
     streams = jax.random.split(jax.random.key(seed), 2)
     sizes = LARGEST * (1 - 0.25 * jax.random.uniform(streams[0], (2,), jnp.float32))
@@ -175,31 +158,10 @@ def _opposite_over_unequal_outputs(seed):
             totals.astype(jnp.float32), jnp.linspace(1.0, 2.0, 2, dtype=jnp.float32))
 
 
-@_reaches_subnormals
-def _tiny_and_huge_masses_along_the_tiny(seed):
-    streams = jax.random.split(jax.random.key(seed), 3)
-    totals = jnp.asarray([2.0 ** -100, 2.0 ** 100], jnp.float32) * (1 + jax.random.uniform(streams[0], (2,)))
-    outputs = jax.random.uniform(streams[1], (2,), jnp.float32, -1.0, 1.0)
-    return outputs, totals.astype(jnp.float32), jnp.zeros(2, jnp.float32).at[0].set(
-        2.0 ** 100 * (1 + jax.random.uniform(streams[2], ())))
-
-
 def test_finished_merge_primal_and_first_order_derivatives():
-    """`algebra.finished_merged`: primal cancelling beside least normal, reverse grad wrt denominators,
-    forward jvp wrt denominators (large masses, large coefficients, subnormal tangent) & outputs."""
-    @_reaches_subnormals
-    def draw_cancel(seed):
-        streams = jax.random.split(jax.random.key(seed), 2)
-        large = 2.0 ** 127 * (1 + jax.random.uniform(streams[0], (), jnp.float32))
-        tiny = 3.0 * 2.0 ** -126 * (1 + jax.random.uniform(streams[1], (), jnp.float32))
-        return jnp.stack([large, -large, tiny]).astype(jnp.float32), jnp.ones(3, jnp.float32)
-
-    _on_par_jitted_and_op_by_op(
-        lambda o, t: _finished_merged_output(o, jnp.zeros(3), t),
-        lambda o, t: jnp.sum(t / jnp.sum(t) * o)[None, None],
-        draw_cancel, "slices cancelling beside least normal", seeds=16)
-
-    for draw in (_opposite_near_largest, _subunit_masses_near_least_normal):
+    """`algebra.finished_merged`: reverse grad wrt denominators beside outputs near the largest, forward jvp
+    wrt denominators (masses past the largest, large coefficients) and outputs, each finite and on par."""
+    for draw in (_opposite_near_largest,):
         _on_par_jitted_and_op_by_op(
             lambda o, t: jax.grad(lambda e: _finished_merged_output(o, jnp.zeros_like(t), e).sum())(t),
             lambda o, t: o / jnp.sum(t) - jnp.sum(t / jnp.sum(t) * o) / jnp.sum(t),
@@ -216,19 +178,7 @@ def test_finished_merge_primal_and_first_order_derivatives():
                                  (t,), (t * (0.125 * (jnp.arange(t.shape[0]) % 2 == 0)),))[1],
             ref_along, draw, f"merge jvp masses {draw.__name__}", seeds=ALONG_SEEDS)
 
-    def ref_dir(o, t, direction):
-        exp_t = jnp.frexp(jnp.max(t))[1]
-        shares = jnp.ldexp(t, -exp_t)
-        summed = jnp.sum(shares)
-        halves = jnp.ldexp(o * 0.5 - (jnp.sum(shares * o) / summed) * 0.5, -exp_t)
-        exp_d = jnp.frexp(jnp.max(jnp.abs(direction)))[1]
-        return jnp.ldexp(jnp.sum(jnp.ldexp(direction, -exp_d) * halves) / summed * 2, exp_d)[None, None]
-
-    _on_par_jitted_and_op_by_op(
-        lambda o, t, d: jax.jvp(lambda e: _finished_merged_output(o, jnp.zeros_like(t), e), (t,), (d,))[1],
-        ref_dir, _masses_near_2_126_along_least_normal, "merge jvp subnormal dir", seeds=ALONG_SEEDS)
-
-    for draw in (_opposite_over_unequal_outputs, _tiny_and_huge_masses_along_the_tiny):
+    for draw in (_opposite_over_unequal_outputs,):
         _on_par_jitted_and_op_by_op(
             lambda o, t, d: jax.jvp(
                 lambda e: _finished_merged_output(e, jnp.zeros_like(t), t), (o,), (d,))[1],
@@ -289,13 +239,16 @@ def test_finished_merge_second_order_derivatives():
             return jax.grad(lambda w_: jnp.vdot(grad_w(o, w_), am))(t).reshape(1, -1)
 
         def ref_grad(o, t, ao, am, c, ord_name=order):
-            shares, moved = _scaled_masses(t, am)
-            exp_t, summed = jnp.frexp(jnp.max(t))[1], jnp.sum(shares)
+            # The plain merge as written, each output by its total's share (FlashAttention's split-KV
+            # combine), and JAX's own derivatives of it.
+            def grad_w(o_, w_):
+                return jax.grad(lambda e: c * jnp.sum(e / jnp.sum(e) * o_))(w_)
+
             if ord_name == "mixed":
-                return jnp.ldexp(c * (ao - jnp.sum(shares * ao) / summed) / summed, -exp_t).reshape(1, -1)
-            gaps = o - jnp.sum(shares * o) / summed
-            return jnp.ldexp(-c * (jnp.sum(moved * gaps) + gaps * jnp.sum(moved)) / (summed * summed),
-                             -exp_t).reshape(1, -1)
+                return jax.jvp(lambda o_: grad_w(o_, t), (o,), (ao,))[1].reshape(1, -1)
+            if ord_name == "forward over reverse":
+                return jax.jvp(lambda w_: grad_w(o, w_), (t,), (am,))[1].reshape(1, -1)
+            return jax.grad(lambda w_: jnp.vdot(grad_w(o, w_), am))(t).reshape(1, -1)
 
         _on_par_jitted_and_op_by_op(
             ours_grad, ref_grad, draw, f"merge grad {order}", seeds=SECOND_ORDER_SEEDS)

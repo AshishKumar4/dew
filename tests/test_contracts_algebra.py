@@ -91,12 +91,12 @@ def _plain(outputs, totals, anchors):
 
 def _merged(outputs, totals, anchors):
     """The merge of finished states, one function at every edge so a cell's programs serve the others."""
-    return means.merged_output(outputs, totals, anchors, windows.Units(), 0)
+    return means.merged_state(outputs, totals, anchors, windows.Units(), 0)[0]
 
 
 @pytest.mark.parametrize("taken", ORDER_SETS)
 def test_the_convex_mean_holds_every_order(taken):
-    """The merge of finished states (`means.merged_output`, its derivative the law's own over scaled values)
+    """The merge of finished states (`means.merged_state`, JAX's derivative of its relative masses' sums)
     holds every order of `taken` at every edge, under a nested jit and a scan, finite wherever its float64 run
     and the plain mean are, at each scale (`SCALES`); one cell an order set (row 11720)."""
     outputs, totals, anchors = normal_draw(6096, (3, 4, 8), (3, 4), (3, 4))

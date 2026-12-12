@@ -1328,7 +1328,7 @@ def test_the_scalar_replay_keeps_a_read_its_state_rescues_from_its_decay():
     def read(g):
         factor = jnp.broadcast_to(jnp.exp(g), q.shape)
         _, out = scan._replay_step(state, zero_k, zero_v, jnp.asarray(0., state.dtype), zero_k, None, None,
-                                   factor, factor[:, None], affine, split_read=False, readout=(q, zero_v))
+                                   factor, factor[:, None], affine, readout=(q, zero_v))
         return out
 
     out, pull = jax.vjp(read, jnp.asarray(-80., jnp.float32))

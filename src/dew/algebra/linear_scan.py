@@ -1208,19 +1208,13 @@ def _work(node: Chunk, extents: Extents, shape_of, precision: jax.lax.PrecisionL
             # The compensated prefix (`scan._decays_of`): one pass over the tokens' exponents, one kernel.
             return Work(operations=12.0 * c * width, kernels=1.0, kept_bytes=kept(c * width))
         if (args := terms.args_of(node, decay)) is not None:
-            # Its pairs' exponentials of the prefix's differences, fused with the prefix's pass; a decay a
-            # value takes alone three a span (`scan._Split`: its factors each normal).
+            # Its pairs' exponentials of the prefix's differences, fused with the prefix's pass, one each.
             part = terms.text(args[0])
             if part.endswith("_readout"):
                 # A static slice of the chunk's own decays (`scan._evaluated`), priced beside them.
                 return Work()
-            elements = {"entering": c * width, "to_last": c * width, "whole": width, "between": c * c * width,
-                        "entering_before": c * width, "between_before": c * c * width}
-            # A span's factors (`scan._Split`'s, read where a price is asked: scan reads this module), a
-            # pair's one.
-            from dew.algebra.scan import _Split
-
-            factors = elements[part] * (1 if part.startswith("between") else len(_Split._fields))
+            factors = {"entering": c * width, "to_last": c * width, "whole": width, "between": c * c * width,
+                       "entering_before": c * width, "between_before": c * c * width}[part]
             if part.endswith("_before"):
                 # A token back: a shift of the decay it reads (`shifted_back`, priced once beside it), each
                 # factor selected at a document's start and kept (`scan._back`).
