@@ -124,8 +124,8 @@ def test_a_save_its_evaluation_scores_once_landed_resumes_with_the_count_that_ev
     def stopped(saved, steps=6, resume="require"):
         run = Trainer(Overfit(), optax.sgd(0.1), key=0, checkpoints=saved)
         return int(run.fit(dataset(train=Training), steps=steps, checkpoint_every=2, checkpoint_final=False,
-                           eval_every=2, resume=resume, stop=Plateau("loss", evals=1, min_delta=1., split="near"),
-                           validation=two_suites()).step)
+                           eval_every=2, stop=Plateau("loss", evals=1, min_delta=1., split="near"),
+                           resume=resume, validation=two_suites()).step)
 
     local = {"local_directory": str(tmp_path / "local"), "local_every": 2}
     path = tmp_path / "run"
