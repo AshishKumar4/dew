@@ -1,5 +1,5 @@
 --index-url https://pypi.org/simple
---extra-index-url https://pypi.dewml.dev/staging/0.12.2.post17/0b2f90e12151b5ca/simple/
+--extra-index-url https://ashishkumar4.github.io/dew-wheels/staging/0.12.2.post18/1561508527570788/simple/
 --extra-index-url https://pypi.dewml.dev/simple
 
 absl-py==2.5.1 \
@@ -1888,9 +1888,9 @@ flask-cors==6.0.5 \
 flatbuffers==25.12.19 \
     --hash=sha256:7634f50c427838bb021c2d66a3d1168e9d199b0607e6329399f04846d42e20b4
     # via dewml (pyproject.toml)
-flax==0.12.10 \
-    --hash=sha256:5cc6cca80157f6810a4d76d2a03832ad1e8dba43cfcbbfdb53b6806745f3ec63 \
-    --hash=sha256:8f752114350feb3dedb4e6c2fcabd735057e7b11973efe06b9a29a7bb220ce2a
+flax==0.12.10.post1 \
+    --hash=sha256:202ed998311934225d531cd6e881e8a96e246ef07c2889c960e4cddae9718f0e \
+    --hash=sha256:2c59c7a8b023edd3fbe65557d4cc7aea58a26f12e7614039d942a8dc34783e97
     # via
     #   dewml (pyproject.toml)
     #   qwix
@@ -2688,9 +2688,8 @@ jaraco-functools==4.6.0 \
     # via
     #   cheroot
     #   keyring
-jax==0.12.2.post17 \
-    --hash=sha256:8c674a15ecbfd04176560e89f624bb3385aa75f3c0d6795cda71950359185c51 \
-    --hash=sha256:8c674a15ecbfd04176560e89f624bb3385aa75f3c0d6795cda71950359185c51
+jax==0.12.2.post18 \
+    --hash=sha256:1cd3fa3b2716a3b660ffa592daeb1ba350d8fb633363f6a73bd3c12456bf955d
     # via
     #   -c constraints.txt
     #   dewml (pyproject.toml)
@@ -2701,33 +2700,33 @@ jax==0.12.2.post17 \
     #   orbax-checkpoint
     #   qwix
     #   tokamax
-jax-cuda12-pjrt==0.12.2.post17 ; platform_machine == 'x86_64' and sys_platform == 'linux' \
-    --hash=sha256:661ed1a977033daaa3f9344bb7f016ec88e48321f22964e8f51f06856299cbe9 \
-    --hash=sha256:c9b82b12915a67532b49d7e6fe4a2a73f78a759e48b7188a65bb45c94787cc0a
+jax-cuda12-pjrt==0.12.2.post18 ; platform_machine == 'x86_64' and sys_platform == 'linux' \
+    --hash=sha256:84bd8cf742c7b178ce35b76b155e2dea5441109481fdd47a068d669f36ffd13b \
+    --hash=sha256:d40d2f2afc7d5ee644b3057bcc412f9d39d4124d5650fc982028ceb4b83b792e
     # via
     #   dewml (pyproject.toml)
     #   jax-cuda12-plugin
-jax-cuda12-plugin==0.12.2.post17 ; platform_machine == 'x86_64' and sys_platform == 'linux' \
-    --hash=sha256:5e70052570114870155cb04e451f0155e1565984f8423280a99499a37e41f316 \
-    --hash=sha256:616699cab22f83a827a5149f6c61dbc8cf75ab2256da0b0fd599850b92ec8d7e \
-    --hash=sha256:7e0efee47c6d65e330030a4e5e7a1323aeb697d622dde0b486eebe97da0f8380 \
-    --hash=sha256:90b8454ff838d4862074d6c3caee756b927b9f74df2fc01d8cc6ccb0316425aa \
-    --hash=sha256:d10b5dcfe25d78c8926da59211908b1d16bd09a73800d491b794fd2085d75341 \
-    --hash=sha256:d696f4362273f60c257e2dafeed4166c4d842dc49d1bb9e375ef266b21865c29
+jax-cuda12-plugin==0.12.2.post18 ; platform_machine == 'x86_64' and sys_platform == 'linux' \
+    --hash=sha256:23e45bec2b77ea4e33e9c2335c2195d40e12dfcc0bc018935385d2a83c444bff \
+    --hash=sha256:322b836ee7ad23934c6edad12833827a442c0c7b14b2dac0b4e064540a1082db \
+    --hash=sha256:b81a60268ee770677002f531dc5ecdd769859671f25088b3283a0f4436db965a \
+    --hash=sha256:ca650ddf49c818e97f4886efba69cb1cd975a0e01a3b419e0d6e01c6e540886c \
+    --hash=sha256:eabf8e35421f1c166c7227bf9948b1c62104badd82c7b04bb727bb13c084e6b2 \
+    --hash=sha256:fd579af5823447fc5657ccdfcf3b150248c537f9f2f82083d5d0d163e8274823
     # via dewml (pyproject.toml)
-jaxlib==0.12.2.post17 \
-    --hash=sha256:35a3af223e5ce4daf3461883c7bfd14a147cd80fbc3e4630beee7421a21b027e \
-    --hash=sha256:4830aa1d8923a9715bc65a8a6bce43384655f663318e8dcefcf0949cdcfe3218 \
-    --hash=sha256:56f858191557a838eddb5a3fc6e50beeb90ca29019327d236ac84c10a38fb1d1 \
-    --hash=sha256:6ba839931b7f9e531bdafae43ccb9e2545e92e5a09f13c80f16dd24f6c2cde50 \
-    --hash=sha256:93df80fcfbc63a208a163dd8d9e6a0598f0270df8950a3e338a9491ff7083e68 \
-    --hash=sha256:a73a000da3d5c900de3ea452d6644b0233a0c25f64acaf25aa9782401eda83cf \
-    --hash=sha256:b83cfecc0f438a2f53281de4b51a6c7b667919e893dcf604ba28cfa6e44f33ac \
-    --hash=sha256:c50d6caeaf8984949e319f45717d00557073110e6fa53cd79dbe7842f951b596 \
-    --hash=sha256:cac0255d1a7a28c414adf3886d3fb1758145c3d86882ec3a170ce2441f2ad62a \
-    --hash=sha256:cbf97d083bca3e4bcd8ef418d73ab254b683adaf5ec096d48f58d5c89c93a146 \
-    --hash=sha256:ec89788c5f77f4fea32d15a058b5f72badad834cdd67b9f01e3f3216360b93ee \
-    --hash=sha256:ed95a4d3b1bf0d0e8b293f9da9ef09bcd6a40e64a756bcc92ed0cdd4a3c1a2d3
+jaxlib==0.12.2.post18 \
+    --hash=sha256:08797c11e319edae7b4c15003c686eac93a750c6008a6a3b785849b26679ea94 \
+    --hash=sha256:1f7170f97ab1edd6aa189096e7b29a2123fd9d1479faa52e52c86af3aa857c21 \
+    --hash=sha256:313496fb1e589f5bb73303728f6777a0ccdab5f681a11ab1d1701f66c1c52062 \
+    --hash=sha256:32ec32d07194e7628424494829bed983b67c9dd8c07d74a7c595dff2425b0219 \
+    --hash=sha256:414cec9434a5e3ae4c52b68818d4cb756f85fd12aca8e403c9446849271d7b5c \
+    --hash=sha256:6eb3ce9813b0f2daf97d5d3e2517749f2b0d4b3ba3cc56ccee1622a40b638399 \
+    --hash=sha256:83aa8360071522c9754766a8fdf14fcd46904643e66aadd663a5a2361d194a0e \
+    --hash=sha256:89d8b8f739cb82912370812fe4446b4eea5624aea61e3d70cf3cab84abc71ab6 \
+    --hash=sha256:8d26a419b59b24d288dd8713289adfe09fff46dddb91e9d46034e8f6b233dd6f \
+    --hash=sha256:abc64ba25658d72366a70203e4798822dcdf22fbe30383e5119ebd18dd33eadc \
+    --hash=sha256:c20b986f903f90096e496946530a6d0eae474e1e6ee98da9856c58fae1fc41ab \
+    --hash=sha256:fb684293d35c1178e76c78c3b0995c686d070ce6fc62ef754ae8aa63e5227938
     # via
     #   dewml (pyproject.toml)
     #   jax
@@ -4273,7 +4272,7 @@ nvidia-cuda-nvcc-cu12==12.9.86 ; platform_machine == 'x86_64' and sys_platform =
     --hash=sha256:5d6a0d32fdc7ea39917c20065614ae93add6f577d840233237ff08e9a38f58f0 \
     --hash=sha256:8ed7f0b17dea662755395be029376db3b94fed5cbb17c2d35cc866c5b1b84099
     # via dewml (pyproject.toml)
-nvidia-cuda-nvdisasm==13.4.92 ; (platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') \
+nvidia-cuda-nvdisasm==13.4.92 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' \
     --hash=sha256:600c43bde6b323be4d950e33a248aa97ff9cdea28a4b7dae083680f092bdd230 \
     --hash=sha256:624a3406572a983079edce35284cc5b6b1a3f23b02a62057b49a79be33d76252 \
     --hash=sha256:b007c08c8248b29281ed9a174b478d557b58ea8a921ab78369a2843f0718f77d \
@@ -5123,7 +5122,6 @@ protobuf==6.33.6 \
     #   grain
     #   grpc-google-iam-v1
     #   grpcio-status
-    #   jax
     #   mlflow-skinny
     #   mlflow-tracing
     #   modal
@@ -5142,7 +5140,7 @@ protobuf-py==0.1.1 \
     # via
     #   connectrpc
     #   e2b
-protobuf-py-ext==0.1.1 ; (platform_machine == 'arm64' and platform_python_implementation == 'CPython' and sys_platform == 'darwin') or (platform_machine == 'aarch64' and platform_python_implementation == 'CPython' and sys_platform == 'linux') or (platform_machine == 'x86_64' and platform_python_implementation == 'CPython' and sys_platform == 'linux') or (platform_machine == 'AMD64' and platform_python_implementation == 'CPython' and sys_platform == 'win32') or (platform_machine == 'ARM64' and platform_python_implementation == 'CPython' and sys_platform == 'win32') \
+protobuf-py-ext==0.1.1 ; platform_machine == 'arm64' and platform_python_implementation == 'CPython' and sys_platform == 'darwin' or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and platform_python_implementation == 'CPython' and sys_platform == 'linux' or (platform_machine == 'AMD64' or platform_machine == 'ARM64') and platform_python_implementation == 'CPython' and sys_platform == 'win32' \
     --hash=sha256:10992141a8282a71ac3e3530d1a489efb27618d84000b9a47918cf70e5816d9b \
     --hash=sha256:1610865622e2e27568277ca63d8d2d23dcc55eaa767398865c21539ddf4ce24d \
     --hash=sha256:182798e4861aba72d05855bd06febe4926aa7265e6f444a1b8af5252beee4f7e \
@@ -5792,7 +5790,7 @@ pywin32-ctypes==0.2.3 ; sys_platform == 'win32' \
     --hash=sha256:8a1513379d709975552d202d942d9837758905c8d01eb82b8bcc30918929e7b8 \
     --hash=sha256:d162dc04946d704503b2edc4d55f3dba5c1d539ead017afa00142c38b9885755
     # via keyring
-pywinpty==3.0.5 ; os_name == 'nt' and sys_platform != 'darwin' and sys_platform != 'linux' \
+pywinpty==3.0.5 ; os_name == 'nt' \
     --hash=sha256:03bb3c16d691d9242267201830bcd0e64a9b663170e9042bc84b210da9de15ac \
     --hash=sha256:22ce1b780d89821cc52daf6eac0708af22d93d000ce9c7c07e37489db8594598 \
     --hash=sha256:24366280a8aa677323da87bec729cb3ea3b35367386cece0978bdc6e4695c690 \

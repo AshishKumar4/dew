@@ -4,20 +4,20 @@
 #
 # Dew's JAX build, which pyproject.toml requires: jax 0.12.2, which no release
 # has yet, with fixes no release has either, built from AshishKumar4/jax's
-# branch release/0.12.2.post17 and served by Dew's package index; the
-# fixes, and why Dew needs each, are listed once, in the fork's `dew` branch
-# (`dew/stack_manifest.json`; `python dew/patch_stack.py fixes` lists them).
+# branch release/0.12.2.post18 and served by Dew's package index; the
+# fixes, and why Dew needs each, are that branch's commits over upstream,
+# one a family.
 # Every CI and development install takes this one build.
 # Return to a release once one ships the fixes.
 # A release under test: the index's staging of it, the fork's projects' pages of the index with the release's
 # files at their GitHub assets and their sha256s, which /simple lists only once a pin locking them has passed
 # main's train (row 6829). Named before the index, so it answers for the fork's projects and the index for
 # every other; the next pin removes it.
---extra-index-url https://pypi.dewml.dev/staging/0.12.2.post17/0b2f90e12151b5ca/simple/
+--extra-index-url https://ashishkumar4.github.io/dew-wheels/staging/0.12.2.post18/1561508527570788/simple/
 # BEGIN package index (site/scripts/gen_install.py)
 --extra-index-url https://pypi.dewml.dev/simple
 # END package index
-jax==0.12.2.post17
+jax==0.12.2.post18
 
 # The CA bundle requests, httpx and the Hub verify TLS with: 2026.10.19 dropped emSign ECC Root CA - G3,
 # whose intermediates' private keys were compromised in October 2026 (tests/test_trust_store.py).

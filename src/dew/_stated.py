@@ -492,20 +492,14 @@ def _jit_option(value, at: str, again: Callable[..., JSON]) -> JSON:
 def _jit_options(value) -> dict:
     """JAX's jit options in the shape saved data positions use. A plain jit has always ignored the
     resource environment. Only a pjit needs to add that distinction to its identity."""
-    read = getattr(jax.extend, "jit_options", None)
-    if read is None:
-        # Remove when all supported platforms have JAX's jit_options.
-        options = value._jit_info._asdict()
-        del options["fun_sourceinfo"], options["fun_signature"]
-    else:
-        # Convert JAX's public option trees to the format an existing cursor already records.
-        options = dict(read(value))
-        given = options["in_shardings"]
-        options["user_specified_in_shardings"] = not isinstance(given, (type(None), type(UNSPECIFIED)))
-        options["compiler_options_kvs"] = tuple(options.pop("compiler_options").items())
-        for name in ("in_shardings", "out_shardings", "in_layouts", "out_layouts"):
-            leaves, tree = jax.tree.flatten(options.pop(name), is_leaf=lambda leaf: leaf is None)
-            options[name + "_treedef"], options[name + "_leaves"] = tree, tuple(leaves)
+    # Convert JAX's public option trees to the format an existing cursor already records.
+    options = dict(jax.extend.jit_options(value))
+    given = options["in_shardings"]
+    options["user_specified_in_shardings"] = not isinstance(given, (type(None), type(UNSPECIFIED)))
+    options["compiler_options_kvs"] = tuple(options.pop("compiler_options").items())
+    for name in ("in_shardings", "out_shardings", "in_layouts", "out_layouts"):
+        leaves, tree = jax.tree.flatten(options.pop(name), is_leaf=lambda leaf: leaf is None)
+        options[name + "_treedef"], options[name + "_leaves"] = tree, tuple(leaves)
     if not options["use_resource_env"]:
         del options["use_resource_env"]
     return options
