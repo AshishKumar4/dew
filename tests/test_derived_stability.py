@@ -92,14 +92,13 @@ def test_the_derived_attention_is_finite_where_the_truth_is_on_every_family(batc
             draw = attention_suite._cast(family, family.draw)
             truth = attention_suite._cached_reference_fn(*attention_suite._reference_key(family),
                                                          anchored=True)
-            spans_key = attention_suite._spans_key(family.spans)
+            spans_key = attention_suite._freeze_value(family.spans)
             arms = []
             for forms in forms_list:
                 with derived(forms):
                     natural, accurate = attention_route.run_forms()
                     differentiated = attention_suite._jitted_mainloop(
-                        "portable", spans_key, (("accurate", accurate), ("natural", natural)),
-                        dropping=False)
+                        "portable", spans_key, (("accurate", accurate), ("natural", natural)))
                 arms.append((f"portable derived {forms} {family.dtype} {name}", forms, differentiated))
             _assert_finite_arms(arms, truth, draw, seeds=seeds, empty=family.empty)
 
