@@ -1006,7 +1006,7 @@ def lowering_for(generation: str, multiprocessors: int | None = None,
                  devices: Sequence | None = None) -> Iterator[None]:
     """Within the block, programs trace and lower as `compile_programs` lowers them for one GPU of the CUDA
     `generation`: over `devices` where given, else the generation's compile-only GPUs, on their first's
-    abstract mesh, certified on that device (`report.certifying`), their launches derived for its facts
+    mesh, certified on that device (`report.certifying`), their launches derived for its facts
     (`assumed`): a host's own topology's (`host_gpus`) its kind's own (`built_target`), its programs for that
     GPU alone, a cuDNN plan among them (row 13275); a canonical GPU's any of the generation's (`portable`).
     A program traced in it holds the arrays a compile of it ahead holds (a prepare's,
@@ -1015,8 +1015,8 @@ def lowering_for(generation: str, multiprocessors: int | None = None,
     mesh = jax.sharding.Mesh(np.asarray(list(gpus)[:1]), ("devices",))
     host = set(gpus) <= _HOSTS_GPUS
     target = built_target(generation, multiprocessors, device_kind=host_kind(gpus) if host else None)
-    with (assumed(target, portable=not host), jax.sharding.use_abstract_mesh(mesh.abstract_mesh),
-          report.certifying(mesh.devices.flat[0])):
+    # Match the one-device certification replay so both lower the same Mosaic kernel on the same mesh.
+    with assumed(target, portable=not host), jax.set_mesh(mesh), report.certifying(mesh.devices.flat[0]):
         yield
 
 

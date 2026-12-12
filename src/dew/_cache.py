@@ -336,13 +336,24 @@ def lowering_store(install: Callable[[str], None]) -> None:
             install(_LOWERING_DIRECTORY)
 
 
-def keep_lowerings(path: str) -> None:
-    """Keep Mosaic GPU lowerings beside the programs in `path`, once the kernels are imported."""
+def keep_lowerings(path: str | None = None) -> None:
+    """Install the lowering provider for an enabled cache. A standalone compile can see a named
+    JAX directory before any runtime has configured Dew's cache or opened a backend."""
     global _LOWERING_DIRECTORY
+    if path is None:
+        named = jax.config.jax_compilation_cache_dir
+        if (not named or not jax.config.jax_enable_compilation_cache
+                or _LOWERING_DIRECTORY == os.path.join(_sidecar_place(named), 'pallas')):
+            return
+        path = _sidecars(named)
+        if path is None:
+            return
+    directory = os.path.join(path, 'pallas')
     with _LOWERING_LOCK:
-        _LOWERING_DIRECTORY = os.path.join(path, 'pallas')
-        if _LOWERING_STORE is not None:
-            _LOWERING_STORE(_LOWERING_DIRECTORY)
+        if _LOWERING_DIRECTORY != directory:
+            _LOWERING_DIRECTORY = directory
+            if _LOWERING_STORE is not None:
+                _LOWERING_STORE(directory)
 
 
 UNCACHED = ("jax_enable_compilation_cache",)
@@ -884,8 +895,7 @@ def persist_compilations() -> None:
         # A directory the user or a launcher named (JAX_COMPILATION_CACHE_DIR) is theirs, and the
         # kernels' lowerings follow it (`_sidecars`): left off, every program and process lowered every
         # Mosaic kernel again, 35 to 50 s a program on a 4B decoder's step (FS-TRACE-REAL).
-        if (path := _sidecars(named)) is not None:
-            keep_lowerings(path)
+        keep_lowerings()
         agree_cache_reads()
         return
     if not refused:

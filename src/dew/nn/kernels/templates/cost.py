@@ -193,6 +193,11 @@ def _kept(chains: tuple[Chain, ...]) -> tuple[Chain, ...]:
     return tuple(kept)
 
 
+def _parallel(left: tuple[Chain, ...], right: tuple[Chain, ...]) -> tuple[Chain, ...]:
+    """Keep exactly the paths that may dominate at some device's latencies."""
+    return _kept(left + right) if left and right else left or right
+
+
 def followed(first: tuple[Chain, ...], then: tuple[Chain, ...]) -> tuple[Chain, ...]:
     """The paths of `first`'s work followed by `then`'s, run one after the other: each of the one's paths
     then each of the other's (`Chain.then`), each another outlasts left out; either's where the other has
@@ -320,8 +325,7 @@ class Work:
 
     def __add__(self, other: "Work") -> "Work":
         # Works summed side by side: each path no other outlasts, the side with none's kept as the other's.
-        return self._joined(other, _kept(self.chains + other.chains) if self.chains and other.chains
-                            else self.chains or other.chains)
+        return self._joined(other, _parallel(self.chains, other.chains))
 
     def then(self, other: "Work") -> "Work":
         """This work followed by `other`'s on one warpgroup: their units summed as `+` sums them, their paths
@@ -533,10 +537,12 @@ def units(work: Work, at: Rates) -> tuple[UnitSeconds, tuple[float, ...]]:
 def repeated(work: Work, count: float) -> Work:
     """`work` repeated `count` times in a chain: its every unit's, its span and each of its paths'; its
     kernels its own (a loop's trips run in one), `emission`'s and `inline_work`'s alike."""
-    return Work(**{field.name: getattr(work, field.name) * count for field in dataclasses.fields(Work)
-                   if field.name not in ("kernels", "chains", "device_reads")}, kernels=work.kernels,
-                device_reads=tuple(read * count for read in work.device_reads),
-                chains=tuple(chain.times(count) for chain in work.chains))
+    values = {name: getattr(work, name) * count for name in SUMMED_UNITS if name != "kernels"}
+    values.update(span=work.span * count, kernels=work.kernels,
+                  device_reads=tuple(read * count for read in work.device_reads),
+                  chains=tuple(chain.times(count) for chain in work.chains))
+    return _work_of(values)
+
 
 def most(works: Sequence[Work]) -> Work:
     """The most of each unit any of `works` holds, alternatives of which one runs (a conditional's branches,
@@ -545,12 +551,14 @@ def most(works: Sequence[Work]) -> Work:
     (`Work.issue_excess`), none issuing another's mix."""
     if not works:
         return Work()
-    taken = Work(**{field.name: max(getattr(work, field.name) for work in works)
-                    for field in dataclasses.fields(Work)
-                    if field.name not in ("chains", "issue_excess", "device_reads")},
-                 device_reads=by_buffer(max, *(work.device_reads for work in works)),
-                 chains=sum(works, Work()).chains)
-    return dataclasses.replace(taken, issue_excess=max(0.0, issued(taken) - max(map(issued, works))))
+    # Only the paths sum in parallel. Summing every field here would discard all those sums.
+    values = {name: max(getattr(work, name) for work in works)
+              for name in (*SUMMED_UNITS, "span") if name != "issue_excess"}
+    values.update(issue_excess=0., device_reads=by_buffer(max, *(work.device_reads for work in works)),
+                  chains=functools.reduce(_parallel, (work.chains for work in works)))
+    excess = issued(_work_of(values)) - max(map(issued, works))
+    return _work_of({**values, "issue_excess": max(0.0, excess)})
+
 
 def latency_bound(work: Work, at: Rates, target: targets.GpuTarget, *, held: float) -> float:
     """`work`'s issue slots (`issued`) at the rate `at` takes them, when a multiprocessor's schedulers hold

@@ -84,6 +84,14 @@ def hooked_program(body) -> tuple[str, bool]:
     return found
 
 
+def owned_body(template):
+    """Give a costed launch its own body without hashing an unchanged hooked program twice."""
+    body = template.with_consts(template.consts)
+    if (held := _PROGRAMS.get(template)) is not None:
+        _PROGRAMS[body] = held
+    return body
+
+
 def _hook_key(body) -> tuple[Hashable, bool]:
     from jax._src.pallas.mosaic_gpu import primitives
     from jax._src.state import types as state
