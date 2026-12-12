@@ -262,8 +262,9 @@ def _mainloop(mosaic: Callable[[], selection.Refusal | None], spans: KeySpans, h
     return (selection.select if published else selection.decided)(MAINLOOP, case).kernel
 
 
-_EPILOGUE_HOOKS: weakref.WeakSet = weakref.WeakSet()
-"""The output hooks' functions declared entrywise at every extent of their tiles (`epilogue_hook`)."""
+_EPILOGUE_HOOKS: weakref.WeakValueDictionary[int, Callable] = weakref.WeakValueDictionary()
+"""The output hooks' functions declared entrywise at every extent of their tiles (`epilogue_hook`), each by
+its identity, so an unhashable callable is asked of as any other."""
 
 
 def epilogue_hook[F: Callable](fn: F) -> F:
@@ -272,14 +273,16 @@ def epilogue_hook[F: Callable](fn: F) -> F:
     form's epilogue replays such a hook on its padded and blocked tiles as XLA applies it to the logical
     output (`_epilogue_takes`); no trace can show it of a hook that branches on its tiles' shapes. Returns
     `fn`."""
-    _EPILOGUE_HOOKS.add(fn)
+    _EPILOGUE_HOOKS[id(fn)] = fn
     return fn
 
 
 def declared_entrywise(fn: Callable | None) -> bool:
-    """Whether `fn`, an output hook's function, is declared entrywise at every extent (`epilogue_hook`): a
-    model's gate, which a call may apply in any layout of its rows and in its epilogue."""
-    return fn is not None and fn in _EPILOGUE_HOOKS
+    """Whether `fn`, an output hook's function (or a prepared one's source, `tuning.Prepared`), is declared
+    entrywise at every extent (`epilogue_hook`): a model's gate, which a call may apply in any layout of its
+    rows and in its epilogue."""
+    fn = fn.source if isinstance(fn, tuning.Prepared) else fn
+    return fn is not None and _EPILOGUE_HOOKS.get(id(fn)) is fn
 
 
 def _epilogue_takes(output: Hook, rows: tuple[int, ...], width: int) -> bool:
@@ -292,7 +295,7 @@ def _epilogue_takes(output: Hook, rows: tuple[int, ...], width: int) -> bool:
     from dew.nn.kernels.templates import attention_mosaic_program
 
     fn = output.fn
-    if fn is None or (fn.source if isinstance(fn, tuning.Prepared) else fn) not in _EPILOGUE_HOOKS:
+    if not declared_entrywise(fn):
         return False
     batch, queries, heads = rows
     extents = {"batch": batch, "queries": queries, "heads": heads, "width": width}

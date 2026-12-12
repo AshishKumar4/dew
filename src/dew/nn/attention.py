@@ -1618,8 +1618,8 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
 
     hooked = (output_hook is not None and mask_fill is None and not _cache.FORWARD_MODE_ATTENTION.value
               and declared_entrywise(output_hook.fn))
-    sides = tuple(side.value for side in output_hook.sides) if hooked else ()
-    kept = tuple(side.value for hook in prologues or () for side in hook.sides)
+    sides, hook_of = holes(output_hook if hooked else None, lambda _: True)
+    kept, prologues_of = holes(prologues, lambda _: True)
     counts = (len(operands), len(operands) + len(sides))
     parameters = (3, 4, *range(5 + counts[1], 5 + counts[1] + len(kept)))
 
@@ -1630,8 +1630,7 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
                takes: bool = False):
             def run(query, key, value, bias, sinks, *extra):
                 extra, given, held = extra[:counts[0]], extra[counts[0]:counts[1]], extra[counts[1]:]
-                hook = _resided(output_hook, given) if hooked else None
-                taken = None if prologues is None else _resided_all(prologues, held)
+                hook, taken = hook_of(given), prologues_of(held)
                 # An arm this host lowers for no GPU of the target (`attention_kernels.unlowered`) stages
                 # its output's shapes (`unlowered_launch`), refused if kept and eliminated under `nn.remat`.
                 if fallback is not None and (why := unlowered(implementation)) is not None:
@@ -1688,21 +1687,6 @@ def _grouped_hook(hook: Hook | None, rows: tuple[int, ...], kv_heads: int) -> Ho
     if rows[2] == kv_heads:
         return hook
     return Hook(hook.fn, tuple(Side(grouped_rows(side.value, kv_heads), side.axes) for side in hook.sides))
-
-
-def _resided(hook: Hook, values: Sequence) -> Hook:
-    """`hook` over side arrays `values`, its sides' own places."""
-    return Hook(hook.fn, tuple(Side(value, side.axes)
-                               for value, side in zip(values, hook.sides, strict=True)))
-
-
-def _resided_all(hooks: tuple[Hook, ...], values: Sequence) -> tuple[Hook, ...]:
-    """`hooks` over their sides' arrays `values`, taken in order (`_resided`)."""
-    taken, rest = [], list(values)
-    for hook in hooks:
-        taken.append(_resided(hook, rest[:len(hook.sides)]))
-        rest = rest[len(hook.sides):]
-    return tuple(taken)
 
 
 def _prologues_kept(query, key, prologues: tuple[Hook | None, Hook | None] | None,
