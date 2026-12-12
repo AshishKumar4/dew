@@ -206,7 +206,8 @@ def _hooked_step(step):
         return attention_decode.attend(q, k, v, spans, hooks)
 
     def merges(traced):
-        return [(eq.params.get("output_mod") is gate, eq.invars[0].aval.shape[1])
+        return [(eq.params.get("output_mod") is gate, arg.shape[1]
+                 if isinstance(arg := eq.invars[0].aval, jax.core.ShapedArray) else None)
                 for eq in programs.equations(traced.jaxpr.jaxpr) if eq.primitive is merged.merged_padded_p]
 
     return KernelCase(step, lambda: (gated, (*args, param)), trace_evidence=merges)

@@ -1930,7 +1930,8 @@ def forward_block_plan(tile: tuple[int, int], columns: int | None, out_dtype, ou
     """Price and emit the same epilogue at the full padded tile, before splitting value columns."""
     if output is None:
         return BlockPlan(out_dtype)
-    program, pointwise = output_program(*output, tile)
+    hook, kinds, dtypes = output
+    program, pointwise = output_program(hook, kinds, dtypes, tile)
     if not training and value_columns(tile[1], columns) < tile[1] and not pointwise:
         return BlockPlan(jnp.float32, split=True)
     return BlockPlan(out_dtype, tile=tile, program=program, pointwise=pointwise)
@@ -1977,12 +1978,12 @@ def output_program(hook, kinds: tuple[Kind, ...], dtypes: tuple[str, ...], tile:
     def trace():
         params = [jax.ShapeDtypeStruct(() if kind is Kind.HEAD else tile, kept)
                   for kind, kept in zip(kinds, dtypes, strict=True)]
+        closed = None
         with contextlib.suppress(TypeError, ValueError):
             # Fresh lambda keys JAX's tracing cache by identity rather than callable equality.
-            closed = jax.make_jaxpr(lambda *values: hook(*values))(jax.ShapeDtypeStruct(tile, jnp.float32),
-                                                                 *params)
-            return closed, _acts_by_entry(closed.jaxpr, tile)
-        return None, False
+            closed = jax.make_jaxpr(lambda *values: hook(*values))(
+                jax.ShapeDtypeStruct(tile, jnp.float32), *params)
+        return closed, closed is not None and _acts_by_entry(closed.jaxpr, tile)
 
     return held_hook(hook, ("output_program", kinds, named, tile), trace, store=_ENTRYWISE,
                      extract=operator.itemgetter(0))

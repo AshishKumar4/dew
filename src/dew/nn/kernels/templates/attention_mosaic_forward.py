@@ -13,7 +13,7 @@ import numpy as np
 from jax.experimental import pallas as pl
 
 from dew.nn.float_bits import TWO_FACTOR_REACH
-from dew.nn.kernels import generation, launches, targets, tuning
+from dew.nn.kernels import launches, targets, tuning
 from dew.nn.kernels.templates import (
     across,
     after_walk,

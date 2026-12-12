@@ -308,7 +308,8 @@ def _trace_priced(op, ba: tokamax.BoundArguments, operands: tuple, config, targe
     def call(*args):
         if residuals is None:
             return op._fwd(*args, interpret=False, config=config)[0]
-        *_, dispatch = op._dispatched(*args, residuals=residuals, interpret=False, config=config, pricing=True)
+        *_, dispatch = op._dispatched(*args, residuals=residuals, interpret=False, config=config,
+                                     pricing=True)
         return dispatch()
 
     identity = report._identity(op, ba, target)

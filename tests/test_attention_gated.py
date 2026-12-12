@@ -3,7 +3,6 @@ liveness, context-keyed caching without tracer leaks, single-trace sharing, and 
 
 import dataclasses
 import gc
-
 import weakref
 
 import jax
@@ -87,18 +86,17 @@ def test_epilogue_register_liveness(tmp_path, monkeypatch, without_deterministic
     # Only a live 64-row hook can keep this tile in registers. Its persisted digest
     # alone has no executable epilogue to slice.
     def gated(out, side):
-        return _gate(out, side) if out.shape[0] == 64 else out.T.reshape(out.shape) + side
+        return out * jnp.tanh(side) if out.shape[0] == 64 else out.T.reshape(out.shape) + side
 
     q = jnp.zeros((1, 128, 2, 256), jnp.bfloat16)
-    k = q[:, :, :1]
+    k, spans = q[:, :, :1], template.spans(128, 128, 1, causal=True)
     hooks = template.Hooks(output=Hook(gated, (Side(q, template.Kind.OUTPUT),)))
     mesh = jax.make_mesh((1,), ("data",), axis_types=(jax.sharding.AxisType.Explicit,))
     target = generation.gpu_target("sm90")
     with generation.assumed(target), jax.sharding.use_abstract_mesh(generation.gpu_mesh(mesh, target)):
         family = attention_mosaic_program.bundle_of(cfg, jnp.bfloat16)
-        op, bound = attention_mosaic.bind_forward(q, k, k, template.spans(128, 128, 1, causal=True), hooks,
-                                                  scale=None, natural=False, residuals=template.Kept.NONE,
-                                                  in_key=False)
+        op, bound = attention_mosaic.bind_forward(q, k, k, spans, hooks, scale=None, natural=False,
+                                                  residuals=template.Kept.NONE, in_key=False)
         wide = next(c for c in bound.autotuning_configs if c.block_k == 128 and c.columns is None)
         keyed = op.keyed(bound)
         program = tuning_evidence.fingerprint(tuning_evidence.candidate(op, keyed, wide))
