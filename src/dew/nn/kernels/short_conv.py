@@ -32,9 +32,6 @@ from . import generation
 from .generation import INHERENT, Choice
 from .selection import Kernel, Op, Requirement
 
-WIDEST_TAPS = 8
-"""The longest conv the kernels unroll: each tap is a register tile the walk carries."""
-
 DTYPES = (jnp.dtype(jnp.float32), jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
 
 
@@ -65,16 +62,34 @@ SUPPORTS: tuple[Requirement[ConvCase], ...] = (
     Requirement('dtype', lambda case: case.dtype in DTYPES and case.out in DTYPES,
                 lambda case: f"{case.dtype} inputs into {case.out}; the kernels read and write float32, "
                              "bfloat16 or float16, summing in float32", row=INHERENT),
-    Requirement('taps', lambda case: 2 <= case.taps <= WIDEST_TAPS,
-                lambda case: f"{case.taps} taps; the kernels unroll 2 to {WIDEST_TAPS}", row=INHERENT),
     Requirement('pieces', lambda case: sum(width for width, _ in case.parts) == case.shape[-1],
                 lambda case: f"pieces {case.parts} of {case.shape[-1]} channels", row=INHERENT),
     Requirement('blocks', lambda case: all(_fit(width, head) for width, head in case.parts),
                 lambda case: f"pieces {case.parts}: each whole warpgroups of channels, a normalised piece's "
                              "head one", row=INHERENT),
+    Requirement('taps', lambda case: case.taps >= 2 and _walked(case),
+                lambda case: f"{case.taps} taps; the kernels take two or more, a backward walk carrying a "
+                             "token's window, its later tokens' gradients and the taps' sums in a thread's "
+                             "registers", row=INHERENT),
 )
 """What the kernels need of a conv: a GPU they compile for, reverse mode, an operand no mesh axis splits,
-and the shapes and dtypes they take."""
+and the shapes, dtypes and taps they take."""
+
+def _walked(case: ConvCase) -> bool:
+    """Whether the backward walks the conv's taps a token a turn within a thread's registers on the device
+    its launches issue for (`templates.recurrence.conv.backward_unrolled`): each tap a register tile its
+    walk carries, with the token's window and its later tokens' gradients, a conv of any width that holds.
+    Pieces no program's channels take are the 'blocks' requirement's refusal, read past a forced one's."""
+    from .templates.recurrence import conv, mainloop
+
+    if not all(_fit(width, head) for width, head in case.parts):
+        return True
+    family, interpreted = mainloop.issued(jnp.float32)
+    target = generation.interpreted_target() if interpreted else generation.gpu_target()
+    normed = any(head is not None for _, head in case.parts)
+    return conv.backward_unrolled(conv.lanes(case.parts, case.dtype), case.taps, family,
+                                  registers=target.multiprocessor.thread_registers, normed=normed) is not None
+
 
 def _fit(width: int, head: int | None) -> bool:
     """Whether the kernels take a piece (`templates.recurrence.conv.fits`)."""

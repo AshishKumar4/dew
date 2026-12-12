@@ -70,7 +70,8 @@ def backward_unrolled(lanes_: int, count: int, family: mosaic.Family, *, registe
     flight (the pre-activation, the activation and its gate, the gradient, its input's gradient and a window
     product), and a `normed` piece's head's two sums a token (`_norm_sums`). Capped at eight channel-tokens a
     thread, two 16-bit channels a thread walked four tokens a turn, slower on a GH200 and an A100 than the
-    eight they hold. None where a turn of one token passes them."""
+    eight they hold. None where a turn of one token passes them: the conv's taps more than its walk carries
+    (`short_conv.CONV`'s 'taps')."""
     from dew.nn.kernels.templates import resources
 
     value = (1, lanes_, jnp.float32)

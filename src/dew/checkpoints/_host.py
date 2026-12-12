@@ -10,7 +10,13 @@ import jax
 import numpy as np
 
 from dew.batch import PARAMETER_ROOTS, Variables
-from dew.checkpoints._state_trees import _held_apart, _item_metadata, parameter_paths, parameter_storage
+from dew.checkpoints._state_trees import (
+    _held_apart,
+    _item_metadata,
+    parameter_paths,
+    parameter_storage,
+    stored_shapes,
+)
 
 if TYPE_CHECKING:
     from dew.checkpoints import Checkpoints
@@ -43,7 +49,7 @@ def host_variables(checkpoints: Checkpoints, step: int, template: Mapping[str, V
     files = {name: without(dict(metadata[name]), unread) for name in template}
     _held_apart(files, frozen)
     held = _held_apart({name: dict(tree) for name, tree in template.items()}, frozen)
-    asked = jax.tree.map(lambda meta: jax.ShapeDtypeStruct(meta.shape, meta.dtype), files)
+    asked = stored_shapes(files)
     restored = checkpoints._host_restored(step, snapshot, metadata, local=False, asked=asked)
     # Each tree the template asks, one whose every leaf the store holds or `unread` names among them.
     restored = checkpoints._with_frozen({name: restored.get(name, {}) for name in template}, frozen, held,
