@@ -15,7 +15,6 @@ registers a program takes are its warpgroups' entry share alone (`registers`), t
 (`resources.producer_floor`)."""
 
 import collections
-import contextlib
 import contextvars
 import dataclasses
 import functools
@@ -30,6 +29,7 @@ from jax._src.state import types as state_types
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
+from dew import _records
 from dew.nn.kernels import generation, launches, targets
 from dew.nn.kernels.templates import (
     bodies,
@@ -1225,13 +1225,8 @@ class Tcgen05ChunksIssuer(mosaic_sm90.WgmmaLayout, mosaic.Issuer[Accumulator | j
         found = lax.switch(buffer, [functools.partial(_read, tmem) for tmem in tmems])
         return found if shape[1] >= PADDED else found[:, :shape[1]]
 
-    @contextlib.contextmanager
     def products_in(self, refs):
-        token = _PRODUCTS.set(refs)
-        try:
-            yield
-        finally:
-            _PRODUCTS.reset(token)
+        return _records.scoped(_PRODUCTS, refs)
 
     def _scoped(self) -> dict:
         """The program's product scratch (`product_scratch`'s, scoped, `products_in`)."""
@@ -1260,53 +1255,29 @@ class Tcgen05ChunksIssuer(mosaic_sm90.WgmmaLayout, mosaic.Issuer[Accumulator | j
 
     def summed_together(self, shapes: tuple[tuple[int, int], ...], issues: tuple, *, apart: bool = False,
                         then: tuple[Callable | None, ...] | None = None) -> tuple[Callable, ...]:
-        """`Issuer.summed_together` in tensor memory: each group issued into its own accumulator of the
-        role's together scratch (`product_scratch`'s `together`, a width's groups its accumulators in turn),
-        then one commit and one wait for every group, each group's reader then reading its accumulator, until
-        the role's next groups summed together: a group's commit and wait no longer stand between the next
-        group's issue and its own (a persistent recurrence gradient waited on six commits a tile, each ~600
-        cycles, its value products independent). The commit follows every group's issue, so it never stands
-        behind a wait with nothing pending (row 5671). `apart`, each group committed and awaited before the
-        next issues, in the same accumulators: groups staging their operands into shared tiles, which a group
-        in flight still reads. A group narrower than `PADDED` is summed where its reader is called, as every
-        other issuer sums each."""
-        if len(shapes) != len(issues):
-            raise ValueError(f"{len(shapes)} groups' shapes for {len(issues)} groups")
-        # A group narrower than `PADDED` pads its right operand into the role's one padded tile (`_padded`),
-        # which another group's would overwrite while the first's product still reads it: it is summed where
-        # its reader is called (`summed`), after the others' wait, its own commit behind its own products.
-        wide = [index for index, shape in enumerate(shapes) if shape[1] >= PADDED]
-        readers: list[Callable] = [functools.partial(self.summed, shape, issue)
-                                   for shape, issue in zip(shapes, issues, strict=True)]
-        if not wide:
-            # No product pending: a commit here would stand behind the role's last wait (row 5671).
-            return super().summed_together(shapes, issues, then=then)
-        found, role = self._scoped(), mosaic.ROLE.get()
+        """Wide groups each own an accumulator. Narrow groups share one padded tile and
+        run at their read. Only a group staging fresh operands requires its own wait."""
+        readers = list(super().summed_together(shapes, issues, then=then))
+        role = mosaic.ROLE.get()
         taken: collections.Counter = collections.Counter()
-        accumulators = []
-        for shape in (shapes[index] for index in wide):
-            width = shape[1]
-            held = found.get("together", {}).get(width, ())
+        for i, (rows, width) in enumerate(shapes):
+            if width < PADDED:
+                continue
+            held = self._scoped().get("together", {}).get(width, ())
             kept = len(held[role]) if held else 0
             if taken[width] >= kept:
                 raise ValueError(f"{self.name} sums {taken[width] + 1} groups {width} columns wide together; "
                                  f"its program's product scratch holds {kept} (`product_scratch`'s together)")
-            accumulators.append(_addressed_here(held[role][taken[width]], axis=1))
+            tmem = _addressed_here(held[role][taken[width]], axis=1)
             taken[width] += 1
-        for tmem, index in zip(accumulators, wide, strict=True):
-            token = _TOGETHER.set(True)
-            try:
-                issues[index](Accumulator(tmem, shapes[index], accumulate=False))
-            finally:
-                _TOGETHER.reset(token)
+            with _records.scoped(_TOGETHER, value=True):
+                issues[i](Accumulator(tmem, (rows, width), accumulate=False))
             if apart:
                 self._waited(self._done())
-        if not apart:
+            readers[i] = mosaic.then_read(functools.partial(_read, tmem), None if then is None else then[i])
+        if taken and not apart:
             self._waited(self._done())
-        for index, tmem in zip(wide, accumulators, strict=True):
-            readers[index] = functools.partial(_read, tmem)
-        after = (None,) * len(shapes) if then is None else then
-        return tuple(mosaic.then_read(reader, each) for reader, each in zip(readers, after, strict=True))
+        return tuple(readers)
 
     def keeps_sums(self, width: int) -> bool:
         # A sum at least an accumulator's least width: a narrower one's columns are no column slice of the

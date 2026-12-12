@@ -111,7 +111,7 @@ def fresh_compilation_nonce() -> float:
     return float(time.time_ns() % 10**9) / 10**12
 
 
-def spilled(tmp_path, script: str, *arguments: str) -> dict:
+def spilled(tmp_path, script: str, *arguments: str):
     """`script`'s last printed JSON from a fresh interpreter over a cache of its own: a process's
     `KernelHash` cache or a warm compilation cache runs ptxas for nothing, so only a cold first compile
     reports a spill."""
@@ -120,71 +120,48 @@ def spilled(tmp_path, script: str, *arguments: str) -> dict:
 
 
 AHEAD = """
-import dataclasses, json, sys
-from test_kernel_spills import BATCH, experts
-from dew.nn.kernels.templates import report
+import json, sys
+from test_kernel_spills import BATCH, experts, report, compile_only_gpus, generation
 from dew.training import MeshSpec
-from dew.nn.kernels.generation import compile_only_gpus
-from dew.nn.kernels.generation import assumed
 from dew.training.ahead import AheadOfTime, compile_ahead, handed
 
-nonce, refused = float(sys.argv[1]), sys.argv[3] == "refused"
-# An H100's 80 GiB at Dew's share, which a step is compiled ahead against (`compile_only_gpus`' memory and
-# share), or the memory and share named.
-memory = int(sys.argv[4]) if len(sys.argv) > 4 else 80 * 2**30
-share = float(sys.argv[5]) if len(sys.argv) > 5 else None
-scoped = None
-if refused:
-    step = AheadOfTime.load(sys.argv[2])
-    identity, config, _ = step.refusals[0]
+nonce, path, mode, *limits = sys.argv[1:]
+previous = AheadOfTime.load(path) if mode == "refused" else None
+if previous:
+    identity, config, _ = previous.refusals[0]
     foreign = (identity, config, frozenset({("another kernel", None)}))
     report.refuse([foreign])
-    with assumed(step.target), handed(step):
-        within = report.refused_launches()
-    scoped = {"within": sorted(map(repr, within)), "step": sorted(map(repr, step.refusals)),
-              "after": repr(foreign) in map(repr, report.refusal_snapshot())}
+    with generation.assumed(previous.target), handed(previous):
+        assert sorted(map(repr, report.refused_launches())) == sorted(map(repr, previous.refusals))
+    assert foreign in report.refusal_snapshot()
+    path += ".again"
 
 with report.refusals():
-    if refused:
-        report.refuse(step.refusals)
+    if previous:
+        report.refuse(previous.refusals)
+    memory, share = (int(limits[0]), float(limits[1])) if limits else (80 * 2**30, None)
     devices = compile_only_gpus("sm90", 1, memory, share=share)
-    ahead = compile_ahead(experts(MeshSpec().build(devices), nonce), BATCH)
-    ahead.save(sys.argv[2] + (".again" if refused else ""))
-    # The saved plan read back beside every field of each miss the compile made, its config by its text.
-    misses = [{**{field.name: getattr(miss, field.name) for field in dataclasses.fields(miss)},
-               "config": repr(miss.config)} for miss in report.misses()]
-    read = AheadOfTime.load(sys.argv[2] + (".again" if refused else "")).plan["spills"]
-    print(json.dumps({"scoped": scoped, "program": ahead.program, "refusals": len(ahead.refusals),
-                      "misses": misses,
-                      "read": read,
-                      "stepped": [miss.stepped for miss in report.misses()],
-                      "missed": [repr(miss.config) for miss in report.misses()],
-                      "planned": {name: ahead.plan[name] for name in ("spills", "refused")}}))
+    ahead = compile_ahead(experts(MeshSpec().build(devices), float(nonce)), BATCH)
+    ahead.save(path)
+    read = AheadOfTime.load(path).plan
+    # Every field must survive serialization. Configs are text on disk.
+    misses = [{**vars(miss), "config": repr(miss.config)} for miss in report.misses()]
+    print(json.dumps([len(ahead.refusals), misses, read["spills"], read["refused"]]))
 """
-"""A step compiled ahead for a compile-only H100, in a registry of its own: the one at argv[2], or, its
-argv[3] `refused`, another from the refusals that one carries."""
 
 
 @COMPILE_ONLY
 @lowers("sm90")
 def test_a_step_whose_launch_spills_is_compiled_ahead_at_its_next_config(tmp_path, nonce):
-    """A step compiled ahead whose derived tile spills is lowered at the next, the miss carried by the
-    saved step (`AheadOfTime.refusals`, row 6518); a process handed it derives within those refusals
-    (ledger 2453)."""
+    """The plan owns its refusals. A fresh process handed the plan steps past them without
+    recording them as misses of its own, then restores that process's earlier refusals."""
     step = str(tmp_path / "step.dew-aot")
-    first = spilled(tmp_path, AHEAD, str(nonce), step, "fresh")
-    assert first["refusals"] and first["stepped"][:1] == [True]
-    spills, refused = first["planned"]["spills"], first["planned"]["refused"]
-    assert [spill["config"] for spill in spills] == first["missed"] and spills[0]["stepped"]
-    # The saved plan, read back, holds every field of each miss the compile made (row 6518).
-    assert first["read"] == first["misses"]
-    assert len(refused) == first["refusals"] and refused[0]["config"] == first["missed"][0]
-    again = spilled(tmp_path, AHEAD, str(nonce), step, "refused")
-    scoped = again["scoped"]
-    assert scoped["within"] == scoped["step"] and scoped["after"]
-    # Its plan records the refusals its own compiles made, not those it was seeded with.
-    assert first["missed"][0] not in again["missed"]
-    assert first["missed"][0] not in [refusal["config"] for refusal in again["planned"]["refused"]]
+    count, misses, read, refused = spilled(tmp_path, AHEAD, str(nonce), step, "fresh")
+    assert count == len(refused) > 0 and read == misses and read[0]["stepped"]
+    first = read[0]["config"]
+    assert refused[0]["config"] == first
+    _, again, _, added = spilled(tmp_path, AHEAD, str(nonce), step, "refused")
+    assert all(entry["config"] != first for entry in (*again, *added))
 
 
 def recurrent_ahead(kind: str) -> dict:

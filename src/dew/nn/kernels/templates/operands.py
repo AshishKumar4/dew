@@ -38,27 +38,23 @@ def formed(call: Issuing, value: jax.Array, count: int) -> tuple[jax.Array, ...]
 
 def staged(call: Issuing, value: jax.Array, buffers: Sequence[mosaic.Ref], *,
            before: Callable[[mosaic.Ref], None] | None = None) -> "Parts":
-    """`value` staged once in shared memory as the parts its products take (`formed`), one a buffer of
-    `buffers` (`Family.staged`), each after `before(buffer)` (an issuer's wait for the products in flight
-    that may read it): an issuer's operands' staging (`Issuer._operand`)."""
-    refs = []
-    for part, buffer in zip(formed(call, value, len(buffers)), buffers, strict=True):
+    """Stage one value, waiting on prior uses before each write."""
+    return _stage(call, formed(call, value, len(buffers)), buffers, value.dtype, before)
+
+
+def _stage(call: Issuing, parts, buffers, dtype, before=None) -> "Parts":
+    for part, buffer in zip(parts, buffers, strict=True):
         if before is not None:
             before(buffer)
-        refs.append(call.family.staged(part, buffer))
-    return Parts(refs, value.dtype)
+        call.family.staged(part, buffer)
+    return Parts(buffers, dtype)
 
 
 def staged_all(call: Issuing, operands: Sequence[tuple[jax.Array, Sequence[mosaic.Ref]]]) -> list["Parts"]:
-    """Each value of `operands` staged in shared memory as the parts its products take, one a buffer of its
-    `buffers` (`staged`'s), every part stored before any is published, all of them once
-    (`Family.staged_together`)."""
+    """Form every value before overwriting any source, then publish the stores together."""
     parts = [(formed(call, value, len(buffers)), buffers, value.dtype) for value, buffers in operands]
     with call.family.staged_together():
-        for values, buffers, _ in parts:
-            for part, buffer in zip(values, buffers, strict=True):
-                call.family.staged(part, buffer)
-    return [Parts(buffers, dtype) for _, buffers, dtype in parts]
+        return [_stage(call, *entry) for entry in parts]
 
 
 def _in_memory(x) -> bool:
@@ -128,38 +124,40 @@ class Issuer:
 
     def __init__(self, call: Issuing, buffers: dict | None = None, restored: Callable | None = None):
         self.call, self.buffers, self.restored = call, buffers or {}, restored
-        # By product name: each set's value (held, so its identity stays its own) and its last use.
+        # Each product's staging slots in last-use order.
         self.held: dict = {}
 
     def _operand(self, x, name: str, other, use: Callable | None = None) -> tuple:
         """Stage only changed values. Report both reads of resident slots and writes to the group."""
         if callable(x):
             return self._operand(x(), name, other, use)
-        if isinstance(x, Parts):
-            if use is not None:
-                for buffer in x.refs:
-                    use(buffer, writing=False)
-            return x.refs
         if isinstance(x, product.Transposed):
-            return tuple(ref.T for ref in self._operand(x.value, name, other, use))
+            return tuple(_transposed(ref) for ref in self._operand(x.value, name, other, use))
         if isinstance(x, product.Exact):
             return staged(self.call, x.value, self.buffers[f"{name}.exact"], before=use).refs
-        buffers = self.buffers[name]
-        if isinstance(buffers, list):
-            held = self.held.setdefault(name, [[None, -1] for _ in buffers])
-            uses = max(last for _, last in held) + 1
-            for place, (value, _) in enumerate(held):
-                if value is x:
-                    held[place][1] = uses
-                    if use is not None:
-                        for buffer in buffers[place]:
-                            use(buffer, writing=False)
-                    return tuple(buffers[place])
-            free = (place for place, (value, _) in enumerate(held) if value is not other)
-            place = min(free, key=lambda place: held[place][1])
-            held[place] = [x, uses]
-            buffers = buffers[place]
-        return staged(self.call, x, buffers, before=use).refs
+        if isinstance(x, Parts):
+            refs = x.refs
+        else:
+            buffers = self.buffers[name]
+            if not isinstance(buffers, list):
+                return staged(self.call, x, buffers, before=use).refs
+            # Keep values strongly referenced in last-use order. The other operand may
+            # already occupy a slot needed by this very instruction.
+            if name not in self.held:
+                self.held[name] = [(None, slot) for slot in buffers]
+            slots = self.held[name]
+            place = next((i for i, (value, _) in enumerate(slots) if value is x), None)
+            if place is None:
+                free = next(i for i, (value, _) in enumerate(slots) if value is not other)
+                _, buffers = slots.pop(free)
+                slots.append((x, buffers))
+                return staged(self.call, x, buffers, before=use).refs
+            slots.append(slots.pop(place))
+            refs = tuple(slots[-1][1])
+        if use is not None:
+            for buffer in refs:
+                use(buffer, writing=False)
+        return refs
 
     def _issue(self, entries: Iterable, acc, *, retired: bool = False):
         """One accumulator's products in issue order. Neither operand is in flight until both are

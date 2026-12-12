@@ -110,37 +110,21 @@ def model_declared(model_flops: int | None) -> dict[str, str]:
 
 def checked(built: Callable, kernel: str, resident: int = 1, model_flops: int | None = None, *,
             moves: bool = True, out_type=None) -> Callable:
-    """The launch `built` (`launches.kernel`, which holds each call per shard), each call traced at its
-    residency (`bodies.RESIDENT`) and moving its roles' registers where it `moves` them (`bodies.MOVES`,
-    `resources.RegisterModel.moves`) under the name `kernel`, so a launch built once for every call of its
-    facts checks each call's own; refused at its trace where two of the refs it adds into in place share a
-    shape and a dtype, which `stacked.zeros` makes one ref (row 3180). Its call declares `model_flops`, the
-    model's share of the work its cost states, where given, as its custom call's frontend attribute
-    (`instrumentation.MODEL_FLOPS`, which Dew's FLOP count reads), the launch tracing it
-    (`report.launch_declared`), and, where its `out_type` states its outputs as its operands' axes
-    (`outputs.Output`), the dimensions each descends from (`outputs.OUTPUT_DIMS`), which a compile's live
-    buffers read."""
+    """Keep the call's metadata and role budget with its launch. In-place updates of two
+    equal zero refs need a single stacked buffer so XLA cannot alias the outputs (row 3180)."""
     declared = model_declared(model_flops)
 
     def launch(*operands):
-        stated = {**declared, **report.launch_declared(), **outputs.declared(out_type, operands)}
-        with set_xla_metadata(**stated) if stated else contextlib.nullcontext():
-            return checked_launch(*operands)
-
-    def checked_launch(*operands):
-        # The refs it adds into in place (`jax.new_ref`'s).
-        refs = [aval for aval in map(jax.typeof, operands) if isinstance(aval, state_types.AbstractRef)]
-        kinds = [(ref.shape, ref.dtype) for ref in refs]
-        if len(set(kinds)) < len(kinds):
+        kinds = [(a.shape, a.dtype) for a in map(jax.typeof, operands)
+                 if isinstance(a, state_types.AbstractRef)]
+        if len(set(kinds)) != len(kinds):
             raise ValueError(f"{kernel} adds into two refs of one shape and dtype ({kinds}): XLA may take "
                              "their zeros for one value and pass one buffer for both (row 3180); stack them "
                              "into one ref (`stacked.zeros`)")
-        token, moving = bodies.RESIDENT.set(resident), bodies.MOVES.set(moves)
-        try:
+        stated = {**declared, **report.launch_declared(), **outputs.declared(out_type, operands)}
+        metadata = set_xla_metadata(**stated) if stated else contextlib.nullcontext()
+        with metadata, _records.scoped(bodies.RESIDENT, resident), _records.scoped(bodies.MOVES, moves):
             return built(*operands)
-        finally:
-            bodies.MOVES.reset(moving)
-            bodies.RESIDENT.reset(token)
 
     return launch
 
@@ -258,10 +242,11 @@ def committed() -> None:
         _UNSURE.set(_UNSURE.get() + 1)
     if _PREDICATED.get() == 1:
         _ONCE_PREDICATED.set(_ONCE_PREDICATED.get() + 1)
-    here = jax_core.find_top_trace(())
-    for block in _HERE.get():
-        if block[0] is here and not _PREDICATED.get():
-            block[1] += 1
+    if (blocks := _HERE.get()) and not _PREDICATED.get():
+        here = jax_core.find_top_trace(())
+        for block in blocks:
+            if block[0] is here:
+                block[1] += 1
 
 
 def commits() -> int:
@@ -2177,9 +2162,10 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
         del scalars  # GPU programs read tables directly from global memory.
         groups, budget = self._launch_roles(consumers, cluster, joined, producer=producer, moves=moves,
                                             programs=resident, tmem=tmem)
-        model = None if registers is None else resources.register_model(
-            self, consumers, registers, shared=shared, joined=joined, **budget,
-            target=generation.gpu_target())
+        model = None
+        if registers is not None or not self.issues_in_consumers:
+            model = resources.register_model(self, consumers, registers, shared=shared, joined=joined,
+                                             target=generation.gpu_target(), **budget)
         compiled = self.compiled_with(approx_math=approx_math)
         assert isinstance(compiled, plgpu.CompilerParams), "GPU launches use Mosaic GPU compiler parameters"
         scratch = ((self.reduction_scratch if reduces else 0)

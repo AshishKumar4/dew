@@ -56,6 +56,13 @@ def _first_step(tile):
     return tile * (tile + 1) // 2
 
 
+def _warp_groups(body, shape, interpret, *scratch, groups=2):
+    return plgpu.kernel(body, out_type=jax.ShapeDtypeStruct(shape, jnp.float32), grid=(1,),
+                        grid_names=("sm",), num_threads=groups, thread_name="wg",
+                        scratch_types=list(scratch), compiler_params=mosaic.compiler_params(),
+                        interpret=interpret)
+
+
 def _ring_sums(x, *, interpret, consumers: int = 1):
     """Each tile's sum of its steps' blocks of `x` (tile `t` takes `t + 1`), streamed through a ring whose
     counter runs across the tiles; with two consumers each sums half the columns."""
@@ -108,9 +115,7 @@ def _ring_sums(x, *, interpret, consumers: int = 1):
             handoffs.Schedule(roles).run(
                 consumer=consumer, producer=producer)
 
-    return plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((TILES, *BLOCK), jnp.float32), grid=(1,),
-                        grid_names=("sm",), num_threads=consumers + 1, thread_name="wg",
-                        compiler_params=mosaic.compiler_params(), interpret=interpret)(x)
+    return _warp_groups(body, (TILES, *BLOCK), interpret, groups=consumers + 1)(x)
 
 
 def _exercise(kernel, *args, native, name, **settings):
@@ -242,11 +247,8 @@ def _turned_tiles(steps: tuple[int, ...], *, interpret):
         consumer(jax.lax.axis_index("wg"))
 
     meeting = plgpu.CtaBarrier(num_arrivals=2) if named else plgpu.Barrier(num_arrivals=2)
-    return plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((tiles + 1, 128), jnp.float32), grid=(1,),
-                        grid_names=("sm",), num_threads=2, thread_name="wg",
-                        scratch_types=[family.turn_barriers(2, named=named), meeting,
-                                       plgpu.SMEM((2, 128), jnp.float32)],
-                        compiler_params=mosaic.compiler_params(), interpret=interpret)()
+    return _warp_groups(body, (tiles + 1, 128), interpret, family.turn_barriers(2, named=named),
+                        meeting, plgpu.SMEM((2, 128), jnp.float32))()
 
 
 def _check_turns(case, *, native):
@@ -293,11 +295,8 @@ def _exchanged_steps(*, interpret):
         plgpu.copy_smem_to_gmem(smem.at[consumer], out_gmem.at[consumer])
         plgpu.wait_smem_to_gmem(0)
 
-    return plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((2, 128), jnp.float32), grid=(1,),
-                        grid_names=("sm",), num_threads=2, thread_name="wg",
-                        scratch_types=[*mosaic_sm90.WGMMA.exchange(2), plgpu.SMEM((2, 128), jnp.float32),
-                                       plgpu.SMEM((2, 128), jnp.float32)],
-                        compiler_params=mosaic.compiler_params(), interpret=interpret)()
+    tile = plgpu.SMEM((2, 128), jnp.float32)
+    return _warp_groups(body, tile.shape, interpret, *mosaic_sm90.WGMMA.exchange(2), tile, tile)()
 
 
 def _check_exchange(*, native):
@@ -865,29 +864,37 @@ def test_the_tpu_persistent_walk_lowers_for_a_v5e():
 
 @COMPILES_ON_CPU
 def test_a_consumer_launched_at_each_residency_its_family_admits_raises_to_the_gates_cap_spill_free():
-    """At each residency its family admits on an H100 (`RegisterModel.most`), a persistent wgmma walk's
-    consumer raises (`setmaxnreg.inc`) to the gate's cap (`RegisterModel.cap`), the cap its record states,
-    and its binary holds within it, spilling nothing."""
-    import kernel_compile
+    """Assemble every admitted residency in a single gate call and inspect each binary."""
     from fla_gdn_support import KernelCase
-
+    from kernel_compile import compile_mosaic_kernels
 
     with generation.assumed("sm90"):
         family = bundles.of("sm90", jnp.bfloat16)
         model = resources.register_model(family, 1, None, target=generation.gpu_target())
-    x, w = _persisted_shapes(family.rows)
-    for resident in range(1, model.most + 1):
-        call = functools.partial(_persisted_products, family=family, interpret=False, resident=resident)
-        case = KernelCase("persisted", lambda call=call: (call, (x, w)))
-        [record] = kernel_compile.compile_mosaic_kernels([case], "sm90")
-        [kernel] = record["kernels"]
-        cap = model.cap(resident, honored=True)
-        assert (kernel["raised"], kernel["cap"], kernel["spilled"]) == (cap, cap, 0), (resident, kernel)
+    inputs = _persisted_shapes(family.rows)
+    cases = [KernelCase(f"persisted {n}", lambda n=n: (
+        functools.partial(_persisted_products, family=family, interpret=False, resident=n), inputs))
+        for n in range(1, model.most + 1)]
+    results = compile_mosaic_kernels(cases, "sm90")
+    for n, record in zip(range(1, model.most + 1), results, strict=True):
+        kernel, = record["kernels"]
+        cap = model.cap(n, honored=True)
+        assert (kernel["raised"], kernel["cap"], kernel["spilled"]) == (cap, cap, 0), (n, kernel)
         assert kernel["registers"] <= cap
 
 
 RELAYED = 64
 """A relayed product's depth and columns."""
+
+
+def _matrix(rows):
+    return swizzling.staged((rows, RELAYED), jnp.bfloat16, resources.widest_swizzle(jnp.bfloat16, RELAYED))
+
+
+def _write_matrix(tile, output):
+    rows, width = tile.shape
+    stores.store_rows(tile, output, 0, 0, jnp.int32(rows), 0, rows, copy=swizzling.coalesced,
+                      widest=resources.copied_rows(width, jnp.float32))
 
 
 def _chained(a, b, c, *, m_warps: int, interpret: bool):
@@ -906,21 +913,17 @@ def _chained(a, b, c, *, m_warps: int, interpret: bool):
             out = issuer.product(first.astype(jnp.bfloat16), c_smem, (rows, RELAYED))
             plgpu.store(out_smem, out, optimized=False)
             mosaic.synced(interpret)
-            stores.store_rows(out_smem, out_gmem, 0, 0, jnp.int32(rows), 0, rows, copy=swizzling.coalesced,
-                              widest=resources.copied_rows(RELAYED, jnp.float32))
+            _write_matrix(out_smem, out_gmem)
 
-        swizzle = resources.widest_swizzle(jnp.bfloat16, RELAYED)
-        swizzling.run_scoped(scoped, swizzling.plain((rows, RELAYED), jnp.bfloat16),
-                             *(swizzling.staged((RELAYED, RELAYED), jnp.bfloat16, swizzle) for _ in range(2)),
-                             swizzling.plain((rows, RELAYED), jnp.bfloat16),
+        tile = swizzling.plain((rows, RELAYED), jnp.bfloat16)
+        swizzling.run_scoped(scoped, tile, _matrix(RELAYED), _matrix(RELAYED), tile,
                              swizzling.plain((rows, RELAYED), jnp.float32))
 
     out = jax.ShapeDtypeStruct((rows, RELAYED), jnp.float32)
     return _one_program(family, "chained", body, out, interpret)(a, b, c)
 
 
-LANDED = 64
-"""A landed product's rows, depth and columns: one warpgroup's tile."""
+LANDED = RELAYED
 
 READS = ("product", "summed", "read", "accumulated", "added_into")
 """The warpgroup accumulator's read paths (`mosaic_sm90.WgmmaIssuer`): a scoped product's value, a summed
@@ -967,36 +970,34 @@ def _negated(a, b, *, path: str, interpret: bool):
                 # Written through registers, read by the store's copy.
                 plgpu.commit_smem()
             mosaic.synced(interpret)
-            stores.store_rows(out_smem, out_gmem, 0, 0, jnp.int32(LANDED), 0, LANDED,
-                              copy=swizzling.coalesced, widest=resources.copied_rows(LANDED, jnp.float32))
+            _write_matrix(out_smem, out_gmem)
 
-        swizzle = resources.widest_swizzle(jnp.bfloat16, LANDED)
-        swizzling.run_scoped(scoped, *(swizzling.staged(shape, jnp.bfloat16, swizzle) for _ in range(2)),
-                             swizzling.plain(shape, jnp.float32), collective_axes="wg")
+        swizzling.run_scoped(scoped, _matrix(LANDED), _matrix(LANDED), swizzling.plain(shape, jnp.float32),
+                             collective_axes="wg")
 
     out = jax.ShapeDtypeStruct((LANDED, LANDED), jnp.float32)
     return _one_program(family, "negated", body, out, interpret)(a, b)
 
 
-def every_warpgroup_read_lands_its_products_on_an_h100(path: str):
-    """`_negated` along each read path on an H100: exactly `-(a @ b)` over small integers (row 4346)."""
-    rng = np.random.default_rng(7)
-    a, b = (rng.integers(-2, 3, (LANDED, LANDED)).astype(jnp.bfloat16) for _ in range(2))
+def _negated_check(path, a, b, *, native):
+    result = _exercise(_negated, a, b, native=native, path=path,
+                       name=f"a warpgroup read's negated products: {path}")
     expected = -(np.asarray(a, np.float32) @ np.asarray(b, np.float32))
-    negated = ahead_arm(jax.jit(functools.partial(_negated, path=path, interpret=False)),
-                        f"a warpgroup read's negated products: {path}")
-    np.testing.assert_array_equal(np.asarray(negated(a, b)), expected)
+    np.testing.assert_array_equal(np.asarray(result), expected)
+
+
+def every_warpgroup_read_lands_its_products_on_an_h100(path: str):
+    rng = np.random.default_rng(7)
+    operands = rng.integers(-2, 3, (2, LANDED, LANDED)).astype(jnp.bfloat16)
+    _negated_check(path, *operands, native=True)
 
 
 @INTERPRETS
 @pytest.mark.parametrize("path", READS)
 def test_every_warpgroup_read_path_gives_the_products_value(path):
-    """Each warpgroup accumulator read path negates `a @ b` exactly; on an H100,
-    `every_warpgroup_read_lands_its_products_on_an_h100`."""
-    keys = jax.random.split(jax.random.key(7))
-    a, b = (jax.random.randint(key, (LANDED, LANDED), -2, 3).astype(jnp.bfloat16) for key in keys)
-    np.testing.assert_array_equal(np.asarray(_negated(a, b, path=path, interpret=True)),
-                                  -(np.asarray(a, np.float32) @ np.asarray(b, np.float32)))
+    operands = (jax.random.randint(key, (LANDED, LANDED), -2, 3).astype(jnp.bfloat16)
+                for key in jax.random.split(jax.random.key(7)))
+    _negated_check(path, *operands, native=False)
 
 
 def _chained_operands(rows: int):
@@ -1035,7 +1036,7 @@ def an_accumulator_feeds_the_next_product_on_a_gpu(rows, m_warps):
 def _bounded(a, b, c, bounds, *, family, interpret):
     """`c + a @ b` by the mma.sync `family`, bounded at each row bound `bounds` holds (`Issuer.bounded`, read
     at run time), then as `family` itself, in one trace."""
-    rows, count, widest = a.shape[0], bounds.shape[0] + 1, resources.copied_rows(RELAYED, jnp.float32)
+    rows, count = a.shape[0], bounds.shape[0] + 1
 
     def body(a_gmem, b_gmem, c_gmem, bounds_gmem, out_gmem):
         def scoped(a_smem, b_smem, *outs):
@@ -1048,12 +1049,9 @@ def _bounded(a, b, c, bounds, *, family, interpret):
                 plgpu.store(out, issuer.products(acc, a_smem, b_smem), optimized=False)
             mosaic.synced(interpret)
             for index, out in enumerate(outs):
-                stores.store_rows(out, out_gmem.at[index], 0, 0, jnp.int32(rows), 0, rows,
-                                  copy=swizzling.coalesced, widest=widest)
+                _write_matrix(out, out_gmem.at[index])
 
-        staged = (swizzling.staged(shape, jnp.bfloat16, resources.widest_swizzle(jnp.bfloat16, RELAYED))
-                  for shape in ((rows, RELAYED), (RELAYED, RELAYED)))
-        swizzling.run_scoped(scoped, *staged,
+        swizzling.run_scoped(scoped, _matrix(rows), _matrix(RELAYED),
                              *(swizzling.plain((rows, RELAYED), jnp.float32) for _ in range(count)))
 
     out = jax.ShapeDtypeStruct((count, rows, RELAYED), jnp.float32)

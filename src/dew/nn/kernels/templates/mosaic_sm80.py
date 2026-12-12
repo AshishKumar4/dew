@@ -1040,70 +1040,53 @@ class MmaIssuer(mosaic.Issuer[jax.Array]):
             starts = lax.broadcasted_iota(jnp.int32, summed.shape, 0) // self.rows * self.rows
             issued = starts < self.row_bound
             return jnp.where(issued, summed, acc)
-        acc, last = self._all_but_last(acc, *self._fragments(lhs, rhs)[:2])
+        acc, last = self._all_but_last(acc, lhs, rhs)
         return self._mma(acc, *last)
 
-    def _all_but_last(self, acc, loaded: Callable, starts: range) -> tuple[jax.Array, tuple]:
-        """`acc` with every instruction's product of `starts` issued but the last, each instruction's
-        fragments loaded (`loaded`) before the product ahead of it issues, and the last instruction's
-        fragments."""
-        fragments = loaded(starts[0])
-        for following in starts[1:]:
-            ahead = loaded(following)
-            acc = self._mma(acc, *fragments)
-            fragments = ahead
-        return acc, fragments
+    def _loads(self, lhs, rhs, instruction: int) -> tuple[int, int]:
+        """Left fragments span a swizzle tile. Right fragments span only the instructions
+        their layout forces to load together, including a transposed stage's full swizzle."""
+        left = max(_depth_granule(lhs, 1, instruction),
+                   self.lhs_fragment_depth(int(lhs.shape[1]), swizzle=swizzling.swizzle_of(lhs)))
+        return left, _depth_granule(rhs, 0, instruction)
 
-    def _fragments(self, lhs, rhs, seeded: tuple | None = None) -> tuple[Callable, range, Callable]:
-        """`products`' fragment reads of `lhs @ rhs`: `loaded(start)`, instruction `start`'s fragments, its
-        loads issued the first time a slice is asked for; the instructions' starts; and `first()`, the left
-        and right slices instruction 0 reads, read (`first_fragments`), those `seeded` gives already read
-        (`products_across`). The left operand loads a whole swizzle tile of its depth at a time
-        (`lhs_fragment_depth`), as a transposed left operand loaded in instruction slices took the A100's
-        kernel gradient measured slower; the right loads only the fragments the next instructions consume,
-        as narrow as its staging allows (`_depth_granule`), which took its input gradient measured faster. A
-        register operand (an accumulator's value) is cast once and sliced. Each instruction's fragments load
-        before the product ahead of it issues, CUTLASS's warp-level double buffering: every dense kernel
-        gradient on an A100 took less time, its outputs bitwise the same, the forward and input gradient
-        unchanged."""
-        instruction = self.fragment_depth(int(rhs.shape[0]))
-        lhs_depth = max(_depth_granule(lhs, 1, instruction),
-                        self.lhs_fragment_depth(int(lhs.shape[1]), swizzle=swizzling.swizzle_of(lhs)))
-        rhs_depth = _depth_granule(rhs, 0, instruction)
-        held = self._left(lhs) if isinstance(lhs, jax.Array) else None
-        lefts: dict[int, jax.Array] = {}
-        rights: dict[int, jax.Array] = {}
-        if seeded is not None:
-            left, rights[0] = seeded
-            if left is not None:
-                lefts[0] = left
-
-        def loaded(start: int) -> tuple[jax.Array, jax.Array]:
-            left_at, right_at = start - start % lhs_depth, start - start % rhs_depth
-            if held is None and left_at not in lefts:
-                lefts[left_at] = self._left(lhs.at[:, pl.ds(left_at, lhs_depth)])
-            if right_at not in rights:
-                rights[right_at] = plgpu.load(rhs.at[pl.ds(right_at, rhs_depth)], layout=self.rhs,
-                                              optimized=self._matrix_loads)
-            left = held[:, start:start + instruction] if held is not None else lefts[left_at][
-                :, start - left_at:start - left_at + instruction]
-            return left, rights[right_at][start - right_at:start - right_at + instruction]
-
-        def first() -> tuple[jax.Array | None, jax.Array]:
-            loaded(0)
-            return lefts.get(0), rights[0]
-
-        return loaded, range(0, rhs.shape[0], instruction), first
+    def _right(self, rhs, start, depth):
+        return plgpu.load(rhs.at[pl.ds(start, depth)], layout=self.rhs, optimized=self._matrix_loads)
 
     def first_fragments(self, lhs, rhs):
         if jnp.dtype(lhs.dtype) != self.dtype:
             return self.for_dtype(lhs.dtype).first_fragments(lhs, rhs)
-        return self._fragments(lhs, rhs)[2]()
+        left, right = self._loads(lhs, rhs, self.fragment_depth(int(rhs.shape[0])))
+        return (None if isinstance(lhs, jax.Array) else self._left(lhs.at[:, pl.ds(0, left)]),
+                self._right(rhs, 0, right))
+
+    def _all_but_last(self, acc, lhs, rhs, seeded: tuple | None = None) -> tuple[jax.Array, tuple]:
+        """CUTLASS warp-level double buffering. Load the next fragments before issuing the
+        current instruction. Only the current granule of either operand can be read again."""
+        step = self.fragment_depth(int(rhs.shape[0]))
+        m, n = self._loads(lhs, rhs, step)
+        if isinstance(lhs, jax.Array):
+            left, m = self._left(lhs), lhs.shape[1]
+        else:
+            left = (seeded[0] if seeded is not None and seeded[0] is not None
+                    else self._left(lhs.at[:, pl.ds(0, m)]))
+        right = self._right(rhs, 0, n) if seeded is None else seeded[1]
+        pair = left[:, :step], right[:step]
+        for start in range(step, rhs.shape[0], step):
+            a, b = start % m, start % n
+            if not a:
+                left = self._left(lhs.at[:, pl.ds(start, m)])
+            if not b:
+                right = self._right(rhs, start, n)
+            ahead = left[:, a:a + step], right[b:b + step]
+            acc = self._mma(acc, *pair)
+            pair = ahead
+        return acc, pair
 
     def products_across(self, acc, lhs, rhs, prefetched, boundary: Callable):
         if jnp.dtype(lhs.dtype) != self.dtype:
             return self.for_dtype(lhs.dtype).products_across(acc, lhs, rhs, prefetched, boundary)
-        acc, last = self._all_but_last(acc, *self._fragments(lhs, rhs, seeded=prefetched)[:2])
+        acc, last = self._all_but_last(acc, lhs, rhs, prefetched)
         # The last product's operands are in registers: the next step's slots awaited and its first
         # fragments read now, under it.
         following = boundary()
@@ -1126,9 +1109,7 @@ class MmaIssuer(mosaic.Issuer[jax.Array]):
         def issue(index, acc):
             start = index * step
             left = self._left(lhs.at[:, pl.ds(start, step)])
-            right = plgpu.load(rhs.at[pl.ds(start, step)], layout=self.rhs,
-                               optimized=self._matrix_loads)
-            return self._mma(acc, left, right)
+            return self._mma(acc, left, self._right(rhs, start, step))
 
         return lax.fori_loop(0, int(rhs.shape[0]) // step, issue, acc, unroll=False)
 
