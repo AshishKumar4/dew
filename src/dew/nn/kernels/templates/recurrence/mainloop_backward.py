@@ -1256,7 +1256,8 @@ def _query_key_chosen(call: Call) -> tuple[int, int, "QueryKeyLaunch"]:
     shared memory (`targets.shared_budget`) and their live registers (`_query_key_held`) at the widest block
     that holds them (`_query_key_blocks`), the one whose launch, planned as it launches (`query_key_launch`,
     `mainloop.laid_launch`: at its tiles' cap on its residents), hides the most latency (`resources.hidden` of
-    its programs a multiprocessor and ring depth), the widest among equals; a tile where none fits: an fp32
+    its programs a multiprocessor and ring depth), the widest among equals, on a family of resident warps
+    the widest; a tile where none fits: an fp32
     call's two parts and a 256-wide value row overflow an A100's block. A split of whole tiles, not a half
     (192 columns would take 96, a block and a half), so its programs read no column past their first block's.
     Each split's bytes are the launch's own (`shared_allocation`, as `launch_kernel` lays it: its streams one
@@ -1264,9 +1265,12 @@ def _query_key_chosen(call: Call) -> tuple[int, int, "QueryKeyLaunch"]:
     zero-register HGMMA is the JAX fork's float-sign-ops lowering's to avoid (row 4346)."""
     blocks = _query_key_blocks(call)
     splits = query_key_splits(call)
-    launched = {vq: query_key_launch(call, vq, vb) for vq, vb in splits.items()}
-    if not launched:
+    if not splits:
         return call.value_block, blocks[0], query_key_launch(call, call.value_block, blocks[0])
+    # A family of resident warps (mma.sync, no producer) takes the widest split that fits, its warps hiding
+    # latency whatever the split (ranked, a Nemotron-H SSD's derived chunk moved on an A100); another ranks.
+    candidates = [max(splits)] if call.family.warpgroups(1) == 1 else list(splits)
+    launched = {vq: query_key_launch(call, vq, splits[vq]) for vq in candidates}
     laid = {vq: laid_launch(call, "recurrence_query_key", **launch.arguments)
             for vq, launch in launched.items()}
     ranks = query_key_ranks(call.family, {vq: found[0] for vq, found in laid.items()})
