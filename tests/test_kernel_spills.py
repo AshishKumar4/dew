@@ -1126,27 +1126,31 @@ def test_two_kernels_of_one_launch_are_two_names_each_certified_on_its_own():
     [certified] = [each for each in report.certifications() if each.op == type(op).__name__]
     assert len(set(names)) == len(names) == len(certified.kernels) == 2, (names, certified.kernels)
     assert set(alone) == set(names), alone
-    # Launches whose kernels pad to one tile take one held trace (`report.renamed` once), its calls their own;
-    # on a B200 apart.
+    # Padded calls share a kernel at one placement, but pricing outside a manual map
+    # must not alias the body inside it.
     def two(x, narrow, wide):
         sizes = jnp.full((1,), ROWS, jnp.int32)
         return [grouped_matmul.MosaicGmm()(x, matrix, sizes, out_dtype="bfloat16", trans_rhs=False,
                                            hooks=Hooks(), interpret=False) for matrix in (narrow, wide)]
 
-    calls = {}
+    bodies = []
     for target in ("sm90", "sm100"):
         mesh = _device(target)
         placed = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
         operands = [jax.ShapeDtypeStruct(shape, jnp.bfloat16, sharding=placed)
                     for shape in ((ROWS, 32), (1, 32, 16), (1, 32, 32))]
-        abstract = generation.gpu_mesh(mesh, target)
-        with generation.assumed(target), jax.sharding.use_abstract_mesh(abstract), report.naming() as rebound:
-            lowered_two = jax.jit(two).trace(*operands).lower()
-        assert len(rebound) == 1, (target, rebound)
-        calls[target] = [call for call in kernel_calls(lowered_two, unrun=True) if call.kind == "mosaic_gpu"]
-        named = {(call.name, call.launch) for call in calls[target]}
-        assert len(named) == 1 < len({report.called(call).identity for call in calls[target]}), calls
-    assert {call.launch for call in calls["sm90"]}.isdisjoint(call.launch for call in calls["sm100"]), calls
+        mapped = jax.shard_map(two, mesh=mesh, in_specs=PartitionSpec(), out_specs=PartitionSpec(),
+                               check_vma=False)
+        with generation.assumed(target), jax.set_mesh(mesh):
+            for function in (two, mapped):
+                with report.naming() as rebound:
+                    lowered_two = jax.jit(function).trace(*operands).lower()
+                assert len(rebound) == 1, (target, rebound)
+                calls = [c for c in kernel_calls(lowered_two, unrun=True) if c.kind == "mosaic_gpu"]
+                body, = {(c.name, c.launch) for c in calls}
+                assert len({report.called(c).identity for c in calls}) == 2
+                bodies.append(body)
+    assert len(set(bodies)) == len(bodies), bodies
 
 
 @CERTIFIES_AT_RUN
