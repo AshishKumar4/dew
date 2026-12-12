@@ -408,7 +408,7 @@ def _read_together[Result](sources: Iterable[Source], read: Callable[[list[Sourc
 def _requests(pipeline: Pipeline, above: tuple[Measuring, ...] = ()
               ) -> Iterator[tuple[Pipeline, Source, tuple[Measuring, ...]]]:
     """One measurement context per leaf occurrence, including the stages above its mixture."""
-    passed = (dataclasses.replace(item, before=(*pipeline.stages, *item.before)) for item in above)
+    passed = (dataclasses.replace(need, before=(*pipeline.stages, *need.before)) for need in above)
     needed = (*_measures(pipeline.stages), *passed)
     if isinstance(pipeline.source, Combined):
         for child in children(pipeline):
@@ -436,7 +436,7 @@ def _pin_sources(pipelines: Sequence[Pipeline], read: Read) -> tuple[Pipeline, .
                 reads[id(store)] = store, rows
             return reads[id(store)][1]
 
-        result = []
+        occurrences = []
         for given in sources:
             source = _consumed(given, read)
             known = {}
@@ -451,8 +451,8 @@ def _pin_sources(pipelines: Sequence[Pipeline], read: Read) -> tuple[Pipeline, .
                         pinned = _Facts(source, read, source.fingerprint(), metadata, source.describe(),
                                         None if held is None else _PinnedRead(held), given.label())
                     known[key] = pinned, asked(pinned, TOKENIZER_CONTRACT)
-                result.append((i, known[key]))
-        return result
+                occurrences.append((i, known[key]))
+        return occurrences
 
     pinned = _read_together(stores.values(), group)
     def contract(i, leaf):
@@ -463,6 +463,18 @@ def _pin_sources(pipelines: Sequence[Pipeline], read: Read) -> tuple[Pipeline, .
     # _requests and with_stores both traverse the immutable pipeline's leaves in member order.
     views = iter(pinned[i][0] for i in range(len(leaves)))
     return tuple(with_stores(branch, lambda _: next(views)) for branch in pipelines)
+
+def _tokenizer_contract(pipelines: Sequence[Pipeline]) -> None:
+    """Every corpus's tokenizer facts read alike (`tokenizer_contract`), each asked of its store alone
+    (`asked`), in threads of their own as pinning reads them (`_pin_sources`; row 11638: one after
+    another)."""
+    corpora = [(f"corpus {_name(leaf)}", source)
+               for pipeline in pipelines for leaf, source in _leaves(pipeline)]
+    def read(group: list[Source]) -> list[tuple[int, Mapping[str, object]]]:
+        return [(id(source), asked(source, TOKENIZER_CONTRACT)) for source in group]
+
+    facts = _read_together({id(source): source for _, source in corpora}.values(), read)
+    tokenizer_contract((name, facts[id(source)]) for name, source in corpora)
 
 
 def _row_tokens(pipeline: Pipeline) -> int | None:

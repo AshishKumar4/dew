@@ -153,8 +153,8 @@ def _stated(source: Source, read: Read, measuring: Sequence[Measuring] = (),
     store = _store(source)
     base = store.whole if isinstance(store, SelectedGeneration) else store
     rows = held if base is source else records(base)
-    return held, {**metadata, **{item.measure.fact: item.measure(prepared_rows(rows, item.before))
-                                 for item in measuring}}
+    return held, {**metadata, **{need.measure.fact: need.measure(prepared_rows(rows, need.before))
+                                 for need in measuring}}
 
 
 def _measures(stages: Sequence[Stage]) -> tuple[Measuring, ...]:
@@ -1224,6 +1224,26 @@ def _once(lowering: _Lowering) -> _Lowering:
                                records_unending=records_unending, onward=onward)
 
 
+def _cache_constraints(pipeline: Pipeline, read: Read, index: int, prefix: Sequence[Stage],
+                       random: str | None) -> None:
+    if random is not None:
+        raise ValueError(f"cache prefix in {_name(pipeline)} contains random step {random}; "
+                         "cache before stochastic steps")
+    for earlier in _cache_steps(prefix):
+        _identity(earlier, cache=True)
+    refused = None if isinstance(pipeline.source, Combined) else _cache_view(pipeline.stages[:index])
+    if refused is None and read == "streamed" and any(isinstance(stage, _VIEWS) for stage in prefix):
+        refused = "a streamed cache fills shard by shard; read views by index or put them after the cache"
+    if refused is not None:
+        raise ValueError(f"cache prefix in {_name(pipeline)} must hold deterministic record steps and views "
+                         f"of the inputs: {refused}")
+    processes = [_identity(stage).name for stage in prefix
+                 if isinstance(stage, (Map, FlatMap)) and stage.pool == "processes"]
+    if processes:
+        raise ValueError(f"cache prefix in {_name(pipeline)} holds {processes} on processes of their own; "
+                         "declare the pool after the cache, or run those steps on threads (pool='threads')")
+
+
 def _checked(
     pipeline: Pipeline,
     read: Read,
@@ -1284,32 +1304,7 @@ def _checked(
         reorders = isinstance(stage, (Shuffle, Repeat, Slice, Limit)) or drops
         canonical = canonical and not reorders
         if isinstance(stage, Artifact):
-            if random is not None:
-                raise ValueError(
-                    f"cache prefix in {_name(pipeline)} contains random step {random}; "
-                    "cache before stochastic steps"
-                )
-            for earlier in _cache_steps(prefix):
-                _identity(earlier, cache=True)
-            mixed = isinstance(pipeline.source, Combined)
-            refused = None if mixed else _cache_view(pipeline.stages[:index])
-            viewed = any(isinstance(earlier, _VIEWS) for earlier in prefix)
-            if refused is None and read == "streamed" and viewed:
-                refused = ("a streamed read fills its cache shard by shard, and a view of the inputs "
-                           "before it reads them by index: read='indexed' or 'memory', or write the view "
-                           "after the cache (streamed views before a cache: roadmap 803b)")
-            if refused is not None:
-                raise ValueError(f"cache prefix in {_name(pipeline)} must hold deterministic record steps "
-                                 "and views of "
-                                 f"the inputs: {refused}")
-            declared = [_identity(step).name for step in prefix
-                        if isinstance(step, (Map, FlatMap)) and step.pool == "processes"]
-            if declared:
-                raise ValueError(f"cache prefix in {_name(pipeline)} holds {declared} on processes of their "
-                                 "own, and a "
-                                 "cache fills in its reading process, writing each input as its steps make "
-                                 "it; declare the pool after the cache, or run them on threads "
-                                 "(pool='threads')")
+            _cache_constraints(pipeline, read, index, prefix, random)
         laid = laid or (read == "memory" and cuts((stage,)) and examples_bound((*ran, *prefix)) is not None)
         if (isinstance(stage, Shuffle) and stage.window is None and stage.streamed is None and not indexed
                 and not promotion and not laid):

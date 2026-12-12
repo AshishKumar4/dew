@@ -51,17 +51,16 @@ def test_a_chain_resumes_across_its_automatic_cache_turned_on_or_off(workers, ho
     def batches(stream):
         return [batch["id"].tolist() for batch in stream]
 
-    with contextlib.closing(compiled(True, 0, 1)(DataPartition())) as fill:
+    with contextlib.closing(compiled(cache=True, workers=0, passes=1)(DataPartition())) as fill:
         list(fill)
     assert generations()
+    with contextlib.closing(compiled(cache=False, workers=workers, passes=2)(DataPartition())) as whole:
+        expected = batches(whole)
     for cached in (True, False):
-        # Both directions retain their own uninterrupted reference and a fresh, oppositely configured restore.
-        opened = compiled(cached, workers, 2)
-        with contextlib.closing(opened(DataPartition())) as whole:
-            expected = batches(whole)
-        with contextlib.closing(opened(DataPartition())) as stopped:
+        with contextlib.closing(compiled(cached, workers, 2)(DataPartition())) as stopped:
             assert batches(itertools.islice(stopped, 3)) == expected[:3]
             state = stopped.get_state()
+            assert batches(stopped) == expected[3:]
         with contextlib.closing(compiled(not cached, workers, 2)(DataPartition())) as resumed:
             resumed.set_state(state)
             assert batches(resumed) == expected[3:]

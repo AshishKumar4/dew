@@ -3,18 +3,28 @@
 from __future__ import annotations
 
 import contextvars
-import dataclasses
 import functools
 from collections.abc import Callable
-from typing import cast
 
 from dew import _checkout
 
 
-@dataclasses.dataclass
+def _by_owner[Owner, Result](function: Callable[[Owner], Result]) -> Callable[[Owner], Result]:
+    readings: dict[int, tuple[Owner, Result]] = {}
+
+    def read(owner: Owner) -> Result:
+        key = id(owner)
+        if key not in readings:
+            readings[key] = owner, function(owner)
+        return readings[key][1]
+
+    return read
+
+
 class _Compilation:
-    checkout: tuple[str, bool] | None = None
-    reads: dict[tuple[Callable, int], tuple[object, object]] = dataclasses.field(default_factory=dict)
+    def __init__(self):
+        self.checkout: tuple[str, bool] | None = None
+        self.reading = functools.cache(_by_owner)
 
 
 _COMPILING: contextvars.ContextVar[_Compilation | None] = contextvars.ContextVar("dew_data_compiling",
@@ -50,15 +60,7 @@ def once[Owner, Result](function: Callable[[Owner], Result]) -> Callable[[Owner]
     @functools.wraps(function)
     def read(owner: Owner) -> Result:
         scope = _COMPILING.get()
-        if scope is None:
-            return function(owner)
-        key = function, id(owner)
-        held = scope.reads.get(key)
-        if held is None:
-            value = function(owner)
-            scope.reads[key] = owner, value
-            return value
-        return cast(Result, held[1])
+        return function(owner) if scope is None else scope.reading(function)(owner)
 
     return read
 
