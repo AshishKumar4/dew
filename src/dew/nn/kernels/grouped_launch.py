@@ -70,14 +70,14 @@ def _sizes(specs: list[jax.ShapeDtypeStruct], seed: int, rows: int) -> jax.Array
     return jnp.asarray(sizes)
 
 
-def walked_rows(arguments, *, gradient: bool) -> int:
-    """The rows a grouped call's product walks, from its positional `arguments`: its tokens', or its gather
-    table's where it gathers its tokens; a kernel gradient's (`gradient`) its tokens' table, else its
-    cotangent's, the tokens then whole."""
+def walked_rows(tokens, gather, *, gradient: bool) -> int:
+    """The rows a grouped call's product walks: its `tokens`', or its `gather` table's where it gathers its
+    tokens; a kernel gradient's (`gradient`) its tokens' table (`gather`'s first), else its cotangent's, the
+    tokens then whole. Its callers read a bound call's arguments by name: tokamax builds a bound call's
+    positional arguments afresh at each read, a pricing's per config."""
     if gradient:
-        tables = (arguments[4] if len(arguments) > 4 else None) or (None, None)
-        return next((table for table in tables if table is not None), arguments[0]).shape[0]
-    return (arguments[7] if len(arguments) > 7 and arguments[7] is not None else arguments[0]).shape[0]
+        return next((table for table in gather or () if table is not None), tokens).shape[0]
+    return (tokens if gather is None else gather).shape[0]
 
 
 def tgmm_gather(gather: tuple | None) -> tuple | None:

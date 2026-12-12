@@ -1,6 +1,5 @@
 """The grouped GEMM template's kernels: Pallas Mosaic GPU (`mosaic_gpu`, its kernel gradient's `mosaic_tgmm`)
-and TPU (`mosaic_tpu`), with the padding they and the Pallas-Triton dense kernels (`triton_dense`) lay their
-operands out in."""
+and TPU (`mosaic_tpu`), with the padding they lay their operands out in."""
 
 import math
 from collections.abc import Sequence

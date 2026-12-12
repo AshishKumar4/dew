@@ -442,7 +442,8 @@ def _identity(op, arguments: "tokamax.BoundArguments", target: "targets.GpuTarge
     they compute (`tuning.KernelOp.identified`: every launch reads it, so it traces nothing), and the
     capacities of the `target` it is for that size its generated program (None for no GPU's). Clock rates
     are not code inputs once its config is chosen: an attached device and its compile-only target may
-    report different rates while emitting exactly that config."""
+    report different rates while emitting exactly that config. Described once a kernel call's making
+    (`tuning.once_a_call`: a derivation reads it at each config it weighs), its arguments held no longer."""
     def described(name, value):
         if name in op.HOOKS:
             return op.identified(name, value)
@@ -451,8 +452,10 @@ def _identity(op, arguments: "tokamax.BoundArguments", target: "targets.GpuTarge
     # The tuner imports this module: read at a call.
     from dew.nn.kernels import tuning
 
-    operands = tuple((name, described(name, value)) for name, value in sorted(arguments.arguments.items()))
-    return repr((_hardware(target), tuning._identity(op), operands))
+    hardware = _hardware(target)
+    return tuning.once_a_call(arguments, ("launch identity", id(op), hardware), lambda: repr((
+        hardware, tuning._identity(op),
+        tuple((name, described(name, value)) for name, value in sorted(arguments.arguments.items())))))
 
 
 def _hardware(target: "targets.GpuTarget | None") -> tuple:
@@ -2279,13 +2282,18 @@ def settled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | N
                 # A relowering that launches every refused config again is the program just compiled:
                 # it is kept, not compiled again.
                 untaken = _untaken(program, refusals)
-                replacement, spilling = ((None, []) if len(untaken) == len(refusals)
-                                         else _compiled_reported(program, options, read))
+                replacement, spilling = None, []
+                if len(untaken) < len(refusals):
+                    replacement = compiling.xla_compiled(program, options)
+                    spilling = _refused_binaries(program, replacement, read)
         except Exhausted as failed:
             _recorded(found, stepped=False)
             kernels = ", ".join(sorted({report.kernel for _, report, _ in found}))
             raise Exhausted(f"kernels {kernels} are refused (a spill, or warpgroup MMAs serialized) and "
                             f"their launches have no config left: {failed}") from failed
+        # Kept, as one offered again is, a refusal its derivation did not take: named once (row 16057).
+        for refusal, _ in untaken:
+            _kept_launch(*refusal)
         if replacement is None:
             break
         _commit(proposal)
@@ -2302,8 +2310,6 @@ def settled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | N
     if kept_from is not None:
         kept_from.append(compiled_from)
     return executable
-
-
 
 
 def _stepped_alone(relower: Callable[[], jax.stages.Lowered], options: jax.stages.CompilerOptions | None,
@@ -2397,10 +2403,6 @@ def _untaken(program: jax.stages.Lowered, refusals: list[tuple[tuple[str, Hashab
     return untaken
 
 
-
-
-
-
 def _shared(program: jax.stages.Lowered, refused: list["Binary"]) -> list["Binary"]:
     """Attribute a refusal to each launch of the body in this program. The executable carries
     the kernel name, while the lowered calls carry the launch digests. A standalone compile also
@@ -2451,13 +2453,6 @@ def _recorded(found: list, *, stepped: bool) -> None:
             _log.warning("kernel %s %s at %s registers against its model's %s (%s at %s); %s", miss.kernel,
                          miss.reason, miss.registers, miss.modelled, miss.op, miss.config,
                          "its launch steps down" if miss.stepped else "no step-down")
-
-
-def _compiled_reported(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None,
-                       read: Callable[[jax.stages.Compiled], list["Binary"]] | None = None
-                       ) -> tuple[jax.stages.Compiled, list["Binary"]]:
-    executable = compiling.xla_compiled(lowered, options)
-    return executable, _refused_binaries(lowered, executable, read)
 
 
 def _refused_binaries(lowered: jax.stages.Lowered, executable: jax.stages.Compiled,

@@ -8,7 +8,14 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from dew.nn.kernels import generation, grouped_cells, grouped_matmul, selection
+from dew.nn.kernels import fused_gemm, generation, grouped_cells, grouped_matmul, selection
+from dew.nn.kernels.templates.gemm.hooks import (
+    Hooks,
+    StatedEpilogue,
+    StatedPrologue,
+    given_hook,
+    prologue_form,
+)
 
 
 def consumed(tile, *sides):
@@ -42,8 +49,6 @@ def _dense_case(generation_name: str, made: grouped_cells.Made, matrix: tuple[in
             tokens = shaped((rows, width_out if transposed else width_in))
             stated = {}
             if epilogue is not None:
-                from dew.nn.kernels.templates.gemm.hooks import Hooks, StatedEpilogue
-
                 width = width_in if transposed else width_out
                 sides = (jax.ShapeDtypeStruct((rows, width), jnp.float32),) * len(epilogue.sides)
                 stated = {"epilogue_operands": sides,
@@ -71,8 +76,6 @@ def _biased(x, scale, bias):
 def _formed(rows: int, depth: int, prologue: str | None) -> dict:
     """A call's prologue options: an RMS norm's apply (`"normed"`) or a row's scale and depth's bias
     (`"biased"`), each stating its program (`hooks.prologue_form`), or an unstated shift (`"shifted"`)."""
-    from dew.nn.kernels.templates.gemm.hooks import Hooks, StatedPrologue, prologue_form
-
     if prologue is None:
         return {}
     if prologue == "shifted":
@@ -168,8 +171,6 @@ def test_a_fused_products_prologue_states_a_norms_apply_only_where_its_producer_
     """`fused_gemm.fused` under `grouped_matmul.weighed`; `grouped_cells.NORM_APPLIES` the programs formed
     receipts hold for; the other producer reads the same values but adds the depth's (row 15869)."""
     from dew.nn import norms
-    from dew.nn.kernels import fused_gemm
-    from dew.nn.kernels.templates.gemm.hooks import StatedPrologue, given_hook
 
     def produced(x, weight):
         if producer == "normed":
@@ -254,9 +255,6 @@ def _activations():
 def test_a_fused_ups_entrywise_epilogue_runs_the_template_where_its_receipt_timed_it(name):
     """`fused_gemm.fused`: epilogues a receipt declared (`grouped_cells.GELU_TANH`, `RELU_SQUARED`,
     `LOGISTIC`, row 15741), caller's or Dew's; another exponent or one that ran behind: the bare route."""
-    from dew.nn.kernels import fused_gemm
-    from dew.nn.kernels.templates.gemm.hooks import StatedEpilogue, given_hook
-
     activation, fused = _activations()[name]
 
     def region(x, matrix):
