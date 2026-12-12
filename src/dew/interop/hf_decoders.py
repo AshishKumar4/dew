@@ -871,7 +871,8 @@ def wrapper_router(record: WrapperFields) -> Callable[[str], tuple[str, str]]:
     from dew.interop.codecs import SIDECARS
 
     tower = None if record["tower"] is None else tower_layout(_kind_name(record, "tower")).prefix
-    projector = () if record["projector"] is None else projector_layout(_kind_name(record, "projector")).prefix
+    projector = (() if record["projector"] is None else
+                 projector_layout(_kind_name(record, "projector")).prefix)
     prefixes = (projector,) if isinstance(projector, str) else projector
     has_audio = record.get("audio") is not None
     audio = layout_of(TOWER_LAYOUTS, towers[_kind_name(record, "audio")]) if has_audio else None
