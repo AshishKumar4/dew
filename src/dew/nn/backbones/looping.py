@@ -52,7 +52,7 @@ from flax.linen.transforms import lift_direct_transform
 from flax.traverse_util import unflatten_dict
 
 from dew import _cache
-from dew.batch import part, sows_appended, thaw, unboxed
+from dew.batch import FROZEN, part, sows_appended, thaw, unboxed
 from dew.mesh import FSDP_AXIS, LogicalAxisRules, axis_rules, logical_spec, mesh_axes, spec_axes
 from dew.nn.dense import captures_any_method, watched_or_owned
 
@@ -1033,8 +1033,10 @@ def query_weights(model, variables, token_shape, *, component: str | None = None
     def reads(path, rank):
         return group_layers(path[0]) is not None and model.summed_reads(path, rank)
 
-    scope = ("params",) if component is None else ("params", component)
-    block = handed_copies(thaw(source).get("params", {}), axes, mesh, reads, scope=scope)
+    # Choose the storage layout before merging frozen and trainable leaves.
+    prefix = () if component is None else (component,)
+    block = thaw({root: handed_copies(source[root], axes, mesh, reads, scope=(root, *prefix))
+                  for root in ("params", FROZEN) if root in source}).get("params")
     if not block:
         return variables
     return {**variables, GATHERED_COPY: block if component is None else {component: block}}
