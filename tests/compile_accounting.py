@@ -115,6 +115,13 @@ class MissKeys(logging.Filter):
         self.logger.setLevel(self.level)
 
 
+def stored() -> dict[str, int]:
+    """This process's stored-derivation lookups by outcome (the template registry's `stored`); none where it
+    never imported the registry, which is not initialized here just to report zero lookups."""
+    report = sys.modules.get("dew.nn.kernels.templates.report")
+    return dict(report.stored()) if report is not None else {}
+
+
 class CompileAccounting:
     def __init__(self, directory: Path):
         directory.mkdir(parents=True, exist_ok=True)
@@ -138,10 +145,13 @@ class CompileAccounting:
         monitoring.register_scalar_listener(self.begin)
         monitoring.register_event_duration_secs_listener(self.end)
 
-    def misses(self) -> int:
-        """Completed or in-flight eligible misses in this pytest process, not other workers' cache writes."""
+    def sample(self) -> tuple[int, int]:
+        """This pytest process's misses so far, completed or in flight, not other workers' cache writes: its
+        eligible native compile-cache misses, and the stored derivations it derived afresh (`stored`). A case
+        whose run raises either missed a shared store (tests/conftest.py)."""
         with self.lock:
-            return self.eligible - self.hits
+            compiled = self.eligible - self.hits
+        return compiled, stored().get("miss", 0)
 
 
     def cache_event(self, event, **_):
@@ -218,11 +228,8 @@ class CompileAccounting:
                       "cpu_during_miss_s": self.miss_cpu / 1e9,
                       "cpu_during_unattributed_s": (self.unknown_cpu + end_cpu) / 1e9,
                       "cpu_during_compile_or_load_s": (self.cpu_ns + end_cpu) / 1e9}
-        # A pytest that never imports the template registry made no stored derivations. Do not
-        # initialize the algebra at process shutdown just to report zero lookups.
-        report = sys.modules.get("dew.nn.kernels.templates.report")
-        stored = report.stored() if report is not None else {}
-        hits, misses, unstorable = (stored.get(k, 0) for k in ("hit", "miss", "unstorable"))
+        found = stored()
+        hits, misses, unstorable = (found.get(k, 0) for k in ("hit", "miss", "unstorable"))
         result.update(derivation_hits=hits, derivation_misses=misses, derivation_unstorable=unstorable)
         print(f"derivation store: {hits} hits, {misses} misses, {unstorable} unstorable", flush=True)
         # The exact extractions' solves by their verdicts' outcome (`dew.algebra.records.verdicts`): a warm

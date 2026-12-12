@@ -24,6 +24,17 @@ with Costs() as cost:
 assert cost.hits + cost.built >= len(compiled)
 assert cost.totals['loaded_seconds'] > 0 if Path(sys.argv[1]).name == "warm" else cost.hits == 0
 assert [float(program(2.0)) for program in compiled] == [2 * k + 7 for k in range(1, 17)]
+# One stored derivation in the same process, its misses and the compiles' counted by one sample of each.
+import jax.numpy as jnp
+from algebra_support import shaped
+from dew.algebra import SATURATION, derive, walks
+declaration = derive.Reduction(lambda values: jnp.sum(jnp.exp(values), axis=0), {"values": ("keys", "width")},
+                               walked="keys")
+tile = {"values": jnp.ones((4, 3), jnp.float32)}
+before = observer.sample()
+forms = walks.derive(declaration, accurate=False, saturation=SATURATION)
+forms.step(forms.init(shaped(tile)), tile)
+print("sampled", *before, *observer.sample())
 enable_compilation_cache(str(Path(sys.argv[1]) / 'local'))
 assert jax.config.jax_compilation_cache_max_size == 256
 observer.finish()
@@ -31,24 +42,31 @@ observer.finish()
     env = {**os.environ, "JAX_PLATFORMS": "cpu", "JAX_ENABLE_COMPILATION_CACHE": "true",
            "DEW_XLA_CACHE_ROOT": str(tmp_path / "shared"), "JAX_COMPILATION_CACHE_MAX_SIZE": "256",
            "JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS": "0",
-           "JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES": "-1",
+           "JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES": "-1", "DEW_DERIVED_DIR": str(tmp_path / "derived"),
+           "XDG_CACHE_HOME": str(tmp_path / "xdg"),
            "PYTHONPATH": os.pathsep.join(map(str, (Path(__file__).parents[1]/"src", Path(__file__).parent)))}
-    receipts = []
+    receipts, sampled = [], []
     env.pop("JAX_COMPILATION_CACHE_DIR", None)
     for phase in ("cold", "warm"):
         directory = tmp_path / phase
-        subprocess.run([sys.executable, "-c", program, str(directory)], env=env, check=True, timeout=60)
+        ran = subprocess.run([sys.executable, "-c", program, str(directory)], env=env, check=True,
+                             timeout=120, capture_output=True, text=True)
+        line, = (line for line in ran.stdout.splitlines() if line.startswith("sampled "))
+        sampled.append([int(each) for each in line.split()[1:]])
         receipt, = directory.glob("*.json")
         receipts.append(json.loads(receipt.read_text()))
     cold, warm = receipts
-    assert cold["complete"] and warm["complete"]
-    assert cold["cache_misses"] > 0 and warm["cache_hits"] > 0 and warm["cache_misses"] == 0
+    assert cold["complete"] and warm["complete"] and cold["cache_misses"] > 0 and warm["cache_hits"] > 0
+    assert warm["cache_misses"] == 0
     assert sum(cold["native_misses"].values()) == cold["cache_misses"] and not warm["native_misses"]
     fields = list(cold["miss_fields"].values())
     assert set(cold["miss_fields"]) == set(cold["native_misses"]) and not warm["miss_fields"]
     assert len({f["computation"] for f in fields}) == len(fields)
     assert len({f["XLA flags"] for f in fields}) == 1
     assert cold["cpu_during_miss_s"] > 0 and warm["cpu_during_hit_s"] > 0
+    # The derivation derived afresh cold and read warm, as the one sample conftest marks a case by counts it.
+    assert cold["derivation_misses"] > 0 and warm["derivation_misses"] == 0 < warm["derivation_hits"]
+    assert sampled[0][3] > sampled[0][1] and sampled[1][3] == sampled[1][1]
     for sample in receipts:
         assert sample["requests"] >= sample["cache_requests"] == sample["cache_hits"] + sample["cache_misses"]
         assert sample["compile_or_load_wall_s"] > 0 and sample["cpu_during_compile_or_load_s"] > 0
