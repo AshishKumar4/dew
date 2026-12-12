@@ -1178,10 +1178,11 @@ class Decide(SavedRunTask, InItsForm):
             return ()
         # A layout that keeps a schema whole lays the probe out past a window, or its schema past the
         # context, too small for it, and those shapes compile on their first pass.
-        fits_context = self.context_length is None or all(
-            len(row.context or ()) <= self.context_length for row in self._probe)
-        return tuple(self._planned(self._probe, shape) for shape in self.pass_shapes
-                     if fits_context and shape.length >= max(len(row.tokens) for row in self._probe))
+        held = self.context_length
+        if held is not None and any(len(row.context or ()) > held for row in self._probe):
+            return ()
+        length = max(len(row.tokens) for row in self._probe)
+        return tuple(self._planned(self._probe, shape) for shape in self.pass_shapes if shape.length >= length)
 
     def compile_passes(self, variables: Variables | None,
                        passes: Sequence[PlannedPass[Encoded] | Sequence[Encoded]], *,

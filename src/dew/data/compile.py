@@ -108,7 +108,7 @@ from dew.data.lowering import (
 )
 from dew.data.materialize import _materialize, _Memory
 from dew.data.mixing import CorpusCounts, Proportions, mixed_indexed, warn_rejections
-from dew.data.ordering import Places, place_of
+from dew.data.ordering import Places
 from dew.data.phase_corpora import (
     _continued,
     _corpora,
@@ -450,8 +450,8 @@ def _row_tokens(pipeline: Pipeline) -> int | None:
 
 def _budgeted(pipeline: Pipeline, fallback: int | None = None) -> Pipeline:
     """`pipeline` with its token budget as the rows of fixed length it divides into."""
-    budget = next((stage for stage in pipeline.stages if isinstance(stage, TokenBudget)), None)
-    if budget is None:
+    budget = pipeline.batching
+    if not isinstance(budget, TokenBudget):
         return pipeline
     length = _row_tokens(pipeline) or fallback
     if length is None:
@@ -471,7 +471,7 @@ def _windowed(pipeline: Pipeline, objective: ObjectiveData) -> Pipeline:
     """`pipeline` with the objective's packing, and the steps over each window, before its batch."""
     if objective.pack is None:
         return pipeline
-    at = _until(pipeline.stages, (BatchStage, TokenBudget))
+    at = pipeline.batch_at
     windows = dataclasses.replace(pipeline, stages=pipeline.stages[:at])._then(objective.pack)
     for step in objective.packed:
         windows = windows.map(step)
@@ -914,7 +914,7 @@ def _staged(
     counts, validation_counts = (*measured.counts, {})[:2]
     branches = _prepared(measured.branches, read, provision=provision, training=True, objective=objective,
                          widths=widths, measured=measured)
-    if not any(isinstance(stage, BatchStage) for stage in branches[0].stages):
+    if not isinstance(branches[0].batching, BatchStage):
         raise ValueError("compile needs one batch(global_size) stage on the training pipeline")
     original = branches[0]
     train, *scored = _made(branches, read, (counts, validation_counts)[: len(branches)], training=True)
@@ -924,7 +924,7 @@ def _staged(
     # A memory read that kept none of the scored records scores none.
     if validation_counts and not any(count.accepted for count in validation_counts.values()):
         validation = None
-    build = _build(train, read, loading, batch=_output_batch(original), training=True, seed=seed)
+    build = _build(train, read, loading, batch=original.fixed_batch.size, training=True, seed=seed)
     passes = None
     if epochs is not None and measured.ahead == "layout":
         # The bound it held with its pack counted its passes as it held the documents (`Limit.passes`). The
@@ -939,7 +939,7 @@ def _staged(
         passes = _pass_examples(train, read, build, passes=False)
         if passes is not None:
             original, train = _rebound(original, epochs * passes), _rebound(train, epochs * passes)
-            build = _build(train, read, loading, batch=_output_batch(original), training=True, seed=seed)
+            build = _build(train, read, loading, batch=original.fixed_batch.size, training=True, seed=seed)
     elif epochs is not None:
         # Epochs of a read with a record count count it, read endlessly; of one with none, the source
         # examples a pass holds, its prepared rows as held, bounded to that many passes (`_bounded`).
@@ -948,7 +948,7 @@ def _staged(
         original, train = ((_endless(original), _endless(train)) if passes is None else
                            (_bounded(original, epochs * passes, passes=True),
                             _bounded(train, epochs * passes, passes=True)))
-        build = _build(train, read, loading, batch=_output_batch(original), training=True, seed=seed)
+        build = _build(train, read, loading, batch=original.fixed_batch.size, training=True, seed=seed)
     elif counting and measured.ahead == "expansion":
         # Marked ahead of the expansion its read holds (`_measure`): a pass the source examples it held.
         passes = measured.counted
@@ -960,7 +960,7 @@ def _staged(
                   else _pass_examples(train, read, build, passes=True))
         if passes is not None:
             original, train = _counted(original), _counted(train)
-            build = _build(train, read, loading, batch=_output_batch(original), training=True, seed=seed)
+            build = _build(train, read, loading, batch=original.fixed_batch.size, training=True, seed=seed)
     return _Staged(train, validation, original, build, counts, validation_counts, batch_tokens, passes,
                    mirrored=measured.mirrored)
 
@@ -976,14 +976,9 @@ def _pass_examples(train: Pipeline, read: Read, build: _Build | None, *, passes:
     the first step that packs or windows them or makes several rows of each, else the batch), before any
     repeat. Its source's records, as a memory read holds them (its leading steps run, the present ones),
     or a streamed source's rows as its shards state or count them at the build's plan version
-    (`ShardManifest.sized`), each slice and limit before that place applied;
-    a mixture by weights, those in which every part it mixes comes round once (`Proportions.covering`); a
-    concatenation, its members' added. None
-    for a mixture by tokens, a memory read that laid its examples out as it held them, or where a
-    step before that place drops or adds one, or keeps them by a rule not yet bound, or nothing states
-    the count. With `passes`, that place is where a run's epochs bound its pass (`_bounded`), before a step
-    that rejects a record it cannot make; a mixture's or concatenation's members are counted as their rows
-    leave them, where the bound after the mix counts them, so a member that rejects counts none ahead."""
+    (`ShardManifest.sized`), after each slice and limit. A record-weighted mixture covers every member's pass;
+    a concatenation adds its finite members. Token weights, unknown cardinality or an earlier materialized
+    layout leave the count unknown."""
     source = train.source
     if isinstance(source, Phases):
         return None
@@ -999,39 +994,36 @@ def _pass_examples(train: Pipeline, read: Read, build: _Build | None, *, passes:
     if any(isinstance(stage, (Pack, Windows)) or (isinstance(stage, FlatMap) and stage.examples)
            for stage in held):
         return None
-    prefix = train.stages[:min(at, _until(train.stages, (Repeat,)))]
-    if isinstance(source, Mixture):
-        if source.tokens is not None:
-            # A mix by tokens draws each part as its tokens fall short (`TokenDeficit`), which no count of its
-            # examples states ahead.
+    repeat = train.repeat_at
+    prefix = train.stages[:at if repeat is None else min(at, repeat)]
+    if isinstance(source, (Mixture, Concatenated)):
+        if isinstance(source, Mixture) and source.tokens is not None:
             return None
-        # A member's pass where the bound after the mix counts it: its rows as they leave the member.
-        sizes = [_pass_examples(child, read, build, passes=False) for child in source.pipelines]
-        known = [size for size in sizes if size is not None]
-        if len(known) != len(sizes):
-            return None
-        count = Proportions.of(source.weights, source.seed).covering(known)
-    elif isinstance(source, Concatenated):
-        # Its members' passes one after another, each read once; one a member repeats is no pass of its own.
-        sizes = [None if any(isinstance(stage, Repeat) for stage in _steps(child))
-                 else _pass_examples(child, read, build, passes=False) for child in source.pipelines]
-        known = [size for size in sizes if size is not None]
-        if len(known) != len(sizes):
-            return None
-        count = sum(known)
+        sizes = []
+        for child in source.pipelines:
+            if isinstance(source, Concatenated) and any(isinstance(stage, Repeat) for stage in _steps(child)):
+                return None
+            size = _pass_examples(child, read, build, passes=False)
+            if size is None:
+                return None
+            sizes.append(size)
+        count = (Proportions.of(source.weights, source.seed).covering(sizes) if isinstance(source, Mixture)
+                 else sum(sizes))
     elif read == "streamed" and not _in_memory(source):
         if build is None:
             return None
-        stated = [shard.rows for shard in
-                  source.manifest().sized(build.stream_loading.threads).shards]
-        held = [rows for rows in stated if rows is not None]
-        if len(held) != len(stated):
-            return None
-        count = sum(held)
+        count = 0
+        for shard in source.manifest().sized(build.stream_loading.threads).shards:
+            if shard.rows is None:
+                return None
+            count += shard.rows
     else:
-        records = records_of(source, read)
-        present = _Present.of(records) if _in_memory(source) else None
-        count = len(records) if present is None else len(present.positions)
+        if _in_memory(source):
+            records = records_of(source, read)
+            present = _Present.of(records)
+            count = len(records) if present is None else len(present.positions)
+        else:
+            count = record_count(source, read)
     for stage in prefix:
         if isinstance(stage, Limit):
             count = min(count, stage.count)
@@ -1083,12 +1075,6 @@ def _held_count(train: Pipeline) -> int:
     return limit.count
 
 
-def _output_batch(pipeline: Pipeline) -> int:
-    """The rows each batch of `pipeline` holds as its reader yields them, which its loader declares
-    and its share pads to."""
-    return next(stage.size for stage in pipeline.stages if isinstance(stage, BatchStage))
-
-
 def _validation_build(build: _Build, validation: Pipeline, read: Read) -> _Build:
     """The build a validation pass of `validation` reads by: training's loading as the chain states it,
     not as training resolved it, sized for its own pass (`_Build.tuned` over `pass_batches`): a reader opens
@@ -1096,7 +1082,7 @@ def _validation_build(build: _Build, validation: Pipeline, read: Read) -> _Build
     process, where training's count started up to a worker a batch of every pass."""
     lowered = priced(validation, _analyzed(validation, read, validation=True), training=False)
     held = dataclasses.replace(build, lowering=lowered, training=False,
-                               batch=_output_batch(validation), named=_own_key(validation))
+                               batch=validation.fixed_batch.size, named=_own_key(validation))
     passed = held.pass_batches(validation) if held.loading.workers == "auto" else None
     return held.tuned(validation, batches=passed)
 
@@ -1463,10 +1449,8 @@ def _drawn_order(build: _Build, pipeline: Pipeline) -> Callable[[int], tuple[tup
     places = _drawn_records(build, pipeline)
     if build.lowering.rooted:
         places = _repeated(places, None, _name(pipeline), build.loading)
-    stage = next(stage for stage in pipeline.stages if isinstance(stage, BatchStage))
-    batched = pipeline.stages.index(stage)
-    after = tuple(range(batched + 1, len(pipeline.stages)))
-    batches = build.placed(places.batch(stage.size, batch_fn=list), pipeline, DataPartition(), after)
+    stage = pipeline.fixed_batch
+    batches = build.placed(places.batch(stage.size, batch_fn=list), pipeline, DataPartition(), pipeline.after_batch)
 
     def record(index: int) -> tuple[tuple[int, ...], int]:
         held = batches[index // stage.size]
@@ -1484,7 +1468,7 @@ def _drawn_records(build: _Build, pipeline: Pipeline) -> pygrain.MapDataset:
     if isinstance(source, Mixture):
         members = [_drawn_records(build.child(index), child) for index, child in enumerate(source.pipelines)]
         return _drawn_after(build, mixed_indexed(members, build.lowering.draws, source.seed), pipeline, 0)
-    repeat = place_of(pipeline)
+    repeat = pipeline.repeat_at
     placed = len(pipeline.stages) if repeat is None else repeat + 1
     if build.lowering.cache is not None and build.lowering.cache >= placed:
         raise ValueError(f"{_name(pipeline)} is cached after its first repeat, where a phase that continues "
@@ -1927,7 +1911,7 @@ def objective_steps(pipeline: Pipeline, objective: ObjectiveData, *, train: bool
     """Put objective record steps on each corpus before its mixture, where the
     mixture is batched as it is; after a mixture's own steps (a preset's
     tokenize and pack over raw stores), on the mixture."""
-    batched = _until(pipeline.stages, (BatchStage, TokenBudget))
+    batched = pipeline.batch_at
     own = any(isinstance(stage, (Map, RandomMap, FlatMap, Filter, Pack, Windows, Native, Batched))
               for stage in pipeline.stages[:batched])
     if isinstance(pipeline.source, Combined) and not own:
@@ -2041,7 +2025,7 @@ def _diagnostic(pipeline: Pipeline, *, records: int | None = None) -> _Host:
         # A non-repeated diagnostic pass, without training's root repeats.
         lowering = _once(lowering)
     # A token budget is fixed-length rows by now (`_budgeted`).
-    build = _build(pipeline, read, loading, batch=_output_batch(pipeline), training=True,
+    build = _build(pipeline, read, loading, batch=pipeline.fixed_batch.size, training=True,
                    lowering=lowering).tuned(pipeline).pooled(pipeline)
     return _Host(build.batches(pipeline, DataPartition()), packed + _batch_steps(pipeline)[0])
 
@@ -2153,8 +2137,9 @@ def fitted[Entry](
     # once, as its read prepares it, and read on from there.
     # Each held chain is measured in the batches it is read in: its own, else training's (`held`), where
     # training states its batch ahead; a token budget's rows are counted as it compiles.
-    trained = (next((stage.size for stage in dataset._chain().stages if isinstance(stage, BatchStage)), None)
-               if isinstance(dataset, Dataset) else dataset.batch)
+    stated_batch = dataset.batching if isinstance(dataset, Pipeline) else None
+    trained = (stated_batch.size if isinstance(stated_batch, BatchStage) else
+               dataset.batch if isinstance(dataset, Loader) else None)
     held_chains = {name: _held_batched(entry._chain(), trained, unbatched=trained is None)
                    for name, entry in (named or {}).items() if isinstance(entry, Dataset)}
     scored = {name: _held_measure(chain, objective) for name, chain in held_chains.items()}
@@ -2265,7 +2250,7 @@ def _endless(chain: Pipeline) -> Pipeline:
         return chain
     source = dataclasses.replace(source, pipelines=tuple(
         _repeated_before_batch(phase, unbatched=False) for phase in source.pipelines))
-    at = _until(chain.stages, (BatchStage, TokenBudget))
+    at = chain.batch_at
     read = [phase._then(*chain.stages[:at]) for phase in source.pipelines]
     if any(map(_reads_on, read)):
         each = tuple(phase if _reads_on(phase) else phase.repeat() for phase in read)
@@ -2280,7 +2265,7 @@ def _repeated_before_batch(chain: Pipeline, *, unbatched: bool) -> Pipeline:
     as it is otherwise (a phase the chain that reads it batches)."""
     if _repeats(chain):
         return chain
-    at = _until(chain.stages, (BatchStage, TokenBudget))
+    at = chain.batch_at
     if at == len(chain.stages) and not unbatched:
         return chain
     return dataclasses.replace(chain, stages=(*chain.stages[:at], Repeat(None), *chain.stages[at:]))
@@ -2289,7 +2274,7 @@ def _repeated_before_batch(chain: Pipeline, *, unbatched: bool) -> Pipeline:
 def _repeats(chain: Pipeline) -> bool:
     """Whether `chain` states a repeat, endless or of a count, or reads on without one (`_reads_on`): a read
     no repeat is added to."""
-    return any(isinstance(stage, Repeat) for stage in chain.stages) or _reads_on(chain)
+    return chain.repeat_at is not None or _reads_on(chain)
 
 
 def _reads_on(chain: Pipeline) -> bool:
@@ -2309,21 +2294,9 @@ def held(dataset: Dataset, *, objective: ObjectiveData | None = None, batch: int
     refused. A pass reads every record: a batch it fills only in part keeps the records it holds,
     filled out with copies its `VALID_ROWS` marks, where a training read would drop them. `measured`
     is the chain as its run's widths measured it (`_held_measure`), which it reads as it stands."""
-    chain = _held_batched(dataset._chain(), batch)
-    if measured is None:
-        measured = _held_measure(chain, objective)
-    elif not measured.branches[0].batched:
-        # Measured before its run's batch was known (`fitted`): batched now, the objective's batch steps
-        # after its batch.
-        def batched(branch: Pipeline) -> Pipeline:
-            branch = _held_batched(branch, batch)
-            return branch if objective is None else _batch_steps_after(branch, objective, train=False)
-
-        measured = dataclasses.replace(measured, branches=tuple(map(batched, measured.branches)))
-    # The chain's own batch is the one it is read in; validation's `batch` adds none to it.
-    return validation(measured.branches[0], batch=1, objective=objective, read=held_read(chain),
-                      loading=chain._loading or _DEFAULT_LOADING, provision=True, seed=seed, widths=widths,
-                      measured=measured)
+    chain = dataset._chain()
+    return validation(chain, batch=batch, objective=objective, read=None, loading=chain._loading or _DEFAULT_LOADING,
+                      provision=True, seed=seed, widths=widths, measured=measured)
 
 
 def _held_batched(chain: Pipeline, batch: int | None, *, unbatched: bool = False) -> Pipeline:
@@ -2331,15 +2304,18 @@ def _held_batched(chain: Pipeline, batch: int | None, *, unbatched: bool = False
     that states neither is refused, or left as it is where it may be (`unbatched`, a batch not yet
     known). It is batched before it is measured (`_held_measure`), so an objective's batch steps follow
     its batch as they do in training."""
-    if not chain.batched:
-        if batch is None and unbatched:
+    stage = chain.batching
+    if stage is None:
+        if batch is not None:
+            return chain.batch(batch, drop_remainder=False)
+        if unbatched:
             return chain
-        if batch is None:
-            raise ValueError(f"{_name(chain)} states no batch; batch it (`.batch(n)`) or give batch=")
-        chain = chain.batch(batch, drop_remainder=False)
-    return dataclasses.replace(chain, stages=tuple(
-        dataclasses.replace(stage, drop_remainder=False) if isinstance(stage, (BatchStage, TokenBudget))
-        else stage for stage in chain.stages))
+        raise ValueError(f"{_name(chain)} states no batch; batch it (.batch(n)) or give batch=")
+    if not stage.drop_remainder:
+        return chain
+    at = chain.batch_at
+    return dataclasses.replace(chain, stages=(*chain.stages[:at], dataclasses.replace(stage, drop_remainder=False),
+                                               *chain.stages[at + 1:]))
 
 
 def held_read(chain: Pipeline, read: Read | None = None, *, provision: bool = True) -> Read:
@@ -2359,7 +2335,7 @@ def _held_measure(chain: Pipeline, objective: ObjectiveData | None) -> _Measured
 def validation(
     pipeline: Pipeline,
     *,
-    batch: int,
+    batch: int | None,
     objective: ObjectiveData | None = None,
     host: tuple[HostStep, ...] = (),
     read: Read | None = "indexed",
@@ -2372,19 +2348,23 @@ def validation(
     """Compile one finite evaluation branch without constructing a training
     stream. With no `read`, the sources choose it (`_preferred_read`); `widths` are the run's static
     widths its steps bind to (`run_widths`), and `measured` the branch as they measured it, batched."""
-    read = read or _preferred_read((pipeline,), provision=provision)
+    read = held_read(pipeline, read, provision=provision)
 
     # One pass reads every record, in the chain's own batches or `batch`'s (`_held_batched`).
     pipeline = _held_batched(pipeline, batch)
     if measured is not None:
-        measured = dataclasses.replace(measured, branches=tuple(
-            _held_batched(branch, batch) for branch in measured.branches))
+        (original,) = measured.branches
+        branch = _held_batched(original, batch)
+        if not original.batched and objective is not None:
+            branch = _batch_steps_after(branch, objective, train=False)
+        if branch is not original:
+            measured = dataclasses.replace(measured, branches=(branch,))
     prepared = _prepared((pipeline,), read, provision=provision, objective=objective, counts=({},),
                          widths=widths, measured=measured)
     (pipeline,) = _made(prepared, read, ({},), training=False)
     packed = _coordinated(pipeline)
     # A token budget is fixed-length rows by now (`_budgeted`).
-    build = _build(pipeline, read, loading, batch=_output_batch(prepared[0]), training=False, seed=seed)
+    build = _build(pipeline, read, loading, batch=prepared[0].fixed_batch.size, training=False, seed=seed)
     return _Held(pipeline, build.tuned(pipeline), packed + _held_steps(pipeline) + host)
 
 

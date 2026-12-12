@@ -619,14 +619,10 @@ class DecisionObjective(Objective[Ratio | Weighted]):
         otherwise."""
         return self._shared
 
-    def _bounds(self, layout: Layout) -> Bounds:
-        """The most rows, questions and options a window of `layout`'s rows packs (`Layout.bounds`)."""
-        return layout.bounds(self.tokenizer, self.specials, self.context_length, self.segments,
-                             self.context_window)
-
     @functools.cached_property
     def _shared_bounds(self) -> Bounds:
-        return self._bounds(self._shared)
+        return self.layout.bounds(self.tokenizer, self.specials, self.context_length, self.segments,
+                                  self.context_window)
 
     @property
     def bounds(self) -> Bounds:
@@ -1011,7 +1007,7 @@ class DecisionObjective(Objective[Ratio | Weighted]):
         if tokenizer not in (None, self.tokenizer):
             raise ValueError("a decision objective lays its rows out with its own tokenizer; "
                              "pass tokenizer= when building it")
-        return self._data(self._shared, self._shared_bounds)
+        return self._data(self.layout, self.bounds)
 
     def _data(self, layout: Layout, bounds: Bounds) -> ObjectiveData:
         """`data` as `layout` lays rows out within `bounds`."""

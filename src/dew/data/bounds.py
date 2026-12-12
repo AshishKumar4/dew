@@ -8,9 +8,8 @@ from __future__ import annotations
 
 import dataclasses
 
-from dew.data.analysis import _name, _steps, _until, rejects
+from dew.data.analysis import _name, _steps, rejects
 from dew.data.pipeline import (
-    BatchStage,
     Configured,
     FlatMap,
     Limit,
@@ -24,7 +23,6 @@ from dew.data.pipeline import (
     Repeat,
     Shuffle,
     Stage,
-    TokenBudget,
     Windows,
     children,
     examples_bound,
@@ -54,7 +52,7 @@ def _bounded(pipeline: Pipeline, examples: int, *, passes: bool = False) -> Pipe
     a pass is counted (`_one_example_until`), before a step that rejects a record it cannot make."""
     if examples < 1:
         raise ValueError(f"examples must be at least 1, got {examples}")
-    batched = _until(pipeline.stages, (BatchStage, TokenBudget))
+    batched = pipeline.batch_at
     if batched == len(pipeline.stages) and not isinstance(pipeline.source, Phases):
         return pipeline
     at = _placement(pipeline, passes=passes, counting=False)
@@ -135,7 +133,7 @@ def _one_example_until(pipeline: Pipeline, *, passes: bool = False) -> int:
     does not decode), so a pass is one walk over the source's records, each read whether or not it decoded,
     its consumption carried on by the next row kept and its rejection counted (`data/rejected/`); a run
     bounded in examples counts those it kept."""
-    batched = _until(pipeline.stages, (BatchStage, TokenBudget))
+    batched = pipeline.batch_at
     return next((index for index, stage in enumerate(pipeline.stages[:batched])
                  if isinstance(stage, (Pack, Windows)) or _expands(stage) or (passes and rejects(stage))),
                 batched)
@@ -145,4 +143,4 @@ def _lays_out(pipeline: Pipeline) -> bool:
     """Whether `pipeline` packs or windows its records itself, before its batch, which its preparation
     may move into its source (`_promoted`), where a bound would come after the windows."""
     return any(isinstance(stage, (Pack, Windows))
-               for stage in pipeline.stages[:_until(pipeline.stages, (BatchStage, TokenBudget))])
+               for stage in pipeline.stages[:pipeline.batch_at])

@@ -11,19 +11,17 @@ import functools
 import itertools
 import threading
 from collections.abc import Iterable, Mapping
-from typing import overload
 
 import grain.python as grain
 import numpy as np
 
 from dew._records import integer, record
 from dew.batch import Batch
-from dew.data.dataset import Ranges
-from dew.data.pipeline import Pipeline, Repeat
+from dew.data.dataset import IndexedRows, Ranges
 from dew.data.shards import Window, passed, permuted, served, shuffled
 
 
-class BlockShuffle(grain.MapDataset[Batch]):
+class BlockShuffle(IndexedRows[Batch]):
     def __init__(self, parent: grain.MapDataset[Batch], sizes: tuple[int, ...], block: int, seed: int):
         super().__init__(parent)
         if not sizes or any(size < 0 for size in sizes) or sum(sizes) == 0:
@@ -78,12 +76,8 @@ class BlockShuffle(grain.MapDataset[Batch]):
             offset -= self._sizes[member]
         raise RuntimeError("physical shard block does not cover its record index")
 
-    @overload
-    def __getitem__(self, index: slice) -> grain.MapDataset[Batch]: ...
-    @overload
-    def __getitem__(self, index: int) -> Batch | None: ...
-    def __getitem__(self, index: int | slice) -> Batch | grain.MapDataset[Batch] | None:
-        return self.slice(index) if isinstance(index, slice) else self._rows[self.index(index)]
+    def record(self, index: int) -> Batch | None:
+        return self._rows[self.index(index)]
 
 
 class WindowShuffle(grain.IterDataset[Batch]):
@@ -404,7 +398,7 @@ class Places:
         return low
 
 
-class Skipping(grain.MapDataset):
+class Skipping(IndexedRows[Batch]):
     """`rows`, the places of a corpus from `start` on, with the places `skipped` left out, its `index`th row
     the `index`th of `rows` that is not among them: a corpus a phase of a global order continues past the
     places the run trained already (`dew.data.lowering._Build.skipped`), each counted by its rank among them,
@@ -418,21 +412,6 @@ class Skipping(grain.MapDataset):
         end = self._start + len(self._rows)
         return len(self._rows) - (self._skipped.below(end) - self._skipped.below(self._start))
 
-    @overload
-    def __getitem__(self, index: slice) -> grain.MapDataset: ...
-
-    @overload
-    def __getitem__(self, index: int) -> Batch: ...
-
-    def __getitem__(self, index):
-        if isinstance(index, slice):
-            return self.slice(index)
+    def record(self, index: int) -> Batch:
         # The place before which `index + 1` places from `start` are not skipped is the one past it.
         return self._rows[self._skipped.free(self._start, index + 1) - 1 - self._start]
-
-
-def place_of(pipeline: Pipeline) -> int | None:
-    """Where a corpus's chain places its records for the phases that continue it
-    (`dew.data.lowering._Build.skipped`): at its first repeat, whose `index`th row is its place `index`; None
-    where it repeats nothing, its places its own rows."""
-    return next((index for index, stage in enumerate(pipeline.stages) if isinstance(stage, Repeat)), None)

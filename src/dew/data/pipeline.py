@@ -20,6 +20,7 @@ from typing import (
     Literal,
     Protocol,
     TypeGuard,
+    cast,
     overload,
     runtime_checkable,
 )
@@ -1385,7 +1386,8 @@ class Dataset:
 
     def _then(self, *stages: Stage) -> Pipeline:
         """This dataset with `stages` after its own."""
-        return dataclasses.replace(self._chain(), stages=(*self._chain().stages, *stages))
+        chain = self._chain()
+        return dataclasses.replace(chain, stages=(*chain.stages, *stages))
 
     def _chain(self) -> Pipeline:
         """This dataset as a store and its stages, a store's being none."""
@@ -1585,8 +1587,7 @@ class Dataset:
     @property
     def batched(self) -> bool:
         """Whether this chain has made its training batch, after which `map` reads batches."""
-        return isinstance(self, Pipeline) and any(isinstance(stage, (BatchStage, TokenBudget))
-                                                  for stage in self.stages)
+        return isinstance(self, Pipeline) and self.batch_at < len(self.stages)
 
     def shuffle(
         self, seed: int = 0, *, window: int | None = None, block_shards: int | None = None,
@@ -1874,8 +1875,29 @@ class Pipeline(Dataset):
     """The calls of `pipe` that made its stages (`Piped`), outermost last, which a run's record writes. No
     plan's identity holds them."""
 
-    def _then(self, *stages: Stage) -> Pipeline:
-        return dataclasses.replace(self, stages=(*self.stages, *stages))
+    @functools.cached_property
+    def batch_at(self) -> int:
+        """The first batch or token budget, or the end of this chain's record stages."""
+        return next((at for at, stage in enumerate(self.stages) if isinstance(stage, (BatchStage, TokenBudget))),
+                    len(self.stages))
+
+    @property
+    def batching(self) -> BatchStage | TokenBudget | None:
+        return cast(BatchStage | TokenBudget, self.stages[self.batch_at]) if self.batched else None
+
+    @property
+    def fixed_batch(self) -> BatchStage:
+        """The batch of a prepared, batched chain, after token budgets have been resolved."""
+        return cast(BatchStage, self.stages[self.batch_at])
+
+    @functools.cached_property
+    def after_batch(self) -> tuple[int, ...]:
+        return tuple(range(self.batch_at + 1, len(self.stages)))
+
+    @functools.cached_property
+    def repeat_at(self) -> int | None:
+        """Where a corpus starts its next pass, if it repeats."""
+        return next((at for at, stage in enumerate(self.stages) if isinstance(stage, Repeat)), None)
 
     @property
     def writes_workers(self) -> bool:

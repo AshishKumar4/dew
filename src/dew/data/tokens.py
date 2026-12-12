@@ -4,9 +4,7 @@ the window placements packs plan by are `dew.data.placement`'s."""
 from __future__ import annotations
 
 from collections.abc import Hashable, Mapping, Sequence
-from typing import overload
 
-import grain.python as pygrain
 import numpy as np
 
 from dew.batch import Batch
@@ -174,30 +172,6 @@ def packed_window(chunks: Sequence[Batch], window: int) -> Batch:
         laid.add(0, chunk)
     (packed,) = laid.windows()
     return packed
-
-
-class _WrappingDataset(pygrain.MapDataset[Batch]):
-    """A dataset read by index, whose index wraps into its own length.
-
-    grain's slice is the sharding and windowing API (`ds[shard::count]`), and
-    an index past the end wraps, so `repeat` is a length change. Both are
-    answered here and a subclass reads one record through `record`.
-    """
-
-    def record(self, index: int) -> Batch:
-        """The record at `index`, which is inside this dataset's length."""
-        raise NotImplementedError
-
-    @overload
-    def __getitem__(self, index: slice) -> pygrain.MapDataset[Batch]: ...
-
-    @overload
-    def __getitem__(self, index: int) -> Batch: ...
-
-    def __getitem__(self, index: int | slice) -> Batch | pygrain.MapDataset[Batch]:
-        if isinstance(index, slice):
-            return self.slice(index)
-        return self.record(index % len(self))
 
 
 def common_prefix(first: Sequence[Hashable], second: Sequence[Hashable]) -> int:
