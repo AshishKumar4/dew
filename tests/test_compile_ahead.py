@@ -460,13 +460,8 @@ each buffer of a value a parameter is then larger than one microbatch's activati
 
 @pytest.mark.parametrize(("generation", "dtype"), ACCUMULATION_CELLS)
 def test_an_accumulating_step_holds_its_gradient_sum_and_no_other_buffer_a_parameter(generation, dtype):
-    """Row 1900: a step that pools four microbatches into a commit, compiled ahead for a GPU, holds beyond the
-    step that commits each one its window's gradient sum, a value a parameter in the parameter's dtype, among
-    its arguments, and no more temporaries than one microbatch's activations, nor more at its peak, outputs
-    included, as XLA's memory analysis of both programs states them. A resident copy of the parameters, a
-    second gradient buffer or a narrow copy kept beside the sum, each two bytes a parameter or more, exceeds
-    that: row 1661's 14 GB on a 4B run surfaced only on a GPU, and this finds its kind on a CPU host. Its need
-    holds the window its builder outputs twice at most (row 12400)."""
+    """A window retains its gradient sum. A second parameter-sized copy or a second sum would
+    exceed the measured activation bound, even with room for replay rows and narrow weights."""
     from dew.training.ahead import compile_ahead
 
     model = models.build("causal_transformer", vocab_size=VOCAB, **WIDE_MLP, num_kv_heads=2, dtype=dtype)
@@ -488,9 +483,7 @@ def test_an_accumulating_step_holds_its_gradient_sum_and_no_other_buffer_a_param
     assert 0 < activations < gradient / 2
     # The window's arguments: its gradient sum, and at most a token row a microbatch it holds to replay.
     assert window.argument_bytes - one.argument_bytes <= gradient + held
-    # Its temporaries beside the committing step's: fewer than the smallest buffer the cell catches, a narrow
-    # copy's two bytes a parameter (XLA's schedule for a stated memory may hold a microbatch's working set
-    # longer, so not one microbatch's activations).
+    # Even a second copy in bf16 would exceed the permitted temporary growth.
     narrow = 2 * sum(leaf.size for leaf in jax.tree.leaves(shapes))
     assert window.temp_bytes - one.temp_bytes < narrow
     # Its whole peak, outputs aliasing no argument: the sum and rows beside the step's, less a narrow copy.
@@ -702,7 +695,7 @@ def _cpu_fit(path, count, *, build):
     from dew.training import ahead
     from dew.training.distributed import under_numerics
 
-    fit = dict(steps=3, eval_every=2, log_every=1)
+    fit = {"steps": 3, "eval_every": 2, "log_every": 1}
 
     def validation():
         # A one-shot generator per pass. The second, smaller batch needs its own program.
@@ -729,7 +722,7 @@ def _cpu_fit(path, count, *, build):
                 saved.save(path)
                 assert saved.built is not None and saved.built.memory is not None
                 assert saved.built.memory >= saved.peak_bytes
-            return
+            return None
         with Compiles(None) as compiles:
             state = trainer.fit(data, **fit)
         return [int(state.updates), trainer.plan["probes"][0]["ahead"], _no_step_build(compiles)]
@@ -755,16 +748,17 @@ def test_programs_built_for_the_host_cpu_load_onto_it_whatever_the_process_lists
     ran = programs.loaded()["doubled"](x)
     assert ran.devices() == {host[0]} and np.asarray(ran).tolist() == [0.0, 2.0, 4.0, 6.0]
     monkeypatch.undo()
-    for count in (1, 2):
-        def run(mode):
-            return process_support.fresh(
-                "import json, sys; from test_compile_ahead import _cpu_fit; "
-                "print(json.dumps(_cpu_fit(sys.argv[1], int(sys.argv[2]), build=sys.argv[3]=='build')))",
-                str(tmp_path / f"step-{count}"), str(count), mode, platforms="cpu",
-                flags=process_support.device_flags(1), variables={"JAX_ENABLE_COMPILATION_CACHE": "false"})
 
-        run("build")
-        updates, loaded, compiled = run("consume")
+    def run(count, mode):
+        return process_support.fresh(
+            "import json, sys; from test_compile_ahead import _cpu_fit; "
+            "print(json.dumps(_cpu_fit(sys.argv[1], int(sys.argv[2]), build=sys.argv[3]=='build')))",
+            str(tmp_path / f"step-{count}"), str(count), mode, platforms="cpu",
+            flags=process_support.device_flags(1), variables={"JAX_ENABLE_COMPILATION_CACHE": "false"})
+
+    for count in (1, 2):
+        run(count, "build")
+        updates, loaded, compiled = run(count, "consume")
         assert updates == 3 and loaded
         assert not compiled, compiled
 

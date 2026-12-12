@@ -1763,7 +1763,7 @@ def _planned_ahead[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Ba
     try:
         with _targeted(trainer, batch, what="compile_ahead",
                        platforms=(frozenset({"gpu"}), frozenset({"tpu"}))) as targeted:
-            devices, generation, capacity, start, kind = targeted
+            devices, start = targeted.devices, targeted.start
             target = gpu_target()
             # A fresh run's start compiles beside its step's planning, which reads none of it.
             from dew.training.distributed import start_compiling
@@ -1779,7 +1779,7 @@ def _planned_ahead[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Ba
     except Unlowerable as refused:
         raise refused.refusing("step") from refused
     built = BuildTarget.built(target, len(devices), None, topology=topology, chips=tpu_chips(devices),
-                              device_kind=kind)
+                              device_kind=targeted.kind)
     return _packaged(trainer, targeted, planned, starts, built, target, began)
 
 
