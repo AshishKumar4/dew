@@ -72,7 +72,7 @@ def test_a_single_replica_diloco_run_between_syncs_trains_as_a_plain_run():
         for mine, theirs in zip(jax.tree.leaves(getattr(diloco.inner, field)),
                                 jax.tree.leaves(getattr(plain, field)), strict=True):
             np.testing.assert_array_equal(np.asarray(mine)[0], np.asarray(theirs), err_msg=field)
-    # Two groups, two microbatches per group. The first group consumes rows 1–4 and the second 5–8.
+    # Both halves of a group's contiguous share contribute to its update.
     grouped = trainer(2, diloco=DiLoCo(every=2), optimizer=optax.sgd(1.), objective=ExampleWeights(),
                       split=2).fit(dataset(), steps=1)
     expected = -np.arange(1, BATCH + 1).reshape(2, -1).mean(axis=1)
