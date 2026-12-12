@@ -69,6 +69,7 @@ from dew.training.memory import (
     LiveSet,
     MemoryMiss,
     admitted_or_missed,
+    ceiling_headroom,
     code_bytes,
     compile_limit,
     compiled_if_it_fits,
@@ -175,6 +176,8 @@ class Candidate:
     """Trace supplying named residuals for the forecast."""
     share: float = 1.0
     """The share of a microbatch's rows a device holds, its batch's leading leaf as placed."""
+    queued: int = 0
+    """The part of held reserved for full prefetched batches, independent of split and rung."""
 
     def new_window(self, state: TrainState) -> Accumulation | None:
         """Only a fresh or empty, incompatible window needs the planned allocation."""
@@ -617,13 +620,9 @@ def priced(rung: Rung, start: Rung, profile: LiveProfile, bank: int, tiled: Tile
 
 
 def predicted_short(rung: Rung, measured: Sequence[tuple[Rung, int]], start: Rung) -> int | None:
-    """What `rung`, a place of the ladder past the start's narrow copies (their drop, a head's tile, XLA's
-    defaults), is predicted to fall short by from what the search measured (`measured`: each rung asked and
-    the least it fell short by): its remat's shortfall at the start's copies, head and options, less what each
-    way it differs from those frees, as measured at another remat asked both ways. None where any of it is
-    unmeasured: the place is asked as the ladder orders it. A place predicted short is asked after every other
-    (`FitSearch.searched`), never dropped: XLA schedules each place anew, so a prediction orders the search
-    and decides nothing (row 12463)."""
+    """Subtract the savings measured at other remat levels from this one's shortfall.
+    Unmeasured head or copy changes retain ladder order. Credit a change of XLA options only
+    after measuring a pair. An estimate can defer a compile but never exclude a plan."""
     def short(at: Rung) -> int | None:
         return next((bytes_ for asked, bytes_ in measured if asked == at), None)
 
@@ -644,6 +643,10 @@ def predicted_short(rung: Rung, measured: Sequence[tuple[Rung, int]], start: Run
                       if _changed(asked, undone) == made and (other := short(undone(asked))) is not None),
                      None)
         if found is None:
+            # Different scheduling may help, but until a pair measures that saving prefer
+            # alternatives that actually shrink the graph over a change of XLA defaults.
+            if rung.xla_defaults != undone(rung).xla_defaults:
+                continue
             return None
         predicted -= max(found, 0)
     return predicted
@@ -996,32 +999,16 @@ class _NoneFits(Exception):
 
 @dataclasses.dataclass
 class Parting:
-    """Where a climb asks a rung with its joined Newton-Schulz stacks parted (`released(1)`), as each rung
-    asked joined misses: at once where no process fell short there by more than the stacks hold by count
-    (`estimate`, `dew.newton_schulz.joined_bytes`), else once every rung asked joined has missed (`deferred`,
-    `FitSearch.searched`), as a count orders the asks and rules none out (XLA's buffers can hold more than it
-    counts: a spectral preconditioning's SVD). Each rung's own: one parted leaves the next rung asked joined
-    first, which may fit as it is, and one whose parting freed nothing leaves the next rung's to its own miss
-    (row 12463). A parted rung's miss measures what parting freed (`measured`), which then stands in for the
-    count: parting that freed nothing is asked at no later rung at once, every joined rung asked first, so a
-    climb that fits joined higher up asks no parted step past its start."""
+    """Try parting the Newton-Schulz stacks early only if it could cover the miss on every rank.
+    A measured pair replaces the joined-byte estimate. A spectral update can need SVD workspace
+    beyond that estimate, so keep every deferred variant available before refusing a run."""
     estimate: int
-    """What the step's joined stacks free where parted: their count (`joined_bytes`), every process's the
-    same, until a parted rung measures it (`measured`); 0 where it joins none."""
     gather: Callable[[object], list]
-    """How every process's verdict is read (`FitSearch.gather`), so each asks the same rungs."""
     deferred: list[Rung] = dataclasses.field(default_factory=list)
-    """The parted variants a miss past the count left for the climb's end, in the order it reached them."""
     futile: bool = False
-    """Whether a parted rung's miss measured parting to free nothing on some process (`measured`)."""
 
     def after(self, rung: Rung, shortfall: int | None, updating: int | None = None) -> Rung | None:
-        """`rung`, asked joined and missed by `shortfall` (None where it measured no miss), parted, where it
-        is asked at once: every process's miss measured and within what parting frees, which no parted rung
-        measured to free nothing, and which is no more than the miss's peak holds of the update's own values
-        (`updating`, `LiveSet.updating`: the stacks are the update's, so a peak in the forward or the backward
-        holds none of them, and parting lowers no such peak; row 12463); None where its parted variant is
-        deferred, or where the step joins no stacks or its rung parts them already."""
+        """Only the update's buffers at the peak can shrink when the optimizer parts its stacks."""
         if not self.estimate or rung.ns_group is not None:
             return None
         parted = dataclasses.replace(rung, ns_group=1)
@@ -1267,16 +1254,9 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         return self.found(split), tuple(self.probes)
 
     def above(self, candidates: Sequence[int], split: int) -> tuple[Probe, ...]:
-        """Past the admitted plan at `split`, each rung above it that fits at fewer of `candidates` than every
-        plan before it, at the fewest that fit there, compiled: the plans a run's speed is chosen among
-        offline (`dew.training.ahead.compile_ahead`'s frontier). A rung at as many microbatches as one below
-        it recomputes more for none fewer, which no speed favours, so it is not compiled; a remat rung takes
-        the run's own head again (`recompute_more`), so a rung may fit at fewer than the one before it, and
-        the search reads the ladder to its end, or until a rung fits at the fewest. Where the ladder's top
-        fits, the plan or a rung found (its head policies after it moving `current` on), its sibling that
-        offloads the residuals it would recompute (`remat_offloaded`) is compiled at the last top that fit,
-        its modules and head policy put back first: as many device bytes, another speed (row 1932). The
-        objective is left at the last rung read, the run's to restore."""
+        """List frontier rungs that fit at fewer microbatches than all preceding fits.
+        Remat restores the model's original head, so check higher rungs even after a miss. Try
+        offloading at the last fitting top rung with its exact head settings restored."""
         # A frontier rung that misses is no checkpoint's rung missing (`fits_here`).
         self.resumed = None
         admitted, plan = self.rung_now(), self.current()
@@ -1529,6 +1509,16 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         if key in self.lowered and any(probe.split == split and probe.rung == rung
                                        and not probe.fits for probe in self.probes):
             return False
+        # A forecast alone never skips the coarser check. Even with no scratch and perfect
+        # donation it needs the same queued batches as the measured fit. Placement can free
+        # buffers, so this shortcut applies only to the placed search, never its first probe.
+        if self.unplaced is None and not self.frontier:
+            finer = next((program[0] for n, program, *_ in self.fits_at.values() if n > split), None)
+            if finer is not None:
+                room = ceiling_headroom(local_devices(self.mesh), 0, finer.queued, 0)
+                if any(self.gather(room is not None and room < 0)):
+                    _log.info("split %d cannot hold even the queued inputs", split)
+                    return False
         ledger, recorded = self.initial or (_ProbeCosts(), Recorded())
         self.initial = None
         with recording(recorded), ledger.measuring():
@@ -1627,17 +1617,8 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
 
     def ladder(self, start: Rung, narrow: bool, ns_group: int | None, *, remat_set: bool,
                defaults: tuple[bool, ...]) -> list[list[Rung]]:
-        """The rungs above `start`, where the search began, by remat rung, least recomputation first: the
-        places the one climb visits from `start` (`recompute_more`: at each remat rung its head's rungs, then
-        the next remat rung with its head back at the run's tile), each under the step's options and then
-        under XLA's defaults where those are another program (`compiled_options`: the Triton GEMM fusions they
-        keep can take fewer temporaries, sm89), each reading the narrow copies where `narrow` and joining its
-        Newton-Schulz stacks `ns_group` at a time. A run that states its remat has its head's rungs alone
-        (docs/design/training.md, every choice can be overridden). The rungs at `start`'s remat and head are
-        left out, asked already; the objective is read from `start` and left there, wherever the search stood
-        before. `remat_set` states whether the run set its remat (`remat_stated`) and `defaults` the options
-        each place is asked under (`own_defaults`): the search's own, or another run's state's where a caller
-        reads the ladder for it (`below`)."""
+        """Group unasked head and XLA alternatives by increasing remat, restoring the objective
+        afterwards. A user-pinned policy allows only the head changes within that policy."""
         self.at(start)
         places = [Rung.of(self.objective, xla_defaults=False, narrow=narrow, ns_group=ns_group)]
         while recompute_more(self.objective, self.base) and not self.past_selective():
@@ -1744,8 +1725,6 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             return self.kept_walked(candidates, first, rung, after)
 
         narrow, group = self.narrow, self.ns_group
-        # What its joined Newton-Schulz stacks hold by count, every process's the same (0: it joins none, or
-        # its run states their group): what orders each rung's parted variant (`Parting`).
         parting = self.parting = Parting(self.stacks_count() if group is None else 0, self.gather)
 
         def parted(rung: Rung) -> int | None:
@@ -1792,12 +1771,26 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                 split = parted(rung)
             if split is not None:
                 return split
+
+        def alternatives(defaults):
+            return (rung for places in self.ladder(start, narrow, group, remat_set=self.remat_set,
+                                                    defaults=defaults) for rung in places)
+
         if narrow and any(candidate.copies for candidate in self.lowered.values()):
+            # Where even removing the entire copy bank and all its casts would leave the
+            # measured peak over budget, try the unmeasured heads before the copy-only variant.
+            dropped = dataclasses.replace(start, narrow=False)
+            if dropped not in self.asked and any(self.gather(self.copies_short(named[0]))):
+                for rung in alternatives((False,)):
+                    if rung in self.asked:
+                        continue
+                    split = ask(rung, "trying a smaller head before dropping copies: %s") or parted(rung)
+                    if split is not None:
+                        return split
             split, narrow = self.without_copies(start, named, ask, parted)
             if split is not None:
                 return split
-        rungs = [rung for places in self.ladder(start, narrow, group, remat_set=self.remat_set,
-                                                defaults=self.own_defaults()) for rung in places]
+        rungs = list(alternatives(self.own_defaults()))
         if (split := self.past_copies(rungs, start, named, ask, parted)) is not None:
             return split
         # Parting estimates only change the order. Try every deferred variant before refusing.
@@ -1813,25 +1806,18 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
     def jumps(self, start: Rung, narrow: bool, group: int | None, candidates: Sequence[int], named: list[str],
               ask: Callable[[Rung, str, int], int | None], parted: Callable[[Rung], int | None]
               ) -> tuple[int | None, list[Rung]]:
-        """The split the place `start`'s schedule reads as fitting fits at (`jumped`, `asked_jump`), asked
-        joined and then parted (`parted`), and where it misses, the next place past it that its own schedule
-        reads as fitting, once; with the places asked, the objective left at `start` where both missed. Its
-        compile states the schedule the start's priced, with what it moved, against what it fell short by
-        (#5015)."""
+        """Price one jump from the starting miss, and on a miss there, one from that new schedule."""
         jumped: list[Rung] = []
-        jump = self.jumped(start, narrow, group, candidates, named[0])
-        if jump is None:
-            return None, jumped
-        if (split := self.asked_jump(jump, candidates, named, ask) or parted(jump.rung)) is not None:
-            return split, jumped
-        jumped.append(jump.rung)
-        again = self.jumped(jump.rung, narrow, group, candidates, named[self.asked.index(jump.rung)])
+        source = start
+        for _ in range(2):
+            jump = self.jumped(source, narrow, group, candidates, named[self.asked.index(source)])
+            if jump is None:
+                break
+            if (split := self.asked_jump(jump, candidates, named, ask) or parted(jump.rung)) is not None:
+                return split, jumped
+            source = jump.rung
+            jumped.append(source)
         self.at(start)
-        if again is None:
-            return None, jumped
-        if (split := self.asked_jump(again, candidates, named, ask) or parted(again.rung)) is not None:
-            return split, jumped
-        jumped.append(again.rung)
         return None, jumped
 
     def gathers(self, executable: jax.stages.Compiled | None) -> Mapping[str, float] | None:
@@ -2025,24 +2011,19 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
 
     def start_walked(self, candidates: Sequence[int], first: int
                      ) -> tuple[int | None, tuple[int, int] | None]:
-        """The split the start's rung fits at from `candidates[first]` (`walked`, `after`), or None and where
-        its walk goes on. The policy: split first, no recomputation before remat. A finer split of the start's
-        rung recomputes nothing (a remat rung pays about a third of a forward again), so where every process's
-        miss computes a split above it as fitting (`MemoryMiss.room_at`), that split is the next compile,
-        itself a predicted fit; at its first miss that some process computes none so, the walk stops there for
-        the place the start's schedule reads as fitting (`jumped`: its remat, tile and copies priced jointly),
-        its next split (`after`'s) left to ask past that place's miss, with the index that missed; None where
-        it walked every split it reaches."""
-        resumed: list[tuple[int, int]] = []
+        """Walk finer splits first while any is predicted to fit without remat.
+        Otherwise try the priced jump and keep the next split and measured lower bound for later."""
+        resumed: tuple[int, int] | None = None
 
         def after(index: int) -> int | None:
+            nonlocal resumed
             following, predicted = self.forecast(candidates, index)
-            if following is not None and not resumed and not predicted:
-                resumed.append((following, index))
+            if following is not None and not predicted:
+                resumed = following, index
                 return None
             return following
 
-        return walked(candidates, first, self.fits_here, after), next(iter(resumed), None)
+        return walked(candidates, first, self.fits_here, after), resumed
 
     def untried(self, candidates: Sequence[int], jumped: Sequence[Rung], fits: Callable[[int], bool]
                 ) -> int | None:
@@ -2057,12 +2038,26 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                     return split
         return None
 
+    def copies_short(self, rung: str) -> bool:
+        """Would every measured split of this rung still miss after releasing its narrow copies?
+        The allocator counts their resident bank once and strands temporary casts like other scratch."""
+        seen = False
+        for probe in self.probes:
+            if probe.rung_key != rung:
+                continue
+            live = self.live.get((rung, probe.split))
+            if live is None or probe.headroom is None or probe.fits:
+                return False
+            bank = self.lowered[probe.split, rung].prepared.compute
+            casts = sum(size for size, op, _ in live.made if COPIES_SCOPE in op)
+            if placed_bytes(bank) + casts * self.factor >= -probe.headroom:
+                return False
+            seen = True
+        return seen
+
     def without_copies(self, start: Rung, named: list[str], ask: Callable[[Rung, str], int | None],
                        parted: Callable[[Rung], int | None]) -> tuple[int | None, bool]:
-        """The split the start's rung fits at without its narrow copies, two bytes a parameter held all run
-        for 1-2% of a step, where no recomputation fits with them, and whether the climb past it reads them:
-        asked once (the jump may have asked it already, `jumped`'s copy-only release), then parted (`parted`);
-        `named` names each rung asked (`asked`), `ask` asks one."""
+        """Try the copy-only release once. Its measured benefit decides whether later rungs keep copies."""
         dropped = dataclasses.replace(start, narrow=False)
         split = None if dropped in self.asked else ask(
             dropped, "the step does not fit the devices with its narrow copies; compiling it again without "
@@ -2331,14 +2326,8 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
 
     def by_shortfall(self, rungs: list[Rung], missed: tuple[int, LiveSet] | None
                      ) -> tuple[list[Rung], Rung | None]:
-        """`rungs`, least recomputation first, from the first whose statement (`RecomputeStatement`) frees at
-        least what the start was short by (`missed`): repriced over the start's whole schedule where its
-        compile states it, the values its forward made that the rung drops taken out of every position
-        (`LiveSet.frees`, the second-compile target: the peak they leave is wherever it then falls), else
-        those values' bytes at its peak. The rungs before it, which free less, are asked after the rest, so
-        the climb asks first the one the miss reads as fitting, its compile the judge. As they are where the
-        miss read no live set or a rung states nothing, on any process (`gather`); with the rung the miss read
-        first, None where it read none."""
+        """Start with the lightest remat whose named drops cover the measured deficit on every rank.
+        Use the original order if any rank lacks evidence. A miss still leaves lighter rungs available."""
         stated = [_stated(rung) for rung in rungs]
         dropped = ([] if missed is None or None in stated
                    else [missed[1].frees(said.drops) for said in stated if said is not None])

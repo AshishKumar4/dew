@@ -124,21 +124,6 @@ def test_a_trace_it_cannot_read_fails_its_export_after_its_manifest_says_so(tmp_
     assert written["capture_status"] == "failed" and written["capture_errors"], written
 
 
-def test_a_capture_without_reports_keeps_its_trace_and_manifest_and_needs_no_xprof(tmp_path):
-    """A capture whose reader reads its trace alone (`reports=False`), as a benchmark's device timeline
-    and XLA's profile-guided estimates do, keeps its trace and its manifest and writes no report, so it
-    neither needs XProf nor spends a report's conversion (row 2932)."""
-    with dew.Profiler(tmp_path, reports=False) as profiler:
-        jax.block_until_ready(work())
-    (capture,) = profiler.captures
-    written = manifest(capture)
-    assert (written["capture_status"], written["export_status"], written["reports"]) == (
-        "completed", "completed", [])
-    assert "xprof" not in written["versions"]
-    assert not (capture / "reports").exists()
-    assert trace_files(capture, "plugins/profile/*")
-
-
 def test_a_profile_counts_overlapped_collectives_once_and_the_gaps_as_idle():
     """Two 10 ms steps with fully overlapped communication and a 5 ms gap span 25 ms on both devices."""
     from dew.training.profiling import ProfileReport, device_figures
@@ -223,6 +208,10 @@ def test_a_runs_window_without_reports_exports_no_executables_hlo(tmp_path, monk
         with profiler:
             jax.block_until_ready(work())
         (capture,) = profiler.captures
+        written = manifest(capture)
+        assert (written["capture_status"], written["export_status"], written["reports"]) == (
+            "completed", "completed", [])
+        assert "xprof" not in written["versions"] and not (capture / "reports").exists()
         (plane,) = trace_files(capture, "plugins/profile/*")
         return Path(__file__).name.encode() in plane.read_bytes()
 

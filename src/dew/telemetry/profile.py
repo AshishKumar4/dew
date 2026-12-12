@@ -540,6 +540,9 @@ def _export(capture: Path, converter: _Converter | None, metadata: dict[str, JSO
     metadata["capture_status"] = "failed" if failures or inspected else "partial" if reasons else "completed"
     metadata["capture_errors"] = [str(error) for error in [*failures, *inspected]]
     metadata["capture_reasons"] = [*reasons]
+    if reasons:
+        # A device tracer can decline a subscription without raising from JAX's start_trace.
+        _logger.warning("Incomplete profile at %s: %s", capture, "; ".join(reasons))
     stopped = bool(failures)
     try:
         if converter is None:

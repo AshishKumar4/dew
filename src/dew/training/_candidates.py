@@ -533,10 +533,10 @@ def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Trai
     made = ([] if prepared.compute is None or holds_copies(state.compute, copies,
                                                            prepared.compute.get(GATHERED_COPY))
             else [prepared.compute])
-    held = built = 0
+    held = built = queued = 0
     if mesh is None:
         held, built = allocation((made, fresh))
-        held += prefetched_bytes(batch, placement, stepping.shape.prefetch)
+        queued = prefetched_bytes(batch, placement, stepping.shape.prefetch)
     jitted = step_program(stepping, shapes, copies, shardings, placement, replicated, split)
     part = jax.ShapeDtypeStruct((), jnp.int32, sharding=replicated)
     # The batch as shapes with the placement it is read under, whoever lowers it: a lowering over the host
@@ -581,7 +581,8 @@ def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Trai
         lowered = made.lower(lowering_platforms=platforms)
         kernels = kernel_report(found, lowered)
         traced = _Traced(made, tuple(found))
-    candidate = Candidate(micro, shapes, copies, shardings, prepared, held, built, lowered, kernels,
+    candidate = Candidate(micro, shapes, copies, shardings, prepared, held + queued, built, lowered, kernels,
+                          queued=queued,
                           joined=max(joined, default=0), head_product=products[-1] if products else None,
                           traced=programs[-1] if programs else None, share=_rows_share(given))
     return candidate, traced
