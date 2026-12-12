@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import ClassVar
 
 import jax
 import numpy as np
@@ -164,7 +165,7 @@ def test_a_source_prefers_its_portable_tokenizer_and_scopes_trust_to_the_reader(
     import huggingface_hub.constants as hub
     from etils import epath
 
-    from dew.data.text import HFTokenizer, held_copy, load_tokenizer, tokenizer_for
+    from dew.data.text import HFTokenizer, held_copy, load_tokenizer
     from dew.decision.layout import SegmentLayout, Specials
     from dew.decision.objective import tokenizer_of
     from dew.decision.task import DecideSettings, _held_processor
@@ -194,66 +195,59 @@ def test_a_source_prefers_its_portable_tokenizer_and_scopes_trust_to_the_reader(
         shutil.copy(SOURCE / file, portable)
 
     def read(path, *, trust=False):
-        processor = Pretrained.load(repo, revision=path.parent.name, subfolder="model", text_only=True,
-                                    weights=False, trust_remote_code=trust).processor
+        model = Pretrained.load(repo, revision=path.parent.name, subfolder="model", text_only=True,
+                                weights=False, trust_remote_code=trust)
+        processor = model.processor
         assert processor is not None
         reader = tokenizer_of(processor)
         assert isinstance(reader, HFTokenizer)
-        return processor.reference, reader
+        return model.model, processor.reference, reader
 
     expected = load_tokenizer(str(SOURCE), local_files_only=True).encode("hello")
-    local_reader, standard = read(alternate)
+    _, local_reader, standard = read(alternate)
     assert local_reader is load_tokenizer(str(portable), local_files_only=True)
     assert standard.encode("hello") == expected
-    loaded, custom = read(source, trust=True)
+    model, loaded, custom = read(source, trust=True)
     assert loaded is load_tokenizer(str(source), local_files_only=True, trust_remote_code=True)
     assert custom.encode("hello") == [13]
-    ordinary, safe = read(source)
+    _, ordinary, safe = read(source)
     assert ordinary is load_tokenizer(str(source), local_files_only=True)
     assert safe.encode("hello") == expected != [13]
 
-    # The run can supply a different implementation under the same class name. Trusting
-    # only the original repository must not allow the run's code to execute.
+    # The run can supply different code under the same class name.
     run = str(tmp_path / "run")
     changed = Path(shutil.copytree(source.parent, tmp_path / "changed"))
     module = changed / "model" / "local.py"
     module.write_text(module.read_text().replace("[13]", "[17]"))
-    files = source_files(SourceReference(str(changed), remote_code=True))
-    _hold(run, lambda: epath.Path(changed), files)
-    copied = held_copy(run, files)
-    assert copied is not None
-    settings = DecideSettings({}, SegmentLayout.marker_row(), Specials(None, 10, 0, "M", 255), None,
+    def stored(path):
+        files = source_files(SourceReference(str(path), remote_code=True))
+        _hold(run, lambda: epath.Path(path), files)
+        return files
+
+    settings = DecideSettings({}, SegmentLayout.marker_row(), Specials(None, 10, 0, "M", 255), custom.name,
                               SourceReference(repo, source.parent.name, "model", remote_code=True),
-                              processor_files=files)
-    model = Pretrained.load(SOURCE, text_only=True, weights=False).model
+                              processor_files=stored(changed), tokenizer_files=stored(module.parent),
+                              tokenizer_subfolder=custom.subfolder)
+    copied = held_copy(run, settings.processor_files)
 
     def encoded():
-        held = _held_processor(run, settings, model)
-        assert held is not None
-        reader = tokenizer_of(held)
+        reader = tokenizer_of(_held_processor(run, settings, model))
         assert reader is not None
         return reader.encode("hello")
 
-    assert encoded() == [13] and not trusts_source(copied)
-    text = changed / "model"
-    hashed = source_files(SourceReference(str(text), remote_code=True))
-    _hold(run, lambda: epath.Path(text), hashed)
-    pinned = tokenizer_for(custom.name, held=run, files=hashed, subfolder=custom.subfolder)
+    assert copied is not None and encoded() == [13] and not trusts_source(copied)
     monkeypatch.chdir(tmp_path)
     Path(repo).mkdir(parents=True)
     with pytest.raises(ValueError):
-        pinned.encode("hello")
+        settings.reader(run).encode("hello")
     with pytest.raises(ValueError):
         encoded()
     trust_sources((run,))
     assert encoded() == [17] and not trusts_source(copied)
-    assert pinned.encode("hello") == [17]
+    assert settings.reader(run).encode("hello") == [17]
 
-    def recorded(tokenizer):
-        run = RunProcessor(tokenizer)
-        return recorded_tokenizer(run), recorded_files(run), tokenizer.subfolder
-
-    manifest = json.dumps([recorded(custom), recorded(standard)])
+    manifest = json.dumps([(recorded_tokenizer(RunProcessor(t)), recorded_files(RunProcessor(t)), t.subfolder)
+                           for t in (custom, standard)])
     other = cache.rename(tmp_path / "second")
     restore = """import json, sys
 import pytest
@@ -270,7 +264,8 @@ with pytest.raises(ValueError):
 trust_sources((sys.argv[2],))
 assert opened(custom) == [13] and opened(portable) == expected
 """
-    subprocess.run([sys.executable, "-c", restore, manifest, repo, json.dumps(expected)], check=True, cwd=other,
+    subprocess.run([sys.executable, "-c", restore, manifest, repo, json.dumps(expected)],
+                   check=True, cwd=other,
                    env={**os.environ, "HF_HUB_CACHE": str(other), "HF_HUB_OFFLINE": "1"})
 
 
@@ -293,15 +288,12 @@ def test_a_lineage_candidate_computing_a_releases_logits_and_not_its_gradients_i
 
 class TabledConfig(LlamaConfig):
     model_type = "tier2-unshrunk-table"
-
-    def __init__(self, table_rows: int = 1 << 25, **fields):
-        self.table_rows = table_rows
-        super().__init__(**fields)
+    table_rows = 1 << 25
 
 
 class TabledLlama(LlamaForCausalLM):
     config_class = TabledConfig
-    builds: list[str] = []
+    builds: ClassVar[list[str]] = []
 
     def __init__(self, config):
         super().__init__(config)

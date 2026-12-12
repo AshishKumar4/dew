@@ -104,14 +104,7 @@ from dew.nn.numerics import Numerics, numerics_of
 from dew.nn.protocols import MediaWrapper
 from dew.nn.sharding import boxed, current_boxes
 from dew.objectives.base import SavedTask
-from dew.registry import (
-    ModelConfig,
-    from_record,
-    projectors,
-    record_fields,
-    resolve_dtype,
-    towers,
-)
+from dew.registry import ModelConfig, from_record, projectors, record_fields, resolve_dtype, towers
 from dew.sampling.text import Sampling
 
 if TYPE_CHECKING:
@@ -1562,7 +1555,8 @@ def load_processor(source: sources.SourceReference, model: nn.Module, *, run: st
     """Reload the original processor or its authorized copy without loading model weights."""
     from dew.data.text import held_copy
 
-    copied = held_copy(run, files, executable_for=source.name if source.remote_code else None)
+    required = (source.name, source.revision) if source.remote_code else None
+    copied = held_copy(run, files, executable_for=required)
     if copied is None:
         root = sources.snapshot(source.name, source.revision, weights=False)
         if source.remote_code:
