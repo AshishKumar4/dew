@@ -987,11 +987,12 @@ class Pack:
     again, so 1 keeps the next-token target at every cut. Each piece counts
     against `segments` and holds its document's `along` entries whole, as
     Grain's concatenating packer holds a feature it never cuts
-    (`dew.data.packing.ConcatPacked`). A fitting pack cuts no document:
+    (`dew.data.packing._ConcatPacking`). A fitting pack cuts no document:
     one longer than a window is cut before it, into pieces that overlap as
     `dew.data.text.Chunks` says.
     """
 
+    RANKING: ClassVar[str] = "declared-fields"
     seq_len: int
     fields: tuple[str, ...] = TOKEN_FIELDS
     bins: int = PACK_BINS
