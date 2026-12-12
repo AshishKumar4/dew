@@ -413,14 +413,8 @@ def test_calls_compiled_together_run_their_executables_after_and_compile_nothing
     from dew import _cache, _facts
     from dew.nn.kernels.options import collecting, compiled_passes, compiled_together, keeping, shapes_of
 
-    current = 1
-
-    @_facts.traced_fact
-    def offset():
-        return current
-
     run, other = program(lambda x: x * 2 + 1), program(jnp.sin)
-    nested = program(lambda x: x - offset())
+    nested = program(lambda x: x - 1)
     two, three, four, five = (jnp.ones(n) for n in range(2, 6))
 
     with Compiles(None) as compiles, compiled_together():
@@ -448,32 +442,58 @@ def test_calls_compiled_together_run_their_executables_after_and_compile_nothing
             nested(five)
     assert joined.count == 1
 
-    staged, enter = threading.Barrier(2, timeout=30), _cache.carried()
-    joining = contextvars.copy_context()
-
-    def borrow():
-        with enter():
-            nested(two)
-        staged.wait()
-
-    def alternate():
-        nonlocal current
-        current = 2
-        nested(two)
+    @report.refusals()
+    def competing(*, reselect, spill):
         current = 1
-        waiting.append(pool.submit(joining.run, compiled_passes, [borrow]))
-        staged.wait()
-        nested(two)
-        current = 2  # Already staged A. Any late trace would now see B.
 
-    waiting = []
-    with ThreadPoolExecutor(1) as pool:
-        [first], [middle, last] = compiled_passes((lambda: nested(two), alternate))
-        [peer], = waiting[0].result()
-    current = 1
-    for call, amount in ((first, 1), (middle, 2), (last, 1), (peer, 1)):
-        np.testing.assert_array_equal(call.executable(two), two - amount)
-    assert first.executable is last.executable is peer.executable is nested.executable(two)
+        @_facts.traced_fact
+        def offset():
+            return current
+
+        def subtract(x):
+            amount = offset()
+            if spill and amount == 2:
+                report._refused_launch("second", "tile", {"kernel"})
+            return x - amount
+
+        shift = owned_program(subtract)
+        staged, enter = threading.Barrier(2, timeout=30), _cache.carried()
+        joining = contextvars.copy_context()
+
+        def borrow():
+            with enter():
+                shift(two)
+            staged.wait()
+
+        def alternate():
+            nonlocal current
+            current = 2
+            # Only B sees its own refusal. The peer joins the original reservation.
+            with report.refusals():
+                shift(two)
+            current = 1
+            waiting.append(pool.submit(joining.run, compiled_passes, [borrow]))
+            staged.wait()
+            if reselect:
+                shift(two)
+            current = 2  # A late trace of the peer's call would get B.
+
+        waiting = []
+        with ThreadPoolExecutor(1) as pool:
+            [original], [middle, *last] = compiled_passes((lambda: shift(two), alternate))
+            [peer], = waiting[0].result()
+        for call in (original, *last, peer):
+            np.testing.assert_array_equal(call.executable(two), two - 1)
+        np.testing.assert_array_equal(middle.executable(two), two - 2)
+        if reselect:
+            current = 1
+            assert original.executable is last[0].executable is peer.executable is shift.executable(two)
+        else:
+            assert shift.executable(two) is middle.executable
+
+    competing(reselect=True, spill=False)
+    competing(reselect=True, spill=True)
+    competing(reselect=False, spill=False)
 
     def update(cell):
         cell[...] += 1
