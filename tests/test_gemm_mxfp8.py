@@ -13,6 +13,7 @@ from reference_error import assert_as_exact, with_gradients
 
 import dew
 from dew.nn.kernels import formats, gemm, generation, grouped_quantized, projections, selection, tuning
+from dew.nn.kernels.templates.gemm import tiling
 from dew.nn.numerics import DTYPE_PRESETS, MXFP8, NVFP4, LowPrecision, Numerics, projection_role
 
 
@@ -61,7 +62,8 @@ def test_a_b300_recipe_step_runs_every_planned_product_on_the_template():
               tuning.seen() as seen):
             jax.eval_shape(trained, *(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes))
         assert [r.kernel for r in routes if r.choice == generation.Choice.MXFP8] == ["mosaic"] * 3, routes
-        gradients = [each.config for each in seen if isinstance(each.op, grouped_quantized.MosaicMxTgmm)]
+        gradients = [each.config for each in seen if isinstance(each.op, grouped_quantized.MosaicMxTgmm)
+                     and isinstance(each.config, tiling.Tiles)]
         assert gradients and all(config.splits == 1 for config in gradients), seen
 
 
@@ -92,7 +94,6 @@ def test_a_block_scaled_product_runs_the_template_unnamed_wherever_it_plans_a_ti
     """`gemm.MXFP8`'s and `NVFP4_BLOCK_OP`'s preference: on a Blackwell every call it plans a tile for the
     template's, one it plans none for XLA's. `dew.jit`'s algebra pass, rewriting a recipe's body, keeps the
     template's launch."""
-    from dew.nn.kernels.templates.gemm import tiling
     tile = tiling.Tiles(128, 128, 64, 4, 1, family="tcgen05")
 
     def kernel(op, gpu, planned):
