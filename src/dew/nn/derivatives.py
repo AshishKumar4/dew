@@ -1253,8 +1253,14 @@ on the parameters' (row 11713: a loop pass's bank cotangent summed over the laye
 accumulator, `decoder_stack._scanned_runs`)."""
 
 
+def formed_outputs(equation: jax_core.JaxprEqn) -> dict[int, int]:
+    """The outputs tied to each operand, empty for an ordinary call."""
+    body = programs.called(equation) if programs.own_derivative(equation.primitive) else None
+    return {} if body is None else _formed_outputs(body)
+
+
 @jax_util.weakref_lru_cache
-def formed_outputs(body: jax_core.Jaxpr) -> dict[int, int]:
+def _formed_outputs(body: jax_core.Jaxpr) -> dict[int, int]:
     """Map a layer tie's operands to the surviving results of its custom derivative.
 
     JAX keeps every input to a custom JVP for its tangent rule. Dead-code elimination can drop
