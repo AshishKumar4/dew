@@ -1575,12 +1575,13 @@ def _block_scaled(lhs, matrices, group_blocks: jax.Array, op: selection.Op, inte
                                   dtypes=dtypes, out_forms=out_forms)
                 if _epilogue_declared(op, lhs, matrices, gather, dense) else None)
     case = _scaled_case(launch, cell, bound, whole=launched_whole(*operands))
-    if apart is not None and selection.decided(op, case).kernel != 'mosaic':
+    route = selection.decided(op, case)
+    if apart is not None and route.kernel != 'mosaic':
         # An epilogue's call the template does not take, where its caller has the products apart: theirs,
         # each on its own measured route, in place of XLA's product and the epilogue after it, a route no
         # receipt timed (`projections._mx_chain_value`); the decision reported by the routes apart alone.
         return apart()
-    if selection.select(op, case).kernel != 'mosaic':
+    if generation.published(route).kernel != 'mosaic':
         # XLA's product as the selector chose it: a protected span the algebra pass keeps whole, which would
         # otherwise hand its bare decoded dot to the grouped template the selector did not choose.
         return marked(Protected(), portable)(*operands)
