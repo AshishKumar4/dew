@@ -482,8 +482,12 @@ def walked_point(row: Steps, first, latest, slope):
     the chord `(1 - τ) X + τ latest` from the first pass's offsets `first`, or a Heun step's trial point
     `latest + h v`, its first stage's slope `v`."""
     if isinstance(latest, MemoryBank):
-        return MemoryBank(walked_point(row, first.point, latest.point, slope), latest.lanes)
-    where = _namespace(first, latest, slope).where
+        return MemoryBank(_point(row, first.point, latest.point, slope, jnp.where), latest.lanes)
+    return _point(row, first, latest, slope, _namespace(first, latest, slope).where)
+
+
+def _point(row: Steps, first, latest, slope, where):
+    """`walked_point`'s point of arrays, `where` their namespace's."""
     chord = row.chord_first * first + row.chord_latest * latest
     return where(row.chord, chord, where(row.stage, latest + row.step * slope, latest))
 
@@ -492,9 +496,13 @@ def walked_moved(row: Steps, first, latest, slope, offsets):
     """The walk `(latest, slope)` moved by evaluation `row`'s offsets `G`: the new estimate; an Euler step
     `latest + h (G - X)`; a Heun step's slope `v = G - X`, then `latest + h/2 (v + G - X)`."""
     if isinstance(latest, MemoryBank):
-        point, slope = walked_moved(row, first.point, latest.point, slope, offsets.point)
+        point, slope = _moved(row, first.point, latest.point, slope, offsets.point, jnp.where)
         return MemoryBank(point, offsets.lanes), slope
-    where = _namespace(first, latest, slope, offsets).where
+    return _moved(row, first, latest, slope, offsets, _namespace(first, latest, slope, offsets).where)
+
+
+def _moved(row: Steps, first, latest, slope, offsets, where):
+    """`walked_moved`'s walk of arrays, `where` their namespace's."""
     moved = offsets - first
     heun = latest + row.half_step * (slope + moved)
     latest = where(row.estimate, offsets, where(row.euler, latest + row.step * moved,

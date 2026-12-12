@@ -1,6 +1,6 @@
 """Dew's stderr diagnostics, with the training display's console when live.
 
-A process's first run setup (`dew.training.runtime.ready_process`) gives
+A process's first run setup (`dew._process.ready_process`) gives
 ``logging.getLogger("dew")`` a stderr handler of Dew's own, unless the logger
 already has one; later setups leave the logger as they find it. Set levels or
 handlers on ``logging.getLogger("dew")`` to configure diagnostics. To route

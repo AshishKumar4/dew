@@ -589,7 +589,7 @@ ASK_SECONDS = 30.0
 class StackWatch:
     """Every rank's stacks read once, as the pool may be stuck: the first line of any rank that XLA's
     rendezvous logs a device thread waiting past its warning on (`STUCK`) has the launcher ask each rank's
-    reader of its stacks (`dew.training.faults.answers_stacks`, its pid said) for them, on its host, over ssh
+    reader of its stacks (`dew._faults.answers_stacks`, its pid said) for them, on its host, over ssh
     where that is another: the reader has its rank write its Python stacks, every thread's, and reads its
     native stacks, every OS thread's, into the rank's output, before XLA aborts the ranks. A rank's line that
     says nothing of either is its own."""

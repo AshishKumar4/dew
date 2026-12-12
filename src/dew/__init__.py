@@ -53,7 +53,7 @@ other JAX call, so before any thread starts or any trace imports tokamax.
 hardware. Dew's log handler, and the refusal of a machine with an NVIDIA GPU
 whose JAX opened on the CPU, come with the process's setup: `prepare_process`,
 or the first `Trainer.fit` of a program that never called it
-(`dew.training.runtime.ready_process`).
+(`dew._process.ready_process`).
 
 `import dew` leaves absl's flags as the program has them: Grain reads its own
 whether or not they are parsed, in a loader's process and in its workers'.
