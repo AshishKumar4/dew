@@ -479,7 +479,15 @@ TENSOR_CORE_COMMIT = "llvm.nvvm.tcgen05.commit"
 """The LLVM intrinsics a tensor-core commit arrives at a barrier by (`llvm.call_intrinsic`'s `intrin`):
 `.cg1` and `.cg2`, multicast or not."""
 
-_PREDICATED_COMMIT = "@$1 tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [$0];"
+_WAIT_PTX = "mbarrier.try_wait.parity.shared::cta.b64 $0, [$1], $2, $3;"
+
+
+def _waits_at(operation: ir.Operation) -> bool:
+    """BarrierRef.wait_parity emits either NVVM or convergent inline PTX. The PTX predicate
+    is the result ($0), so the shared address ($1) is still input zero."""
+    return operation.name == BARRIER_WAIT or (
+        operation.name == "llvm.inline_asm"
+        and ir.StringAttr(operation.attributes["asm_string"]).value == _WAIT_PTX)
 
 
 def _commit(operation: ir.Operation) -> tuple[ir.Value, ir.Value | None] | None:
@@ -487,10 +495,12 @@ def _commit(operation: ir.Operation) -> tuple[ir.Value, ir.Value | None] | None:
     if (operation.name == "llvm.call_intrinsic"
             and ir.StringAttr(operation.attributes["intrin"]).value.startswith(TENSOR_CORE_COMMIT)):
         return operation.operands[0], None
-    if (operation.name == "llvm.inline_asm"
-            and ir.StringAttr(operation.attributes["asm_string"]).value == _PREDICATED_COMMIT):
-        # The single-CTA form encodes the shared pointer as an integer (via llvm.ptrtoint).
-        return operation.operands[0], operation.operands[1]
+    if operation.name == "llvm.inline_asm":
+        # Mosaic appends a predicate after the address and optional multicast mask.
+        ptx = ir.StringAttr(operation.attributes["asm_string"]).value
+        prefix, _, instruction = ptx.partition(" ") if ptx.startswith("@$") else ("", "", ptx)
+        if instruction.startswith("tcgen05.commit.cta_group::"):
+            return operation.operands[0], operation.operands[-1] if prefix else None
     return None
 
 
@@ -598,7 +608,7 @@ class _Walk:
     def operation(self, operation: ir.Operation, waited: frozenset) -> frozenset:
         """The barriers waited at past `operation` and no sync, from `waited` before it."""
         name = operation.name
-        if name == BARRIER_WAIT:
+        if _waits_at(operation):
             self.waits.add(barrier := _barrier(operation.operands[0], self.arguments))
             return waited | {barrier}
         if self.syncs(operation):

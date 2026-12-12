@@ -48,7 +48,6 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     indexed_views,
     launch_scope,
     modelled,
-    output_program,
     param_types,
     reducing,
     ref_width,
@@ -370,23 +369,18 @@ def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra
     short_query = query.shape[1] < tiles.block_q
     group, consumers = heads // kv_heads, tiles.consumers
     block_q, block_k = tiles.block_q, tiles.block_k
-    # The launch's output hook traced once at the whole tile (`output_program`), which its approximate math
-    # and its one plan (`forward_block_plan`, read by its epilogue, `_Program.block_plan`) both read.
     out_dtype = query.dtype if out_dtype is None else jnp.dtype(out_dtype)
     hook_width = value_width if total_value_width is None else total_value_width
-    output = fwd._output_spec(hooks)
-    traced = None if output is None else output_program(*output, (block_q, hook_width))
+    plan = forward_block_plan((block_q, hook_width), value_width, out_dtype, fwd._output_spec(hooks),
+                              training=training)
     query_staged = (None if not callable(hooks.query.fn) else staged_prologue_for(
         block_q, width, jnp.dtype(query.dtype), hooks.query.fn, kinds_of(hooks.query.sides),
         tuple(jnp.dtype(ref.dtype).name for ref in read.hooked.query),
         tuple(ref.shape[-1] if ref.ndim else 0 for ref in read.hooked.query), rewrite_trig=query_trig))
     spec = dataclasses.replace(spec, approximate=approximate(
         hooks, (block_q, block_k), value_width, differentiated=False,
-        query=None if query_staged is None else query_staged[0], output=traced))
+        query=None if query_staged is None else query_staged[0], output=plan.program))
     pair, steps = consumers * block_q, keys_count // block_k
-    plan = forward_block_plan(hook_width, value_width if value_width < hook_width else None, out_dtype,
-                              has_output_mod=hooks.output.fn is not None, training=training, output=output,
-                              rows=block_q, program=traced)
     codes = fwd._codes_of(key, read.hooked.scales)
     program = _program_of(family, tiles, spec, read, steps, value_width, query.dtype, splits=splits,
                           peaks=peaks, parts=parts, training=training, coded=codes is not None,

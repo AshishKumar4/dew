@@ -176,7 +176,7 @@ def _check_walk(case, **options):
     assert sum(event.kind == "load" for event in threads[-1]) == loads
     if options.get("rewritten"):
         assert sum(event.kind == "write" for event in threads[-1]) == loads
-    explore(threads, arrivals)
+    assert explore(threads, arrivals) > 0
 
 
 @pytest.mark.parametrize("products", [False, True], ids=["read", "products"])

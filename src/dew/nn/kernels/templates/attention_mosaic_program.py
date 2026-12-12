@@ -1872,44 +1872,29 @@ def powered_in_kernel(family: mosaic.Family, dtype, *, has_query_mod: bool = Fal
 
 
 class BlockPlan(NamedTuple):
-    """A forward's one plan of its output hook and value columns (`forward_block_plan`), which its pricing,
-    allocation and emission read alike: the hook split past the launch, the block's `out_dtype`, the hook
-    held in the kernel, and that hook's program at its launch's `tile` where it acts one entry at a time
-    (`entrywise_hook`). The epilogue replays it a chunk of columns at a time (`sliced`). `traced` is the
-    held hook's program traced once at `tile` (`output_program`), replayed by whole-width epilogues (`whole`)
-    without retracing."""
-    split: bool
+    """A split writes fp32 blocks for an external hook. A held hook (`tile`) replays its
+    program whole, or by columns when it acts on each entry independently.
+    """
     out_dtype: Any
-    output_hook: bool
-    program: Any = None
+    split: bool = False
     tile: tuple[int, int] | None = None
-    traced: Any = None
+    program: Any = None
+    pointwise: bool = False
 
     @property
-    def pointwise(self) -> bool:
-        """Whether its held hook acts one entry at a time at its tile (a program of it held)."""
-        return self.program is not None
+    def output_hook(self) -> bool:
+        return self.tile is not None
 
-    def sliced(self) -> Callable | None:
-        """Its held hook's program replayed on any block of its tile's columns (`programs.on_tile`), None
-        where it holds none."""
-        if self.program is None or self.tile is None:
-            return None
+    def replay(self, hook: Callable, shape: tuple[int, ...]) -> Callable:
+        """Keep shape-dependent literals from the full tile when replaying a column block."""
         closed, tile = self.program, self.tile
-        return lambda out, *params: on_tile(closed.jaxpr, closed.consts, tile, out.shape, out, *params)[0]
-
-    def whole(self, hook: Callable) -> Callable:
-        """Its held `hook` as its launch traced it, its program replayed on an output of its whole tile; the
-        hook itself on any other, or where it holds no program."""
-        if self.traced is None or self.tile is None:
+        if closed is None or tile is None:
             return hook
-        program = jax_core.jaxpr_as_fun(self.traced)
-
-        def held(out, *params):
-            # Evaluated as it was traced, its nested programs as they are (`on_tile` retraced them).
-            return program(out, *params)[0] if tuple(out.shape) == self.tile else hook(out, *params)
-
-        return held
+        if shape == tile:
+            return lambda *args: jax_core.jaxpr_as_fun(closed)(*args)[0]
+        if not self.pointwise:
+            return hook
+        return lambda out, *params: on_tile(closed.jaxpr, closed.consts, tile, shape, out, *params)[0]
 
     def epilogue_chunk(self, family: mosaic.Family, value_width: int, dtype, *, rows: int,
                        training: bool = False, masked: bool = False, kept: bool | None = None) -> int:
@@ -1940,24 +1925,16 @@ def output_stage_swizzle(family: mosaic.Family, value_width: int, out_dtype) -> 
     return swizzle
 
 
-def forward_block_plan(total_v: int, columns: int | None, out_dtype, *, has_output_mod: bool,
-                       training: bool, output: tuple | None = None, rows: int | None = None,
-                       program: jax_core.Jaxpr | None = None) -> BlockPlan:
-    """A forward's one plan of its output hook and value columns: a non-pointwise output hook on a
-    blocked inference walk splits to XLA (`split=True`, fp32 blocks); a pointwise hook (`_acts_by_entry` at
-    the whole `(rows, total_v)` tile, not a block's columns) runs in-kernel on each block in `out_dtype`."""
-    blocked = value_columns(total_v, columns) < total_v
-    tile = None if rows is None else (rows, total_v)
-    traced = (None if not has_output_mod or output is None or tile is None
-              else output_program(output[0], output[1], output[2], tile) if program is None else program)
-    pointwise = traced is not None and tile is not None and _acts_by_entry(traced.jaxpr, tile)
-    split = not training and has_output_mod and blocked and not pointwise
-    held = has_output_mod and not split
-    plan = BlockPlan(split, jnp.float32 if split else out_dtype, held)
-    if not held or traced is None or tile is None:
-        return plan
-    plan = plan._replace(tile=tile, traced=traced)
-    return plan._replace(program=traced) if pointwise else plan
+def forward_block_plan(tile: tuple[int, int], columns: int | None, out_dtype, output: tuple | None, *,
+                       training: bool = False) -> BlockPlan:
+    """Price and emit the same epilogue at the full padded tile, before splitting value columns."""
+    if output is None:
+        return BlockPlan(out_dtype)
+    hook, kinds, dtypes = output
+    program, pointwise = output_program(hook, kinds, dtypes, tile)
+    if not training and value_columns(tile[1], columns) < tile[1] and not pointwise:
+        return BlockPlan(jnp.float32, split=True)
+    return BlockPlan(out_dtype, tile=tile, program=program, pointwise=pointwise)
 
 
 def tile_values(values, tile):
@@ -1989,27 +1966,11 @@ def tile_lifetimes(jaxpr: jax_core.Jaxpr, tile: tuple[int, int | None], late: It
         needed = needed - {v for v, at in first.items() if at == index}
 
 
-def entrywise_hook(hook: Callable | None, kinds: tuple[Kind, ...], dtypes: tuple[str, ...],
-                   tile: tuple[int, int]):
-    """An output hook's program at a `tile` of fp32 output and its parameters' tiles (a head's a scalar),
-    where it acts one entry at a time: every equation entrywise (`layout.entrywise`, a call's or a
-    conditional's program so), every value that tile's or a scalar's, every constant and literal it or a
-    program it nests reads a scalar (`_acts_by_entry`). None where it does not or there is none. Whatever
-    it reads of its tile's shape (`o.shape`) is a literal of that shape in the program, which
-    `BlockPlan.sliced` replays as it is on each chunk. Its program `output_program`'s."""
-    program = output_program(hook, kinds, dtypes, tile)
-    return program if program is not None and _acts_by_entry(program.jaxpr, tile) else None
+def output_program(hook, kinds: tuple[Kind, ...], dtypes: tuple[str, ...], tile: tuple[int, int]):
+    """Trace the hook and establish whether its program can replay on smaller column blocks."""
+    if not callable(hook):
+        return None, False
 
-
-def output_program(hook: Callable | None, kinds: tuple[Kind, ...], dtypes: tuple[str, ...],
-                   tile: tuple[int, int]):
-    """An output hook's program at a `tile` of fp32 output and its parameters' tiles (a head's a scalar),
-    traced once for a launch's every reading of it (`approximate`, `forward_block_plan`); None where it
-    traces at none of this tile. A holdable hook (`tuning.holdable`) is cached by identity (`_Identity`),
-    tile, and `fusion.choice_context` (including active numerics), never caching programs that capture a JAX
-    array or tracer (`_captures_array`)."""
-    if hook is None or not callable(hook):
-        return None
     # Within `tuning.one_call`, key by hook source and trace inputs rather than the full `choice_context` so
     # a compile refusal between pricing and emission does not split one call's program into two.
     named = tuple(jnp.dtype(dtype).name for dtype in dtypes)
@@ -2017,14 +1978,15 @@ def output_program(hook: Callable | None, kinds: tuple[Kind, ...], dtypes: tuple
     def trace():
         params = [jax.ShapeDtypeStruct(() if kind is Kind.HEAD else tile, kept)
                   for kind, kept in zip(kinds, dtypes, strict=True)]
+        closed = None
         with contextlib.suppress(TypeError, ValueError):
             # Fresh lambda keys JAX's tracing cache by identity rather than callable equality.
-            return jax.make_jaxpr(lambda *values: hook(*values))(
+            closed = jax.make_jaxpr(lambda *values: hook(*values))(
                 jax.ShapeDtypeStruct(tile, jnp.float32), *params)
-        return None
+        return closed, closed is not None and _acts_by_entry(closed.jaxpr, tile)
 
     return held_hook(hook, ("output_program", kinds, named, tile), trace, store=_ENTRYWISE,
-                     extract=lambda traced: traced)
+                     extract=operator.itemgetter(0))
 
 
 def held_hook(hook: Callable | None, key: tuple, make: Callable, *, store: collections.OrderedDict,
@@ -2117,7 +2079,7 @@ class _Identity:
 
 _ENTRYWISE: collections.OrderedDict = collections.OrderedDict()
 ENTRYWISE_HELD = 256
-"""The entrywise output hooks' programs `entrywise_hook` holds (`_cache.holding`), each by its hook's
+"""The output hooks' programs and sliceability `output_program` holds (`_cache.holding`), each by its hook's
 identity (`_Identity`), the least recently read dropped first."""
 
 
