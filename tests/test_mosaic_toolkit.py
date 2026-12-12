@@ -446,6 +446,34 @@ def test_a_scaled_operands_product_is_summed_apart_and_restored(retired):
 def test_products_issue_in_place_into_a_carried_accumulator():
     _check_sums(3, retired=True, carried=True)
 
+    # Read a cached tile in the next sum. Its first product must retire before the slot is reused.
+    from jax._src.pallas.mosaic_gpu import primitives as gpu
+    from jax._src.state import primitives as state
+
+    from dew.nn.kernels.templates import mosaic_sm90, operands
+
+    family = mosaic_sm90.FED
+    tile = plgpu.SMEM(BLOCK, jnp.bfloat16)
+    spec = jax.ShapeDtypeStruct(BLOCK, jnp.bfloat16)
+
+    def body(x, w, out):
+        def scoped(slot, weight):
+            weight[...] = w[...]
+            issue = operands.Issuer(_Call(family, False), {"left": [(slot,)]})
+            left, right = x[...], operands.Parts((weight,), w.dtype)
+            cached = "left", left, right
+            first = issue.summed([cached])
+            out[...] = first + issue.summed([cached, ("left", 2 * left, right)])
+        swizzling.run_scoped(scoped, tile, tile, collective_axes="wg")
+
+    with generation.assumed("sm90"):
+        launch = _one_program(family, "cached", body, spec.update(dtype=jnp.float32), False)
+        program = jax.make_jaxpr(launch)(spec, spec)
+    events = list(equations(program.jaxpr))
+    _, use, after = [i for i, eq in enumerate(events) if eq.primitive in (gpu.wgmma_ref_p, gpu.wgmma_p)]
+    rewrite = next(i for i in range(use + 1, after) if events[i].primitive is state.swap_p)
+    assert any(eq.primitive is gpu.wgmma_wait_p and eq.params["n"] == 0 for eq in events[use + 1:rewrite])
+
 
 def _merged(partials, combine, *, exchanged: bool = False):
     """`partials`' leading slices, a program's partial each of one tile, merged by `combine`
