@@ -123,7 +123,7 @@ def _forward(spec: algebra.Forward, call: PaddedCall, hooks: Hooks, *, block_q: 
         def anchor_rows(keys):
             return value[row, keys, kv_head]
 
-        resumed = None if initial is None else tuple(part[row, head, rows] for part in initial)
+        resumed = jax.tree.map(lambda part: part[row, head, rows], initial)
         if blocks_map is None:
             lo, hi = key_tiles(spec.form, first_query, block_q, block_k, spec.keys)
             tile_of = None
