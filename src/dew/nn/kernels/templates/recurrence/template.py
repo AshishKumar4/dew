@@ -852,7 +852,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
         refused = report.refusals_at(self, ba, target)
 
         @functools.cache
-        def exhausted(size, training):
+        def exhausted(size, *, training):
             # A spent ladder can exclude every schedule at this length without excluding the next.
             # Only a failure to fit even the shallowest ring bounds what a longer chunk can stage.
             if not refused:
@@ -865,7 +865,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
             shortest = tiles if chunk == family.role_rows else shortest
             if tiles is not None and self._backward_holds(ba, tiles, target):
                 held.append(tiles)
-            elif (tiles is not None and not refused) or exhausted(chunk, True):
+            elif (tiles is not None and not refused) or exhausted(chunk, training=True):
                 break
             chunk *= 2
         if len(held) < 2:
@@ -874,7 +874,8 @@ class Mosaic(base.Template[mainloop.Tiles]):
         return min(held, key=lambda tiles: self._priced(ba, tiles, target, training=training, quoted=quoted))
 
     def _chunked(self, ba: tokamax.BoundArguments, target: targets.GpuTarget, chunk: int, alone_chunk: int,
-                 quoted: dict[tuple[mainloop.Tiles, bool], float], derive, exhausted) -> mainloop.Tiles | None:
+                 quoted: dict[tuple[mainloop.Tiles, bool], float], derive, exhausted
+                 ) -> mainloop.Tiles | None:
         """`derived`'s tiles at `chunk`, a forward alone's the least priced (`priced_seconds`) of those it
         runs at `chunk` and its own at each doubling of `chunk` up to `alone_chunk` where tiles there hold
         (the longest where the device's multiprocessors are unknown), past each product's tiles a compile
@@ -905,7 +906,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
                 found = derive(size, training=False, refused=unavailable)
                 if found is not None:
                     longer.append(found)
-                elif exhausted(size, False):
+                elif exhausted(size, training=False):
                     break
                 size *= 2
             # Each priced as it runs, the forward at `chunk` on the tiles the call runs it on there, so the
