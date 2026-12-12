@@ -63,7 +63,7 @@ def _scaled(operand: terms.Term, value: Callable[[terms.Term], jax.Array]) -> tu
     return (value(operand),)
 
 
-def evaluator(region: terms.Region[terms.Term], leaves: Sequence, known: Mapping[Hashable, jax.Array], *,
+def evaluator(region: terms.Region, leaves: Sequence, known: Mapping[Hashable, jax.Array], *,
               product: Callable[..., jax.Array] | None = None,
               chosen: Mapping[Hashable, terms.Term] | None = None,
               exponential: tuple[str, Callable[..., jax.Array]] | None = None,
@@ -84,7 +84,7 @@ def evaluator(region: terms.Region[terms.Term], leaves: Sequence, known: Mapping
     (`quotient(a, b)`, `derive.Reduction.quotient`: a broadcast denominator given before its broadcast, its
     broadcast axes one, so the function divides a row once), every other term the engine's (`value_of`)."""
     values = dict(known)
-    outside = {leaf: opaque for opaque in region.opaque for leaf in opaque.outputs}
+    outside = region.made_by
     given = dict(enumerate(leaves))
 
     def leaf(index: int):
