@@ -23,7 +23,7 @@ import dataclasses
 import functools
 import math
 from collections.abc import Callable, Mapping, Sequence
-from typing import Literal, NamedTuple, Protocol, overload, runtime_checkable
+from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, overload, runtime_checkable
 
 import jax
 import jax.numpy as jnp
@@ -35,6 +35,15 @@ from dew.nn.pass_rules import MemoryBank, TimedStep, bank_point
 from dew.nn.precision import at_least_fp32
 from dew.nn.protocols import REFINEMENT
 from dew.objectives.base import Ratio, Step, stream, training_rngs
+if TYPE_CHECKING:
+    from dew.nn.backbones.decoder_stack import Loop
+
+
+@runtime_checkable
+class _LoopSite(Protocol):
+    @property
+    def loop(self) -> Loop | None: ...
+
 
 REFINEMENT_TIME = "refinement time"
 """The draw a document's time τ is (`dew.objectives.base.Step.sample`)."""
@@ -78,7 +87,7 @@ class RefinementLoss:
         return self.target_passes is not None or self.target == "best"
 
     def separate_query(self, model) -> bool:
-        reads = residual_reads(getattr(model, "loop", None))
+        reads = residual_reads(model.loop) if isinstance(model, _LoopSite) else None
         return self.targeted or (reads is not None and reads.shortcut)
 
     def continued(self, model) -> int:
@@ -141,6 +150,8 @@ class Ends(NamedTuple):
     total_passes: jax.Array | None = None
     lanes_last: jax.Array | None = None
     lanes_mid: jax.Array | None = None
+    lanes_history: jax.Array | None = None
+    mid_time: jax.Array | None = None
 
 
 @runtime_checkable
@@ -196,7 +207,8 @@ def walks(sown: Variables) -> dict[str, Ends]:
                 estimate=node["estimate"][0] if "estimate" in node else None,
                 estimates=detached("estimates"), mid=detached("mid"),
                 mid_step=detached("mid_step"), total_passes=detached("total_passes"),
-                lanes_last=detached("lanes_last"), lanes_mid=detached("lanes_mid"))
+                lanes_last=detached("lanes_last"), lanes_mid=detached("lanes_mid"),
+                lanes_history=detached("lanes_history"), mid_time=detached("mid_time"))
             return
         for name, child in node.items():
             if isinstance(child, Mapping):
@@ -349,18 +361,17 @@ def _chosen_endpoint(chosen: jax.Array, first: jax.Array, estimates: jax.Array,
     return jax.lax.fori_loop(1, len(estimates), select, start) if len(estimates) > 1 else start
 
 
-def _shortcut(walk: Ends, first: FieldPoint, target: FieldPoint, at: jax.Array, active: jax.Array, loop
+def _shortcut(walk: Ends, first: FieldPoint, target: FieldPoint, at: jax.Array, active: jax.Array
               ) -> tuple[FieldPoint, TimedStep, jax.Array]:
     """A document follows the full chord, its first-to-midpoint step, or its midpoint-to-target step."""
-    mid, k, count = walk.mid, walk.mid_step, walk.total_passes
-    if mid is None or k is None or count is None:
-        raise ValueError("a shortcut walk needs its midpoint, its update index and its pass count")
+    mid, k, count, tau_mid = walk.mid, walk.mid_step, walk.total_passes, walk.mid_time
+    if mid is None or k is None or count is None or tau_mid is None:
+        raise ValueError("a shortcut walk needs its midpoint, sampler time, update index and pass count")
     # Only the selected query input/target widens. The detached carried midpoint stays in stream dtype.
     middle = mid.astype(walk.first.dtype)
     half = active & (count >= 3)
     before, after = half & (at < 0.5), half & (at >= 0.5)
     span = jnp.maximum(count - 1, 1).astype(jnp.float32)
-    tau_mid = jnp.minimum(1., (k - 1) / max(1, (loop.horizon or loop.steps) - 2))
     when = TimedStep(jnp.where(before, 0., jnp.where(after, tau_mid, at)),
                      jnp.where(before, k / span, jnp.where(after, (count - 1 - k) / span, 1.)))
 
@@ -369,12 +380,12 @@ def _shortcut(walk: Ends, first: FieldPoint, target: FieldPoint, at: jax.Array, 
         return jnp.where(before[None, ..., None], start, jnp.where(after[None, ..., None], midpoint, chord))
 
     point = select(bank_point(first), middle, bank_point(target))
-    result: FieldPoint = point
+    query_input: FieldPoint = point
     if isinstance(first, MemoryBank) and isinstance(target, MemoryBank):
         if walk.lanes_mid is None:
             raise ValueError("a shortcut walk with memory needs its midpoint lanes")
-        result = MemoryBank(point, select(first.lanes, walk.lanes_mid, target.lanes))
-    return result, when, jnp.where(before[None, ..., None], middle, bank_point(target))
+        query_input = MemoryBank(point, select(first.lanes, walk.lanes_mid, target.lanes))
+    return query_input, when, jnp.where(before[None, ..., None], middle, bank_point(target))
 
 
 def refinement_sums(query: Query | None, ends: Mapping[str, Ends], step: Step, *, rows: int,
@@ -394,7 +405,8 @@ def refinement_sums(query: Query | None, ends: Mapping[str, Ends], step: Step, *
     if shortcut:
         drawn = step.sample(SHORTCUT_MODE, jax.random.bernoulli, rows=rows, documents=documents)
         modes = drawn if documents is None else jnp.pad(drawn, ((0, 0), (1, 0)))
-    sites = model.refined_sites() if (targeted or shortcut) and isinstance(model, QueriesSites) else {}
+    need_sites = targeted or shortcut or any(walk.lanes_last is not None for walk in ends.values())
+    sites = model.refined_sites() if need_sites and isinstance(model, QueriesSites) else {}
     sums: list[Sums] = []
     for site, walk in ends.items():
         tokens = walk.anchor.shape[1:-1]
@@ -410,8 +422,10 @@ def refinement_sums(query: Query | None, ends: Mapping[str, Ends], step: Step, *
         site_model = sites.get(site, model)
         first: FieldPoint = walk.first
         end: FieldPoint = walk.last
-        if walk.lanes_last is not None:
-            reads = residual_reads(site_model.loop)
+        if walk.lanes_last is not None and (targeted or shortcut or walk.estimate is None):
+            reads = residual_reads(site_model.loop) if isinstance(site_model, _LoopSite) else None
+            if reads is None:
+                raise ValueError(f"a memory trajectory at {site!r} needs its residual-read site")
             first = initial_bank(reads, walk.first, walk.lanes_last.dtype)
             end = MemoryBank(walk.last, walk.lanes_last)
         if term is not None and term.target_passes is not None:
@@ -425,6 +439,7 @@ def refinement_sums(query: Query | None, ends: Mapping[str, Ends], step: Step, *
                 end = jax.lax.fori_loop(0, continued, onward, end)
         reach = target = bank_point(end)
         halted = None
+        history_slot = None
         if best is not None:
             choices = best if documents is None else jnp.pad(best.reshape(rows, -1), ((0, 0), (1, 0)))
             chosen = query_at(choices, rows, tokens, documents, segments)
@@ -434,15 +449,20 @@ def refinement_sums(query: Query | None, ends: Mapping[str, Ends], step: Step, *
             else:
                 if walk.estimates is None:
                     raise ValueError("the best refinement target needs each pass's estimate")
-                chosen = jnp.where(owned >= 0, chosen, len(walk.estimates))[None, ..., None]
-                target = _chosen_endpoint(chosen, walk.first, walk.estimates, reach)
+                history_slot = jnp.where(owned >= 0, chosen, len(walk.estimates))[None, ..., None]
+                target = _chosen_endpoint(history_slot, walk.first, walk.estimates, reach)
         if walk.estimate is not None and not targeted and walk.mid is None:
             estimate = walk.estimate
         elif query is not None:
             goal: FieldPoint = target
             if isinstance(end, MemoryBank) and isinstance(first, MemoryBank):
-                lanes = (end.lanes if halted is None else
-                         jnp.where(halted[None, ..., None], first.lanes, end.lanes))
+                if history_slot is not None:
+                    if walk.lanes_history is None:
+                        raise ValueError("selecting a pass's memory needs the lanes recorded at each exit")
+                    lanes = _chosen_endpoint(history_slot, first.lanes, walk.lanes_history, end.lanes)
+                else:
+                    lanes = (end.lanes if halted is None else
+                             jnp.where(halted[None, ..., None], first.lanes, end.lanes))
                 goal = MemoryBank(target, lanes)
             if walk.mid is None:
                 point = jax.tree.map(lambda x, y, at=at: refined_point(x, y, at), first, goal)
@@ -452,7 +472,7 @@ def refinement_sums(query: Query | None, ends: Mapping[str, Ends], step: Step, *
                 active = query_at(modes, rows, tokens, documents, segments).astype(bool)
                 if halted is not None:
                     active &= ~halted
-                point, when, target = _shortcut(walk, first, goal, at, active, site_model.loop)
+                point, when, target = _shortcut(walk, first, goal, at, active)
             estimate = bank_point(query(site, walk.anchor, point, when))
         else:
             raise ValueError(f"a refinement term needs its field query at {site or 'the model'}")
@@ -486,10 +506,10 @@ def refinement_metrics(sums: Sums, terms: jax.Array, masses: jax.Array, drawn: j
     return report
 
 
-@overload
+def estimate(applied: jax.Array | tuple, at: jax.Array) -> jax.Array: ...
 def estimate(applied: object, at: jax.Array) -> jax.Array: ...
-@overload
-def estimate(applied: object, at: MemoryBank) -> MemoryBank: ...
+def estimate(applied: jax.Array | tuple, at: MemoryBank) -> MemoryBank: ...
+def estimate(applied: jax.Array | tuple, at: FieldPoint) -> FieldPoint:
 def estimate(applied: object, at: FieldPoint) -> FieldPoint:
     """Keep a query's complete state for teacher continuation, and validate its offset and lane geometry."""
     if isinstance(applied, MemoryBank) and isinstance(at, MemoryBank):

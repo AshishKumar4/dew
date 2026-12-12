@@ -75,7 +75,7 @@ class PassWeights:
         the last pass alone, which no pass's exit needs. Stated weights are refused for another count."""
         if self.stated == "mean":
             weights = (1.0 / steps,) * steps
-        elif isinstance(self.stated, float):
+        elif isinstance(self.stated, (int, float)):
             if steps == 1 or self.stated == 0:
                 return None
             return (self.stated, *(0.0,) * (steps - 2), 1.0 - self.stated)
@@ -92,12 +92,13 @@ class PassWeights:
         the passes that ran alike, `1/c` over the `c` of them, and a skipped pass none, as a loop of `c`
         passes weighs its own, each in `dtype`, the terms' (a float64 loss's shares its own); stated weights,
         one a pass of one count, are refused, as `over` refuses them for another."""
-        if isinstance(self.stated, float):
+        if isinstance(self.stated, (int, float)):
             one = jax.numpy.ones((), dtype)
             if not ran:
                 return (one,)
             first = jax.numpy.where(ran[0], jax.numpy.asarray(self.stated, dtype), 0)
-            return (first, *(jax.numpy.zeros((), dtype),) * (len(ran) - 1), one - first)
+            last = jax.numpy.where(ran[0], jax.numpy.asarray(1.0 - self.stated, dtype), one)
+            return (first, *(jax.numpy.zeros((), dtype),) * (len(ran) - 1), last)
         if self.stated != "mean":
             raise ValueError("a sampled pass count takes pass_weights='mean' or {'first': w}, "
                              "not a fixed vector of shares")

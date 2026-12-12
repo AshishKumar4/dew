@@ -2,6 +2,7 @@
 field at a drawn point of the walk the objective's own forward ran, each document's time drawn once by its id,
 its term joined to the task's prediction by the mass the task scores it with."""
 
+import dataclasses
 import itertools
 from pathlib import Path
 
@@ -655,7 +656,8 @@ def test_shortcut_loss_selects_local_chords_and_detaches_the_saved_memory():
     docs = jnp.asarray(halves(31, 7, 12, 4)[None])
     segments = jnp.arange(1, 5)[None]
     at = jnp.asarray([[0., 0.25, 0.75, 0.25, 0.75]])
-    run = step(1).replace(tape={"refinement shortcut mode": jnp.asarray([[True, True, False, True]])})
+    run = dataclasses.replace(step(1), tape={
+        "refinement shortcut mode": jnp.asarray([[True, True, False, True]])})
     model = decoder(Loop(5, horizon=6, step_norm=False, sampler="spread",
                          rule=ResidualReads(1, TimeReads(3, shortcut=True), memory_lanes=1)))
     term = RefinementLoss(1., target="endpoints")
@@ -663,16 +665,17 @@ def test_shortcut_loss_selects_local_chords_and_detaches_the_saved_memory():
 
     def sums(scale, midpoint):
         held = {"anchor": first[0] * 0, "first": first, "last": first * 9,
-                "mid": midpoint.astype(jnp.bfloat16), "mid_step": jnp.int32(2), "total_passes": jnp.int32(5),
-                "lanes_last": (first * 5).astype(jnp.bfloat16), "lanes_mid": (midpoint + 1).astype(jnp.bfloat16)}
+                "mid": midpoint.astype(jnp.bfloat16), "mid_step": jnp.int32(2), "mid_time": jnp.float32(0.25),
+                "total_passes": jnp.int32(5), "lanes_last": (first * 5).astype(jnp.bfloat16),
+                "lanes_mid": (midpoint + 1).astype(jnp.bfloat16)}
         captured = walks({k: (v,) for k, v in held.items()})
 
         def query(site, anchor, bank, when):
             predicted = scale * (bank.point + bank.lanes + (when.tau + when.step)[None, ..., None])
             return MemoryBank(predicted, bank.lanes)
 
-        return refinement_sums(query, captured, run, rows=1, documents=docs, segments=segments, query_times=at,
-                               term=term, model=model, best=jnp.asarray([1, 1, 1, 0])).errors
+        return refinement_sums(query, captured, run, rows=1, documents=docs, segments=segments,
+                               query_times=at, term=term, model=model, best=jnp.asarray([1, 1, 1, 0])).errors
 
     g = np.asarray([2.5, 7.75, 6.25, 3.75], np.float32)
     residual = g - np.asarray([3., 9., 9., 1.])
@@ -691,7 +694,8 @@ def test_refinement_on_a_memory_mixture_keeps_stable_rows_through_exact_resume()
     objective = decision_objective(RefinementLoss(0.5))
     examples = [Example(f"ticket {i}", {"team": Choice("Which?", ["a", "b"])}, {"team": i % 2})
                 for i in range(12)]
-    members = [Memory([{"example": ex} for ex in part]).pipe(decisions) for part in (examples[:6], examples[6:])]
+    members = [Memory([{"example": ex} for ex in part]).pipe(decisions)
+               for part in (examples[:6], examples[6:])]
     chain = mix(members, seed=1).batch(2)
     data = compile(chain, objective=objective.data(), read="memory", loading=READ, resume="exact")
     with closing(data.train(DataPartition())) as original, closing(data.train(DataPartition())) as restored:
@@ -739,8 +743,8 @@ def test_a_decision_objectives_rows_each_take_their_term_at_their_questions_mass
     from dew.batch import LOOP_PASSES
 
     counted = target_mode == "endpoints"
-    refined = decision_objective(RefinementLoss(0.5, target_passes=None if counted else 3, target=target_mode),
-                                 scored=True)
+    refinement = RefinementLoss(0.5, target_passes=None if counted else 3, target=target_mode)
+    refined = decision_objective(refinement, scored=True)
     plain = decision_objective(None, scored=True)
     members = [Memory(examples, identity=name, shard_rows=4).map(ParseExample()).named(name).repeat()
                for name in ("first", "second")]

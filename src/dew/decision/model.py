@@ -20,13 +20,14 @@ from dew.nn.dense import NVFP4_AMAX
 from dew.nn.inputs import CONTEXT, CONTEXT_LENGTHS, CONTEXT_SEGMENTS, ModelInputs
 from dew.nn.inspection import INSPECTED, QK, component, in_parts
 from dew.nn.multimodal import Fusion
+from dew.nn.pass_rules import TimedStep
 from dew.nn.progress import END, Progress, ReadsProgress, progressed
 from dew.nn.protocols import EXIT_PASSES, EXITS, CountedCondition, Looped, TokenModel, VocabularyRows
 from dew.nn.sharding import stored_at
 from dew.nn.visibility import block_ends, block_starts
 from dew.nn.wrapping import HeadedModel
 from dew.objectives.base import joined
-from dew.objectives.refinement import FieldPoint, TimedStep, estimate, query_flops
+from dew.objectives.refinement import FieldPoint, estimate, query_flops
 
 
 @dataclass(frozen=True)

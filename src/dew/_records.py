@@ -572,6 +572,9 @@ def earlier_described_fields(value: JSON, *, scalar_class: tuple[str, Callable[[
             if scalar_class is not None and len(held) == 1 and isinstance(name := held.get("class"), str):
                 if (replacement := scalar_class[1](name)) is not None:
                     return replacement
+            if set(held) == {"step", "configured"} and isinstance(binding := held["configured"], Mapping):
+                return {"step": described(held["step"]), "configured": {
+                    k: identity(v) if k == "factory" else described(v) for k, v in binding.items()}}
             return {key: described(entry) for key, entry in kept(held).items()}
         return held
 
@@ -594,9 +597,9 @@ def earlier_described_fields(value: JSON, *, scalar_class: tuple[str, Callable[[
         config = step.get("config")
         # A declared identity (`StepIdentity.declared`, which a step's configuration then is too) is opaque,
         # whatever it spells (the API02 review: an identity naming a retired field read as JSON raised).
-        if (not (isinstance(config, str) and config.startswith("{")
-                 and (any(f'"{field}"' in config for field in named) or
-                      (scalar_class is not None and scalar_class[0] in config))) or config == step.get("declared")):
+        if not isinstance(config, str) or not config.startswith("{") or config == step.get("declared"):
+            return planned(step)
+        if not (any(f'"{field}"' in config for field in named) or (scalar_class and scalar_class[0] in config)):
             return planned(step)
         return {key: json.dumps(described(json.loads(config)), sort_keys=True) if key == "config"
                 else planned(entry) for key, entry in kept(step).items()}
