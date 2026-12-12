@@ -355,8 +355,7 @@ class AheadOfTime:
     devices: int
     mesh: dict[str, int]
     program: str
-    """The step's program as it lowered under the XLA options it compiled with (`_fingerprint`), which a run
-    that loads it lowers and compiles under too (`taken`)."""
+    """The digest the live lowering must match."""
     executable: Executable
     flops: StepFlops | None
     argument_bytes: int
@@ -365,60 +364,30 @@ class AheadOfTime:
     temp_bytes: int
     code_bytes: int
     links: dict[str, Link]
-    """Each split axis's link the step decided its projections by (`Trainer.links`), whole: on
-    compile-only GPUs none measured, so none spreads, unless the trainer stated one. A run handed the
-    step traces with these in place of its own (`Trainer`'s `ahead`), which could spread a projection
-    the step does not and lower another program, and its checkpoints record their bandwidths
-    (`link_figures`)."""
+    """The links used by projections while building the step. A live run traces with these links."""
     live_bytes: int | None = None
-    """The most one device's buffers hold at once over the step, as XLA's heap simulation states it
-    (`CompiledMemory.live`): where a value held too long shows, apart from the room the temporaries'
-    packing takes (`temp_bytes`, the one allocation the fit check places). None where the backend states
-    none."""
+    """XLA's maximum live storage, separate from the allocation reserved for all temporaries."""
     target: GpuTarget | None = None
-    """The facts of the GPU its kernels' launches were derived for (`gpu_target` within `assumed`), which a
-    run handed the step reproduces it under (`handed`, `derived_for`): another SKU of the generation, its
-    multiprocessors other, derives other launches, and lowers another program. None for a step compiled
-    ahead before steps recorded it, which no run reproduces."""
+    """The launch target retained for live verification. The device must run the target's launches."""
     plan: JSON = None
-    """The plan the run's own fit search makes on those
-    GPUs (`Trainer.plan`): every program it compiled, each with XLA's memory of it, and the plan it
-    took."""
+    """All probes and the selected plan."""
     planned_seconds: float | None = None
     """The seconds that search took, its derivations and every compile: the time a run spends planning
     before its first step on those GPUs."""
     planned_parts: Mapping[str, float] = dataclasses.field(default_factory=dict)
-    """The seconds of that search's work by part, summed over its threads (a compile at once runs several):
-    the step's JAX traces (`traced`), the algebra's passes over the traced programs (`algebra`,
-    `report.passes`), the step's lowerings (`lowered`) and XLA's compiles (`compiled`; the planner's reading,
-    `telemetry.compiles.Ledger`), and a fresh state's start compiled beside them (`start`,
-    `distributed.START_PROGRAM`'s, row 6740)."""
+    """Seconds by phase across all worker threads, with the state initializer recorded separately."""
     capacity: int | None = None
-    """The allocator's limit each target GPU holds the plan to, derived from the memory stated for it
-    (`dew._devices.allocator_limit`); None for a TPU's, whose topology states its own."""
+    """Capacity used in the allocator check, or None for a TPU."""
     sampled: AheadProgram | None = None
-    """The step that also summarizes what the run inspects (`Candidate.sampled`), compiled beside the step
-    for a run that inspects, which a run handed the step takes in place of compiling it
-    (`dew.training.planning.FitSearch.measured`); None for a run that inspects nothing."""
+    """The inspection variant, sharing the step's XLA options."""
     built: BuildTarget | None = None
-    """The target its executable was built for (`BuildTarget`), which a process loading it must be
-    (`loaded`); None for a step compiled ahead before steps recorded it, which no process loads."""
+    """Compatibility facts checked before loading."""
     refusals: tuple = ()
-    """The kernel launch configs its compiles found spilling and refused
-    (`dew.nn.kernels.templates.report.refused_launches`), which a run handed the step refuses before it
-    lowers (`FitSearch`), so its derivations step down as the compile's did and it lowers this program."""
+    """Launch choices ruled out during compilation and excluded from verification."""
     at_run: bool = False
-    """Whether any executable it holds, its step's, its sampled step's or its starts', leaves a
-    choice to run time its device's own compile makes (`compiling.left_at_run`: a convolution compiled for
-    compile-only GPUs): a run handed it compiles its step and starts on its devices in their place
-    (`runnable`), whatever it tunes."""
+    """Whether an executable leaves a choice to runtime that a native compile would fix."""
     starts: dict[str, Executable] = dataclasses.field(default_factory=dict)
-    """The programs a run builds its fresh state with before its first step and that step's own copies of
-    its weights (`dew.training.distributed.start_compiled`, the narrowed copies), compiled for the target
-    beside the step, by their programs' digests (`program_digest`): a run handed the step runs each of
-    these as compiled here (`taking`), so its devices compile nothing before and at its first step, its
-    placement included (an attention step compiled ahead once still compiled its placement on the
-    GPU, 5-7 s)."""
+    """Supporting programs keyed by their lowered computation, signature and compiler options."""
 
     def taking(self) -> contextlib.AbstractContextManager[None]:
         """A fit can request several startup programs. Verify the shared target once in this
@@ -1733,13 +1702,8 @@ class _Targeted(NamedTuple):
 @contextlib.contextmanager
 def _targeted[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Batch, *, what: str,
                                platforms: tuple[frozenset[str], ...]) -> Iterator[_Targeted]:
-    """Within the block, `trainer`'s step is traced and compiled for the compile-only devices of one
-    generation its mesh is built over (a platform among `platforms`), as a run on them traces it: its start
-    (`Trainer._started`), a resumed run's at the rung and split its checkpoint records, its first batch's
-    pass count, the target's devices assumed (`assumed`), each launch certified on one of them, and the
-    run's phase scoped. The one preamble `compile_ahead` (`_planned_ahead`) and `prepare_host_step` share
-    (row 8380: a copy of it drifted, a host step prepared ahead missing a resumed run's rung). `what` names
-    the caller in a refusal."""
+    """Select a compile-only target for a step or host companion. Hold the same numerics, phase,
+    saved rung, device generation and shardings that a live run uses for verification."""
     if trainer.tune_kernels or pgle_runs():
         raise ValueError(f"{what} cannot run kernel tuning or AutoPGLE on absent GPUs")
     devices = list(trainer.device_mesh.devices.flat)
@@ -2037,8 +2001,9 @@ def _results_programs[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], start:
             moving, loss, aux, finite, accepted, committed = shapes_of(step.out_info)
             # As the step runs it: its whole where it is split (`StepCompiler.runner`).
             if split > 1:
-                loss, aux, finite, accepted, committed = trainer._compiler.whole_program()(
-                    [(loss, aux, finite, accepted, committed)] * split)
+                with trainer._traced_on(trainer.device_mesh):
+                    loss, aux, finite, accepted, committed = trainer._compiler.whole_program()(
+                        [(loss, aux, finite, accepted, committed)] * split)
             book = book_shapes(loss)
             counted = bookkeep(*booked(book, book, loss, finite, committed, aux or {}))
             streak_of(counted)

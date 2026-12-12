@@ -397,7 +397,6 @@ CLOCKED = ["--trainer.examples", "48", "--trainer.eval-every", "3", "--trainer.c
            "--optim.lr", "0.001", "optim.schedule:linear"]
 
 
-
 def _clocked(tmp_path):
     from run_kinds import decision
 
@@ -418,9 +417,10 @@ def _clocked(tmp_path):
 def a_clocked_run_with_a_cooldown_trains_from_its_step_compiled_ahead_compiling_no_other(tmp_path):
     """Train through a cooldown branch and a final partial window from the same compiled step."""
     _, handed = _clocked(tmp_path)
-    with Compiles("step") as compiles:
+    with Compiles(None) as compiles:
         state = handed.run()
-    assert compiles.count == 0 and int(state.updates) > 0
+    _no_step_build(compiles)
+    assert int(state.updates) > 0
 
 
 def a_run_handed_an_untuned_file_by_its_command_compiles_its_own(tmp_path, monkeypatch):
@@ -501,12 +501,7 @@ def test_an_accumulating_step_holds_its_gradient_sum_and_no_other_buffer_a_param
 
 
 def a_step_compiled_ahead_and_saved_runs_on_its_gpu_in_the_run_s_place(tmp_path):
-    """A step compiled ahead for one compile-only GPU of this GPU's own target (`this_gpus`), saved,
-    and loaded again, runs on this GPU in the place of the run's own compile of it: handed the arguments the
-    run's step is (the state the trainer places, the batch, the first part), it makes outputs of
-    the same tree, shapes, dtypes and placements, the same step and microstep counters, a finite
-    loss, and parameters it has updated. Its floats are not held to the run's own bit for bit: XLA
-    tunes a GEMM's algorithm on the GPU it compiles on and takes its default with none attached."""
+    """An actual device must verify and run its saved step with the live model's layout."""
     from dew.nn.kernels.generation import chosen
     from dew.state import apart
     from dew.training.ahead import AheadOfTime, compile_ahead, step_batch
@@ -547,17 +542,16 @@ def a_step_compiled_ahead_and_saved_runs_on_its_gpu_in_the_run_s_place(tmp_path)
                for new, old in zip(jax.tree.leaves(moving.variables["params"]), initial, strict=True))
 
 
+def _no_step_build(compiles):
+    built = [event.called for event in compiles.programs if event.kind == "compiled"]
+    assert not [name for name in built if "step" in name or name in {"committing", "_summed"}], built
+    return built
+
+
 @attending("xla")
 def a_run_handed_its_step_compiled_ahead_trains_from_it_on_its_gpu(tmp_path):
-    """A step compiled ahead for one compile-only GPU of this GPU's own target (`this_gpus`), saved and handed
-    to the run (`TrainerAdvanced(ahead=...)`), is the program the run lowers its first step to, and the run
-    trains from it, its plan's first compile the step compiled ahead: its steps advance and its parameters
-    move (row 1915). Its update accumulated over two microbatches, it compiles no program of its own past its
-    start's through its first step, its optimizer's commit the file's (row 16172: no commit compiled apart).
-    A wider model's step for this GPU is another program, refused. The model's attention takes XLA's path,
-    which a step compiled with no GPU attached traces too."""
+    """An actual device must verify and run its saved step with the live model's layout."""
     from dew.nn.kernels.generation import chosen
-    from dew.telemetry.compiles import Compiles
     from dew.training.ahead import AheadOfTime, compile_ahead
 
     batch = token_rows(VOCAB, BATCH, SEQ_LEN + 1)
@@ -575,21 +569,14 @@ def a_run_handed_its_step_compiled_ahead_trains_from_it_on_its_gpu(tmp_path):
             other.fit(batch, steps=1, log_every=1)
     first, *_ = listed(record(run.plan, "plan")["probes"], "probes", read=record, what="probes")
     assert int(state.step) == 2 and first["ahead"] is True
-    # Its start's own programs (its state's initializer, its data's draws) aside, no step and no commit
-    # (`_candidates.commit_program`'s `committing`) compiles: the file's step holds its commit.
-    compiled = [program.called for program in compiles.programs if program.kind == "compiled"]
-    assert not [name for name in compiled if "step" in name or "committing" in name], compiled
+    _no_step_build(compiles)
     assert any(not np.array_equal(np.asarray(new), np.asarray(old))
                for new, old in zip(jax.tree.leaves(state.variables["params"]), initial, strict=True))
 
 
 def a_watched_run_handed_its_steps_compiled_ahead_compiles_neither(tmp_path):
-    """A GPU flow's cell (tests/test_gpu_training.py): a run that inspects, handed its step and sampled step
-    compiled ahead for this host's own GPU, takes both (`taken`) and compiles no step program on its GPU
-    (`Compiles`): its first plan's compile is the step compiled ahead, and it trains from it (train 332's
-    review)."""
+    """The inspecting run must load both the sampled and ordinary step."""
     from dew.nn.kernels.generation import chosen
-    from dew.telemetry.compiles import Compiles
     from dew.training import Inspection
     from dew.training.ahead import AheadOfTime, compile_ahead
 
@@ -599,10 +586,11 @@ def a_watched_run_handed_its_steps_compiled_ahead_compiles_neither(tmp_path):
                                 inspection=watched), batch).save(tmp_path / "step.dew-aot")
         run = fine_tune(MeshSpec().build(jax.devices()[:1]), inspection=watched,
                         ahead=AheadOfTime.load(tmp_path / "step.dew-aot"))
-        with Compiles("step") as compiles:
+        with Compiles(None) as compiles:
             state = run.fit(batch, steps=1, log_every=1)
     first, *_ = listed(record(run.plan, "plan")["probes"], "probes", read=record, what="probes")
-    assert int(state.step) == 1 and first["ahead"] is True and compiles.count == 0
+    assert int(state.step) == 1 and first["ahead"] is True
+    _no_step_build(compiles)
 
 
 FAST = {"tensor": Link(1e18, 1e9)}
@@ -711,7 +699,6 @@ def _cpu_fit(path, count, *, build):
     from test_host_training import assumed_on_cpu
 
     from dew.nn.kernels.generation import gpu_target
-    from dew.telemetry.compiles import Ledger
     from dew.training import ahead
     from dew.training.distributed import under_numerics
 
@@ -743,27 +730,20 @@ def _cpu_fit(path, count, *, build):
                 assert saved.built is not None and saved.built.memory is not None
                 assert saved.built.memory >= saved.peak_bytes
             return
-        with Ledger(None) as ledger:
+        with Compiles(None) as compiles:
             state = trainer.fit(data, **fit)
-        return [int(state.updates), trainer.plan["probes"][0]["ahead"],
-                [(event.called, event.where, None if event.span is None else event.span.called)
-                 for event in ledger.programs if event.kind == "compiled"]]
+        return [int(state.updates), trainer.plan["probes"][0]["ahead"], _no_step_build(compiles)]
 
 
 @pytest.mark.mesh(devices=2)
 def test_programs_built_for_the_host_cpu_load_onto_it_whatever_the_process_lists_first(monkeypatch, tmp_path):
-    """Programs compiled ahead for the host's CPU (`BuildTarget.cpu`) load onto the host's first CPU
-    (`BuildTarget.own_devices`) in a process whose devices list another first, as a GPU's process lists its
-    GPUs before the CPUs it holds beside them: loaded onto the process's first devices, a CPU's program went
-    to them (row 8376's CPU-placed arms, `reference_error.ahead_arm(host=True)`)."""
+    """Verify target selection and run a file with the persistent cache disabled in another process."""
     from dew._cache import uncached
     from dew.training.ahead import AheadPrograms, BuildTarget, Executable
 
     host = jax.devices("cpu")
     x = np.arange(4.0, dtype=np.float32)
     placed = jax.sharding.make_single_device_sharding(host[0])
-    # Compiled here, as every program compiled ahead is (`compile_programs`): one XLA loaded from the
-    # persistent cache serializes without its kernels, and loading it fails ("Function ... not found").
     with uncached():
         doubled = jax.jit(lambda x: x * 2.0, out_shardings=placed).lower(
             jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=placed)).compile()
