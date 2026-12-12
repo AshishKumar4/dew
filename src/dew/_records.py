@@ -569,9 +569,9 @@ def earlier_described_fields(value: JSON, *, scalar_class: tuple[str, Callable[[
         if isinstance(held, list):
             return [described(entry) for entry in held]
         if isinstance(held, Mapping):
-            if scalar_class is not None and len(held) == 1 and isinstance(name := held.get("class"), str):
-                if (replacement := scalar_class[1](name)) is not None:
-                    return replacement
+            if (scalar_class is not None and len(held) == 1 and isinstance(name := held.get("class"), str)
+                    and (replacement := scalar_class[1](name)) is not None):
+                return replacement
             if set(held) == {"step", "configured"} and isinstance(binding := held["configured"], Mapping):
                 return {"step": described(held["step"]), "configured": {
                     k: identity(v) if k == "factory" else v for k, v in binding.items()}}
