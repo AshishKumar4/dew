@@ -140,12 +140,12 @@ def pin_files(name: str, patterns: Sequence[str], *, local_files_only: bool = Fa
     directory = Path(name)
     repo = resolved = None
     if not directory.is_dir():
-        from huggingface_hub import snapshot_download
+        from huggingface_hub import constants, snapshot_download
 
         repo, separator, revision = name.rpartition("@")
         repo, revision = (repo, revision) if separator else (name, None)
         directory = Path(snapshot_download(repo, revision=revision, allow_patterns=list(patterns),
-                                           local_files_only=local_files_only))
+                                           local_files_only=local_files_only or constants.HF_HUB_OFFLINE))
         resolved = directory.name
     if subfolder:
         directory /= subfolder
