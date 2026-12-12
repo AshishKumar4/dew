@@ -532,7 +532,8 @@ class NvFp4Block:
         from dew.nn.kernels import nvfp4_quantize
 
         x = jnp.asarray(x)
-        # One launch where its selector takes the call (`nvfp4_quantize.QUANTIZE`): the same bytes.
+        # One launch where its selector takes the call (`nvfp4_quantize.QUANTIZE`): the same bytes in the
+        # accurate forms; the fast forms' division may round a quotient at a code's midpoint otherwise.
         if (launched := nvfp4_quantize.quantized(x, tensor_scale, transpose=transpose)) is not None:
             return cls.packed(*launched)
         blocks, axis = _source_blocks(x, formats_of.NVFP4.depth, transpose)

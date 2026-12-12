@@ -974,9 +974,8 @@ def an_nvfp4_launch_writes_its_quantizers_bytes(*, interpret: bool) -> None:
     """`nvfp4_quantize.launch` in the accurate forms against `NvFp4Block.quantized`'s XLA bytes, in both
     orientations, at a supplied tensor scale of one, three and a subnormal: each E4M3 scale's endpoint 6v and
     its neighbours, both signs of every code tie, blocks of signed zeros, a NaN, infinities and a peak in
-    subnormal words 1 to 3. Compiled (a GPU tier cell), the fast forms' division, an approximate one, moves
-    some bytes on rows at the codes' midpoints times three over a tensor scale of three, whose exact
-    quotients are the midpoints: `div.rn.f32`'s rounding is what holds them."""
+    subnormal words 1 to 3. Compiled (a GPU tier cell), the fast forms' launch is its division by `/`, which
+    moves some code of the midpoint rows: `div.rn.f32`'s rounding is what holds them."""
     from dew.nn.kernels import nvfp4_quantize
     from dew.nn.numerics import ACCURATE
 
@@ -1003,13 +1002,18 @@ def an_nvfp4_launch_writes_its_quantizers_bytes(*, interpret: bool) -> None:
             for a, b in ((got.codes, want.codes), (got.scales, want.scales)):
                 np.testing.assert_array_equal(np.asarray(a).view(np.uint8), np.asarray(b).view(np.uint8))
     if not interpret:
-        tripled = x * 3  # each tie exact (seven significant bits), its quotient the tie itself
-        moved = nvfp4_quantize.launch(tripled, np.float32(3), transpose=False, interpret=False)
+        # The fast forms' launch is its division by `/`, codes and scales; on the ties times three over a
+        # tensor scale of three, whose exact quotients are the codes' midpoints, it moves some code from
+        # the accurate forms' bytes, which `div.rn.f32`'s rounding holds.
+        midpoints = jnp.asarray(table[:, None] * np.r_[ties, -ties] * 3)  # exact: seven significant bits
+        launched = (nvfp4_quantize.launch(midpoints, np.float32(3), transpose=False, interpret=False,
+                                          over=over) for over in (None, lambda b, t: b / t))
+        fast, explicit = (formats.NvFp4Block.packed(*each, np.float32(3)) for each in launched)
+        for a, b in ((fast.codes, explicit.codes), (fast.scales, explicit.scales)):
+            np.testing.assert_array_equal(np.asarray(a).view(np.uint8), np.asarray(b).view(np.uint8))
         with generation.run_precision(ACCURATE), generation.chosen(nvfp4_quantize="xla"):
-            want = formats.NvFp4Block.quantized(tripled, np.float32(3))
-        held = formats.NvFp4Block.packed(*moved, np.float32(3))
-        assert not np.array_equal(np.asarray(held.codes).view(np.uint8),
-                                  np.asarray(want.codes).view(np.uint8))
+            want = formats.NvFp4Block.quantized(midpoints, np.float32(3))
+        assert not np.array_equal(*(np.asarray(each.codes).view(np.uint8) for each in (fast, want)))
 
 
 def _projected(x, w, scale, cotangent=None):
