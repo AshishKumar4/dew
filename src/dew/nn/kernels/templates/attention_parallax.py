@@ -131,13 +131,13 @@ def _pullback(q, r, k, k2, v, spans: KeySpans, statistics, cotangent, *, scale: 
 
     def step(carry, index):
         dq, dr = carry
-        logits, seconds, _, at = _tile(q, r, k, k2, spans, index, tile, scale)
+        logits, seconds, seen, at = _tile(q, r, k, k2, spans, index, tile, scale)
         p = jnp.exp(logits - level[..., None]) * inverse[..., None]
         read = _products("bhgqd,bkhd->bhgqk", cotangent, at(v))
         alone = single[..., None]
         dt = jnp.where(alone, 0.0, p * (taken[..., None] - read))
         dl = jnp.where(alone, 0.0, seconds * dt + p * ((1.0 + mean)[..., None] * read - centre[..., None]))
-        spread = jnp.where(alone, p, p * ((1.0 + mean)[..., None] - seconds))
+        spread = jnp.where(alone, seen.astype(p.dtype), p * ((1.0 + mean)[..., None] - seconds))
         tiles = (_products("bhgqk,bhgqd->bkhd", dl, q) * scale, _products("bhgqk,bhgqd->bkhd", dt, r),
                  _products("bhgqk,bhgqd->bkhd", spread, cotangent))
         return (dq + _products("bhgqk,bkhd->bhgqd", dl, at(k)) * scale,
