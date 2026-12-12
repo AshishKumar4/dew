@@ -185,6 +185,7 @@ from dew.data.sources.base import (
     TOKENIZER_CONTRACT,
     Read,
     Rows,
+    Selection,
     ShardManifest,
     Source,
     View,
@@ -404,63 +405,64 @@ def _read_together[Result](sources: Iterable[Source], read: Callable[[list[Sourc
         return dict(pair for group in pool.map(lambda task: task(), work) for pair in group)
 
 
+def _requests(pipeline: Pipeline, above: tuple[Measuring, ...] = ()
+              ) -> Iterator[tuple[Pipeline, Source, tuple[Measuring, ...]]]:
+    """One measurement context per leaf occurrence, including the stages above its mixture."""
+    passed = (dataclasses.replace(item, before=(*pipeline.stages, *item.before)) for item in above)
+    needed = (*_measures(pipeline.stages), *passed)
+    if isinstance(pipeline.source, Combined):
+        for child in children(pipeline):
+            yield from _requests(child, needed)
+    else:
+        yield pipeline, pipeline.source, needed
+
+
 def _pin_sources(pipelines: Sequence[Pipeline], read: Read) -> tuple[Pipeline, ...]:
-    sources = {id(source): source for branch in pipelines for _, source in _leaves(branch)}
-    measured: dict[int, dict[str, Measuring]] = {}
-    for branch in pipelines:
-        for key, measuring in _measured(branch).items():
-            measured.setdefault(key, {}).update({each.measure.fact: each for each in measuring})
-    def pinned_group(group: Sequence[Source]) -> list[tuple[int, _Facts]]:
-        stores: dict[int, tuple[Source, Records]] = {}  # each beside its records: no address reused
+    leaves = [request for branch in pipelines for request in _requests(branch)]
+    stores = {id(source): source for _, source, _ in leaves}
+    uses: dict[int, list[int]] = {}
+    for index, (_, source, _) in enumerate(leaves):
+        uses.setdefault(id(source), []).append(index)
+
+    def group(sources: list[Source]):
+        reads: dict[int, tuple[Source, Records]] = {}
 
         def whole(store: Source) -> Records:
-            if id(store) not in stores:
-                stores[id(store)] = (store, store.records(read))
-            return stores[id(store)][1]
+            if id(store) not in reads:
+                if isinstance(store, View) and isinstance(store, Selection):
+                    rows = store.part(whole(store.source))
+                else:
+                    rows = store.records("memory")
+                reads[id(store)] = store, rows
+            return reads[id(store)][1]
 
-        return [(id(source), pin(source, whole)) for source in group]
+        result = []
+        for given in sources:
+            source = _consumed(given, read)
+            known = {}
+            for i in uses[id(given)]:
+                needed = leaves[i][2]
+                key = tuple((id(m.measure), tuple(map(id, m.before))) for m in needed)
+                if key not in known:
+                    if isinstance(source, _Facts):
+                        pinned = source
+                    else:
+                        held, metadata = _stated(source, read, needed, whole)
+                        pinned = _Facts(source, read, source.fingerprint(), metadata, source.describe(),
+                                        None if held is None else _PinnedRead(held), given.label())
+                    known[key] = pinned, asked(pinned, TOKENIZER_CONTRACT)
+                result.append((i, known[key]))
+        return result
 
-    def pin(source: Source, whole: Callable[[Source], Records]) -> _Facts:
-        if isinstance(source, _Facts):
-            return source
-        label = source.label()
-        measuring = tuple(measured.get(id(source), {}).values())
-        source = _consumed(source, read)
-        records, metadata = _stated(source, read, measuring, whole)
-        held = None if records is None else _PinnedRead(records)
-        return _Facts(source, read, source.fingerprint(), metadata, source.describe(), held, label)
+    pinned = _read_together(stores.values(), group)
+    def contract(i, leaf):
+        pin, facts = pinned[i]
+        return f"corpus {pin.describe() if leaf.name is None else leaf.name}", facts
 
-    pinned = _read_together(sources.values(), pinned_group)
-    return tuple(with_stores(branch, lambda source: pinned[id(source)]) for branch in pipelines)
-
-
-def _measured(pipeline: Pipeline, above: tuple[Measuring, ...] = ()) -> dict[int, tuple[Measuring, ...]]:
-    """The facts each store `pipeline` reads has measured for the configured steps over it, its own
-    and its mixtures' (`Configured.measures`), each after the stages its store's records pass
-    through before that step, by the store's identity."""
-    passed = tuple(dataclasses.replace(each, before=(*pipeline.stages, *each.before)) for each in above)
-    measuring = (*_measures(pipeline.stages), *passed)
-    nested = children(pipeline)
-    if not nested:
-        return {id(pipeline.source): measuring}
-    found: dict[int, tuple[Measuring, ...]] = {}
-    for child in nested:
-        for key, child_measuring in _measured(child, measuring).items():
-            found[key] = (*found.get(key, ()), *child_measuring)
-    return found
-
-
-def _tokenizer_contract(pipelines: Sequence[Pipeline]) -> None:
-    """Every corpus's tokenizer facts read alike (`tokenizer_contract`), each asked of its store alone
-    (`asked`), in threads of their own as pinning reads them (`_pin_sources`; row 11638: one after
-    another)."""
-    corpora = [(f"corpus {_name(leaf)}", source)
-               for pipeline in pipelines for leaf, source in _leaves(pipeline)]
-    def read(group: list[Source]) -> list[tuple[int, Mapping[str, object]]]:
-        return [(id(source), asked(source, TOKENIZER_CONTRACT)) for source in group]
-
-    facts = _read_together({id(source): source for _, source in corpora}.values(), read)
-    tokenizer_contract((name, facts[id(source)]) for name, source in corpora)
+    tokenizer_contract(contract(i, leaf) for i, (leaf, _, _) in enumerate(leaves))
+    # _requests and with_stores both traverse the immutable pipeline's leaves in member order.
+    views = iter(pinned[i][0] for i in range(len(leaves)))
+    return tuple(with_stores(branch, lambda _: next(views)) for branch in pipelines)
 
 
 def _row_tokens(pipeline: Pipeline) -> int | None:
@@ -633,7 +635,7 @@ def _prepared(
         # A run's static widths, measured over every branch it reads, bind this one's run-scoped steps
         # (`run_widths`): a validation split takes training's shapes, not its own.
         bound = {**metadata, **(widths or {})}
-        branches = tuple(_configured(branch, bound, read) for branch in branches)
+        branches = tuple(_configured(branch, bound) for branch in branches)
     if objective is not None:
         branches = tuple(_windowed(branch, objective) for branch in branches)
     if any(isinstance(stage, TokenBudget) for branch in branches for stage in branch.stages):
@@ -703,7 +705,6 @@ def _measure(
     _capabilities(branches, read, provision,
                   [branch for branch, scored in zip(branches, held, strict=True) if scored])
     branches = _pin_sources(branches, read)
-    _tokenizer_contract(branches)
     branches = tuple(_automatic(branch, read, automatic) for branch in branches)
     if objective is not None:
         branches = tuple(
@@ -735,16 +736,16 @@ def _measure(
 
         if training and read == "memory" and not stored(branches[0]):
             raise ValueError(f"no accepted rows of {_name(branches[0])}; source is empty")
-        metadata = _metadata(branches, read)
+        metadata = _metadata(branches)
         if read == "memory" and counts is not None:
             branches = tuple(
-                _materialize(_configured(branch, metadata, read, "source"), count, training=not scored,
+                _materialize(_configured(branch, metadata, "source"), count, training=not scored,
                              sealing=sealing)
                 for branch, count, scored in zip(branches, counts, held, strict=True)
             )
             if training and not stored(branches[0]):
                 raise ValueError(f"no accepted rows of {_name(branches[0])}; raise the row budgets")
-            metadata = _metadata(branches, read)
+            metadata = _metadata(branches)
         return _Measured(tuple(branches), metadata, tuple(counts or ()), ahead, counted)
     return _Measured(tuple(branches), None, tuple(counts or ()), ahead, counted)
 
@@ -2033,10 +2034,9 @@ def _batch_steps_after(branch: Pipeline, objective: ObjectiveData, *, train: boo
     return branch._then(*(MapBatch(step) for step in steps))
 
 
-def _metadata(pipelines: Sequence[Pipeline], read: Read) -> Mapping[str, object]:
-    # A fact a configured step measures binds a mixture's step to the largest of its stores'.
-    measured = frozenset(each.measure.fact for pipeline in pipelines
-                         for each in _measures(tuple(_steps(pipeline))))
+def _metadata(pipelines: Sequence[Pipeline]) -> Mapping[str, object]:
+    measured = frozenset(stage.measures.fact for pipeline in pipelines for stage in _steps(pipeline)
+                         if isinstance(stage, Configured) and stage.measures is not None)
     return merge_facts((source.metadata() for pipeline in pipelines for _, source in _leaves(pipeline)
                         if not (isinstance(source, _Memory) and not source.held)), measured=measured)
 
@@ -2141,6 +2141,7 @@ def run_widths(measured: Sequence[_Measured], objective: ObjectiveData) -> Mappi
     return {name: merged[name] for name in sorted(needs) if name in merged}
 
 
+@compiling
 def fitted[Entry](
     dataset: Dataset | Loader | Handed,
     validation: Dataset | Mapping[str, Dataset | Entry] | None,
@@ -2335,6 +2336,7 @@ def _reads_on(chain: Pipeline) -> bool:
     return reach(chain.stages, unending)[0]
 
 
+@compiling
 def held(dataset: Dataset, *, objective: ObjectiveData | None = None, batch: int | None = None,
          seed: int = 0, widths: Mapping[str, object] | None = None,
          measured: _Measured | None = None) -> Reader:

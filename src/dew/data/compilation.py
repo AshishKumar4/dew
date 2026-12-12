@@ -1,31 +1,20 @@
-"""One compilation of a data chain (`compiling`): what it reads once of what may change between two,
-the checkout and each source's fingerprint."""
+"""Values shared within one data compilation, never across independent compilations."""
 
 from __future__ import annotations
 
 import contextvars
 import dataclasses
 import functools
-from collections.abc import Callable, Mapping
-from typing import Protocol
+from collections.abc import Callable
+from typing import cast
 
 from dew import _checkout
 
 
-class Fingerprinted(Protocol):
-    """A store that states its content (`dew.data.sources.base.Source.fingerprint`)."""
-
-    def fingerprint(self) -> Mapping[str, object]: ...
-
-
 @dataclasses.dataclass
 class _Compilation:
-    """What one compilation reads once of what may change between compilations: the checkout's
-    revision and cleanness, and each source's fingerprint (`once`)."""
-
     checkout: tuple[str, bool] | None = None
-    fingerprints: dict[int, tuple[Fingerprinted, Mapping[str, object]]] = dataclasses.field(
-        default_factory=dict)
+    reads: dict[tuple[Callable, int], tuple[object, object]] = dataclasses.field(default_factory=dict)
 
 
 _COMPILING: contextvars.ContextVar[_Compilation | None] = contextvars.ContextVar("dew_data_compiling",
@@ -56,17 +45,22 @@ def within[Result](function: Callable[[], Result]) -> Callable[[], Result]:
     return lambda: context.copy().run(function)
 
 
-def once(source: Fingerprinted, fingerprinted: Callable[[], Mapping[str, object]]) -> Mapping[str, object]:
-    """`source`'s fingerprint, `fingerprinted()`, computed once a compilation (`compiling`): a plan,
-    its caches' keys and descriptions each read it, and its records may change between two."""
-    compilation = _COMPILING.get()
-    if compilation is None:
-        return fingerprinted()
-    held = compilation.fingerprints.get(id(source))
-    if held is None or held[0] is not source:
-        held = (source, fingerprinted())
-        compilation.fingerprints[id(source)] = held
-    return held[1]
+def once[Owner, Result](function: Callable[[Owner], Result]) -> Callable[[Owner], Result]:
+    """Read an object's value once in this compilation. Keep the owner alive with the cached result."""
+    @functools.wraps(function)
+    def read(owner: Owner) -> Result:
+        scope = _COMPILING.get()
+        if scope is None:
+            return function(owner)
+        key = function, id(owner)
+        held = scope.reads.get(key)
+        if held is None:
+            value = function(owner)
+            scope.reads[key] = owner, value
+            return value
+        return cast(Result, held[1])
+
+    return read
 
 
 def checkout_now() -> tuple[str, bool]:
