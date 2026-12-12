@@ -1164,14 +1164,12 @@ def fit_policies[LossT, EffectsT](objective: Objective[LossT, EffectsT], best, s
 
 
 def first_batch(loader: Loader, partition: DataPartition, position: bytes | None = None) -> Batch:
-    """The first batch `loader`'s training stream gives this process's share, `partition`, the one its
-    run opens (`Trainer._stream_partition`), from the saved `position` a resume continues at where given,
-    the stream then closed: what an objective that names its input alone reads the shape off
-    (`Trainer._declare_input`), once, before the run opens its stream where it starts, and the batch a
-    step compiled ahead is compiled over (`AheadTarget.compiled`)."""
-    batch = _first_read(loader, partition, position)
-    # A share a pool's bound in examples deals none of its first examples reads no batch of its own, and
-    # every share's batch is of the pool's tree (`pooled_read`).
+    """Read the first batch at a cursor, closing the reader when done."""
+    return _available(loader, partition, _first_read(loader, partition, position))
+
+
+def _available(loader: Loader, partition: DataPartition, batch: Batch | None) -> Batch:
+    """An empty share may infer input shapes from a peer when the pool has examples."""
     if batch is None and partition.count > 1:
         batch = _pooled_first(loader, partition)
     if batch is None:
@@ -1203,79 +1201,54 @@ def _opened_at(loader: Loader, partition: DataPartition, position: bytes | None)
 
 def data_resumed(loader: Loader, partition: DataPartition, position: Callable[[], bytes | None],
                  *, resume: DataResume, step: int) -> tuple[bytes | None, tuple[str, ...]]:
-    """`resumed_on` the training stream `loader` opens for `partition`'s share, closed after: a run's data
-    resume decided before anything is written over the run it resumes (`dew.training.startup
-    .resume_admitted`)."""
+    """Check the cursor before replacing the run record. The actual fit owns a separate stream."""
     with _opened_at(loader, partition, None) as stream:
         return resumed_on(stream, position, resume=resume, step=step)
 
 
 def resumed_first(loader: Loader, partition: DataPartition, position: Callable[[], bytes | None], *,
                   resume: DataResume, step: int, placed: Callable[[bytes], bytes]) -> Batch:
-    """`first_batch` of a resumed run's stream of `partition`'s share, opened once: its data resume decided
-    on it (`resumed_on`), the position it reads on from placed past what its checkpoint's commits ended
-    (`placed`, `committed_place`) and restored on it where that moved it or a relaxed resume started it
-    again, its first batch read and the stream closed; where its share's holds none, the pool's first
-    (`_pooled_first`), as `first_batch` reads it. What a step compiled ahead of a resume is compiled over
-    (`dew.training.ahead.first_step_batch`), where a read of the share's stream to decide the resume and
-    another to read its batch each opened and restored it."""
+    """Seek and read the resumed input for ahead compilation on one stream.
+    Seek again only for a changed plan or a phase boundary crossed by committed tokens."""
     with _opened_at(loader, partition, None) as stream:
         held, differs = resumed_on(stream, position, resume=resume, step=step)
         if held is not None and ((moved := placed(held)) != held or differs):
             restore_position(_positioned(stream), moved)
         batch = next(iter(stream), None)
-    if batch is None and partition.count > 1:
-        batch = _pooled_first(loader, partition)
-    if batch is None:
-        raise ValueError("the training data holds no batch to read the model's input shape off")
-    return batch
+    return _available(loader, partition, batch)
 
 
-def resumed_on(stream: Iterator[Batch], position: Callable[[], bytes | None], *, resume: DataResume,
-               step: int) -> tuple[bytes | None, tuple[str, ...]]:
-    """Where a resume's data reads on from in `stream`, a training stream, as the run's mode `resume` says
-    (`Trainer.data_resume`, which a loader compiled already resumes by too: `dew.data.compile.fitted`), and
-    what differs between its saved plan and the run's, every process alike (`agreed_same`): the saved
-    `position` (read here, its share's), and none, where the stream restores it, its plan making the same
-    rows; else, resumed relaxed, the position it starts at afresh (`restarted`) and the names of what
-    differs (`PlanChanged.differs`). Refused, naming what differs, where it resumes exactly; a position no
-    plan check refuses (a damaged one) refuses either way."""
-    held: list[bytes | None] = [None]
+def resumed_on(stream: Iterator[Batch] | Checkpointable, position: Callable[[], bytes | None], *,
+               resume: DataResume, step: int, agree: bool = True) -> tuple[bytes | None, tuple[str, ...]]:
+    """Apply this share's cursor. A relaxed plan change returns a replacement cursor to apply.
+    Only the foreground admission coordinates ranks. A worker never enters a collective here."""
+    saved: bytes | None = None
     fresh = stream.get_state() if isinstance(stream, Checkpointable) else None
 
-    def found() -> list[str]:
-        # A failure here (an exact refusal, a damaged position) is the pool's (`agreed_same`).
+    def seek() -> tuple[str, ...]:
+        nonlocal saved
         try:
-            held[0] = position()
-            if held[0] is not None:
-                restore_position(_positioned(stream), held[0])
-            return []
+            saved = position()
+            if saved is not None:
+                restore_position(_positioned(stream), saved)
+            return ()
         except PlanChanged as changed:
             if resume == "exact":
                 raise
-            return list(changed.differs)
+            return tuple(changed.differs)
 
-    differs = agreed_same("data resume", found)
-    if not differs:
-        return held[0], ()
-    return restarted(stream, fresh, held[0], step, tuple(differs)), tuple(differs)
+    differs = agreed_same("data resume", seek) if agree else seek()
+    if differs:
+        saved = restarted(stream, fresh, saved, step, differs)
+    return saved, differs
 
 
 def restored_or_restarted(stream: Checkpointable, saved: bytes, *, resume: DataResume, step: int
                           ) -> tuple[str, ...]:
-    """`stream` restored to `saved`, the run's training stream on the worker that reads it, which opens it
-    once and restores it there (`Trainer._prefetched`); or, resumed relaxed where its plan differs, started
-    afresh (`restarted`): what differs, none where it restored. Each process decides it alike, from one
-    saved plan and its own."""
-    fresh = stream.get_state()
-    try:
-        restore_position(stream, saved)
-        return ()
-    except PlanChanged as changed:
-        if resume == "exact":
-            raise
-        differs = tuple(changed.differs)
-    restore_position(stream, restarted(stream, fresh, saved, step, differs))
+    """Restore on the thread reading the stream, including a relaxed restart at the new cursor."""
+    at, differs = resumed_on(stream, lambda: saved, resume=resume, step=step, agree=False)
+    if differs and at is not None:
+        restore_position(stream, at)
     return differs
 
 
@@ -1301,7 +1274,7 @@ def restarted(stream: object, fresh: Position | None, saved: bytes | None, step:
     return start if isinstance(start, bytes) else json.dumps(start).encode()
 
 
-def _positioned(stream: Iterator[Batch]) -> Checkpointable:
+def _positioned(stream: object) -> Checkpointable:
     """`stream`, which a resume restores: refused where it keeps no position."""
     if not isinstance(stream, Checkpointable):
         raise TypeError("the training stream keeps no position a resume reads its batch from")

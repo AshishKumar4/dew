@@ -34,8 +34,7 @@ def template(of, sharding=None):
 def same(left, right):
     """Two trees alike leaf by leaf to the bit, a key's implementation its dtype (`assert_same_leaf`)."""
     assert jax.tree.structure(left) == jax.tree.structure(right)
-    for one, other in zip(jax.tree.leaves(left), jax.tree.leaves(right), strict=True):
-        assert_same_leaf(one, other)
+    jax.tree.map(assert_same_leaf, left, right)
 
 
 @jax.jit
@@ -57,9 +56,7 @@ def test_a_tree_restores_bit_for_bit_with_its_control(tmp_path):
     assert reread.latest == 3
     assert reread.control(3) == {"dt": .1, "trials": None}
     assert [checkpoint.kind for checkpoint in reread.kept()] == ["tree"]
-    restored = reread.restore(template(written))[0]
-    same(restored, written)
-    assert isinstance(restored["state"]["spikes"], tuple)
+    same(reread.restore(template(written))[0], written)
 
 
 def test_a_tree_reads_as_host_arrays_without_a_template(tmp_path):
@@ -101,6 +98,7 @@ def test_keep_retains_latest_periodic_and_best_tree_steps(tmp_path):
         loss = abs(step - 3) + 1.
         checkpoints.save(step, {"x": jnp.full((3,), step)}, metrics={"loss": loss},
                          ranking=Ranking("loss", loss))
+        assert not checkpoints.would_keep(Ranking("loss", loss))
         checkpoints.wait()
     assert [checkpoint.step for checkpoint in checkpoints.kept()] == [3, 4, 8, 9]
     assert checkpoints.best == 3
@@ -108,10 +106,7 @@ def test_keep_retains_latest_periodic_and_best_tree_steps(tmp_path):
 
 
 def test_a_where_rule_reads_the_direction_of_the_ranking_a_step_is_ranked_by(tmp_path):
-    """A step ranked by its save's primary ranking (quality, higher is better) behind a first ranking of the
-    other direction (loss) reaches `Keep.where` in the primary's direction (row 15950): a rule keeping an
-    old step by its max ranking holds it past the latest and both rankings' best, and a reopened store
-    keeps it, restorable, in that direction."""
+    """Keep.where must see quality's direction even when loss is the first recorded ranking."""
     def kept_by_quality(kept):
         return kept.step == 1 and kept.ranked_by == "quality" and kept.mode == "max"
 

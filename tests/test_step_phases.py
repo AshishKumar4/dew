@@ -1228,16 +1228,15 @@ def test_a_later_phase_of_its_own_fields_fits_compiles_ahead_and_resumes_through
 
     whole = run("whole").fit(data, steps=5, log_every=100, checkpoint_every=None)
     run("resumed").fit(data, steps=3, log_every=100, checkpoint_every=1)
-    seeks, restore = {}, PhasedStream.set_state
+    seeks, restore = [], PhasedStream.set_state
 
     def seek(stream, position):
-        seeks.setdefault(stream, []).append(position)
+        seeks.append(stream)
         restore(stream, position)
 
-    with monkeypatch.context() as patch:
-        patch.setattr(PhasedStream, "set_state", seek)
-        resumed = run("resumed").fit(data, steps=5, log_every=100, checkpoint_every=None)
-    assert seeks and all(len(positions) == 1 for positions in seeks.values())
+    monkeypatch.setattr(PhasedStream, "set_state", seek)
+    resumed = run("resumed").fit(data, steps=5, log_every=100, checkpoint_every=None)
+    assert seeks and len(seeks) == len(set(seeks))
     assert int(resumed.step) == 5
     assert_same(parameters(whole), parameters(resumed), "resumed inside the second phase")
 
