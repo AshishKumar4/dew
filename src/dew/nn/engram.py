@@ -466,8 +466,10 @@ class Embedded(nn.Module):
 
     @nn.compact
     def __call__(self):
-        return self.param('embedding', nn.initializers.normal(1.0), (self.parts, self.rows, self.features),
-                          jnp.float32)
+        # Shards partition one vocabulary, not a batch of projection matrices.
+        axes = ('vocab', None, 'embed') if self.parts > 1 else (None, 'vocab', 'embed')
+        init = declared(nn.initializers.normal(1.0), axes)
+        return self.param('embedding', init, (self.parts, self.rows, self.features), jnp.float32)
 
 
 class PLELayer(nn.Module):
