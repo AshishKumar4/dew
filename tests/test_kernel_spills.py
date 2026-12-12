@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 
 import flax.linen as nn
 import jax
@@ -395,8 +396,6 @@ def test_a_released_program_drops_its_executables_and_compiles_again():
 @ALIKE_ON_EVERY_BACKEND
 def test_a_programs_calls_of_two_shapes_compile_at_once_from_two_threads():
     """A lock over the full compile would stop both traces reaching the barrier."""
-    from concurrent.futures import ThreadPoolExecutor
-
     met = threading.Barrier(2, timeout=30)
 
     def doubled(x):
@@ -449,16 +448,28 @@ def test_calls_compiled_together_run_their_executables_after_and_compile_nothing
             nested(five)
     assert joined.count == 1
 
-    def warm(amount):
-        nonlocal current
-        current = amount
-        return nested(two)
+    staged = threading.Barrier(2, timeout=30)
 
-    amounts = (1, 2, 1)
-    calls = compiled_passes([functools.partial(warm, amount) for amount in amounts])
-    for (call,), amount in zip(calls, amounts, strict=True):
+    def borrow():
+        nested(two)
+        staged.wait()
+
+    def alternate():
+        nonlocal current
+        current = 2
+        nested(two)
+        current = 1
+        waiting.append(pool.submit(compiled_passes, [borrow]))
+        staged.wait()
+
+    normal = functools.partial(nested, two)
+    waiting = []
+    with ThreadPoolExecutor(1) as pool:
+        [first], [middle], [last] = compiled_passes((normal, alternate, normal))
+        [peer], = waiting[0].result()
+    for call, amount in ((first, 1), (middle, 2), (last, 1), (peer, 1)):
         np.testing.assert_array_equal(call.executable(two), two - amount)
-    assert calls[0][0].executable is calls[2][0].executable is nested.executable(two)
+    assert first.executable is last.executable is peer.executable is nested.executable(two)
 
     def update(cell):
         cell[...] += 1
@@ -1227,15 +1238,8 @@ def test_an_executable_carries_each_mosaic_and_triton_kernels_binary_once(consta
 
 @ALIKE_ON_EVERY_BACKEND
 def test_a_program_its_caller_owns_is_released_with_its_caller():
-    """A program over a closure or a bound method its caller owns (`owned_program`), as a run's placement
-    and its host phases compile, keeps no reference of Dew's: once the caller lets it go, the owner the
-    closure holds (a trainer, its objective and their arrays) is released, as no process-wide cache holds
-    the closure, or a launch's call it derived whose hook holds the owner (`report._identity`, once a call).
-    A program over a module's function (`program`) is kept for every caller alike."""
-
+    """Neither an owned closure, a bound method nor a derived hook may keep its owner alive."""
     class Owner:
-        """A run's stand-in, holding an array its closure reads."""
-
         def __init__(self):
             self.held = jnp.arange(4.0)
 
@@ -1245,22 +1249,21 @@ def test_a_program_its_caller_owns_is_released_with_its_caller():
         def times(self, acc):
             return acc * self.held[1]
 
-    def reading(held: Owner):
-        return lambda x: x + held.held
+    def use():
+        owner = Owner()
+        closure, bound = owned_program(lambda x: x + owner.held), owned_program(owner.scaled)
+        np.testing.assert_array_equal(closure(jnp.ones(4)), np.arange(4.0) + 1)
+        np.testing.assert_array_equal(bound(jnp.ones(4)), np.arange(4.0))
+        bf16 = functools.partial(jnp.ones, dtype=jnp.bfloat16)
+        op = grouped_matmul.MosaicGmm()
+        call = op.bind(bf16((128, 64)), bf16((1, 64, 128)), jnp.asarray([128], jnp.int32),
+                       out_dtype="bfloat16", trans_rhs=False, interpret=False,
+                       hooks=Hooks(epilogue=owner.times))
+        with generation.assumed("sm90"):
+            assert op.derived(call, generation.gpu_target()) is not None
+        return weakref.ref(owner)
 
-    owner = Owner()
-    released = weakref.ref(owner)
-    closure = owned_program(reading(owner))
-    bound = owned_program(owner.scaled)
-    np.testing.assert_array_equal(np.asarray(closure(jnp.ones(4))), np.arange(4.0) + 1)
-    np.testing.assert_array_equal(np.asarray(bound(jnp.ones(4))), np.arange(4.0))
-    bf16 = functools.partial(jnp.ones, dtype=jnp.bfloat16)
-    call = grouped_matmul.MosaicGmm().bind(bf16((128, 64)), bf16((1, 64, 128)), jnp.asarray([128], jnp.int32),
-                                           out_dtype="bfloat16", trans_rhs=False, interpret=False,
-                                           hooks=Hooks(epilogue=owner.times))
-    with generation.assumed("sm90"):
-        assert grouped_matmul.MosaicGmm().derived(call, generation.gpu_target()) is not None
-    del owner, closure, bound, call
+    released = use()
     gc.collect()
     assert released() is None
     assert program(jnp.sum) is program(jnp.sum)
