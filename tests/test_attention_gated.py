@@ -248,7 +248,7 @@ def test_epilogue_caching_and_sharded_xla_hook():
     def xla_gated(out, gate):
         return template.output_hooked_rows(out, _gate, (Side(gate, template.Kind.OUTPUT),))
 
-
+    xla_step = jax.grad(lambda out, gate: xla_gated(out, gate).sum(), argnums=(0, 1))
     shape = (2, 64, 4, 32)
     mesh = _device("sm90", (("data", 2),))
     placed = [jax.ShapeDtypeStruct(

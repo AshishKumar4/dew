@@ -1007,7 +1007,7 @@ def test_row_indexed_training_and_g4_padded_backward_lower(without_deterministic
         with tuning.pinned({attention_mosaic.MosaicBackward: tiles}):
             for causal in (False, True):
                 assert lower(_sd(1, 333, 12, 64), causal) == tiles
-        chosen = lower(short120, False)
+        chosen = lower(short120, causal=False)
     assert isinstance(chosen, attention_mosaic.BackwardTiles)
     fed_fam = attention_mosaic_program.bundle_of(chosen, jnp.bfloat16, target=generation.gpu_target("sm120"))
     assert (chosen.fused and not chosen.shared_keys and chosen.family == "mma.sync.fed"
