@@ -167,28 +167,29 @@ def test_a_plan_reading_its_block_gathered_runs_the_program_a_run_stating_it_run
 
 def test_a_tight_looped_start_compiles_its_jump_gathered_only_where_the_place_holds_the_copy(
         tmp_path, monkeypatch):
-    """A heavy loop's first jump reads gathered exactly where its quote covers the copy. If XLA
-    schedules a higher peak, the miss remains recorded and only a measured fit can win."""
+    """A heavy loop's quote selects the first jump. Only a measured fit can win."""
+    from dew.training.memory import Held, LiveProfile, gathered_rise, temporaries_factor
+
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path))
     minimal = planned(*looped_decoder(ROOMY, REMAT_POLICIES["minimal"], heavy=True))
     room = ROOMY - minimal["probes"][0]["headroom"]
-    plan = planned(*looped_decoder(room, heavy=True))
+    trainer, batch = looped_decoder(room, heavy=True)
+    plan = planned(trainer, batch)
     jump = plan["jump"].get("missed", plan["jump"])
     start, placed = read(plan)[:2]
-    # What the place frees, read before the copy's room was taken from it.
     frees = jump["freed"] + (jump["copy"] if placed[1] else 0)
     assert start == (False, False) and jump["jumped"]
     assert jump["rung"].get("loop_gathered", False) == placed[1]
     assert placed[0] == ("missed_by" not in jump), jump
     if not placed[0]:
-        assert jump["missed_by"] > 0 and plan["probes"][1]["headroom"] < 0
-    assert any(probe["fits"] and all(probe.get(k) == plan.get(k) for k in {"loop_gathered", *jump["rung"]})
+        assert jump["missed_by"] == -plan["probes"][1]["headroom"] // temporaries_factor(trainer.device_mesh)
+    fields = jump["rung"].keys() | {"split", "gathered", "loop_gathered"}
+    assert any(probe["fits"] and all(probe.get(k) == plan.get(k) for k in fields)
                for probe in plan["probes"])
     assert jump["copy"] is not None and placed[1] == (frees - jump["short"] >= jump["copy"]), jump
     climbed = planned(*looped_decoder(room - 180 * 2 ** 20, heavy=True))
     asked = read(climbed)[-1]
     assert asked[1] and climbed.get("loop_gathered", False) is asked[0], read(climbed)
-    from dew.training.memory import Held, LiveProfile, gathered_rise
     phases = ((1000, "jvp(f)/head", 0), (300, "jvp(f)/layers_1", 3), (300, "transpose(jvp(f))/layers_1", 6))
     profile = LiveProfile(tuple(Held(size, f"jit(f)/{scope}", (), scaled=False, residual=False, trace=0,
                                      start=start, end=start + 2, buffer=index, storage=index)
@@ -199,11 +200,7 @@ def test_a_tight_looped_start_compiles_its_jump_gathered_only_where_the_place_ho
 
 
 def test_a_looped_adapters_gathered_copy_prices_the_frozen_base_its_passes_gather(tmp_path, monkeypatch):
-    """A low-rank adapter over the looped decoder, its base frozen, fully sharded over two H100s with room to
-    spare: the step's view thaws the frozen base into the parameters its passes read, so reading its block
-    gathered gathers the base's matrices, and the planner prices them, its adapter's factors too small to
-    shard pricing nothing (row 15766: the quote read the trained factors alone, so it asked no gathered
-    compile). Its start fits at its one compile, and its block read gathered is its second."""
+    """The fully sharded frozen base is gathered even when its trained low-rank factors need no sharding."""
     import jax.numpy as jnp
 
     from dew.lora import LoRA
