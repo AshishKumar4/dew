@@ -209,20 +209,13 @@ fused kernels and kept bytes): every other field is a unit a body issues (`ISSUE
 
 @dataclasses.dataclass(frozen=True)
 class Work:
-    """The cost vocabulary every price is told in (docs/design/algebra.md §6.5): an operation's work by unit
-    (tensor-core FLOPs by mode: the 16-bit mode's, 16-bit operands summed in fp32, TF32's, fp32 operands at
-    the default precision, and FP8's, `GpuTarget.tensor_rate`; CUDA-core fp32 operations, a product at
-    `Precision.HIGHEST`'s FLOPs among them; special-function exponentials; conversions, which run on the CUDA
-    cores at their rate until a target states one of their own) and its bytes by level (device memory, shared
-    memory, and what XLA's fusion keeps on chip between its kernels, `kept_bytes`), its span, the dependent
-    steps on its critical path (a loop's iterations, each reading the last), and the kernels XLA's fusion
-    makes of it (`kernels`: a reduction's and a product's, each a fusion's root), each paying the part's fixed
-    latency in XLA's schedule (`dew.algebra.cost.Fused`). The algebra's terms and a template's instructions
-    both price through it; a schedule turns it into seconds by the work-span model (Brent's): the larger of
-    its work at its units' rates and its span at a dependent step's latency, XLA's fusion's
-    (`dew.algebra.cost.fused`) or a template's tile walk (`walked`). A walk's dependent paths, counted by the
-    events they wait on (`chains`, `Chain`), price at the part's latencies where it measured them
-    (`chained`)."""
+    """Work shared by algebra terms and template instructions (docs/design/algebra.md §6.5).
+    Tensor work is split by instruction mode, including each native NVFP4 length. CUDA cores
+    perform the IEEE fp32 products and conversions. Traffic is split by memory level.
+
+    A schedule prices the longer of unit time and dependent steps at their latency. For XLA fusions
+    (`dew.algebra.cost.Fused`), each kernel pays the target's launch cost. A template walk (`walked`)
+    prices the waits on its dependent paths (`Chain`) where the target has measured them."""
 
     flops: float = 0.0
     operations: float = 0.0
@@ -244,6 +237,10 @@ class Work:
     tf32_flops: float = 0.0
     span: float = dataclasses.field(default=0.0, metadata=_NOT_ISSUED)
     fp8_flops: float = 0.0
+    nvfp4_flops: float = 0.0
+    nvfp4_k96_flops: float = 0.0
+    """Native block-scaled E2M1 FLOPs, separately for the K64 and K96 instructions.
+    A decoded product contributes to the mode its tensor cores issue."""
     kernels: float = dataclasses.field(default=0.0, metadata=_NOT_ISSUED)
     kept_bytes: float = dataclasses.field(default=0.0, metadata=_NOT_ISSUED)
     """The bytes XLA's fusion moves between the vector registers and the on-chip memory its kernels keep their
@@ -376,7 +373,7 @@ to update (row 10793)."""
 
 class Rates(NamedTuple):
     """A target's rate of each unit `units` prices, per second (`rates`), read by name: the tensor cores'
-    16-bit, TF32 and FP8 modes, the CUDA cores, the special-function units, shared memory, the on-chip memory
+    16-bit, TF32, FP8 and NVFP4 modes, CUDA cores, special-function units, shared memory, the on-chip memory
     XLA's fusion keeps its kernels' operands and results in, the integer units (a CUDA multiprocessor's
     ALU), its FMA pipe's integer multiply-adds, device memory, the element-wise reductions' requests (a
     word a lane's, a pair's) and the TMA reductions' bytes into global memory and a multiprocessor's
@@ -387,6 +384,8 @@ class Rates(NamedTuple):
     tensor: float | None
     tf32: float | None
     eight: float | None
+    nvfp4: float | None
+    nvfp4_k96: float | None
     cuda: float | None
     special: float | None
     shared: float | None
@@ -462,6 +461,7 @@ def rates(target: targets.GpuTarget, *, device: bool) -> Rates:
                        for slower in (half, whole))
     issue = math.inf if device or held is None else rate(held.issue_per_clock)
     return Rates(tensor=tensor, tf32=rate(target.tensor_rate("tf32")), eight=eight,
+                 nvfp4=rate(target.tensor_rate("nvfp4")), nvfp4_k96=rate(target.tensor_rate("nvfp4_k96")),
                  cuda=rate(lanes), special=rate(architecture.exponentials_per_clock),
                  shared=math.inf if device else staged, kept=kept,
                  integer=rate(architecture.integer_per_clock),
@@ -475,6 +475,14 @@ def rates(target: targets.GpuTarget, *, device: bool) -> Rates:
                  pair_reductions=rate(architecture.pair_reduction_requests_per_clock),
                  bulk_reductions=rate(architecture.l2_reduction_bytes_per_clock), issue=issue,
                  fused=rate(vector) if held is None else math.inf)
+
+
+def nvfp4_product(rows_columns: int, depth: int, *, wide: bool) -> Work:
+    """JAX Mosaic GPU's tcgen05.mma emits K96 where supported, then K64, inside each
+    128-byte K tile. A full tile therefore takes 96+96+64 or four 64s."""
+    extended = depth // 256 * 192 if wide else 0
+    return Work(nvfp4_flops=2 * rows_columns * (depth - extended),
+                nvfp4_k96_flops=2 * rows_columns * extended)
 
 
 class UnitSeconds(NamedTuple):
@@ -492,20 +500,12 @@ class UnitSeconds(NamedTuple):
 
 
 def units(work: Work, at: Rates) -> tuple[UnitSeconds, tuple[float, ...]]:
-    """`work`'s seconds on each unit at the rates `at` (`rates`'): the tensor cores (their 16-bit, TF32 and
-    FP8 modes in turn), the CUDA cores (their instructions, operations and conversions; the adds fused into
-    a multiply, `Work.fused_multiply_adds`, at their own rate; and the integer multiply-adds their FMA pipe
-    issues beside them at its own rate), the special-function units, on-chip memory (shared memory's bytes,
-    then what XLA's
-    fusion keeps there, one memory's two levels, so a TPU's one VMEM is one unit), device memory (its
-    compulsory bytes at its stream, `Work.device_bytes`, then the bytes a launch's copies read again at the
-    L2's plateau, `Work.l2_bytes`: one memory's two levels, none where the part measured no L2), the integer
-    units, the element-wise and TMA reductions into global memory (one unit, L2's reduction input: the
-    element-wise ones' requests at a scalar lane's rate or a pair's, four words a lane's at none a part
-    states, the TMA ones' bytes at theirs), the issue slots every instruction of those units
-    takes (`issued`) and the operations no rule prices (`Work.unpriced_operations`, at no rate); and, level
-    by level, the work at a rate the target states none of, which no time prices (0 where one does)."""
-    grouped = {"tensor": ((work.flops, at.tensor), (work.tf32_flops, at.tf32), (work.fp8_flops, at.eight)),
+    """Price work in seconds on each unit and return the amounts with no known rate.
+    Sum modes on the same tensor cores, including K64 and K96 on NVFP4. Shared and on-chip
+    traffic share a unit, as do compulsory and L2 traffic. Atomics and TMA reductions both
+    use the L2 reduction input. Every issuing instruction also pays for its issue slot."""
+    grouped = {"tensor": ((work.flops, at.tensor), (work.tf32_flops, at.tf32), (work.fp8_flops, at.eight),
+                          (work.nvfp4_flops, at.nvfp4), (work.nvfp4_k96_flops, at.nvfp4_k96)),
                "cuda": ((work.operations + work.conversions, at.cuda), (work.fused_multiply_adds, at.fused),
                         (work.integer_multiply_adds, at.multiply_adds)),
                "special": ((work.exponentials, at.special),),

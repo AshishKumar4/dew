@@ -1,20 +1,7 @@
-"""Kernel selection: one selector for every family of ops (`select`), over a typed description of the call
-(the op's case, the `C` its `Op[C]`, kernels and requirements share, so a requirement of another op's case
-fails the type check) and each kernel's `SUPPORTS` (ordered `Requirement`s), the one place a kernel's
-eligibility is written. Requirements are evaluated in order, stopping at the first that refuses
-(`Kernel.refused`): a requirement may plan the call every earlier one admits, so none runs on a call an
-earlier one ruled out.
-
-An op states its preference: its own rule (`Op.preferred`), else the first of its kernels, in fixed order,
-whose requirements hold; a cell declared for another kernel (`Op.declared`) runs that kernel. The first
-kernel whose requirements all hold takes the call; the route names the preferred kernel's first failed
-requirement as its refusal (`generation.route`). A kernel the caller forces (`generation.chosen`, or a
-layer's named implementation) that does not take the call raises, naming its first refusal and every one
-on request (`KernelRefused.refusals`); a generic kernel forced so hands the call to the next generic one.
-
-Selection reads only the call's static facts and the target's while a program traces: it adds no operation
-to the program, and outside `generation.routes()` records nothing (`dew._cache.KERNEL_ROUTES` stays `()`),
-so a run's trace keys are those of a run that never selects.
+"""Select a kernel from the call's static facts and the target's capabilities.
+Eligibility is lazy because a requirement can itself derive and certify a plan.
+`selected` only resolves the kernel, `decided` retains its reason, and `select`
+publishes the decision to the trace. An unavailable lowering always raises.
 """
 
 from __future__ import annotations
@@ -173,6 +160,8 @@ class Op[C]:
         # family states: one that names another, or no scope, matches no call.
         from . import targets
 
+        if not self.declared:
+            return
         scopes = {*targets.TARGETS, *map(targets.family, targets.TARGETS)}
         for (scope, _), (kernel, _) in self.declared.items():
             if kernel not in self.kernels or scope not in scopes:
@@ -300,129 +289,68 @@ def _lowered[C](op: Op[C], kernel: Kernel[C]) -> Kernel[C]:
 
 def _decided[C](op: Op[C], case: C, named: str | None, preference: tuple[str, ...]
                 ) -> tuple[Kernel[C], str, Refusal | None, str | None]:
-    """`select`'s kernel for `case`, the kernel preferred, the preferred one's refusal and the kernel that
-    forced the choice (the call, its own `chosen`, then `named_from`), None where nothing did; each kernel
-    asked of the call once (`_eligibility`), none past the one it runs. Within a model's draw of its
-    variables (`generation.drawing`), the op's first generic kernel capable of the case: its measured
-    requirements, a device's memory and speed, are no draw's, which runs nothing."""
+    """Resolve one call. Only the first rejection is needed unless the caller asks for more."""
     from . import generation
 
-    capable = (kernel for kernel in op.kernels
-               if kernel.generic and kernel.refused(case, forced=True) is None)
-    if generation.draws() and (generic := next(capable, None)) is not None:
-        return generic, generic.name, None, None
+    if generation.draws():
+        for kernel in op.kernels:
+            if kernel.generic and kernel.refused(case, forced=True) is None:
+                return kernel, kernel.name, None, None
     insisted = _named(op, named)
-    soft = insisted is None and bool(preference)
-    refused = _eligibility(case)
-    if soft:
-        # The call's own order, exactly: its first the call's pick, the rest its fallbacks in turn.
-        preferred = preference[0]
-        candidates = [op.kernel(name) for name in preference]
-        first = candidates[0]
-    else:
-        old = None if insisted is not None else _old_route(op, case, refused)
-        if old is not None:
-            return (*old, None)
-        preferred = insisted if insisted is not None else _stated(op, case)
-        if preferred is None:
-            return _ordered(op, refused)
-        first = op.kernel(preferred)
-        # An insisted kernel hands a call a handoff turns down first, to the op's next kernels in turn; a
-        # generic one to the next generic ones.
-        handing = insisted is not None and not first.generic
-        rest = op.kernels[op.kernels.index(first) + 1:] if handing else op.kernels
-        candidates = [first, *(kernel for kernel in rest if kernel is not first
-                               and (insisted is None or not first.generic or kernel.generic))]
+    if insisted is None and not preference:
+        return _automatic(op, case)
+
+    candidates = ([op.kernel(name) for name in preference] if insisted is None
+                  else _forced_order(op, op.kernel(insisted)))
+    first = candidates[0]
     refusal = None
     for kernel in candidates:
-        # A kernel a call names or picks passes what the targets measured of it; its requirements are
-        # evaluated up to the first that refuses, which decides (a handoff's call is outside the kernel, so
-        # it goes on to the next). One no call forces is asked once a decision (`_eligibility`).
-        if insisted is not None or (soft and kernel is first):
-            refusals = kernel.refusals(case, forced=True)
-            found = next(refusals, None)
-        else:
-            refusals, found = iter(()), refused(kernel)
-        if found is None:
-            return kernel, preferred, refusal, insisted
+        failures = kernel.refusals(case, forced=insisted is not None or kernel is first)
+        if (failed := next(failures, None)) is None:
+            return kernel, first.name, refusal, insisted
         if kernel is first:
-            refusal = found
-            if insisted is not None and found.kind != 'handoff':
-                raise KernelRefused(op.choice, kernel.name, found, refusals)
+            refusal = failed
+            if insisted is not None and failed.kind != "handoff":
+                raise KernelRefused(op.choice, kernel.name, failed, failures)
     raise ValueError(f"no {op.choice} kernel takes this call ({refusal})")
 
 
-def _old_route[C](op: Op[C], case: C, refused: Callable[[Kernel[C]], Refusal | None]
-                  ) -> tuple[Kernel[C], str, Refusal | None] | None:
-    """The kernel a declared cell runs (`Op.declared`): its kernel where it takes the call (`refused`, the
-    decision's one asking of each kernel), the op's preference its receipt measured against (by rule or
-    order alone, `_preferred`), and a refusal naming the receipt where the two differ; None where the cell
-    is not declared or its kernel cannot run it, the op's order then asking that kernel no more."""
-    if not op.declared or not isinstance(case, Celled):
-        return None
-    cell = case.cell
-    if cell not in op.declared:
-        return None
-    kernel, receipt = op.declared[cell]
-    name = kernel.name
-    if refused(kernel) is not None:
-        return None
-    preferred = _preferred(op, case)
-    if preferred == name:
-        return kernel, name, None
-    return kernel, preferred, Refusal(
-        'measured', f"{name} measured faster than {preferred} on this cell "
-                    f"({', '.join(str(part) for part in cell if part)}): {receipt}",
-        'measured: the fastest measured route (kernel-templates.md §7)', kind='measured')
+def _forced_order[C](op: Op[C], first: Kernel[C]) -> list[Kernel[C]]:
+    """A structural handoff from a named native continues in declaration order.
+    A generic choice can hand off only to another generic kernel."""
+    if first.generic:
+        return [first, *(k for k in op.kernels if k.generic and k is not first)]
+    return list(op.kernels[op.kernels.index(first):])
 
 
-def _preferred[C](op: Op[C], case: C) -> str:
-    """The kernel a declared cell is measured against (`Op.declared`): the op's rule's (`_stated`),
-    else its first non-generic kernel, the one its order tries first. No kernel is asked of the call for it:
-    asking past the cell's kernel derives plans no run takes."""
-    if (stated := _stated(op, case)) is not None:
-        return stated
-    return next((kernel for kernel in op.kernels if not kernel.generic), op.kernels[0]).name
+def _automatic[C](op: Op[C], case: C) -> tuple[Kernel[C], str, Refusal | None, None]:
+    """Try a measured winner first. If it refuses the call, its answer is still valid when
+    the preference rule or the default order reaches it. Never derive an unneeded plan."""
+    rejected: dict[str, Refusal] = {}
+    if op.declared and isinstance(case, Celled) and (record := op.declared.get(cell := case.cell)):
+        winner, receipt = record
+        if (failed := winner.refused(case)) is None:
+            target = None if op.preferred is None else op.preferred(case)
+            preferred = target or next((k.name for k in op.kernels if not k.generic), op.kernels[0].name)
+            reason = None if preferred == winner.name else Refusal(
+                "measured", f"{winner.name} measured faster than {preferred} on this cell "
+                f"({', '.join(str(part) for part in cell if part)}): {receipt}",
+                "measured: the fastest measured route (kernel-templates.md §7)", kind="measured")
+            return winner, preferred, reason, None
+        rejected[winner.name] = failed
 
-
-def _eligibility[C](case: C) -> Callable[[Kernel[C]], Refusal | None]:
-    """Each kernel's first refusal of `case` (`Kernel.refused`), asked once a decision however many of its
-    steps reach it: a requirement may derive a launch's plan."""
-    asked: dict[str, Refusal | None] = {}
-
-    def refused(kernel: Kernel[C]) -> Refusal | None:
-        if kernel.name not in asked:
-            asked[kernel.name] = kernel.refused(case)
-        return asked[kernel.name]
-
-    return refused
-
-
-def _stated[C](op: Op[C], case: C) -> str | None:
-    """The kernel `op`'s own rule names for `case` (`Op.preferred`), None where it names none or has none."""
-    return None if op.preferred is None else op.preferred(case)
-
-
-def _ordered[C](op: Op[C], refused: Callable[[Kernel[C]], Refusal | None]
-                ) -> tuple[Kernel[C], str, Refusal | None, None]:
-    """`_decided`'s choice where neither the call nor the op names a kernel: one pass in the op's order, its
-    non-generic kernels first, each asked via `refused` (the decision's `_eligibility`). The first taking the
-    call is both preferred and run; where none does, the first of them (else the op's first kernel) is
-    preferred, its refusal the route's, and the first generic kernel taking the call runs. A requirement may
-    derive a launch's plan, so each kernel is asked at most once and none past the one taking the call is
-    asked (row 15605)."""
-    natives = [kernel for kernel in op.kernels if not kernel.generic]
-    refusal = None
-    for kernel in natives:
-        if (found := refused(kernel)) is None:
-            return kernel, kernel.name, None, None
-        refusal = refusal or found
-    preferred = (natives or list(op.kernels))[0]
-    for kernel in op.kernels:
-        if not kernel.generic:
-            continue
-        if (found := refused(kernel)) is None:
-            return kernel, preferred.name, refusal, None
-        if kernel is preferred:
-            refusal = found
-    raise ValueError(f"no {op.choice} kernel takes this call ({refusal})")
+    preferred = None if op.preferred is None else op.preferred(case)
+    if preferred is None:
+        candidates = sorted(op.kernels, key=lambda k: k.generic)
+    else:
+        first = op.kernel(preferred)
+        candidates = [first, *(k for k in op.kernels if k is not first)]
+    for kernel in candidates:
+        failed = rejected.get(kernel.name) or kernel.refused(case)
+        if failed is None:
+            if preferred is None and not kernel.generic:
+                return kernel, kernel.name, None, None
+            requested = candidates[0].name
+            return kernel, requested, rejected.get(requested), None
+        rejected[kernel.name] = failed
+    raise ValueError(f"no {op.choice} kernel takes this call ({rejected.get(candidates[0].name)})")
