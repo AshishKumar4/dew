@@ -281,7 +281,10 @@ def _attention_step(rows: int):
     return loss, (shape, shape, shape)
 
 
-PER_SHARD_STEPS = {"expert layer": _expert_layer_step, "rms norm": _norm_step, "swiglu": _swiglu_step,
+PER_SHARD_STEPS = {"expert layer": _expert_layer_step, "rms norm": _norm_step,
+                   # Whole tiles, an activation after the norm that Mosaic GPU lowers none of (ELU's `expm1`).
+                   "rms norm then elu": lambda rows: _norm_step(rows, 2048, jax.nn.elu),
+                   "swiglu": _swiglu_step,
                    "short conv": _short_conv_step, "selective scan": _selective_step,
                    "attention": _attention_step}
 """Each op whose kernels run per shard (row 1923; testing.md, Scenarios), its step at a number of rows. Each
@@ -403,13 +406,11 @@ def _mamba1_lowered(generation_name: str, layers: int = 1):
         return tuning.tune(lower)
 
 
-@pytest.mark.parametrize("step", [lambda rows: _norm_step(rows, 2048, jax.nn.elu), _swiglu_step],
-                         ids=["norm with an elu after it", "swiglu"])
+@pytest.mark.parametrize("step", [lambda rows: _norm_step(rows, 2048), _swiglu_step], ids=["norm", "swiglu"])
 def test_two_layers_of_a_row_kernel_lower_its_launches_once(step):
-    """Two same-shape layers of a fused row op, forward and backward, lowered for an H100: its launches are
-    as many as one layer's, which both layers call (`tuning.lowered_once`). At a width whose tiles are
-    whole, an activation Mosaic GPU lowers none of (ELU's `expm1`) takes Triton's masked launch, which
-    lowers it."""
+    """Two same-shape layers of a fused row op, forward and backward, lowered for an H100 at a width whose
+    tiles are whole: its launches are as many as one layer's, which both layers call
+    (`tuning.lowered_once`)."""
     loss, args = step(384)
 
     def launched(layers: int) -> list:
