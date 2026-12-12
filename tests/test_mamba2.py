@@ -231,7 +231,8 @@ def test_a_grouped_norms_statistics_come_from_its_scans_output_launch(order, for
                            if "output" in name and len(outputs) == 2]
     # Its rows as the launch lays them, the stored output's: whole chunks of a Hopper role's 64-row blocks,
     # padding past the last token, the tokens' positive and the padding's none.
-    assert totals.shape == (heads, stored.shape[0]) and stored.shape[0] % 64 == 0, (totals.shape, stored.shape)
+    rows = stored.shape[0]
+    assert totals.shape == (heads, rows) and rows % 64 == 0, (totals.shape, stored.shape)
     assert totals.dtype == np.float32 and np.all(totals >= 0), totals
     assert np.all((totals > 0).sum(axis=1) == tokens), (totals > 0).sum(axis=1)
     if order == "norm_first":
