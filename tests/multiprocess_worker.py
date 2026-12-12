@@ -770,8 +770,6 @@ def mode_pool_refusals(args) -> dict:
     rank = jax.process_index()
 
     def corpus(count: int, shift: int, identity: str | None = None) -> Memory:
-        """Records each process holds its own copy of, described by their
-        contents unless `identity` names them."""
         x = np.repeat(np.arange(shift, count + shift, dtype=np.float32)[:, None], FEATURES, axis=1)
         return Memory({"x": x, "y": 2 * x[:, :2]}, identity=identity)
 
@@ -792,8 +790,6 @@ def mode_pool_refusals(args) -> dict:
         return Loader(lambda partition: batches(fail, fields, ends), None, batch=BATCH, records=None)
 
     def trained(data, checkpoints=None, **flags) -> dict:
-        """How the fit ended (the refusal's type, None where it trained) and the steps its tracker heard
-        logged before then, one a step (`log_every=1`)."""
         from recording import RecordingTracker
 
         heard = RecordingTracker()

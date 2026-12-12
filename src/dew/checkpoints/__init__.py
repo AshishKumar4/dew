@@ -1279,23 +1279,26 @@ class Checkpoints:
                     type_handler_registry=registry))
         return self._local_manager
 
-    def _local_latest(self) -> int | None:
-        """Choose the newest local step with a copy of every shard among this pool's surviving hosts."""
+    def _local_latest(self, *, pinned: int | None = None) -> int | None:
+        """Find holders of the pinned step, or of the newest local step for a fresh selection."""
         if self._reading_resume is not None:
             return self._reading_resume[0].local
         if self.local_directory is None:
             return None
-        # A process that holds no local directory holds no local step, and asking makes none (`_newest`).
-        unopened = self._local_manager is None and not epath.Path(self.local_path).is_dir()
-        steps = from_every_process(None if unopened else self._open_local().latest_step())
+        held = None
+        if self._local_manager is not None or epath.Path(self.local_path).is_dir():
+            manager = self._open_local()
+            if pinned is None:
+                held = manager.latest_step()
+            elif pinned in manager.all_steps():
+                held = pinned
+        steps = from_every_process(held)
         self._recovery = None
         if None not in steps and len(set(steps)) == 1:
             return steps[0]
         newest = max((step for step in steps if step is not None), default=None)
         if newest is None:
             return None
-        # A process that lost its copy recovers it where the processes holding it hold a copy of
-        # every shard it held (`_covered`).
         holders = frozenset(index for index, step in enumerate(steps) if step == newest)
         recorded = self._from_holder(holders, lambda: _grids_recorded(
             self._open_local().metadata(newest).custom_metadata or {}))
@@ -1306,14 +1309,12 @@ class Checkpoints:
         return newest
 
     def _from_holder[T: JSON](self, holders: frozenset[int], read: Callable[[], T]) -> T:
-        """What `read` gives on the first of `holders`, the processes holding the local step a process
-        lost, handed to every process: a read that fails on the holder raises on all (`agreed`, row 12175)."""
+        """Share the first holder's read or its failure with the pool."""
         held = agreed("a holder's read", lambda: read() if jax.process_index() == min(holders) else None)
         return from_every_process(held)[min(holders)]
 
     def _lost(self, step: int) -> bool:
-        """Whether this process lost its copy of local `step`, which it recovers from the processes
-        that hold it (`_local_latest`)."""
+        """Whether this process needs another holder's shards of this step."""
         return self._recovery is not None and self._recovery[0] == step and (
             jax.process_index() not in self._recovery[1])
 
