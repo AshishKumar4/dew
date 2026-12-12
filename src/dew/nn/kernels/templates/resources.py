@@ -602,7 +602,7 @@ def _storage(family: "Family", scope: Scope) -> tuple[int, int]:
                 total += max(map(size, leaf.refs))
             elif isinstance(leaf, plgpu.Barrier | plgpu.ClusterBarrier):
                 count = leaf.num_barriers
-                barriers += math.prod(count) if isinstance(count, tuple) else int(count)
+                barriers += math.prod(count) if isinstance(count, Sequence) else int(count)
             elif not (isinstance(leaf, plgpu.CtaBarrier)
                       or jnp.issubdtype(leaf.dtype, jax.dtypes.extended)):
                 total += whole(stored_bytes(leaf.shape, leaf.dtype), SMEM_ALIGNMENT)
