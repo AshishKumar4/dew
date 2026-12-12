@@ -1080,7 +1080,8 @@ def _lowering(pipeline: Pipeline, read: Read, validation: bool, promotion: bool,
     repeats = [stage.epochs for stage in steps if isinstance(stage, Repeat)]
     parts_unending, unending, records_unending, onward = _finiteness(
         stages, () if joined else lowered, per_share and not validation and not repeats)
-    written = next(((index, stage) for index, stage in enumerate(stages) if isinstance(stage, Repeat)), None)
+    repeat = pipeline.repeat_at
+    written = None if repeat is None else (repeat, stages[repeat])
     # A concatenation's repeat stays where it is written: its root is a join, which no shard reader repeats.
     absorbed = (
         written
@@ -1090,7 +1091,8 @@ def _lowering(pipeline: Pipeline, read: Read, validation: bool, promotion: bool,
         and all(isinstance(stage, _ROOTED) and not _random(stage) for stage in stages[: written[0]])
         else None
     )
-    epochs = None if written is None else 1 if absorbed is None else absorbed[1].epochs
+    repeated_stage = None if absorbed is None else absorbed[1]
+    epochs = None if written is None else repeated_stage.epochs if isinstance(repeated_stage, Repeat) else 1
     lowering = _Lowering(
         per_share,
         lowered,

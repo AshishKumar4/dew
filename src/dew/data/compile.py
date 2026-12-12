@@ -906,8 +906,8 @@ def _staged(
         raise ValueError(
             "rejections='mask' needs an objective proven mask-safe; no objective currently declares it"
         )
-    stated = next((stage for stage in train.stages if isinstance(stage, TokenBudget)), None)
-    batch_tokens = None if stated is None else stated.tokens
+    stated = train.batching
+    batch_tokens = stated.tokens if isinstance(stated, TokenBudget) else None
     if measured is None:
         measured = _training_measure(train, validation, objective=objective, read=read, provision=provision,
                                      loading=loading, examples=examples, epochs=epochs, counting=counting)
@@ -1963,7 +1963,7 @@ def _objective_branch(pipeline: Pipeline, objective: ObjectiveData, *, train: bo
     prefix = dataclasses.replace(objective, train=objective.train[:random],
                                  evaluate=objective.evaluate[:random])
     branch = objective_steps(pipeline, prefix, train=train, read=read)
-    at = _until(branch.stages, (BatchStage, TokenBudget))
+    at = branch.batch_at
     suffix = branch.stages[at:]
     branch = dataclasses.replace(branch, stages=branch.stages[:at])
     branch = _objective_records(branch, steps[random:])
