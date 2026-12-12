@@ -639,21 +639,22 @@ def test_a_triton_launch_issues_over_its_warps_and_is_held_by_them():
         o_ref[...] = x
 
     def launched(warps: int):
-        launch = pl.pallas_call(chained, out_shape=row, grid=(1,),
-                                compiler_params=pltriton.CompilerParams(num_warps=warps))
-        return _costed_kernel(launch, row)
+        return pl.pallas_call(chained, out_shape=row, grid=(1,),
+                              compiler_params=pltriton.CompilerParams(num_warps=warps))
 
     def priced(kernel) -> tuple[float, int]:
         work, held = emission.work_of(kernel), emission.held_of(kernel, target)
         assert work is not None and held is not None, (work, held)
-        counted = emission.launched_of(kernel)
-        warps = (None if counted is None else counted.warps) or 0.0
+        warps = emission.launched_of(kernel).warps
         return cost.launch_seconds(work, 1, target, resident=held, warps=warps), held
 
     with generation.assumed("sm90"):
         target = generation.gpu_target()
-        kernel = launched(1)
-        (one, held_one), (eight, held_eight) = priced(kernel), priced(launched(8))
+        single = launched(1)
+        kernel, other = _costed_kernel(single, row), _costed_kernel(launched(8), row)
+        (one, held_one), (eight, held_eight) = priced(kernel), priced(other)
+        plain = jax.make_jaxpr(single)(row).jaxpr
+        assert emission.launched_kernels(plain) is None
         [points] = emission.live_points(kernel)
     assert one > eight, (one, eight)
     assert held_eight < held_one, (held_one, held_eight)

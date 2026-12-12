@@ -885,7 +885,7 @@ def test_a_nonagent_store_keeps_healthy_writes_even_after_one_write_failed(tmp_p
 
 
 STORED_COMPILE = GATE_CASE + """
-import compile_evidence, compile_records, functools, hashlib, os
+import compile_evidence, compile_records, hashlib, os
 from dew.telemetry.compiles import Compiles
 
 mode, path = sys.argv[1:]
@@ -988,8 +988,9 @@ def collectives(module, mesh):
 
 kc.collective_axes = collectives
 expected = kc.Expected(axes=(("data", 1),), specs=(None,), launches=frozenset({"dew_gmm"}))
-case = configs.support.KernelCase("nvfp4 16 rows", functools.partial(configs._nvfp4_projected, 16, None),
-                                  expected=expected)
+# Packing the input matrix runs host kernels. Count only the program and its certifications.
+operands = configs._nvfp4_projected(16, None)
+case = configs.support.KernelCase("nvfp4 16 rows", lambda: operands, expected=expected)
 with Compiles(None) as compiled:
     [found] = kc.compile_mosaic_kernels([case], "sm80")
 json.dump(store, open(path, "w"))
