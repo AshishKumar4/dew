@@ -57,6 +57,26 @@ def test_a_tight_start_compiles_second_a_place_that_fits(tmp_path, monkeypatch):
     assert "kept" not in jump and jump["rung"]["remat"] in (*REMAT_POLICIES, None), jump
 
 
+def test_a_start_no_place_fits_asks_the_places_of_least_memory_and_refuses(tmp_path, monkeypatch):
+    """A tight start whose whole schedule reads no place of its ladder as fitting at any split asks, for each
+    head the ladder reads, its place of least memory and, where every one misses, refuses
+    (`FitSearch.floored`), compiling no lighter place of any head: a device that holds the decoder's arguments
+    and not one tile of its logits (row 16533: a large MoE step far past its devices' memory compiled every
+    rung of its ladder for hours before it refused)."""
+    import json
+
+    from dew.training.planning import PlanRefused
+
+    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path))
+    with pytest.raises(PlanRefused) as refused:
+        planned(decoder(2**28), TEXT)
+    probes, jump = refused.value.probes, refused.value.jump
+    assert jump["why"] == "no place every process reads as fitting", jump
+    heads = [(json.dumps(probe.rung["head_tile"]), probe.rung["head_fused"], probe.rung["xla_defaults"])
+             for probe in probes[1:]]
+    assert heads and len(heads) == len(set(heads)) and not any(probe.fits for probe in probes), probes
+
+
 HEAVY_TEXT = {"text": (np.arange(4 * (SEQ + 1)).reshape(4, SEQ + 1) * 7 % 256).astype(np.int32)}
 """A batch of four rows over a vocabulary of 256: its logits and activations light beside a wide block's
 weights, as a 9B's step's are beside its block (the regime where a jump's place clears little)."""
