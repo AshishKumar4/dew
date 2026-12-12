@@ -293,68 +293,40 @@ def _columns_legal(ba: tokamax.BoundArguments, config: BackwardTiles, family: mo
 _FORWARD_PRICE_WORK: collections.OrderedDict[
     Hashable, Held[tuple[tuple[emission.Work, int, int | None, float], ...] | None]
 ] = collections.OrderedDict()
-"""Hookless forward pricing work keyed by `(hookless_op, operand_specs, residuals, config, target,
-contexts)` so repeated `price_config` calls and paramless hook variants reuse one traced launch."""
 
 _FORWARD_SPLIT_EMITTED: collections.OrderedDict[
     Hashable, Held[tuple[tuple, ...] | Literal[False] | None]
 ] = collections.OrderedDict()
-"""Split-invariant `Emitted` templates traced once at `splits=2` for full-form split inference forwards
-(`splits >= 2`, `Kept.NONE` or `Kept.OUTPUT`).
-
-Why `Emitted` does not depend on the numeric value of `splits >= 2`:
-- `q_tiles` is absent from `emission._Counting.place`, so `program.split()`, `program.query_tile()` and
-  `slice_of` see an opaque `axis_index_p` and `splits` enters only as an integer divisor/remainder literal
-  with identical `operation_work`.
-- Every `program.splits == 1` branch (`_stored_walk`, `persists`, causal grid order) is false for all
-  `splits >= 2`.
-- Output buffers scale only along `rows_out = queries * splits` while every store tile remains fixed at
-  `block_q`.
-- Full-form inference launches are unsegmented (`stated.segment_shares is None`, `stated.issued is None`).
-A future template that branches on `splits` past 1, changes tile shapes with `splits`, or adds `q_tiles`
-to `_Counting.place` breaks this invariance and must not enter `_FORWARD_SPLIT_EMITTED`."""
+"""For full inference at two or more splits the program sees opaque q_tiles indices and
+the same tile shapes. Only the grid, work per slice and output lengths change with the divisor.
+"""
 
 
 def _trace_priced(op, ba: tokamax.BoundArguments, operands: tuple, config, target: targets.GpuTarget,
-                  call: Callable, *, assume: bool = True):
-    """Trace `call(*operands)` under `report.launching` and return `emission.launched_kernels`."""
+                  residuals: Kept | None = None):
+    """Count the primary forward or backward launches at the op's typed operands."""
+    def call(*args):
+        if residuals is None:
+            return op._fwd(*args, interpret=False, config=config)[0]
+        *_, dispatch = op._dispatched(*args, residuals=residuals, interpret=False, config=config, pricing=True)
+        return dispatch()
+
     identity = report._identity(op, ba, target)
     call.__name__ = call.__qualname__ = (
         f"priced_{type(op).__name__}_l{report._digest(identity)}_c{report._digest(repr(config))}")
-    if assume:
-        with generation.assumed(target), report.launching(op, ba, config):
-            return emission.launched_kernels(launches.priced_trace(call, *operands).jaxpr)
     with report.launching(op, ba, config):
         return emission.launched_kernels(launches.priced_trace(call, *operands).jaxpr)
 
 
-def _forward_metrics(found, target: targets.GpuTarget
-                     ) -> tuple[tuple[emission.Work, int, int | None, float], ...]:
-    """Project traced forward `(kernel, launched)` pairs to `(work, programs, held, warps)`."""
-    return tuple(
-        (launched.work, emission.launch_programs(kernel),
-         emission.held_of(kernel, target), launched.warps)
-        for kernel, launched in found)
-
-
-def _backward_metrics(found, target: targets.GpuTarget, dq_prefix: str
-                      ) -> tuple[tuple[bool, emission.Work, int, int | None, float], ...]:
-    """Project traced backward `(kernel, launched)` pairs to `(is_dq, work, programs, held, warps)`."""
-    return tuple(
-        (assembled.kernel_of(kernel.params.get("name") or "")[0].startswith(dq_prefix),
-         launched.work, emission.launch_programs(kernel), emission.held_of(kernel, target), launched.warps)
-        for kernel, launched in found)
+def _metrics(kernel, launched, target: targets.GpuTarget) -> tuple[emission.Work, int, int | None, float]:
+    return launched.work, emission.launch_programs(kernel), emission.held_of(kernel, target), launched.warps
 
 
 def _trace_forward_direct(hookless, ba: tokamax.BoundArguments, operands: tuple, residuals: Kept,
-                          config: Tiles, target: targets.GpuTarget
-                          ) -> tuple[tuple[emission.Work, int, int | None, float], ...] | None:
-    if not (found := _trace_priced(
-            hookless, ba, operands, config, target,
-            lambda *args: hookless._main_launch(*args, residuals=residuals, interpret=False, config=config,
-                                                pricing=True))):
-        return None
-    return _forward_metrics(found, target)
+                          config: Tiles, target: targets.GpuTarget):
+    with generation.assumed(target):
+        found = _trace_priced(hookless, ba, operands, config, target, residuals)
+        return tuple(_metrics(kernel, launch, target) for kernel, launch in found) if found else None
 
 
 def _split_forward_templates(base_op, ba: tokamax.BoundArguments, operands: tuple, residuals: Kept,
@@ -367,10 +339,7 @@ def _split_forward_templates(base_op, ba: tokamax.BoundArguments, operands: tupl
     if q_in.shape[1] <= 0 or raw_keys <= 0 or q_in.shape[0] % base_op.parts:
         return False
     with generation.assumed(target):
-        if not (found := _trace_priced(
-                base_op, ba, operands, config, target,
-                lambda *args: base_op._main_launch(*args, residuals=residuals, interpret=False,
-                                                   config=config, pricing=True), assume=False)):
+        if not (found := _trace_priced(base_op, ba, operands, config, target, residuals)):
             return None
         family = bundle_of(config, q_in.dtype, target=target)
         batch, heads = q_in.shape[0] // base_op.parts, q_in.shape[2]
@@ -468,8 +437,6 @@ def forward_price_work(
 _BACKWARD_PRICE_WORK: collections.OrderedDict[
     Hashable, Held[tuple[tuple[bool, emission.Work, int, int | None, float], ...] | None]
 ] = collections.OrderedDict()
-"""Hookless backward pricing work keyed by `(hookless_op, operand_specs, config, target, contexts)` so
-paramless score-hook variants reuse the plain backward's traced kernel work."""
 
 
 def backward_price_work(
@@ -488,11 +455,10 @@ def backward_price_work(
     work_key = (hookless, abstract_signature(operands), config, target, derivation_contexts())
 
     def trace_work() -> tuple[tuple[bool, emission.Work, int, int | None, float], ...] | None:
-        if not (found := _trace_priced(
-                hookless, ba, operands, config, target,
-                lambda *args: hookless._fwd(*args, interpret=False, config=config)[0], assume=False)):
+        if not (found := _trace_priced(hookless, ba, operands, config, target)):
             return None
-        return _backward_metrics(found, target, dq_prefix)
+        return tuple((assembled.kernel_of(kernel.params.get("name") or "")[0].startswith(dq_prefix),
+                      *_metrics(kernel, launch, target)) for kernel, launch in found)
 
     return _cache.holding(_BACKWARD_PRICE_WORK, work_key, trace_work, DERIVATIONS_HELD)
 

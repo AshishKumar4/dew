@@ -11,6 +11,7 @@ import pytest
 from attention_oracle import qkv
 from generation_support import COMPILES_ON_CPU, INTERPRETS
 from reference_error import assert_as_exact, equations
+from test_attention_mosaic import _sd
 
 from dew.nn import programs
 from dew.nn.kernels import generation, tuning
@@ -115,20 +116,14 @@ def test_a_decode_steps_price_reads_its_keys_and_a_paged_pool_walks_no_fewer_ste
     assert cost.seconds(longer, target) > cost.seconds(dense, target) > 0
 
 
-SPLIT_SPANS = {
-    "ten tiles in three": ("full", 64, 640, 1, "wgmma", 3, 4, (10, 10)),
-    "a causal pair in two": ("causal", 256, 256, 2, "wgmma", 2, 3, (10, 10)),
-}
-
-
-def _split_work(form: str, queries: int, keys: int, consumers: int, family: str, splits: int):
+def _split_work(form: str, queries: int, keys: int, consumers: int, splits: int):
     query = jnp.zeros((1, queries, 2, 64), jnp.bfloat16)
     key = jnp.zeros((1, keys, 2, 64), jnp.bfloat16)
     spans = template.spans(queries, keys, 1, causal=form == "causal")
     with generation.assumed("sm90"):
         op, args = attention_mosaic._forward_call(query, key, key, spans, None, scale=None, natural=False,
                                                   splits=splits, out_dtype=jnp.float32)
-        tiles = attention_mosaic.Tiles(64, 64, 2, consumers, family=family)
+        tiles = attention_mosaic.Tiles(64, 64, 2, consumers, family="wgmma")
         with tuning.pinned({attention_mosaic.MosaicForward: tiles}):
             kept = template.Kept.OUTPUT if splits > 1 else template.Kept.NONE
             traced = jax.make_jaxpr(lambda *operands: op(*operands, residuals=kept, interpret=False))(*args)
@@ -141,14 +136,13 @@ def _split_work(form: str, queries: int, keys: int, consumers: int, family: str,
 
 def test_a_split_launchs_span_is_its_longest_slice():
     """Split launch work spans its longest slice and preserves tensor FLOPs and non-zero issued units."""
-    for form, queries, keys, consumers, family, splits, span, steps in SPLIT_SPANS.values():
-        split = _split_work(form, queries, keys, consumers, family, splits)
-        unsplit = _split_work(form, queries, keys, consumers, family, 1)
+    for form, q, k, consumers, splits, span in (("full", 64, 640, 1, 3, 4), ("causal", 256, 256, 2, 2, 3)):
+        split, unsplit = (_split_work(form, q, k, consumers, count) for count in (splits, 1))
         assert split.span == span
         assert unsplit.flops > 0 and unsplit.exponentials > 0
         assert form != "causal" or min(split.integer_operations, unsplit.integer_operations) > 0
         for unit in cost.ISSUED_UNITS:
-            shares = getattr(split, unit) * steps[1], getattr(unsplit, unit) * steps[0]
+            shares = getattr(split, unit), getattr(unsplit, unit)
             assert shares[0] == shares[1] if unit == "flops" else shares[0] >= shares[1], (form, unit)
 
 
@@ -183,69 +177,39 @@ def test_an_fp32_decode_steps_programs_are_its_walks_grid_and_its_step_is_on_par
         q_in, k_in, v_in, eval_spans)), draw, "template fp32 decode of 128 keys", seeds=SEEDS)
 
 
-def _gated(o, g):
-    return o * jax.nn.sigmoid(g)
+def _operands(batch, queries, keys, heads, kv_heads, width, dtype=jnp.bfloat16):
+    k = _sd(batch, keys, kv_heads, width, dtype=dtype)
+    return _sd(batch, queries, heads, width, dtype=dtype), k, k
 
 
-def _head_gated(o, h_p):
-    assert h_p.shape == ()
-    return o * jax.nn.sigmoid(h_p)
+def _hooked_step(step):
+    from fla_gdn_support import KernelCase
 
-
-def _query_gated(o, q_p):
-    assert o.ndim == 2 and q_p.ndim == 2 and q_p.shape == (o.shape[0], 1)
-    return o * jax.nn.sigmoid(q_p[:, :1])
-
-
-_GEN_VARIANTS = {
-    "sm80": ((128,), ("split",), ("softcap-d64-decode", "softcap-d256-prefill")),
-    "sm90": ((128, 256), ("single", "split", "single-head", "single-query"),
-             ("softcap-d64-decode", "windowed-d128-decode")),
-    "sm100": ((256,), ("split",), ("softcap-d64-decode",)),
-    "sm120": ((128,), ("split",), ("softcap-d256-prefill",)),
-}
-
-
-def _hooked_step(step: str) -> tuple:
     batch, keys = (1, 1024) if step == "split" else (32, 256)
-    q = jax.ShapeDtypeStruct((batch, 1, 8, 128), jnp.bfloat16)
-    k = jax.ShapeDtypeStruct((batch, keys, 2, 128), jnp.bfloat16)
+    args = _operands(batch, 1, keys, 8, 2, 128)
     spans = template.spans(1, keys, batch)
-    match step:
-        case "single-head":
-            param, kind, mod = jax.ShapeDtypeStruct((8,), jnp.float32), template.Kind.HEAD, _head_gated
-        case "single-query":
-            param = jax.ShapeDtypeStruct((batch, 8, 1), jnp.bfloat16)
-            kind, mod = template.Kind.QUERY, _query_gated
-        case _:
-            param, kind, mod = q, template.Kind.OUTPUT, _gated
+    kind, param = {"single-head": (template.Kind.HEAD, _sd(8, dtype=jnp.float32)),
+                   "single-query": (template.Kind.QUERY, _sd(batch, 8, 1))}.get(
+                       step, (template.Kind.OUTPUT, args[0]))
 
-    def gated(q_in, k_in, v_in, side):
+    def gate(out, side):
+        if kind == template.Kind.HEAD:
+            assert side.shape == ()
+        if kind == template.Kind.QUERY:
+            assert out.ndim == 2 and side.shape == (out.shape[0], 1)
+        return out * jax.nn.sigmoid(side)
+
+    def gated(q, k, v, side):
         initial = (template.sinks(jnp.zeros((8,), jnp.float32), batch, 1, 128)
                    if kind == template.Kind.OUTPUT else None)
-        hooks = template.Hooks(initial=initial, output=Hook(mod, (Side(side, kind),)))
-        return attention_decode.attend(q_in, k_in, v_in, spans, hooks)
+        hooks = template.Hooks(initial=initial, output=Hook(gate, (Side(side, kind),)))
+        return attention_decode.attend(q, k, v, spans, hooks)
 
-    return gated, (q, k, k, param), None if step == "single" else mod
+    def merges(traced):
+        return [(eq.params.get("output_mod") is gate, eq.invars[0].aval.shape[1])
+                for eq in programs.equations(traced.jaxpr.jaxpr) if eq.primitive is merged.merged_padded_p]
 
-
-def _softcap_or_windowed(case: str) -> tuple:
-    capped = template.Hooks(score=Hook(template.Capped(30.0)))
-    if case == "softcap-d64-decode":
-        spans = template.spans(1, 32768, 32, lengths=jnp.full((32,), 32768, jnp.int32))
-        operands = (jax.ShapeDtypeStruct((32, 1, 32, 64), jnp.bfloat16),
-                    *(jax.ShapeDtypeStruct((32, 32768, 8, 64), jnp.bfloat16),) * 2)
-        return (lambda q, k, v: attention_decode.attend(q, k, v, spans, capped, interpret=False)), operands
-    if case == "windowed-d128-decode":
-        spans = template.spans(1, 4096, 128, lengths=jnp.full((128,), 4096, jnp.int32),
-                               starts=jnp.full((128,), 3072, jnp.int32))
-        operands = (jax.ShapeDtypeStruct((128, 1, 32, 128), jnp.bfloat16),
-                    *(jax.ShapeDtypeStruct((128, 4096, 8, 128), jnp.bfloat16),) * 2)
-        return (lambda q, k, v: attention_decode.attend(q, k, v, spans, None, interpret=False)), operands
-    spans = template.spans(1024, 1024, 1, causal=True)
-    operands = (jax.ShapeDtypeStruct((1, 1024, 16, 256), jnp.bfloat16),
-                *(jax.ShapeDtypeStruct((1, 1024, 4, 256), jnp.bfloat16),) * 2)
-    return (lambda q, k, v: attention_mosaic.forward(q, k, v, spans, capped, natural=False)), operands
+    return KernelCase(step, lambda: (gated, (*args, param)), trace_evidence=merges)
 
 
 def _zero_glue_trace_evidence(traced):
@@ -273,76 +237,60 @@ def _zero_glue_trace_evidence(traced):
     return split_q_shapes, merge_s_shapes, pads, stat_transposes
 
 
-def _decode_variant_cases(generation_name: str):
-    from fla_gdn_support import KernelCase
-    from jax.core import ShapedArray
-
-    from dew.nn.kernels.templates import attention_route
-
-    widths, steps, softcap_cases = _GEN_VARIANTS[generation_name]
-    cases: list[KernelCase] = []
-    infer_spans = template.spans(256, 2048, 1, causal=False)
-    for width in widths:
-        query = jax.ShapeDtypeStruct((1, 256, 8, width), jnp.bfloat16)
-        key = jax.ShapeDtypeStruct((1, 2048, 2, width), jnp.bfloat16)
-        cases.append(KernelCase(f"inference-{width}", lambda ops=(query, key, key): (
-            lambda q, k, v: attention_mosaic.forward(q, k, v, infer_spans, natural=False), ops)))
-
-    hooked_specs = [(step, *_hooked_step(step)) for step in steps]
-    for step, call, operands, merged_mod in hooked_specs:
-        def trace_evidence(traced, merged_mod=merged_mod):
-            return [(eq.params.get("output_mod") is merged_mod, eq.invars[0].aval.shape[1]
-                     if isinstance(eq.invars[0].aval, ShapedArray) else None)
-                    for eq in programs.equations(traced.jaxpr.jaxpr)
-                    if eq.primitive is merged.merged_padded_p]
-
-        cases.append(KernelCase(step, lambda call=call, operands=operands: (call, operands),
-                                trace_evidence=trace_evidence))
-
-    for case in softcap_cases:
-        call, operands = _softcap_or_windowed(case)
-        cases.append(KernelCase(case, lambda call=call, operands=operands: (call, operands)))
-
-    if generation_name == "sm90":
-        q_c = jax.ShapeDtypeStruct((1, 1, 4, 128), jnp.float16)
-        k_c = jax.ShapeDtypeStruct((1, 1024, 2, 128), jnp.float16)
-        cert_spans = template.spans(1, 1024, 1, causal=False)
-        assert attention_decode.serves(q_c, k_c, None, natural=False, target=generation.gpu_target("sm90"))
-        cases.append(KernelCase("route-decode-cert", lambda: (
-            lambda q_in, k_in, v_in: attention_route.attend(q_in, k_in, v_in, cert_spans, natural=False),
-            (q_c, k_c, k_c))))
-
-    q_s = jax.ShapeDtypeStruct((8, 1, 32, 128), jnp.bfloat16)
-    k_s = jax.ShapeDtypeStruct((8, 4096, 8, 128), jnp.bfloat16)
-    lengths_s = jax.ShapeDtypeStruct((8,), jnp.int32)
-    cases.append(KernelCase(
-        f"decode-zero-glue-{generation_name}",
-        lambda: (lambda q_, k_, v_, lens_: attention_decode.attend(
-            q_, k_, v_, template.spans(1, 4096, 8, lengths=lens_), interpret=False),
-            (q_s, k_s, k_s, lengths_s)),
-        trace_evidence=_zero_glue_trace_evidence))
-    return cases, hooked_specs
-
-
 @COMPILES_ON_CPU
 @pytest.mark.parametrize("generation_name", ["sm80", "sm90", "sm100", "sm120"])
 def test_decode_and_inference_variants_compile_spill_free(generation_name):
-    """Per-generation compile gate: inference, hooked decode, softcap/windowed, route cert, and zero-glue."""
+    """Per-generation inference, hooked decode, softcap, windowed decode and packed layouts."""
+    from fla_gdn_support import KernelCase
     from kernel_compile import compile_mosaic_kernels, mosaic_failures, runs
 
-    cases, hooked_specs = _decode_variant_cases(generation_name)
+    from dew.nn.kernels.templates import attention_route
+
+    steps = ("single", "split", "single-head", "single-query") if generation_name == "sm90" else ("split",)
+    cases = [_hooked_step(step) for step in steps]
+
+    def add(name, call, args, evidence=None):
+        cases.append(KernelCase(name, lambda: (call, args), trace_evidence=evidence))
+
+    widths = {"sm90": (128, 256), "sm100": (256,)}.get(generation_name, (128,))
+    infer = functools.partial(attention_mosaic.forward, spans=template.spans(256, 2048, 1), natural=False)
+    for width in widths:
+        add(f"inference-{width}", infer, _operands(1, 256, 2048, 8, 2, width))
+    capped = template.Hooks(score=Hook(template.Capped(30.0)))
+    if generation_name != "sm120":
+        sp = template.spans(1, 32768, 32, lengths=jnp.full((32,), 32768, jnp.int32))
+        add("softcap-d64-decode", functools.partial(attention_decode.attend, spans=sp, hooks=capped),
+            _operands(32, 1, 32768, 32, 8, 64))
+    if generation_name in ("sm80", "sm120"):
+        add("softcap-d256-prefill", functools.partial(attention_mosaic.forward, hooks=capped, natural=False,
+                                                      spans=template.spans(1024, 1024, 1, causal=True)),
+            _operands(1, 1024, 1024, 16, 4, 256))
+    if generation_name == "sm90":
+        window = template.spans(1, 4096, 128, lengths=jnp.full((128,), 4096, jnp.int32),
+                                starts=jnp.full((128,), 3072, jnp.int32))
+        add("windowed-d128-decode", functools.partial(attention_decode.attend, spans=window),
+            _operands(128, 1, 4096, 32, 8, 128))
+        args = _operands(1, 1, 1024, 4, 2, 128, jnp.float16)
+        assert attention_decode.serves(*args[:2], None, natural=False, target=generation.gpu_target("sm90"))
+        add("route-decode-cert", functools.partial(attention_route.attend, spans=template.spans(1, 1024, 1),
+                                                   natural=False), args)
+    add("packed", lambda q, k, v, lengths: attention_decode.attend(
+        q, k, v, template.spans(1, 4096, 8, lengths=lengths)),
+        (*_operands(8, 1, 4096, 32, 8, 128), _sd(8, dtype=jnp.int32)), _zero_glue_trace_evidence)
+
     with generation.assumed(generation_name):
         found = compile_mosaic_kernels(cases, generation_name)
-    assert len(found) == len(cases) and not (failed := mosaic_failures(found)), "\n".join(failed)
+    assert not (failed := mosaic_failures(found)), "\n".join(failed)
+    assert {r["name"] for r in found} == {case.name for case in cases}
     by_name = {record["name"]: record for record in found}
     if generation_name == "sm90":
         cert = by_name["route-decode-cert"]
         assert cert["modules"] and cert["modules"].items() <= cert["certified"].items(), cert
-    for step, _, _, merged_mod in hooked_specs:
+    for step in steps:
         record = by_name[step]
         for run in runs([record]):
             merges = run["trace_evidence"]
-            if merged_mod is not None:
+            if step != "single":
                 assert len(merges) == 1 and merges[0][0], (step, run["build"], merges)
             if step.startswith("single-"):
                 assert merges[0][1] == 1, (step, run["build"], merges)
@@ -350,7 +298,7 @@ def test_decode_and_inference_variants_compile_spill_free(generation_name):
             walks = [name.split("__")[0] for certified in record.get("certifications", [])
                      if certified["op"] == "MosaicForward" for name in certified["kernels"]]
             assert walks and all(name.endswith("_split") for name in walks), walks
-    for run in runs([by_name[f"decode-zero-glue-{generation_name}"]]):
+    for run in runs([by_name["packed"]]):
         split_q_shapes, merge_s_shapes, pads, stat_transposes = run["trace_evidence"]
         assert split_q_shapes and all(shape == (8, 8, 4, 128) for shape in split_q_shapes)
         assert merge_s_shapes and all(shape[:3] == (8, 2, 8) for shape in merge_s_shapes)

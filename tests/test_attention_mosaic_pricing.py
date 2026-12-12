@@ -19,8 +19,8 @@ pytestmark = pytest.mark.kernel
 
 
 def _bound_forward(q, k, spans, *, kept=template.Kept.NONE, natural=attention_mosaic.NATURAL, **kw):
-    op, args = attention_mosaic._forward_call(q, k, k, spans, None, scale=None, natural=natural, **kw)
-    return op, op.bind(*args, residuals=kept, interpret=False)
+    return attention_mosaic.bind_forward(q, k, k, spans, None, scale=None, natural=natural, residuals=kept,
+                                          in_key=False, **kw)
 
 
 @INTERPRETS
@@ -210,9 +210,7 @@ def _check_backward_categories_and_work():
                                     config=two if fwd_args[0].aval.weak_type else config)
 
         typed_op = _TypedOp(**{f.name: getattr(op2, f.name) for f in dataclasses.fields(op2) if f.init})
-        names = ("query", "key", "value", "dout", "start", "end", "query_ids", "key_ids", "score_params",
-                 "initial", "residuals", "drop")
-        strong = tuple(tuning.shapes(ba2.arguments[n]) for n in names)
+        strong = tuning.shapes(ba2.args)
         weak = (jax.ShapeDtypeStruct(q2k.shape, q2k.dtype, weak_type=True), *strong[1:])
         first = backward_price_work(typed_op, ba2, strong, fused, sm90, DQ_KERNEL)
         second = backward_price_work(typed_op, ba2, weak, fused, sm90, DQ_KERNEL)
@@ -236,28 +234,18 @@ def test_split_forward_pricing_traces_once():
         forward_price_work,
     )
 
-    names = ("query", "key", "value", "start", "end", "query_ids", "key_ids", "score_params",
-             "output_params", "initial", "drop", "table", "sources", "scales", "query_params")
-    hooks = ("score_params", "output_params", "query_params")
-
     def check_split(label, make_op_ba, target):
         op2, ba2 = make_op_ba(2)
         cfg = op2.derived(ba2, target)
         assert cfg is not None, label
         tile = op2.streamings(ba2, cfg, target)[0]
-        proxy = dataclasses.replace(tile, mode=None) if tile.mode is not None else tile
         _FORWARD_PRICE_WORK.clear()
         _FORWARD_SPLIT_EMITTED.clear()
         for splits in (2, 4, 16):
             op_s, ba_s = make_op_ba(splits)
-            operands = tuple(() if n in hooks else tuning.shapes(ba_s.arguments[n]) for n in names)
-            hookless = dataclasses.replace(
-                op_s, **dict.fromkeys(op_s.HOOKS), score_kinds=(), score_dtypes=(), score_reduces=False,
-                output_kinds=(), output_dtypes=(), query_kinds=(), query_dtypes=(), query_widths=(),
-                query_trig=(), **({"form": "full"} if op_s.form == "spans" else {}))
-            cached = forward_price_work(hookless, ba_s, operands, ba_s.arguments["residuals"], proxy, target)
-            direct = _trace_forward_direct(hookless, ba_s, operands, ba_s.arguments["residuals"], proxy,
-                                           target)
+            inputs = (*op_s._price_inputs(ba_s), op_s.tuning_config(tile))
+            cached = forward_price_work(*inputs, target)
+            direct = _trace_forward_direct(*inputs, target)
             assert cached is not None and cached == direct
             assert op_s.price_config(ba_s, tile, target, issued=True)
         assert len(_FORWARD_SPLIT_EMITTED) == 1
@@ -268,11 +256,11 @@ def test_split_forward_pricing_traces_once():
         qd, kd = _sd(1, 4, 2, 128), _sd(1, 2048, 2, 128)
         check_split("dense-decode", lambda s: attention_decode._stream_op(
             qd, kd, kd, template.spans(4, 2048, 1, causal=False), None, scale=None, table=None, sources=None,
-            out_dtype=jnp.float32, splits=s), sm90)
+            partial=True, splits=s), sm90)
         qp, pool, tbl = _sd(2, 4, 2, 64), _sd(2, 256, 16, 64), _sd(2, 128, dtype=jnp.int32)
         check_split("paged-decode", lambda s: attention_decode._stream_op(
             qp, pool, pool, template.spans(4, 2048, 2, causal=False), None, scale=None, table=tbl,
-            sources=None, out_dtype=jnp.float32, splits=s), sm90)
+            sources=None, partial=True, splits=s), sm90)
         q32, k32 = jnp.zeros((1, 128, 2, 64), jnp.float32), jnp.zeros((1, 1024, 2, 64), jnp.float32)
         with jax.default_matmul_precision("default"):
             check_split("sm90-fp32-parted", lambda s: _bound_forward(
