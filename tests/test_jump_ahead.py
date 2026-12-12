@@ -149,9 +149,12 @@ def test_a_plan_reading_its_block_gathered_runs_the_program_a_run_stating_it_run
                 for leaf in jax.tree.leaves(shapes["params"][name]))
     room = ROOMY - sharded["headroom"] + block // 8
     snug, kept = reducing(*looped_decoder(room))
+    roomy.keep()
+    warm, stated = reducing(*looped_decoder(ROOMY))
+    assert read(record(warm.compiled.plan, "plan")) == [(True, True)]
     resume, text = looped_decoder(ROOMY)
     resume._compiler.resume_rung(roomy.planned.rung)
-    continued, stated = reducing(resume, text)
+    continued, resumed = reducing(resume, text)
     assert continued.probes()[0][0].get("loop_gathered")
     # A later gathered sibling must not supply headroom to the sharded plan.
     small = record(snug.compiled.plan, "plan")
@@ -159,48 +162,45 @@ def test_a_plan_reading_its_block_gathered_runs_the_program_a_run_stating_it_run
     replay = dataclasses.replace(snug.compiled, plan={**small, "probes": [*small["probes"], *probes]})
     assert snug._replace(compiled=replay).probes()[1] == 1
     _, explicit = reducing(*looped_decoder(ROOMY, gathered=True))
-    assert chosen == stated == explicit < kept, (chosen, stated, explicit, kept)
+    assert chosen == stated == resumed == explicit < kept, (chosen, stated, resumed, explicit, kept)
 
 
 def test_a_tight_looped_start_compiles_its_jump_gathered_only_where_the_place_holds_the_copy(
         tmp_path, monkeypatch):
-    """A looped decoder whose block's weights outweigh its step's activations, on H100s holding what its
-    step needs recomputing as `minimal` states: its start misses, and its second compile is the place its
-    schedule reads as fitting, which fits, the jump its plan. The place reads its block gathered exactly where
-    what it clears the start's shortfall by holds the copy its quote prices (`gathered_copy`), sharded where
-    it does not, as before row 15418: which side this room falls on is XLA's schedule's (a JAX upgrade moved
-    it from sharded to gathered), that the jump follows its quote and fits is the plan's. 180 MiB less, the
-    climb's rung asks its block gathered, the copy and partial sum priced where they live in its schedule
-    (`memory.gathered_rise`), not whole on its peak (row 16021: a 9B run never gathered), and takes it where
-    its compile fits, the judge of a price that bounds the rise below."""
+    """A heavy loop's quote selects the first jump. Only a measured fit can win."""
+    from dew.training.memory import Held, LiveProfile, gathered_rise, temporaries_factor
+
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path))
     minimal = planned(*looped_decoder(ROOMY, REMAT_POLICIES["minimal"], heavy=True))
     room = ROOMY - minimal["probes"][0]["headroom"]
-    plan = planned(*looped_decoder(room, heavy=True))
-    jump, (start, placed) = plan["jump"], read(plan)[:2]
-    # What the place frees, read before the copy's room was taken from it.
+    trainer, batch = looped_decoder(room, heavy=True)
+    plan = planned(trainer, batch)
+    jump = plan["jump"].get("missed", plan["jump"])
+    start, placed = read(plan)[:2]
     frees = jump["freed"] + (jump["copy"] if placed[1] else 0)
-    assert start == (False, False) and placed[0] and jump["jumped"], plan
+    assert start == (False, False) and jump["jumped"]
+    assert jump["rung"].get("loop_gathered", False) == placed[1]
+    assert placed[0] == ("missed_by" not in jump), jump
+    if not placed[0]:
+        assert jump["missed_by"] == -plan["probes"][1]["headroom"] // temporaries_factor(trainer.device_mesh)
+    fields = jump["rung"].keys() | {"split", "gathered", "loop_gathered"}
+    assert any(probe["fits"] and all(probe.get(k) == plan.get(k) for k in fields)
+               for probe in plan["probes"])
     assert jump["copy"] is not None and placed[1] == (frees - jump["short"] >= jump["copy"]), jump
     climbed = planned(*looped_decoder(room - 180 * 2 ** 20, heavy=True))
     asked = read(climbed)[-1]
     assert asked[1] and climbed.get("loop_gathered", False) is asked[0], read(climbed)
-    # A head's 1000 peak, a loop of 300 a phase: 500 + 200 fit under it, 900 moves it in by 400; none: whole.
-    from dew.training.memory import Held, LiveProfile, gathered_rise
     phases = ((1000, "jvp(f)/head", 0), (300, "jvp(f)/layers_1", 3), (300, "transpose(jvp(f))/layers_1", 6))
     profile = LiveProfile(tuple(Held(size, f"jit(f)/{scope}", (), scaled=False, residual=False, trace=0,
                                      start=start, end=start + 2, buffer=index, storage=index)
                                 for index, (size, scope, start) in enumerate(phases)))
     assert [gathered_rise(profile, span, copied, 200) for span, copied in (((1, 2), 500), ((1, 2), 900),
                                                                            ((5, 6), 900))] == [0, 400, 1100]
+    assert gathered_rise(LiveProfile(profile.held[:2]), (1, 2), 500, 200) == 200
 
 
 def test_a_looped_adapters_gathered_copy_prices_the_frozen_base_its_passes_gather(tmp_path, monkeypatch):
-    """A low-rank adapter over the looped decoder, its base frozen, fully sharded over two H100s with room to
-    spare: the step's view thaws the frozen base into the parameters its passes read, so reading its block
-    gathered gathers the base's matrices, and the planner prices them, its adapter's factors too small to
-    shard pricing nothing (row 15766: the quote read the trained factors alone, so it asked no gathered
-    compile). Its start fits at its one compile, and its block read gathered is its second."""
+    """The fully sharded frozen base is gathered even when its trained low-rank factors need no sharding."""
     import jax.numpy as jnp
 
     from dew.lora import LoRA
@@ -221,10 +221,7 @@ def test_a_looped_adapters_gathered_copy_prices_the_frozen_base_its_passes_gathe
 
 def test_a_tight_looped_start_reads_its_block_gathered_at_its_jump_where_the_place_holds_it(
         tmp_path, monkeypatch):
-    """The looped decoder on H100s holding what its step needs recomputing as `minimal` states and half its
-    block's gathered copy beside it: its start misses, and its second compile is the place its schedule
-    reads as fitting, read gathered, as what that place clears the start's shortfall by holds the copy on
-    every process; it fits, the gathered jump its plan (row 15418: within the search's two compiles)."""
+    """A tight initial miss still fits the gathered candidate on its next compile."""
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path))
     sharded, gathered = planned(*looped_decoder(ROOMY, REMAT_POLICIES["minimal"]))["probes"]
     room = ROOMY - gathered["headroom"] + (sharded["headroom"] - gathered["headroom"]) // 2

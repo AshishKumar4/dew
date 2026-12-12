@@ -30,11 +30,13 @@ import functools
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from flax import linen as nn
 from flax.typing import Dtype, PrecisionLike
 
 from dew.nn.dense import Dense
 
+from .flops import real_lengths
 from .norms import RMSNorm
 from .precision import float32_dot_general
 from .sparse_selection import index_agreements, top_k_keys
@@ -62,6 +64,24 @@ class QSA:
         """The complete blocks a query keeps."""
         return self.indexer_budget // self.indexer_compress_ratio
 
+    @property
+    def projection_width(self) -> int:
+        return (self.indexer_n_heads + 1) * self.indexer_head_dim
+
+    def attention_flops(self, lengths, heads: int, key: int, value: int) -> float:
+        """Score every complete block, then count QK and AV only for selected keys.
+        Sum the staircase of discarded blocks by whole periods and its final partial
+        period. Half weight on the final prefix gives the usual L²/2 causal convention."""
+        length = real_lengths(lengths)
+        size = self.indexer_compress_ratio
+        whole, tail = np.divmod(length, size)
+        scores = whole * ((whole - 1) * size / 2 + tail + 1)
+        excess = np.maximum(whole - self.blocks, 0)
+        dropped = excess * ((excess - 1) * size / 2 + tail + 0.5)
+        pairs = length**2 / 2 - size * dropped
+        return float(2 * (self.indexer_n_heads * self.indexer_head_dim * scores.sum()
+                          + heads * (key + value) * pairs.sum()))
+
 
 class QSAIndexer(nn.Module):
     """The indexer's own weights and its heads: `index_qk_proj`, `q_layernorm`, `k_layernorm`."""
@@ -72,8 +92,7 @@ class QSAIndexer(nn.Module):
     precision: PrecisionLike = None
 
     def setup(self):
-        heads, width = self.spec.indexer_n_heads, self.spec.indexer_head_dim
-        self.index_qk_proj = Dense((heads + 1) * width, use_bias=False, dtype=self.dtype,
+        self.index_qk_proj = Dense(self.spec.projection_width, use_bias=False, dtype=self.dtype,
                                    precision=self.precision, dot_general=float32_dot_general)
         norm = functools.partial(RMSNorm, epsilon=self.norm_eps, scale_offset=True, dtype=self.dtype)
         self.q_layernorm = norm()

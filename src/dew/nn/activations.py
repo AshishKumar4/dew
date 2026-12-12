@@ -295,10 +295,8 @@ def _rounded(activate: Callable[[jax.Array], jax.Array], rounding: Callable = ro
 
 
 def cast_rounded(x: jax.Array, dtype: Dtype) -> jax.Array:
-    """`x` rounded to `dtype` and held in its own dtype by a cast there and back: a kernel's rounding, as no
-    Pallas GPU lowering takes `reduce_precision` (`rounded_to`'s), the same value where no compiler deletes
-    the pair (a kernel's body; XLA under Dew's `--xla_allow_excess_precision=false`), and its derivative,
-    the casts' own, rounding the cotangent where the value rounds."""
+    """Round a kernel value and its cotangent by casting there and back. Casts preserve the
+    target format's subnormal and NaN semantics, which can differ from `reduce_precision`."""
     return x.astype(dtype).astype(x.dtype)
 
 
