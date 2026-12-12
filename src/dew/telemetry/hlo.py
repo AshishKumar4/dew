@@ -104,7 +104,9 @@ _LEXED_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_.\-]*")
 _ENCODED_KEY = "dew-key-"
 """The prefix of a key `module_from_text` writes for one XLA's parser cannot read, its UTF-8 bytes in hex."""
 
-_STRING_OR_ATTRIBUTES = re.compile(r'"(?:[^"\\]|\\.)*"|(?<![\w.\-])frontend_attributes=\{', re.S)
+_STRING_OR_ATTRIBUTES = re.compile(r'"(?:[^"\\]|\\.)*"|(?<![\w.\-])frontend_attributes=\s*\{', re.S)
+"""A quoted string, skipped whole, or a frontend attribute map's opening: its name lexed with its `=` (no
+space between, as XLA's lexer reads an attribute's name) and any space before its brace."""
 _KEY_END = re.compile(r'=\s*(?=["{])')
 _PAST_KEY = re.compile(r"[}\n]")
 _STRING = re.compile(r'"(?:[^"\\]|\\.)*"', re.S)
@@ -121,18 +123,18 @@ def module_from_text(text: str) -> NativeModule:
     own keys back through its proto, so a reader finds the names its program stated."""
     # jaxlib's binding of XLA's parser (`jaxlib._hlo`), which no typed module states.
     native = importlib.import_module("jaxlib._hlo")
-    readable, encoded = _readable_keys(text)
+    readable, written = _readable_keys(text)
     module = native.hlo_module_from_text(readable)
-    if not encoded:
+    if not written:
         return module
     proto: Any = module_proto(module)
     instructions = (instruction.frontend_attributes
                     for computation in proto.computations for instruction in computation.instructions)
     for attributes in itertools.chain((proto.frontend_attributes,), instructions):
         held = attributes.map
-        encodings = [key for key in held if key.startswith(_ENCODED_KEY)]
-        # Every encoded key is taken out before any is given back: a key restored may itself begin with the
-        # prefix (one written so), and so be another's encoding still held.
+        # Only a key the scan wrote is restored. Every one is taken out before any is given back: a key
+        # restored may itself begin with the prefix (one written so), and so be another's encoding held.
+        encodings = [key for key in held if key in written]
         restored = {bytes.fromhex(key[len(_ENCODED_KEY):]).decode(): held[key] for key in encodings}
         for key in encodings:
             del held[key]
@@ -141,16 +143,17 @@ def module_from_text(text: str) -> NativeModule:
     return native.XlaComputation(proto.SerializeToString()).get_hlo_module()
 
 
-def _readable_keys(text: str) -> tuple[str, bool]:
+def _readable_keys(text: str) -> tuple[str, set[str]]:
     """`text` with each key of its frontend attributes (`frontend_attributes={key="value",key={...}}`, the
-    module's and its instructions') that XLA's parser cannot read written `_ENCODED_KEY` and its UTF-8 bytes
-    in hex, as is a key already so prefixed; all else, a quoted string's contents among it, as it is. And
-    whether any key was. A key the lexer reads ends at its `=`, as XLA's parser reads it, whatever follows;
-    another at the first `=` a value follows (whitespace between, as the parser allows), as XLA's printer
-    writes it. Where an attribute is not one the parser would read, the rest is left as it is."""
+    module's and its instructions', a space before the brace as XLA's parser allows) that XLA's parser cannot
+    read written `_ENCODED_KEY` and its UTF-8 bytes in hex, as is a key already so prefixed; all else, a
+    quoted string's contents among it, as it is. And the keys so written. A key the lexer reads ends at its
+    `=`, as XLA's parser reads it, whatever follows; another at the first `=` a value follows (whitespace
+    between, as the parser allows), as XLA's printer writes it. Where an attribute is not one the parser
+    would read, the rest is left as it is."""
     pieces: list[str] = []
     kept = 0
-    encoded = False
+    written: set[str] = set()
     found = _STRING_OR_ATTRIBUTES.search(text)
     while found is not None:
         at = found.end()
@@ -167,9 +170,10 @@ def _readable_keys(text: str) -> tuple[str, bool]:
                     end = equals.start()
                 key = text[at:end]
                 if not _LEXED_KEY.fullmatch(key) or key.startswith(_ENCODED_KEY):
-                    pieces += [text[kept:at], _ENCODED_KEY, key.encode().hex()]
+                    encoding = _ENCODED_KEY + key.encode().hex()
+                    pieces += [text[kept:at], encoding]
                     kept = end
-                    encoded = True
+                    written.add(encoding)
                 value = _past_space(text, end + 1)
                 if not text.startswith(('"', "{"), value):
                     break
@@ -178,7 +182,7 @@ def _readable_keys(text: str) -> tuple[str, bool]:
                     break
                 at += 1
         found = _STRING_OR_ATTRIBUTES.search(text, at)
-    return "".join([*pieces, text[kept:]]), encoded
+    return "".join([*pieces, text[kept:]]), written
 
 
 def _past_space(text: str, at: int) -> int:
