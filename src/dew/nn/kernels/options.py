@@ -756,8 +756,10 @@ def _holding(kept: Sequence[_Kept], refusals: tuple) -> _Kept | None:
     for each in kept:
         if each.under == refusals and _facts.still(each.checked[1]):
             return each
+    # A peer can update the last matching snapshot between passes. Check the
+    # immutable facts of every candidate here, regardless of that hint.
     for each in kept:
-        if each.under != refusals and _current(each.checked, refusals):
+        if _current(each.checked, refusals):
             each.under = refusals
             return each
     return None
