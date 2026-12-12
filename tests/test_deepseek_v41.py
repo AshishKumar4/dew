@@ -218,20 +218,22 @@ def test_the_decode_ops_draft_what_dspark_drafts_over_the_history(source):
 
 
 @attending("reference")
+@pytest.mark.shared_setup("padded_walk")
 @pytest.mark.parametrize("quantized", [None, "int8", "float8_e4m3fn"])
-def test_a_paged_window_cache_decodes_what_the_compact_cache_decodes(source, quantized):
+def test_a_paged_window_cache_decodes_what_the_compact_cache_decodes(source, padded_walk, quantized):
     """The tiny V4.1 checkpoint's window cache takes the decoder's layout: paged, it draws the compact
-    cache's greedy tokens at the same format, full precision and quantized, its compressors' entries,
-    buffers and index keys kept compact beside it."""
-    loaded, plain, reference = source
-    prompts = jnp.asarray(reference["input_ids"])[:, :7]
+    cache's greedy tokens at the same format, full precision (`padded_walk`'s walk, a left-padded row
+    among them) and quantized, its compressors' entries, buffers and index keys kept compact beside it."""
+    loaded, plain, _ = source
+    tokens, valid, _, steps, walk = padded_walk
+    inputs = ModelInputs(tokens, {"attention_mask": valid})
 
     def decoded(layout: KVCache) -> np.ndarray:
-        return np.asarray(generate(plain.with_kv_cache(layout), loaded.variables, prompts, 9,
+        return np.asarray(generate(plain.with_kv_cache(layout), loaded.variables, inputs, steps,
                                    key=jax.random.key(1), sampling=Sampling(temperature=0)).tokens)
 
-    np.testing.assert_array_equal(decoded(KVCache(quantized=quantized, page_size=4)),
-                                  decoded(KVCache(quantized=quantized)))
+    compact = walk if quantized is None else decoded(KVCache(quantized=quantized))
+    np.testing.assert_array_equal(decoded(KVCache(quantized=quantized, page_size=4)), np.asarray(compact))
 
 
 @attending("reference")
