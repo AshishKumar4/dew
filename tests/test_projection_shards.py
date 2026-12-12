@@ -246,7 +246,7 @@ def test_a_projection_no_launch_takes_in_a_tied_layer_runs_per_shard():
     def traced(tied: bool, layout=LAYOUT, operands=placed):
         with (generation.assumed("sm90"), generation.chosen(grouped_matmul="xla"), jax.set_mesh(mesh),
               nn.logical_axis_rules(DEFAULT_RULES), placing(layout), _declared(),
-              tied_at_layer() if tied else contextlib.nullcontext()):
+              jax.numpy_dtype_promotion("strict"), tied_at_layer() if tied else contextlib.nullcontext()):
             step = with_gradients(_call({"axis": "fsdp"}))
             return jax.make_jaxpr(step)(*operands), jax.jit(step).lower(*operands).compile()
 

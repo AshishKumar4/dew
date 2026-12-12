@@ -813,16 +813,18 @@ def dot_general(xla, path: tuple | None = None, columns: Callable[[jax.Array], j
             # the partial gradients over devices in fp32 before rounding back to the stored dtype.
             side = None
             if (columns is None and bias is not None and bias.dtype == out_dtype and bias.shape
-                    and bias.shape[-1] == bias.size == rhs.shape[1]):
+                    and bias.shape[-1] == bias.size == rhs.shape[1] and explicit_spec(bias) is None):
                 side = bias.astype(at_least_fp32(bias.dtype))
 
             def local(lhs, rhs, tensor_scale, side):
-                if side is not None and _supported_bias(lhs, rhs, side, out_dtype, precision) is not None:
-                    return _launched_biased(lhs, rhs, side, out_dtype, precision, rounded_once=False)
+                if side is not None:
+                    hook = _supported_bias(lhs, rhs, side, out_dtype, precision)
+                    if hook is not None:
+                        return _launched_biased(lhs, rhs, hook, out_dtype, precision)
                 # Each device's rows at the run's delayed scale, which the map hands on whole (row 15194).
                 out = product(lhs, rhs, dimension_numbers, precision, preferred_element_type,
                               tensor_scale=tensor_scale)
-                return out if side is None else biased(out, side).astype(out_dtype)
+                return out if side is None else biased(out.astype(side.dtype), side).astype(out_dtype)
 
             out = on_shards(local, split, (lhs, rhs, tensor_scale, side), whole=(2, 3), gathered=gathered)
             return added(out) if side is None else out
@@ -863,21 +865,19 @@ def _biased_whole(lhs, rhs, bias, out_dtype, precision, path, widened) -> jax.Ar
     after the product's rounding, its derivatives the launch's; a bias the caller rounds once with the
     product (`widened`, its fp32 sums), its value the launch's and its tangent the widened product's
     (`_once_rounded`). None where no launch takes it."""
-    if bias_hook(lhs, rhs, bias, out_dtype, precision, rounded_once=widened is not None) is None:
+    hook = bias_hook(lhs, rhs, bias, out_dtype, precision, rounded_once=widened is not None)
+    if hook is None:
         return None
     declined_recipe(*rhs.shape)
     if path is not None:
         (rhs,) = held_whole(lhs, (rhs,), (path,))
     if widened is None:
-        return _launched_biased(lhs, rhs, bias, out_dtype, precision, rounded_once=False)
+        return _launched_biased(lhs, rhs, hook, out_dtype, precision)
     return _once_rounded(out_dtype, precision, widened, lhs, rhs, bias)
 
 
-def _launched_biased(lhs, rhs, bias, out_dtype, precision, *, rounded_once: bool) -> jax.Array:
-    """`lhs @ rhs` launched with `bias` in its epilogue (`bias_epilogue`), its rows `lhs`'s leading axes."""
-    hook = bias_epilogue(bias, rhs.shape[1], out_dtype, rounded_once=rounded_once)
-    if hook is None:
-        raise ValueError(f"a {jnp.shape(bias)} bias is no epilogue of a {rhs.shape[1]}-column product")
+def _launched_biased(lhs, rhs, hook: Hook, out_dtype, precision) -> jax.Array:
+    """`lhs @ rhs` with the accepted bias epilogue, its rows `lhs`'s leading axes."""
     out = gemm(lhs.reshape(-1, lhs.shape[-1]), rhs, epilogue=hook, out_dtype=out_dtype, precision=precision)
     return out.reshape(*lhs.shape[:-1], rhs.shape[1])
 
@@ -885,7 +885,10 @@ def _launched_biased(lhs, rhs, bias, out_dtype, precision, *, rounded_once: bool
 def _once_rounded_value(out_dtype, precision, widened, lhs, rhs, bias) -> jax.Array:
     """`_once_rounded`'s value: the launch's, the fp32 bias added to its accumulator and rounded once."""
     del widened
-    return _launched_biased(lhs, rhs, bias, out_dtype, precision, rounded_once=True)
+    hook = bias_epilogue(bias, rhs.shape[1], out_dtype, rounded_once=True)
+    if hook is None:
+        raise ValueError(f"a {jnp.shape(bias)} bias is no epilogue of a {rhs.shape[1]}-column product")
+    return _launched_biased(lhs, rhs, hook, out_dtype, precision)
 
 
 def _once_rounded_meaning(out_dtype, precision, widened, lhs, rhs, bias) -> jax.Array:
