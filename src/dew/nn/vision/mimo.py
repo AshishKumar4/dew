@@ -4,14 +4,12 @@
 
 import dataclasses
 
-from flax import linen as nn
-
-from .common import ProjectorBase, TowerBase, TowerGeometry
-from .vit import MergeProjector, VisionTransformer, ViTLayout
+from .common import ProjectorBase
+from .vit import MergeProjector, ViTLayout, ViTTower
 
 
 @dataclasses.dataclass(frozen=True)
-class MiMoVision(TowerBase):
+class MiMoVision(ViTTower):
     """MiMo ViT's geometry under its vision_config's names.
 
     Its layout (`ViTLayout`): a bias-free patch map and no position table; RMS-normed blocks whose
@@ -60,13 +58,6 @@ class MiMoVision(TowerBase):
             order=tuple("columns" if kind == 1 else "patches" for kind in self.vit_window_attn_types),
             sinks=tuple(self.use_sink and i not in full for i in range(self.depth)),
             band=self.visual_token_window_size)
-
-    def build(self) -> nn.Module:
-        return VisionTransformer(self.layout())
-
-    def geometry(self) -> TowerGeometry:
-        return TowerGeometry(patch_size=self.patch_size, block_size=self.spatial_merge_size,
-                             channels=self.in_channels)
 
 
 class MiMoProjector(MergeProjector, ProjectorBase):

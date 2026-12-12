@@ -521,6 +521,7 @@ def _read(h, q, k, v, g, beta):
     return q @ h
 
 
+@pytest.mark.mesh(devices=2)
 @pytest.mark.shards(units=16, per_task=2)
 def test_the_derived_delta_rule_chunks_hold_their_orders():
     """All orders through the scalar and per-key chunk rules near float32's least normal."""
@@ -547,8 +548,11 @@ def assert_derived_delta_contract(per_key: bool, taken: str) -> None:
 
     derived, scanned = _derived_delta_arms(per_key)
     edge = "near the least normal"
+    # The training mesh's program alone: each order's unpartitioned one compiled as long again (a per-key
+    # second order's tens of seconds); the seam's unpartitioned orders are the binder's bound-seam witnesses'
+    # (test_contracts_algebra) and its chunk adjoint's, which takes both placements.
     assert_drawn_contract(derived, draw, SCALES[edge], f"the derived delta rule {edge}",
-                          truth_fn=scanned, plain_fn=scanned, taking=ORDER_SETS[taken])
+                          truth_fn=scanned, plain_fn=scanned, taking=ORDER_SETS[taken], placement="mesh")
 
 
 DERIVED_DELTA_GEOMETRY = (24, 8, 4, 6)

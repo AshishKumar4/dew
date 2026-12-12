@@ -177,7 +177,6 @@ from dew.training.memory import (
     split_share,
 )
 from dew.training.model_flops import TOKENS, TRAINING_FLOPS, model_shapes, prepare_counts, uncounted
-from dew.training.narrow import HandedCopies
 from dew.training.observe import Observe
 from dew.training.phase_passes import PhasePasses, SampledPasses
 from dew.training.planning import Planned, Trials, read_whole, released, splits
@@ -189,17 +188,9 @@ from dew.training.rollout import Rollout, _branched, _reported, _rollout_metrics
 from dew.training.runtime import Preempted, PreemptionNotice, ready_process, signal_wake
 from dew.training.selection import Best, rankings
 from dew.training.stages import StageLocal
-from dew.training.staging import fetched_state
 from dew.training.startup import Startup, resumed_step, run_data
 from dew.training.tracker import Tracker
-from dew.training.transaction import (
-    PassesProgress,
-    Transaction,
-    loss_scale,
-    numerics_read,
-    refuse_unpassed_progress,
-    traced_loss,
-)
+from dew.training.transaction import loss_scale, numerics_read, traced_loss
 
 _log = logging.getLogger(__name__)
 
@@ -672,10 +663,8 @@ class Trainer(Generic[Loss, Effects]):
         bound, device = functools.partial, compiler.phase_passes.device
         return Stepping(self._settings(objective), bound(self._step_key, objective, compiler), self.shardings,
                         bound(self._loss_shape, objective=objective, device=device), self._staging,
-                        compiler.phase_passes.sampled is not None, device,
-                        bound(self._step_body, objective=objective),
-                        bound(fetched_state, layout=self.layout), self._traced_on, self._shape,
-                        self._validation, bound(self._commit_body, objective=objective))
+                        compiler.phase_passes.sampled is not None, device, self._traced_on, self._shape,
+                        self._validation)
 
     @functools.cached_property
     def _staging(self) -> StageLocal:
@@ -1012,51 +1001,11 @@ class Trainer(Generic[Loss, Effects]):
                          {} if links is None else links, self._declared()) as schedule:
             yield schedule
 
-    def _transaction(self, shapes, copies, split: int, resting: Mapping[str, object] | None = None,
-                     sampled: bool = False, placed=None, apart: bool = False, *,
-                     objective: Objective[Loss, Effects], handed: HandedCopies | None = None) -> Transaction:
-        """The objective transaction over a step's batch read in `split` microbatches (`_step_body`), its
-        window committed in a program of its own where `apart` (`Transaction.apart`), its state holding
-        `handed`'s copies a window (`Transaction.handed`)."""
-        return Transaction(objective, self.optimizer, split * self.accumulation, shapes, copies, split=split,
-                           record=self.record, resting=resting, examples=self._shape.examples,
-                           inspection=self.inspection if sampled else None, placed=placed,
-                           skip=self.skip_nonfinite, calls=self.phase_passes.sampled is not None, apart=apart,
-                           handed=handed)
-
-    def _step_body(self, shapes, copies, split: int, resting: Mapping[str, object] | None = None,
-                   sampled: bool = False, placed=None, apart: bool = False, *,
-                   objective: Objective[Loss, Effects], handed: HandedCopies | None = None):
-        """The objective transaction over a step's batch read in `split` microbatches, which brings the
-        state's fields `resting` places in host memory to the device only once its gradient is ready, a
-        chunk at a time (`Transaction.past`), and, `sampled`, summarizes what the run inspects at its
-        commit, its window committed apart where `apart` (`_commit_body`); or a custom step with no
-        invented commit telemetry, which reads it whole."""
-        if self.step is None:
-            return self._transaction(shapes, copies, split, resting, sampled, placed, apart,
-                                     objective=objective, handed=handed).step()
-        # A custom step need not run the objective's loss, which passes a model the run's progress.
-        refuse_unpassed_progress(objective, passes=isinstance(self.step, PassesProgress))
-        custom = self.step(objective, self.optimizer)
-
-        def run(current, batch, part, tokens, closes=None, whole=None):
-            advanced, loss, aux = custom(current, batch)
-            return advanced, loss, aux, None
-        return run
-
-    def _commit_body(self, shapes, copies, split: int, resting: Mapping[str, object] | None = None,
-                     placed=None, *, objective: Objective[Loss, Effects],
-                     handed: HandedCopies | None = None) -> Callable:
-        """The commit of a window its step's microbatches pooled apart (`_step_body`'s `apart`,
-        `Transaction.commit_window`)."""
-        return self._transaction(shapes, copies, split, resting, placed=placed, apart=True,
-                                 objective=objective, handed=handed).commit_window
-
     def _warmed(self, plan: FitPlan, run: FitRun, state: TrainState, shardings: Placement[TrainState],
                 interval: Interval) -> None:
         """Warm once per rung after the first result. Only shape-only programs with no device
         autotuning, profiler or outstanding rank agreements may overlap training."""
-        if not plan.evaluates_midway or (rung := self._compiler.rung()) == run.warmed:
+        if not plan.evaluates_midway or (rung := self._compiler.current()) == run.warmed:
             return
         from dew.nn.kernels.templates.compiling import autotuned
         from dew.telemetry.profile import active_profile

@@ -4,13 +4,21 @@ lookups over tasks of the target's, and a task reuses each kept row it finds fre
 inputs a row is keyed by, which a planner's clean checkout and a task's carried one read alike."""
 
 import json
-import re
 import sys
 from collections.abc import Callable
 from pathlib import Path
 
 import pytest
-from armada_support import ROOT, armada_task, cached_cgroup_checkout, cached_checkout, loaded, written
+from armada_support import (
+    ROOT,
+    armada_task,
+    cached_cgroup_checkout,
+    cached_checkout,
+    graded_exit,
+    loaded,
+    task_argv,
+    written,
+)
 
 
 @pytest.fixture
@@ -213,8 +221,7 @@ def test_a_kept_task_runs_a_stale_row_only_within_its_deadline_and_says_the_rest
         code = ci.main()
         rows = json.loads(verdict.read_text())["rows"]
         # Its red exit where a row it wrote is red (a stale one not run), as task.redExit reads it.
-        red_exit = json.loads((ROOT / ".armada.json").read_text())["task"]["redExit"]
-        assert code == (red_exit if any(row["exitCode"] for row in rows) else 0)
+        assert graded_exit(code, rows)
         return [(row["name"], row["exitCode"], row.get("kind")) for row in rows]
 
     assert kept_task(250.0, 60) == [(f"3.12:tests/test_c.py#{index}/3", 1, ci.STALE) for index in (1, 2, 3)]
@@ -287,10 +294,7 @@ def test_a_red_run_of_a_row_revokes_its_earlier_green_runs_by_any_set_token_or_t
     assert planned() == ["tests/test_a.py", "tests/test_b.py tests/test_c.py"]
     # The kept token the plan made before the red, handed to its task now: the row runs, and its green run,
     # after the red, is reused from then on.
-    command = json.loads((ROOT / ".armada.json").read_text())["task"]["command"]
-    values = {**entries[0], "out": verdict}
-    filled = [re.sub(r"\{(\w+)\}", lambda field: str(values[field[1]]), word) for word in command]
-    monkeypatch.setattr(sys, "argv", ["ci.py", *filled[2:]])
+    monkeypatch.setattr(sys, "argv", task_argv(entries[0], verdict))
     before = len((tmp_path / "runs-a").read_text())
     assert ci.main() == 0
     assert len((tmp_path / "runs-a").read_text()) == before + 1

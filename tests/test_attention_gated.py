@@ -1,6 +1,7 @@
 """Output hooks fused into Mosaic forward's epilogue: chunked vs whole-width gates, nested epilogue register
 liveness, context-keyed caching without tracer leaks, single-trace sharing, and batch-sharded XLA hooks."""
 
+import dataclasses
 import gc
 import weakref
 
@@ -11,9 +12,9 @@ import pytest
 from generation_support import INTERPRETS
 from jax.core import Tracer
 from reference_error import assert_as_exact
-from test_attention_mosaic import SEEDS, _drawn
+from test_attention_mosaic import SEEDS, _drawn, _pinned
 
-from dew.nn.kernels import generation, tuning
+from dew.nn.kernels import generation, tuning, tuning_evidence
 from dew.nn.kernels.templates import (
     attention as template,
     attention_mosaic,
@@ -37,13 +38,6 @@ def test_a_wide_gated_launch_is_on_par_with_its_16_bit_gate_interpreted():
     """Chunked, whole-width, width/rows-reading, and tile-specific bf16 gates 256-wide hold Check 1."""
     queries, width = 128, 256
     spans = template.spans(queries, queries, 1, causal=True)
-    device_hooks = (
-        ("sm90", ("pointwise", "whole-width", "width-reading", "rows-reading",
-                  "entrywise-at-its-tile-alone")),
-        ("sm80", ("pointwise", "whole-width")),
-    )
-    arm_keys = tuple(f"{dev}-{hk}" for dev, hks in device_hooks for hk in hks)
-
     def tiled(out, g):
         gated = _gate(out, g)
         return gated.T.reshape(gated.shape) if out.shape[0] == 8 else gated
@@ -57,22 +51,22 @@ def test_a_wide_gated_launch_is_on_par_with_its_16_bit_gate_interpreted():
     }
 
     def hooked(hook, gate):
-        return template.Hooks(output=Hook(hooks_by_name[hook], (Side(gate, template.Kind.OUTPUT),)))
+        return template.Hooks(output=Hook(hook, (Side(gate, template.Kind.OUTPUT),)))
+
+    arms = {(device, name): fn for name, fn in hooks_by_name.items()
+            for device in (("sm90", "sm80") if name in {"pointwise", "whole-width"} else ("sm90",))}
 
     def ours(query, key, value, gate):
         found = {}
-        for device, hooks in device_hooks:
-            for hook in hooks:
-                pins = ({attention_mosaic.MosaicForward: UNSPLIT[device]}
-                        if hook != "whole-width" and device in UNSPLIT else {})
-                with generation.assumed(device, interpreted=True), tuning.pinned(pins):
-                    found[f"{device}-{hook}"] = attention_mosaic.forward(
-                        query, key, value, spans, hooked(hook, gate), interpret=True)
+        for (device, name), hook in arms.items():
+            pin = None if name == "whole-width" else UNSPLIT.get(device)
+            with generation.assumed(device, interpreted=True), _pinned(pin):
+                found[device, name] = attention_mosaic.forward(
+                    query, key, value, spans, hooked(hook, gate), interpret=True)
         return found
 
     def reference(query, key, value, gate):
-        gated_ref = hooked("pointwise", gate)
-        return dict.fromkeys(arm_keys, template.reference(query, key, value, spans, gated_ref))
+        return dict.fromkeys(arms, template.reference(query, key, value, spans, hooked(_gate, gate)))
 
     assert_as_exact(jax.jit(ours), jax.jit(reference), _drawn((1, queries, 2, 1), jnp.bfloat16, width),
                     "mosaic forward bf16 gates 256 wide on sm90 and sm80", seeds=SEEDS)
@@ -83,18 +77,39 @@ class _Box:
         self.bias = bias
 
 
-def test_epilogue_register_liveness():
+def test_epilogue_register_liveness(tmp_path, monkeypatch, without_deterministic_ops):
     """Nested epilogue and prologue register liveness follow last uses across branches and helpers."""
+    from test_tuning_store import _held_picks, _timed
+
     cfg = UNSPLIT["sm90"]
-    with generation.assumed("sm90"):
+
+    # Only a live 64-row hook can keep this tile in registers. Its persisted digest
+    # alone has no executable epilogue to slice.
+    def gated(out, side):
+        return out * jnp.tanh(side) if out.shape[0] == 64 else out.T.reshape(out.shape) + side
+
+    q = jnp.zeros((1, 128, 2, 256), jnp.bfloat16)
+    k, spans = q[:, :, :1], template.spans(128, 128, 1, causal=True)
+    hooks = template.Hooks(output=Hook(gated, (Side(q, template.Kind.OUTPUT),)))
+    mesh = jax.make_mesh((1,), ("data",), axis_types=(jax.sharding.AxisType.Explicit,))
+    target = generation.gpu_target("sm90")
+    with generation.assumed(target), jax.sharding.use_abstract_mesh(generation.gpu_mesh(mesh, target)):
         family = attention_mosaic_program.bundle_of(cfg, jnp.bfloat16)
+        op, bound = attention_mosaic.bind_forward(q, k, k, spans, hooks, scale=None, natural=False,
+                                                  residuals=template.Kept.NONE, in_key=False)
+        wide = next(c for c in bound.autotuning_configs if c.block_k == 128 and c.columns is None)
+        keyed = op.keyed(bound)
+        program = tuning_evidence.fingerprint(tuning_evidence.candidate(op, keyed, wide))
+        timing = dataclasses.replace(_timed(1.0), metadata={"program": program})
+        _held_picks(monkeypatch, tmp_path, keyed, {target.device_kind: tuning.Timings({wide: timing})})
+        assert tuning._pick(op, keyed).fastest_config == wide
+
     rows, width = cfg.block_q, 256
     carried = [(rows, width, jnp.float32)]
 
     def price(hook, kinds=(), dtypes=()):
-        plan = attention_mosaic_program.forward_block_plan(
-            width, None, jnp.bfloat16, has_output_mod=True, training=False,
-            output=(hook, kinds, dtypes), rows=rows)
+        plan = attention_mosaic_program.forward_block_plan((rows, width), None, jnp.bfloat16,
+                                                            (hook, kinds, dtypes))
         return registers._epilogue_registers(family, carried, rows, width, jnp.bfloat16,
                                              residuals=False, plan=plan), plan
 
@@ -170,13 +185,15 @@ def test_epilogue_register_liveness():
     assert ref() is None
 
 
-def test_epilogue_caching_and_sharded_xla_hook():
+def test_epilogue_caching_and_sharded_xla_hook(without_deterministic_ops):
     """Numerics-keyed cache, no tracer leaks, single-trace reuse, and collective-free sharded XLA hook."""
     from jax.sharding import NamedSharding, PartitionSpec
-    from kernel_compile import _device
+    from kernel_compile import _device, lowered_for
     from sharded import collectives
+    from test_attention_mosaic import _sd, gated_step
 
     from dew.nn.kernels.generation import run_precision
+    from dew.nn.kernels.templates import attention_route
     from dew.nn.numerics import ACCURATE
 
     cfg = UNSPLIT["sm90"]
@@ -190,10 +207,10 @@ def test_epilogue_caching_and_sharded_xla_hook():
         return s + (q if generation.numerics().forms == "accurate" else k)
 
     hooks = template.Hooks(score=Hook(positioned))
-    default = attention_mosaic_program.entrywise_hook(num_scaled, (), (), tile)
+    default, _ = attention_mosaic_program.output_program(num_scaled, (), (), tile)
     assert attention_mosaic_program.score_places(hooks) == (False, True)
     with run_precision(ACCURATE):
-        accurate = attention_mosaic_program.entrywise_hook(num_scaled, (), (), tile)
+        accurate, _ = attention_mosaic_program.output_program(num_scaled, (), (), tile)
         assert attention_mosaic_program.score_places(hooks) == (True, False)
     assert float(jax.extend.core.jaxpr_as_fun(default)(ones)[0][0, 0]) == 3.0
     assert float(jax.extend.core.jaxpr_as_fun(accurate)(ones)[0][0, 0]) == 2.0
@@ -202,17 +219,17 @@ def test_epilogue_caching_and_sharded_xla_hook():
     def traced(bias):
         holder = _Box(bias)
         for gate in (lambda out, *, b=bias: out + b, lambda out, *, box=holder: out + box.bias):
-            attention_mosaic_program.entrywise_hook(gate, (), (), tile)
+            attention_mosaic_program.output_program(gate, (), (), tile)
         return bias
 
     traced(jnp.float32(1.0))
     for held in attention_mosaic_program._ENTRYWISE.values():
-        prog = held[0]
+        prog, _ = held[0]
         assert not any(isinstance(c, Tracer) for c in (() if prog is None else prog.consts))
 
     # One trace shared across pricing and emission; fresh outside a call.
-    def make_centred(axis: int = -1):
-        return lambda out, gate: _gate(out, gate) - jnp.mean(out, axis=axis, keepdims=True)
+    def centred(out, gate):
+        return _gate(out, gate) - jnp.mean(out, axis=-1, keepdims=True)
 
     spans_64 = template.spans(128, 128, 1, causal=True)
     seen_tiles, queries = [], []
@@ -227,21 +244,19 @@ def test_epilogue_caching_and_sharded_xla_hook():
 
     def counted(out, gate):
         seen_tiles.append(out.shape)
-        return make_centred()(out, gate)
+        return centred(out, gate)
 
     def run_counted(q, k, v, g):
         hooks = template.Hooks(query=Hook(query), output=Hook(counted, (Side(g, template.Kind.OUTPUT),)))
-        with (generation.assumed("sm90", interpreted=True),
-              tuning.pinned({attention_mosaic.MosaicForward: cfg})):
+        with generation.assumed("sm90", interpreted=True), _pinned(cfg):
             return attention_mosaic.forward(q, k, v, spans_64, hooks, interpret=True)
 
     jax.jit(run_counted).trace(*_drawn((1, 128, 2, 1), jnp.bfloat16, 64)(0))
     assert seen_tiles.count((64, 64)) == queries.count((64, 64)) == 1, (seen_tiles, queries)
     _, read = registers.staged_prologue_for(64, 64, jnp.bfloat16, query, (), (), ())
     assert read == (True, False)
-    hook = make_centred()
-    apart = [attention_mosaic_program.output_program(hook, (template.Kind.OUTPUT,), ("bfloat16",), (64, 64))
-             for _ in range(2)]
+    apart = [attention_mosaic_program.output_program(counted, (template.Kind.OUTPUT,), ("bfloat16",),
+                                                     (64, 64))[0] for _ in range(2)]
     assert apart[0] is not apart[1]
 
     # Batch-sharded XLA output hook emits zero collectives.
@@ -258,3 +273,15 @@ def test_epilogue_caching_and_sharded_xla_hook():
             assert not collectives(jax.jit(fn).lower(*placed).compile())
     out_v, gate_v = (jax.random.normal(jax.random.key(seed), shape) for seed in (0, 1))
     assert (xla_gated(out_v, gate_v) == out_v * jax.nn.sigmoid(gate_v)).all()
+
+    # A gated pullback should fit two wide Q/K/V trees, the fp32 output and its
+    # cotangent, plus one narrow Q-sized temporary. A branch returning the wide
+    # gradients kept a further 192 MiB live on this packed training call.
+    length = 12288
+    spans = template.spans(length, length, 1, causal=True, block_groups=jnp.arange(length)[None] // 384)
+    q, k = _sd(1, length, 16, 256), _sd(1, length, 4, 256)
+    tile = attention_mosaic.BackwardTiles(64, 64, 1, 2, family="mma.sync", fused=True, shared_keys=True)
+    with _pinned(backward=tile):
+        step = gated_step(attention_route.attend, spans)
+        memory = lowered_for(step, (q, k, k, q, q), "sm80").compile().memory_analysis()
+    assert memory.temp_size_in_bytes <= 4 * (q.size + 2 * k.size) * 2 + 10 * q.size

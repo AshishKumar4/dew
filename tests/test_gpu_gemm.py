@@ -250,12 +250,12 @@ def _chain_cells() -> tuple[Cell, ...]:
                functools.partial(gemm_blockwise.a_quantizing_epilogue_rounds_before_subtraction, gpu), gpu,
                at_run=EXACT_CODES, fault="the compiled epilogue can contract its activation's multiply-add")
           for gpu in ("sm90", "sm100")),
-        *(Cell(f"a delayed NVFP4 chain is its projections apart: {'gated' if gated else 'ungated'}",
-               functools.partial(gemm_nvfp4_chain.a_delayed_nvfp4_chain_is_its_projections_apart, gated,
-                                 interpret=False),
-               "sm100", at_run=at_run, native={"launch": "nvfp4 chain", "epilogue": "packed codes and scales",
+        *(Cell(f"a {recipe} chain is its projections apart: {'gated' if gated else 'ungated'}",
+               functools.partial(gemm_nvfp4_chain.a_block_scaled_chain_is_its_projections_apart, recipe,
+                                 gated, interpret=False),
+               "sm100", at_run=at_run, native={"launch": f"{recipe} chain", "epilogue": "codes and scales",
                                                "activation": "swiglu" if gated else "gelu"})
-          for gated in (False, True)),
+          for recipe in ("mxfp8", "nvfp4") for gated in (False, True)),
     )
 
 

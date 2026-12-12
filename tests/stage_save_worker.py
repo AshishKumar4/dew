@@ -167,7 +167,9 @@ def _handled(mesh, directory) -> tuple[dict, bool]:
                                        dtype=np.float32) for name in values}))
     stocked = {name: {"sharding": type(recorded[name].sharding).__name__,
                       "value": np.asarray(read[name].addressable_shards[0].data).tolist()} for name in values}
-    local = jax.pmap(lambda x: x * (jax.process_index() + 1))(np.ones((jax.local_device_count(), 2)))
+    # Keep the program identical on every rank, including the cache vote for its compilation.
+    local = jax.pmap(lambda x, factor: x * factor, in_axes=(0, None))(
+        np.ones((jax.local_device_count(), 2)), jax.process_index() + 1)
     try:
         with ocp.Checkpointer(_handler()) as checkpointer:
             checkpointer.save(f"{directory}/pmapped", {"local": local})

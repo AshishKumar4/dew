@@ -62,7 +62,7 @@ def window_shapes[L, E](state: TrainState, batch: Batch, shapes, records: Batch,
             if handed else jax.tree.map(summed, params))
     mutable = None if shared or aux.variables is None else {k: state.variables[k] for k in aux.variables}
     batch_stats = batch_statistics_shapes(objective, state, records, window, split)
-    # Only the small statistics need a trace. The gradient and replay trees follow known shapes.
+
     def statistics():
         def zeros(leaf):
             return jnp.zeros(leaf.shape, summed(leaf).dtype)
@@ -77,14 +77,14 @@ def window_shapes[L, E](state: TrainState, batch: Batch, shapes, records: Batch,
             amax=largest_recorded(jax.tree.map(zeros, aux.amax)),
             batches=None, variables=None, attempts=None if shared else jnp.zeros((window - 1,), jnp.int32),
             tokens=jnp.zeros((2,), jnp.uint32) if TOKENS in batch else None,
-            batch_statistics=pooled,
-            replayed_statistics=None if shared or pooled is None else tuple(
-                jnp.zeros((window - 1, *x.shape), x.dtype) for x in pooled),
-            statistics_stamp=None if pooled is None else jnp.full((2,), -1, jnp.int32),
-            fill=jnp.zeros((), jnp.int32))
+            batch_statistics=pooled, fill=jnp.zeros((), jnp.int32),
+            statistics_stamp=None if pooled is None else jnp.full((2,), -1, jnp.int32))
 
-    pending = jax.eval_shape(statistics).replace(gradient=gradient, variables=buffer(mutable),
-                                                  batches=None if shared else buffer(records))
+    # Only statistics need a trace. All replay trees reserve one slot for each prior microbatch.
+    stats_window = jax.eval_shape(statistics)
+    pending = stats_window.replace(
+        gradient=gradient, variables=buffer(mutable), batches=None if shared else buffer(records),
+        replayed_statistics=None if shared else buffer(stats_window.batch_statistics))
     return state if kept_window(state.accumulation, pending, read=False) else state.with_window(pending)
 
 

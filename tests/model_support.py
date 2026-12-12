@@ -519,15 +519,18 @@ def stepped_decode(model, variables, ids):
     return steps_from(model, variables, allocated_cache(model, variables, ids.shape[0]), ids)
 
 
-def steps_from(model, variables, cache, ids):
+def steps_from(model, variables, cache, ids, *, positions=None):
     """`ids` decoded a token a call from `cache`, the calls one program under a scan: the steps' logits
     `[B, S, V]` and the cache they leave."""
     def step(cache, column):
-        logits, state = model.apply({**variables, "cache": cache}, column[:, None], decode=True,
-                                    mutable=["cache"])
+        token, position = column
+        kwargs = {} if position is None else {"positions": position[:, None]}
+        logits, state = model.apply({**variables, "cache": cache}, token[:, None], decode=True,
+                                    mutable=["cache"], **kwargs)
         return state["cache"], logits[:, 0]
 
-    cache, steps = jax.lax.scan(step, cache, jnp.moveaxis(jnp.asarray(ids), 1, 0))
+    columns = (jnp.moveaxis(jnp.asarray(ids), 1, 0), None if positions is None else jnp.asarray(positions).T)
+    cache, steps = jax.lax.scan(step, cache, columns)
     return jnp.moveaxis(steps, 0, 1), cache
 
 

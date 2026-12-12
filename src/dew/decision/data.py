@@ -17,7 +17,7 @@ from dew.batch import Batch
 from dew.data.facts import PerMember
 from dew.data.lowering import prepared_rows
 from dew.data.pipeline import Configured, Dataset, Pipeline, Stage, mix
-from dew.data.sources.base import Read, Rows, Source, Stated, View, _consumed, asked, stated as store_facts
+from dew.data.sources.base import Read, Rows, Source, Stated, View, asked, stated as store_facts
 from dew.decision.questions import Choice, Question
 
 
@@ -390,8 +390,8 @@ class _DecisionSource(View[Source]):
                    for name, value in self.mixture.items()}
         return {**store_facts(self.source), **mixture, **({"slots": dict(slots)} if slots else {})}
 
-    def consumed(self, read: Read) -> "_DecisionSource":
-        consumed = dataclasses.replace(self, source=_consumed(self.source, read))
+    def _over_source(self, source: Source) -> "_DecisionSource":
+        consumed = dataclasses.replace(self, source=source)
         consumed._classes[:] = self._classes
         consumed._valued[:] = self._valued
         consumed._facts.update(self._facts)
@@ -401,7 +401,7 @@ class _DecisionSource(View[Source]):
         return {**self.source.fingerprint(), **({"descriptor": self.descriptor} if self.descriptor else {})}
 
     def records(self, read: Read):
-        records = self.source.records(read)
+        records = super().records(read)
         if read == "memory" and self.slots is None and not self._facts:
             rows = prepared_rows(records, self.before) if self.before else records
             if self.table is not None:

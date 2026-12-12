@@ -1028,47 +1028,43 @@ def test_derivation_staging_scaled_and_walked_depth_contracts():
                           for e in bwd_sc)
 
 
+def _gated_output(gate):
+    return template.Hooks(output=Hook(lambda out, g: out * jax.nn.sigmoid(g),
+                                      (Side(gate, template.Kind.OUTPUT),)))
+
+
 def _check_mixed_width_and_into_raw_scaled_guards():
     from dew.nn.kernels.templates import attention_mosaic_forward as mosaic_forward, report
 
     sm90 = targets.TARGETS["sm90"]
-    big_sp = template.spans(4096, 4096, 2, causal=False)
-    big_q = jax.ShapeDtypeStruct((2, 4096, 16, 64), jnp.bfloat16)
-    big_k = jax.ShapeDtypeStruct((2, 4096, 4, 64), jnp.bfloat16)
-    big_v = jax.ShapeDtypeStruct((2, 4096, 4, 128), jnp.bfloat16)
-    big_g = jax.ShapeDtypeStruct((2, 4096, 16, 128), jnp.bfloat16)
-    uniform = attention_mosaic.Tiles(64, 64, 2, 1, family=WGMMA, columns=64)
-    main_mixed = attention_mosaic.Tiles(64, 64, 2, 1, family=WGMMA, columns=48)
-    relaunch_mixed = attention_mosaic.Tiles(64, 64, 2, 1, family=WGMMA, columns=64, relaunch_columns=48)
+    spans = template.spans(4096, 4096, 2)
+    operands = (_sd(2, 4096, 16, 64), _sd(2, 4096, 4, 64), _sd(2, 4096, 4, 128), _sd(2, 4096, 16, 128))
+    c1 = attention_mosaic.Tiles(64, 64, 2, 1, family=WGMMA)
+    c2 = dataclasses.replace(c1, consumers=2)
+    uniform = dataclasses.replace(c1, columns=64)
+    main_mixed = dataclasses.replace(c1, columns=48)
+    relaunch_mixed = dataclasses.replace(uniform, relaunch_columns=48)
 
     def traced_prims(tiles, *, bounded: bool):
         with generation.assumed("sm90"), _pinned(tiles):
-            return _host_primitives(jax.make_jaxpr(
-                lambda q, k, v, g: attention_mosaic.forward(
-                    q, k, v, big_sp, template.Hooks(output=Hook(
-                        lambda o, gg: o * jax.nn.sigmoid(gg), (Side(g, template.Kind.OUTPUT),))),
-                    residuals=template.Kept.OUTPUT, bounded=bounded))(big_q, big_k, big_v, big_g).jaxpr)
+            return _host_primitives(jax.make_jaxpr(lambda q, k, v, g: attention_mosaic.forward(
+                q, k, v, spans, _gated_output(g), residuals=template.Kept.OUTPUT, bounded=bounded)
+            )(*operands).jaxpr)
 
-    assert jax.lax.cond_p not in traced_prims(uniform, bounded=False)
-    assert jax.lax.while_p not in traced_prims(uniform, bounded=True)
-    for tiles in (main_mixed, relaunch_mixed):
-        assert jax.lax.cond_p in traced_prims(tiles, bounded=False)
-        assert jax.lax.while_p in traced_prims(tiles, bounded=True)
+    for tiles in (uniform, main_mixed, relaunch_mixed):
+        assert (jax.lax.cond_p in traced_prims(tiles, bounded=False)) == (tiles != uniform)
+        assert (jax.lax.while_p in traced_prims(tiles, bounded=True)) == (tiles != uniform)
 
-    q130 = jax.ShapeDtypeStruct((1, 130, 4, 128), jnp.bfloat16)
-    k128 = jax.ShapeDtypeStruct((1, 128, 4, 128), jnp.bfloat16)
-    sp130 = template.spans(130, 128, 1, causal=False)
-    active = jax.ShapeDtypeStruct((1,), jnp.int32)
+    q130, k128 = _sd(1, 130, 4, 128), _sd(1, 128, 4, 128)
+    sp130 = template.spans(130, 128, 1)
     op_sc, args_sc = attention_mosaic._forward_call(
         q130, k128, k128, sp130, template.Hooks(), scale=None, natural=attention_mosaic.NATURAL, scaled=True)
-    bad_ba = op_sc.bind(*args_sc, residuals=template.Kept.NONE, interpret=False,
-                        into_raw=(jax.ShapeDtypeStruct((1, 64, 4, 128), jnp.bfloat16),), active=active)
-    raw192 = (jax.ShapeDtypeStruct((1, 192, 4, 128), jnp.bfloat16),)
-    ba192 = op_sc.bind(*args_sc, residuals=template.Kept.NONE, interpret=False,
-                       into_raw=raw192, active=active)
-    c1 = attention_mosaic.Tiles(64, 64, 2, 1, family=WGMMA)
-    c2 = attention_mosaic.Tiles(64, 64, 2, 2, family=WGMMA)
+    bound = functools.partial(op_sc.bind, *args_sc, residuals=template.Kept.NONE, interpret=False,
+                              active=_sd(1, dtype=jnp.int32))
+    raw192 = (_sd(1, 192, 4, 128),)
+    bad_ba, ba192 = bound(into_raw=(_sd(1, 64, 4, 128),)), bound(into_raw=raw192)
     with generation.assumed("sm90"):
+
         assert not op_sc.legal(bad_ba, c1, sm90) and op_sc.derived(bad_ba, sm90) is None
         assert op_sc.legal(ba192, c1, sm90) and not op_sc.legal(ba192, c2, sm90)
         assert not op_sc.legal(ba192, main_mixed, sm90) and not op_sc.legal(ba192, relaunch_mixed, sm90)
@@ -1116,15 +1112,12 @@ def test_lowered_once_holds_no_call_arrays_and_in_place_scaled_guards_interprete
             ("sm80", (2, 4096, 16, 4, 128), template.Kept.OUTPUT, None, True)):
         b, t, h, kv, d = shp
         sp = template.spans(t, t, b, causal=window is None, sliding_window=window)
-        q_a = jax.ShapeDtypeStruct((b, t, h, d), jnp.bfloat16)
-        k_a = jax.ShapeDtypeStruct((b, t, kv, d), jnp.bfloat16)
+        q_a, k_a = _sd(b, t, h, d), _sd(b, t, kv, d)
         with generation.assumed(gen):
             tgt = generation.gpu_target()
             assert not attention_mosaic.streams(q_a, tgt)
             traced = jax.make_jaxpr(lambda q, k, v, g, sp_=sp, r_=kept, gt=gated: attention_mosaic.forward(
-                q, k, v, sp_, template.Hooks(output=Hook(lambda o, gg: o * jax.nn.sigmoid(gg),
-                                                         (Side(g, template.Kind.OUTPUT),))) if gt else None,
-                residuals=r_))(q_a, k_a, k_a, q_a)
+                q, k, v, sp_, _gated_output(g) if gt else None, residuals=r_))(q_a, k_a, k_a, q_a)
             in_place = tgt.launch_seconds is not None and t >= 4096
         prims = _host_primitives(traced.jaxpr)
         assert jax.lax.cond_p not in prims and (jax.lax.while_p not in prims) == in_place
@@ -1139,45 +1132,28 @@ def test_lowered_once_holds_no_call_arrays_and_in_place_scaled_guards_interprete
 def test_in_place_and_mixed_width_scaled_forward_values_interpreted():
     """Row 15740: in-place uniform (`Kept.NONE` and gated `Kept.OUTPUT`) and out-of-place mixed-width scaled
     launches leave ordinary outputs untouched and match direct scaled / 2^64-rescaled outputs on extremes."""
-    c1 = attention_mosaic.Tiles(64, 64, 2, 1, family=WGMMA)
-    uniform = attention_mosaic.Tiles(64, 64, 2, 1, family=WGMMA, columns=64)
-    main_mixed = attention_mosaic.Tiles(64, 64, 2, 1, family=WGMMA, columns=48)
-    for kept, d_v, tiles, gated in (
-            (template.Kept.NONE, 64, c1, False),
-            (template.Kept.OUTPUT, 128, uniform, True),
-            (template.Kept.OUTPUT, 128, main_mixed, True)):
-        sp_in = template.spans(64, 128 if tiles is not main_mixed else 64, 1, causal=False)
-        d_k = 64 if tiles is main_mixed else d_v
-        streams = jax.random.split(jax.random.key(7), 4)
-        q_o = jax.random.normal(streams[0], (1, 64, 2, d_k), jnp.float32).astype(jnp.bfloat16)
-        k_o = jax.random.normal(streams[1], (1, sp_in.keys, 2, d_k), jnp.float32).astype(jnp.bfloat16)
-        v_o = jax.random.normal(streams[2], (1, sp_in.keys, 2, d_v), jnp.float32).astype(jnp.bfloat16)
-        g_o = jax.random.normal(streams[3], (1, 64, 2, d_v), jnp.float32).astype(jnp.bfloat16)
-        hooks = (template.Hooks(output=Hook(lambda o, gg: o * jax.nn.sigmoid(gg),
-                                            (Side(g_o, template.Kind.OUTPUT),))) if gated else None)
+    for columns, keys, width, dv in ((None, 128, 64, 64), (64, 128, 128, 128), (48, 64, 64, 128)):
+        tiles = attention_mosaic.Tiles(64, 64, 2, 1, family=WGMMA, columns=columns)
+        q, k, v, gate = _drawn((1, 64, 2, 2), jnp.bfloat16, width, keys, dv)(7)
+        forward = functools.partial(attention_mosaic.forward, spans=template.spans(64, keys, 1),
+                                    hooks=_gated_output(gate) if columns else None, interpret=True,
+                                    residuals=template.Kept.OUTPUT if columns else template.Kept.NONE)
+
+        def output(*args, call=forward, kept=columns, **options):
+            result = call(*args, **options)
+            return np.asarray(result[0] if kept else result, np.float32)
+
         with _device(interpret=True), _pinned(tiles):
-            ordinary = attention_mosaic.forward(q_o, k_o, v_o, sp_in, hooks, residuals=kept, interpret=True)
-            unscaled = attention_mosaic.forward(q_o, k_o, v_o, sp_in, hooks, residuals=kept,
-                                                interpret=True, bounded=True)
-        np.testing.assert_array_equal(
-            np.asarray(ordinary[0] if kept is template.Kept.OUTPUT else ordinary),
-            np.asarray(unscaled[0] if kept is template.Kept.OUTPUT else unscaled))
-        cols = jnp.linspace(1.8, 3.0, d_v, dtype=jnp.float32).astype(jnp.bfloat16)
-        q_e = q_o.at[:, :, 0].set(jnp.bfloat16(0.0)).at[:, :, 0, 0].set(jnp.bfloat16(1024.0))
-        k_e = k_o.at[:, :, 0].set(jnp.bfloat16(0.0)).at[:, :2, 0, 0].set(jnp.bfloat16(2048.0))
-        v_e = v_o.at[:, :, 0].set(jnp.bfloat16(0.0)).at[:, :2, 0, :].set(cols * jnp.bfloat16(1e38))
-        with _device(interpret=True), _pinned(tiles):
-            ext = attention_mosaic.forward(q_e, k_e, v_e, sp_in, hooks, residuals=kept, interpret=True)
-            direct = attention_mosaic.forward(q_e, k_e, v_e, sp_in, hooks, residuals=kept,
-                                              interpret=True, scaled=True)
-            small = attention_mosaic.forward(q_e, k_e, v_e * jnp.bfloat16(2.0 ** -64), sp_in, hooks,
-                                             residuals=kept, interpret=True)
-        ext_o = np.asarray((ext[0] if kept is template.Kept.OUTPUT else ext)[:, :, 0], np.float32)
-        dir_o = np.asarray((direct[0] if kept is template.Kept.OUTPUT else direct)[:, :, 0], np.float32)
-        sml_o = np.asarray((small[0] if kept is template.Kept.OUTPUT else small)[:, :, 0], np.float32)
-        assert np.all(np.isfinite(ext_o))
-        np.testing.assert_array_equal(ext_o, dir_o)
-        np.testing.assert_array_equal(ext_o, sml_o * np.float32(2.0 ** 64))
+            np.testing.assert_array_equal(output(q, k, v), output(q, k, v, bounded=True))
+            cols = jnp.linspace(1.8, 3.0, dv, dtype=jnp.float32).astype(jnp.bfloat16)
+            q = q.at[:, :, 0].set(0).at[:, :, 0, 0].set(1024)
+            k = k.at[:, :, 0].set(0).at[:, :2, 0, 0].set(2048)
+            v = v.at[:, :, 0].set(0).at[:, :2, 0, :].set(cols * jnp.bfloat16(1e38))
+            extreme = output(q, k, v)[:, :, 0]
+            assert np.all(np.isfinite(extreme))
+            np.testing.assert_array_equal(extreme, output(q, k, v, scaled=True)[:, :, 0])
+            small = output(q, k, v * jnp.bfloat16(2.0 ** -64))[:, :, 0]
+            np.testing.assert_array_equal(extreme, small * np.float32(2.0 ** 64))
 
 
 @INTERPRETS

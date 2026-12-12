@@ -160,10 +160,10 @@ from dew.data.pipeline import (
     namespaced,
 )
 from dew.data.plan import Manifest
-from dew.data.readers import WorkerMirrors, _FillShare
+from dew.data.readers import WorkerMirrors
 from dew.data.shards import _Sequential, bounded as shards_bounded, bounded_places, cut, fills, streamed
 from dew.data.sources import base
-from dew.data.sources.base import Read, Shard, ShardManifest, ShardOpener, Source, materialized
+from dew.data.sources.base import Read, Shard, ShardManifest, ShardOpener, Source, materialized, records_of
 from dew.data.steps.text import LayoutRule, ValidTargets, counted_window, recounted
 from dew.data.text import Chunks
 from dew.data.tokens import _WrappingDataset
@@ -244,16 +244,16 @@ def prepared_rows(rows: Records, stages: Sequence[Stage]) -> list[Batch | bytes]
     drawing from a record's generator, a configured or Grain step, or one that lays records out
     makes rows no measure before the run can read, and is refused; a view of the inputs changes no
     record and is passed over, so the measure reads them all."""
-    current = [(index, rows[index]) for index in range(len(rows))]
-    for stage in stages:
-        if isinstance(stage, (Shuffle, Repeat, Slice, Limit, Prefetch, Workers)):
-            continue
+    views = (Shuffle, Repeat, Slice, Limit, Prefetch, Workers)
+    steps = tuple(stage for stage in stages if not isinstance(stage, views))
+    if not steps:
+        return [value for i in range(len(rows)) if isinstance(value := rows[i], (Mapping, bytes))]
+    for stage in steps:
         if not isinstance(stage, (Map, MapWithIndex, Filter, FlatMap)):
             raise ValueError(f"a fact measured after {_identity(stage).name} reads rows that step makes "
                              "only as the run reads them; give the fact itself")
-        current = [(position, output) for position, row in current if row is not None
-                   for output in _chained((stage,), position, row) if not isinstance(output, Rejected)]
-    return [row for _, row in current if isinstance(row, (Mapping, bytes))]
+    return [output for position in range(len(rows)) for output in _chained(steps, position, rows[position])
+            if isinstance(output, (Mapping, bytes))]
 
 
 def _cache_inputs(source: Source, records: Records) -> pygrain.MapDataset:
@@ -1532,7 +1532,7 @@ class _Build:
         record at every position. A source held in memory may hold missing
         records (None), so its root is the records it holds, each keeping its
         source position (`_Present`); a cache rejects a missing record as it reads it (`CachedOutputs`)."""
-        records = source.records(self.read)
+        records = records_of(source, self.read)
         stored = pygrain.MapDataset.source(records)
         cache = self.lowering.cache
         if cache is None:
@@ -1559,7 +1559,7 @@ class _Build:
         if materialized(source) and keyed is not source:
             # A memory read that ran no step before the cache holds the rows of the source it keys,
             # at the places there it states: the cache reads those, its missing inputs skipped.
-            records = keyed.records(self.read)
+            records = records_of(keyed, self.read)
             held = np.asarray([identifier[0] for identifier in source.identifiers], np.int64)
             positions = None if len(held) == len(records) else held
         else:
@@ -2253,7 +2253,8 @@ class _Build:
                 size, drop_remainder=drop, batch_fn=_Batched(batch_stage.batch_fn)
             )
             if not drop and fill:
-                filled = _FillShare(partition, batch_stage.size) if canonical else FilledBatch(size)
+                filled = (functools.partial(partition.filled, rows=partition.rows(size)) if canonical
+                          else FilledBatch(size))
                 stream = stream.map(filled)
             return stream, after
         if self.training and self.lowering.rooted:

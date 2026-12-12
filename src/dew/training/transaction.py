@@ -18,7 +18,7 @@ import contextvars
 import dataclasses
 import functools
 from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
-from typing import Any, Generic
+from typing import Generic
 
 import jax
 import jax.extend.core as jcore
@@ -141,6 +141,14 @@ class Committed:
     scale backs off from, the step reporting its loss's finiteness, and past the step, whose own finiteness
     the whole of its parts states (`whole_step`)."""
 
+    @classmethod
+    def counted(cls, applied, norm, tokens, inspected, **details) -> Committed:
+        """Only an applied update contributes its norm, tokens and inspected values."""
+        none = jnp.zeros((2,), jnp.uint32)
+        return cls(jnp.where(applied, norm, 0.), applied.astype(jnp.int32),
+                   none if tokens is None else jnp.where(applied, tokens, none),
+                   stacked(inspected, applied), **details)
+
 
 def _chosen(take, taken, kept):
     """`taken` where `take` holds and `kept` elsewhere, leaf by leaf."""
@@ -175,9 +183,13 @@ def window_dropped(microstep: jax.Array, acc: Accumulation) -> tuple[jax.Array, 
     and the window cleared, its occupancy 0, but for its gradient sum. A state's other fields go round it,
     as a compiled program over them alone leaves a host-master state's resident frozen weights where they
     are."""
-    return microstep - occupancy(acc), dataclasses.replace(
-        cleared(dataclasses.replace(acc, gradient=None, batch_statistics=None)),
-        gradient=acc.gradient, batch_statistics=acc.batch_statistics)
+    return microstep - occupancy(acc), _reset(acc)
+
+
+def _reset(acc: Accumulation) -> Accumulation:
+    """Keep the large buffers the first microbatch overwrites, on commit and rejection alike."""
+    empty = cleared(dataclasses.replace(acc, gradient=None, batch_statistics=None))
+    return dataclasses.replace(empty, gradient=acc.gradient, batch_statistics=acc.batch_statistics)
 
 
 def _only_when(due, taken, kept, operand):
@@ -1530,8 +1542,14 @@ class Transaction:
         if self.size == 1:
             applied, inspected = apply(current)
             return _chosen(native_finite, applied, current), inspected, native_finite, norm
-        unapplied = jax.tree.map(jnp.zeros_like, jax.eval_shape(apply, current)[1])
+        unapplied = self._empty_summaries(apply, current)
         return *_only_when(native_finite, apply, lambda x: (x, unapplied), current), native_finite, norm
+
+    def _empty_summaries(self, update, operand):
+        """Only an inspected step needs to trace the optimizer to shape a skipped update's summaries."""
+        if self.inspection is None:
+            return {}
+        return jax.tree.map(jnp.zeros_like, jax.eval_shape(update, operand)[1])
 
     def watched_summaries(self, aux, probed) -> dict[str, jax.Array]:
         """A sampled step's watched modules' summaries: their outputs' (`watched_activations`), and with
@@ -1590,32 +1608,26 @@ class Transaction:
         return dataclasses.replace(window, gradient=candidate.gradient, batch_statistics=held_stats,
                                    statistics_stamp=stamp)
 
-    def _finiteness(self, scale, holding: bool, pending, aux, gradient) -> tuple[bool, bool, jax.Array]:
+    def _finiteness(self, scale, holding: bool, pending, aux) -> tuple[bool, bool, jax.Array]:
         """Whether the step is gated where it is not finite (no loss scale, `skip`, in its commit), whether
         it is taken as it is formed (no loss scale, not `skip`), and its attempt's finiteness: one taken as
         formed reads its loss alone, its gradient by its commit's norm; one gated its small trees too; a
         scaled one, or one an optimizer holds back, its gradient besides."""
         unscaled = scale is None and not holding
         gated, taken_as_formed = unscaled and self.skip, unscaled and not self.skip
-        trees = (pending.effects, pending.qk, pending.amax, aux.variables, *(() if unscaled else (gradient,)))
+        trees = (pending.effects, pending.qk, pending.amax, aux.variables,
+                 *(() if unscaled else (pending.gradient,)))
         read = (pending.loss,) if taken_as_formed else (pending.loss, *trees)
         return gated, taken_as_formed, pending.local_finite & all_finite(read)
 
-    def committed_resting(self, current: TrainState, resting: Mapping[str, object], gradient, effects, qk,
-                          pending: PendingAttempt, attempted: jax.Array | None, admitted: jax.Array,
-                          holding: bool) -> tuple:
-        """The commit (`commit`) over `current` and its fields resting in host memory (`resting`), those
-        fetched past `gradient` a chunk at a time and returned in host memory as made (`staged`): the
-        resting fields' new values, then the committed state without them, the commit's other outputs, and
-        what its kept trees read (`checked`, whose injected controls a policy may set past finite) while the
-        resting ones are on the device: whether every value is finite and the first leaf not
-        (`unfinite_state`). An optimizer holding updates back (`holding`) takes its update whole or not, on
-        the attempt `admitted` and its new state finite, its resting fields chosen here, so no read of them
-        is made outside the commit."""
+    def committed_resting(self, current: TrainState, resting: Mapping[str, object], pending: PendingAttempt,
+                          attempted: jax.Array | None, admitted: jax.Array, holding: bool) -> tuple:
+        """Fetch host fields in chunks, check the committed state on device, and return the host fields.
+        An optimizer that holds back updates accepts or rejects all fields together."""
         def finished(fields: Mapping[str, object], held: TrainState) -> tuple:
             committed, inspected, native_finite, norm = self.commit(
-                dataclasses.replace(held, **fields), gradient, effects, qk, pending.pooled, pending.applied,
-                attempted, pending.amax)
+                dataclasses.replace(held, **fields), pending.gradient, pending.effects, pending.qk,
+                pending.pooled, pending.applied, attempted, pending.amax)
             assert isinstance(committed, TrainState)
             new = {field: getattr(committed, field) for field in fields}
             # Read where fields rest alone: a resident state's are read off the advanced state, as before.
@@ -1630,62 +1642,49 @@ class Transaction:
 
         if not resting:
             return ({}, *finished({}, current)[1])
-        kept, outputs = staged(finished, resting, self.resting, (current,), gradient)
+        kept, outputs = staged(finished, resting, self.resting, (current,), pending.gradient)
         return (kept, *outputs)
 
-    def committed_when(self, due: jax.Array, numerical: TrainState, rest: Mapping[str, object],
-                       commit: Callable, recopied: Callable, state: TrainState) -> tuple:
-        """`numerical` and its resting fields `rest` committed where `due`, with the commit's summaries,
-        finiteness and norm: by elementwise selects for a window of one microbatch holding nothing in host
-        memory (`commit`), else under a conditional (`recopied`) the window goes round, which never reads
-        it, as a conditional copies what it passes through; the resting fields pass it as they rest, in
-        host memory, the commit's branch alone fetching them."""
-        if self.size == 1 and not rest:
+    def committed_when(self, due: jax.Array | None, state: TrainState, pending: PendingAttempt,
+                       admitted: jax.Array, *, attempted: jax.Array | None = None, holding: bool = False
+                       ) -> tuple:
+        """Commit supported windows. A pooling program leaves the decision to its separate commit.
+        Host fields travel only through the commit branch, and the accumulation goes around it so a
+        conditional cannot copy a window of gradients just to pass it through."""
+        rest = {field: getattr(state, field) for field in self.resting}
+        numerical = dataclasses.replace(state, **dict.fromkeys(rest))
+
+        def commit(current, resting):
+            return self.committed_resting(current, resting, pending, attempted, admitted, holding)
+
+        if due is not None and self.size == 1 and not rest:
+            # The one-part step updates without a conditional and casts copies after the choice.
             _, committed, inspected, native_finite, norm, state_finite, unfinite = commit(numerical, {})
             return (_chosen(due, committed, numerical), rest, inspected, native_finite | ~due, norm,
                     state_finite | ~due, unfinite)
-        dtype = jnp.result_type(*jax.tree.leaves(state.variables["params"]), jnp.float32)
-        zero = jnp.real(jnp.zeros((), dtype))
-        operand = (dataclasses.replace(numerical, accumulation=None), rest)
-        uncommitted = jax.tree.map(jnp.zeros_like, jax.eval_shape(recopied, operand)[1])
-        none = jnp.asarray([-1, 0], jnp.int32)
-        (committed, kept), inspected, native_finite, norm, state_finite, unfinite = _only_when(
-            due, recopied, lambda x: (x, uncommitted, jnp.asarray(a=True), zero, jnp.asarray(a=True), none),
-            operand)
-        assert isinstance(committed, TrainState) and isinstance(kept, dict)
-        return (dataclasses.replace(committed, accumulation=state.accumulation), kept, inspected,
-                native_finite, norm, state_finite, unfinite)
-
-    def _committing(self, pending: PendingAttempt, gradient, effects, qk, attempted: jax.Array | None,
-                    admitted: jax.Array, holding: bool) -> tuple[Callable, Callable]:
-        """The commit of `pending`'s window over a state and its fields resting in host memory
-        (`committed_resting`), and the same rewriting the narrow copies, which a window of several
-        microbatches reads one set of throughout and rewrites only as it commits (`recopied`): the two forms
-        `committed_when` chooses between, for the microbatch closing a window (`finish_attempt`) and for a
-        window committed apart (`commit_window`) alike."""
-        commit = functools.partial(self.committed_resting, gradient=gradient, effects=effects, qk=qk,
-                                   pending=pending, attempted=attempted, admitted=admitted, holding=holding)
 
         def recopied(operand):
-            current, resting = operand
-            kept, committed, *outputs = commit(current, resting)
+            kept, committed, *outputs = commit(*operand)
             if committed.compute is not None:
                 committed = dataclasses.replace(committed, compute=forward_copies(
                     committed.variables, self.copies, self.handed))
             return (committed, kept), *outputs
 
-        return commit, recopied
+        dtype = jnp.result_type(*jax.tree.leaves(state.variables["params"]), jnp.float32)
+        idle = (jnp.asarray(a=True), jnp.real(jnp.zeros((), dtype)), jnp.asarray(a=True),
+                jnp.asarray([-1, 0], jnp.int32))
+        if due is None:
+            return numerical, rest, {}, *idle
+        operand = (dataclasses.replace(numerical, accumulation=None), rest)
+        uncommitted = self._empty_summaries(recopied, operand)
+        (committed, kept), *outputs = _only_when(
+            due, recopied, lambda x: (x, uncommitted, *idle), operand)
+        return dataclasses.replace(committed, accumulation=state.accumulation), kept, *outputs
 
     def commit_window(self, state: TrainState, loss: jax.Array, finite: jax.Array
                       ) -> tuple[TrainState, jax.Array, jax.Array, Committed]:
-        """The commit of `state`'s window, every microbatch of its step pooled into it (`apart`), as the
-        microbatch closing it commits in a step that pools and commits in one program (`finish_attempt`):
-        its pooled gradient applied where its statistics have support, the window cleared for the next but
-        for its gradient sum, which the next window's first microbatch replaces. With the step's last
-        microbatch's `loss` and finiteness (`finite`), which its step reports, the step's own: its window's
-        pooled loss where it commits, as the closing microbatch reports it, and that finiteness with its
-        commit's. Every write of the commit reads the fields resting in host memory a chunk at a time, as
-        the committing microbatch's does (`committed_resting`)."""
+        """Apply the pooled gradient where the window has support. Report its pooled loss on an
+        update and otherwise keep the closing microbatch's loss and finiteness."""
         previous = state.accumulation
         if (not self.apart or previous is None or previous.mass is None or previous.gradient is None
                 or state.scale is not None or holds_back(state.opt_state)):
@@ -1693,62 +1692,31 @@ class Transaction:
                              "(`Transaction(apart=True)`), with no loss scale and no held updates")
         pooled = Ratio(previous.statistics[0], previous.mass)
         value, active = pooled.mean()
-        gradient = previous.gradient
         # Taken as formed (`_finiteness`): its loss read alone, its gradient by its commit's norm.
         admitted = all_finite(value)
-        # Typed as `_committing` reads it, the loss type every window's attempt takes.
         pending: PendingAttempt = PendingAttempt(
             occupancy(previous), active, active, value, admitted, jnp.asarray(a=False), pooled,
-            previous.effects, previous.qk_stats, previous, gradient, amax=previous.amax)
-        rest = {field: getattr(state, field) for field in self.resting}
-        numerical = dataclasses.replace(state, **dict.fromkeys(rest))
-        commit, recopied = self._committing(pending, gradient, previous.effects, previous.qk_stats, None,
-                                            admitted, holding=False)
-
-        # A window without support commits nothing (`finish_attempt`'s `due`).
+            previous.effects, previous.qk_stats, previous, previous.gradient, amax=previous.amax)
         numerical, rest, inspected, native_finite, norm, *_ = self.committed_when(
-            active, numerical, rest, commit, recopied, state)
-        advanced = dataclasses.replace(numerical, **rest, accumulation=dataclasses.replace(
-            cleared(dataclasses.replace(previous, gradient=None, batch_statistics=None)),
-            gradient=previous.gradient, batch_statistics=previous.batch_statistics))
+            active, state, pending, admitted)
+        advanced = dataclasses.replace(numerical, **rest, accumulation=_reset(previous))
         done = update_applied(state.opt_state, advanced.opt_state)
         counted = active & done
-        none = jnp.zeros((2,), jnp.uint32)
-        # The real tokens the update trains on: every microbatch's of the window (`_retained_window`).
-        tokens = none if previous.tokens is None else previous.tokens
         logged = jnp.where(counted, value, loss).astype(loss.dtype)
-        return advanced, logged, finite & admitted & native_finite, Committed(
-            jnp.where(counted, norm, 0.), counted.astype(jnp.int32), jnp.where(counted, tokens, none),
-            stacked(inspected, counted))
+        summary = Committed.counted(counted, norm, previous.tokens, inspected)
+        return advanced, logged, finite & admitted & native_finite, summary
 
-    def finish_attempt(self, state, batch, aux, pending, gradient, attempt, tokens, probed=None):
-        """Commit the window when it is due, then advance the state's clocks.
-
-        A rejected attempt costs the same trace as an accepted one. With a
-        dynamic scaler an attempt is admitted on its loss and gradient finite alone, as GradScaler's
-        `found_inf` (row 6748), its committed state's finiteness reported after (`unfinite_state`); one
-        whose optimizer holds updates back on its whole new state finite. A rejected attempt returns `state`
-        with its window dropped (`dropped_window`), its parameters, optimizer state and EMA untouched, and
-        the scaler moved.
-
-        A window of one microbatch commits on every step it can, by elementwise selects; a longer window
-        under `lax.cond`, which skips the optimizer on the microbatches that do not close it. A GPU
-        conditional whose branch holds a collective (fsdp's gradient norm) reads its predicate on the host,
-        which then idles the device through every step's host work (15.9 ms a 32.5 ms DiT step on four
-        RTX 3090s).
-
-        A window that is not due retains this microbatch's batch, read
-        snapshots and `attempt` in its slot, so a later replay can reproduce
-        it; a window that committed is zeroed for the next one, but for its
-        gradient sum, which the next window's first microbatch replaces.
-        """
+    def finish_attempt(self, state, batch, aux, pending, attempt, tokens, probed=None):
+        """Advance the clocks, keeping the original weights and dropping the window on rejection.
+        Dynamic scaling gates on finite losses and gradients. A held update also requires a finite
+        optimizer state. Longer windows keep their reads until their closing attempt can replay them."""
         scale, previous = state.scale, state.accumulation
-        effects, qk, loss = pending.effects, pending.qk, pending.loss
+        loss = pending.loss
         holding = holds_back(state.opt_state)
         if self.apart and (scale is not None or holding):
             raise ValueError("a window committed apart takes its update whole as formed: no loss scale backs "
                              "it off and no optimizer holds it back (`commits_apart`)")
-        gated, taken_as_formed, finite = self._finiteness(scale, holding, pending, aux, gradient)
+        gated, taken_as_formed, finite = self._finiteness(scale, holding, pending, aux)
         # A step with no loss scale is gated in its commit (`commit`), but one whose optimizer holds updates
         # back is rejected whole, its optimizer state kept, as a scaled step's is.
         accepted = jnp.asarray(a=True) if scale is None and not holding else finite
@@ -1756,34 +1724,14 @@ class Transaction:
                                         microstep=state.microstep + 1)
         # Runs that updated in their backward wrote it only where the step commits (`in_backward.gated`).
         numerical = numerical if pending.applied is None else pending.applied.onto(numerical)
-        # The fields resting in host memory stay out of the step's pass-throughs, its commit alone reading
-        # them (`committed_resting`): a microstep that commits nothing moves none of them (row 15785).
-        rest: dict[str, Any] = {field: getattr(numerical, field) for field in self.resting}
-        numerical = dataclasses.replace(numerical, **dict.fromkeys(rest))
-
-        # What the commit's own finiteness (its pooled gradient, effects and logit maxima) leaves out: the
-        # attempt's loss and its collections. A microbatch's own gradient (`local_finite`) is in the pooled
-        # one; read here, its reduction would hold the window's step back (a tenth more of a split step's
-        # need in test_plan's tight start).
+        # The commit already checks the pooled gradient, effects and logit maxima. Checking each
+        # microbatch's gradient here too would hold an extra reduction live through the split step.
         attempted = all_finite((loss, aux.variables)) if gated else None
-
-        commit, recopied = self._committing(pending, gradient, effects, qk, attempted, finite, holding)
-
         due = pending.due & pending.active & accepted
-        # The microbatch's real tokens (`tokens`, two uint32 words), which its window's commit trains on,
-        # the window's accepted ones before it too.
-        read = tokens
-        held = read if previous is None or previous.tokens is None else TokenCount.add(previous.tokens, read)
-        if self.apart:
-            # Its commit is its own program (`commit_window`): this microbatch pools, as one that does not
-            # close its window does, and reads none of what the commit does.
-            dtype = jnp.result_type(*jax.tree.leaves(state.variables["params"]), jnp.float32)
-            inspected, native_finite, norm, state_finite, unfinite = (
-                {}, jnp.asarray(a=True), jnp.real(jnp.zeros((), dtype)), jnp.asarray(a=True),
-                jnp.asarray([-1, 0], jnp.int32))
-        else:
-            numerical, rest, inspected, native_finite, norm, state_finite, unfinite = self.committed_when(
-                due, numerical, rest, commit, recopied, state)
+        held = (tokens if previous is None or previous.tokens is None
+                else TokenCount.add(previous.tokens, tokens))
+        numerical, rest, inspected, native_finite, norm, state_finite, unfinite = self.committed_when(
+            None if self.apart else due, numerical, pending, finite, attempted=attempted, holding=holding)
         inspected = {**inspected, **self.watched_summaries(aux, probed)}
         finite = finite & native_finite
         if gated:
@@ -1794,7 +1742,7 @@ class Transaction:
             accepted = finite & state_finite & all_finite(checked(numerical)) if holding else finite
         if previous is not None:
             numerical = dataclasses.replace(
-                numerical, accumulation=self._retained_window(state, batch, pending, attempt, read))
+                numerical, accumulation=self._retained_window(state, batch, pending, attempt, tokens))
         # A rejected attempt drops its window (`dropped_window`): the update it would have closed is
         # skipped whole, its accepted microbatches with it. The resting fields changed only where the
         # step committed and an optimizer holding updates back took it (`committed_resting`).
@@ -1829,9 +1777,8 @@ class Transaction:
             # (`whole_step`).
             own = self.objective.reduce_loss(pending.own)[0].astype(loss.dtype)
             loss = jnp.where(counted, loss, own)
-        return advanced, loss, aux, Committed(
-            jnp.where(counted, norm, 0.), counted.astype(jnp.int32),
-            jnp.where(counted, held, jnp.zeros((2,), jnp.uint32)), stacked(inspected, counted),
+        return advanced, loss, aux, Committed.counted(
+            counted, norm, held, inspected,
             own=pending.own if self.split > 1 else None,
             finite=(accepted if holding else finite) if scale is None else None,
             unfinite_layer=None if pending.applied is None else pending.applied.unfinite_layer,
@@ -2279,8 +2226,9 @@ class Transaction:
                 else:
                     gradient, replays = jax.lax.cond(
                         replayed, replay, lambda _: (pending.gradient, unreplayed), None)
+                pending = dataclasses.replace(pending, gradient=gradient)
             else:
-                gradient, replays = pending.gradient, []
+                replays = []
             if own is not None:
                 realized = dataclasses.replace(realized, aux=dataclasses.replace(realized.aux, record=(
                     recorded_into(state, part, own, replays or [], pending.fill, replayed))))
@@ -2291,12 +2239,11 @@ class Transaction:
                 # otherwise than the host's compiled commit on the same platform.
                 # One barrier a leaf, so each leaf's update can start as soon as
                 # its own gradient is ready.
-                aux, pending, gradient = jax.tree.map(
-                    jax.lax.optimization_barrier, (realized.aux, pending, gradient))
-                return finish(state, batch, aux, pending, gradient, attempt, tokens, probed)
+                aux, pending = jax.tree.map(jax.lax.optimization_barrier, (realized.aux, pending))
+                return finish(state, batch, aux, pending, attempt, tokens, probed)
             moving, held = apart(state, frozen)
-            advanced, loss, aux, committed = finish(moving, batch, realized.aux, pending, gradient, attempt,
-                                                    tokens, probed)
+            advanced, loss, aux, committed = finish(
+                moving, batch, realized.aux, pending, attempt, tokens, probed)
             return together(advanced, held), loss, aux, committed
         return run
 

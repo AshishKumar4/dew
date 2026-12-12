@@ -1263,10 +1263,10 @@ def blockwise_fp8_finished(lhs: jax.Array, kernel: jax.Array, group_sizes: jax.A
                            interpret_on_cpu: bool = False) -> tuple[jax.Array, ...]:
     """`blockwise_fp8_product`'s fp32 sums through `epilogue`, its several outputs in `out_dtypes` (the
     template's epilogue, XLA's the same function of its sums: a next product's rows quantized from them,
-    `quantized.blockwise_fp8_epilogue`, row 8547), each stored as `out_forms` states (`Hooks.out_forms`: an
+    `quantized.QuantizedRows`, row 8547), each stored as `out_forms` states (`Hooks.out_forms`: an
     output broadcast across each block's columns stored one value a row a block, transposed, as a next
     blockwise product reads its rows' scales). `dense`: its one group covers every row (a padded chain's,
-    `projections.blockwise_chain`), which a transposed form's stores need (`quantized.forms_refusal`).
+    `projections.chain`), which a transposed form's stores need (`quantized.forms_refusal`).
     The epilogue's side operands (`hooks.Side`s on the output's `('rows', 'columns')`, `sides.finished`), its
     side tiles, which it takes after the sum (a gated MLP's rounded gate product, its up product's SwiGLU
     taken here, row 12689)."""
@@ -1472,15 +1472,32 @@ def mxfp8_product(lhs: MxFp8, matrices: MxFp8, group_blocks: jax.Array, *, out_d
     same table (`_block_scaled`). `decoded`, the dtype XLA's arm decodes the values in: bfloat16 where the
     codes were quantized from 16-bit values, each exact in it (`projections.mxfp8_projection`'s), float32
     for any other operand (a least scale's subnormal codes lie below bfloat16's least subnormal)."""
-    (summed,) = _block_scaled(lhs, matrices, group_blocks, MXFP8, interpret_on_cpu, gather, decoded=decoded)
-    return summed.astype(out_dtype)
+    # Rounded where the sums are: the launch stores `out_dtype`, no fp32 product written and read again.
+    (out,) = _block_scaled(lhs, matrices, group_blocks, MXFP8, interpret_on_cpu, gather,
+                           dtypes=(jnp.dtype(out_dtype),), decoded=decoded)
+    return out
+
+
+def mxfp8_finished(lhs: MxFp8, matrices: MxFp8, group_blocks: jax.Array, *, epilogue: Hook, out_dtypes: tuple,
+                   out_forms: tuple | None = None, dense: bool = False, interpret_on_cpu: bool = False,
+                   decoded=jnp.float32, apart: Callable[[], tuple] | None = None) -> tuple[jax.Array, ...]:
+    """`mxfp8_product`'s fp32 sums through `epilogue`, its several outputs in `out_dtypes` stored as
+    `out_forms` states, as `blockwise_fp8_finished`'s: the template's epilogue on Blackwell's block-scaled
+    tensor cores, XLA's the same function of its sums (a next product's rows quantized from them,
+    `quantized.QuantizedRows`), its side tiles (`sides.finished`) taken after the sums. `dense` and
+    `decoded`, `blockwise_fp8_finished`'s and `mxfp8_product`'s; `apart`, `_block_scaled`'s."""
+    finish, tiles = hook_sides.finished(epilogue)
+    return _block_scaled(lhs, matrices, group_blocks, MXFP8, interpret_on_cpu, epilogue=finish, sides=tiles,
+                         side_axes=(hook_sides.LAUNCH_AXES['epilogue'],) * len(tiles),
+                         dtypes=tuple(jnp.dtype(dtype) for dtype in out_dtypes), out_forms=out_forms,
+                         dense=dense, decoded=decoded, apart=apart)
 
 
 def _block_scaled(lhs, matrices, group_blocks: jax.Array, op: selection.Op, interpret: bool,
                   gather: jax.Array | None = None, *, epilogue: Callable | None = None, sides: tuple = (),
                   side_axes: tuple = (), dtypes: tuple = (jnp.dtype(jnp.float32),),
-                  out_forms: tuple | None = None, dense: bool = False, decoded=jnp.float32
-                  ) -> tuple[jax.Array, ...]:
+                  out_forms: tuple | None = None, dense: bool = False, decoded=jnp.float32,
+                  apart: Callable[[], tuple] | None = None) -> tuple[jax.Array, ...]:
     """A block-scaled grouped product summed in fp32 (`mxfp8_product`'s, `nvfp4_block_product`'s): `op`
     selects the template on Blackwell's block-scaled tensor cores (`mosaic_gpu.gmm`'s `mx_scales`, the
     operands' `codes` and their block `scales`, `product.block_format`'s) where named and planned, else
@@ -1492,7 +1509,8 @@ def _block_scaled(lhs, matrices, group_blocks: jax.Array, op: selection.Op, inte
     (`mosaic_sm100.scales_tiled`), a sixteenth or a thirty-second of the rows' bytes (row 4851). Its outputs a
     tuple: the sums alone, or with `epilogue` its outputs in `dtypes` and `out_forms` through the launch's
     epilogue of its `sides` (each at its `side_axes`; `nvfp4_block_finished`), XLA's the same function of its
-    sums (`_finished`)."""
+    sums (`_finished`). `apart`, where given, a caller's same outputs from its products apart, each on its
+    own route: an epilogue's call the template does not take (none named, no receipt's cell) runs it."""
     from dew.nn.kernels import grouped_quantized
     from dew.nn.kernels.templates import mosaic_sm100
 
@@ -1553,18 +1571,31 @@ def _block_scaled(lhs, matrices, group_blocks: jax.Array, op: selection.Op, inte
     # read only where its generation declares an epilogue's cell of those extents: no other call traces it.
     cell = _block_shape(lhs, matrices, gather, dense)
     if epilogue is not None:
-        scope = generation.device_generation()
         cell = (block_scaled_cell(lhs, matrices, gather=gather, dense=dense, epilogue=epilogue, sides=sides,
                                   dtypes=dtypes, out_forms=out_forms)
-                if any(kind.epilogue is not None and where == scope and kind._replace(epilogue=None) == cell
-                       for where, kind in op.declared) else None)
+                if _epilogue_declared(op, lhs, matrices, gather, dense) else None)
     case = _scaled_case(launch, cell, bound, whole=launched_whole(*operands))
-    if selection.select(op, case).kernel != 'mosaic':
+    route = selection.decided(op, case)
+    if apart is not None and route.kernel != 'mosaic':
+        # An epilogue's call the template does not take, where its caller has the products apart: theirs,
+        # each on its own measured route, in place of XLA's product and the epilogue after it, a route no
+        # receipt timed (`projections._mx_chain_value`); the decision reported by the routes apart alone.
+        return apart()
+    if generation.published(route).kernel != 'mosaic':
         # XLA's product as the selector chose it: a protected span the algebra pass keeps whole, which would
         # otherwise hand its bare decoded dot to the grouped template the selector did not choose.
         return marked(Protected(), portable)(*operands)
     assert case.tile is not None, "the selector names the template where it plans a tile"
     return xla_products.dispatched(mosaic, portable, interpret, *operands)
+
+
+def _epilogue_declared(op: selection.Op, lhs, matrices, gather, dense: bool) -> bool:
+    """Whether the run's generation declares an epilogue's cell of a block-scaled call's extents and walk
+    (`op.declared`): only then is its epilogue formed and traced into a cell (`block_scaled_cell`), no other
+    call's."""
+    scope, plain = generation.device_generation(), _block_shape(lhs, matrices, gather, dense)
+    return any(kind.epilogue is not None and where == scope and kind._replace(epilogue=None) == plain
+               for where, kind in op.declared)
 
 
 def block_scaled_cell(lhs, matrices, *, gather=None, dense: bool = False, epilogue: Callable | None = None,
@@ -1622,12 +1653,12 @@ def nvfp4_block_product(lhs: NvFp4Block, matrices: NvFp4Block, group_blocks: jax
 
 def nvfp4_block_finished(lhs: NvFp4Block, matrices: NvFp4Block, group_blocks: jax.Array, *,
                          epilogue: Hook, out_dtypes: tuple, epilogue_scalars: tuple = (),
-                         out_forms: tuple | None = None, dense: bool = False,
-                         interpret_on_cpu: bool = False) -> tuple[jax.Array, ...]:
+                         out_forms: tuple | None = None, dense: bool = False, interpret_on_cpu: bool = False,
+                         apart: Callable[[], tuple] | None = None) -> tuple[jax.Array, ...]:
     """`nvfp4_block_product`'s fp32 sums times both tensor scales (`twice_scaled`) through `epilogue`, its
     several outputs in `out_dtypes`: the template's epilogue on Blackwell's block-scaled tensor cores, its
     sums scaled there before any function of them, XLA's the same function of its sums (a next product's
-    rows quantized from them, `quantized.nvfp4_epilogue`, row 12721), each stored as `out_forms` states
+    rows quantized from them, `quantized.QuantizedRows`, row 12721), each stored as `out_forms` states
     (`Hooks.out_forms`: an output broadcast across each block's columns stored one value a row a block,
     transposed). The epilogue's side operands, its side tiles (`[rows, columns]` each, `sides.finished`), it
     takes after the sums; `epilogue_scalars`, fp32 scalars after them (a delayed recipe's next tensor scale,
@@ -1635,7 +1666,9 @@ def nvfp4_block_finished(lhs: NvFp4Block, matrices: NvFp4Block, group_blocks: ja
     there, carried as a vector over the rows (the launch's side of one value a row: a
     register a thread where a thread holds a row, tcgen05's, where a vector over the columns held a chunk's
     64 and spilled). `dense`: its one group covers every row, which a
-    transposed form's stores need (`quantized.forms_refusal`)."""
+    transposed form's stores need (`quantized.forms_refusal`). `apart`, `_block_scaled`'s."""
+    from .templates.gemm.quantized import QuantizedRows
+
     finish, tiles = hook_sides.finished(epilogue)
     vectors = tuple(jnp.broadcast_to(bits.nvfp4_given_scale(scalar), lhs.codes.shape[:1])
                     for scalar in (lhs.scale, matrices.scale, *epilogue_scalars))
@@ -1645,17 +1678,15 @@ def nvfp4_block_finished(lhs: NvFp4Block, matrices: NvFp4Block, group_blocks: ja
                                           for vector in sides[len(tiles):]]
         return finish(twice_scaled(acc, *wide[:2]), *held, *wide[2:])
 
-    from .templates.gemm.quantized import QuantizedRows
     # A codec's own rows read out as it states them; any other finish scaled entrywise, column-local where
     # it is (a tcgen05 hook's chunks, `ColumnLocal`).
     emit = (dataclasses.replace(finish, scale_vectors_after=len(tiles)) if isinstance(finish, QuantizedRows)
             else ColumnLocal(scaled) if column_local(finish) else scaled)
     side_axes = (hook_sides.LAUNCH_AXES['epilogue'],) * len(tiles) + (('rows',),) * len(vectors)
     return _block_scaled(lhs, matrices, group_blocks, NVFP4_BLOCK_OP, interpret_on_cpu, epilogue=emit,
-                         decoded=jnp.bfloat16,
-                         sides=(*tiles, *vectors), side_axes=side_axes,
+                         decoded=jnp.bfloat16, sides=(*tiles, *vectors), side_axes=side_axes,
                          dtypes=tuple(jnp.dtype(dtype) for dtype in out_dtypes), out_forms=out_forms,
-                         dense=dense)
+                         dense=dense, apart=apart)
 
 
 _CONTRACTED_ROWS = jax.lax.RaggedDotDimensionNumbers(

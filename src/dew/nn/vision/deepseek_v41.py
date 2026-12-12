@@ -12,12 +12,12 @@ from flax.typing import Dtype, PrecisionLike
 from dew.nn.activations import gelu_exact
 from dew.nn.mlp import GatedMLP
 
-from .common import ProjectorBase, TowerBase, TowerGeometry
-from .vit import VisionTransformer, ViTLayout
+from .common import ProjectorBase, TowerGeometry
+from .vit import ViTLayout, ViTTower
 
 
 @dataclasses.dataclass(frozen=True)
-class DeepseekV41Vision(TowerBase):
+class DeepseekV41Vision(ViTTower):
     """DeepSeek-V4.1's ViT geometry, under its vision_config's names (vision.py:87-103).
 
     Its layout (`ViTLayout`): each `patch_size` square's pixels, channel-major, through one biased
@@ -44,9 +44,6 @@ class DeepseekV41Vision(TowerBase):
             norm_type="rms", norm_eps=1e-6, norm_bias=False, mlp_bias=False, packed=True, mlp_packed=True,
             patch_bias=True, attention=("full",) * depth, order=("patches",) * depth, sinks=(False,) * depth,
             post_norm="rms", outer_norm_eps=1e-6, rope_theta=self.rope_theta, output="patch_grid")
-
-    def build(self) -> nn.Module:
-        return VisionTransformer(self.layout())
 
     def geometry(self) -> TowerGeometry:
         return TowerGeometry(patch_size=self.patch_size, channels=3)

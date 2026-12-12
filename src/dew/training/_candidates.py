@@ -67,12 +67,20 @@ from dew.training.narrow import (
 )
 from dew.training.planning import Candidate, splits
 from dew.training.stages import StageLocal
-from dew.training.transaction import COMMIT_FIELDS, outcome, pooled_by_mean
+from dew.training.staging import fetched_state
+from dew.training.transaction import (
+    COMMIT_FIELDS,
+    PassesProgress,
+    Transaction,
+    outcome,
+    pooled_by_mean,
+    refuse_unpassed_progress,
+)
 
 if TYPE_CHECKING:
     import optax
 
-    from dew.distributed.placement import Layout, Placement
+    from dew.distributed.placement import Layout
     from dew.objectives.base import Objective
     from dew.optim import OptimConfig
     from dew.training.diloco import DiLoCo
@@ -173,14 +181,29 @@ class Stepping[LossT, EffectsT]:
     staging: StageLocal
     sampled_passes: bool
     device: tuple[DeviceStep, ...]
-    step_body: Callable[..., Callable]
-    fetched: Callable[..., TrainState]
     traced_on: TracedOn
     shape: RunShape
     validation: Callable[[TrainState], Validation]
-    commit_body: Callable[..., Callable] | None = None
-    """The commit of a window its step's microbatches pool apart (`commits_apart`,
-    `Transaction.commit_window`); None where a run's step is its own (a custom one's)."""
+
+    def transaction(self, shapes, split: int, *, sampled: bool = False, separate: bool = False,
+                    copies: dict | None = None, shardings: Placement[TrainState] | None = None
+                    ) -> Transaction:
+        """The host, device and separate commit all apply one update policy."""
+        settings = self.settings
+        resting = {} if shardings is None else {
+            field: getattr(shardings, field) for field in COMMIT_FIELDS if field in settings.layout.host}
+        return Transaction(settings.objective, settings.optimizer, split * settings.accumulation, shapes,
+                           copies, split=split, record=settings.record, examples=self.shape.examples,
+                           inspection=settings.inspection if sampled else None, skip=settings.skip_nonfinite,
+                           apart=separate, resting=resting, calls=self.sampled_passes,
+                           placed=None if shardings is None else shardings.variables["params"],
+                           handed=None if shardings is None else handed_in(shardings.compute))
+
+    def fetched(self, current, shardings):
+        """Custom steps read every field up front. The transaction fetches its own commit fields."""
+        layout = self.settings.layout
+        early = [name for name in layout.host if self.settings.step is not None or name not in COMMIT_FIELDS]
+        return fetched_state(current, shardings, early, layout=layout)
 
 
 KEPT_CANDIDATES = 32
@@ -380,41 +403,54 @@ def candidate_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: T
         whole_steps(),
         platforms, stepping.shape.rows,
         stepping.shape.split, stepping.shape.prefetch, stepping.shape.examples, held_context())
+    candidate = None
     if key is not None:
         with _KEEPING:
-            lowerable = None if key in _CANDIDATES else _LOWERABLE.pop(key, None)
+            held = _CANDIDATES.get(key)
+            if held is not None:
+                _CANDIDATES.move_to_end(key)
+                candidate = held.candidate
+            lowerable = None if held is not None else _LOWERABLE.pop(key, None)
         if lowerable is not None:
-            # Let go of its lowering, its trace kept (`_LOWERABLE`): lowered again, its routes reported over
-            # the new lowering, and kept as it was, tracing nothing.
-            unlowered, traced = lowerable
+            previous, traced = lowerable
             lowered = traced.traced.lower(lowering_platforms=platforms)
+            candidate = dataclasses.replace(previous, program=lowered,
+                                            kernels=kernel_report(traced.routes, lowered))
             with _KEEPING:
                 held_until_release(_KEPT)
-                _kept(key, dataclasses.replace(unlowered, program=lowered,
-                                               kernels=kernel_report(traced.routes, lowered)), traced)
-        with _KEEPING:
-            if (held := _CANDIDATES.get(key)) is not None:
-                kept = held.candidate
-                _CANDIDATES.move_to_end(key)
-                # Its links decide as its trace decided them: the key holds their figures (`held_context`).
-                spread_over(kept.spread)
-                sampled = _sampled(stepping, kept, batch, placement, replicated, split, platforms)
-                return dataclasses.replace(kept, sampled=sampled, resident=resident,
-                                           commit=_committed(stepping, kept, placement, replicated,
-                                                             split, platforms),
-                                           arguments=_arguments(kept, rows, mesh))
-    candidate, traced = _candidate(stepping, shaped, rows, schedule, placement, replicated, split, narrow,
-                                   mesh=mesh, platforms=platforms)
-    candidate = dataclasses.replace(candidate, resident=resident, arguments=_arguments(candidate, rows, mesh))
-    if key is not None:
-        # Kept detached from this trainer: its batch as shapes, its inspection's step none (`_sampled`
-        # builds the reader's own).
-        with _KEEPING:
-            # Registered as it is published, under one lock, so no release clears the cache between them.
-            held_until_release(_KEPT)
-            _kept(key, dataclasses.replace(candidate, micro=_shapes(candidate.micro), sampled=None,
-                                           commit=None, spread=spread_axes()), traced)
-    return candidate
+                _kept(key, candidate, traced)
+    if candidate is None:
+        candidate, traced = _candidate(stepping, shaped, rows, schedule, placement, replicated, split, narrow,
+                                       mesh=mesh, platforms=platforms)
+        if key is not None:
+            # Publish only shapes. Every reader supplies its own companions and resident allocations.
+            with _KEEPING:
+                held_until_release(_KEPT)
+                _kept(key, dataclasses.replace(candidate, micro=_shapes(candidate.micro),
+                                               spread=spread_axes()), traced)
+    else:
+        spread_over(candidate.spread)
+
+    # Bind both companion lowerings to this reader's trainer. Cached candidates carry neither
+    # callbacks nor device arrays, and a companion must not retain its parent lowering.
+    def companion(program, *inputs):
+        return lambda: program._targeted_trace(*inputs).lower(lowering_platforms=platforms)
+
+    sampled = commit = None
+    if stepping.settings.inspection is not None:
+        watched = step_program(stepping, candidate.shapes, candidate.copies, candidate.shardings,
+                               placement, replicated, split, sampled=True)
+        part = jax.ShapeDtypeStruct((), jnp.int32, sharding=replicated)
+        sampled = companion(watched, *apart(candidate.prepared), placed_shapes(batch, placement), part)
+    if commits_apart(stepping, candidate.shapes, candidate.shardings, placement, split):
+        committing = commit_program(stepping, candidate.shapes, candidate.copies, candidate.shardings,
+                                    replicated, split)
+        # The step returns state, loss, metrics and finiteness first.
+        loss, finite = (jax.ShapeDtypeStruct(output.shape, output.dtype, sharding=replicated)
+                        for output in operator.itemgetter(1, 3)(candidate.lowered.out_info))
+        commit = companion(committing, *apart(candidate.prepared), loss, finite)
+    return dataclasses.replace(candidate, resident=resident, arguments=_arguments(candidate, rows, mesh),
+                               sampled=sampled, commit=commit)
 
 
 def forget(lowered: jax.stages.Lowered) -> None:
@@ -450,39 +486,6 @@ def forget_unplanned(lowerings: Sequence[jax.stages.Lowered],
             if lowered is not planned and (key := _BY_LOWERING.get(id(lowered))) is not None:
                 _dropped(key, lowerable=True)
 
-
-def _sampled[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], candidate: Candidate, batch: Batch,
-                              placement, replicated, split: int, platforms: tuple[str, ...] | None
-                              ) -> Callable[[], jax.stages.Lowered] | None:
-    """The sampled step `candidate`'s reader lowers (`Candidate.sampled`), its own trainer's, as the step
-    lowers, over the same arguments, for the same platforms: none without an inspection."""
-    if stepping.settings.inspection is None:
-        return None
-    watched = step_program(stepping, candidate.shapes, candidate.copies, candidate.shardings, placement,
-                           replicated, split, sampled=True)
-    part = jax.ShapeDtypeStruct((), jnp.int32, sharding=replicated)
-    given = placed_shapes(batch, placement)
-    return functools.partial(
-        lambda *arguments: watched._targeted_trace(*arguments).lower(lowering_platforms=platforms),
-        *apart(candidate.prepared), given, part)
-
-
-def _committed[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], candidate: Candidate, placement,
-                                replicated, split: int, platforms: tuple[str, ...] | None
-                                ) -> Callable[[], jax.stages.Lowered] | None:
-    """The commit of the window `candidate`'s microbatches pool apart (`Candidate.commit`,
-    `commits_apart`), lowered as the step lowers, over its state and the step's last microbatch's loss and
-    finiteness, for the same platforms; none where the step commits in its own program."""
-    if not commits_apart(stepping, candidate.shapes, candidate.shardings, placement, split):
-        return None
-    committing = commit_program(stepping, candidate.shapes, candidate.copies, candidate.shardings,
-                                replicated, split)
-    # The step's loss and finiteness as its program returns them (its state, loss, metrics, finiteness).
-    loss, finite = (jax.ShapeDtypeStruct(output.shape, output.dtype, sharding=replicated)
-                    for output in operator.itemgetter(1, 3)(candidate.lowered.out_info))
-    return functools.partial(
-        lambda *arguments: committing._targeted_trace(*arguments).lower(lowering_platforms=platforms),
-        *apart(candidate.prepared), loss, finite)
 
 
 def _arguments(candidate: Candidate, rows: Batch, mesh: Mesh | AbstractMesh | None) -> dict[Hashable, int]:
@@ -581,10 +584,7 @@ def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Trai
     candidate = Candidate(micro, shapes, copies, shardings, prepared, held, built, lowered, kernels,
                           joined=max(joined, default=0), head_product=products[-1] if products else None,
                           traced=programs[-1] if programs else None, share=_rows_share(given))
-    return dataclasses.replace(candidate, sampled=_sampled(stepping, candidate, batch, placement, replicated,
-                                                           split, platforms),
-                               commit=_committed(stepping, candidate, placement, replicated, split,
-                                                 platforms)), traced
+    return candidate, traced
 
 
 class Prepared(NamedTuple):
@@ -687,7 +687,7 @@ def commits_apart[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], shapes,
     return (split * settings.accumulation > 1 and not whole_steps() and settings.step is None
             and settings.diloco is None and stepping.shape.examples is None
             and not settings.dynamic_scale and not settings.skip_nonfinite and not sampled
-            and stepping.commit_body is not None and CLOSES_WINDOW not in placement
+            and CLOSES_WINDOW not in placement
             and pooled_by_mean(shapes[0]) and not holds_back(shardings.opt_state))
 
 
@@ -700,15 +700,20 @@ def step_program[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], shapes, c
     it reads and neither donates nor returns, so the frozen arrays stay the ones the run (and the
     objective's held tree) holds, and no output copies them."""
     settings = stepping.settings
-    # The transaction brings the optimizer state and the EMA the layout keeps on the host to the device
-    # once its gradient is ready (`Transaction.past`); a custom step, and every other field, reads them
-    # from its start.
-    late = () if settings.step is not None else tuple(set(COMMIT_FIELDS) & set(settings.layout.host))
-    resting = {field: getattr(shardings, field) for field in late}
-    handed = handed_in(shardings.compute)
-    body = stepping.step_body(shapes, copies, split, resting, sampled, shardings.variables["params"],
-                              commits_apart(stepping, shapes, shardings, placement, split, sampled),
-                              handed=handed)
+    body: Callable
+    if settings.step is None:
+        separate = commits_apart(stepping, shapes, shardings, placement, split, sampled)
+        body = stepping.transaction(shapes, split, sampled=sampled, separate=separate,
+                                    copies=copies, shardings=shardings).step()
+    else:
+        refuse_unpassed_progress(settings.objective, passes=isinstance(settings.step, PassesProgress))
+        custom = settings.step(settings.objective, settings.optimizer)
+
+        def run(state, batch, part, tokens, closes=None, whole=None):
+            advanced, loss, aux = custom(state, batch)
+            return advanced, loss, aux, None
+
+        body = run
     body = body if settings.diloco is None else settings.diloco.step(body, settings.device_mesh, split)
     moving, frozen = apart(shardings)
 
@@ -722,11 +727,10 @@ def step_program[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], shapes, c
         # return the host-resident ones to pinned host memory.
         current = together(current, held)
         micro = microbatch(batch, part, split)
-        early = [field for field in settings.layout.host if field not in late]
         has_batch_stats = (split > 1 and current.window is not None
                            and current.window.batch_statistics is not None)
         whole = model_inputs(stepping.device, batch) if has_batch_stats else None
-        advanced, loss, aux, committed = body(stepping.fetched(current, shardings, early),
+        advanced, loss, aux, committed = body(stepping.fetched(current, shardings),
                                               model_inputs(stepping.device, micro), part, batch_tokens(micro),
                                               micro.get(CLOSES_WINDOW), whole)
         stepped, *rest = outcome(current, advanced, loss, aux, committed, batch, part == split - 1,
@@ -747,17 +751,14 @@ def commit_program[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], shapes,
     microbatch's loss and finiteness, the step's own after its commit. Its fields resting in host memory are
     fetched a chunk at a time as the step's commit fetches them (`Transaction.past`)."""
     settings = stepping.settings
-    assert stepping.commit_body is not None
-    late = tuple(set(COMMIT_FIELDS) & set(settings.layout.host))
-    commit = stepping.commit_body(shapes, copies, split, {field: getattr(shardings, field) for field in late},
-                                  shardings.variables["params"], handed=handed_in(shardings.compute))
+    commit = stepping.transaction(shapes, split, separate=True, copies=copies,
+                                  shardings=shardings).commit_window
     moving, frozen = apart(shardings)
 
     def committing(current, held, loss, finite):
         with newton_schulz.released(settings.ns_group):
             current = together(current, held)
-            early = [field for field in settings.layout.host if field not in late]
-            fetched = stepping.fetched(current, shardings, early)
+            fetched = stepping.fetched(current, shardings)
             advanced, loss, finite, committed = commit(fetched, loss, finite)
             return apart(advanced)[0], loss, finite, committed
 

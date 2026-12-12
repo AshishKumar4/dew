@@ -761,7 +761,10 @@ def test_the_gated_delta_rule_trains_on_a_tpu_cores_bundle_as_exactly_as_the_rec
     memory and every operand's gradient on par with the recurrence a token at a time's from float64 (check
     1), over one sequence and packed documents (each document's memory reset at its first token), under the
     accurate forms, as `every_hook_the_mosaic_mainloop_takes_is_as_exact_as_the_recurrence_token_by_token`
-    holds its forward on a GPU's bundles."""
+    holds its forward on a GPU's bundles. Rows sized by what the float64 truth sums (`terms`): a write
+    gate's gradient cancels by design where the memory already holds a token's value (its correction `v -
+    S^T k`), its row's terms far past its result, where the row's own size held Dew to the reference's
+    residue there and not to the rounding of what the row sums (row 16484)."""
     hooks = FORMED[0]
     bound = {'max_segments': MOST_DOCUMENTS} if packed else {}
     (sample,) = hooked_draw(hooks, packed, 0)
@@ -786,7 +789,7 @@ def test_the_gated_delta_rule_trains_on_a_tpu_cores_bundle_as_exactly_as_the_rec
 
     with generation.assumed('v5e', interpreted=True):
         assert_as_exact(dew, reference, drawn, f'the gated delta rule on a TPU core, packed={packed}',
-                        seeds=16)
+                        seeds=16, terms=True)
 
 
 @pytest.mark.check1_shards(seeds=128, per_task=16)
@@ -1127,10 +1130,12 @@ def test_a_launch_spilling_at_every_rung_refuses_the_tiles_that_plan_it_alike(ta
 @lowers('sm90')
 def test_an_output_launch_loads_the_blocks_each_value_block_reads_alike_once():
     """Nemotron-H 4B's SSD forward alone on an H100's template (8 groups of a state 128 wide, 96 heads of 80
-    values): its output launch walks value blocks narrower than its values, and each step streams its value
-    block's entered memory and values alone, the chunk's queries and keys loaded once a tile
-    (`output._output_once`), the keys at the swizzle the launch states for them (`output._output_swizzle`);
-    streamed, each step loaded them again, its launch bound by its L2 traffic."""
+    values), its output launch at the narrowest value block its bundle stages (`Family.narrowest_columns`),
+    narrower than its values: each step streams its value block's entered memory and values alone, the
+    chunk's queries and keys loaded once a tile (`output._output_once`), the keys at the swizzle the launch
+    states for them (`output._output_swizzle`); streamed, each step loaded them again, its launch bound by its
+    L2 traffic. The derivation's own output block is the widest whose launch hides its latency
+    (`template._output_hides`), at the chunk its launches price least the whole width, a step a program."""
     shape = jax.ShapeDtypeStruct
     groups, heads, state, width = 8, 96, 128, 80
     keyed = shape((1, 4096, groups, state), jnp.bfloat16)
@@ -1142,12 +1147,12 @@ def test_an_output_launch_loads_the_blocks_each_value_block_reads_alike_once():
                                      skip=shape((heads,), jnp.float32), delta=False, rounded=True, wide=True,
                                      scale=1.0)
         derived = template.MOSAIC.derived(bound, target)
-        tiles = derived.forward or derived
+        block = template.bundle(target).narrowest_columns(jnp.bfloat16)
+        tiles = dataclasses.replace(derived.forward or derived, block_o=block)
         (output,) = [launch for launch in template.MOSAIC.launches(bound, tiles, target, backward=False,
                                                                     training_forward=False)
                      if launch.name.split("__")[0].endswith("output")]
-    block = tiles.output_block
-    assert block < width, tiles
+    assert width % block == 0 and block < width, tiles
     # A step's entered memory `[state, block]` and values `[chunk, block]`, bf16: no queries or keys.
     assert output.step_bytes == 2 * (state + tiles.chunk) * block, (output.step_bytes, tiles)
     # Loaded once, the keys staged at the launch's stated swizzle (their products' operand layout), the
@@ -1819,7 +1824,7 @@ def test_a_training_steps_gradient_lowers_after_one_certification_whatever_its_v
     assert len(certified) == 1 and certified[0].pulled, certified
 
 
-RUNG_LOWERED = """
+SERVED = """
 import collections, json
 from jax._src import monitoring
 from dew.training.runtime import ready_process
@@ -1829,16 +1834,23 @@ served = collections.Counter()
 monitoring.register_event_listener(lambda event, **_: served.update([event.rsplit("/", 1)[-1]])
                                    if "/dew/mosaic_gpu/lowerings/" in event else None)
 ready_process()
+"""
+"""A fresh process's start as a run's (`ready_process`: its compilation cache and its kernels' lowerings kept
+beside it), counting the kept lowerings' hits and misses (`served`): the lowering cache's processes' common
+head."""
+
+
+RUNG_LOWERED = SERVED + """
 certified, refused = gate._reverse_walk_certified(gate.PastItsTop())
 print(json.dumps({"served": dict(served), "kernels": [len(each.kernels) for each in certified],
                   "raised": [each.config.producers.of("recurrence_reverse") for each in certified],
                   "refused": [config.producers.of("recurrence_reverse") for config in refused],
                   "kept": bool(certified[-1].refused)}))
 """
-"""A process configured as a run's (`ready_process`: its compilation cache and its kernels' lowerings kept
-beside it) certifying the 4B reverse walk from its producer's least (`_reverse_walk_certified`,
-`PastItsTop`), where it spills and walks its ladder: the lowering cache's hits and misses, each
-certification's kernels and its reverse walk's producer, the configs refused, and whether its last was."""
+"""A process configured as a run's (`SERVED`) certifying the 4B reverse walk from its producer's least
+(`_reverse_walk_certified`, `PastItsTop`), where it spills and walks its ladder: the lowering cache's hits
+and misses, each certification's kernels and its reverse walk's producer, the configs refused, and whether
+its last was."""
 
 
 @lowers('sm100')
@@ -1926,20 +1938,9 @@ def test_a_programs_refusal_is_stored_as_its_own_configs_verdict_whatever_body_n
     assert found == {"stored": [False, True], "refused": [False, True]}
 
 
-PROGRAM_LOWERED = """
-import collections, json
-import jax, jax.numpy as jnp, numpy as np
-from jax._src import monitoring
-from dew.nn.kernels import generation
+PROGRAM_LOWERED = SERVED + """
+import jax, numpy as np
 from dew.nn.kernels.generation import compile_only_gpus
-from dew.nn.kernels.templates import report
-from dew.training.runtime import ready_process
-import test_recurrence_mosaic as gate
-
-served = collections.Counter()
-monitoring.register_event_listener(lambda event, **_: served.update([event.rsplit("/", 1)[-1]])
-                                   if "/dew/mosaic_gpu/lowerings/" in event else None)
-ready_process()
 # A step on one B200, compiled ahead for it: its program set on one compile-only device's mesh, as a trainer
 # sets its step's (`jax.set_mesh`).
 device = compile_only_gpus("sm100")[0]
@@ -1949,7 +1950,7 @@ with jax.set_mesh(mesh):
 bodies = {kernel_hash for each in certified for kernel_hash, _ in each.kernels.values()}
 print(json.dumps({"served": dict(served), "bodies": len(bodies)}))
 """
-"""A process configured as a run's (`ready_process`) certifying the 4B reverse walk's training call and
+"""A process configured as a run's (`SERVED`) certifying the 4B reverse walk's training call and
 lowering its program on one B200's mesh (`_reverse_walk_certified`): the lowering cache's hits and misses,
 and the kernel bodies its certifications compiled."""
 

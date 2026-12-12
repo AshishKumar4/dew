@@ -152,6 +152,44 @@ class ObservedPipelineRead(grain.DatasetIterator):
         super().close()
 
 
+@pytest.mark.parametrize("replay", [True, False])
+def test_a_replay_refuses_a_shorter_provider_and_releases_its_read(replay):
+    from dew.data import from_iter
+
+    original, short, full = Source(end=2), Source(end=1), Source(end=3)
+    providers = iter([original, short, full])
+
+    def restore(source, position):
+        if position > source.end:
+            raise ValueError("saved batch missing")
+        source.position = position
+
+    how = {"replay": True} if replay else {"state": lambda source: source.position, "load_state": restore}
+    manifest = from_iter(lambda: next(providers), **how).manifest()
+    with contextlib.closing(iter(manifest.reader(manifest.shards[0], None))) as stream:
+        next(stream)
+        next(stream)
+        saved = stream.get_state()
+        with pytest.raises(ValueError):
+            stream.set_state(saved)
+        assert original.closed.is_set() and short.closed.is_set()
+        stream.close()
+        stream.set_state(saved)
+        np.testing.assert_array_equal(next(stream)["x"], np.full((jax.device_count(), 3), 3))
+    assert full.closed.is_set()
+
+
+def test_a_native_iterable_with_a_missing_first_batch_closes_its_probe():
+    from dew.data.handed import native_loader
+
+    observed = ObservedRows()
+    missing = grain.MapDataset.source([None]).to_iter_dataset(allow_nones=True)
+    with pytest.raises(ValueError) as _refusal:
+        native_loader(observed.observe(missing))
+    # The traceback retains the probe: finalization cannot have been left to collection.
+    assert observed.opened and observed.closed == observed.opened
+
+
 READ = Loading(workers=0, threads=1, read_buffer=1, worker_buffer=1)
 
 
@@ -831,18 +869,19 @@ def test_a_killed_program_leaves_no_loading_worker_running():
     parent asked it to stop, so a killed parent left them reading into a queue no one empties,
     holding their memory until the host was rebooted."""
     program = (
-        "import multiprocessing, sys, time\n"
+        "import os, sys, time\n"
         "import numpy as np\n"
         "from dew.data import Loading, Memory\n"
         "from dew.data.compile import compile\n"
         "from dew.data.dataset import DataPartition\n"
         "from dew.data.pipeline import Pipeline\n"
         "rows = Memory(tuple({'x': np.full(4096, int(sys.argv[1]), np.int64)} for _ in range(64)))\n"
+        "def produced(row): return {**row, 'producer': np.int64(os.getpid())}\n"
         "loading = Loading(workers=2, threads=1, read_buffer=1, worker_buffer=1)\n"
-        "stream = compile(Pipeline(rows).repeat().batch(2), read='memory', loading=loading)"
-        ".train(DataPartition())\n"
-        "next(stream)\n"
-        "print(' '.join(str(child.pid) for child in multiprocessing.active_children()), flush=True)\n"
+        "chain = Pipeline(rows).repeat().map(produced, identity='producer@1').batch(2)\n"
+        "stream = compile(chain, read='memory', loading=loading).train(DataPartition())\n"
+        "batches = [next(stream) for _ in range(loading.worker_count)]\n"
+        "print(*sorted({int(batch['producer'][0]) for batch in batches}), flush=True)\n"
         "time.sleep(600)\n")
     # Every batch is two records of 4096 copies of this run's own token, 64 KiB, large enough to cross
     # in shared memory (`dew.data.dataset.SHARED_BYTES`), so its segments begin with the token.
@@ -856,7 +895,7 @@ def test_a_killed_program_leaves_no_loading_worker_running():
     try:
         assert parent.stdout is not None
         workers = [int(pid) for pid in parent.stdout.readline().split()]
-        assert len(workers) >= 2, "the program started no loading workers"
+        assert len(workers) == 2 and parent.pid not in workers, f"expected two batch producers, got {workers}"
         assert _segments_marked(mark), "the program's workers handed over no batch in shared memory"
         parent.send_signal(signal.SIGKILL)
         parent.wait(timeout=30)

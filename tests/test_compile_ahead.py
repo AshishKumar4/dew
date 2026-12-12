@@ -8,7 +8,6 @@ a GPU loads and runs the saved executable (TL-*-compile-ahead-881)."""
 
 import contextlib
 import dataclasses
-import functools
 import itertools
 import json
 import logging
@@ -84,19 +83,14 @@ def fine_tune(mesh, *, ahead=None, width: int | None = None, split=1, remat=None
                                             inspection=inspection), split=split, tracker=tracker)
 
 
-@functools.cache
-def need_ahead(generation: str, *, split: int, remat: str | None, tiled: bool = False) -> int:
-    """Measure on the actual backend once per process. Use the measured headroom to construct
-    the tight allocation in each frontier case."""
-    from dew.training.ahead import compile_ahead
+def need_ahead(trainer, rows) -> int:
+    """Calibrate the same device plan without compiling an initializer or serializing a throwaway run."""
+    from dew.training.ahead import _targeted, step_batch, stepping_whole
 
-    room = 2**36
-    trainer = fine_tune(MeshSpec().build(gpus(generation, limit=room)), split=split, remat=remat,
-                        vocab=TILED_VOCAB)
-    if tiled:
-        trainer.objective.tile_head()
-    ahead = compile_ahead(trainer, token_rows(TILED_VOCAB, TILED_BATCH, SEQ_LEN + 1))
-    return room - record(ahead.plan, "plan")["probes"][0]["headroom"]
+    with stepping_whole(), _targeted(trainer, rows, what="step", platforms=(frozenset({"gpu"}),)) as target:
+        start = target.start
+        trainer._compiled_plan(start.abstract, step_batch(trainer, rows), None, placed=start.placed_variables)
+        return trainer.plan["pool"]["limit"] - trainer.plan["probes"][0]["headroom"]
 
 
 def test_a_bfloat16_decoders_step_compiles_ahead_for_an_a100():
@@ -122,15 +116,11 @@ def test_compiling_ahead_with_its_frontier_lists_each_rung_above_its_plan_at_few
     def build(limit, split="auto"):
         return fine_tune(MeshSpec().build(gpus("sm90", limit=limit)), split=split, vocab=LADDER_VOCAB)
 
-    def need(split, up=False):
-        trainer = build(roomy, split)
-        if up:
-            assert recompute_more(trainer.objective)
-        plan = record(compile_ahead(trainer, rows).plan, "plan")
-        return roomy - plan["probes"][0]["headroom"]
-
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "needs"))
-    whole, halves, above = need(1), need(2), need(1, up=True)
+    higher = build(roomy, 1)
+    assert recompute_more(higher.objective)
+    whole, halves, above = (need_ahead(trainer, rows) for trainer in
+                            (build(roomy, 1), build(roomy, 2), higher))
     limit = max(halves, above)
     assert whole > limit, (whole, halves, above)
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "rungs"))
@@ -164,38 +154,33 @@ def test_compiling_ahead_with_its_frontier_lists_each_rung_above_its_plan_at_few
     assert trainer.plan == ahead.plan and recompute_record(trainer.objective) == plan["remat"]
 
 
-@pytest.mark.shared_setup("sm90_full_tiled_needs")
 @pytest.mark.parametrize("several", [False, True], ids=["one microbatch", "several"])
 def test_a_frontier_at_the_ladders_top_lists_its_offloaded_sibling_at_its_last_fit(tmp_path, monkeypatch,
                                                                                     several, scanned_stacks):
-    """A step whose plan is the remat ladder's top ('full') lists, past it, the sibling that keeps what
-    'minimal' saves in pinned host memory in place of recomputing it ('minimal_offloaded'): as many device
-    bytes as 'full', so no fit rung, but another speed, which the GPUs' timing chooses (row 1932). It is
-    compiled at the last configuration at 'full' that fit, its head policy put back, whatever head policies
-    the frontier then tried at fewer microbatches; and the run, which times nothing, is left at its plan.
-    With room for one microbatch, and with room for what two microbatches and the sibling at two need at
-    'full', their head tiled, and less than one needs (each measured, `need_ahead`), where the plan's
-    compile at one did not fit. Its head tiled from the start, as the fused tiled head's plan beside it
-    is: the untiled head's need falls with every microbatch, of which its rows allow any count they divide
-    (`planning.splits`), so its own rung fits at some count, and only a step starting at the tiled head has
-    a room where 'full' takes two microbatches and the sibling fits. Its stack scanned until row 14457."""
+    """Offload at the last full-remat fit and restore the selected tile and policy."""
     from dew.nn.backbones.decoder_block import REMAT_POLICIES, remat_record
     from dew.objectives.base import head_fused_of, head_tile_of
     from dew.training.ahead import compile_ahead
     from dew.training.memory import recompute_record
 
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "rungs"))
+    rows = token_rows(TILED_VOCAB, TILED_BATCH, SEQ_LEN + 1)
+
+    def build(limit, split="auto", remat="full"):
+        trainer = fine_tune(MeshSpec().build(gpus("sm90", limit=limit)), split=split, remat=remat,
+                            vocab=TILED_VOCAB)
+        if several:
+            trainer.objective.tile_head()
+        return trainer
+
     capacity = 2**30
     if several:
-        one, two = (need_ahead("sm90", split=split, remat="full", tiled=True) for split in (1, 2))
-        sibling = need_ahead("sm90", split=2, remat="minimal_offloaded", tiled=True)
+        one, two, sibling = (need_ahead(build(2**36, split, policy), rows) for split, policy in
+                             ((1, "full"), (2, "full"), (2, "minimal_offloaded")))
         capacity = max(two, sibling)
         assert capacity < one, (one, two, sibling)
-    trainer = fine_tune(MeshSpec().build(gpus("sm90", limit=capacity)), split="auto", remat="full",
-                        vocab=TILED_VOCAB)
-    if several:
-        trainer.objective.tile_head()
-    ahead = compile_ahead(trainer, token_rows(TILED_VOCAB, TILED_BATCH, SEQ_LEN + 1), frontier=True)
+    trainer = build(capacity)
+    ahead = compile_ahead(trainer, rows, frontier=True)
     plan = record(ahead.plan, "plan")
     frontier = listed(plan["frontier"], "frontier", read=record, what="frontier")
     full, offloaded = (remat_record(REMAT_POLICIES[name]) for name in ("full", "minimal_offloaded"))
@@ -621,17 +606,6 @@ def latent(mesh, *, ahead=None, links=None, checkpoints=None):
                    checkpoints=checkpoints)
 
 
-def test_a_step_compiled_ahead_records_the_links_its_program_was_decided_by():
-    """A measured tensor link that changes placement must change the saved program."""
-    from dew.training.ahead import compile_ahead
-
-    batch = token_rows(VOCAB, BATCH, SEQ_LEN + 1)
-    target = MeshSpec(tensor=2).build(gpus("sm90", 2))
-    saved = compile_ahead(latent(target), batch)
-    assert saved.links["tensor"].bytes_per_second is None
-    assert compile_ahead(latent(target, links=FAST), batch).program != saved.program
-
-
 def test_a_stated_link_is_the_one_a_step_compiled_ahead_records_and_a_handed_run_traces_with(caplog):
     """The saved link carries its bandwidth and peak into a run that states another link."""
     from dew.training.ahead import compile_ahead
@@ -641,7 +615,8 @@ def test_a_stated_link_is_the_one_a_step_compiled_ahead_records_and_a_handed_run
     stated = compile_ahead(latent(target, links=FAST), batch)
     (recorded,) = stated.links.values()
     assert (recorded.bytes_per_second, recorded.flops_per_second, recorded.spread) == (1e18, 1e9, True)
-    assert stated.program != compile_ahead(latent(target), batch).program
+    default = compile_ahead(latent(target), batch)
+    assert default.links["tensor"].bytes_per_second is None and stated.program != default.program
     other = {"tensor": Link(1.0, 1.0)}
     with caplog.at_level("WARNING", logger="dew.training.ahead"):
         assert stated.over(other) == stated.over(FAST) == stated.links

@@ -287,8 +287,9 @@ def _tensors(layout: WrapperLayout, wrapper: MultimodalTransformer, language: Ca
     text = hf_decoders.export_decoder_weights(language, languages, hf_decoders.language_model_config(config))
     names = {layout.language_name(name): name for name in tensor_specs(text)}
     record = hf_decoders.translate_wrapper_config(config)
+    route = hf_decoders.wrapper_route(record)
     for stored, name in names.items():
-        if hf_decoders.wrapper_route(stored, record) != ("language_model", name):
+        if route(stored) != ("language_model", name):
             raise ExportRefused(f"{name} would be stored as {stored}, which a {wrapper.family} wrapper "
                                 "reads elsewhere")
     vision = wrapper.vision

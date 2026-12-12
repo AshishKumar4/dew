@@ -30,6 +30,7 @@ from flax import linen as nn
 from jax.experimental.profiler import get_profiled_instructions_proto
 from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
 
+from dew import communicators
 from dew._coordination import from_every_process
 from dew._devices import device_memory, pool_share, pool_statement, stated_share
 from dew._records import JSON
@@ -263,20 +264,11 @@ def held_objects() -> Iterator[None]:
 
 def walked(candidates: Sequence[int], first: int, fits: Callable[[int], bool],
            after: Callable[[int], int | None], *, coarsest: int | None = None) -> int | None:
-    """The split a step reads its batch in at the rung the objective stands on, or None where none of
-    `candidates` (ascending: the batch read in that many equal microbatches) fits there.
+    """Start at the saved or forecast split and follow each measured miss up the ladder.
 
-    `fits(split)`, a compile at the rung, is asked of `candidates[first]` first (the batch whole, a plan
-    recorded or one a search before it found); past a miss, of the split that compile computes as the first
-    that can fit (`after`, an index into `candidates`, from what it read: `MemoryMiss`), the finest where they
-    compute none, and so on from each compile that misses, upward, until one fits or the finest misses. A
-    split that fits past one not asked is asked of the split before it, down to one that misses; the split
-    before `first` is taken as missed, by the record the start read or the miss that computed `first`, unless
-    `coarsest` names the coarsest the walk may descend to past a fit at `first` (a place asked first at the
-    split its pricing read, none coarser asked there). XLA fuses and schedules each split's program again, so
-    its temporaries can fall faster than its rows and a coarser split fit that the figures said would not; no
-    figure bounds what a split frees, and the compile at each is the judge. A tight start at one rung is two
-    compiles where the split computed is the fewest that fit.
+    A fit can expose a coarser fit because XLA reschedules each shape. Descend to the first
+    measured miss or the start's lower bound. A jump from another rung has no measured lower
+    bound on this rung and sets `coarsest` to zero.
     """
     index, missed = first, (first if coarsest is None else coarsest) - 1
     while index is not None:
@@ -512,6 +504,30 @@ class Rung:
         objective.restore_head(self.tile, fused=self.fused)
 
 
+class Ladder[LossT, EffectsT]:
+    """The objective owns the modules and head. The planner and compiler restore the same options."""
+
+    objective: Objective[LossT, EffectsT]
+    xla_defaults: bool
+    narrow: bool
+    ns_group: int | None
+    gathered: bool
+    loop_gathered: bool
+
+    def current(self) -> dict[str, JSON]:
+        return rung_record(self.objective, self.xla_defaults, narrow=self.narrow, ns_group=self.ns_group,
+                           gathered=self.gathered, loop_gathered=self.loop_gathered)
+
+    def rung_now(self) -> Rung:
+        return Rung.of(self.objective, self.xla_defaults, self.narrow, self.ns_group, self.gathered,
+                       self.loop_gathered)
+
+    def at(self, rung: Rung) -> None:
+        rung.put(self.objective)
+        self.xla_defaults, self.narrow, self.ns_group = rung.xla_defaults, rung.narrow, rung.ns_group
+        self.gathered, self.loop_gathered = rung.gathered, rung.loop_gathered
+
+
 def _stated(rung: Rung) -> RecomputeStatement | None:
     """What `rung`'s model recomputes (`StatesRecompute`), None where none of its modules states it or two
     state otherwise: their values share one scope (`RUNG_SCOPE`), which tells no module's from another's."""
@@ -690,6 +706,31 @@ class Planned:
         """The microbatch index of each of the step's `split` calls, on every device of `mesh`."""
         return [jax.device_put(np.int32(part), NamedSharding(mesh, P())) for part in range(self.split)]
 
+    def dispatch(self, moving: TrainState, frozen, batch: Batch, parts: Sequence[jax.Array],
+                 count: WindowCount | None, *, sampled: bool = False,
+                 outputs: list[tuple] | None = None) -> TrainState:
+        """Run a step's microbatches. AutoPGLE records these same calls without the metrics reduction."""
+        executable = self.judged if sampled else self.executable
+        if count is not None:
+            count.read(moving.accumulation)
+        for part in parts:
+            moving, loss, metrics, finite, accepted, last = communicators.called(
+                executable, functools.partial(executable, moving, frozen, batch, part))
+            # A sampled step commits internally. Still count its parts so the next regular step starts
+            # at the right offset, including when a resumed window filled partway through this step.
+            if (count is not None and count.filled() and executable is self.executable
+                    and self.commit is not None):
+                commit = self.commit.executable
+                moving, loss, finite, committed = communicators.called(
+                    commit, functools.partial(commit, moving, frozen, loss, finite))
+                if outputs is not None:
+                    last = dataclasses.replace(committed, own=last.own, unfinite_layer=last.unfinite_layer)
+            if outputs is not None:
+                outputs.append((loss, metrics, finite, accepted, last))
+        if count is not None:
+            count.returned(moving.accumulation)
+        return moving
+
     def guided(self, profile: bytes, runs: int, mesh: Mesh, relower: Callable[[], Candidate]) -> Planned:
         """This plan with its program compiled again under the options its executable compiled under, guided
         by `profile` of `runs` runs (`Trials.profiled`) as JAX's jit guides AutoPGLE's (XLA's
@@ -764,15 +805,9 @@ class Trials:
         return outcome
 
     def profiled(self, step: Callable, planned: Planned, mesh: Mesh, runs: int) -> bytes:
-        """XLA's profile of `runs` runs of `planned`'s executable, each over the microbatches of `batch` and
-        waited on, as JAX's AutoPGLE waits on the runs it profiles
-        (`jax.experimental.profiler.get_profiled_instructions_proto`), on a trial, which `step` steps once
-        first, untraced, so what a step builds at its first call (its window, its narrow copies) is built and
-        the trace holds the executable alone; empty on a backend XLA profiles none of. A process holds one
-        profiling session at a time, so a capture of the caller's own running (`dew.Profiler`) is refused
-        (`PGLE_CAPTURE`), as a fit's window is under AutoPGLE. Borrowed trials first hold the step and its
-        commit, which they run, unsampled, to room for the copy they step beside the caller's state, refused
-        where there is none."""
+        """Profile the admitted step after its first call builds the window and compute copies.
+        A borrowed trial must fit both the moving copy and the programs that run on it. The trial
+        never samples. An empty backend profile leaves the executable alone."""
         if active_profile() is not None:
             raise RuntimeError(PGLE_CAPTURE)
         if not self.owned:
@@ -790,22 +825,11 @@ class Trials:
             stepped, *_ = step(state, self.batch)
             current, held = apart(stepped)
             parts = planned.parts(mesh)
-
-            # The window its microbatches pool apart committed as the run commits it, once it fills
-            # (`WindowCount`, the runner's).
             count = None if planned.commit is None else WindowCount(local_count(stepped.window_size))
 
             def once() -> None:
                 nonlocal current
-                if count is not None:
-                    count.read(current.accumulation)
-                for part in parts:
-                    current, *stepped = planned.executable(current, held, self.batch, part)
-                    if planned.commit is not None and count is not None and count.filled():
-                        loss, _, finite, *_ = stepped
-                        current, *_ = planned.commit.executable(current, held, loss, finite)
-                if count is not None:
-                    count.returned(current.accumulation)
+                current = planned.dispatch(current, held, self.batch, parts, count)
                 jax.block_until_ready(current)
 
             return profile_of(once, runs)
@@ -1055,7 +1079,7 @@ type Restoring = Callable[[], tuple[TrainState, bytes | None]]
 
 
 @dataclasses.dataclass
-class FitSearch[LossT, EffectsT]:
+class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
     """Choose a device plan and keep each lowered program and its admission evidence for this search.
     Forecasts order attempts. XLA and the allocator decide each fit, and the walk checks coarser splits.
     A checkpoint or recorded plan takes precedence over a cold trace forecast. Host placement and the
@@ -1326,23 +1350,23 @@ class FitSearch[LossT, EffectsT]:
             return None, False
         rung = self.rung()
         miss = self.misses.get((rung, candidates[index]))
-        above = range(index + 1, len(candidates))
-        found = None if miss is None else next((at for at in above if miss.fits_at(candidates[at])), None)
-        computed = index + 1 if miss is None else len(candidates) - 1 if found is None else found
-        read = self.gather([computed, found is not None])
+        computed, room = index + 1, None
+        if miss is not None:
+            for computed in range(index + 1, len(candidates)):
+                room = miss.room_at(candidates[computed])
+                if room >= 0:
+                    break
+        read = self.gather([computed, room is not None and room >= 0])
         chosen, predicted = max(each[0] for each in read), all(each[1] for each in read)
         # The pool chooses one split. The room at it is local to the rank that made this probe.
         probe = self.last_probe(rung, candidates[index])
         if probe is not None and not probe.fits:
             split = candidates[chosen]
+            if chosen != computed and miss is not None:
+                room = miss.room_at(split)
             probe.work["forecast"] = {"split": split, "fits": predicted, "factor": self.factor,
-                                       "scaled": None if miss is None else miss.scaled,
-                                       "headroom": None if miss is None else miss.room_at(split)}
+                                       "scaled": None if miss is None else miss.scaled, "headroom": room}
         return chosen, predicted
-
-    def current(self) -> dict[str, JSON]:
-        return rung_record(self.objective, self.xla_defaults, narrow=self.narrow, ns_group=self.ns_group,
-                           gathered=self.gathered, loop_gathered=self.loop_gathered)
 
     def rung(self) -> str:
         return json.dumps(self.current(), sort_keys=True)
@@ -1534,7 +1558,8 @@ class FitSearch[LossT, EffectsT]:
             # Its temporaries a microbatch's rows scale, as its live set states them, those it states no
             # provenance of among them (the most a split can free of them); every one where it states none.
             scaled = probe.temp if live is None else live.scaled + live.unknown
-            self.misses[(key[1], split)] = MemoryMiss(split, scaled, -headroom, self.factor)
+            self.misses[(key[1], split)] = MemoryMiss(split, scaled, -headroom, self.factor,
+                                                      None if live is None else live.profile)
             if live is not None:
                 self.live[(key[1], split)] = live
                 work["temporary_bytes"] = {**live.allocation,
@@ -1592,18 +1617,6 @@ class FitSearch[LossT, EffectsT]:
             _log.info("the run sets remat %r and compiles at it alone; dew lower target:ahead with "
                       "--target.capacity-gib plans it on its GPUs offline, at each remat "
                       "policy asked, to tell what else fits", remat)
-
-    def rung_now(self) -> Rung:
-        """Where on the ladder the objective and the search stand (`Rung`)."""
-        return Rung.of(self.objective, self.xla_defaults, self.narrow, self.ns_group, self.gathered,
-                       self.loop_gathered)
-
-    def at(self, rung: Rung) -> None:
-        """Put the objective and the search at `rung`."""
-        rung.put(self.objective)
-        self.xla_defaults, self.narrow, self.ns_group, self.gathered = (rung.xla_defaults, rung.narrow,
-                                                                         rung.ns_group, rung.gathered)
-        self.loop_gathered = rung.loop_gathered
 
     def own_defaults(self) -> tuple[bool, ...]:
         """Whether each place of the ladder is asked under the step's options alone, or under XLA's defaults
@@ -2015,7 +2028,7 @@ class FitSearch[LossT, EffectsT]:
         """The split the start's rung fits at from `candidates[first]` (`walked`, `after`), or None and where
         its walk goes on. The policy: split first, no recomputation before remat. A finer split of the start's
         rung recomputes nothing (a remat rung pays about a third of a forward again), so where every process's
-        miss computes a split above it as fitting (`MemoryMiss.fits_at`), that split is the next compile,
+        miss computes a split above it as fitting (`MemoryMiss.room_at`), that split is the next compile,
         itself a predicted fit; at its first miss that some process computes none so, the walk stops there for
         the place the start's schedule reads as fitting (`jumped`: its remat, tile and copies priced jointly),
         its next split (`after`'s) left to ask past that place's miss, with the index that missed; None where

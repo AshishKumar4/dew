@@ -1,18 +1,5 @@
-"""Real processes, a real mesh across them, and runs that die mid-epoch.
-
-Every other test in the suite simulates eight devices inside one process,
-which is the one topology a bug on the process axis cannot show up in: a mesh
-that stops at the local devices still covers every device, a pipeline that
-shards by process still yields the whole dataset, and a checkpoint still has
-one writer. These tests spawn processes that join a jax.distributed pool over a
-loopback coordinator, and SIGKILL one mid-epoch so a resume has to prove
-itself.
-
-The pool runs on CPU with the simulated eight devices split among its
-processes, so the global device count is the one the rest of the suite uses.
-The processes join through `prepare_process` from the environment a launcher
-leaves, so the production join and the rendezvous right after it are what
-every pool test runs.
+"""Run real ranks through prepare_process on an eight-device CPU mesh.
+The preemption tests SIGKILL workers mid-epoch after Orbax commits and before the next save.
 """
 
 import collections
@@ -416,77 +403,40 @@ def zoned(mode, out, *, process_id: int, **flags):
     return spawn(mode, out, process_id=process_id, environment=environment, **flags)
 
 
-@pytest.fixture(scope="module")
-def two_processes(tmp_path_factory):
-    """The topology two real processes on one 4x2 mesh report, each its clock in its own zone."""
-    return run_pool("topology", tmp_path_factory.mktemp("topology"), 2, fsdp_size=2, start=zoned)
-
-
-# --------------------------------------------------------------------------
-# The mesh across processes
-# --------------------------------------------------------------------------
-
-@pytest.mark.distributed
-def test_the_mesh_covers_every_process_in_the_pool(two_processes):
-    """A mesh that stopped at the local devices would train two models: MeshSpec.build takes jax.devices(),
-    every device of every process in a pool, which no simulated single-process run tells apart. Each process
-    names the run by process 0's clock (`run_timestamp`), in step though one names its own cache
-    (`persist_compilations`, row 15372), and checks a grid laid across the pool whole and one it holds alone
-    with none entering (`solvers.common.holds`)."""
-    refused = "sigma=0 target has no finite update: the grid ends at sigma 0"
-    first, second = two_processes
-    assert first["own_clock"] != second["own_clock"]
-    assert first["run_timestamp"] == second["run_timestamp"]
-    # Their caches named apart, neither reads one, nor votes on a read the other never asks (16011's review).
-    assert [report["cached"] for report in two_processes] == [False, False], two_processes
-    for index, report in enumerate(two_processes):
-        assert report["process_index"] == index
-        assert report["process_count"] == 2
-        assert report["device_count"] == MESH_DEVICES
-        assert report["local_device_count"] == MESH_DEVICES // 2
+def assert_topology(reports):
+    """Every rank sees all devices and agrees on admission despite its local clock and cache."""
+    processes = len(reports)
+    for index, report in enumerate(reports):
+        assert not report["cached"] and report["run_timestamp"] == reports[0]["run_timestamp"]
+        assert report["fits"] == [True, False, True] and report["refusals"] == 1
+        assert report["process_index"] == index and report["process_count"] == processes
+        assert report["device_count"] == report["mesh_devices"] == MESH_DEVICES
+        assert report["local_device_count"] == MESH_DEVICES // processes
         assert report["mesh_shape"] == {"diloco": 1, "data": MESH_DEVICES // 2, "expert": 1, "fsdp": 2,
                                         "tensor": 1, "sequence": 1, "stage": 1}
-        assert report["mesh_devices"] == MESH_DEVICES
-        assert report["mesh_process_indices"] == [0, 1]
-        assert report["grid_refusals"] == {"alone": refused if index == 0 else None, "laid": refused}
+        assert report["mesh_process_indices"] == list(range(processes))
 
 
 @pytest.mark.distributed
 def test_four_processes_build_the_same_mesh_as_two(tmp_path):
-    """Two devices per process, four processes, one mesh over all eight."""
-    reports = run_pool("topology", tmp_path, 4, fsdp_size=2, start=zoned)
-    for index, report in enumerate(reports):
-        assert not report["cached"] and report["run_timestamp"] == reports[0]["run_timestamp"]
-        assert report["fits"] == [True, False, True] and report["refusals"] == 1
-        assert report["process_index"] == index
-        assert report["local_device_count"] == MESH_DEVICES // 4
-        assert report["mesh_shape"] == {"diloco": 1, "data": MESH_DEVICES // 2, "expert": 1, "fsdp": 2,
-                                        "tensor": 1, "sequence": 1, "stage": 1}
-        assert report["mesh_process_indices"] == [0, 1, 2, 3]
+    assert_topology(run_pool("topology", tmp_path, 4, fsdp_size=2, start=zoned))
 
 
 @pytest.mark.distributed
-def test_the_global_batch_is_the_union_of_the_process_slices(two_processes):
-    """Each process hands shard_batch its own rows and gets the whole batch.
-
-    The rows a process can address have to be the ones it contributed, and the
-    two sets have to cover the global batch exactly once. A process that
-    assembled the wrong slice would train on duplicated data and never say so.
-    """
-    slices = [report["local_rows"] for report in two_processes]
-    for report in two_processes:
+def test_the_mesh_covers_every_process_in_the_pool(tmp_path):
+    """Check both rank agreement and the addressable portion of the global batch."""
+    reports = run_pool("topology", tmp_path, 2, fsdp_size=2, start=zoned)
+    assert_topology(reports)
+    assert reports[0]["own_clock"] != reports[1]["own_clock"]
+    refused = "sigma=0 target has no finite update: the grid ends at sigma 0"
+    rows = worker.BATCH // 2
+    for index, report in enumerate(reports):
+        assert report["grid_refusals"] == {"alone": refused if index == 0 else None, "laid": refused}
         assert report["batch_shape"] == [worker.BATCH, worker.RES, worker.RES, 3]
         assert report["addressable_shards"] == MESH_DEVICES // 2
-        # Its placement owns its buffer, no view of the reader's.
         assert not report["aliases_reader"] and report["preserved_rows"] == report["local_rows"]
-    assert not set(slices[0]) & set(slices[1]), "both processes hold the same rows"
-    assert sorted(slices[0] + slices[1]) == list(range(worker.BATCH))
-    assert slices[0] == list(range(worker.BATCH // 2)), "process 0 did not get its own rows"
+        assert report["local_rows"] == list(range(index * rows, (index + 1) * rows))
 
-
-# --------------------------------------------------------------------------
-# The data pipeline across processes
-# --------------------------------------------------------------------------
 
 @pytest.mark.distributed
 def test_processes_read_disjoint_shards_that_cover_the_corpus(tmp_path):
@@ -820,17 +770,19 @@ def shard_of(position: str) -> int:
     return int(re.search(r"shard_index=(\d+)", json.loads(position)["sampler"]).group(1))
 
 
-@pytest.fixture(scope="module")
-def pool_checkpoint(tmp_path_factory):
-    """A three-step fit on two processes, saved with each one's data position."""
-    directory = tmp_path_factory.mktemp("pool-checkpoint")
-    reports = run_pool("fit", directory / "out", 2, name="pool", run_dir=directory / "run",
-                       fsdp_size=2, steps=POOL_STEPS, records=RECORDS)
-    for index, report in enumerate(reports):
-        assert report["written_steps"] == [POOL_STEPS]
-        assert shard_of(report["dataset_state"]) == index
-    return {"checkpoints": worker.checkpoint_dir(directory / "run", "pool"),
-            "reports": reports}
+def saved_pool(directory, flags, *, program="fit", environment=None):
+    """Write the common three-step source for each destination topology."""
+    run = directory / "run"
+    reports = run_pool(program, directory / "out", 2, run_dir=run, steps=POOL_STEPS, **flags,
+                       **({"environment": environment} if environment else {}))
+    return run, reports
+
+
+def global_position(reports):
+    """Every rank saves the same complete cursor, including the global row count."""
+    positions = {report["dataset_state"] for report in reports}
+    assert len(positions) == 1
+    assert json.loads(positions.pop())[ENVELOPE]["records"] == POOL_STEPS * worker.BATCH
 
 
 @pytest.mark.distributed
@@ -853,66 +805,21 @@ def test_a_pools_observer_holds_every_processs_parameters_whole_at_each_observed
 
 
 @pytest.mark.distributed
-def test_a_pool_resumes_every_process_at_its_own_position(tmp_path, pool_checkpoint):
-    """A checkpoint hands each process back the position that process wrote.
-
-    The steps-mode checkpoint tests above never call fit, so they save no
-    position and this could not show up there: a checkpoint holding one
-    position, which orbax writes from process 0, hands process 0's shard to
-    process 1, and grain refuses a sampler whose shard_index is not its own.
-    Process 1 died at load and process 0 followed in its next collective.
-    With one row per process the resumed pool has to land where a pool
-    nobody stopped lands, at the same final position with the same
-    parameters.
-    """
-    shared = {"fsdp_size": 2, "steps": 2 * POOL_STEPS, "records": RECORDS}
-    resumed, whole = run_pools(
-        ("fit", tmp_path / "resumed", 2, {"name": "pool", "run_dir": pool_checkpoint["checkpoints"].parent,
-                                          **shared}),
-        ("fit", tmp_path / "whole", 2, {"name": "whole", "run_dir": tmp_path / "whole-run", **shared}))
-    for index, report in enumerate(resumed):
-        assert report["restored_step"] == POOL_STEPS
-        assert report["restored_dataset_state"] == pool_checkpoint["reports"][index]["dataset_state"]
-        assert shard_of(report["restored_dataset_state"]) == index
-        assert report["step"] == 2 * POOL_STEPS
-        assert report["dataset_state"] == whole[index]["dataset_state"]
-        assert_identical_parameters(dumped_params(tmp_path / "resumed" / f"process{index}.json"),
-                                    dumped_params(tmp_path / "whole" / f"process{index}.json"))
-
-
-@pytest.fixture(scope="module")
-def elastic_checkpoint(tmp_path_factory):
-    """A three-step fit on two processes over a compiled global order, saved."""
-    directory = tmp_path_factory.mktemp("elastic-checkpoint")
-    reports = run_pool("fit", directory / "out", 2, name="elastic", elastic=True,
-                       run_dir=directory / "run", fsdp_size=1, steps=POOL_STEPS,
-                       records=RECORDS)
-    positions = {report["dataset_state"] for report in reports}
-    assert len(positions) == 1, "the processes saved different global positions"
-    saved = json.loads(positions.pop())[ENVELOPE]
-    assert saved["records"] == POOL_STEPS * worker.BATCH
-    return {"run_dir": directory / "run", "reports": reports, "out": directory / "out"}
-
-
-@pytest.mark.distributed
-# Each process count and each way of holding the records once (its ledger row cites the test, never red).
-@pytest.mark.parametrize(("processes", "records"), [(1, "http"), (4, "resident")])
-def test_a_pool_position_resumes_on_another_process_count(tmp_path, request, records, processes):
-    """Restore a two-process global position on one or four processes with the same final parameters."""
-    resident = records == "resident"
-    saved = request.getfixturevalue("elastic_checkpoint" if resident else "online_checkpoint")
-    directory = tmp_path / "resumed-run"
-    shutil.copytree(saved["run_dir"], directory)
-    flags = {"name": "elastic", "elastic": True} if resident else {
-        "name": "online", "online": request.getfixturevalue("online_server"), "environment": ONLINE}
-    flags |= {"fsdp_size": 1, "steps": 2 * POOL_STEPS, "records": RECORDS}
-
-    compare_resumed_pool(tmp_path, directory, processes, flags, global_cursor=True)
+def test_a_pool_resumes_every_process_at_its_own_position(tmp_path):
+    """Each process resumes at its own Grain position and reaches the uninterrupted parameters."""
+    flags = {"name": "pool", "fsdp_size": 2, "records": RECORDS}
+    saved, before = saved_pool(tmp_path, flags)
+    resumed = compare_resumed_pool(tmp_path, saved, 2, flags, check=assert_identical_parameters)
+    for index, (prior, report) in enumerate(zip(before, resumed, strict=True)):
+        assert prior["written_steps"] == [POOL_STEPS]
+        assert report["restored_dataset_state"] == prior["dataset_state"]
+        assert shard_of(prior["dataset_state"]) == index
 
 
 def compare_resumed_pool(tmp_path, saved, processes, flags, *, global_cursor=False,
                          program="fit", check=assert_same_parameters):
     """Run an uninterrupted control on the destination mesh and compare every rank to its resume."""
+    flags = {**flags, "steps": 2 * POOL_STEPS}
     resumed, whole = run_pools(
         (program, tmp_path / "resumed", processes, {"run_dir": saved, **flags}),
         (program, tmp_path / "whole", processes, {"run_dir": tmp_path / "whole-run", **flags}))
@@ -926,6 +833,7 @@ def compare_resumed_pool(tmp_path, saved, processes, flags, *, global_cursor=Fal
         assert report["dataset_state"] == whole[index]["dataset_state"]
         check(dumped_params(tmp_path / "resumed" / f"process{index}.json"),
               dumped_params(tmp_path / "whole" / f"process{index}.json"))
+    return resumed
 
 
 @pytest.mark.distributed
@@ -940,18 +848,9 @@ def test_a_pool_that_mounts_its_records_at_different_paths_resumes_where_it_stop
     written.write_text("".join(json.dumps({"id": index}) + "\n" for index in range(RECORDS)))
     shutil.copy2(written, mounts / "process1" / "records.jsonl")
 
-    def flags(run_dir: Path, steps: int) -> dict:
-        return {"name": "mounted", "mounts": str(mounts), "fsdp_size": 1, "records": RECORDS,
-                "run_dir": run_dir, "steps": steps}
-
-    run_pool("fit", tmp_path / "saved", 2, **flags(tmp_path / "run", POOL_STEPS))
-    resumed, _ = run_pools(("fit", tmp_path / "resumed", 2, flags(tmp_path / "run", 2 * POOL_STEPS)),
-                           ("fit", tmp_path / "whole", 2, flags(tmp_path / "whole-run", 2 * POOL_STEPS)))
-    for index, report in enumerate(resumed):
-        assert report["restored_step"] == POOL_STEPS
-        assert report["step"] == 2 * POOL_STEPS
-        assert_same_parameters(dumped_params(tmp_path / "resumed" / f"process{index}.json"),
-                               dumped_params(tmp_path / "whole" / f"process{index}.json"))
+    flags = {"name": "mounted", "mounts": str(mounts), "fsdp_size": 1, "records": RECORDS}
+    saved, _ = saved_pool(tmp_path, flags)
+    compare_resumed_pool(tmp_path, saved, 2, flags)
 
 
 def served(request) -> None:
@@ -990,12 +889,9 @@ def test_processes_fetch_disjoint_shares_of_one_online_order(tmp_path):
 
 
 @pytest.mark.distributed
-def test_a_pool_whose_processes_fetched_other_records_is_refused_before_it_trains(tmp_path,
-                                                                                online_checkpoint):
-    """Every process of a memory read fetches the whole catalog itself. A fetch that fails for now on
-    one of them (the first GET of a url answered 503) leaves that process holding other accepted
-    records, and the pool is refused before any process trains, rather than cutting its shares from
-    two different orders."""
+@pytest.mark.shared_setup("global_orders")
+def test_a_pool_whose_processes_fetched_other_records_is_refused_before_it_trains(tmp_path, global_orders):
+    """A transient HTTP failure gives one rank a different catalog. Refuse before any update."""
     asked, lock = set(), threading.Lock()
 
     def flaky(request) -> None:
@@ -1013,8 +909,7 @@ def test_a_pool_whose_processes_fetched_other_records_is_refused_before_it_train
         reports = run_pool("fit", tmp_path / "out", 2, name="online", online=address, refusal=True,
                            observe_every=1, run_dir=tmp_path / "run", fsdp_size=1, steps=POOL_STEPS,
                            records=RECORDS, environment=ONLINE)
-    # The same pool over a server that answers every url trains (`online_checkpoint`); this one
-    # observed no step and saved none.
+    # The complete catalog trained successfully on both ranks in global_orders.
     assert [(report["refused"], report["observed"], report["written_steps"]) for report in reports] == [
         ("PoolDiffers", [], [])] * 2
 
@@ -1025,78 +920,60 @@ def online_server():
         yield address
 
 
-def online_run(directory: Path, address: str, *, shared: bool) -> dict:
-    """`elastic_checkpoint`'s fit over the same records fetched from the pool's server, saved: every
-    process fetching the whole catalog as a memory read does, one global order, or each its own
-    share (`shared`)."""
-    reports = run_pool("fit", directory / "out", 2, name="online", online=address, shared=shared or None,
-                       run_dir=directory / "run", fsdp_size=1, steps=POOL_STEPS, records=RECORDS,
-                       environment=ONLINE)
-    return {"run_dir": directory / "run", "out": directory / "out", "reports": reports}
-
-
 @pytest.fixture(scope="module")
-def online_checkpoint(tmp_path_factory, online_server):
-    saved = online_run(tmp_path_factory.mktemp("online-checkpoint"), online_server, shared=False)
-    positions = {report["dataset_state"] for report in saved["reports"]}
-    assert len(positions) == 1, "the processes saved different global positions"
-    assert json.loads(positions.pop())[ENVELOPE]["records"] == POOL_STEPS * worker.BATCH
-    return saved
+def global_orders(tmp_path_factory, online_server):
+    """Compare the two transports at the saved step before resuming each on a different mesh."""
+    root = tmp_path_factory.mktemp("orders")
+    common = {"fsdp_size": 1, "records": RECORDS}
+    flags = {"http": {**common, "name": "online", "online": online_server, "environment": ONLINE},
+             "resident": {**common, "name": "elastic", "elastic": True}}
+    for transport, options in flags.items():
+        _, reports = saved_pool(root / transport, options)
+        global_position(reports)
+    for index in range(2):
+        assert_identical_parameters(*(dumped_params(root / transport / "out" / f"process{index}.json")
+                                      for transport in flags))
+    return {name: (root / name / "run", values) for name, values in flags.items()}
 
 
 @pytest.mark.distributed
-def test_an_online_pool_trains_on_what_its_records_hold(online_checkpoint, elastic_checkpoint):
-    """Records every process fetches over HTTP train the pool as the same records held in memory do:
-    the same global batches in the same steps, to the same parameters bit for bit."""
-    for index in range(2):
-        assert_identical_parameters(dumped_params(online_checkpoint["out"] / f"process{index}.json"),
-                                    dumped_params(elastic_checkpoint["out"] / f"process{index}.json"))
+@pytest.mark.shared_setup("global_orders")
+@pytest.mark.parametrize(("processes", "records"), [(1, "http"), (4, "resident")])
+def test_a_pool_position_resumes_on_another_process_count(tmp_path, global_orders, records, processes):
+    """A global position from two processes works on one or four processes."""
+    saved, flags = global_orders[records]
+    compare_resumed_pool(tmp_path, shutil.copytree(saved, tmp_path / "run"), processes, flags,
+                         global_cursor=True)
 
 
 @pytest.mark.distributed
 def test_a_pool_fetching_its_shares_online_resumes_where_it_stopped(tmp_path, online_server):
-    """A pool whose processes each fetch their own share over HTTP saves each share's position and
-    resumes on the same processes where it stopped: the resumed pool lands where the pool nobody
-    stopped does, on its parameters bit for bit."""
-    saved = online_run(tmp_path / "saved", online_server, shared=True)
-    flags = {"name": "online", "online": online_server, "shared": True, "fsdp_size": 1,
-             "steps": 2 * POOL_STEPS, "records": RECORDS, "environment": ONLINE}
-    compare_resumed_pool(tmp_path, saved["run_dir"], 2, flags, check=assert_identical_parameters)
-
-
-def replicated_flags(steps: int) -> dict:
-    """A fit over a filtered stream read elastically (`Pipeline.elastic`): every process reads the
-    order one reads, and keeps its rows."""
-    return {"name": "replicated", "replicated": True, "fsdp_size": 1, "steps": steps,
-            "records": RECORDS}
+    """Each rank fetches and resumes its own HTTP share."""
+    flags = {"name": "online", "online": online_server, "shared": True,
+             "fsdp_size": 1, "records": RECORDS, "environment": ONLINE}
+    saved, _ = saved_pool(tmp_path, flags)
+    compare_resumed_pool(tmp_path, saved, 2, flags, check=assert_identical_parameters)
 
 
 @pytest.fixture(scope="module")
 def replicated_checkpoint(tmp_path_factory):
-    """Two processes' elastic fit over a filtered stream, saved after `POOL_STEPS` steps."""
     from dew._position import REPLICATED
 
-    directory = tmp_path_factory.mktemp("replicated-checkpoint")
-    reports = run_pool("fit", directory / "out", 2, run_dir=directory / "run",
-                       **replicated_flags(POOL_STEPS))
-    positions = {report["dataset_state"] for report in reports}
-    assert len(positions) == 1, "the processes saved different elastic positions"
-    assert REPLICATED in json.loads(positions.pop())
-    return directory / "run"
+    flags = {"name": "replicated", "replicated": True, "fsdp_size": 1, "records": RECORDS}
+    saved, reports = saved_pool(tmp_path_factory.mktemp("replicated"), flags)
+    position, = {report["dataset_state"] for report in reports}
+    assert REPLICATED in json.loads(position)
+    return saved, flags
 
 
 @pytest.mark.distributed
 @pytest.mark.shared_setup("replicated_checkpoint")
 @pytest.mark.parametrize("processes", [1, 4])
 def test_an_elastic_filtered_stream_resumes_on_another_process_count(tmp_path, replicated_checkpoint,
-                                                                      processes):
-    """A filtered stream read per share resumes only on the shares that saved it. Read elastically,
-    the position two processes saved is every process's, and one process or four resume from it:
-    they land where a pool of their own size that nobody stopped lands, its data position and its
-    parameters, since both read the batches one process reads."""
-    directory = tmp_path / "resumed-run"
-    shutil.copytree(replicated_checkpoint, directory)
-    compare_resumed_pool(tmp_path, directory, processes, replicated_flags(2 * POOL_STEPS))
+                                                                     processes):
+    """A filtered stream with an elastic cursor resumes at the same rows on a different mesh."""
+    saved, flags = replicated_checkpoint
+    compare_resumed_pool(tmp_path, shutil.copytree(saved, tmp_path / "run"), processes, flags)
 
 
 PACKED_SEQ_LEN = 15
@@ -1107,16 +984,11 @@ def packed_checkpoint(tmp_path_factory):
     """A three-step fit on two processes over the packed training stream."""
     directory = tmp_path_factory.mktemp("packed-checkpoint")
     corpus = document_corpus(directory / "corpus", 48, length=PACKED_SEQ_LEN)
-    reports = run_pool("packed_fit", directory / "out", 2, name="packed",
-                       run_dir=directory / "run", fsdp_size=1, steps=POOL_STEPS,
-                       tokens=corpus.train, seq_len=PACKED_SEQ_LEN,
-                       environment={"DEW_RUNG_RECORDS": str(directory / "rungs")})
-    positions = {report["dataset_state"] for report in reports}
-    assert len(positions) == 1, "the processes saved different global positions"
-    saved = json.loads(positions.pop())[ENVELOPE]
-    assert saved["records"] == POOL_STEPS * worker.BATCH
-    # The token store states its documents' lengths, so the run reads it through a plan over the
-    # whole store (`PackedSource`), and no Pack stage is left to run per share.
+    flags = {"name": "packed", "tokens": corpus.train, "seq_len": PACKED_SEQ_LEN, "fsdp_size": 1}
+    saved, reports = saved_pool(directory, flags, program="packed_fit",
+                                environment={"DEW_RUNG_RECORDS": str(directory / "rungs")})
+    global_position(reports)
+    # Packing runs once over all documents, before partitioning the windows.
     from dew.data import presets
     from dew.data.analysis import _promoted
     from dew.data.packing import PackedSource
@@ -1128,22 +1000,17 @@ def packed_checkpoint(tmp_path_factory):
     read = _promoted(train)
     assert isinstance(read.source, PackedSource) and isinstance(read.source.plan.pack, Pack)
     assert not any(isinstance(stage, Pack) for stage in read.stages)
-    return {"run_dir": directory / "run", "corpus": corpus, "reports": reports, "rungs": directory / "rungs"}
+    return saved, flags, reports, directory / "rungs"
 
 
 @pytest.mark.distributed
 @pytest.mark.shared_setup("packed_checkpoint")
 @pytest.mark.parametrize("processes", [1, 4])
-def test_a_packed_pool_position_resumes_on_another_process_count(tmp_path,
-                                                                 packed_checkpoint,
-                                                                 processes):
+def test_a_packed_pool_position_resumes_on_another_process_count(tmp_path, packed_checkpoint, processes):
     """Global windows, cursor and trained weights survive a change of process count."""
-    directory = tmp_path / "resumed-run"
-    shutil.copytree(packed_checkpoint["run_dir"], directory)
-    flags = {"name": "packed", "fsdp_size": 1, "steps": 2 * POOL_STEPS,
-             "tokens": packed_checkpoint["corpus"].train, "seq_len": PACKED_SEQ_LEN}
-
-    compare_resumed_pool(tmp_path, directory, processes, flags, global_cursor=True, program="packed_fit")
+    saved, flags, _, _ = packed_checkpoint
+    compare_resumed_pool(tmp_path, shutil.copytree(saved, tmp_path / "run"), processes, flags,
+                         global_cursor=True, program="packed_fit")
 
 
 @pytest.mark.distributed
@@ -1152,14 +1019,12 @@ def test_a_packed_pool_reads_the_windows_one_process_reads(tmp_path, packed_chec
     """A packed run's windows agree across process counts and a later pool starts at the saved remat."""
     from dew.training.rungs import keep_rung
 
-    flags = {"name": "packed", "fsdp_size": 1, "steps": POOL_STEPS,
-             "tokens": packed_checkpoint["corpus"].train, "seq_len": PACKED_SEQ_LEN}
+    _, options, pool, rungs = packed_checkpoint
+    flags = {**options, "steps": POOL_STEPS}
     single = run_worker("packed_fit", tmp_path / "single.json", devices=MESH_DEVICES,
                         run_dir=tmp_path / "single-run", **flags)
-    pool = packed_checkpoint["reports"]
     assert all(report["first"] is None for report in pool)
-    # Give the same program a non-default recorded choice, keeping the original per-rank keys.
-    for path in packed_checkpoint["rungs"].glob("*.json"):
+    for path in rungs.glob("*.json"):
         saved = json.loads(path.read_text())
         keep_rung(tmp_path / path.name, saved["key"], {**saved["rung"], "remat": "minimal"})
     warm = run_pool("packed_fit", tmp_path / "again", 2, run_dir=tmp_path / "fresh-run",
@@ -1243,84 +1108,41 @@ def first_batch_after(position: str) -> list[int]:
     return worker.batch_records(next(iterator))
 
 
-@pytest.fixture(scope="module")
-def whole_run(tmp_path_factory):
-    """One nine-step run that nothing interrupts, as the yardstick."""
-    directory = tmp_path_factory.mktemp("whole")
-    out = directory / "whole.json"
-    report = run_worker("fit", out, **fit_flags(directory / "run", name="whole"))
-    assert report["step"] == STEPS
-    return {**report, "params": dumped_params(out)}
-
-
-@pytest.fixture(scope="module")
-def killed_run(tmp_path_factory) -> Path:
-    """The run directory of a run killed after five steps, three of them committed: the preemption both
-    resumes start from, each from a copy of it."""
-    directory = tmp_path_factory.mktemp("killed-run")
-    run_dir = directory / "run"
-    blocked = channel(directory / "blocked")
-    killed = spawn("fit", directory / "killed.json",
-                   **fit_flags(run_dir, block_after=BLOCK_AFTER, notify=blocked))
-    [handed] = told([(killed, blocked)])
-    assert killed.returncode == -signal.SIGKILL, "the run was not preempted"
-    assert handed == BLOCK_AFTER, "the run did not get past its checkpoint"
-    assert committed_steps(worker.checkpoint_dir(run_dir, "preempt")) == [SAVE_EVERY], \
-        "the kill was not mid-epoch"
-    return run_dir
-
-
 @pytest.mark.slow
-@pytest.mark.shared_setup("killed_run")
-def test_a_killed_run_resumes_on_the_batch_after_its_checkpoint(tmp_path, whole_run, killed_run):
-    """A preempted run redoes the work it never checkpointed, and no more.
+def test_a_killed_run_resumes_on_the_batch_after_its_checkpoint(tmp_path):
+    """Resume from the first kill, then repeat with a second kill after the next commit."""
+    whole = tmp_path / "whole.json"
+    expected = run_worker("fit", whole, **fit_flags(tmp_path / "control", name="whole"))
+    assert expected["step"] == STEPS
 
-    The killed process trained five steps and had committed three, so the
-    resume has to open on the fourth batch, not on the sixth (the two steps
-    whose work was never saved) and not on the first. It then has to land on
-    the parameters of the run nobody killed, bit for bit.
-    """
-    run_dir = tmp_path / "run"
-    shutil.copytree(killed_run, run_dir)
-    resumed = run_worker("fit", tmp_path / "resumed.json", **fit_flags(run_dir))
-    position = resumed["restored_dataset_state"]
-    assert position is not None, "the checkpoint carries no position for the data pipeline"
-    assert resumed["restored_step"] == SAVE_EVERY
-    assert json.loads(position)["last_seen_indices"] == {
-        "0": SAVE_EVERY * worker.BATCH - 1}, "the checkpoint holds the wrong position"
-    assert first_batch_after(position) == list(
-        range(SAVE_EVERY * worker.BATCH, (SAVE_EVERY + 1) * worker.BATCH))
+    def interrupt(run, after):
+        blocked = channel(run.with_suffix(".fifo"))
+        process = spawn("fit", run.with_suffix(".json"), **fit_flags(run, block_after=after, notify=blocked))
+        [handed] = told([(process, blocked)])
+        assert handed == after
+        assert process.returncode == -signal.SIGKILL
+        return committed_steps(worker.checkpoint_dir(run, "preempt"))
 
-    assert resumed["step"] == STEPS
-    # Same final position means the same batches were consumed overall, in the
-    # same order, with the two uncommitted ones redone, not skipped.
-    assert resumed["dataset_state"] == whole_run["dataset_state"]
-    assert_identical_parameters(dumped_params(tmp_path / "resumed.json"), whole_run["params"])
+    def finish(run, step):
+        out = run.with_suffix(".resumed.json")
+        resumed = run_worker("fit", out, **fit_flags(run))
+        assert resumed["restored_step"] == step and resumed["step"] == STEPS
+        assert resumed["dataset_state"] == expected["dataset_state"]
+        assert_identical_parameters(dumped_params(out), dumped_params(whole))
+        return resumed["restored_dataset_state"]
 
-
-@pytest.mark.slow
-@pytest.mark.shared_setup("killed_run")
-def test_two_preemptions_in_one_epoch_still_land_where_the_whole_run_did(tmp_path, whole_run, killed_run):
-    """Resuming a resume has to work: a rerun into the run's own directory
-    continues from the last step that landed, so two kills and two resumes
-    still end where the run nobody killed ended.
-    """
-    run_dir = tmp_path / "run"
-    shutil.copytree(killed_run, run_dir)
-    checkpoints = worker.checkpoint_dir(run_dir, "preempt")
-
-    # The second window: three more steps, a checkpoint at six, killed again.
-    blocked = channel(tmp_path / "blocked-second")
-    second = spawn("fit", tmp_path / "second.json",
-                   **fit_flags(run_dir, block_after=SAVE_EVERY, notify=blocked))
-    told([(second, blocked)])
-    assert second.returncode == -signal.SIGKILL
-    assert committed_steps(checkpoints)[-1] == 2 * SAVE_EVERY, "the run was not killed mid-epoch"
-
-    third = run_worker("fit", tmp_path / "third.json", **fit_flags(run_dir))
-    assert third["step"] == STEPS
-    assert third["dataset_state"] == whole_run["dataset_state"]
-    assert_identical_parameters(dumped_params(tmp_path / "third.json"), whole_run["params"])
+    source = tmp_path / "source"
+    committed_first = interrupt(source, BLOCK_AFTER)
+    assert committed_first == [SAVE_EVERY]
+    position = finish(shutil.copytree(source, tmp_path / "first"), SAVE_EVERY)
+    assert position is not None
+    assert json.loads(position)["last_seen_indices"] == {"0": SAVE_EVERY * worker.BATCH - 1}
+    start = SAVE_EVERY * worker.BATCH
+    assert first_batch_after(position) == list(range(start, start + worker.BATCH))
+    second = shutil.copytree(source, tmp_path / "second")
+    committed_again = interrupt(second, SAVE_EVERY)
+    assert committed_again[-1] == 2 * SAVE_EVERY
+    finish(second, 2 * SAVE_EVERY)
 
 
 # --------------------------------------------------------------------------
@@ -1480,23 +1302,13 @@ def test_a_killed_pool_resumes_from_the_newer_local_checkpoint(tmp_path, killed_
     assert {name: after[name] for name in before} == before
 
 
-@pytest.fixture(scope="module")
-def killed_split_pool(tmp_path_factory):
-    """The killed pool run (`killed_pool`) with fsdp over every device of the pool, so each process holds
-    half of each sharded variable, and its local step half the state, of which the other holds no copy."""
-    return killed_pool(tmp_path_factory.mktemp("killed-split"), fsdp_size=MESH_DEVICES)
-
-
 @pytest.mark.distributed
-def test_a_survivors_newer_local_step_gives_way_to_the_one_its_resumed_pool_writes(tmp_path,
-                                                                                   killed_split_pool):
-    """Where each process holds half the state, no survivor holds a lost process's shards, so a pool
-    missing one process's local step resumes, every process, from persistent step six. Process 0's
-    local step eight, from the run the kill cut short, gives way to the one the resumed run writes,
-    which Orbax refuses to write beside it, and the pool lands on the data position and parameters of
-    the run nobody killed (row 5219)."""
-    directory = tmp_path / "killed"
-    shutil.copytree(killed_split_pool, directory)
+def test_a_survivors_newer_local_step_gives_way_to_the_one_its_resumed_pool_writes(
+        tmp_path, tmp_path_factory):
+    """A missing nonreplicated shard forces a persistent restart at six.
+    Local step eight must be replaced and the pool must reach the uninterrupted result."""
+    killed = killed_pool(tmp_path_factory.mktemp("killed-split"), fsdp_size=MESH_DEVICES)
+    directory = shutil.copytree(killed, tmp_path / "killed")
     shutil.rmtree(directory / "local" / "process1")
     flags = {"fsdp_size": MESH_DEVICES}
     whole, resumed = run_pools(("fit", tmp_path / "whole", 2, local_flags(tmp_path / "whole-run", **flags)),
