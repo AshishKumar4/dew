@@ -87,6 +87,7 @@ from dew.nn.kernels.options import (
     OuterProgram,
     attempting,
     collecting,
+    compiled_output_shapes,
     owned_program,
     program_digest,
     program_name,
@@ -1998,7 +1999,7 @@ def _results_programs[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], start:
                                window)
     with _collected(programs, lambda executable: 0):
         for step in steps:
-            moving, loss, aux, finite, accepted, committed = shapes_of(step.out_info)
+            moving, loss, aux, finite, accepted, committed = compiled_output_shapes(step)
             # As the step runs it: its whole where it is split (`StepCompiler.runner`).
             if split > 1:
                 with trainer._traced_on(trainer.device_mesh):
@@ -2014,7 +2015,7 @@ def _results_programs[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], start:
                 copied(together(moving, frozen))
     if trainer._staging.stages == 1:
         # One stage's fit unstacks its returned state onto its stored layers (`Trainer.fit`, row 7322).
-        moving = shapes_of(planned.executable.out_info)[0]
+        moving = compiled_output_shapes(planned.executable)[0]
         with _collected(programs, _arguments):
             trainer._staging.stored(dataclasses.replace(together(moving, frozen), compute=None),
                                     consumed=True)
