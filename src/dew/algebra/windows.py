@@ -642,9 +642,10 @@ def _normal(high, low, exponent):
     return moved.significand, power2(low, -moved.exponent, reach=_REACH), exponent + moved.exponent
 
 
-def _quotient(numerator, denominator, *, normal: bool = False):
-    """A double float's quotient by another's (`_summed`'s): the high parts' quotient as the run's numerics
-    divide (`scaled.divided`: correctly rounded under the accurate forms) and its exact residual
+def _quotient(numerator, denominator, *, normal: bool = False, accurate: bool):
+    """A double float's quotient by another's (`_summed`'s): the high parts' quotient as its call's forms
+    divide (`accurate`, bound where the call is made: `scaled.divided`, correctly rounded where true) and
+    its exact residual
     (`two_product`) giving the low part, which carries whatever the high part's rounding left,
     `(high, low, exponent)`; zero over a zero denominator (a row of no mass). The denominator taken as it is
     where `normal` (a power past the first, `_raised`'s: its normal form itself)."""
@@ -652,7 +653,7 @@ def _quotient(numerator, denominator, *, normal: bool = False):
     d_high, d_low, d_exponent = denominator if normal else _normal(*denominator)
     none = d_high == 0
     divisor = jnp.where(none, 1.0, d_high).astype(n_high.dtype)
-    quotient = scaled.divided(n_high, divisor)
+    quotient = scaled.divided(n_high, divisor, accurate=accurate)
     product, residual = two_product(quotient, divisor)
     low = (((n_high - product) - residual) + n_low - quotient * d_low) / divisor
     return (jnp.where(none, 0.0, quotient), jnp.where(none, 0.0, low),

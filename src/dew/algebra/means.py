@@ -154,18 +154,19 @@ units each call's."""
 
 @contracted("test_the_convex_mean_holds_every_order")
 def merged_output(outputs: jax.Array, totals: jax.Array, anchors: jax.Array, units: Units,
-                  axis: int) -> jax.Array:
+                  axis: int, *, accurate: bool | None = None) -> jax.Array:
     """Finished states' merged output (the module's law): `outputs` `[..., K, ..., D]` along `axis` (each a
     row's mean over its `D` channels), `totals` and `anchors` the rows' `[..., K, ...]` in the walk's
     `units` (`Units`, a value: `ratio_p` keys its compiled programs on it). A state of no total adds
     nothing; a row of none is 0. One ratio (`ratio_p`), held to the hull of the outputs of positive mass
-    (its value alone); its derivative the ratio's at every order."""
+    (its value alone); its derivative the ratio's at every order. `accurate` its division's forms
+    (`Ratio.accurate`), the run's where None."""
     axis = axis % jnp.ndim(totals)
     # The law's mean's operands (`_MEAN`'s: outputs, totals, anchors, the joined anchor, `_weighed`'s) and
     # where each state holds mass, laid along the outputs' channels.
     held = _weighed(jnp.asarray(totals, outputs.dtype), jnp.asarray(anchors, outputs.dtype), axis)
     laid, operands = _laid_mean(outputs, *held)
-    mean = ratio(operands, dataclasses.replace(_MEAN, axis=axis, units=units))
+    mean = ratio(operands, dataclasses.replace(_MEAN, axis=axis, units=units, accurate=accurate))
     return _in_hull(mean, operands[0], laid, axis)
 
 
@@ -185,8 +186,8 @@ def _in_hull(mean, outputs, laid, axis: int) -> jax.Array:
     return mean + jax.lax.stop_gradient(held - mean)
 
 
-def merged_total(totals: jax.Array, anchors: jax.Array, units: Units,
-                 axis: int) -> tuple[jax.Array, jax.Array]:
+def merged_total(totals: jax.Array, anchors: jax.Array, units: Units, axis: int, *,
+                 accurate: bool | None = None) -> tuple[jax.Array, jax.Array]:
     """Finished states' merged total (`merged_output`'s `W`) and the anchor it is landed at: `(total,
     anchor)`. The anchor is the joined one (the largest of the states holding a total), but where the
     masses' sum there passes fp32's largest, where it is one above it by more than the powers of two the sum
@@ -200,7 +201,7 @@ def merged_total(totals: jax.Array, anchors: jax.Array, units: Units,
     axis = axis % totals.ndim
     unsettled = _unsettled(totals, anchors, axis)
     _, totals, anchors, joined = _weights(totals, anchors, _settled(unsettled))
-    form = _total_form(axis, units)
+    form = dataclasses.replace(_total_form(axis, units), accurate=accurate)
     # The masses' sum at the joined anchor as the total sums and lands it (`_ratio_sum`), the one sum the
     # landing reads: a sequential rounded sum lost three masses of 2^102 beside the format's largest the
     # ratio keeps, which then landed past it.
@@ -287,7 +288,7 @@ def _landing(units: Units, joined: jax.Array, masses, axis: int) -> jax.Array:
     return jnp.where(shift > 0, jnp.where(jnp.isfinite(safe), safe, held), joined)
 
 
-def _merged_state_value(outputs, totals, anchors, *, units: Units, axis: int):
+def _merged_state_value(outputs, totals, anchors, *, units: Units, axis: int, accurate: bool):
     """Finished states' merged output, total and the anchor the total is landed at (`merged_state`), a chunk
     of the states at a time (`merged_state_chunked`, its loads `_arrays`'s): `merged_output`'s and
     `merged_total`'s values bit for bit, its operands laid as `merged_state` binds them. Its derivative its
@@ -299,10 +300,10 @@ def _merged_state_value(outputs, totals, anchors, *, units: Units, axis: int):
         (totals, anchors, outputs), valid = load(c)
         return outputs, totals, anchors, valid
 
-    return merged_state_chunked(chunk, chunks, units, axis)
+    return merged_state_chunked(chunk, chunks, units, axis, accurate=accurate)
 
 
-def merged_state_chunked(load, chunks: int, units: Units, axis: int):
+def merged_state_chunked(load, chunks: int, units: Units, axis: int, *, accurate: bool | None = None):
     """Finished states' merged output, total and the anchor the total lands at (`merged_state`'s values) of
     states `load(c)` gives `chunks` at a time: each `(outputs, totals, anchors, valid)`, a chunk of the
     states along `axis` (`chunk_width` of them; the slots `valid`, laid as the totals are, does not hold
@@ -312,7 +313,12 @@ def merged_state_chunked(load, chunks: int, units: Units, axis: int):
     row whatever the states: a pass joining the anchors of the states of mass and reading their outputs'
     hull (order-free); the mean's two sums and the masses' (`_streamed`, its two passes), the masses' sum
     landing the total; and where that landing moves, the total's sum at it (`lax.cond`, its two passes
-    again)."""
+    again). The mean's quotient divides as `accurate` states (`windows._quotient`), the run's numerics'
+    where None, read where a kernel traces it."""
+    if accurate is None:
+        from dew.nn.kernels.generation import numerics
+
+        accurate = numerics().forms == "accurate"
     outputs, totals, _, _ = load(0)
     dtype = outputs.dtype
     without = tuple(size for place, size in enumerate(totals.shape) if place != axis)
@@ -351,7 +357,7 @@ def merged_state_chunked(load, chunks: int, units: Units, axis: int):
     mean = dataclasses.replace(_MEAN, axis=axis, units=units)
     numerator, masses = _streamed(weighed, chunks, [_Sum(mean.numerator, axis, (), count),
                                                     _Sum(mean.denominator, axis, (), count)], units)
-    merged = jnp.broadcast_to(_landed(_quotient(numerator, masses), dtype), channels)
+    merged = jnp.broadcast_to(_landed(_quotient(numerator, masses, accurate=accurate), dtype), channels)
     # The masses' sum a row (the mean's denominator, laid along the outputs' channels, one) as the total's.
     masses = tuple(jnp.reshape(part, without) for part in masses)
     landing = _landing(units, joined, masses, axis)
@@ -376,24 +382,25 @@ def merged_state_chunked(load, chunks: int, units: Units, axis: int):
     return merged + jax.lax.stop_gradient(hull - merged), total, anchor
 
 
-def _merged_state_parts(outputs, totals, anchors, *, units: Units, axis: int):
+def _merged_state_parts(outputs, totals, anchors, *, units: Units, axis: int, accurate: bool):
     """Finished states' merged output, total and the anchor the total is landed at (`merged_state`) as its
     parts compute them, `merged_output`'s and `merged_total`'s primitives, whose derivative rules its own
     reads (`_merged_state_jvp`); its value (`_merged_state_value`) theirs bit for bit."""
-    total, anchor = merged_total(totals, anchors, units, axis)
-    return merged_output(outputs, totals, anchors, units, axis), total, anchor
+    total, anchor = merged_total(totals, anchors, units, axis, accurate=accurate)
+    return merged_output(outputs, totals, anchors, units, axis, accurate=accurate), total, anchor
 
 
-def _merged_state_abstract(outputs, totals, anchors, *, units: Units, axis: int):
+def _merged_state_abstract(outputs, totals, anchors, *, units: Units, axis: int, accurate: bool):
     """The merged state's result types (`_without_axis`): the output's the outputs', the total's and its
     anchor's the totals', their layout one (`merged_state`), each varying along every manual axis an operand
     its value reads varies along (`scaled.varying`): the output reads all three, the total and its anchor
     the totals and anchors."""
+    del units, accurate
     total = scaled.varying(_without_axis(totals, axis), totals, anchors)
     return scaled.varying(_without_axis(outputs, axis), outputs, totals, anchors), total, total
 
 
-def _merged_state_jvp(primals, tangents, *, units: Units, axis: int):
+def _merged_state_jvp(primals, tangents, *, units: Units, axis: int, accurate: bool):
     """`merged_state_p`'s derivative, its parts' (`_merged_state_parts`: `merged_output`'s and
     `merged_total`'s primitives'), along the operands that move alone: one whose tangent is a symbolic zero
     is held, never moved by an instantiated zero, as the separate primitives hold it (`_ratio_jvp` reads a
@@ -405,7 +412,7 @@ def _merged_state_jvp(primals, tangents, *, units: Units, axis: int):
         operands = list(primals)
         for index, operand in zip(moving, moved, strict=True):
             operands[index] = operand
-        return _merged_state_parts(*operands, units=units, axis=axis)
+        return _merged_state_parts(*operands, units=units, axis=axis, accurate=accurate)
 
     values, moved = jax.jvp(value, tuple(primals[index] for index in moving),
                             tuple(tangents[index] for index in moving))
@@ -434,7 +441,11 @@ def merged_state(outputs: jax.Array, totals: jax.Array, anchors: jax.Array, unit
     totals, anchors = (jnp.broadcast_to(x, layout) for x in (totals, anchors))
     outputs = jnp.broadcast_to(outputs, jnp.broadcast_shapes(
         outputs.shape, layout + (1,) * (outputs.ndim - len(layout))))
-    return tuple(merged_state_p.bind(outputs, totals, anchors, units=units, axis=axis % totals.ndim))
+    from dew.nn.kernels.generation import numerics
+
+    # Its division the run's forms where the call is made, bound so its lowering divides as they did.
+    return tuple(merged_state_p.bind(outputs, totals, anchors, units=units, axis=axis % totals.ndim,
+                                     accurate=numerics().forms == "accurate"))
 
 
 _FINISHED = Ratio(((1.0, (("v", 0),)),), ((1.0, (("v", 1),)),), 0, reduced=True, units=Units())

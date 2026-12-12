@@ -85,3 +85,35 @@ def test_a_float64_merge_keeps_what_float64_holds(way):
         outputs = np.asarray([[2.0 ** 900], [-(2.0 ** 900)], [2.0 ** -900]])
         merged = _ways(_merge, "a float64 merge")[way](outputs, np.ones(3), np.zeros(3))
         assert np.asarray(merged).tolist() == [2.0 ** -900 / 3]
+
+
+@pytest.mark.parametrize("staged", ["merged state", "merged output"])
+def test_a_staged_merges_division_is_its_calls_forms_whatever_context_lowers_it(staged):
+    """A merge's quotient (a merged state's one operation, a merged output's ratio) traced under the accurate
+    forms lowers to their correctly rounded division wherever it is lowered, and one traced under the default
+    forms to the backend's own inside an accurate scope: the forms are bound where the call is made."""
+    import contextlib
+
+    from dew.nn.kernels.generation import run_precision
+    from dew.nn.numerics import Numerics
+
+    def merge(outputs, totals, anchors):
+        if staged == "merged state":
+            return means.merged_state(outputs, totals, anchors, windows.Units(), 0)
+        return means.merged_output(outputs, totals, anchors, windows.Units(), 0)
+
+    shapes = (jax.ShapeDtypeStruct((3, 4), jnp.float32), jax.ShapeDtypeStruct((3,), jnp.float32),
+              jax.ShapeDtypeStruct((3,), jnp.float32))
+
+    def lowered(traced_accurate: bool, lowered_accurate: bool) -> str:
+        def scope(accurate: bool):
+            return run_precision(Numerics(forms="accurate")) if accurate else contextlib.nullcontext()
+
+        with scope(traced_accurate):
+            traced = jax.jit(merge).trace(*shapes)
+        with scope(lowered_accurate):
+            return traced.lower().as_text()
+
+    assert lowered(True, False) == lowered(True, True)
+    assert lowered(False, True) == lowered(False, False)
+    assert lowered(True, True) != lowered(False, False)
