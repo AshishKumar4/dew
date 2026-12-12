@@ -73,6 +73,41 @@ def test_a_router_counts_no_slots_of_several_rows_or_off_its_fused_launch():
 
 
 @COMPILES_ON_CPU
+def test_an_expert_gate_and_indexer_keep_complete_token_rows_on_each_device():
+    """FSDP training geometry. Only the 2 local sequences enter each device's launches."""
+    from flax import linen as nn
+    from jax.sharding import PartitionSpec
+    from kernel_compile import Expected, lowered_for
+    from sharded import collectives
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.qsa import QSA, QSAIndexer
+
+    router = Router(num_experts=256, in_features=2048, top_k=8, normalize_weights=True)
+    indexer = QSAIndexer(QSA(4, 128, 2048, 4), dtype=jnp.bfloat16)
+
+    def heads(module, x):
+        query, key = module(x)
+        return query, module.pooled(key)
+
+    def layer(x, gate, params):
+        return router.apply(gate, x), indexer.apply(params, x, method=heads)
+
+    x = jax.ShapeDtypeStruct((16, 1536, 2048), jnp.bfloat16)
+    key = jax.random.key(0)
+    gate = jax.eval_shape(router.init, key, x)
+    params = jax.eval_shape(lambda x: indexer.init(key, x, method=heads), x)
+    placement = Expected((("fsdp", 8),), (PartitionSpec("fsdp"), None, None), frozenset())
+    with nn.logical_axis_rules(DEFAULT_RULES), generation.routes() as routes:
+        lowered = lowered_for(layer, (x, gate, params), "sm103", placement)
+    assert not collectives(lowered.compile())
+    calls = kernel_calls(lowered)
+    assert any(call.name == "router" and (3072, 256) in call.operands for call in calls), routes
+    assert sum(call.name.startswith("rms_norm_forward") for call in calls) == 2, routes
+
+
+@COMPILES_ON_CPU
 def test_a_b1_moe_step_reads_its_routers_counts_and_counts_no_slots_again():
     """An MoE layer's one-token decode step compiled for a compile-only H100 (`kernel_compile.lowered_for`),
     its router fused: the dispatch's group sizes are the router's counts (row 14176), so the step's

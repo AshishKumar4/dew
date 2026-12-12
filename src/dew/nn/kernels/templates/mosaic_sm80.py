@@ -844,8 +844,9 @@ class MmaIssuer(mosaic.Issuer[jax.Array]):
         # wide so priced took 64 x 320 tiles (one row warp) that spilled.
         if rows > self.m_warps * self.rows:
             return columns
-        per_load = 2 if self._matrix_loads else 1
-        return min(columns, self.atom_columns * per_load * (1 + self.operand_steps_ahead))
+        # A scalar TF32 load feeds one column atom. Its lookahead is already in the live depth.
+        atoms = 2 * (1 + self.operand_steps_ahead) if self._matrix_loads else 1
+        return min(columns, self.atom_columns * atoms)
 
     def rhs_fragment_depth(self, depth: int, *, transposed: bool = False, swizzle: int | None = None) -> int:
         # A transposed stage's rows are its depth: a load takes a whole swizzle tile of it (`products`), one
@@ -863,6 +864,10 @@ class MmaIssuer(mosaic.Issuer[jax.Array]):
         # in registers, and a recurrence backward's 64-deep transposed reads compiled spill-free at it. A
         # retained one is read again by a later product and keeps its whole granule (`_query_key_held`).
         instruction = self.fragment_depth(depth)
+        # _all_but_last loads the next slice before _mma rounds the current one to TF32.
+        # For scalar loads a single instruction's granule therefore understates the live K span.
+        if not self._matrix_loads and loaded == instruction:
+            retained = True
         if transposed and not retained and loaded == depth == 2 * instruction:
             return instruction
         return super().operand_live_depth(depth, loaded, retained=retained, transposed=transposed)

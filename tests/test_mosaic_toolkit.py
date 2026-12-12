@@ -16,7 +16,7 @@ from kernel_compile import gate_generations, lowered_for, stated_outputs
 from reference_error import ahead_arm, equations
 
 from dew.nn import programs
-from dew.nn.kernels import generation, launches, targets
+from dew.nn.kernels import generation, launches, targets, tuning
 from dew.nn.kernels.templates import (
     across,
     block_reads,
@@ -40,6 +40,12 @@ INTERPRETED = plgpu.InterpretGPUParams()
 """Mosaic GPU's own interpreter, which models warpgroups, barriers and shared memory."""
 TILES = 3
 STAGES = 2
+
+
+def _one_program(family, name, body, out, interpret):
+    """One consumer warpgroup, one program, on the same grid for each product and staging exercise."""
+    return family.kernel(body, out_type=out, grid=(1,), grid_names=("programs",), consumers=1,
+                         interpret=interpret, name=name)
 
 
 def _first_step(tile):
@@ -576,14 +582,25 @@ def _persisted_products(x, w, *, family, interpret, rows: int | None = None, res
                          interpret=interpret, name="persisted", resident=resident)(x, w)
 
 
-def _persisted_operands(rows: int):
-    """Small integers, so every tile's product is exact in fp32 whatever its order: NumPy's (a GPU tier's
-    prepare computes on no device, row 8932)."""
-    rng = np.random.default_rng(2)
+def _persisted_shapes(rows: int):
     depth = PERSISTED_STEPS * PERSISTED_DEPTH
-    x = rng.integers(-4, 4, (PERSISTED_TILES * rows, depth)).astype(jnp.bfloat16)
-    w = rng.integers(-4, 4, (depth, 128)).astype(jnp.bfloat16)
-    return x, w
+    return (jax.ShapeDtypeStruct((PERSISTED_TILES * rows, depth), jnp.bfloat16),
+            jax.ShapeDtypeStruct((depth, 128), jnp.bfloat16))
+
+
+def _persisted_operands(rows: int):
+    """Exact integer products. The GPU tier draws on the host during prepare."""
+    rng = np.random.default_rng(2)
+    return tuple(rng.integers(-4, 4, spec.shape).astype(spec.dtype) for spec in _persisted_shapes(rows))
+
+
+@pytest.fixture(scope="module")
+def persistent_b200():
+    from dew.nn.kernels.templates import mosaic_sm100
+
+    shapes = _persisted_shapes(mosaic_sm100.RINGS.rows)
+    call = functools.partial(_persisted_products, family=mosaic_sm100.RINGS, interpret=False)
+    return lowered_for(call, shapes, "sm100"), shapes
 
 
 def _persisted_expected(x, w, rows: int) -> np.ndarray:
@@ -621,16 +638,9 @@ def test_a_kernel_derives_its_registers_and_stage_depth_on_its_target():
             assert generation.device_generation() == ambient
 
 
-def test_a_kernels_outputs_stated_as_its_operands_axes_are_stated_on_its_call():
-    """An output its operands' axes state (`outputs.output`) takes their shape, and its call states the
-    dimensions each descends from (`outputs.OUTPUT_DIMS`), which a compile's live buffers read; lowered for
-    a B200 and, the TPU core's, interpreted."""
-    from dew.nn.kernels.templates import mosaic_sm100
-
-    family = mosaic_sm100.RINGS
-    x, w = (jax.ShapeDtypeStruct(each.shape, each.dtype) for each in _persisted_operands(family.rows))
-    persisted = functools.partial(_persisted_products, family=family, interpret=False)
-    lowered = lowered_for(persisted, (x, w), "sm100")
+def test_a_kernels_outputs_stated_as_its_operands_axes_are_stated_on_its_call(persistent_b200):
+    """Both the result shape and its provenance in the operands survive lowering."""
+    lowered, (x, w) = persistent_b200
     assert lowered.out_info.shape == (x.shape[0], w.shape[1])
     assert [dims for _, dims in stated_outputs(lowered) if dims is not None] == [[[[[0, 0]], [[1, 1]]]]]
 
@@ -655,23 +665,16 @@ def test_a_few_rows_lower_on_every_bundle_their_device_issues(generation_name, r
     """A decode step's few rows lower on each bundle `bundles.layouts` composes for them (mma.sync on TMA
     rings for a B200 stating no accumulators and an RTX PRO 6000, so neither leaves Mosaic, row 4727),
     the tile padded to the bundle's least rows and storing only its own."""
-    x, w = (jax.ShapeDtypeStruct(each.shape, each.dtype) for each in _persisted_operands(64))
     with generation.assumed(generation_name):
         families = bundles.layouts(generation_name, jnp.bfloat16, rows=rows)
     for family in families:
-        lhs = jax.ShapeDtypeStruct((PERSISTED_TILES * _padded(rows, family), x.shape[1]), x.dtype)
         persisted = functools.partial(_persisted_products, family=family, interpret=False, rows=rows)
-        lowered_for(persisted, (lhs, w), generation_name)
+        lowered_for(persisted, _persisted_shapes(_padded(rows, family)), generation_name)
 
 
+@pytest.mark.usefixtures("persistent_b200")
 def test_the_tcgen05_persistent_walk_lowers_for_a_b200():
-    """tcgen05's persistent walk lowers for a B200. Tensor memory counts as Pallas allocates it: a union
-    its widest group beside each ref it does not alias (post17 flattens no union, and every tcgen05 rows
-    config was refused)."""
-    from dew.nn.kernels.templates import mosaic_sm100
-    family = mosaic_sm100.RINGS
-    x, w = (jax.ShapeDtypeStruct(each.shape, each.dtype) for each in _persisted_operands(family.rows))
-    lowered_for(functools.partial(_persisted_products, family=family, interpret=False), (x, w), "sm100")
+    """The walk lowers on a B200. A union occupies its widest group beside unaliased refs."""
     wide, narrow, apart = (plgpu.TMEM((128, width), jnp.float32) for width in (128, 64, 32))
     columns = resources.tensor_memory_columns
     assert columns((plgpu.RefUnion(narrow, wide), apart)) == columns(wide) + columns(apart) == 160
@@ -747,8 +750,7 @@ def _relayed_products(q, k, v, *, interpret, weighed=lambda scores, side: scores
                              *(plgpu.SMEM(each.shape, each.dtype) for each in sides), collective_axes="wg")
 
     out = jax.ShapeDtypeStruct((rows, columns), jnp.float32)
-    return family.kernel(body, out_type=out, grid=(1,), grid_names=("programs",), consumers=1,
-                         interpret=interpret, name="relayed")(q, k, v, *sides)
+    return _one_program(family, "relayed", body, out, interpret)(q, k, v, *sides)
 
 
 def _relayed_operands():
@@ -800,7 +802,7 @@ def test_the_relays_through_tensor_memory_lower_for_a_b200(relay):
     it."""
     products, operands = {"scores": (_relayed_products, _relayed_operands),
                           "keys_first": (_keys_first_products, _keys_first_operands)}[relay]
-    shapes = tuple(jax.ShapeDtypeStruct(each.shape, each.dtype) for each in operands())
+    shapes = tuning.shapes(operands())
     lowered_for(functools.partial(products, interpret=False), shapes, "sm100")
 
 
@@ -819,7 +821,7 @@ def test_the_tpu_persistent_walk_lowers_for_a_v5e():
     """The persistent walk on a TPU core's bundle lowers for a TPU v5e on any host, its devices abstract."""
     from dew.nn.kernels.templates import mosaic_tpu
     family = mosaic_tpu.MXU
-    x, w = (jax.ShapeDtypeStruct(each.shape, each.dtype) for each in _persisted_operands(family.rows))
+    x, w = _persisted_shapes(family.rows)
     with on_a_v5e():
         jax.jit(functools.partial(_persisted_products, family=family, interpret=False)).trace(x, w).lower(
             lowering_platforms=("tpu",))
@@ -837,7 +839,7 @@ def test_a_consumer_launched_at_each_residency_its_family_admits_raises_to_the_g
     with generation.assumed("sm90"):
         family = bundles.of("sm90", jnp.bfloat16)
         model = resources.register_model(family, 1, None, target=generation.gpu_target())
-    x, w = (jax.ShapeDtypeStruct(each.shape, each.dtype) for each in _persisted_operands(family.rows))
+    x, w = _persisted_shapes(family.rows)
     for resident in range(1, model.most + 1):
         call = functools.partial(_persisted_products, family=family, interpret=False, resident=resident)
         case = KernelCase("persisted", lambda call=call: (call, (x, w)))
@@ -878,8 +880,7 @@ def _chained(a, b, c, *, m_warps: int, interpret: bool):
                              swizzling.plain((rows, RELAYED), jnp.float32))
 
     out = jax.ShapeDtypeStruct((rows, RELAYED), jnp.float32)
-    return family.kernel(body, out_type=out, grid=(1,), grid_names=("programs",), consumers=1,
-                         interpret=interpret, name="chained")(a, b, c)
+    return _one_program(family, "chained", body, out, interpret)(a, b, c)
 
 
 LANDED = 64
@@ -938,8 +939,7 @@ def _negated(a, b, *, path: str, interpret: bool):
                              swizzling.plain(shape, jnp.float32), collective_axes="wg")
 
     out = jax.ShapeDtypeStruct((LANDED, LANDED), jnp.float32)
-    return family.kernel(body, out_type=out, grid=(1,), grid_names=("programs",), consumers=1,
-                         interpret=interpret, name="negated")(a, b)
+    return _one_program(family, "negated", body, out, interpret)(a, b)
 
 
 def every_warpgroup_read_lands_its_products_on_an_h100(path: str):
@@ -982,7 +982,7 @@ def test_an_accumulator_feeds_the_next_product_on_any_warp_split(rows, m_warps):
     if here() != "cpu":
         pytest.skip(f"lowers for an A100 on a CPU, not on this {here()}")
     a, b, c = _chained_operands(rows)
-    shapes = tuple(jax.ShapeDtypeStruct(x.shape, x.dtype) for x in (a, b, c))
+    shapes = tuning.shapes((a, b, c))
     lowered_for(functools.partial(_chained, m_warps=m_warps, interpret=False), shapes, "sm80")
 
 
@@ -1021,8 +1021,7 @@ def _bounded(a, b, c, bounds, *, family, interpret):
                              *(swizzling.plain((rows, RELAYED), jnp.float32) for _ in range(count)))
 
     out = jax.ShapeDtypeStruct((count, rows, RELAYED), jnp.float32)
-    return family.kernel(body, out_type=out, grid=(1,), grid_names=("programs",), consumers=1,
-                         interpret=interpret, name="bounded")(a, b, c, bounds)
+    return _one_program(family, "bounded", body, out, interpret)(a, b, c, bounds)
 
 
 _BOUND_CASES = (((-1, 65), -1), ((0, 64), 65), ((1, 47), 16), ((16, 17), 47))
@@ -1062,7 +1061,7 @@ def test_mma_sync_products_within_a_row_bound_keep_the_accumulator_past_it(m_war
             found = run(a, b, c, np.asarray(bounds, np.int32), family=family.bounded(constant),
                         interpret=INTERPRETED)
         np.testing.assert_array_equal(np.asarray(found), held)
-    shapes = tuple(jax.ShapeDtypeStruct(x.shape, x.dtype) for x in (a, b, c, np.zeros(2, np.int32)))
+    shapes = tuning.shapes((a, b, c, np.zeros(2, np.int32)))
     lowered_for(functools.partial(run, family=family, interpret=False), shapes, "sm80")
 
 
@@ -1106,8 +1105,7 @@ def _converted(codes, scale, *, generation_name: str, interpret, scaled: bool = 
                               swizzling.plain(CODES, jnp.bfloat16), streams={})
 
     out = jax.ShapeDtypeStruct(CODES, jnp.bfloat16)
-    return family.kernel(body, out_type=out, grid=(1,), grid_names=("programs",), consumers=1,
-                         interpret=interpret, name="converted")(codes, scale)
+    return _one_program(family, "converted", body, out, interpret)(codes, scale)
 
 
 def _codes(dtype):
@@ -1150,7 +1148,7 @@ def test_a_quantized_stage_converts_into_the_tile_its_products_read(generation_n
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
 
-    shapes = [jax.ShapeDtypeStruct(x.shape, x.dtype) for x in (codes, scale)]
+    shapes = tuning.shapes((codes, scale))
     compiled = functools.partial(_converted, generation_name=generation_name, interpret=False, scaled=scaled)
     found = compile_mosaic_kernels([KernelCase("converted", lambda: (compiled, shapes))], generation_name)
     assert not mosaic_failures(found), mosaic_failures(found)
@@ -1201,8 +1199,7 @@ def _chunks_products(x, w, *, interpret):
         family.scoped(scope, streams=allocated, products=(1, (columns,), ((CHUNK_DEPTH, jnp.bfloat16),)))
 
     out = jax.ShapeDtypeStruct((rows, columns), jnp.float32)
-    return family.kernel(body, out_type=(out, out, out), grid=(1,), grid_names=("programs",), consumers=1,
-                         interpret=interpret, name="chunks_left")(x, w)
+    return _one_program(family, "chunks_left", body, (out, out, out), interpret)(x, w)
 
 
 def _kept_sums(x, w, *, interpret):
@@ -1241,8 +1238,7 @@ def _kept_sums(x, w, *, interpret):
                       products=(1, (), ((CHUNK_DEPTH, jnp.bfloat16),), (), (columns, columns)))
 
     out = jax.ShapeDtypeStruct((rows, columns), jnp.float32)
-    return family.kernel(body, out_type=(out, out), grid=(1,), grid_names=("programs",), consumers=1,
-                         interpret=interpret, name="chunks_kept")(x, w)
+    return _one_program(family, "chunks_kept", body, (out, out), interpret)(x, w)
 
 
 def _together(x, w, *, interpret, parts, groups, issue, scratch=()):
@@ -1278,8 +1274,7 @@ def _together(x, w, *, interpret, parts, groups, issue, scratch=()):
                       products=(1, (), (), (), (), (shape[1],) * groups))
 
     out = jax.ShapeDtypeStruct(shape, jnp.float32)
-    return family.kernel(body, out_type=(out,) * groups, grid=(1,), grid_names=("programs",), consumers=1,
-                         interpret=interpret, name=issue.__name__)(x, w)
+    return _one_program(family, issue.__name__, body, (out,) * groups, interpret)(x, w)
 
 
 def _summed_together(x, w, *, interpret, awaiting: bool = False):
@@ -1571,8 +1566,7 @@ def _walked_once(x, w, *, family, interpret, all_once=False, prologue=False):
                                                 "once": family.streams(held, 1, 1)})
 
     out = jax.ShapeDtypeStruct(shape, jnp.float32)
-    return family.kernel(body, out_type=out, grid=(1,), grid_names=("programs",), consumers=1,
-                         interpret=interpret, name="walked_once")(x, w)
+    return _one_program(family, "walked_once", body, out, interpret)(x, w)
 
 
 @pytest.mark.parametrize("bundle", ["wgmma", "fed"])
@@ -1666,8 +1660,7 @@ def _released_walk(x, w, *, interpret: bool, branched: str | None = None):
                                                      'w': ((PERSISTED_DEPTH, columns), w.dtype)}, 1, 1))
 
     out = jax.ShapeDtypeStruct(shape, jnp.float32)
-    return family.kernel(body, out_type=out, grid=(1,), grid_names=("programs",), consumers=1,
-                         interpret=interpret, name="released_walk")(x, w)
+    return _one_program(family, "released_walk", body, out, interpret)(x, w)
 
 
 @INTERPRETS
@@ -1836,8 +1829,7 @@ def _padded_loaded(x, *, generation_name: str, slot_rows: int, interpret):
                               family.load_barriers(1), streams={})
 
     out = jax.ShapeDtypeStruct(shape, jnp.bfloat16)
-    return family.kernel(body, out_type=out, grid=(1,), grid_names=("programs",), consumers=1,
-                         interpret=interpret, name="padded_loaded")(x)
+    return _one_program(family, "padded_loaded", body, out, interpret)(x)
 
 
 @pytest.mark.parametrize(("generation_name", "slot_rows"), [("sm80", 16), ("sm90", 64)],
@@ -1856,7 +1848,7 @@ def test_a_family_loads_shorter_rows_zero_filled(generation_name, slot_rows):
     with generation.assumed(generation_name):
         got = _padded_loaded(src, generation_name=generation_name, slot_rows=slot_rows, interpret=INTERPRETED)
     np.testing.assert_array_equal(np.asarray(got, np.float32), expected)
-    shape = [jax.ShapeDtypeStruct(src.shape, src.dtype)]
+    shape = [tuning.shapes(src)]
     compiled = functools.partial(_padded_loaded, generation_name=generation_name, slot_rows=slot_rows,
                                  interpret=False)
     found = compile_mosaic_kernels([KernelCase(f"padded-loaded-{generation_name}",

@@ -128,16 +128,28 @@ from test_kernel_spills import BATCH, experts
 from dew.nn.kernels.templates import report
 from dew.training import MeshSpec
 from dew.nn.kernels.generation import compile_only_gpus
-from dew.training.ahead import AheadOfTime, compile_ahead
+from dew.nn.kernels.generation import assumed
+from dew.training.ahead import AheadOfTime, compile_ahead, handed
 
 nonce, refused = float(sys.argv[1]), sys.argv[3] == "refused"
 # An H100's 80 GiB at Dew's share, which a step is compiled ahead against (`compile_only_gpus`' memory and
 # share), or the memory and share named.
 memory = int(sys.argv[4]) if len(sys.argv) > 4 else 80 * 2**30
 share = float(sys.argv[5]) if len(sys.argv) > 5 else None
+scoped = None
+if refused:
+    step = AheadOfTime.load(sys.argv[2])
+    identity, config, _ = step.refusals[0]
+    foreign = (identity, config, frozenset({("another kernel", None)}))
+    report.refuse([foreign])
+    with assumed(step.target), handed(step):
+        within = report.refused_launches()
+    scoped = {"within": sorted(map(repr, within)), "step": sorted(map(repr, step.refusals)),
+              "after": repr(foreign) in map(repr, report.refusal_snapshot())}
+
 with report.refusals():
     if refused:
-        report.refuse(pickle_load(sys.argv[2]))
+        report.refuse(step.refusals)
     devices = compile_only_gpus("sm90", 1, memory, share=share)
     ahead = compile_ahead(experts(MeshSpec().build(devices), nonce), BATCH)
     ahead.save(sys.argv[2] + (".again" if refused else ""))
@@ -145,7 +157,8 @@ with report.refusals():
     misses = [{**{field.name: getattr(miss, field.name) for field in dataclasses.fields(miss)},
                "config": repr(miss.config)} for miss in report.misses()]
     read = AheadOfTime.load(sys.argv[2] + (".again" if refused else "")).plan["spills"]
-    print(json.dumps({"program": ahead.program, "refusals": len(ahead.refusals), "misses": misses,
+    print(json.dumps({"scoped": scoped, "program": ahead.program, "refusals": len(ahead.refusals),
+                      "misses": misses,
                       "read": read,
                       "stepped": [miss.stepped for miss in report.misses()],
                       "missed": [repr(miss.config) for miss in report.misses()],
@@ -162,16 +175,16 @@ def test_a_step_whose_launch_spills_is_compiled_ahead_at_its_next_config(tmp_pat
     saved step (`AheadOfTime.refusals`, row 6518); a process handed it derives within those refusals
     (ledger 2453)."""
     step = str(tmp_path / "step.dew-aot")
-    first = spilled(tmp_path, PRELUDE + AHEAD, str(nonce), step, "fresh")
-    scoped = spilled(tmp_path, SCOPED, step)
-    assert scoped["within"] == scoped["step"] and scoped["after"]
+    first = spilled(tmp_path, AHEAD, str(nonce), step, "fresh")
     assert first["refusals"] and first["stepped"][:1] == [True]
     spills, refused = first["planned"]["spills"], first["planned"]["refused"]
     assert [spill["config"] for spill in spills] == first["missed"] and spills[0]["stepped"]
     # The saved plan, read back, holds every field of each miss the compile made (row 6518).
     assert first["read"] == first["misses"]
     assert len(refused) == first["refusals"] and refused[0]["config"] == first["missed"][0]
-    again = spilled(tmp_path, PRELUDE + AHEAD, str(nonce), step, "refused")
+    again = spilled(tmp_path, AHEAD, str(nonce), step, "refused")
+    scoped = again["scoped"]
+    assert scoped["within"] == scoped["step"] and scoped["after"]
     # Its plan records the refusals its own compiles made, not those it was seeded with.
     assert first["missed"][0] not in again["missed"]
     assert first["missed"][0] not in [refusal["config"] for refusal in again["planned"]["refused"]]
@@ -277,32 +290,13 @@ def a_cached_spilling_run_trains_its_stepped_program(tmp_path, nonce):
     """A restart over the same cache finds the cached spill again and runs the stepped program; other
     compiler flags judge their own program, inheriting no refusal."""
     shared, flags = tmp_path / "cache", os.environ.get("XLA_FLAGS", "")
-    first = fresh(PRELUDE + HANDED, str(nonce), "", cache_dir=shared, flags=flags)
-    again = fresh(PRELUDE + HANDED, str(nonce), "", cache_dir=shared, flags=flags)
+    first = fresh(HANDED, str(nonce), "", cache_dir=shared, flags=flags)
+    again = fresh(HANDED, str(nonce), "", cache_dir=shared, flags=flags)
     assert first["step"] == again["step"] == 1
     assert first["stepped"][:1] == again["stepped"][:1] == [True]
-    other = fresh(PRELUDE + HANDED, str(nonce), "", cache_dir=shared,
+    other = fresh(HANDED, str(nonce), "", cache_dir=shared,
                   flags=f"{flags} --xla_gpu_enable_latency_hiding_scheduler=true")
     assert other["step"] == 1 and other["stepped"][:1] == [True]
-
-
-SCOPED = """
-import json, sys
-from dew.nn.kernels.generation import assumed
-from dew.nn.kernels.templates import report
-from dew.training.ahead import AheadOfTime, handed
-
-step = AheadOfTime.load(sys.argv[1])
-identity, config, names = step.refusals[0]
-foreign = (identity, config, frozenset({("another kernel", None)}))
-report.refuse([foreign])
-with assumed(step.target), handed(step):
-    within = report.refused_launches()
-print(json.dumps({"within": sorted(map(repr, within)), "step": sorted(map(repr, step.refusals)),
-                  "after": repr(foreign) in map(repr, report.refusal_snapshot())}))
-"""
-"""A process on the step's GPU (`AheadOfTime.target`) that refused a launch of another program, handed the
-step compiled ahead at argv[1]."""
 
 
 @CERTIFIES_AT_RUN
@@ -311,17 +305,8 @@ step compiled ahead at argv[1]."""
 def test_a_run_steps_its_spilling_launch_down_and_trains(tmp_path, nonce):
     """On an H100, a run whose launch's derived tile spills steps it down once, the miss recorded, and
     trains (row 2384's proof)."""
-    trained = spilled(tmp_path, PRELUDE + HANDED, str(nonce), "")
+    trained = spilled(tmp_path, HANDED, str(nonce), "")
     assert trained["step"] == 1 and trained["stepped"][:1] == [True]
-
-
-PRELUDE = """
-import pickle
-def pickle_load(path):
-    from dew.training.ahead import AheadOfTime
-    return AheadOfTime.load(path).refusals
-"""
-"""What the scripts share: the refusals a saved step carries."""
 
 
 @CERTIFIES_AT_RUN
@@ -339,7 +324,7 @@ def test_a_run_handed_a_step_compiled_ahead_for_the_canonical_h100_takes_it_on_o
     limit, share = jax.devices()[0].memory_stats()["bytes_limit"], pool_share()
     memory = int(limit / share)
     assert allocator_limit(memory, share) <= limit
-    spilled(tmp_path, PRELUDE + AHEAD, str(nonce), step, "fresh", str(memory), str(share))
+    spilled(tmp_path, AHEAD, str(nonce), step, "fresh", str(memory), str(share))
     canonical = generation.gpu_target("sm90").multiprocessors
     if generation.device_target(jax.devices()[0]).multiprocessors != canonical:
         from dew.training.ahead import AheadOfTime, handed
@@ -347,7 +332,7 @@ def test_a_run_handed_a_step_compiled_ahead_for_the_canonical_h100_takes_it_on_o
         with pytest.raises(ValueError), handed(AheadOfTime.load(step)):
             pass
         return
-    handed = spilled(tmp_path, PRELUDE + HANDED, str(nonce), step)
+    handed = spilled(tmp_path, HANDED, str(nonce), step)
     assert handed["step"] == 1 and handed["ahead"] is True
 
 
@@ -614,72 +599,52 @@ def _templated(**fields):
                                                   **fields})
 
 
-def _drawn_objective(kind: str):
-    """An objective of `kind` over templated decoders (`_templated`), the decoder of its whose forward the
-    premise reads, and that decoder's variables out of the objective's: its own model, a decision model's
-    backbone, PPO's actor (its critic its own init), a distillation's student (its feature probe its own
-    init)."""
-    if kind == "lm":
-        model = _templated()
-        objective = LMObjective(model, 31)
-        return objective, model, objective.model_variables
-    if kind == "decision":
-        from dew.data.text import ByteTokenizer
-        from dew.decision import DecisionObjective, Specials
-        from dew.decision.layout import SegmentLayout
-
-        model = _templated()
-        layout = SegmentLayout.state_first_row(max_len=32, head_max_len=24, option_tokens=6)
-        specials = Specials(None, 10, 0, "\x00", 255)
-        objective = DecisionObjective(model, tokenizer=ByteTokenizer(), specials=specials, layout=layout)
-        return objective, model, lambda tree: {name: part["backbone"] for name, part in tree.items()}
-    if kind == "ppo":
-        from dew.objectives.rl import PPOObjective, ValueHead
-
-        model = _templated()
-        objective = PPOObjective(model, 31, critic=ValueHead(_templated()))
-        return objective, model, objective.model_variables
+def _drawn_objectives():
+    """Every objective with its decoder and the decoder's share of its initialized variables."""
+    from dew.data.text import ByteTokenizer
+    from dew.decision import DecisionObjective, Specials
+    from dew.decision.layout import SegmentLayout
     from dew.objectives.distillation import DistillationObjective
+    from dew.objectives.rl import PPOObjective, ValueHead
 
-    student, teacher = _templated(), _templated(emb_features=256, mlp_features=512, head_dim=128)
-    pair = LMObjective(student, 31), LMObjective(teacher, 31)
-    objective = DistillationObjective(*pair, features=((0, 0),), beta=0.5)
-    return objective, student, objective.model_variables
+    model = _templated()
+    lm = LMObjective(model, 31)
+    teacher = LMObjective(_templated(emb_features=256, mlp_features=512, head_dim=128), 31)
+    for objective in (lm, PPOObjective(model, 31, critic=ValueHead(_templated())),
+                      DistillationObjective(lm, teacher, features=((0, 0),), beta=0.5)):
+        yield objective, model, objective.model_variables
+    layout = SegmentLayout.state_first_row(max_len=32, head_max_len=24, option_tokens=6)
+    specials = Specials(None, 10, 0, "\x00", 255)
+    decision = DecisionObjective(model, tokenizer=ByteTokenizer(), specials=specials, layout=layout)
+    yield decision, model, lambda tree: {name: part["backbone"] for name, part in tree.items()}
+
+
+def _check_draw(model, draw):
+    with routes() as drawn_routes:
+        variables = jax.eval_shape(lambda: draw(jax.random.key(0)))
+    with routes() as applied_routes:
+        jax.eval_shape(model.apply, variables, jax.ShapeDtypeStruct((2, 32), jnp.int32))
+    assert not drawn_routes, drawn_routes
+    assert applied_routes, "the same decoder must select kernels when applied"
 
 
 @attending("template")
 def test_an_objectives_draw_of_its_variables_selects_no_kernel():
-    """An objective's draw of its variables (an LM's, a decision model's, PPO's, a distillation's) selects no
-    kernel and reports no route (`generation.drawing`, rows 11803, 12029, 12090), where its decoder's forward
-    over the drawn variables selects its kernels (row 12093)."""
-    for kind in ("lm", "decision", "ppo", "distillation"):
-        objective, model, decoders = _drawn_objective(kind)
-        with routes() as drawn_routes:
-            # Its key drawn within the trace too: shapes alone, nothing computed (row 12065).
-            drawn = jax.eval_shape(lambda objective=objective: objective.initializer(jax.random.key(0)))
+    """Drawing variables and reading their axes must bypass kernel selection for each objective."""
+    for objective, model, decoder in _drawn_objectives():
+        _check_draw(model, lambda key, obj=objective, take=decoder: take(obj.initializer(key)))
         with routes() as axes_routes:
             axes = objective.parameter_axes
-        with routes() as applied_routes:
-            jax.eval_shape(model.apply, decoders(drawn), jax.ShapeDtypeStruct((2, 32), jnp.int32))
-        assert not drawn_routes, (kind, drawn_routes)
-        assert axes and not axes_routes, (kind, axes_routes)
-        assert applied_routes, f"{kind}'s decoder selects no kernel, so its draw selecting none says nothing"
+        assert axes and not axes_routes, (type(objective), axes_routes)
 
 
 @attending("template")
 def test_a_models_abstract_draw_selects_no_kernel():
-    """A model's abstract draw (`drawn.initialized` under `jax.eval_shape`: `layouts.source_layout`,
-    `Pretrained.with_model`) takes every selector's generic program, so no launch is derived or certified
-    at the draw's shapes (row 15392: a Qwen3.5-9B's abstract draw certified its launches for an A100)."""
+    """Abstract initialization of a pretrained model must not certify launches (row 15392)."""
     from dew.interop.drawn import initialized
 
     model = _templated()
-    with routes() as drawn_routes:
-        drawn = jax.eval_shape(functools.partial(initialized, model), jax.random.key(0))
-    with routes() as applied_routes:
-        jax.eval_shape(model.apply, drawn, jax.ShapeDtypeStruct((2, 32), jnp.int32))
-    assert not drawn_routes, drawn_routes
-    assert applied_routes, "the decoder selects no kernel, so its draw's selecting none says nothing"
+    _check_draw(model, functools.partial(initialized, model))
 
 
 @ALIKE_ON_EVERY_BACKEND
