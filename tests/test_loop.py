@@ -759,20 +759,16 @@ def test_a_looped_decoder_states_what_its_gathered_passes_read():
     """Only eligible loop layers gather. Scoring every pass adds the coda and shared embedding."""
     from dew.nn.backbones.looping import gatherable
     from dew.nn.cross_pass import CrossPass
-    from dew.nn.protocols import LoopGathering
 
     model = tiny(num_layers=4, loop=Loop(3, layers=(1, 3)))
-    assert isinstance(model, LoopGathering) and model.loop_gathered() is False
-    assert model.gathered_span() == (1, 3)
-    read = [path for path in (("layers_1", "mlp", "up_proj", "kernel"), ("layers_1_2", "attn", "q", "kernel"),
-                              ("layers_0", "mlp", "up_proj", "kernel"), ("layers_3", "norm", "scale"),
-                              ("norm", "scale"), ("embed_tokens", "embedding")) if model.gathered_reads(path)]
-    assert read == [("layers_1", "mlp", "up_proj", "kernel"), ("layers_1_2", "attn", "q", "kernel"),
-                    ("norm", "scale")]
-    # Of those, the matrices alone keep each pass's gradient a partial sum (`summed_reads`).
-    ranks = (2, 3, 1)  # a layer's kernel, a run's stacked kernel, a norm's scale
-    summed = [path for path, rank in zip(read, ranks, strict=True) if model.summed_reads(path, rank)]
-    assert summed == read[:2]
+    assert model.loop_gathered() is False and model.gathered_span() == (1, 3)
+    for path, rank in ((("layers_1", "mlp", "up_proj", "kernel"), 2),
+                       (("layers_1_2", "attn", "q", "kernel"), 3)):
+        assert model.gathered_reads(path) and model.summed_reads(path, rank)
+    assert model.gathered_reads(("norm", "scale")) and not model.summed_reads(("norm", "scale"), 1)
+    outside = (("layers_0", "mlp", "up_proj", "kernel"), ("layers_3", "norm", "scale"),
+               ("embed_tokens", "embedding"))
+    assert not any(map(model.gathered_reads, outside))
     exiting = model.with_loop(Loop(3, layers=(1, 3), exits=True))
     assert exiting.gathered_span() == (1, 4) and exiting.gathered_reads(("embed_tokens", "embedding"))
     assert tiny(loop=None).loop_gathered() is None
@@ -805,8 +801,10 @@ def test_a_looped_fsdp_step_reduces_each_layers_gradients_once_where_its_passes_
     def reductions(loop: Loop | None, split: int = 1, tensor: int = 1) -> tuple[int, ...]:
         mesh = MeshSpec(fsdp=4 // tensor, tensor=tensor)
         advanced = TrainerAdvanced(layout=Layout(min_shard=1))
-        refinement = RefinementLoss(0.5) if refined and loop is not None else None
-        objective = LMObjective(tiny(num_layers=4, loop=loop), 16, refinement=refinement)
+        targeted = refined and split > 1
+        term = RefinementLoss(0.5, target="best" if targeted else "last") if refined and loop else None
+        objective = LMObjective(tiny(num_layers=4, loop=loop), 16, refinement=term,
+                                pass_weights="mean" if targeted else None)
         trainer = Trainer(objective, optax.adam(1e-3), split=split,
                           key=jax.random.key(0), mesh=mesh, advanced=advanced, checkpoints=None, tracker=None)
         trainer.device_mesh = mesh.build(jax.devices()[:4])
@@ -836,10 +834,11 @@ def test_a_looped_fsdp_step_reduces_each_layers_gradients_once_where_its_passes_
     loop = functools.partial(Loop, 3, layers=(1, 3), **stated)
     found = list(map(reductions, (None, loop(gathered=True), loop())))
     (_, once, *_), (_, gathered, scattered, whole), (_, sharded, *_) = found
-    # A refinement query's parameters reduce beside the layers', which the step run once has none of.
     assert gathered < sharded if refined else gathered <= once < sharded, found
     assert scattered and not whole and not any(row[0] for row in found), found
-    if not refined:
+    if refined:
+        assert not reductions(loop(gathered=True), split=2)[0]
+    else:
         split = [reductions(loop(gathered=True), split=2),
                  *([] if rule else [reductions(loop(gathered=True), split=2, tensor=2)])]
         (_, windowed, _, held), *_ = split
@@ -918,8 +917,7 @@ UNROLLED_SEEDS = 8
 @attending("reference")
 @pytest.mark.parametrize("form", ["plain", "adapted", "residual reads"])
 def test_a_training_steps_later_passes_stack_no_residuals_and_compute_what_the_scan_computed(form):
-    """Plain and adapted training loops avoid copying residuals into a pass stack. Their logits and
-    gradients agree with the scanned forward and its transpose under check 1 against float64."""
+    """Check memory and gradient parity for the unrolled and scanned passes."""
     from model_support import scanning
     from test_residual_reads import moved_reads
 
@@ -952,8 +950,7 @@ def test_a_training_steps_later_passes_stack_no_residuals_and_compute_what_the_s
                     seeds=UNROLLED_SEEDS, truth_fn=_logits_and_gradients(plain.clone(dtype=jnp.float64)))
 
 
-def _first_layer_traces(function, *args) -> int:
-    """Count calls to the first repeated layer during tracing."""
+def _first_layer_traces(function, *args):
     calls = []
 
     def counted(next_fun, args, kwargs, context):
@@ -961,14 +958,13 @@ def _first_layer_traces(function, *args) -> int:
             calls.append(context.module.name)
         return next_fun(*args, **kwargs)
     with nn.intercept_methods(counted):
-        jax.make_jaxpr(function)(*args)
-    return len(calls)
+        _, shapes = jax.make_jaxpr(function, return_shape=True)(*args)
+    return len(calls), shapes
 
 
 @pytest.mark.parametrize("form", ["plain", "adapted", "watched"])
 def test_a_training_step_traces_its_later_passes_once(form):
-    """The first pass and the six later passes trace the block once apiece, including under LoRA or
-    inspection. The watched MLPs' sows reach the step."""
+    """Inspect the same trace that counts the initial and repeated calls."""
     from dew.lora import LoRA
     from dew.nn.inspection import INSPECTED, watching
 
@@ -984,12 +980,11 @@ def test_a_training_step_traces_its_later_passes_once(form):
         return model.apply(tree, ids, train=True, mutable=mutable)
 
     with watching(("*MLP",)) if form == "watched" else contextlib.nullcontext():
-        assert _first_layer_traces(step, tree) == 2
+        count, shapes = _first_layer_traces(step, tree)
+        assert count == 2
         if form == "watched":
-            _, sown = jax.eval_shape(step, tree)
-            watched = [jax.tree_util.keystr(path) for path, _ in
-                       jax.tree_util.tree_leaves_with_path(sown[INSPECTED])]
-            assert any("layers_1" in name for name in watched), watched[:8]
+            watched = jax.tree_util.tree_leaves_with_path(shapes[1][INSPECTED])
+            assert any("layers_1" in jax.tree_util.keystr(path) for path, _ in watched)
 
 
 def test_a_training_step_rounding_its_gradients_stochastically_traces_each_later_pass_apart():
@@ -1011,7 +1006,7 @@ def test_a_training_step_rounding_its_gradients_stochastically_traces_each_later
             return jnp.sum(jnp.square(quantized.apply(tree, ids, train=True, rngs=training_rngs(key))))
         return jax.grad(loss)(tree)
     rounded = functools.partial(gradients, rounding((".*_proj",)).apply(model), tree)
-    assert _first_layer_traces(rounded, jax.random.key(1)) == model.loop.steps
+    assert _first_layer_traces(rounded, jax.random.key(1))[0] == model.loop.steps
     stepped = jax.jit(rounded)
     first, again, other = (jax.tree.leaves(stepped(jax.random.key(seed))) for seed in (1, 1, 2))
     for one, two in zip(first, again, strict=True):

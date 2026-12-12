@@ -1840,18 +1840,9 @@ class LMObjective(TokenScorer):
 
     def _scored_loss(self, params, batch, step: Step, *, train: bool, layers: Sequence[int] = (),
                      summed: bool = False, logits: bool = False, predict: bool | None = None) -> _Scored:
-        """Compute the loss's statistics and reports, with the scores they came from and each
-        token's share of the prediction's total (`_Scored.units`): each term's share is read from the
-        values and weights its total sums, weighted as the total weighs it, at the positions that
-        score it.
-
-        `summed` takes the cross entropies, the z-loss and the depths' as
-        their weighted sums alone (`token_scores`'s `z_loss`), which a
-        training step's loss is: a sum of a batch's rows, each counted once.
-        `logits` scores them from the whole logits and keeps those
-        (`token_scores`'s `logits`). `predict` is `token_scores`'. All training scorings include the
-        configured refinement term, including predictions a student supplies and units a perturbation credits.
-        """
+        """Score real rows and compute each token's contribution at its target weight.
+        Training also includes refinement, whether the caller reads only summed losses,
+        full logits, or a student's predictions."""
         prepared = self._text(batch)
         balance = self.balance
         # A batch that marks its real rows weighs its filled ones at nothing (`token_scores`'s `rows`),
@@ -1859,9 +1850,9 @@ class LMObjective(TokenScorer):
         rows = (self.row_weights(batch, jnp.shape(prepared.tokens)[0]) if VALID_ROWS in batch else None)
         exits = self._reads_exits(self.model)
         refining = train and step.training and self.refinement is not None
-        drawn, refined_at = self._query_times(prepared, batch, step) if refining else (None, None)
-        if refining and refined_at is None:
-            params = query_weights(self.model, params, self._rows(prepared)[0].shape)
+        drawn = refined_at = None
+        if refining:
+            params, drawn, refined_at = self._query(params, prepared, batch, step)
         scores = self.token_scores(
             params, prepared, train=train, rngs=model_rngs(step.key, training=train),
             progress=self.progress(step),
@@ -1958,36 +1949,31 @@ class LMObjective(TokenScorer):
         return _Scored(statistics, Aux(reported, qk_stats=qk, effects=effects, inspected=scores.inspected,
                                        amax=scores.amax), scores, units)
 
-    def _query_times(self, prepared: ModelInputs, batch: Batch, step: Step) -> tuple[tuple, jax.Array | None]:
-        """The refinement query's times, drawn once a document (`dew.objectives.refinement.times`), with the
-        documents a batch's token rows hold (`token_documents`, a numbered pack's by its `DOCUMENTS_FIELD`)
-        and each token's segment; and the times the forward asks its query at, under the block's copy its
-        passes read, no second call reading the block again: a row's `[B]`, a packed token's `[B, S]` by its
-        segment (`query_at`)."""
+    def _query(self, params, prepared: ModelInputs, batch: Batch, step: Step):
+        """Draw one time per document. Defer the query only if it depends on the
+        scored exits or needs to continue the detached trajectory."""
         assert self.refinement is not None
         self.refinement.check_count(batch)
         inputs = self._rows(prepared)[0]
         documents, segments = token_documents(batch.get(DOCUMENTS_FIELD),
                                               field_coordinates(_inputs(prepared).token_fields, inputs.shape))
         query_times = times(step, inputs.shape[0], documents)[0]
-        at = None if self.refinement.targeted else (
-            query_times if documents is None else query_at(query_times, inputs.shape[0], inputs.shape[1:],
-                                                          documents, segments))
-        return (query_times, documents, segments), at
+        drawn = query_times, documents, segments
+        if self.refinement.targeted:
+            return query_weights(self.model, params, inputs.shape), drawn, None
+        at = query_times if documents is None else query_at(
+            query_times, inputs.shape[0], inputs.shape[1:], documents, segments)
+        return params, drawn, at
+
 
     def _refined(self, params, prepared: ModelInputs, walked, drawn: tuple | None, weights: jax.Array,
                  step: Step, prediction: Ratio, units: jax.Array, losses, row_weights: jax.Array | None
                  ) -> tuple[Ratio, jax.Array, dict[str, Ratio]]:
-        """`prediction` with the refinement term joined (`dew.objectives.refinement`), its tokens' `units`
-        with each document's term weighed at its targets' `weights`, and the term's own report: the
-        documents' target-weighted mean term, of the estimate the forward's own refined query sowed
-        (`walked`) at the times `drawn` (the documents' times, the documents and each token's segment, as
-        `_query_times` draws them). A numbered pack's documents are its rows' segments (`DOCUMENTS_FIELD`),
-        each weighed by its own targets; an unpacked row is one document. A packed batch that names no
-        documents is refused: its rows' documents would share a draw."""
+        """Join the document-weighted refinement term and attribute each token's
+        share in proportion to its target weight."""
         term = self.refinement
         assert term is not None
-        assert drawn is not None, "a refining step's times are drawn before its forward (`_query_times`)"
+        assert drawn is not None, "the refinement query draws times before the forward"
         query_times, documents, segments = drawn
         rows = weights.shape[0]
         owned = owners(rows, documents, weights if segments is None else segments)

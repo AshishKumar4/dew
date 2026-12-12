@@ -280,11 +280,7 @@ def test_the_term_costs_one_query_of_the_field():
         objective = LMObjective(looped, 12, pad_id=0, refinement=refinement, token_accuracy=False)
         variables = unboxed(objective.init(jax.random.key(0)))
         with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), placing(layout):
-            def placed(path, leaf):
-                keys = (jax.tree_util.DictKey("params"), *path)
-                return jax.device_put(leaf, layout.leaf_spec(mesh, keys, leaf))
-            params = jax.tree_util.tree_map_with_path(placed, variables["params"])
-
+            params = jax.device_put(variables["params"], layout.shardings(mesh, variables)["params"])
             def loss(params):
                 return objective.reduce_loss(objective.loss({**variables, "params": params}, batch, at)[0])[0]
             compiled = jax.jit(jax.grad(loss)).lower(params).compile()
