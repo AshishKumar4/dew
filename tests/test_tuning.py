@@ -213,6 +213,7 @@ def test_a_nested_keyword_call_keeps_its_span_across_unrelated_refusals():
     """The enclosing span holds the wrapped function and its statics, never a caller's arrays."""
     from dew.nn.derivative_kinds import Protected
     from dew.nn.derivatives import bound_span
+    from dew.nn.kernels.options import owned_program
 
     plus = bound_span(Protected(), jax.lax.add)
     outer = bound_span(Protected(), plus)
@@ -225,22 +226,16 @@ def test_a_nested_keyword_call_keeps_its_span_across_unrelated_refusals():
     def adjusted(x):
         return x + len(report.refused_launches())
 
-    registry = bound_span(Protected(), adjusted)
-
-    def whole():
-        x = jnp.ones(3)
-        closed = jax.make_jaxpr(lambda value: registry(value))(x)
-        return jax.core.eval_jaxpr(closed.jaxpr, closed.consts, x)[0]
-
+    registry, x = owned_program(bound_span(Protected(), adjusted)), jnp.ones(3)
     with report.refusals():
-        first, before = traced(), whole()
+        first, before = traced(), registry(x)
         assert traced() is first
         report.refuse([("unrelated", 1, {"another"})])
         assert traced() is first
-        assert jnp.array_equal(whole(), before + 1)
+        assert jnp.array_equal(registry(x), before + 1)
 
 
-def test_a_step_settles_each_distinct_launch_once(monkeypatch):
+def test_a_step_settles_each_distinct_launch_once():
     """A second layer with the same signatures must add calls without adding tuning work."""
     def layers(x, branch, scale, gate, up):
         return loss(x, branch, scale, gate, up) + loss(2 * x, branch, scale, gate, up)
@@ -253,24 +248,20 @@ def test_a_step_settles_each_distinct_launch_once(monkeypatch):
     def signatures(calls):
         return [(type(call.op), call.keyed.autotuning_cache_key) for call in calls]
 
-    traces, forward = [], norm_swiglu.RmsForward._fwd
+    def norm(calls):
+        return [call for call in calls if isinstance(call.op, norm_swiglu.RmsForward)]
 
-    @functools.wraps(forward)
-    def counted(*args, **kwargs):
-        traces.append(None)
-        return forward(*args, **kwargs)
-
-    monkeypatch.setattr(norm_swiglu.RmsForward, "_fwd", counted)
     with report.refusals(), generation.assumed("sm80"):
         one = observed(loss)
-        traced = len(traces)
+        first, = norm(one)
         report.refuse([("unrelated", 1, {"another"})])
         two = observed(layers)
-        assert len(traces) == traced
-        norm, = [call for call in one if isinstance(call.op, norm_swiglu.RmsForward)]
-        report.refuse_launch(norm.op, norm.arguments, norm.config, {"rms_norm_forward"})
-        changed, = [call for call in observed(loss) if isinstance(call.op, norm_swiglu.RmsForward)]
-        assert changed.config != norm.config and len(traces) > traced
+        # Replaying a held span reports its original keyed launch to each layer's tuner.
+        left, right = norm(two)
+        assert left.keyed is right.keyed is first.keyed
+        report.refuse_launch(first.op, first.arguments, first.config, {"rms_norm_forward"})
+        changed, = norm(observed(loss))
+        assert changed.config != first.config
     expected = signatures(one)
     assert expected and len(set(expected)) == len(expected)
     assert len(two) > len(one)
