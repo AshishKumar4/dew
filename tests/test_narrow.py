@@ -425,3 +425,11 @@ def test_a_weight_a_stack_ties_at_a_layer_boundary_keeps_its_narrow_copy():
 
     assert casts(tied) == {("kernel",): jnp.dtype(jnp.bfloat16)}
     assert casts(other) == {}
+
+    def partial(params, x):
+        # The stack ties all its weights, but this pass uses only the last output.
+        _, held = formed_together(x, params)
+        return held["projection"].astype(jnp.bfloat16).sum()
+
+    params["projection"] = params["kernel"]
+    assert casts(partial) == {("projection",): jnp.dtype(jnp.bfloat16)}

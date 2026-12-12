@@ -96,9 +96,9 @@ def replayed(closed, mesh: jax.sharding.Mesh, reverse: bool, name: str) -> jax.s
     specs = [jax.ShapeDtypeStruct(aval.shape, aval.dtype, sharding=NamedSharding(
         mesh, PartitionSpec() if manual or getattr(aval, "sharding", None) is None else aval.sharding.spec))
         for aval in operands]
-    # Under the trace's own JAX settings, its default device (unset included) among them, carried by its
-    # capture (`_cache.carried`): a Triton kernel's lowering reads an abstract GPU's architecture off the
-    # default device (`pallas.triton.gpu_info`), and the Mosaic GPU lowering cache keys every setting, so
-    # the program's lowering on the trace's thread reads the replay's kernels back.
+    # Trace under the caller's settings. During lowering Triton may query the architecture with
+    # no active mesh, so bind the launch target even on hosts whose default backend is CPU.
     with meshless(mesh):
-        return owned_program(certified).trace(*specs).lower()
+        traced = owned_program(certified).trace(*specs)
+        with jax.default_device(mesh.devices.flat[0]):
+            return traced.lower()

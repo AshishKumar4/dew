@@ -14,7 +14,6 @@ import numpy as np
 import pytest
 import qualification_worker as worker
 import torch
-from map_judge import HOST, sharded
 from process_support import ProcessGroup, output, owned, terminate
 from token_support import encoded_token_fixture
 from transformers import (
@@ -96,19 +95,15 @@ def source_gradients(directory: Path) -> tuple[torch.Tensor, dict[str, np.ndarra
 
 
 def source_model(kind: str, vocab: int):
-    """A tiny transformers decoder: a dense Llama, or a Qwen3 MoE whose every layer routes over four
-    experts, two a token."""
+    """Both sources have the same decoder geometry. Each MoE layer routes to two of four experts."""
+    fields = {"vocab_size": vocab, "hidden_size": 64, "intermediate_size": 128, "num_hidden_layers": 2,
+              "num_attention_heads": 4, "num_key_value_heads": 2, "max_position_embeddings": worker.SEQUENCE,
+              "tie_word_embeddings": False}
     if kind == "dense":
-        return LlamaForCausalLM(LlamaConfig(
-            vocab_size=vocab, hidden_size=64, intermediate_size=128, num_hidden_layers=2,
-            num_attention_heads=4, num_key_value_heads=2, max_position_embeddings=worker.SEQUENCE,
-            tie_word_embeddings=False))
+        return LlamaForCausalLM(LlamaConfig(**fields))
     return Qwen3MoeForCausalLM(Qwen3MoeConfig(
-        vocab_size=vocab, hidden_size=64, intermediate_size=128, moe_intermediate_size=64,
-        num_hidden_layers=2,
-        num_attention_heads=4, num_key_value_heads=2, head_dim=16, num_experts=4, num_experts_per_tok=2,
-        decoder_sparse_step=1, norm_topk_prob=True, max_position_embeddings=worker.SEQUENCE,
-        tie_word_embeddings=False))
+        **fields, moe_intermediate_size=64, head_dim=16, num_experts=4, num_experts_per_tok=2,
+        decoder_sparse_step=1, norm_topk_prob=True))
 
 
 def prepared(directory: Path, kind: str) -> Path:
@@ -124,17 +119,11 @@ def prepared(directory: Path, kind: str) -> Path:
     return directory
 
 
-KEPT = ("result.json", "state.npz", "export_logits.npz", "reference.npz", "export")
-"""What a run's directory holds that the judge reads: its result, state, export and the export's logits,
-and the baseline's reference loss and gradients, not its checkpoints or its log."""
-
-
-def ran(directory: Path) -> dict[str, bytes]:
-    """The qualification's runs over `directory` (`prepared`), on one host, as XLA:CPU compiles for its
-    host's class and their states are compared bit for bit: the uninterrupted run beside the interrupted
-    run, SIGKILLed once blocked past its checkpoint, and then beside its resume. What they
-    wrote that the judge reads (`KEPT`), by path in `directory`, with the source the baseline's
-    reference was taken against and the CPU class they ran on (`HOST.cpu_class`)."""
+@pytest.mark.slow
+@pytest.mark.parametrize("kind", ["dense", "moe"])
+def test_a_loaded_source_resumes_mid_accumulation_and_exports_as_transformers_reads_it(kind, tmp_path):
+    """Run all three processes on one host and judge their artifacts in place."""
+    directory = prepared(tmp_path / "qualification", kind)
     with ProcessGroup() as started:
         # The uninterrupted run beside the interrupted one and then its resume, each on a core of its own.
         started.running.append(baseline := spawn(directory, "baseline"))
@@ -143,29 +132,6 @@ def ran(directory: Path) -> dict[str, bytes]:
         started.running.append(resumed := spawn(directory, "resumed"))
         finish(resumed, "resumed")
         finish(baseline, "baseline")
-    (directory / "cpu.txt").write_text(HOST.cpu_class())
-    files = [directory / "source", directory / "cpu.txt"] + [
-        directory / run / name for run in ("baseline", "restarted") for name in KEPT]
-    return {str(path.relative_to(directory)): path.read_bytes() for kept in files if kept.exists()
-            for path in ([kept] if kept.is_file() else sorted(kept.rglob("*"))) if path.is_file()}
-
-
-@pytest.mark.slow
-@pytest.mark.parametrize("kind", ["dense", "moe"])
-@pytest.mark.shards(units=1, per_task=1)
-def test_a_loaded_source_resumes_mid_accumulation_and_exports_as_transformers_reads_it(kind, tmp_path):
-    """The module's claims for a source of `kind`: its runs (`ran`), one map task's unit, which its
-    judge holds to transformers (`map_judge.sharded`); run whole, the runs then the judge."""
-    directory = tmp_path / "qualification"
-    label = f"the {kind} source's qualification runs"
-    pooled = sharded(label, lambda a, b: [ran(prepared(directory, kind)) for _ in range(a, b)], 1)
-    if pooled is None:
-        return
-    units = [unit for payload in pooled for unit in payload]
-    for files in units:
-        for name, content in files.items():
-            (directory / name).parent.mkdir(parents=True, exist_ok=True)
-            (directory / name).write_bytes(content)
     assert_resumed_onto_every_leaf_of_the_uninterrupted_run(directory)
     assert_the_loaded_sources_loss_and_gradients_are_transformers(directory)
     for run in ("baseline", "restarted"):
@@ -173,9 +139,8 @@ def test_a_loaded_source_resumes_mid_accumulation_and_exports_as_transformers_re
 
 
 def assert_resumed_onto_every_leaf_of_the_uninterrupted_run(qualified: Path) -> None:
-    """The run killed mid-accumulation resumes onto every leaf of the uninterrupted run, bit for bit, on the
-    host's CPU class (`cpu.txt`), its resume finding every program in the cache its interrupted run
-    filled."""
+    """The run killed mid-accumulation resumes onto every leaf of the uninterrupted run, bit for bit, with
+    every program loaded from the interrupted run's cache."""
     baseline, resumed = (json.loads((qualified / run / "result.json").read_text())
                          for run in ("baseline", "restarted"))
     assert (resumed["restored_step"], resumed["restored_updates"]) == (worker.CHECKPOINT_STEP,
@@ -183,8 +148,8 @@ def assert_resumed_onto_every_leaf_of_the_uninterrupted_run(qualified: Path) -> 
     for field in ("position", "state_structure", "step", "microstep", "updates"):
         assert resumed[field] == baseline[field], field
     # A restored leaf that entered the step in another layout or sharding would be another program.
-    assert baseline["cache_misses"] > 0 and resumed["cache_hits"] > 0 and resumed["cache_misses"] == 0, (
-        baseline, resumed, (qualified / "cpu.txt").read_text())
+    assert baseline["cache_misses"] > 0, baseline
+    assert resumed["cache_hits"] > 0 and resumed["cache_misses"] == 0, resumed
     assert baseline["final_loss"] < baseline["initial_loss"], "training did not lower the probe's loss"
     with (np.load(qualified / "baseline" / "state.npz") as left,
           np.load(qualified / "restarted" / "state.npz") as right):

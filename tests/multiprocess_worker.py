@@ -1673,15 +1673,14 @@ def mode_inference_pipeline(args) -> dict:
 
         prepared = images.prepare(prompts, steps=3, key=5)
         padded_one = images.prepare(prompts[:1], steps=3, key=5)
+        # All ranks compile the slice of the global noise array. Only one supplies it.
+        short = dataclasses.replace(prepared, noise=prepared.noise[:, :-1])
         calls = {
             "prompts": lambda: images.prepare([] if rank == 1 else prompts, steps=3, key=5),
             "guidance": lambda: images(prompts, steps=3, key=5, guidance="invalid" if rank == 1 else 3.0),
             "steps": lambda: images(prompts, steps=0 if rank == 1 else 3, key=5),
             "row_count": lambda: images.prepare(prompts[:1] if rank == 1 else prompts, steps=3, key=5),
-            "prepared": lambda: images(
-                dataclasses.replace(prepared,
-                                    noise=prepared.noise[:, :-1]) if rank == 1 else prepared, steps=3, key=5
-            ),
+            "prepared": lambda: images(short if rank == 1 else prepared, steps=3, key=5),
             "prepared_rows": lambda: images(dataclasses.replace(padded_one, rows=rank + 1), steps=3, key=5),
             "request_kind": lambda: images(prepared if rank == 1 else prompts, steps=3, key=5),
             "budget": lambda: dataclasses.replace(text, max_new_tokens=None if rank == 1 else 4)(requests,

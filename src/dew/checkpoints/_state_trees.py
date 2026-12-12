@@ -192,6 +192,11 @@ def compile_ahead(key: tuple, made: Callable[[], options.OuterProgram], *args, w
             logger.info("compiled %s ahead, off the step, in %.3f s", what, time.perf_counter() - began)
 
     begun.attempt.add_done_callback(compiled)
+    if jax.process_count() > 1:
+        # A global program votes on its cache key across ranks. Background threads racing for
+        # bounded compile slots can each hold the slot needed by another rank's vote. Complete
+        # each request in tree order before submitting another or starting a foreground compile.
+        concurrent.futures.wait((begun.attempt,))
 
 
 def decoded_ahead(planes: jax.Array, live: jax.Array, dtype) -> None:

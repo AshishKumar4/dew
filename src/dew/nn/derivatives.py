@@ -1253,14 +1253,27 @@ on the parameters' (row 11713: a loop pass's bank cotangent summed over the laye
 accumulator, `decoder_stack._scanned_runs`)."""
 
 
-def forms_together(equation: jax_core.JaxprEqn) -> bool:
-    """Whether `equation` is a call `formed_together` binds, its primal a span of its own kind (`Ordered`):
-    each operand returned as it is, its cotangent the result's, the tangents ordered alone, so a reader
-    follows a value through it as through a call of the identity (`dew.training.narrow`: a weight a stack ties
-    at a layer's boundary keeps its one cast past it)."""
-    body = programs.called(equation) if programs.own_derivative(equation.primitive) else None
-    return body is not None and any(
-        inner.primitive is marked_call_p and isinstance(inner.params["kind"], Ordered) for inner in body.eqns)
+@jax_util.weakref_lru_cache
+def formed_outputs(body: jax_core.Jaxpr) -> dict[int, int]:
+    """Map a layer tie's operands to the surviving results of its custom derivative.
+
+    JAX keeps every input to a custom JVP for its tangent rule. Dead-code elimination can drop
+    arbitrary primal results and the corresponding inputs of the inner ordered span.
+    """
+    if len(body.eqns) != 1:
+        return {}
+    span, = body.eqns
+    if span.primitive is not marked_call_p or not isinstance(span.params["kind"], Ordered):
+        return {}
+    inner = programs.called(span)
+    if inner is None:
+        return {}
+    inputs = dict(zip(inner.invars, span.invars, strict=True))
+    returned = {out: inputs[value] for out, value in zip(span.outvars, inner.outvars, strict=True)
+                if isinstance(value, jax_core.Var) and value in inputs}
+    positions = {returned[value]: index for index, value in enumerate(body.outvars)
+                 if isinstance(value, jax_core.Var) and value in returned}
+    return {index: positions[var] for index, var in enumerate(body.invars) if var in positions}
 
 
 def formed_together_at(operands: tuple, parameters: Collection[int]) -> tuple:

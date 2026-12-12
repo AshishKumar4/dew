@@ -7,37 +7,30 @@ import pytest
 from process_support import REPO_ROOT, relayed, worker_env
 from tool_support import load
 
-# Model, placement, paired draws, batches per draw. JEPA pools two draws because a shift-invariant
-# key bias has a near-zero gradient whose rounding residue varies between batches.
-CASES = [
-    ("dense_dpo", "fsdp4", 64, 1),
-    ("jepa", "data4_explicit", 128, 2),
-    ("looped_gathered", "fsdp4", 64, 1),
-    ("looped_gathered", "fsdp2_explicit", 64, 1),
-    ("mamba1_packed", "fsdp2_explicit", 8, 1),
-    ("mla_dpo", "sequence4", 16, 1),
-]
 
-
-@pytest.fixture(scope="session")
-def references(tmp_path_factory):
-    """Keep the initializer and one-device draws across a model's placements."""
-    tool = load("layout_parity")
-    return tool, tool.References(tmp_path_factory.mktemp("layout-draws"), prepare=True, reserve=4 << 30)
-
-
+# Group placements by model so they share the one-device reference and every float64 draw.
+# JEPA pools two draws because its shift-invariant key bias has a near-zero gradient.
 @pytest.mark.mesh(devices=8)
-@pytest.mark.parametrize(("model", "layout", "seeds", "window"), CASES,
-                         ids=[f"{model}-{layout}" for model, layout, *_ in CASES])
-def test_each_layout_of_a_model_matches_one_device_or_is_refused(model, layout, seeds, window, references):
-    """Check the step's loss, gradients, initialization and FLOP balance against one device."""
-    tool, draws = references
-    with jax.enable_x64(new_val=True):
-        rows = tool.run([model], (layout,), dtype="float32", seeds=seeds, windows=window, mixture={},
-                        objective={}, references=draws, speak=lambda line: None, keep=lambda rows: None)
-    assert [row["status"] for row in rows] == ["works"], rows
-    if (model, layout) == ("looped_gathered", "fsdp4"):
+@pytest.mark.parametrize(("model", "layouts", "seeds", "window"), [
+    ("dense_dpo", ("fsdp4",), 64, 1),
+    ("jepa", ("data4_explicit",), 128, 2),
+    ("looped_gathered", ("fsdp4", "fsdp2_explicit"), 64, 1),
+    ("mla_dpo", ("sequence4",), 16, 1),
+])
+def test_each_layout_of_a_model_matches_one_device_or_is_refused(model, layouts, seeds, window, tmp_path):
+    """Check loss, gradients, initialization and FLOP balance against one device."""
+    compare(model, layouts, seeds, window, tmp_path)
+    if model == "looped_gathered":
         accumulated_layouts()
+
+
+def compare(model, layouts, seeds, window, directory):
+    tool = load("layout_parity")
+    draws = tool.References(directory if len(layouts) > 1 else None, prepare=True, reserve=4 << 30)
+    with jax.enable_x64(new_val=True):
+        rows = tool.run([model], layouts, dtype="float32", seeds=seeds, windows=window, mixture={},
+                        objective={}, references=draws, speak=lambda line: None, keep=lambda rows: None)
+    assert [row["status"] for row in rows] == ["works"] * len(layouts), rows
 
 
 def accumulated_layouts():
@@ -76,11 +69,6 @@ def accumulated_layouts():
     assert run(DPOObjective(model, 16), windows([PAIR] * 4, 17, inputs=32), 2, ())
 
 
-READ_BACK = "test_each_layout_of_a_model_matches_one_device_or_is_refused and mamba1_packed-fsdp2_explicit"
-"""The cell whose step, read back from the persistent compilation cache, deadlocked its devices (row
-10128), as pytest selects it."""
-
-
 def test_a_layouts_step_read_back_from_the_compilation_cache_runs_as_compiled(tmp_path):
     """Load in a new process. Losing collective ordering in the cached thunk deadlocked this layout."""
     cache = tmp_path / "cache"
@@ -91,8 +79,8 @@ def test_a_layouts_step_read_back_from_the_compilation_cache_runs_as_compiled(tm
     written = []
     for run in ("compiled", "read back"):
         # Owned by the suite: a child that hangs is aborted for its stacks, its output's tail failing it.
-        ran = relayed([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
-                       "tests/test_parallelism_matrix.py", "-k", READ_BACK], environment, timeout=600)
+        ran = relayed([sys.executable, "-c", "from test_parallelism_matrix import compare; "
+                       "compare('mamba1_packed', ('fsdp2_explicit',), 8, 1, None)"], environment, timeout=600)
         assert ran.returncode == 0, (run, ran.output[-4000:])
         written.append(sorted(path.name for path in cache.rglob("*-cache")))
     assert written[0] and written[1] == written[0], written

@@ -68,7 +68,7 @@ def write_reference(path: Path, source, variables, probe, step) -> None:
         return parity.reduce_loss(stats)[0]
 
     with jax.default_matmul_precision("highest"):
-        loss, gradients = jax.value_and_grad(reference_loss)(variables["params"])
+        loss, gradients = jax.jit(jax.value_and_grad(reference_loss))(variables["params"])
     arrays = {"ids": np.asarray(probe["text"]), "loss": np.asarray(loss)}
     for layout in source.weight_layouts:
         arrays["gradient/" + layout.name] = layout.export({"params": gradients})
@@ -82,16 +82,15 @@ def state_arrays(state, restored) -> dict[str, np.ndarray]:
     between updates leaves out and a resume allocates again (row 4309)."""
     state = without_empty_window(state)
     arrays = {}
-    for path, leaf in jax.tree_util.tree_flatten_with_path(state)[0]:
-        value = jax.random.key_data(leaf) if jnp.issubdtype(leaf.dtype, jax.dtypes.prng_key) else leaf
-        array = np.asarray(value)
-        assert np.isfinite(array).all(), f"nonfinite state at {jax.tree_util.keystr(path)}"
-        arrays[jax.tree_util.keystr(path)] = array
-    for left, right in zip(jax.tree.leaves(state), jax.tree.leaves(restored), strict=True):
+    for (path, left), right in zip(jax.tree_util.tree_leaves_with_path(state),
+                                   jax.tree.leaves(restored), strict=True):
         assert left.dtype == right.dtype, "the checkpoint changed a state dtype"
         if jnp.issubdtype(left.dtype, jax.dtypes.prng_key):
             left, right = jax.random.key_data(left), jax.random.key_data(right)
-        np.testing.assert_array_equal(np.asarray(left), np.asarray(right))
+        name = jax.tree_util.keystr(path)
+        arrays[name] = np.asarray(left)
+        assert np.isfinite(arrays[name]).all(), f"nonfinite state at {name}"
+        np.testing.assert_array_equal(arrays[name], np.asarray(right), err_msg=name)
     return arrays
 
 
