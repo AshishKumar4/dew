@@ -127,6 +127,12 @@ def snapshot_here(name: str) -> str:
     return f"{found['repo'].replace('--', '/', 1)}@{found['commit']}"
 
 
+def _location(name: str) -> tuple[str, str | None]:
+    """A literal directory takes precedence over the repository@revision spelling."""
+    repo, separator, revision = name.rpartition("@")
+    return (repo, revision) if separator and not Path(name).is_dir() else (name, None)
+
+
 def pin_files(name: str, patterns: Sequence[str], *, local_files_only: bool = False,
               subfolder: str | None = None) -> tuple[Mapping[str, object], str]:
     """Resolve `name` once: a local directory, or a hub repo (optionally `repo@revision`) downloaded at
@@ -140,12 +146,11 @@ def pin_files(name: str, patterns: Sequence[str], *, local_files_only: bool = Fa
     directory = Path(name)
     repo = resolved = None
     if not directory.is_dir():
-        from huggingface_hub import snapshot_download
+        from huggingface_hub import constants, snapshot_download
 
-        repo, separator, revision = name.rpartition("@")
-        repo, revision = (repo, revision) if separator else (name, None)
+        repo, revision = _location(name)
         directory = Path(snapshot_download(repo, revision=revision, allow_patterns=list(patterns),
-                                           local_files_only=local_files_only))
+                                           local_files_only=local_files_only or constants.HF_HUB_OFFLINE))
         resolved = directory.name
     if subfolder:
         directory /= subfolder
@@ -164,8 +169,8 @@ def load_tokenizer(name: str, *, revision: str | None = None, local_files_only: 
     Readers share a tokenizer only under the same trust decision. A named `cls` or a known
     rename (`RENAMED_TOKENIZERS`) uses the library class directly.
     """
-    repo, separator, pinned = name.rpartition("@")
-    if separator and not Path(name).exists():
+    repo, pinned = _location(name)
+    if pinned is not None:
         if revision is not None and revision != pinned:
             raise ValueError(f"tokenizer {name} and revision={revision!r} disagree")
         name, revision = repo, pinned
@@ -622,10 +627,8 @@ class HFTokenizer:
         files a record holds (`files`): a tokenizer is what its files are, wherever they stand."""
         copied = self.resolved
         if self.files is not None:
-            repo = self.name if Path(self.name).is_dir() else self.name.rsplit("@", 1)[0]
-            if self.trust_remote_code and repo != self.name and Path(repo).is_dir():
-                raise ValueError(f"the Hub tokenizer {self.name!r} is distinct from the directory {repo}")
-            copied = held_copy(self.held, self.files, executable_for=repo if self.trust_remote_code else None)
+            required = _location(self.name) if self.trust_remote_code else None
+            copied = held_copy(self.held, self.files, executable_for=required)
         pinned = pin_tokenizer(copied or self.name, local_files_only=self.local_files_only,
                                code=self.trust_remote_code, subfolder=None if copied else self.subfolder)
         if self.files is not None and pinned.files != self.files:
@@ -1200,7 +1203,7 @@ holds it holds them whole (`dew.inference.tasks.hold_sources`)."""
 
 
 def held_copy(run: str | None, files: Mapping[str, str] | None, *,
-              executable_for: str | None = None) -> str | None:
+              executable_for: tuple[str, str | None] | None = None) -> str | None:
     """Choose between a held copy and the original source (None). When loading code, authorize
     the run or the source independently. A run's claimed hashes never grant its files trust."""
     from dew.registry import trusts_source
@@ -1210,8 +1213,12 @@ def held_copy(run: str | None, files: Mapping[str, str] | None, *,
         if (place / HELD_FILES).exists():
             _unlinked(place, files)
             return cached_tokenizer(place, files)
-    if executable_for is not None and not trusts_source(executable_for):
-        raise ValueError(f"the processor requires code from {executable_for!r}; trust that source to load it")
+    if executable_for is not None:
+        source, revision = executable_for
+        if revision is not None and Path(source).is_dir():
+            raise ValueError(f"the Hub source {source}@{revision} is distinct from the directory {source}")
+        if not trusts_source(source):
+            raise ValueError(f"the processor requires code from {source!r}; trust that source to load it")
     return None
 
 
