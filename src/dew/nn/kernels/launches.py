@@ -22,12 +22,18 @@ from dew.nn.sharding import checked, computed_from, per_shard
 
 def _register_triton_lowerings() -> None:
     """Register Dew's primitive owners' Pallas Triton lowerings on first `pallas_call` (row 9794)."""
+    from jax._src.pallas.triton import lowering
+
     from dew.algebra import scaled
     from dew.nn import derivatives, division
+    from dew.nn.kernels.templates.operation_work import reduced_precision
 
     derivatives.triton_lowerings()
     division.triton_lowerings()
     scaled.triton_lowerings()
+    if jax.lax.reduce_precision_p not in lowering.triton_lowering_rules:
+        lowering.register_lowering(jax.lax.reduce_precision_p)(
+            lowering.lower_fun(reduced_precision, multiple_results=False))
 
 
 _MOSAIC_GPU_REGISTERED: set[jax_core.Primitive] = set()
@@ -62,8 +68,10 @@ def _register_mosaic_gpu_lowerings() -> None:
     (row 13752)."""
     from dew.algebra import scaled
     from dew.nn import division
+    from dew.nn.kernels.templates.operation_work import reduced_precision
 
     with _MOSAIC_GPU_REGISTERING:
+        _register_mosaic_gpu(jax.lax.reduce_precision_p, reduced_precision)
         _register_mosaic_gpu(division.correctly_rounded_divide_p, division.software_divide)
         for made, (value, _) in scaled.made().items():
             _register_mosaic_gpu(made, value)
