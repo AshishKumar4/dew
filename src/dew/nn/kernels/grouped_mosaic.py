@@ -455,13 +455,15 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         rows where its producer gathers them beside the matrix's whole loads (`Transport.gathers_rows`,
         `gathers_alone`); a prologue over a side tile where its kernels lower one (`takes_prologue_tiles`); a
         paired product where it takes a pair (`takes_pairs`); a step that prepares its operands (a prologue's
-        rewrite, a consumer's own share of the rows' stage, an exactly summed step's product
+        rewrite, a consumer's own share of the rows' stage, which a rows-contiguous kernel gradient's whole
+        steps of one group never need, an exactly summed step's product
         apart, but where its persistent walk sums the windows itself, `sums_in_persist`, or rewrites the
         stage in a role of its own, `rewrites_in_persist`) where its consumers issue their products."""
         dtype = ba.arguments['tokens'].dtype
         summed = bool(ba.arguments.get('exact_sums'))
         prepared = ((ba.arguments['hooks'].prologue is not None and not self._prologue_rewritten(ba, family))
-                    or (self.STAGED_ROWS and not self.unstaged(ba) and not self.rewritten(ba, family))
+                    or (self.STAGED_ROWS and not self.K_MAJOR and not self.unstaged(ba)
+                        and not self.rewritten(ba, family))
                     or (summed and not family.sums_in_persist))
         # Gathered/scattered rows (`gmm_call`'s `gather`/`scatter`) require a ring family's gather/scatter.
         gathered = ba.arguments.get('gather') is not None
@@ -1866,6 +1868,9 @@ class MosaicTgmm(_Mosaic):
 
     EXACT_SUMS: ClassVar[bool] = True
     STAGED_ROWS: ClassVar[bool] = True
+    BLOCK_SCALED: ClassVar[bool] = False
+    """Whether its rows-contiguous operands' block scales stream beside its rings (`MosaicMxTgmm`); a
+    rows-contiguous launch's otherwise its step scales (`MosaicStepScaledTgmm`)."""
 
     def _stores_group_rows(self, ba, family: mosaic.Family) -> bool:
         """A kernel gradient's tile stores its group's gradient whole, from row 0: no group's row."""
@@ -1879,7 +1884,8 @@ class MosaicTgmm(_Mosaic):
             config, family, lhs_dtype=ba.arguments['tokens'].dtype,
             rhs_dtype=ba.arguments['cotangent'].dtype, prologue_axes=ba.arguments['hooks'].prologue_axes,
             prologue_dtypes=tuple(side.dtype for side in ba.arguments['prologue_operands']),
-            out_dtype=ba.arguments['out_dtype'], k_major=self.K_MAJOR, step_scaled=self.K_MAJOR,
+            out_dtype=ba.arguments['out_dtype'], k_major=self.K_MAJOR,
+            step_scaled=self.K_MAJOR and not self.BLOCK_SCALED, block_scaled=self.BLOCK_SCALED,
             unstaged=self.unstaged(ba), interpret=bool(ba.arguments['interpret']),
             gathered=tuple(table is not None for table in ba.arguments.get('gather') or (None, None)),
             whole=allocations.stores_whole(self._generated_extents(ba)[0], config.block_m),
@@ -2055,12 +2061,12 @@ class MosaicTgmm(_Mosaic):
     def _split_tile(self, ba, target, admits: Callable | None = None) -> tiling.Tiles | None:
         """The derived tile for `ba` at `target` (of those `admits` takes, where given), split across depth
         where unsplit underfills a wave and the single-pass split walk (`pricing.best_splits`) prices
-        cheaper."""
+        cheaper; a rows-contiguous call's never (`mosaic_tgmm.tgmm`: its whole steps of a group unsplit)."""
         from .templates.gemm import pricing
 
         tile = self._derived(ba, target, admits)
-        # Cotangents side by side run unsplit (`beside.refusal`).
-        if (tile is None or ba.arguments.get('beside') or self.balanced(ba, tile, target)
+        # Cotangents side by side run unsplit (`beside.refusal`), as a rows-contiguous call does.
+        if (tile is None or self.K_MAJOR or ba.arguments.get('beside') or self.balanced(ba, tile, target)
                 or self._splits(ba, tile, target) == 1):
             return tile
         partials, d = self._partials(ba), ba.arguments['tokens'].dtype

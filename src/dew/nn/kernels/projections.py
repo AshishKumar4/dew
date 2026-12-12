@@ -24,6 +24,10 @@ from dew.nn.derivatives import Realization, Reverse, Statement, bind, marked, wi
 from dew.nn.kernels import generation, selection
 from dew.nn.kernels.formats import MxFp8, NvFp4Block
 from dew.nn.kernels.gemm import (
+    MXFP8,
+    NVFP4_BLOCK_OP,
+    block_scaled_gradient,
+    block_scaled_gradient_takes,
     blockwise_fp8_finished,
     blockwise_fp8_kernel_gradient,
     blockwise_fp8_product,
@@ -578,15 +582,29 @@ def _mx_backward(out_dtype, interpret, residuals, cotangent):
 
     one = _one_group_tokens(x, group_blocks)
     tokens = cotangent[None]
-    if one is not None and mxfp8_takes(MxFp8.laid(x, transpose=True), MxFp8.laid(tokens, transpose=True),
-                                       one[1], out_dtype=w.dtype, whole=launched_whole(x, tokens),
-                                       interpret_on_cpu=interpret):
-        # The template's product over the tokens, whose operands alone are quantized to codes.
-        live, blocks = one
-        rows, kept = MxFp8.quantized(x, transpose=True), MxFp8.quantized(tokens, transpose=True, live=live)
-        d_w = mxfp8_product(rows, kept, blocks, out_dtype=w.dtype, interpret_on_cpu=interpret,
-                            decoded=_mx_decoded(x, cotangent))[None]
+    d_w = None
+    if one is not None:
+        taken = mxfp8_takes(MxFp8.laid(x, transpose=True), MxFp8.laid(tokens, transpose=True), one[1],
+                            out_dtype=w.dtype, whole=launched_whole(x, tokens), interpret_on_cpu=interpret)
+        if taken is not None:
+            # The template's product over the tokens, whose operands alone are quantized to codes, run as
+            # decided.
+            live, blocks = one
+            rows = MxFp8.quantized(x, transpose=True)
+            kept = MxFp8.quantized(tokens, transpose=True, live=live)
+            d_w = mxfp8_product(rows, kept, blocks, out_dtype=w.dtype, interpret_on_cpu=interpret,
+                                decoded=_mx_decoded(x, cotangent), taken=taken)[None]
     else:
+        grouped = block_scaled_gradient_takes(
+            MxFp8.laid(x, transpose=True), MxFp8.laid(cotangent, transpose=True), group_blocks, MXFP8,
+            whole=launched_whole(x, cotangent, group_blocks), interpret_on_cpu=interpret)
+        if grouped is not None:
+            # The template's grouped kernel gradient over each group's tokens, its operands alone quantized
+            # to codes along them, run as decided.
+            rows, cotangents = MxFp8.quantized(x, transpose=True), MxFp8.quantized(cotangent, transpose=True)
+            d_w = block_scaled_gradient(rows, cotangents, group_blocks, MXFP8, interpret_on_cpu=interpret,
+                                        taken=grouped).astype(w.dtype)
+    if d_w is None:
         d_w = decoded_product(jnp.bfloat16 if one is None else _mx_decoded(x, cotangent))
     return (*with_gradients_formed(d_x, as_given(d_w, w)), None)
 
@@ -736,11 +754,11 @@ def _nvfp4_backward(out_dtype, interpret, residuals, cotangent):
     else:
         rows = NvFp4Block.quantized(x, x_scale, transpose=True)
         cotangents = NvFp4Block.quantized(cotangent, pulled.scale, transpose=True)
-        # Each group's products of the decoded values, each exact in bfloat16 (`nvfp4_block_product`'s), so
-        # every product is exact on a 16-bit route; the tensor scales applied once after the sums.
-        summed = gemm_t(rows.decoded(jnp.bfloat16).T, cotangents.decoded(jnp.bfloat16).T,
-                        (group_blocks * SCALE_DEPTH).astype(jnp.int32), out_dtype=jnp.float32,
-                        interpret_on_cpu=interpret)
+        # Each group's products of the block-scaled values, each exact in bfloat16 (`nvfp4_block_product`'s):
+        # the template's on Blackwell, else the decoded values' on a 16-bit route; the tensor scales applied
+        # once after the sums.
+        summed = block_scaled_gradient(rows, cotangents, group_blocks, NVFP4_BLOCK_OP,
+                                       interpret_on_cpu=interpret)
         d_w = twice_scaled(summed, rows.scale, cotangents.scale).astype(w.dtype)
     return (*with_gradients_formed(d_x, as_given(d_w, w)), None, None, None)
 
