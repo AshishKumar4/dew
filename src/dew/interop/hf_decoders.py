@@ -30,7 +30,7 @@ import operator
 import os
 import re
 import tempfile
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import asdict
 from pathlib import Path
 from types import MappingProxyType
@@ -861,58 +861,56 @@ def _language_model_tail(bare: str) -> str:
 
 
 def wrapper_route(name: str, record: WrapperFields) -> tuple[str, str]:
-    """Return the wrapper component a source tensor belongs to, and its name there.
+    """The component and its local name for one source tensor, including a codec sidecar."""
+    return wrapper_router(record)(name)
 
-    A codec's sidecar of a weight (`codecs.SIDECARS`: its scales, its input scale, its packed codes)
-    routes as its weight does, the head's beside the head. One leading `model.` comes off first, which
-    is the released nesting. Gemma
-    4 keeps its embedder under `embed_vision` and Qwen 3.5 its merger inside
-    the vision model, so the projector prefix runs before the tower's. Gemma
-    3n and Gemma 4 nest their audio encoder and embedder beside the vision
-    ones; an audio tower stored under several roots (`TowerLayout.roots`,
-    MiMo-V2.6's) keeps its names whole. A family that reads its media bundle
-    whole keeps the decoder's tensors unprefixed.
-    """
+
+def wrapper_router(record: WrapperFields) -> Callable[[str], tuple[str, str]]:
+    """Resolve a checkpoint's prefixes once. A projector inside its tower (Qwen's merger) wins
+    over the tower. A multi-root audio tower and a bundled decoder keep their local names."""
     from dew.interop.codecs import SIDECARS
 
-    # A codec's sidecar (a weight's scales, its input scale, its packed codes) goes where its weight does.
-    sidecar = next((suffix for suffix in SIDECARS if name.endswith(suffix)), None)
-    if sidecar is not None:
-        component, owner = wrapper_route(name[:-len(sidecar)] + ".weight", record)
-        return component, owner.removesuffix(".weight") + sidecar
-    tower_prefix = (None if record["tower"] is None else
-                    tower_layout(_kind_name(record, "tower")).prefix)
-    projector_prefix = (None if record["projector"] is None else
-                        projector_layout(_kind_name(record, "projector")).prefix)
-    audio = record.get("audio_projector") is not None
-    audio_layout = (None if record.get("audio") is None
-                    else layout_of(TOWER_LAYOUTS, towers[_kind_name(record, "audio")]))
-    bundled = _bundled(record["model_type"])
-    bare = name.removeprefix("model.")
-    for prefix in record.get("unported", {}):
-        if bare.startswith(prefix):
+    tower = None if record["tower"] is None else tower_layout(_kind_name(record, "tower")).prefix
+    projector = () if record["projector"] is None else projector_layout(_kind_name(record, "projector")).prefix
+    prefixes = (projector,) if isinstance(projector, str) else projector
+    has_audio = record.get("audio") is not None
+    audio = layout_of(TOWER_LAYOUTS, towers[_kind_name(record, "audio")]) if has_audio else None
+    embed_audio = record.get("audio_projector") is not None
+    unported = tuple(record.get("unported", ()))
+    text = tuple(record.get("text_unprefixed", ()))
+    family = record["model_type"]
+    bundled = _bundled(family)
+
+    def route(name: str) -> tuple[str, str]:
+        sidecar = next((suffix for suffix in SIDECARS if name.endswith(suffix)), None)
+        if sidecar is not None:
+            component, owner = route(name[:-len(sidecar)] + ".weight")
+            return component, owner.removesuffix(".weight") + sidecar
+        bare = name.removeprefix("model.")
+        if bare.startswith(unported):
             return "unported", bare
-    if bare.startswith(tuple(record.get("text_unprefixed", ()))):
-        return "language_model", f"model.{bare}"
-    if bare.startswith("language_model."):
-        return "language_model", _language_model_tail(bare)
-    for prefix in (projector_prefix,) if isinstance(projector_prefix, str) else projector_prefix or ():
-        if bare.startswith(prefix):
-            return "projector", bare[len(prefix):]
-    if tower_prefix is not None and bare.startswith(tower_prefix):
-        return "tower", bare[len(tower_prefix):]
-    if audio_layout is not None and audio_layout.roots and bare.startswith(audio_layout.roots):
-        return "audio_tower", bare
-    if audio and bare.startswith("embed_audio."):
-        return "audio_projector", bare[len("embed_audio."):]
-    if record.get("audio") is not None and bare.startswith("audio_tower."):
-        return "audio_tower", bare[len("audio_tower."):]
-    if ((bare.startswith("mtp.") and wrapper(record["model_type"]).qwen35)
-            or bare == "lm_head.weight"):
-        return "language_model", bare
-    if bundled is not None:
-        return ("projector" if bare in bundled.wrapper_projector_names else "language_model"), bare
-    raise ValueError(f"unknown tensor name {name!r}")
+        if bare.startswith(text):
+            return "language_model", f"model.{bare}"
+        if bare.startswith("language_model."):
+            return "language_model", _language_model_tail(bare)
+        for prefix in prefixes:
+            if bare.startswith(prefix):
+                return "projector", bare[len(prefix):]
+        if tower is not None and bare.startswith(tower):
+            return "tower", bare[len(tower):]
+        if audio is not None and bare.startswith(audio.roots):
+            return "audio_tower", bare
+        if embed_audio and bare.startswith("embed_audio."):
+            return "audio_projector", bare.removeprefix("embed_audio.")
+        if has_audio and bare.startswith("audio_tower."):
+            return "audio_tower", bare.removeprefix("audio_tower.")
+        if bare == "lm_head.weight" or (bare.startswith("mtp.") and wrapper(family).qwen35):
+            return "language_model", bare
+        if bundled is not None:
+            return ("projector" if bare in bundled.wrapper_projector_names else "language_model"), bare
+        raise ValueError(f"unknown tensor name {name!r}")
+
+    return route
 
 
 type Checked = Mapping[str, frozenset[str]]
@@ -950,18 +948,16 @@ def refuse_unported(record: WrapperFields) -> None:
                "language model alone")
 
 
-def _wrapper_sources(names: Collection[str], read: Callable[[str], Stored], record,
-                     checked: Checked = NOTHING_CHECKED):
-    """Route source names once, checking any names that claim one local leaf.
-    The table retains names, not decoded arrays, so read can be a codec accessor. A name of a component
-    Dew has no port of refuses the whole load (`refuse_unported`).
-    """
-    return _sourced([(name, *wrapper_route(name, record)) for name in names], read, record, checked)
+def _wrapper_sources(names: Collection[str], read: Callable[[str], Stored], record: WrapperFields,
+                     checked: Checked = NOTHING_CHECKED, *, text_only: bool = False):
+    """Check every name before reading any alias. Text-only loads never read media payloads."""
+    if text_only:
+        language = _language_router(record)
+        routed = [(name, "language_model", local) for name in names if (local := language(name)) is not None]
+    else:
+        route = wrapper_router(record)
+        routed = [(name, *route(name)) for name in names]
 
-
-def _sourced(routed: Iterable[tuple[str, str, str]], read: Callable[[str], Stored], record,
-             checked: Checked) -> tuple[dict[str, dict[str, str]], tuple[tuple[str, str], ...]]:
-    """`_wrapper_sources` over names already routed, each `(name, group, local)` (`wrapper_route`)."""
     sources: dict[str, dict[str, str]] = {name: {} for name in (
         "language_model", "tower", "projector", "audio_tower", "audio_projector")}
     aliases: list[tuple[str, str]] = []
@@ -1031,28 +1027,24 @@ def language_model_quantization(hf_config: Mapping[str, object], record: Wrapper
                                  "names, which this checkpoint states nowhere before its weights load")
         return listed
 
+    route = wrapper_router(record)
+
+    @functools.cache
     def wrapper_modules() -> list[str]:
         return sorted({name.rsplit(".", 1)[0] for name in names() if "." in name})
 
-    def wrapper_weights() -> list[str]:
-        return sorted(name.removesuffix(".weight") for name in names() if name.endswith(".weight"))
-
     def renamed(module: str) -> str | None:
-        component, name = wrapper_route(f"{module}.weight", record)
+        component, name = route(f"{module}.weight")
         return name.removesuffix(".weight") if component == "language_model" else None
+
 
     def projected(entries: Sequence[str]) -> list[str]:
         out: list[str] = []
         for entry in entries:
-            if entry.startswith("re:"):
-                pattern = re.compile(entry[3:])
-                out.extend(name for module in wrapper_modules() if pattern.match(module)
-                           and (name := renamed(module)) is not None)
-                continue
-            if any(mark in entry for mark in "*?["):
-                # A glob over module names (Inkling-2-Small-MXFP8's `model.llm.layers.*.attn.*`), matched
-                # whole, `*` across dots, as the release's quantizer matches its modules_to_not_convert.
-                out.extend(name for module in wrapper_modules() if fnmatch.fnmatchcase(module, entry)
+            if entry.startswith("re:") or any(mark in entry for mark in "*?["):
+                matches = (re.compile(entry[3:]).match if entry.startswith("re:")
+                           else re.compile(fnmatch.translate(entry)).match)
+                out.extend(name for module in wrapper_modules() if matches(module)
                            and (name := renamed(module)) is not None)
                 continue
             try:
@@ -1077,7 +1069,7 @@ def language_model_quantization(hf_config: Mapping[str, object], record: Wrapper
         from dew.interop.codecs import governing_layer
 
         table: dict[str, object] = {}
-        for module in wrapper_weights():
+        for module in sorted(name.removesuffix(".weight") for name in names() if name.endswith(".weight")):
             key = governing_layer(module, layers)
             if key is not None and (name := renamed(module)) is not None:
                 table[name] = layers[key]
@@ -1102,29 +1094,20 @@ def language_model_names(names: Collection[str], read: Callable[[str], Stored], 
     name of it (`wrapper_route`). The media towers' names are not among them, nor read, nor a bundle's
     decoder tensors that serve its media alone (`DecoderFamily.wrapper_media_suffixes`): only the
     language model's spellings of one tensor are compared."""
-    # Each name routed once, its language model's local name read off that route, every name routed (an
-    # unknown one refused) before any payload is read.
-    own = [(name, "language_model", local) for name in names
-           if (local := _language_local(name, record)) is not None]
-    return _sourced(own, read, record, checked)[0]["language_model"]
+    return _wrapper_sources(names, read, record, checked, text_only=True)[0]["language_model"]
 
 
-def language_reads(name: str, record: WrapperFields) -> bool:
-    """Whether a wrapper's language model reads its tensor `name` (`_language_local`), which a bundle's
-    language model alone keeps the rest by (`bundle_media`)."""
-    return _language_local(name, record) is not None
+def _language_router(record: WrapperFields) -> Callable[[str], str | None]:
+    """Keep only text weights. Some decoder leaves serve media alone despite their text prefix."""
+    family = _bundled(record["model_type"])
+    media = () if family is None else family.wrapper_media_suffixes
+    route = wrapper_router(record)
 
+    def local(name: str) -> str | None:
+        component, held = route(name)
+        return held if component == "language_model" and not name.endswith(media) else None
 
-def _language_local(name: str, record: WrapperFields) -> str | None:
-    """The language model's own name of a wrapper's tensor `name` where it reads it: one it routes to the
-    language model (`wrapper_route`) that serves no media alone (a bundle's
-    `DecoderFamily.wrapper_media_suffixes`); None where it does not. The one owner of that line, which a
-    wrapper's language model reads by (`language_model_names`) and a bundle's language model alone keeps
-    the rest by (`language_reads`)."""
-    bundled = _bundled(record["model_type"])
-    media = () if bundled is None else bundled.wrapper_media_suffixes
-    group, local = wrapper_route(name, record)
-    return local if group == "language_model" and not name.endswith(media) else None
+    return local
 
 
 def _text_aliases(names: Collection[str], read: Callable[[str], Stored], config,
@@ -1239,19 +1222,17 @@ def validate_source_aliases(names: Collection[str], read: Callable[[str], Stored
     if config.get("model_type") == "diffusion_gemma":
         from dew.interop.diffusion_gemma import text_config
         text, _, aliases = _denoiser_sources(names, read, text_only=False)
-        tied = _text_aliases(text, lambda name: read(text[name]), translate_config(text_config(config)))
-        return aliases + tuple((text[a], text[b]) for a, b in tied)
-    if media:
+        fields = translate_config(text_config(config))
+    elif media:
         record = translate_wrapper_config(config)
         sources, aliases = _wrapper_sources(names, read, record)
-        text = sources["language_model"]
-        tied = _text_aliases(text, lambda name: read(text[name]), record["text"])
-        return aliases + tuple((text[a], text[b]) for a, b in tied)
-    record = translate_config(config)
-    # translate_config refused every model_type but a registered family's name, which
-    # spells the tensors: Kimi K2.5 computes DeepSeek V3 under `language_model.` names.
-    family = families()[_records.text(config.get("model_type"), "model_type")]
-    return _text_aliases(names, read, record, _tied_names(family, record, names))
+        text, fields = sources["language_model"], record["text"]
+    else:
+        fields = translate_config(config)
+        family = families()[_records.text(config.get("model_type"), "model_type")]
+        return _text_aliases(names, read, fields, _tied_names(family, fields, names))
+    tied = _text_aliases(text, lambda name: read(text[name]), fields)
+    return aliases + tuple((text[a], text[b]) for a, b in tied)
 
 
 def source_depths(record: DecoderFields, model_type: str | DecoderFamily | None = None
@@ -1267,9 +1248,10 @@ def wrapper_source_depths(record: WrapperFields) -> Callable[[str], int | None]:
     """`source_depths` of a wrapper's tensors: its language model's, each routed as `wrapper_route`
     routes it, of the family `read_wrapper` reads it by; None for a tower's or a projector's."""
     language = source_depths(record["text"], language_family(record))
+    route = wrapper_router(record)
 
     def depth(name: str) -> int | None:
-        component, local = wrapper_route(name, record)
+        component, local = route(name)
         return language(local) if component == "language_model" else None
 
     return depth
@@ -1291,18 +1273,10 @@ def read_wrapper(
     param_dtype: str = "float32",
     lazy: bool = False,
     checked: Checked = NOTHING_CHECKED,
-) -> tuple[Variables, tuple[Reading, ...], tuple[WeightLayout, ...]]:
-    """Map wrapper weights into language, tower, projector and audio trees,
-    and return them with the language model's readings (`read_decoder`),
-    named as the language model reads them (`wrapper_route`'s local names),
-    and the layouts the media readers placed their tensors by, under the
-    source's own names, at their paths in the wrapper's collections. Each
-    name routes by prefix (`wrapper_route`). The language half rides the
-    text family's own map, including the top-level tied head copy, and the
-    tower and projector halves ride theirs. `lazy` leaves the language
-    model's leaves unread; the towers and projectors are small and read
-    whole. `checked` names the spellings the load already checked equal.
-    """
+) -> tuple[Variables, tuple[Reading, ...], tuple[WeightLayout, ...], dict[str, str]]:
+    """Read the decoder and its media components. Keep the decoder's checked spellings for
+    export, mapping every source name to the local name read by its family. Only the decoder
+    supports deferred placement. Towers and projectors read whole."""
     sources, aliases = _wrapper_sources(hf_tensors, hf_tensors.__getitem__, record, checked)
     tables = {group: {local: hf_tensors[name] for local, name in held.items()}
               for group, held in sources.items()}
@@ -1338,7 +1312,9 @@ def read_wrapper(
     media = tuple(dataclasses.replace(layout, name=name)
                   for group, layouts in placed.items() for layout in nested(layouts, 1, group)
                   for name in spelled(sources[group][layout.name]))
-    return variables, readings, media
+    language_names = {source: local for local, name in sources["language_model"].items()
+                      for source in spelled(name)}
+    return variables, readings, media, language_names
 
 
 def _stack_experts(params: LazyTree) -> None:
@@ -1798,9 +1774,10 @@ def bundle_media(config: Mapping[str, object], names: Collection[str]) -> frozen
     """The tensors `names` of a media bundle (`bundles`) its language model does not read: its towers' and
     projectors' (`wrapper_route`) and its decoder's that serve its media alone
     (`DecoderFamily.wrapper_media_suffixes`), which a load of its language model alone retains by name
-    and writes back byte for byte: those its language model does not read (`language_reads`)."""
+    and writes back byte for byte."""
     record = translate_wrapper_config(config)
-    return frozenset(name for name in names if not language_reads(name, record))
+    language = _language_router(record)
+    return frozenset(name for name in names if language(name) is None)
 
 
 def bundle_text_config(config: Mapping[str, object]) -> Mapping[str, object]:

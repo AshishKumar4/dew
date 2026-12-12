@@ -51,7 +51,7 @@ from dew.interop.unread import Stored, Unread, equal, valued
 from dew.interop.weights import check_tree
 from dew.nn.activations import GatedActivation, Situ
 from dew.nn.backbones.causal_transformer import CausalTransformer
-from dew.nn.backbones.decoder_block import Mixture
+from dew.nn.backbones.decoder_block import Mixture, layer_scalar_mode
 from dew.nn.backbones.layer_plan import LayerKind
 from dew.nn.hyper_connections import HyperConnections
 from dew.nn.mixers import AttentionMixer, MixerBase
@@ -1595,9 +1595,17 @@ def packing_of(packed: Sequence["Packed"], name: str) -> "Packed | None":
     return next((packing for packing in packed if name.endswith(packing.name)), None)
 
 
+def bound_tensors(layouts: Sequence[WeightLayout], variables: Mapping[str, object],
+                  retained: Mapping[str, Stored]) -> LazyTensors:
+    """Write a loaded source through its bindings, including the collection of its first layer scalar."""
+    scalar = next((layout.paths[0][1:] for layout in layouts if layout.paths[0][-1] == "layer_scalar"), None)
+    mode = layer_scalar_mode(variables, scalar) if scalar is not None else None
+    return layout_tensors({layout.name: layout for layout in layouts}, variables, mode, retained)
+
+
 def layout_tensors(layouts: Mapping[str, WeightLayout], variables: Mapping[str, object],
                     scalar_mode: str | None = None,
-                    retained: Mapping[str, np.ndarray] | None = None) -> LazyTensors:
+                    retained: Mapping[str, Stored] | None = None) -> LazyTensors:
     """The layouts' tensors and `retained` beside them, each built when it is
     read, so a sharded writer holds one shard of the export, not all of it."""
     kept = retained or {}
@@ -1605,7 +1613,7 @@ def layout_tensors(layouts: Mapping[str, WeightLayout], variables: Mapping[str, 
              **{name: jax.ShapeDtypeStruct(layout.shape, layout.stored_dtype(variables, scalar_mode))
                 for name, layout in layouts.items()}}
     return LazyTensors(specs, lambda name: (
-        layouts[name].export(variables, scalar_mode) if name in layouts else kept[name]))
+        layouts[name].export(variables, scalar_mode) if name in layouts else np.asarray(kept[name])))
 
 
 @dataclass(frozen=True)

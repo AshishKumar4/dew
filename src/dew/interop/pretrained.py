@@ -95,7 +95,6 @@ from dew.interop.wrapper_export import bundle_media_sections, unprepared_export,
 from dew.interop.wrappers import corrected
 from dew.nn.autoencoders import AutoEncoder
 from dew.nn.backbones.causal_transformer import CausalTransformer
-from dew.nn.backbones.decoder_block import layer_scalar_mode
 from dew.nn.backbones.layer_names import group_layers
 from dew.nn.diffusion_gemma import DiffusionGemma
 from dew.nn.kernels.formats import NvFp4
@@ -841,18 +840,10 @@ class Pretrained(decoders.ReleaseRecord):
         if isinstance(self.model, Differential) and self.model.dex is not None:
             values = self.model.dex_exported(thaw(values))
         quantization = self._quantization()
-        # Their values, each read as it is written: a load without its weights holds none (`PayloadUnread`).
-        retained = LazyTensors(tensor_specs(self.retained_tensors),
-                               lambda name: np.asarray(self.retained_tensors[name]))
         if self.export_adapter is not None:
             tensors = self.export_adapter(self.model, values, self.config)
         elif self.weight_layouts:
-            # Source names and geometry first; the packed format goes back over them.
-            scalars = [layout.paths[0][1:] for layout in self.weight_layouts
-                       if layout.paths[0][-1] == "layer_scalar"]
-            scalar_mode = layer_scalar_mode(values, scalars[0]) if scalars else None
-            layouts = {layout.name: layout for layout in self.weight_layouts}
-            tensors = decoder_parts.layout_tensors(layouts, values, scalar_mode, retained)
+            tensors = decoder_parts.bound_tensors(self.weight_layouts, values, self.retained_tensors)
         else:
             raise ValueError("this source has no reversible weight layout")
         if quantization is not None:
@@ -1857,8 +1848,8 @@ def _wrapper_source(config: Mapping[str, object], record: decoder_parts.WrapperF
     """A multimodal wrapper, `record` its translated config: the decoder under its text_config and the
     towers beside it; `checked` the spellings the load checked equal before decoding."""
     text_fields = _wrapper_text_fields(config, record, max_seq_len)
-    parts, language, media = decoders.read_wrapper(tensors, record, param_dtype=param_dtype, lazy=lazy,
-                                                   checked=checked)
+    parts, language, media, names = decoders.read_wrapper(
+        tensors, record, param_dtype=param_dtype, lazy=lazy, checked=checked)
     for fields in (text_fields, record['text']):
         decoders.held_depths(fields, parts["language_model"]["params"])
     text = NativeFields(CausalTransformer, {**text_fields, "dtype": dtype})
@@ -1870,7 +1861,7 @@ def _wrapper_source(config: Mapping[str, object], record: decoder_parts.WrapperF
     # Every component the record builds holds every leaf it computes with: a tower, projector or
     # prediction-depth tensor the checkpoint lacks is refused here, as a decoder's is.
     axes = decoder_parts.check_decoder_tree(variables, model)
-    layouts, retained = wrapper_layouts(tensors, record, variables, language, media)
+    layouts, retained = wrapper_layouts(tensors, record, variables, language, media, names)
     entry = decoders.family_entry(record["text_model_type"])
     export_adapter = None
     if entry.unprepare is not None:
@@ -1878,10 +1869,8 @@ def _wrapper_source(config: Mapping[str, object], record: decoder_parts.WrapperF
         # Each local name's every wrapper spelling the source stores (`wrapper_route`), which `unprepare`
         # writes back under each: a checked alias (a head stored twice) as well as the name.
         spelled: dict[str, tuple[str, ...]] = {}
-        for name in tensors:
-            group, held = decoders.wrapper_route(name, record)
-            if group == "language_model":
-                spelled[held] = (*spelled.get(held, ()), name)
+        for name, held in names.items():
+            spelled[held] = (*spelled.get(held, ()), name)
         tower = record["tower"]
         layout = None if tower is None else tower_layout(
             _records.text(_records.record(tower, "tower")["class"], "tower class"))
