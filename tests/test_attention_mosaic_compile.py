@@ -760,21 +760,52 @@ def _runs_and_walked_rows() -> list[Row]:
         (q_runs, q_runs, q_runs, _sd(2, 2048, 3, 2, dtype=jnp.int32))), certs_unspilled, ops="without"))
 
     sp12k = template.spans(12288, 12288, 1, causal=True)
-    for width in (128, 256):
-        def walked_4b(width=width):
+    docs12k = jnp.concatenate([jnp.ones((1, 6144), jnp.int32), jnp.full((1, 6144), 2, jnp.int32)], axis=1)
+    sp12k_packed = template.spans(12288, 12288, 1, causal=True, segment_ids=docs12k)
+    for gen, width, sp in (("sm100", 128, sp12k), ("sm100", 256, sp12k), ("sm103", 256, sp12k_packed)):
+        def walked_4b(width=width, sp=sp):
+            target = generation.gpu_target()
             qw, kw = _sd(1, 12288, 16, width), _sd(1, 12288, 4, width)
             _, *saved = jax.eval_shape(
-                lambda q, k, v: attention_mosaic.forward(q, k, v, sp12k, None,
+                lambda q, k, v: attention_mosaic.forward(q, k, v, sp, None,
                                                          residuals=template.Kept.SPLIT), qw, kw, kw)
-            op, args = attention_mosaic._backward_call(qw, kw, kw, sp12k, None, qw, tuple(saved), scale=None,
+            op, args = attention_mosaic._backward_call(qw, kw, kw, sp, None, qw, tuple(saved), scale=None,
                                                        natural=attention_mosaic.NATURAL,
                                                        accurate=attention_mosaic.ACCURATE)
-            cfg = op.walked(op.bind(*args, interpret=False), generation.gpu_target())
-            assert cfg is not None
-            return KernelCase(f"4B-step-{width}", lambda: (
-                lambda q, k, v, do: _pinned_step(cfg, q, k, v, do, sp12k), (qw, kw, kw, qw))), None
+            ba = op.bind(*args, interpret=False)
+            cfg = op.derived(ba, target)
+            assert cfg is not None and op.eligible(ba, target)
+            if width == 256:
+                assert (not cfg.fused and cfg.family == "tcgen05.queries" and cfg.columns == 1
+                        and cfg.dkv.family == "tcgen05.keys" and cfg.dkv.columns == 2)
+                assert not op.legal(ba, dataclasses.replace(cfg, fused=True, dkv_columns=2), target)
+                assert not op.legal(ba, dataclasses.replace(cfg, dkv_columns=0), target)
+                q_op, q_ba = attention_mosaic.query_backward(op, ba)
+                q_only = dataclasses.replace(cfg, dkv_family=None, dkv_consumers=None, dkv_blocks=None,
+                                             dkv_columns=2)
+                assert not q_op.legal(q_ba, q_only, target)
+            else:
+                assert cfg.fused and cfg.columns == 1 and cfg.dkv.columns == 1
 
-        found.append(Row("sm100", f"4B-step-{width}", walked_4b))
+            def judge(record: dict) -> None:
+                _spill_free_binaries(record)
+                if width == 256:
+                    for run in runs([record]):
+                        names = [entry["kernel"] for entry in run.get("binaries", ())]
+                        assert names.count("attention_dq") == 1, (run["build"], names)
+                        assert not any(n.startswith("attention_dq_columns") for n in names), names
+                        assert {"attention_dkv_columns0", "attention_dkv_columns1"} <= set(names), names
+                    bwds = [c for c in record.get("certifications", ()) if c["op"] == "MosaicBackward"]
+                    assert bwds and not [k for c in bwds for k in c["kernels"].values()
+                                         if k[1] or k[2]], bwds
+
+            def pinned(q, k, v, do):
+                return _pinned_step(cfg, q, k, v, do, sp)
+
+            return KernelCase(f"4B-step-{width}", lambda: (
+                _training_attention(sp) if width == 256 else pinned, (qw, kw, kw, qw))), judge
+
+        found.append(Row(gen, f"4B-step-{width}", walked_4b))
 
     return found
 

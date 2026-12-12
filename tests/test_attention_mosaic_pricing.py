@@ -311,16 +311,19 @@ def test_backward_and_liveness_caches_match_fresh():
     plain = attention_mosaic.BackwardTiles(64, 64, 2, 1, fused=False, family=WGMMA)
     assert plain.dkv is plain and not plain.dkv_apart and not plain.queries_first
     for cfg in (dataclasses.replace(plain, dkv_stages=3),
+                dataclasses.replace(plain, dkv_columns=2),
                 dataclasses.replace(plain, dkv_family="wgmma.fed", dkv_consumers=2),
                 dataclasses.replace(plain, fused=True, dkv_family="wgmma.fed", dkv_consumers=2),
-                dataclasses.replace(plain, dkv_blocks=(64, 128), dkv_stages=3)):
+                dataclasses.replace(plain, dkv_blocks=(64, 128), dkv_stages=3, dkv_columns=2)):
         bq, bk = cfg.dkv_blocks or (cfg.block_q, cfg.block_k)
         exp = dataclasses.replace(cfg, family=cfg.dkv_family or cfg.family,
                                   consumers=cfg.dkv_consumers or cfg.consumers, block_q=bq, block_k=bk,
-                                  stages=cfg.dkv_stages or cfg.stages, dkv_family=None, dkv_consumers=None,
-                                  dkv_blocks=None, dkv_stages=None)
-        apart = dataclasses.replace(exp, stages=cfg.stages) != dataclasses.replace(
-            cfg, dkv_family=None, dkv_consumers=None, dkv_blocks=None, dkv_stages=None)
+                                  stages=cfg.dkv_stages or cfg.stages,
+                                  columns=cfg.columns if cfg.dkv_columns is None else cfg.dkv_columns,
+                                  dkv_family=None, dkv_consumers=None, dkv_blocks=None, dkv_stages=None,
+                                  dkv_columns=None)
+        apart = dataclasses.replace(exp, stages=cfg.stages, columns=cfg.columns) != dataclasses.replace(
+            cfg, dkv_family=None, dkv_consumers=None, dkv_blocks=None, dkv_stages=None, dkv_columns=None)
         assert cfg.dkv == exp and cfg.dkv_apart == apart and cfg.queries_first == (cfg.fused and not apart)
 
     sp_c, sp_f = template.spans(1024, 1024, 1, causal=True), template.spans(1024, 1024, 1, causal=False)

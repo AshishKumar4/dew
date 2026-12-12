@@ -318,7 +318,8 @@ def _dkv_tiles(tiles: "BackwardTiles") -> "BackwardTiles":
     block_q, block_k = tiles.dkv_blocks or (tiles.block_q, tiles.block_k)
     return BackwardTiles(
         block_q, block_k, tiles.dkv_stages or tiles.stages, tiles.dkv_consumers or tiles.consumers,
-        tiles.fused, family=tiles.dkv_family or tiles.family, columns=tiles.columns,
+        tiles.fused, family=tiles.dkv_family or tiles.family,
+        columns=tiles.columns if tiles.dkv_columns is None else tiles.dkv_columns,
         staged_logits=tiles.staged_logits, shared_keys=tiles.shared_keys, narrow=tiles.narrow)
 
 
@@ -340,11 +341,12 @@ class BackwardTiles:
     narrow: bool = False
     dkv_blocks: tuple[int, int] | None = None
     dkv_stages: int | None = None
+    dkv_columns: int | None = None
 
     @property
     def dkv(self) -> "BackwardTiles":
         if (self.dkv_family is None and self.dkv_consumers is None
-                and self.dkv_blocks is None and self.dkv_stages is None):
+                and self.dkv_blocks is None and self.dkv_stages is None and self.dkv_columns is None):
             return self
         return _dkv_tiles(self)
 

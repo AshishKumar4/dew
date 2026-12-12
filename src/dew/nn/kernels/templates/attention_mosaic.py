@@ -1608,18 +1608,21 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         if held != family.rows:
             return False
         # Its scratch as its launch allocates it (`placed_scratch`, the head widths as staged, `_width`).
-        width, value_width = (_width(ba.arguments[name].shape[-1], family, query.dtype) // config.columns
+        width, value_width = (_width(ba.arguments[name].shape[-1], family, query.dtype) // tiles.columns
                               for name in ("query", "value"))
-        halves = dq_halves(width * config.columns) if config.fused else ()
+        halves = dq_halves(width * tiles.columns) if config.fused else ()
         products = placed_scratch(family, walked, query.dtype, halves,
                                   (width, value_width) if family.holds_keys else (width,))["products"]
         return family.product_columns(products) <= (target.tmem_columns or 0)
 
     def legal(self, ba: tokamax.BoundArguments, config: BackwardTiles, target: targets.GpuTarget) -> bool:
-        if config.stages < 1 or (config.dkv_stages is not None and (config.fused or config.dkv_stages < 1)):
+        if (config.stages < 1 or config.columns < 1
+                or (config.dkv_stages is not None and (config.fused or config.dkv_stages < 1))
+                or (config.dkv_columns is not None and (config.fused or config.dkv_columns < 1))):
             return False  # A ring of at least one slot, the dK/dV launch's own apart from the one launch's.
         if self.query_only and (config.fused or config.dkv_family or config.dkv_consumers or config.dkv_blocks
-                                or config.dkv_stages or config.columns != 1 or config.staged_logits):
+                                or config.dkv_stages or config.dkv_columns is not None or config.columns != 1
+                                or config.staged_logits):
             return False
         hooked, dropped = bool(self.score_kinds), ba.arguments["drop"] is not None
         dtype = jnp.dtype(ba.arguments["query"].dtype)
@@ -1680,7 +1683,9 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         if (min(config.block_q, config.block_k) < family.role_rows
                 and not _fewer_hooked(self.score_mod, family)):
             return False
-        if not (_columns_legal(ba, config, family, dtype) and whole_tiles(dq_family, config)
+        if not (_columns_legal(ba, config, family, dtype)
+                and (self.query_only or _columns_legal(ba, dkv, backward_family(dkv_family, dkv), dtype))
+                and whole_tiles(dq_family, config)
                 and _band_held(self.score_kinds, config) and self.refusal(ba, dq_family) is None):
             return False
         return Template.legal(self, ba, config, target)
@@ -1706,9 +1711,13 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         # The one launch's own tiles its padding's alone, no launch walking them (`_block`).
         fused = [keys_first(step, block_q=step, block_k=step, stages=2, consumers=1, fused=True,
                             family=base.name) for step in steps] if base is not None else []
+        column_pairs = sorted(((dq_cols, dkv_cols) for dq_cols in (1, 2, 4) for dkv_cols in (1, 2, 4)),
+                              key=lambda pair: (sum(pair), pair))
         two = [keys_first(step, block_q=queries.rows, block_k=walked, stages=2, consumers=queries.consumers,
-                          family=queries.name, columns=columns)
-               for columns in (1, 2, 4) for walked in walked_extents(queries, query.dtype, key.shape[1])
+                          family=queries.name, columns=dq_cols,
+                          dkv_columns=None if dkv_cols == dq_cols else dkv_cols)
+               for dq_cols, dkv_cols in column_pairs
+               for walked in walked_extents(queries, query.dtype, key.shape[1])
                for step in steps] if queries is not None else []
         return next((config for config in (*fused, *two) if self.takes(ba, config, target)), None)
 
@@ -2037,10 +2046,10 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                 launches = []
             else:
                 summed = _dkv_summed_allocations(
-                    dkv_family, dkv, width, value_width, columns=config.columns,
+                    dkv_family, dkv, width, value_width, columns=dkv.columns,
                     key_grads=sum(kind == Kind.KEY for kind in self.score_kinds))
                 launches = [(False, dkv_family, dkv, _dkv_allocations(
-                    dkv_family, dkv, width, value_width, dtype, stages=dkv_stages, columns=config.columns,
+                    dkv_family, dkv, width, value_width, dtype, stages=dkv_stages, columns=dkv.columns,
                     tiled=any(kind in TILED for kind in self.score_kinds), params=self.score_types),
                              True, True, config.fused, summed)]
             if not config.fused:

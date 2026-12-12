@@ -293,12 +293,23 @@ def test_the_forward_on_tcgen05s_rows_streams_values_its_keys_columns_as_handed_
 
 @INTERPRETS
 def test_the_walked_backward_at_width_256_holds_check_1_interpreted():
-    """Causal B200 walked backward at width 256 (`tcgen05.queries` + `tcgen05.keys`) holds Check 1."""
-    tiles = attention_mosaic.BackwardTiles(128, 32, 2, 1, family="tcgen05.queries", columns=2,
-                                           dkv_family="tcgen05.keys", dkv_consumers=2, dkv_blocks=(32, 128))
+    """Causal B200 walked backward at width 256 (`tcgen05.queries` whole-width + `tcgen05.keys` split)
+    holds Check 1."""
     spans = template.spans(256, 256, 1, **CALLS["causal"])
+    q = jax.ShapeDtypeStruct((1, 256, 2, 256), jnp.bfloat16)
+    k = jax.ShapeDtypeStruct((1, 256, 1, 256), jnp.bfloat16)
+    target = generation.gpu_target("sm100")
+    with generation.assumed(target):
+        _, *saved = jax.eval_shape(
+            lambda a, b, c: attention_mosaic.forward(a, b, c, spans, None, residuals=template.Kept.SPLIT),
+            q, k, k)
+        op, args = attention_mosaic._backward_call(q, k, k, spans, None, q, tuple(saved), scale=None,
+                                                   natural=attention_mosaic.NATURAL, accurate=False)
+        derived = op.derived(op.bind(*args, interpret=False), target)
+    assert (derived is not None and derived.family == "tcgen05.queries" and derived.columns == 1
+            and derived.dkv.family == "tcgen05.keys" and derived.dkv.columns == 2)
     _check_spans("causal", spans, (1, 256, 2, 1), interpret=True, backward=True, width=256,
-                 pins=(None, tiles), target=generation.gpu_target("sm100"))
+                 pins=(None, None), target=target)
 
 
 def test_a_fused_walks_dq_ring_and_its_reducer_hold_every_property_in_every_interleaving():
