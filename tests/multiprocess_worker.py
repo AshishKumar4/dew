@@ -12,8 +12,12 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+import jax
+import jax.numpy as jnp
 import numpy as np
+import optax
 from flax import linen as nn
+from jax.experimental import multihost_utils
 from matrix_support import MATRIX_RECORDS, matrix_prefix, published_matrix
 from pool_records import (
     BATCH,
@@ -30,9 +34,10 @@ from process_support import compiled_while, grid_refusals, refusal, serve_mode, 
 from rl_support import pooled_rollout, rollout_prompts
 
 from dew.data import Loading, Phase, Tokens, phases
-from dew.data.dataset import Loader
+from dew.data.dataset import DataPartition, Loader
+from dew.distributed.batches import shard_batch
 from dew.telemetry.records import RECORD_TYPES
-from dew.training import Layout, TrainerAdvanced
+from dew.training import Checkpoints, Layout, MeshSpec, Trainer, TrainerAdvanced
 from dew.training.evaluation import Evaluation
 
 # The test model's parameters are far below the production shard threshold, so
@@ -63,7 +68,6 @@ def checkpoint_dir(base: str | Path, name: str) -> Path:
 
 def make_objective():
     """A deterministic DiT. Import it only after joining the pool, before any JAX device query."""
-    import jax.numpy as jnp
     from diffusion_support import DeterministicObjective
 
     from dew.artifacts import Representations
@@ -80,11 +84,6 @@ def make_objective():
 def build_trainer(name, checkpoint_base, fsdp=1, tracker=None, local_dir=None,
                   local_every=None):
     """The trainer a recipe would build, at the smallest size that still shards."""
-    import jax
-    import optax
-
-    from dew.training import Checkpoints, MeshSpec, Trainer
-
     return Trainer(
         make_objective(), optax.adam(1e-3), key=jax.random.key(0),
         mesh=MeshSpec(fsdp=fsdp), advanced=SHARDED,
@@ -107,7 +106,6 @@ class LossRecorder:
 
 class ScoreRecorder(LossRecorder):
     """Keeps the validation scores and the artifacts a pass produced."""
-
     def __init__(self):
         super().__init__()
         self.scores: dict = {}
@@ -145,22 +143,17 @@ def jepa_objective():
 
 def as_numpy(tree):
     """Gather distributed arrays tiled, preserving their shape. Local arrays need no gather."""
-    import jax
-    import jax.numpy as jnp
-
     tree = jax.tree.map(lambda leaf: jax.random.key_data(leaf)
                         if isinstance(leaf, jax.Array) and jnp.issubdtype(leaf.dtype, jax.dtypes.prng_key)
                         else leaf, tree)
     if jax.process_count() == 1:
         return jax.tree.map(np.asarray, tree)
-    from jax.experimental import multihost_utils
     return multihost_utils.process_allgather(tree, tiled=True)
 
 
 class BlockUntilKilled:
     """Stop in the next batch read after exactly `limit` batches. The parent kills the pool
     between checkpoints, or the read times out and fails the test."""
-
     def __init__(self, loader, limit: int, timeout: float = 300.0):
         self._iterator = iter(loader)
         self._limit = limit
@@ -200,8 +193,6 @@ def blocked(checkpoints, source: BlockUntilKilled, step: int, channel: Path):
 
 def sharding_facts(params) -> dict:
     """The layout the parameters actually landed in."""
-    import jax
-
     leaves = jax.tree.leaves(params)
     return {
         "leaves": len(leaves),
@@ -213,8 +204,6 @@ def sharding_facts(params) -> dict:
 
 def params_dict(params) -> dict:
     """Parameter leaves keyed by their path in the tree, as plain arrays."""
-    import jax
-
     flat, _ = jax.tree_util.tree_flatten_with_path(params)
     return as_numpy({jax.tree_util.keystr(keys): leaf for keys, leaf in flat})
 
@@ -224,11 +213,7 @@ def dump_params(path: Path, params) -> None:
 
 
 def mode_topology(args) -> dict:
-    import jax
-
     from dew.communicators import CommunicatorRoom
-    from dew.distributed.batches import shard_batch
-    from dew.distributed.placement import MeshSpec
     from dew.training import runtime
     from dew.training.memory import fits_everywhere
 
@@ -300,41 +285,33 @@ def token_data(args, *, packed: bool, loading: Loading) -> Loader:
     return compile(train, validation=validation, read="memory", loading=loading)
 
 
-def mode_data(args) -> dict:
-    """One pass over the held-out split, which ends by itself."""
-    import jax
-
-    from dew.data.dataset import DataPartition
-    from dew.training import MeshSpec
-
-    data = token_data(args, packed=False, loading=Loading(workers=args.workers, threads=1, read_buffer=8,
-                                                          worker_buffer=1))
+def mode_data(args, *, packed=False) -> dict:
+    """Identify token-ramp records by their first token, packed documents by their nonzero tokens."""
+    loading = (Loading(workers=args.workers, worker_buffer=1) if packed else
+               Loading(workers=args.workers, threads=1, read_buffer=8, worker_buffer=1))
+    data = token_data(args, packed=packed, loading=loading)
     partition = DataPartition.of(MeshSpec().build())
     assert data.val is not None
-    records, batches = [], 0
+    records, documents, count = [], set(), 0
     for batch in data.val(partition):
-        window = np.asarray(batch["text"])
-        # The corpus is a token ramp, so a window's first token names its record.
-        records.extend(int(row[0]) // args.seq_len for row in window)
-        batches += 1
-    return {
-        "process_index": jax.process_index(),
-        "records": records,
-        "batches": batches,
-        "local_batch_size": partition.rows(data.batch),
-        "global_batch_size": data.batch,
-        "train_len": data.records,
-    }
+        text = np.asarray(batch["text"])
+        if packed:
+            documents.update(int(value) for value in text[text > 0])
+            count += len(text)
+        else:
+            records.extend(int(row[0]) // args.seq_len for row in text)
+            count += 1
+    report = {"process_index": jax.process_index(), "local_batch_size": partition.rows(data.batch)}
+    if packed:
+        return {**report, "documents": sorted(documents), "windows": count}
+    return {**report, "records": records, "batches": count, "global_batch_size": data.batch,
+            "train_len": data.records}
 
 
 def mode_online_data(args) -> dict:
     """One pass of records fetched from the pool's server, each process fetching its share of the shuffled
     catalog (`online_pipeline`) to its end: the records it read, by the image each url's bytes hold."""
-    import jax
-
     from dew.data.compile import compile
-    from dew.data.dataset import DataPartition
-    from dew.training import MeshSpec
 
     data = compile(online_pipeline(args.records, args.online, shared=True, epochs=1).batch(BATCH), seed=0,
                    loading=Loading(workers=args.workers, threads=2, read_buffer=8, worker_buffer=2))
@@ -347,31 +324,6 @@ def mode_online_data(args) -> dict:
     return {"process_index": jax.process_index(), "records": records}
 
 
-def mode_packed(args) -> dict:
-    import jax
-
-    from dew.data.dataset import DataPartition
-    from dew.training import MeshSpec
-
-    data = token_data(args, packed=True, loading=Loading(workers=args.workers, worker_buffer=1))
-    partition = DataPartition.of(MeshSpec().build())
-    assert data.val is not None
-    documents, windows = set(), 0
-    for batch in data.val(partition):
-        text = np.asarray(batch["text"])
-        # Every document is one token value repeated, so the values in a
-        # window name the documents packed into it. Padding and the eos that
-        # closes a document are both zero and name nothing.
-        documents.update(int(value) for value in text[text > 0])
-        windows += len(text)
-    return {
-        "process_index": jax.process_index(),
-        "documents": sorted(documents),
-        "windows": windows,
-        "local_batch_size": partition.rows(data.batch),
-    }
-
-
 def token_trainer(name, checkpoint_base, fsdp: int, seq_len: int, **options):
     """A small decoder over token windows, with checkpoints, as a recipe
     would build it.
@@ -382,12 +334,8 @@ def token_trainer(name, checkpoint_base, fsdp: int, seq_len: int, **options):
     where Adam divides a near-zero gradient by its own near-zero second
     moment and turns the same reassociation into a visible step.
     """
-    import jax
-    import optax
-
     from dew.objectives.lm import LMObjective
     from dew.registry import models
-    from dew.training import Checkpoints, MeshSpec, Trainer
 
     model = models.build("causal_transformer", vocab_size=VOCAB, emb_features=32,
                          num_layers=2, num_heads=4, num_kv_heads=2, mlp_features=64,
@@ -404,7 +352,6 @@ class Recording:
     The position is the stream's own, forwarded, so a run over this
     checkpoints and resumes exactly as it would without it.
     """
-
     def __init__(self, source, seen: list):
         self._source, self._seen = source, seen
 
@@ -431,11 +378,7 @@ def mode_reads(args) -> dict:
     """A field no step reads stays on the host in a pool too: the mask the step
     publishes under its placed batch's signature is the one placement finds,
     though each process places a share of the rows."""
-    import jax
-    import jax.numpy as jnp
-
-    from dew.distributed.batches import batch_signature, shard_batch
-    from dew.training import MeshSpec
+    from dew.distributed.batches import batch_signature
     from dew.training.distributed import step_reads
 
     mesh = MeshSpec().build()
@@ -457,8 +400,6 @@ def mode_reads(args) -> dict:
 
 def mode_packed_fit(args) -> dict:
     """Record packed windows beside the weights they trained. Their cursor is a global count."""
-    import jax
-
     trainer = token_trainer(args.name, args.run_dir, args.fsdp_size, args.seq_len)
     restored_step, restored = restored_state(trainer)
     data = token_data(args, packed=True, loading=Loading(workers=args.workers, worker_buffer=1))
@@ -466,25 +407,23 @@ def mode_packed_fit(args) -> dict:
     state = trainer.fit(
         dataclasses.replace(data, train=lambda partition: Recording(data.train(partition), seen)),
         steps=args.steps, log_every=1, checkpoint_every=args.save_every)
-    dump_params(args.out.with_suffix(".npz"), state.variables)
-    _, final_position = restored_state(trainer)
-    return {
-        "process_index": jax.process_index(),
-        "step": int(as_numpy(state.step)),
-        "restored_step": restored_step,
-        "restored_dataset_state": restored,
-        "dataset_state": final_position,
-        "windows": seen[:args.steps - (restored_step or 0)],
-        "train_len": data.records, "first": trainer.plan["probes"][0]["remat"],
-    }
+    return {**saved_fit(args, trainer, state, restored_step), "process_index": jax.process_index(),
+            "restored_dataset_state": restored, "windows": seen[:args.steps - (restored_step or 0)],
+            "train_len": data.records, "first": trainer.plan["probes"][0]["remat"]}
+
+
+def saved_fit(args, trainer, state, restored_step):
+    """Compare live weights (and local EMA) against a control and reopen the saved cursor on the mesh."""
+    tree = (state.variables, state.ema) if args.local_dir else state.variables
+    dump_params(args.out.with_suffix(".npz"), tree)
+    _, position = restored_state(trainer)
+    return {"step": int(as_numpy(state.step)), "restored_step": restored_step, "dataset_state": position}
 
 
 def restored_state(trainer):
     """The step and this process's data position the trainer would resume
     from, restored the way `fit` restores: onto the mesh, which is the one
     way a local checkpoint can be read on a pool."""
-    import jax
-
     assert trainer.checkpoints is not None
     if trainer.checkpoints.latest is None:
         return None, None
@@ -523,8 +462,6 @@ def mode_schedule_fit(args) -> dict:
 
 def mode_steps(args) -> dict:
     """Take steps from a checkpoint and capture every rank's losses. Fit logs only on rank zero."""
-    from dew.distributed.batches import shard_batch
-
     trainer = build_trainer(args.name, args.run_dir, args.fsdp_size)
     checkpoints = trainer.checkpoints
     assert checkpoints is not None
@@ -552,8 +489,6 @@ def mode_steps(args) -> dict:
     }
 
 
-
-
 def failing_local_directory(checkpoints, directory: Path | None, step: int):
     """An observation (`Observe`'s call, which every process makes alike) that, at step `step - 1`,
     waits for every save in flight (`Checkpoints.wait`) and puts a file where `directory` was, a
@@ -570,8 +505,6 @@ def failing_local_directory(checkpoints, directory: Path | None, step: int):
 
 
 def mode_fit(args) -> dict:
-    import jax
-
     trainer = build_trainer(args.name, args.run_dir, args.fsdp_size,
                             local_dir=args.local_dir, local_every=args.local_every)
     checkpoints = trainer.checkpoints
@@ -635,21 +568,16 @@ def mode_fit(args) -> dict:
         # A refusal the run expects: what it refused with, and the steps it observed and saved first.
         return {"refused": type(refusal).__name__, "written_steps": checkpoints.committed(),
                 "observed": [] if observe is None else [step for step, _ in observe.values]}
-    # Compare recovered averages bit for bit beside their live weights, including after a lost copy.
-    dump_params(args.out.with_suffix(".npz"),
-                (state.variables, state.ema) if args.local_dir else state.variables)
     if observe is not None:
         # Each observation is already whole on this host: written as it is, gathered by nothing.
         np.savez(args.out.with_suffix(".observed.npz"), **{
             f"{step}{jax.tree_util.keystr(path)}": np.asarray(leaf) for step, variables in observe.values
             for path, leaf in jax.tree_util.tree_flatten_with_path(variables)[0]})
-    _, final_position = restored_state(trainer)
     return {
-        "step": int(as_numpy(state.step)),
+        **saved_fit(args, trainer, state, restored_step),
         # A leaf whose shards are this process's and another's, not one replicated over both.
         "split_between_processes": any(not leaf.is_fully_addressable and not leaf.is_fully_replicated
                                        for leaf in jax.tree.leaves(state.variables)),
-        "restored_step": restored_step,
         "restored_dataset_state": restored,
         "restored_from": None if restored_step is None else checkpoints.source(restored_step),
         "checkpoint_path": checkpoints.directory,
@@ -657,7 +585,6 @@ def mode_fit(args) -> dict:
         "local_path": None if args.local_dir is None else checkpoints.local_path,
         "local_steps": None if args.local_dir is None else sorted(
             int(step) for step in checkpoints._open_local().all_steps()),
-        "dataset_state": final_position,
     }
 
 
@@ -665,13 +592,9 @@ def mode_local_made(args, *, lost: bool = False) -> dict:
     """Reopen a scored save on both tiers. A lost local copy reads rank zero's replica."""
     import json
 
-    import jax
-    import jax.numpy as jnp
     import pytest
-    from jax.experimental import multihost_utils
 
     from dew._coordination import PeerFailure
-    from dew.checkpoints import Checkpoints
     from dew.config import TrainerConfig
 
     config = TrainerConfig(checkpoint_dir=args.run_dir, name=args.name,
@@ -755,16 +678,12 @@ def mode_local_made(args, *, lost: bool = False) -> dict:
 
 def mode_pool_refusals(args) -> dict:
     """Report inconsistent data shards on every process before training starts."""
-    import jax
-    import optax
     from affine_run import FEATURES, Regression
 
     from dew import _coordination
     from dew.data import Memory
     from dew.data.compile import compile
-    from dew.data.dataset import Loader
     from dew.data.pipeline import Pipeline
-    from dew.training import Checkpoints, MeshSpec, Trainer
 
     rank = jax.process_index()
 
@@ -837,8 +756,6 @@ def mode_fp8_sites(args) -> dict:
     tensor cores, and when process 1's tree lacks a site the others hold:
     each outcome is the error's type and text, and every process then
     passes one more agreement, which a rank left behind would block."""
-    import jax
-
     from dew import _coordination
     from dew.quantization import measured_fp8_sites
 
@@ -865,11 +782,8 @@ def mode_profile_failure(args) -> dict:
     Rank 0 makes it a file before either starts, so no rank's capture
     starts; every rank trains on with no window (a profile never ends a run)
     and the pool reaches the next barrier."""
-    import jax
-    import optax
-
     from dew._coordination import agree_process_phase
-    from dew.training import ProfileWindow, Trainer, TrainerAdvanced
+    from dew.training import ProfileWindow
 
     profile_dir = Path(args.profile_dir)
     if args.process_id == 0:
@@ -902,7 +816,6 @@ class GlobalMean:
     The trainer gathers every field before metrics run on process zero, so
     the scalar covers the complete coordinated global batch.
     """
-
     name = "global_mean"
 
     def __init__(self):
@@ -953,12 +866,7 @@ def mode_validate(args) -> dict:
     a validation that gathers nothing dies in. CLIP and its tokenizer come from
     the committed tiny fixture, so nothing downloads.
     """
-    import jax
-    import optax
-
-    from dew.data.dataset import Loader
     from dew.eval import CLIPDistance
-    from dew.training import MeshSpec, Trainer
 
     tiny = str(FIXTURES / "clip" / "tiny")
     objective, batch = text_to_image(args)
@@ -987,11 +895,6 @@ def mode_tracked(args) -> dict:
     this run down, and one that gathered from the one drawing process would
     wedge the pool in a collective the others never enter.
     """
-    import jax
-    import optax
-
-    from dew.data.dataset import Loader
-    from dew.training import MeshSpec, Trainer
     from dew.training.tracker import render
 
     drawn: list = []
@@ -1036,12 +939,8 @@ def token_batch() -> np.ndarray:
 def pipeline_trainer(stage: int, microbatches, fsdp: int):
     """A four-layer decoder on the stage axis, the same model and seed on
     every topology."""
-    import jax
-    import optax
-
     from dew.objectives.lm import LMObjective
     from dew.registry import models
-    from dew.training import MeshSpec, Trainer
 
     model = models.build("causal_transformer", vocab_size=VOCAB, emb_features=32, num_layers=4,
                          num_heads=4, num_kv_heads=2, mlp_features=64, max_seq_len=SEQ_LEN)
@@ -1054,8 +953,6 @@ def pipeline_losses(trainer, rows, steps: int):
     """`steps` steps of the compiled step over this process's `rows` of the
     token batch, with the losses and the final state on its stored layers
     (`Trainer.stored`), as a step holds its runs stacked."""
-    from dew.distributed.batches import shard_batch
-
     state, _, _ = trainer.place()
     batch = shard_batch(trainer.device_mesh, {"text": rows})
     compiled = trainer.compile(state, batch)
@@ -1069,8 +966,6 @@ def pipeline_losses(trainer, rows, steps: int):
 def mode_pipeline(args) -> dict:
     """`--steps` steps of a two-stage pipeline in the pool: each process
     holds its rows of the batch and half of every stage's devices."""
-    import jax
-
     rows = BATCH // args.processes
     mine = token_batch()[args.process_id * rows:(args.process_id + 1) * rows]
     # The step's split where the command names one, else the planner's.
@@ -1099,7 +994,6 @@ class _EvaluationCase:
     """What mode_evaluation_contract's objective, metric, tracker and data
     read: this rank, the failure the current round injects, and what the
     round recorded."""
-
     def __init__(self, rank: int):
         self.rank, self.failure = rank, "normal"
         self.events: list = []
@@ -1109,9 +1003,6 @@ class _EvaluationCase:
 def _evaluation_parts(case: _EvaluationCase):
     """The scoring objective, host metric, tracker and data a round of
     mode_evaluation_contract runs, each failing as `case.failure` says."""
-    import jax
-    import jax.numpy as jnp
-
     from dew.artifacts import Representations
     from dew.objectives.base import Aux, Objective
 
@@ -1220,12 +1111,6 @@ def _evaluation_data(case: _EvaluationCase):
 
 def mode_evaluation_contract(args) -> dict:
     """Tiny all-rank numerical scoring with root-only metrics and previews."""
-    import jax
-    import optax
-
-    from dew.data.dataset import Loader
-    from dew.training import Trainer
-
     rank = jax.process_index()
     case = _EvaluationCase(rank)
     events, closed = case.events, case.closed
@@ -1266,14 +1151,8 @@ def mode_evaluation_contract(args) -> dict:
 
 def mode_evaluation_replicas(args) -> dict:
     """Record counts follow logical rows rather than sequence/stage replicas."""
-    import jax
-    import jax.numpy as jnp
-    import optax
-
     from dew.artifacts import Representations
-    from dew.data.dataset import Loader
     from dew.objectives.base import Aux, Objective
-    from dew.training import MeshSpec, Trainer
 
     class Rows(Objective):
         def fresh_variables(self, key, held):
@@ -1315,15 +1194,9 @@ def mode_evaluation_replicas(args) -> dict:
 
 def mode_evaluation_kept(args) -> dict:
     """Only rank zero requests artifacts, including for the evaluation warmed during fit."""
-    import jax
-    import jax.numpy as jnp
-    import optax
-
     from dew.artifacts import Representations
-    from dew.data.dataset import Loader
     from dew.objectives.base import Aux, Objective
     from dew.telemetry.compiles import Compiles
-    from dew.training import Trainer
 
     class Kept(Objective):
         """A loss of the rows' distance from a centre, scoring each batch's rows as artifacts."""
@@ -1364,11 +1237,6 @@ def mode_evaluation_kept(args) -> dict:
 
 def mode_evaluation_clocks(args) -> dict:
     """With different local clocks all ranks must draw evaluation noise and report on root's clock."""
-    import jax
-    import optax
-
-    from dew.training import MeshSpec, Trainer
-
     objective, batch = text_to_image(args)
     trainer = Trainer(objective, optax.adam(1e-3), key=jax.random.key(0), mesh=MeshSpec(),
                       advanced=SHARDED, checkpoints=None, tracker=None)
@@ -1383,14 +1251,7 @@ def mode_evaluation_clocks(args) -> dict:
 
 def mode_training_contract(args) -> dict:
     """A rejected shard and a partial composite checkpoint in a real pool."""
-    import jax
-    import jax.numpy as jnp
-    import optax
     from test_training_transactions import SHORT_SCALE, Tiny
-
-    from dew.checkpoints import Checkpoints
-    from dew.distributed.batches import shard_batch
-    from dew.training import Trainer, TrainerAdvanced
 
     class Rows(Tiny):
         def loss(self, variables, batch, step):
@@ -1442,16 +1303,9 @@ def mode_replicated_rollout(args) -> dict:
     across them), its reward stochastic and different on each process. The share's first reader
     scores and packs; the other enters the draw, scores nothing and trains on the first reader's
     rows."""
-    import jax
-    import jax.numpy as jnp
-    import optax
-    from jax.experimental import multihost_utils
-
-    from dew.data.dataset import DataPartition
     from dew.nn.backbones.causal_transformer import CausalTransformer
     from dew.objectives.rl import GRPOObjective, RolloutScheduler
     from dew.sampling import Sampling
-    from dew.training import MeshSpec, Trainer
 
     rank, processes = jax.process_index(), jax.process_count()
     model = CausalTransformer(vocab_size=13, emb_features=16, num_layers=1, num_heads=2,
@@ -1486,9 +1340,6 @@ def _rejected_inputs(model, state, local, rollout, sampling, inputs_for, rank, o
     token past the vocabulary, a zero prompt length, a split key, a
     component only one rank can describe), and the refusal it raised; both
     ranks return from each before the next."""
-    import jax
-    from jax.experimental import multihost_utils
-
     from dew.sampling import generate
 
     invalid_errors = {}
@@ -1528,9 +1379,6 @@ def _meshless_rollout(state, local, rollout, rank, objective) -> dict:
     """A rollout over weights on no mesh, which samples each process's own
     prompts: process 1's zero prompt length is its own refusal, and process
     0 samples its rows without waiting on it."""
-    import jax
-    from jax.experimental import multihost_utils
-
     broken = {name: np.array(value, copy=True) for name, value in local.items()}
     if rank == 1:
         broken["prompt_length"][0] = 0
@@ -1554,14 +1402,8 @@ def mode_rollout(args) -> dict:
     Both ranks also reject an invalid input from one peer. A rendezvous after
     sampling proves both ranks returned before the update runs.
     """
-    import jax
-    import optax
-    from jax.experimental import multihost_utils
-
-    from dew.data.dataset import Loader
     from dew.objectives.rl import GRPOObjective, RolloutScheduler
     from dew.sampling import Sampling, generate
-    from dew.training import MeshSpec, Trainer
 
     rank, processes = jax.process_index(), jax.process_count()
     model, params, batch, local = pooled_rollout()
@@ -1593,7 +1435,6 @@ def mode_rollout(args) -> dict:
     # A resident global array reaches the task as it is: a process cannot
     # fetch the rows the other process's devices hold, so a host round trip
     # would fail here before any model ran.
-    from dew.distributed.batches import shard_batch
     from dew.inference import TextGeneration
 
     resident = shard_batch(trainer.device_mesh, {"prompt": local["prompt"]})["prompt"]
@@ -1647,11 +1488,8 @@ def mode_rollout(args) -> dict:
 
 def mode_inference_pipeline(args) -> dict:
     """Load diffusion and LM runs on the mesh with process-local prompts and results."""
-    import jax
-
     import dew
     from dew.sampling import Sampling
-    from dew.training import Layout, MeshSpec
 
     rank = jax.process_index()
     mesh, layout = MeshSpec(fsdp=args.fsdp_size), Layout(min_shard=TINY)
@@ -1730,16 +1568,11 @@ def mode_continuations(args) -> dict:
     own prompts' continuations. A rank asking for a different count has to be
     refused on both ranks, before either issues a decode collective.
     """
-    import jax
-    import jax.numpy as jnp
-    from jax.experimental import multihost_utils
-
     from dew.inference import TextGeneration
     from dew.inference.loading import place
     from dew.nn.backbones.causal_transformer import CausalTransformer
     from dew.nn.inputs import ModelInputs
     from dew.sampling import Sampling
-    from dew.training import Layout, MeshSpec
 
     rank, processes = jax.process_index(), jax.process_count()
     model = CausalTransformer(vocab_size=13, emb_features=16, num_layers=1, num_heads=2,
@@ -1842,8 +1675,6 @@ def mixed_validity_inputs(prompts: np.ndarray, lengths: np.ndarray, *, explicit:
     does (`pad_token_rows`). `explicit` spells the field out
     on every row instead, which is the reference a pool has to reproduce.
     """
-    import jax.numpy as jnp
-
     from dew.nn.inputs import ModelInputs
 
     mask = np.arange(prompts.shape[1])[None, :] >= prompts.shape[1] - lengths[:, None]
@@ -1854,8 +1685,6 @@ def mixed_validity_inputs(prompts: np.ndarray, lengths: np.ndarray, *, explicit:
 
 def mixed_validity_batch(rows: slice, *, explicit: bool) -> dict:
     """A training batch whose validity is omitted where nothing was padded."""
-    import jax.numpy as jnp
-
     from dew.nn.inputs import ModelInputs
 
     tokens = token_batch()[rows]
@@ -1873,12 +1702,8 @@ magnitudes; Adam's first step would normalize them away."""
 
 def mixed_validity_trainer(fsdp: int):
     """The pipeline model under plain SGD, for the mixed-validity regression."""
-    import jax
-    import optax
-
     from dew.objectives.lm import LMObjective
     from dew.registry import models
-    from dew.training import MeshSpec, Trainer
 
     model = models.build("causal_transformer", vocab_size=VOCAB, emb_features=32, num_layers=4,
                          num_heads=4, num_kv_heads=2, mlp_features=64, max_seq_len=SEQ_LEN)
@@ -1894,8 +1719,6 @@ def mixed_validity_step(trainer, batch: dict, out: Path | None = None) -> dict:
     gradients between topologies instead of the state an optimizer with
     memory would have reached.
     """
-    from dew.distributed.batches import shard_batch
-
     state, _, _ = trainer.place()
     placed = shard_batch(trainer.device_mesh, batch)
     compiled = trainer.compile(state, placed)
@@ -1920,8 +1743,6 @@ def mode_mixed_validity(args) -> dict:
     before it assembles the batch, or the two processes hand the same step two
     different pytrees.
     """
-    import jax
-
     from dew.batch import token_validity
     from dew.nn.inputs import agreed_validity
     from dew.sampling import Sampling, generate
@@ -1962,15 +1783,11 @@ def mode_decoding_components(args) -> dict:
     disagreements here keep the shapes identical and change the values: one
     rank bans a different token, and one rank names a different function.
     """
-    import jax
-    import jax.numpy as jnp
-
     from dew.inference import TextGeneration
     from dew.inference.loading import place
     from dew.nn.backbones.causal_transformer import CausalTransformer
     from dew.nn.inputs import ModelInputs
     from dew.sampling import Sampling, decoding
-    from dew.training import Layout, MeshSpec
 
     rank, processes = jax.process_index(), jax.process_count()
     model = CausalTransformer(vocab_size=13, emb_features=16, num_layers=1, num_heads=2,
@@ -2039,9 +1856,6 @@ def _meshless_request(model, prompts, mask, asking: int) -> dict:
     rows and 3 + `asking` tokens: its own request, whatever another asks.
     The weights are initialized afresh, since `place` puts the leaves of the
     tree it is given on its mesh."""
-    import jax
-    import jax.numpy as jnp
-
     from dew.nn.inputs import ModelInputs
     from dew.sampling import Sampling, generate
 
@@ -2057,10 +1871,6 @@ def _undefined_draw(task, request, rank: int, processes: int) -> str:
     """One chain on every rank, which leaves no distribution on the last
     process's rows only: the check reads every row, so every rank refuses,
     and all return before the next request."""
-    import jax
-    import jax.numpy as jnp
-    from jax.experimental import multihost_utils
-
     def undefined_where_the_last_process_reads(state, scores):
         rows = jnp.arange(scores.shape[0])[:, None]
         return jnp.where(rows >= scores.shape[0] * (processes - 1) // processes, -jnp.inf, scores)
@@ -2081,8 +1891,6 @@ def _undefined_draw(task, request, rank: int, processes: int) -> str:
 
 def _ragged_decoding_checks(model, params, prompts, placed, request):
     """Check search and speculation while peers finish different-length rows."""
-    import jax.numpy as jnp
-
     from dew.inference import TextGeneration
     from dew.sampling import Beam, Sampling, Speculative, decoding
 
@@ -2114,14 +1922,9 @@ def _ragged_decoding_checks(model, params, prompts, placed, request):
 
 def mode_masked_generation(args) -> dict:
     """Native MDLM row keys and setup failures over the real CPU pool."""
-    import jax
-    import jax.numpy as jnp
-    from jax.experimental import multihost_utils
-
     from dew.inference.loading import place
     from dew.interop import Pretrained
     from dew.nn.inputs import ModelInputs
-    from dew.training import Layout, MeshSpec
 
     rank, processes = jax.process_index(), jax.process_count()
     source = Pretrained.load(Path(__file__).parent / "fixtures/hf/llada-tiny",
@@ -2175,14 +1978,8 @@ def mode_host_training(args) -> dict:
     """One global clipped update on resident and companion-CPU state."""
     import functools
 
-    import jax
-    import jax.numpy as jnp
-    import optax
-
-    from dew.distributed.batches import shard_batch
     from dew.distributed.host import companion_mesh
     from dew.objectives.base import Aux, Objective
-    from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
 
     class Coupled(Objective):
         def fresh_variables(self, key, held):
@@ -2234,8 +2031,6 @@ def mode_streamed_refused(args) -> dict:
     (`compiled_if_it_fits` answering None there): each process's choice, whether it streams, and how many
     streamed steps it compiled to price. A bf16 step, which the part's datasheet prices: an unpriced device
     plan keeps the devices' layout before any streamed step compiles."""
-    import jax
-    import jax.numpy as jnp
     from test_host_training import assumed_on_cpu, streaming_data, streaming_decoder
 
     from dew.training import execution
@@ -2258,7 +2053,6 @@ def mode_streamed_refused(args) -> dict:
 def mode_whole_validation(args) -> dict:
     """The validation passes of the evaluated objectives in `--part` i (`POOLED`'s ith), and in part 0
     `Perplexity`'s, on this pool, as `tests/test_whole_validation.py` runs them on one process."""
-    import jax
     from objective_data import corpus_windows
     from test_whole_validation import POOLED, evaluated, grown, perplexity
 
@@ -2285,10 +2079,7 @@ def mode_host_fields(args) -> dict:
     the gathered batch on the host."""
     from test_whole_validation import named_records
 
-    from dew.training import MeshSpec
-
     return {"seen": named_records(MeshSpec().build())}
-
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2296,7 +2087,6 @@ class Imaged:
     """A record's or packed window's tokens laid out as the image the
     reconstruction objective trains on, so what it learns depends on which
     records each step read."""
-
     def __call__(self, element) -> dict[str, np.ndarray]:
         tokens = np.asarray(element["text"], np.int64)
         return {"image": np.resize(tokens % 256, (RES, RES, 3)).astype(np.uint8)}
@@ -2331,13 +2121,9 @@ def mode_decision_publish(args) -> dict:
     `SafetensorsReload` into `--run-dir`, and exported as `NCCLPush` sends it, a tensor at a time read
     home by the pool together (`reading_home`), into the `.npz` beside the report. Every process takes
     part; process 0 writes both, the others read along."""
-    import jax
-    import jax.numpy as jnp
-
     from dew.collective import reading_home
     from dew.inference import rollouts
     from dew.interop import Pretrained
-    from dew.training import Layout, MeshSpec
 
     mesh = MeshSpec(fsdp=jax.device_count()).build()
     placed = Pretrained.load(args.release, dtype="float32", mesh=mesh,
@@ -2371,7 +2157,7 @@ def mode_matrix(args) -> dict:
     data = matrix_data(read, cached, rejecting == "rejecting", packed == "packed", cache_dir)
     recorded = RecordingTracker()
     trainer = build_trainer(args.name, args.run_dir, args.fsdp_size, tracker=recorded)
-    restored_step = None if trainer.checkpoints.latest is None else trainer.checkpoints.latest
+    restored_step = trainer.checkpoints.latest
     batches = []
     train = tapped(data.train, lambda batch: batches.append(hashlib.sha256(b"".join(
         np.ascontiguousarray(batch[name]).tobytes() for name in sorted(batch))).hexdigest()))
@@ -2387,10 +2173,8 @@ def mode_matrix(args) -> dict:
         assert trainer.checkpoints is not None
         return {"refused": type(refusal).__name__, "written_steps": trainer.checkpoints.committed(),
                 "batches": batches}
-    dump_params(args.out.with_suffix(".npz"), state.variables)
-    _, position = restored_state(trainer)
-    return {"step": int(as_numpy(state.step)), "restored_step": restored_step,
-            "lowering": None if data.plan is None else data.plan.lowering, "dataset_state": position,
+    return {**saved_fit(args, trainer, state, restored_step),
+            "lowering": None if data.plan is None else data.plan.lowering,
             "batches": batches, "restarted": next((list(value.differs) for _, value in recorded.artifacts
                                                    if isinstance(value, DataRestarted)), None)}
 
@@ -2419,7 +2203,7 @@ MODES = {"matrix": mode_matrix, "token_budget": mode_token_budget, "schedule_fit
          "host_training": mode_host_training, "streamed_refused": mode_streamed_refused,
          "whole_validation": mode_whole_validation, "host_fields": mode_host_fields,
          "topology": mode_topology, "data": mode_data, "online_data": mode_online_data,
-         "packed": mode_packed, "masked_generation": mode_masked_generation,
+         "packed": functools.partial(mode_data, packed=True), "masked_generation": mode_masked_generation,
          "packed_fit": mode_packed_fit, "reads": mode_reads,
          "inference_pipeline": mode_inference_pipeline,
          "continuations": mode_continuations,
