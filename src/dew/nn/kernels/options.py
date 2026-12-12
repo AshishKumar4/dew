@@ -615,6 +615,7 @@ class _Lowering:
 
 
 type _Batch = dict[tuple[int, Hashable], list[_Lowering]]
+type _Trace = tuple[jax.stages.Traced, tuple, Facts]
 
 
 _TOGETHER: contextvars.ContextVar[_Batch | None] = _cache.untraced(
@@ -1097,7 +1098,8 @@ class OuterProgram:
             return shapes_of(_visible_outputs(kept.executable))
         if (together := _TOGETHER.get()) is not None:
             abstract, dynamic, named = self._keyed(args, kwargs, _abstract_signature)
-            outputs, pending, joined = self._together(together, (_Shapes(abstract), refusals), args, kwargs)
+            shapes = _Shapes(abstract)
+            outputs, pending, joined = self._together(together, (shapes, refusals), args, kwargs)
             inferred = None if self.arguments.get("out_shardings") is not None else _single_device(
                 (dynamic, named))
             values = shapes_of(outputs, inferred=inferred)
@@ -1110,22 +1112,26 @@ class OuterProgram:
                     try:
                         answer = pending.result()
                     except _Resettled:
-                        answer = None
-                    # A concurrent batch can have reserved a different variant in the same slot.
-                    # Compare recorded answers, not the facts in effect when this batch finishes.
-                    if answer is not None and joined is not None:
-                        observed = answer.reads
-                        if observed.keys() != joined.keys() or any(
-                                observed[key][1] != value for key, (_, value) in joined.items()):
-                            answer = None
-                    executable = (answer.executable if answer is not None
-                                  else context.run(self.resolved, *args, **kwargs)[0])
+                        executable = context.run(self.resolved, *args, **kwargs)[0]
+                    else:
+                        executable = (answer.executable if joined is None else
+                                      context.run(self._joined, shapes, answer, joined, args, kwargs))
                     return CompiledCall(executable, (dynamic, named), values)
 
                 requested.append(resolved)
             return values
         key, dynamic, named = self.key_of(args, kwargs)
         return self.invoked(self._resolved(key, args, kwargs, refusals), args, kwargs, *dynamic, **named)
+
+    def _joined(self, shapes: _Shapes, answer: _Kept, joined: _Trace, args: tuple, kwargs: dict):
+        """A foreign owner may have staged several variants in one slot. Use the one matching the
+        joining trace, or compile that trace itself. A fresh trace could read different facts."""
+        _, _, reads = joined
+        for kept in (answer, *self._kept.get(shapes, ())):
+            if kept.reads.keys() == reads.keys() and all(kept.reads[key][1] == value
+                                                        for key, (_, value) in reads.items()):
+                return kept.executable
+        return self._compiled_digested(args, kwargs, joined)[0]
 
     def resolved(self, *args, **kwargs) -> tuple[jax.stages.Compiled, tuple, dict]:
         """The executable a call with these arguments runs and its operands, its dynamic arguments
@@ -1239,7 +1245,7 @@ class OuterProgram:
         pending, owner = self._reserved(reserved)
         if owner:
             try:
-                executable, digest, settled = self._compiled_digested(*args, **kwargs)
+                executable, digest, settled = self._compiled_digested(args, kwargs)
             except BaseException as error:
                 self._released(reserved, pending, error)
             else:
@@ -1263,7 +1269,7 @@ class OuterProgram:
         is its compile's to read (`report.settled`). Keep the refusal snapshot and facts of that program."""
         from dew.nn.kernels.templates import report
 
-        traces: list[tuple[jax.stages.Traced, tuple, Facts]] = []
+        traces: list[_Trace] = []
 
         def lowered() -> jax.stages.Lowered:
             traces.append(self._snapshot_trace(args, kwargs, targeted=targeted))
@@ -1311,8 +1317,8 @@ class OuterProgram:
                     if _holds(kept.reads, key[1]):
                         _facts.replay(kept.reads)
                         return kept.outputs, pending, None
-                traced, _, reads = self._snapshot_trace(args, kwargs)
-                return traced.out_info, pending, reads
+                joined = self._snapshot_trace(args, kwargs)
+                return joined[0].out_info, pending, joined
         try:
             traced, refused, reads = self._snapshot_trace(args, kwargs)
             lowered = traced.lower()
@@ -1405,11 +1411,11 @@ class OuterProgram:
 
     def compiled(self, *args, **kwargs) -> jax.stages.Compiled:
         """Compile a call or use a kept executable with the same digest and replay its trace's facts."""
-        executable, _, accepted = self._compiled_digested(*args, **kwargs)
+        executable, _, accepted = self._compiled_digested(args, kwargs)
         _facts.replay(accepted.reads)
         return executable
 
-    def _compiled_digested(self, *args, **kwargs
+    def _compiled_digested(self, args: tuple, kwargs: dict, joined: _Trace | None = None
                            ) -> tuple[jax.stages.Compiled, str | None, _Accepted]:
         """`compiled`, the digest its collection holds it by within `collecting` (None elsewhere, and for a
         program none can state), its kept program's jit, the launches refused as it traced
@@ -1418,11 +1424,11 @@ class OuterProgram:
         (`telemetry.compiles.spanning`), the backend its executable targets stated on the span once it is
         compiled, which `dew.training.compiler.HostStartup` reads by backend."""
         with spanning(self.called) as span:
-            executable, digest, settled = self._compiled_spanned(span, args, kwargs)
+            executable, digest, settled = self._compiled_spanned(span, args, kwargs, joined)
             span.executable = executable
         return executable, digest, settled
 
-    def _compiled_spanned(self, span: Span, args: tuple, kwargs: dict
+    def _compiled_spanned(self, span: Span, args: tuple, kwargs: dict, joined: _Trace | None
                           ) -> tuple[jax.stages.Compiled, str | None, _Accepted]:
         """`_compiled_digested`'s compile, its `span` told whether it built its executable."""
         from dew.nn.kernels.templates import compiling, report
@@ -1431,8 +1437,11 @@ class OuterProgram:
         # A call whose first compile was begun in a thread of its own (`compiling`), the same program over
         # the same abstract inputs, lowers nothing again: the begun lowering is its.
         begun = _ATTEMPTING.get()
-        if (begun is not None and begun.program is self and begun.abstract == self.abstract_of(args, kwargs)
-                and _holds(begun.reads, report.refusal_snapshot())):
+        if joined is not None:
+            traced, refused, reads = joined
+            lowered = traced.lower()
+        elif (begun is not None and begun.program is self and begun.abstract == self.abstract_of(args, kwargs)
+              and _holds(begun.reads, report.refusal_snapshot())):
             lowered = begun.lowered
             refused = report.refusal_snapshot() if begun.refused is None else begun.refused
             reads = begun.reads
@@ -1479,7 +1488,7 @@ class OuterProgram:
         return self._snapshot_trace(args, kwargs)[0]
 
     def _snapshot_trace(self, args: tuple, kwargs: dict, *,
-                        targeted: bool = True) -> tuple[jax.stages.Traced, tuple, Facts]:
+                        targeted: bool = True) -> _Trace:
         """A call's trace, the launches refused as it traced (`report.refusal_snapshot`) and the facts it
         read, its jit their own call's (`_held_jit`), as JAX's trace cache keys on none of them: a trace
         after a seeded refusal derives past it (row 12165)."""
@@ -1798,7 +1807,7 @@ def _abstract_signature(leaf) -> Hashable:
         # XLA reports an untiled layout with an empty tuple. JAX's Layout constructor defaults
         # to None. Normalize the signature only, preserving the declared layout and packed sizes.
         if (isinstance(layout, Layout) and layout.tiling == () and not layout.sub_byte_element_size_in_bits
-                and not (jax.dtypes.issubdtype(shaped.dtype, np.integer)
+                and not (jax.numpy.issubdtype(shaped.dtype, np.integer)
                          and jax.numpy.iinfo(shaped.dtype).bits < 8)):
             layout = layout.update(tiling=None)
         return shaped.shape, shaped.dtype, shaped.weak_type, shaped.sharding, layout
