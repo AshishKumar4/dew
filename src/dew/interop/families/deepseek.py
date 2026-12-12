@@ -31,7 +31,7 @@ from dew.interop.decoder_config import (
     place_ropes,
     read_only,
     rope_part,
-    stated_experts,
+    scheduled_experts,
     unwritten,
     written_ropes,
 )
@@ -297,31 +297,21 @@ def deepseek_experts(router: tuple[ConfigEntry[Mixture], ...], present: Callable
     """A DeepSeek MoE's routed experts, both ways: their count, top-k and width, the shared ones as a count
     of that width, the routed weights' scale and groups, and how `router` scores and picks them; none
     where `present`, of the source config, says no layer routes (their keys then describe nothing the
-    reference computes). Their layers are the family's schedule's (`DENSE_FIRST`, GLM's and MiMo's own).
+    reference computes). The family chooses the schedule (`dense_first`, GLM's or MiMo's own).
     `aux_loss_alpha` and `seq_aux` shape the training loss alone and no forward pass reads them; a run
     sets them on LMObjective, whose `aux_loss_alpha` and `seq_aux` compute V2's balance loss."""
-    return Nested('mixture', Mixture, ConfigLayout(
+    return experts(
         integer('n_routed_experts', 'experts', REQUIRED, 'num_local_experts'),
         integer('num_experts_per_tok', 'top_k'), integer('moe_intermediate_size', 'expert_features'),
         ConfigPart(_shared_experts, _shared_count, keys=('n_shared_experts',)),
         ConfigField('routed_scaling_factor', 'scaling', 1.0, parse=_scaling),
         ConfigField('n_group', 'groups', 1, parse=_or_one),
         ConfigField('topk_group', 'groups_per_token', 1, parse=_or_one), *router,
-        unread('aux_loss_alpha', 'seq_aux')), stated_experts, present=present)
+        unread('aux_loss_alpha', 'seq_aux'), present=present)
 
 
-def routes_some(hf_config: Mapping[str, object]) -> bool:
-    """Whether a DeepSeek MoE config routes any layer (`deepseek_routed`)."""
-    layers = _records.integer(hf_config['num_hidden_layers'], 'num_hidden_layers')
-    return bool(deepseek_routed(hf_config, layers, set()))
-
-
-def _dense_first(hf_config: Mapping[str, object], used: set[str], record: DecoderFields) -> DecoderFields:
-    routed = deepseek_routed(hf_config, _records.integer(record['num_layers'], 'num_layers'), used)
-    if record.get('mixture') is not None:
-        record['mixture'] = NativeFields(Mixture, {**_records.record(record['mixture'], 'mixture'),
-                                                   'layers': routed})
-    return record
+def _dense_first(hf_config: Mapping[str, object], used: set[str], record: DecoderFields) -> tuple[int, ...]:
+    return deepseek_routed(hf_config, _records.integer(record['num_layers'], 'num_layers'), used)
 
 
 def _dense_first_written(model: CausalTransformer) -> Mapping[str, object]:
@@ -334,13 +324,14 @@ def _dense_first_written(model: CausalTransformer) -> Mapping[str, object]:
     return {'first_k_dense_replace': first}
 
 
-DENSE_FIRST = ConfigPart(_dense_first, _dense_first_written,
-                         keys=('first_k_dense_replace', 'moe_layer_freq', 'mlp_layer_types'))
-"""A DeepSeek MoE's schedule, both ways: the dense layers before the routed ones (`first_k_dense_replace`,
-`deepseek_routed`), every layer where the model routes none."""
+def dense_first(router: tuple[ConfigEntry[Mixture], ...], *,
+                present: Callable[[Mapping[str, object]], bool] | None = None) -> ConfigPart[CausalTransformer]:
+    """DeepSeek's experts follow the dense prefix, which may cover the entire stack."""
+    return scheduled_experts(deepseek_experts(router, present), _dense_first, _dense_first_written,
+                             'first_k_dense_replace', 'moe_layer_freq', 'mlp_layer_types')
 
-V3_EXPERTS = ConfigLayout(deepseek_experts(V3_ROUTER, routes_some), DENSE_FIRST)
-"""DeepSeek V3's routed experts and their schedule, both ways."""
+
+V3_EXPERTS = dense_first(V3_ROUTER)
 
 
 def _mla(model: CausalTransformer) -> MLAMixer:
@@ -431,13 +422,13 @@ def deepseek_layout_of(*, sparse: bool = False, router: tuple[ConfigEntry[Mixtur
                        points_head_dim: bool = True) -> ConfigLayout[CausalTransformer]:
     """A DeepSeek V2, V3 or V3.2 config, both ways: the shared decoder (`DEEPSEEK_DECODER`), the MLA block
     and its prediction depths (`mla_block`), and the routed experts (`router` their router's) on the layers
-    past the dense ones (`DENSE_FIRST`). A class that points head_dim at the rope slice whatever the config
+    past the dense ones (`dense_first`). A class that points head_dim at the rope slice whatever the config
     says (`points_head_dim` False: GlmMoeDsaConfig's) reads no head_dim."""
     decoder = DEEPSEEK_DECODER if points_head_dim else decoder_layout(
         DecoderSpelling(fixed={'head_dim': None}),
         rope=rope_part(PLAIN_SPELLING, ramps=('yarn', 'llama3'), per_kind=False))
     return ConfigLayout(decoder, mla_block(sparse=sparse, points_head_dim=points_head_dim),
-                        deepseek_experts(router, routes_some), DENSE_FIRST)
+                        dense_first(router))
 
 
 # The text half of a Kimi K2.5 wrapper, by the model_type its text_config

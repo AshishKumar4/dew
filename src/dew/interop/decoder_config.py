@@ -590,6 +590,42 @@ def experts(*fields: ConfigEntry[Mixture], present: Callable[[Mapping[str, objec
     return Nested('mixture', Mixture, ConfigLayout(*fields), stated_experts, present=present)
 
 
+def scheduled_experts(part: Nested[CausalTransformer, Mixture],
+                      layers: Callable[[Mapping[str, object], set[str], DecoderFields], tuple[int, ...]],
+                      write: Callable[[CausalTransformer], Mapping[str, object]], *keys: str
+                      ) -> ConfigPart[CausalTransformer]:
+    """Read a family's routing schedule once. An empty schedule leaves the router fields unused."""
+    def read(source, used, record):
+        indices = layers(source, used, record)
+        return part.read(source, used, record, initial={'layers': indices} if indices else None)
+    return ConfigPart(read, lambda model: {**part.write(model), **write(model)}, (*part.names(), *keys))
+
+
+def sparse_layers(source: Mapping[str, object], count: int, *, dense: int) -> tuple[int, ...]:
+    """An explicit dense/sparse schedule, defaulting to a dense prefix."""
+    stated = source.get('mlp_layer_types')
+    if stated is None:
+        return tuple(range(dense, count))
+    kinds = _records.strings(stated, 'mlp_layer_types')
+    if len(kinds) != count or set(kinds) - {'dense', 'sparse'}:
+        refuse('mlp_layer_types', 'one dense or sparse entry per layer is required')
+    return tuple(index for index, kind in enumerate(kinds) if kind == 'sparse')
+
+
+def routed_layers(model: CausalTransformer) -> list[bool]:
+    routed = set(model.sparse_layers)
+    return [i in routed for i in range(model.num_layers)]
+
+
+def mlp_layer_types(model: CausalTransformer) -> Mapping[str, object]:
+    return {'mlp_layer_types': ['sparse' if active else 'dense' for active in routed_layers(model)]}
+
+
+def moe_layer_freq(model: CausalTransformer) -> Mapping[str, object]:
+    """An explicit flag per layer, as used by MiMo-V2 and LLaDA-MoE."""
+    return {'moe_layer_freq': list(map(int, routed_layers(model)))}
+
+
 LOCAL_EXPERTS = ConfigLayout(experts(integer('num_local_experts', 'experts'),
                                      integer('num_experts_per_tok', 'top_k')), TRAINING_ROUTER)
 """Mixtral's routed experts, which GraniteMoE's share: `num_local_experts` softmax experts on every layer,

@@ -575,13 +575,14 @@ class Nested[Model, Part]:
     """Whether the source config builds one (a Qwen MoE whose schedule routes no layer builds none), its
     keys then read as nothing; always where None."""
 
-    def read(self, hf_config: Mapping[str, object], used: set[str],
-             record: NativeFields[Model]) -> NativeFields[Model]:
-        if self.present is not None and not self.present(hf_config):
+    def read(self, hf_config: Mapping[str, object], used: set[str], record: NativeFields[Model], *,
+             initial: Config | None = MappingProxyType({})) -> NativeFields[Model]:
+        """Start with fields derived from the enclosing record. None omits the part."""
+        if (self.present is not None and not self.present(hf_config)) or initial is None:
             used.update(self.layout.names())
             record[self.field] = None
             return record
-        part = self.layout.read(hf_config, used, NativeFields(self.kind, {}))
+        part = self.layout.read(hf_config, used, NativeFields(self.kind, initial))
         record[self.field] = part if self.build is None else self.build(part)
         return record
 
