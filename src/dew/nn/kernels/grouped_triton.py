@@ -64,9 +64,8 @@ class _Triton(_GroupedLaunch[Tile]):
         """Whether `config`'s fragment spans every axis its hooks need whole (`locality.dense_fits`)."""
         del target
         from .templates.gemm.locality import dense_fits
-        extents = self.extents(config)
-        return dense_fits(ba.arguments['hooks'], (extents['rows'], extents['depth']),
-                          (extents['rows'], extents.get('columns', config.block_n)))
+        hooks = ba.arguments['hooks']
+        return dense_fits(hooks, (config.block_m, config.block_k), (config.block_m, config.block_n))
 
     def staged_bytes(self, ba, config: Tile, target) -> int:
         # Pallas Triton's pipeline holds `stages - 1` depth steps where its MMA reads its operands from
@@ -82,7 +81,8 @@ class _Triton(_GroupedLaunch[Tile]):
         dtype, issuer = ba.arguments['tokens'].dtype, targets.family(target.generation)
         held = int(issuer is None or bundles.named(issuer, jnp.bfloat16, None).operands_in_registers)
         step = self.loaded(config) * jnp.dtype(dtype).itemsize + _side_tile_bytes(
-            ba.arguments['prologue_operands'], ba.arguments['hooks'].prologue_axes, self.extents(config))
+            ba.arguments['prologue_operands'], ba.arguments['hooks'].prologue_axes,
+            {'rows': config.block_m, 'depth': config.block_k})
         # A contraction of one step has no loop whose dead stages the output's layout conversion reuses:
         # it takes a 16-bit output tile beside them (an L4 refused a 64 x 128 tile counted without it
         # at a depth of one step, either output dtype; at four steps it asked the stages' alone).
@@ -122,10 +122,6 @@ class _Triton(_GroupedLaunch[Tile]):
         """The contraction one step of `tile` takes, the dot's K."""
         return getattr(tile, self.WALK.contraction)
 
-    def extents(self, tile: Tile) -> dict:
-        """The block each launch axis takes at `tile`."""
-        return {axis: getattr(tile, field) for axis, field in self.WALK.axes}
-
     def loaded(self, tile: Tile) -> int:
         """The elements of both operand tiles one depth step loads: the output's rows' and columns' each a
         step deep."""
@@ -135,22 +131,20 @@ class _Triton(_GroupedLaunch[Tile]):
 @dataclasses.dataclass(frozen=True)
 class Walk:
     """How a Triton launch's tile (`Tile`'s block fields) maps onto its product: the fields its output's rows
-    and columns take, the one its contraction steps over, the steps it tries (deepest first), and the field
-    each launch axis takes (`extents`, its hooks' sides read by them)."""
+    and columns take, the one its contraction steps over and the steps it tries (deepest first). Its hooks'
+    sides read the rows and depth at `block_m` and `block_k` in either walk."""
 
     output: tuple[str, str]
     contraction: str
     steps: tuple[int, ...]
-    axes: tuple[tuple[str, str], ...]
 
 
-PRODUCT = Walk(('block_m', 'block_n'), 'block_k', (128, 64, 32, 16),
-               (('rows', 'block_m'), ('depth', 'block_k'), ('columns', 'block_n')))
+PRODUCT = Walk(('block_m', 'block_n'), 'block_k', (128, 64, 32, 16))
 """A product's walk (`Gmm`): its rows by the matrix's columns, stepping over the depth, the deepest first (a
 dense depth, read a step at a time, synchronizes its pipeline fewer times a tile the deeper the step: at 128 x
 256 on an H100, a step of 64 ran faster than 32)."""
 
-GRADIENT = Walk(('block_k', 'block_n'), 'block_m', (64, 32, 16), (('rows', 'block_m'), ('depth', 'block_k')))
+GRADIENT = Walk(('block_k', 'block_n'), 'block_m', (64, 32, 16))
 """A kernel gradient's walk (`Tgmm`): the tokens' depth by the cotangent's columns, stepping over a group's
 rows, each group's padded to whole steps (a step of 64 rows keeps that padding to half of 64 a group)."""
 
