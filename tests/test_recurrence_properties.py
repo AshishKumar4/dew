@@ -7,8 +7,17 @@ import jax
 import jax.numpy as jnp
 import pytest
 from reference_error import assert_as_exact
-from test_recurrence_chunk import (FORMED, HOOKS, MOST_DOCUMENTS, ROWS, _bf16, chunk_on, draw, formed,
-                                   token_by_token)
+from test_recurrence_chunk import (
+    FORMED,
+    HOOKS,
+    MOST_DOCUMENTS,
+    ROWS,
+    _bf16,
+    chunk_on,
+    draw,
+    formed,
+    token_by_token,
+)
 
 from dew.nn.kernels.recurrence_chunk import Chunk
 
