@@ -64,8 +64,6 @@ site, its programs the CPU's, which a GPU tier part's prepare, choosing every ke
 def numerics_cells(tmp_path_factory) -> list[Cell]:
     """The GPU's own arithmetic and driver facts, its encoders' compiles and a Dense layer's float64 terms."""
     return [
-        Cell("the GPU divides fp32 to the nearest float",
-             precision_policy.the_gpu_divides_fp32_to_the_nearest_float, fault=OWN),
         Cell("a correctly rounded division is IEEE division's at its edges on a GPU",
              precision_policy.divides_as_ieee_division_at_its_edges, fault=OWN),
         Cell("a correctly rounded division is IEEE division's on a GPU dividing approximately",

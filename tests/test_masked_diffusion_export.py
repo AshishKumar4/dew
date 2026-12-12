@@ -45,6 +45,7 @@ from dew.data.compile import compile
 from dew.data.pipeline import Pipeline
 from dew.interop import Pretrained
 from tools import masked_diffusion_export_reference as tool
+from tools.decoder_export_reference import logits
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = REPO_ROOT / "tests" / "fixtures" / "hf"
@@ -127,8 +128,8 @@ def test_a_masked_diffusion_run_exports_and_reloads_as_a_masked_decoder(fixture,
 
     assert isinstance(exported, PretrainedMaskedDecoder) and isinstance(reloaded, PretrainedMaskedDecoder)
     assert reloaded.model.mask_token_id == source.model.mask_token_id
-    np.testing.assert_array_equal(tool.logits(reloaded, reloaded.variables, ids),
-                                  tool.logits(source, state.variables, ids))
+    np.testing.assert_array_equal(logits(reloaded, reloaded.variables, ids),
+                                  logits(source, state.variables, ids))
 
     # The export generates with the run's response budget, through no KV cache.
     from dew.inference.tasks import MaskedGeneration

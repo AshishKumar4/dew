@@ -1469,12 +1469,28 @@ def _export_leaves(tree) -> Mapping[tuple[str, ...], object]:
             for path, value in flatten_dict(dict(held)).items()}
 
 
+def _named(family: "DecoderFamily", record: Mapping[str, object], variables: Mapping[str, object]):
+    """The export's tree, its leaves and each leaf's source name or names (`_native_names`), resolved once
+    for every reader of them (`unrouted`, `decoder_tensors`)."""
+    tree = _export_tree(variables)
+    leaves = _export_leaves(tree)
+    return tree, leaves, {path: _native_names(family, record, path, leaf) for path, leaf in leaves.items()}
+
+
+def _unwritable(family: "DecoderFamily", names: Mapping[tuple[str, ...], object]) -> str | None:
+    """What `family`'s layout cannot hold of a decoder whose leaves `names` names (`_named`): its parameters
+    and router state with no source name, other collections derived; None where it holds them all."""
+    missing = ['/'.join(path) for path, name in names.items()
+               if name is None and path[0] in ('params', 'moe')]
+    return f"{', '.join(missing)} has no tensor in the {family.export_model_type} layout" if missing else None
+
+
 def unrouted(family: "DecoderFamily", model: CausalTransformer,
-             variables: Mapping[str, object]) -> list[tuple[str, ...]]:
-    """Parameters and router state with no source name. Other collections may be derived."""
-    record = model_record(model)
-    return [path for path, leaf in _export_leaves(_export_tree(variables)).items()
-            if path[0] in ('params', 'moe') and _native_names(family, record, path, leaf) is None]
+             variables: Mapping[str, object]) -> str | None:
+    """What `family`'s layout cannot hold of `model`'s `variables` (`_unwritable`), None where every
+    parameter and router state has a source name: the one answer `decoder_tensors` refuses on and a
+    decoder's layout reads (`layouts.source_layout`)."""
+    return _unwritable(family, _named(family, model_record(model), variables)[2])
 
 
 def decoder_tensors(family: "DecoderFamily", model: CausalTransformer, variables: Mapping[str, object],
@@ -1487,14 +1503,9 @@ def decoder_tensors(family: "DecoderFamily", model: CausalTransformer, variables
     Gemma 4's layer scalars are read from the collection `model.layer_scalar` names.
     """
     record = model_record(model)
-    tree = _export_tree(variables)
-    leaves = _export_leaves(tree)
-    names = {path: _native_names(family, record, path, leaf) for path, leaf in leaves.items()}
-    missing = ['/'.join(path) for path, name in names.items()
-               if name is None and path[0] in ('params', 'moe')]
-    if missing:
-        raise ExportRefused(f"{', '.join(missing)} has no tensor in the {family.export_model_type} layout, "
-                            "so the model cannot be written as it")
+    tree, leaves, names = _named(family, record, variables)
+    if (missing := _unwritable(family, names)) is not None:
+        raise ExportRefused(missing)
     layouts = leaf_layouts(leaves, names.__getitem__, family.folded)
     for name, path in family.routes.copies(record):
         if name not in layouts and path in leaves:

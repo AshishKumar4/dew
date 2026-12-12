@@ -77,9 +77,23 @@ class _Box:
         self.bias = bias
 
 
+def _held_picks(monkeypatch, tmp_path, ba, picks: dict) -> None:
+    """`picks`, each GPU model's timings, the ones tokamax's cache holds for `ba` for this test alone, every
+    other model none, and no store read (each at `tmp_path`, empty)."""
+    from dew import _cache
+
+    monkeypatch.setattr(_cache, "kernel_picks_path", lambda kind: str(tmp_path / f"{kind}.json"))
+    for kind in {jax.devices("cpu")[0].device_kind, *picks}:
+        cache = ba.op.get_autotuning_cache(kind)
+        if kind in picks:
+            monkeypatch.setitem(cache, ba.autotuning_cache_key, picks[kind])
+        else:
+            monkeypatch.delitem(cache, ba.autotuning_cache_key, raising=False)
+
+
 def test_epilogue_register_liveness(tmp_path, monkeypatch, without_deterministic_ops):
     """Nested epilogue and prologue register liveness follow last uses across branches and helpers."""
-    from test_tuning_store import _held_picks, _timed
+    from test_tuning_store import _timed
 
     cfg = UNSPLIT["sm90"]
 
