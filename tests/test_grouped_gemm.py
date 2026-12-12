@@ -752,7 +752,9 @@ def a_gathered_projection_is_its_gathered_rows_projection(tokens, matrices, rng,
 @INTERPRETS
 def test_mma_sync_grouped_gemm_suppresses_ragged_rows_via_bounded():
     """`family.bounded`, `_row_bound`: one-consumer tiles (`tiles.sharing == 1`) bound each MMA's rows
-    by its group's end, unaligned and empty groups included (rows 5623, 7091)."""
+    by its group's end, unaligned and empty groups included (rows 5623, 7091). A TF32 kernel gradient's
+    neighbouring groups' rows (`boundaries.zero_neighbours_of`) zeroed in a 16-row step's 128-byte swizzled
+    fp32 stage compile for an A100, written as mma.sync writes its accumulator's layout."""
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
 
@@ -787,10 +789,20 @@ def test_mma_sync_grouped_gemm_suppresses_ragged_rows_via_bounded():
                     {grouped_matmul.MosaicGmm: tile_128}):
                 return gemm.gemm(x, w, s, out_dtype=jnp.bfloat16)
 
+        def kernel_gradient(x, dy):
+            with generation.chosen(grouped_matmul="mosaic"):
+                return gemm.gemm_t(x, dy, jnp.asarray([12288], jnp.int32), out_dtype=jnp.float32,
+                                   precision=jax.lax.Precision.DEFAULT)
+
+        f32 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.float32)
         with generation.assumed("sm80"):
             records = compile_mosaic_kernels(
                 [KernelCase("sm80_row_idle_grouped",
                             lambda: (compiled, (bf16((192, 64)), bf16((3, 64, 128)), s_spec)))], "sm80")
+        with generation.assumed(generation.gpu_target("NVIDIA A100-SXM4-40GB")):
+            records += compile_mosaic_kernels(
+                [KernelCase("sm80_tf32_kernel_gradient",
+                            lambda: (kernel_gradient, (f32((12288, 2560)), f32((12288, 9216)))))], "sm80")
         assert not (failed := mosaic_failures(records)), "\n".join(failed)
 
 

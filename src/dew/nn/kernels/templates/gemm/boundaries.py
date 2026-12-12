@@ -11,6 +11,7 @@ import jax
 from jax import lax, numpy as jnp
 from jax.experimental import pallas as pl
 
+from dew.nn.kernels import launches
 from dew.nn.kernels.templates import copies, mosaic, swizzling
 
 
@@ -108,7 +109,14 @@ def zero_neighbours_of(family: mosaic.Issuer, refs: list, step, bounds: tuple, s
     def selected(ref, kept, at: jax.Array | int = 0) -> None:
         values = family.tile_of(ref)
         rows = family.iota((values.shape[0], values.shape[1]), 0) + at
-        ref[...] = jnp.where(kept(rows), values, jnp.zeros_like(values))
+        kept_values = jnp.where(kept(rows), values, jnp.zeros_like(values))
+        if launches.interpreting():
+            ref[...] = kept_values
+            return
+        # Written back as its family writes a tile of its layout (`Issuer.written`): mma.sync's accumulator
+        # layout at one row warp takes no optimized transfer into a 128-byte swizzled fp32 stage (an
+        # A100's TF32 kernel gradient at a 16-row step found no layout), so its writes are unoptimized.
+        family.written(ref, kept_values)
 
     def zero(kept, reached: tuple):
         # `reached`: the first and past-last rows the neighbour holds, which a slab's walk covers.
