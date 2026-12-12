@@ -455,6 +455,15 @@ def thread_share(threads: int, programs: int = 1) -> int:
     return min(held.thread_registers, share // held.register_step * held.register_step)
 
 
+def thread_programs(target: "GpuTarget", threads: int, registers: int) -> int:
+    """Block, thread and register limits for a program with a uniform allocation.
+    Zero live registers leaves only the thread and block limits."""
+    held = target.multiprocessor
+    capacity = min(held.resident_blocks, held.resident_threads // threads)
+    allocated = whole(registers, held.register_step) * threads
+    return min(capacity, held.registers // allocated) if allocated else capacity
+
+
 def raise_ceiling() -> int:
     """The most a consumer's registers are raised to: the largest of setmaxnreg's steps within the registers a
     thread addresses (`Multiprocessor.register_raises`, `thread_registers`: 248 of 255), not the instruction's

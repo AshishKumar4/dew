@@ -160,34 +160,41 @@ _TAKEN: contextvars.ContextVar[Taken | None] = _cache.untraced(
     contextvars.ContextVar("dew_taken_programs", default=None))
 
 
+@dataclasses.dataclass
+class _Identity:
+    """Expensive fingerprints shared by all readers of one lowering. Never retain the lowering."""
+    lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
+    text: str | None = None
+    program: Hashable | None = None
+    constants: str | None = None
+
+
+_IDENTITIES: weakref.WeakKeyDictionary[jax.stages.Lowered, _Identity] = weakref.WeakKeyDictionary()
+_KEYING = threading.Lock()
+
+
+def _identity(lowered: jax.stages.Lowered) -> _Identity:
+    with _KEYING:
+        if (held := _IDENTITIES.get(lowered)) is None:
+            held = _IDENTITIES[lowered] = _Identity()
+        return held
+
+
 def program_key(lowered: jax.stages.Lowered) -> Hashable:
-    """A program as `lowered` holds it: its text's digest, its arguments' and results' trees as JAX holds them
-    (types by identity, data by equality), its arguments' types, and the host callbacks it calls and
-    constants JAX hoisted (`constants`), the objects themselves. Lowerings of one program over any devices
-    of one target agree; two whose texts agree only as JAX prunes an argument neither reads do not, nor
-    two of one text calling other callbacks or closing over other arrays; any tree has one, a class made
-    inside a function among its nodes. The key of every match within a process (`program_digest` that of
-    a file of programs); rendered once a lowering, which holds one program for life (`known_program_key`)."""
-    with _KEYING:
-        if (known := _PROGRAM_KEYS.get(lowered)) is not None:
-            return known
-    types = tuple((aval.shape, str(aval.dtype), aval.weak_type) for aval in jax.tree.leaves(lowered.in_avals))
-    key = (_text_digest(lowered), lowered.in_tree, lowered.out_tree, types, host_callbacks(lowered),
-           tuple(_cache.Same(constant) for constant in constants(lowered)))
-    with _KEYING:
-        _PROGRAM_KEYS[lowered] = key
-    return key
+    """The process-local program. Keep argument types and trees even where JAX prunes an argument.
+    Callbacks and hoisted constants are named only by position in the text, so keep their identities."""
+    held = _identity(lowered)
+    if held.program is None:
+        types = tuple((a.shape, str(a.dtype), a.weak_type) for a in jax.tree.leaves(lowered.in_avals))
+        held.program = (text_digest(lowered), lowered.in_tree, lowered.out_tree, types, host_callbacks(lowered),
+                        tuple(_cache.Same(value) for value in constants(lowered)))
+    return held.program
 
 
 def known_program_key(lowered: jax.stages.Lowered) -> Hashable | None:
-    """`lowered`'s `program_key` where one was read of it, None where none was, its text never rendered
-    here: a lowering whose key no one read keys no executable held by it."""
+    """Return only a key previously read, without rendering a program for eviction."""
     with _KEYING:
-        return _PROGRAM_KEYS.get(lowered)
-
-
-_PROGRAM_KEYS: weakref.WeakKeyDictionary[jax.stages.Lowered, Hashable] = weakref.WeakKeyDictionary()
-_KEYING = threading.Lock()
+        return held.program if (held := _IDENTITIES.get(lowered)) is not None else None
 
 
 def constants(lowered: jax.stages.Lowered) -> tuple:
@@ -204,22 +211,13 @@ def host_callbacks(lowered: jax.stages.Lowered) -> tuple:
     return tuple(lowered._lowering.compile_args.get("host_callbacks", ()))
 
 
-def _text_digest(lowered: jax.stages.Lowered) -> str:
-    """The digest of `lowered`'s program, rendered once a lowering (which holds one program for as long as
-    it lives): its process-local key (`program_key`) and every fingerprint a file of programs holds it by
-    (`program_digest`) read the one digest. Its StableHLO module as JAX prints it without debug locations
-    (`Lowered.as_text`): those hold the paths a program was traced from, another on every host that reads a
-    file of programs (its bytecode holds them)."""
-    with _KEYING:
-        if (known := _TEXT_DIGESTS.get(lowered)) is not None:
-            return known
-    digest = hashlib.sha256(lowered.as_text().encode()).hexdigest()
-    with _KEYING:
-        _TEXT_DIGESTS[lowered] = digest
-    return digest
-
-
-_TEXT_DIGESTS: weakref.WeakKeyDictionary[jax.stages.Lowered, str] = weakref.WeakKeyDictionary()
+def text_digest(lowered: jax.stages.Lowered) -> str:
+    """Hash StableHLO once without source locations, which can differ across hosts."""
+    held = _identity(lowered)
+    with held.lock:
+        if held.text is None:
+            held.text = hashlib.sha256(lowered.as_text().encode()).hexdigest()
+        return held.text
 
 
 def program_digest(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None = None) -> str:
@@ -243,18 +241,20 @@ def program_digest(lowered: jax.stages.Lowered, options: jax.stages.CompilerOpti
     types = jax.tree.map(lambda aval: (aval.shape, str(aval.dtype), aval.weak_type), lowered.in_avals)
     trees = json.dumps([_stated.stated(lowered.in_tree, "a program's arguments' tree"),
                         _stated.stated(lowered.out_tree, "a program's results' tree")], sort_keys=True)
-    stated = "" if not options else json.dumps(sorted((name, repr(value)) for name, value in options.items()))
+    from dew.nn.kernels.templates import compiling
+
+    stated = compiling.option_key(lowered, options)
     held = "" if not constants(lowered) else f"\n{_constants_digest(lowered)}"
-    return hashlib.sha256(f"{_text_digest(lowered)}\n{trees}\n{types}{stated}{held}".encode()).hexdigest()
+    return hashlib.sha256(f"{text_digest(lowered)}\n{trees}\n{types}{stated}{held}".encode()).hexdigest()
 
 
 def _constants_digest(lowered: jax.stages.Lowered) -> str:
     """The digest of the constants JAX hoisted out of `lowered` (`constants`) by content: each its dtype,
     shape and values (a key's, its data), read once a lowering. Refused (`dew._stated.Unestablished`)
     where one spans devices of other hosts, whose values this process cannot read."""
-    with _KEYING:
-        if (known := _CONSTANT_DIGESTS.get(lowered)) is not None:
-            return known
+    held = _identity(lowered)
+    if held.constants is not None:
+        return held.constants
     digest = hashlib.sha256()
     for constant in constants(lowered):
         if isinstance(constant, jax.Array) and not constant.is_fully_addressable:
@@ -264,19 +264,15 @@ def _constants_digest(lowered: jax.stages.Lowered) -> str:
         values = np.asarray(jax.random.key_data(constant) if keyed else constant)
         digest.update(f"{constant.dtype}{values.shape}".encode())
         digest.update(np.ascontiguousarray(values).tobytes())
-    with _KEYING:
-        _CONSTANT_DIGESTS[lowered] = digest.hexdigest()
-    return digest.hexdigest()
-
-
-_CONSTANT_DIGESTS: weakref.WeakKeyDictionary[jax.stages.Lowered, str] = weakref.WeakKeyDictionary()
+    held.constants = digest.hexdigest()
+    return held.constants
 
 
 def program_name(lowered: jax.stages.Lowered) -> str:
     """A program's one name where it is counted rather than kept (a step no device run has tuned,
     `dew.training.ahead.CompiledAhead.untuned`): its digest as a file holds it (`stated_digest`), or its
     text's where its trees state no form."""
-    return stated_digest(lowered) or _text_digest(lowered)
+    return stated_digest(lowered) or text_digest(lowered)
 
 
 def stated_digest(lowered: jax.stages.Lowered,
@@ -316,10 +312,9 @@ def placed(digest: str, devices: Sequence[int] | None) -> str:
 
 def lowered_devices(lowered: jax.stages.Lowered) -> tuple[int, ...] | None:
     """The ids of the devices `lowered` compiles for, in their order; None where it states none."""
-    from jax._src.interpreters import pxla
+    from dew.nn.kernels.templates import compiling
 
-    lowering = lowered._lowering
-    devices = lowering._device_list if isinstance(lowering, pxla.MeshComputation) else None
+    devices = compiling.devices_of(lowered)
     return None if devices is None else tuple(device.id for device in devices)
 
 
@@ -375,6 +370,7 @@ class Compiling:
     attempt: Future
     weak_types: tuple[bool, ...]
     """Its trace's outputs' weak types, which its lowering's `out_info` drops (`_weak_types`)."""
+    offline: bool
     taken: threading.Event = dataclasses.field(default_factory=threading.Event, compare=False)
     refused: tuple | None = None
     """The launches refused as its trace traced (`report.refusal_snapshot`), a Dew program's; None for
@@ -436,7 +432,9 @@ def compiling(program: OuterProgram, *args, **kwargs) -> Compiling:
     withdraw = stop_at_exit(thread, said, timeout=None)
     thread.start()
     abstract = program.abstract_of(args, kwargs) if isinstance(program, OuterProgram) else None
-    return Compiling(program, abstract, lowered, attempt, _weak_types(traced), refused=refused, reads=reads)
+    offline = compiling.offline(compiling.devices_of(lowered) or ())
+    return Compiling(program, abstract, lowered, attempt, _weak_types(traced), offline, refused=refused,
+                     reads=reads)
 
 
 _ATTEMPTING: contextvars.ContextVar[Compiling | None] = _cache.untraced(
@@ -1432,7 +1430,7 @@ class OuterProgram:
     def _compiled_spanned(self, span: Span, args: tuple, kwargs: dict
                           ) -> tuple[jax.stages.Compiled, str | None, tuple[bool, ...], _Accepted]:
         """`_compiled_digested`'s compile, its `span` told whether it built its executable."""
-        from dew.nn.kernels.templates import report
+        from dew.nn.kernels.templates import compiling, report
 
         relowered: Relowered = []
         # A call whose first compile was begun in a thread of its own (`compiling`), the same program over
@@ -1451,8 +1449,9 @@ class OuterProgram:
             return ahead(), None, weak_types, _accepted([], lowered, relowered, refused, reads)
         # Its first compile from that thread, where it lowers the program begun there.
         first = None
-        if begun is not None and (lowered is begun.lowered
-                                  or program_key(begun.lowered) == program_key(lowered)):
+        if (begun is not None and begun.offline == compiling.offline(compiling.devices_of(lowered) or ())
+                and (lowered is begun.lowered or compiling.CompiledOnce.key(begun.lowered, None)
+                     == compiling.CompiledOnce.key(lowered, None))):
             first = begun.attempt.result()
         kept_from: list[jax.stages.Lowered] = []
         executable = report.compiled(lowered,

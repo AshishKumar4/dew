@@ -1824,17 +1824,23 @@ def _verdict(directory: str, key: str) -> _records.JSON:
     return _stored_record(directory, ACCEPTED, key) if refused is None else refused
 
 
-def stored_verdict(target: str, key: str) -> Rebuilt | None:
-    """Certification's verdict of the launch `key` names, its kernels assembled for `target`
-    (`report.certified`), an accepted config's or a refused one's, as stored (`_verdict`) and rebuilt
-    (`decoded`); none where none is stored, or this checkout cannot rebuild it."""
+def _rebuilt(read: Callable[[], _records.JSON], what: str, target: str) -> Rebuilt | None:
+    """The record `read()` returns, rebuilt (`decoded`); none where none is stored, or where this checkout
+    cannot read or rebuild it, which is logged as `what` stored for `target` and decided again."""
     try:
-        found = _verdict(_records_dir(target), key)
+        found = read()
         return None if found is None else decoded(found)
     except (OSError, Unreadable, RecursionError) as unread:
-        _log.warning("a certification verdict stored for %s is not this checkout's, so its launch runs "
-                     "again: %s", target, unread)
+        _log.warning("a %s stored for %s is not this checkout's, so it is decided again: %s", what, target,
+                     unread)
         return None
+
+
+def stored_verdict(target: str, key: str) -> Rebuilt | None:
+    """Certification's verdict of the launch `key` names, its kernels assembled for `target`
+    (`report.certified`), an accepted config's or a refused one's, as stored (`_verdict`); none where none
+    is stored, or this checkout cannot rebuild it."""
+    return _rebuilt(functools.partial(_verdict, _records_dir(target), key), "certification verdict", target)
 
 
 def store_verdict(target: str, key: str, verdict: dict[str, tuple[str, assembled.Binary]]) -> dict:
@@ -1905,21 +1911,18 @@ def stored_choice(target: str, key: str) -> Rebuilt | None:
     directory = _records_dir(target)
     batch = _CHOICE_BATCH.get()
     queued = None if batch is None else batch.get((target, directory))
-    try:
+
+    def unsealed() -> _records.JSON:
         found = None if queued is None else queued.get(key)
-        if found is None:
-            found = _stored_record(directory, PRICED, key)
-            if found is None:
-                return None
+        if found is None and (found := _stored_record(directory, PRICED, key)) is None:
+            return None
         match found:
             case [str(checksum), payload] if _choice_checksum(target, key, payload) == checksum:
-                return decoded(payload)
+                return payload
             case _:
                 raise Unreadable("the sealed choice does not match its key and payload")
-    except (OSError, Unreadable, RecursionError) as unread:
-        _log.warning("a derived choice stored for %s is not this checkout's, so it is derived again: %s",
-                     target, unread)
-        return None
+
+    return _rebuilt(unsealed, "derived choice", target)
 
 
 def store_choice(target: str, key: str, choice: Hashable) -> None:

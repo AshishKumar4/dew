@@ -869,7 +869,7 @@ def compiled_alone(lowered: jax.stages.Lowered, options: jax.stages.CompilerOpti
         raise TypeError(f"kernels are compiled alone from a jit's lowering over its devices, not "
                         f"{type(lowering).__name__}")
     backend, device = lowering.compile_args["backend"], next(iter(lowering._device_list))
-    overrides = dict(lowering._compiler_options_kvs + tuple((options or {}).items()))
+    overrides = compiling.overrides(lowered, options)
     module = lowering.stablehlo()
     operations: dict[KernelCall, ir.Operation] = {}
 

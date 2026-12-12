@@ -2200,7 +2200,7 @@ def _pool_order(programs: Sequence[tuple]) -> list[int]:
     votes in one order (two sets of options vote under two keys, an order apart a compile, never a wait)."""
     if jax.process_count() == 1:
         return list(range(len(programs)))
-    keys = [(_program_identity(lowered), repr(sorted((options or {}).items())))
+    keys = [(_program_identity(lowered), compiling.option_key(lowered, options))
             for lowered, options in programs]
     return sorted(range(len(programs)), key=lambda index: (*keys[index], index))
 

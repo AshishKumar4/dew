@@ -260,13 +260,34 @@ def left_at_run(compiled: jax.stages.Compiled) -> bool:
     return False
 
 
-def target_devices(lowered: jax.stages.Lowered) -> Sequence | None:
-    """The GPUs `lowered` compiles for, None where it compiles for none."""
+def devices_of(lowered: jax.stages.Lowered) -> Sequence | None:
+    """The ordered devices of the lowering, on any backend."""
     from jax._src.interpreters import pxla
 
     lowering = lowered._lowering
-    devices = lowering._device_list if isinstance(lowering, pxla.MeshComputation) else None
+    return lowering._device_list if isinstance(lowering, pxla.MeshComputation) else None
+
+
+def target_devices(lowered: jax.stages.Lowered) -> Sequence | None:
+    """The GPUs `lowered` compiles for, None where it compiles for none."""
+    devices = devices_of(lowered)
     return None if devices is None or next(iter(devices)).platform != "gpu" else devices
+
+
+def overrides(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None) -> dict:
+    """XLA receives the jit's options followed by the compile's, last value per key
+    (pxla.MeshComputation.compile). A lowered module alone omits the jit's options."""
+    from jax._src.interpreters import pxla
+
+    lowering = lowered._lowering
+    embedded = lowering._compiler_options_kvs if isinstance(lowering, pxla.MeshComputation) else ()
+    return {**dict(embedded), **(options or {})}
+
+
+def option_key(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None) -> str:
+    """A stable fingerprint of the effective options, distinguishing byte profiles from strings."""
+    values = overrides(lowered, options)
+    return json.dumps(sorted((name, repr(value)) for name, value in values.items())) if values else ""
 
 
 def untuned(code: str, message: str) -> bool:
@@ -343,8 +364,8 @@ def xla_compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOption
 class CompiledOnce:
     """The executables XLA compiled within `compiled_once`, each by the program it runs
     (`options.program_key`: its text, its arguments' and results' trees and types, its host callbacks and
-    the constants JAX hoisted out of it, the objects themselves), the options it compiled under (as JAX's
-    persistent cache keys them, `Said`) and its target's devices (their platform, kind and client, which
+    the constants JAX hoisted out of it, the objects themselves), the options it compiled under
+    (`option_key`) and its target's devices (their platform, kind and client, which
     the executable holds alive, so no other client takes its identity), released with Dew's programs
     (`options.release`). The workers of a parallel compile (`attempts`) share it, each program compiled
     once among them (`compiled`)."""
@@ -359,8 +380,8 @@ class CompiledOnce:
         from dew.nn.kernels.options import program_key
 
         placed = tuple((device.platform, device.device_kind, device.id, id(device.client))
-                       for device in target_devices(lowered) or ())
-        return program_key(lowered), str(Said(options)), placed
+                       for device in devices_of(lowered) or ())
+        return program_key(lowered), option_key(lowered, options), placed
 
     def compiled(self, key: Hashable, compile: Callable[[], jax.stages.Compiled]) -> jax.stages.Compiled:
         """The executable of the program `key` names: the one compiled or compiling already (its result or
@@ -522,7 +543,7 @@ def targeted(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | 
         options = {**(options or {}), "xla_gpu_enable_triton_gemm": False}
     if (backend_option(EXACT_DIVISION[0]) is None and lowering_platform(device) == "cuda"
             and exactly_divided(lowered)):
-        options = merged(options, {BACKEND_OPTIONS: "=".join(EXACT_DIVISION)})
+        options = merged(overrides(lowered, options), {BACKEND_OPTIONS: "=".join(EXACT_DIVISION)})
     if offline(devices):
         return options if xla_flag("xla_gpu_autotune_level") is not None else {
             **(options or {}), "xla_gpu_autotune_level": 0}

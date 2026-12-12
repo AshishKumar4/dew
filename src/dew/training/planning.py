@@ -877,7 +877,7 @@ def compiled_key(lowered: jax.stages.Lowered, options: jax.stages.CompilerOption
     searches hold for each other (`FitSearch.executables`): the program within this process (`program_key`),
     one for a lowering over a state's shapes before it is placed and over the placed state, the options as
     text, and the devices it loads on."""
-    return ExecutableKey(program_key(lowered), repr(sorted((options or {}).items())), tuple(devices))
+    return ExecutableKey(program_key(lowered), compiling.option_key(lowered, options), tuple(devices))
 
 
 HeldExecutables = CodeBounded[ExecutableKey, jax.stages.Compiled]

@@ -578,18 +578,14 @@ def test_a_launch_can_hold_as_many_programs_as_its_registers_blocks_and_threads_
     threads allow at the most registers its compile lets a thread take (`emission.held_of`), so a plan's two
     programs price at two for the first and one for the second (`emission.resident_at`, row 14308: an H100's
     d64 forward planned at two compiled to one)."""
-    from dew.nn.kernels.templates import mosaic as mosaic_templates
-
-    row = jax.ShapeDtypeStruct((128,), jnp.float32)
-
     def doubled(x_ref, o_ref):
         o_ref[...] = x_ref[...] * 2.0
 
     def launched(warpgroups: int):
         threads = {} if warpgroups == 1 else {"num_threads": warpgroups, "thread_name": "wg"}
-        launch = plgpu.kernel(doubled, out_type=row, grid=(4,), grid_names=("p",),
-                              compiler_params=mosaic_templates.compiler_params(), **threads)
-        return _costed_kernel(launch, row)
+        launch = plgpu.kernel(doubled, out_type=_ROW, grid=(4,), grid_names=("p",),
+                              compiler_params=mosaic.compiler_params(), **threads)
+        return _costed_kernel(launch, _ROW)
 
     one, three = launched(1), launched(3)
     a100, h100 = generation.gpu_target("sm80"), generation.gpu_target("sm90")
@@ -604,8 +600,6 @@ def test_a_triton_launch_issues_over_its_warps_and_is_held_by_them():
     (`emission.live_points`) it holds its row, twice the registers at twice the row (`liveness.Held.at`)."""
     from jax.experimental.pallas import triton as pltriton
 
-    from dew.nn.kernels.templates import cost
-
     row = jax.ShapeDtypeStruct((1024,), jnp.float32)
 
     def chained(x_ref, o_ref):
@@ -617,13 +611,9 @@ def test_a_triton_launch_issues_over_its_warps_and_is_held_by_them():
     def launched(warps: int):
         launch = pl.pallas_call(chained, out_shape=row, grid=(1,),
                                 compiler_params=pltriton.CompilerParams(num_warps=warps))
-        traced = jax.make_jaxpr(emission.costed(launch, Stated(steps=0, bytes_accessed=0)))(row).jaxpr
-        (kernel,) = [each for each in programs.equations(traced) if "cost_estimate" in each.params]
-        return kernel
+        return _costed_kernel(launch, row)
 
-    def priced(warps: int) -> tuple[float, int]:
-        """One program's seconds at `warps` warps, and the programs a multiprocessor holds of it."""
-        kernel = launched(warps)
+    def priced(kernel) -> tuple[float, int]:
         work, held = emission.work_of(kernel), emission.held_of(kernel, target)
         assert work is not None and held is not None, (work, held)
         counted = emission.launched_of(kernel)
@@ -632,8 +622,9 @@ def test_a_triton_launch_issues_over_its_warps_and_is_held_by_them():
 
     with generation.assumed("sm90"):
         target = generation.gpu_target()
-        (one, held_one), (eight, held_eight) = priced(1), priced(8)
-        [points] = emission.live_points(kernel := launched(1))
+        kernel = launched(1)
+        (one, held_one), (eight, held_eight) = priced(kernel), priced(launched(8))
+        [points] = emission.live_points(kernel)
     assert one > eight, (one, eight)
     assert held_eight < held_one, (held_one, held_eight)
     peak = max(points, key=lambda point: point.words)

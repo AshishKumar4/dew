@@ -2431,9 +2431,8 @@ def held_of(kernel, target: targets.GpuTarget) -> int | None:
     threads = (mesh.num_threads or 1) * resources.THREADS
     floor = resident_of(kernel)
     with generation.as_target(target):
-        held = resources.facts()
-        registers = held.registers // (resources.thread_share(threads, floor) * threads)
-        return max(floor, min(registers, held.resident_blocks, held.resident_threads // threads))
+        registers = resources.thread_share(threads, floor)
+    return max(floor, resources.thread_programs(target, threads, registers))
 
 
 def _triton_held(kernel, warps: int, target: targets.GpuTarget) -> int:
@@ -2441,16 +2440,9 @@ def _triton_held(kernel, warps: int, target: targets.GpuTarget) -> int:
     program: within its resident blocks and threads, and its register file at the registers its count
     finds a thread holding at once (`Launched.live`, in the allocator's steps), a floor on its compile's:
     Triton's compile chooses its registers, which no parameter states."""
-    threads = warps * inline_work.WARP
     launched = _LAUNCHED.get(_body(kernel))
     live = max(launched.live, default=0) if launched is not None else 0
-    with generation.as_target(target):
-        held = resources.facts()
-        fitting = min(held.resident_blocks, held.resident_threads // threads)
-        if not live:
-            return max(1, fitting)
-        registers = -(-live // held.register_step) * held.register_step
-        return max(1, min(fitting, held.registers // (registers * threads)))
+    return max(1, resources.thread_programs(target, warps * target.multiprocessor.warp_threads, live))
 
 
 def resident_at(kernel, planned: int, target: targets.GpuTarget) -> int:
