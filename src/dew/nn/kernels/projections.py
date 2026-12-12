@@ -556,7 +556,15 @@ def mxfp8_projection(x: jax.Array, w: jax.Array, group_blocks: jax.Array, *, out
 
 def _mx_value(x, w, group_blocks, out_dtype, interpret):
     return mxfp8_product(MxFp8.quantized(x), MxFp8.quantized(jnp.swapaxes(as_groups(w), 1, 2)),
-                         group_blocks, out_dtype=out_dtype, interpret_on_cpu=interpret)
+                         group_blocks, out_dtype=out_dtype, interpret_on_cpu=interpret,
+                         decoded=_mx_decoded(x, w))
+
+
+def _mx_decoded(*sources) -> jnp.dtype:
+    """The dtype an MX product of `sources`' codes decodes in off its template (`mxfp8_product`'s `decoded`):
+    bfloat16, each value exact in it, where every source is 16 bits or narrower, float32 otherwise."""
+    narrow = all(jnp.dtype(each.dtype).itemsize <= 2 for each in sources)
+    return jnp.dtype(jnp.bfloat16 if narrow else jnp.float32)
 
 
 def _mx_forward(x, w, group_blocks, out_dtype, interpret):
@@ -567,7 +575,7 @@ def _mx_backward(out_dtype, interpret, residuals, cotangent):
     del out_dtype
     x, w, group_blocks = residuals
     d_x = mxfp8_product(MxFp8.quantized(cotangent), MxFp8.quantized(as_groups(w)), group_blocks,
-                        out_dtype=x.dtype, interpret_on_cpu=interpret)
+                        out_dtype=x.dtype, interpret_on_cpu=interpret, decoded=_mx_decoded(cotangent, w))
     sizes = (group_blocks * SCALE_DEPTH).astype(jnp.int32)
     # Each group's tokens quantized along the tokens (the kernel gradient's contraction), every 32 of them a
     # scale: a 128-row group's blocks hold whole 32s.
