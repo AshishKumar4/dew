@@ -277,11 +277,13 @@ def test_certification_store_reuse_scope_and_invalidation(tmp_path):
 
 
 @COMPILES_ON_CPU
-def test_certification_ptxas_build_keys_and_cache(tmp_path):
+def test_certification_ptxas_build_keys_and_cache(tmp_path, monkeypatch):
     """Rows 7309, 10782: verdict keys track `CUDA_ROOT`'s ptxas build (returning None when unstated) and
     invalidate cached verdicts when ptxas changes even under special characters in `CUDA_ROOT`."""
     from process_support import fresh, keeping_picks
 
+    # JAX exports its resolved toolkit. In a child that inherited value overrides CUDA_ROOT.
+    monkeypatch.delenv("MOSAIC_GPU_CUDA_ROOT", raising=False)
     root = tmp_path / "cuda"
 
     def key(build: str | None) -> str | None:
