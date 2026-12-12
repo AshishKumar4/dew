@@ -84,11 +84,13 @@ def fine_tune(mesh, *, ahead=None, width: int | None = None, split=1, remat=None
 
 
 def need_ahead(trainer, rows) -> int:
-    """Measure a candidate on a roomy compile-only device before the tight frontier search."""
-    from dew.training.ahead import compile_ahead
+    """Calibrate the same device plan without compiling an initializer or serializing a throwaway run."""
+    from dew.training.ahead import _targeted, step_batch, stepping_whole
 
-    plan = record(compile_ahead(trainer, rows).plan, "plan")
-    return plan["pool"]["limit"] - plan["probes"][0]["headroom"]
+    with stepping_whole(), _targeted(trainer, rows, what="step", platforms=(frozenset({"gpu"}),)) as target:
+        start = target.start
+        trainer._compiled_plan(start.abstract, step_batch(trainer, rows), None, placed=start.placed_variables)
+        return trainer.plan["pool"]["limit"] - trainer.plan["probes"][0]["headroom"]
 
 
 def test_a_bfloat16_decoders_step_compiles_ahead_for_an_a100():
@@ -114,14 +116,11 @@ def test_compiling_ahead_with_its_frontier_lists_each_rung_above_its_plan_at_few
     def build(limit, split="auto"):
         return fine_tune(MeshSpec().build(gpus("sm90", limit=limit)), split=split, vocab=LADDER_VOCAB)
 
-    def need(split, up=False):
-        trainer = build(roomy, split)
-        if up:
-            assert recompute_more(trainer.objective)
-        return need_ahead(trainer, rows)
-
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "needs"))
-    whole, halves, above = need(1), need(2), need(1, up=True)
+    higher = build(roomy, 1)
+    assert recompute_more(higher.objective)
+    whole, halves, above = (need_ahead(trainer, rows) for trainer in
+                            (build(roomy, 1), build(roomy, 2), higher))
     limit = max(halves, above)
     assert whole > limit, (whole, halves, above)
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "rungs"))

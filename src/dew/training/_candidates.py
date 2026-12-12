@@ -430,10 +430,27 @@ def candidate_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: T
                                                spread=spread_axes()), traced)
     else:
         spread_over(candidate.spread)
-    return dataclasses.replace(
-        candidate, resident=resident, arguments=_arguments(candidate, rows, mesh),
-        sampled=_sampled(stepping, candidate, batch, placement, replicated, split, platforms),
-        commit=_committed(stepping, candidate, placement, replicated, split, platforms))
+
+    # Bind both companion lowerings to this reader's trainer. Cached candidates carry neither
+    # callbacks nor device arrays, and a companion must not retain its parent lowering.
+    def companion(program, *inputs):
+        return lambda: program._targeted_trace(*inputs).lower(lowering_platforms=platforms)
+
+    sampled = commit = None
+    if stepping.settings.inspection is not None:
+        watched = step_program(stepping, candidate.shapes, candidate.copies, candidate.shardings,
+                               placement, replicated, split, sampled=True)
+        part = jax.ShapeDtypeStruct((), jnp.int32, sharding=replicated)
+        sampled = companion(watched, *apart(candidate.prepared), placed_shapes(batch, placement), part)
+    if commits_apart(stepping, candidate.shapes, candidate.shardings, placement, split):
+        committing = commit_program(stepping, candidate.shapes, candidate.copies, candidate.shardings,
+                                    replicated, split)
+        # The step returns state, loss, metrics and finiteness first.
+        loss, finite = (jax.ShapeDtypeStruct(output.shape, output.dtype, sharding=replicated)
+                        for output in operator.itemgetter(1, 3)(candidate.lowered.out_info))
+        commit = companion(committing, *apart(candidate.prepared), loss, finite)
+    return dataclasses.replace(candidate, resident=resident, arguments=_arguments(candidate, rows, mesh),
+                               sampled=sampled, commit=commit)
 
 
 def forget(lowered: jax.stages.Lowered) -> None:
@@ -469,39 +486,6 @@ def forget_unplanned(lowerings: Sequence[jax.stages.Lowered],
             if lowered is not planned and (key := _BY_LOWERING.get(id(lowered))) is not None:
                 _dropped(key, lowerable=True)
 
-
-def _sampled[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], candidate: Candidate, batch: Batch,
-                              placement, replicated, split: int, platforms: tuple[str, ...] | None
-                              ) -> Callable[[], jax.stages.Lowered] | None:
-    """The sampled step `candidate`'s reader lowers (`Candidate.sampled`), its own trainer's, as the step
-    lowers, over the same arguments, for the same platforms: none without an inspection."""
-    if stepping.settings.inspection is None:
-        return None
-    watched = step_program(stepping, candidate.shapes, candidate.copies, candidate.shardings, placement,
-                           replicated, split, sampled=True)
-    part = jax.ShapeDtypeStruct((), jnp.int32, sharding=replicated)
-    given = placed_shapes(batch, placement)
-    return functools.partial(
-        lambda *arguments: watched._targeted_trace(*arguments).lower(lowering_platforms=platforms),
-        *apart(candidate.prepared), given, part)
-
-
-def _committed[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], candidate: Candidate, placement,
-                                replicated, split: int, platforms: tuple[str, ...] | None
-                                ) -> Callable[[], jax.stages.Lowered] | None:
-    """The commit of the window `candidate`'s microbatches pool apart (`Candidate.commit`,
-    `commits_apart`), lowered as the step lowers, over its state and the step's last microbatch's loss and
-    finiteness, for the same platforms; none where the step commits in its own program."""
-    if not commits_apart(stepping, candidate.shapes, candidate.shardings, placement, split):
-        return None
-    committing = commit_program(stepping, candidate.shapes, candidate.copies, candidate.shardings,
-                                replicated, split)
-    # The step's loss and finiteness as its program returns them (its state, loss, metrics, finiteness).
-    loss, finite = (jax.ShapeDtypeStruct(output.shape, output.dtype, sharding=replicated)
-                    for output in operator.itemgetter(1, 3)(candidate.lowered.out_info))
-    return functools.partial(
-        lambda *arguments: committing._targeted_trace(*arguments).lower(lowering_platforms=platforms),
-        *apart(candidate.prepared), loss, finite)
 
 
 def _arguments(candidate: Candidate, rows: Batch, mesh: Mesh | AbstractMesh | None) -> dict[Hashable, int]:
