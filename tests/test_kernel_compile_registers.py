@@ -157,7 +157,8 @@ def _cloned(lowered):
 
 
 @lowers("sm90")
-def test_a_shared_kernel_name_preserves_both_compilers_binaries():
+def test_a_shared_kernel_name_preserves_both_compilers_binaries(tmp_path):
+    from dew.nn.kernels import tuning
     from dew.nn.kernels.generation import compile_only_gpus
 
     shape = jax.ShapeDtypeStruct((128, 128), jnp.float32)
@@ -165,10 +166,22 @@ def test_a_shared_kernel_name_preserves_both_compilers_binaries():
     copy = kc.staged_copy(shape.shape, shape.dtype, name=name)
     add = kc.triton_kernel(lambda row: row + 1.0, shape, name)
     lowered = kc.lowered_for(lambda x: copy(add(x)), (shape,), "sm90")
-    certified, _, _ = report._assembled_launch(lowered, compile_only_gpus("sm90")[0])
+    device = compile_only_gpus("sm90")[0]
+    certified, _, _ = report._assembled_launch(lowered, device)
     for entries in ([binary for _, binary in certified.values()], _cloned(lowered)):
         assert {(entry.kind, entry.kernel, entry.launch) for entry in entries} == {
             ("triton", "probe", "0123456789"), ("mosaic_gpu", "probe", "0123456789")}
+
+    def blocked(*_):
+        raise jax.errors.JaxRuntimeError("Shared memory size limit exceeded: requested 262144")
+
+    with tuning.verdicts_kept_in(str(tmp_path)), report.compiling_alone(blocked):
+        refused, _, _ = report._assembled_launch(lowered, device)
+    other = kc._Rebuilt("cuda13", "sm90")
+    judged = [entry for _, entry in other(refused).values()]
+    assert {entry.kind for entry in judged} == {"mosaic_gpu", "triton"}
+    assert all(entry.refused and entry.blocked == 262144 for entry in judged)
+    assert not (other.unjudged or other.rejected or other.unqualified)
 
 
 @lowers("sm100")
