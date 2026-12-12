@@ -29,7 +29,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.layout import Format, Layout
 from jax.experimental.pallas import triton as pltriton
 from jax.sharding import NamedSharding, PartitionSpec
-from kernel_compile import Uncounted
+from kernel_compile import Uncounted, _device, paired_inputs, paired_projection
 from model_support import attending
 from process_support import fresh, keeping_picks
 
@@ -67,12 +67,8 @@ class Experts(nn.Module):
         scale = self.param("scale", nn.initializers.ones, (WIDTH,), jnp.float32)
         if self.is_initializing():
             return jnp.zeros((x.shape[0], WIDTH), jnp.bfloat16) * scale
-        sizes = jnp.full((EXPERTS,), x.shape[0] // EXPERTS, jnp.int32)
-        projected = Uncounted()(
-            jax.lax.stop_gradient((x + self.nonce).astype(jnp.bfloat16)), gate, sizes, paired=up,
-            hooks=Hooks(epilogue=lambda g, u: jax.nn.silu(g) * u), out_dtype="bfloat16",
-            trans_rhs=False, interpret=False)
-        return projected * scale
+        inputs = jax.lax.stop_gradient((x + self.nonce).astype(jnp.bfloat16))
+        return paired_projection(Uncounted(), inputs, gate, up) * scale
 
 
 def squared(outputs, batch):
@@ -740,7 +736,7 @@ def _triton_launch(kernel, shape: tuple[int, int], name: str, *, warps: int):
         return pl.pallas_call(kernel, out_shape=block, grid=(1,), name=name,
                               compiler_params=pltriton.CompilerParams(num_warps=warps, num_stages=1))(x)
 
-    devices = jax.sharding.Mesh(np.array(compile_only_gpus("sm90")), ("data",))
+    devices = _device("sm90")
     spec = jax.ShapeDtypeStruct(shape, jnp.float32, sharding=NamedSharding(devices, PartitionSpec()))
     return (lambda: jax.jit(program).trace(spec).lower()), devices
 
@@ -748,15 +744,12 @@ def _triton_launch(kernel, shape: tuple[int, int], name: str, *, warps: int):
 def _paired(launch):
     """A compile-only H100's mesh, a maker of one paired SwiGLU step through `launch` (a function of its own
     each call, which JAX's trace cache keys anew), and its operands placed on the mesh."""
-    devices = jax.sharding.Mesh(np.array(compile_only_gpus("sm90")), ("data",))
-    operands = [jax.ShapeDtypeStruct(shape, jnp.bfloat16, sharding=NamedSharding(devices, PartitionSpec()))
-                for shape in ((ROWS, FEATURES), (EXPERTS, FEATURES, WIDTH), (EXPERTS, FEATURES, WIDTH))]
+    devices = _device("sm90")
+    operands = paired_inputs(devices, ROWS, FEATURES, WIDTH, EXPERTS)
 
     def made():
         def stepped(x, gate, up):
-            sizes = jnp.full((EXPERTS,), ROWS // EXPERTS, jnp.int32)
-            return launch(x, gate, sizes, paired=up, out_dtype="bfloat16", trans_rhs=False,
-                          hooks=Hooks(epilogue=lambda g, u: jax.nn.silu(g) * u), interpret=False)
+            return paired_projection(launch, x, gate, up)
         return stepped
 
     return devices, made, operands
@@ -779,7 +772,7 @@ def _on_an_h100(devices, *, certifying: bool = True, store: bool = False):
         stack.enter_context(report.refusals())
         stack.enter_context(generation.assumed("sm90"))
         if certifying:
-            stack.enter_context(report.certifying(compile_only_gpus("sm90")[0]))
+            stack.enter_context(report.certifying(devices.devices.flat[0]))
         stack.enter_context(jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90")))
         yield
 
@@ -1072,7 +1065,7 @@ def test_two_kernels_of_one_launch_are_two_names_each_certified_on_its_own():
     op = TwoKernels()
     devices, lowered = _paired_step(op)
     with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90")):
-        with report.certifying(compile_only_gpus("sm90")[0]):
+        with report.certifying(devices.devices.flat[0]):
             program = lowered()
         names = [assembled.launch_name(call.name, call.launch) for call in kernel_calls(program, unrun=True)
                  if call.kind == "mosaic_gpu"]
@@ -1090,7 +1083,7 @@ def test_two_kernels_of_one_launch_are_two_names_each_certified_on_its_own():
 
     calls = {}
     for target in ("sm90", "sm100"):
-        mesh = jax.sharding.Mesh(np.array(compile_only_gpus(target)), ("data",))
+        mesh = _device(target)
         placed = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
         operands = [jax.ShapeDtypeStruct(shape, jnp.bfloat16, sharding=placed)
                     for shape in ((ROWS, 32), (1, 32, 16), (1, 32, 32))]
@@ -1170,7 +1163,7 @@ def test_a_launchs_rungs_traced_under_a_compile_only_gpus_mesh_are_certified_on_
     (`Certification.device`), which the certifying thread reads, and none on another: never the host's own
     GPU, nor nothing on a host of none, a config no assembler checked kept (row 6791)."""
     op = TwoKernels()
-    devices = jax.sharding.Mesh(np.array(compile_only_gpus("sm90")), ("data",))
+    devices = _device("sm90")
     operands = [jax.ShapeDtypeStruct(shape, dtype) for shape, dtype in (
         ((ROWS, FEATURES), jnp.bfloat16), ((EXPERTS, FEATURES, WIDTH), jnp.bfloat16),
         ((EXPERTS,), jnp.int32))]
@@ -1211,7 +1204,7 @@ def test_an_executable_carries_each_mosaic_and_triton_kernels_binary_once(consta
                                   compiler_params=pltriton.CompilerParams(num_warps=4, num_stages=1))(x, y)
         return jnp.concatenate([copy(launched), jnp.sin(x) + table]).sum(axis=1)
 
-    devices = jax.sharding.Mesh(np.array(compile_only_gpus("sm90")), ("data",))
+    devices = _device("sm90")
     spec = jax.ShapeDtypeStruct((128, 128), jnp.float32, sharding=NamedSharding(devices, PartitionSpec()))
     with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90")):
         compiled = jax.jit(program).trace(spec, spec).lower().compile()

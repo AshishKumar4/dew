@@ -27,7 +27,7 @@ from jax.experimental.mosaic.gpu import fragmented_array as mgpu_fragments, util
 from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.extend.mlir import ir
 
-from dew.nn.kernels import generation, launches
+from dew.nn.kernels import launches
 from dew.nn.kernels.templates import (
     axes,
     handoffs,
@@ -39,7 +39,6 @@ from dew.nn.kernels.templates import (
     stores,
     swizzling,
 )
-from dew.nn.kernels.templates.cost import Stated
 from dew.nn.kernels.templates.product import Support
 
 ADDED_TILE = (8, 8)
@@ -1397,27 +1396,12 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
         handoffs.runs_alone(self.name, joined)
         return resources.entry_registers(consumers, programs)
 
-    def kernel(self, entry, *, out_type, grid: tuple, grid_names: tuple, consumers: int,
-               interpret: bool, approx_math: bool = True, name: str | None = None,
-               cluster: int = 1, cost: pl.CostEstimate | Stated | None = None,
-               model_flops: int | None = None,
-               reducing_warpgroups: int = 0, resident: int = 1, scalars: int = 0,
-               prefetched: Callable | None = None, registers: resources.StatedRegisters = None,
-               reduces: bool = True, producer: int | None = None, shared: int | None = None, tmem: int = 0,
-               moves: bool | None = None, joined: tuple = ()) -> Callable:
+    def _launch_roles(self, consumers: int, cluster: int, joined: handoffs.Joined, **budget
+                      ) -> tuple[int | None, dict]:
+        # A lane pipeline has no producer, TMEM or role transfers. Only a collective needs a wg axis.
         handoffs.runs_alone(self.name, joined)
-        # The lane-level pipeline owns its copies. Only two consumers need an explicit axis.
-        del reducing_warpgroups, scalars, producer, tmem, moves
         _most(self, consumers, clustered=cluster > 1)
-        model = None if registers is None else resources.register_model(
-            self, consumers, registers, shared=shared, target=generation.gpu_target())
-        compiled = dataclasses.replace(self.compiled_with(approx_math=approx_math),
-                                       reduction_scratch_bytes=self.reduction_scratch if reduces else 0,
-                                       min_blocks_per_sm=resident)
-        return mosaic.kernel(entry, out_type=out_type, grid=grid, grid_names=grid_names, family=self.name,
-                             warpgroups=None if consumers == 1 else consumers, interpret=interpret,
-                             compiled=compiled, name=name, cost=cost, model_flops=model_flops,
-                             prefetched=prefetched, model=model)
+        return (None if consumers == 1 else consumers), {}
 
     def program_scoped(self, body, *allocations, streams):
         # Collective where its pipelines (`streams`, one or a tree of them) run on two consumers; a tree of

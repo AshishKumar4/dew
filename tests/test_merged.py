@@ -220,74 +220,56 @@ def test_a_padded_merge_compiles_as_one_launch(name):
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
 
-    def one_case(label: str, *, slices: int, width: int) -> KernelCase:
-        padded = jax.ShapeDtypeStruct((2, slices, 16, 8, width), jnp.float32)
-        stacked = jax.ShapeDtypeStruct((2, 2, 8, slices, 16), jnp.float32)
+    def operands(batch, slices, rows, heads, width, *, mapped=()):
+        return (jax.ShapeDtypeStruct((*mapped, batch, slices, rows, heads, width), jnp.float32),
+                jax.ShapeDtypeStruct((*mapped, batch, 2, heads, slices, rows), jnp.float32))
+
+    def plain(slices, width):
         merge = functools.partial(merged.merged_padded, SPECS["natural"], queries=4, width=width)
-        return KernelCase(
-            label, lambda merge=merge, padded=padded, stacked=stacked: (merge, (padded, stacked)))
-    batched_padded = jax.ShapeDtypeStruct((3, 2, 16, 16, 8, 64), jnp.float32)
-    batched_stacked = jax.ShapeDtypeStruct((3, 2, 2, 8, 16, 16), jnp.float32)
-    batched = jax.vmap(lambda padded, stacked: tuple(merged.merged_padded(SPECS["natural"], padded, stacked,
-                                                                          queries=4, width=64)))
-    finished_padded = jax.ShapeDtypeStruct((1, 16, 16, 8, 128), jnp.float32)
-    finished_stacked = jax.ShapeDtypeStruct((1, 2, 8, 16, 16), jnp.float32)
-    finished_padded_8 = jax.ShapeDtypeStruct((1, 8, 16, 8, 128), jnp.float32)
-    finished_stacked_8 = jax.ShapeDtypeStruct((1, 2, 8, 8, 16), jnp.float32)
-    finished = functools.partial(merged.merged_finished, SPECS["natural"], queries=4, width=128,
-                                 out_dtype=jnp.bfloat16, out_heads=32)
-    finished_fold = functools.partial(merged.merged_finished, SPECS["fold"], queries=4, width=128,
-                                      out_dtype=jnp.bfloat16, out_heads=32)
-    # A call that reads a row of no mass NaN (`algebra.Forward.massless_nan`): its launch marks the row before
-    # it stores (`algebra.merged_massless`, row 14204).
-    unexcluded = dataclasses.replace(SPECS["natural"], excluded=False)
-    massless = functools.partial(merged.merged_finished, unexcluded, queries=4, width=128,
-                                 out_dtype=jnp.bfloat16, out_heads=32)
-    init_m = jax.ShapeDtypeStruct((1, 8, 4), jnp.float32)
-    init_t = jax.ShapeDtypeStruct((1, 8, 4), jnp.float32)
-    init_acc = jax.ShapeDtypeStruct((1, 8, 4, 128), jnp.float32)
+        return merge, operands(2, slices, 16, 8, width)
 
-    def finished_with_initial(queries: int, width: int, out_dtype, out_heads: int):
-        def _run(p, s, im, it, ia):
-            return merged.merged_finished(
-                SPECS["natural"], p, s, queries=queries, width=width, out_dtype=out_dtype,
-                out_heads=out_heads, initial=template.Initial(im, it, ia))
-        return _run
+    def batched(padded, stacked):
+        return tuple(merged.merged_padded(SPECS["natural"], padded, stacked, queries=4, width=64))
 
-    # Row 11857 shape: 2 slices + Initial, width 16 (single chunk, sub-warp channel block).
-    small_p = jax.ShapeDtypeStruct((1, 2, 4, 1, 16), jnp.float32)
-    small_s = jax.ShapeDtypeStruct((1, 2, 1, 2, 4), jnp.float32)
-    small_m = jax.ShapeDtypeStruct((1, 1, 2), jnp.float32)
-    small_a = jax.ShapeDtypeStruct((1, 1, 2, 16), jnp.float32)
+    def finish(spec, slices=16, *, initial=False, small=False):
+        rows, heads, queries, width, out_heads, dtype = (
+            (4, 1, 2, 16, 2, jnp.float32) if small else (16, 8, 4, 128, 32, jnp.bfloat16))
+        args = operands(1, slices, rows, heads, width)
+        if initial:
+            shape = (1, heads, queries)
+            state = jax.ShapeDtypeStruct(shape, jnp.float32)
+            args = (*args, state, state, jax.ShapeDtypeStruct((*shape, width), jnp.float32))
 
+        def run(p, s, *saved):
+            return merged.merged_finished(spec, p, s, queries=queries, width=width, out_dtype=dtype,
+                                          out_heads=out_heads,
+                                          initial=template.Initial(*saved) if saved else None)
+        return run, args
+
+    natural, fold = SPECS["natural"], SPECS["fold"]
     all_cases = [
-        *(one_case(f"width-{width}", slices=16, width=width) for width in (100, 192)),
-        KernelCase("batched", lambda: (batched, (batched_padded, batched_stacked))),
-        KernelCase("finished", lambda: (finished, (finished_padded, finished_stacked))),
-        KernelCase("finished-fold", lambda: (finished_fold, (finished_padded, finished_stacked))),
-        KernelCase("finished-fold-single",
-                   lambda: (finished_fold, (finished_padded_8, finished_stacked_8))),
-        KernelCase("finished-massless", lambda: (massless, (finished_padded, finished_stacked))),
-        KernelCase("finished-initial",
-                   lambda: (finished_with_initial(4, 128, jnp.bfloat16, 32),
-                            (finished_padded, finished_stacked, init_m, init_t, init_acc))),
-        KernelCase("small-finished-initial",
-                   lambda: (finished_with_initial(2, 16, jnp.float32, 2),
-                            (small_p, small_s, small_m, small_m, small_a))),
-        one_case("slices-256", slices=256, width=128),
+        *(KernelCase(f"width-{w}", lambda w=w: plain(16, w)) for w in (100, 192)),
+        KernelCase("batched", lambda: (jax.vmap(batched), operands(2, 16, 16, 8, 64, mapped=(3,)))),
+        KernelCase("finished", lambda: finish(natural)),
+        KernelCase("finished-fold", lambda: finish(fold)),
+        KernelCase("finished-fold-single", lambda: finish(fold, 8)),
+        KernelCase("finished-massless", lambda: finish(dataclasses.replace(natural, excluded=False))),
+        KernelCase("finished-initial", lambda: finish(natural, initial=True)),
+        KernelCase("small-finished-initial", lambda: finish(natural, 2, initial=True, small=True)),
+        KernelCase("slices-256", lambda: plain(256, 128)),
     ]
+
     with generation.assumed(name), _mosaic_served(name):
         records = compile_mosaic_kernels(all_cases, name)
     assert not mosaic_failures(records), "\n".join(mosaic_failures(records))
     for record in records:
-        assert "error" not in record, record
-        assert sorted(record["thunks"]) == ["thunk"], record
+        assert "error" not in record and len(record["thunks"]) == 1, record
         # A pinned config is taken uncertified (`tuning.pinned`): certified where it serves unpinned.
         assert name in merged.MOSAIC_SLOWER or (
             record["modules"] and record["modules"].items() <= record["certified"].items()), record
-        kernels = record["kernels"]
-        assert len(kernels) == 1 and kernels[0]["kernel"] == "merged_padded", record
-        assert kernels[0]["spilled"] == 0 and kernels[0]["shared"] == 0, record
+        (kernel,) = record["kernels"]
+        assert (kernel["kind"], kernel["kernel"]) == ("mosaic_gpu", "merged_padded"), record
+        assert kernel["spilled"] == kernel["shared"] == 0, record
 
 @COMPILES_ON_CPU
 @pytest.mark.parametrize("where", [*sorted(merged.MOSAIC_SLOWER), "sm90-mosaic"])
