@@ -15,7 +15,6 @@ from generation_support import COMPILES_ON_CPU
 from kernel_compile import compile_kernels
 from reference_error import as_given, assert_as_exact, assert_computes_the_oracle, assert_rows_near
 
-from dew.algebra import windows
 from dew.nn import programs
 from dew.nn.kernels import generation, targets, tuning
 from dew.nn.kernels.templates import (
@@ -399,7 +398,8 @@ def _state_launch(spec, slices, width, *, batch=2, heads=8, queries=4, physical=
 
 
 def test_a_gh200s_triton_merge_prices_its_slots_at_its_own_step():
-    """A GH200's merge of one row's 64 channels over 16 slices against 8 and 24 against 16: its waited path
+    """A GH200's merge of one row's 64 channels over two chunks' slices against one's and three chunks'
+    against two's (`merged_mosaic.TRITON_SLICES` a chunk): its waited path
     grows by its slots' at the GH200's own in-kernel step (`_triton_slot_span`: one pass on one chunk, two
     dependent stats-then-values passes on several, fold and natural units alike,
     `GpuTarget.kernel_step_seconds`), priced beside its copies' path and never dropped; a chunk's padded slots
@@ -415,21 +415,22 @@ def test_a_gh200s_triton_merge_prices_its_slots_at_its_own_step():
         return cost.chained(plan(spec, slices)[1], target)
 
     single_passes, multi_passes = 1, 2
+    chunk = merged_mosaic.TRITON_SLICES
     for spec in (SPECS["fold"], SPECS["natural"]):
-        block, *_ = plan(spec, 16)
-        held = block * windows.chunk_width(16) / merged.TRITON_THREADS
+        block, *_ = plan(spec, 2 * chunk)
+        held = block * chunk / merged.TRITON_THREADS
         step = target.kernel_step_seconds * (held / 4 if held >= 4 else (held / 4) ** 0.27)
-        jump = np.float64((16 * multi_passes - 8 * single_passes) * step)
-        assert_computes_the_oracle(np.float64(waited(spec, 16) - waited(spec, 8)), jump,
-                                   f"16 vs 8 slots' steps ({single_passes}->{multi_passes} passes)",
+        jump = np.float64((2 * chunk * multi_passes - chunk * single_passes) * step)
+        assert_computes_the_oracle(np.float64(waited(spec, 2 * chunk) - waited(spec, chunk)), jump,
+                                   f"two chunks' slots vs one's ({single_passes}->{multi_passes} passes)",
                                    roundings=8)
-        eight = np.float64(8 * multi_passes * step)
-        assert_computes_the_oracle(np.float64(waited(spec, 24) - waited(spec, 16)), eight,
-                                   f"eight multi-chunk slots' steps ({multi_passes} passes)", roundings=8)
-    # Nine slices fill whole chunks (`windows.chunk_width`'s), their padded slots priced as the others: the
-    # same slot-bound wait as the slots those chunks hold.
-    width = windows.chunk_width(9)
-    assert waited(SPECS["fold"], 9) == waited(SPECS["fold"], -(-9 // width) * width)
+        further = np.float64(chunk * multi_passes * step)
+        assert_computes_the_oracle(np.float64(waited(spec, 3 * chunk) - waited(spec, 2 * chunk)), further,
+                                   f"a further chunk's slots' steps ({multi_passes} passes)", roundings=8)
+    # Slices short of a whole chunk fill it (`merged_mosaic.chunk_slices`), their padded slots priced as the
+    # others: the same slot-bound wait as the slots that chunk holds.
+    width = merged_mosaic.chunk_slices(chunk + 1, mosaic=False)
+    assert waited(SPECS["fold"], chunk + 1) == waited(SPECS["fold"], -(-(chunk + 1) // width) * width)
 
 
 def test_a_padded_merges_launch_work_counts_common_passes_unmasked_bytes_and_span():
@@ -438,13 +439,15 @@ def test_a_padded_merges_launch_work_counts_common_passes_unmasked_bytes_and_spa
     """
     mosaic = generation.gpu_target("sm100")
     triton = generation.gpu_target("sm75")
+    # Each family's chunks: Mosaic's eight slices a pass (`windows.chunk_width`), Triton's sixteen
+    # (`merged_mosaic.TRITON_SLICES`).
     for form in ("fold", "natural"):
         spec = SPECS[form]
-        for slices, width, chunk_count in ((8, 128, 1), (32, 128, 4), (9, 96, 2), (16, 80, 2)):
+        for slices, width, chunks in ((8, 128, (1, 1)), (32, 128, (4, 2)), (9, 96, (2, 1)), (16, 80, (2, 1))):
             physical = 128 if width == 80 else width
             launch = _state_launch(spec, slices, width, physical=physical)
-            reads = 2 if chunk_count > 1 else 1
-            for target, columns in ((mosaic, width), (triton, physical)):
+            for target, columns, chunk_count in ((mosaic, width, chunks[0]), (triton, physical, chunks[1])):
+                reads = 2 if chunk_count > 1 else 1
                 block, work, grid = merged._planned_block(launch, target, merge=None)
                 rows = 2 * 4 * 8
                 assert grid == rows * (128 // block)
@@ -465,13 +468,15 @@ def test_a_padded_merges_launch_work_counts_common_passes_unmasked_bytes_and_spa
                      for block in (128, 64))
     assert split.device_bytes - single.device_bytes == 8 * 2 * 4
     assert split.operations > single.operations
-    tail = _state_launch(SPECS["fold"], 16, 80, physical=128)
-    for roles, active in (
+    # A tail of several chunks in both families, each walk a chunk of its family's width.
+    tail = _state_launch(SPECS["fold"], 24, 80, physical=128)
+    for roles, active, chunk in (
             (_mosaic_emitted_roles(SPECS["fold"], tail.padded, tail.stacked, 4, 80, 64, target=mosaic),
-             (64, 16)), (_triton_roles(SPECS["fold"], tail.padded, tail.stacked, 4, 80, 64), (64, 64))):
+             (64, 16), 8),
+            (_triton_roles(SPECS["fold"], tail.padded, tail.stacked, 4, 80, 64), (64, 64), 16)):
         # The merge walks stats once before reading both the values and their statistics.
         for role, columns in zip(roles, active, strict=True):
-            assert [walk.device_bytes for walk in role.walks] == [8 * 2 * 4, 8 * (columns + 2) * 4]
+            assert [walk.device_bytes for walk in role.walks] == [chunk * 2 * 4, chunk * (columns + 2) * 4]
     assert merged._planned_block(tail, mosaic, merge=None)[1].device_bytes < merged._planned_block(
         tail, triton, merge=None)[1].device_bytes
 
@@ -655,7 +660,7 @@ def test_merge_role_cache_matches_uncached_across_split_counts():
             merged._MERGE_ROLES.clear()
             fresh = priced(slices)
             assert fresh == expected, (target_name, slices, fresh, expected)
-            chunks = -(-slices // windows.chunk_width(slices))
+            chunks = -(-slices // merged_mosaic.chunk_slices(slices, mosaic=family is not None))
             pass_count = 2 if chunks > 1 else 1
             work = fresh[0]
             assert work.span == float(pass_count * chunks), (target_name, slices, work.span)

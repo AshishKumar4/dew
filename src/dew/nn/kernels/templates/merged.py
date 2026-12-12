@@ -302,7 +302,7 @@ def _merge_block_roles(launch: MergeLaunch, block: int, target: targets.GpuTarge
     channels = 1 << (call.width - 1).bit_length()
     same = family is None or channels == block or (
         call.out_dtype is not None and 2 * block <= min(call.width, read_width))
-    chunk = max(windows.chunk_width(launch.slices), 2 if family is not None else 1)
+    chunk = merged_mosaic.chunk_slices(launch.slices, mosaic=family is not None)
     chunks = -(-launch.slices // chunk)
     body_cols = min(call.width if family is not None else channels, read_width)
     role_key = (call._replace(output_mod=None), epilogue, family, target, block, same, chunk,
@@ -342,7 +342,7 @@ def _launch_for_block(launch: MergeLaunch, block: int, target: targets.GpuTarget
     total_slices = launch.slices
 
     channels = 1 << (width - 1).bit_length()
-    chunks = -(-total_slices // windows.chunk_width(total_slices))
+    chunks = -(-total_slices // merged_mosaic.chunk_slices(total_slices, mosaic=family is not None))
     blocks = channels // block
     rows = batch * queries * heads
     launched = rows * blocks
@@ -413,7 +413,7 @@ def _triton_slot_span(block: int, total_slices: int, *, passes: int = 3) -> floa
     """A Pallas Triton merge's waited span across its dependent chunked `passes` (1 on one chunk, 2
     stats-then-values on several, `means.merged_state_chunked`), scaled by
     values-per-thread relative to 4 (`held / 4` above 4, `(held / 4) ** 0.27` below)."""
-    width = windows.chunk_width(total_slices)
+    width = merged_mosaic.chunk_slices(total_slices, mosaic=False)
     steps = float(passes * -(-total_slices // width) * width)
     held = block * width / TRITON_THREADS
     return steps * (held / 4 if held >= 4 else (held / 4) ** 0.27)
@@ -427,11 +427,12 @@ def priced_launch(launch: MergeLaunch, target: targets.GpuTarget) -> float | Non
     return cost.launch_seconds(work, programs, target)
 
 
-def _candidate_blocks(width: int, total_slices: int) -> tuple[int, ...]:
+def _candidate_blocks(width: int, total_slices: int, *, mosaic: bool) -> tuple[int, ...]:
     """Legal power-of-two channel blocks for `width` and `total_slices`, largest first."""
     channels = 1 << (width - 1).bit_length()
+    chunk = merged_mosaic.chunk_slices(total_slices, mosaic=mosaic)
     blocks = tuple(block for block in (channels >> shift for shift in range(channels.bit_length()))
-                   if block * windows.chunk_width(total_slices) >= merged_mosaic.THREADS)
+                   if block * chunk >= merged_mosaic.THREADS)
     return blocks or (channels,)
 
 
@@ -441,8 +442,8 @@ def _planned_block(launch: MergeLaunch, target: targets.GpuTarget, *, merge: str
     from dew.algebra import fusion
 
     call = launch.call
-    blocks = _candidate_blocks(call.width, launch.slices)
     family = targets.family(target.generation) if _uses_mosaic(target, merge) else None
+    blocks = _candidate_blocks(call.width, launch.slices, mosaic=family is not None)
     rows = 2 if family is not None else 1
     tiles = {block: max(block, 64) if family is not None else block for block in blocks}
     with generation.as_target(target):
@@ -555,7 +556,7 @@ class MergedPadded(tuning.KernelOp):
         launch, derived = self._planned(ba, target)
         if not report.refused(self, ba, derived, target):
             return derived
-        for block in _candidate_blocks(self.width, launch.slices):
+        for block in _candidate_blocks(self.width, launch.slices, mosaic=True):
             candidate = MergeConfig(block)
             if not report.refused(self, ba, candidate, target):
                 return candidate
@@ -615,7 +616,7 @@ def _launch(padded, stacked, *extra, units: windows.Units, queries: int, width: 
     init_args, out_args = merged_mosaic.split_extra(extra, output_kinds)
     has_initial = bool(init_args)
     total_slices = slices + int(has_initial)
-    chunk = windows.chunk_width(total_slices)
+    chunk = merged_mosaic.chunk_slices(total_slices, mosaic=False)
     tile = 1 << (whole(total_slices, chunk) - 1).bit_length()
     channels = 1 << (width - 1).bit_length()
     n_init = len(init_args)

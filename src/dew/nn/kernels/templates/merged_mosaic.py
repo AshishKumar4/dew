@@ -24,6 +24,20 @@ from dew.nn.kernels.templates.attention import Kind
 THREADS = resources.THREADS
 """A program's threads: its one warpgroup's (`launch`), whose lanes its fragments' layouts index."""
 
+TRITON_SLICES = 16
+"""The most slices a Pallas Triton merge program reads a pass (`chunk_slices`), twice `windows.CHUNK`: a
+decode row's merge takes half the dependent stats and values passes, which bound its latency; a wider chunk
+read no faster under the planned block on an A100."""
+
+
+def chunk_slices(total_slices: int, *, mosaic: bool) -> int:
+    """The slices a merge program reads a pass, the least power of two holding a shorter row: a Mosaic
+    program's `windows.chunk_width` (at least two, its tile's rows its registers' `[chunk, block]`), a Pallas
+    Triton program's up to `TRITON_SLICES`."""
+    if mosaic:
+        return max(windows.chunk_width(total_slices), 2)
+    return min(TRITON_SLICES, 1 << max(total_slices - 1, 0).bit_length())
+
 
 def split_extra(extra: Sequence, output_kinds: tuple[Kind, ...]) -> tuple[tuple, tuple]:
     """Split `extra` operands into optional `(init_m, init_t, init_acc)` and `output_params` arrays."""
@@ -475,7 +489,7 @@ def launch(padded, stacked, *extra, units: windows.Units, queries: int, width: i
     init_args, _ = split_extra(extra, output_kinds)
     has_initial = bool(init_args)
     total_slices = slices + int(has_initial)
-    chunk = max(windows.chunk_width(total_slices), 2)
+    chunk = chunk_slices(total_slices, mosaic=True)
     blocks = (1 << (width - 1).bit_length()) // block
     tile_block = max(block, 64)
     tile_layout, tile_1d = _tile_layouts(tile_block)
