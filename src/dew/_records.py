@@ -599,7 +599,8 @@ def earlier_described_fields(value: JSON, *, scalar_class: tuple[str, Callable[[
         # whatever it spells (the API02 review: an identity naming a retired field read as JSON raised).
         if not isinstance(config, str) or not config.startswith("{") or config == step.get("declared"):
             return planned(step)
-        if not (any(f'"{field}"' in config for field in named) or (scalar_class and scalar_class[0] in config)):
+        mentioned = any(f'"{field}"' in config for field in named)
+        if not mentioned and not (scalar_class and scalar_class[0] in config):
             return planned(step)
         return {key: json.dumps(described(json.loads(config)), sort_keys=True) if key == "config"
                 else planned(entry) for key, entry in kept(step).items()}

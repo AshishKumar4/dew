@@ -506,11 +506,11 @@ def refinement_metrics(sums: Sums, terms: jax.Array, masses: jax.Array, drawn: j
     return report
 
 
+@overload
 def estimate(applied: jax.Array | tuple, at: jax.Array) -> jax.Array: ...
-def estimate(applied: object, at: jax.Array) -> jax.Array: ...
+@overload
 def estimate(applied: jax.Array | tuple, at: MemoryBank) -> MemoryBank: ...
 def estimate(applied: jax.Array | tuple, at: FieldPoint) -> FieldPoint:
-def estimate(applied: object, at: FieldPoint) -> FieldPoint:
     """Keep a query's complete state for teacher continuation, and validate its offset and lane geometry."""
     if isinstance(applied, MemoryBank) and isinstance(at, MemoryBank):
         if applied.lanes.shape == at.lanes.shape and applied.point.shape == at.point.shape:

@@ -689,7 +689,8 @@ class DecisionObjective(Objective[Ratio | Weighted]):
             assert inputs.question_rows is not None, "packed questions name their owning documents"
         owned = owners(rows, documents, scored if inputs.question_rows is None else inputs.question_rows)
         masses = owned_masses(scored, owned, rows if documents is None else rows * documents.shape[1])
-        best = term.best([loss for loss, _ in charged], scored, owned, masses) if term.target != "last" else None
+        best = (term.best([loss for loss, _ in charged], scored, owned, masses)
+                if term.target != "last" else None)
         terms = refinement_terms(query, walks(sown), step, rows=rows, documents=documents, segments=segments,
                                  real=inputs.segments > 0, term=term, model=self.model.backbone, best=best)
         refined = mass_weighted(terms, masses)

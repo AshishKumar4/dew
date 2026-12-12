@@ -36,7 +36,8 @@ def test_an_exact_data_resume_reconstructs_the_saved_dtype():
 
     def opening(dtype):
         chain = Memory({"x": np.arange(4)}).map(CastField(dtype), identity="cast-field@1").repeat().batch(2)
-        return compile(chain, read="indexed", loading=Loading(workers=0), resume="exact").train(DataPartition())
+        data = compile(chain, read="indexed", loading=Loading(workers=0), resume="exact")
+        return data.train(DataPartition())
 
     with contextlib.closing(opening(np.dtype("bfloat16"))) as stream:
         next(stream)
@@ -93,7 +94,8 @@ def test_a_saved_configured_mixture_and_published_generation_restore_under_the_s
         with contextlib.closing(opened(jnp.bfloat16)) as source:
             next(source)
             cursor, expected = source.get_state(), next(source)["x"]
-        generation = publish(prefix(jnp.bfloat16), Cache(str(tmp_path / "cast")), read="memory", loading=loading)
+        generation = publish(prefix(jnp.bfloat16), Cache(str(tmp_path / "cast")),
+                             read="memory", loading=loading)
     for dtype in (jnp.bfloat16, np.dtype("bfloat16")):
         with contextlib.closing(opened(dtype)) as restored:
             restored.set_state(cursor)

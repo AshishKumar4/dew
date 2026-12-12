@@ -625,10 +625,11 @@ def test_sampled_language_model_endpoints_follow_the_actual_decoder_outputs():
             assert float(penalty.total) == 0
 
 
-def test_first_and_output_passes_keep_their_weights_at_every_drawn_depth():
+@pytest.mark.parametrize("share", [0.25, 0.9])
+def test_first_and_output_passes_keep_their_weights_at_every_drawn_depth(share):
     from dew.objectives.passes import PassWeights, weighed
 
-    weights = PassWeights.of({"first": 0.25})
+    weights = PassWeights.of({"first": share})
     values = jnp.asarray([2., 11., 17., 31.])
 
     def loss(x, count):
@@ -639,16 +640,23 @@ def test_first_and_output_passes_keep_their_weights_at_every_drawn_depth():
     score = jax.jit(jax.value_and_grad(loss))
     for count in (1, 2, 3, 4):
         grad = np.zeros(4, np.float32)
-        grad[0] += 0.25
-        grad[count - 1] += 0.75
+        if count == 1:
+            grad[0] = 1
+        else:
+            grad[0], grad[count - 1] = share, 1 - share
         got, slopes = score(values, jnp.int32(count))
         np.testing.assert_array_equal(slopes, grad)
-        assert float(got) == float(np.dot(values, grad))
+        expected = float(np.dot(np.asarray(values, np.float64), grad))
+        assert_fp32_reduction_bound(float(got), expected, expected, 4)
         static = weights.over(count)
-        assert static == (None if count == 1 else tuple(grad[:count]))
+        if count == 1:
+            assert static is None
+        else:
+            np.testing.assert_array_equal(np.asarray(static, np.float32), grad[:count])
 
 
-def test_shortcut_loss_selects_local_chords_and_detaches_the_saved_memory():
+@pytest.mark.parametrize("sampler, mid_time", [("fixed", 1.), ("spread", 0.25), ("heun", 0.5)])
+def test_shortcut_loss_selects_local_chords_and_detaches_the_saved_memory(sampler, mid_time):
     from dew.nn.pass_rules import MemoryBank
     from dew.objectives.refinement import refinement_sums, walks
 
@@ -658,14 +666,15 @@ def test_shortcut_loss_selects_local_chords_and_detaches_the_saved_memory():
     at = jnp.asarray([[0., 0.25, 0.75, 0.25, 0.75]])
     run = dataclasses.replace(step(1), tape={
         "refinement shortcut mode": jnp.asarray([[True, True, False, True]])})
-    model = decoder(Loop(5, horizon=6, step_norm=False, sampler="spread",
+    model = decoder(Loop(5, horizon=6 if sampler == "spread" else None, step_norm=False, sampler=sampler,
                          rule=ResidualReads(1, TimeReads(3, shortcut=True), memory_lanes=1)))
     term = RefinementLoss(1., target="endpoints")
     first = jnp.ones((1, 1, 4, 1), jnp.float32)
 
     def sums(scale, midpoint):
         held = {"anchor": first[0] * 0, "first": first, "last": first * 9,
-                "mid": midpoint.astype(jnp.bfloat16), "mid_step": jnp.int32(2), "mid_time": jnp.float32(0.25),
+                "mid": midpoint.astype(jnp.bfloat16), "mid_step": jnp.int32(2),
+                "mid_time": jnp.float32(mid_time),
                 "total_passes": jnp.int32(5), "lanes_last": (first * 5).astype(jnp.bfloat16),
                 "lanes_mid": (midpoint + 1).astype(jnp.bfloat16)}
         captured = walks({k: (v,) for k, v in held.items()})
@@ -677,12 +686,48 @@ def test_shortcut_loss_selects_local_chords_and_detaches_the_saved_memory():
         return refinement_sums(query, captured, run, rows=1, documents=docs, segments=segments,
                                query_times=at, term=term, model=model, best=jnp.asarray([1, 1, 1, 0])).errors
 
-    g = np.asarray([2.5, 7.75, 6.25, 3.75], np.float32)
+    g = np.asarray([2.5, 7.5 + mid_time, 6.25, 3.75], np.float32)
     residual = g - np.asarray([3., 9., 9., 1.])
     np.testing.assert_array_equal(sums(1., first * 3), residual**2)
     slope, teacher = jax.grad(lambda s, m: jnp.sum(sums(s, m)), argnums=(0, 1))(1., first * 3)
     assert float(slope) == float(np.sum(2 * g * residual))
     np.testing.assert_array_equal(teacher, np.zeros_like(first))
+
+
+def test_refinement_reads_the_chosen_pass_memory_at_each_spatial_site():
+    from test_residual_reads import _unet
+
+    from dew.nn.inputs import DenoisingCondition
+    from dew.nn.pass_rules import MemoryBank
+    from dew.nn.protocols import REFINEMENT
+    from dew.objectives.refinement import refinement_sums, walks
+
+    root = _unet(Loop(3, step_norm=False, rule=ResidualReads(1, TimeReads(3), memory_lanes=2)))
+    key = jax.random.key(4)
+    images, noise = jax.random.normal(key, (1, 4, 4, 4)), jnp.asarray([0.4])
+    condition = DenoisingCondition(context=jax.random.normal(jax.random.key(9), (1, 3, 16)))
+    variables = moved_reads(root.init(key, images, noise, conditioning=condition), 2)
+    _, sown = root.apply(variables, images, noise, conditioning=condition, mutable=[REFINEMENT])
+    ends = walks(sown)
+
+    def query(site, anchor, z, tau):
+        return root.apply(variables, anchor, z, tau, condition.context, site=site, method="refined")
+
+    time = jnp.asarray([0.5])
+    for target, pick in (("last", None), ("best", jnp.array([1]))):
+        stats = refinement_sums(query, ends, step(1), rows=1, query_times=time, model=root,
+                                term=RefinementLoss(1., target=target), best=pick)
+        expected = 0.0
+        for site, walk in ends.items():
+            z = walk.last if pick is None else walk.estimates[0]
+            lanes = walk.lanes_last if pick is None else walk.lanes_history[0]
+            initial = jnp.sum(walk.first, axis=0).astype(lanes.dtype)
+            bank = MemoryBank(walk.first + 0.5 * (z - walk.first), initial + 0.5 * (lanes - initial))
+            predicted = query(site, walk.anchor, bank, time)
+            expected += np.sum(np.square(np.asarray(predicted.point, np.float64) - np.asarray(z, np.float64)))
+        assert expected > 0
+        assert_fp32_reduction_bound(float(stats.errors[0]), float(expected), float(expected),
+                                    sum(walk.first.size for walk in ends.values()))
 
 
 def test_refinement_on_a_memory_mixture_keeps_stable_rows_through_exact_resume():

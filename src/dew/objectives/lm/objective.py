@@ -2001,8 +2001,9 @@ class LMObjective(TokenScorer):
         real = real_slots(inputs.token_fields, weights.shape)
         if row_weights is not None:
             real = real & (row_weights[:, None] > 0)
-        sums = refinement_sums(query if term.separate_query(self.model) else None, walks(walked), step, rows=rows,
-                               documents=documents, segments=segments, real=real,
+        field = query if term.separate_query(self.model) else None
+        sums = refinement_sums(field, walks(walked), step, rows=rows, documents=documents,
+                               segments=segments, real=real,
                                query_times=query_times, term=term, model=self.model,
                                best=term.best(losses, weights, owned, masses))
         terms = terms_of(sums)
