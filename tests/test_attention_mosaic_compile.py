@@ -71,10 +71,14 @@ def _takes(gen: str, accurate: bool, hooks: str) -> bool:
         accurate, _hook_has_params(hooks))
 
 
+# A gated GPU's 64-wide training walk is its fp16 row's below, and its 128-wide inference walk
+# `test_attention_decode_template`'s per-generation inference row where that test compiles one.
+INFERRED = ("sm80", "sm90", "sm120")
 FORWARD_GATE = [(g, w, template.Kept.SPLIT, "none", jnp.bfloat16)
-                for g in (*GATED, *ULTRA) for w in (64, 128, 256)]
+                for g in (*GATED, *ULTRA) for w in ((64, 128, 256) if g in ULTRA else (128, 256))]
 FORWARD_GATE += [(g, 128, kept, "none", jnp.bfloat16)
-                 for g in (*GATED, *ULTRA) for kept in (template.Kept.NONE, template.Kept.OUTPUT)]
+                 for g in (*GATED, *ULTRA) for kept in (template.Kept.NONE, template.Kept.OUTPUT)
+                 if not (kept is template.Kept.NONE and g in INFERRED)]
 FORWARD_GATE += [("sm90", 128, template.Kept.NONE, h, jnp.bfloat16) for h in INFERENCE_HOOKS]
 FORWARD_GATE += [("sm90", 128, template.Kept.SPLIT, h, jnp.bfloat16) for h in SM90_SPLIT_HOOKS]
 FORWARD_GATE += [(g, 128, template.Kept.SPLIT, h, jnp.bfloat16)
