@@ -11,6 +11,7 @@ import os
 import pathlib
 import threading
 import time
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -559,7 +560,7 @@ def a_run_prepared_on_a_gpu_keeps_its_picks_where_the_policy_puts_them(tmp_path)
 
 
 def _keyed(module) -> set[tuple[str, str, str]]:
-    """Each frontend attribute of `module`'s instructions, as its instruction's name, its key and its value."""
+    """Each frontend attribute of `module`'s instructions: its instruction's name, its key and its value."""
     return {(each.name, key, value) for each in hlo.instructions(module)
             for key, value in each.proto.frontend_attributes.map.items()}
 
@@ -574,7 +575,8 @@ def test_a_programs_hlo_text_reads_back_the_checkpoint_names_xla_holds():
 
     lowered = jax.jit(step).lower(jnp.ones(8, jnp.float32))
     held = _keyed(lowered.compiler_ir("hlo"))
-    assert {key for _, key, _ in held} >= {"checkpoint_name/0/o_proj", "checkpoint_name/0/logits, whole"}, held
+    named = {"checkpoint_name/0/o_proj", "checkpoint_name/0/logits, whole"}
+    assert {key for _, key, _ in held} >= named, held
     assert _keyed(hlo.module_from_text(lowered.as_text(dialect="hlo"))) == held
 
 
@@ -582,7 +584,7 @@ def test_hlo_text_keeps_every_frontend_attribute_key_and_all_else_as_written():
     """`hlo.module_from_text` gives a module and its instructions each frontend attribute under its key as
     written, whether XLA's parser reads that key (one written with the reader's own encoding prefix among
     them) or not, and reads all else as XLA does: a string that writes attributes stays that string."""
-    module = hlo.module_proto(hlo.module_from_text(
+    module: Any = hlo.module_proto(hlo.module_from_text(
         'HloModule m, frontend_attributes={dew-key-="module", run/0="1"}\n\n'
         "ENTRY e {\n"
         '  p = f32[2]{0} parameter(0), metadata={op_name="frontend_attributes={a/b=\\"\\"}"}\n'

@@ -138,9 +138,9 @@ def module_from_text(text: str) -> NativeModule:
 
 def _readable_keys(text: str) -> tuple[str, bool]:
     """`text` with each key of its frontend attributes (`frontend_attributes={key="value",key={...}}`, the
-    module's and its instructions') that XLA's parser cannot read written `_ENCODED_KEY` and its UTF-8 bytes in
-    hex, as is a key already so prefixed; all else, a quoted string's contents among it, as it is. And whether
-    any key was. A key ends at its first `="` or `={`, as XLA's printer writes it."""
+    module's and its instructions') that XLA's parser cannot read written `_ENCODED_KEY` and its UTF-8 bytes
+    in hex, as is a key already so prefixed; all else, a quoted string's contents among it, as it is. And
+    whether any key was. A key ends at its first `="` or `={`, as XLA's printer writes it."""
     pieces: list[str] = []
     kept = 0
     encoded = False
