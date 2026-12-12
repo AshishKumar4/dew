@@ -68,7 +68,13 @@ def released(kind: str, directory: Path) -> Path:
 
         from dew.data.text import HFTokenizer
 
-        Pretrained.load(BACKBONE, text_only=True, prediction_depths=0).save(directory)
+        # The code rows replace the decoder's vocabulary head; the release stores only its trunk.
+        trunk = Pretrained.load(BACKBONE, text_only=True, prediction_depths=0, param_dtype="float32")
+        directory.mkdir()
+        (directory / "config.json").write_text(json.dumps(trunk.config))
+        tensors = dict(trunk.export())
+        del tensors["lm_head.weight"]
+        save_file(tensors, str(directory / "model.safetensors"))
         tokenizer = HFTokenizer(str(BACKBONE), local_files_only=True)
         tokenizer.save_pretrained(directory)
         codes = ["A", "B"]
