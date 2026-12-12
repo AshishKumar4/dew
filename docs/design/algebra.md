@@ -1296,7 +1296,7 @@ a derived form replaces a hand-written one only where it states the walk, passes
   numerics, not a candidate: a plain prefix loses about 1e-6 of a deep decay, which no price weighs. Its
   span sums are one linear map (`scan._spans`) whose transpose is its compensated adjoint, each token's
   cotangent the sum of the spans covering it, so every derivative of the decays is JAX's through it; a
-  broadcast summed back once compensated is the same kind of map (`precision.compensated_spread`).
+  broadcast summed back is the same kind of map (`precision.broadcast_summed`).
 - A Mosaic launch built from the derived chunk forms' terms is the generator's work (§6.11). Until then the
   Mosaic recurrence takes derived tile algebra inside its own launches.
 - The derived forms run at trace time. A template derivation's forms at one tile (`derive._derived`) are

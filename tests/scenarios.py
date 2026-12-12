@@ -1,13 +1,10 @@
 """The gate's boundary, derivative and payload scenarios (row 4514): one set of helpers a feature's tests plug
 their own function into, each scenario judged by the gate's existing checks, never a new bound.
 
-- Sizes at an axis's boundaries (`boundary_sizes`): empty, one, one short of a block, a block, one past it.
 - A function's derivative orders and its batching (`transformed`): the primal, its gradient, its forward
   derivative, the forward derivative of its gradient (contract_support's orders, the one owner of them) and
   the function under `jax.vmap`, each held to the same transform of the reference by check 1
   (`assert_transforms_as_exact`).
-- Integer and boolean inputs differentiated (`assert_differentiates_past_integers`): their tangents are
-  float0 and their cotangents zero, the float inputs' derivatives unchanged.
 - Masked rows filled with what no unmasked output may read (`assert_masked_rows_unread`): NaN, the infinities
   and float32's largest, every unmasked output bit for bit what a zero fill gives.
 - Examples reordered or split into parts (`assert_examples_independent`): a function of independent examples
@@ -35,12 +32,6 @@ TRANSFORMS = ("primal", "vjp", "jvp", "jvp of grad", "vmap")
 """The transforms `transformed` gives, by name: contract_support's orders' first four, and batching."""
 
 
-def boundary_sizes(block: int) -> tuple[int, ...]:
-    """The sizes at an axis's boundaries for a block of `block`: 0, 1, block - 1, block and block + 1, each
-    once, none below zero."""
-    return tuple(sorted({0, 1, max(block - 1, 0), block, block + 1}))
-
-
 def transformed(fn: Callable, name: str) -> Callable:
     """`fn` under transform `name` (`TRANSFORMS`), as a function of the draw `(primals, direction,
     cotangent)`: an order of contract_support's (`orders`), or `fn` over a leading axis of the draw's
@@ -62,33 +53,6 @@ def assert_transforms_as_exact(dew_fn: Callable, reference_fn: Callable, draw: C
         assert_as_exact(transformed(dew_fn, name), transformed(reference_fn, name), draw, f"{label}, {name}",
                         seeds=seeds,
                         truth_fn=None if truth_fn is None else transformed(truth_fn, name))
-
-
-def _float0(value) -> bool:
-    return np.asarray(value).dtype == jax.dtypes.float0
-
-
-def assert_differentiates_past_integers(fn: Callable, primals: tuple, label: str) -> None:
-    """`fn` differentiated with every input, integer and boolean ones among them: forward, with each integer
-    or boolean input's tangent float0, the derivative is what it is with those inputs held as constants;
-    reverse, each of their cotangents is float0, so JAX carries no derivative through one."""
-    integral = [not jnp.issubdtype(jnp.asarray(value).dtype, jnp.inexact) for value in primals]
-    tangents = tuple(np.zeros(np.shape(value), jax.dtypes.float0) if whole else jnp.ones_like(value)
-                     for value, whole in zip(primals, integral, strict=True))
-    _, tangent = jax.jvp(fn, primals, tangents)
-
-    def floats_only(*floats):
-        values = iter(floats)
-        return fn(*(value if whole else next(values) for value, whole in zip(primals, integral, strict=True)))
-
-    floats = tuple(value for value, whole in zip(primals, integral, strict=True) if not whole)
-    _, alone = jax.jvp(floats_only, floats, tuple(jnp.ones_like(value) for value in floats))
-    for found, expected in zip(jax.tree.leaves(tangent), jax.tree.leaves(alone), strict=True):
-        np.testing.assert_array_equal(np.asarray(found), np.asarray(expected), err_msg=label)
-    _, pull = jax.vjp(fn, *primals)
-    cotangents = pull(jax.tree.map(jnp.ones_like, fn(*primals)))
-    held = zip(cotangents, integral, strict=True)
-    assert all(_float0(cotangent) for cotangent, whole in held if whole), label
 
 
 def assert_masked_rows_unread(fn: Callable, inputs: tuple, masked: Callable, label: str) -> None:

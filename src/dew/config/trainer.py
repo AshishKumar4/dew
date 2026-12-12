@@ -314,7 +314,7 @@ class TrainerConfig:
     """The directory of JAX's persistent compilation cache, so a restart skips recompiling the step.
 
     None caches under the user's cache directory wherever the run's processes share it
-    (`dew.training.runtime.ready_process`); a pool across hosts without shared storage names one
+    (`dew._process.ready_process`); a pool across hosts without shared storage names one
     they share. JAX_ENABLE_COMPILATION_CACHE=false compiles from scratch every run.
     """
     wandb: Wandb | None = None

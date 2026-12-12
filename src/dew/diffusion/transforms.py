@@ -22,8 +22,7 @@ from jax.typing import ArrayLike
 
 from dew.diffusion.schedules import NoiseScheduler, expand
 from dew.diffusion.schedules.common import ByValue
-from dew.nn.division import divided_exactly
-from dew.nn.precision import divided, uncontracted
+from dew.nn.precision import correctly_rounded_divide, uncontracted
 
 
 def from_clean(x_t, prediction, rates) -> tuple[jax.Array, jax.Array]:
@@ -33,7 +32,7 @@ def from_clean(x_t, prediction, rates) -> tuple[jax.Array, jax.Array]:
     which is the reading every x_0-space parameterization shares.
     """
     signal_rate, noise_rate = rates
-    return prediction, divided(x_t - prediction * signal_rate, noise_rate)
+    return prediction, (x_t - prediction * signal_rate) / noise_rate
 
 
 class PredictionTransform(ByValue):
@@ -115,7 +114,7 @@ class EpsilonPredictionTransform(PredictionTransform):
 
     def backward_diffusion(self, x_t, prediction, rates):
         signal_rates, noise_rates = rates
-        return divided(x_t - prediction * noise_rates, signal_rates), prediction
+        return (x_t - prediction * noise_rates) / signal_rates, prediction
 
     def get_target(self, x_0, epsilon, rates):
         return epsilon
@@ -340,7 +339,7 @@ class MinSNR:
     def __call__(self, schedule, prediction, t):
         snr = schedule.snr(t)
         scale = prediction.target_error_scale(snr)
-        weight = divided_exactly(jnp.minimum(snr, self.gamma), jnp.where(snr == 0, 1.0, scale))
+        weight = correctly_rounded_divide(jnp.minimum(snr, self.gamma), jnp.where(snr == 0, 1.0, scale))
         return jnp.where(snr == 0, 1.0, weight)
 
 

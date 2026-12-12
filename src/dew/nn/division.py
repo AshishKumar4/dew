@@ -1,8 +1,8 @@
 """fp32 division correctly rounded on every backend (`correctly_rounded_divide`, a primitive of its own,
 `correctly_rounded_divide_p`: in float64 on a CPU, `software_divide` elsewhere), however far below the
-normal range (`lowered_divide`), its derivatives dividing as it does (the denominator's by
-`binades.over_denominator`), and PyTorch's division by a rate (`divided`): `dew.nn.precision`'s division,
-which it re-exports."""
+normal range (`lowered_divide`), its derivatives dividing as it does, PyTorch's backward order: the division
+a stored format's bytes are held to (an FP8 block cast's scales, `dew.nn.fake_quant`) and a kernel's row
+finish (`row_quotient`). Every other division is the backend's own `/`. `dew.nn.precision` re-exports it."""
 
 from __future__ import annotations
 
@@ -11,14 +11,12 @@ import functools
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax._src import ad_util, dispatch
-from jax.extend.mlir import ir
+from jax._src import dispatch
 from jax.interpreters import ad, batching, mlir
 
-from dew.nn.binades import over_denominator, stood_in
 from dew.nn.derivative_kinds import Protected
 from dew.nn.derivatives import bound_span, contracted
-from dew.nn.division_primitive import EXACTLY_DIVIDED, correctly_rounded_divide_p, exactly_divided_p
+from dew.nn.division_primitive import correctly_rounded_divide_p
 from dew.nn.float_bits import (
     _widened_bits,
     exact_power2,
@@ -69,6 +67,12 @@ def lowered_divide(numerator: jax.Array, denominator: jax.Array, lowered: jax.Ar
     return _divided(numerator, denominator, lowered)
 
 
+def _stood_in(value: jax.Array, sign: jax.Array, biased: jax.Array, fraction: jax.Array) -> jax.Array:
+    """An fp32 `value`, a subnormal one (its biased field 0, its fraction not) as a one of its sign."""
+    one = jax.lax.bitcast_convert_type(sign | np.int32(0x3F800000), jnp.float32)
+    return jnp.where((biased == 0) & (fraction != 0), one, value)
+
+
 def _divided(numerator: jax.typing.ArrayLike, denominator: jax.typing.ArrayLike,
              lowered: jax.typing.ArrayLike = 0) -> jax.Array:
     """`correctly_rounded_divide`'s quotient times `2^-lowered`, rounded once
@@ -82,8 +86,8 @@ def _divided(numerator: jax.typing.ArrayLike, denominator: jax.typing.ArrayLike,
         float_bits(value) for value in (numerator, denominator))
     special = (((top_biased == 0) & (top_raw == 0)) | (top_biased == 255)
                | ((bottom_biased == 0) & (bottom_raw == 0)) | (bottom_biased == 255))
-    # A special lane's subnormal a one of its sign (-0 / 2^-149 is -0, not a flushed 0 / 0: `stood_in`).
-    plain = stood_in(numerator, top_sign, top_biased, top_raw) / stood_in(
+    # A special lane's subnormal a one of its sign (-0 / 2^-149 is -0, not a flushed 0 / 0: `_stood_in`).
+    plain = _stood_in(numerator, top_sign, top_biased, top_raw) / _stood_in(
         denominator, bottom_sign, bottom_biased, bottom_raw)
     if not (isinstance(lowered, int) and lowered == 0):
         plain = lowered_rounded(plain, jnp.broadcast_to(jnp.asarray(lowered, jnp.int32), plain.shape))
@@ -231,12 +235,20 @@ UNROUNDED[correctly_rounded_divide_p] = jnp.divide
 
 @contracted("test_the_precision_seams_hold_every_order")
 def correctly_rounded_divide(numerator: jax.typing.ArrayLike, denominator: jax.typing.ArrayLike) -> jax.Array:
-    """The correctly rounded fp32 quotient `numerator / denominator` (`software_divide`), IEEE
-    division's on every backend, differentiable at every order, each of its derivatives' divisions
-    correctly rounded too (`correctly_rounded_divide_p`)."""
-    numerator, denominator = jnp.broadcast_arrays(jnp.asarray(numerator, jnp.float32),
-                                                  jnp.asarray(denominator, jnp.float32))
-    return correctly_rounded_divide_p.bind(numerator, denominator)
+    """The correctly rounded quotient `numerator / denominator`, IEEE division's on every backend, at its
+    operands' width: a float32, bfloat16 or float16 quotient the fp32 one (`software_divide`,
+    `correctly_rounded_divide_p`) of the operands widened to float32, rounded to its dtype, as PyTorch's
+    float32 opmath gives it, differentiable at every order, each of its derivatives' divisions correctly
+    rounded too; a float64 or integer one the backend's own division, IEEE's already. Where a reference's
+    IEEE quotient is free to match (a schedule's rates, a row's norm, a format's block scales); every other
+    division is the backend's `/`."""
+    numerator, denominator = jnp.asarray(numerator), jnp.asarray(denominator)
+    dtype = jnp.result_type(numerator, denominator)
+    if not jnp.issubdtype(dtype, jnp.floating) or dtype == jnp.float64:
+        return numerator / denominator
+    numerator, denominator = jnp.broadcast_arrays(numerator.astype(jnp.float32),
+                                                  denominator.astype(jnp.float32))
+    return correctly_rounded_divide_p.bind(numerator, denominator).astype(dtype)
 
 
 ROW_DIRECT = 2.0 ** -79
@@ -327,83 +339,7 @@ def _divide_transpose(cotangent, numerator, denominator):
 
 ad.defjvp2(correctly_rounded_divide_p,
            lambda tangent, quotient, numerator, denominator: correctly_rounded_divide(tangent, denominator),
-           lambda tangent, quotient, numerator, denominator: -over_denominator(
-               tangent, quotient, numerator, denominator))
+           # PyTorch's backward order in the denominator, `-g * ((n / d) / d)`, each quotient rounded once.
+           lambda tangent, quotient, numerator, denominator: -(
+               tangent * correctly_rounded_divide(quotient, denominator)))
 ad.primitive_transposes[correctly_rounded_divide_p] = _divide_transpose
-
-
-def _exactly_divided_lowering(ctx, numerator, denominator):
-    """XLA's division of the broadcast operands, marked (`EXACTLY_DIVIDED`) for the compile that reads it."""
-    (quotient,) = mlir.lower_fun(lambda n, d: jax.lax.div(*jnp.broadcast_arrays(n, d)),
-                                 multiple_results=False)(ctx, numerator, denominator)
-    quotient.owner.operation.attributes["mhlo.frontend_attributes"] = ir.DictAttr.get(
-        {EXACTLY_DIVIDED: ir.StringAttr.get("true")})
-    return [quotient]
-
-
-exactly_divided_p.def_impl(functools.partial(dispatch.apply_primitive, exactly_divided_p))
-exactly_divided_p.def_effectful_abstract_eval(jax.lax.div_p.abstract_eval)
-mlir.register_lowering(exactly_divided_p, _exactly_divided_lowering)
-batching.defbroadcasting(exactly_divided_p)
-register_entrywise(exactly_divided_p)
-UNROUNDED[exactly_divided_p] = jnp.divide
-
-
-def divided_exactly(numerator: jax.typing.ArrayLike, denominator: jax.typing.ArrayLike) -> jax.Array:
-    """`numerator / denominator` rounded to the nearest float by a CUDA GPU's own divider, as a CPU and the
-    references Dew is held to divide (`exactly_divided_p`): a program holding one that Dew's compile point
-    compiles (`compiling.targeted`) compiles with fp32 division rounded to nearest, every other division
-    in it alike; a plain `jax.jit` or an eager call compiles as the process does, and any other backend
-    gives the quotient its own division gives. A division by a constant XLA may still take as a product
-    with its reciprocal (openxla/xla#51148), which `divided`'s does not."""
-    dtype = jnp.result_type(numerator, denominator)
-    dtype = dtype if jnp.issubdtype(dtype, jnp.inexact) else jnp.result_type(dtype, float)
-    numerator, denominator = jnp.broadcast_arrays(jnp.asarray(numerator, dtype),
-                                                  jnp.asarray(denominator, dtype))
-    return exactly_divided_p.bind(numerator, denominator)
-
-
-def _exactly_divided_transpose(cotangent, numerator, denominator):
-    """The exact division's transpose in its numerator, the one operand it is linear in."""
-    if not ad.is_undefined_primal(numerator) or ad.is_undefined_primal(denominator):
-        raise TypeError("an exact division is linear in its numerator alone")
-    if type(cotangent) is ad.Zero:
-        return [ad.Zero(numerator.aval), None]
-    from dew.nn.sharding import unbroadcast
-
-    return [unbroadcast(exactly_divided_p.bind(cotangent, denominator), numerator.aval.shape), None]
-
-
-def _exactly_divided_jvp(primals, tangents):
-    """JAX's own division's tangent (`lax._div_jvp`), each of its divisions this one's: `(dn - q dd) / d`, one
-    division both tangents share, so neither divides apart past the range their difference keeps, and no
-    product of the quotient with a tangent the denominator has not divided first where one tangent is
-    zero."""
-    (numerator, denominator), (dn, dd) = primals, tangents
-    quotient = exactly_divided_p.bind(numerator, denominator)
-    if isinstance(dn, ad.Zero):
-        return quotient, (ad_util.p2tz(quotient) if isinstance(dd, ad.Zero)
-                          else quotient * -divided_exactly(dd, denominator))
-    if isinstance(dd, ad.Zero):
-        return quotient, divided_exactly(dn, denominator)
-    return quotient, divided_exactly(dn - quotient * dd, denominator)
-
-
-ad.primitive_jvps[exactly_divided_p] = _exactly_divided_jvp
-ad.primitive_transposes[exactly_divided_p] = _exactly_divided_transpose
-
-
-def divided(numerator, rate):
-    """`numerator / rate` as a source written in PyTorch divides a state by a rate, or an array by a
-    constant: IEEE division, whatever the backend's own division does (XLA takes a division by a
-    constant as a product with its rounded reciprocal, on a CPU and an A100 alike, row 1402). A
-    float32, bfloat16 or float16 quotient is `correctly_rounded_divide`'s of the operands widened to
-    float32, rounded to its dtype, as PyTorch's float32 opmath gives it, under any compiler flags. A
-    float64 one is the plain division."""
-    numerator, rate = jnp.asarray(numerator), jnp.asarray(rate)
-    dtype = jnp.result_type(numerator, rate)
-    if not jnp.issubdtype(dtype, jnp.floating):
-        return numerator / rate
-    if dtype == jnp.float64:
-        return numerator / rate
-    return correctly_rounded_divide(numerator.astype(jnp.float32), rate.astype(jnp.float32)).astype(dtype)

@@ -452,13 +452,6 @@ def test_an_implicit_loop_with_a_theta_per_pass_reads_each_pass_its_own(steps):
     _matches_theta(looped, f"a θ per pass at {steps}", PER_PASS_SEEDS, 0x7E7D, reads)
 
 
-EXIT_SEEDS = {"whole stack": 128}
-"""Each exit site's seeds, but a site that `check1_shards` shards, whose mark states them (`marked_seeds`)."""
-"""Check 1's declared seeds for the exit objective against its formula, sized by `seeds_for` on armada, its
-formula compiled alike and as written: the saturated gate's as-written check resolves Gated DeltaNet's
-decay parameters (A_log, dt_bias) at 32 rows only over 512 seeds, at 4 or 16 rows not within them."""
-
-
 def _unrolled_passes(module, ids):
     """`module`'s logits and exit-gate logits at each pass of its loop, unrolled here from the stack's own
     spans: the block run `steps` times on its own output, the coda run on each pass's output, then the
@@ -552,15 +545,14 @@ def test_a_theta_start_its_storage_cannot_hold_is_refused_and_a_narrow_stream_re
 
 @attending("reference")
 @pytest.mark.parametrize("name, layers, loop, z_loss, shift, spread, rows", [
-    pytest.param("whole stack", (0, 4), {}, 0.0, 0.0, 4.0, 4, id="whole stack"),
-    # Each block-before-a-coda case's 256 seeds (131 to 161 s whole in each of nine trains' CI, row 10754)
-    # drawn as map tasks of 128 (`check1_shards`); the z-loss's the block before its coda's every term.
-    pytest.param("a block before a coda with a z-loss", (1, 3), {}, 1e-2, 0.0, 4.0, 4, id="z-loss",
+    # Each case's 256 seeds (131 to 161 s whole a case in each of nine trains' CI, row 10754) drawn as map
+    # tasks of 128 (`check1_shards`): the z-loss's every term over the whole stack, and a block before a
+    # coda exiting at a threshold with its last pass alone trained.
+    pytest.param("whole stack with a z-loss", (0, 4), {}, 1e-2, 0.0, 4.0, 4, id="whole-stack-z-loss",
                  marks=pytest.mark.check1_shards(seeds=256, per_task=128)),
-    pytest.param("a block before a coda exiting at a threshold", (1, 3), {"exit_threshold": 0.5}, 0.0, 0.0,
-                 4.0, 4, id="threshold", marks=pytest.mark.check1_shards(seeds=256, per_task=128)),
-    pytest.param("the last pass trained", (1, 3), {"backprop_steps": 1}, 0.0, 0.0, 4.0, 4,
-                 id="the-last-trained", marks=pytest.mark.check1_shards(seeds=256, per_task=128)),
+    pytest.param("a block before a coda exiting at a threshold, its last pass trained", (1, 3),
+                 {"exit_threshold": 0.5, "backprop_steps": 1}, 0.0, 0.0, 4.0, 4, id="threshold-last-trained",
+                 marks=pytest.mark.check1_shards(seeds=256, per_task=128)),
     # Its 512 seeds at 32 rows (184 s whole on armada) drawn as map tasks of 64 (`check1_shards`).
     pytest.param("a saturated gate", (1, 3), {}, 0.0, 30.0, 0.5, 32, id="saturated",
                  marks=pytest.mark.check1_shards(seeds=512, per_task=64))])
@@ -611,7 +603,7 @@ def test_the_exit_objective_is_the_expected_cross_entropy_less_its_entropy(name,
         return lambda variables, ids: jax.value_and_grad(lambda v: loss(v, ids))(variables)
 
     assert_as_exact(jax.jit(ours), jax.jit(formula(looped)), draw, f"the exit objective over {name}",
-                    seeds=EXIT_SEEDS[name] if name in EXIT_SEEDS else marked_seeds(request),
+                    seeds=marked_seeds(request),
                     truth_fn=jax.jit(formula(looped.clone(dtype=jnp.float64))))
 
 
@@ -753,6 +745,54 @@ def test_a_loop_whose_every_pass_exits_runs_under_a_capture_of_every_method():
     with pytest.raises(ValueError):
         looped.apply(variables, ids, train=True, capture_intermediates=lambda module, method: True,
                      mutable=["intermediates"], loop_passes=jnp.int32(2))
+
+
+@pytest.mark.parametrize("train", [False, True], ids=["unrolled", "scanned"])
+def test_a_loop_scoring_some_passes_exits_runs_only_their_codas(train):
+    """A loop whose `exits` names some earlier passes (a loss's nonzero weights) gives those alone their exit,
+    each the one every pass exiting gives it, and runs no coda for the rest: its output the every-pass
+    loop's, bitwise, one exit state sown where that sows two, and fewer products by the skipped codas."""
+    every = tiny(num_layers=4, loop=Loop(3, layers=(1, 3), exits=True), dtype="float32")
+    scored = every.clone(loop=Loop(3, layers=(1, 3), exits=(0,)))
+    assert Loop(3, exits=(0, 1)).exits_at(1) and not Loop(3, exits=(0,)).exits_at(1)
+    with pytest.raises(ValueError):
+        Loop(3, exits=(2,))
+    ids = jnp.asarray(np.random.default_rng(0).integers(0, VOCAB, (2, 8)), jnp.int32)
+    variables = every.init(jax.random.key(0), ids)
+
+    def run(model):
+        return jax.jit(lambda tree: model.apply(tree, ids, train=train, mutable=["exits"]))(variables)
+
+    (out_every, sown_every), (out_scored, sown_scored) = run(every), run(scored)
+    np.testing.assert_array_equal(np.asarray(out_scored), np.asarray(out_every))
+    states_every, states_scored = sown_every["exits"]["states"], sown_scored["exits"]["states"]
+    assert len(states_every) == 2 and len(states_scored) == 1
+    np.testing.assert_array_equal(np.asarray(states_scored[0]), np.asarray(states_every[0]))
+
+    def products(graph, times: int = 1) -> int:
+        # The dot products a run executes: a scan's body's as many times as it steps.
+        total = 0
+        for equation in graph.eqns:
+            total += times * (equation.primitive.name == "dot_general")
+            steps = times * equation.params.get("length", 1) if equation.primitive.name == "scan" else times
+            for value in equation.params.values():
+                for held in (value if isinstance(value, (tuple, list)) else (value,)):
+                    inner = getattr(held, "jaxpr", held)
+                    if hasattr(inner, "eqns"):
+                        total += products(inner, steps)
+        return total
+
+    def dots(model) -> int:
+        return products(jax.make_jaxpr(lambda tree: model.apply(tree, ids, train=train,
+                                                                mutable=["exits"]))(variables).jaxpr)
+
+    assert dots(scored) < dots(every)
+    # The counts read the same: the coda runs at each scored exit and at the last pass, the final norm at
+    # each scored exit.
+    from dew.nn.backbones.decoder_counts import final_norm_runs, layer_passes
+
+    assert [layer_passes(model, 3) for model in (every, scored)] == [3, 2]
+    assert final_norm_runs(every) - final_norm_runs(scored) == int(every.normed_output)
 
 
 def test_a_looped_decoder_states_what_its_gathered_passes_read():

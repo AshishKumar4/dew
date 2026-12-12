@@ -228,18 +228,6 @@ def test_ttts_prefix_keeps_cancelling_large_and_small_steps_finite():
     assert float(bias_sub[0, 0, 0, 0]) == big - 4.0, bias_sub
 
 
-def test_a_prefixs_pullback_keeps_a_small_cotangent_between_cancelling_large_ones():
-    """`recurrence_inner._prefix_added`'s reverse prefix (the linear map's adjoint, row 14200) of the
-    cotangents `[2^126, 2^-30, -2^126]`: the first step's `2^-30` exactly, and the entering
-    value's, where a reverse running sum in fp32 cancels the large pair after absorbing the small one, 0: the
-    witness its rule stands on, which its plain formula's derivative fails."""
-    steps = jnp.zeros((3,), jnp.float32)
-    _, pull = jax.vjp(lambda e, s: recurrence_inner._prefix_added(0, e, s), jnp.zeros((), jnp.float32), steps)
-    d_entering, d_steps = pull(jnp.asarray([2.0 ** 126, 2.0 ** -30, -(2.0 ** 126)], jnp.float32))
-    assert float(d_steps[0]) == np.float32(2.0 ** -30), d_steps
-    assert float(d_entering) == np.float32(2.0 ** -30), d_entering
-
-
 def test_layer_normed_large_cotangent_and_folded_corners_stay_in_range():
     """`recurrence_inner.layer_normed` keeps both forward and pullback (and second-order `jvp` of `grad`)
     finite across every scale corner: a cotangent of `2^110` over centered `2^32` and root `2^50` at
@@ -275,42 +263,6 @@ def test_layer_normed_large_cotangent_and_folded_corners_stay_in_range():
     assert np.isfinite(np.asarray(dx_tiny)).all() and np.isfinite(np.asarray(dw_tiny)).all()
 
 
-def test_titans_momentum_walk_keeps_cancelling_entering_pair_finite():
-    """`recurrence_inner.momentum_walk` and `titans` over four fp32 tokens with `mu = a = 1`, entering
-    memory row `[-2^126, -2^126]`, momentum row `[0, 2^126]` and a single write `[2^126, -2^126]` at token
-    0 end at `[3 2^126, -2^126]` with finite gradients (row 14200, where summing offsets apart from the
-    entering pair overflowed at `4 2^126`)."""
-    a = 2.0 ** 126
-    mu = jnp.ones((1, 4), jnp.float32)
-    kept = jnp.ones((1, 4), jnp.float32)
-    real = jnp.ones((1, 4), bool)
-    update = jnp.zeros((1, 4, 2), jnp.float32).at[0, 0].set([a, -a])
-    momentum = jnp.asarray([[0.0, a]], jnp.float32)
-    weights = jnp.asarray([[-a, -a]], jnp.float32)
-    (moments, memories), pull = jax.vjp(
-        lambda m_, k_, u_, s_, w_: recurrence_inner.momentum_walk(m_, k_, real, u_, s_, w_),
-        mu, kept, update, momentum, weights)
-    np.testing.assert_array_equal(np.asarray(memories[0, -1]), [3.0 * a, -a])
-    np.testing.assert_array_equal(np.asarray(moments[0, -1]), [a, 0.0])
-    grads = pull((jnp.zeros_like(moments), jnp.zeros_like(memories).at[0, -1].set([0.25, 0.25])))
-    assert all(np.isfinite(np.asarray(g)).all() for g in grads)
-    np.testing.assert_array_equal(np.asarray(grads[0][0, 0]), a)
-    np.testing.assert_array_equal(np.asarray(grads[2][0, 0]), [1.0, 1.0])
-    np.testing.assert_array_equal(np.asarray(grads[3][0]), [1.0, 1.0])
-    np.testing.assert_array_equal(np.asarray(grads[4][0]), [0.25, 0.25])
-    mem_in = jnp.zeros((1, 1, 2, 2), jnp.float32).at[0, 0, 0].set([-a, -a])
-    mom_in = jnp.zeros((1, 1, 2, 2), jnp.float32).at[0, 0, 0].set([0.0, a])
-    k = jnp.zeros((1, 4, 1, 2), jnp.float32).at[0, 0, 0, 0].set(1.0)
-    v = jnp.zeros((1, 4, 1, 2), jnp.float32).at[0, 0, 0].set([2.0 ** 125, -(2.0 ** 125)])
-    theta = jnp.asarray([1.0, 0.0, 0.0, 0.0], jnp.float32).reshape(1, 4, 1)
-    alpha = jnp.zeros((1, 4, 1), jnp.float32)
-    eta = jnp.ones((1, 4, 1), jnp.float32)
-    _, (final_mem, final_mom) = titans(jnp.zeros_like(k), k, v, jnp.ones((1, 2)), jnp.zeros((1, 2)),
-                                       theta, alpha, eta, state=(mem_in, mom_in), chunk=4, eps=1.0)
-    np.testing.assert_array_equal(np.asarray(final_mem[0, 0, 0]), [3.0 * a, -a])
-    np.testing.assert_array_equal(np.asarray(final_mom[0, 0, 0]), [a, 0.0])
-
-
 def test_ungated_momentum_holds_the_last_real_update_through_padding():
     # Starting gaps retain the entering momentum, internal gaps retain the most recent real update.
     real = jnp.array([[False, True, False, True], [False, False, False, False]])
@@ -338,106 +290,6 @@ def test_momentum_keeps_both_low_words_while_large_terms_cancel():
     _, weights = recurrence_inner.momentum_walk(jnp.zeros_like(gate), gate, gate.astype(bool),
                                                 updates[..., None], initial, initial)
     np.testing.assert_array_equal(weights[0, -1, 0], small)
-
-
-def test_inner_memory_preserves_mixed_binades_cancellations_jvp_and_subnormals():
-    """Regression witnesses for `recurrence_inner` (row 14200):
-    1. Mixed-binade prefix `[2^126, -2^126, 2^-30]` (and reverse transpose) keeps `2^-30`, and an absent
-       momentum token with `S = 2^-30`, `W = 2^126` preserves `S = 2^-30`.
-    2. One live token with `mu = a = 1`, `S = 2^25`, `W = -2^25`, `u = 1` (and fp64 `2^54`) returns `W' = 1`.
-    3. Single-token JVP with `mu = 1`, `S = 2^127`, `dmu = 1`, `dS = -2^127`, `du = 2^127` stays `2^127`.
-    4. `_scaled_ratio` normalizes stored subnormals from bits (`2^-140 / 2^-100 = 2^-40` and derivatives).
-    5. Two-token VJP with `mu = [0, 0]`, `a = [0.25, 1]`, `gW = [2^127, 2^127]` keeps `dW_init = 2^126`.
-    6. Single-token JVP with `S = 2^-120` and `dmu = 2^13` returns exact `2^-107` without FTZ flush.
-    7. Infinite gate `a = +inf` with `W = 1` returns `+inf` (not NaN), while `W = 0` preserves IEEE NaN."""
-    # 1a. Mixed-binade forward and reverse-prefix transpose.
-    steps = jnp.asarray([2.0 ** 126, -(2.0 ** 126), 2.0 ** -30], jnp.float32)
-    zero = jnp.zeros((), jnp.float32)
-    out, pull = jax.vjp(lambda e, s: recurrence_inner._prefix_added(0, e, s), zero, steps)
-    assert float(out[-1]) == np.float32(2.0 ** -30), out
-    de, ds = pull(steps)
-    assert float(de) == np.float32(2.0 ** -30), de
-    assert float(ds[0]) == np.float32(2.0 ** -30), ds
-
-    # 1b. Absent momentum token identity with mixed binades across S and W.
-    mu0, a0 = jnp.zeros((1, 1), jnp.float32), jnp.zeros((1, 1), jnp.float32)
-    absent = jnp.zeros((1, 1), bool)
-    s_small = jnp.asarray([[2.0 ** -30]], jnp.float32)
-    w_large = jnp.asarray([[2.0 ** 126]], jnp.float32)
-    m_abs, w_abs = recurrence_inner.momentum_walk(mu0, a0, absent, jnp.zeros((1, 1, 1), jnp.float32),
-                                                  s_small, w_large)
-    assert float(m_abs[0, 0, 0]) == np.float32(2.0 ** -30), m_abs
-    assert float(w_abs[0, 0, 0]) == np.float32(2.0 ** 126), w_abs
-
-    # 2. Entering-state cancellation in momentum_walk (fp32 and fp64).
-    one_g = jnp.ones((1, 1), jnp.float32)
-    live1 = jnp.ones((1, 1), bool)
-    _, w_f32 = recurrence_inner.momentum_walk(
-        one_g, one_g, live1, jnp.ones((1, 1, 1), jnp.float32),
-        jnp.asarray([[2.0 ** 25]], jnp.float32), jnp.asarray([[-(2.0 ** 25)]], jnp.float32))
-    assert float(w_f32[0, 0, 0]) == 1.0, w_f32
-    with jax.enable_x64(new_val=True):
-        one_64 = jnp.ones((1, 1), jnp.float64)
-        _, w_f64 = recurrence_inner.momentum_walk(
-            one_64, one_64, live1, jnp.ones((1, 1, 1), jnp.float64),
-            jnp.asarray([[2.0 ** 54]], jnp.float64), jnp.asarray([[-(2.0 ** 54)]], jnp.float64))
-        assert float(w_f64[0, 0, 0]) == 1.0, w_f64
-
-    # 3. Single-token JVP with cancelling tangent terms near FLT_MAX.
-    big = np.float32(2.0 ** 127)
-    primals = (one_g, one_g, jnp.zeros((1, 1, 1), jnp.float32),
-               jnp.asarray([[big]], jnp.float32), jnp.zeros((1, 1), jnp.float32))
-    tangents = (one_g, jnp.zeros_like(one_g), jnp.full((1, 1, 1), big, jnp.float32),
-                jnp.asarray([[-big]], jnp.float32), jnp.zeros((1, 1), jnp.float32))
-    _, (ds_t, dw_t) = jax.jvp(
-        lambda m_, a_, u_, s_, w_: recurrence_inner.momentum_walk(m_, a_, live1, u_, s_, w_),
-        primals, tangents)
-    assert float(ds_t[0, 0, 0]) == big, ds_t
-    assert float(dw_t[0, 0, 0]) == big, dw_t
-
-    # 4. Stored subnormal inputs in _scaled_ratio whose quotient is normal.
-    sub = jax.lax.bitcast_convert_type(jnp.uint32(1 << 9), jnp.float32)  # 2^-140
-    ratio = recurrence_inner._scaled_ratio(1, jnp.asarray(np.float32(2.0 ** -100)), sub)
-    assert float(ratio) == np.float32(2.0 ** -40), ratio
-    with jax.enable_x64(new_val=True):
-        sub64 = jax.lax.bitcast_convert_type(jnp.uint64(1 << 24), jnp.float64)  # 2^-1050
-        r64 = recurrence_inner._scaled_ratio(1, jnp.asarray(2.0 ** -1010, jnp.float64), sub64)
-        assert float(r64) == 2.0 ** -40, r64
-    # 5. Two-token reverse walk keeps wide banded adjoint through first-token retained-weight gate.
-    live2 = jnp.ones((1, 2), bool)
-    z_u2 = jnp.zeros((1, 2, 1), jnp.float32)
-    z_s = jnp.zeros((1, 1), jnp.float32)
-    _, pull_vjp = jax.vjp(
-        lambda m_, a_, u_, s_, w_: recurrence_inner.momentum_walk(m_, a_, live2, u_, s_, w_),
-        jnp.zeros((1, 2), jnp.float32), jnp.asarray([[0.25, 1.0]], jnp.float32), z_u2, z_s, z_s)
-    _, _, _, _, dw_init = pull_vjp((jnp.zeros((1, 2, 1), jnp.float32),
-                                    jnp.full((1, 2, 1), big, jnp.float32)))
-    assert float(dw_init[0, 0]) == np.float32(2.0 ** 126), dw_init
-
-    # 6. Small operand times large tangent gate stays in normal small band without FTZ flush.
-    s_tiny = jnp.asarray([[2.0 ** -120]], jnp.float32)
-    z_g1 = jnp.zeros((1, 1), jnp.float32)
-    z_u1 = jnp.zeros((1, 1, 1), jnp.float32)
-    _, (ds_small, dw_small) = jax.jvp(
-        lambda m_, a_, u_, s_, w_: recurrence_inner.momentum_walk(m_, a_, live1, u_, s_, w_),
-        (z_g1, z_g1, z_u1, s_tiny, z_s),
-        (jnp.asarray([[2.0 ** 13]], jnp.float32), z_g1, z_u1, z_s, z_s))
-    assert float(ds_small[0, 0, 0]) == np.float32(2.0 ** -107), ds_small
-    assert float(dw_small[0, 0, 0]) == np.float32(2.0 ** -107), dw_small
-
-    # 7. Infinite gate applies IEEE arithmetic once to the represented state (no inf * 0 from empty band).
-    _, w_inf = recurrence_inner.momentum_walk(
-        z_g1, jnp.asarray([[jnp.inf]], jnp.float32), live1, z_u1, z_s, jnp.ones((1, 1), jnp.float32))
-    assert np.isposinf(np.asarray(w_inf[0, 0, 0])), w_inf
-    _, w_nan = recurrence_inner.momentum_walk(
-        z_g1, jnp.asarray([[jnp.inf]], jnp.float32), live1, z_u1, z_s, z_s)
-    assert np.isnan(np.asarray(w_nan[0, 0, 0])), w_nan
-    # Large gate + high-band scaling back to normal range avoids overflow in reverse walk.
-    _, pull_vjp2 = jax.vjp(
-        lambda m_, a_, u_, s_, w_: recurrence_inner.momentum_walk(m_, a_, live2, u_, s_, w_),
-        jnp.zeros((1, 2), jnp.float32), jnp.asarray([[2.0 ** -30, 2.0 ** 30]], jnp.float32), z_u2, z_s, z_s)
-    _, _, _, _, dw_init2 = pull_vjp2((z_u2, jnp.full((1, 2, 1), 2.0 ** 100, jnp.float32)))
-    assert float(dw_init2[0, 0]) == np.float32(2.0 ** 100), dw_init2
 
 
 @pytest.mark.mesh(devices=2)

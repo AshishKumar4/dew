@@ -243,9 +243,7 @@ def _channel_blocked(convolve: Callable[[jax.Array, jax.Array], jax.Array], x: j
     contraction), and takes the kernel gradient as the one convolution's, whose contraction (the batch and
     the positions) the channels do not block. Each sum is one scan over its blocks, so the program compiles
     two partial convolutions a sum, not one a block. A launch bound to the one convolution as its meaning
-    (`derivatives.bind`: its forward mode and every order above the first the meaning's): a result, or a
-    reverse pass's cotangents, its partials take past float32's range where the one convolution's terms
-    cancel in its own order is the one convolution's, which runs then alone."""
+    (`derivatives.bind`: its forward mode and every order above the first the meaning's)."""
     inputs, outputs = numbers.rhs_spec[1], numbers.rhs_spec[0]
     window = numbers.rhs_spec[2:]
 
@@ -274,38 +272,18 @@ def _channel_blocked(convolve: Callable[[jax.Array, jax.Array], jax.Array], x: j
 
         return _tree_summed(count, partial)
 
-    def forward(x: jax.Array, w: jax.Array) -> tuple[jax.Array, tuple[jax.Array]]:
-        # The blocked sum where every entry is finite, saved as the reverse pass's choice too.
-        blocked = summed(x, w)
-        finite = jnp.all(jnp.isfinite(blocked))
-        return jax.lax.cond(finite, lambda: blocked, lambda: convolve(x, w)), (finite,)
-
-    def pulled(saved: tuple[jax.Array], operands: tuple[jax.Array, jax.Array], cotangent,
+    def pulled(saved: tuple[()], operands: tuple[jax.Array, jax.Array], cotangent,
                live: tuple[int, ...]) -> tuple[jax.Array, ...]:
-        # The live operands' cotangents: the blocked sums' where the forward kept its own and every one of
-        # them is finite, else the one convolution's, as the forward took it where it fell back.
-        (finite,) = saved
+        # The live operands' cotangents alone: the input's the blocked sum's, the kernel's the one
+        # convolution's.
         (arrived,) = jax.tree.leaves(cotangent)
         x, w = operands
-        # The live operands alone moving, the others held: no frozen operand's cotangent is formed.
-        moving, fill = programs.holes(operands, [index in live for index in range(len(operands))])
-
-        def whole() -> tuple[jax.Array, ...]:
-            return tuple(jax.vjp(lambda *values: convolve(*fill(values)), *moving)[1](arrived))
-
-        def blocked() -> tuple[jax.Array, ...]:
-            kept = tuple(input_cotangent(x, w, arrived) if index == 0
-                         else jax.vjp(lambda kernel: convolve(x, kernel), w)[1](arrived)[0]
-                         for index in range(len(operands)) if index in live)
-            held = jnp.ones((), bool)
-            for each in kept:
-                held = held & jnp.all(jnp.isfinite(each))
-            return jax.lax.cond(held, lambda: kept, whole)
-
-        return jax.lax.cond(finite, blocked, whole)
+        return tuple(input_cotangent(x, w, arrived) if index == 0
+                     else jax.vjp(lambda kernel: convolve(x, kernel), w)[1](arrived)[0]
+                     for index in range(len(operands)) if index in live)
 
     return bind(Statement("test_a_cpu_channel_blocked_convolution_holds_every_order", meaning=convolve),
-                Realization(lambda x, w: forward(x, w)[0], launch=True, pulled=pulled, forward=forward))(x, w)
+                Realization(summed, launch=True, pulled=pulled))(x, w)
 
 
 def convolution(inputs: jax.Array, kernel: jax.Array, padding: Sequence[tuple[int, int]],

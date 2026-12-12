@@ -41,7 +41,7 @@ from dew.nn.kv_cache import cached_validity
 from dew.nn.mixer_base import MixerContext
 from dew.nn.mixers.attention import AttentionMixer, CausalSelfAttention, gated
 from dew.nn.mla import indexer_log_target, sow_selection
-from dew.nn.precision import at_least_fp32, compensated_sum, float32_einsum
+from dew.nn.precision import at_least_fp32, float32_einsum, fp32_sum
 from dew.nn.residuals import Residual
 from dew.nn.sparse_selection import (
     SELECTING,
@@ -310,7 +310,7 @@ def msa_scores(dtype, precision, *, wide_logits: bool = False,
     the template's walk, as that walk weighs them, its policy the template's own
     (`attention_route.softmax_logits`: the fast fold, its rewalk past its reach, or the accurate form's raw
     differences, over the keys the row weighs, `allowed`); on any other, as the
-    reference path forms them (`attention.reference_scores`, a logit at a time range-safe), at the call's
+    reference path forms them (`attention.reference_scores`, jax.nn's form), at the call's
     `dtype`, logit width and `score_precision` of its precision, its fp32 sums (a bf16 teacher's 4096 and
     4097 kept apart, audit 2026-11-27 P01)."""
     def scores(query: jax.Array, key: jax.Array, allowed: jax.Array) -> jax.Array:
@@ -341,72 +341,36 @@ def msa_query_kls(index_scores: jax.Array, query: jax.Array, key: jax.Array, sel
     def kl(group: int) -> jax.Array:
         keep = tokens[:, group]
         wide = at_least_fp32(jnp.result_type(index_scores, query, key))
-        # The teacher's mass in its logarithm (`mla.indexer_log_target`), normalized there: a key whose mass
-        # is below fp32's least normal keeps it for its product with the branch's gap below (a teacher of
-        # logits 0 and -110 against scores 0 and -2^126 weighs the second key's gap 1.44e-10, where its
-        # mass rounded to 0 first weighed it nothing).
+        # The teacher's mass in its logarithm (`mla.indexer_log_target`), normalized there.
         logged = jnp.where(keep, indexer_log_target(query[:, :, group * per:(group + 1) * per],
                                                     jnp.repeat(key[:, :, group:group + 1], per, axis=2), keep,
                                                     scale, dtype=wide, scores=teacher), -jnp.inf)
         top = jnp.max(logged, axis=-1, keepdims=True)
         top = jnp.where(jnp.isfinite(top), top, 0)
         shares = jnp.exp(logged - top)
-        total = compensated_sum(shares, (shares.ndim - 1,))[..., None]
+        total = fp32_sum(shares, (shares.ndim - 1,))[..., None]
         # A row of no mass none; a NaN total (an invalid teacher) propagates.
         log_target = jnp.where(total == 0, -jnp.inf, logged - top - jnp.log(jnp.where(total == 0, 1, total)))
         # A key of the teacher's mass, a NaN's too (a teacher's invalid logit surfaces, never read as none).
         taken = keep & (log_target != -jnp.inf)
         target = jnp.exp(log_target)
-        # KL = sum t log t + sum t (m - s) + log sum exp(s - m) over the selected keys alone, m their peak:
-        # each gap m - s taken before its weight, none rounded away by a weighted mean, and one past fp32's
-        # range weighted first (t m - t s: [fp32's max, its least] at a uniform teacher is fp32's max -
-        # log 2, finite); a key it does not select adds nothing, its score however low.
+        # KL = sum t log t + sum t (m - s) + log sum exp(s - m) over the selected keys alone, m their peak; a
+        # key it does not select adds nothing, its score however low.
         scores = jnp.where(keep, index_scores[:, group].astype(wide), -jnp.inf)
         peak = jax.lax.stop_gradient(jnp.max(scores, axis=-1, keepdims=True))
         peak = jnp.where(jnp.isfinite(peak), peak, 0)
         spread = jnp.log(jnp.sum(jnp.where(keep, jnp.exp(scores - peak), 0), axis=-1))
-        # Each term at its share of the groups' mean, taken as its product and then divided where the
-        # product holds in fp32, its gap divided first where the product passes fp32's range, and its peak's
-        # and score's shares apart where the gap itself does: no group's own KL past fp32's range is rounded
-        # before the mean. A weight below fp32's least normal meets them in its quarters instead (`scaled`),
-        # so a term its rounded weight would flush keeps its value (a teacher of logits 0 and -110 against
-        # scores 0 and -2^126: 1.44e-10).
-        held = jnp.where(taken, scores, 0)
-        gap = peak - held
-        tiny = log_target < jnp.log(jnp.finfo(wide).tiny)
-
-        quarter = jnp.exp(log_target / 4)
-
-        def scaled(x, factor=1.0):
-            # `target * x / groups` of a weight below fp32's least normal: its weight's quarters each a normal
-            # number wherever the product is (e^(L/4), an exact quarter of its logarithm L: a normal product
-            # of a finite x holds L above -176, a quarter above -44), multiplied into x one at a time, so none
-            # rounds to 0 first and each takes one rounding, its derivative alike. An infinite `x` its own
-            # signed infinity where a quarter is 0 (its weight's slope 0 there), where the product would be
-            # 0 * inf.
-            # A `factor` (2, a halved gap's) taken into the last quarter, inside the chain, so neither the
-            # product nor its transpose rounds or overflows apart from it.
-            product = (((x * quarter) * quarter) * quarter) * (factor * quarter) / groups
-            return jnp.where(jnp.isinf(x) & (quarter == 0), jax.lax.stop_gradient(x), product)
-
-        product = target * gap
-        direct = jnp.where(jnp.isfinite(gap),
-                           jnp.where(jnp.isfinite(product), product / groups, target * (gap / groups)),
-                           target * (peak / groups) - target * (held / groups))
-        # A gap past fp32's range halved before it is scaled (`peak / 2 - held / 2`, finite), so its two
-        # sides' terms cannot flush apart before their normal sum.
-        quartered = jnp.where(jnp.isfinite(gap), scaled(gap), scaled(peak / 2 - held / 2, 2.0))
-        gaps = jnp.where(taken, jnp.where(tiny, quartered, direct), 0)
-        # The entropy's terms formed as the gaps' are, a tiny weight's between its halves, so equal teacher
-        # and student cancel where a flushed weight dropped one side.
-        logged_safe = jnp.where(taken, log_target, 0)
-        entropy = jnp.where(taken, jnp.where(tiny, scaled(logged_safe), target * logged_safe / groups), 0)
-        divergence = compensated_sum(gaps, (gaps.ndim - 1,)) + spread / groups + compensated_sum(
-            entropy, (entropy.ndim - 1,))
+        # Each key's term at its share of the groups' mean: its weight times its gap below the peak, and its
+        # entropy term, as torch's KL of the index branch's softmax forms them.
+        held, held_log = jnp.where(taken, scores, 0), jnp.where(taken, log_target, 0)
+        gaps = jnp.where(taken, target * (peak - held) / groups, 0)
+        entropy = jnp.where(taken, target * held_log / groups, 0)
+        divergence = (fp32_sum(gaps, (gaps.ndim - 1,)) + spread / groups
+                      + fp32_sum(entropy, (entropy.ndim - 1,)))
         return jnp.where(jnp.any(keep, axis=-1), divergence, 0)
 
     # The groups' mean: each group's KL already at its share (`kl`'s `weight`), summed.
-    return compensated_sum(jnp.stack([kl(group) for group in range(groups)]), (0,))
+    return fp32_sum(jnp.stack([kl(group) for group in range(groups)]), (0,))
 
 
 INFLLM_STRIDE = 16
@@ -697,14 +661,13 @@ class BlockSparseSelfAttention(CausalSelfAttention):
         # scores among those it takes by score, at the slots its forced own block leaves.
         sow_selection(self, pooled, None, taken, min(self.top_k, pooled.shape[-1]) - 1)
         # Its indexed call prepared once and its route decided once where its dispatch decides it (the
-        # selector's, at a sequence exchange's instance's geometry, the call range-safe so no route forming
-        # its raw products whole takes it, `AttentionCase.range_safe`), the call run on that decision and
-        # its teacher forming its logits as that route does (`msa_scores`), on any mesh.
+        # selector's, at a sequence exchange's instance's geometry), the call run on that decision and its
+        # teacher forming its logits as that route does (`msa_scores`), on any mesh.
         bounds = block_runs(key.shape[1], self.block)
         options = {"dtype": self.ctx.dtype, "precision": self.ctx.precision,
                    "force_fp32_for_softmax": self.ctx.force_fp32_for_softmax,
                    "wide_logits": self.ctx.wide_logits, "softcap": self.ctx.attn_logit_softcap,
-                   "scale_logits": True, "range_safe": True}
+                   "scale_logits": True}
         prepared = indexed_call(query, key, value, selected, bounds, **options)
         if self.is_initializing() or not self.is_mutable_collection(INDEXER_COLLECTION):
             # No teacher reads the route: the call decides it at its dispatch alone, never traced ahead.

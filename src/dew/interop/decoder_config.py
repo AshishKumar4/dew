@@ -601,6 +601,27 @@ def scheduled_experts(part: Nested[CausalTransformer, Mixture],
     return ConfigPart(read, lambda model: {**part.write(model), **write(model)}, (*part.names(), *keys))
 
 
+def sparse_step_layers(source: Mapping[str, object], used: set[str], record: DecoderFields
+                       ) -> tuple[int, ...]:
+    """The layers a `decoder_sparse_step` cadence routes (Qwen's and its derivatives'): every step-th layer
+    counting from one but the dense ones `mlp_only_layers` names; a step below one refused, as the reference
+    counts layers from one."""
+    used.update(('decoder_sparse_step', 'mlp_only_layers'))
+    step = _records.integer(source.get('decoder_sparse_step', 1), 'decoder_sparse_step')
+    if step < 1:
+        refuse(f"decoder_sparse_step {step}", "the reference counts layers from one")
+    dense = set(_records.integers(source.get('mlp_only_layers') or (), 'mlp_only_layers'))
+    layers = _records.integer(record['num_layers'], 'num_layers')
+    return tuple(index for index in range(step - 1, layers, step) if index not in dense)
+
+
+def sparse_step(model: CausalTransformer) -> Mapping[str, object]:
+    """The cadence `sparse_step_layers` reads back as `model` routes: a step of one, its dense layers
+    named."""
+    return {'decoder_sparse_step': 1,
+            'mlp_only_layers': [index for index, active in enumerate(routed_layers(model)) if not active]}
+
+
 def sparse_layers(source: Mapping[str, object], count: int, *, dense: int) -> tuple[int, ...]:
     """An explicit dense/sparse schedule, defaulting to a dense prefix."""
     stated = source.get('mlp_layer_types')

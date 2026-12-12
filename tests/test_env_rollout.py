@@ -2,8 +2,6 @@
 (`dew.objectives.rl.control`): each held to a step-by-step loop, an exact index bookkeeping or a
 float64 transcription of the arithmetic, apart from Dew's code."""
 
-import contextlib
-import copy
 
 import jax
 import jax.numpy as jnp
@@ -53,20 +51,6 @@ class Counter:
         return x, TimeStep(x[None], x, x == self.stop, x == self.cut)
 
 
-def pushes(params, observation, key, memory):
-    """A policy pushing each point by the sign of a drawn number, half a step a time."""
-    return 0.5 * jnp.sign(jax.random.normal(key, (observation.shape[0], 1))), {}, None
-
-
-@struct.dataclass
-class Settled(Walk):
-    """`Walk` restarting at 1 every time, so a reset draws nothing."""
-
-    def reset(self, key):
-        x = jnp.ones((), jnp.float32)
-        return x, TimeStep(x[None], jnp.zeros(()), jnp.zeros((), bool), jnp.zeros((), bool))
-
-
 def aligned(shape: tuple[int, ...]) -> np.ndarray:
     """A float32 buffer of `shape` on a 64-byte boundary, which XLA:CPU reads in place through DLPack
     (an unaligned one it copies)."""
@@ -74,17 +58,6 @@ def aligned(shape: tuple[int, ...]) -> np.ndarray:
     held = np.zeros(size + 16, np.float32)
     start = (-held.ctypes.data % 64) // held.itemsize
     return held[start:start + size].reshape(shape)
-
-
-@contextlib.contextmanager
-def kept_as_left(walks):
-    """A host simulator's walks stepped in a cooldown branch, then put back as the run left them: their
-    positions, steps and draws (a simulator's `branch`, `dew.rl.simulator.Branching`)."""
-    kept = walks.x.copy(), walks.steps.copy(), copy.deepcopy(walks.rng)
-    try:
-        yield
-    finally:
-        walks.x, walks.steps, walks.rng = kept
 
 
 @pytest.mark.parametrize("where", ["persistent", "local"])

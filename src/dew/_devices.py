@@ -599,7 +599,7 @@ def refuse_cpu_only_jax() -> None:
     """Stop a process whose JAX opened with no GPU on a machine with an NVIDIA GPU, with the
     install that fixes it where one would (`cpu_only_refusal`). It reads the devices JAX opened,
     so it asks once the process's XLA flags are set: `prepare_process` asks it, and `Trainer.fit`
-    for a program that never called that (`dew.training.runtime.ready_process`). JAX_PLATFORMS
+    for a program that never called that (`dew._process.ready_process`). JAX_PLATFORMS
     naming no GPU asks for the CPU, and is not refused."""
     import jax
 

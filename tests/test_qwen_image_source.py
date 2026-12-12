@@ -30,7 +30,6 @@ from model_support import attending
 from qwen_image_draws import pipeline_draw, prompts_of
 from reference_error import as_given, assert_as_exact, declared_seeds, indexed_recording, recording
 
-from dew.interop.diffusion import component_tensors, qwen_image_fields, qwen_image_path, read_transformer
 from dew.nn.backbones.qwen_image import QwenImageTransformer
 from dew.nn.inputs import DenoisingCondition
 
@@ -59,14 +58,6 @@ def nhwc[Array: (np.ndarray, jax.Array)](packed: Array, rows: int, columns: int)
 def packed_of(value: jax.Array) -> jax.Array:
     """`nhwc` inverted: the pipeline's packed rows."""
     return value.reshape(value.shape[0], -1, value.shape[-1])
-
-
-def transformer_case(source, name: str):
-    directory = source / name
-    config = json.loads((directory / "transformer" / "config.json").read_text())
-    model = QwenImageTransformer(**qwen_image_fields(config))
-    params, layouts = read_transformer(component_tensors(directory, "transformer"), qwen_image_path)
-    return model, params, layouts
 
 
 def judged(site: str, draw, dew, truth=None, leaves=None):
