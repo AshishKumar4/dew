@@ -1080,12 +1080,13 @@ class RmsBackward(_Relieved):
 
     def _get_heuristics_config(self, ba) -> ReverseConfig:
         # Four warps a `ROW_ELEMENTS` of a step's row elements (`_rms_backward`'s, a wide row's step its
-        # `WIDE_COLUMNS`), the nearest power of two, up to `WARPS`' most: four spilled a 4096-wide row's
-        # reverse on an H100 at 255 registers, eight held it in 165 (row 16057); a 2560-wide one four hold.
+        # `WIDE_COLUMNS`), the nearest power of two, from four up to `WARPS`' most: four spilled a 4096-wide
+        # row's reverse on an H100 at 255 registers, eight held it in 165 (row 16057); a 2560-wide one four
+        # hold, and four a narrow one's, whose share is a fraction of four (no shift by a negative count).
         rows, width = ba.arguments['x'].shape
         block = _row_block(width)
         share = 4 * block * (WIDE_COLUMNS if width > NARROW_WIDTH else width) / ROW_ELEMENTS
-        warps = min(WARPS[1], max(4, 1 << round(math.log2(share))))
+        warps = min(WARPS[1], 1 << round(math.log2(max(4, share))))
         return ReverseConfig(block, max(1, min(MAX_PROGRAMS, pl.cdiv(rows, block * ROW_BLOCKS))), warps)
 
     def variants(self, ba) -> tuple[ReverseConfig, ...]:

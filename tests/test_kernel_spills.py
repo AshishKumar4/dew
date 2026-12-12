@@ -205,14 +205,16 @@ def recurrent_ahead(kind: str) -> dict:
     jax.monitoring.register_event_duration_secs_listener(
         lambda event, seconds, *, fun_name=None, **_: events.append(fun_name)
         if event == "/jax/core/compile/jaxpr_to_mlir_module_duration" else None)
-    afresh = pallas_lowering.lower_unpipelined_jaxpr_to_module
+    # The unpipelined entry recurses to install the provider's lowering inputs.
+    # Count the actual module builder once per execution, including repeated builds of the same body.
+    afresh = pallas_lowering.lower_jaxpr_to_module
 
     def lowered_afresh(*args, **kwargs):
         lowered = afresh(*args, **kwargs)
         modules.append(hashlib.sha256(str(lowered.module).encode()).hexdigest())
         return lowered
 
-    pallas_lowering.lower_unpipelined_jaxpr_to_module = lowered_afresh
+    pallas_lowering.lower_jaxpr_to_module = lowered_afresh
     # Qwen3.5-4B's linear attention: 16 key heads and 32 value heads, each 128 wide, over a row of 4,096
     # tokens (a row of 12,288 certifies the same launches and steps the same config down).
     model = CausalTransformer(vocab_size=64, emb_features=512, num_layers=1, num_heads=4, head_dim=128,
@@ -247,7 +249,7 @@ def test_a_recurrent_step_is_lowered_once_cold_and_once_warm(tmp_path):
     runs = [fresh(RECURRENT_AHEAD, kind, cache_dir=cache, flags=flags) for kind in ("sm90", warm_on)]
     cold, warm = (run["events"] for run in runs)
     modules = runs[0]["modules"]
-    assert len(set(modules)) == len(modules), collections.Counter(modules).most_common(3)
+    assert modules and len(set(modules)) == len(modules), collections.Counter(modules).most_common(3)
     assert [run.count("jit(step)") for run in (cold, warm)] == [1, 1], (cold, warm)
     certified = [name for name in cold if name.startswith("jit(certified_")]
     assert certified and len(set(certified)) == len(certified), certified
