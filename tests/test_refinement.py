@@ -598,6 +598,32 @@ def decision_objective(refinement: RefinementLoss | None, *, scored=False, sibli
                              specials=Specials(None, 10, 0, "\x00", 255))
 
 
+def test_sampled_language_model_endpoints_follow_the_actual_decoder_outputs():
+    from dew.batch import LOOP_PASSES
+
+    loop = Loop(4, horizon=6, step_norm=False, sampler="spread",
+                rule=ResidualReads(1, TimeReads(3, shortcut=True), memory_lanes=2))
+    model = decoder(loop)
+    refining = LMObjective(model, 6, refinement=RefinementLoss(0.5, target="endpoints"),
+                           pass_weights={"first": 0.25}, token_accuracy=False)
+    variables = moved_reads(refining.init(jax.random.key(0)), 7)
+    tokens = {TEXT_KEY: ids(2, 7, seed=5)}
+    at = step(2)
+
+    def label(count):
+        only = LMObjective(model.with_passes(count, exits=False), 6, token_accuracy=False)
+        return ratio(only.loss(variables, tokens, at)[0]).total
+
+    first = label(1)
+    for count in (1, 3, 4):
+        stats, aux = refining.loss(variables, {**tokens, LOOP_PASSES: jnp.int32(count)}, at)
+        penalty = reported(aux)
+        want = 0.25 * first + 0.75 * label(count) + 0.5 * penalty.total
+        assert_fp32_reduction_bound(float(ratio(stats).total), float(want), float(want), 2 * 6)
+        if count == 1:
+            assert float(penalty.total) == 0
+
+
 def test_first_and_output_passes_keep_their_weights_at_every_drawn_depth():
     from dew.objectives.passes import PassWeights, weighed
 

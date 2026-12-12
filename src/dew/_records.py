@@ -546,7 +546,8 @@ def earlier_fields(value: JSON) -> JSON:
     return class_records(value, without_removed)
 
 
-def earlier_described_fields(value: JSON) -> JSON:
+def earlier_described_fields(value: JSON, *, scalar_class: tuple[str, Callable[[str], JSON]] | None = None
+                             ) -> JSON:
     """`value`, a data plan an earlier Dew saved, with each step description's fields its class lost since
     (`REMOVED_FIELDS`) left out: a description names its class by its dotted path beside its fields
     (`dew.data.plan.structured`), wherever it nests, a plan's step's configuration (`StepIdentity.config`,
@@ -568,6 +569,9 @@ def earlier_described_fields(value: JSON) -> JSON:
         if isinstance(held, list):
             return [described(entry) for entry in held]
         if isinstance(held, Mapping):
+            if scalar_class is not None and len(held) == 1 and isinstance(name := held.get("class"), str):
+                if (replacement := scalar_class[1](name)) is not None:
+                    return replacement
             return {key: described(entry) for key, entry in kept(held).items()}
         return held
 
@@ -577,6 +581,7 @@ def earlier_described_fields(value: JSON) -> JSON:
             return [planned(entry) for entry in held]
         if isinstance(held, Mapping):
             return {key: ([identity(step) for step in entry] if key == "steps" and isinstance(entry, list)
+                          else described(entry) if key == "stages" and isinstance(entry, list)
                           else planned(entry)) for key, entry in kept(held).items()}
         return held
 
@@ -590,7 +595,8 @@ def earlier_described_fields(value: JSON) -> JSON:
         # A declared identity (`StepIdentity.declared`, which a step's configuration then is too) is opaque,
         # whatever it spells (the API02 review: an identity naming a retired field read as JSON raised).
         if (not (isinstance(config, str) and config.startswith("{")
-                 and any(f'"{field}"' in config for field in named)) or config == step.get("declared")):
+                 and (any(f'"{field}"' in config for field in named) or
+                      (scalar_class is not None and scalar_class[0] in config))) or config == step.get("declared")):
             return planned(step)
         return {key: json.dumps(described(json.loads(config)), sort_keys=True) if key == "config"
                 else planned(entry) for key, entry in kept(step).items()}

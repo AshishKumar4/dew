@@ -41,9 +41,19 @@ def test_an_exact_data_resume_reconstructs_the_saved_dtype():
     with contextlib.closing(opening(np.dtype("bfloat16"))) as stream:
         next(stream)
         saved, expected = stream.get_state(), next(stream)["x"]
-    with contextlib.closing(opening(resolve_dtype("bfloat16"))) as resumed:
-        resumed.set_state(saved)
-        np.testing.assert_array_equal(next(resumed)["x"], expected)
+    # A previous writer described the same scalar by its JAX class in the step's structured config.
+    from dew import _position
+
+    old = _position.read(saved)
+    formerly = json.loads(json.dumps(old.plan))
+    identity = next(s for s in formerly["manifest"]["steps"] if s.get("declared") == "cast-field@1")
+    description = json.loads(identity["config"])
+    description["dtype"] = {"class": "jax.numpy.bfloat16"}
+    identity["config"] = json.dumps(description, sort_keys=True)
+    for position in (saved, _position.encode(dataclasses.replace(old, plan=formerly))):
+        with contextlib.closing(opening(resolve_dtype("bfloat16"))) as resumed:
+            resumed.set_state(position)
+            np.testing.assert_array_equal(next(resumed)["x"], expected)
     with contextlib.closing(opening(resolve_dtype("float32"))) as changed, pytest.raises(PlanChanged):
         changed.set_state(saved)
 

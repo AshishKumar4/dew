@@ -99,14 +99,27 @@ def earlier_readers(stages: Sequence[Stage],
     return tuple(held.values())
 
 
+def _dtype_class(named: str) -> dict[str, JSON] | None:
+    """Dtype of an exported JAX scalar class; ordinary classes carrying a dtype remain classes."""
+    if named.startswith("jax.numpy."):
+        scalar = vars(jax.numpy).get(named.removeprefix("jax.numpy."))
+        dtype = getattr(scalar, "dtype", None)
+        if isinstance(scalar, type(jax.numpy.float32)) and isinstance(dtype, np.dtype):
+            return {"dtype": str(dtype)}
+    return None
+
+
+def _earlier_fields(value: JSON) -> JSON:
+    return earlier_described_fields(moved_paths(value), scalar_class=("jax.numpy.", _dtype_class))
+
+
 def _read_saved(saved: Mapping[str, object],
                 earlier: Sequence[Callable[[JSON], JSON]] = ()) -> Mapping[str, object]:
     """A saved data plan in the shapes Dew describes now: its classes by the paths they have now
     (`moved_paths`, row 5996), their descriptions without the fields their classes lost since
     (`earlier_described_fields`, row 11938), and descriptions of classes the live steps' classes read as
     they are now (`earlier`, `ReadsEarlier`, row 6140)."""
-    read = record(earlier_described_fields(moved_paths(json_value(saved, "saved data plan"))),
-                  "saved data plan")
+    read = record(_earlier_fields(json_value(saved, "saved data plan")), "saved data plan")
     for reader in earlier:
         read = record(reader(json_value(read, "saved data plan")), "saved data plan")
     return read
@@ -564,10 +577,8 @@ def _described(value, walking: tuple[int, ...] = ()) -> tuple[JSON, bool]:
         case np.dtype():
             return {"dtype": str(value)}, True
     if isinstance(value, type):
-        if isinstance(value, type(jax.numpy.float32)) and isinstance(
-                dtype := getattr(value, "dtype", None), np.dtype):
-            return {"dtype": str(dtype)}, True
-        return {"class": f"{value.__module__}.{value.__qualname__}"}, True
+        named = f"{value.__module__}.{value.__qualname__}"
+        return _dtype_class(named) or {"class": named}, True
     if inspect.ismethod(value):
         # A bound method computes what its object's configuration says.
         of, alone = _described(value.__self__, walking)
@@ -809,7 +820,7 @@ def same_order(saved: str, current: str) -> bool:
     pool compares its processes' orders (`Plan.identity`)."""
     if saved == current:
         return True
-    earlier = earlier_described_fields(moved_paths(json.loads(saved)))
+    earlier = _earlier_fields(json.loads(saved))
     return unplaced(earlier) == unplaced(json.loads(current))
 
 
