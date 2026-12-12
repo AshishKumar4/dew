@@ -242,8 +242,9 @@ def recipe_truth(group_blocks, wide=jnp.float64) -> callable:
         return group[None, :] == jnp.arange(ends.shape[0])[:, None]
 
     def products(lhs, matrices, owned):
-        return sum(jnp.where(owned[group][:, None], jnp.matmul(lhs, matrices[group], precision="highest"), 0)
-                   for group in range(matrices.shape[0]))
+        return functools.reduce(jnp.add, (
+            jnp.where(owned[group][:, None], jnp.matmul(lhs, matrices[group], precision="highest"), 0)
+            for group in range(matrices.shape[0])))
 
     @jax.custom_vjp
     def run(x, w, blocks_of):
