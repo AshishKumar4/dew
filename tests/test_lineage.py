@@ -176,59 +176,79 @@ def test_a_release_naming_code_of_its_own_is_refused_though_a_lineage_states_its
             Pretrained.load(release, dtype="float32", text_only=text_only)
 
 
-def test_a_source_prefers_its_portable_tokenizer_and_scopes_trust_to_the_reader(tmp_path):
+def test_a_source_prefers_its_portable_tokenizer_and_scopes_trust_to_the_reader(tmp_path, monkeypatch):
+    import os
     import subprocess
     import sys
 
-    from dew.data.text import load_tokenizer
-    from dew.decision.objective import tokenizer_of
-    from dew.inference.tasks import RunProcessor, recorded_files
+    import huggingface_hub.constants as hub
 
-    root = Path(shutil.copytree(SOURCE, tmp_path / "source"))
-    config = root / "tokenizer_config.json"
-    compatible = root / "tokenizer-compat"
-    compatible.mkdir()
-    for file in (config, root / "tokenizer.json"):
-        shutil.copy(file, compatible)
+    from dew.data.text import HFTokenizer, load_tokenizer
+    from dew.decision.objective import tokenizer_of
+    from dew.inference.tasks import RunProcessor, recorded_files, recorded_tokenizer
+
+    cache, repo = tmp_path / "first", "offline/reader"
+    monkeypatch.setattr(hub, "HF_HUB_CACHE", str(cache))
+    monkeypatch.setattr(hub, "HF_HUB_OFFLINE", True)
+    snapshots = cache / "models--offline--reader" / "snapshots"
+    source = snapshots / ("c" * 40) / "model"
+    shutil.copytree(SOURCE, source)
+    config = source / "tokenizer_config.json"
     local = json.loads(config.read_text())
     local.update(tokenizer_class="LocalTokenizer", auto_map={"AutoTokenizer": [None, "local.LocalTokenizer"]})
     config.write_text(json.dumps(local))
-    module = root / "local.py"
-    module.write_text("from transformers import GemmaTokenizer\n"
-                      "class LocalTokenizer(GemmaTokenizer):\n"
-                      "    def encode(self, *args, **kwargs): return [13]\n")
-    portable = Pretrained.load(root, text_only=True, weights=False).processor
-    assert portable is not None
-    expected = load_tokenizer(str(SOURCE), local_files_only=True)
-    assert portable.reference is load_tokenizer(str(compatible), local_files_only=True)
-    assert portable.reference(text="hello")["input_ids"] == expected("hello")["input_ids"]
-    shutil.rmtree(compatible)
-    custom = Pretrained.load(root, text_only=True, weights=False, trust_remote_code=True).processor
-    trusted = load_tokenizer(str(root), local_files_only=True, trust_remote_code=True)
-    assert custom is not None and custom.reference is trusted and trusted.encode("hello") == [13]
-    reader = tokenizer_of(custom)
-    assert reader is not None and reader.encode("hello") == [13]
-    # Transformers can still load tokenizer.json with its generic backend, without the subclass.
-    standard = load_tokenizer(str(root), local_files_only=True)
-    safe = Pretrained.load(root, text_only=True, weights=False, trust_remote_code=False).processor
-    assert safe is not None and safe.reference is standard
-    assert standard.encode("hello") == expected.encode("hello") != [13]
-    tokenized = tokenizer_of(safe)
-    assert tokenized is not None and tokenized.encode("hello") == standard.encode("hello")
+    (source / "local.py").write_text("from transformers import GemmaTokenizer\n"
+                                    "class LocalTokenizer(GemmaTokenizer):\n"
+                                    "    def encode(self, *args, **kwargs): return [13]\n")
+    alternate = snapshots / ("d" * 40) / "model"
+    shutil.copytree(source, alternate)
+    portable = alternate / "tokenizer-compat"
+    portable.mkdir()
+    for file in ("tokenizer.json", "tokenizer_config.json"):
+        shutil.copy(SOURCE / file, portable)
 
+    def read(path, *, trust=False):
+        processor = Pretrained.load(repo, revision=path.parent.name, subfolder="model", text_only=True,
+                                    weights=False, trust_remote_code=trust).processor
+        assert processor is not None
+        reader = tokenizer_of(processor)
+        assert isinstance(reader, HFTokenizer)
+        return processor.reference, reader
+
+    expected = load_tokenizer(str(SOURCE), local_files_only=True).encode("hello")
+    local_reader, standard = read(alternate)
+    assert local_reader is load_tokenizer(str(portable), local_files_only=True)
+    assert standard.encode("hello") == expected
+    loaded, custom = read(source, trust=True)
+    assert loaded is load_tokenizer(str(source), local_files_only=True, trust_remote_code=True)
+    assert custom.encode("hello") == [13]
+    ordinary, safe = read(source)
+    assert ordinary is load_tokenizer(str(source), local_files_only=True)
+    assert safe.encode("hello") == expected != [13]
+
+    def recorded(tokenizer):
+        run = RunProcessor(tokenizer)
+        return recorded_tokenizer(run), recorded_files(run), getattr(tokenizer, "subfolder", None)
+
+    manifest = json.dumps([recorded(custom), recorded(standard)])
+    other = cache.rename(tmp_path / "second")
     restore = """import json, sys
 import pytest
 from dew.data.text import tokenizer_for
 from dew.registry import trust_sources
-name, record = sys.argv[1:]
-files = json.loads(record)
+def opened(entry):
+    name, files, folder = entry
+    return tokenizer_for(name, files=files, **({"subfolder": folder} if folder else {})).encode("hello")
+custom, portable = json.loads(sys.argv[1])
+expected = json.loads(sys.argv[3])
+assert opened(portable) == expected
 with pytest.raises(ValueError):
-    tokenizer_for(name, files=files).encode("hello")
-trust_sources((name,))
-assert tokenizer_for(name, files=files).encode("hello") == [13]
+    opened(custom)
+trust_sources((sys.argv[2],))
+assert opened(custom) == [13] and opened(portable) == expected
 """
-    manifest = json.dumps(recorded_files(RunProcessor(reader)))
-    subprocess.run([sys.executable, "-c", restore, str(root), manifest], check=True)
+    subprocess.run([sys.executable, "-c", restore, manifest, repo, json.dumps(expected)], check=True,
+                   env={**os.environ, "HF_HUB_CACHE": str(other), "HF_HUB_OFFLINE": "1"})
 
 
 def test_a_lineage_candidate_computing_a_releases_logits_and_not_its_gradients_is_not_verified():
