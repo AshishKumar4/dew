@@ -142,7 +142,6 @@ from dew.data.pipeline import (
     Shuffle,
     Slice,
     Stage,
-    TokenBudget,
     TokenSplit,
     Windows,
     Workers,
@@ -1035,7 +1034,7 @@ def _repeated(rows: Rows, epochs: int | None, name: str, loading: Loading, *, re
     each pass afresh (`reseed`) as Grain's does, unless it stands for a repeat of a stream, whose
     passes replay the first. An endless repeat of a pass that holds nothing is refused, as it
     would read nothing forever: an indexed pass by its length, a stream's when a pass ends without
-    a row and nothing before the repeat drops one, or none before it varies (`certain`, `_varies`: its
+    a row and nothing before the repeat drops one, or none before it varies (`certain`: its
     passes replay the first, its shuffles and its share's cut alike): a share whose records a filter or
     a rejecting step keeps none of, which read on forever. A pass a step emptied that may yield rows next
     time (a fetch that failed for now, a draw, `varying` naming those steps) is read on, saying so at each
@@ -1950,7 +1949,7 @@ class _Build:
 
     def barren_bound(self, pipeline: Pipeline, passes: tuple[int, int] | None, ran: int,
                      partition: DataPartition) -> Streak | None:
-        """`_barren_bound` of `pipeline`'s stages for `partition`'s share (`cut_after`)."""
+        """The rejection bound for this stage and the share its root deals."""
         return barren_bound(pipeline.stages, passes, ran, self.cut_after(partition))
 
     def stage(self, rows: Rows, stage: Stage, pipeline: Pipeline, partition: DataPartition, at: int) -> Rows:
@@ -1965,7 +1964,7 @@ class _Build:
             return self.block_shuffle(rows, stage, blocks, pipeline, partition)
         if isinstance(stage, Repeat):
             # A stream's passes replay its first (`PassesIterator`), its shuffles and its share's cut alike:
-            # only a step that varies (`_varies`) may make another row on a later pass.
+            # only a step that varies may make another row on a later pass.
             before = pipeline.stages[:at]
             moving = tuple(_identity(written).name for written in before if varies(written))
             certain = not any(_drops(written) for written in before) or not moving
@@ -2098,7 +2097,7 @@ class _Build:
         """`rows`, read by this corpus's loading workers (`pool`), each handing on every row with
         a marker in place of each record its steps dropped, which the reading process drops here,
         before the stage at `at` (`_counts_rows`), counting each by its reason, and refusing a run of
-        rejections of inputs read in order two passes long (`_barren_bound`, `Streak`) as certain to go on
+        rejections of inputs read in order two passes long (`Streak`) as certain to go on
         forever."""
         # A worker hands on its rows and markers a share's batch count at a time, the fields that
         # stack stacked as a batch's are, as many groups in flight as it had batches; an elastic read's

@@ -47,15 +47,14 @@ def barren_bound(stages: Sequence[Stage], passes: tuple[int, int] | None, ran: i
     eligible = (Shuffle, Slice, Limit, Map, MapWithIndex, Filter, Prefetch, Workers, Artifact)
     if not rows or not all(isinstance(stage, eligible) for stage in before):
         return None
-    if any(not isinstance(stage, (Map, Filter, Prefetch)) or _volatile(stage) for stage in stages[at + 1:ran]):
+    if any(not isinstance(stage, (Map, Filter, Prefetch)) or _volatile(stage)
+           for stage in stages[at + 1:ran]):
         return None
     shuffled, certain = False, True
     for stage in before:
         if isinstance(stage, Shuffle):
             shuffled = True
-        elif varies(stage):
-            certain = False
-        elif shuffled and isinstance(stage, (Slice, Limit)):
+        elif varies(stage) or (shuffled and isinstance(stage, (Slice, Limit))):
             certain = False
     if certain and (not shuffled or shares == 1):
         return Streak(rows)
