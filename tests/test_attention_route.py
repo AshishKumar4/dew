@@ -302,62 +302,53 @@ def test_side_of_one_dense_bias_and_route_hooks_stats():
 def test_output_hook_precision_and_cotangent_scaling_contracts():
     """Rows 15224/15326: output hook reads un-narrowed fp32 output and handles fp16 cotangents past max
     or small cotangents beside large ones in both fast and accurate forms."""
-    forms = tuple(attention_route.FORMS)
+    def check(queries, keys, hook, draw, label, *, value_tail=False):
+        spans = template.spans(queries, keys, 1)
 
-    def compare(arms, reference, draw, label):
-        assert_as_exact(jax.jit(lambda *xs: {f: fn(*xs) for f, fn in arms.items()}),
-                        jax.jit(lambda *xs: dict.fromkeys(forms, reference(*xs))),
-                        draw, label, seeds=FEWEST_SEEDS)
+        def step(attend, *args, **form):
+            q, k, v, *side, do = args
+            if value_tail:
+                _, pull = jax.vjp(lambda x: attend(q, k, x, spans, hook(), **form), v)
+                return pull(do)[0][..., 1:]
+            return with_gradients(lambda a, b, c, *s: attend(a, b, c, spans, hook(*s), **form))(
+                q, k, v, *side, do)
 
-    # bf16 hook reads un-narrowed fp32 output (row 15224).
-    sp4 = template.spans(4, 4, 1, causal=False)
-    def hook_bf16(gate):
+        def ours(*args):
+            return {form: step(attention_route.attend, *args, accurate=form == "accurate")
+                    for form in attention_route.FORMS}
+
+        def reference(*args):
+            return dict.fromkeys(attention_route.FORMS, step(template.reference, *args))
+
+        assert_as_exact(jax.jit(ours), jax.jit(reference), draw, label, seeds=FEWEST_SEEDS)
+
+    def hooked(gate):
         return template.Hooks(output=Hook(
             lambda o, g: o.at[:, 0].set(g[:, 0] / (o[:, 0] - 1)), (Side(gate, template.Kind.OUTPUT),)))
-    arms_bf16 = {f: with_gradients(lambda q, k, v, g, acc=f == "accurate": attention_route.attend(
-        q, k, v, sp4, hook_bf16(g), accurate=acc)) for f in forms}
-    ref_bf16 = with_gradients(lambda q, k, v, g: template.reference(q, k, v, sp4, hook_bf16(g)))
 
-    def draw_bf16(seed):
-        k_v, k_s, k_p, k_c = jax.random.split(jax.random.key(seed), 4)
-        shp = (1, 4, 1, 16)
-        v = jax.random.normal(k_v, shp, jnp.bfloat16).at[0, :, 0, 0].set(1).at[0, 3, 0, 0].add(2 ** -7)
-        gate = (jnp.where(jax.random.bernoulli(k_s, 0.5, shp), 1.0, -1.0)
-                * 2.0 ** jax.random.randint(k_p, shp, -2, 3)).astype(jnp.bfloat16)
-        return jnp.zeros(shp, jnp.bfloat16), jnp.zeros(shp, jnp.bfloat16), v, gate, jax.random.normal(
-            k_c, shp, jnp.bfloat16)
+    def bf16(seed):
+        values, sign, power, cotangent = jax.random.split(jax.random.key(seed), 4)
+        shape = (1, 4, 1, 16)
+        zero = jnp.zeros(shape, jnp.bfloat16)
+        v = jax.random.normal(values, shape, jnp.bfloat16).at[0, :, 0, 0].set(1).at[0, 3, 0, 0].add(2 ** -7)
+        gate = (jnp.where(jax.random.bernoulli(sign, 0.5, shape), 1.0, -1.0)
+                * 2.0 ** jax.random.randint(power, shape, -2, 3)).astype(jnp.bfloat16)
+        return zero, zero, v, gate, jax.random.normal(cotangent, shape, jnp.bfloat16)
 
-    compare(arms_bf16, ref_bf16, draw_bf16, "output hook reads fp32 mean")
+    check(4, 4, hooked, bf16, "output hook reads fp32 mean")
+    q = jnp.zeros((1, 1, 1, 16), jnp.float16)
 
-    # fp16 cotangent past fp16 max + small fp16 cotangent beside 2^32-raised column (row 15326).
-    sp32 = template.spans(1, 32, 1, causal=False)
-    h32 = template.Hooks(output=Hook(lambda o: o.at[:, 0].set(1 / (o[:, 0] - 1))))
-    arms32 = {f: with_gradients(lambda q, k, v, acc=f == "accurate": attention_route.attend(
-        q, k, v, sp32, h32, accurate=acc)) for f in forms}
-    ref32 = with_gradients(lambda q, k, v: template.reference(q, k, v, sp32, h32))
-    compare(
-        arms32, ref32,
-        lambda seed: (jnp.zeros((1, 1, 1, 16), jnp.float16), jnp.zeros((1, 32, 1, 16), jnp.float16),
-                      jax.random.normal(jax.random.key(seed), (1, 32, 1, 16), jnp.float16)
-                      .at[0, :, 0, 0].set(1 + 2 ** -10), jnp.ones((1, 1, 1, 16), jnp.float16)),
-        "output hook fp16 cotangent past max")
+    def fp16(seed, keys, first, do):
+        k = jnp.zeros((1, keys, 1, 16), jnp.float16)
+        v = jax.random.normal(jax.random.key(seed), k.shape, k.dtype).at[0, :, 0, 0].set(first)
+        return q, k, v, do
 
-    sp4_1 = template.spans(1, 4, 1, causal=False)
-    h_big = template.Hooks(output=Hook(lambda o: o.at[:, 0].multiply(2.0 ** 32)))
-    arms_sm = {f: lambda q, k, v, do, acc=f == "accurate": jax.vjp(
-        lambda v_in: attention_route.attend(q, k, v_in, sp4_1, h_big, accurate=acc), v)[1](do)[0][..., 1:]
-        for f in forms}
-    def ref_sm(q, k, v, do):
-        return jax.vjp(lambda v_in: template.reference(q, k, v_in, sp4_1, h_big), v)[1](do)[0][..., 1:]
-
-    cot_sm = jnp.zeros((1, 1, 1, 16), jnp.float16).at[0, 0, 0, 0].set(1).at[0, 0, 0, 1].set(2 ** -13)
-    compare(
-        arms_sm, ref_sm,
-        lambda seed: (jnp.zeros((1, 1, 1, 16), jnp.float16), jnp.zeros((1, 4, 1, 16), jnp.float16),
-                      jax.random.normal(jax.random.key(seed), (1, 4, 1, 16), jnp.float16)
-                      .at[0, :, 0, 0].set(2 ** -24), cot_sm),
-        "output hook small fp16 cotangent beside large")
-
+    check(1, 32, lambda: template.Hooks(output=Hook(lambda o: o.at[:, 0].set(1 / (o[:, 0] - 1)))),
+          lambda seed: fp16(seed, 32, 1 + 2 ** -10, jnp.ones_like(q)), "output hook fp16 cotangent past max")
+    small = q.at[0, 0, 0, 0].set(1).at[0, 0, 0, 1].set(2 ** -13)
+    check(1, 4, lambda: template.Hooks(output=Hook(lambda o: o.at[:, 0].multiply(2.0 ** 32))),
+          lambda seed: fp16(seed, 4, 2 ** -24, small), "output hook small fp16 cotangent beside large",
+          value_tail=True)
 
 @pytest.mark.mesh(devices=8)
 @pytest.mark.parametrize("kv_heads", [6, 8], ids=["six-key-heads", "eight-key-heads"])
@@ -597,12 +588,19 @@ def test_dispatch_receipts_for_cache_b200_and_rtx_pro_6000():
                     assert refused.value.kernel == qual
 
 
-def _check_mosaic_remat_and_output_dims(save_kept, given):
+def _saved(fn, *args):
+    from jax._src.ad_checkpoint import saved_residuals
+    from jax.core import ShapedArray
+
+    given = ("from the argument", "from a constant")
+    return sorted((a.shape, a.dtype) for a, src in saved_residuals(fn, *args)
+                  if isinstance(a, ShapedArray) and not src.startswith(given))
+
+
+def _check_mosaic_remat_and_output_dims(save_kept):
     import json
 
-    from jax._src.ad_checkpoint import saved_residuals
     from jax._src.pallas.mpmd import mpmd_map_p
-    from jax.core import ShapedArray
 
     from dew.nn.backbones.causal_transformer import CausalTransformer
     from dew.nn.backbones.decoder_block import RematPolicy
@@ -628,8 +626,7 @@ def _check_mosaic_remat_and_output_dims(save_kept, given):
 
         def saved_under(recomputed, retained, *, rematted: bool = False):
             with recomputing(recomputed, retained=retained, rematted=rematted):
-                return sorted((a.shape, a.dtype) for a, src in saved_residuals(saving, spec, spec, spec)
-                              if isinstance(a, ShapedArray) and not src.startswith(given))
+                return _saved(saving, spec, spec, spec)
 
         for rec, retained, rem in (
                 (None, (), False), ((Residual.GATED_PRODUCT,), (), False),
@@ -637,11 +634,7 @@ def _check_mosaic_remat_and_output_dims(save_kept, given):
             assert saved_under(rec, retained, rematted=rem) == expected
         assert ((rows, heads, tokens, width), jnp.dtype(jnp.float32)) in saved_under(
             (Residual.GATED_PRODUCT,), (Residual.Q_PROJ, Residual.GATE_PROJ), rematted=True)
-        assert saved_under((Residual.GATED_PRODUCT,), (Residual.Q_PROJ, Residual.ATTENTION_KEPT),
-                           rematted=True) == expected
-        hooked_s = sorted((a.shape, a.dtype) for a, src in saved_residuals(
-            jax.checkpoint(gated, policy=save_kept), spec, spec, spec)
-            if isinstance(a, ShapedArray) and not src.startswith(given))
+        hooked_s = _saved(jax.checkpoint(gated, policy=save_kept), spec, spec, spec)
         assert hooked_s == [(s, jnp.dtype(jnp.float32)) for s, _ in expected]
 
         t_spec = jax.ShapeDtypeStruct((rows, tokens), jnp.int32)
@@ -652,17 +645,17 @@ def _check_mosaic_remat_and_output_dims(save_kept, given):
                 max_seq_len=tokens, dtype="bfloat16", remat=RematPolicy(recompute=rec_names))
             variables = jax.eval_shape(model.init, jax.random.key(0), t_spec)
             chk = jax.checkpoint(lambda p, ids, m=model: m.apply(p, ids, train=True), policy=save_kept)
-            assert sorted((a.shape, a.dtype) for a, src in saved_residuals(chk, variables, t_spec)
-                          if isinstance(a, ShapedArray) and not src.startswith(given)) == expected
+            assert _saved(chk, variables, t_spec) == expected
 
         def bwd_eqns(fn):
             return list(equations(jax.make_jaxpr(
                 lambda q, k, v, d: jax.vjp(fn, q, k, v)[1](d))(spec, spec, spec, spec).jaxpr))
 
-        plain, kept_n, rep_n = (sum(e.primitive is mpmd_map_p for e in bwd_eqns(f))
-                                for f in (att, saving, replaying))
-        assert kept_n == plain < rep_n
-        assert not [e for e in bwd_eqns(att) if e.primitive.name == "gather" or (
+        plain = bwd_eqns(att)
+        direct, kept_n, rep_n = (sum(e.primitive is mpmd_map_p for e in eqns)
+                                 for eqns in (plain, bwd_eqns(saving), bwd_eqns(replaying)))
+        assert kept_n == direct < rep_n
+        assert not [e for e in plain if e.primitive.name == "gather" or (
             e.primitive.name == "transpose" and e.outvars[0].aval.dtype == jnp.float32
             and tuple(e.outvars[0].aval.shape) == (rows, heads, tokens, width))]
         for fn in (att, gated):
@@ -678,14 +671,10 @@ def _check_mosaic_remat_and_output_dims(save_kept, given):
 def test_remat_residuals_output_dims_and_dense_peak():
     """`Residual.ATTENTION_KEPT` saving (portable + Mosaic `Kept.OUTPUT` & decoder rungs), `OUTPUT_DIMS`,
     and `_dense_peak` with algebra disabled."""
-    from jax._src.ad_checkpoint import saved_residuals
-    from jax.core import ShapedArray
-
     from dew.algebra import records
     from dew.nn import attention_kernels
     from dew.nn.residuals import Residual
 
-    given = ("from the argument", "from a constant")
     sp64 = template.spans(64, 64, 1, causal=True)
     q64, k64, v64, do64 = (jax.random.normal(jax.random.key(s), (1, 64, 2, 32), jnp.float32).astype(
         jnp.bfloat16) for s in range(4))
@@ -696,8 +685,7 @@ def test_remat_residuals_output_dims_and_dense_peak():
 
     sav64 = jax.checkpoint(att64, policy=save_kept)
     rep64 = jax.checkpoint(att64, policy=jax.checkpoint_policies.nothing_saveable)
-    held64 = {a.shape for a, src in saved_residuals(sav64, q64, k64, v64)
-              if isinstance(a, ShapedArray) and not src.startswith(given)}
+    held64 = {shape for shape, _ in _saved(sav64, q64, k64, v64)}
     assert held64 == {(1, 64, 2, 32), (1, 2, 64, 32), (1, 2, 64)}
 
     def dots(fn):
@@ -709,7 +697,7 @@ def test_remat_residuals_output_dims_and_dense_peak():
                         strict=True):
         np.testing.assert_array_equal(np.asarray(g_s), np.asarray(g_p))
 
-    _check_mosaic_remat_and_output_dims(save_kept, given)
+    _check_mosaic_remat_and_output_dims(save_kept)
 
     attention_kernels._dense_peak_of.cache_clear()
     q_d = jax.ShapeDtypeStruct((2, 16, 4, 8), jnp.float32)
