@@ -1478,13 +1478,15 @@ def mxfp8_product(lhs: MxFp8, matrices: MxFp8, group_blocks: jax.Array, *, out_d
     return out
 
 
-def mxfp8_takes(lhs: Laid, matrices: Laid, group_blocks: jax.Array, *, whole: bool,
+def mxfp8_takes(lhs: Laid, matrices: Laid, group_blocks: jax.Array, *, out_dtype, whole: bool,
                 interpret_on_cpu: bool = False) -> bool:
-    """Whether `mxfp8_product` runs the template on operands laid as `lhs` and `matrices` (their codes and
-    scales abstract, `MxFp8.laid`), placed `whole` (`launched_whole` of their sources), decided as its
-    selector decides and published nowhere: a caller forms its operands' codes only on the route that reads
-    them, its other route's operands its own (`projections._mx_backward`'s dequantized kernel gradient)."""
-    case = _scaled(lhs, matrices, group_blocks, MXFP8, interpret_on_cpu, whole=whole).case
+    """Whether `mxfp8_product` into `out_dtype` runs the template on operands laid as `lhs` and `matrices`
+    (their codes and scales abstract, `MxFp8.laid`), placed `whole` (`launched_whole` of their sources),
+    decided as its selector decides and published nowhere: a caller forms its operands' codes only on the
+    route that reads them, its other route's operands its own (`projections._mx_backward`'s dequantized
+    kernel gradient)."""
+    case = _scaled(lhs, matrices, group_blocks, MXFP8, interpret_on_cpu, dtypes=(jnp.dtype(out_dtype),),
+                   whole=whole).case
     return selection.decided(MXFP8, case).kernel == 'mosaic'
 
 

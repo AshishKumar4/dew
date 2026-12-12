@@ -579,7 +579,8 @@ def _mx_backward(out_dtype, interpret, residuals, cotangent):
     one = _one_group_tokens(x, group_blocks)
     tokens = cotangent[None]
     if one is not None and mxfp8_takes(MxFp8.laid(x, transpose=True), MxFp8.laid(tokens, transpose=True),
-                                       one[1], whole=launched_whole(x, tokens), interpret_on_cpu=interpret):
+                                       one[1], out_dtype=w.dtype, whole=launched_whole(x, tokens),
+                                       interpret_on_cpu=interpret):
         # The template's product over the tokens, whose operands alone are quantized to codes.
         live, blocks = one
         rows, kept = MxFp8.quantized(x, transpose=True), MxFp8.quantized(tokens, transpose=True, live=live)
