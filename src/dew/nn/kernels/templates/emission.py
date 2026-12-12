@@ -67,12 +67,11 @@ from dew.nn.kernels.templates.operation_work import (
     ACCURATE_FORMS,
     APPROXIMATE_FORMS,
     APPROXIMATED,
+    ELEMENTWISE,
     FREE,
     IEEE_DIVISION,
     KERNEL_FORMS,
-    OPERATIONS,
     REDUCTIONS,
-    SPECIAL_FUNCTIONS,
     elements_of,
     operation_work,
 )
@@ -124,7 +123,7 @@ def emitted(body: jax_core.Jaxpr, warpgroups: int, axis: str | None, *, device: 
     root = layouts(body) if kernel else provenance.Layouts()
     shared = _Shared(forms, Arrivals(), issued, cluster,
                      congruent=provenance.congruences(body) if kernel else {},
-                     indexed=provenance.indexed(body, _ELEMENTWISE) if kernel else frozenset(),
+                     indexed=provenance.indexed(body, ELEMENTWISE) if kernel else frozenset(),
                      control=None if architecture is None else architecture.control, threads=threads)
     # Each warpgroup's place: its CTA's index along each cluster axis, its own along `axis`.
     places: list[dict[Hashable, int]] = [
@@ -235,11 +234,6 @@ _ISSUED = object()
 """Whether a consumer's share issues its products, as a count holds the predicate (`derivative_kinds.Issued`'s
 mark, `mosaic.Issuer.issued_unless`) and the branch index a conditional on it converts it to: the
 conditional's arms each taken at their share of the walk's steps (`_Counting.cond`)."""
-
-
-_ELEMENTWISE = OPERATIONS | SPECIAL_FUNCTIONS | {lax.convert_element_type_p, lax.select_n_p,
-                                                   lax.integer_pow_p}
-"""The operations whose output an array's one layout its operands' holds (`provenance.layouts`)."""
 
 
 TRITON_FORMS: Mapping = {**{function: Work(exponentials=1) for function in APPROXIMATED},
@@ -354,7 +348,7 @@ def _in_place(equation, dying: set, words: Callable, laid: Mapping) -> int:
         layout = laid.get(output)
         same = layout is not None and isinstance(operand, jax_core.Var) and laid.get(operand) == layout
         return words(operand) if same and operand in last else 0
-    if primitive not in _ELEMENTWISE or len(equation.outvars) != 1:
+    if primitive not in ELEMENTWISE or len(equation.outvars) != 1:
         return 0
     shape = getattr(equation.outvars[0].aval, "shape", ())
     if not shape:
@@ -1894,7 +1888,7 @@ def _platform_branch(platforms) -> int:
 def layouts(jaxpr) -> provenance.Layouts:
     """Each array value of a Mosaic GPU kernel's body whose register layout its provenance names
     (`provenance.layouts`), its elementwise operations and reductions the count's."""
-    return provenance.layouts(jaxpr, _ELEMENTWISE, REDUCTIONS)
+    return provenance.layouts(jaxpr, ELEMENTWISE, REDUCTIONS)
 
 
 _REDUCTION_PARAMS = ("axes", "accumulator_ilp", "out_sharding")
@@ -1958,7 +1952,7 @@ def _laid_reduction(layout: fragments.TiledLayout, value, axes: Sequence[int], t
                 shuffles=rounds * words * threads)
 
 
-_ARITHMETIC = OPERATIONS | REDUCTIONS | SPECIAL_FUNCTIONS | {lax.convert_element_type_p, lax.atan2_p}
+_ARITHMETIC = ELEMENTWISE | REDUCTIONS
 """The primitives a kernel body's count prices by `operation_work`: its elementwise arithmetic, a product
 apart (`_Counting.equation`'s, a TPU core's)."""
 
