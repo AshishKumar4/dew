@@ -177,74 +177,65 @@ class Report:
 
 def reports(estimates: dict[str, str], binaries: list[assembled.Binary],
             modules: dict[str, str] | None = None) -> list[Report]:
-    """Each kernel's `Report` of its total shared memory from its binary (`binaries`, `assembled.binaries`)
-    and tensor memory from its resource estimate (`estimates`, Pallas's printed `Resources`, its module's,
-    `_estimates`), paired by the kernel's name and launch (`assembled.launch_name`), with its module
-    (`modules`, its kernel hash): its registers and spills are its PTX's as the GPU compiles it
-    (`inherited`), or, for a Pallas-Triton template binary (`Binary.kind == "triton"`), its cubin's own
-    shared memory, registers and stack frame (row 7263: Triton prints no Mosaic resource estimate or PTX;
-    TMEM is 0 only where its decoded SASS proves `uses_tmem is False`). An estimate past the shared memory
-    its binary's launch asks for, or none where it asks for some, is another kernel's, and raises, as two
-    binaries of one launch do."""
-    mosaic_found: dict[str, assembled.Binary] = {}
-    triton_found: dict[str, assembled.Binary] = {}
+    """Join Mosaic resource estimates to binaries by body. A Triton launch has no estimate,
+    so its own cubin supplies the register and spill counts and disassembly must rule out TMEM."""
+    indexed: dict[tuple[bool, str], assembled.Binary] = {}
     for binary in binaries:
-        if binary.kind == "triton":
-            key = assembled.launch_name(binary.kernel, binary.launch, binary.index)
-            if triton_found.setdefault(key, binary) != binary:
-                raise ValueError(f"two binaries of {key}")
-        else:
-            key = assembled.launch_name(binary.kernel, binary.launch)
-            if mosaic_found.setdefault(key, binary) != binary:
-                raise ValueError(f"two binaries of {key}")
-    found_reports = []
-    for name in sorted(set(estimates) | set(mosaic_found)):
-        text, binary = estimates.get(name, ""), mosaic_found.get(name)
-        shared, tmem = SHARED.search(text), TENSOR_MEMORY.search(text)
-        if shared and binary is not None and binary.shared is not None and not (
-                int(shared.group(1)) <= binary.shared
-                and (int(shared.group(1)) > 0 or binary.shared == 0)):
-            raise ValueError(f"{name}'s estimate of {shared.group(1)} shared bytes pairs with a binary "
-                             f"whose launch asks for {binary.shared}: the estimate is another kernel's")
-        # A kernel no binary carries is no compiled kernel, whatever its PTX's compile says.
+        triton = binary.kind == "triton"
+        name = assembled.launch_name(binary.kernel, binary.launch, binary.index if triton else None)
+        if indexed.setdefault((triton, name), binary) != binary:
+            raise ValueError(f"two binaries of {name}")
+
+    found = []
+    for triton, name in sorted(indexed.keys() | {(False, name) for name in estimates}):
+        binary = indexed.get((triton, name))
+        estimate = estimates.get(name, "")
+        shared = SHARED.search(estimate)
+        tmem = TENSOR_MEMORY.search(estimate)
+        columns = sum(map(int, tmem.groups())) if tmem else None
+        if triton:
+            columns = 0 if binary is not None and binary.uses_tmem is False else None
+        elif shared and binary is not None and binary.shared is not None:
+            size = int(shared.group(1))
+            if size > binary.shared or (not size and binary.shared):
+                raise ValueError(f"{name}'s estimate of {size} shared bytes cannot describe "
+                                 f"a binary asking for {binary.shared}")
         unread = tuple(field for field, read in (
-            ("shared bytes", shared is not None and binary is not None and binary.shared is not None),
-            ("tensor memory columns", tmem), ("binary", binary),
+            ("shared bytes", (triton or shared) and binary is not None and binary.shared is not None),
+            ("tensor memory columns", columns is not None), ("binary", binary),
             ("machine code", binary is None or binary.sass is not None)) if not read)
+        module = None if triton else (modules or {}).get(name)
         kernel, launch, _ = assembled.kernel_of(name)
-        found_reports.append(Report(
-            kernel, binary.shared if binary is not None else None,
-            sum(map(int, tmem.groups())) if tmem else None,
-            None, None, unread, (modules or {}).get(name), launch,
-            sass=tuple(binary.sass or ()) if binary is not None else (),
-            launched=binary.launched if binary is not None else None,
-            binary_registers=binary.registers if binary is not None else None,
-            binary_spilled=binary.spills if binary is not None else None,
-            binary_losses=(tuple(note.code for note in binary.notes if note.code in LOSSES)
-                           if binary is not None else ()),
-            threads=binary.threads if binary is not None else None,
-            decreased=binary.decreased if binary is not None else None,
-            raised=binary.raised if binary is not None else None,
-            kind="mosaic_gpu", spilled_in=binary.spilled_in if binary is not None else ())),
-    for name in sorted(triton_found):
-        binary = triton_found[name]
-        tmem_known = binary.uses_tmem is False
-        unread = tuple(field for field, read in (
-            ("shared bytes", binary.shared is not None),
-            ("tensor memory columns", tmem_known),
-            ("machine code", binary.sass is not None)) if not read)
-        found_reports.append(Report(
-            binary.kernel, binary.shared, 0 if tmem_known else None,
-            binary.registers, binary.spills, unread, None, binary.launch,
-            sass=tuple(binary.sass or ()), launched=binary.launched,
+        if binary is None:
+            found.append(Report(kernel, None, columns, None, None, unread, module, launch))
+            continue
+        found.append(Report(
+            binary.kernel if triton else kernel, binary.shared, columns,
+            binary.registers if triton else None, binary.spills if triton else None, unread, module,
+            binary.launch if triton else launch, sass=tuple(binary.sass or ()), launched=binary.launched,
             binary_registers=binary.registers, binary_spilled=binary.spills,
+            binary_losses=tuple(note.code for note in binary.notes if note.code in LOSSES),
             threads=binary.threads, decreased=binary.decreased, raised=binary.raised,
-            kind="triton", planned=False, index=binary.index))
-    return found_reports
+            kind=binary.kind, planned=not triton, index=binary.index if triton else None,
+            spilled_in=binary.spilled_in))
+    return found
+
 
 
 UNIQUIFIED = re.compile(r"__\d+$")
 """The suffix XLA gives a kernel name's later launches in a program (`recurrence_cumulated__1`)."""
+
+
+def triton_kernel(operation: Callable, operand, name: str, *, interpret: bool = False):
+    """One shape-preserving Triton launch for reading a program's kernels and binaries."""
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import triton as pltriton
+
+    def kernel(source, out):
+        out[...] = operation(source[...])
+
+    return pl.pallas_call(kernel, out_shape=jax.ShapeDtypeStruct(operand.shape, operand.dtype), name=name,
+                          compiler_params=pltriton.CompilerParams(), interpret=interpret)
 
 
 @functools.cache
@@ -396,44 +387,32 @@ def _uncertified_since(uncertified: dict) -> list[str]:
             for key, why in report.uncertified().items() if key not in uncertified]
 
 
-def _certified_since(count: int) -> list[dict]:
-    """Each launch certification compiled since the first `count` (`report.certifications`): its op and
-    config and each kernel's registers, spilled bytes and verdict (`Binary.refused`), what a cell a family
-    declines proves the decline by, read where a process of its own compiled it (`compiled_apart`)."""
-    return _certifications_read(report.certifications()[count:])
-
-
 def _certifications_read(certifications) -> list[dict]:
-    """Each of `certifications` (`report.Certification`) as a record keeps it: `_certified_since`'s."""
+    """Each launch's op, config and kernel resources, including the verdict for a declined case."""
     return [{"op": found.op, "config": repr(found.config),
              "kernels": {name: [binary.registers, binary.spills, binary.refused]
                          for name, (_, binary) in found.kernels.items()}}
             for found in certifications]
 
 
+def _callers(calls) -> dict[str, list[str]]:
+    """Each caller of each Mosaic body in program order. A shared body can have several models."""
+    owners: dict[str, dict[str, None]] = {}
+    for call in calls:
+        if call.caller is not None:
+            owners.setdefault(assembled.launch_name(call.name, call.launch), {})[call.caller] = None
+    return {name: list(digests) for name, digests in owners.items()}
+
+
 def _compiled(case, generation: str, record: dict, directory: str | None = None, *,
               earlier: Mapping[str, dict] | None = None, judge: report.Judge | None = None,
               decoded: bool = True) -> tuple[list[tuple[str, int]], dict[str, int]] | None:
-    """`case` lowered as on the CUDA `generation` (`lowered_for`) and compiled by XLA for a compile-only
-    device of it: the custom kernels its executable launches (`assembled.launched_kernels`) and the lowered
-    program's Triton calls by name (`triton_kernels`), or None, `record` holding why: the error, or the shared
-    bytes of a block XLA refused. Given a `directory` it returns None whether or not it compiled: its evidence
-    is `record['binaries']`, its failure `record`'s error or shared bytes. `record['modules']` holds each
-    Mosaic GPU kernel's module (its kernel hash) by its name and launch, and `record['certified']` each one
-    certification compiled alone in the process (`report.certifications`). Given a `directory`, its Mosaic GPU
-    kernels' evidence too (`_dumped`): `record['estimates']` each one's resource estimate Pallas prints as it
-    lowers, `record['binaries']` each one's binary (`_executable_binaries`: decoded, or supplied directly by a
-    `_Rebuilt` `judge` when it rebuilds every kernel in the executable so discarded host disassembly is
-    skipped; without `decoded`, as its ELF states it, for a check that reads none of its machine code), and
-    in `directory` the PTX Mosaic dumps as it compiles (`_dumped`), a `<kernel>.ptx` each.
-    `record['lowered']` is its lowering's digest; where an `earlier` run lowered the same program (by that
-    digest), nothing is compiled: that run's compile is this one's (`record['same']`, its name)."""
+    """Lower the case under the target GPU's compiler and retain the evidence its gate reads.
+    Without a dump directory, return the executable's Triton launches and lowered calls.
+    Otherwise collect estimates, PTX and binaries. Builds that select identical programs can
+    share compilation and judge their own binaries against the same modules and caller list."""
     fn, args = case.call()
     expected = getattr(case, "expected", None)
-    # Each launch's derived config is certified as it traces, as a start on the GPU certifies it
-    # (`report.certified`), on a compile-only device of the generation: its kernels compiled then, each
-    # module once a process, so their PTX prints as the program lowers, not as it compiles. Here, in the
-    # process of the generation's capability (`compile_mosaic_kernels`), never in a bare lowering.
     lowering, compiling = ((Path(directory, "lowering"), Path(directory, "compiling")) if directory
                            else (None, None))
     for dumped in (lowering, compiling):
@@ -457,29 +436,23 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
         # A derivation the assembler exhausted refuses at trace: preserve typed exhaustion, uncertified
         # failures and certifications so unrelated lowering failures cannot masquerade as exhaustion (6730).
         record["exhausted"] = isinstance(error, report.Exhausted)
-        record["uncertified"] = _uncertified_since(uncertified)
-        record["certifications"] = _certified_since(certifying)
         return None
+    finally:
+        record["uncertified"] = _uncertified_since(uncertified)
+        held = report.certifications()
+        record["certifications"] = _certifications_read(held[certifying:])
     if evidence is not None and kept is not None:
         record["trace_evidence"] = evidence(kept[0])
     record["lowered"] = hashlib.sha256(lowered.as_text().encode()).hexdigest()
-    # A launch the lowering could not certify (`report.certified`) is a failure of its own: its run would
-    # find its spills only as its whole program compiles.
-    record["uncertified"] = _uncertified_since(uncertified)
     calls = [call for call in kernel_calls(lowered, unrun=True) if call.kind == "mosaic_gpu"]
-    # A tensor-core commit past another warp's wait wedges the launch where it runs: the case fails as one
-    # that does not compile, in every gate reading its records (`failures`, row 12144).
     if unsynced := [found for call in calls for found in unsynced_commits(call.ir)]:
         record["error"] = "its tensor-core commits pass another warp's wait: " + "; ".join(unsynced)
         return None
-    modules = report.kernel_modules(calls)
-    record["modules"] = modules
-    # Each kernel certification compiled alone in this process, by name and launch: its module.
-    record["certified"] = _certified_modules()
-    # Each launch certification compiled for this case, its op and config and each kernel's registers, spilled
-    # bytes and verdict (`Binary.refused`): what a cell a family declines proves the decline by, read where
-    # a process of its own compiled it (`compiled_apart`) as here.
-    record["certifications"] = _certified_since(certifying)
+    modules = record["modules"] = report.kernel_modules(calls)
+    record["callers"] = _callers(calls)
+    # Certification may already have run in an earlier case. Keep only the modules under test.
+    record["certified"] = {name: module for found in held for name, (module, _) in found.kernels.items()
+                           if modules.get(name) == module}
     if directory is not None:
         record["estimates"] = _estimates(calls, dumps(str(lowering), ".resources.txt"))
     if (same := (earlier or {}).get(record["lowered"])) is not None:
@@ -580,20 +553,15 @@ def _executable_binaries(thunks: list[tuple[str, bytes]], modules: Mapping[str, 
     `decoded` says."""
     entries = assembled.carried_entries(thunks)
     if isinstance(judge, _Rebuilt):
-        supplied: list[assembled.Binary] = []
-        for item, _ in entries:
-            if item.kind != "mosaic_gpu":
-                break
-            module = modules.get(assembled.launch_name(item.kernel, item.launch))
-            if module is None or module not in PTX:
-                break
-            if (rebuilt := _assembly(module, judge.generation, judge.build).binary) is None:
-                break
-            supplied.append(dataclasses.replace(
-                rebuilt, kernel=item.kernel, launch=item.launch, caller=item.caller,
-                shared=item.shared, index=item.index))
-        if len(supplied) == len(entries):
-            return [dataclasses.asdict(item) for item in supplied]
+        mapped = [modules.get(assembled.launch_name(item.kernel, item.launch)) for item, _ in entries
+                  if item.kind == "mosaic_gpu"]
+        if len(mapped) == len(entries) and all(module in PTX for module in mapped):
+            binaries = _assemblies(mapped, judge.generation, judge.build)
+            supplied = [_rebuilt(item, binary)
+                        for (item, _), module in zip(entries, mapped, strict=True)
+                        if module is not None and (binary := binaries[module].binary) is not None]
+            if len(supplied) == len(entries):
+                return [dataclasses.asdict(item) for item in supplied]
     if not decoded:
         return [dataclasses.asdict(item) for item, _ in entries]
     return [dataclasses.asdict(assembled.decoded_entry(item, elf)) for item, elf in entries]
@@ -997,11 +965,10 @@ def _compiled_reports(modules: Mapping[str, str], generation: str, build: str) -
     builds already disassemble their executable cubins in `_executable_binaries`, so their report pass skips
     `nvdisasm` (`decoded=False`); non-native builds reuse `_Rebuilt`'s decoded cache entry."""
     found = {}
-    decoded = build not in cuda_builds()
+    binaries = _assemblies(modules.values(), generation, build, decoded=build not in cuda_builds())
     for name, module in modules.items():
-        if module not in PTX:
+        if (made := binaries.get(module)) is None:
             continue
-        made = _assembly(module, generation, build, decoded=decoded)
         found[name] = ({"unassembled": made.text[-400:]} if made.binary is None else
                        {"registers": made.read.registers, "spilled": made.read.spilled,
                         "losses": made.read.losses, "ptxas": f"{build}'s compile of its PTX"})
@@ -1209,13 +1176,20 @@ def _read_kernels(record: dict, generation: str, build: str, judge: report.Judge
     with the model its launch stated as it traced, its build's registers and spills (`_compiled_reports`),
     whether its PTX was printed here and the registers a thread may hold (`cap`)."""
     kernels = mosaic_kernels(record, judge)
-    # Each kernel's model its launch stated as it traced (`report.Launch.kernels`), whose producer its
-    # schedule lowers to (`producer_failures`).
-    record["stated_models"] = {
-        assembled.launch_name(kernel["kernel"], kernel["launch"]): stated.record()
-        for kernel in kernels if kernel["planned"] and kernel["launched"] is not None
-        and (launch := report.traced(kernel["launched"])) is not None
-        and (stated := launch.kernels.get(kernel["kernel"])) is not None}
+    # The call carries the launch. A reused binary can belong to another config's first trace.
+    stated_models = {}
+    for kernel in kernels:
+        if kernel["planned"]:
+            name = assembled.launch_name(kernel["kernel"], kernel["launch"])
+            callers = record.get("callers", {}).get(name, [kernel["launched"]])
+            kernel["launched"] = callers[0] if len(callers) == 1 else None
+            models = []
+            for caller in callers:
+                launch = report.traced(caller) if caller else None
+                stated = None if launch is None else launch.kernels.get(kernel["kernel"])
+                models.append(None if stated is None else stated.record())
+            stated_models[name] = models
+    record["stated_models"] = stated_models
     compiled = _compiled_reports(record.get("modules") or {}, generation, build)
     record["kernels"] = [inherited(kernel, compiled, generation) for kernel in kernels]
     for kernel in record["kernels"]:
@@ -1297,12 +1271,6 @@ def _read_printed(dumps: Iterable[Path], modules: Mapping[str, str]) -> None:
             _READ[path], PTX[modules[name]] = fresh[path]
 
 
-def _certified_modules() -> dict[str, str]:
-    """Each kernel this process's certifications compiled (`report.certifications`), its module by its name
-    and launch: whatever its case did after, a refused or exhausted one among them."""
-    return {name: module for found in report.certifications() for name, (module, _) in found.kernels.items()}
-
-
 _READ: dict[Path, tuple[int, int]] = {}
 """Each PTX dump `_read_printed` read, by its path, as it was when read (its modification time and size)."""
 
@@ -1367,23 +1335,29 @@ class _Rebuilt(_Bound):
     def __call__(self, kernels: dict[str, tuple[str | None, assembled.Binary]]
                  ) -> dict[str, tuple[str | None, assembled.Binary]]:
         self._bind(kernels)
-        return {name: (module, self._assembled(module, binary)) for name, (module, binary) in kernels.items()}
+        binaries = _assemblies((module for module, binary in kernels.values() if binary.kind == "mosaic_gpu"),
+                               self.generation, self.build)
+        return {name: (module, self._assembled(binaries.get(module) if module else None, binary))
+                for name, (module, binary) in kernels.items()}
 
-    def _assembled(self, module: str | None, binary: assembled.Binary) -> assembled.Binary:
+    def _assembled(self, made: "Assembly | None", binary: assembled.Binary) -> assembled.Binary:
         name = assembled.launch_name(binary.kernel, binary.launch)
         if binary.kind != "mosaic_gpu":
             # A Triton kernel: no print of its PTX is read, its compiling build's verdict alone.
             self.unqualified.append(name)
             return binary
-        if module not in PTX:
+        if made is None:
             self.unjudged.append(name)
             return binary
-        made = _assembly(module, self.generation, self.build)
         if (rebuilt := made.binary) is None:
             self.rejected[name] = made.text[-400:]
             return binary
-        return dataclasses.replace(rebuilt, kernel=binary.kernel, launch=binary.launch, caller=binary.caller,
-                                   shared=binary.shared, index=binary.index)
+        return _rebuilt(binary, rebuilt)
+
+
+def _rebuilt(original: assembled.Binary, binary: assembled.Binary) -> assembled.Binary:
+    return dataclasses.replace(binary, kernel=original.kernel, launch=original.launch, caller=original.caller,
+                               shared=original.shared, index=original.index)
 
 
 class Assembly(NamedTuple):
@@ -1395,8 +1369,16 @@ class Assembly(NamedTuple):
     text: str
 
 
+def _assemblies(modules: Iterable[str | None], generation: str, build: str, *,
+                decoded: bool = True) -> dict[str, Assembly]:
+    """Assemble each distinct dump once. Report and certification readers use identical cache keys."""
+    printed = list(dict.fromkeys(module for module in modules if module is not None and module in PTX))
+    made = compiling.independent(printed, lambda module: _assembly(module, generation, build, decoded))
+    return dict(zip(printed, made, strict=True))
+
+
 @functools.cache
-def _assembly(module: str, generation: str, build: str, *, decoded: bool = True) -> Assembly:
+def _assembly(module: str, generation: str, build: str, decoded: bool) -> Assembly:
     """The PTX printed of `module` (`PTX`) as JAX's CUDA `build`'s ptxas (`ptxas_of`) compiles it for
     `generation` as the GPU does (`RELOCATABLE`), once a process: its report, read (`ptxas_read`), and its
     cubin's binary (`assembled.binary_of`, decoded when `decoded`, its notes of a loss ptxas's), None where
@@ -1487,19 +1469,18 @@ def _run_failures(record: dict, *, traced_models: bool = False) -> list[str]:
             found_kernel = _report(kernel)
             if (why := found_kernel.failure(record["limit"], record["tmem_limit"])) is not None:
                 failed.append(f"{record['name']} {found_kernel.kernel}: {why}")
+            if not found_kernel.planned:
+                continue
             cased = record.get("models", {}).get(found_kernel.kernel)
-            stated = (None if not found_kernel.planned
-                      else cased if cased is not None or not traced_models
-                      else record.get("stated_models", {}).get(found_kernel.traced))
-            unplanned = stated is None or stated["shared"] is None
-            if traced_models and found_kernel.planned and unplanned:
-                # A settled case plans its shared bytes by its launch's traced model alone: none, or one
-                # stating no shared bytes, is no evidence its allocation is the plan's.
-                failed.append(f"{record['name']}: {found_kernel.kernel} states no traced model's shared "
-                              f"bytes, its allocation unchecked against its plan")
-            if stated is not None and stated["shared"] not in (None, found_kernel.shared):
-                failed.append(f"{record['name']} {found_kernel.kernel}: its planner sized {stated['shared']} "
-                              f"bytes of shared memory, the kernel asks for {found_kernel.shared}")
+            plans = record.get("stated_models", {}).get(found_kernel.traced, [None]) if traced_models else []
+            for stated in ([cased] if cased is not None else plans):
+                shared = None if stated is None else stated["shared"]
+                if traced_models and shared is None:
+                    failed.append(f"{record['name']}: {found_kernel.kernel} states no traced model's shared "
+                                  "bytes, its allocation unchecked against its plan")
+                elif shared not in (None, found_kernel.shared):
+                    failed.append(f"{record['name']} {found_kernel.kernel}: its planner sized {shared} "
+                                  f"bytes of shared memory, the kernel asks for {found_kernel.shared}")
     return failed + producer_failures([record])
 
 
@@ -1524,14 +1505,14 @@ def producer_failures(found: list[dict]) -> list[str]:
             found_kernel = _report(kernel)
             if not found_kernel.planned:
                 continue
-            stated = record.get("stated_models", {}).get(found_kernel.traced,
-                                                          record.get("models", {}).get(found_kernel.kernel))
-            if stated is None or not stated["producer"]:
-                continue
-            lowered = stated["producer"] if stated.get("moves", True) else None
-            if kernel.get("decreased") != lowered:
-                failed.append(f"{record['name']} {found_kernel.kernel}: its schedule lowers its producer to "
-                              f"{kernel.get('decreased')} registers, its model {lowered}")
+            cased = record.get("models", {}).get(found_kernel.kernel)
+            for stated in record.get("stated_models", {}).get(found_kernel.traced, [cased]):
+                stated = stated or cased
+                if stated is not None and stated["producer"]:
+                    lowered = stated["producer"] if stated.get("moves", True) else None
+                    if kernel.get("decreased") != lowered:
+                        failed.append(f"{record['name']} {found_kernel.kernel}: its schedule lowers its "
+                                      f"producer to {kernel.get('decreased')} registers, its model {lowered}")
     return failed
 
 

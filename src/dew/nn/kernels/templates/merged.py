@@ -30,6 +30,7 @@ from jax._src import api_util, dispatch
 from jax._src.interpreters import partial_eval as pe
 from jax.experimental import pallas as pl
 from jax.experimental.mosaic.gpu import utils as mgpu_utils
+from jax.experimental.pallas import triton as pltriton
 from jax.extend import core as jcore
 from jax.interpreters import batching, mlir
 from numpy.typing import DTypeLike
@@ -853,7 +854,7 @@ def _launch(padded, stacked, *extra, units: windows.Units, queries: int, width: 
                     for ref, kind in zip(param_refs, output_kinds, strict=True)
                     for v in (ref[...].astype(jnp.float32)
                               if jnp.issubdtype(ref.dtype, jnp.floating) else ref[...],))
-                acc = tuning.called(output_mod, acc, *vals)
+                acc = output_mod(acc, *vals)
             merged_ref[...] = acc.astype(out_dtype)
         else:
             merged_ref, maximum_ref, total_ref = out_refs
@@ -888,6 +889,7 @@ def _launch(padded, stacked, *extra, units: windows.Units, queries: int, width: 
     return tuple(launches.pallas_call(
         merge, name="merged_padded", grid=(*rows, channels // block),
         in_specs=in_specs, out_specs=out_specs, out_shape=out_shape,
+        compiler_params=pltriton.CompilerParams(),
     )(padded, stacked, stacked, *extra))
 
 

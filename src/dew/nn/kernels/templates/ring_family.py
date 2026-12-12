@@ -159,8 +159,8 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
                cluster: int = 1, cost: pl.CostEstimate | Stated | None = None,
                model_flops: int | None = None,
                reducing_warpgroups: int = 0, resident: int = 1, scalars: int = 0,
-               prefetched: Callable | None = None, registers: int | None = None, reduces: bool = True,
-               producer: int | None = None, shared: int | None = None, tmem: int = 0,
+               prefetched: Callable | None = None, registers: resources.StatedRegisters = None,
+               reduces: bool = True, producer: int | None = None, shared: int | None = None, tmem: int = 0,
                moves: bool | None = None, joined: tuple = (), roles: bool = False) -> Callable:
         # Its programs read a table from global memory as any operand.
         del scalars

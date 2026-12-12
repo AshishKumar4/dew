@@ -33,6 +33,7 @@ from dew.nn.kernels.templates import (
     outputs as stated_outputs,
     persistent,
     product,
+    resources,
     rings,
     stores,
     swizzling,
@@ -324,8 +325,8 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
                cluster: int = 1, cost: pl.CostEstimate | Stated | None = None,
                model_flops: int | None = None,
                reducing_warpgroups: int = 0, resident: int = 1, scalars: int = 0,
-               prefetched: Callable | None = None, registers: int | None = None, reduces: bool = True,
-               producer: int | None = None, shared: int | None = None, tmem: int = 0,
+               prefetched: Callable | None = None, registers: resources.StatedRegisters = None,
+               reduces: bool = True, producer: int | None = None, shared: int | None = None, tmem: int = 0,
                moves: bool | None = None, joined: tuple = ()) -> Callable:
         handoffs.runs_alone(self.name, joined)
         # A program a core, its operands and outputs left in HBM for its walks' copies; no cluster, and no

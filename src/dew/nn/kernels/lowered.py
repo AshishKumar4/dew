@@ -22,7 +22,7 @@ from jax.extend.mlir import ir
 from jax.extend.mlir.dialects import stablehlo
 
 from dew.nn import programs
-from dew.nn.kernels.templates import assembled, emission
+from dew.nn.kernels.templates import assembled, compiling, emission
 from dew.telemetry.instrumentation import (
     BOUNDED,
     LAUNCH,
@@ -65,7 +65,7 @@ class KernelCall:
     """Whether a Pallas kernel declares the work it states the most its data takes, not its count
     (`instrumentation.BOUNDED`, its launch's `bounded`: a grouped GEMM's)."""
     caller: str | None = None
-    """The launch that traced a Mosaic GPU kernel, as its call's caller states it (`report.launch_metadata`),
+    """The launch that traced a Mosaic GPU kernel, as its call's caller states it (`report.launch_declared`),
     beside its name, or an FFI kernel, as its call's frontend attribute states it (`instrumentation.LAUNCH`);
     None where its call states none."""
 
@@ -402,11 +402,11 @@ def _kernel_call(kind: str | None, target: str, operation: ir.Operation) -> Kern
                   if "cost_estimate_json" in config else {})
         hashed = ir.StringAttr(config["kernel_hash"]).value_bytes.hex()[:16]
         named = _kernel_name(operation.location)
-        caller = ir.StringAttr(config["metadata"]).value if "metadata" in config else None
         # A call whose location names no kernel is named by its kernel's hash, apart from every other.
         return KernelCall(kind, named[0] if named else hashed, ir.StringAttr(config["module"]).value_bytes,
                           hashed, stated.get("flops"), named[1] if named else None, _model_flops(attributes),
-                          bounded=_frontend(attributes).get(BOUNDED) == "1", caller=caller)
+                          bounded=_frontend(attributes).get(BOUNDED) == "1",
+                          caller=_frontend(attributes).get(LAUNCH))
     if kind == "mosaic_tpu":
         config = json.loads(ir.StringAttr(attributes["backend_config"]).value)["custom_call_config"]
         return KernelCall(kind, ir.StringAttr(attributes["kernel_name"]).value, config["body"].encode(), "",
@@ -887,14 +887,17 @@ def compiled_alone(lowered: jax.stages.Lowered, options: jax.stages.CompilerOpti
                     walk(inner)
 
     walk(module.operation)
-    # Each kernel once, by its name and launch, as its program's evidence names it (`kernel_bodies`).
-    calls = {name: operations[call] for name, call in kernel_bodies(operations).items()}
+    # Each kernel once, by its name and launch, as its program's evidence names it (`kernel_bodies`), its
+    # binary the launch's its call names (`KernelCall.caller`).
+    bodies = kernel_bodies(operations)
+    calls = {name: operations[call] for name, call in bodies.items()}
     for call in calls.values():
         config = ir.DictAttr(call.attributes["mhlo.backend_config"])
         if "xla_replica_ids" in config or ("uses_xla_collective_metadata" in config
                                            and ir.BoolAttr(config["uses_xla_collective_metadata"]).value):
             return None
-    compiled: dict[str, Alone] = {}
+    # Clone in the owning context. Once detached, the modules can compile independently.
+    modules = {}
     for name, call in calls.items():
         with module.context, ir.Location.unknown():
             alone = ir.Module.create()
@@ -914,16 +917,21 @@ def compiled_alone(lowered: jax.stages.Lowered, options: jax.stages.CompilerOpti
                     for attribute in [name for name in held if name.startswith("sdy.")]:
                         del clone.attributes[attribute]
                     func.ReturnOp(clone.results)
+        modules[name] = alone
+
+    def compile_one(name: str) -> Alone:
         built = compiler.get_compile_options(num_replicas=1, num_partitions=1, device_assignment=(device,),
                                              env_options_overrides=overrides, backend=backend)
         try:
-            executable = compiler.backend_compile_and_load(backend, alone, xla_client.DeviceList((device,)),
-                                                           built, [])
+            with compiling._COMPILE_SLOTS.held(background=False):
+                executable = compiler.backend_compile_and_load(
+                    backend, modules[name], xla_client.DeviceList((device,)), built, [])
         except jax.errors.JaxRuntimeError as error:
-            compiled[name] = Alone(error=error)
-            continue
-        compiled[name] = Alone(tuple(assembled.carried(executable)))
-    return compiled
+            return Alone(error=error)
+        return Alone(tuple(dataclasses.replace(binary, caller=bodies[name].caller)
+                           for binary in assembled.carried(executable)))
+
+    return dict(zip(modules, compiling.independent(tuple(modules), compile_one), strict=True))
 
 
 def kernels_live(jaxpr: jcore.Jaxpr) -> dict[str, int]:

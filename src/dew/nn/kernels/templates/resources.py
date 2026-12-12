@@ -24,6 +24,7 @@ from dew.nn.kernels.templates.cost import itemsize_bits, stored_bytes
 
 if TYPE_CHECKING:
     from dew.nn.kernels.targets import GpuTarget
+    from dew.nn.kernels.templates import emission
     from dew.nn.kernels.templates.mosaic import Family
 
 
@@ -737,6 +738,25 @@ class RegisterModel:
     joined: JoinedShares = dataclasses.field(default=(), kw_only=True)
     """Its raised roles beside its consumers (`JoinedShares`: a correction warpgroup's weight and count), each
     holding its weight's share of a consumer's registers."""
+    emitted: bool = dataclasses.field(default=False, kw_only=True)
+    """Whether its consumer registers are its emission's count (`Counted`), its proposal's until counted."""
+
+    def counting(self, took: str | None) -> "Callable[[emission.Launched], None] | None":
+        """Where its registers take its emission's count (`emitted`), what each count of the kernel `took`
+        records (`emission.costed`'s `counting`): its consumer warpgroups' most live registers
+        (`Launched.live`, consumers first, `handoffs.Schedule`) beside the scalars its family holds
+        (`Family.scalar_registers`), on the launch tracing it (`report.counted`); else None."""
+        from dew.nn.kernels.templates import report
+
+        if took is None or not self.emitted or self.family is None:
+            return None
+        scalars = self.family.scalar_registers()
+
+        def counted(launched: "emission.Launched") -> None:
+            held = max(launched.live[:self.consumers], default=0)
+            report.counted(took, dataclasses.replace(self, registers=held + scalars))
+
+        return counted
 
     def resident(self, registers: int, *, honored: bool = RAISES_HONORED) -> int:
         """Residency at this consumer allocation, bounded by the launch's other resources."""
@@ -797,9 +817,24 @@ def moves_registers(registers: int | None, warpgroups: int, consumers: int, prog
     return registers is None or registers > entry_registers(warpgroups, programs)
 
 
-def register_model(family: "Family", consumers: int, registers: int | None, *, target: "GpuTarget",
-                   shared: int | None = None, tmem: int = 0, producer: int | None = None, programs: int = 1,
-                   moves: bool | None = None, joined: tuple = ()) -> RegisterModel:
+@dataclasses.dataclass(frozen=True)
+class Counted:
+    """A launch's consumer registers as its emission counts its body (`Family.kernel`'s `registers`): its
+    residency, producer and register moves decided from the count it `proposed` as for one it states (none
+    where it proposed none), its model's registers the most a consumer warpgroup holds at once
+    (`emission.Launched.live`) beside the scalars its family holds (`Family.scalar_registers`), recorded once
+    its body is counted (`RegisterModel.counting`)."""
+
+    proposed: int | None = None
+
+
+StatedRegisters = int | Counted | None
+"""A launch's consumer registers as it states them: a count, its emission's (`Counted`), or none."""
+
+
+def register_model(family: "Family", consumers: int, registers: StatedRegisters, *,
+                   target: "GpuTarget", shared: int | None = None, tmem: int = 0, producer: int | None = None,
+                   programs: int = 1, moves: bool | None = None, joined: tuple = ()) -> RegisterModel:
     """`family`'s register decision on `target` for a launch of `consumers` whose consumer thread holds
     `registers` (`RegisterModel`): its producer's registers where its layout has one
     (`Family.warpgroups`), lowered to `producer` (`producer_floor` where None), and the most programs a
@@ -811,10 +846,13 @@ def register_model(family: "Family", consumers: int, registers: int | None, *, t
     program, where its registers held three and its gathering producer spilled at three's raise, row 5523);
     and whether its program moves registers at its plan's residency, `programs` (`moves_registers`), or as
     its launch states (`moves`, if given). Its `joined` roles (`Family.role_schedule`'s: a correction
-    warpgroup) take their share beside its consumers."""
+    warpgroup) take their share beside its consumers. Registers its emission counts (`Counted`) are decided
+    from the count it proposed, the model marked to take its emission's."""
+    emitted = isinstance(registers, Counted)
     with generation.as_target(target):
-        return _register_model(family, consumers, registers, target, shared, tmem, producer, programs, moves,
-                               joined)
+        model = _register_model(family, consumers, registers.proposed if emitted else registers, target,
+                                shared, tmem, producer, programs, moves, joined)
+    return dataclasses.replace(model, emitted=True) if emitted else model
 
 
 def _register_model(family: "Family", consumers: int, registers: int | None, target: "GpuTarget",

@@ -28,24 +28,17 @@ _UNDER_WAY: dict[tuple, Lowering] = {}
 failed, or its block left it unsettled (`withdrawn`)."""
 
 
-def reserved(key: tuple) -> tuple[Lowering, bool]:
-    """The lowering under way of `key`'s launch, and whether it is the caller's: one made here, running, for
-    the caller alone to run (`finished`) where none was."""
-    with _LOCK:
-        if (found := _UNDER_WAY.get(key)) is not None:
-            return found, False
-        made = _UNDER_WAY[key] = Lowering(Future(), None)
-        made.future.set_running_or_notify_cancel()
-        return made, True
-
-
-def queued(key: tuple, work: Callable[[], tuple[dict, str | None, bool]]) -> tuple[Lowering, bool]:
-    """The lowering under way of `key`'s launch, and whether it is a capture's replay `work` made here, for
-    the caller to queue (`ran`)."""
+def reserved(key: tuple, work: Callable[[], tuple[dict, str | None, bool]] | None = None
+             ) -> tuple[Lowering, bool]:
+    """Return the unique lowering of this launch and whether the caller owns it. Reserve an inline
+    lowering already running, since its caller owns its context. A queued replay carries its own
+    context and can be taken by another thread before its worker starts."""
     with _LOCK:
         if (found := _UNDER_WAY.get(key)) is not None:
             return found, False
         made = _UNDER_WAY[key] = Lowering(Future(), work)
+        if work is None:
+            made.future.set_running_or_notify_cancel()
         return made, True
 
 

@@ -5,156 +5,45 @@ lowers with no certification pending (row 8720)."""
 
 from process_support import fresh, keeping_picks
 
-CAPTURED_STEP = """
-import dataclasses
+GRADIENT = """
 import json
 import sys
 
 import jax
 import jax.numpy as jnp
-import numpy as np
-from jax.sharding import Mesh, PartitionSpec
-
-from dew.nn.kernels import tuning
-from dew.nn.kernels.generation import compile_only_gpus
-from dew.nn.kernels.lowered import kernel_calls
-from dew.nn.kernels.templates import report
-
-
-def program_of(lowered):
-    # The program as its typed lowering states it: its signature, and each kernel call's kind, name, config
-    # and operand and result types.
-    calls = [[call.kind, call.name, call.config, str(call.signature)] for call in kernel_calls(lowered)]
-    typed = [str(jax.tree.map(lambda aval: (aval.shape, str(aval.dtype)), avals))
-             for avals in (lowered.in_avals, lowered.out_info)]
-    return [typed, calls]
-
-
-@jax.custom_vjp
-def scaled(x, w):
-    return x * w
-
-
-scaled.defvjp(lambda x, w: (x * w, (x, w)), lambda kept, grad: (grad * kept[1], grad * kept[0]))
-
-
-@dataclasses.dataclass(frozen=True)
-class Scaled(tuning.KernelOp):
-    HOOKS = ("hook",)
-    name = "scaled"
-    config_cls = int
-
-    def _fwd(self, x, w, hook, *, config, return_residuals=False):
-        return hook(scaled(x, w)), None
-
-    def _get_heuristics_config(self, ba):
-        return 1
-
-    def _get_autotuning_configs(self, ba):
-        return {1}
-
-    def identified(self, name, value):
-        return name
-
-
-placed, mode = sys.argv[1], sys.argv[2]
-
-
-def loss(x, w, t):
-    # Its hook closes over an operand of the step's own trace (`closed`), which no launch traced alone holds;
-    # else over a constant.
-    held = t.sum() if mode == "closed" else np.float32(2.0)
-    return Scaled()(x, w, lambda y: y * held).sum()
-
-
-if placed == "sharded":
-    mesh = Mesh(np.array(jax.devices()[:4]), ("d",))
-    gradient = jax.value_and_grad(lambda x, w, t: jax.lax.psum(loss(x, w, t), "d"), argnums=(0, 1))
-    sharded = PartitionSpec("d")
-    step = jax.jit(jax.shard_map(gradient, mesh=mesh, in_specs=(sharded, sharded, PartitionSpec()),
-                                 out_specs=(PartitionSpec(), (sharded, sharded))))
-else:
-    mesh = None
-    step = jax.jit(jax.value_and_grad(loss, argnums=(0, 1)))
-shapes = [jax.ShapeDtypeStruct(shape, jnp.float32) for shape in ((8, 16), (8, 16), (2,))]
-with report.certifying(compile_only_gpus("sm90")[0]):
-    if mesh is not None:
-        jax.set_mesh(mesh)
-    if mode == "certified":
-        lowered = step.trace(*shapes).lower()
-    else:
-        # Certified aside as a compile's lowering is (`OuterProgram._lowered_aside`), settled at its end.
-        with report.certifying_aside():
-            lowered = step.trace(*shapes).lower()
-        assert not report.refused_launches()
-    found = [[each.op, each.stored] for each in report.certifications()]
-    # The lowered program run here on nonzero operands, its hook's held value 2 either way (`t` sums to 2);
-    # and again on a `t` summing to 3, which the closed hook alone reads.
-    operands = (np.arange(1, 129, dtype=np.float32).reshape(8, 16) / 64,
-                np.linspace(-1, 1, 128, dtype=np.float32).reshape(8, 16), np.float32([1.5, 0.5]))
-    other = (*operands[:2], np.float32([2.0, 1.0]))
-    executable = lowered.compile()
-    ran, reran = executable(*operands), executable(*other)
-
-
-def listed(values):
-    return [np.asarray(value).tolist() for value in jax.tree.leaves(values)]
-
-
-print(json.dumps({"program": program_of(lowered), "certified": found, "ran": listed(ran),
-                  "plain": listed(step(*operands)), "reran": listed(reran), "replain": listed(step(*other)),
-                  "uncertified": [str(why) for why in report.uncertified().values()]}))
-"""
-"""A launch of a custom derivative in a step's gradient traced and lowered with each launch certified on a
-compile-only H100: aside, in a block a compile's lowering certifies in (`report.certifying_aside`;
-`captured`, and `closed`, its hook closing over an operand of the step's trace, not a constant), or in turn
-(`certified`); whole, or a shard's inside a
-shard_map of four devices (`sharded`). The program as its typed lowering states it (its signature and its
-kernel calls), its loss and gradients run on nonzero operands beside the step's own uncertified call's, and
-what was certified."""
-
-
-def stepped(tmp_path, placed: str, mode: str) -> dict:
-    """`CAPTURED_STEP` in a process of its own, its cache and the verdicts kept beside it its own: no
-    process reads another's verdict."""
-    return fresh(CAPTURED_STEP, placed, mode, platforms="cpu", cache_dir=tmp_path / f"{placed}-{mode}",
-                 flags=f"{keeping_picks()} --xla_force_host_platform_device_count=4")
-
-
-TEMPLATE_GRADIENT = """
-import json
-import sys
-
-import jax
-import jax.numpy as jnp
-from kernel_compile import lowered_for
 
 from dew.nn.attention import scaled_dot_product_attention
 from dew.nn.kernels.generation import compile_only_gpus
-from dew.nn.kernels.lowered import kernel_calls
+from dew.nn.kernels.options import owned_program
 from dew.nn.kernels.templates import report
-
-# A shape whose derived configs all hold on an H100: no refusal steps a launch in turn that aside takes as
-# holding until its program's compile settles it, which a lowering alone never does.
-shapes = [jax.ShapeDtypeStruct(shape, jnp.bfloat16)
-          for shape in ((1, 512, 4, 64), (1, 512, 2, 64), (1, 512, 2, 64))]
-
 
 def loss(query, key, value):
     attended = scaled_dot_product_attention(query, key, value, causal=True, implementation="template")
     return attended.astype(jnp.float32).sum()
 
+shapes = [jax.ShapeDtypeStruct((1, 512, heads, 64), jnp.bfloat16) for heads in (4, 2, 2)]
+step = owned_program(jax.value_and_grad(loss, argnums=(0, 1, 2)))
+"""
 
-step = jax.value_and_grad(loss, argnums=(0, 1, 2))
-with report.certifying(compile_only_gpus("sm90")[0]):
-    if sys.argv[1] == "captured":
-        with report.certifying_aside():
-            lowered = lowered_for(step, shapes, "sm90")
-        assert not report.refused_launches()
-    else:
-        lowered = lowered_for(step, shapes, "sm90")
+TEMPLATE_GRADIENT = GRADIENT + """
+import contextlib
+from jax.sharding import NamedSharding, PartitionSpec
+from kernel_compile import compiling_for, _device
+from dew.nn.kernels.lowered import kernel_calls
+
+mesh = _device("sm90")
+shapes = [shape.update(sharding=NamedSharding(mesh, PartitionSpec())) for shape in shapes]
+mode = report.certifying_aside() if sys.argv[1] == "captured" else contextlib.nullcontext()
+with report.certifying(mesh.devices.flat[0]), compiling_for("sm90", mesh):
+    # Only the captured trace defers certification. Let it settle and retrace a refused tile
+    # before comparing it with the trace that certifies each launch immediately.
+    with mode:
+        traced = step.trace(*shapes)
+    lowered = traced.lower()
+    assert not report.refused_in(lowered), report.refused_launches()
     # Each kernel by its binary's typed facts: its registers, its frame, its threads.
-    found = sorted([each.op, each.pulled, sorted((name, binary.registers, binary.frame, binary.threads)
+    found = sorted([each.op, each.pulled, sorted((name, binary.registers, binary.frame, binary.threads,
+                                                  binary.spills, binary.refused)
                                                  for name, (_, binary) in each.kernels.items())]
                    for each in report.certifications())
 # The program as its typed lowering states it: each kernel call's kind, name, config and types.
@@ -162,37 +51,23 @@ calls = [[call.kind, call.name, call.config, str(call.signature)] for call in ke
 print(json.dumps({"program": calls, "certified": found,
                   "uncertified": [str(why) for why in report.uncertified().values()]}))
 """
-"""An H100's attention template's gradient (its launches' custom derivatives) at a shape whose configs all
-hold, each launch certified on a compile-only H100 aside (`captured`) or in turn: its program's kernel calls
-as its typed lowering states them, and each certification's op and its kernels' binaries' facts."""
 
 
 def test_a_templates_gradient_certified_aside_lowers_as_certified_in_turn_and_certifies_its_kernels(tmp_path):
-    """An attention template's forward and backward launches certified aside from the step's own calls
-    (`report.capture`) lower the step's program as certifying each in turn does, and certify the same
-    kernels, compiled alike (each binary's registers, frame and threads): the replay is the launch its
-    program lowers. At a shape no config is
-    refused at: a refused one is stepped from in turn at the trace, aside at its program's compile."""
+    """The settled program and all certifications, including any refused rungs, must match."""
     captured, certified = (fresh(TEMPLATE_GRADIENT, mode, platforms="cpu", cache_dir=tmp_path / mode,
                                  flags=keeping_picks()) for mode in ("captured", "certified"))
     assert captured["program"] == certified["program"]
     assert captured["certified"] and captured["certified"] == certified["certified"], (captured, certified)
-    assert not captured["uncertified"], captured["uncertified"]
+    assert not captured["uncertified"] and not certified["uncertified"], (captured, certified)
 
 
-PROGRAM_LOWERING = """
-import json
-
-import jax
-import jax.numpy as jnp
+PROGRAM_LOWERING = GRADIENT + """
 import numpy as np
 from jax.experimental.mosaic.gpu import core as mgpu_core
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
-from dew.nn.attention import scaled_dot_product_attention
-from dew.nn.kernels.generation import assumed, compile_only_gpus, gpu_target
-from dew.nn.kernels.options import owned_program
-from dew.nn.kernels.templates import report
+from dew.nn.kernels.generation import assumed, gpu_target
 from dew.training.runtime import ready_process
 
 events = {"hit": 0, "miss": 0}
@@ -208,16 +83,7 @@ jax.monitoring.register_event_listener(heard)
 # Readied as a run is, its Mosaic GPU lowerings kept beside its compilation cache (`_cache.keep_lowerings`).
 ready_process()
 mesh = Mesh(np.array(compile_only_gpus("sm90")), ("devices",))
-shapes = [jax.ShapeDtypeStruct(shape, jnp.bfloat16, sharding=NamedSharding(mesh, PartitionSpec()))
-          for shape in ((1, 512, 4, 64), (1, 512, 2, 64), (1, 512, 2, 64))]
-
-
-def loss(query, key, value):
-    attended = scaled_dot_product_attention(query, key, value, causal=True, implementation="template")
-    return attended.astype(jnp.float32).sum()
-
-
-step = owned_program(jax.value_and_grad(loss, argnums=(0, 1, 2)))
+shapes = [shape.update(sharding=NamedSharding(mesh, PartitionSpec())) for shape in shapes]
 # On the step's mesh, as a run's trace is (`jax.set_mesh`), which its replays are lowered on.
 with (report.certifying(compile_only_gpus("sm90")[0]), assumed("sm90"), jax.set_mesh(mesh),
       mgpu_core.artificial_shared_memory_limit(gpu_target("sm90").shared_limit)):
@@ -229,18 +95,11 @@ with (report.certifying(compile_only_gpus("sm90")[0]), assumed("sm90"), jax.set_
     traced.lower()
 print(json.dumps({"replayed": replayed, "lowered": {kind: events[kind] - replayed[kind] for kind in events}}))
 """
-"""An H100's attention template's gradient through Dew's compile point on a compile-only H100, its launches
-certified aside from its trace's calls (`report.capture`): the Mosaic GPU lowering cache's misses and hits
-over its trace's replays and over its program's lowering after them."""
 
 
 def test_a_programs_kernels_certified_aside_are_lowered_once(tmp_path):
-    """A program's kernels certified aside are lowered once: each replay's lowering (`replay.replayed`) is
-    the one its program's lowering reads back from the Mosaic GPU lowering cache, under the same JAX
-    settings, the replay's thread taking the trace's own (`_cache.carried`), its default device among them
-    (row 11803: a replay set its device as JAX's default, which the program's lowering on the trace's thread
-    left unset, so each of an every-template decoder's 44 kernels was lowered again, a third of its
-    program's lowering)."""
+    """The replay must share the trace's JAX settings, including an unset default device, for the
+    program's lowering to find each kernel in the cache."""
     found = fresh(PROGRAM_LOWERING, platforms="cpu", cache_dir=tmp_path / "cache", flags=keeping_picks())
     assert found["replayed"]["miss"], found
     assert found["lowered"]["miss"] == 0 and found["lowered"]["hit"], found

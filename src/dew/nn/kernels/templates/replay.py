@@ -50,28 +50,18 @@ def _varying(aval) -> tuple[str, ...]:
     return tuple(sorted(aval.manual_axis_type.varying))
 
 
-def replayed(closed, mesh: jax.sharding.Mesh, reverse: bool, device, name: str
-              ) -> tuple[dict, str | None, bool]:
+def replayed(closed, mesh: jax.sharding.Mesh, reverse: bool, name: str) -> jax.stages.Lowered:
     """A captured launch (`capture`) lowered alone on `mesh` as its program traced it, inside a shard_map of
     its manual axes if traced in one (each operand cast to the axes it varied over, each output summed over
     its), as a gradient-free call runs it or, `reverse`, as reverse mode does (forward plus pullback of
-    a unit cotangent), named `name`; its kernels' verdict read where stored on `device`'s GPU model
-    (`_lowered_verdict_key`), else compiled (`_launch_binaries`). Its kernels, their verdict's key, and
-    whether the verdict was read."""
+    a unit cotangent), named `name`."""
     from jax._src.interpreters import partial_eval as pe
     from jax.extend import core as jax_core
     from jax.sharding import NamedSharding, PartitionSpec
 
-    from dew.nn.kernels import tuning
     from dew.nn.kernels.options import owned_program
     from dew.nn.programs import meshless
 
-    # In the context its capture copied, of no launch tracing, no block's aside and no settle: a replayed
-    # derivative's launches name their own and certify in turn, the block's pending none of theirs, and its
-    # certifications step past none of the settle's misses, which its own thread reads.
-    report._TRACING.set(None)
-    report._ASIDE.set(None)
-    report._SETTLING.set(None)
     # Its constants (a hook's closed-over operand) its arguments, a closed program of none (`type(closed)`).
     launch = jax_core.jaxpr_as_fun(type(closed)(pe.convert_constvars_jaxpr(closed.jaxpr), ()))
     operands = [*map(jax.typeof, closed.consts), *closed.in_avals]
@@ -111,10 +101,4 @@ def replayed(closed, mesh: jax.sharding.Mesh, reverse: bool, device, name: str
     # default device (`pallas.triton.gpu_info`), and the Mosaic GPU lowering cache keys every setting, so
     # the program's lowering on the trace's thread reads the replay's kernels back.
     with meshless(mesh):
-        lowered = owned_program(certified).trace(*specs).lower()
-    modules, lowered_key = report._lowered_kernels(lowered)
-    target = report.verdict_target(device)
-    verdict = None if lowered_key is None else tuning.stored_verdict(target, lowered_key)
-    if isinstance(verdict, dict):
-        return verdict, lowered_key, True
-    return report._launch_binaries(lowered, modules), lowered_key, False
+        return owned_program(certified).trace(*specs).lower()

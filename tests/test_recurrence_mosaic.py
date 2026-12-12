@@ -985,13 +985,10 @@ def test_two_launches_whose_padded_lengths_meet_name_their_own_kernels():
 
 @lowers('sm90')
 def test_two_launches_apart_only_where_neither_builds_trace_once_each_naming_its_own():
-    """The 27B gated delta net's forward launched twice in one program on an H100, at its derived forward's
-    tiles and at those tiles holding a backward kernel neither launch builds to one program (a step-down's
-    cap, `Residents`): each launch is given its kernels' part alike (`Tiles.at`), so the second takes the
-    first's held trace (`tuning.lowered_once`), each kernel's two calls one body, and each launch's kernels
-    still carry its own launch's digest, a spill of one refusing its own config. Held by the whole config,
-    the second traced again: a gate's compile past a step-down traced each of its program's launches
-    again."""
+    """Changing a backward-only residency cap leaves the forward kernel's trace reusable. Both
+    calls must still carry their own launch digest so a spill refuses the right config."""
+    from dew.telemetry.instrumentation import LAUNCH
+
     target = 'sm90'
     facts = generation.gpu_target(target)
     family = template.bundle(facts)
@@ -1024,7 +1021,7 @@ def test_two_launches_apart_only_where_neither_builds_trace_once_each_naming_its
     for equation in kernels(traced.jaxpr.jaxpr):
         (mesh,) = equation.params['meshes']
         calls.setdefault(mesh.kernel_name, []).append(
-            (equation.params['jaxprs'], equation.params['compiler_params'].metadata))
+            (equation.params['jaxprs'], (equation.ctx.xla_metadata or {})[LAUNCH]))
     # Each kernel's two calls one body (a trace held, the second launch's taken), each its launch's own.
     assert calls and all(len(each) == 2 for each in calls.values()), calls
     assert all(first is second for (first, _), (second, _) in calls.values()), sorted(calls)
@@ -2028,10 +2025,13 @@ with report.refusals(), generation.assumed(facts), report.certifying(device):
 
         programs.append(lowered_for(program, tuple(shapes), target))
     first, second = (set(report.kernel_modules(kernel_calls(program, unrun=True))) for program in programs)
-    binary = next(binary for binary in assembled.binaries(programs[1].compile())
-                  if assembled.launch_name(binary.kernel, binary.launch) in first & second)
-    # The second rung's program refuses a kernel whose name the first rung's shares.
-    found = report._misses_of([dataclasses.replace(binary, spilled=8)])
+    def spilling(executable):
+        binary = next(binary for binary in assembled.binaries(executable)
+                      if assembled.launch_name(binary.kernel, binary.launch) in first & second)
+        return [dataclasses.replace(binary, spilled=8)]
+
+    # The executable knows the body. Its lowered call identifies the rung that used it.
+    found = report._misses_of(report._refused_binaries(programs[1], programs[1].compile(), spilling))
     report._held(found, programs[1])
     (identity, _), _, refused = found[0]
     where = report.verdict_target(device)

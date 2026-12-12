@@ -627,7 +627,7 @@ def test_a_launchs_derived_config_is_kept_by_what_its_key_states_it_read(tmp_pat
     calls: list = []
     first = kept("read", _counted(derive, calls))
     # A start after: nothing this process holds of the store.
-    tuning._CHOICES.clear()
+    tuning._RECORDS.clear()
     again = kept("read", _counted(derive, calls))
     assert first is not None and again == first and len(calls) == 1, (first, again, calls)
     kept("read", _counted(derive, calls), (*contexts[:2], (("attention", "xla"),), *contexts[3:]))
@@ -642,13 +642,13 @@ def test_a_launchs_derived_config_is_kept_by_what_its_key_states_it_read(tmp_pat
 
     for setting in ("1", "1", "0"):
         monkeypatch.setenv(WIDE_CPU_ARITHMETIC, setting)
-        tuning._CHOICES.clear()
+        tuning._RECORDS.clear()
         kept("setting", reading, base.derivation_contexts())
     assert settings == [True, False], settings
 
     unkeyed: list = []
     for _ in range(2):
-        tuning._CHOICES.clear()
+        tuning._RECORDS.clear()
         kept("unkeyed", _counted(derive, unkeyed, reading="another launch"))
     assert len(unkeyed) == 2, unkeyed
 
@@ -661,7 +661,7 @@ def test_a_launchs_derived_config_is_kept_by_what_its_key_states_it_read(tmp_pat
 
     with report.refusals():
         stepped = kept("moved", stepping)
-    tuning._CHOICES.clear()
+    tuning._RECORDS.clear()
     with report.refusals():
         again = kept("moved", _counted(derive, []))
     assert stepped != common, "the refusal stepped nothing: the premise fails"
@@ -687,7 +687,7 @@ def test_a_derivation_kept_under_one_matmul_precision_answers_no_start_under_ano
             kept = op.derived(ba, target)
         # A start after: nothing this process holds of the store or its derivations.
         base._DERIVED.clear()
-        tuning._CHOICES.clear()
+        tuning._RECORDS.clear()
         with jax.default_matmul_precision("highest"):
             again = op.derived(ba, target)
     assert kept != exact, "the precision decides nothing here: the premise fails"

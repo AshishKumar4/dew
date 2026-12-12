@@ -64,6 +64,7 @@ from dew.algebra.terms import opaque, parameter_key
 from dew.nn import programs
 from dew.nn.kernels import options
 from dew.nn.kernels.options import UNGRAPHED_OPTIONS, owned_program
+from dew.telemetry.instrumentation import LAUNCH
 
 from . import generation, targets, tuning_evidence
 from .templates import assembled, compiling, report
@@ -697,7 +698,7 @@ class KernelOp(tokamax.Op):
         # The launch runs on its bound arguments (the facts a template's `bind` states from its operands, as
         # its key reads them); its kernels carry it in their names, so a compile's reports name it
         # (`report.launching`).
-        with report.launching(self, ba, config):
+        with report.launching(self, ba, config) as hooks:
             if collected is not None and keyed is not None:
                 # Recorded whole once its config resolves: its key, its config and the launch as its kernels
                 # name it, which `tune` joins to the calls a run may make.
@@ -705,9 +706,10 @@ class KernelOp(tokamax.Op):
                 collected.found.append(Observed(self, keyed, knobs, ba, report.launch_digest(),
                                                 Placement.current(), admission))
             awaiting = report.awaiting()
-            if awaiting is None:
+            if awaiting is None and not hooks:
                 return self._fwd(*ba.args, config=config, **ba.kwargs)[0]
-            return self._captured(ba, config, awaiting)
+            walk = None if awaiting is None else self.certified_walk(ba, config)
+            return self._captured(ba, config, ba.args, ba.kwargs, walk, awaiting)
 
     def certified_walk(self, ba: tokamax.BoundArguments, config: Hashable
                        ) -> Callable[[tuple, dict], jax.Array | tuple[jax.Array, ...]] | None:
@@ -719,27 +721,31 @@ class KernelOp(tokamax.Op):
         del ba, config
         return None
 
-    def _captured(self, ba: tokamax.BoundArguments, config: Hashable, awaiting: tuple):
-        """The launch's call where its certification awaits it (`report.awaiting`): traced once into its
-        program's jaxpr at its operands' own abstract values (a shard's in a shard_map), which certification
-        replays and compiles aside (`report.capture`), and that jaxpr evaluated here, its equations bound into
-        the program as the call's own trace binds them (a custom derivative's rule kept as its equation). A
-        launch stating its walk (`certified_walk`) has that captured, and its call traced as it runs."""
+    def _captured(self, ba: tokamax.BoundArguments, config: Hashable, args: tuple, kwargs: dict,
+                  walk: Callable | None, awaiting: tuple | None = None):
+        """Name hooked kernels from the programs their bodies ran, both in the call and when lowered
+        alone. A certification captures the actual call unless the op states a narrower walk."""
         from jax.extend import core as jax_core
 
-        arrays, fill = programs.holes((ba.args, ba.kwargs), lambda leaf: isinstance(leaf, jax.Array))
-        walk = self.certified_walk(ba, config)
+        arrays, fill = programs.holes((args, kwargs), lambda leaf: isinstance(leaf, jax.Array))
 
-        def launched(*values):
-            args, kwargs = fill(values)
+        def renamed(only: Callable | None) -> tuple:
+            def call(*xs):
+                args, kwargs = fill(xs)
+                if only is not None:
+                    return only(args, kwargs)
+                return self._fwd(*args, config=config, **kwargs)[0]
+
+            closed, shapes = jax.make_jaxpr(call, return_shape=True)(*arrays)
+            return closed.replace(jaxpr=report.kernels_renamed(closed.jaxpr)), shapes
+
+        closed, shapes = renamed(walk)
+        if awaiting is not None:
+            report.capture(awaiting, closed)
             if walk is not None:
-                return walk(args, kwargs)
-            return self._fwd(*args, config=config, **kwargs)[0]
-
-        closed, shapes = jax.make_jaxpr(launched, return_shape=True)(*arrays)
-        report.capture(awaiting, closed)
-        if walk is not None:
-            return self._fwd(*ba.args, config=config, **ba.kwargs)[0]
+                if not report.hooked(self, ba):
+                    return self._fwd(*args, config=config, **kwargs)[0]
+                closed, shapes = renamed(None)
         return jax.tree.unflatten(jax.tree.structure(shapes), jax_core.jaxpr_as_fun(closed)(*arrays))
 
     def exhausted(self, ba: tokamax.BoundArguments) -> report.Exhausted:
@@ -1041,7 +1047,9 @@ class KernelOp(tokamax.Op):
                 return self(*args, **kwargs)
             # Traced as a call of it is (`__call__`): its kernels carry the launch's digest and state the
             # launch's register models (`report.Launch.kernels`).
-            with report.launching(self, ba, config):
+            with report.launching(self, ba, config) as hooks:
+                if hooks:
+                    return self._captured(ba, config, args, kwargs, walk)
                 if walk is not None:
                     return walk(args, kwargs)
                 return self._fwd(*args, config=config, **kwargs)[0]
@@ -1063,21 +1071,20 @@ inside another (`dew.nn.kernels.options._Structure`)."""
 
 @dataclasses.dataclass(eq=False)
 class _Held:
-    """A launch's held trace (`lowered_once`): its program, its outputs' structure and the kernels it named
-    (`report.naming`); the facts it read are its holder's (`_cache.holding`). `identity`, the launch that
-    traced it where the trace read it past its carried kernels (`report.reading_launch`: a kernel named for
-    it, its digest asked), whose trace it is alone; None where it read none, any launch of its key taking
-    it."""
+    """A launch's held trace (`lowered_once`): its program, its outputs' structure, the kernels it named
+    (`report.naming`) and the launch whose trace made it (`caller`); the facts it read are its holder's
+    (`_cache.holding`). `identity`, the launch whose trace it is alone, where the trace read its launch past
+    its carried kernels (`report.reading_launch`); None where it read none, any launch taking it."""
 
     jaxpr: jax_core.Jaxpr
     outputs: _Structure
     named: tuple
-    caller: bytes = b""
+    caller: str | None = None
     identity: bytes | None = None
-    called: collections.OrderedDict[bytes, Held[Callable]] = dataclasses.field(
+    called: collections.OrderedDict[str | None, Held[Callable]] = dataclasses.field(
         default_factory=collections.OrderedDict)
 
-    def bound(self, launched: bytes) -> Callable:
+    def bound(self, launched: str | None) -> Callable:
         """Its jit for the launch `launched`, its kernels' calls carrying it (`report.recalled`); those of the
         `LAUNCHES_BOUND` launches that took it last kept (`_cache.holding`)."""
         def made() -> Callable:
@@ -1147,7 +1154,7 @@ def lowered_once(static: tuple[str, ...], *, configured: tuple[str, ...] = (), a
                 with report.replayed():
                     state = options.trace_context()
                 # Its statics its config's part: a launch apart in another kernel's alone takes it, rebound.
-                metadata, identity = report.launch_metadata(), report.launch_identity()
+                caller, identity = report.launch_declared().get(LAUNCH), report.launch_identity()
                 types = tuple(map(jax.typeof, leaves))
                 key = (tuple(statics.items()), operands, types, state)
                 # What the trace's kernels read but their launch: its function and its operands' types, its
@@ -1173,7 +1180,7 @@ def lowered_once(static: tuple[str, ...], *, configured: tuple[str, ...] = (), a
                         # runs the launch itself.
                         return None
                     made.append(_Held(program.jaxpr, (jax.tree.structure(program.out_info),), tuple(named),
-                                      metadata, identity if read else None))
+                                      caller, identity if read else None))
                     return made[-1]
 
                 with report.held_body(body):
@@ -1191,7 +1198,7 @@ def lowered_once(static: tuple[str, ...], *, configured: tuple[str, ...] = (), a
                 if found is None or found.identity is not None:
                     # Run itself, or its launch's own trace: a trace holding it reads this launch.
                     report.read_launch()
-                return calling(given) if found is None else found.bound(metadata)(*leaves)
+                return calling(given) if found is None else found.bound(caller)(*leaves)
 
         return called
 
@@ -1271,34 +1278,6 @@ def program(function: Callable, *arguments: jax.ShapeDtypeStruct) -> str:
     with programs.meshless():
         closed = jax.make_jaxpr(lambda *values: traced(*values))(*arguments)
     return tuning_evidence.fingerprint(closed)
-
-
-def called(function: Callable, *operands):
-    """`function` applied to `operands` inside a launch's body: traced alone at the operands' abstract values
-    (its array operands; any other operand a static it closes over), that program evaluated into the body,
-    so its body holds the equations it digests, and its digest recorded on the launch tracing
-    (`report.hook_called`): a hook's identity at the tile its kernel calls it (row 14179), where its launch's
-    identity reads it at one tile of its own (`KernelOp.identified`). A hook taking a custom derivative keeps
-    it: its program binds the custom call, whose rule a transformation around the body takes. Outside a
-    launch's trace, `function(*operands)`."""
-    from dew.nn.kernels.templates import report
-
-    if report.launch_digest() is None:
-        return function(*operands)
-    leaves, tree = jax.tree.flatten(operands)
-    traced = [index for index, leaf in enumerate(leaves) if isinstance(leaf, (jax.Array, jax.core.Tracer))]
-
-    def applied(*values):
-        filled = list(leaves)
-        for index, value in zip(traced, values, strict=True):
-            filled[index] = value
-        return function(*jax.tree.unflatten(tree, filled))
-
-    with programs.meshless():
-        closed, shape = jax.make_jaxpr(applied, return_shape=True)(*(leaves[index] for index in traced))
-    report.hook_called(tuning_evidence.fingerprint(closed))
-    return jax.tree.unflatten(jax.tree.structure(shape),
-                              jax_core.jaxpr_as_fun(closed)(*(leaves[index] for index in traced)))
 
 
 def _identity(op: tokamax.Op) -> tokamax.Op:
@@ -1417,10 +1396,8 @@ def _candidates(op: KernelOp, ba: tokamax.BoundArguments) -> list[Hashable]:
     """The configs of `ba`'s launch (at its key's shapes) the tuner times (`_measured`): each of the op's
     space the call takes (`KernelOp.pinnable`: one it refuses, measured, raises `Unpinnable`) and the GPU's
     assembler does not refuse alone, as a derivation certifies a config (`report.certified`: it spills, or
-    serializes its warpgroup MMAs), each certified in turn; a config certification cannot compile alone
-    stays, its own compile the judge. Uncertified, a spilling config is timed and can be chosen."""
-    bucket = _live_bucket(op, ba)
-    return [config for config in bucket.autotuning_configs if _timeable(op, bucket, config)]
+    serializes its warpgroup MMAs). A config certification cannot compile alone stays for its own compile."""
+    return _measurable(op, ba, ())
 
 
 def _timeable(op: KernelOp, ba: tokamax.BoundArguments, config: Hashable) -> bool:
@@ -1455,9 +1432,19 @@ def _measurable(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observ
     (`autotuning_configs`, its derivation and variants its GPU's), in the first's order, those every call
     takes as its pick (`_takes`) and may time (`_timeable`, a certification that may compile, asked of the
     configs the spaces and legality leave alone); of its space in the context where no call is given."""
-    if not calls:
-        return _candidates(op, ba)
-    return [config for config in _takes(calls) if all(_timeable_at(call, config) for call in calls)]
+    bucket = _live_bucket(op, ba)
+    configs = _takes(calls) if calls else list(bucket.autotuning_configs)
+    entered = _cache.carried()
+
+    def admissible(config):
+        # Each candidate needs its own verdict before it can be timed, independent of the others.
+        # It must never claim a pending slot in the caller's program trace.
+        with entered(), report.unblocked():
+            return (all(_timeable_at(call, config) for call in calls) if calls
+                    else _timeable(op, bucket, config))
+
+    allowed = compiling.independent(configs, admissible)
+    return [config for config, ok in zip(configs, allowed, strict=True) if ok]
 
 
 def _timeable_at(call: Observed, config: Hashable) -> bool:
@@ -1747,14 +1734,12 @@ def _merged(device_kind: str, fresh: Mapping[tuple[tokamax.Op, Hashable], tuple[
     return _picks_json(device_kind, entries)
 
 
-_VERDICTS: dict[tuple[str, str], tuple[str, _records.JSON]] = {}
-"""Each certification verdict this process read or stored (`stored_verdict`), by its records' directory
-(`_records_dir`) and launch key: its record's kind (`ACCEPTED`, `REFUSED`) and its payload as stored
-(`encoded`). A refusal is final; an acceptance is read again past a refusal stored since (`_verdict`)."""
+_RECORDS: dict[tuple[str, str, str], _records.JSON] = {}
+"""Immutable records by directory, kind and key. A miss is never cached."""
 
 ACCEPTED, REFUSED, PRICED = "accepted", "refused", "priced"
-"""The kinds of the per-key records (`_record_path`): a certification verdict accepting a launch's kernels,
-one refusing any (`store_verdict`), and a derived choice (`store_choice`)."""
+_VERDICT = ("certified", "verdict")
+_CHOICE = ("priced", "choice")
 
 
 _KEPT_IN: contextvars.ContextVar[str | None] = _cache.untraced(
@@ -1775,16 +1760,9 @@ def verdicts_kept_in(directory: str) -> Iterator[None]:
 
 
 def _records_dir(target: str) -> str:
-    """The directory of the per-key records of kernels assembled for `target` (a generation,
-    `report.verdict_target`): certification's verdicts, each by what decides its compile
-    (`report._verdict_key`), and the derived choices beside them, among the compilation cache's records for
-    this jaxlib and its plugins (`dew._cache.records_root`) in a directory per jax (whose Pallas lowers each
-    kernel), apart from the GPU models' measured picks (`kernel_picks_path`), or in a directory a block names
-    (`verdicts_kept_in`). Read and written under deterministic ops too, which keep no picks
-    (`dew._cache.keeps_picks`): a verdict is the same in every process alike in what its key states, the
-    run's XLA flags among them. A record is written once and never replaced (`dew._files.written_once`), with
-    no lock: on the shared mount (DEW_XLA_CACHE_ROOT, over NFS) a store rewritten whole under one file lock
-    serializes every writer and a reader's load of the replaced file fails (ESTALE)."""
+    """Keep certifications and derived choices per JAX stack and target. Unlike GPU timings, they
+    apply under deterministic ops too. Each record is written once, avoiding lock contention and
+    stale file handles on shared filesystems."""
     if (kept := _KEPT_IN.get()) is not None:
         return os.path.join(kept, f"certified {target}")
     name = target.lower().replace(" ", "_").replace("/", "_")
@@ -1824,27 +1802,23 @@ def _write_record(directory: str, kind: str, key: str, key_field: str, value_fie
     written_once(path, record)
 
 
+def _stored_record(directory: str, kind: str, key: str) -> _records.JSON:
+    address = directory, kind, key
+    with _LOADING:
+        if address in _RECORDS:
+            return _RECORDS[address]
+    fields = _CHOICE if kind == PRICED else _VERDICT
+    found = _read_record(*address, *fields)
+    if found is not None:
+        with _LOADING:
+            _RECORDS[address] = found
+    return found
+
+
 def _verdict(directory: str, key: str) -> _records.JSON:
-    """The verdict stored for `key` in `directory`: its refusal where one is written, else its acceptance, as
-    stored; None where neither is. A later enclosing executable's refusal wins over an earlier standalone
-    success (row 15328) in either arrival order, and over an acceptance this process already read."""
-    with _LOADING:
-        held = _VERDICTS.get((directory, key))
-    if held is not None and held[0] == REFUSED:
-        return held[1]
-    refused = _read_record(directory, REFUSED, key, "certified", "verdict")
-    if refused is not None:
-        found = (REFUSED, refused)
-    elif held is not None:
-        return held[1]
-    else:
-        accepted = _read_record(directory, ACCEPTED, key, "certified", "verdict")
-        if accepted is None:
-            return None
-        found = (ACCEPTED, accepted)
-    with _LOADING:
-        _VERDICTS[(directory, key)] = found
-    return found[1]
+    """A refusal by the enclosing program overrides even a cached standalone acceptance."""
+    refused = _stored_record(directory, REFUSED, key)
+    return _stored_record(directory, ACCEPTED, key) if refused is None else refused
 
 
 def stored_verdict(target: str, key: str) -> Rebuilt | None:
@@ -1868,7 +1842,7 @@ def store_verdict(target: str, key: str, verdict: dict[str, tuple[str, assembled
     kind = REFUSED if any(binary.refused for _, binary in verdict.values()) else ACCEPTED
     payload, directory = encoded(verdict), _records_dir(target)
     try:
-        _write_record(directory, kind, key, "certified", "verdict", payload)
+        _write_record(directory, kind, key, *_VERDICT, payload)
         selected = _verdict(directory, key)
     except (OSError, Unreadable) as unwritten:
         _log.warning("a certification verdict for %s could not be stored in %s: %s", target, directory,
@@ -1881,10 +1855,6 @@ def store_verdict(target: str, key: str, verdict: dict[str, tuple[str, assembled
         raise Unreadable("a stored certification verdict does not hold kernels")
     return retained
 
-
-_CHOICES: dict[tuple[str, str], _records.JSON] = {}
-"""Each derived choice this process read or stored (`stored_choice`), by its records' directory and key, as
-its record holds it (its checksum and payload)."""
 
 type _ChoiceBatch = dict[tuple[str, str], dict[str, _records.JSON]]
 
@@ -1919,9 +1889,9 @@ def _store_choices(target: str, directory: str, written: dict[str, _records.JSON
     is: the first writer's kept."""
     try:
         for key, envelope in written.items():
-            _write_record(directory, PRICED, key, "priced", "choice", envelope)
+            _write_record(directory, PRICED, key, *_CHOICE, envelope)
             with _LOADING:
-                _CHOICES.pop((directory, key), None)
+                _RECORDS.pop((directory, PRICED, key), None)
     except OSError as error:
         _log.warning("the choices for %s could not be stored in %s: %s", target, directory, error)
 
@@ -1935,14 +1905,9 @@ def stored_choice(target: str, key: str) -> Rebuilt | None:
     try:
         found = None if queued is None else queued.get(key)
         if found is None:
-            with _LOADING:
-                found = _CHOICES.get((directory, key))
-        if found is None:
-            found = _read_record(directory, PRICED, key, "priced", "choice")
+            found = _stored_record(directory, PRICED, key)
             if found is None:
                 return None
-            with _LOADING:
-                _CHOICES[(directory, key)] = found
         match found:
             case [str(checksum), payload] if _choice_checksum(target, key, payload) == checksum:
                 return decoded(payload)
