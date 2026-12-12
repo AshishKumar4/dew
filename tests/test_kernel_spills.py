@@ -614,8 +614,8 @@ def _drawn_objectives():
                       DistillationObjective(lm, teacher, features=((0, 0),), beta=0.5)):
         yield objective, model, objective.model_variables
     layout = SegmentLayout.state_first_row(max_len=32, head_max_len=24, option_tokens=6)
-    decision = DecisionObjective(model, tokenizer=ByteTokenizer(), specials=Specials(None, 10, 0, "\x00", 255),
-                                 layout=layout)
+    specials = Specials(None, 10, 0, "\x00", 255)
+    decision = DecisionObjective(model, tokenizer=ByteTokenizer(), specials=specials, layout=layout)
     yield decision, model, lambda tree: {name: part["backbone"] for name, part in tree.items()}
 
 

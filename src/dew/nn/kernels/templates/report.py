@@ -1337,12 +1337,10 @@ def certified(op, arguments: "tokamax.BoundArguments", config: Hashable) -> tupl
     # run here), else this one's, reserved here before any other thread asks.
     with _GUARD:
         held = _CERTIFIED.get(key)
-        if held is None:
-            if key in _UNCERTIFIED:
-                return None
-            lowering, mine = lowerings.reserved(key)
-    if held is not None:
-        return _outcome(key, held)
+        reservation = lowerings.reserved(key) if held is None and key not in _UNCERTIFIED else None
+    if reservation is None:
+        return None if held is None else _outcome(key, held)
+    lowering, mine = reservation
     if mine:
         lowerings.finished(key, lowering, lowered_here)
     else:

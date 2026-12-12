@@ -939,10 +939,7 @@ def collectives(module, mesh):
 
 
 kc.collective_axes = collectives
-expected = kc.Expected(axes=(("data", 1),), specs=(None,), launches=frozenset({"dew_gmm"}))
-# Packing the input matrix runs host kernels. Count only the program and its certifications.
-operands = configs._nvfp4_projected(16, None)
-case = configs.support.KernelCase("nvfp4 16 rows", lambda: operands, expected=expected)
+case = configs._nvfp4(16)
 with Compiles(None) as compiled:
     [found] = kc.compile_mosaic_kernels([case], "sm80")
 json.dump(store, open(path, "w"))
@@ -1410,19 +1407,19 @@ def _blockwise_projected():
                      f32((16, 4096)), f32((8, 16, 6)))
 
 
-def _nvfp4_projected(rows: int, named: str | None):
-    """An NVFP4 projection of `rows` rows (`gemm.nvfp4_product`, Llama-3-8B's up: 4096 deep, 14336 wide),
-    its kernel `named`, else the selector's."""
-    from dew.nn.kernels import formats, gemm
+def _nvfp4_projected(rows: int, named: str | None, depth: int = 4096, width: int = 14336):
+    """Use the deployed packed operand, including its static form, without allocating the full matrix."""
+    from dew.nn.kernels import formats
 
-    matrix = formats.NvFp4.of(jnp.zeros((4096, 14336), jnp.float32),
-                              jnp.ones((256, 14336), jnp.float8_e4m3fn), 1.0)
+    shape = jax.ShapeDtypeStruct
+    matrix = jax.eval_shape(formats.NvFp4.of, shape((depth, width), jnp.float32),
+                            shape((depth // 16, width), jnp.float8_e4m3fn), 1.0)
 
-    def product(lhs):
+    def product(lhs, matrix):
         with generation.chosen(**({} if named is None else {"nvfp4": named})):
             return gemm.nvfp4_product(lhs, matrix, out_dtype=jnp.bfloat16)
 
-    return product, (jax.ShapeDtypeStruct((rows, 4096), jnp.bfloat16),)
+    return product, (shape((rows, depth), jnp.bfloat16), matrix)
 
 
 @pytest.mark.parametrize("rows", [1, 16, 64])
@@ -1435,16 +1432,11 @@ def test_a_hoppers_nvfp4_decode_tile_bands_its_columns_and_stages_unrestaged(dep
     q/o and down, 128 of up's 224), as the parent of row 5874 did where the balanced band of 8 measured
     slower; at 1 and 16 rows, its swapped call's derived tile (`_swapped_tile`: warpgroup MMA's fed ring)
     keeps its outputs unrestaged, which measured slower restaged to four stages at (32, 1)."""
-    from dew.nn.kernels import formats
-
-    held = formats.NvFp4(jax.ShapeDtypeStruct((width, depth // 8), jnp.uint32),
-                         jax.ShapeDtypeStruct((width, depth // 16), jnp.float8_e4m3fn),
-                         jax.ShapeDtypeStruct((), jnp.float32))
+    product, operands = _nvfp4_projected(rows, None, depth, width)
     with generation.assumed("sm90"):
         target = generation.gpu_target()
         with tuning.seen() as launches:
-            jax.eval_shape(lambda lhs, held: gemm.nvfp4_product(lhs, held, out_dtype=jnp.bfloat16),
-                           jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16), held)
+            jax.eval_shape(product, *operands)
         packed = [(observed.op, observed.config, observed.arguments) for observed in launches
                   if isinstance(observed.op, grouped_quantized.MosaicPackedGmm)]
         assert packed, launches
@@ -1481,41 +1473,25 @@ def test_a_bands_columns_are_its_clusters_and_its_rows_the_walked_ones(generatio
     assert tile.grid_block_n == band, tile
 
 
-def _gathered_projection():
-    """An expert projection of gathered rows (`gemm.gemm`'s `gather`: Qwen3-30B-A3B's gate|up, 2048 deep and
-    768 wide, eight experts, 1024 tokens of top-2 slots), its tokens read where they lie."""
-    from dew.nn.kernels import gemm
-
+def _gathered_projection(*, gradient=False):
+    """A gathered gate/up pair and the pullback of one projection scattered into its slots."""
+    shaped = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
+    tokens, matrix = shaped((1024, 2048)), shaped((8, 2048, 768))
+    slots = jax.ShapeDtypeStruct((2048,), jnp.int32)
     sizes = jnp.full((8,), 256, jnp.int32)
 
-    def product(tokens, table, first, second):
-        # Both projections, stacked: the gate's and the up's.
-        return jnp.stack(gemm.gemm(tokens, first, sizes, out_dtype=jnp.bfloat16,
-                                   out_dtypes=(jnp.bfloat16,) * 2, paired=second, gather=table))
+    def paired(x, table, gate, up):
+        return jnp.stack(gemm.gemm(x, gate, sizes, out_dtype=jnp.bfloat16, out_dtypes=(jnp.bfloat16,) * 2,
+                                   paired=up, gather=table))
 
-    return product, (jax.ShapeDtypeStruct((1024, 2048), jnp.bfloat16),
-                     jax.ShapeDtypeStruct((2048,), jnp.int32),
-                     *(jax.ShapeDtypeStruct((8, 2048, 768), jnp.bfloat16),) * 2)
+    def pulled(x, table, scatter, w, cotangent):
+        def project(x, w):
+            return gemm.gemm(x, w, sizes, out_dtype=jnp.bfloat16, gather=table, scatter=scatter)
+        return jax.vjp(project, x, w)[1](cotangent)
 
-
-def _gathered_projection_gradient():
-    """The reverse pass of an expert projection of gathered rows whose rows land at their slots (`gemm.gemm`'s
-    `gather` and `scatter`: Qwen3-30B-A3B's 2048-deep, 768-wide experts, eight, 1024 tokens of top-2 slots),
-    its kernel gradient reading the tokens and the cotangent where they lie (`gemm_t`'s `gather`)."""
-    from dew.nn.kernels import gemm
-
-    sizes = jnp.full((8,), 256, jnp.int32)
-
-    def gradient(tokens, table, slots, matrices, cotangent):
-        def product(tokens, matrices):
-            return gemm.gemm(tokens, matrices, sizes, out_dtype=jnp.bfloat16, gather=table, scatter=slots)
-
-        return jax.vjp(product, tokens, matrices)[1](cotangent)
-
-    return gradient, (jax.ShapeDtypeStruct((1024, 2048), jnp.bfloat16),
-                      *(jax.ShapeDtypeStruct((2048,), jnp.int32),) * 2,
-                      jax.ShapeDtypeStruct((8, 2048, 768), jnp.bfloat16),
-                      jax.ShapeDtypeStruct((2048, 768), jnp.bfloat16))
+    if gradient:
+        return pulled, (tokens, slots, slots, matrix, shaped((2048, 768)))
+    return paired, (tokens, slots, matrix, matrix)
 
 
 def _blockwise_gradient():
@@ -1563,12 +1539,13 @@ def _projection(name, call, operands, *launches, weights=None):
 
 
 def _nvfp4(rows, named=None):
-    return _projection(f"nvfp4 {rows} rows", functools.partial(_nvfp4_projected, rows, named), 1, "dew_gmm")
+    return _projection(f"nvfp4 {rows} rows", functools.partial(_nvfp4_projected, rows, named), 2, "dew_gmm")
 
 
 GATHERED = (
     _projection("gathered projection", _gathered_projection, 4, "dew_gmm"),
-    _projection("gathered projection gradient", _gathered_projection_gradient, 5, "dew_tgmm"),
+    _projection("gathered projection gradient", functools.partial(_gathered_projection, gradient=True),
+                5, "dew_tgmm"),
 )
 MX = tuple(_projection(f"mx {name} projection", functools.partial(_block_scaled, "mxfp8", blocks), 2,
                        "dew_gmm") for name, blocks in MX_BLOCKS.items())
