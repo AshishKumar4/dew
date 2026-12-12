@@ -2207,18 +2207,16 @@ def _pool_order(programs: Sequence[tuple]) -> list[int]:
 
 def _program_identity(lowered: jax.stages.Lowered) -> str:
     """The identity a pool's processes agree `lowered`'s cache read under (the vote of
-    `jax_agree_cache_reads_between_hosts`, `jax._src.compiler.program_identity`, `_program` before JAX
-    0.12.2.post18): its IR as its cache key hashes it, its devices' ids, placement and the processes taking
-    part; empty for a lowering of no devices of its own, which no vote reads. A boundary with JAX's private
-    compiler, read in either release Dew pins."""
+    `jax_agree_cache_reads_between_hosts`, `jax._src.compiler.program_identity`): its IR as its cache key
+    hashes it, its devices' ids, placement and the processes taking part; empty for a lowering of no devices
+    of its own, which no vote reads."""
     from jax._src import compiler
     from jax._src.interpreters import pxla
 
     lowering = lowered._lowering
     if not isinstance(lowering, pxla.MeshComputation) or lowering._device_list is None:
         return ""
-    identity = getattr(compiler, "program_identity", None) or compiler._program
-    return identity(lowering.stablehlo(), lowering._device_list)
+    return compiler.program_identity(lowering.stablehlo(), lowering._device_list)
 
 
 def reads_binaries(lowered: jax.stages.Lowered) -> bool:

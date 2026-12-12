@@ -301,7 +301,7 @@ def _kernel_entries(message: bytes) -> tuple[list[tuple[Binary, bytes]], int]:
     it names (`MOSAIC_TARGET`). Skips messages holding neither target nor ELF."""
     if MOSAIC_TARGET not in message and ELF not in message:
         return [], 0
-    record = _record(mosaic_gpu_records.kernel_record(message))
+    record = mosaic_gpu_records.kernel_record(message)
     if record is not None and record["gpu_binary"][:4] == ELF:
         kernel = binary_of(record["kernel_name"], record["gpu_binary"], spilled=record["spilled_bytes"])
         built = dataclasses.replace(kernel, shared=record["smem_bytes"],
@@ -318,17 +318,6 @@ def _kernel_entries(message: bytes) -> tuple[list[tuple[Binary, bytes]], int]:
                 found += kernels
                 calls += named
     return found, calls
-
-
-def _record(record) -> dict | None:
-    """A Mosaic GPU kernel's record (`jax.extend.mosaic_gpu.kernel_record`) by its keys: JAX 0.12.2.post18's
-    own dict, or post17's proto (`MosaicGpuKernelProto`) read into one; None for none."""
-    if record is None or isinstance(record, dict):
-        return record
-    return {"kernel_name": record.kernel_name, "gpu_binary": record.gpu_binary,
-            "smem_bytes": record.smem_bytes,
-            "spilled_bytes": record.spilled_bytes if record.HasField("spilled_bytes") else None,
-            "assembler_notes": [(note.code, note.message) for note in record.assembler_notes]}
 
 
 def binary_of(function: str, elf: bytes, decoded: bool = False, spills: bool = False, *,
