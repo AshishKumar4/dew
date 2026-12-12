@@ -69,7 +69,7 @@ from dew.nn.float_bits import exact_power2, split_bits, two_factor_reach, whole_
 from dew.nn.nested import nested
 from dew.nn.precision_values import asks_default_precision, effective_precision, precision_names
 from dew.nn.programs import canonical_precision, equations, own_preset
-from dew.nn.sharding import explicit_spec
+from dew.nn.sharding import explicit_spec, holds_sum
 
 __all__ = [
     "EXACT_FLOAT32",
@@ -284,7 +284,15 @@ def biased_value(product: jax.Array, bias: jax.Array) -> jax.Array:
     bias together reads it so (`dew.nn.kernels.projections.dot_general`'s `bias`)."""
     dtype = jnp.result_type(product, bias)
     leading = product.ndim - bias.ndim
-    spread_bias = broadcast_summed(bias, product.shape, tuple(range(leading, product.ndim)), dtype=dtype)
+    # A replicated broadcast's transpose gathers the entire activation cotangent. Broadcast
+    # directly onto the rows that consume it so only the column sum crosses devices.
+    rows = explicit_spec(product)
+    if rows is not None and (holds_sum(product) or holds_sum(bias) or explicit_spec(bias) is not None or
+                             any(axis is not None and size != 1 for axis, size in
+                                 zip(rows.spec.partitions[leading:], bias.shape, strict=True))):
+        rows = None
+    spread_bias = broadcast_summed(bias, product.shape, tuple(range(leading, product.ndim)),
+                                   dtype=dtype, out_sharding=rows)
     return product.astype(dtype) + spread_bias
 
 
@@ -296,7 +304,8 @@ added as it adds them, formed together (`with_tangents_formed`), the bias's grad
 
 
 def broadcast_summed(value: jax.Array, shape: tuple[int, ...], dimensions: tuple[int, ...], *,
-                     dtype: DTypeLike | None = None) -> jax.Array:
+                     dtype: DTypeLike | None = None,
+                     out_sharding: jax.sharding.NamedSharding | None = None) -> jax.Array:
     """`jax.lax.broadcast_in_dim(value, shape, dimensions)` in `dtype` (the value's where None), whose
     gradient, the sum of a cotangent over every position the value spread over, sums at fp32 or wider
     and rounds once to the value's dtype, as torch's autograd sums a bf16 one: the value widened to fp32
@@ -308,7 +317,7 @@ def broadcast_summed(value: jax.Array, shape: tuple[int, ...], dimensions: tuple
     wide = at_least_fp32(value.dtype)
     kept = iter(value.shape)
     placed = tuple(next(kept) if axis in dimensions else 1 for axis in range(len(shape)))
-    spread_value = spread(jnp.reshape(value.astype(wide), placed), shape)
+    spread_value = _spread(jnp.reshape(value.astype(wide), placed), shape, out_sharding)
     return spread_value.astype(value.dtype if dtype is None else dtype)
 
 
@@ -327,12 +336,19 @@ def spread(value: jax.Array, shape: tuple[int, ...]) -> jax.Array:
     transpose JAX sums in the value's dtype. A value an Explicit axis places along an axis it spreads
     over (never a bias, whose leading axes `biased` adds) is broadcast: the outer product does not keep
     that placement on a dropped size-one axis."""
+    return _spread(value, shape, None)
+
+
+def _spread(value, shape, out_sharding):
+    def broadcast(value):
+        return jnp.broadcast_to(value, shape, out_sharding=out_sharding)
+
     axes = tuple(axis for axis, (size, total) in enumerate(zip(value.shape, shape, strict=True))
                  if size == 1 and total != 1)
     placed = explicit_spec(value)
     if (not axes or (placed is not None and any(placed.spec[axis] is not None for axis in axes))
             or not _float32_products(value)):
-        return jnp.broadcast_to(value, shape)
+        return broadcast(value)
     kept = tuple(axis for axis in range(len(shape)) if axis not in axes)
 
     # Products by ones at float32's own precision, whatever dot algorithm the process states: a narrower
@@ -348,9 +364,10 @@ def spread(value: jax.Array, shape: tuple[int, ...]) -> jax.Array:
             product = accumulated(outer_product, jnp.ones(sizes, value.dtype), squeezed)
         else:
             product = _blocked_spread(squeezed, sizes, outer_product)
-        return jnp.transpose(product, tuple(np.argsort((*axes, *kept))))
+        out = jnp.transpose(product, tuple(np.argsort((*axes, *kept))))
+        return out if out_sharding is None else jax.sharding.reshard(out, out_sharding)
 
-    return jax.lax.platform_dependent(value, cpu=outer, default=lambda value: jnp.broadcast_to(value, shape))
+    return jax.lax.platform_dependent(value, cpu=outer, default=broadcast)
 
 
 def _spread_block(count: int) -> int:
@@ -2070,8 +2087,6 @@ def bf16_dot_general(lhs: jax.Array, rhs: jax.Array, dimension_numbers) -> jax.A
         `head_dot_general`) takes none: XLA forms its table's gradient beside the states' with nothing put
         off, where a launch's portable reverse mode (`bind`'s launch arm) would recompute the rounded logits
         through their rounding's barrier."""
-        from .sharding import explicit_spec, holds_sum
-
         del saved
         rounded = cotangent.astype(jnp.bfloat16)
 

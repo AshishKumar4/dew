@@ -1,27 +1,5 @@
-"""A loaded source trained with every training feature at once, killed mid-accumulation and resumed.
-
-The other recovery tests each hold one feature: CUDA bitwise resume
-(test_trainer), partial accumulation (test_training_transactions), a real
-SIGKILL (test_multiprocess), an export transformers reads
-(test_decoder_export). This one runs them together, as a fine-tune does. A
-tiny transformers Llama, and a Qwen3 MoE that routes in every layer, each
-loaded through `Pretrained.load`, trains with
-dropout, EMA, two-micro-step accumulation, dynamic loss scaling and a clipped
-AdamW (tests/qualification_worker.py). One run goes uninterrupted. A second
-is SIGKILLed after step 7, holding the step-5 checkpoint, which sits between
-the two micro-steps of an update. A third resumes from it. The resumed run
-must end on every state leaf of the uninterrupted one, bit for bit, and its
-process must find every program its fit runs (the steps and the validation)
-in the persistent cache the first two filled. The
-baseline's fp32 loss and source-tensor gradients must match transformers', and
-each run's export must give its trained logits when transformers reads it.
-The runs use XLA attention, the path the README's CUDA bitwise claim names.
-
-The two runs that compile, the uninterrupted one and the interrupted one with
-its resume, are two units of armada's map tasks (`shards`), each recording what
-its runs wrote, and one judge holds every claim above over both (row 2788):
-each run compiles into a cache of its own, cold, so the pair together is
-longer than a task.
+"""Compare dense and MoE source gradients to Transformers, kill a run mid-accumulation and resume.
+The resume must load every program, match each uninterrupted state leaf exactly and export matching logits.
 """
 
 import json
@@ -137,11 +115,7 @@ def prepared(directory: Path, kind: str) -> Path:
     """`directory` holding what the runs read: the corpus's tokens, and a source of `kind` with its
     tokenizer, the same from the same seed in any process."""
     directory.mkdir(parents=True)
-    # A text of its own, CONTRIBUTING.md as of 55c522529: the MoE source is
-    # checked for near ties in its routing over these tokens, and an edit to
-    # the live file failed that check.
-    (directory / "corpus.txt").write_bytes((FIXTURES / "qualification_corpus.txt").read_bytes())
-    encoded_token_fixture(directory / "tokens", [(directory / "corpus.txt").read_text()],
+    encoded_token_fixture(directory / "tokens", [(FIXTURES / "qualification_corpus.txt").read_text()],
                           tokenizer=str(TOKENIZER), val_fraction=0.1)
     tokenizer = AutoTokenizer.from_pretrained(TOKENIZER, local_files_only=True)
     torch.manual_seed(13)
@@ -182,9 +156,9 @@ def ran(directory: Path) -> dict[str, bytes]:
 def test_a_loaded_source_resumes_mid_accumulation_and_exports_as_transformers_reads_it(kind, tmp_path):
     """The module's claims for a source of `kind`: its runs (`ran`), one map task's unit, which its
     judge holds to transformers (`map_judge.sharded`); run whole, the runs then the judge."""
-    directory = prepared(tmp_path / "qualification", kind)
+    directory = tmp_path / "qualification"
     label = f"the {kind} source's qualification runs"
-    pooled = sharded(label, lambda start, stop: [ran(directory) for _ in range(start, stop)], 1)
+    pooled = sharded(label, lambda a, b: [ran(prepared(directory, kind)) for _ in range(a, b)], 1)
     if pooled is None:
         return
     units = [unit for payload in pooled for unit in payload]

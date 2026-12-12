@@ -743,17 +743,27 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
             return "a continuum level stepped in context has no count of its windows' gradients"
         return None
 
-    def _token_geometry(self, batch: Batch
-                        ) -> tuple[np.ndarray, Mapping[str, jax.Array | np.ndarray | Coordinates]]:
-        """The host's tokens and their fields, a packed batch's coordinates and blocks among them: what the
-        loss reads."""
+    @staticmethod
+    def _text_layout(batch: Batch):
         raw = batch[TEXT_KEY]
         prepared = raw if isinstance(raw, ModelInputs) else ModelInputs(raw)
-        return np.asarray(prepared.tokens), _with_columns(prepared, text_columns(batch))
+        return prepared.tokens, _with_columns(prepared, text_columns(batch))
 
-    def _counted_tokens(self, batch: Batch):
+    def loop_input_shape(self, batch: Batch) -> tuple[int, int] | None:
+        if self.inputs is None or self.adaptation is not None:
+            return None
+        if self.inputs.sample.key != TEXT_KEY:
+            return self._input_shape(np.shape(batch[self.inputs.sample.key]), 1)
+        tokens, fields = self._text_layout(batch)
+        return self._input_shape(np.shape(tokens), _finals(fields))
+
+    def _token_geometry(self, batch: Batch
+                        ) -> tuple[np.ndarray, Mapping[str, jax.Array | np.ndarray | Coordinates]]:
+        tokens, fields = self._text_layout(batch)
+        return np.asarray(tokens), fields
+
+    def _counted_tokens(self, tokens, fields):
         """Host input geometry: each real token, and the documents."""
-        tokens, fields = self._token_geometry(batch)
         valid = real_slots(fields, tokens.shape, xp=np)
         if self.pad_id is not None:
             valid = valid & (tokens != self.pad_id)
@@ -772,13 +782,10 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
         return math.prod(sequences) * (ids - 1)
 
     def real_lengths(self, batch: Batch) -> np.ndarray:
-        """Real input lengths, each packed document its own attention square.
-
-        The shifted LM model sees all but the last input column. Repeated
-        segment ids on different rows remain separate documents.
-        """
-        valid, documents = self._counted_tokens(batch)
-        finals = _finals(self._token_geometry(batch)[1])
+        """Count inputs before the finals by document, separately on each row."""
+        tokens, fields = self._token_geometry(batch)
+        valid, documents = self._counted_tokens(tokens, fields)
+        finals = _finals(fields)
         return self._row_lengths(valid[:, :-finals], None if documents is None else documents[:, :-finals])
 
     @staticmethod
@@ -892,8 +899,8 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
         loss scores (`scored_targets`). Counting totals and subtracting a depth
         would join across pad holes.
         """
-        valid, documents = self._counted_tokens(batch)
         tokens, fields = self._token_geometry(batch)
+        valid, documents = self._counted_tokens(tokens, fields)
         depth_rows = []
         for depth in range(1, model.num_nextn_predict_layers + 1):
             span = valid.shape[1] - 1 - depth
@@ -926,13 +933,14 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
         if (set(conditioning) - {CONTEXT, CONTEXT_LENGTHS} or not isinstance(model, CrossAttending)
                 or model.cross_attention is None):
             raise MissingFlopsCount("LMObjective needs its conditioning tower's multi-sequence geometry")
-        valid, _ = self._counted_tokens(batch)
+        tokens, fields = self._token_geometry(batch)
+        valid, _ = self._counted_tokens(tokens, fields)
         context = np.asarray(conditioning[CONTEXT])
         lengths = conditioning.get(CONTEXT_LENGTHS)
         lengths = (np.full(context.shape[:1], context.shape[1]) if lengths is None
                    else np.asarray(lengths)).astype(np.int64)
         counted = model.held_cross_flops if held else model.cross_flops
-        inputs = valid[:, :-_finals(self._token_geometry(batch)[1])]
+        inputs = valid[:, :-_finals(fields)]
         return float(counted(np.sum(inputs, axis=-1, dtype=np.int64), lengths))
 
     def _prediction_lengths(self, batch: Batch, depth: int = 0) -> np.ndarray:
@@ -1383,16 +1391,19 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
             real = real & (prepared.tokens[:, :-finals] != self.pad_id)
         return real.astype(dtype)
 
-    def _rows(self, prepared: ModelInputs) -> tuple[jax.Array, jax.Array]:
-        """Split rows of `n` ids into their inputs, the slots before their finals (`_finals`), and their
-        targets, every slot after the first, each batch at its own row length, as a schedule's stages lay
-        theirs out, its inputs up to the objective's `context`."""
-        tokens, finals = prepared.tokens, _finals(prepared.token_fields)
-        if tokens.shape[-1] - finals > self.context:
+    def _input_shape(self, shape, finals: int) -> tuple[int, int]:
+        rows, width = shape
+        if width - finals > self.context:
             raise ValueError(
-                f"rows of {tokens.shape[-1]} ids hold {tokens.shape[-1] - finals} inputs, more than the "
+                f"rows of {width} ids hold {width - finals} inputs, more than the "
                 f"{self.context}-token context of the objective's seq_len and the model's max_seq_len")
-        return tokens[:, :-finals], tokens[:, 1:]
+        return rows, width - finals
+
+    def _rows(self, prepared: ModelInputs) -> tuple[jax.Array, jax.Array]:
+        """All slots before the finals are inputs. Positions after the first are targets."""
+        tokens = prepared.tokens
+        _, inputs = self._input_shape(tokens.shape, _finals(prepared.token_fields))
+        return tokens[:, :inputs], tokens[:, 1:]
 
     def preview_refusal(self) -> str | None:
         """The model's generation refusal (`generation_refusal`, a block-sparse selection reading a row's own
@@ -1657,8 +1668,9 @@ class LMObjective(TokenScorer):
         each row's real queries (`_query_weights`)."""
         if not self._warmup:
             return super().scored_tokens(batch)
-        valid, _ = self._counted_tokens(batch)
-        return np.sum(valid[:, :-_finals(self._token_geometry(batch)[1])], axis=-1, dtype=np.int64)
+        tokens, fields = self._token_geometry(batch)
+        valid, _ = self._counted_tokens(tokens, fields)
+        return np.sum(valid[:, :-_finals(fields)], axis=-1, dtype=np.int64)
 
     def complete_variables(self, key: jax.Array, tree: Variables) -> Variables:
         """Split the tree as the indexer phase trains it.

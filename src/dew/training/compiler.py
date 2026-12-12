@@ -27,7 +27,7 @@ from dew.batch import CLOSES_WINDOW, LOOP_PASSES, Batch, Variables, at_path, pla
 from dew.data.dataset import rows_of
 from dew.data.pipeline import DeviceStep
 from dew.distributed.batches import batch_layout, batch_shardings, batch_signature
-from dew.distributed.placement import Validation, allocated_bytes, placed_bytes, placed_shapes
+from dew.distributed.placement import Validation, allocation, placed_shapes
 from dew.mesh import SEQUENCE_AXIS, TENSOR_AXIS
 from dew.nn.backbones.looping import stream_axes
 from dew.nn.kernels.generation import assumed, gpu_mesh, gpu_target
@@ -45,7 +45,7 @@ from dew.nn.kernels.templates import compiling
 from dew.nn.protocols import GATHERED_COPY
 from dew.nn.sharding import Link, Schedule
 from dew.objectives.base import Objective, head_tile_of
-from dew.state import Accumulation, TrainState, WindowCount, apart, occupied, together
+from dew.state import Accumulation, TrainState, WindowCount, apart, kept_window, occupied, together
 from dew.telemetry.compiles import Compiles, Ledger, Program, Span, owning
 from dew.telemetry.instrumentation import StepFlops, compiled_memory
 from dew.training._candidates import (
@@ -59,6 +59,7 @@ from dew.training._candidates import (
     lowered_for,
 )
 from dew.training._lowering import Lowered, routed
+from dew.training._windows import allocated_window, window_shapes
 from dew.training.ahead import stepping_whole
 from dew.training.distributed import (
     link_figure,
@@ -150,7 +151,7 @@ def laid_out(state: TrainState, window: int) -> tuple[TrainState, Accumulation |
     """`state` laid out for a step of `window` microbatches an update, and the window it let go: as it is
     where its window holds that many, else, at an update's end, its empty window let go (a commit cleared
     it but for its gradient sum, which the next window's first microbatch replaces unread) for the step to
-    lay out its own over it (`builds_window`, `window_of`: each leaf of its shape and dtype donated to the new
+    lay out its own over it (`allocated_window`: each leaf of its shape and dtype donated to the new
     window's, `taken`, the rest released), its count of accepted microbatches read in the new window's
     (`microstep`, whose windows and steps the transaction counts by it: the same updates and steps). A state
     inside an update is refused another window: its open window is laid out for the one it pools
@@ -170,7 +171,7 @@ def laid_out(state: TrainState, window: int) -> tuple[TrainState, Accumulation |
         window_size=jax.device_put(np.int32(window), state.window_size.sharding)), state.window
 
 
-def held_beside(stepping: Stepping, candidate: Candidate, current: TrainState, window: int,
+def held_beside(candidate: Candidate, current: TrainState, window: int,
                 donor: Accumulation | None) -> TrainState:
     """`current` holding what `candidate`'s program reads beside the state a step leaves, built before it
     runs: its narrow copies and its window (`window` microbatches an update, built over `donor`, the one
@@ -193,11 +194,13 @@ def held_beside(stepping: Stepping, candidate: Candidate, current: TrainState, w
         released([current.compute])
         copies = narrowing(candidate.copies, candidate.shardings.compute, handed)
         current = dataclasses.replace(current, compute=copies(current.variables))
-    if stepping.builds_window(current, candidate, window):
+    if (expected := candidate.new_window(current)) is not None:
         # The window, and with it the split, is the state's from here on, built over the one it replaces (a
         # window laid out for another split, or a ramp's stage's of other shapes), the moving state alone
         # placed (the frozen tree stays the arrays the run holds).
-        made = dataclasses.replace(stepping.window_of(current, candidate, window, donor),
+        pending = allocated_window(expected, candidate.shardings.window,
+                                   current.window if donor is None else donor)
+        made = dataclasses.replace(current.with_window(pending),
                                    window_size=jax.device_put(np.int32(window)))
         moving, frozen = apart(made)
         return together(jax.device_put(moving, apart(candidate.shardings)[0]), frozen)
@@ -256,7 +259,7 @@ class Building:
                 if error.error_code_string != "RESOURCE_EXHAUSTED":
                     raise
                 return None
-            return made[-1], allocated_bytes(made[-1]), placed_bytes(made[-1])
+            return made[-1], *allocation(made[-1])
 
         # One owner of the copies until the state takes them: every way out but that one deletes them, the
         # state holding them the mark of their transfer.
@@ -384,12 +387,12 @@ class HostRun:
     to its loaded programs alone refuses it by its own `executable_only` (training.md §6)."""
 
     def __init__(self, stepping: Stepping, bodies: Mapping[bool, Callable], placement, prepared: TrainState,
-                 shapes, split: int, window: int, empty, whole: Callable, frozen: tuple):
+                 split: int, window: int, empty, whole: Callable, frozen: tuple):
         # Its step's body, by whether the step is sampled (a run that inspects: `Trainer.inspection`), and
         # the paths of the frozen trees its state keeps beside the accelerator (`execution.resident`).
         self.stepping, self.bodies, self.placement, self.prepared = stepping, bodies, placement, prepared
         self.frozen = frozen
-        self.shapes, self.split, self.window, self.whole = shapes, split, window, whole
+        self.split, self.window, self.whole = split, window, whole
         # The window built with the step, which its first step takes (`windowed`).
         self.empty = empty
         # Its glue between the transaction's phases, a program of its own as the transaction's is
@@ -406,7 +409,7 @@ class HostRun:
         cpu = self.stepping.settings.state_mesh
         with self.stepping.traced_on(cpu):
             batch = transfer(batch, batch_shardings(cpu, batch))
-            current = self.windowed(current, batch)
+            current = self.windowed(current)
             sampled = sampled and True in self.bodies
             if (abstract_signature(batch), trace_context(), sampled) not in self.started:
                 self.startup(current, batch, sampled)
@@ -425,23 +428,17 @@ class HostRun:
                          0 if interval is None else interval.step_misses)
         return stepped
 
-    def windowed(self, current: TrainState, batch: Batch) -> TrainState:
-        """`current` with the window its step reads: the one built with the step at a run's first, one
-        built afresh where its window replays other shapes, a ramp's stage's or a phase's of other device
-        steps (`builds_window`)."""
-        stepping, window, split = self.stepping, self.window, self.split
-        if window > 1 and current.accumulation is None and self.empty is not None:
-            empty, self.empty = self.empty, None
-            return dataclasses.replace(current, accumulation=empty,
-                                       window_size=jax.device_put(np.int32(window)))
-        if window > 1 and (current.accumulation is None
-                           or not current.accumulation.replays(self.prepared.accumulation)):
-            # The window, and with it the split, the state's from here on, as a device step's.
-            return dataclasses.replace(
-                stepping.initialize_accumulation(current, microbatch_shapes(batch, split), self.shapes,
-                                                 window=window, split=split),
-                window_size=jax.device_put(np.int32(window)))
-        return current
+    def windowed(self, current: TrainState) -> TrainState:
+        """Take the initial window, or build the one planned for this host program's inputs."""
+        pending = self.prepared.window
+        if pending is None or kept_window(current.window, pending, read=True):
+            return current
+        if current.window is None and self.empty is not None:
+            allocated, self.empty = self.empty, None
+        else:
+            allocated = allocated_window(pending, self.placement.window, current.window)
+        return dataclasses.replace(current.with_window(allocated),
+                                   window_size=jax.device_put(np.int32(self.window)))
 
     def stepped(self, current: TrainState, batch: Batch, moved: Callable, sampled: bool = False) -> tuple:
         """One step over `current` and `batch`, values or shapes, each move made by `moved`; `sampled`, the
@@ -1379,7 +1376,7 @@ class StepCompiler[L, E]:
             if current.inner is None and current.window_size is not returned[0]:
                 current, donor = laid_out(current, window)
             with stepping.traced_on(mesh):
-                current = held_beside(stepping, candidate, current, window, donor)
+                current = held_beside(candidate, current, window, donor)
                 if count is not None:
                     count.read(current.accumulation)
                 outputs = []
@@ -1729,10 +1726,10 @@ class StepCompiler[L, E]:
         cpu_batch = moved(batch, batch_shardings(cpu, batch))
         with stepping.traced_on(cpu) as schedule:
             micro = microbatch_shapes(cpu_batch, split)
-            _, shapes = stepping.loss_shape(state, micro, window, split)
+            _, shapes, records = stepping.loss_shape(state, micro, window, split)
             stepping.staging.refuse_unpipelined(schedule, self.objective)
-            prepared = stepping.initialize_accumulation(state, micro, shapes, window=window, split=split,
-                                                        shape_only=True)
+            prepared = window_shapes(state, micro, shapes, records, window=window, split=split,
+                                     objective=self.objective, sampled=stepping.sampled_passes)
             placement = stepping.shardings(prepared)
             frozen = tuple(path for path, _, _ in frozen_trees(state.variables, sites))
             # Its step's body, and where the run inspects, a sampled step's (`Trainer.inspection`): the
@@ -1749,10 +1746,10 @@ class StepCompiler[L, E]:
         concrete = not isinstance(jax.tree.leaves(state.variables)[0], jax.ShapeDtypeStruct)
         # The window a run's first step builds (`builds_window`), built here, with the step: its first
         # step reads it as built, compiling and tracing nothing (`executable_only`).
-        empty = (None if window == 1 or state.accumulation is not None else stepping.initialize_accumulation(
-            state, microbatch_shapes(cpu_batch, split), shapes, window=window, split=split,
-            shape_only=not concrete).accumulation)
-        run = HostRun(stepping, bodies, placement, prepared, shapes, split, window, empty,
+        empty = None
+        if prepared.window is not None and state.window is None:
+            empty = allocated_window(prepared.window, placement.window) if concrete else prepared.window
+        run = HostRun(stepping, bodies, placement, prepared, split, window, empty,
                       whole_step_program(self.objective), frozen)
         run.counted = lambda: self._counted
         held = state if empty is None else dataclasses.replace(
