@@ -146,45 +146,44 @@ def test_a_runs_start_reports_each_phase_it_took_once(monkeypatch, tmp_path):
 LOOSE = TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0))
 
 
-def held_lm_trainer(container=dict, advanced=None, **settings):
-    """A one-layer LM trainer over held weights, which the objective holds
-    in `container` (Flax's FrozenDict, say)."""
+@pytest.fixture
+def held_lm():
+    """Build independent trainers over the same initial arrays, in each source's container."""
     model = CausalTransformer(vocab_size=32, emb_features=8, num_layers=1, num_heads=1,
                               mlp_features=16, max_seq_len=8)
     weights = jax.jit(LMObjective(model, seq_len=4).init)(jax.random.key(0))
-    objective = LMObjective(model, seq_len=4, variables=container(weights), ema_decay=0.999)
-    return Trainer(objective, optax.adam(1e-3), key=jax.random.key(0),
-                   advanced=dataclasses.replace(advanced or LOOSE, layout=LOOSE.layout),
-                   **settings), objective, weights
+
+    def build(container=dict, **settings):
+        objective = LMObjective(model, seq_len=4, variables=container(weights), ema_decay=0.999)
+        return Trainer(objective, optax.adam(1e-3), key=jax.random.key(0), advanced=LOOSE, **settings)
+
+    return build
 
 
-def trained_lm(container, directory, batch, steps):
-    trainer, _, _ = held_lm_trainer(container, checkpoints=Checkpoints(str(directory)))
-    state = trainer.place()[0]
-    step = trainer.compile(state, batch)
-    for _ in range(steps):
-        state, *_ = step(state, batch)
-    trainer.checkpoints.save(int(state.step), state)
-    trainer.checkpoints.wait()
-    return state
-
-
-def test_native_frozen_variables_train_save_and_resume_as_plain_ones(tmp_path):
+def test_native_frozen_variables_train_save_and_resume_as_plain_ones(tmp_path, held_lm):
     """Frozen and plain variables have the same placement and resumed training trajectory."""
     batch = {"text": jnp.tile(jnp.arange(1, 6, dtype=jnp.int32)[None], (jax.device_count(), 1))}
 
-    # A resumed source supplies only the shapes of its stored weights during validation.
+    def trained(container, name, steps):
+        trainer = held_lm(container, checkpoints=Checkpoints(str(tmp_path / name)))
+        state = trainer.place()[0]
+        step = trainer.compile(state, batch)
+        for _ in range(steps):
+            state, *_ = step(state, batch)
+        trainer.checkpoints.save(int(state.step), state)
+        trainer.checkpoints.wait()
+        return state
+
     def source(weights):
         return jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16), weights)
 
-    shaped, _, _ = held_lm_trainer(lambda weights: jax.eval_shape(source, weights))
-    concrete, _, _ = held_lm_trainer(source)
-    assert shaped.validate(batch).device_bytes == concrete.validate(batch).device_bytes
-    frozen = trained_lm(frozen_dict, tmp_path / "frozen", batch, 2)
+    shaped = held_lm(lambda weights: jax.eval_shape(source, weights))
+    assert shaped.validate(batch).device_bytes == held_lm(source).validate(batch).device_bytes
+    frozen = trained(frozen_dict, "frozen", 2)
     assert type(frozen.variables) is dict and type(frozen.variables["params"]) is dict
     assert_orbax_read(tmp_path / "frozen", frozen)
-    resumed = trained_lm(frozen_dict, tmp_path / "frozen", batch, 2)
-    plain = trained_lm(dict, tmp_path / "plain", batch, 4)
+    resumed = trained(frozen_dict, "frozen", 2)
+    plain = trained(dict, "plain", 4)
     assert int(resumed.step) == 4
     for got, want in zip(jax.tree.leaves((resumed.variables, resumed.opt_state)),
                          jax.tree.leaves((plain.variables, plain.opt_state)), strict=True):
@@ -460,14 +459,9 @@ def test_a_supplied_state_keeps_an_optimizer_record_that_is_a_mapping_of_its_own
     assert int(state.step) == 2 and isinstance(state.opt_state, MomentumRecord)
 
 
-def test_a_step_compiles_from_its_arrays_shapes_before_they_are_placed():
-    """Compiling reads the parameters', optimizer state's and key's shapes
-    and shardings, not their values, so a run compiles its step ahead of
-    time, into the persistent cache, before it holds them on devices; the
-    trainer's own settings (the window, the scaler) stay values. The loss's
-    shape once folded the step into the key eagerly, which a key known only
-    by its shape cannot do (fd591eb1)."""
-    trainer, _, _ = held_lm_trainer()
+def test_a_step_compiles_from_its_arrays_shapes_before_they_are_placed(held_lm):
+    """Compile with abstract weights, optimizer and PRNG key, keeping window settings concrete."""
+    trainer = held_lm()
     state, shardings, _ = trainer.place()
 
     def shape(leaf, sharding):
@@ -512,18 +506,15 @@ def test_a_step_compiles_from_its_arrays_shapes_before_they_are_placed():
     assert_as_exact(stepped, objective, draw, "the shape-compiled step's loss", seeds=8)
 
 
-def test_a_state_built_from_a_held_tree_steps_without_freeing_the_tree():
-    """A state the trainer builds eagerly from the objective's held tree (`Trainer.initial_state`),
-    stepped on one device, whose step takes its arguments' shardings and donates them: the objective's
-    held arrays stay alive, since the state holds buffers of its own, as a placed state does
-    (`distributed.placed_held`)."""
-    trainer, objective, _ = held_lm_trainer()
+def test_a_state_built_from_a_held_tree_steps_without_freeing_the_tree(held_lm):
+    """Donation of an eager initial state must leave the source arrays live."""
+    trainer = held_lm()
     trainer.device_mesh = MeshSpec().build(jax.devices()[:1])
     state = trainer.initial_state()
     batch = {"text": jnp.arange(1, 6, dtype=jnp.int32)[None]}
     stepped, *_ = trainer.compile(state, batch)(state, batch)
     jax.block_until_ready(stepped)
-    assert not any(leaf.is_deleted() for leaf in jax.tree.leaves(objective.variables))
+    assert not any(leaf.is_deleted() for leaf in jax.tree.leaves(trainer.objective.variables))
 
 
 class PoisonedThird(Counting):

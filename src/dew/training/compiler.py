@@ -1,7 +1,6 @@
 """A run's step compiler (`StepCompiler`): where the fit ladder stands for the run, rung by rung and shape by
 shape, and the links of its mesh's axes, and the compile of its step from what the run states of it
 (`StepSettings`) and reads (`Stepping`), its result one value (`Compiled`)."""
-
 from __future__ import annotations
 
 import contextlib
@@ -16,10 +15,8 @@ from typing import TYPE_CHECKING, NamedTuple, Protocol
 
 import jax
 import numpy as np
-from flax import linen as nn
 from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
 
-from dew import communicators
 from dew._coordination import agreed, agreed_count, from_every_process
 from dew._records import JSON, boolean, integer, json_value, listed, record
 from dew.algebra.fusion import fit_analysis
@@ -44,7 +41,7 @@ from dew.nn.kernels.targets import GpuTarget
 from dew.nn.kernels.templates import compiling
 from dew.nn.protocols import GATHERED_COPY
 from dew.nn.sharding import Link, Schedule
-from dew.objectives.base import Objective, head_tile_of
+from dew.objectives.base import Objective
 from dew.state import Accumulation, TrainState, WindowCount, apart, kept_window, occupied, together
 from dew.telemetry.compiles import Compiles, Ledger, Program, Span, owning
 from dew.telemetry.instrumentation import StepFlops, compiled_memory
@@ -73,7 +70,6 @@ from dew.training.memory import (
     ceiling_headroom,
     climb_to,
     code_bytes,
-    compiled_if_it_fits,
     layer_gathers,
     local_devices,
     memory_record,
@@ -90,6 +86,7 @@ from dew.training.planning import (
     Candidate,
     FitSearch,
     HeldExecutables,
+    Ladder,
     Planned,
     PlanRefused,
     Probe,
@@ -711,72 +708,40 @@ def loop_passes(batch: Batch, counts: Sequence[int]) -> Batch:
     return {**batch, LOOP_PASSES: np.tile(np.asarray(counts, np.int32), each)}
 
 
-class StepCompiler[L, E]:
-    """Where a run's fit ladder stands and the links its traces read, and the compile of its step
-    (`compile`): its objective's rung as the first compile found it and as each shape compiled at it, the
-    rungs a resumed checkpoint recorded, whether the step keeps XLA's default options and its narrow
-    copies, each mesh axis's measured bandwidth, the links a run states (`links`) and a step compiled ahead
-    (`ahead`), until a compile takes it. Everything else a compile reads is its call's."""
+class StepCompiler[L, E](Ladder[L, E]):
+    """Track the selected program per input layout and share the run's executables and link measurements."""
 
     def __init__(self, objective: Objective[L, E], links: Mapping[str, Link] | None,
                  ahead: AheadOfTime | None, phase_passes: PhasePasses[L, E], remat: Remat = "auto",
                  executables: HeldExecutables | None = None, *, remat_stated: bool | None = None):
         self.objective = objective
-        # Whether the run as configured set its own remat (`memory.remat_stated`), read once before any record
-        # moves the objective: a checkpoint's rung (`resume_rung`) or a saved plan the objective climbs to is
-        # Dew's own choice, never the run's pin, so a resume climbs past it as a first start does (row 14433:
-        # a resume from a checkpoint at `minimal_with_scan_and_conv` asked no rung above it and was refused).
-        # `remat_stated` given, the configured run's (a compiler made from another one's, `anew`).
+        # Only the configured remat is a pin. A resumed run may climb past any plan Dew chose.
         self.remat_stated = remat_stated_by(objective) if remat_stated is None else remat_stated
         # What the step may recompute (`FitPolicy.remat`), which each search climbs its ladder within; a
         # later phase's planner takes the objective as a climb left it (`dew.training.ahead`).
         self.remat: Remat = remat
         self.phase_passes = phase_passes
         self.ahead = ahead
-        self._stated_links = dict(links or {})
+        self.stated_links = dict(links or {})
         self._bandwidths: dict[tuple[Mesh, str], float | None] = {}
-        # The ladder's rungs past the objective's head and remat that a step fit at (no narrow copies, XLA's
-        # defaults) stay for later compiles; a resumed run starts at its checkpoint's rung (`climb_to`).
-        self._narrow, self._xla_defaults = True, False
-        # The Newton-Schulz stacks the step joins at a time where the run states none (`ns_group`).
-        self._ns_group: int | None = None
-        # Whether the step keeps its layers' gathered compute weights (`gathered`), a plan's choice alone.
-        self._gathered = False
-        # Whether the step's looped decoder reads its block gathered once (`loop_gathered`), a plan's choice.
-        self._loop_gathered = False
+        self.narrow, self.xla_defaults = True, False
+        self.ns_group = None
+        self.gathered = self.loop_gathered = False
         self._resumed_rung: JSON = None
-        # The rung each newly met shape starts from, as the first compile found the objective: its modules,
-        # head tile, XLA option choice and record (`at_base_rung`).
-        self._base_rung: tuple[tuple[nn.Module, ...], tuple[int, int] | None, bool, dict[str, JSON]] | None
-        self._base_rung = None
+        # Preserve both the live modules and the checkpoint record as the first compile found them.
+        self._base_rung: tuple[Rung, dict[str, JSON]] | None = None
         self._resumed_links: dict[str, float | None] = {}
-        # The executables its searches hold for each other and its refits (`FitSearch.executables`), by the
-        # program, its options and its devices, held for the run alone and bounded by their code's bytes
-        # (`HeldExecutables`): `executables`, its run's compiler's, where it plans a later phase off the loop
-        # (`dew.training.ahead.LaterPlans`).
-        held = HeldExecutables(released=lambda key: forget_program(key.program))
-        self._executables = held if executables is None else executables
-        # A fresh run's first step planned over its state's shapes before the state is placed
-        # (`planned_unplaced`), by the signature of the batch it was planned over: its first compile's.
+        self._executables = (HeldExecutables(released=lambda key: forget_program(key.program))
+                             if executables is None else executables)
+        # A pre-placement search retains its plan or refusal until the first placed compile.
         self._unplaced: Unplaced | None = None
-        # The last search's release of what it kept but a plan taken in its place (`Unplaced.release`).
-        # A provisional search's release of what it kept but the plan taken in its place, until the plan made
-        # before the state was placed takes it (`Unplaced.release`); none past that, so no search outlives it.
-        self._settle: Callable[[Planned | None], None] | None = None
-        # The releases of searches off the loop whose plan the next compile takes in their place
-        # (`settle_with`).
-        self._settles: list[Callable[[Planned | None], None]] = []
-        # Where that search found none, its refusal, which the placed state may not cover (`refuse_unplaced`).
         self._refused: tuple[Hashable, PlanRefused] | None = None
-        # The fit's interval its host steps count their misses in (`counting`), None outside a fit.
+        # Transfer each provisional release to the compile that selects the winning executable.
+        self._settle: Callable[[Planned | None], None] | None = None
+        self._settles: list[Callable[[Planned | None], None]] = []
         self._counted: Interval | None = None
-        # What a host step's startup compiled over its state's shapes (`_compile_host`), None before one.
         self.host_startup: HostStartup | None = None
-        # Where each step's plan stands, by the batch's layout and what it runs beside it (`_plan_key`): the
-        # rung and split this process's search found, which every later search of that step starts at
-        # (`_planned`), so a process searches a step once; or the rung a resumed checkpoint recorded for
-        # its layout (`resume_rung`, any pass count: `None`), which its first compile climbs to
-        # (`at_base_rung`). A checkpoint records each layout's rung from it (`checkpoint_rung`).
+        # A saved layout can apply to any pass count. A measured plan also keys on its phase program.
         self._plans: dict[tuple[str, Hashable], Plan] = {}
         # Whether the next compile plans a phase afresh at an update's end
         # (`dew.training.trainer.Trainer._compiled_for`): the empty window its state holds binds no split
@@ -786,45 +751,6 @@ class StepCompiler[L, E]:
         # (`Trainer._whole_validated`) and its plan's candidates' read one trace.
         self._loss_shapes: dict[Hashable, tuple[tuple, bool]] = {}
 
-    @property
-    def narrow(self) -> bool:
-        """Whether the step keeps its narrow copies, at the rung it stands at."""
-        return self._narrow
-
-    @property
-    def gathered(self) -> bool:
-        """Whether the step keeps each layer's gathered compute weights from its forward for its backward, at
-        the rung it stands at (`dew.nn.residuals.keeping_gathered`): every trace of the step reads it
-        (`StepSettings.gathered`, `Trainer._settings`)."""
-        return self._gathered
-
-    @property
-    def loop_gathered(self) -> bool:
-        """Whether the step's looped decoder reads its block gathered once, at the rung it stands at
-        (`dew.nn.backbones.looping.planned_gathering`): every trace of the step reads it
-        (`StepSettings.loop_gathered`, `Trainer._settings`)."""
-        return self._loop_gathered
-
-    @property
-    def ns_group(self) -> int | None:
-        """The Newton-Schulz stacks of one shape the step joins at a time where its run states none, at the
-        rung it stands at (`dew.newton_schulz.released`): None joins them all. Every trace of the step reads
-        it (`StepSettings.ns_group`, `Trainer._settings`)."""
-        return self._ns_group
-
-    @property
-    def stated_links(self) -> Mapping[str, Link]:
-        """The links the run states by axis, measuring none of them (`links`)."""
-        return self._stated_links
-
-    def rung(self) -> dict[str, JSON]:
-        """The fit ladder's rung this trainer's step compiles at: the objective's head tile, its trained
-        modules' remat (`recompute_record`) and whether the step keeps XLA's default options
-        (`dew.training.planning.FitSearch.ladder`). A checkpoint records it, since each decides the program
-        a step runs."""
-        return rung_record(self.objective, self._xla_defaults, narrow=self._narrow, ns_group=self._ns_group,
-                           gathered=self._gathered, loop_gathered=self._loop_gathered)
-
     def checkpoint_rung(self) -> dict[str, JSON]:
         """The rung a checkpoint records: the run's own, which every newly met
         shape starts from (`rung`'s fields as the first compile found them),
@@ -833,7 +759,7 @@ class StepCompiler[L, E]:
         (`PhasePasses.program`), with its layout and program, so an A/B/A run resumes A at A's rung, not
         the last-saved B's. The split is the state's (`window_size`), and its link figures by placement
         (`link_figures`), a resume's own there."""
-        base = self.rung() if self._base_rung is None else self._base_rung[3]
+        base = self.current() if self._base_rung is None else self._base_rung[1]
         links = link_figures(self._bandwidths)
         shapes: dict[str, JSON] = {layout: plan.rung for (layout, program), plan in self._plans.items()
                                    if program is None}
@@ -878,66 +804,39 @@ class StepCompiler[L, E]:
         self._plans.update({key: Plan(shape) for key, shape in admitted.items()})
 
     def at_base_rung(self, batch: Batch) -> JSON:
-        """Put the objective at the rung a newly met shape starts from, and
-        return the rung a resumed checkpoint recorded for this shape, or None.
-
-        Each shape fits on its own. A run bucketed by length meets a long bucket that climbs, and when that
-        rung stayed, every later, shorter bucket compiled at it too, though it fitted with less recomputation
-        (in one real mix, six shapes ran at 'minimal' that fitted with none, 15% slower a token). So each new
-        shape starts where the first compile found the objective, its configured remat and head or the rung
-        its checkpoint trained on, and climbs only as far as it must. A shape the checkpoint names climbs to
-        that shape's own rung, so a resumed run compiles each shape as the run it continues did."""
+        """Start each new layout at its own saved rung or the run's original settings.
+        Otherwise a short bucket inherits recomputation needed only by earlier long buckets."""
         if self._base_rung is None:
-            self._base_rung = (tuple(entry.module for entry in self.objective.program_key()),
-                               head_tile_of(self.objective), self._xla_defaults, self.rung())
+            self._base_rung = (self.rung_now(), self.current())
         else:
-            modules, tile, defaults, rung = self._base_rung
-            self.objective.substitute(list(modules))
-            self.objective.restore_head(tile, fused=bool(rung['head_fused']))
-            self._xla_defaults, self._narrow = defaults, bool(rung['narrow'])
-            self._ns_group = None if rung['ns_group'] is None else integer(rung['ns_group'], "rung ns_group")
-            self._gathered = boolean(rung.get('gathered', False), "rung gathered")
-            self._loop_gathered = boolean(rung.get('loop_gathered', False), "rung loop_gathered")
+            self.at(self._base_rung[0])
             # The base modules at the pass count the step being compiled runs, whatever they were taken at.
             self.phase_passes.restored(self.objective)
         recorded = self._plan_of(batch)
         if recorded is None or recorded.split is not None:
             return None
         self.climb_to(recorded.rung)
-        return self.rung()
+        return self.current()
 
     def climb_to(self, rung: JSON) -> None:
-        """Move the objective up to `rung`, a checkpoint's (`rung`), where
-        it is above where the objective stands, never below it.
-
-        The fit check reads the free memory its own process finds, and one that restores a state can find more
-        than the one that built it and pick a lighter rung, another program. So the resumed run compiles the
-        rung its checkpoint trained on, and climbs further only where that
-        does not fit; a ladder rung the record does not name it never climbed."""
+        """A resume may need more recomputation than its checkpoint, but never drops below it."""
         if rung is None:
             return
         fields = record(rung, 'rung')
         climb_to(self.objective, fields)
-        self._xla_defaults = self._xla_defaults or boolean(
-            fields.get("xla_defaults", False), "rung xla_defaults"
-        )
-        self._narrow = self._narrow and boolean(fields.get("narrow", True), "rung narrow")
-        # A group the record states is a release its run made: kept, as the ladder never joins them again.
-        group = fields.get("ns_group")
-        if group is not None:
-            self._ns_group = integer(group, "rung ns_group")
-        # A plan that kept its gathered weights, its frontier's (`FitSearch.above`), taken as it states.
-        self._gathered = boolean(fields.get("gathered", False), "rung gathered")
-        # A plan that read its looped block gathered, taken as it states: where it misses, its search asks it
-        # sharded first (`FitSearch.searched`).
-        self._loop_gathered = boolean(fields.get("loop_gathered", False), "rung loop_gathered")
-        self._resumed_rung = self.rung()
-
+        self.xla_defaults = self.xla_defaults or boolean(fields.get("xla_defaults", False), "rung xla_defaults")
+        self.narrow = self.narrow and boolean(fields.get("narrow", True), "rung narrow")
+        if (group := fields.get("ns_group")) is not None:
+            self.ns_group = integer(group, "rung ns_group")
+        # The plan chooses the gathered views independently of the remat ladder.
+        self.gathered = boolean(fields.get("gathered", False), "rung gathered")
+        self.loop_gathered = boolean(fields.get("loop_gathered", False), "rung loop_gathered")
+        self._resumed_rung = self.current()
 
     @functools.cached_property
     def _ahead_links(self) -> dict[str, Link]:
         """The links the step compiled ahead traced with, at the run's first trace (`AheadOfTime.over`)."""
-        return {} if self.ahead is None else self.ahead.over(self._stated_links)
+        return {} if self.ahead is None else self.ahead.over(self.stated_links)
 
     def links(self, mesh: Mesh) -> dict[str, Link]:
         """The links of `mesh`'s tensor and sequence axes, those it splits, for one trace. Every process
@@ -954,7 +853,7 @@ class StepCompiler[L, E]:
         for axis in (TENSOR_AXIS, SEQUENCE_AXIS):
             if mesh.shape.get(axis, 1) == 1:
                 continue
-            stated = self._ahead_links.get(axis, self._stated_links.get(axis))
+            stated = self._ahead_links.get(axis, self.stated_links.get(axis))
             if stated is not None:
                 links[axis] = Link(stated.bytes_per_second, stated.flops_per_second)
                 self._bandwidths[mesh, axis] = stated.bytes_per_second
@@ -990,21 +889,9 @@ class StepCompiler[L, E]:
 
     def _compiled(self, stepping: Stepping, state: TrainState, batch: Batch,
                   trials: Trials | None = None) -> Compiled:
-        """Compile a transaction over the state and one already-produced global batch (`Trainer.compile`),
-        the step and what its compile found (`Compiled`).
-
-        The plan (`dew.training.planning`) takes the fewest microbatches at least recomputation, a
-        transaction pooling `split` x `accumulation`. Batches split as the first plan or the pooling
-        state's window holds, a state saved between updates at the split it was saved at unless the run
-        states another; later shapes climb the ladder alone, but for a phase of other passes beginning at
-        an update's end, which its trainer plans afresh (`Trainer._planned_afresh`). No admitted plan compiles
-        or times optional alternatives, even with `trials`: speed selection is offline. Where JAX's AutoPGLE
-        is on (`jax_enable_pgle`), the plan admitted runs its first runs on a trial, `trials`' or, where
-        none are given, a copy of the state beside it, refused where the devices hold no room for it
-        (`Trials.profiled`), and its program compiles again guided by their profile (`Planned.guided`),
-        the executable it replaces released with its program (`Planned.released`). A compile-only GPU holds
-        the memory stated for it (`dew._devices.device_memory`).
-        """
+        """Honor a partially filled window and compile the phase over a produced global batch.
+        Each new layout searches independently. An owned trial can take the pre-placement plan,
+        while a public compile borrows the caller's state and profiles on a copy."""
         settings = stepping.settings
         # A run drawing its count per microbatch lowers, plans and profiles its cap's counted program, which
         # reads each microbatch's count among its rows, and its lowering for another GPU is that one too.
@@ -1019,10 +906,10 @@ class StepCompiler[L, E]:
             # its looped block read as that rung reads it.
             self.unsearched_rung(self.objective)
             stepping = dataclasses.replace(stepping, settings=dataclasses.replace(
-                settings, loop_gathered=self._loop_gathered and not stepping.staging.sites))
+                settings, loop_gathered=self.loop_gathered and not stepping.staging.sites))
             (lowered, options), routes = routed(
                 lambda: lowered_for(stepping, self.objective, state, batch, target, self.narrow,
-                                    self._xla_defaults))
+                                    self.xla_defaults))
             raise Lowered(target, [("step", lowered)], routes, options=options)
         # A state pools its window's microbatches where it holds one part filled: the window, laid out for
         # its split, binds it. Read on the host: a reduction on the devices compiles a program of the
@@ -1047,54 +934,33 @@ class StepCompiler[L, E]:
             self._settled(None)
             return Compiled(stepping.shape.split, plan={"startup": self.host_startup.record()}, step=run)
         held, self._unplaced = self._unplaced, None
-        mesh = settings.device_mesh
-        # A fresh run's first plan, made before its state was placed, judged with its narrow copies built on
-        # the state its loop steps (`Building`): owned by its fit's trials, holding no copies (a start's own;
-        # none an overridden start hands over), so a refused build touches nothing of the state. A compile
-        # no loop steps after (a public caller's) takes no plan held for a fit.
-        planned_here = (held is not None and held.signature == planned_over(batch, stepping.shape)
-                        and trials is not None and trials.owned and trials.state.compute is None)
-        judging = Building(stepping, trials) if planned_here and trials is not None else None
-        held = None if judging is None else held
-        room = (Room(fit=False, headroom=None) if judging is None or held is None
-                else judging.fits(held.planned))
-        # The step's headroom placed against the search's unplaced reading of the step, never of its commit.
-        fit, headroom = room.fit, room.headroom
-        probes, own = ([], 0) if held is None else held.probes()
-        before = probes[own]["headroom"] if probes else None
-        if judging is not None and fit:
-            # The placed devices hold more room than the search read where the start copied held arrays and
-            # let their sources go: each candidate it saw miss holds the same bytes, so one whose miss that
-            # room covers fits there, and the plan is searched again on the placed devices. Devices that
-            # state no memory read none, and cover none: every process takes the round (`fit` is agreed).
-            more = headroom - before if headroom is not None and isinstance(before, int) else None
-            short = [(probe, -missed) for probe in probes
-                     if probe["fits"] is False and isinstance(missed := probe["headroom"], int)]
-            covered = [] if more is None else [probe for probe, by in short if by <= more]
-            _log.info("the step its search judged before the state was placed has %s bytes more room placed; "
-                      "its misses were short by %s", more, [by for _, by in short])
-            # Every process searches again or none does: each reads its own devices' room, and a search
-            # runs its coordination rounds in every process alike (`FitSearch.gather`).
-            if any(from_every_process(bool(covered))):
-                _log.warning("a step its search judged before the state was placed misses by less than the "
-                             "room the placed devices hold beside it (%s bytes more in this process): it is "
-                             "searched again there (%s)", more,
+        if (held is not None and held.signature == planned_over(batch, stepping.shape)
+                and trials is not None and trials.owned and trials.state.compute is None):
+            judging = Building(stepping, trials)
+            room = judging.fits(held.planned)
+            if room.fit:
+                probes, own = held.probes()
+                # Compare the same step before and after placement. The commit has its own headroom.
+                before = probes[own]["headroom"]
+                more = (room.headroom - before
+                        if room.headroom is not None and isinstance(before, int) else None)
+                short = [(probe, -missed) for probe in probes
+                         if probe["fits"] is False and isinstance(missed := probe["headroom"], int)]
+                covered = [] if more is None else [probe for probe, by in short if by <= more]
+                _log.info("placement freed %s bytes beside the step, earlier shortfalls were %s", more,
+                          [by for _, by in short])
+                # All processes enter the search together, including ranks without allocator readings.
+                if not any(from_every_process(bool(covered))):
+                    held.keep()
+                    compiled = placed_plan(held.compiled, held.planned, probes, own, room,
+                                           judging.charged, settings.device_mesh)
+                    return self._taken(stepping, held.planned, compiled)
+                _log.warning("searching again after placement freed %s bytes, enough for %s", more,
                              "; ".join(f"split {probe['split']} at remat {probe['remat']}"
                                        for probe in covered) or "another process's misses")
-                fit = False
                 judging.release()
                 self._plans.pop(self._plan_key(batch), None)
-        if judging is not None and held is not None and fit:
-            # Planned and compiled while the state was built (`planned_unplaced`), and judged now the state is
-            # placed: its plan, kept and its rung recorded, its record holding what the devices read.
-            planned = held.planned
-            held.keep()
-            compiled = placed_plan(held.compiled, planned, probes, own, room, judging.charged, mesh)
-        else:
-            # Where the devices, the state placed, hold no block for it, the plan's search runs here, on them.
-            planned, compiled, keep = self._plan(stepping, state, batch, trials)
-            keep()
-        return self._taken(stepping, planned, compiled)
+        return self._taken(stepping, *self.plan(stepping, state, batch, trials))
 
     def _taken(self, stepping: Stepping[L, E], planned: Planned, compiled: Compiled) -> Compiled:
         """`compiled` stepping by the plan `compile` took: every search it was made in place of released
@@ -1125,7 +991,7 @@ class StepCompiler[L, E]:
 
     def anew(self) -> StepCompiler[L, E]:
         """Reuse the trace settings under another layout without carrying over its plan."""
-        return StepCompiler(self.objective, self._stated_links, self.ahead, self.phase_passes, self.remat,
+        return StepCompiler(self.objective, self.stated_links, self.ahead, self.phase_passes, self.remat,
                             remat_stated=self.remat_stated)
 
     @property
@@ -1346,79 +1212,27 @@ class StepCompiler[L, E]:
         return self._plans.get((layout, passes), self._plans.get((layout, None)))
 
     def runner(self, stepping: Stepping, planned: Planned, mesh: Mesh) -> CompiledStep:
-        """The step `planned` compiled, which reads a batch in its microbatches, each by `planned`'s
-        program."""
-        settings = stepping.settings
-        # The program compiled above, not the jit: a call through the jit traces and compiles its own,
-        # without the step's compiler options, which was 25 s of an A100's cold start.
-        split, candidate = planned.split, planned.candidate
+        """Use the admitted executables directly. Re-entering the jit loses the chosen compiler options."""
         parts = planned.parts(mesh)
-        window = split * settings.accumulation
-
-        # The window size of the state this step last returned: a state it is handed with another (a
-        # state another program's step returned, a cooldown's restored, a public caller's) is laid out for
-        # this step's window first (`laid_out`).
-        returned: list[jax.Array | None] = [None]
-        # A split step's whole from its microbatches' outputs, its loss as an unsplit step logs it.
+        window = planned.split * stepping.settings.accumulation
+        count = None if planned.commit is None else WindowCount(window)
         whole = self.whole_program()
-
-        commit = self._commit_of(planned)
-        # The microbatches its window holds, counted on the host where its commit is apart (row 15740).
-        count = None if commit is None else WindowCount(window)
+        returned: jax.Array | None = None
 
         def run(current, batch, sampled: bool = False):
-            # A sampled step summarizes what the run inspects (`Planned.sampled`); every other, the plan's.
-            held = (planned.sampled.executable if sampled and planned.sampled is not None
-                    else planned.executable)
-            inspecting = held is not planned.executable
-            executables = [held] * split
+            nonlocal returned
+            # A restored window or one from another program may need a different layout.
             donor = None
-            if current.inner is None and current.window_size is not returned[0]:
+            if current.inner is None and current.window_size is not returned:
                 current, donor = laid_out(current, window)
             with stepping.traced_on(mesh):
-                current = held_beside(candidate, current, window, donor)
-                if count is not None:
-                    count.read(current.accumulation)
-                outputs = []
+                current = held_beside(planned.candidate, current, window, donor)
                 moving, frozen = apart(current)
-                for part, executable in zip(parts, executables, strict=True):
-                    moving, *output = communicators.called(
-                        executable, functools.partial(executable, moving, frozen, batch, part))
-                    outputs.append(tuple(output))
-                    # The window full: a sampled step's program committed it under its own conditional;
-                    # else it commits apart now (row 15740), after the microbatch that filled it, whichever
-                    # microbatch of a step that is (a window resumed at another split): that microbatch's
-                    # loss and finiteness the step's after its commit, its telemetry the commit's beside its
-                    # own statistics (`Committed.own`).
-                    if commit is None or count is None or not count.filled() or inspecting:
-                        continue
-                    loss, metrics, finite, accepted, last = outputs[-1]
-                    moving, loss, finite, committed = communicators.called(
-                        commit, functools.partial(commit, moving, frozen, loss, finite))
-                    outputs[-1] = (loss, metrics, finite, accepted, dataclasses.replace(
-                        committed, own=last.own, unfinite_layer=last.unfinite_layer))
+                moving, outputs = planned.dispatch(moving, frozen, batch, parts, count, sampled=sampled)
                 stepped = together(moving, frozen)
-                returned[0] = stepped.window_size
-                if count is not None:
-                    count.returned(stepped.accumulation)
-                # A split step's metrics through its whole, which pools them and reads each as its value.
-                return (stepped, *(whole(outputs) if split > 1 else outputs[0]))
+                returned = stepped.window_size
+                return (stepped, *(whole(outputs) if planned.split > 1 else outputs[0]))
         return run
-
-    def _commit_of(self, planned: Planned) -> jax.stages.Compiled | None:
-        """The commit of the window `planned`'s microbatches pool apart (`Planned.commit`): compiled with its
-        plan, or, for a plan whose step was compiled ahead with none beside it, here, under its options,
-        refused where it does not fit; None where the step commits in its own program."""
-        if planned.commit is not None:
-            return planned.commit.executable
-        if planned.candidate.commit is None:
-            return None
-        executable = compiled_if_it_fits(planned.candidate.commit(), planned.options, [],
-                                         relower=planned.candidate.commit)
-        if executable is None:
-            raise RuntimeError("the commit of a window its step's microbatches pool apart (row 15740) does "
-                               "not fit beside the step's state; train it read whole or at another split")
-        return executable
 
     def loss_shaped(self, stepping: Stepping, schedule: Schedule) -> Stepping:
         """`stepping` whose loss's shape-only trace (`Trainer._loss_shape`) is made once for what decides
@@ -1480,18 +1294,18 @@ class StepCompiler[L, E]:
             recorded = {**record(searched.rung, 'plan'), 'split': searched.split}
             source = "this process's search of the step"
         _log.info("the step's search starts %s", searched_from(recorded, source, record_path))
-        before = self.rung()
+        before = self.current()
         # Where the run stands before this record moves it: the ladder a frontier reads below its plan.
         # Whether the run itself stated a remat policy is the configured run's (`remat_stated`), not one a
         # checkpoint or a saved plan climbed to.
-        origin = Rung.of(self.objective, self._xla_defaults, self._narrow, self._ns_group)
+        origin = Rung.of(self.objective, self.xla_defaults, self.narrow, self.ns_group)
         stated = self.remat_stated
         recorded = self._replayable(recorded, str(source), staged=bool(stepping.staging.sites))
         self.climb_to(recorded)
         # A checkpoint's gathered block, which a state holding its runs stacked reads none of (`StageLocal`).
-        self._loop_gathered = self._loop_gathered and not stepping.staging.sites
+        self.loop_gathered = self.loop_gathered and not stepping.staging.sites
         self._resumed_rung = None
-        if self.rung() != before:
+        if self.current() != before:
             _log.warning("taking the saved plan, from %s", source)
         first = None if recorded is None else record(recorded, 'recorded plan').get('split', 1)
         # The plan's one sizing of its largest layer, which every candidate's options read: over the
@@ -1502,13 +1316,13 @@ class StepCompiler[L, E]:
         search = FitSearch(
             lower, lambda candidate: step_options(
                 self.objective, candidate.micro, candidate.prepared.variables, mesh, gathered),
-            self.objective, mesh, self._xla_defaults, self._narrow, self._ns_group,
-            None if self._base_rung is None
-            else self._base_rung[1], resumed, remat=self.remat, ahead=self.ahead,
+            self.objective, mesh, self.xla_defaults, self.narrow, self.ns_group,
+            None if self._base_rung is None else self._base_rung[0].tile, resumed,
+            remat=self.remat, ahead=self.ahead,
             provisional=provisional, stated_remat=stated, executables=self._executables,
             unplaced=0 if callable(unplaced) else unplaced,
             restoring=unplaced if callable(unplaced) else None,
-            copies=copies_narrow(settings, state), gathered=self._gathered, loop_gathered=self._loop_gathered,
+            copies=copies_narrow(settings, state), gathered=self.gathered, loop_gathered=self.loop_gathered,
             staged=bool(stepping.staging.sites), token_axes=stream_axes(settings.layout.axis_rules),
             frontier=frontier)
         if search.provisional:
@@ -1538,10 +1352,7 @@ class StepCompiler[L, E]:
             _log.info("below the plan, a lighter rung its search passed over that fits: %s", probe.named())
         # Consume the artifact only after its program was accepted; a refusal leaves it pending.
         self.ahead = search.ahead
-        planned.at.put(self.objective)
-        self._xla_defaults, self._narrow = planned.at.xla_defaults, planned.at.narrow
-        self._ns_group, self._gathered = planned.at.ns_group, planned.at.gathered
-        self._loop_gathered = planned.at.loop_gathered
+        self.at(planned.at)
         trials = Trials(state, batch, owned=False) if trials is None else trials
         planned = self._guided(stepping, planned, mesh, search, trials, lower)
         # Every executable and traced step the search kept but the plan's dropped (row 12131); a provisional
@@ -1550,7 +1361,7 @@ class StepCompiler[L, E]:
         # The state the chosen plan holds between steps, its accumulator and copies included; the
         # plan's fit check counted them before any is built (`Candidate.held`).
         validation = stepping.validation(planned.candidate.prepared)
-        rung = self.rung()
+        rung = self.current()
         layout, passes = self._plan_key(batch)
         # This process's plan of the step, in place of a resumed checkpoint's rung for its layout.
         self._plans.pop((layout, None), None)

@@ -3,13 +3,12 @@ compile-only H100, whose compile states the live intervals of its buffers
 (`dew.training.live_buffers.live_intervals`; a CPU's states none)."""
 
 import dataclasses
-import functools
 
 import jax
 import numpy as np
 import optax
 import pytest
-from test_compile_ahead import gpus
+from test_compile_ahead import gpus, need_ahead
 
 from dew._records import record
 from dew.nn.backbones.causal_transformer import CausalTransformer
@@ -31,46 +30,24 @@ class Sourced(CausalTransformer):
     sources: list[str] = dataclasses.field(default_factory=lambda: ["corpus"])
 
 
-def decoder(limit: int, remat: str | None = None, tiled: bool = False, looped: bool = False) -> Trainer:
-    """The decoder (`Sourced`) on a compile-only H100 whose allocator holds `limit` bytes, its step whole,
-    recomputing as its model's `remat` states, its head tiled where `tiled`; where `looped`, its middle
-    layers looped twice, the loss weighing each pass's exit alike (`pass_weights="mean"`)."""
-    from dew.nn.backbones.decoder_stack import Loop
-
+def decoder(limit: int, remat: str | None = None, tiled: bool = False) -> Trainer:
     model = Sourced(vocab_size=VOCAB, emb_features=128, num_layers=4, num_heads=2, mlp_features=512,
-                    max_seq_len=SEQ, **({} if remat is None else {"remat": remat}),
-                    **({"loop": Loop(2, layers=(1, 3))} if looped else {}))
-    objective = LMObjective(model, seq_len=SEQ, **({"pass_weights": "mean"} if looped else {}))
-    trainer = Trainer(objective, optax.sgd(1e-2), key=jax.random.key(0),
+                    max_seq_len=SEQ, **({} if remat is None else {"remat": remat}))
+    trainer = Trainer(LMObjective(model, seq_len=SEQ), optax.sgd(1e-2), key=jax.random.key(0),
                       mesh=MeshSpec().build(gpus("sm90", limit=limit)), split=1)
     if tiled:
         trainer.objective.tile_head()
     return trainer
 
 
-@functools.cache
-def need(remat: str | None, tiled: bool = False, looped: bool = False) -> int:
-    """What the step needs at `remat`, its head tiled where `tiled`, its layers looped where `looped`: a
-    room past all less the headroom its first compile left there."""
-    return ROOMY - planned(decoder(ROOMY, remat, tiled, looped), TEXT)["probes"][0]["headroom"]
-
-
-@pytest.mark.parametrize(("remat", "tiled"), [("minimal", True)], ids=["remat-and-tile"])
-def test_a_tight_start_compiles_second_a_place_that_fits(tmp_path, monkeypatch, remat, tiled):
-    """The decoder started without recomputation, its head whole, on an H100 whose allocator holds what
-    its step needs at `remat` (its head tiled where `tiled`): its second compile is the place the start's
-    whole schedule reads as fitting, and that place fits (the fitting place
-    in the second compile; a GH200's 4B start asked 13). Where the remat at the whole head and the fused
-    tile alone miss, the place priced to clear the shortfall most among those of one recomputation fits:
-    the unfused tile, whose route holds a tile where the fused one holds a chunk (#5015). Its places are
-    told into classes by equality: the decoder's own list holds no hash (train 1569 F3)."""
+def test_a_tight_start_compiles_second_a_place_that_fits(tmp_path, monkeypatch):
+    """An unhashable decoder needs both tiling and remat. The first jump must fit."""
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path))
     with pytest.raises(TypeError):
         hash(decoder(ROOMY).objective.model)
-    room = need(remat, tiled)
-    assert need(None) > room
-    if tiled:
-        assert need(remat) > room and need(None, tiled=True) > room, (need(remat), need(None, tiled=True))
+    room = need_ahead(decoder(ROOMY, "minimal", tiled=True), TEXT)
+    for policy, tiled in ((None, False), ("minimal", False), (None, True)):
+        assert need_ahead(decoder(ROOMY, policy, tiled), TEXT) > room, (policy, tiled)
     plan = planned(decoder(room), TEXT)
     probes = plan["probes"]
     assert [probe["fits"] for probe in probes] == [False, True], (probes, plan.get("jump"))

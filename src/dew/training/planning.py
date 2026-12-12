@@ -30,6 +30,7 @@ from flax import linen as nn
 from jax.experimental.profiler import get_profiled_instructions_proto
 from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
 
+from dew import communicators
 from dew._coordination import from_every_process
 from dew._devices import device_memory, pool_share, pool_statement, stated_share
 from dew._records import JSON
@@ -503,6 +504,30 @@ class Rung:
         objective.restore_head(self.tile, fused=self.fused)
 
 
+class Ladder[LossT, EffectsT]:
+    """The objective owns the modules and head. The planner and compiler restore the same options."""
+
+    objective: Objective[LossT, EffectsT]
+    xla_defaults: bool
+    narrow: bool
+    ns_group: int | None
+    gathered: bool
+    loop_gathered: bool
+
+    def current(self) -> dict[str, JSON]:
+        return rung_record(self.objective, self.xla_defaults, narrow=self.narrow, ns_group=self.ns_group,
+                           gathered=self.gathered, loop_gathered=self.loop_gathered)
+
+    def rung_now(self) -> Rung:
+        return Rung.of(self.objective, self.xla_defaults, self.narrow, self.ns_group, self.gathered,
+                       self.loop_gathered)
+
+    def at(self, rung: Rung) -> None:
+        rung.put(self.objective)
+        self.xla_defaults, self.narrow, self.ns_group = rung.xla_defaults, rung.narrow, rung.ns_group
+        self.gathered, self.loop_gathered = rung.gathered, rung.loop_gathered
+
+
 def _stated(rung: Rung) -> RecomputeStatement | None:
     """What `rung`'s model recomputes (`StatesRecompute`), None where none of its modules states it or two
     state otherwise: their values share one scope (`RUNG_SCOPE`), which tells no module's from another's."""
@@ -681,6 +706,29 @@ class Planned:
         """The microbatch index of each of the step's `split` calls, on every device of `mesh`."""
         return [jax.device_put(np.int32(part), NamedSharding(mesh, P())) for part in range(self.split)]
 
+    def dispatch(self, moving: TrainState, frozen, batch: Batch, parts: Sequence[jax.Array],
+                 count: WindowCount | None, *, sampled: bool = False):
+        """Run a step's microbatches. AutoPGLE records these same calls without the metrics reduction."""
+        executable = self.judged if sampled else self.executable
+        if count is not None:
+            count.read(moving.accumulation)
+        outputs = []
+        for part in parts:
+            moving, loss, metrics, finite, accepted, last = communicators.called(
+                executable, functools.partial(executable, moving, frozen, batch, part))
+            # A sampled step commits internally. Still count its parts so the next regular step starts
+            # at the right offset, including when a resumed window filled partway through this step.
+            if (count is not None and count.filled() and executable is self.executable
+                    and self.commit is not None):
+                commit = self.commit.executable
+                moving, loss, finite, committed = communicators.called(
+                    commit, functools.partial(commit, moving, frozen, loss, finite))
+                last = dataclasses.replace(committed, own=last.own, unfinite_layer=last.unfinite_layer)
+            outputs.append((loss, metrics, finite, accepted, last))
+        if count is not None:
+            count.returned(moving.accumulation)
+        return moving, outputs
+
     def guided(self, profile: bytes, runs: int, mesh: Mesh, relower: Callable[[], Candidate]) -> Planned:
         """This plan with its program compiled again under the options its executable compiled under, guided
         by `profile` of `runs` runs (`Trials.profiled`) as JAX's jit guides AutoPGLE's (XLA's
@@ -755,15 +803,9 @@ class Trials:
         return outcome
 
     def profiled(self, step: Callable, planned: Planned, mesh: Mesh, runs: int) -> bytes:
-        """XLA's profile of `runs` runs of `planned`'s executable, each over the microbatches of `batch` and
-        waited on, as JAX's AutoPGLE waits on the runs it profiles
-        (`jax.experimental.profiler.get_profiled_instructions_proto`), on a trial, which `step` steps once
-        first, untraced, so what a step builds at its first call (its window, its narrow copies) is built and
-        the trace holds the executable alone; empty on a backend XLA profiles none of. A process holds one
-        profiling session at a time, so a capture of the caller's own running (`dew.Profiler`) is refused
-        (`PGLE_CAPTURE`), as a fit's window is under AutoPGLE. Borrowed trials first hold the step and its
-        commit, which they run, unsampled, to room for the copy they step beside the caller's state, refused
-        where there is none."""
+        """Profile the admitted step after its first call builds the window and compute copies.
+        A borrowed trial must fit both the moving copy and the programs that run on it. The trial
+        never samples. An empty backend profile leaves the executable alone."""
         if active_profile() is not None:
             raise RuntimeError(PGLE_CAPTURE)
         if not self.owned:
@@ -781,22 +823,11 @@ class Trials:
             stepped, *_ = step(state, self.batch)
             current, held = apart(stepped)
             parts = planned.parts(mesh)
-
-            # The window its microbatches pool apart committed as the run commits it, once it fills
-            # (`WindowCount`, the runner's).
             count = None if planned.commit is None else WindowCount(local_count(stepped.window_size))
 
             def once() -> None:
                 nonlocal current
-                if count is not None:
-                    count.read(current.accumulation)
-                for part in parts:
-                    current, *stepped = planned.executable(current, held, self.batch, part)
-                    if planned.commit is not None and count is not None and count.filled():
-                        loss, _, finite, *_ = stepped
-                        current, *_ = planned.commit.executable(current, held, loss, finite)
-                if count is not None:
-                    count.returned(current.accumulation)
+                current, _ = planned.dispatch(current, held, self.batch, parts, count)
                 jax.block_until_ready(current)
 
             return profile_of(once, runs)
@@ -1046,7 +1077,7 @@ type Restoring = Callable[[], tuple[TrainState, bytes | None]]
 
 
 @dataclasses.dataclass
-class FitSearch[LossT, EffectsT]:
+class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
     """Choose a device plan and keep each lowered program and its admission evidence for this search.
     Forecasts order attempts. XLA and the allocator decide each fit, and the walk checks coarser splits.
     A checkpoint or recorded plan takes precedence over a cold trace forecast. Host placement and the
@@ -1335,10 +1366,6 @@ class FitSearch[LossT, EffectsT]:
                                        "scaled": None if miss is None else miss.scaled, "headroom": room}
         return chosen, predicted
 
-    def current(self) -> dict[str, JSON]:
-        return rung_record(self.objective, self.xla_defaults, narrow=self.narrow, ns_group=self.ns_group,
-                           gathered=self.gathered, loop_gathered=self.loop_gathered)
-
     def rung(self) -> str:
         return json.dumps(self.current(), sort_keys=True)
 
@@ -1588,18 +1615,6 @@ class FitSearch[LossT, EffectsT]:
             _log.info("the run sets remat %r and compiles at it alone; dew lower target:ahead with "
                       "--target.capacity-gib plans it on its GPUs offline, at each remat "
                       "policy asked, to tell what else fits", remat)
-
-    def rung_now(self) -> Rung:
-        """Where on the ladder the objective and the search stand (`Rung`)."""
-        return Rung.of(self.objective, self.xla_defaults, self.narrow, self.ns_group, self.gathered,
-                       self.loop_gathered)
-
-    def at(self, rung: Rung) -> None:
-        """Put the objective and the search at `rung`."""
-        rung.put(self.objective)
-        self.xla_defaults, self.narrow, self.ns_group, self.gathered = (rung.xla_defaults, rung.narrow,
-                                                                         rung.ns_group, rung.gathered)
-        self.loop_gathered = rung.loop_gathered
 
     def own_defaults(self) -> tuple[bool, ...]:
         """Whether each place of the ladder is asked under the step's options alone, or under XLA's defaults
