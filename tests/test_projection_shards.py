@@ -274,7 +274,10 @@ def test_a_gathered_projection_launches_without_per_pass_weight_collectives(form
     transfers = Counter((kind, math.prod(shape), dtype) for kind, op in _transfers(compiled)
                         for shape, dtype in zip(op.shapes, op.arrays or (op.element,), strict=True))
     if form == "biased":
-        assert transfers.pop(("all-reduce", width, "f32"), 0) in (1, 2), transfers
+        # XLA may combine the two passes' fp32 column sums in one collective.
+        vectors = transfers.pop(("all-reduce", width, "f32"), 0)
+        vectors += 2 * transfers.pop(("all-reduce", 2 * width, "f32"), 0)
+        assert vectors in (1, 2), transfers
     expected = Counter((kind, math.prod(s) // divisor, "bf16") for s in shapes
                        for kind, divisor in (("all-gather", 1), ("reduce-scatter", 2)))
     assert transfers == expected

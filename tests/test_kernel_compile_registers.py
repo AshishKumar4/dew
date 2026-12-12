@@ -43,8 +43,8 @@ def test_a_triton_template_binary_in_compile_mosaic_kernels_reports_shared_regis
                 dataclasses.replace(clean, kernel="attention_forward__1", registers=48, shared=8192),
                 dataclasses.replace(clean, kernel="tmem_triton", uses_tmem=True),
                 dataclasses.replace(clean, kernel="undecoded_triton", uses_tmem=None)]
-    seen = {assembled.launch_name(r.kernel, r.launch, r.index): kc.inherited(dataclasses.asdict(r), {}, "sm80")
-            for r in kc.reports({}, binaries)}
+    seen = {assembled.launch_name(r.kernel, r.launch, r.index):
+            kc.inherited(dataclasses.asdict(r), {}, "sm80") for r in kc.reports({}, binaries)}
     assert len(seen) == len(binaries) and set(seen) == {binary.entry for binary in binaries}
     good, spill, distinct, tmem, unknown = [seen[binary.entry] for binary in binaries]
     assert (good["unread"], good["shared"], good["tmem"], good["registers"], good["spilled"]) == (
