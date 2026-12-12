@@ -26,7 +26,7 @@ from pool_records import (
     online_pipeline,
     replicated_loader,
 )
-from process_support import Heard, compiled_while, grid_refusals, refusal, serve_mode, worker_parser
+from process_support import compiled_while, grid_refusals, refusal, serve_mode, worker_parser
 from rl_support import pooled_rollout, rollout_prompts
 
 from dew.data import Loading, Phase, Tokens, phases
@@ -459,7 +459,6 @@ def mode_packed_fit(args) -> dict:
     """Record packed windows beside the weights they trained. Their cursor is a global count."""
     import jax
 
-    searched = Heard("the step's search starts", "the step keeps no rung record")  # (`searched_from`)
     trainer = token_trainer(args.name, args.run_dir, args.fsdp_size, args.seq_len)
     restored_step, restored = restored_state(trainer)
     data = token_data(args, packed=True, loading=Loading(workers=args.workers, worker_buffer=1))
@@ -476,7 +475,7 @@ def mode_packed_fit(args) -> dict:
         "restored_dataset_state": restored,
         "dataset_state": final_position,
         "windows": seen,
-        "train_len": data.records, "searched": searched.said,
+        "train_len": data.records, "first": trainer.plan["probes"][0]["remat"],
     }
 
 

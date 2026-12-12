@@ -18,7 +18,6 @@ import importlib.util
 import json
 import math
 import re
-import threading
 import weakref
 from collections.abc import Callable, Iterable, Mapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass, field, replace
@@ -29,35 +28,9 @@ import numpy as np
 
 from dew.nn.kernels.generation import gpu_target
 from dew.telemetry import hlo
+from dew.telemetry.compiles import compilation_cache_counts as compilation_cache_counts
+from dew.telemetry.compiles import count_compilation_cache as count_compilation_cache
 from dew.telemetry.trace import collective
-
-_cache_counts = {'/jax/compilation_cache/cache_hits': 0, '/jax/compilation_cache/cache_misses': 0}
-_cache_lock = threading.Lock()
-
-
-def _cache_event(event: str, **metadata) -> None:
-    if event in _cache_counts:
-        with _cache_lock:
-            _cache_counts[event] += 1
-
-
-@functools.cache
-def count_compilation_cache() -> None:
-    """Count JAX's persistent-cache hits and misses from now on, once per process."""
-    jax.monitoring.register_event_listener(_cache_event)
-
-
-def compilation_cache_counts() -> dict[str, float]:
-    """Cumulative JAX persistent-cache events since `count_compilation_cache` first ran.
-
-    The trainer starts counting when a fit begins. Counts include every jitted
-    program, not just training steps. JAX emits cache_misses when it writes a
-    cache entry, so compilations below its write thresholds do not count as
-    misses. An unavailable or disabled persistent cache emits neither event.
-    """
-    with _cache_lock:
-        return {f'train/{event.rsplit("/", 1)[-1]}': float(count)
-                for event, count in _cache_counts.items()}
 
 # A multiply-add is two FLOPs.
 _MAC = 2

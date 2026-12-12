@@ -90,13 +90,8 @@ def owning() -> contextlib.AbstractContextManager[Owner]:
 
 @dataclass(frozen=True)
 class Program:
-    """One program a block needed: `traced` (its jaxpr) or `compiled` (by the backend, or fetched
-    from the persistent compilation cache), its function's name, its seconds, where it was asked
-    for, the innermost frame outside JAX's and this module's, the thread that made it, which a
-    compile at once runs on its own (`report.compiled_at_once`), the compile through Dew's compile point it
-    was work of (`spanning`), the block whose work it was (`owning`), None where none's, and a compiled
-    one's read of the persistent compilation cache (`CACHE_EVENTS`): `loaded` from it, `missed` there and
-    compiled, None where its compile read no cache (none configured, or a program JAX keeps none of)."""
+    """One trace, lowering or backend operation with its caller, thread and compile scope.
+    A backend operation can be a persistent cache load, a miss or an uncached compilation."""
 
     kind: str
     name: str
@@ -113,17 +108,17 @@ class Program:
         return self.name[4:-1] if self.name.startswith("jit(") and self.name.endswith(")") else self.name
 
 
+BACKEND = "/jax/core/compile/backend_compile_duration"
 EVENTS: Mapping[str, str] = {"/jax/core/compile/jaxpr_trace_duration": "traced",
                               "/jax/core/compile/jaxpr_to_mlir_module_duration": "lowered",
-                              "/jax/core/compile/backend_compile_duration": "compiled"}
+                              BACKEND: "compiled"}
 """JAX's events of a trace, a lowering and a backend compile (`jax.monitoring`'s durations), by what each is.
 This module's one listener (`_heard`) hears them for every open `Compiles` and `executable_only` block."""
 
-CACHE_EVENTS: Mapping[str, str] = {"/jax/compilation_cache/compile_requests_use_cache": "missed",
-                                    "/jax/compilation_cache/cache_hits": "loaded"}
-"""JAX's events of a backend compile's read of the persistent compilation cache (`jax.monitoring`'s), by the
-outcome each states: a read asked, a miss unless a hit follows it, and a hit. Each comes on the compiling
-thread inside its backend compile's event (`EVENTS`), which takes the last (`_read`)."""
+CACHE_EVENTS = {"/jax/compilation_cache/compile_requests_use_cache": "missed",
+                "/jax/compilation_cache/cache_hits": "loaded",
+                "/jax/compilation_cache/cache_misses": "written"}
+"""An eligible request is a miss unless followed by a hit. JAX reports cache_misses only on writes."""
 
 _open: list["Compiles"] = []
 """The `Compiles` blocks open in this process, which `_heard` tells each event."""
@@ -143,20 +138,51 @@ class _Held(threading.local):
 _held = _Held()
 
 
-class _Read(threading.local):
-    """The persistent cache's outcome of the backend compile this thread runs (`CACHE_EVENTS`), until its
-    event takes it (`_heard`)."""
+class CacheReads:
+    """Count JAX cache requests, hits and writes, retaining each thread's pending lookup outcome."""
 
-    outcome: str | None = None
+    def __init__(self):
+        self._current = threading.local()
+        self._lock = threading.Lock()
+        self._counts = dict.fromkeys(CACHE_EVENTS.values(), 0)
+
+    def event(self, event: str, **_) -> None:
+        if (kind := CACHE_EVENTS.get(event)) is not None:
+            with self._lock:
+                self._counts[kind] += 1
+            if kind != "written":
+                self._current.outcome = kind
+
+    def take(self) -> str | None:
+        outcome = getattr(self._current, "outcome", None)
+        self._current.outcome = None
+        return outcome
+
+    def counts(self) -> tuple[int, int, int]:
+        """Eligible requests (including pending requests), hits and writes."""
+        with self._lock:
+            return self._counts["missed"], self._counts["loaded"], self._counts["written"]
 
 
-_read = _Read()
+_reads = CacheReads()
+_baseline: tuple[int, int, int] | None = None
 
 
-def _cache_heard(event: str, **_: str | int) -> None:
-    """`CACHE_EVENTS`' listener: the thread's compile's outcome so far."""
-    if (outcome := CACHE_EVENTS.get(event)) is not None:
-        _read.outcome = outcome
+def count_compilation_cache() -> None:
+    """Start the process's training counters on the first call."""
+    global _baseline
+    _listening()
+    with _listener_lock:
+        if _baseline is None:
+            _baseline = _reads.counts()
+
+
+def compilation_cache_counts() -> dict[str, float]:
+    """Historical training totals count cache loads and writes, excluding misses below the write threshold."""
+    baseline = _baseline
+    _, hits, writes = _reads.counts()
+    _, before, saved = baseline or (0, hits, writes)
+    return {"train/cache_hits": float(hits - before), "train/cache_misses": float(writes - saved)}
 
 
 def _heard(event: str, duration_secs: float, **metadata: str | int) -> None:
@@ -166,9 +192,7 @@ def _heard(event: str, duration_secs: float, **metadata: str | int) -> None:
     kind = EVENTS.get(event)
     if kind is None:
         return
-    cache = None
-    if kind == "compiled":
-        cache, _read.outcome = _read.outcome, None
+    cache = _reads.take() if kind == "compiled" else None
     with _open_lock:
         for compiles in _open:
             compiles.heard(kind, duration_secs, metadata, cache)
@@ -186,7 +210,7 @@ def _listening() -> None:
     """`_heard` registered with JAX once a process, however many threads first open a block at once."""
     with _listener_lock:
         if not _listener:
-            jax.monitoring.register_event_listener(_cache_heard)
+            jax.monitoring.register_event_listener(_reads.event)
             jax.monitoring.register_event_duration_secs_listener(_heard)
             _listener.append(True)
 

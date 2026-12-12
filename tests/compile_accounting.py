@@ -13,8 +13,7 @@ from pathlib import Path
 from jax import config, monitoring
 from jax._src import cache_key
 
-BACKEND = "/jax/core/compile/backend_compile_duration"
-CACHE = "/jax/compilation_cache/"
+from dew.telemetry.compiles import BACKEND, CacheReads
 
 
 FIELD = "get_cache_key hash of serialized %s: %s"
@@ -132,13 +131,13 @@ class CompileAccounting:
         self.began_cpu = 0
         self.cpu_ns = 0
         self.wall_s = 0.0
-        self.requests = self.eligible = self.hits = self.writes = 0
+        self.requests = 0
         self.lookup = MissKeys()
         self.miss_cpu = self.hit_cpu = self.unknown_cpu = 0
         # Each request of the current busy period, its wall seconds and outcome, and each thread's request in
         # flight: a compile pool's requests overlap, and their process CPU is shared by their walls (`end`).
-        self.period: list[tuple[float, str]] = []
-        self.request = threading.local()
+        self.period: list[tuple[float, str | None]] = []
+        self.cache = CacheReads()
         # A process killed before cleanup leaves an explicit incomplete receipt.
         self.path.write_text(json.dumps({"pid": self.pid, "complete": False}))
         monitoring.register_event_listener(self.cache_event)
@@ -149,33 +148,18 @@ class CompileAccounting:
         """This pytest process's misses so far, completed or in flight, not other workers' cache writes: its
         eligible native compile-cache misses, and the stored derivations it derived afresh (`stored`). A case
         whose run raises either missed a shared store (tests/conftest.py)."""
-        with self.lock:
-            compiled = self.eligible - self.hits
-        return compiled, stored().get("miss", 0)
-
+        requests, hits, _ = self.cache.counts()
+        return requests - hits, stored().get("miss", 0)
 
     def cache_event(self, event, **_):
-        if os.getpid() != self.pid or not event.startswith(CACHE):
-            return
-        request = getattr(self.request, "outcome", None)
-        with self.lock:
-            if event == CACHE + "compile_requests_use_cache":
-                self.eligible += 1
-                if request is not None:
-                    request["eligible"] = True
-            elif event == CACHE + "cache_hits":
-                self.hits += 1
-                if request is not None:
-                    request["hit"] = True
-            elif event == CACHE + "cache_misses":
-                # post9 emits this when writing an entry, not on every unsuccessful lookup.
-                self.writes += 1
+        if os.getpid() == self.pid:
+            self.cache.event(event)
 
     def begin(self, event, value, **_):
         if event != BACKEND or os.getpid() != self.pid:
             return
         # The cache's events for this request come on its own thread, between its begin and end.
-        self.request.outcome = {"eligible": False, "hit": False}
+        self.cache.take()
         with self.lock:
             if not self.active:
                 self.began_cpu = time.process_time_ns()
@@ -186,10 +170,7 @@ class CompileAccounting:
     def end(self, event, duration, **_):
         if event != BACKEND or os.getpid() != self.pid:
             return
-        outcome = getattr(self.request, "outcome", None)
-        self.request.outcome = None
-        kind = ("unknown" if outcome is None or not outcome["eligible"]
-                else "hit" if outcome["hit"] else "miss")
+        kind = self.cache.take()
         with self.lock:
             if self.active:
                 self.active -= 1
@@ -203,9 +184,9 @@ class CompileAccounting:
                     total = sum(seconds for seconds, _ in self.period)
                     for seconds, kind in self.period:
                         share = elapsed * seconds / total if total > 0 else elapsed / len(self.period)
-                        if kind == "hit":
+                        if kind == "loaded":
                             self.hit_cpu += share
-                        elif kind == "miss":
+                        elif kind == "missed":
                             self.miss_cpu += share
                         else:
                             self.unknown_cpu += share
@@ -217,11 +198,12 @@ class CompileAccounting:
         monitoring.unregister_scalar_listener(self.begin)
         monitoring.unregister_event_duration_listener(self.end)
         monitoring.unregister_event_listener(self.cache_event)
+        eligible, hits, writes = self.cache.counts()
         with self.lock:
             end_cpu = time.process_time_ns() - self.began_cpu if self.active else 0
             result = {"pid": self.pid, "complete": not self.active, "requests": self.requests,
-                      "cache_requests": self.eligible, "cache_hits": self.hits,
-                      "cache_misses": self.eligible - self.hits, "cache_write_events": self.writes,
+                      "cache_requests": eligible, "cache_hits": hits,
+                      "cache_misses": eligible - hits, "cache_write_events": writes,
                       "compile_or_load_wall_s": self.wall_s,
                       "native_misses": dict(self.lookup.by_path), "miss_fields": self.lookup.fields,
                       "cpu_during_hit_s": self.hit_cpu / 1e9,

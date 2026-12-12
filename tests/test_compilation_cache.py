@@ -11,18 +11,21 @@ def test_real_persistent_cache_events_distinguish_a_cold_compile_from_a_warm_loa
 from pathlib import Path
 import jax
 from compile_accounting import CompileAccounting
+from dew.telemetry.compiles import Costs, compilation_cache_counts, count_compilation_cache
 observer = CompileAccounting(Path(sys.argv[1]))
+count_compilation_cache()
 from dew._cache import enable_compilation_cache, default_compilation_cache_dir
 enable_compilation_cache(default_compilation_cache_dir())
 assert jax.config.jax_compilation_cache_max_size == -1
 from dew.nn.kernels.templates import report
-from dew.telemetry.compiles import Costs
 # Compiled at once through the real compile pool, so misses overlap across its threads.
 lowered = [jax.jit(lambda x, k=k: x * k + 7).lower(jax.ShapeDtypeStruct((), 'float32')) for k in range(1, 17)]
 with Costs() as cost:
     compiled = report.compiled_at_once([(low, None, lambda low=low: low) for low in lowered])
-assert cost.hits + cost.built >= len(compiled)
-assert cost.totals['loaded_seconds'] > 0 if Path(sys.argv[1]).name == "warm" else cost.hits == 0
+if Path(sys.argv[1]).name == "warm":
+    assert cost.hits >= len(compiled) and cost.totals['loaded_seconds'] > 0 and not cost.misses
+else:
+    assert cost.misses >= len(compiled) and not cost.hits
 assert [float(program(2.0)) for program in compiled] == [2 * k + 7 for k in range(1, 17)]
 # One stored derivation in the same process, its misses and the compiles' counted by one sample of each.
 import jax.numpy as jnp
@@ -37,6 +40,8 @@ forms.step(forms.init(shaped(tile)), tile)
 print("sampled", *before, *observer.sample())
 enable_compilation_cache(str(Path(sys.argv[1]) / 'local'))
 assert jax.config.jax_compilation_cache_max_size == 256
+counts = compilation_cache_counts()
+print("observed", int(counts["train/cache_hits"]), int(counts["train/cache_misses"]))
 observer.finish()
 """
     env = {**os.environ, "JAX_PLATFORMS": "cpu", "JAX_ENABLE_COMPILATION_CACHE": "true",
@@ -55,6 +60,9 @@ observer.finish()
         sampled.append([int(each) for each in line.split()[1:]])
         receipt, = directory.glob("*.json")
         receipts.append(json.loads(receipt.read_text()))
+        observed, = (line for line in ran.stdout.splitlines() if line.startswith("observed "))
+        _, hits, writes = observed.split()
+        assert (int(hits), int(writes)) == (receipts[-1]["cache_hits"], receipts[-1]["cache_write_events"])
     cold, warm = receipts
     assert cold["complete"] and warm["complete"] and cold["cache_misses"] > 0 and warm["cache_hits"] > 0
     assert warm["cache_misses"] == 0
@@ -68,7 +76,7 @@ observer.finish()
     assert cold["derivation_misses"] > 0 and warm["derivation_misses"] == 0 < warm["derivation_hits"]
     assert sampled[0][3] > sampled[0][1] and sampled[1][3] == sampled[1][1]
     for sample in receipts:
-        assert sample["requests"] >= sample["cache_requests"] == sample["cache_hits"] + sample["cache_misses"]
+        assert sample["requests"] >= sample["cache_requests"] >= len(sample["native_misses"])
         assert sample["compile_or_load_wall_s"] > 0 and sample["cpu_during_compile_or_load_s"] > 0
 
 
