@@ -180,6 +180,8 @@ def recurrent_ahead(kind: str) -> dict:
     from dew.training.ahead import compile_ahead
 
     events, modules = [], []
+    jax.monitoring.register_event_listener(
+        lambda event, **_: events.append(event) if event == "/dew/mosaic_gpu/lowerings/hit" else None)
     jax.monitoring.register_event_duration_secs_listener(
         lambda event, seconds, *, fun_name=None, **_: events.append(fun_name)
         if event == "/jax/core/compile/jaxpr_to_mlir_module_duration" else None)
@@ -229,6 +231,8 @@ def test_a_recurrent_step_is_lowered_once_cold_and_once_warm(tmp_path):
     modules = runs[0]["modules"]
     assert modules and len(set(modules)) == len(modules), collections.Counter(modules).most_common(3)
     assert [run.count("jit(step)") for run in (cold, warm)] == [1, 1], (cold, warm)
+    # The step can reuse Mosaic modules the certification workers built even on its first compile.
+    assert "/dew/mosaic_gpu/lowerings/hit" in cold, cold
     certified = [name for name in cold if name.startswith("jit(certified_")]
     assert certified and len(set(certified)) == len(certified), certified
     assert not [name for name in warm if name.startswith("jit(certified_")], warm

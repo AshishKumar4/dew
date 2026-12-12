@@ -137,3 +137,29 @@ def test_a_row_reduction_precedes_the_map_and_partials_keep_their_residue(width)
     total = x.sum(1, keepdims=True)
     dx = x - (x * np.tile(weight, (4, 1))).sum(1, keepdims=True)
     _check(launch, (x, weight), (x + total, dx, x + total, x[:6] + x[6:]))
+
+
+def test_a_whole_bfloat16_rows_norm_gradient_keeps_each_programs_partial():
+    """A blocked input and its derivative share a one-row tile through a 12-trip reverse."""
+    def normalized(x, dy, weight, square, *, interpret):
+        def terms(x, dy, *, weight, statistic, mask):
+            inverse = jax.lax.rsqrt(statistic)
+            scaled, m = x * inverse[:, None], dy * weight
+            return m * scaled, (x, m, scaled, dy, inverse, statistic)
+
+        def finish(carry, total):
+            x, m, scaled, dy, inverse, square = carry
+            adjust = total * (-0.5 / square) / x.shape[-1]
+            return (m * inverse[:, None] + 2 * x * adjust[:, None],), dy * scaled
+
+        return rows.reduce_rows((x, dy), terms, finish, name="norm", dtypes=(x.dtype,), weight=weight,
+                                statistics=square, programs=2, interpret=interpret)
+
+    rng = np.random.default_rng(17)
+    x, dy, weight = (rng.choice([-2., 2.], size=s).astype(np.float32)
+                     for s in ((24, 2048), (24, 2048), (2048,)))
+    h, m = x / 2, dy * weight
+    dx = (m - h * np.mean(m * h, axis=1, keepdims=True)) / 2
+    dw = (h * dy).reshape(12, 2, -1).sum(0)
+    args = (x.astype(jnp.bfloat16), dy.astype(jnp.bfloat16), weight, np.full(24, 4., np.float32))
+    _check(normalized, args, (dx.astype(jnp.bfloat16), dw))
