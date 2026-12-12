@@ -459,6 +459,49 @@ def test_a_prologued_mixer_call_is_on_par_with_its_heads_taken_before_it(family)
         truth_fn=lambda *xs: dict.fromkeys(routes, truth(*xs)))
 
 
+def test_a_gated_mixer_gives_the_template_its_gate_where_no_derivative_is_taken(monkeypatch):
+    """An output-gated mixer (Qwen3.5's) on the template's route hands its gate to the template as its output
+    hook (`attention_route.attend`'s `Hooks.output`, its fast form's epilogue's) in a call no derivative is
+    taken of, and gates its output past the template in a differentiated one, its training form unchanged;
+    its inference output holds Check 1 against the same layer in float64 beside the xla route's."""
+    from dew.nn.kernels.templates import attention_route
+
+    layer = MIXER_LAYERS["qwen3.5"]()
+    params = nn.unbox(layer.init(jax.random.key(0), jnp.zeros((2, TOKENS, 128), jnp.bfloat16)))
+    taken = []
+    attend = attention_route.attend
+
+    def spied(query, key, value, spans, hooks=None, **forms):
+        taken.append(hooks is not None and hooks.output.fn is not None)
+        return attend(query, key, value, spans, hooks, **forms)
+
+    monkeypatch.setattr(attention_route, "attend", spied)
+
+    def applied(route: str):
+        def run(p, inp):
+            with generation.chosen(attention=route):
+                return layer.apply(p, inp, mutable=[QK])[0]
+        return run
+
+    x = jnp.ones((2, TOKENS, 128), jnp.bfloat16)
+    jax.jit(applied("template")).trace(params, x)
+    assert taken and all(taken)
+    taken.clear()
+
+    def loss(p, inp):
+        return jnp.sum(applied("template")(p, inp).astype(jnp.float32))
+
+    jax.jit(jax.grad(loss)).trace(params, x)
+    assert taken and not any(taken)
+
+    wide = layer.clone(ctx=dataclasses.replace(layer.ctx, dtype=jnp.float64))
+    assert_as_exact(
+        applied("template"), dew_path(applied("xla")),
+        lambda s: (params, jax.random.normal(jax.random.key(s), (2, TOKENS, 128)).astype(jnp.bfloat16)),
+        "a gated mixer's inference on the template", seeds=SEEDS,
+        truth_fn=lambda p, inp: wide.apply(p, inp, mutable=[QK])[0])
+
+
 def test_prologue_routing_wide_norm_and_dead_value_pruning():
     """Rows 15217, 15225, 15494: fp64 norm scales run eager without overflow; H100 width-128 fuses Qwen3
     prologue and ignores discarded narrow temps; width-256 falls back to eager norm kernels."""

@@ -68,7 +68,7 @@ from .attention_parallel import (
     visibility_refused,
 )
 from .attention_tpu import splash_mask_descriptor, tpu_attention
-from .decode_geometry import folded_attention, folds, grouped_query
+from .decode_geometry import folded_attention, folds, grouped_query, grouped_rows
 from .documents import (
     CrossDocuments,
     cross_document_mask,
@@ -474,7 +474,7 @@ def template_attention(query, key, value, causal: bool, sliding_window, *, sinks
                        lengths, starts, block_groups=None, image_groups=None, key_valid=None, key_runs=None,
                        places=None, query_slots=None, dropout_rate=0.0, dropout_seed=None,
                        dropout_places=None, bias=None, fill: float | None = None, in_key: bool = False,
-                       prologues: tuple[Hook, Hook] | None = None):
+                       prologues: tuple[Hook, Hook] | None = None, output: Hook | None = None):
     """The attention template's route (`attention_route.attend`) over the call's visibility as spans
     (`key_spans`): its causality, window, documents (`segment_ids`, or `CrossDocuments` aligned to their last
     keys), key lengths and starts, block and image groups, and key validity and counted places, with
@@ -486,7 +486,8 @@ def template_attention(query, key, value, causal: bool, sliding_window, *, sinks
     `fill` (`mask_fill`) is every hidden key's logit, a score hook after the rest (`template.Filled`), the
     call walking every key; a call that hides no key, a fill's among them, reads a row of no mass NaN, as
     jax.nn's softmax does (`KeySpans.excluded`); a -inf fill's call is the masked walk's, its rows that see
-    no key NaN past it (`_filled`). On
+    no key NaN past it (`_filled`). An `output` hook is the route's (`template.Hooks.output`), its sides
+    split as the call's rows and heads. On
     a mesh it runs per shard (`on_attention_shards`): the key heads repeat until
     the tensor axes split them, the sinks split with their heads, and the ids, lengths, starts, groups,
     validity and places with
@@ -538,10 +539,13 @@ def template_attention(query, key, value, causal: bool, sliding_window, *, sinks
             spans = template.spans(queries, keys, batch)
         # The reference path's exclusion (`reference_attention`'s `excluded`, `KeySpans.excluded`).
         spans = dataclasses.replace(spans, excluded=spans.form != "full")
+        def sided(site: str, hook: Hook) -> Hook:
+            return Hook(hook.fn, tuple(Side(prologue_sides[f"{site}_{n}"], side.axes)
+                                       for n, side in enumerate(hook.sides)))
+
         query_hook, key_hook = (template.NO_HOOK,) * 2 if prologues is None else (
-            Hook(hook.fn, tuple(Side(prologue_sides[f"{site}_{n}"], side.axes)
-                                for n, side in enumerate(hook.sides)))
-            for site, hook in zip(("query", "key"), prologues, strict=True))
+            sided(site, hook) for site, hook in zip(("query", "key"), prologues, strict=True))
+        output_hook = template.NO_HOOK if output is None else sided("output", output)
         hooks = template.Hooks(
             score=Hook(score_mod, params),
             initial=None if sinks is None else template.sinks(sinks, batch, queries, value.shape[-1]),
@@ -550,10 +554,13 @@ def template_attention(query, key, value, causal: bool, sliding_window, *, sinks
             from .kernels.templates import attention_quantized
 
             # A quantized model's products, which the template forms as its rule does, of the
-            # operands its prologues give (`prologues_taken`): its rule encodes the query and keys it reads.
+            # operands its prologues give (`prologues_taken`): its rule encodes the query and keys it reads,
+            # its output hook taking what it returns.
             query, key, hooks = template.prologues_taken(query, key, hooks)
-            return attention_quantized.attend(query, key, value, spans, hooks)
-        return _on_template_route(query, key, value, spans, hooks, in_key)
+            return template.output_hooked_rows(attention_quantized.attend(query, key, value, spans, hooks),
+                                               output_hook.fn, output_hook.sides)
+        return _on_template_route(query, key, value, spans, dataclasses.replace(hooks, output=output_hook),
+                                  in_key)
     # The GPU arms are Pallas launches, which have no partitioning rule, so each shard runs them on its own
     # rows and heads. A dropping call's draw takes each shard's global rows and heads from the query's own
     # split (`on_attention_shards`'s coordinates), so it does not depend on the mesh or on the rules of the
@@ -587,22 +594,21 @@ def template_attention(query, key, value, causal: bool, sliding_window, *, sinks
                                    _bias_axes(None if banded is None else banded.values)),
                       band_origins=(band_origins, ("activation_batch" if band_origins is not None
                                                    and band_origins.shape[0] > 1 else None, None)),
-                      **_prologue_shards(prologues))
+                      **_side_shards(prologues, output))
 
 
-def _prologue_shards(prologues: tuple[Hook, Hook] | None) -> dict:
-    """A template call's prologues' sides as `on_attention_shards` takes them, each named for its site and
-    place (`template_attention`'s `local` rebuilds them): a batch or head extent above one split as the
-    call's rows or query heads, a shared one (1) and every other axis whole."""
-    if prologues is None:
-        return {}
+def _side_shards(prologues: tuple[Hook, Hook] | None, output: Hook | None) -> dict:
+    """A template call's prologues' and output hook's sides as `on_attention_shards` takes them, each named
+    for its site and place (`template_attention`'s `local` rebuilds them): a batch or head extent above one
+    split as the call's rows or query heads, a shared one (1) and every other axis whole."""
     names = {"batch": "activation_batch", "heads": "activation_heads"}
 
     def axes(side: Side) -> tuple[str | None, ...]:
         extents = zip(side.axes, jnp.shape(side.value), strict=True)
         return tuple(names.get(axis) if extent > 1 else None for axis, extent in extents)
 
-    sites = zip(("query", "key"), prologues, strict=True)
+    sites = [*(() if prologues is None else zip(("query", "key"), prologues, strict=True)),
+             *(() if output is None else (("output", output),))]
     return {f"{site}_{n}": (side.value, axes(side))
             for site, hook in sites for n, side in enumerate(hook.sides)}
 
@@ -1256,7 +1262,9 @@ def scaled_dot_product_attention(query, key, value, dtype=None, precision=None,
     the key's slot, every other path the slice.
     `query_prologue` and `key_prologue` (`template.Hooks.query`'s and `key`'s, QK-norm and RoPE) are one
     function on every route: in the template's kernels where it can, else before the call (`_prologues_kept`);
-    `output_hook` (`template.Hooks.output`'s, a gate) on its output after it (`_output_applied`).
+    `output_hook` (`template.Hooks.output`'s, a gate) on its output: by the template's route where it runs a
+    call no derivative is taken of (its epilogue's, `attention_kernel`), else after the call
+    (`_output_applied`), a training call's form unchanged.
     """
     value, in_key = _value_of(key, value)
     shards = sequence_shards()
@@ -1289,19 +1297,19 @@ def scaled_dot_product_attention(query, key, value, dtype=None, precision=None,
         prologues=prologues)
     rate = dropout_rate if words is not None else 0.0
     if shards > 1:
-        out = sequence_parallel_attention(
+        out = _output_applied(sequence_parallel_attention(
             kernel, query, key, value, shards, causal=causal,
             sliding_window=sliding_window, mask=mask, bias=dense_bias(bias, key.shape[-3]), sinks=sinks,
             key_value_seq_lengths=key_value_seq_lengths,
-            dropout_rate=rate, dropout_seed=words, visibility=visibility)
+            dropout_rate=rate, dropout_seed=words, visibility=visibility), output_hook)
     else:
         out = kernel(query, key, value, causal=causal, sliding_window=sliding_window,
                      mask=mask, bias=bias, sinks=sinks, segment_ids=segment_ids,
                      key_value_seq_lengths=key_value_seq_lengths,
                      key_value_seq_starts=key_value_seq_starts, block_groups=block_groups,
                      image_groups=image_groups, key_valid=key_valid, key_runs=key_runs, places=places,
-                     query_slots=query_slots, dropout_rate=rate, dropout_seed=words)
-    return checkpoint_name(_output_applied(out, output_hook), Residual.ATTENTION_OUTPUT)
+                     query_slots=query_slots, dropout_rate=rate, dropout_seed=words, output_hook=output_hook)
+    return checkpoint_name(out, Residual.ATTENTION_OUTPUT)
 
 
 def _output_applied(out: jax.Array, hook: Hook | None) -> jax.Array:
@@ -1439,7 +1447,7 @@ def _fused_attention(query, key, value, bias, mask, causal, sliding_window, impl
                      key_value_seq_starts=None, block_groups=None, image_groups=None, key_valid=None,
                      key_runs=None, places=None, query_slots=None, dropout_rate=0.0, dropout_seed=None,
                      dropout_places=None, mask_fill=None, in_key: bool = False, tpu_descriptor=None,
-                     prologues: tuple[Hook, Hook] | None = None):
+                     prologues: tuple[Hook, Hook] | None = None, output: Hook | None = None):
     """Run the kernel `implementation` names, at the query's head width: the executor of what the
     attention selector chose (`resolve_implementation`, `_attention_kernel`), which held the call to
     the kernel's requirements (`attention_kernels.ATTENTION`) before it reaches here.
@@ -1448,7 +1456,8 @@ def _fused_attention(query, key, value, bias, mask, causal, sliding_window, impl
     template takes its own value width. `key_value_seq_lengths` reaches cudnn, xla and the template as
     lengths and 'tpu' as the mask it means; `key_value_seq_starts` reaches the template and the decode
     kernel alone, and the groups, key validity and places the template alone (`_attention_kernel` folds them
-    into the mask elsewhere), as `mask_fill`, every hidden key's logit (`template_attention`'s `fill`).
+    into the mask elsewhere), as `mask_fill`, every hidden key's logit (`template_attention`'s `fill`), and
+    an `output` hook the template alone (`attention_kernel` gives it no other).
     """
     v_head_dim = value.shape[-1]
     if v_head_dim != query.shape[-1] and implementation != 'template':
@@ -1494,7 +1503,7 @@ def _fused_attention(query, key, value, bias, mask, causal, sliding_window, impl
                                  image_groups=image_groups, key_valid=key_valid, key_runs=key_runs,
                                  places=places, query_slots=query_slots, dropout_rate=dropout_rate,
                                  dropout_seed=dropout_seed, dropout_places=dropout_places, bias=bias,
-                                 fill=mask_fill, in_key=in_key, prologues=prologues)
+                                 fill=mask_fill, in_key=in_key, prologues=prologues, output=output)
     else:  # 'tpu'
         if key_value_seq_lengths is not None:
             mask = with_key_lengths(mask, key_value_seq_lengths, key.shape[-3])
@@ -1527,7 +1536,7 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
                      dropout_places=None, wide_logits: bool = False, scale_logits: bool = False,
                      mask_fill: float | None = None, in_key: bool = False, range_safe: bool = False,
                      route: Route | None = None, deciding: list[Route] | None = None,
-                     prologues: tuple[Hook, Hook] | None = None):
+                     prologues: tuple[Hook, Hook] | None = None, output_hook: Hook | None = None):
     """Dispatch one whole-sequence attention call to the kernel it names,
     differentiable in forward mode under `forward_mode_attention`.
 
@@ -1536,7 +1545,11 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
     (`visible_rows`), inside a sequence exchange too; under a `mask_fill` it reads what the fill gives it
     (`_filled`). `range_safe` asks its logits range-safe (`AttentionCase.range_safe`, the reference path's
     and the template's); a given `route` runs as it is, and `deciding` collects it (`dispatched_route`);
-    `prologues` as `_prologues_kept` keeps them.
+    `prologues` as `_prologues_kept` keeps them. An `output_hook` (`template.Hooks.output`'s) is the
+    template's own where it runs a call no derivative is taken of (`forward_differentiable`'s primal arm), its
+    fast form's epilogue applying it where the hook allows (`attention_route.attend`); else it is applied to
+    the call's output (`_output_applied`), as a differentiated call, every other kernel, a fill's and
+    forward mode's take it.
     """
     if sliding_window is not None and sliding_window < 1:
         raise ValueError(f"sliding_window must be positive, got {sliding_window}")
@@ -1550,12 +1563,14 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
         # The key heads repeated as each shard would hold them (`on_attention_shards`), so the tensor axes
         # split the groups as they split the query heads.
         key, value = split_with_queries(key, value, tensor_shards(query))
-        return grouped_query(functools.partial(
+        packed = _grouped_hook(output_hook, query.shape[:3], key.shape[-2])
+        out = grouped_query(functools.partial(
             attention_kernel, dtype=dtype, precision=precision, force_fp32_for_softmax=force_fp32_for_softmax,
             implementation=implementation, softcap=softcap, key_value_seq_lengths=key_value_seq_lengths,
             key_value_seq_starts=key_value_seq_starts, wide_logits=wide_logits, scale_logits=scale_logits,
-            mask_fill=mask_fill, in_key=in_key, range_safe=range_safe, route=route, deciding=deciding),
-            query, key, value)
+            mask_fill=mask_fill, in_key=in_key, range_safe=range_safe, route=route, deciding=deciding,
+            output_hook=packed), query, key, value)
+        return out if packed is not None or output_hook is None else _output_applied(out, output_hook)
     lengths = None if key_value_seq_lengths is None else jnp.asarray(key_value_seq_lengths, jnp.int32)
     starts = None if key_value_seq_starts is None else jnp.asarray(key_value_seq_starts, jnp.int32)
     masked = with_key_starts(
@@ -1595,41 +1610,70 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
                         starts, block_groups=block_groups, image_groups=image_groups, key_valid=key_valid,
                         key_runs=key_runs, places=places, query_slots=query_slots)
 
+    # The output hook every arm takes, in the template's launch or past the arm: its sides operands of every
+    # arm, so a differentiated call's gradient reaches them.
+    hooked = output_hook is not None and mask_fill is None and not _cache.FORWARD_MODE_ATTENTION.value
+    sides = tuple(side.value for side in output_hook.sides) if hooked else ()
+
     def ran(kernel: str = resolved, fill: float | None = None) -> jax.Array:
         """The call on `kernel`, the one it resolved to by default, every key it hides at the logit `fill`
         (the reference's and the template's) where given, else a row that sees no key whatever it gives."""
-        def on(implementation: str, mask_fill: float | None = None, fallback: str | None = None):
+        def on(implementation: str, mask_fill: float | None = None, fallback: str | None = None,
+               takes: bool = False):
             def run(query, key, value, bias, sinks, *extra):
+                extra, given = extra[:len(operands)], extra[len(operands):]
+                hook = Hook(output_hook.fn, tuple(Side(held, side.axes) for held, side in zip(
+                    given, output_hook.sides, strict=True))) if hooked else None
                 # An arm this host lowers for no GPU of the target (`attention_kernels.unlowered`) stages
                 # its output's shapes (`unlowered_launch`), refused if kept and eliminated under `nn.remat`.
                 if fallback is not None and (why := unlowered(implementation)) is not None:
-                    like = jax.eval_shape(on(fallback), query, key, value, bias, sinks, *extra)
+                    like = jax.eval_shape(on(fallback), query, key, value, bias, sinks, *extra, *given)
                     return unlowered_launch(generation.Choice.ATTENTION, implementation, why, like)
-                return call(query, key, value, bias=bias, sinks=sinks, implementation=implementation,
-                            mask_fill=mask_fill, **operands_of(extra))
+                out = call(query, key, value, bias=bias, sinks=sinks, implementation=implementation,
+                           mask_fill=mask_fill, output=hook if takes else None, **operands_of(extra))
+                # A row that sees no key reads nothing before the hook, which the template's zero row takes.
+                return out if hook is None or takes else _output_applied(_read_nothing(out, live), hook)
             return run
 
         split = primal_alone(kernel, query.dtype, query.shape[-1], causal)
-        if split is not None:
-            primal, differentiated = split
-            return forward_differentiable(on(primal, fallback=differentiated), on(differentiated),
-                                          query, key, value, bias, sinks, *operands, primal_alone=True,
-                                          parameters=(3, 4))
+        if split is not None or (hooked and kernel == 'template'):
+            # A call no derivative is taken of runs its primal arm, the hook's in the template's launch; a
+            # differentiated one its other arm, the hook applied past it.
+            primal, differentiated = split or (kernel, kernel)
+            first = on(primal, fallback=None if split is None else differentiated,
+                       takes=hooked and primal == 'template')
+            return forward_differentiable(first, on(differentiated), query, key, value, bias, sinks,
+                                          *operands, *sides, primal_alone=True, parameters=(3, 4))
         fused = on(kernel, fill)
         if not _cache.FORWARD_MODE_ATTENTION.value or not reverse_only(kernel):
-            return fused(query, key, value, bias, sinks, *operands)
+            return fused(query, key, value, bias, sinks, *operands, *sides)
         return forward_differentiable(fused, on('reference', fill), query, key, value, bias, sinks,
                                       *operands, parameters=(3, 4))
 
     if mask_fill is None:
-        return _read_nothing(ran(), live)
-    if resolved == 'reference':
-        return ran(fill=mask_fill)
-    # The template weighs the fill itself where it takes the call (`template.Filled`), else the reference.
-    templated = ATTENTION.kernel('template').refused(attention_case(query, key, named='template', **facts))
-    filled = functools.partial(ran, 'reference' if templated else 'template', mask_fill)
-    return _filled(ran, filled, mask_fill, live, query, key, value, bias=bias, sinks=sinks, softcap=softcap,
-                   precision=precision, dropping=dropout_seed is not None)
+        out = ran() if hooked else _read_nothing(ran(), live)
+    elif resolved == 'reference':
+        out = ran(fill=mask_fill)
+    else:
+        # The template weighs the fill itself where it takes the call (`template.Filled`), else the
+        # reference.
+        templated = ATTENTION.kernel('template').refused(attention_case(query, key, named='template',
+                                                                        **facts))
+        filled = functools.partial(ran, 'reference' if templated else 'template', mask_fill)
+        out = _filled(ran, filled, mask_fill, live, query, key, value, bias=bias, sinks=sinks,
+                      softcap=softcap, precision=precision, dropping=dropout_seed is not None)
+    return out if hooked or output_hook is None else _output_applied(out, output_hook)
+
+
+def _grouped_hook(hook: Hook | None, rows: tuple[int, ...], kv_heads: int) -> Hook | None:
+    """An output hook's sides `[B, 1, H, Dv]` laid as a grouped decode step lays its output
+    (`decode_geometry.grouped_rows`), where each side holds the call's every row and head (`rows`, its
+    query's `(B, 1, H)`); None where one does not, whose hook the call applies past its rows' ungrouping."""
+    if hook is None or any(jnp.shape(side.value)[:3] != rows for side in hook.sides):
+        return None
+    if rows[2] == kv_heads:
+        return hook
+    return Hook(hook.fn, tuple(Side(grouped_rows(side.value, kv_heads), side.axes) for side in hook.sides))
 
 
 def _prologues_kept(query, key, prologues: tuple[Hook | None, Hook | None] | None,
@@ -1753,7 +1797,8 @@ def _attention_kernel(query, key, value, *, bias, sinks, implementation, dtype, 
                       key_valid=None, key_runs=None, places=None, query_slots=None, dropout_rate=0.0,
                       dropout_seed=None, dropout_places=None, wide_logits: bool = False,
                       scale_logits: bool = False, mask_fill: float | None = None, in_key: bool = False,
-                      range_safe: bool = False, prologues: tuple[Hook, Hook] | None = None):
+                      range_safe: bool = False, prologues: tuple[Hook, Hook] | None = None,
+                      output: Hook | None = None):
     """Run one whole-sequence attention call on the kernel `attention_kernel` resolved.
 
     `masked` is `mask` with the key `lengths` and `starts` in it. Splash takes sinks, a
@@ -1854,7 +1899,7 @@ def _attention_kernel(query, key, value, *, bias, sinks, implementation, dtype, 
                                 key_runs=key_runs, places=places, query_slots=query_slots,
                                 dropout_rate=dropout_rate, dropout_seed=dropout_seed,
                                 dropout_places=dropout_places, mask_fill=mask_fill, in_key=in_key,
-                                tpu_descriptor=tpu_descriptor, prologues=prologues)
+                                tpu_descriptor=tpu_descriptor, prologues=prologues, output=output)
     # A kernel whose products take no precision of their own (jax.nn's xla attention, Pallas dots: the
     # template's portable mainloop, splash and its flash fallback) multiplies at the call's stated
     # precision: a reverse-only kernel's backward, traced after the call, held at it too (`at_precision`),

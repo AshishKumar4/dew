@@ -1310,11 +1310,7 @@ class CausalSelfAttention(nn.Module):
                   prologues: tuple[Hook, Hook] | None = None, gate=None):
         """Run paged/decode-step or general attention (`scaled_dot_product_attention`) and optional QK sow."""
         query_prologue, key_prologue = (None, None) if prologues is None else prologues
-        output_hook = None
-        if gate is not None:
-            from dew.nn.kernels.templates import attention as template
-
-            output_hook = Hook(_gate_of(self.ctx.output_gate_activation), (Side(gate, template.Kind.OUTPUT),))
+        output_hook = self._gated_hook(gate)
         (query, key, value, causal, window, mask, documents, max_segments, implementation, cursor, starts,
          key_places, groups, valid, runs, query_places, query_slots) = masking
         B, S = query.shape[:2]
@@ -1338,7 +1334,8 @@ class CausalSelfAttention(nn.Module):
         if plain_step:
             at = jnp.asarray(positions).reshape(B, S)[:, 0]
             reads = jnp.maximum(at + 1, 1).astype(jnp.int32)
-            step = functools.partial(self._plain_step, append, query, key, value, at, reads, sinks=sinks)
+            step = functools.partial(self._plain_step, append, query, key, value, at, reads, sinks=sinks,
+                                     gate=gate)
             if starts is not None and (self.ctx.sliding_window is None
                                        or self.ctx.sliding_window >= key.shape[-3]):
                 def step_route(given):
@@ -1358,7 +1355,7 @@ class CausalSelfAttention(nn.Module):
                                         lambda module: step(module, None, route=unstarted), self)
             else:
                 attention = step(self, starts)
-            return gated(attention, gate, self.ctx.output_gate_activation) if gate is not None else attention
+            return attention
         extra = ({"dropout_rate": self.ctx.attention_dropout_rate, "dropout_rng": self.make_rng("dropout"),
                   "deterministic": False} if dropping else
                  {"implementation": implementation, "max_segments": max_segments})
@@ -1374,24 +1371,28 @@ class CausalSelfAttention(nn.Module):
     def _decode_step(self, store: KVStore, query_step: jax.Array,
                      dense_kv: tuple[jax.Array, jax.Array] | Callable[[], tuple[jax.Array, jax.Array]],
                      paged_reads: jax.Array, dense_reads: jax.Array, starts, sinks,
-                     route: tuple[Route | None, Route | None] | None = None) -> jax.Array:
-        """Run one decode step through a paged kernel when available, else gathered `_decode_attention`."""
+                     route: tuple[Route | None, Route | None] | None = None, gate=None) -> jax.Array:
+        """Run one decode step through a paged kernel when available, else gathered `_decode_attention`,
+        its output gated by `gate` where given: the gathered call's template takes it (`output_hook`), the
+        paged kernel's output after it."""
         paged = (self._paged_route(store, query_step, starts is not None, sinks is not None)
                  if route is None else route[0])
         kernel = None if paged is None else store.paged_of(generation.published(paged))
         if kernel is not None:
-            out = store.decode(query_step, paged_reads, kernel, self.ctx.attn_logit_softcap, starts, sinks)
-            return checkpoint_name(out[:, None], Residual.CONTEXT)
+            out = store.decode(query_step, paged_reads, kernel, self.ctx.attn_logit_softcap, starts,
+                               sinks)[:, None]
+            out = out if gate is None else gated(out, gate, self.ctx.output_gate_activation)
+            return checkpoint_name(out, Residual.CONTEXT)
         key, value = dense_kv() if callable(dense_kv) else dense_kv
         return self._decode_attention(query_step[:, None], key, value, dense_reads, starts, sinks,
-                                      route=None if route is None else route[1])
+                                      route=None if route is None else route[1], gate=gate)
 
     @staticmethod
-    def _plain_step(append, query, key, value, positions, reads, module, starts, *, sinks,
+    def _plain_step(append, query, key, value, positions, reads, module, starts, *, sinks, gate=None,
                     route: tuple[Route | None, Route | None] | None = None):
         return module._decode_step(append.store, query[:, 0], (key, value),
                                    held_reads(module.get_variable("cache", CURSOR), positions),
-                                   reads, starts, sinks, route=route)
+                                   reads, starts, sinks, route=route, gate=gate)
 
     def _mixed_attended(self, query, key, value, positions, metadata: AttentionMetadata):
         """Write mixed serving tokens into the cache, then decode active rows and prefill prompt pieces."""
@@ -1509,11 +1510,21 @@ class CausalSelfAttention(nn.Module):
                 "softcap": self.ctx.attn_logit_softcap, "sinks": sinks,
                 "key_value_seq_lengths": reads, "key_value_seq_starts": starts}
 
-    def _decode_attention(self, query, key, value, reads, starts=None, sinks=None, route=None):
-        """One query per row over compact cache slots `[0..reads)` from optional `starts`."""
+    def _decode_attention(self, query, key, value, reads, starts=None, sinks=None, route=None, gate=None):
+        """One query per row over compact cache slots `[0..reads)` from optional `starts`, gated by `gate`
+        (`_gated_hook`) where given."""
         attention = scaled_dot_product_attention(query, key, value, route=route,
+                                                 output_hook=self._gated_hook(gate),
                                                  **self._decode_call(reads, starts, sinks))
         return checkpoint_name(attention, Residual.CONTEXT)
+
+    def _gated_hook(self, gate) -> Hook | None:
+        """The output hook gating an attention call by `gate` (`gated`), None without one."""
+        if gate is None:
+            return None
+        from dew.nn.kernels.templates import attention as template
+
+        return Hook(_gate_of(self.ctx.output_gate_activation), (Side(gate, template.Kind.OUTPUT),))
 
     def _paged_route(self, store, query, windowed: bool, sunk: bool) -> Route | None:
         """Select the paged/quantized cache decode route without publishing it, or None if dense."""
