@@ -656,9 +656,7 @@ def _named_fields(metrics: Sequence[Metric]) -> list[tuple[str, str]]:
 
 
 def _declared_fields(metric: Metric) -> tuple[str, ...]:
-    """The batch fields `metric` itself declares it reads beside its artifact (`fields`: a `Mean`'s, FID's
-    images), which the Metric protocol leaves optional, a metric of a package's own declaring none, so it
-    is read at this boundary."""
+    """Fields a metric reads in addition to its artifact, including optional host fields."""
     return tuple(getattr(metric, "fields", ()))
 
 
@@ -745,27 +743,28 @@ def _compile_scores(objective, variables, batches, context, mesh, loss, evaluate
                 sums.reduction(objective, mesh)
 
 
-@contextlib.contextmanager
-def _admitting(mesh: Mesh, phase: str) -> Iterator[None]:
-    """Admit each collected executable on every rank before running a collective."""
+def _admitting(mesh: Mesh, phase: str, prepare: Callable[[], None]) -> None:
+    """Share any compilation or admission failure before running a collective."""
     from dew.communicators import admit_pool_program
 
-    with collecting() as programs:
-        yield
-    if jax.process_count() > 1:
-        def admit():
+    def admit():
+        with collecting() as programs:
+            prepare()
+        if jax.process_count() > 1:
             for executable in programs.live.values():
                 admit_pool_program(executable, mesh)
-        agreed(phase, admit)
+
+    agreed(phase, admit)
 
 
 def _compiled_alike(objective: Objective[Loss, Effects], variables: Variables, batch: Batch, context: Step,
                     index: int, mesh: Mesh, *, split: str, loss: bool, evaluate: bool, score_key: jax.Array,
                     reduced: bool) -> None:
     """At the first batch, repeat the signature to compile both branches of accumulation."""
-    with _admitting(mesh, f"{split} evaluation's programs compiled at batch {index}"):
+    def prepare():
         _compile_scores(objective, variables, [batch] * (2 if reduced else 1), context, mesh,
                         loss, evaluate, score_key, reduce=reduced)
+    _admitting(mesh, f"{split} evaluation's programs compiled at batch {index}", prepare)
 
 
 def _next_batch(iterator: Iterator, index: int) -> tuple[Batch | None, int]:
@@ -1100,8 +1099,8 @@ class Evaluator[L, E]:
             if batches is None:
                 self.evaluation(plan, state, shardings, links, {}, plan.midway_suites(), warm=True)
             else:
-                with _admitting(self.mesh, "evaluation admission"):
-                    self.warmed_ahead(plan, state, shardings, links, batches=batches)
+                _admitting(self.mesh, "evaluation admission", lambda: self.warmed_ahead(
+                    plan, state, shardings, links, batches=batches))
         noted_outside(self.mesh, "the evaluations' programs warmed")
 
     def warmed_ahead(self, plan: FitPlan, state: TrainState, shardings: Placement[TrainState],
