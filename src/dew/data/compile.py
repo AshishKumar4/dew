@@ -191,6 +191,7 @@ from dew.data.sources.base import (
     asked,
     beneath,
     materialized,
+    record_count,
     records_of,
     stream_manifest,
     tokenizer_contract,
@@ -301,8 +302,7 @@ class _Facts(View[Source]):
     corpus by: a store in memory describes itself by a hash of every record it holds, which a reader
     opened outside the compile would take again (row 803)."""
     stated_label: str
-    """The source's name as it was written, before a read put another in its place (a Hub split's
-    Parquet files, `dew.data.sources.base.Consumed`), which the run's metrics go by."""
+    memory_count: int | None = None
 
     def label(self) -> str:
         return self.stated_label
@@ -411,7 +411,7 @@ def _pin_sources(pipelines: Sequence[Pipeline], read: Read) -> tuple[Pipeline, .
                     else:
                         metadata = _stated(source, read, needed)
                         pinned = _Facts(source, read, source.fingerprint(), metadata, source.describe(),
-                                        given.label())
+                                        given.label(), record_count(source, read) if read == "memory" else None)
                     known[key] = pinned
                 occurrences.append((i, known[key]))
         return occurrences
@@ -550,7 +550,7 @@ def _derived(pipeline: Pipeline, build: _Build) -> Mapping[str, str]:
             sizes, _ = source.locality()
             arrays[f"{index}/physical_shards"] = fingerprint(list(sizes))
         if read != "streamed":
-            arrays[f"{index}/index"] = fingerprint([len(records_of(source, read)), seed])
+            arrays[f"{index}/index"] = fingerprint([record_count(source, read), seed])
         elif identified(json_value(source.fingerprint(), "source")):
             # The `shards` fact: the shards a stream reads in turn (`ShardManifest.digest`), of a store
             # that states its content (a store given no name names its shards by no content of its own).
@@ -704,7 +704,7 @@ def _measure(
                 branches = (_rebound(branches[0], _UNCOUNTED, epochs), *branches[1:])
     if any(isinstance(stage, Configured) for branch in branches for stage in _steps(branch)):
         def stored(branch: Pipeline) -> bool:
-            return any(len(records_of(source, read)) for _, source in _leaves(branch))
+            return any(record_count(source, read) for _, source in _leaves(branch))
 
         if training and read == "memory" and not stored(branches[0]):
             raise ValueError(f"no accepted rows of {_name(branches[0])}; source is empty")

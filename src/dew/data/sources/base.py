@@ -406,6 +406,7 @@ class View[S: Source]:
 
     source: S
     rows: ClassVar[Rows]
+    memory_count: int | None = None  # A pinned read can keep its extent without keeping its rows.
     reads: ClassVar[tuple[Read, ...]] = READS
     refusal: ClassVar[str] = ""
     __dataclass_fields__: ClassVar[dict[str, dataclasses.Field[object]]]
@@ -477,6 +478,12 @@ def memory_records(source: Source) -> Records:
 
 def records_of(source: Source, read: Read) -> Records:
     return memory_records(source) if read == "memory" else source.records(read)
+
+
+def record_count(source: Source, read: Read) -> int:
+    if read == "memory" and isinstance(source, View) and source.memory_count is not None:
+        return source.memory_count
+    return len(records_of(source, read))
 
 
 def beneath(source: Source, through: Collection[Rows]) -> Iterator[Source]:

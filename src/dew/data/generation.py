@@ -29,7 +29,7 @@ from dew.data.sources.base import (
     Source,
     _indexed_manifest,
     _uncounted,
-    records_of,
+    record_count,
     stream_manifest,
     url_label,
 )
@@ -421,7 +421,7 @@ def _source_ids(source: Source, *, streamed: bool = False,
     completed = tuple(completed)
     indexed = source.supports("indexed") if not streamed else False
     if not streamed and (indexed or completed):
-        yield from range(len(records_of(source, "indexed" if indexed else "memory")))
+        yield from range(record_count(source, "indexed" if indexed else "memory"))
         return
     # Counted off its store's footers, a default read's threads at once, where its shards state no rows.
     manifest = _filled_manifest(source, completed).sized(Loading().threads)
