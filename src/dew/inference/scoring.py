@@ -204,7 +204,7 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
         Then warm the rest on a background thread. Pass `ahead=True` to warm all known shapes
         before returning, or use `compile_waiting` for an offline queue. Kept programs are reused
         when their lowerings match."""
-        from dew.training.runtime import ready_process
+        from dew._process import ready_process
 
         ready_process()
         server = cls(task, variables, rows=rows)

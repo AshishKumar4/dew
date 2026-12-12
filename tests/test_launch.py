@@ -91,11 +91,11 @@ def test_a_ranks_lines_reach_the_launch_while_the_rank_runs():
         launch.wait(timeout=60)
 
 
-# Each rank answers for its stacks as a Dew run's ranks do (`faults.owned`), says so in a file, and waits;
-# rank 1, once rank 0 has answered, logs XLA's rendezvous warning of a device thread it has waited for.
+# Each rank answers for its stacks as a Dew run's ranks do (`dew._faults.owned`), says so in a file, and
+# waits; rank 1, once rank 0 has answered, logs XLA's rendezvous warning of a device thread it has waited for.
 STUCK_RANK = ("import os, pathlib, sys, time\n"
-              "from dew.training import faults\n"
-              "faults.owned()\n"
+              "from dew import _faults\n"
+              "_faults.owned()\n"
               "rank, folder = os.environ['DEW_PROCESS_ID'], pathlib.Path(sys.argv[1])\n"
               "(folder / f'answered{rank}').write_text('')\n"
               "while rank == '1' and not (folder / 'answered0').exists():\n"
