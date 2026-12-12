@@ -176,6 +176,9 @@ def test_source_grids_walk_repeated_initial_model_times(kind, extra):
               "use_karras_sigmas": True, **extra}
     schedule = SourceSchedule.from_config(config)
     process, times = schedule.sampling(6)
+    # A JSON number written as 6.0 does not become a valid step count after the integer grid was cached.
+    with pytest.raises(ValueError):
+        schedule.sampling(json.loads("6.0"))
     model_times = np.asarray(process.sampler_schedule.model_time(times[:-1]))
     assert np.count_nonzero(model_times == model_times[0]) > 1
     sigmas = process.sampler_schedule.sigmas(times)
