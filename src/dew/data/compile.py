@@ -410,8 +410,9 @@ def _pin_sources(pipelines: Sequence[Pipeline], read: Read) -> tuple[Pipeline, .
                         pinned = source
                     else:
                         metadata = _stated(source, read, needed)
+                        extent = record_count(source, read) if read == "memory" else None
                         pinned = _Facts(source, read, source.fingerprint(), metadata, source.describe(),
-                                        given.label(), record_count(source, read) if read == "memory" else None)
+                                        given.label(), extent)
                     known[key] = pinned
                 occurrences.append((i, known[key]))
         return occurrences
