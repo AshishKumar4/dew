@@ -848,7 +848,7 @@ def _refused_launch(identity: str, config: Hashable, kernels: Spilled) -> None:
     `refuse_launch` refuses it: a settle of launches certified aside records each by the identity it queued
     it under, whatever GPU is in effect as it drains (row 12031)."""
     roles = kernels if isinstance(kernels, Mapping) else {}
-    _record((identity, config), None, frozenset((kernel, roles.get(kernel)) for kernel in kernels))
+    _record((identity, config), frozenset((kernel, roles.get(kernel)) for kernel in kernels))
 
 
 def keep_refusal(op, arguments: "tokamax.BoundArguments", config: Hashable) -> None:
@@ -1108,9 +1108,7 @@ def _settled_captures(aside: Aside, captured: list[tuple[tuple, _AsideLaunch]], 
             # drain): its verdict is this block's to apply to its own scopes, which that caller never held.
             done = _CERTIFIED.get(key)
         if done is not None:
-            spilling = done.refused
-            if not spilling:
-                _progressed(key)
+            spilling = _outcome(key, done)
         elif each.kernels is not None:
             spilling = _result(key, each.op, each.device, each.stored, each.kernels)
         else:
@@ -1119,15 +1117,17 @@ def _settled_captures(aside: Aside, captured: list[tuple[tuple, _AsideLaunch]], 
             with _GUARD:
                 scopes = tuple(each.reporting)
             kept = True
+            launch = Launch(key[0], type(each.op).__name__, each.config)
+            refused_kernels = spilled(spilling)
             for reporting in scopes:
                 # Refused in each scope its call was taken in, whatever scope drains it.
                 with _reported_in(reporting):
-                    _refused_launch(key[0], each.config, spilled(spilling))
+                    _refused_launch(key[0], each.config, refused_kernels)
                     kept = _offered_again(key[0], each) and kept
                 # Held by the settle (`settling`) until a retry, under its own context, steps past it (row
                 # 11786).
-                settlement.deferred.append((key, Launch(key[0], type(each.op).__name__, each.config),
-                                            tuple(spilling), reporting))
+                with _GUARD:
+                    settlement.deferred.append((key, launch, spilling, reporting))
             # A trace afresh would take a kept one again (`keep_refusal`): none is asked for it.
             if not kept:
                 refused.add(key)
@@ -1204,26 +1204,21 @@ class _Settlement:
     deferred: list[tuple[tuple, Launch, tuple["Binary", ...], tuple]] = dataclasses.field(
         default_factory=list)
 
-    def certified(self, key: tuple) -> None:
-        """Its misses of `key`'s launch, device and mode at other configs, in this registry, stepped."""
-        identity, config, *placement = key
+    def record(self, certified: tuple | None = None) -> None:
+        """A passing config steps past earlier refusals of that launch in this registry.
+        When the settle closes, record all remaining misses as unstepped."""
         registry = _SCOPE.get()
+        ready = []
         with _GUARD:
-            past = [entry for entry in self.deferred
-                    if entry[0][0] == identity and list(entry[0][2:]) == placement and entry[0][1] != config
-                    and entry[3][0] is registry]
-            self.deferred = [entry for entry in self.deferred if entry not in past]
-        for _, launch, kernels, reporting in past:
+            pending, self.deferred = self.deferred, []
+            for entry in pending:
+                key, _, _, reporting = entry
+                stepped = (certified is None or (reporting[0] is registry and key[0] == certified[0]
+                           and key[1] != certified[1] and key[2:] == certified[2:]))
+                (ready if stepped else self.deferred).append(entry)
+        for _, launch, kernels, reporting in ready:
             with _reported_in(reporting):
-                _recorded([(None, binary, launch) for binary in kernels], stepped=True)
-
-    def ended(self) -> None:
-        """Its misses no certification stepped past recorded, not stepped."""
-        with _GUARD:
-            deferred, self.deferred = self.deferred, []
-        for _, launch, kernels, reporting in deferred:
-            with _reported_in(reporting):
-                _recorded([(None, binary, launch) for binary in kernels], stepped=False)
+                _recorded([(None, binary, launch) for binary in kernels], stepped=certified is not None)
 
 
 def _reporting() -> tuple:
@@ -1260,7 +1255,7 @@ def settling() -> Iterator[None]:
         yield
     finally:
         _SETTLING.reset(token)
-        settlement.ended()
+        settlement.record()
 
 
 @contextlib.contextmanager
@@ -1300,15 +1295,13 @@ def certified(op, arguments: "tokamax.BoundArguments", config: Hashable) -> tupl
                     taken.reporting.append(reporting)
                 return ()
     if held is not None:
-        if not held.refused:
-            _progressed(key)
-        return held.refused
+        return _outcome(key, held)
     provenance = op_provenance(op, arguments.arguments)
     target = verdict_target(device)
     stored = _verdict_key(key[0], config, reverse, provenance, target)
     verdict = None if stored is None else tuning.stored_verdict(target, stored)
     if verdict is not None:
-        return _kept_certification(key, op, config, reverse, verdict, (), device, read=True).refused
+        return _kept_certification(key, op, verdict, (), device, read=True)
 
     # A refusal's next rung depends on the previous verdict. A judge also owns the process's PTX
     # dumps until it has read them. Other launches can compile independently beside the trace.
@@ -1343,9 +1336,11 @@ def certified(op, arguments: "tokamax.BoundArguments", config: Hashable) -> tupl
     # Lowered once a process (`lowerings`): another's lowering under way read (a block's capture still queued
     # run here), else this one's, reserved here before any other thread asks.
     with _GUARD:
-        if (held := _CERTIFIED.get(key)) is not None or key in _UNCERTIFIED:
-            return None if held is None else held.refused
-        lowering, mine = lowerings.reserved(key)
+        held = _CERTIFIED.get(key)
+        reservation = lowerings.reserved(key) if held is None and key not in _UNCERTIFIED else None
+    if reservation is None:
+        return None if held is None else _outcome(key, held)
+    lowering, mine = reservation
     if mine:
         lowerings.finished(key, lowering, lowered_here)
     else:
@@ -1355,14 +1350,13 @@ def certified(op, arguments: "tokamax.BoundArguments", config: Hashable) -> tupl
 
 def _result(key: tuple, op, device, stored: str | None, future: Future) -> tuple["Binary", ...] | None:
     """Publish a completed certification under the launch key and, if compiled here, its IR key."""
-    _, config, _, _, reverse, _ = key
     try:
         kernels, lowered_key, read = future.result()
     except jax.errors.JaxRuntimeError as error:
-        _uncertified_launch(key, op, config, error)
+        _uncertified_launch(key, op, key[1], error)
         return None
     unstored = (stored,) if read else (stored, lowered_key)
-    return _kept_certification(key, op, config, reverse, kernels, unstored, device, read=read).refused
+    return _kept_certification(key, op, kernels, unstored, device, read=read)
 
 
 def _blocked(name: str, asked: int, kind: str) -> "Binary":
@@ -1398,8 +1392,8 @@ def _uncertified_launch(key: tuple, op, config: Hashable, error: Exception) -> N
         lowerings.withdrawn(key)
 
 
-def _kept_certification(key: tuple, op, config: Hashable, reverse: bool, kernels: dict,
-                        stored: tuple[str | None, ...], device, *, read: bool = False) -> "Certification":
+def _kept_certification(key: tuple, op, kernels: dict, stored: tuple[str | None, ...], device, *,
+                        read: bool) -> tuple["Binary", ...]:
     """A launch's certification recorded once a process (`certifications`): its kernels `read` back from the
     picks' store, else compiled here as the judging build assembles them (`judging`), their verdict stored
     for the GPU model by each of `stored`'s keys (`_published`), each in its keeper's store before the
@@ -1408,6 +1402,7 @@ def _kept_certification(key: tuple, op, config: Hashable, reverse: bool, kernels
     if not read and (judged := _cache.KERNEL_JUDGED.value) is not None:
         kernels = judged[1](kernels)
     kernels = _published(verdict_target(device), stored, kernels)
+    _, config, _, _, reverse, _ = key
     found = Certification(type(op).__name__, config, reverse, kernels, read, device)
     with _GUARD:
         if found.refused:
@@ -1415,9 +1410,7 @@ def _kept_certification(key: tuple, op, config: Hashable, reverse: bool, kernels
         else:
             found = _CERTIFIED.setdefault(key, found)
         lowerings.withdrawn(key)
-    if not found.refused:
-        _progressed(key)
-    return found
+    return _outcome(key, found)
 
 
 def _published(target: str, keys: tuple[str | None, ...], measured: dict) -> dict:
@@ -1431,10 +1424,12 @@ def _published(target: str, keys: tuple[str | None, ...], measured: dict) -> dic
     return (refusing or held or [measured])[0]
 
 
-def _progressed(key: tuple) -> None:
-    """A launch certified at a config that holds (`key`): its settle's misses past it stepped."""
-    if (settlement := _SETTLING.get()) is not None:
-        settlement.certified(key)
+def _outcome(key: tuple, found: Certification) -> tuple["Binary", ...]:
+    """Every passing verdict steps the current scope, including a concurrent publisher's."""
+    refused = found.refused
+    if not refused and (settlement := _SETTLING.get()) is not None and settlement.deferred:
+        settlement.record(key)
+    return refused
 
 
 def verdict_target(device) -> str:
@@ -1942,7 +1937,7 @@ def refuse(entries) -> None:
     decisions the receiving process already holds."""
     refused_within = False
     for identity, config, kernels in entries:
-        refused_within |= _entered((identity, config), None, frozenset(map(_refused, kernels)))[1]
+        refused_within |= _entered((identity, config), frozenset(map(_refused, kernels)))
     if refused_within:
         raise ReadingRefused(tuple(entries))
 
@@ -2024,12 +2019,17 @@ def _commit(proposal: Recorded) -> None:
     records.commit(proposal)
 
 
-def _add(*, missed: Sequence["Miss"] = ()) -> None:
-    """Misses added to this context's registry and to every `recording` open in it, a miss once a holder
-    (`_record`)."""
+def _new_miss(miss: Miss) -> bool:
+    """A later recording still sees a miss the registry already logged."""
     with _GUARD:
-        for held in (_registry(), *_RECORDING.get()):
-            held.missed.extend(miss for miss in missed if miss not in held.missed)
+        registry = _registry()
+        for recording in _RECORDING.get():
+            if miss not in recording.missed:
+                recording.missed.append(miss)
+        if miss in registry.missed:
+            return False
+        registry.missed.append(miss)
+        return True
 
 
 def _joined(kernels: Iterable[Refused]) -> frozenset[Refused]:
@@ -2045,43 +2045,29 @@ def _joined(kernels: Iterable[Refused]) -> frozenset[Refused]:
                      for kernel, read in roles.items())
 
 
-def _record(refusal: tuple[str, Hashable] | None, miss: "Miss | None",
-            kernels: frozenset[Refused] = frozenset()) -> bool:
-    """`_entered`'s, its refusal ending a frozen reading's trace where it adds to the reading's refusals
-    (`ReadingRefused`); whether `miss` is new."""
-    new, refused_within = _entered(refusal, miss, kernels)
-    if refused_within:
+def _record(refusal: tuple[str, Hashable], kernels: frozenset[Refused]) -> None:
+    if _entered(refusal, kernels):
         raise ReadingRefused(refusal)
-    return new
 
 
-def _entered(refusal: tuple[str, Hashable] | None, miss: "Miss | None",
-             kernels: frozenset[Refused] = frozenset()) -> tuple[bool, bool]:
-    """`refusal` and `miss` recorded; whether `miss` is new to this context's registry, and whether `refusal`
-    adds to a frozen reading's refusals (`reading`), which ends its trace. A miss is recorded once in a
-    holder, the registry and each open `recording`: a launch's derivation asked again reads its certification
-    back with the same misses; a recording opened since the first holds the misses its own trace meets, those
-    the process met before among them. A refusal the reading holds already adds nothing, so a held jit's
-    trace refusing again what it read goes on."""
+def _entered(refusal: tuple[str, Hashable], kernels: frozenset[Refused]) -> bool:
+    """Register a refusal and tell a frozen reader if its held trace must end.
+    Other readers see their own updates immediately, independent of concurrent compiles."""
     registry, read = _registry(), _READING.get()
-    refused_within = False
     with _GUARD:
-        if refusal is not None:
-            if read is not None and read.frozen:
-                held = read.refused.get(refusal, frozenset())
-                refused_within = _joined(held | kernels) != held
-            # A launch refused at a config anew may offer otherwise: its refusals at others kept no longer.
-            if refusal not in registry.refused:
-                registry.kept -= {kept for kept in registry.kept if kept[0] == refusal[0] and kept != refusal}
-            # Into the registry, and the reading a trace here reads, which reads its own (`reading`).
-            for held in (registry, None if read is None or read.frozen else read):
-                if held is not None:
-                    held.refused[refusal] = _joined(held.refused.get(refusal, frozenset()) | kernels)
-                    held.by_launch.pop(refusal[0], None)
-        new = miss is not None and miss not in registry.missed
-        if miss is not None:
-            _add(missed=(miss,))
-    return new, refused_within
+        if refusal not in registry.refused:
+            # A newly refused config can change which older configs its launch offers again.
+            registry.kept -= {key for key in registry.kept if key[0] == refusal[0] and key != refusal}
+        for holder in (registry, read):
+            if holder is None:
+                continue
+            before = holder.refused.get(refusal, frozenset())
+            after = _joined(before | kernels)
+            if isinstance(holder, Reading) and holder.frozen:
+                return before != after
+            holder.refused[refusal] = after
+            holder.by_launch.pop(refusal[0], None)
+    return False
 
 
 def compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None = None, *,
@@ -2224,7 +2210,7 @@ def settled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | N
         _commit(proposal)
         for refusal, kernel in [*refusals, *((refusal, (report.kernel, report.spilled_in))
                                              for refusal, report, _ in alone)]:
-            _record(refusal, None, frozenset({kernel}))
+            _record(refusal, frozenset({kernel}))
         _held(found, compiled_from)
         _held(alone, program)
         _recorded([*found, *alone], stepped=True)
@@ -2265,7 +2251,7 @@ def _stepped_alone(relower: Callable[[], jax.stages.Lowered], options: jax.stage
         if not found:
             return program, missed
         for refusal, report, _ in found:
-            _record(refusal, None, frozenset({(report.kernel, report.spilled_in)}))
+            _record(refusal, frozenset({(report.kernel, report.spilled_in)}))
         missed += found
 
 
@@ -2370,7 +2356,7 @@ def _recorded(found: list, *, stepped: bool) -> None:
                     stepped and launch is not None, shared=report.blocked,
                     serialized=tuple(note.code for note in report.notes if note.code in SERIALIZED),
                     modelled=report.with_model(traced).modelled)
-        if _record(None, miss):
+        if _new_miss(miss):
             _log.warning("kernel %s %s at %s registers against its model's %s (%s at %s); %s", miss.kernel,
                          miss.reason, miss.registers, miss.modelled, miss.op, miss.config,
                          "its launch steps down" if miss.stepped else "no step-down")

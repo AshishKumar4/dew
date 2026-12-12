@@ -39,6 +39,7 @@ from dew.nn.dense import Dense
 from .flops import real_lengths
 from .norms import RMSNorm
 from .precision import float32_dot_general
+from .sharding import HEADS, RESIDUAL
 from .sparse_selection import index_agreements, top_k_keys
 
 
@@ -103,11 +104,11 @@ class QSAIndexer(nn.Module):
         heads, width = self.spec.indexer_n_heads, self.spec.indexer_head_dim
         projected = self.index_qk_proj(x)
         query = projected[..., :heads * width].reshape(*x.shape[:2], heads, width)
-        return self.q_layernorm(query), projected[..., heads * width:]
+        return self.q_layernorm(query, axes=HEADS), projected[..., heads * width:]
 
     def pooled(self, keys):
         """A block's key from its raw keys' mean, normed: `[B, G, width]`."""
-        return self.k_layernorm(keys)
+        return self.k_layernorm(keys, axes=(*RESIDUAL[:2], None))
 
 
 def qsa_selection(spec: QSA, query, keys, visible, turn, indexer: QSAIndexer):

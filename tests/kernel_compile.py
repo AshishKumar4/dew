@@ -322,8 +322,7 @@ def compile_kernels(cases, generation: str) -> list[dict]:
     no Triton kernel fails too: nothing states its kernel's shared bytes (`triton_evidence`)."""
     found: list[dict] = []
     for case in cases:
-        record: dict = {"name": case.name, "generation": generation,
-                        "limit": gpu_target(generation).shared_limit}
+        record = _header(case, generation)
         found.append(record)
         compiled = _compiled(case, generation, record)
         if compiled is None:
@@ -412,7 +411,9 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
     if evidence is not None and kept is not None:
         record["trace_evidence"] = evidence(kept[0])
     calls = [call for call in kernel_calls(lowered, unrun=True) if call.kind == "mosaic_gpu"]
-    if unsynced := [found for call in calls for found in unsynced_commits(call.ir)]:
+    # Synchronization is a property of the module, independent of which launch called it.
+    bodies = dict.fromkeys(call.ir for call in calls)
+    if unsynced := [found for body in bodies for found in unsynced_commits(body)]:
         record["error"] = "its tensor-core commits pass another warp's wait: " + "; ".join(unsynced)
         return None
     modules = record["modules"] = report.kernel_modules(calls)
@@ -663,6 +664,7 @@ def stated_outputs(lowered: jax.stages.Lowered, target: str | None = None) -> li
 
     return [call for call, _ in reading._read_calls(lowered, read, unrun=True)]
 
+
 def gate_generations(dtype=jnp.bfloat16, *, stated: bool = False, scoped: bool = False, tpu: bool = False,
                      needs: Callable[[Any, Any], bool] | None = None,
                      by_facts: bool = False) -> tuple[str, ...]:
@@ -679,14 +681,13 @@ def gate_generations(dtype=jnp.bfloat16, *, stated: bool = False, scoped: bool =
     from dew.nn.kernels.templates import bundles
 
     found: list[tuple[Any, str]] = []
-    for name in sorted((name for name in targets.TARGETS if capability(name) is not None), key=capability):
+    for name in sorted((name for name in TARGETS if capability(name) is not None), key=capability):
         architecture = targets.architecture(name)
         family = bundles.of(name, dtype, stated=stated, scoped=scoped, tpu=tpu)
-        facts = (type(family), family.name, TARGETS[name].shared_limit) if family is not None else None
-        key = facts if by_facts else architecture
-        if family is None or any(key == seen for seen, _ in found):
+        if family is None:
             continue
-        if needs is None or needs(family, architecture):
+        key = (type(family), family.name, TARGETS[name].shared_limit) if by_facts else architecture
+        if not any(key == seen for seen, _ in found) and (needs is None or needs(family, architecture)):
             found.append((key, name))
     return tuple(name for _, name in found)
 
@@ -1032,7 +1033,7 @@ def _judged_alike(first: dict, certified: tuple, judge: "_Rebuilt") -> list | No
 
 def _header(case, generation: str) -> dict:
     """A case's record before it compiles: its name, generation, block limit and the models it states."""
-    models = dict(case.models or {})
+    models = getattr(case, "models", None) or {}
     return {"name": case.name, "generation": generation, "limit": gpu_target(generation).shared_limit,
             "models": {name: model.record() for name, model in models.items()}}
 
