@@ -17,24 +17,17 @@ from sharded import MOVES, assert_runs_per_shard
 from test_attention_template import (
     DTYPES,
     KEYS,
-    LENGTHS,
     QUERIES,
     ROWS,
     SEEDS,
     SOFTCAP,
-    STARTS,
     arguments,
-    block_groups,
-    cross_documents,
     geometry,
-    key_validity,
-    own_documents,
 )
 
 from dew.mesh import DEFAULT_RULES
 from dew.nn import attention
 from dew.nn.attention import scaled_dot_product_attention
-from dew.nn.inputs import counted_places
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import attention as template, attention_route
 from dew.nn.kernels.templates.hooks import Hook, Side
@@ -86,22 +79,17 @@ KEY_HEADS_LEADING_THE_OTHER_WAY = (
 
 
 def keywords(case: dict) -> dict:
-    kw = {name: case[name] for name in ("causal", "sliding_window", "softcap") if name in case}
-    if case.get("segment_ids") == "own":
-        kw["segment_ids"] = own_documents()
+    kw = arguments(case)
+    for source, target in (("lengths", "key_value_seq_lengths"), ("starts", "key_value_seq_starts"),
+                           ("valid", "key_valid")):
+        if source in kw:
+            kw[target] = kw.pop(source)
     if case.get("segment_ids") == "cross":
-        kw["segment_ids"], kw["key_segment_ids"] = cross_documents()
-    if case.get("lengths"):
-        kw["key_value_seq_lengths"] = jnp.asarray(LENGTHS, jnp.int32)
-    if case.get("starts"):
-        kw["key_value_seq_starts"] = jnp.asarray(STARTS, jnp.int32)
-    if case.get("block_groups"):
-        kw["block_groups"], kw["image_groups"] = (
-            jnp.asarray(g) for g in block_groups(geometry(case)[1]))
-    if case.get("valid"):
-        kw["key_valid"] = key_validity(geometry(case)[1])
-    if case.get("positions"):
-        kw["places"] = counted_places(kw["segment_ids"], kw["key_valid"])
+        kw["segment_ids"], kw["key_segment_ids"] = kw["segment_ids"]
+    if "positions" in kw:
+        kw["places"] = kw.pop("positions")[0]
+    if "softcap" in case:
+        kw["softcap"] = case["softcap"]
     return kw
 
 

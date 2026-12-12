@@ -20,7 +20,9 @@ from test_attention_template import (
     SINKS,
     SOFTCAP,
     arguments,
+    drawing,
     geometry as core_geometry,
+    hooks_for,
 )
 
 from dew.nn.attention_masks import alibi_slopes
@@ -71,43 +73,8 @@ def geometry(case: dict) -> tuple[int, int]:
     return case["shape"] if "shape" in case else core_geometry(case)
 
 
-def drawing(queries: int, keys: int, dtype, width: int = 32, value_width: int = 32):
-    def draw(seed: int):
-        streams = jax.random.split(jax.random.key(seed), 3)
-        q = jax.random.normal(streams[0], (ROWS, queries, 4, width), jnp.float32).astype(dtype)
-        k = jax.random.normal(streams[1], (ROWS, keys, 2, width), jnp.float32).astype(dtype)
-        v = jax.random.normal(streams[2], (ROWS, keys, 2, value_width), jnp.float32).astype(dtype)
-        return q, k, v
-
-    return draw
-
-
 def gate_of(queries: int, value_width: int) -> np.ndarray:
     return np.random.default_rng(99).standard_normal((ROWS, queries, 4, value_width)).astype(np.float32)
-
-
-def hooks_for(names: tuple[str, ...], queries: int, value_width: int, gate=None) -> template.Hooks:
-    slopes = jnp.asarray(alibi_slopes(4), jnp.float32)
-
-    def score_mod(s, q_pos, k_pos, *params):
-        del q_pos
-        if "softcap" in names:
-            s = SOFTCAP * jnp.tanh(s / SOFTCAP)
-        if "alibi" in names:
-            s = s + params[0].astype(s.dtype) * k_pos.astype(s.dtype)
-        return s
-
-    def output_mod(o, gate_in):
-        return o * jax.nn.sigmoid(gate_in.astype(o.dtype))
-
-    scoring = "softcap" in names or "alibi" in names
-    return template.Hooks(
-        score=Hook(score_mod if scoring else None,
-                   (Side(slopes, template.Kind.HEAD),) if "alibi" in names else ()),
-        initial=(template.sinks(jnp.asarray(SINKS, jnp.float32), ROWS, queries, value_width)
-                 if "sinks" in names else None),
-        output=Hook(output_mod if "gate" in names else None,
-                    (Side(jnp.asarray(gate), template.Kind.OUTPUT),) if "gate" in names else ()))
 
 
 @jax.custom_vjp
@@ -127,8 +94,9 @@ def _custom_softcap_backward(capped, cotangent):
 custom_softcap.defvjp(_custom_softcap_forward, _custom_softcap_backward)
 
 
-def score_hooks(names: tuple, queries: int, keys: int, value_width: int = 32, *, rows: int = ROWS,
-                heads: int = 4):
+@functools.cache
+def _score_program(names: tuple):
+    """Share the hook's shape-independent callable across all tile and dtype probes."""
     kinds = [kind for name, kind in (("alibi", template.Kind.HEAD), ("temperature", template.Kind.QUERY),
                                      ("query", template.Kind.QUERY), ("key", template.Kind.KEY),
                                      ("tile", template.Kind.TILE)) if name in names]
@@ -156,7 +124,12 @@ def score_hooks(names: tuple, queries: int, keys: int, value_width: int = 32, *,
             return base_score_mod(custom_softcap(s), q_pos, k_pos, *values)
     else:
         score_mod = base_score_mod
+    scored = kinds or any(name in names for name in ("softcap", "custom", "indexed"))
+    return score_mod if scored else None, tuple(kinds)
 
+
+def score_hooks(names: tuple, queries: int, keys: int, value_width: int = 32, *, rows: int = ROWS,
+                heads: int = 4):
     def draw(seed: int):
         streams = jax.random.split(jax.random.fold_in(jax.random.key(77), seed), 6)
         params = []
@@ -184,8 +157,7 @@ def score_hooks(names: tuple, queries: int, keys: int, value_width: int = 32, *,
             initial = template.Initial(jax.random.normal(streams[5], (rows, heads, queries)), total, acc)
         return tuple(params), initial
 
-    scored = {"softcap", "custom", "indexed", "alibi", "temperature", "query", "key", "tile", "band"}
-    return (score_mod if bool(scored & set(names)) else None), tuple(kinds), draw
+    return *_score_program(names), draw
 
 
 def floating(grads: tuple, params: tuple) -> tuple:
@@ -199,16 +171,35 @@ def joint(config: attention_triton.Tiles, dkv_config: attention_triton.Tiles | N
         config.block_q, config.block_k, config.warps, config.stages, other.warps, other.stages)
 
 
-def gradient_terms(spans: template.KeySpans | Callable[[], template.KeySpans],
-                   hooked: Callable | None = None, score: tuple = (),
-                   hook_reference: Callable | None = None, *, include_forward: bool = False):
+def score_reference(spans: Callable, hooked: Callable, score: tuple, *, include_forward: bool):
+    """Reference VJP and Check 1 terms for the same score parameters and initial state."""
+    def reference(q, k, v, dout, params, initial):
+        visible = spans()
+        out, pull = jax.vjp(lambda a, b, c, p, s: template.reference(a, b, c, visible, hooked(p, s)),
+                            q, k, v, params, initial)
+        dq, dk, dv, dp, ds = pull(dout.astype(q.dtype))
+        grads = dq, dk, dv, floating(dp, params), ds
+        return (out, *grads) if include_forward else grads
+
+    return reference, gradient_terms(spans, hooked, score, include_forward=include_forward)
+
+
+def gradient_terms(spans: Callable, hooked: Callable | None = None, score: tuple = (), *,
+                   include_forward: bool = False):
     if "resumed" in score:
         return None
-    traced_hooks = None if hook_reference is None else functools.partial(float64_terms, hook_reference)
+
+    @jax.jit
+    def hook_reference(q, k, v, dout, params, initial):
+        assert hooked is not None
+        visible = spans()
+        _, pull = jax.vjp(lambda p, s: template.reference(q, k, v, visible, hooked(p, s)), params, initial)
+        dp, ds = pull(dout.astype(q.dtype))
+        return floating(dp, params), ds
 
     @jax.jit
     def _operand_terms(query, key, value, dout, params, initial):
-        keep = template.dense(spans() if callable(spans) else spans)[:, None]
+        keep = template.dense(spans())[:, None]
         wide = tuple(jnp.asarray(p, jnp.float64) if jnp.issubdtype(p.dtype, jnp.floating) else p
                      for p in params)
         sinks = None if initial is None else initial.m[0, :, 0]
@@ -222,9 +213,8 @@ def gradient_terms(spans: template.KeySpans | Callable[[], template.KeySpans],
         found = _operand_terms(query, key, value, dout, params, initial)
         if not params and initial is None:
             return (*found, *hooks)
-        assert traced_hooks is not None
         with jax.enable_x64(new_val=True):
-            _, traced = traced_hooks(query, key, value, dout, *hooks)
+            _, traced = float64_terms(hook_reference, query, key, value, dout, *hooks)
         return (*found, *traced)
 
     return terms
@@ -314,40 +304,22 @@ def check_backward_each(case: dict, names: tuple, dtype, configs, *, width: int 
                     q, k, v, spans, hooks, natural=natural, interpret=not ON_GPU)
         return found
 
-    def xla(q, k, v, dout, params, initial):
-        spans = make_spans()
-        out, pull = jax.vjp(
-            lambda q_, k_, v_, p_, init_: template.reference(q_, k_, v_, spans, hooked(p_, init_)),
-            q, k, v, params, initial)
-        dq, dk, dv, dparams, dinitial = pull(dout.astype(q.dtype))
-        found = dict.fromkeys(arm_keys, (dq, dk, dv, floating(dparams, params), dinitial))
-        if forward_configs:
-            found.update(dict.fromkeys(fwd_keys, out))
-        return found
+    reference, terms = score_reference(make_spans, hooked, names, include_forward=bool(forward_configs))
 
-    def hook_ref(q, k, v, dout, params, initial):
-        spans = make_spans()
-        _, pull = jax.vjp(lambda p_, init_: template.reference(q, k, v, spans, hooked(p_, init_)),
-                          params, initial)
-        dparams, dinitial = pull(dout.astype(q.dtype))
-        return floating(dparams, params), dinitial
-
-    terms_one = gradient_terms(make_spans, hooked, names, jax.jit(hook_ref),
-                               include_forward=bool(forward_configs))
-
-    def terms(*inputs):
-        assert terms_one is not None
-        got = terms_one(*inputs)
-        found = dict.fromkeys(arm_keys, got[1:] if forward_configs else got)
-        if forward_configs:
-            found.update(dict.fromkeys(fwd_keys, got[0]))
-        return found
+    def repeated(evaluate):
+        def run(*inputs):
+            got = evaluate(*inputs)
+            found = dict.fromkeys(arm_keys, got[1:] if forward_configs else got)
+            if forward_configs:
+                found.update(dict.fromkeys(fwd_keys, got[0]))
+            return found
+        return run
 
     assert_as_exact(
-        jax.jit(ours), jax.jit(xla), draw,
+        jax.jit(ours), jax.jit(repeated(reference)), draw,
         f"{mainloop} backward {case} {names} {jnp.dtype(dtype).name} {width}/{value_width}",
         seeds=BACKWARD_SEEDS.get((names, jnp.dtype(dtype).name), SEEDS),
-        terms=None if terms_one is None else terms)
+        terms=None if terms is None else repeated(terms))
 
 
 def check_backward(case: dict, names: tuple, dtype, config, dkv_config=None, **options):

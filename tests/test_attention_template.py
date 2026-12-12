@@ -63,10 +63,6 @@ RUN_CASES = {
     "runs-documents-valid": {"runs": True, "segment_ids": "own", "valid": True},
     "runs-chunk-places": {"runs": True, "chunk": 8, "positions": True},
 }
-HOOKS = {
-    "none": {}, "softcap": {"softcap": True}, "sinks": {"sinks": True}, "alibi": {"alibi": True},
-    "softcap-sinks-alibi": {"softcap": True, "sinks": True, "alibi": True},
-}
 
 
 def own_documents():
@@ -136,7 +132,7 @@ def arguments(case: dict) -> dict:
     if case.get("starts"):
         kw["starts"] = jnp.asarray(STARTS, jnp.int32)
     if case.get("block_groups"):
-        kw["block_groups"], kw["image_groups"] = block_groups(geometry(case)[1])
+        kw["block_groups"], kw["image_groups"] = map(jnp.asarray, block_groups(geometry(case)[1]))
     if case.get("valid"):
         kw["valid"] = key_validity(geometry(case)[1])
     if case.get("band"):
@@ -159,31 +155,34 @@ def case_keep(case: dict) -> np.ndarray:
     return np.asarray(template.dense(template.spans(queries, keys, ROWS, **arguments(case))))
 
 
-def drawing(queries: int, keys: int, dtype=jnp.float32):
+def drawing(queries: int, keys: int, dtype=jnp.float32, width: int = 32, value_width: int = 32):
     def draw(seed: int):
         streams = jax.random.split(jax.random.key(seed), 3)
-        return tuple(jax.random.normal(s, (ROWS, n, h, 32), jnp.float32).astype(dtype)
-                     for s, n, h in zip(streams, (queries, keys, keys), (4, 2, 2), strict=True))
+        shapes = ((queries, 4, width), (keys, 2, width), (keys, 2, value_width))
+        return tuple(jax.random.normal(s, (ROWS, *shape), jnp.float32).astype(dtype)
+                     for s, shape in zip(streams, shapes, strict=True))
 
     return draw
 
 
-def hooks_of(hooks: dict, queries: int) -> template.Hooks:
-    slopes = jnp.asarray(alibi_slopes(4))
-    cap = SOFTCAP if hooks.get("softcap") else None
-
+def hooks_for(names, queries, value_width, gate=None):
     def score_mod(s, _q, k_pos, *params):
-        if cap is not None:
-            s = cap * jnp.tanh(s / cap)
-        if hooks.get("alibi"):
+        if "softcap" in names:
+            s = SOFTCAP * jnp.tanh(s / SOFTCAP)
+        if "alibi" in names:
             s = s + params[0].astype(s.dtype) * k_pos.astype(s.dtype)
         return s
 
-    params = (Side(slopes, template.Kind.HEAD),) if hooks.get("alibi") else ()
-    initial = (template.sinks(jnp.asarray(SINKS, jnp.float32), ROWS, queries, 32)
-               if hooks.get("sinks") else None)
-    return template.Hooks(score=Hook(score_mod if (cap is not None or hooks.get("alibi")) else None, params),
-                          initial=initial)
+    def output_mod(o, gate_in):
+        return o * jax.nn.sigmoid(gate_in.astype(o.dtype))
+
+    params = ((Side(jnp.asarray(alibi_slopes(4), jnp.float32), template.Kind.HEAD),)
+              if "alibi" in names else ())
+    initial = (template.sinks(jnp.asarray(SINKS, jnp.float32), ROWS, queries, value_width)
+               if "sinks" in names else None)
+    output = Hook(output_mod, (Side(jnp.asarray(gate), template.Kind.OUTPUT),)) if "gate" in names else Hook()
+    return template.Hooks(score=Hook(score_mod if params or "softcap" in names else None, params),
+                          initial=initial, output=output)
 
 
 def test_hooks_pytree_prologue_keying_window_and_document_runs():
@@ -206,7 +205,7 @@ def test_hooks_pytree_prologue_keying_window_and_document_runs():
         return template.reference(query, key, value, sp_w, hooks)
 
     compiled = jax.jit(attend)
-    alibi = hooks_of(HOOKS["softcap-sinks-alibi"], q_w)
+    alibi = hooks_for(("softcap", "sinks", "alibi"), q_w, 32)
     out0, out1 = compiled(alibi), compiled(jax.tree.map(lambda leaf: 2 * leaf, alibi))
     assert len(traces) == 1 and not np.array_equal(np.asarray(out0), np.asarray(out1))
     grads = jax.grad(lambda h: jnp.sum(attend(h)))(alibi)

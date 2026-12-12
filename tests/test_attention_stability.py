@@ -507,44 +507,26 @@ def _drawn_first(family: str) -> tuple:
 
 
 def _freeze_value(value):
-    if isinstance(value, np.ndarray):
-        return ("ndarray", value.shape, value.dtype.str, value.tobytes())
-    if isinstance(value, CrossDocuments):
-        return ("cross", _freeze_value(value.query), _freeze_value(value.key))
-    if isinstance(value, (tuple, list)):
-        return ("seq", tuple(_freeze_value(entry) for entry in value))
-    return ("scalar", value)
+    """Preserve the pytree and the exact dtype, shape and bytes of each array in a cache key."""
+    leaves, tree = jax.tree.flatten(value)
+    return tree, tuple((leaf.shape, leaf.dtype, leaf.tobytes()) if isinstance(leaf, np.ndarray) else leaf
+                       for leaf in leaves)
 
 
 def _thaw_value(frozen):
-    tag = frozen[0]
-    if tag == "ndarray":
-        _, shape, dtype_str, raw = frozen
-        return np.frombuffer(raw, dtype=np.dtype(dtype_str)).reshape(shape).copy()
-    if tag == "cross":
-        return CrossDocuments(_thaw_value(frozen[1]), _thaw_value(frozen[2]))
-    if tag == "seq":
-        return tuple(_thaw_value(entry) for entry in frozen[1])
-    return frozen[1]
-
-
-def _spans_key(spans: dict) -> tuple:
-    return tuple((name, _freeze_value(value)) for name, value in sorted(spans.items()))
+    tree, leaves = frozen
+    return tree.unflatten(np.frombuffer(leaf[2], dtype=leaf[1]).reshape(leaf[0])
+                          if isinstance(leaf, tuple) else leaf for leaf in leaves)
 
 
 def _spans_from_key(spans_key: tuple, query, key) -> template.KeySpans:
-    def placed(frozen):
-        value = _thaw_value(frozen)
-        if isinstance(value, CrossDocuments):
-            return CrossDocuments(jnp.asarray(value.query), jnp.asarray(value.key))
-        return jnp.asarray(value) if isinstance(value, np.ndarray) else value
-
-    return template.spans(query.shape[1], key.shape[1], query.shape[0],
-                          **{name: placed(frozen) for name, frozen in spans_key})
+    kwargs = jax.tree.map(lambda leaf: jnp.asarray(leaf) if isinstance(leaf, np.ndarray) else leaf,
+                          _thaw_value(spans_key))
+    return template.spans(query.shape[1], key.shape[1], query.shape[0], **kwargs)
 
 
 def _spans(family: Family, query, key) -> template.KeySpans:
-    return _spans_from_key(_spans_key(family.spans), query, key)
+    return _spans_from_key(_freeze_value(family.spans), query, key)
 
 
 def _hooks(query, extra) -> template.Hooks | None:
@@ -593,8 +575,8 @@ def _resumed_attention(query, key, value, state, keep, *, anchored: bool, round_
 
 
 @functools.cache
-def _cached_reference_attend(keep_key: tuple, dtype_name: str, query_first: bool, *, anchored: bool,
-                             round_logits=None) -> Callable:
+def _cached_reference_fn(keep_key: tuple, dtype_name: str, query_first: bool, *, anchored: bool,
+                         round_logits=None, gradients: bool = True) -> Callable:
     keep = _thaw_value(keep_key)
     cpu_float16 = jnp.dtype(dtype_name) == jnp.float16 and jax.default_backend() == "cpu"
     jax_holds = not anchored and np.asarray(keep).any(-1).all() and not cpu_float16
@@ -616,36 +598,16 @@ def _cached_reference_attend(keep_key: tuple, dtype_name: str, query_first: bool
                                   round_logits=round_logits)
         return out.astype(query.dtype)
 
-    return attend
+    return with_gradients(attend) if gradients else attend
 
 
 @functools.cache
-def _cached_reference_fn(keep_key: tuple, dtype_name: str, query_first: bool, *, anchored: bool,
-                         round_logits=None) -> Callable:
-    return with_gradients(_cached_reference_attend(
-        keep_key, dtype_name, query_first, anchored=anchored, round_logits=round_logits))
-
-
-@functools.cache
-def _jitted_reference_attend(keep_key: tuple, dtype_name: str, query_first: bool, *, anchored: bool,
-                             round_logits=None) -> Callable:
-    return as_given(jax.jit(_cached_reference_attend(
-        keep_key, dtype_name, query_first, anchored=anchored, round_logits=round_logits)))
-
-
-@functools.cache
-def _jitted_reference(keep_key: tuple, dtype_name: str, query_first: bool, *, anchored: bool,
-                      round_logits=None) -> Callable:
-    return as_given(jax.jit(_cached_reference_fn(
-        keep_key, dtype_name, query_first, anchored=anchored, round_logits=round_logits)))
+def _jitted_reference(*key, gradients: bool = True) -> Callable:
+    return as_given(jax.jit(_cached_reference_fn(*key, anchored=False, gradients=gradients)))
 
 
 def _reference_key(family: Family) -> tuple[tuple, str, bool]:
     return _freeze_value(np.asarray(family.keep)), jnp.dtype(family.dtype).name, bool(family.query_first)
-
-
-def _reference(family: Family, *, anchored: bool, round_logits=None) -> Callable:
-    return _cached_reference_attend(*_reference_key(family), anchored=anchored, round_logits=round_logits)
 
 
 def _differentiated(forward: Callable, backward: Callable) -> Callable:
@@ -747,7 +709,7 @@ def _mainloop_names(family: Family, options: dict, *, dropping: bool = False) ->
 
 
 def _mainloops(family: Family, options: dict, *, dropping: bool = False) -> dict[str, Callable]:
-    spans_key = _spans_key(family.spans)
+    spans_key = _freeze_value(family.spans)
     options_key = tuple(sorted(options.items()))
     return {name: _jitted_mainloop(name, spans_key, options_key, dropping=dropping)
             for name in _mainloop_names(family, options, dropping=dropping)}
@@ -833,52 +795,39 @@ def _each_once(arms: list[tuple[str, str]]) -> list[tuple[str, str]]:
 
 def _structure_key(family: str) -> tuple:
     spec = FAMILIES[family]
-    return _spans_key(spec.spans), _reference_key(spec)
+    return _freeze_value(spec.spans), _reference_key(spec)
 
 
-def _family_weight(family: str, *, cap: int | None = None, factor: int = 1) -> int:
-    spec = FAMILIES[family]
-    seeds = SEEDS[family] if cap is None else min(SEEDS[family], cap)
-    return seeds * max(1, spec.keep.shape[-1] // 64) * factor
+def _family_weight(family: str, *, factor: int = 1) -> int:
+    return SEEDS[family] * max(1, FAMILIES[family].keep.shape[-1] // 64) * factor
 
 
-def _bucket_batches(entries: Sequence, key_fn: Callable, *, limit: int = 6,
-                    weight_fn: Callable | None = None, max_weight: int | None = None,
-                    order_fn: Callable | None = None) -> list[tuple]:
+def _bucket_batches(entries: Sequence, key_fn: Callable, *, limit: int, weight_fn: Callable,
+                    max_weight: int, order_fn: Callable) -> list[tuple]:
+    """Keep calls that can share compilation together within the task's draw budget."""
     grouped: dict[object, list] = {}
     for entry in entries:
         grouped.setdefault(key_fn(entry), []).append(entry)
-    groups = list(grouped.values())
-    if order_fn is not None:
-        groups.sort(key=lambda grp: order_fn(grp[0]))
-    chunks: list[list] = []
-    for grp in groups:
-        chunk: list = []
-        chunk_w = 0
-        for entry in grp:
-            w = 1 if weight_fn is None else weight_fn(entry)
-            if chunk and (len(chunk) >= limit or (max_weight is not None and chunk_w + w > max_weight)):
-                chunks.append(chunk)
-                chunk, chunk_w = [], 0
+    batches: list[tuple[list, int]] = []
+
+    def place(chunk, weight):
+        for i, (batch, cost) in enumerate(batches):
+            if len(batch) + len(chunk) <= limit and cost + weight <= max_weight:
+                batches[i] = batch + chunk, cost + weight
+                return
+        batches.append((chunk, weight))
+
+    for group in sorted(grouped.values(), key=lambda entries: order_fn(entries[0])):
+        chunk, weight = [], 0
+        for entry in group:
+            cost = weight_fn(entry)
+            if chunk and (len(chunk) >= limit or weight + cost > max_weight):
+                place(chunk, weight)
+                chunk, weight = [], 0
             chunk.append(entry)
-            chunk_w += w
-        if chunk:
-            chunks.append(chunk)
-    batches: list[list] = []
-    weights: list[int] = []
-    for chunk in chunks:
-        w = len(chunk) if weight_fn is None else sum(weight_fn(entry) for entry in chunk)
-        placed = False
-        for slot, batch in enumerate(batches):
-            if len(batch) + len(chunk) <= limit and (max_weight is None or weights[slot] + w <= max_weight):
-                batch.extend(chunk)
-                weights[slot] += w
-                placed = True
-                break
-        if not placed:
-            batches.append(list(chunk))
-            weights.append(w)
-    return [tuple(batch) for batch in batches]
+            weight += cost
+        place(chunk, weight)
+    return [tuple(batch) for batch, _ in batches]
 
 
 ACCURATE_ARMS = _each_once([(family, name) for family in TEMPLATE_FAMILIES
@@ -896,7 +845,7 @@ def accurate_is_as_exact(family: str, name: str):
     seeds, spec = SEEDS[family], FAMILIES[family]
     draw = _cast(spec, spec.draw)
     ref_key = _reference_key(spec)
-    reference = _jitted_reference(*ref_key, anchored=False)
+    reference = _jitted_reference(*ref_key)
     truth = _cached_reference_fn(*ref_key, anchored=True)
     rounded = _cached_reference_fn(*ref_key, anchored=True, round_logits=jnp.float32)
     label = f"{family}: {name} accurate {spec.dtype}"
@@ -919,7 +868,7 @@ def default_is_finite(family_name: str, mainloop_name: str) -> None:
 
 def frozen_triton_unsplit_is_finite(family: str) -> None:
     seeds, spec = min(SEEDS[family], FINITE_SEEDS), FAMILIES[family]
-    unsplit = _jitted_mainloop("triton", _spans_key(spec.spans), (("split", False),), dropping=False)
+    unsplit = _jitted_mainloop("triton", _freeze_value(spec.spans), (("split", False),), dropping=False)
     assert_finite(unsplit, _cached_reference_fn(*_reference_key(spec), anchored=True),
                   _cast(spec, spec.draw), f"triton unsplit {spec.dtype}", seeds=seeds)
 
@@ -950,9 +899,9 @@ def decode_is_as_exact(family: str) -> None:
     seeds, spec = SEEDS[family], FAMILIES[family]
     decoded, forward = _decoded(spec)
     ref_key = _reference_key(spec)
-    assert_as_exact(decoded, _jitted_reference_attend(*ref_key, anchored=False), forward,
+    assert_as_exact(decoded, _jitted_reference(*ref_key, gradients=False), forward,
                     f"{family}: template decode {spec.dtype}", seeds=seeds,
-                    truth_fn=_cached_reference_attend(*ref_key, anchored=True))
+                    truth_fn=_cached_reference_fn(*ref_key, anchored=True, gradients=False))
 
 
 DECODED = [(family, form) for family, form in FAMILY_RUNS
@@ -984,7 +933,7 @@ def test_the_accurate_and_default_forms_hold_at_fp32s_edges(batch):
             if family not in GPU_TRITON_FAMILIES:
                 arms["triton"] = mainloops["triton"]
             if family not in GPU_ONLY["frozen rows"]:
-                arms["triton unsplit"] = _jitted_mainloop("triton", _spans_key(spec.spans),
+                arms["triton unsplit"] = _jitted_mainloop("triton", _freeze_value(spec.spans),
                                                           (("split", False),), dropping=False)
         assert_finite(arms, _cached_reference_fn(*_reference_key(spec), anchored=True),
                       _cast(spec, spec.draw), f"{family}: default {spec.dtype}",
@@ -1007,7 +956,7 @@ def test_the_default_form_under_dropout_is_finite_where_the_truth_is_at_fp32s_ed
                    "values at fp32's largest over 256 equal keys",
                    "a row that overflows beside one that does not"):
         spec = FAMILIES[family]
-        assert_finite(_mainloops(spec, {}, dropping=True), _cached_dropping_truth(_spans_key(spec.spans)),
+        assert_finite(_mainloops(spec, {}, dropping=True), _cached_dropping_truth(_freeze_value(spec.spans)),
                       _cast(spec, spec.draw), f"{family}: dropping {spec.dtype}",
                       seeds=min(SEEDS[family], FINITE_SEEDS), empty=spec.empty)
 
@@ -1015,7 +964,7 @@ def test_the_default_form_under_dropout_is_finite_where_the_truth_is_at_fp32s_ed
 def _check_mosaic_fp32_limit(*, interpreted: bool) -> None:
     name = "values at fp32's largest over 256 equal keys"
     seeds, family = SEEDS[name], FAMILIES[name]
-    spans_key = _spans_key(family.spans)
+    spans_key, ref_key = _structure_key(name)
 
     def forward(query, key, value, extra):
         del extra
@@ -1027,10 +976,10 @@ def _check_mosaic_fp32_limit(*, interpreted: bool) -> None:
             return attention_route.attend(query, key, value, spans, None)
 
     with generation.routes() as routes:
-        assert_as_exact(jax.jit(forward), as_given(jax.jit(_reference(family, anchored=False))),
+        assert_as_exact(jax.jit(forward), _jitted_reference(*ref_key, gradients=False),
                         lambda seed: _cast(family, family.draw)(seed)[:4],
                         f"mosaic forward at fp32's limit ({name})", seeds=seeds,
-                        truth_fn=_reference(family, anchored=True))
+                        truth_fn=_cached_reference_fn(*ref_key, anchored=True, gradients=False))
     if not interpreted:
         assert any(found.choice == "attention_mainloop" and found.kernel == "mosaic" for found in routes)
 
@@ -1251,8 +1200,7 @@ def test_exact_edge_invariants_and_structural_program_sharing():
     # Row 7274: identical-structure stability families share jitted programs and CPU Truths.
     buckets: dict[tuple, list[Family]] = {}
     for name in TEMPLATE_FAMILIES:
-        fam = FAMILIES[name]
-        buckets.setdefault((_spans_key(fam.spans), _reference_key(fam)), []).append(fam)
+        buckets.setdefault(_structure_key(name), []).append(FAMILIES[name])
     first_fam, second_fam = next(group for group in buckets.values() if len(group) >= 2)[:2]
     assert _mainloops(first_fam, {})["portable"] is _mainloops(second_fam, {})["portable"]
     assert _mainloops(first_fam, ACCURATE)["portable"] is _mainloops(second_fam, ACCURATE)["portable"]
@@ -1261,7 +1209,7 @@ def test_exact_edge_invariants_and_structural_program_sharing():
     cpu = jax.local_devices(backend="cpu")[0]
     assert truth_a is truth_b and _cached_truth(truth_a, cpu) is _cached_truth(truth_b, cpu)
     spanned = next(FAMILIES[n] for n in TEMPLATE_FAMILIES
-                   if _spans_key(FAMILIES[n].spans) != _spans_key(first_fam.spans))
+                   if _freeze_value(FAMILIES[n].spans) != _freeze_value(first_fam.spans))
     assert _mainloops(first_fam, {})["portable"] is not _mainloops(spanned, {})["portable"]
 
 
@@ -1355,7 +1303,7 @@ def test_unseen_outliers_subnormal_band_small_scale_and_split_share():
         return (sums / jnp.swapaxes(weights.sum(axis=-1), 1, 2)[..., None]).astype(query.dtype)
 
     assert_as_exact(
-        _mainloops(band, {})["portable"], as_given(jax.jit(with_gradients(_reference(band, anchored=False)))),
+        _mainloops(band, {})["portable"], _jitted_reference(*_reference_key(band)),
         draw_band, f"{band_name}: portable against references", seeds=SEEDS[band_name],
         truth_fn=_cached_reference_fn(*_reference_key(band), anchored=True),
         also={"normalized first": as_given(jax.jit(with_gradients(ref_norm_first))),

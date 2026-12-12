@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 from generation_support import COMPILES_ON_CPU, INTERPRETS, here
 from reference_error import assert_as_exact
-from test_attention_template import CASES, ROWS, RUN_CASES, arguments, geometry as core_geometry
+from test_attention_template import CASES, ROWS, RUN_CASES, arguments, geometry as core_geometry, hooks_for
 from test_attention_triton import (
     BACKWARD_SEEDS,
     HOOKS,
@@ -23,8 +23,8 @@ from test_attention_triton import (
     floating,
     gate_of,
     gradient_terms,
-    hooks_for,
     score_hooks,
+    score_reference,
 )
 
 from dew.nn.kernels import generation, targets, tuning
@@ -36,7 +36,7 @@ from dew.nn.kernels.templates import (
     attention_route,
     mosaic_sm90,
 )
-from dew.nn.kernels.templates.hooks import Hook, Side
+from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
 
 pytestmark = pytest.mark.kernel
 
@@ -194,6 +194,14 @@ def _bound_backward(q, k, spans, saved=None, *, hooks=None, natural=attention_mo
     return op, op.bind(*args, interpret=False)
 
 
+def _check_arms(ours, reference, terms, keys, draw, label, seeds):
+    def repeated(evaluate):
+        return evaluate if len(keys) == 1 else lambda *inputs: dict.fromkeys(keys, evaluate(*inputs))
+
+    assert_as_exact(jax.jit(ours), jax.jit(repeated(reference)), draw, label, seeds=seeds,
+                    terms=None if terms is None else repeated(terms))
+
+
 def _check_forward_each(call: str, dtype, shape,
                         arms: Sequence[tuple[targets.GpuTarget | str, template.Kept,
                                              attention_mosaic.Tiles | None]], *,
@@ -236,14 +244,12 @@ def _check_forward_each(call: str, dtype, shape,
     def reference(query, key, value, dout):
         del dout
         spans, hooks = setup()
-        ref = template.reference(query, key, value, spans, hooks)
-        return ref if len(arms) == 1 else dict.fromkeys(arm_keys, ref)
+        return template.reference(query, key, value, spans, hooks)
 
     tag = arms[0][1].name.lower() if len(arms) == 1 else "+".join(arm_keys)
-    assert_as_exact(
-        jax.jit(ours), jax.jit(reference), draw,
-        f"mosaic {tag} forward {call} {jnp.dtype(dtype).name} natural {natural} "
-        f"widths {width} {value_width} drop {drop}", seeds=SEEDS)
+    label = (f"mosaic {tag} forward {call} {jnp.dtype(dtype).name} natural {natural} "
+             f"widths {width} {value_width} drop {drop}")
+    _check_arms(ours, reference, None, arm_keys, draw, label, SEEDS)
 
 
 def _check_forward(call: str, dtype, shape, *, natural: bool, interpret: bool, width: int = 128,
@@ -278,10 +284,12 @@ def _check_spans_each(label: str, spans: template.KeySpans | Callable[[], templa
     def draw(seed):
         return *draw_operands(seed), *draw_hooks(seed)
 
+    gate_value = gate_of(queries, width) if gate else None
+
     def hooked(params, initial):
-        output = hooks_for(HOOKS["gate" if gate else "none"], queries, width, gate_of(queries, width))
+        output = hooks_for(HOOKS["gate"], queries, width, gate_value).output if gate else NO_HOOK
         sides = tuple(Side(value, kind) for value, kind in zip(params, kinds, strict=True))
-        return template.Hooks(score=Hook(score_mod, sides), initial=initial, output=output.output)
+        return template.Hooks(score=Hook(score_mod, sides), initial=initial, output=output)
 
     arm_keys = [f"{_where_name(where)}-{form}" if backward else _where_name(where) for where, form in arms]
     grouped: dict[targets.GpuTarget | str, list[tuple]] = {}
@@ -322,38 +330,20 @@ def _check_spans_each(label: str, spans: template.KeySpans | Callable[[], templa
                         outputs[key_name] = (fwd_out, *got) if include_forward else got
         return outputs[arm_keys[0]] if len(arms) == 1 else outputs
 
-    def reference_one(query, key, value, dout, params, initial):
-        built_spans = make_spans()
-        if not backward:
-            return template.reference(query, key, value, built_spans, hooked(params, initial))
-        out, pull = jax.vjp(
-            lambda q, k, v, p, init: template.reference(q, k, v, built_spans, hooked(p, init)),
-            query, key, value, params, initial)
-        dq, dk, dv, dparams, dinitial = pull(dout)
-        got = (dq, dk, dv, floating(dparams, params), dinitial)
-        return (out, *got) if include_forward else got
+    if backward:
+        reference_one, terms_one = score_reference(make_spans, hooked, score, include_forward=include_forward)
+    else:
+        def reference_one(query, key, value, dout, params, initial):
+            return template.reference(query, key, value, make_spans(), hooked(params, initial))
+        terms_one = None
 
-    def hook_reference(query, key, value, dout, params, initial):
-        built_spans = make_spans()
-        _, pull = jax.vjp(
-            lambda p, init: template.reference(query, key, value, built_spans, hooked(p, init)),
-            params, initial)
-        dparams, dinitial = pull(dout)
-        return floating(dparams, params), dinitial
-
-    reference = (reference_one if len(arms) == 1
-                 else (lambda *inputs: dict.fromkeys(arm_keys, reference_one(*inputs))))
     form_tag = arms[0][1] if len(arms) == 1 else "+".join(arm_keys)
     name = (f"mosaic {'backward' if backward else 'forward'} {label} {score}{' gate' if gate else ''} "
             f"{jnp.dtype(dtype).name}{f' {form_tag}' if backward else ''}{' natural' if natural else ''}")
     if seeds is None:
         seeds = (BACKWARD_SEEDS.get((score, jnp.dtype(dtype).name), SEEDS) if backward
                  else ALL_HOOKS_SEEDS if len(score) + gate > 1 else SEEDS)
-    terms_one = (gradient_terms(make_spans, hooked, score, jax.jit(hook_reference),
-                                include_forward=include_forward) if backward else None)
-    terms = (None if terms_one is None else terms_one if len(arms) == 1
-             else (lambda *inputs: dict.fromkeys(arm_keys, terms_one(*inputs))))
-    assert_as_exact(jax.jit(ours), jax.jit(reference), draw, name, seeds=seeds, terms=terms)
+    _check_arms(ours, reference_one, terms_one, arm_keys, draw, name, seeds)
 
 
 def _check_spans(label: str, spans: template.KeySpans | Callable[[], template.KeySpans], shape, *,
@@ -465,15 +455,9 @@ def _check_backward_each(call: str, shape,
                           query, key, value)
         return pull(dout)
 
-    reference = (reference_one if len(arms) == 1
-                 else (lambda *inputs: dict.fromkeys(arm_keys, reference_one(*inputs))))
-    terms_one = gradient_terms(make_spans)
-    terms = (None if terms_one is None else terms_one if len(arms) == 1
-             else (lambda *inputs: dict.fromkeys(arm_keys, terms_one(*inputs))))
     form_tag = arms[0][1] if len(arms) == 1 else "+".join(arm_keys)
-    assert_as_exact(
-        jax.jit(ours), jax.jit(reference), draw,
-        f"mosaic backward {call} {form_tag} {kept.name}", seeds=SEEDS, terms=terms)
+    _check_arms(ours, reference_one, gradient_terms(make_spans), arm_keys, draw,
+                f"mosaic backward {call} {form_tag} {kept.name}", SEEDS)
 
 
 def _check_backward(call: str, shape, *, form: str | None, interpret: bool, keys: int | None = None,
