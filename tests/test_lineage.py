@@ -170,9 +170,14 @@ def test_a_source_prefers_its_portable_tokenizer_and_scopes_trust_to_the_reader(
 
     import huggingface_hub.constants as hub
 
-    from dew.data.text import HFTokenizer, load_tokenizer
+    from dew.data.text import HFTokenizer, held_copy, load_tokenizer, pin_files
+    from dew.decision.layout import SegmentLayout, Specials
     from dew.decision.objective import tokenizer_of
-    from dew.inference.tasks import RunProcessor, recorded_files, recorded_tokenizer
+    from dew.decision.task import DecideSettings, _held_processor
+    from dew.inference.tasks import RunProcessor, _hold, recorded_files, recorded_tokenizer
+    from dew.interop.sources import SourceReference
+    from dew.registry import trust_sources, trusts_source
+    from etils import epath
 
     cache, repo = tmp_path / "first", "offline/reader"
     monkeypatch.setattr(hub, "HF_HUB_CACHE", str(cache))
@@ -212,6 +217,30 @@ def test_a_source_prefers_its_portable_tokenizer_and_scopes_trust_to_the_reader(
     ordinary, safe = read(source)
     assert ordinary is load_tokenizer(str(source), local_files_only=True)
     assert safe.encode("hello") == expected != [13]
+
+    # The run can supply a different implementation under the same class name. Trusting
+    # only the original repository must not allow the run's code to execute.
+    run = str(tmp_path / "run")
+    changed = Path(shutil.copytree(source.parent, tmp_path / "changed"))
+    module = changed / "model" / "local.py"
+    module.write_text(module.read_text().replace("[13]", "[17]"))
+    files = pin_files(str(changed), ("*.py", "*.json"))[0]["files"]
+    _hold(run, lambda: epath.Path(changed), files)
+    copied = held_copy(run, files)
+    assert copied is not None
+    settings = DecideSettings({}, SegmentLayout.marker_row(), Specials(None, 10, 0, "M", 255), None,
+                              SourceReference(repo, source.parent.name, "model", remote_code=True),
+                              processor_files=files)
+    model = Pretrained.load(SOURCE, text_only=True, weights=False).model
+
+    def encoded():
+        held = _held_processor(run, settings, model)
+        assert held is not None
+        return held.reference.encode("hello")
+
+    assert encoded() == [13] and not trusts_source(copied)
+    trust_sources((run,))
+    assert encoded() == [17] and not trusts_source(copied)
 
     def recorded(tokenizer):
         run = RunProcessor(tokenizer)
