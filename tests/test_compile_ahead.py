@@ -535,10 +535,13 @@ def a_step_compiled_ahead_and_saved_runs_on_its_gpu_in_the_run_s_place(tmp_path)
 
 
 @contextlib.contextmanager
-def _using_inventory(saved):
+def _using_inventory(saved, *, inspected=False):
     """The file supplies the step, any sampled variant and the startup programs the run uses."""
     from dew.nn.kernels.options import keeping
     from dew.telemetry.compiles import Costs
+
+    if inspected:
+        assert saved.sampled is not None
 
     class Loads(Costs):
         count_loaded = 0
@@ -550,7 +553,7 @@ def _using_inventory(saved):
     built = []
     with keeping(lambda program, lowered, executable: built.append(executable)), Loads() as cost:
         yield cost
-    required = 1 + int(saved.sampled is not None)
+    required = 1 + int(inspected)
     assert required <= cost.count_loaded <= required + len(saved.starts)
     assert not built
 
@@ -593,10 +596,11 @@ def a_watched_run_handed_its_steps_compiled_ahead_compiles_neither(tmp_path):
                                 inspection=watched), batch).save(tmp_path / "step.dew-aot")
         saved = AheadOfTime.load(tmp_path / "step.dew-aot")
         run = fine_tune(MeshSpec().build(jax.devices()[:1]), inspection=watched, ahead=saved)
-        with _using_inventory(saved):
+        with _using_inventory(saved, inspected=True):
             state = run.fit(batch, steps=1, log_every=1)
     first, *_ = listed(record(run.plan, "plan")["probes"], "probes", read=record, what="probes")
     assert int(state.step) == 1 and first["ahead"] is True
+    assert "compiled" not in record(first["spent"], "spent")
 
 
 FAST = {"tensor": Link(1e18, 1e9)}
@@ -618,10 +622,7 @@ def latent(mesh, *, ahead=None, links=None, checkpoints=None):
 
 
 def test_a_step_compiled_ahead_records_the_links_its_program_was_decided_by():
-    """A latent-attention step compiled ahead over a tensor axis of two compile-only GPUs, which no
-    process holds to measure, spreads no projection over it and records that link
-    (`AheadOfTime.links`); the same step over a link that spreads one is another program, which a run
-    on GPUs that measure such a link would lower in its place (row 2229)."""
+    """A measured tensor link that changes placement must change the saved program."""
     from dew.training.ahead import compile_ahead
 
     batch = token_rows(VOCAB, BATCH, SEQ_LEN + 1)
@@ -632,10 +633,7 @@ def test_a_step_compiled_ahead_records_the_links_its_program_was_decided_by():
 
 
 def test_a_stated_link_is_the_one_a_step_compiled_ahead_records_and_a_handed_run_traces_with(caplog):
-    """A step compiled ahead over a link its trainer states, as `diagnostics.links` states one, records
-    that link whole, bandwidth and peak, and is the program a stated link spreads by; a run
-    handed it that states another traces with the step's, and says so once (train 300's review: the
-    step recorded the bandwidth alone, so a run stating the same link traced with its own peak)."""
+    """The saved link carries its bandwidth and peak into a run that states another link."""
     from dew.training.ahead import compile_ahead
 
     batch = token_rows(VOCAB, BATCH, SEQ_LEN + 1)
@@ -651,10 +649,7 @@ def test_a_stated_link_is_the_one_a_step_compiled_ahead_records_and_a_handed_run
 
 
 def a_run_handed_a_step_compiled_ahead_traces_with_the_links_it_was_compiled_with(tmp_path):
-    """A run on two GPUs whose link would spread a projection (`FAST`), handed a step compiled ahead
-    over compile-only GPUs that spread none, traces with the link the step records and trains from it,
-    rather than lowering another program and refusing it; resumed from its checkpoint without the step,
-    it traces with that link again, not one it measures (row 2229)."""
+    """A two-GPU run and its checkpoint resume both trace with the link from the saved step."""
     from dew.checkpoints import Checkpoints
     from dew.nn.kernels.generation import chosen
     from dew.training.ahead import AheadOfTime, compile_ahead
@@ -705,7 +700,7 @@ def _cpu_fit(path, count, *, build):
     from test_host_training import assumed_on_cpu
 
     from dew.nn.kernels.generation import gpu_target
-    from dew.training import ahead
+    from dew.training import Inspection, ahead
     from dew.training.distributed import under_numerics
 
     fit = {"steps": 3, "eval_every": 2, "log_every": 1}
@@ -719,8 +714,9 @@ def _cpu_fit(path, count, *, build):
     data = dataset(val=validation)
     with assumed_on_cpu("sm90"), ahead.stand_in_gpus(jax.devices("cpu")[:1], 2**34) as devices:
         saved = None if build else ahead.AheadOfTime.load(path)
+        inspection = Inspection(every=1) if count == 2 else None
         trainer = Trainer(Regression(), optax.sgd(.001), key=0, split=2, mesh=MeshSpec().build(devices),
-                          advanced=TrainerAdvanced(ahead=saved))
+                          advanced=TrainerAdvanced(ahead=saved, inspection=inspection))
         if build:
             with under_numerics(trainer.numerics), ahead.stepping_whole():
                 plan = trainer._fit_plan(data, **fit)
@@ -736,9 +732,12 @@ def _cpu_fit(path, count, *, build):
                 assert saved.built is not None and saved.built.memory is not None
                 assert saved.built.memory >= saved.peak_bytes
             return None
-        with _using_inventory(saved) as compiles:
+        with _using_inventory(saved, inspected=inspection is not None) as compiles:
             state = trainer.fit(data, **fit)
-        return [int(state.updates), trainer.plan["probes"][0]["ahead"], compiles.built + compiles.hits]
+        probes = record(trainer.plan, "plan")["probes"]
+        first, *_ = listed(probes, "probes", read=record, what="probes")
+        assert "compiled" not in record(first["spent"], "spent")
+        return [int(state.updates), first["ahead"], compiles.built + compiles.hits]
 
 
 @pytest.mark.mesh(devices=2)
