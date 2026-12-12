@@ -112,7 +112,8 @@ def _output_shape(batch, rows_out, heads, columns, *, heads_first: bool, heads_f
 def _out_types(query, value, value_width: int | None, out_dtype, *, parts: int, splits: int, peaks: bool,
                training: bool, finishes: bool, certified: int = 0, flags: bool = False,
                in_place: bool = False, heads_first: bool = False, heads_flat: bool = False,
-               queries_padded: int | None = None, query_heads_first: bool = False) -> tuple:
+               queries_padded: int | None = None, query_heads_first: bool = False,
+               value_rows: int | None = None) -> tuple:
     """Symbolic `outputs.Output` specs for `_launch` (empty when `in_place`)."""
     if in_place:
         return ()
@@ -134,7 +135,8 @@ def _out_types(query, value, value_width: int | None, out_dtype, *, parts: int, 
         return (status_type, outputs.output(jnp.float32, batch, 5, heads, queries),
                 outputs.output(jnp.int32, batch, heads, queries),
                 outputs.output(jnp.float32, batch, heads, queries, columns))
-    out_shape = _output_shape(batch, rows_out, heads, columns, heads_first=heads_first, heads_flat=heads_flat)
+    out_shape = _output_shape(batch, rows_out if value_rows is None else value_rows * splits,
+                              heads, columns, heads_first=heads_first, heads_flat=heads_flat)
     out_type = (status_type, outputs.output(out_dtype, *out_shape))
     if finishes:
         out_type += (outputs.output(jnp.float32, batch, 2, heads, rows_out),)
@@ -842,11 +844,14 @@ class _Layout(NamedTuple):
 class _Block(NamedTuple):
     first: jax.Array
     state: tuple
+    split: jax.Array
+    splits: int
 
     @classmethod
     def of(cls, program: _Program, row, head, first, queries: int, *, fresh: bool = False) -> "_Block":
-        at = pl.ds(program.split(fresh=fresh) * queries + first, program.tiles.block_q)
-        return cls(first, (row, head, at))
+        split = program.split(fresh=fresh)
+        at = pl.ds(split * queries + first, program.tiles.block_q)
+        return cls(first, (row, head, at), split, program.splits)
 
     @classmethod
     def afresh(cls, program: _Program, row, head, consumer: int, queries: int) -> "_Block":
@@ -864,8 +869,12 @@ class _Block(NamedTuple):
     def inference(self, family: mosaic.Family, written: tuple, finishes: bool, *, heads: int) -> tuple:
         status_ref, out_ref, *finished = written
         row, head, at = self.state
-        out_rows = head_slice(family, row, head, at, out_ref.dtype, width=ref_width(out_ref, heads))
         rows = tuple(finished[0].at[row, place, head, at] for place in range(2)) if finishes else None
+        if self.splits > 1 and family.stores_through_registers:
+            live = out_ref.shape[1] // self.splits
+            if live < at.size:
+                at = pl.ds(self.split * live, live)
+        out_rows = head_slice(family, row, head, at, out_ref.dtype, width=ref_width(out_ref, heads))
         return self.status(status_ref), out_ref.at[out_rows], rows
 
     def certified(self, written: tuple) -> tuple:

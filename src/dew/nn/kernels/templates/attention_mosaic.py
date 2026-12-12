@@ -801,7 +801,7 @@ class MosaicForward(_Mainloop[Tiles]):
         multiprocessor = target.architecture.multiprocessor
         if issued and (multiprocessor is None or multiprocessor.issue_interval is None):
             return None
-        proxy = dataclasses.replace(config, mode=None) if config.mode is not None else config
+        proxy = config.scheduled()
         if not (found := forward_price_work(*self._price_inputs(ba), proxy, target)):
             return None
         # Softmax waits on logits and PV waits on softmax (`serial`) on shared-memory `WgmmaIssuer`, and

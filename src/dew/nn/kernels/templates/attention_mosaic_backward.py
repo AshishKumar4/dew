@@ -97,8 +97,8 @@ def _launch_backward(query, key, value, dout, start, end, query_ids, key_ids, sc
     query, key, value, dout, queried = (_columns(array, family.column_unit(array.dtype))
                                         for array in (query, key, value, dout, queried))
     steps = key.shape[1] // tiles.block_k
-    program = _Program(family, tiles, steps, min(tiles.stages, steps), spec.keys, spec.form == "causal",
-                       spec.queries)
+    program = _Program(family, tiles if tiles.fused else tiles.dq, steps, min(tiles.stages, steps),
+                       spec.keys, spec.form == "causal", spec.queries)
     hooks = Hooks(score=Hook(score_mod, tuple(map(Side, score_params, score_kinds))))
     # The accurate form's exponentials exact: hardware `ex2.approx` flushes subnormal weights to zero,
     # whose product with a large score cotangent the reference keeps.

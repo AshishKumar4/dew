@@ -295,6 +295,23 @@ class Tiles:
         if self.stages < 1:
             raise ValueError(f"{self}: one stage or more")
 
+    def split_value_rows(self, family: mosaic.Family, spec: algebra.Forward,
+                         queries: int | None) -> int | None:
+        """A single tile of a raw split walk can store only real rows through registers.
+        The raw form has no masked rewalk reading back the full accumulator.
+        """
+        if (queries is not None and 0 < queries < self.block_q == self.query_multiple
+                and spec.raw and spec.subtracted and family.stores_through_registers):
+            return queries
+        return None
+
+    def scheduled(self) -> "Tiles":
+        """Keep the common walk's physical padding but no sibling schedule or resolved mode."""
+        shared = self.query_multiple, self.key_multiple
+        if shared == (self.block_q * self.consumers, self.block_k):
+            shared = None
+        return dataclasses.replace(self.main_walk(), shared=shared, mode=None)
+
     def main_walk(self) -> "Tiles":
         """The same main walk with no rewalk requested."""
         if (self.relaunch_k is None and self.relaunch_q is None and self.relaunch_consumers is None
@@ -358,6 +375,12 @@ class BackwardTiles:
     dkv_blocks: tuple[int, int] | None = None
     dkv_stages: int | None = None
     dkv_columns: int | None = None
+
+    @property
+    def dq(self) -> "BackwardTiles":
+        """A dQ kernel's static schedule is independent of dKV's layout overrides."""
+        return dataclasses.replace(self, dkv_family=None, dkv_consumers=None, dkv_blocks=None,
+                                   dkv_stages=None, dkv_columns=None)
 
     @property
     def dkv(self) -> "BackwardTiles":
