@@ -1668,7 +1668,7 @@ def _ran(arms: _Arms, kernel: str | None = None, fill: float | None = None) -> j
     call (`_Arms.hooked`) takes its hook in the template's launch where no derivative is taken of it
     (`forward_differentiable`'s primal arm), past every other arm."""
     kernel = arms.resolved if kernel is None else kernel
-    query, key, value, bias, sinks = arms.arrays
+    query = arms.arrays[0]
     first, second = arms.counts
 
     def on(implementation: str, mask_fill: float | None = None, fallback: str | None = None,
