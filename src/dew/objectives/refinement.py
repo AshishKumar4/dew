@@ -35,6 +35,7 @@ from dew.nn.pass_rules import MemoryBank, TimedStep, bank_point
 from dew.nn.precision import at_least_fp32
 from dew.nn.protocols import REFINEMENT
 from dew.objectives.base import Ratio, Step, stream, training_rngs
+
 if TYPE_CHECKING:
     from dew.nn.backbones.decoder_stack import Loop
 
@@ -104,7 +105,7 @@ class RefinementLoss:
             return self
         from dew.nn.pass_rules import answers_refined
 
-        if (not every_pass or not answers_refined(loop) or loop.steps < 2
+        if (not every_pass or loop is None or not answers_refined(loop) or loop.steps < 2
                 or (self.target == "best" and not loop.walk.latest)):
             raise ValueError(f"the {self.target} refinement target needs scores from its candidate passes; "
                              "use pass_weights on a decision or language model")
@@ -351,14 +352,26 @@ def _ratios(errors: jax.Array, travels: jax.Array) -> jax.Array:
     return jnp.where(moved, errors / jnp.where(moved, travels, 1), 0)
 
 
-def _chosen_endpoint(chosen: jax.Array, first: jax.Array, estimates: jax.Array,
-                     endpoint: jax.Array) -> jax.Array:
-    """Index by pass without building a stack that duplicates the whole history."""
-    def select(index, current):
-        return jnp.where(chosen == index, estimates[index - 1], current)
+def _chosen_endpoint(chosen: jax.Array, owned: jax.Array, walk: Ends, first: FieldPoint, end: FieldPoint,
+                     *, endpoints: bool) -> tuple[FieldPoint, jax.Array]:
+    """Select a document's complete state; the last exit takes the continued teacher, as does filler."""
+    halted = (owned >= 0) & (chosen == 0)
+    goal = jax.tree.map(lambda x, y: jnp.where(halted[None, ..., None], x, y), first, end)
+    if endpoints:
+        return goal, halted
+    if walk.estimates is None:
+        raise ValueError("the best refinement target needs each pass's estimate")
+    history: FieldPoint = walk.estimates
+    if isinstance(end, MemoryBank):
+        if walk.lanes_history is None:
+            raise ValueError("selecting a pass's memory needs the lanes recorded at each exit")
+        history = MemoryBank(walk.estimates, walk.lanes_history)
+    index = jnp.where(owned >= 0, chosen, len(walk.estimates))[None, ..., None]
 
-    start = jnp.where(chosen == 0, first, endpoint)
-    return jax.lax.fori_loop(1, len(estimates), select, start) if len(estimates) > 1 else start
+    def select(i, current):
+        return jax.tree.map(lambda h, c: jnp.where(index == i, h[i - 1], c), history, current)
+
+    return jax.lax.fori_loop(1, len(walk.estimates), select, goal), halted
 
 
 def _shortcut(walk: Ends, first: FieldPoint, target: FieldPoint, at: jax.Array, active: jax.Array
@@ -437,33 +450,17 @@ def refinement_sums(query: Query | None, ends: Mapping[str, Ends], step: Step, *
                     return jax.tree.map(jax.lax.stop_gradient, query(site, anchor, held, jnp.float32(1)))
 
                 end = jax.lax.fori_loop(0, continued, onward, end)
-        reach = target = bank_point(end)
-        halted = None
-        history_slot = None
+        reach = bank_point(end)
+        goal, halted = end, None
         if best is not None:
             choices = best if documents is None else jnp.pad(best.reshape(rows, -1), ((0, 0), (1, 0)))
             chosen = query_at(choices, rows, tokens, documents, segments)
-            halted = (owned >= 0) & (chosen == 0)
-            if term is not None and term.target == "endpoints":
-                target = jnp.where(halted[None, ..., None], walk.first, reach)
-            else:
-                if walk.estimates is None:
-                    raise ValueError("the best refinement target needs each pass's estimate")
-                history_slot = jnp.where(owned >= 0, chosen, len(walk.estimates))[None, ..., None]
-                target = _chosen_endpoint(history_slot, walk.first, walk.estimates, reach)
+            goal, halted = _chosen_endpoint(chosen, owned, walk, first, end,
+                                            endpoints=term is not None and term.target == "endpoints")
+        target = bank_point(goal)
         if walk.estimate is not None and not targeted and walk.mid is None:
             estimate = walk.estimate
         elif query is not None:
-            goal: FieldPoint = target
-            if isinstance(end, MemoryBank) and isinstance(first, MemoryBank):
-                if history_slot is not None:
-                    if walk.lanes_history is None:
-                        raise ValueError("selecting a pass's memory needs the lanes recorded at each exit")
-                    lanes = _chosen_endpoint(history_slot, first.lanes, walk.lanes_history, end.lanes)
-                else:
-                    lanes = (end.lanes if halted is None else
-                             jnp.where(halted[None, ..., None], first.lanes, end.lanes))
-                goal = MemoryBank(target, lanes)
             if walk.mid is None:
                 point = jax.tree.map(lambda x, y, at=at: refined_point(x, y, at), first, goal)
                 when = query_times

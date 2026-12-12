@@ -484,7 +484,8 @@ members may be restored by key beneath them: a shuffle's window, a packer's rema
 expansion's tail holds rows of the mix that saved them."""
 
 
-def _member_manifests(train: Pipeline, build: _Build, host: Sequence[HostStep]) -> dict[str, JSON]:
+def _member_manifests(train: Pipeline, build: _Build, host: Sequence[HostStep]
+                      ) -> dict[str, Mapping[str, object]]:
     """What each member of a streamed mix reads and makes, as one digest under its key
     (`_member_keys`): its order, sources, steps with their code and dependencies, the facts its
     order rests on and its caches; and under the empty key the same of the mixture's own stages
@@ -513,7 +514,7 @@ def _member_manifests(train: Pipeline, build: _Build, host: Sequence[HostStep]) 
     corpora = build.lowering.order["corpora"]
     if not isinstance(corpora, list):
         raise TypeError("a mixture's order holds its corpora's orders as a list")
-    members: dict[str, JSON] = {"": {"steps": steps([
+    members: dict[str, Mapping[str, object]] = {"": {"steps": steps([
         *(_identity(stage) for stage in written(train.stages) if not isinstance(stage, (Workers, Prefetch))),
         *(StepIdentity.of(step) for step in host)])}}
     for index, (key, child) in enumerate(zip(_member_keys(_members(source.pipelines)), source.pipelines,
@@ -522,13 +523,13 @@ def _member_manifests(train: Pipeline, build: _Build, host: Sequence[HostStep]) 
         identities = [*(_identity(stage) for read in sources for stage in _written(read, ())),
                       *(_identity(stage) for stage in written(tuple(_steps(child)))
                         if not isinstance(stage, (Workers, Prefetch)))]
-        members[key] = json_value({
+        members[key] = {
             "order": unplaced(described(corpora[index])),
             "sources": [read_of(read).fingerprint() for read in sources],
             "steps": steps(identities),
             "derived": dict(_derived(child, build.child(index))),
             "cache": list(_cache_references(child, build.read)),
-        }, "member manifest")
+        }
     return members
 
 

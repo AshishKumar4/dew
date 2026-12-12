@@ -374,14 +374,13 @@ class DecisionModel(HeadedModel):
         return {"coordinates": laid, "attention_key_runs": runs,
                 "attention_key_positions": inputs.positions}
 
-    def refined(self, variables: Variables, anchor: jax.Array, offsets: FieldPoint, tau: jax.Array | TimedStep,
-                inputs: DecisionInputs, *, train: bool = False, rngs: dict[str, jax.Array] | None = None,
-                progress: Progress = END) -> FieldPoint:
+    def refined(self, variables: Variables, anchor: jax.Array, offsets: FieldPoint,
+                tau: jax.Array | TimedStep, inputs: DecisionInputs, *, train: bool = False,
+                rngs: dict[str, jax.Array] | None = None, progress: Progress = END) -> FieldPoint:
         """The backbone's one query of its residual-read loop by time (its `refined`) at `offsets` and `tau`
         from `anchor`, over a window's rows read as their states are (`_layout`), at the run's `progress`:
-        its sub-blocks' offsets, a training objective's refinement term regresses
-        (`dew.objectives.refinement`). Rows that carry a context or images are refused: their reading takes
-        another pass, its conditioning's, which one query does not."""
+        its offsets and any memory lanes. An image is already in the anchor. A separate context pass is
+        refused because the query cannot replay its conditioning."""
         if inputs.context is not None:
             raise ValueError("a refinement query reads a row's tokens once, and these rows carry a context, "
                              "which its conditioning reads in another pass")

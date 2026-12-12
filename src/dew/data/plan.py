@@ -103,15 +103,15 @@ def _former_steps(raw: Mapping[str, object], saved: Mapping[str, object]) -> lis
     """Name, normalized config and prior config, in the order the saved manifest attests."""
     before, after = (record(plan["manifest"], "saved manifest") for plan in (raw, saved))
     entries = [(str(b["name"]), str(b["config"]), str(a["config"])) for field in ("ran", "steps")
-               for a, b in zip(_identities(before.get(field, [])), _identities(after.get(field, [])), strict=True)]
+               for a, b in zip(_identities(before.get(field, [])),
+                               _identities(after.get(field, [])), strict=True)]
     changed = {(n, config) for n, config, old in entries if config != old and "jax.numpy." in old}
     return [entry for entry in entries if entry[:2] in changed]
 
 
-def _former_member(member: JSON, digest: str, spellings: Sequence[tuple[str, str, str]]) -> bool:
-    """Verify the complete live member's digest, at spellings attested in the saved manifest's order."""
-    if not isinstance(member, dict):
-        raise TypeError("a mixture member manifest is a record")
+def _former_member(member: Mapping[str, object], digest: str,
+                   spellings: Sequence[tuple[str, str, str]]) -> bool:
+    """Verify the complete live member at spellings attested in the saved manifest's order."""
     steps = _identities(member["steps"])
     named = {(name, config) for name, config, _ in spellings}
     places = [(i, str(s["name"]), str(s["config"])) for i, s in enumerate(steps)
@@ -1107,7 +1107,7 @@ class Plan:
     """The rules deciding which rows come next that its read reads by, by name, each its owner's value
     (`dew.data.lowering._Build.rules`, and `grain` for a per-share read's Grain-owned state,
     `dew.data.readers.GRAIN`), compared by name where a position resumes (`check`)."""
-    member_records: Callable[[], Mapping[str, JSON]] | None = dataclasses.field(
+    member_records: Callable[[], Mapping[str, Mapping[str, object]]] | None = dataclasses.field(
         default=None, compare=False, repr=False, kw_only=True)
     earlier: tuple[Callable[[JSON], JSON], ...] = dataclasses.field(default=(), compare=False, repr=False)
     """The readers of earlier descriptions its live steps hold (`earlier_readers`), which a saved plan it

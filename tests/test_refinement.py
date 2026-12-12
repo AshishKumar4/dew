@@ -725,7 +725,9 @@ def test_refinement_reads_the_chosen_pass_memory_at_each_spatial_site():
             initial = jnp.sum(walk.first, axis=0).astype(lanes.dtype)
             bank = MemoryBank(walk.first + 0.5 * (z - walk.first), initial + 0.5 * (lanes - initial))
             predicted = query(site, walk.anchor, bank, time)
-            expected += np.sum(np.square(np.asarray(predicted.point, np.float64) - np.asarray(z, np.float64)))
+            assert isinstance(predicted, MemoryBank)
+            error = np.asarray(predicted.point, np.float64) - np.asarray(z, np.float64)
+            expected += np.sum(np.square(error))
         assert expected > 0
         assert_fp32_reduction_bound(float(stats.errors[0]), float(expected), float(expected),
                                     sum(walk.first.size for walk in ends.values()))
