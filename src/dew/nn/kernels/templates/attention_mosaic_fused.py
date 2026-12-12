@@ -119,13 +119,13 @@ def fused_reduces(family: mosaic.Family, reduced: int) -> bool:
 
 
 def _fit_streamed[A: tuple](family: mosaic.Family, limit: int | None, reduced: int, max_streamed: int,
-                            allocate: Callable[[int], A]) -> tuple[int, A]:
+                            allocate: Callable[[int], A], *, products: tuple | None = None) -> tuple[int, A]:
     """Largest `streamed` count in `max_streamed..0` whose `allocate(streamed)` fits `limit`."""
     reduces = fused_reduces(family, reduced)
     for count in range(max_streamed, 0, -1):
         allocs = allocate(count)
         if limit is None or resources.shared_bytes(
-                family, launch_scope(family, allocs, reduced, reduces=reduces)) <= limit:
+                family, launch_scope(family, allocs, reduced, reduces=reduces, products=products)) <= limit:
             return count, allocs
     return 0, allocate(0)
 
@@ -236,7 +236,7 @@ def fused_staging(family: mosaic.Family, config: BackwardTiles, width: int, dtyp
 def streamed_statistics(family: mosaic.Family, config: BackwardTiles, width: int, dtype, stages: int, *,
                         reduced: int, allocations_of: Callable[..., tuple[list, dict]] | None = None,
                         anchored: bool = True, target: targets.GpuTarget | None = None,
-                        head: int | None = None) -> int:
+                        head: int | None = None, products: tuple | None = None) -> int:
     """How many of its query tiles' statistics (`streamed_statistics_order`, `peak`/`total`/`delta` first) a
     fused or shared-keys launch at `config` streams beside them (`_fit_streamed`), the fused one's
     plan its consumers' dQ unshared where its caller states no head width (`head`, `dq_shared`)."""
@@ -250,6 +250,7 @@ def streamed_statistics(family: mosaic.Family, config: BackwardTiles, width: int
     return _fit_streamed(
         family, limit, reduced, len(active),
         lambda count: allocations_of(family, config, width, dtype, stages, streamed=count, reduced=reduced),
+        products=products,
     )[0]
 
 

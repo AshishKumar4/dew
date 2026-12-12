@@ -37,6 +37,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     _streamed,
     modelled,
     reducing,
+    scopes_products,
     stated,
 )
 from dew.nn.kernels.templates.attention_mosaic_registers import dq_strip_width
@@ -48,6 +49,19 @@ from dew.nn.kernels.templates.attention_mosaic_scores import (
     k_working_bytes,
     launch_grid,
 )
+
+
+def coop_products(family: mosaic.Family, config: BackwardTiles, width: int, dtype) -> tuple | None:
+    """Product scratch tuple for `_coop_launch` on consumer-issued scoped-product families (`tcgen05.chunks`),
+    else None: each consumer holds two concurrent `(block_q, block_k / consumers)` score tiles (`S`, `dP`) in
+    `together`, persistent `(block_k, width / consumers)` `dK`/`dV` accumulators in `sums`, and one fresh
+    `(block_q, width / consumers)` `dQ` accumulator in `tmem`."""
+    del dtype
+    if not scopes_products(family) or family.places_on_role:
+        return None
+    columns = width // config.consumers
+    keys = config.block_k // config.consumers
+    return (config.consumers, (columns,), (), (), (columns, columns), (keys, keys))
 
 
 def _coop_out_buffers(family: mosaic.Family, config: BackwardTiles, width: int, stages: int) -> int:
@@ -77,7 +91,10 @@ def _coop_allocations(family: mosaic.Family, config: BackwardTiles, width: int, 
     swizzle = (family.relay_swizzle if family.operands_in_registers
                else swizzling.swizzle_for(dtype, block_k // consumers, block_q, block_k))
     parts = staged_parts(dtype)
-    scoped = [family.staged_memory((block_k, width), dtype), family.staged_memory((block_k, width), dtype),
+    kv_swizzle = (min(swizzling.SWIZZLE_BYTES // 2, family.right_swizzle(dtype, columns))
+                  if scopes_products(family) else None)
+    scoped = [family.staged_memory((block_k, width), dtype, kv_swizzle),
+              family.staged_memory((block_k, width), dtype, kv_swizzle),
               family.staged_memory((2 * parts, block_q, block_k), dtype, swizzle),
               out_stage,
               family.load_barriers(2), *family.exchange(consumers)]
@@ -85,7 +102,8 @@ def _coop_allocations(family: mosaic.Family, config: BackwardTiles, width: int, 
         scoped.append(family.staged_memory((2, consumers, block_q), jnp.float32))
     if streamed is None:
         streamed = streamed_statistics(family, config, width, dtype, stages, reduced=reduced,
-                                       allocations_of=_coop_allocations, anchored=False, target=target)
+                                       allocations_of=_coop_allocations, anchored=False, target=target,
+                                       products=coop_products(family, config, width, dtype))
     blocks = stream_blocks(block_q, width, dtype, streamed, anchored=False)
     if buffers > 1:
         joined = tuple(name for name in blocks if name != "douts")
@@ -151,7 +169,8 @@ def _coop_step(walk: _Backward, share: int | jax.Array, resident: tuple, exchang
         accumulators = staged_products(walk, accumulators, (weights_ref, cotangents_ref), (q_slot, do_slot),
                                        (cotangents_ref, k_smem, mine.size, dq_chunk), add_dq, q_first, slots,
                                        refill_names, looped=False, whole=mine)
-    family.settled(0)
+    if family.products_overlap:
+        family.settled(0)
     return carry, accumulators
 
 
@@ -293,20 +312,25 @@ def _coop_launch(query, key, value, dout, peak, total, anchor, delta, key_index,
         def producer():
             family.stream(streams, views, *streamed)
 
-        family.scheduled(consumers, consumer, producer)
+        run_consumer = (functools.partial(mosaic.per_role, roles=consumers,
+                                          run=lambda role, _index: consumer(role))
+                        if scopes_products(family) else consumer)
+        family.scheduled(consumers, run_consumer, producer, static_consumers=scopes_products(family))
 
     stages = min(program.tiles.stages, q_steps)
     out_buffers = _coop_out_buffers(family, program.tiles, width, stages)
     # Its dQ the accumulator it adds into in place, the one shape its launch states and its zeros take.
     dq_shape = (batch, queries, heads, width)
     reduced = reducing(family, consumers, walk.reduces, scaled=staged_parts(query.dtype) > 1)
+    products = coop_products(family, program.tiles, width, query.dtype)
+    tmem = family.product_columns(products) if products is not None else 0
     stats_streamed = streamed_statistics(family, program.tiles, width, query.dtype, stages, reduced=reduced,
-                                         allocations_of=_coop_allocations, anchored=False)
+                                         allocations_of=_coop_allocations, anchored=False, products=products)
     scoped, rings = _coop_allocations(family, program.tiles, width, query.dtype, stages,
                                       reduced=reduced, streamed=stats_streamed)
 
     def entry(*refs):
-        family.scoped(functools.partial(body, *refs), *scoped, streams=rings)
+        family.scoped(functools.partial(body, *refs), *scoped, streams=rings, products=products)
 
     launch = family.kernel(
         entry, out_type=(), grid=grid,
@@ -315,7 +339,7 @@ def _coop_launch(query, key, value, dout, peak, total, anchor, delta, key_index,
         registers=resources.Counted(walk.registers(dq=False)),
         # A score hook's warpgroups reserve their reduction scratch, and fp16's running scale's (`reducing`).
         reducing_warpgroups=reduced,
-        reduces=fused_reduces(family, reduced) if family.operands_in_registers else True,
+        reduces=fused_reduces(family, reduced) if family.operands_in_registers else True, tmem=tmem,
         # Its walk's statement, its work its emission's (`stated`); the model's products it owns
         # (`modelled`): dQ's, dK's, dV's and dP's.
         cost=stated(walk.spec, batch, heads,

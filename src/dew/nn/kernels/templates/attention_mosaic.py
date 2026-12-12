@@ -48,14 +48,15 @@ from dew.nn.kernels.templates.attention import (
     key_prologue_taken,
     kinds_of,
     logit_scale,
+    prescale,
     prologued,
     prologues_taken,
     query_gradient,
     walked_initial,
 )
 from dew.nn.kernels.templates.attention_launch import AttentionLaunch
-from dew.nn.kernels.templates.attention_mosaic_backward import launch_gradients
-from dew.nn.kernels.templates.attention_mosaic_coop import _coop_allocations
+from dew.nn.kernels.templates.attention_mosaic_backward import MIN_FUSED_PRESCALE, launch_gradients
+from dew.nn.kernels.templates.attention_mosaic_coop import _coop_allocations, coop_products
 from dew.nn.kernels.templates.attention_mosaic_derivation import (
     WARPGROUP_WARPS,
     _band_held,
@@ -527,14 +528,15 @@ class MosaicForward(_Mainloop[Tiles]):
                 or self.deciding(ba, config, target=self.launch_target())):
             return None
 
-        def walk_only(args: tuple, kwargs: dict):
+        def walk_only(args: tuple, kwargs: dict) -> tuple[jax.Array, ...]:
             walk_kwargs = {k: v for k, v in kwargs.items()
                            if k not in ("return_residuals", "into_raw", "active")}
             *_, dispatched = self._dispatched(*args, **walk_kwargs, config=config)
             spec, launch, finished, in_place, select = dispatched()
-            return finished(algebra.walked_launches(spec, launch, in_place=in_place,
-                                                    into=kwargs.get("into_raw"), active=kwargs.get("active"),
-                                                    select=select))
+            out = finished(algebra.walked_launches(spec, launch, in_place=in_place,
+                                                   into=kwargs.get("into_raw"), active=kwargs.get("active"),
+                                                   select=select))
+            return tuple(leaf for leaf in jax.tree.leaves(out) if isinstance(leaf, jax.Array))
 
         return walk_only
 
@@ -1688,6 +1690,18 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                 and whole_tiles(dq_family, config)
                 and _band_held(self.score_kinds, config) and self.refusal(ba, dq_family) is None):
             return False
+        dq_scoped = scopes_products(dq_family) and not dq_family.places_on_role
+        dkv_scoped = scopes_products(dkv_family) and not dkv_family.places_on_role
+        if dq_scoped or dkv_scoped:
+            q_head = ba.arguments["query"].shape[-1]
+            width = _width(q_head, dq_family, dtype)
+            products = coop_products(dq_family, config, width, dtype)
+            if (not (dq_scoped and dkv_scoped and config.shared_keys and queries_first
+                     and not self.query_only and config.columns == 1 and dtype == jnp.dtype(jnp.bfloat16)
+                     and config.block_q == dq_family.rows and config.block_k == dq_family.rows)
+                    or not (MIN_FUSED_PRESCALE <= prescale(dtype, q_head, self.scale)[0] <= 1.0)
+                    or dq_family.product_columns(products) > (target.tmem_columns or 0)):
+                return False
         return Template.legal(self, ba, config, target)
 
     def walked(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> BackwardTiles | None:
@@ -1878,6 +1892,15 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                             or bool(cost.spanned(work, latency)[1]))
         return unpriced, total
 
+    def tmem_columns(self, ba: tokamax.BoundArguments, config: BackwardTiles,
+                     target: targets.GpuTarget) -> int:
+        if not config.shared_keys:
+            return 0
+        dtype = ba.arguments["query"].dtype
+        family = bundle_of(config, dtype, target=target)
+        width = _width(ba.arguments["query"].shape[-1], family, dtype)
+        return family.product_columns(coop_products(family, config, width, dtype))
+
     def _launch_models(self, ba: tokamax.BoundArguments, config: BackwardTiles, target: targets.GpuTarget
                        ) -> tuple[tuple[BackwardTiles, int, resources.RegisterModel], ...]:
         """Each launch `config` runs, the dQ launch's first (none where `fused`), then the dK/dV launch's at
@@ -1885,11 +1908,12 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         its tiles, the registers a consumer holds (`_launch_registers`), and its register model at them and
         its own shared memory (`resources.register_model`, each term `target`'s whatever GPU is in effect)."""
         dq_regs, dkv_regs = self._launch_registers(ba, config, target=target)
+        tmem = self.tmem_columns(ba, config, target)
         by_role = sorted(self._scopes_with_bytes(ba, config, target), key=lambda scoped: not scoped[0].dq)
         return tuple(
             (entry.tiles, dq_regs if entry.dq else dkv_regs, resources.register_model(
                 entry.layout, entry.tiles.consumers, dq_regs if entry.dq else dkv_regs, target=target,
-                shared=(shared if target.shared_limit else None)))
+                shared=(shared if target.shared_limit else None), tmem=0 if entry.dq else tmem))
             for entry, shared in by_role)
 
     def _deepened(self, ba: tokamax.BoundArguments, config: BackwardTiles,
@@ -1922,7 +1946,8 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                 if config.shared_keys:
                     return streamed_statistics(family, at, padded_width, query.dtype, stages,
                                                reduced=reduced, allocations_of=_coop_allocations,
-                                               anchored=anchored, target=target)
+                                               anchored=anchored, target=target,
+                                               products=coop_products(family, at, padded_width, query.dtype))
                 return fused_staging(family, at, padded_width, query.dtype, stages, head=query.shape[3],
                                      reduced=reduced, grouped=grouped, rounded=self.rounded,
                                      anchored=anchored, target=target,
@@ -2087,7 +2112,8 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                     values = (blocks, outputs)
                 scope = launch_scope(
                     layout, allocations, reducing(layout, tiles.consumers, self.score_reduces, scaled=scaled),
-                    reduces=reduces, values=values, held_values=held_values)
+                    reduces=reduces, values=values, held_values=held_values,
+                    products=coop_products(layout, tiles, width, dtype) if tiles.shared_keys else None)
                 if siblings:
                     scope = dataclasses.replace(scope, program=(),
                                                 walks=((scope.program, *scope.walks), *siblings))

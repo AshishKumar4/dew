@@ -501,7 +501,9 @@ def backward_registers(family: mosaic.Family, config: BackwardTiles, width: int,
     statistics = len(STATISTICS) * family.row_registers(block_q, jnp.float32)
     if config.shared_keys:
         share = config.consumers
-        carried = [(block_k, width // share, jnp.float32), (block_k, value_width // share, jnp.float32)]
+        kept = scopes_products(family) and family.keeps_sums(width // share)
+        carried = ([] if kept else
+                   [(block_k, width // share, jnp.float32), (block_k, value_width // share, jnp.float32)])
         products = [(block_q, block_k // share, jnp.float32)] * 2 + [(block_q, block_k // share, jnp.int8)]
         if jnp.dtype(dtype) == jnp.dtype(jnp.float16):
             products += [(block_q, block_k // share, jnp.float32), *[(block_q, block_k // share, dtype)] * 2]

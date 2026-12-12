@@ -168,6 +168,16 @@ def walked_layouts(generation_name: str | None, dtype) -> tuple[mosaic.Family, .
                  if family.places_on_role)
 
 
+@functools.cache
+def coop_layouts(generation_name: str | None, dtype) -> tuple[mosaic.Family, ...]:
+    """Consumer-issued scoped-product bundles usable by shared-keys backward on `(generation_name, dtype)`."""
+    if generation_name is None:
+        return ()
+    return tuple(family for family in bundles.layouts(generation_name, jnp.dtype(dtype),
+                                                      scoped=True, tpu=True, produced=True)
+                 if qualified(family) and scopes_products(family) and not family.places_on_role)
+
+
 def backward_bundle(generation_name: str | None, dtype) -> mosaic.Family | None:
     return next(iter(backward_layouts(generation_name, dtype)), None)
 
@@ -179,7 +189,8 @@ def named_layouts(generation_name: str | None, dtype, rows: int | None = None, *
     if generation_name is None:
         return MappingProxyType({})
     dt = jnp.dtype(dtype)
-    all_layouts = ((*backward_layouts(generation_name, dt), *walked_layouts(generation_name, dt))
+    all_layouts = ((*backward_layouts(generation_name, dt), *walked_layouts(generation_name, dt),
+                    *coop_layouts(generation_name, dt))
                    if backward else layouts(generation_name, dt, rows))
     return MappingProxyType({family.name: family for family in all_layouts})
 

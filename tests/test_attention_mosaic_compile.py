@@ -644,8 +644,10 @@ def _schedule_rows() -> list[Row]:
 
                 def judge(record: dict) -> None:
                     _spill_free_binaries(record, primary="attention_forward")
-                    fwds = [c for c in record.get("certifications", ()) if c["op"] == "MosaicForward"]
-                    assert fwds and not [k for c in fwds for k in c["kernels"].values() if k[1] or k[2]], fwds
+                    for run in runs([record]):
+                        fwds = [c for c in run.get("certifications", ()) if c["op"] == "MosaicForward"]
+                        assert fwds and not [k for c in fwds for k in c["kernels"].values()
+                                             if k[1] or k[2]], fwds
 
                 return (KernelCase(f"d256-gated-{kept.name.lower()}", lambda: (
                     lambda q, k, v, s: attention_mosaic.forward(q, k, v, sp, build_hooks(s),
@@ -795,9 +797,9 @@ def _runs_and_walked_rows() -> list[Row]:
                         assert names.count("attention_dq") == 1, (run["build"], names)
                         assert not any(n.startswith("attention_dq_columns") for n in names), names
                         assert {"attention_dkv_columns0", "attention_dkv_columns1"} <= set(names), names
-                    bwds = [c for c in record.get("certifications", ()) if c["op"] == "MosaicBackward"]
-                    assert bwds and not [k for c in bwds for k in c["kernels"].values()
-                                         if k[1] or k[2]], bwds
+                        bwds = [c for c in run.get("certifications", ()) if c["op"] == "MosaicBackward"]
+                        assert bwds and not [k for c in bwds for k in c["kernels"].values()
+                                             if k[1] or k[2]], bwds
 
             def pinned(q, k, v, do):
                 return _pinned_step(cfg, q, k, v, do, sp)
@@ -806,6 +808,68 @@ def _runs_and_walked_rows() -> list[Row]:
                 _training_attention(sp) if width == 256 else pinned, (qw, kw, kw, qw))), judge
 
         found.append(Row(gen, f"4B-step-{width}", walked_4b))
+
+    def gated_coop_256():
+        from dew.nn.mixers.attention import gated as gate
+
+        target = generation.gpu_target()
+        qw, kw = _sd(1, 12288, 16, 256), _sd(1, 12288, 4, 256)
+        fwd = jax.eval_shape(
+            lambda q, k, v: attention_mosaic.forward(q, k, v, sp12k_packed, None,
+                                                     residuals=template.Kept.OUTPUT,
+                                                     out_dtype=jnp.float32), qw, kw, kw)
+        assert not isinstance(fwd, attention_mosaic.SplitOutput)
+        raw, peak, total, *_ = fwd
+        saved = template.OutputResiduals(raw, peak, total)
+        op, args = attention_mosaic._backward_call(qw, kw, kw, sp12k_packed, None, qw, saved, scale=None,
+                                                   natural=attention_mosaic.NATURAL,
+                                                   accurate=attention_mosaic.ACCURATE)
+        ba = op.bind(*args, interpret=False)
+        coop = attention_mosaic.BackwardTiles(64, 64, 2, 2, fused=True, family="tcgen05.chunks",
+                                              shared_keys=True)
+        assert op.legal(ba, coop, target) and op.takes(ba, coop, target)
+        # Half-lane TMEM per consumer: S+dP (2x16=32) + dK+dV sums (2x64=128) + dQ (64) = 224 -> 448 <= 512.
+        assert op.tmem_columns(ba, coop, target) == 448 and op.resident(ba, coop, target) == 1
+        # Full-lane tcgen05.keys fused holds DK+DV = 512 columns alone, leaving none for S/dP/dQ (> 512).
+        fused_keys = attention_mosaic.BackwardTiles(64, 64, 2, 1, fused=True, family="mma.sync.produced",
+                                                    dkv_family="tcgen05.keys", dkv_consumers=2,
+                                                    dkv_blocks=(64, 128))
+        assert not op.legal(ba, fused_keys, target)
+        # Auto selection remains on the walked two-launch schedule until native proof.
+        derived = op.derived(ba, target)
+        assert (derived is not None and not derived.fused and derived.family == "tcgen05.queries"
+                and derived.columns == 1 and derived.dkv.family == "tcgen05.keys"
+                and derived.dkv.columns == 2)
+        for bad in (dataclasses.replace(coop, block_q=128), dataclasses.replace(coop, block_k=128),
+                    dataclasses.replace(coop, shared_keys=False), dataclasses.replace(coop, columns=2)):
+            assert not op.legal(ba, bad, target), bad
+        tiny_op, tiny_args = attention_mosaic._backward_call(
+            qw, kw, kw, sp12k_packed, None, qw, saved, scale=2.0 ** -12,
+            natural=attention_mosaic.NATURAL, accurate=attention_mosaic.ACCURATE)
+        assert not tiny_op.legal(tiny_op.bind(*tiny_args, interpret=False), coop, target)
+
+        def step(q, k, v, g, do):
+            def fn(q_, k_, v_, g_):
+                hooks = template.Hooks(output=Hook(lambda o, s: gate(o, s, "sigmoid"),
+                                                   (Side(g_, template.Kind.OUTPUT),)))
+                return attention_route.attend(q_, k_, v_, sp12k_packed, hooks)
+
+            with tuning.pinned({attention_mosaic.MosaicBackward: coop}):
+                out, pullback = jax.vjp(fn, q, k, v, g)
+                return out, *pullback(do)
+
+        def judge(record: dict) -> None:
+            _spill_free_binaries(record, carries="attention_dkv_shared")
+            for run in runs([record]):
+                names = [entry["kernel"] for entry in run.get("binaries", ())]
+                assert not any(n.startswith(("attention_dq", "attention_dkv_columns")) for n in names), names
+                assert all(not (k[1] or k[2]) for c in run.get("certifications", ())
+                           for k in c["kernels"].values()), run
+
+        return KernelCase("d256-coop-chunks-gated", lambda: (step, (qw, kw, kw, qw, qw))), judge
+
+    for gen in ("sm100", "sm103"):
+        found.append(Row(gen, "d256-coop-chunks-gated", gated_coop_256, ops="without"))
 
     return found
 

@@ -312,6 +312,59 @@ def test_the_walked_backward_at_width_256_holds_check_1_interpreted():
                  pins=(None, None), target=target)
 
 
+@INTERPRETS
+def test_the_shared_keys_chunks_backward_at_width_256_holds_check_1_interpreted(without_deterministic_ops):
+    """Fused shared-keys `tcgen05.chunks` backward at width 256 with sigmoid gate `output_mod`, GQA shared
+    KV rows, and packed document resets crossing tile and consumer boundaries holds Check 1."""
+    from dew.nn.kernels.templates.hooks import Hook, Side
+    from dew.nn.mixers.attention import gated as gate_fn
+
+    del without_deterministic_ops
+    docs = jnp.asarray([[*[1] * 96, *[2] * 64, *[3] * 32]], jnp.int32)
+    spans = template.spans(192, 192, 1, causal=True, segment_ids=docs)
+    coop = attention_mosaic.BackwardTiles(64, 64, 2, 2, fused=True, family="tcgen05.chunks",
+                                          shared_keys=True)
+    target = generation.gpu_target("sm103")
+
+    def draw(seed: int):
+        streams = jax.random.split(jax.random.key(seed), 5)
+        shapes = ((1, 192, 4, 256), (1, 192, 2, 256), (1, 192, 2, 256),
+                  (1, 192, 4, 256), (1, 192, 4, 256))
+        return tuple(jax.random.normal(stream, shape, jnp.float32).astype(jnp.bfloat16)
+                     for stream, shape in zip(streams, shapes, strict=True))
+
+    def apply_gate(out, gate):
+        return template.output_hooked_rows(
+            out, lambda o, s: gate_fn(o, s, "sigmoid"), (Side(gate, template.Kind.OUTPUT),)).astype(
+            gate.dtype)
+
+    def ours(query, key, value, gate, dout):
+        with generation.assumed(target, interpreted=True), _pinned(backward=coop):
+            fwd = attention_mosaic.forward(
+                query, key, value, spans, None, residuals=template.Kept.OUTPUT, out_dtype=jnp.float32,
+                interpret=True)
+            assert not isinstance(fwd, attention_mosaic.SplitOutput)
+            raw, peak, total, *_ = fwd
+            gated, pull_gate = jax.vjp(apply_gate, raw, gate)
+            dout_raw, dgate = pull_gate(dout)
+            grads = attention_mosaic.backward(
+                query, key, value, spans, None, dout_raw.astype(query.dtype),
+                residuals=template.OutputResiduals(raw, peak, total), accurate=False, interpret=True)
+            return gated, grads.query, grads.key, grads.value, dgate
+
+    def reference(query, key, value, gate, dout):
+        def fn(q, k, v, g):
+            hooks = template.Hooks(output=Hook(lambda o, s: gate_fn(o, s, "sigmoid"),
+                                               (Side(g, template.Kind.OUTPUT),)))
+            return template.reference(q, k, v, spans, hooks)
+
+        out, pull = jax.vjp(fn, query, key, value, gate)
+        return out, *pull(dout)
+
+    assert_as_exact(jax.jit(ours), jax.jit(reference), draw,
+                    "tcgen05.chunks shared-keys d256 gated packed GQA backward", seeds=SEEDS)
+
+
 def test_a_fused_walks_dq_ring_and_its_reducer_hold_every_property_in_every_interleaving():
     """Fused keys-first backward (`KEYS_TILES["fused"]`) dQ ring + reducer warps hold every interleaving."""
     from ring_protocol import explore, programs
