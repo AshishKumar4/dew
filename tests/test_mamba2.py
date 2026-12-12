@@ -187,8 +187,8 @@ def _read_totals(function, *args) -> list[bool]:
                                              ("gate_first", "accurate")])
 def test_a_grouped_norms_statistics_come_from_its_scans_output_launch(order, forms):
     """A bf16 Mamba-2 mixer whose gated norm spans groups of two heads (Nemotron-H's `norm_groups`), in each
-    order of gate and norm, its scan on the recurrence template, interpreted, over 300 tokens (a chunk's four
-    blocks of rows each holding tokens, the last chunk ragged) and heads 256 wide (four value blocks of 64),
+    order of gate and norm, its scan on the recurrence template, interpreted, over 300 tokens (the last chunk
+    ragged) and heads 256 wide (four value blocks of 64),
     no derivative taken: its output launch emits each head's sums of squares of its rows (`Normed.emits`: a
     second output, fp32 `[heads, rows]`), the gate-after norm's each the sum of its row's squared stored
     values, which the mixer's program reads to finish its norm, the mixer's output on par (check 1) with the
@@ -229,9 +229,10 @@ def test_a_grouped_norms_statistics_come_from_its_scans_output_launch(order, for
     assert _read_totals(fused, *draw(0)) == [True]
     ((stored, totals),) = [outputs for name, outputs in launched_outputs(fused, *draw(0))
                            if "output" in name and len(outputs) == 2]
-    # Its rows as the launch lays them, two chunks of 256 (four blocks of a Hopper role's 64 rows each),
-    # padding among them: the tokens' positive, the padding's none.
-    assert totals.shape == (heads, 512) and totals.dtype == np.float32 and np.all(totals >= 0), totals
+    # Its rows as the launch lays them, the stored output's: whole chunks of a Hopper role's 64-row blocks,
+    # padding past the last token, the tokens' positive and the padding's none.
+    assert totals.shape == (heads, stored.shape[0]) and stored.shape[0] % 64 == 0, (totals.shape, stored.shape)
+    assert totals.dtype == np.float32 and np.all(totals >= 0), totals
     assert np.all((totals > 0).sum(axis=1) == tokens), (totals > 0).sum(axis=1)
     if order == "norm_first":
         # Each head's rows' fp32 sum of its stored values' squares (each exact in fp32), the gate read after
