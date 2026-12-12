@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Protocol
 
 import jax
 
+from dew._cache import carried
 from dew._records import JSON
 from dew.algebra.records import Recorded, recording
 from dew.data.compile import fitted
@@ -19,7 +20,7 @@ from dew.data.handed import Handed
 from dew.data.pipeline import Dataset, ObjectiveData
 from dew.data.plan import DataResume
 from dew.mesh import bound_rules
-from dew.telemetry.compiles import Costs
+from dew.telemetry.compiles import Costs, owning
 from dew.telemetry.instrumentation import count_compilation_cache
 from dew.training._fit import data_resumed
 from dew.training.budget import Horizon, run_steps, run_tokens
@@ -57,16 +58,10 @@ class Startup:
     overlapped: bool | None = None
     reported: bool = False
     began: float = dataclasses.field(default_factory=time.perf_counter)
-    """When the fit's start began, its plan's first phase (`dew.training.trainer.Trainer._fit_plan`)."""
     stepped: float | None = None
-    """When its first step's result came (`perf_counter`), None before: with `began`, the one window every
-    phase lies in."""
-    later: set[str] = dataclasses.field(default_factory=set)
-    """The phases timed past its first step's result (the evaluations' warming), whose seconds and work no
-    part of the start holds."""
     reached: dict[str, float] | None = None
-    """Its work (`work`) as its first step's result found it, None before."""
     compiles: _Announced = dataclasses.field(default_factory=_Announced)
+    warm: "Warmup" = dataclasses.field(default_factory=lambda: Warmup())
     spans: dict[str, tuple[float, float]] = dataclasses.field(default_factory=dict)
     algebra: Recorded = dataclasses.field(default_factory=Recorded)
     open: list[str] = dataclasses.field(default_factory=list)
@@ -81,11 +76,15 @@ class Startup:
         self.seconds[name] = self.seconds.get(name, 0.) + (end - began)
         return end - began
 
+    def host_read(self, began: float, ended: float) -> None:
+        """The producer's read overlaps other phases. Only the consumer's wait is on the critical path."""
+        self.spans["host_read"] = began - self.began, ended - self.began
+        self.seconds["host_read"] = ended - began
+        self.apart.add("host_read")
+
     @contextlib.contextmanager
     def phase(self, name: str, doing: str, *, when: bool = True) -> Iterator[None]:
-        """The phase `name` of the run's start, `doing` it, `when` the run is in it (a step's first
-        compile, not a later shape's): logged as it starts and when it ends with what it took, its
-        seconds added to `name`'s, and its work heard (`compiles`, `algebra`)."""
+        """Count compiler work once across nested phases and record each phase's elapsed time."""
         if not when:
             yield
             return
@@ -101,8 +100,6 @@ class Startup:
         finally:
             self.open.pop()
             took = self._finish(name, began)
-            if self.stepped is not None:
-                self.later.add(name)
             _log.info("%s took %.1f s", doing, took)
 
     @contextlib.contextmanager
@@ -120,10 +117,9 @@ class Startup:
             yield pool.submit(contextvars.copy_context().run, timed)
 
     def first_step(self, started: float) -> float:
-        """Mark the first step's result as come now (`stepped`), log the start that reached it
-        (`timeline`), and give its seconds since `started`."""
+        """Freeze the first result before any deferred evaluation work starts."""
         self.stepped = time.perf_counter()
-        self.reached = self.work()
+        self.reached = {**self.work(), "result_seconds": self.stepped - self.began}
         _log.info("%s", self.timeline())
         return self.stepped - started
 
@@ -137,7 +133,7 @@ class Startup:
         and its work (`work`), the persistent cache's misses and its stored derivations' lookups among it."""
         assert self.stepped is not None and self.reached is not None
         work = self.reached
-        held = sum(seconds for name, seconds in self.seconds.items() if name not in self.later | self.apart)
+        held = sum(seconds for name, seconds in self.seconds.items() if name not in self.apart)
         phases = ", ".join(f"{name} {seconds:.1f} s" for name, seconds in self.seconds.items())
         missed = work["missed_programs"]
         stored = {str(outcome): count for outcome, count in self.algebra.stored.items()}
@@ -164,10 +160,65 @@ class Startup:
         phases.update({f"startup/{name}": value for name, value in (self.reached or self.work()).items()})
         if self.stepped is not None:
             phases["startup/other_seconds"] = self.stepped - self.began - sum(
-                seconds for name, seconds in self.seconds.items() if name not in self.later | self.apart)
+                seconds for name, seconds in self.seconds.items() if name not in self.apart)
         if self.overlapped is None:
             return phases
         return {**phases, "startup/start_overlapped": float(self.overlapped)}
+
+
+@dataclasses.dataclass
+class Warmup:
+    """Evaluation compile work after the first result. Only the caller's wait blocks training."""
+
+    seconds: float = 0.
+    waiting: float = 0.
+    work: dict[str, float] = dataclasses.field(default_factory=dict)
+    pending: tuple[ThreadPoolExecutor, Future[None]] | None = None
+    began: float | None = None
+    ended: float | None = None
+
+    def start(self, prepare: Callable[[], None], *, background: bool) -> None:
+        enter = carried() if background else contextlib.nullcontext
+
+        def measured() -> None:
+            began = time.perf_counter()
+            if self.began is None:
+                self.began = began
+            with enter(), owning() as owner, recording(Recorded()) as algebra:
+                costs = Costs(owner)
+                with costs:
+                    prepare()
+            self.ended = time.perf_counter()
+            self.seconds += self.ended - began
+            for key, value in {**costs.totals, "algebra_seconds": sum(algebra.passes)}.items():
+                self.work[key] = self.work.get(key, 0.) + value
+
+        if background:
+            pool = ThreadPoolExecutor(1, thread_name_prefix="dew-evaluation")
+            try:
+                self.pending = pool, pool.submit(contextvars.copy_context().run, measured)
+            finally:
+                if self.pending is None:
+                    pool.shutdown()
+        else:
+            began = time.perf_counter()
+            measured()
+            self.waiting += time.perf_counter() - began
+
+    def finish(self) -> None:
+        pending, self.pending = self.pending, None
+        if pending is not None:
+            began = time.perf_counter()
+            with pending[0]:
+                pending[1].result()
+            self.waiting += time.perf_counter() - began
+
+    def scalars(self, origin: float) -> dict[str, float]:
+        if self.began is None or self.ended is None:
+            return {}
+        return {"startup/warm_seconds": self.seconds, "warm/wait_seconds": self.waiting,
+                "warm/begin_s": self.began - origin, "warm/end_s": self.ended - origin,
+                **{f"warm/{name}": value for name, value in self.work.items()}}
 
 
 class DataObjective(Protocol):

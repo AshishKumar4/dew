@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import functools
 import json
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, NamedTuple, Protocol
@@ -226,6 +227,12 @@ class Assignment:
                            for allocation in self.proto.buffer_allocations
                            if allocation.is_entry_computation_parameter}
 
+    @functools.cached_property
+    def slices(self) -> dict[int, dict[int, int]]:
+        """Size of each logical buffer on each page of the allocation."""
+        return {allocation.index: {part.logical_buffer_id: part.size for part in allocation.assigned}
+                for allocation in self.proto.buffer_allocations}
+
     def live(self) -> tuple[LiveBuffer, ...]:
         """The typed arrays in each allocation's peak, excluding constants and thread locals."""
         return self.peak()[0]
@@ -251,9 +258,9 @@ class Assignment:
                     unreported += allocation.size
             if not ids:
                 continue
-            slices = {entry.logical_buffer_id: entry.size for entry in allocation.assigned}
+            slices = self.slices[index]
             for buffer in ids:
-                size = slices.get(buffer, self.buffers[buffer].size)
+                size = slices[buffer] if buffer in slices else self.buffers[buffer].size
                 fields = self.described(buffer, index)
                 if fields is None:
                     if temporary:
@@ -273,8 +280,7 @@ class Assignment:
         kinds = {value.name: value.number for value in event.fields_by_name["kind"].enum_type.values}
         # A heap's pages each hold a copy of its one trace, of their own buffers, each its slice's size (as
         # XLA's own count of the peak reads it).
-        assigned = {allocation.index: {each.logical_buffer_id: each.size for each in allocation.assigned}
-                    for allocation in self.proto.buffer_allocations}
+        assigned = self.slices
         traced: dict[int, set[int]] = {}
         for simulated in self.proto.heap_simulator_traces:
             traced.setdefault(simulated.buffer_allocation_index, set()).update(

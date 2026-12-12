@@ -122,25 +122,6 @@ def need_ahead(generation: str, *, split: int, remat: str | None, tiled: bool = 
     return room - record(ahead.plan, "plan")["probes"][0]["headroom"]
 
 
-def capacity_gib(room: int) -> float:
-    """`AheadTarget.capacity_gib` for a GPU whose allocator is limited to `room` bytes."""
-    return memory_limited_to(room) / 2**30
-
-
-def _begun(case: str) -> tuple:
-    """`case`'s program, the input it compiles over, what its compile is begun over, and an input of
-    another abstract value: arrays, begun over themselves; a fresh `jax.random.key`, no one committed to
-    its devices, begun over its shape (`shapes_of`, as a fresh fit begins its start), the other a key
-    committed to a device."""
-    if case == "arrays":
-        return lambda x: x * 2, jnp.ones(4), jnp.ones(4), jnp.ones(8)
-    from dew.nn.kernels.options import shapes_of
-
-    key = jax.random.key(0)
-    return (lambda key: jax.random.normal(key, (4,)), key, shapes_of(key),
-            jax.device_put(jax.random.key(1), jax.devices()[0]))
-
-
 def test_a_bfloat16_decoders_step_compiles_ahead_for_an_a100():
     """A bfloat16 decoder's training step compiles ahead for an A100 (`compile_only_gpus("sm80")`): its
     compile point keys each body's recognition by its equations' parameters, the custom VJP's rules its

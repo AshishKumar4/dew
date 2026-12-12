@@ -1315,8 +1315,7 @@ def mode_evaluation_replicas(args) -> dict:
 
 
 def mode_evaluation_kept(args) -> dict:
-    """A pass of no metrics whose decisions only process 0 is asked to keep (`scored_to`): every rank
-    scores the batches root writes, so the pool meets at each collective and the pass ends."""
+    """Only rank zero requests artifacts, including for the evaluation warmed during fit."""
     import jax
     import jax.numpy as jnp
     import optax
@@ -1341,20 +1340,26 @@ def mode_evaluation_kept(args) -> dict:
     trainer = Trainer(Kept(), optax.sgd(.01), key=jax.random.key(0))
     state, _, _ = trainer.place()
     batch = {"x": np.arange(4, dtype=np.float32)[:, None]}
-    data = Loader(train=lambda partition: iter([batch]), val=lambda partition: iter([batch, batch]),
-                  records=8, batch=4)
+    data = Loader(train=lambda partition: iter([batch, batch]), val=lambda partition: iter([batch, batch]),
+                  records=16, batch=8)
     kept = Path(args.run_dir) / "kept"
     result = Evaluation.run(trainer.objective, state.variables, data.val, key=state.key, loss=True,
                             scored_to=kept if jax.process_index() == 0 else None, mesh=trainer.device_mesh)
-    written = sorted(path.name for path in kept.iterdir()) if kept.is_dir() else []
+
+    class Combined(Kept):
+        def _validation_scores(self, params, batch, step):
+            return self.loss(params, batch, step)[0], self.evaluate(params, batch, step)
+
+    live = Path(args.run_dir) / "live"
+    Trainer(Combined(), optax.sgd(.01), key=0).fit(
+        data, steps=2, eval_every=1, scored_to=live if jax.process_index() == 0 else None)
+    written = sorted(path.name for path in kept.iterdir())
+    assert sorted(path.name for path in (live / "step-1").iterdir()) == written
     return {"scores": result.scalars, "written": written}
 
 
 def mode_evaluation_clocks(args) -> dict:
-    """Each rank evaluates the text-to-image diffusion objective's validation
-    loss from its own clocks, rank 1's ahead of rank 0's: the loss draws its
-    noise and times from the event's key. Every rank reports root's step
-    and identity, and root's scores."""
+    """With different local clocks all ranks must draw evaluation noise and report on root's clock."""
     import jax
     import optax
 
