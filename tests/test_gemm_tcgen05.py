@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 from generation_support import COMPILES_ON_CPU, INTERPRETS
 from reference_error import assert_as_exact
+from test_gemm_template import biased, doubled, scaled_rows
 
 from dew.nn.kernels import gemm, generation, grouped_launch, grouped_matmul, tuning
 from dew.nn.kernels.templates.gemm import mosaic_gpu, mosaic_tgmm, tiling
@@ -181,18 +182,6 @@ def test_a_tcgen05_launch_compiles_within_its_resources(case):
 def the_shared_mainloop_runs_exactly_on_blackwell():
     """`_on_tcgen05` on a B200 or a B300 itself (tests/test_gpu_gemm.py's cell)."""
     _on_tcgen05(interpret=False)
-
-
-def biased(acc, bias):
-    return acc + bias[None, :]
-
-
-def scaled_rows(acc, scale):
-    return acc * scale[:, None]
-
-
-def doubled(acc):
-    return acc, acc * 2
 
 
 EPILOGUES = {
