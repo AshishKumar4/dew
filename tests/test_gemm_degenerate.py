@@ -186,7 +186,7 @@ class NoGroups:
     def operands(self) -> tuple:
         batch = (2,) if self.batched else ()
         shapes = ((*batch, self.rows, self.depth), (0, *batch, self.depth, 128), (*batch, 0))
-        with jax.enable_x64(True) if self.wide else contextlib.nullcontext():
+        with jax.enable_x64(new_val=True) if self.wide else contextlib.nullcontext():
             if self.weak:
                 return jnp.full(shapes[0], 1.0), jnp.full(shapes[1], 1.0), jnp.full(shapes[2], 0)
             return (jnp.ones(shapes[0], self.dtype), jnp.ones(shapes[1], self.dtype),
@@ -225,7 +225,7 @@ def _read(case: NoGroups, way: str, rows, bank, sizes) -> tuple:
         return case.product(rows, bank, sizes)
 
     if way in ("call", "x64"):
-        with jax.enable_x64(True) if way == "x64" else contextlib.nullcontext():
+        with jax.enable_x64(new_val=True) if way == "x64" else contextlib.nullcontext():
             return product(rows, bank), ()
     if way == "jit":
         return jax.jit(product)(rows, bank), ()

@@ -39,8 +39,9 @@ def _held(matrix, values, rows, *, sizes=None, cotangent=None, gpu: str | None =
     for `gpu` (None: the process's own), held to its `values`' float64 product; given a `cotangent`, the rows'
     gradient to that product's transpose rounded once to bfloat16, the rows' dtype within the product."""
     grouped = None if sizes is None else jnp.asarray(sizes, jnp.int32)
+    # Interpreted as the GPU assumed, where one is; a CPU's own route where none is.
     out, gradient = routed(lambda x: gemm.nvfp4_product(x, matrix, grouped, out_dtype=jnp.float32,
-                                                        interpret_on_cpu=True),
+                                                        interpret_on_cpu=gpu is not None),
                            rows, cotangent=cotangent, gpu=gpu, choice=choice, kernel=kernel, **chosen)
     counts = None if sizes is None else np.asarray(sizes)
     np.testing.assert_array_equal(np.asarray(out, np.float64), grouped_truth(rows, values, counts))
