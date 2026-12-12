@@ -824,7 +824,8 @@ class StepCompiler[L, E](Ladder[L, E]):
             return
         fields = record(rung, 'rung')
         climb_to(self.objective, fields)
-        self.xla_defaults = self.xla_defaults or boolean(fields.get("xla_defaults", False), "rung xla_defaults")
+        self.xla_defaults = self.xla_defaults or boolean(
+            fields.get("xla_defaults", False), "rung xla_defaults")
         self.narrow = self.narrow and boolean(fields.get("narrow", True), "rung narrow")
         if (group := fields.get("ns_group")) is not None:
             self.ns_group = integer(group, "rung ns_group")
