@@ -965,6 +965,20 @@ def test_an_nvfp4_operand_at_a_given_tensor_scale_is_the_rule_at_that_scale():
         quantize(x, jnp.full((64,), own.scale))
     # The same rule in one launch, interpreted (its division the software rule's), and its dispatch.
     an_nvfp4_launch_writes_its_quantizers_bytes(interpret=True)
+    # A bound on each matrix's live rows (`live`): the rows past it quantized as zeros, in the launch and in
+    # XLA's arithmetic alike, whichever way the blocks lie, a tensor scale of its own the live rows' alone.
+    from dew.nn.kernels import nvfp4_quantize
+
+    for transpose, live in ((True, 32), (False, 40)):
+        zeroed = jnp.where((jnp.arange(64) < live)[:, None], x, 0)
+        for scale in (own.scale, None):
+            want, bounded = quantize(zeroed, scale, transpose=transpose), quantize(
+                x, scale, transpose=transpose, live=jnp.int32(live))
+            launched = formats.NvFp4Block.packed(*nvfp4_quantize.launch(
+                x, want.scale, transpose=transpose, interpret=True, live=jnp.int32(live)), want.scale)
+            for got in (bounded, launched):
+                for a, b in ((got.codes, want.codes), (got.scales, want.scales)):
+                    np.testing.assert_array_equal(np.asarray(a).view(np.uint8), np.asarray(b).view(np.uint8))
     with generation.assumed("sm90"), generation.chosen(nvfp4_quantize="pallas"), generation.routes() as found:
         jax.eval_shape(lambda x: quantize(x, own.scale), x)
     assert [(each.choice, each.kernel) for each in found] == [("nvfp4_quantize", "pallas")], found

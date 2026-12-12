@@ -38,24 +38,28 @@ QUANTIZE: Op[QuantizeCase] = Op(
 it, else XLA's passes (`formats.NvFp4Block.quantized`)."""
 
 
-def quantized(x: jax.Array, tensor_scale: jax.Array | None, *, transpose: bool
+def quantized(x: jax.Array, tensor_scale: jax.Array | None, *, transpose: bool, live: jax.Array | None = None
               ) -> tuple[jax.Array, jax.Array, jax.Array] | None:
     """`x`'s NVFP4 codes (two a byte, uint8), E4M3 scales and tensor scale from the launch where its
-    selector takes it, as `formats.NvFp4Block.packed` reads them; None where XLA's arithmetic does (a
-    tensor scale of `x`'s own among them). Its derivative is zero, a rounding's."""
+    selector takes it, as `formats.NvFp4Block.packed` reads them (its `live`, the bound past which `x`'s
+    rows read as zeros); None where XLA's arithmetic does (a tensor scale of `x`'s own among them). Its
+    derivative is zero, a rounding's."""
     if tensor_scale is None or not launched(QUANTIZE, x, transpose=transpose):
         return None
     tensor = bits.nvfp4_given_scale(tensor_scale)
-    return (*launch(jax.lax.stop_gradient(x), tensor, transpose=transpose, interpret=interpreted()), tensor)
+    codes, scales = launch(jax.lax.stop_gradient(x), tensor, transpose=transpose, interpret=interpreted(),
+                           live=live)
+    return codes, scales, tensor
 
 
 def launch(x: jax.Array, tensor: jax.Array, *, transpose: bool, interpret: bool, tile: tuple[int, int] = TILE,
-           warps: int = WARPS, over=None) -> tuple[jax.Array, jax.Array]:
+           warps: int = WARPS, over=None, live: jax.Array | None = None) -> tuple[jax.Array, jax.Array]:
     """The launch over `x` (`[..., rows, depth]`) at the fp32 scalar `tensor`, `tile` and `warps`: codes two
     a byte (uint8, the even depth's in the low nibble) and E4M3 scales, `[..., depth / 2]` and
     `[..., depth / 16]`, or with `transpose` blocked along its rows, `[..., depth, rows / 2]` and
     `[..., depth, rows / 16]`; interpreted by Pallas where `interpret`. `over`, the per-element quotient
-    (`bits.nvfp4_blocks`' hook): `quotient`'s where None, or a check's own."""
+    (`bits.nvfp4_blocks`' hook): `quotient`'s where None, or a check's own. `live`, an int32 scalar: each
+    matrix's rows (the last axis but one) from it on read as zeros, every row read where None."""
     depth = x.shape[-1]
     if transpose:
         groups, rows = math.prod(x.shape[:-2]), x.shape[-2]
@@ -65,15 +69,18 @@ def launch(x: jax.Array, tensor: jax.Array, *, transpose: bool, interpret: bool,
         groups, rows = 1, math.prod(x.shape[:-1])
         codes_shape, scales_shape = (rows, depth // 2), (rows, depth // NVFP4.depth)
         laid = x.shape
+    period = x.shape[-2] if x.ndim >= 2 else 1
+    bound = jnp.reshape(jnp.asarray(period if live is None else live, jnp.int32), (1,))
     codes, scales = launches.pallas_call(
-        lambda x_ref, tensor_ref, codes_ref, scales_ref: _quantize(
-            x_ref, tensor_ref, codes_ref, scales_ref, transpose=transpose, rows=rows, tile=tile,
-            over=over or quotient()),
+        lambda x_ref, tensor_ref, live_ref, codes_ref, scales_ref: _quantize(
+            x_ref, tensor_ref, live_ref, codes_ref, scales_ref, transpose=transpose, rows=rows, period=period,
+            tile=tile, over=over or quotient()),
         out_shape=(jax.ShapeDtypeStruct(codes_shape, jnp.uint8),
                    jax.ShapeDtypeStruct(scales_shape, jnp.uint8)),
         grid=(pl.cdiv(groups * rows, tile[0]), pl.cdiv(depth, tile[1])),
         compiler_params=plgpu.CompilerParams(num_warps=warps, num_stages=1), interpret=interpret,
-        name="nvfp4_quantize")(x.reshape(groups * rows, depth), jnp.reshape(tensor, (1,)).astype(jnp.float32))
+        name="nvfp4_quantize")(x.reshape(groups * rows, depth), jnp.reshape(tensor, (1,)).astype(jnp.float32),
+                               bound)
     stored = jax.lax.bitcast_convert_type(scales, NVFP4.scale)
     return (codes.reshape(*laid[:-1], laid[-1] // 2),
             stored.reshape(*laid[:-1], laid[-1] // NVFP4.depth))
@@ -93,16 +100,18 @@ def _e4m3(ratio: jax.Array) -> jax.Array:
     return jnp.clip(ratio, -E4M3_MAX, E4M3_MAX).astype(jnp.float8_e4m3fn)
 
 
-def _quantize(x_ref, tensor_ref, codes_ref, scales_ref, *, transpose: bool, rows: int, tile: tuple[int, int],
-              over):
+def _quantize(x_ref, tensor_ref, live_ref, codes_ref, scales_ref, *, transpose: bool, rows: int, period: int,
+              tile: tuple[int, int], over):
     """One program's tile: its blocks' scales and codes by `bits.nvfp4_blocks`' rule, the codes paired into
     bytes, stored where `launch` lays them (a transposed source's row `n` of group `n // rows` at column
-    `n % rows` of that group's rows of `depth`)."""
+    `n % rows` of that group's rows of `depth`), each matrix's rows (`period` of them) past `live_ref`'s
+    bound read as zeros."""
     total, depth = x_ref.shape
     n = pl.program_id(0) * tile[0] + jnp.arange(tile[0])
     c = pl.program_id(1) * tile[1] + jnp.arange(tile[1])
     held = (n[:, None] < total) & (c[None, :] < depth)
-    x = plgpu.load(x_ref.at[n[:, None], c[None, :]], mask=held, other=0).astype(jnp.float32)
+    live = held & ((n % period) < live_ref[0])[:, None]
+    x = plgpu.load(x_ref.at[n[:, None], c[None, :]], mask=live, other=0).astype(jnp.float32)
     # The blocks along the laid rows' last axis: the source's columns, or its rows transposed.
     laid = x.T if transpose else x
     across, along = laid.shape

@@ -729,10 +729,9 @@ def _nvfp4_backward(out_dtype, interpret, residuals, cotangent):
         # zeroed rows whole scale blocks under the cotangent's given tensor scale, the group's codes and
         # scales the grouped path's.
         live, blocks = one
-        routed = jnp.arange(cotangent.shape[0], dtype=jnp.int32) < live
-        kept = jnp.where(routed[:, None], cotangent, 0)[None]
         d_w = nvfp4_block_product(NvFp4Block.quantized(x, x_scale, transpose=True),
-                                  NvFp4Block.quantized(kept, pulled.scale, transpose=True), blocks,
+                                  NvFp4Block.quantized(cotangent[None], pulled.scale, transpose=True,
+                                                       live=live), blocks,
                                   out_dtype=w.dtype, interpret_on_cpu=interpret)[None]
     else:
         rows = NvFp4Block.quantized(x, x_scale, transpose=True)

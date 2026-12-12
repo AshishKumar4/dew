@@ -565,17 +565,21 @@ class NvFp4Block:
     scale: jax.Array
 
     @classmethod
-    def quantized(cls, x: jax.Array, tensor_scale: jax.Array | None = None, *,
-                  transpose: bool = False) -> "NvFp4Block":
+    def quantized(cls, x: jax.Array, tensor_scale: jax.Array | None = None, *, transpose: bool = False,
+                  live: jax.Array | None = None) -> "NvFp4Block":
         """Apply the tensor scale and the sixteen-value E4M3 block scales in source layout.
-        Only the codes and scales a transposed product reads change orientation."""
+        Only the codes and scales a transposed product reads change orientation. `live`, an int32 scalar:
+        the rows (the last axis but one) from it on read as zeros, a tensor scale of `x`'s own too."""
         from dew.nn.kernels import nvfp4_quantize
 
         x = jnp.asarray(x)
         # One launch where its selector takes the call (`nvfp4_quantize.QUANTIZE`): the same bytes in the
         # accurate forms; the fast forms' division may round a quotient at a code's midpoint otherwise.
-        if (launched := nvfp4_quantize.quantized(x, tensor_scale, transpose=transpose)) is not None:
+        launched = nvfp4_quantize.quantized(x, tensor_scale, transpose=transpose, live=live)
+        if launched is not None:
             return cls.packed(*launched)
+        if live is not None:
+            x = jnp.where((jnp.arange(x.shape[-2], dtype=jnp.int32) < live)[:, None], x, 0)
         blocks, axis = _source_blocks(x, formats_of.NVFP4.depth, transpose)
         values, scales, scale = bits.nvfp4_blocks(blocks.astype(at_least_fp32(x.dtype)), axis, tensor_scale)
         values = values.reshape(x.shape)
