@@ -15,8 +15,10 @@ narrow dtype such as bf16 where the program rounds them,
 dot products with XLA's own dot, not YNNPACK's, which rounds them further
 from exact (not on a TPU, whose libtpu reads XLA_FLAGS too). On CUDA,
 `--xla_gpu_enable_allocator_spatial_partitioning=false` keeps a preallocated
-GPU pool in one piece for a step's temporaries. If you set any of them yourself
-in XLA_FLAGS, your value is kept. A division whose accuracy needs the GPU to
+GPU pool in one piece for a step's temporaries, and
+`--xla_gpu_enable_command_buffer=+WHILE` runs a while loop's trips as a CUDA
+graph's, with no host read of its predicate between them. If you set any of them
+yourself in XLA_FLAGS, your value is kept. A division whose accuracy needs the GPU to
 round to the nearest float asks it in its own program
 (`dew.nn.division.divided_exactly`), the one program compiled so.
 
@@ -63,6 +65,7 @@ from typing import TYPE_CHECKING
 from dew._devices import (
     connect_at_creation as _connect_at_creation,
     dispatch_asynchronously as _dispatch_asynchronously,
+    graph_loops as _graph_loops,
     keep_roundings as _keep_roundings,
     unpartition_gpu_pool as _unpartition_gpu_pool,
 )
@@ -70,6 +73,7 @@ from dew._exports import lookup as _lookup
 
 _keep_roundings()
 _unpartition_gpu_pool()
+_graph_loops()
 _dispatch_asynchronously()
 _connect_at_creation()
 
