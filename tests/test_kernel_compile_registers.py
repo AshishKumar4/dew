@@ -134,10 +134,10 @@ def test_standalone_calls_keep_the_module_order_across_a_nested_jit():
     from dew.nn.kernels.lowered import compiled_alone, kernel_calls
 
     shape = jax.ShapeDtypeStruct((128,), jnp.float32)
-    nested = jax.jit(kc.triton_kernel(lambda row: row * 2, shape, "inner"))
-    direct = kc.triton_kernel(lambda row: row + 1, shape, "outer")
+    nested = jax.jit(kc.triton_kernel(lambda row: row * 2, shape, "inner__l0123456789"))
+    direct = kc.triton_kernel(lambda row: row + 1, shape, "outer__l0123456789")
     lowered = kc.lowered_for(lambda x: direct(nested(x)), (shape,), "sm90")
-    assert [call.name for call in kernel_calls(lowered)] == ["inner", "outer"]
+    assert [assembled.kernel_of(call.name)[0] for call in kernel_calls(lowered)] == ["inner", "outer"]
     clones = compiled_alone(lowered, None, lambda call: True)
     assert clones and [binary.kernel for clone in clones.values() for binary in clone.binaries] == [
         "outer", "inner"]
