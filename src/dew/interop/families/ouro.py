@@ -79,6 +79,7 @@ def _ouro_loop_written(model: CausalTransformer) -> Mapping[str, object]:
     assert model.loop is not None
     threshold = model.loop.exit_threshold
     return {'total_ut_steps': model.loop.steps,
+            'early_exit_step': model.loop.steps - 1 if threshold is None else None,
             'early_exit_threshold': 1.0 if threshold is None else threshold}
 
 

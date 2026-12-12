@@ -170,6 +170,7 @@ from .sessions import (
     Collector,
     Moments,
     Planned,
+    SampledCalls,
     Session,
     SessionSource,
     Snapshot,
@@ -183,11 +184,9 @@ from .sessions import (
     check_truncation,
     local_task_ids,
     pack,
-    placed_advantages,
     planned,
     planned_rows,
     pooled,
-    reference_penalties,
     sampled_values,
     session_metrics,
     varies,
@@ -628,7 +627,7 @@ class RolloutScheduler:
     - `penalized` says each call's reward pays the step's objective's reward-side
       reference penalty (`GRPOObjective.reward_kl`) before the estimator compares
       returns: the packed rows are scored under its reference, the state's frozen
-      starting policy, and repacked with `sessions.reference_penalties`.
+      starting policy, and priced by `sessions.SampledCalls`.
     - `scorer` is the objective that trains on the packed rows: where its model computes a shared prefix
       as each chain's own, as each call packs them (`shares_prefixes(train=True)`), the prompt a group's
       chains begin with is packed once (`pack`'s `share`); None packs each chain whole. `sampled`,
@@ -1132,27 +1131,24 @@ class RolloutScheduler:
 
     def _penalized(self, state: TrainState, mesh, rollouts: Sequence[Session] | None,
                    packed: dict[str, np.ndarray], objective: GRPOObjective) -> dict[str, np.ndarray]:
-        """`packed` with the advantages of rewards that pay the step's `objective`'s reward-side penalty:
-        its rows scored under it at the state's frozen starting policy, the reference, once over the pool's
-        rows, and each first reader's advantages priced again with each call's penalty
-        (`reference_penalties`) and written into the rows laid (`placed_advantages`), which its share's
-        later readers take from it. `rollouts` is None on a later reader."""
+        """Score the frozen reference across the pool. Only first readers own sessions
+        and write new advantages, using the same calls that paid the reference penalty."""
         if state.ema is None:
             raise ValueError("the rewards' reference penalty reads the frozen starting policy, and the "
                              "state holds none; build it from the objective that names the penalty")
         frozen = state.averaged
         # At the progress the proximal column is read at, so the penalty is nil where the weights are alike.
         reference = scored_rows(objective, frozen, packed, Progress(state.updates))
-        shaping = (None if rollouts is None else
-                   reference_penalties(rollouts, packed, reference, objective.reward_kl))
+        calls = None if rollouts is None else SampledCalls(packed)
+        shaping = None if calls is None else calls.penalties(rollouts or (), reference, objective.reward_kl)
         whitening = self._whitening(mesh, rollouts or [], shaping) if self.estimator == "global" else None
 
         def priced() -> dict[str, np.ndarray]:
-            if rollouts is None:
+            if calls is None or rollouts is None:
                 return packed
             values = advantages(rollouts, self.estimator, truncation=self.truncation, credit=self.credit,
                                 overlong=self.overlong, shaping=shaping, whitening=whitening)
-            return {**packed, ADVANTAGES_KEY: placed_advantages(packed, values)}
+            return {**packed, ADVANTAGES_KEY: calls.placed(values)}
 
         packed = _within(mesh, "reference penalty", priced)
         return packed if mesh is None else first_reader_batch(mesh, packed)
