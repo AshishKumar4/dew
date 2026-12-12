@@ -694,9 +694,7 @@ class KernelOp(tokamax.Op):
             if config is None:
                 raise self.exhausted(ba)
         else:
-            config = self.completed(ba, config)
-            if not self.pinnable(ba, config):
-                raise Unpinnable(type(self).__name__, config, self.unpinnable(ba, config))
+            config = self._checked(ba, self.completed(ba, config))
         # The launch runs on its bound arguments (the facts a template's `bind` states from its operands, as
         # its key reads them); its kernels carry it in their names, so a compile's reports name it
         # (`report.launching`).
@@ -756,54 +754,43 @@ class KernelOp(tokamax.Op):
 
     def taken(self, ba: tokamax.BoundArguments, *, keyed: tokamax.BoundArguments | None = None,
               admission: tuning_evidence.Admission | None = None) -> Hashable | None:
-        """The config a call of `ba` takes: a pin, a tuned pick the call's shapes take, else its derived
-        config as certification holds it (`_certified`); None where certification refuses every config the
-        derivation offers, which a template's eligibility reads (`Template.holds`) so its route takes another
-        implementation before the call. Certification is asked once a config a process (`report.certified`'s
-        record), so the call's own taking after its route's asks no compile again."""
+        """An explicit pin precedes a measured pick. Only a derivation is certified here."""
         if (pin := self.pinned(ba)) is not None:
-            # A pin holds for the call's own shapes, as an explicit config does (`__call__`).
-            if not self.pinnable(ba, pin):
-                raise Unpinnable(type(self).__name__, pin, self.unpinnable(ba, pin))
-            return pin
-        pick = _pick(self, self.keyed(ba) if keyed is None else keyed, admission) if _READING.get() else None
-        # A pick measured at another shape of its key the launch's own shapes cannot take is not taken.
-        if pick is not None:
-            config = self.completed(ba, pick.fastest_config)
-            if self.pinnable(ba, config):
-                return config
+            return self._checked(ba, pin)
+        if _READING.get():
+            pick = _pick(self, self.keyed(ba) if keyed is None else keyed, admission)
+            if (selected := self._measured_pick(ba, pick)) is not None:
+                return selected
         derived = self.remaining(ba)
         return None if derived is None else self._certified(ba, derived)
+
+    def _checked(self, ba: tokamax.BoundArguments, config: Hashable) -> Hashable:
+        if not self.pinnable(ba, config):
+            raise Unpinnable(type(self).__name__, config, self.unpinnable(ba, config))
+        return config
+
+    def _measured_pick(self, ba: tokamax.BoundArguments, pick: Timings | None) -> Hashable | None:
+        """A timed bucket's winner can be illegal at a particular caller's shape."""
+        if pick is None:
+            return None
+        config = self.completed(ba, pick.fastest_config)
+        return config if self.pinnable(ba, config) else None
 
     def _certified(self, ba: tokamax.BoundArguments, config: Hashable, *,
                    offered: Callable[[], Hashable | None] | None = None,
                    decided: Hashable | None = None) -> Hashable | None:
-        """The derived `config`, or, where its kernels, assembled alone, spill (`report.certified`), each
-        refused (`report.refuse_launch`), its misses recorded (`report.missed`: stepped where the next was
-        derived), and the next in turn: a holding rung of it (`_climbed`), else the first holding config
-        `offered` now (by default its derivation's `remaining`); `decided` uncertified (recorded as stepped)
-        where `offered` steps back to that already-decided terminal offer; None where nothing is offered past
-        the refused. A refused config offered again is kept, left to its program's compile (`report.settled`);
-        where its derivation `keeps` it, no program traced or lowered afresh for it (`report.keep_refusal`).
-        A pinned or tuned pick is a measured choice, not certified here: its program's compile reads it."""
+        """Follow the launch's ordered offers, climbing each one's resource rungs first.
+        A repeated offer is left to the program. A terminal offer already decided is final."""
         offered = offered or functools.partial(self.remaining, ba)
         seen = set()
         while config not in seen and (spilling := report.certified(self, ba, config)):
-            seen.add(config)
-            report.refuse_launch(self, ba, config, report.spilled(spilling))
-            # Each refused config stepped to the next refused one; the last, to its held rung or the offer.
-            climbed, held = self._climbed(ba, config, spilling, seen)
-            refused = [(config, spilling), *climbed]
-            if held is None:
-                refused += self._spanned(ba, config, spilling, seen)
-            stepped = held if held is not None else offered()
-            for (refusal, its), later in zip(refused, [*refused[1:], None], strict=True):
-                report.missed(self, ba, refusal, its, stepped=later is not None or (
-                    stepped is not None and stepped not in seen))
-            if stepped is None:
-                return None
-            if decided is not None and stepped == decided:
-                return decided
+            refused, held = self._climbed(ba, config, spilling, seen)
+            stepped = offered() if held is None else held
+            for index, (rung, kernels) in enumerate(refused):
+                advanced = index + 1 < len(refused) or (stepped is not None and stepped not in seen)
+                report.missed(self, ba, rung, kernels, stepped=advanced)
+            if stepped is None or stepped == decided:
+                return stepped
             config = stepped
         if config in seen and self.keeps(ba, config):
             report.keep_refusal(self, ba, config)
@@ -813,29 +800,10 @@ class KernelOp(tokamax.Op):
         """The configs below a refused `config` whose kernels spill too where both `config`'s and the last's
         do: `config`'s fields at each smaller block its derivation's own walk takes, within `config`'s
         register cap and residency (ptxas is not monotone across caps), largest first; none unless the
-        launch states them (`_spanned`), which only launches with ladders measured monotone do."""
+        launch declares this monotonicity."""
         del ba, config
         return ()
 
-    def _spanned(self, ba: tokamax.BoundArguments, config: Hashable, spilling: tuple, seen: set
-                 ) -> list[tuple[Hashable, tuple]]:
-        """After `config` spilled (`spilling`), its ladder's last rung (`ladder`) certified, and where it
-        spills too every rung between refused unasked: inferred from a launch's spilling being monotone in its
-        block within one cap and residency; a wrong inference costs a tile, never a result. Where the last
-        holds or cannot be certified, nothing is inferred and the derivation walks the rungs in turn; the
-        last's refusal returned for its miss (`_certified`'s), the rungs inferred refused for `config`'s
-        kernels."""
-        rungs = [rung for rung in self.ladder(ba, config) if rung not in seen]
-        if len(rungs) < 2:
-            return []
-        last = rungs[-1]
-        found = report.certified(self, ba, last)
-        if not found:
-            return []
-        for rung, kernels in ((last, found), *((rung, spilling) for rung in rungs[:-1])):
-            seen.add(rung)
-            report.refuse_launch(self, ba, rung, report.spilled(kernels))
-        return [(last, found)]
 
     def remaining(self, ba: tokamax.BoundArguments) -> Hashable | None:
         """The config the launch's derivation offers `ba` now, its refusals read (`_get_heuristics_config`'s);
@@ -873,21 +841,29 @@ class KernelOp(tokamax.Op):
 
     def _climbed(self, ba: tokamax.BoundArguments, config: Hashable, spilling: tuple, seen: set
                  ) -> tuple[list[tuple[Hashable, tuple]], Hashable | None]:
-        """`config`'s rungs (`rungs`), its kernels `spilling`, certified in turn until one holds, each taken
-        by `_certified` whatever its launch offers; each rung before it refused, returned with its spilling
-        kernels for its misses (`_certified`'s), beside the rung that held (None where none did). Unthreaded:
-        certification (trace, Mosaic GPU lowering) is GIL-holding Python, so threads add no parallelism.
-        A rung whose `report.certified` is None never holds: refused for the kernels that spilled at `config`.
-        Rungs are asked, not computed: the assembler reports whether a config holds, never what it needs."""
+        """Record each measured miss with its own spill roles, in order.
+        An unassemblable rung inherits the original kernel names without a role claim.
+        Only a declared monotone ladder can infer intermediate refusals from both ends."""
         refused = []
-        named = {binary.kernel for binary in spilling}
+
+        def reject(rung, kernels):
+            seen.add(rung)
+            names = report.spilled(kernels) if kernels else {binary.kernel for binary in spilling}
+            report.refuse_launch(self, ba, rung, names)
+            refused.append((rung, kernels or ()))
+
+        reject(config, spilling)
         for rung in self.rungs(ba, config):
             found = report.certified(self, ba, rung)
             if found == ():
                 return refused, rung
-            seen.add(rung)
-            report.refuse_launch(self, ba, rung, report.spilled(found) if found else named)
-            refused.append((rung, found or ()))
+            reject(rung, found)
+        lower = [rung for rung in self.ladder(ba, config) if rung not in seen]
+        if len(lower) >= 2 and (last := report.certified(self, ba, lower[-1])):
+            reject(lower[-1], last)
+            for rung in lower[:-1]:
+                seen.add(rung)
+                report.refuse_launch(self, ba, rung, report.spilled(spilling))
         return refused, None
 
     def variants(self, ba: tokamax.BoundArguments) -> tuple[Hashable, ...]:
@@ -1683,16 +1659,11 @@ _CHOICE = ("priced", "choice")
 
 _KEPT_IN: contextvars.ContextVar[str | None] = _cache.untraced(
     contextvars.ContextVar("verdicts_kept_in", default=None))
-"""The directory a block keeps the verdicts in in place of the compilation cache's (`verdicts_kept_in`)."""
 
 
-@contextlib.contextmanager
-def verdicts_kept_in(directory: str) -> Iterator[None]:
-    """Certification's verdicts and the derived choices kept in `directory` for the block instead of beside
-    the compilation cache (`_records_dir`): a store of their own, the compilation cache itself untouched;
-    the block's context's alone (its replays' workers copy it, `report.capture`)."""
-    with _records.scoped(_KEPT_IN, directory):
-        yield
+def verdicts_kept_in(directory: str) -> contextlib.AbstractContextManager[None]:
+    """Redirect this block's certification and choice records without moving JAX's own cache."""
+    return _records.scoped(_KEPT_IN, directory)
 
 
 def _records_dir(target: str) -> str:
@@ -1738,17 +1709,18 @@ def _write_record(directory: str, kind: str, key: str, key_field: str, value_fie
     written_once(path, record)
 
 
-def _stored_record(directory: str, kind: str, key: str) -> _records.JSON:
+def _stored_record(directory: str, kind: str, key: str) -> JSON:
+    """Only immutable hits are shared. Check for a new refusal even after an acceptance."""
     address = directory, kind, key
     with _LOADING:
         if address in _RECORDS:
             return _RECORDS[address]
     fields = _CHOICE if kind == PRICED else _VERDICT
     found = _read_record(*address, *fields)
-    if found is not None:
-        with _LOADING:
-            _RECORDS[address] = found
-    return found
+    if found is None:
+        return None
+    with _LOADING:
+        return _RECORDS.setdefault(address, found)
 
 
 type _Verdict = dict[str, tuple[str, assembled.Binary]]
@@ -1792,7 +1764,7 @@ def _verdict(target: str, key: str, measured: _Verdict | None = None) -> _Verdic
 
 
 def stored_verdict(target: str, key: str) -> _Verdict | None:
-    """The prevailing certification, or None when this checkout must decide it afresh."""
+    """Read the prevailing verdict, checking refusals first."""
     return _verdict(target, key)
 
 
@@ -2181,10 +2153,7 @@ def _effective(call: Observed) -> Hashable | None:
             pick = _usable(stored, [call]) if isinstance(stored, Timings) else None
         else:
             pick = _pick(call.op, call.keyed)
-        if not pick:
-            return None
-        config = call.op.completed(call.arguments, pick.fastest_config)
-        return config if call.op.pinnable(call.arguments, config) else None
+        return call.op._measured_pick(call.arguments, pick)
 
 
 def _timings_of(observed: Observed) -> Timings | None:

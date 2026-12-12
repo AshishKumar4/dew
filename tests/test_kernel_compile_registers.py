@@ -137,29 +137,20 @@ def test_a_cold_mosaic_program_is_assembled_once_by_each_toolchain(monkeypatch):
 
 @lowers("sm80")
 def test_compile_mosaic_kernels_reports_both_xla_uniquified_triton_cubins():
-    """Row 7263: two Pallas-Triton calls sharing one launch-tagged kernel name with distinct shapes force
-    XLA to emit a uniquified second cubin (`__1`); `compile_mosaic_kernels` reports both distinct cubins
-    with zero unread fields and zero spills."""
-    from dew.nn.kernels import generation
+    """Distinct Triton shapes with the same tagged name must retain both cubins."""
+    shapes = tuple(jax.ShapeDtypeStruct((n,), jnp.float32) for n in (128, 256))
 
-    def program(a, b):
-        def call(x):
-            return kc.triton_kernel(lambda row: row + 1.0, x, "probe__l0123456789")(x)
-        return call(a), call(b)
+    def program(*xs):
+        return tuple(kc.triton_kernel(lambda row: row + 1.0, x, "probe__l0123456789")(x) for x in xs)
 
-    a = jax.ShapeDtypeStruct((128,), jnp.float32)
-    b = jax.ShapeDtypeStruct((256,), jnp.float32)
-    with generation.assumed("sm80"):
-        found = kc.compile_mosaic_kernels([KernelCase("uniquified", lambda: (program, (a, b)))], "sm80")
+    found = kc.compile_mosaic_kernels([KernelCase("uniquified", lambda: (program, shapes))], "sm80")
+    assert not kc.mosaic_failures(found)
     kernels = [k for k in found[0]["kernels"] if k["kind"] == "triton"]
-    assert len(kernels) == 2, kernels
-    assert {k["index"] for k in kernels} == {None, "1"}, kernels
-    assert all(k["kernel"] == "probe" and k["launch"] == "0123456789" for k in kernels), kernels
-    assert all(not k["unread"] for k in kernels), kernels
-    assert kc.mosaic_failures(found) == []
-    # Certification must retain both binaries too. One clean sibling cannot clear another's spill.
-    lowered = kc.lowered_for(program, (a, b), "sm80")
-    certified, _, _ = report._assembled_launch(lowered, generation.compile_only_gpus("sm80")[0])
+    assert len(kernels) == 2 and {k["index"] for k in kernels} == {None, "1"}
+    assert all((k["kernel"], k["launch"]) == ("probe", "0123456789") and not k["unread"]
+               for k in kernels)
+    lowered = kc.lowered_for(program, shapes, "sm80")
+    certified, _, _ = report._assembled_launch(lowered, kc.compile_only_gpus("sm80")[0])
     assert {binary.index for _, binary in certified.values()} == {None, "1"}
     assert len(_cloned(lowered)) == 2
 
@@ -188,14 +179,13 @@ def test_standalone_calls_keep_the_module_order_across_a_nested_jit():
 @lowers("sm90")
 def test_a_shared_kernel_name_preserves_both_compilers_binaries(tmp_path):
     from dew.nn.kernels import tuning
-    from dew.nn.kernels.generation import compile_only_gpus
 
     shape = jax.ShapeDtypeStruct((128, 128), jnp.float32)
     name = "probe__l0123456789"
     copy = kc.staged_copy(shape.shape, shape.dtype, name=name)
     add = kc.triton_kernel(lambda row: row + 1.0, shape, name)
     lowered = kc.lowered_for(lambda x: copy(add(x)), (shape,), "sm90")
-    device = compile_only_gpus("sm90")[0]
+    device = kc.compile_only_gpus("sm90")[0]
     certified, _, _ = report._assembled_launch(lowered, device)
     for entries in ([binary for _, binary in certified.values()], _cloned(lowered)):
         assert {(entry.kind, entry.kernel, entry.launch) for entry in entries} == {
@@ -229,9 +219,8 @@ def test_report_binaries_distinguishes_sm100_tmem_mosaic_cubins_from_non_tmem_tr
         return _persisted_products(x, w, family=family, interpret=False), doubled(y)
 
     exe = kc.lowered_for(both, (*args, row), "sm100").compile()
-    raw = assembled.binaries(exe)
+    entries = assembled.carried_entries(assembled.executable_thunks(exe))
+    raw = assembled.decoded_entries(entries, decoded=False)
     assert {b.kind for b in raw} == {"mosaic_gpu", "triton"} and all(b.uses_tmem is None for b in raw)
-    decoded = assembled.binaries(exe, decoded=True)
-    assert any(b.uses_tmem is True and b.kind == "mosaic_gpu" for b in decoded)
-    triton = [b for b in decoded if b.kind == "triton"]
-    assert triton and all(b.uses_tmem is False for b in triton)
+    assert {(b.kind, b.uses_tmem) for b in assembled.decoded_entries(entries, decoded=True)} == {
+        ("mosaic_gpu", True), ("triton", False)}

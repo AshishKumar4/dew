@@ -11,6 +11,7 @@ It reads the standard library alone, so a tool loads it by its path without impo
 
 import ast
 import contextlib
+import itertools
 import re
 import threading
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
@@ -18,7 +19,7 @@ from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 _IMPORTERS = frozenset({"import_module", "__import__"})
 _LOADERS = frozenset({"spec_from_file_location", "exec_module", "run_path", "run_module"})
 _SPECIAL = frozenset({"sys", "importlib", "builtins"})
-_SCAN_MARKERS = tuple(name.encode() for name in (*_IMPORTERS, *_LOADERS))
+_SCAN_NAMES = _IMPORTERS | _LOADERS | {"getattr"}
 _NON_ASCII_RUN = re.compile(rb"[\x80-\xff]+")
 _LINE_BREAK = re.compile(rb"\r\n|\r|\n")
 _LEAF_FIELDS = frozenset({
@@ -227,12 +228,7 @@ class Walk:
                         found.visit_Import(node)
                     else:
                         found.visit_ImportFrom(node)
-                # Without a package/special alias, non-default importer binding, or dynamic-import token in
-                # ASCII-identifier source, expression scanning can add no module, site, or lookup.
-                if (found.aliases or len(found.importers) > 1
-                        or raw is None or not _ascii_identifiers(raw)
-                        or any(marker in raw for marker in _SCAN_MARKERS)):
-                    found.scan(tree.body)
+                found.scan(tree.body, raw)
             finally:
                 looked = frozenset(self._looking.pop())
                 tables_used = tuple(self._using_tables.pop())
@@ -615,9 +611,17 @@ class _Imports:
                     if escaped and found == f"{module}.{stated}":
                         self.whole(found)
 
-    def scan(self, stmts: list[ast.stmt]) -> None:
-        """Iterative pre-order scan of `stmts` (imports already bound in pass 1), matching `ast.NodeVisitor`
-        semantics without `iter_fields` overhead."""
+    def scan(self, stmts: list[ast.stmt], source: bytes | None) -> None:
+        """Scan expressions in AST order. A statement without a name we can resolve contains
+        no import use. Only skip it when its source spells every identifier literally."""
+        offsets: list[int] = []
+        if source is not None and _ascii_identifiers(source):
+            if (not self.aliases and len(self.importers) == 1
+                    and not any(name.encode() in source for name in _SCAN_NAMES)):
+                return
+            offsets = list(itertools.accumulate(map(len, source.splitlines(keepends=True)), initial=0))
+        pattern = None
+        alias_count = -1
         pop_within = ast.Pass()
         stack: list[ast.AST] = list(reversed(stmts))
         aliases = self.aliases
@@ -654,6 +658,16 @@ class _Imports:
                 stack.extend(reversed(node.args))
                 stack.append(node.func)
                 continue
+            if offsets and isinstance(node, ast.stmt) and node.end_lineno is not None:
+                # Assignments below can introduce another alias. A decorator precedes the
+                # definition's lineno, so keep the whole definition in that case.
+                if alias_count != len(aliases):
+                    alias_count = len(aliases)
+                    names = _SCAN_NAMES.union(aliases, importers)
+                    pattern = re.compile(b"|".join(re.escape(name.encode()) for name in names))
+                if (not getattr(node, "decorator_list", None) and pattern is not None and source is not None
+                        and not pattern.search(source, offsets[node.lineno - 1], offsets[node.end_lineno])):
+                    continue
             if isinstance(node, ast.Assign):
                 if (len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
                         and isinstance(node.value, (ast.Name, ast.Attribute, ast.Call))

@@ -757,31 +757,24 @@ def test_a_compiled_program_whose_binaries_cannot_be_read_is_uninspected():
 
 
 def _triton_launch(kernel, shape: tuple[int, int], name: str, *, warps: int):
-    """A program of one Pallas-Triton launch of `kernel` over an fp32 block of `shape`, named `name`, at
-    `warps` warps, for a compile-only H100: a maker of its lowering and its mesh."""
+    from kernel_compile import lowered_for
+
     block = jax.ShapeDtypeStruct(shape, jnp.float32)
-
-    def program(x):
-        return pl.pallas_call(kernel, out_shape=block, grid=(1,), name=name,
-                              compiler_params=pltriton.CompilerParams(num_warps=warps, num_stages=1))(x)
-
-    devices = _device("sm90")
-    spec = jax.ShapeDtypeStruct(shape, jnp.float32, sharding=NamedSharding(devices, PartitionSpec()))
-    return (lambda: jax.jit(program).trace(spec).lower()), devices
+    program = pl.pallas_call(kernel, out_shape=block, grid=(1,), name=name,
+                             compiler_params=pltriton.CompilerParams(num_warps=warps, num_stages=1))
+    return functools.partial(lowered_for, program, (block,), "sm90"), _device("sm90")
 
 
 def _paired(launch):
-    """A compile-only H100's mesh, a maker of one paired SwiGLU step through `launch` (a function of its own
-    each call, which JAX's trace cache keys anew), and its operands placed on the mesh."""
+    """Give each relowering a fresh jit so that JAX sees the current refusal snapshot."""
     devices = _device("sm90")
-    operands = paired_inputs(devices, ROWS, FEATURES, WIDTH, EXPERTS)
 
     def made():
         def stepped(x, gate, up):
             return paired_projection(launch, x, gate, up)
         return stepped
 
-    return devices, made, operands
+    return devices, made, paired_inputs(devices, ROWS, FEATURES, WIDTH, EXPERTS)
 
 
 def _paired_step(launch):
@@ -834,24 +827,6 @@ def test_a_launch_spilling_at_two_configs_steps_down_alone_and_its_program_compi
     assert compiles.count == 1
 
 
-def _aside(devices, lowered_first, relowered):
-    """`report.lowered_aside` of a lowering's first call `lowered_first` and its retry `relowered` over
-    `devices`, its launches certified aside on a compile-only H100 within a `refusals` scope of its own and
-    over a verdict store of its own (`tuning.verdicts_kept_in`): its misses, its refused launches and the
-    retries it made. A host's store keeps
-    an earlier run's verdict of the same launch, which certification reads in place of compiling it again, so
-    a second run on the host retried nothing (row 12915)."""
-    retries: list[int] = []
-
-    def retried():
-        retries.append(1)
-        return relowered()
-
-    with _on_an_h100(devices, store=True):
-        report.lowered_aside(lowered_first, retried, lambda value: value)
-        return report.misses(), report.refused_launches(), retries
-
-
 class UncountedTwice(Uncounted):
     """`Uncounted` as a launch of its own identity: a process certifies a launch once (`report._CERTIFIED`),
     so one an earlier test certified would read its verdict, its retry never taken."""
@@ -873,7 +848,15 @@ def test_a_launch_taken_in_two_recordings_of_one_aside_block_records_its_miss_in
                 value = lowered()
         return value
 
-    misses, _, retries = _aside(devices, twice, lowered)
+    retries = []
+
+    def retraced():
+        retries.append(1)
+        return lowered()
+
+    with _on_an_h100(devices, store=True):
+        report.lowered_aside(twice, retraced, lambda value: value)
+        misses = report.misses()
     assert misses and all(miss.stepped for miss in misses) and retries, (misses, retries)
     assert [tuple(recorded.missed) for recorded in queued] == [misses, misses], queued
 
@@ -920,18 +903,13 @@ class Reoffered(Unread):
         return self.offered_again(ba, config)
 
 
-class ReofferedUntilAnother(Uncounted):
-    """`Reoffered` until a compile has refused it at a second tile: its derivation then reads its refusals,
-    stepping past both, as one whose offer reads its refusals together does."""
+class ReofferedUntilAnother(Reoffered):
+    """Only read refusals once a second tile has also been refused."""
 
     def remaining(self, ba):
         if len(report.refused_launches()) < 2:
-            with report.reading(()):
-                return super().remaining(ba)
-        return super().remaining(ba)
-
-    def keeps(self, ba, config):
-        return self.offered_again(ba, config)
+            return super().remaining(ba)
+        return Uncounted.remaining(self, ba)
 
 
 @COMPILE_ONLY
@@ -1252,13 +1230,8 @@ def test_a_launchs_rungs_traced_under_a_compile_only_gpus_mesh_are_certified_on_
 @lowers("sm90")
 @pytest.mark.parametrize("constant", [False, True], ids=["no-constant", "a-constant"])
 def test_an_executable_carries_each_mosaic_and_triton_kernels_binary_once(constant):
-    """A program of a Pallas-Triton launch feeding a Mosaic GPU kernel and an XLA fusion, compiled for an
-    H100, with or without a constant: `assembled.binaries` reads the launch once, its cubin from its custom
-    kernel's proto (a program holding a constant gives every thunk that constant's module alone as its
-    binary, which states no registers: row 3858), and the Mosaic kernel once, from its kernel proto, each
-    stating its registers; the fusion, whose thunk carries its cubin too, names no launch and is no
-    template's."""
-    from kernel_compile import staged_copy
+    """An XLA fusion's cubin is unrelated to either Pallas launch, even beside a constant."""
+    from kernel_compile import lowered_for, staged_copy
 
     def added(x_ref, y_ref, o_ref):
         o_ref[...] = x_ref[...] + y_ref[...]
@@ -1272,10 +1245,7 @@ def test_an_executable_carries_each_mosaic_and_triton_kernels_binary_once(consta
                                   compiler_params=pltriton.CompilerParams(num_warps=4, num_stages=1))(x, y)
         return jnp.concatenate([copy(launched), jnp.sin(x) + table]).sum(axis=1)
 
-    devices = _device("sm90")
-    spec = jax.ShapeDtypeStruct((128, 128), jnp.float32, sharding=NamedSharding(devices, PartitionSpec()))
-    with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90")):
-        compiled = jax.jit(program).trace(spec, spec).lower().compile()
+    compiled = lowered_for(program, (shape, shape), "sm90").compile()
     found = assembled.binaries(compiled)
     assert len(found) == 2 and all(binary.registers > 0 and not binary.spills for binary in found)
     launched = [(binary.kernel, binary.launch) for binary in found if binary.launch]
