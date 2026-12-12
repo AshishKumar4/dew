@@ -35,7 +35,6 @@ from dew.data.pipeline import (
 )
 from dew.data.plan import fingerprint, identified, structured
 
-
 type _Corpus = tuple[str, tuple[int, ...]]
 
 
