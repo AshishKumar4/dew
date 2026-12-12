@@ -344,7 +344,7 @@ def priced(case: GatedCase) -> str:
     call (grouped, biased, unpaired, of unlike projections, or of no hook made from an activation). Held
     receipts: on par with apart at a 4B MLP's microbatch on a Hopper GPU, the wide form on an Ampere one;
     behind in forward at a larger microbatch, on par in training. The price is shared by every layer of
-    one activation, shape, dtype and precision on one target (`_paired_cheaper`)."""
+    one activation, epilogue form, shape, dtype and precision on one target (`_paired_cheaper`)."""
     from dew.algebra.cost import pricing_key
 
     if (case.grouped or case.kernels is None or case.hook is None or case.gated is None or case.biased

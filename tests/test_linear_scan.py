@@ -349,8 +349,8 @@ def test_the_templates_doubling_is_the_systems_inverse(size):
 
 
 class _Rows(list):
-    """A chunk's per-token value blockwise: each block's rows, the raw token it is, the token whose rows read the
-    state, and whether each block's value is the part a token's decay scales elementwise."""
+    """A chunk's per-token value blockwise: each block's rows, the raw token it is, the token whose rows read
+    the state, and whether each block's value is the part a token's decay scales elementwise."""
 
     def __init__(self, blocks, token=None, read=None, inner=False):
         super().__init__(blocks)
@@ -362,9 +362,9 @@ class _Out(tuple):
 
 
 def _blocked(expr, chunk: dict, bound: dict):
-    """A chunk identity's right side over one block or two of symbolic sizes, each operand a matrix symbol of its
-    block and every decay relative to its block's start (`_BLOCKWISE`); a pair across the split decayed through
-    it."""
+    """A chunk identity's right side over one block or two of symbolic sizes, each operand a matrix symbol of
+    its block and every decay relative to its block's start (`_BLOCKWISE`); a pair across the split decayed
+    through it."""
     expr = _inner(expr)
     if isinstance(expr, decl.UnboundVarDecl):
         return bound[expr.name]
@@ -399,8 +399,8 @@ class _Across(str):
 
 
 def _decayed_to(chunk: dict, rows: _Rows, part: str):
-    """`rows` decayed to each token (`times` the chunk's `entering` decay): along the values elementwise, along
-    the keys as a scalar's commuting decay, forward from the block's start, or a write's rows decayed
+    """`rows` decayed to each token (`times` the chunk's `entering` decay): along the values elementwise,
+    along the keys as a scalar's commuting decay, forward from the block's start, or a write's rows decayed
     `to_last`; the second block's led by the first's whole."""
     if isinstance(part, _Across):
         return _across(chunk, rows, part)
@@ -594,8 +594,8 @@ def test_every_chunk_identitys_right_side_composes_over_two_blocks_of_any_sizes(
                                                                                  values_read, across, before,
                                                                                  erased):
     """Each chunk identity's right side, evaluated blockwise at symbolic sizes, over `m + n` tokens equals its
-    first `m` tokens' followed by its last `n`'s: with the identity at one token, every declared identity holds
-    at every chunk size (the induction of docs/design/algebra.md §6.9)."""
+    first `m` tokens' followed by its last `n`'s: with the identity at one token, every declared identity
+    holds at every chunk size (the induction of docs/design/algebra.md §6.9)."""
     identities = _form_identities(corrects, per_key, values_read, across, before, erased)
     composed = [rule for rule in identities if _name(_inner(rule.lhs)) in ("plain", "loop")]
     assert len(composed) == 1 + corrects
