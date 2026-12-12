@@ -906,12 +906,13 @@ def test_each_triton_program_compiles_within_its_block(generation_name):
                 _compiled(KernelCase(
                     f"fp32-route-{width}-{'packed' if packed else 'row'}",
                     lambda ops=(q_w, k_w, k_w), d=docs: (
-                        lambda q, k, v: scaled_dot_product_attention(
-                            q, k, v, causal=True, segment_ids=d, implementation="template"), ops)),
+                        lambda a, b, c: scaled_dot_product_attention(
+                            a, b, c, causal=True, segment_ids=d, implementation="template"), ops)),
                     "sm90", rec, directory, decoded=False)
             assert "error" not in rec and "shared" not in rec, (width, packed, rec)
             kernels = [b["kernel"] for b in rec["binaries"]]
-            assert all(k.startswith("attention_forward") for k in kernels) and (kernels or rec["thunks"])
+            assert all(name.startswith("attention_forward") for name in kernels) and (
+                kernels or rec["thunks"])
             assert not [(b["kernel"], b["frame"]) for b in rec["binaries"] if b["frame"]], rec
 
 
