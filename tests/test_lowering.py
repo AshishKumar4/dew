@@ -221,8 +221,8 @@ def _norm_step(rows: int, width: int = 256, epilogue=None):
                   jax.ShapeDtypeStruct((width,), jnp.float32))
 
 
-def _swiglu_step(rows: int):
-    """A feed-forward's fused SiLU product over `[2, rows / 2, 512]`."""
+def _swiglu_step(rows: int, width: int = 512):
+    """A feed-forward's fused SiLU product over `[2, rows / 2, width]`."""
     from dew.nn.kernels import norm_swiglu
 
     def loss(gate, up):
@@ -233,7 +233,7 @@ def _swiglu_step(rows: int):
                                axes=("activation_batch", "activation_length", "activation_mlp"))
         return y.astype(jnp.float32).sum()
 
-    shaped = jax.ShapeDtypeStruct((2, rows // 2, 512), jnp.bfloat16)
+    shaped = jax.ShapeDtypeStruct((2, rows // 2, width), jnp.bfloat16)
     return loss, (shaped, shaped)
 
 
@@ -403,10 +403,11 @@ def _mamba1_lowered(generation_name: str, layers: int = 1):
         return tuning.tune(lower)
 
 
-@pytest.mark.parametrize("step", [lambda rows: _norm_step(rows, 2048), _swiglu_step], ids=["norm", "swiglu"])
+@pytest.mark.parametrize("step", [lambda rows: _norm_step(rows, 2048), lambda rows: _swiglu_step(rows, 2048)],
+                         ids=["norm", "swiglu"])
 def test_two_layers_of_a_row_kernel_lower_its_launches_once(step):
     """Two same-shape layers of a fused row op, forward and backward, lowered for an H100 at a width whose
-    tiles are whole: its launches are as many as one layer's, which both layers call
+    tiles are whole, Mosaic GPU's warpgroups launching them: as many as one layer's, which both layers call
     (`tuning.lowered_once`)."""
     loss, args = step(384)
 
@@ -416,7 +417,7 @@ def test_two_layers_of_a_row_kernel_lower_its_launches_once(step):
         return _kernel_launches(stacked, args, "sm90", 1, ("rms_norm", "swiglu"))[0]
 
     one = launched(1)
-    assert one and len(launched(2)) == len(one)
+    assert any(call.kind == "mosaic_gpu" for call in one) and len(launched(2)) == len(one)
 
 
 def test_a_norm_then_an_activation_lowers_its_reverse_inside_a_steps_gradient():
