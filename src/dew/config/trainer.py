@@ -473,8 +473,8 @@ class TrainerConfig:
 
     def source_placement(self, *, frozen: bool) -> SourcePlacement:
         """Where a run that starts from a source (`Pretrained.load`) reads it: the load's keywords,
-        `frozen` where the run keeps the source as it is (an adapter trained over it). A run that
-        resumes reads no weights (`resumes`), as its checkpoint holds them. A frozen source is read onto
+        `frozen` where the run keeps the source as it is (an adapter trained over it). Preparing an
+        ahead compilation or a resume needs only shapes and dtypes. A frozen source is read onto
         this run's mesh, sharded as its layout shards the state, each process reading its devices'
         shards, and the start takes those arrays as they are (`Trainer.place`): the run and its
         objective hold one copy. A source the run trains stays on the host, as its start copies the

@@ -118,7 +118,8 @@ def tokenizer_of(processor: TaskProcessor | None) -> Tokenizer | None:
             Processor(reference=PreTrainedTokenizerBase() as tokenizer)
             | Processor(reference=ProcessorMixin(tokenizer=PreTrainedTokenizerBase() as tokenizer))
         ):
-            return HFTokenizer(str(tokenizer.name_or_path), local_files_only=True)
+            return HFTokenizer(str(tokenizer.name_or_path), local_files_only=True,
+                               trust_remote_code=processor.tokenizer_code)
         case _:
             return None
 

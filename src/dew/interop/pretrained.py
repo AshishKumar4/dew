@@ -558,13 +558,10 @@ class Pretrained(decoders.ReleaseRecord):
         `subfolder` selects a folder within the resolved snapshot; decision releases
         are assembled from their declared backbone and head components.
 
-        `trust_remote_code=True` lets tier 2 run the repository's own modeling code (its
-        `auto_map`) for a model_type transformers has no class for (`dew.interop.verify`), and a media
-        processor its own processor code (LFM3-VL's), and `save` writes it beside the weights (`code`);
-        the process then trusts the source (`dew.registry.trusts_source`), so a processor reloaded from its
-        record runs that code too (`load_processor`). None, the default, runs it where the process
-        already trusts the source: a task or run loaded with `trust=(name,)` or `--trust name`
-        (`dew.inference.load`, `dew train`). False never runs it.
+        `trust_remote_code=True` allows custom modeling, tokenizer and processor code. Where
+        `tokenizer-compat/` provides a standard tokenizer, it takes precedence without running code.
+        True also grants the source trust on subsequent loads in this process. None, the default,
+        follows the process's grants (`trust=(name,)` or `--trust name`). False never runs it.
 
         Called on a specific kind (`PretrainedDecoder.load`), it refuses a source of
         another kind and names that kind.
@@ -1542,11 +1539,13 @@ def source_processor(directory: Path, config: Mapping[str, object], record: Mapp
     media = media_wrapper(config) and processor_files and "tower" in record
     standard = directory / "tokenizer-compat"
     portable = all((standard / name).is_file() for name in ("tokenizer_config.json", "tokenizer.json"))
+    tokenizer_code = False
     if portable or (directory / "tokenizer_config.json").is_file() or (media and gguf_path is None):
         from dew.data.text import load_tokenizer
 
+        tokenizer_code = source.remote_code and not portable
         tokenizer = load_tokenizer(str(standard if portable else directory), local_files_only=True,
-                                   trust_remote_code=source.remote_code and not portable)
+                                   trust_remote_code=tokenizer_code)
     elif gguf_path is not None:
         tokenizer = gguf.tokenizer(gguf_path)
     else:
@@ -1555,7 +1554,7 @@ def source_processor(directory: Path, config: Mapping[str, object], record: Mapp
         raise TypeError(f"the tokenizer in {directory} lacks a host processor operation")
     return Processor(tokenizer, config, record if media else {}, model.vocab_size,
                      source=source if media or gguf_path is None else None,
-                     directory=directory if media else None)
+                     directory=directory if media else None, tokenizer_code=tokenizer_code)
 
 
 def load_processor(source: sources.SourceReference, model: nn.Module) -> Processor | None:

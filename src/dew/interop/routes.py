@@ -10,7 +10,7 @@ from collections.abc import Callable, Collection, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
-from dew import _lineage, _records
+from dew import _records
 from dew.interop import decoder_parts, hf_decoders as decoders, mamba2, sources, verify
 from dew.interop.codecs import source_quantization
 
@@ -191,20 +191,14 @@ def routed_source(config: Mapping[str, object], *, remote: Path | None,
                   inventory: Callable[[], Collection[str] | None] = lambda: None,
                   folders: Callable[[Mapping[str, object]], Mapping[str, object]] = lambda config: config
                   ) -> RoutedSource:
-    """A native source's config, its route and, where `text_only` takes a wrapper's language model
-    alone, that model's wrapper fields, decided before any weight downloads, on the config alone: a
-    format the codec cannot read, a family's refusal, an unregistered decoder checked against
-    transformers (tiers 2 and 3). The language model reads as its text family's checkpoint
-    (`decoders.decoder_config`); a route that reads no `overrides` refuses them. `remote` and
-    `pinned` are `source_route`'s. Where `prediction_depths` is given, the config is the checkpoint's
-    of that many depths (`_kept_depths`), which the load reads and saves. `inventory` gives the
-    checkpoint's tensor names from their headers, which a quantized wrapper's selection patterns are
-    resolved over (`decoders.language_model_quantization`), None where none can be read so early."""
+    """Choose a route from the published config before downloading weights. `folders` supplies
+    component configs and `inventory` the names needed to resolve quantized selection patterns.
+    A text-only load derives its view after applying the requested depth and attention settings."""
     # Verify the publication before deriving any runtime view. Keep its identity for lineage;
     # a modified view is a checkpoint of the registered family, not another verified release.
     original = config
     if overrides or prediction_depths is not None:
-        config = _lineage.read_as(config)
+        config = decoders.release_view(config)
     released = original if config is not original else None
     if mamba2.is_mamba_ssm(config):
         config = mamba2.config_from_mamba_ssm(config)

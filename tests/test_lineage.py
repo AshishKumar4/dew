@@ -182,6 +182,7 @@ def test_a_source_prefers_its_portable_tokenizer_and_scopes_trust_to_the_reader(
 
     from dew.data.text import load_tokenizer
     from dew.decision.objective import tokenizer_of
+    from dew.inference.tasks import RunProcessor, recorded_files
 
     root = Path(shutil.copytree(SOURCE, tmp_path / "source"))
     config = root / "tokenizer_config.json"
@@ -215,24 +216,19 @@ def test_a_source_prefers_its_portable_tokenizer_and_scopes_trust_to_the_reader(
     tokenized = tokenizer_of(safe)
     assert tokenized is not None and tokenized.encode("hello") == standard.encode("hello")
 
-    from dew.inference.tasks import RunProcessor, recorded_files
-
-    reload = """import json, sys
+    restore = """import json, sys
+import pytest
 from dew.data.text import tokenizer_for
 from dew.registry import trust_sources
 name, record = sys.argv[1:]
 files = json.loads(record)
-try:
+with pytest.raises(ValueError):
     tokenizer_for(name, files=files).encode("hello")
-except ValueError:
-    pass
-else:
-    raise AssertionError("a saved file list alone authorized the tokenizer")
 trust_sources((name,))
 assert tokenizer_for(name, files=files).encode("hello") == [13]
 """
-    subprocess.run([sys.executable, "-c", reload, str(root), json.dumps(recorded_files(RunProcessor(reader)))],
-                   check=True)
+    manifest = json.dumps(recorded_files(RunProcessor(reader)))
+    subprocess.run([sys.executable, "-c", restore, str(root), manifest], check=True)
 
 
 def test_a_lineage_candidate_computing_a_releases_logits_and_not_its_gradients_is_not_verified():
@@ -313,22 +309,6 @@ def _write_dist_record(site: Path, dist: Path) -> None:
     (dist / "RECORD").write_text("\n".join(lines) + "\n")
 
 
-def _plant_stale_pyc(init_file: Path, verified_src: str, stale_src: str) -> None:
-    """Compile `stale_src` into `__pycache__`, then replace `init_file` with equal-size `verified_src`
-    preserving the exact `(atime_ns, mtime_ns)` so CPython's default source loader reads the stale `.pyc`."""
-    import os
-    import py_compile
-
-    size = max(len(verified_src.encode()), len(stale_src.encode()))
-    padded_stale = stale_src + " " * (size - len(stale_src.encode()))
-    padded_verified = verified_src + " " * (size - len(verified_src.encode()))
-    init_file.write_text(padded_stale)
-    py_compile.compile(str(init_file), doraise=True)
-    st = init_file.stat()
-    init_file.write_text(padded_verified)
-    os.utime(init_file, ns=(st.st_atime_ns, st.st_mtime_ns))
-
-
 def _transformers_site(site: Path, revision: str | None, fault: str):
     """An importable, isolated release with an executable marker and a real RECORD manifest."""
     pkg = site / "transformers"
@@ -344,7 +324,14 @@ def _transformers_site(site: Path, revision: str | None, fault: str):
               "__version__ = '9.9.9'\nCONFIG_MAPPING = {}\n"
               "class AutoConfig: pass\nclass PretrainedConfig: pass\n")
     if fault == "stale":
-        _plant_stale_pyc(init, source, source.replace("verified_py", "stale___pyc"))
+        import os
+        import py_compile
+
+        init.write_text(source.replace("verified_py", "stale___pyc"))
+        py_compile.compile(str(init), doraise=True)
+        st = init.stat()
+        init.write_text(source)
+        os.utime(init, ns=(st.st_atime_ns, st.st_mtime_ns))
     else:
         init.write_text(source)
 

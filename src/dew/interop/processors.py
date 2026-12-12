@@ -392,6 +392,8 @@ class Processor:
     files: Mapping[str, str] | None = None
     """What its source is, as a run holds it: each of its snapshot's metadata files' hash (`source_files`),
     stated where its load read them from a run's held copy of them (`dew.decision.task.Decide`)."""
+    tokenizer_code: bool = False
+    """The current tokenizer load's grant. A portable tokenizer needs none even with a custom tower."""
 
     def source_files(self) -> Mapping[str, str] | None:
         """What its source is: each file of its snapshot's root a load reads but weights (`METADATA_PATTERNS`,
