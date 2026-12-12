@@ -12,7 +12,8 @@ from blockwise_matrix import CUBLASLT_PRECISION, cublaslt_shares
 from low_precision_support import routed
 from reference_error import assert_as_exact, with_gradients
 
-from dew.nn.kernels import gemm, generation, grouped_cells, projections
+from dew.nn.kernels import gemm, generation, grouped_cells, grouped_quantized, projections
+from dew.nn.kernels.templates.gemm import quantized
 from dew.nn.kernels.templates.hooks import Hook, Side
 
 
@@ -277,7 +278,6 @@ def a_blockwise_chain_is_its_two_projections_apart(rows: int, *, interpret: bool
 def a_quantizing_epilogue_rounds_before_subtraction(gpu: str, *, interpret: bool = False) -> None:
     """`quantized` epilogues: (129/128)(127/128) = 1 - 2^-14 rounds to 1 in bf16, so subtracting 1
     encodes +0, not an FMA's negative residual; raw code bytes, before a down projection can hide it."""
-    from dew.nn.kernels.templates.gemm import quantized
 
     def activate(x):
         return x * (127 / 128) - 1
@@ -298,8 +298,6 @@ def a_quantizing_epilogue_rounds_before_subtraction(gpu: str, *, interpret: bool
 def test_a_blockwise_fp8_epilogues_codes_and_scales_are_the_recipes():
     """`quantized.blockwise_fp8_epilogue` on XLA's route: `projections.rows_quantized` of the activated,
     once-rounded product (row 8547); a zero row's amax floored at 1e-4."""
-    from dew.nn.kernels.templates.gemm import quantized
-
     rng = np.random.default_rng(8550)
     values = rng.normal(size=(128, 256)).astype(np.float32)
     values[3] = 0.0
@@ -372,7 +370,6 @@ def test_a_dense_step_scaled_kernel_gradient_reads_no_group_sizes():
     its walk the dense one its planner priced (row 15668: the launch dropped `dense` at its emission,
     its kernel walking a grouped table its planner never priced)."""
     from dew.nn import programs
-    from dew.nn.kernels import grouped_quantized
 
     fp8 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.float8_e4m3fn)
     scales = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.float32)

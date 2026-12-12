@@ -9,8 +9,12 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from generation_support import runnable
+from jax.sharding import AxisType, NamedSharding, PartitionSpec
+from kernel_compile import lowered_for
 
-from dew.nn.kernels import gemm, generation
+from dew.nn import precision, programs
+from dew.nn.kernels import gemm, generation, xla_products
+from dew.nn.kernels.templates.gemm import mosaic_gpu, mosaic_tgmm, tiling
 from dew.nn.kernels.templates.hooks import Hook, Side
 
 EDGES = {
@@ -142,8 +146,6 @@ def test_a_product_of_no_groups_is_its_zeros_and_compiles_for_a_gpu():
     """`precision.accumulated` forms no ragged dot of no groups, which failed its compile (row 14112: a
     forward's legalization left its result unmaterialized, the kernel gradient's contraction aborted
     the process; a bank of no experts on a GH200)."""
-    from kernel_compile import lowered_for
-
     x, w = jnp.ones((0, 512), jnp.bfloat16), jnp.ones((0, 512, 128), jnp.bfloat16)
     sizes = jnp.zeros((0,), jnp.int32)
 
@@ -162,9 +164,6 @@ def test_a_product_of_no_groups_is_its_zeros_and_compiles_for_a_gpu():
 def test_a_float64_product_of_no_groups_stays_float64_outside_x64():
     """`precision.accumulated` as `xla_products.ragged_product` binds it, typed as JAX types the product:
     not the float32 its scope would have asked for (row 14112)."""
-    from dew.nn import precision
-    from dew.nn.kernels import xla_products
-
     with jax.enable_x64(new_val=True):
         rows, bank = jnp.ones((8, 4), jnp.float64), jnp.ones((0, 4, 128), jnp.float64)
     sizes = jnp.zeros((0,), jnp.int32)
@@ -177,10 +176,6 @@ def test_a_float64_product_of_no_groups_stays_float64_outside_x64():
 def test_a_product_of_no_groups_keeps_its_explicit_placement_beside_an_auto_axis():
     """`xla_products.xla_ragged_dot`: a shape's evaluation dropped the placement beside the Auto axis
     (row 14112)."""
-    from jax.sharding import AxisType, NamedSharding, PartitionSpec
-
-    from dew.nn.kernels import xla_products
-
     mesh = jax.make_mesh((2, 1), ("tensor", "data"), axis_types=(AxisType.Explicit, AxisType.Auto),
                          devices=jax.devices()[:2])
     with jax.set_mesh(mesh):
@@ -195,10 +190,6 @@ def test_a_product_of_no_groups_keeps_its_explicit_placement_beside_an_auto_axis
 def test_a_batched_ragged_product_of_no_groups_is_its_zeros_and_compiles_for_a_gpu():
     """`precision.accumulated`: XLA's H100 compile of the batched ragged dot of no groups failed as the
     plain one's did (row 14112: its group count the sizes' last axis)."""
-    from kernel_compile import lowered_for
-
-    from dew.nn import precision
-
     numbers = jax.lax.RaggedDotDimensionNumbers(dot_dimension_numbers=(((2,), (2,)), ((0,), (1,))),
                                                 lhs_ragged_dimensions=(1,), rhs_group_dimensions=(0,))
     product = functools.partial(jax.lax.ragged_dot_general, ragged_dot_dimension_numbers=numbers)
@@ -216,8 +207,6 @@ def test_a_batched_ragged_product_of_no_groups_is_its_zeros_and_compiles_for_a_g
 def test_a_ragged_batch_product_of_no_groups_is_its_batched_dot():
     """`precision.accumulated` in JAX's ragged-batch mode, a batched dot that reads no group sizes:
     its gradients are the batched dot's, not a product of no groups' zeros (row 14112)."""
-    from dew.nn import precision
-
     numbers = jax.lax.RaggedDotDimensionNumbers(dot_dimension_numbers=(((2,), (1,)), ((0,), (0,))),
                                                 lhs_ragged_dimensions=(0,), rhs_group_dimensions=())
     product = functools.partial(jax.lax.ragged_dot_general, ragged_dot_dimension_numbers=numbers,
@@ -240,7 +229,6 @@ def test_a_ragged_batch_product_of_no_groups_is_its_batched_dot():
 def test_a_jitted_ragged_product_of_no_groups_reads_its_mode():
     """`precision.ragged`, the ragged dot's primitive bound inside the jit's program (row 14112: its
     dimension numbers read at any depth of its program)."""
-    from dew.nn import precision
 
     def jitted(numbers):
         return jax.jit(functools.partial(jax.lax.ragged_dot_general, ragged_dot_dimension_numbers=numbers),
@@ -263,9 +251,6 @@ def test_a_jitted_ragged_product_of_no_groups_reads_its_mode():
 def test_a_weakly_typed_product_of_no_groups_stays_weak():
     """`precision.accumulated`: the zeros typed as JAX types the product, weak float32 (row 14112);
     inside x64 not the weak float64 a Python zero's fill took there (its third)."""
-    from dew.nn import precision
-    from dew.nn.kernels import xla_products
-
     rows, bank, sizes = jnp.full((1, 1), 1.0), jnp.full((0, 1, 1), 1.0), jnp.full((0,), 0)
     out = precision.accumulated(xla_products.ragged_product(rows, bank), rows, bank, sizes)
     assert out.shape == (1, 1)
@@ -279,7 +264,6 @@ def test_a_weakly_typed_product_of_no_groups_stays_weak():
 def _no_groups_derivatives(how, rows, bank, sizes):
     """`(value, derivative)` of a no-groups ragged product by `how`: `call` (derivative of no leaves),
     `jvp`, `jvp unjitted` (under `jax.disable_jit`) or `vmap` (the batch of two as derivative)."""
-    from dew.nn.kernels import xla_products
 
     def product(rows, bank):
         return xla_products.placed_ragged_dot(rows, bank, sizes, preferred_element_type=jnp.float32)
@@ -297,9 +281,6 @@ def _no_groups_derivatives(how, rows, bank, sizes):
 @pytest.mark.mesh(devices=2)
 def test_an_eager_product_of_no_groups_lands_where_a_product_of_its_operands_would():
     """`xla_products.placed_ragged_dot` with no groups: placement of its +0 zeros (row 14112)."""
-    from jax.sharding import AxisType, NamedSharding, PartitionSpec
-
-    from dew.nn.kernels import xla_products
 
     def zeros(each):
         got = np.asarray(each, np.float32)
@@ -360,8 +341,6 @@ def test_an_eager_product_of_no_groups_is_its_typed_zeros(dtype):
     `jax_allow_f16_reductions` off refuses for half floats and a sum rejects for bools."""
     from jax._src import config as jax_config
 
-    from dew.nn.kernels import xla_products
-
     with jax_config.allow_f16_reductions(new_val=False):
         out = xla_products.placed_ragged_dot(jnp.ones((8, 4), dtype), jnp.ones((0, 4, 128), dtype),
                                              jnp.zeros((0,), jnp.int32))
@@ -416,8 +395,6 @@ def _launched(program) -> list[tuple[int, ...]]:
     grid then cluster shape (`mpmd_map`'s program mesh; a warp mesh beside it runs within them)."""
     from jax.experimental.pallas import mosaic_gpu as plgpu
 
-    from dew.nn import programs
-
     return [(*mesh.grid, *mesh.cluster) for eqn in programs.equations(program.jaxpr)
             if eqn.primitive.name == "mpmd_map" for mesh in eqn.params["meshes"]
             if isinstance(mesh, plgpu.Mesh)]
@@ -426,8 +403,6 @@ def _launched(program) -> list[tuple[int, ...]]:
 def test_a_walk_of_fewer_tiles_than_its_residency_launches_a_program_a_tile():
     """`mosaic_gpu.gmm`: idle programs resident beside walking ones ran slower than 132 did (row 14225).
     `mosaic_tgmm.tgmm`'s pair at one tile: counted in tiles, not programs, it launched none."""
-    from dew.nn.kernels.templates.gemm import mosaic_gpu, mosaic_tgmm, tiling
-
     tiles = tiling.Tiles(64, 64, 64, 4, 1, warpgroups=1, family="wgmma", programs=3)
     shaped = jax.ShapeDtypeStruct
     for epilogue in (None, lambda tile: tile.astype(jnp.bfloat16).astype(jnp.float32)):
@@ -455,9 +430,6 @@ def test_a_dense_kernel_gradients_split_computes_its_tables_on_the_host():
     """`row_tiles.static`, the 4B key projection's gradient; traced, its group tables took a sort and a
     fused reduction beside the kernel."""
     import jax.extend.core as jcore
-
-    from dew.nn import programs
-    from dew.nn.kernels.templates.gemm import mosaic_tgmm, tiling
 
     split = functools.partial(
         mosaic_tgmm.tgmm, group_sizes=jnp.asarray([8192], jnp.int32), out_dtype=jnp.float32,
