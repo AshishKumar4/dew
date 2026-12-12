@@ -274,13 +274,16 @@ class Ledger(Compiles):
 class Costs(Ledger):
     """Sum JAX and executable loading costs without holding source frames or executable spans."""
 
-    def __init__(self) -> None:
+    def __init__(self, owner: Owner | None = None) -> None:
         super().__init__(None)
+        self.owner = owner
         self.elapsed: dict[str, float] = {}
         self.hits = self.misses = self.built = 0
 
     def heard(self, kind: str, duration_secs: float, metadata: Mapping[str, str | int],
               cache: str | None = None) -> None:
+        if self.owner is not None and self.owner is not _OWNER.get():
+            return
         self.elapsed[kind] = self.elapsed.get(kind, 0.) + duration_secs
         if kind == "compiled":
             self.hits += cache == "loaded"

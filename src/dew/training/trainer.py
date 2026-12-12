@@ -1088,24 +1088,34 @@ class Trainer(Generic[Loss, Effects]):
         return self._transaction(shapes, copies, split, resting, placed=placed, apart=True,
                                  objective=objective, handed=handed).commit_window
 
-    def _warmed(self, plan: FitPlan, run: FitRun, state: TrainState, shardings: Placement[TrainState], *,
-                first: bool) -> None:
-        """The evaluations' programs warmed (`Evaluator.warm`): the run's first once its first step's result
-        has come (`FitRun.warming`), its suites admitted before any update (`Evaluator.admitted`), its
-        seconds off-step (`FitRun.other`); and those of each later rung (`FitRun.warmed`)."""
-        if not plan.evaluates_midway and not plan.branches:
+    def _warmed(self, plan: FitPlan, run: FitRun, state: TrainState, shardings: Placement[TrainState],
+                interval: Interval) -> None:
+        """Warm once per rung after the first result. Only shape-only programs with no device
+        autotuning, profiler or outstanding rank agreements may overlap training."""
+        if not plan.evaluates_midway or (rung := self._compiler.rung()) == run.warmed:
             return
-        if first and run.first_step is None:
-            run.warming = True
-            return
-        rung = self._compiler.rung()
-        if first or rung != run.warmed:
-            began = time.perf_counter()
-            with run.startup.phase("warm", "warming the evaluations", when=first), run.held():
-                self._evaluator().warm(plan, state, shardings, self._compiler.links(self.device_mesh))
-            run.warmed, run.warming = rung, False
-            if first:
-                run.other += time.perf_counter() - began
+        from dew.nn.kernels.templates.compiling import autotuned
+        from dew.telemetry.profile import active_profile
+
+        evaluator = self._evaluator()
+        shapes = run.validation_shapes is not None
+        devices = list(self.device_mesh.devices.flat)
+        background = (shapes and jax.process_count() == 1 and self.rollout is None
+                      and active_profile() is None and not self.phase_passes.phased
+                      and not self.tune_kernels and not pgle_runs()
+                      and self.profile is None and (devices[0].platform == "cpu" or not autotuned(devices)))
+        began = time.perf_counter()
+        if shapes:
+            state = shapes_of(dataclasses.replace(state, opt_state=(), accumulation=None, scale=None,
+                                                  compute=None, inner=None))
+        warm = functools.partial(evaluator.warm, plan, state, shardings,
+                                 self._compiler.links(self.device_mesh), run.validation_shapes)
+        with contextlib.nullcontext() if background else run.held():
+            run.startup.warm.start(warm, background=background)
+        run.warmed = rung
+        blocked = time.perf_counter() - began
+        run.other += blocked
+        interval.compiling += blocked
 
     def _planned_afresh(self) -> None:
         """The step planned afresh, as where a phase of other passes begins at an update's end
@@ -1308,9 +1318,8 @@ class Trainer(Generic[Loss, Effects]):
                 if admitted.step is not None:
                     admit_checkpoint(self, admitted.step)
                     admitted = Resumed(admitted.step, *cursor(self, admitted.step))
-            self._handed_ahead()
             plan = self._fit_plan(dataset, **asked)
-            run = FitRun(time.perf_counter(), plan.startup)
+            run = FitRun(plan.startup.began, plan.startup)
             run.resumed = admitted
             # Each fit plans its step as the trainer's first did, at the split it was given, so a refit's
             # first step is keyed as that fit's was and reads the step it traced (row 6022); a state that
@@ -1383,6 +1392,8 @@ class Trainer(Generic[Loss, Effects]):
         cadences, scores and policies (`FitPlan`). Its defaults are `fit`'s, stated here alone, which a run
         compiled ahead plans its evaluations by too (`dew.training.ahead.fit_plan`)."""
         startup = Startup()
+        with startup.phase("target", "verifying the saved target", when=self._ahead_handed is not None):
+            self._handed_ahead()
         loader, held, tokens, steps, examples, self.accumulation = run_data(
             self.objective, dataset, handed_splits(validation),
             horizon=Horizon(steps=steps, epochs=epochs, tokens=tokens, examples=examples,
@@ -1401,10 +1412,9 @@ class Trainer(Generic[Loss, Effects]):
                                                  tokens=tokens, accumulation=self.accumulation,
                                                  checkpointed=self.checkpoints is not None,
                                                  examples=self._shape.examples)
-        # A preview is the tracker's, which rank 0 alone may hold: its ask is the pool's, so every rank
-        # refuses it or none does, where one refusing alone would leave its peers at the next collective
-        # (audit P02).
-        previewed = bool(broadcast_from_process_zero(preview and self.tracker is not None))
+        # Every rank compiles and runs the programs root needs for its tracker and artifact files.
+        previewed, keep_scores = broadcast_from_process_zero(
+            (preview and self.tracker is not None, scored_to is not None))
         # Its refusals each rank's own checks make (an objective's preview refusal, its run tokenizer),
         # agreed: a rank refusing alone leaves its peers at the next collective (train 1421's F1).
         agreed("fit preflight", functools.partial(
@@ -1414,7 +1424,8 @@ class Trainer(Generic[Loss, Effects]):
             dataset=loader, steps=steps, log_every=logged, eval_every=evaluated, tokens=tokens,
             checkpoint_every=saved, checkpoint_final=checkpoint_final, local_every=local,
             metrics=metrics, preview=previewed, best=selection, stop=plateau,
-            suites=suites, pause=pause, scored_to=None if scored_to is None else os.fspath(scored_to),
+            suites=suites, pause=pause, keep_scores=keep_scores,
+            scored_to=None if scored_to is None else os.fspath(scored_to),
             held_best=restore_best and self.checkpoints is None, restore_best=restore_best, observe=observe,
             summaries=tuple(summaries), startup=startup, declared=declared, branches=() if cooldowns is None
             else cooldowns.branches(steps, tokens, self.accumulation, self._shape.examples))
@@ -1493,8 +1504,6 @@ class Trainer(Generic[Loss, Effects]):
                     signature = batch_signature(device)
                     run.reads[self.phase_passes.key(signature)] = step_reads(self.executable, signature)
                 interval.compiles = compiled.made
-                if compiled.made > known:
-                    self._warmed(plan, run, state, shardings, first=not known)
                 if not known:
                     # Rebound once the step is compiled, so the first tick measures steps, not the compile.
                     interval.last_log_time = time.time()
@@ -1538,8 +1547,8 @@ class Trainer(Generic[Loss, Effects]):
                     if not waited:
                         loss.block_until_ready()
                     run.first_step = run.startup.first_step(run.started)
-            if run.warming:
-                self._warmed(plan, run, state, shardings, first=True)
+            if compiled.made > known or seen == 1:
+                self._warmed(plan, run, state, shardings, interval)
             # The step row is complete once its scope exits; the window's last step closes it before the work
             # after it, whose evaluations, saves and cooldowns run outside it (`FitRun.outside_window`).
             if run.tracing and profile is not None:
@@ -1570,12 +1579,7 @@ class Trainer(Generic[Loss, Effects]):
 
     def _closed(self, run: FitRun, primary: BaseException | None,
                 profiler: Profiler | None) -> BaseException | None:
-        """`fit`'s cleanup however the run ended: the preemption notice, the
-        stream, a trace window and the display closed, the checkpoints waited on, and the outcome reported.
-        Returns the error to raise when the run itself raised none.
-
-        Each teardown step runs even when an earlier one failed, and a later
-        failure becomes a note on the first, so one broken sink cannot hide the error that ended the run."""
+        """Drain outstanding work and close all resources, preserving the first failure."""
         paused = time.perf_counter()
         profile, checkpoints = self.profile, self.checkpoints
         if run.notice is not None:
@@ -1594,7 +1598,8 @@ class Trainer(Generic[Loss, Effects]):
         exported = waited_export(profile, profiler, run)
         primed, run.primed = run.primed, None
         unopened = None if primed is None else _closer(primed[1])
-        cleanups = (("Training log", unread), ("Log writer", run.writer.close), ("Training iterator", close),
+        cleanups = (("Evaluation compilation", run.startup.warm.finish),
+                    ("Training log", unread), ("Log writer", run.writer.close), ("Training iterator", close),
                     ("Primed stream", unopened),
                     ("Profiler", stop_trace), ("Profile export", exported),
                     ("Checkpoint wait", None if checkpoints is None else checkpoints.wait),
@@ -1681,12 +1686,7 @@ class Trainer(Generic[Loss, Effects]):
         return DataPartition.of(self.device_mesh, self.accumulation, UNTIMED if reopenable(dataset) else None)
 
     def _primed_first(self, run: FitRun, dataset: Loader, saved: bytes | None = None) -> Batch:
-        """The first batch of this process's share of `dataset`'s training stream, its stream kept open with
-        its position after it (`FitRun.primed`), which a fresh start's prefetcher hands on as its first
-        batch (`_opened`), so the run reads it once (training.md, the batch contract; row 6663); a share
-        that reads none of its own reads its pool's (`first_batch`). A resume's from its `saved` position,
-        its plan checked before any batch is read (`restored_or_restarted`; row 9013: the stream was read
-        from its start, the replacement plan unchecked)."""
+        """Prime once from the checked cursor and transfer that stream and batch to prefetch."""
         partition = self._stream_partition(dataset)
         stream = dataset.train(partition)
         try:
@@ -1695,7 +1695,9 @@ class Trainer(Generic[Loss, Effects]):
                                                      step=run.current))
             # Its stages as its restore left them (`dew.data.staging.PhaseStaging.earlier`).
             run.stages = stages_of(stream)
+            began = time.perf_counter()
             batch = next(iter(stream), None)
+            run.startup.host_read(began, time.perf_counter())
             position = stream.get_state() if isinstance(stream, Checkpointable) else None
         except BaseException:
             _closed(stream)
@@ -1776,6 +1778,8 @@ class Trainer(Generic[Loss, Effects]):
                 # stops its peers before any of them places one. The prefetcher places it at the first step.
                 with run.startup.phase("read", "reading the first batch"):
                     first = waited_read(run, interval, agree=True, peek=True)
+                if run.train.first_read is not None:
+                    run.startup.host_read(*run.train.first_read)
                 # Its stages as its restore, done as it read its first batch, left them, before its fit check
                 # and first compile key on them (`dew.data.staging.PhaseStaging.earlier`).
                 self._shape = staged(self._shape, stages_of(opened))
@@ -1847,17 +1851,13 @@ class Trainer(Generic[Loss, Effects]):
             agreed("training read", run.train.begin)
         if plan.suites:
             with run.startup.phase("admit", "checking the validation inputs"):
-                self._evaluator().admitted(plan)
+                run.validation_shapes = self._evaluator().admitted(plan)
         if fresh is not None and fresh.resume is None and self.rollout is None:
             with run.startup.phase("initialize", "lowering the initial state"):
                 self._start_compiling(run, fresh)
 
     def _compiled_fresh(self, run: FitRun, fresh: Start, placed: Batch) -> Compiling | None:
-        """A fresh start's first step compiled over `placed`, its first batch's shapes, at its phase
-        (`PhasePasses.at`, which the start's fit check took), where the layout
-        choice planned none over them, its start's program compiling beside it (`_start_compiling`); None
-        where it is not compiled here (`_compiles_beside`). A refusal of its planning, a failed compile or an
-        interrupt stops the run as the start compiles; its exit then waits for it (`options.compiling`)."""
+        """Compile the first step beside state creation unless layout selection already planned it."""
         if not self._compiles_beside():
             return None
         begun = self._start_compiling(run, fresh) if fresh.resume is None else None
@@ -2054,6 +2054,7 @@ class Trainer(Generic[Loss, Effects]):
             self._saves(plan, run, interval, state, position, {}, evaluation_due=False, full=paused)
             checkpoints.wait()
         if not ending and (evaluation_due or scored):
+            run.wait_for_evaluation(interval)
             read_taken(self, run)
             with run.outside_window(), run.held(), region("evaluate"):
                 ranked = plan.saved_suites(paused=paused) if scored else ()
@@ -2118,6 +2119,7 @@ class Trainer(Generic[Loss, Effects]):
         hold one state and one prefetcher, as the run's plan sized them (`Trials`). Returns the run's
         state, and whether a preemption cut the branch short: then it stays pending beside the
         checkpoints (`Checkpoints.cooldown`), and a resume from this step runs it first."""
+        run.wait_for_evaluation(interval)
         (steps, shape), checkpoints = resolved(pending, self.accumulation), self.checkpoints
         # Its bytes, which the branch's stream and the run's again reopen from (`_position.stored`).
         if (position := _position.stored(position)) is None:
@@ -2314,6 +2316,7 @@ class Trainer(Generic[Loss, Effects]):
                 self._saves(plan, run, interval, state, position, {}, evaluation_due=False, full=True)
                 checkpoints.wait()
             if not plan.suites or missing:
+                run.wait_for_evaluation()
                 run.evaluation = self._evaluator().evaluation(
                     plan, state, shardings, self._compiler.links(self.device_mesh), run.training, missing,
                     joined=None if joined is None else joined.scores, examples=self._consumed(interval))
@@ -2417,19 +2420,13 @@ class Trainer(Generic[Loss, Effects]):
     def _compiled_for(self, compiled: CodeBounded[Hashable, tuple[CompiledStep, StepFlops | None]],
                       state: TrainState, batch: Batch, run: FitRun, interval: Interval,
                       reported: int | None = None) -> tuple[CompiledStep, StepFlops | None, TrainState]:
-        """Return the step compiled for this batch's abstract signature (`batch_signature`),
-        compiling on first sight, and the state to step, a fresh copy where AutoPGLE profiled it
-        on trials (`Trials`). A compile reads `run`'s pending log first: it holds the devices idle
-        anyway, and its seconds are the next interval's.
-
-        A ramped run reads a new shape at every stage, so `compiled` keeps one step per stage with the FLOPs
-        measured for it. A batch whose dtype, fields or a node's static field change at the same shapes is
-        another program, compiled as one: an executable refuses it. A step that begins a ramp's or a
-        schedule's stage gets its state with the window a rejection left part filled dropped (`_staged`), the
-        state an AutoPGLE trial steps on too. A compile reports at `reported`, a cooldown branch's at the
-        run's step, else at the state's; a step drawing its pass counts draws them at `interval`'s."""
+        """Return this signature's step and FLOPs and the state to step. Settle evaluation work
+        before a new signature can change the model or its plan. AutoPGLE may replace the original
+        state with its trial copy, including after a ramp changes the window."""
         state = self._staged(state, run.current)
         signature = self.phase_passes.key(batch_signature(batch))
+        if signature not in compiled:
+            run.wait_for_evaluation(interval)
         later = (None if signature in compiled or self._later is None  # its phase's plan off the loop
                  else self._later.waited(self.phase_passes.phase, signature))
         if signature not in compiled and (self.phase_passes.begins(run.programs) or later is not None) and (
