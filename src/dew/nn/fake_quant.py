@@ -99,10 +99,10 @@ def e2m1_quotient(values, scale, *, encoded: bool = False):
         below = magnitude <= cut if middle % 2 else magnitude < cut
         return jnp.where(below, pick(first, middle), pick(middle, end))
 
-    result = pick(0, 8)
+    rounded = pick(0, 8)
     if encoded:
-        return result | (jnp.signbit(values).astype(jnp.uint32) << jnp.uint32(3))
-    return jnp.copysign(result, values)
+        return rounded | (jnp.signbit(values).astype(jnp.uint32) << jnp.uint32(3))
+    return jnp.copysign(rounded, values)
 
 
 def _peak(axis, x):
