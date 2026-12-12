@@ -1452,10 +1452,6 @@ class Tcgen05ChunksIssuer(mosaic_sm90.WgmmaLayout, mosaic.Issuer[Accumulator | j
                              f"product scratch (`product_scratch`'s lefts), not {part.shape} {part.dtype}")
         return _addressed_here(tiles[mosaic.ROLE.get()], axis=0)
 
-    def registers_product(self, lhs: jax.Array, rhs) -> jax.Array:
-        return self.summed((lhs.shape[0], rhs.shape[1]), lambda acc: self.register_products(
-            acc, (lhs,), rhs))
-
     def product_with[T](self, lhs, rhs, shape: tuple[int, int], between: Callable[[], T]
                         ) -> tuple[T, jax.Array]:
         held: list[T] = []
@@ -1467,26 +1463,14 @@ class Tcgen05ChunksIssuer(mosaic_sm90.WgmmaLayout, mosaic.Issuer[Accumulator | j
         found = self.summed(shape, issue)
         return held[0], found
 
-    def added_into(self, acc: Accumulator | jax.Array, value: jax.Array, interpret: bool
-                   ) -> Accumulator | jax.Array:
-        # Its products done (a commit awaited), its value read, `value` added, written back; a sum the
-        # walk carries in registers takes `value` there.
+    def _updated(self, acc: Accumulator | jax.Array, update: Callable, interpret: bool):
         if not isinstance(acc, Accumulator):
-            return acc + value
-        del interpret
+            return update(acc)
         acc = self._awaited(acc)
-        plgpu.async_store_tmem(_tensor_memory(acc), _read(_tensor_memory(acc)) + value)
+        memory = _tensor_memory(acc)
+        plgpu.async_store_tmem(memory, update(_read(memory)))
         plgpu.commit_tmem()
         return dataclasses.replace(acc, accumulate=True)
-
-    def rescaled_products(self, acc: Accumulator | jax.Array, scale, parts, rhs, interpret: bool
-                          ) -> Accumulator | jax.Array:
-        if not isinstance(acc, Accumulator):
-            return self.register_products(scale(acc), parts, rhs)
-        acc = self._awaited(acc)
-        plgpu.async_store_tmem(_tensor_memory(acc), scale(_read(_tensor_memory(acc))))
-        plgpu.commit_tmem()
-        return self.register_products(dataclasses.replace(acc, accumulate=True), parts, rhs)
 
     def settled(self, pending: int = 0) -> None:
         # A product reads its shared-memory operands after its issue returns, until its commit arrives (PTX

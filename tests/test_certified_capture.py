@@ -67,8 +67,8 @@ import numpy as np
 from jax.experimental.mosaic.gpu import core as mgpu_core
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
-from dew.nn.kernels.generation import assumed, gpu_target
-from dew.training.runtime import ready_process
+from dew.nn.kernels.generation import gpu_target
+from dew.training.ahead import lowering_for
 
 events = {"hit": 0, "miss": 0}
 
@@ -80,15 +80,12 @@ def heard(event, *args, **kwargs):
 
 
 jax.monitoring.register_event_listener(heard)
-# Readied as a run is, its Mosaic GPU lowerings kept beside its compilation cache (`_cache.keep_lowerings`).
-ready_process()
-mesh = Mesh(np.array(compile_only_gpus("sm90")), ("devices",))
+devices = compile_only_gpus("sm90")
+mesh = Mesh(np.array(devices), ("devices",))
 shapes = [shape.update(sharding=NamedSharding(mesh, PartitionSpec())) for shape in shapes]
-# On the step's mesh, as a run's trace is (`jax.set_mesh`), which its replays are lowered on.
-with (report.certifying(compile_only_gpus("sm90")[0]), assumed("sm90"), jax.set_mesh(mesh),
+# A standalone prepare lowers before any trainer starts. Use the same placement as compile_programs.
+with (lowering_for("sm90", devices=devices),
       mgpu_core.artificial_shared_memory_limit(gpu_target("sm90").shared_limit)):
-    # Traced as its compile traces it, each launch certified aside and settled before it lowers: the
-    # replays lowered.
     with report.certifying_aside():
         traced = step.trace(*shapes)
     replayed = dict(events)
@@ -98,8 +95,7 @@ print(json.dumps({"replayed": replayed, "lowered": {kind: events[kind] - replaye
 
 
 def test_a_programs_kernels_certified_aside_are_lowered_once(tmp_path):
-    """The replay must share the trace's JAX settings, including an unset default device, for the
-    program's lowering to find each kernel in the cache."""
+    """A cold prepare must reuse its own certification lowerings without starting a training runtime."""
     found = fresh(PROGRAM_LOWERING, platforms="cpu", cache_dir=tmp_path / "cache", flags=keeping_picks())
     assert found["replayed"]["miss"], found
     assert found["lowered"]["miss"] == 0 and found["lowered"]["hit"], found

@@ -222,33 +222,22 @@ class WgmmaIssuer(WgmmaLayout, mosaic.Issuer):
         return super().read(value, first=first, columns=columns)
 
     def deferred_products(self, acc, lhs: jax.Array, rhs):
-        # Issued and committed, not retired: the caller writes `lhs`'s registers again only after a wait
-        # retires it, so no instruction rewrites a wgmma's operand in flight.
-        if launches.interpreting():  # the launch's (`launches.interpreting`)
-            return self.register_products(acc, (lhs,), rhs)
+        """The caller keeps the register operand unchanged until its own wait."""
         mosaic.committed()
-        plgpu.wgmma(acc, lhs, rhs)
+        if not launches.interpreting():
+            plgpu.wgmma(acc, lhs, rhs)
+        elif isinstance(acc, jax.Array):
+            return product.stepped_sum(lhs, rhs[...], acc)
+        else:
+            acc[...] = product.stepped_sum(lhs, rhs[...], acc[...])
         return acc
 
     def register_products(self, acc, parts, rhs):
-        if not launches.interpreting():  # the launch's (`launches.interpreting`)
-            for formed in parts:
-                part = mosaic.unscaled_part(formed)
-                mosaic.committed()
-                plgpu.wgmma(acc, part, rhs)
-                # Operand A is read from its registers until its group retires; the next part or the walk's
-                # next step writes them (`retires_register_products`): retired now, with the groups before
-                # it, as groups retire in order.
-                plgpu.wgmma_wait(0)
-            return acc
         for formed in parts:
-            part = mosaic.unscaled_part(formed)
-            mosaic.committed()
-            if isinstance(acc, jax.Array):
-                acc = product.stepped_sum(part, rhs[...], acc)
-            else:
-                # A scoped accumulator interpreted: its value read and written back (`summed_together`'s).
-                acc[...] = product.stepped_sum(part, rhs[...], acc[...])
+            acc = self.deferred_products(acc, mosaic.unscaled_part(formed), rhs)
+            if not launches.interpreting():
+                # The next part can overwrite operand A's registers only after this group retires.
+                self.settled()
         return acc
 
     def summed(self, shape: tuple[int, int], issue) -> jax.Array:
@@ -265,21 +254,14 @@ class WgmmaIssuer(WgmmaLayout, mosaic.Issuer):
         return swizzling.run_scoped(run, plgpu.WGMMAAccumulatorRef(shape, jnp.float32))
 
     def added_into(self, acc, value: jax.Array, interpret: bool):
-        """`Family.added_into` for a warpgroup accumulator ref: its value read once its products are done,
-        `value` added, stored back (interpreted, a register value's sum, `summed`'s)."""
-        if interpret:
-            return acc + self.as_tile(value)
-        plgpu.wgmma_wait(0)
-        acc[...] = acc[...] + value
-        return acc
+        return super().added_into(acc, self.as_tile(value) if interpret else value, interpret)
 
-    def rescaled_products(self, acc, scale, parts, rhs, interpret: bool):
+    def _updated(self, acc, update: Callable, interpret: bool):
         if interpret:
-            return self.register_products(scale(acc), parts, rhs)
-        # The accumulator's value read once its products are done, scaled, stored back.
-        plgpu.wgmma_wait(0)
-        acc[...] = scale(acc[...])
-        return self.register_products(acc, parts, rhs)
+            return update(acc)
+        self.settled()
+        acc[...] = update(acc[...])
+        return acc
 
     def settled(self, pending: int = 0) -> None:
         plgpu.wgmma_wait(pending)

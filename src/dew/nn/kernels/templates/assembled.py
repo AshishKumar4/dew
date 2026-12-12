@@ -56,7 +56,9 @@ def launch_name(kernel: str, launch: str | None, index: str | None = None) -> st
 
 
 MOSAIC_TARGET = b"mosaic_gpu_v2"
-"""The custom call target of a Mosaic GPU kernel, which its thunk names (`_kernel_entries`)."""
+"""The custom call target of a Mosaic GPU kernel, which its thunk names (`_mosaic_entries`)."""
+MOSAIC_BINARY = 8
+"""The direct gpu_binary field of jaxlib/mosaic/gpu/mosaic_gpu.proto's MosaicGpuKernelProto."""
 SERIALIZED = frozenset({*(f"C751{digit}" for digit in range(6)), "C7519", "C7520"})
 """The codes of ptxas's notes (`AssemblerNote`) of a kernel's warpgroup MMAs serialized, each product waited
 for before the next issues (C7520 a warpgroup arrive ptxas inserted in a divergent path, as a branch on a
@@ -203,8 +205,10 @@ def carried_entries(thunks: list[tuple[str, bytes]]) -> list[tuple[Binary, bytes
     re-serializing or re-parsing thunks."""
     found: list[tuple[Binary, bytes]] = []
     for name, proto in thunks:
-        found.extend(_mosaic_entries(proto))
-        if (kernel := _custom_kernel(name, proto)) is not None and LAUNCH_SUFFIX.search(kernel[0]):
+        fields = proto_fields(proto)
+        if MOSAIC_TARGET in proto or ELF in proto:
+            found.extend(_mosaic_entries(proto, fields))
+        if (kernel := _custom_kernel(name, fields)) is not None and LAUNCH_SUFFIX.search(kernel[0]):
             name, elf, shared = kernel
             found.append((dataclasses.replace(binary_of(name, elf, kind="triton"), shared=shared), elf))
     return found
@@ -249,21 +253,13 @@ def carried(executable, decoded: bool = False, spills: bool = False) -> list[Bin
 def launched_kernels(thunks: list[tuple[str, bytes]]) -> list[tuple[str, int]]:
     """Each custom kernel's name and shared bytes, including XLA's own launches."""
     return [(kernel[0], kernel[2]) for name, proto in thunks
-            if (kernel := _custom_kernel(name, proto)) is not None]
+            if (kernel := _custom_kernel(name, proto_fields(proto))) is not None]
 
 
-def _mosaic_entries(proto: bytes) -> list[tuple[Binary, bytes]]:
-    """A missing binary would let a spilling kernel pass inspection."""
-    kernels, calls = _kernel_entries(proto)
-    if len(kernels) != calls:
-        raise ValueError(f"a thunk names {calls} Mosaic GPU calls but carries {len(kernels)} kernel binaries")
-    return kernels
-
-
-def _custom_kernel(name: str, proto: bytes) -> tuple[str, bytes, int] | None:
+def _custom_kernel(name: str, fields: dict[int, list]) -> tuple[str, bytes, int] | None:
     """Read the loader's kernel name and cubin together. The name can be absent on the thunk
     itself. The launch spec holds scratch bytes, formerly on the kernel (field 6)."""
-    kernels = [kernel for thunk in proto_fields(proto).get(CUSTOM_KERNEL_THUNK, [])
+    kernels = [kernel for thunk in fields.get(CUSTOM_KERNEL_THUNK, [])
                for kernel in proto_fields(thunk).get(3, [])]
     if len(kernels) != 1:
         return None
@@ -283,7 +279,7 @@ def _custom_kernel(name: str, proto: bytes) -> tuple[str, bytes, int] | None:
 def proto_fields(message: bytes) -> dict[int, list]:
     """A serialized proto's fields by number, each its values (a varint's int, a length-delimited field's
     bytes), read without its schema; none where `message` parses as no proto. Dew's one reader of XLA's
-    serialized protos: a thunk's (`_custom_kernel`, `_kernel_entries`) and a GPU topology's
+    serialized protos: a thunk's (`_custom_kernel`, `_mosaic_entries`) and a GPU topology's
     (`dew.training.ahead.topology_memory`)."""
     parsed = empty_pb2.Empty()
     try:
@@ -296,29 +292,33 @@ def proto_fields(message: bytes) -> dict[int, list]:
     return fields
 
 
-def _kernel_entries(message: bytes) -> tuple[list[tuple[Binary, bytes]], int]:
-    """Undecoded `(Binary, elf)` pairs for each Mosaic GPU kernel record within a thunk's serialized proto
-    (`MosaicGpuKernelProto` via `jax.extend.mosaic_gpu.kernel_record`), and how many Mosaic GPU custom calls
-    it names (`MOSAIC_TARGET`). Skips messages holding neither target nor ELF."""
-    if MOSAIC_TARGET not in message and ELF not in message:
-        return [], 0
-    record = mosaic_gpu_records.kernel_record(message)
-    if record is not None and record["gpu_binary"][:4] == ELF:
-        kernel = binary_of(record["kernel_name"], record["gpu_binary"], spilled=record["spilled_bytes"])
-        built = dataclasses.replace(kernel, shared=record["smem_bytes"],
-                                    notes=tuple(AssemblerNote(*note) for note in record["assembler_notes"]))
-        return [(built, record["gpu_binary"])], 0
-    fields = proto_fields(message)
-    found, calls = [], 0
-    for values in fields.values():
-        for value in values:
-            if value == MOSAIC_TARGET:
-                calls += 1
-            elif isinstance(value, bytes):
-                kernels, named = _kernel_entries(value)
-                found += kernels
-                calls += named
-    return found, calls
+def _mosaic_entries(proto: bytes, fields: dict[int, list]) -> list[tuple[Binary, bytes]]:
+    """Read only kernel payloads through the native schema. Enclosing thunk messages can hold
+    arbitrary bytes where that schema expects UTF-8. Count every named call, even a missing binary."""
+    kernels = []
+
+    def visit(message: bytes, parts: dict[int, list]) -> int:
+        binaries = parts.get(MOSAIC_BINARY)
+        if (binaries and isinstance(binaries[-1], bytes) and binaries[-1].startswith(ELF)
+                and (record := mosaic_gpu_records.kernel_record(message)) is not None):
+            elf = record["gpu_binary"]
+            kernel = binary_of(record["kernel_name"], elf, spilled=record["spilled_bytes"])
+            notes = tuple(AssemblerNote(*note) for note in record["assembler_notes"])
+            kernels.append((dataclasses.replace(kernel, shared=record["smem_bytes"], notes=notes), elf))
+            return 0
+        calls = 0
+        for values in parts.values():
+            for value in values:
+                if value == MOSAIC_TARGET:
+                    calls += 1
+                elif isinstance(value, bytes) and (MOSAIC_TARGET in value or ELF in value):
+                    calls += visit(value, proto_fields(value))
+        return calls
+
+    calls = visit(proto, fields)
+    if len(kernels) != calls:
+        raise ValueError(f"a thunk names {calls} Mosaic GPU calls but carries {len(kernels)} kernel binaries")
+    return kernels
 
 
 def binary_of(function: str, elf: bytes, decoded: bool = False, spills: bool = False, *,

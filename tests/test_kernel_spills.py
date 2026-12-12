@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 
 import flax.linen as nn
 import jax
@@ -361,14 +362,10 @@ def test_a_program_runs_the_executable_its_calls_kernel_choice_traces():
 
 @ALIKE_ON_EVERY_BACKEND
 def test_a_released_program_drops_its_executables_and_compiles_again():
-    """`options.release` frees every live program's executables, which jit's cache clearing never reaches
-    (XLA:CPU maps each into the process); the next call takes a new one and computes what the first did."""
+    """A release retires live and pending programs without removing subsequent reservations."""
     from dew.nn.kernels import options
 
-    def doubled_sine(x):
-        return jnp.sin(x) * 2.0
-
-    run = program(doubled_sine)
+    run = program(lambda x: jnp.sin(x) * 2)
     x = jnp.arange(8.0)
     first = run(x)
     held = weakref.ref(run.executable(x))
@@ -377,8 +374,10 @@ def test_a_released_program_drops_its_executables_and_compiles_again():
     assert held() is None
     np.testing.assert_array_equal(run(x), first)
 
-    # An abandoned warm-up must not remove a later owner's reservation of the same shape.
     run.released()
+    with options.keeping(lambda *_: run.released()), options.collecting():
+        run(x)
+    assert not run.keeps()
 
     def warm():
         with options.compiled_together():
@@ -396,39 +395,84 @@ def test_a_released_program_drops_its_executables_and_compiles_again():
 
 @ALIKE_ON_EVERY_BACKEND
 def test_a_programs_calls_of_two_shapes_compile_at_once_from_two_threads():
-    """Two threads' calls at two shapes each lower their own executable while the other does, as jit's
-    calls do (`Decide.compile_scoring`'s threads): a program held for a whole compile never got there."""
-    import threading
-    from concurrent.futures import ThreadPoolExecutor
-
+    """A lock over the full compile would stop both traces reaching the barrier."""
     met = threading.Barrier(2, timeout=30)
 
     def doubled(x):
         met.wait()
         return x * 2
 
-    run = program(doubled)
     with ThreadPoolExecutor(2) as pool:
-        outputs = list(pool.map(run, (jnp.ones(2), jnp.ones(3))))
+        outputs = list(pool.map(program(doubled), (jnp.ones(2), jnp.ones(3))))
     np.testing.assert_array_equal(outputs[1], jnp.full(3, 2.0))
+
+
+@report.refusals()
+def _competing(two, *, reselect, spill):
+    """A peer stages A while the batch owns B and the process changes back to B before publication."""
+    from dew import _cache, _facts
+    from dew.nn.kernels.options import compiled_passes
+
+    current = 1
+
+    @_facts.traced_fact
+    def offset():
+        return current
+
+    def subtract(x):
+        amount = offset()
+        if spill and amount == 2:
+            report._refused_launch("second", "tile", {"kernel"})
+        return x - amount
+
+    shift = owned_program(subtract)
+    staged, enter = threading.Barrier(2, timeout=30), _cache.carried()
+    joining = contextvars.copy_context()
+
+    def borrow():
+        with enter():
+            shift(two)
+        staged.wait()
+
+    def alternate():
+        nonlocal current
+        current = 2
+        # Only B sees its own refusal. The peer joins the original reservation.
+        with report.refusals():
+            shift(two)
+        current = 1
+        waiting.append(pool.submit(joining.run, compiled_passes, [borrow]))
+        staged.wait()
+        if reselect:
+            shift(two)
+        current = 2  # A late trace of the peer's call would get B.
+
+    waiting = []
+    with ThreadPoolExecutor(1) as pool:
+        [original], [middle, *last] = compiled_passes((lambda: shift(two), alternate))
+        [peer], = waiting[0].result()
+    for call in (original, *last, peer):
+        np.testing.assert_array_equal(call.executable(two), two - 1)
+    np.testing.assert_array_equal(middle.executable(two), two - 2)
+    if reselect:
+        current = 1
+        assert original.executable is last[0].executable is peer.executable is shift.executable(two)
+    else:
+        assert shift.executable(two) is middle.executable
 
 
 @ALIKE_ON_EVERY_BACKEND
 def test_calls_compiled_together_run_their_executables_after_and_compile_nothing_more():
-    """Within `compiled_together` calls answer their results' shapes and run nothing; as it ends they
-    compile at once and are kept, so the same calls after compile nothing. A kept call lowers nothing
-    again within a block, a call the block lowered compiles once, and a nested block is the outer one's."""
+    """Only identical signatures with matching facts share a warm-up and its executable."""
     from dew.nn.kernels.options import collecting, compiled_passes, compiled_together, keeping, shapes_of
 
-    run = program(lambda x: x * 2 + 1)
-    other = program(lambda x: jnp.sin(x))
+    run, other = program(lambda x: x * 2 + 1), program(jnp.sin)
     nested = program(lambda x: x - 1)
-    two, three, four, five = jnp.ones(2), jnp.ones(3), jnp.ones(4), jnp.ones(5)
+    two, three, four, five = (jnp.ones(n) for n in range(2, 6))
 
     with Compiles(None) as compiles, compiled_together():
         shapes = [run(two), run(three), other(four), run(two)]
-    assert [(shape.shape, shape.dtype) for shape in shapes] == [((2,), jnp.float32), ((3,), jnp.float32),
-                                                                ((4,), jnp.float32), ((2,), jnp.float32)]
+    assert [(s.shape, s.dtype) for s in shapes] == [((n,), jnp.float32) for n in (2, 3, 4, 2)]
     assert compiles.count == 3
     committed = jax.device_put(two, jax.devices()[0])
     reference = run(committed)
@@ -450,6 +494,10 @@ def test_calls_compiled_together_run_their_executables_after_and_compile_nothing
         with compiled_together():
             nested(five)
     assert joined.count == 1
+
+    _competing(two, reselect=True, spill=False)
+    _competing(two, reselect=True, spill=True)
+    _competing(two, reselect=False, spill=False)
 
     def update(cell):
         cell[...] += 1
@@ -664,10 +712,12 @@ def test_a_draw_within_a_draw_takes_the_draws_program():
     np.testing.assert_array_equal(np.asarray(warm), np.asarray(cold))
 
 
-def test_a_thunk_whose_kernel_binary_is_missing_refuses_rather_than_reading_as_no_spill():
-    """Both calls in one thunk need a binary. Losing one must fail inspection."""
+def test_a_thunk_whose_kernel_binary_is_missing_refuses_rather_than_reading_as_no_spill(capfd):
+    """A valid envelope carries binary bytes in field five. No native UTF-8 parser should read them."""
     kernels = [_kernel_proto("dew_gmm__l0123456789", 168, 0), _kernel_proto("dew_tgmm", 255, 344)]
     both = assembled.carried_entries([("", _thunk(2, kernels))])
+    errors = capfd.readouterr().err
+    assert not errors, errors
     read = [(k.kernel, k.launch, k.registers, k.frame, k.shared) for k, _ in both]
     assert read == [("dew_gmm", "0123456789", 168, 0, 1024), ("dew_tgmm", None, 255, 344, 1024)]
     with pytest.raises(ValueError):
@@ -1218,15 +1268,8 @@ def test_an_executable_carries_each_mosaic_and_triton_kernels_binary_once(consta
 
 @ALIKE_ON_EVERY_BACKEND
 def test_a_program_its_caller_owns_is_released_with_its_caller():
-    """A program over a closure or a bound method its caller owns (`owned_program`), as a run's placement
-    and its host phases compile, keeps no reference of Dew's: once the caller lets it go, the owner the
-    closure holds (a trainer, its objective and their arrays) is released, as no process-wide cache holds
-    the closure, or a launch's call it derived whose hook holds the owner (`report._identity`, once a call).
-    A program over a module's function (`program`) is kept for every caller alike."""
-
+    """Neither an owned closure, a bound method nor a derived hook may keep its owner alive."""
     class Owner:
-        """A run's stand-in, holding an array its closure reads."""
-
         def __init__(self):
             self.held = jnp.arange(4.0)
 
@@ -1236,22 +1279,21 @@ def test_a_program_its_caller_owns_is_released_with_its_caller():
         def times(self, acc):
             return acc * self.held[1]
 
-    def reading(held: Owner):
-        return lambda x: x + held.held
+    def use():
+        owner = Owner()
+        closure, bound = owned_program(lambda x: x + owner.held), owned_program(owner.scaled)
+        np.testing.assert_array_equal(closure(jnp.ones(4)), np.arange(4.0) + 1)
+        np.testing.assert_array_equal(bound(jnp.ones(4)), np.arange(4.0))
+        bf16 = functools.partial(jnp.ones, dtype=jnp.bfloat16)
+        op = grouped_matmul.MosaicGmm()
+        call = op.bind(bf16((128, 64)), bf16((1, 64, 128)), jnp.asarray([128], jnp.int32),
+                       out_dtype="bfloat16", trans_rhs=False, interpret=False,
+                       hooks=Hooks(epilogue=owner.times))
+        with generation.assumed("sm90"):
+            assert op.derived(call, generation.gpu_target()) is not None
+        return weakref.ref(owner)
 
-    owner = Owner()
-    released = weakref.ref(owner)
-    closure = owned_program(reading(owner))
-    bound = owned_program(owner.scaled)
-    np.testing.assert_array_equal(np.asarray(closure(jnp.ones(4))), np.arange(4.0) + 1)
-    np.testing.assert_array_equal(np.asarray(bound(jnp.ones(4))), np.arange(4.0))
-    bf16 = functools.partial(jnp.ones, dtype=jnp.bfloat16)
-    call = grouped_matmul.MosaicGmm().bind(bf16((128, 64)), bf16((1, 64, 128)), jnp.asarray([128], jnp.int32),
-                                           out_dtype="bfloat16", trans_rhs=False, interpret=False,
-                                           hooks=Hooks(epilogue=owner.times))
-    with generation.assumed("sm90"):
-        assert grouped_matmul.MosaicGmm().derived(call, generation.gpu_target()) is not None
-    del owner, closure, bound, call
+    released = use()
     gc.collect()
     assert released() is None
     assert program(jnp.sum) is program(jnp.sum)

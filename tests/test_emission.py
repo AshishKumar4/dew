@@ -53,12 +53,23 @@ def _semantics(predicate) -> plgpu.CompilerParams:
                                 else plgpu.LoweringSemantics.Warpgroup)
 
 
-def _kernel(body, predicate):
-    """`body` as a kernel of two warpgroups along `wg`, lowered as one holding `predicate` is
-    (`_semantics`)."""
-    return plgpu.kernel(body, out_type=_ROW, num_threads=2, thread_name="wg",
-                        scratch_types=[plgpu.SMEM((128,), jnp.float32)],
-                        compiler_params=_semantics(predicate))
+def _predicate_row(predicate, *, taken=True):
+    def walk(row):
+        wg = lax.axis_index("wg").astype(jnp.int32)
+        arms = (jnp.exp, lambda value: value)
+        return lax.cond(predicate(wg), *(arms if taken else arms[::-1]), row)
+    return walk
+
+
+def _kernel(predicate):
+    def body(x_ref, o_ref, row):
+        row[...] = _predicate_row(predicate)(row[...])
+
+    launch = plgpu.kernel(body, out_type=_ROW, num_threads=2, thread_name="wg",
+                          scratch_types=[plgpu.SMEM(_ROW.shape, _ROW.dtype)],
+                          compiler_params=_semantics(predicate))
+    lowered_for(launch, (_ROW,), "sm90")
+    return launch
 
 
 @pytest.mark.parametrize("operation", [jnp.exp, jnp.log, jnp.tanh, jax.nn.sigmoid], ids=lambda f: f.__name__)
@@ -201,29 +212,16 @@ leave undefined too."""
 
 @pytest.mark.parametrize("predicate, exponentials", SCALAR_PREDICATES, ids=SCALAR_IDS)
 def test_scalar_arithmetic_on_the_warpgroup_folds_as_the_program_computes_it(predicate, exponentials):
-    """Count the branch each warpgroup takes under lax integer arithmetic at its own dtype.
-    Float predicates remain unknown, so both branches count."""
-    def walk(row):
-        wg = lax.axis_index("wg").astype(jnp.int32)
-        return lax.cond(predicate(wg), jnp.exp, lambda row: row, row)
-
-    def body(x_ref, o_ref, row):
-        row[...] = walk(row[...])
-
-    lowered_for(_kernel(body, predicate), (_ROW,), "sm90")
-    assert [role.fixed.exponentials for role in _emitted(walk, _ROW).roles] == exponentials
+    _kernel(predicate)
+    counted = _emitted(_predicate_row(predicate), _ROW)
+    assert [role.fixed.exponentials for role in counted.roles] == exponentials
 
 
 def _known(predicate) -> list[bool | None]:
-    """Each of two warpgroups' predicate as the fold knows it (`emission.emitted`): true where only its
-    branch is priced, false where only the other's is, None where both are (an unknown predicate)."""
-    def priced(*, taken: bool) -> list[bool]:
-        def walk(row):
-            wg = lax.axis_index("wg").astype(jnp.int32)
-            exponentiated = (jnp.exp, lambda value: value) if taken else (lambda value: value, jnp.exp)
-            return lax.cond(predicate(wg), *exponentiated, row)
-
-        return [role.fixed.exponentials > 0 for role in _emitted(walk, _ROW).roles]
+    """A priced exponential in both polarities means the predicate could not be folded."""
+    def priced(taken):
+        return [role.fixed.exponentials > 0 for role in _emitted(_predicate_row(predicate, taken=taken),
+                                                                 _ROW).roles]
 
     return [None if held and other else held
             for held, other in zip(priced(taken=True), priced(taken=False), strict=True)]
@@ -280,40 +278,30 @@ def test_a_launchs_cost_counts_a_scalar_predicate_as_the_gpu_computes_it(predica
     charge both branches. The register count is available separately from the launch's price."""
     from dew.telemetry.compiles import Compiles
 
-    def body(x_ref, o_ref, row):
-        wg = lax.axis_index("wg").astype(jnp.int32)
-        row[...] = lax.cond(predicate(wg), jnp.exp, lambda value: value, row[...])
-
-    launch = _kernel(body, predicate)
-    lowered_for(launch, (_ROW,), "sm90")
-    plain = jax.make_jaxpr(launch)(_ROW)
-    [kernel] = [each for each in programs.equations(plain.jaxpr) if each.primitive in programs.NATIVE_KERNELS]
-    assert emission.launched_of(kernel).live
+    launch = _kernel(predicate)
+    assert emission.launched_of(_native(launch, _ROW)).live
     jax.clear_caches()
     with Compiles(None) as compiles:
-        traced = jax.make_jaxpr(emission.costed(launch, Stated(steps=1, bytes_accessed=0)))(_ROW)
-    assert [equation.params["cost_estimate"].transcendentals for equation in programs.equations(traced.jaxpr)
-            if "cost_estimate" in equation.params] == [exponentials]
+        kernel = _costed_kernel(launch, _ROW, steps=1)
+    assert kernel.params["cost_estimate"].transcendentals == exponentials
     assert compiles.count == 0, compiles.programs
 
 
+def _native(launch, *args):
+    traced = jax.make_jaxpr(launch)(*args)
+    [kernel] = [eq for eq in programs.equations(traced.jaxpr) if eq.primitive in programs.NATIVE_KERNELS]
+    return kernel
+
+
 def _kernel_counted(body, *scratch, warpgroups: int = 1, out_type=_ROW, alike=None):
-    """A kernel of `body` over `scratch` counted (`emission.emitted`), its warpgroups in classes `alike`
-    counted once a class."""
+    """Count the device body at each warpgroup index, including branches issuing and waiting separately."""
     kernel = plgpu.kernel(body, out_type=out_type, num_threads=warpgroups, thread_name="wg",
                           scratch_types=list(scratch))
-    # Count the device body. The enclosing call treats a thread axis as unknown, merging the
-    # branches that issue a copy and wait on it in different warpgroups.
-    traced = jax.make_jaxpr(kernel)().jaxpr
-    (call,) = [eqn for eqn in programs.equations(traced) if eqn.primitive in programs.NATIVE_KERNELS]
-    return emission.emitted(emission._body(call), warpgroups, "wg", alike=alike)
+    return emission.emitted(emission._body(_native(kernel)), warpgroups, "wg", alike=alike)
 
 
-def _costed_kernel(launch, *args):
-    """`launch`'s one kernel at `args`, its cost counted from its emission at no steps (`emission.costed`)."""
-    traced = jax.make_jaxpr(emission.costed(launch, Stated(steps=0, bytes_accessed=0)))(*args)
-    (kernel,) = [each for each in programs.equations(traced.jaxpr) if "cost_estimate" in each.params]
-    return kernel
+def _costed_kernel(launch, *args, steps=0):
+    return _native(emission.costed(launch, Stated(steps=steps, bytes_accessed=0)), *args)
 
 
 def _waits(body, *scratch, **counted) -> tuple:
@@ -690,7 +678,6 @@ def test_a_helpers_static_work_counts_once_for_each_value_it_computes(nesting, r
     numbering keyed shallow."""
     hashed = functools.partial(_thread_hash, rounds=rounds)
     helper = nested(hashed) if nesting == "nested" else hashed
-    vector = jax.ShapeDtypeStruct((128,), jnp.float32)
 
     def counted(arm: str) -> float:
         def body(x_ref, y_ref, o_ref):
@@ -706,11 +693,15 @@ def test_a_helpers_static_work_counts_once_for_each_value_it_computes(nesting, r
                 o_ref[...] = lax.fori_loop(0, 16, lambda _, acc: acc + x + helper(i) + y + helper(i),
                                            jnp.zeros_like(x))
 
-        launch = plgpu.kernel(body, out_type=vector, compiler_params=plgpu.CompilerParams())
-        return emission.work_of(_costed_kernel(launch, vector, vector)).integer_operations
+        return _integer_cost(body, _ROW, _ROW)
 
     one = counted("one")
     assert counted("equal") == counted("looped") == one < counted("distinct"), (nesting, one)
+
+
+def _integer_cost(body, *args):
+    launch = plgpu.kernel(body, out_type=_ROW, compiler_params=plgpu.CompilerParams())
+    return emission.work_of(_costed_kernel(launch, *args)).integer_operations
 
 
 def _low_and_high(x):
@@ -725,7 +716,6 @@ def test_a_helpers_folded_and_unread_work_counts_none(nesting):
     folds (row 15676), and a field its caller never reads."""
     helper = nested(_thread_hash) if nesting == "nested" else _thread_hash
     fields = nested(_low_and_high) if nesting == "nested" else _low_and_high
-    vector = jax.ShapeDtypeStruct((128,), jnp.float32)
 
     def counted(arm: str) -> float:
         def body(x_ref, o_ref):
@@ -742,8 +732,7 @@ def test_a_helpers_folded_and_unread_work_counts_none(nesting):
                     y = y + (a ^ b).astype(jnp.float32)
                 o_ref[...] = y
 
-        launch = plgpu.kernel(body, out_type=vector, compiler_params=plgpu.CompilerParams())
-        return emission.work_of(_costed_kernel(launch, vector)).integer_operations
+        return _integer_cost(body, _ROW)
 
     assert counted("literal") == 0, nesting
     once = counted("direct")

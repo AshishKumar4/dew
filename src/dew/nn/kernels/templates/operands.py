@@ -5,7 +5,6 @@ registers where the family's products read them there (`Issuer`). The recurrence
 template's own parts move onto it."""
 
 import functools
-import itertools
 from collections.abc import Callable, Iterable, Sequence
 from typing import Protocol
 
@@ -132,167 +131,134 @@ class Issuer:
         # By product name: each set's value (held, so its identity stays its own) and its last use.
         self.held: dict = {}
 
-    def _operand(self, x, name: str, other=None, read: list | None = None) -> tuple:
-        """`x`'s parts' shared-memory tiles, staged into its product's buffers where it is a register value;
-        `read` the tiles products issued before it may still read (`summed`'s), waited for where it would
-        stage into one of them."""
+    def _operand(self, x, name: str, other, use: Callable | None = None) -> tuple:
+        """Stage only changed values. Report both reads of resident slots and writes to the group."""
         if callable(x):
-            # An operand formed when its product stages it (`summed`'s).
-            return self._operand(x(), name, other, read)
+            return self._operand(x(), name, other, use)
         if isinstance(x, Parts):
+            if use is not None:
+                for buffer in x.refs:
+                    use(buffer, writing=False)
             return x.refs
-        if isinstance(x, product.Exact):
-            # One part, in the product's own tile for exact operands (`{name}.exact`).
-            return staged(self.call, x.value, self.buffers[f"{name}.exact"],
-                          before=functools.partial(self._settle, read=read)).refs
         if isinstance(x, product.Transposed):
-            # Staged as it is and read transposed (`product.Transposed`).
-            return tuple(ref.T for ref in self._operand(x.value, name, other, read))
+            return tuple(ref.T for ref in self._operand(x.value, name, other, use))
+        if isinstance(x, product.Exact):
+            return staged(self.call, x.value, self.buffers[f"{name}.exact"], before=use).refs
         buffers = self.buffers[name]
         if isinstance(buffers, list):
             held = self.held.setdefault(name, [[None, -1] for _ in buffers])
-            uses = max(use for _, use in held) + 1
+            uses = max(last for _, last in held) + 1
             for place, (value, _) in enumerate(held):
                 if value is x:
                     held[place][1] = uses
-                    return buffers[place]
-            free = [place for place in range(len(buffers)) if held[place][0] is not other]
+                    if use is not None:
+                        for buffer in buffers[place]:
+                            use(buffer, writing=False)
+                    return tuple(buffers[place])
+            free = (place for place, (value, _) in enumerate(held) if value is not other)
             place = min(free, key=lambda place: held[place][1])
             held[place] = [x, uses]
             buffers = buffers[place]
-        return staged(self.call, x, buffers, before=functools.partial(self._settle, read=read)).refs
+        return staged(self.call, x, buffers, before=use).refs
 
-    def _settle(self, buffer, read: list | None) -> None:
-        """Ahead of a staging into `buffer`: the products in flight done first where one may read it (`read`,
-        then emptied), and `buffer` added to `read` for the products after it."""
-        if read is not None:
-            if any(buffer is tile for tile in read):
-                self.call.family.settled(0)
-                read.clear()
-            read.append(buffer)
+    def _issue(self, entries: Iterable, acc, *, retired: bool = False):
+        """One accumulator's products in issue order. Neither operand is in flight until both are
+        staged. A wait made staging the right operand must not retire the new left operand."""
+        family = self.call.family
+        pending: set[int] = set()
+        reading: set[int] = set()
+
+        def use(buffer, *, writing=True):
+            if writing and id(buffer) in pending:
+                family.settled(0)
+                pending.clear()
+            reading.add(id(buffer))
+
+        for entry in entries:
+            if isinstance(entry, product.Blocks):
+                acc = jax.lax.fori_loop(0, entry.count, functools.partial(self._block, entry),
+                                        family.as_tile(acc))
+                continue
+            name, lhs, rhs = entry
+            lhs = lhs() if callable(lhs) else lhs
+            registered = self._registered(name, lhs)
+            if registered is None:
+                left = self._operand(lhs, name, rhs, use)
+                right = self._operand(rhs, name, lhs, use)
+                acc = family.issued(acc, left, right, self.call.interpret)
+            else:
+                (right,) = self._operand(rhs, name, lhs, use)
+                acc = family.register_products(acc, registered, right)
+            if retired:
+                family.settled(0)
+            else:
+                pending.update(reading)
+            reading.clear()
+        return acc
 
     def summed(self, products: Iterable, shape: tuple[int, int] | None = None, *, retired: bool = False,
                into=None):
-        """The sum of `products`, each `(name, lhs, rhs)` as `__call__` takes it, issued into one fp32
-        accumulator in place (`Family.issued`): one accumulator held where each its own held two (Kimi delta
-        attention's output, `algebra.key_decayed_output`). Each product's operands are staged as it is
-        issued, so `products` may form them one at a time (`algebra.key_block_pairs`, attention's parts), a
-        staging into a tile an issued product may still read waiting for the products in flight first
-        (`Family.settled`); `retired`, each product done before the next is formed, so a register operand's
-        registers are free again (attention's parts, formed a part at a time). A product of a scaled operand
-        (`product.Scaled`) takes an accumulator of its own and is restored (`restored`), the unscaled
-        products before and after it each summed in one. An operand may be a callable forming it then, where
-        `shape`, the sum's, is given. A register left operand whose product takes it in registers (its buffers
-        a count) is issued so (`Family.register_products`). `into`, an accumulator the walk carries (its home,
-        a warpgroup accumulator ref or a register array), takes every unscaled product in place and is
-        returned, no value read; a scaled operand's product its own accumulator, restored and added into it
-        (`Family.added_into`). A `product.Blocks` entry, a product a block of tiles in
-        memory, is issued as a loop over its blocks where the family's products read their operands from
-        registers (`Family.operands_in_registers`, whose accumulator is a value the loop carries): unrolled,
-        ptxas held every block's fragments at once, an A100's scores backward at keys and values 256 wide
-        spilling 280 bytes a thread (wide-kv at e1f928585); elsewhere a product a block, as listed."""
-        products = self._entries(products)
-        first = next(products)
-        if not isinstance(first, product.Blocks) and isinstance(first[1], product.Scaled):
-            # Scaled products (fp16's) each issue in a scope of their own (`Family.summed`): every part formed
-            # here, before any, as a part formed in one product's scope (the next taken as it is issued) is
-            # no value of the next's (Mosaic GPU: "captures non-scalar array constants").
-            products = iter(list(products))
-        family, interpret = self.call.family, self.call.interpret
+        """Issue unscaled products into one accumulator in order, staging each on demand. A scaled
+        product needs a fresh accumulator for its exact power-of-two restoration. Start the next
+        unscaled group separately to preserve fp32 addition order. A caller may supply a carried
+        accumulator and retire each product before forming the next one."""
+        entries = self._entries(products)
+        first = next(entries)
+
+        def scaled(entry: tuple | product.Blocks) -> tuple | None:
+            if isinstance(entry, product.Blocks) or not isinstance(entry[1], product.Scaled):
+                return None
+            return entry
+
+        if scaled(first) is not None:
+            # A part formed in another product's accumulator scope would escape its trace.
+            entries = iter(tuple(entries))
         if shape is None:
             lhs, rhs = (first.left(0), first.right(0)) if isinstance(first, product.Blocks) else first[1:]
             shape = (lhs.shape[0], rhs.shape[1])
-        held: list = [first]  # the next product not yet issued, where a group stopped before it
+        family = self.call.family
 
-        def group(acc, alone: bool):
-            # Products into `acc` until a scaled one (left held for its own group), or the one scaled
-            # product alone.
-            read: list = []
-            while held:
-                if isinstance(held[-1], product.Blocks):
-                    # The accumulator laid out as products leave it, the loop's carry one layout.
-                    blocks = held.pop()
-                    acc = jax.lax.fori_loop(0, blocks.count, functools.partial(self._block, blocks),
-                                            family.as_tile(acc))
-                    held.extend(itertools.islice(products, 1))
-                    continue
-                name, lhs, rhs = held[-1]
-                if isinstance(lhs, product.Scaled):
-                    if not alone:
-                        return acc
-                    lhs = lhs.value
-                held.pop()
-                registered = self._registered(name, lhs)
-                if registered is not None:
-                    (right,) = self._operand(rhs, name, lhs, read)
-                    acc = family.register_products(acc, registered, right)
-                else:
-                    left, right = self._operand(lhs, name, rhs, read), self._operand(rhs, name, lhs, read)
-                    acc = family.issued(acc, left, right, interpret)
-                if retired:
-                    family.settled(0)
-                held.extend(itertools.islice(products, 1))
-                if alone:
-                    return acc
-            return acc
+        def unscaled():
+            nonlocal first
+            while first is not None and scaled(first) is None:
+                yield first
+                first = next(entries, None)
 
-        def summed_group() -> jax.Array:
-            # The group at the held product: a scaled product's own accumulator, restored, or the unscaled
-            # products from it to the next scaled one in one.
-            # A sum of blocks is unscaled (`product.Blocks`).
-            lhs = None if isinstance(held[-1], product.Blocks) else held[-1][1]
-            scaled = lhs if isinstance(lhs, product.Scaled) else None
-            part = family.summed(shape, lambda acc: group(acc, alone=scaled is not None))
-            if scaled is None:
-                return part
+        def group(entry: tuple | product.Blocks) -> jax.Array:
+            nonlocal first
+            if (single := scaled(entry)) is None:
+                return family.summed(shape, functools.partial(self._issue, unscaled(), retired=retired))
+            name, factor, right = single
+            term = ((name, factor.value, right),)
+            partial = family.summed(shape, functools.partial(self._issue, term, retired=retired))
             if self.restored is None:
                 raise ValueError("a scaled operand's product needs the algebra's restore (`restored`)")
-            return self.restored(part, scaled.exponent)
+            first = next(entries, None)
+            return self.restored(partial, factor.exponent)
 
-        if into is not None:
-            into = group(into, alone=False)
-            while held:
-                # A scaled product's own accumulator, restored, then the carried one's (fp16's parts: the
-                # carried accumulator rescaled in place would leave fp32's range at either end, its small
-                # entries subnormal under a large part's power or its large ones past it under a small's),
-                # the products in flight on the carried one done first (`Family.added_into`).
-                part = summed_group()
-                into = family.added_into(into, part, interpret)
-            return into
-        total = summed_group()
-        while held:
-            total = total + summed_group()
+        total = group(first) if into is None else self._issue(unscaled(), into, retired=retired)
+        while first is not None:
+            partial = group(first)
+            total = (total + partial if into is None else
+                     family.added_into(total, partial, self.call.interpret))
         return total
 
     def summed_together(self, groups: list) -> tuple[Callable[[], jax.Array], ...]:
-        """Readers of `groups`' sums (each a list `summed` takes), none of which reads another's: issued
-        together where every product is unscaled, a pair of tiles in memory (no `product.Blocks`) with no
-        register left operand (`Family.summed_together`: one wait for them all where products are awaited,
-        tcgen05's), each its own accumulator; else each summed where it is read (`summed`), in the reader's
-        order, as `Family.summed_together`'s default is. Groups an operand of which is staged as its product
-        issues (a register value, an exact one, one formed then) are issued apart, each awaited before the
-        next (`apart`): a staging waits for the products in flight that may read its tile (`_settle`) within
-        its group alone, so another group's product still reading the tile would read the new operand."""
+        """Issue independent in-memory groups together. A group staging operands retires before
+        the next one can overwrite them. Scaled, register and looped groups run at their reads."""
         entries = [list(self._entries(group)) for group in groups]
-        triples = [[entry for entry in found if not isinstance(entry, product.Blocks)] for found in entries]
-        plain = (all(len(found) == len(entry) for found, entry in zip(triples, entries, strict=True))
-                 and all(not isinstance(lhs, product.Scaled) and self._registered(name, lhs) is None
-                         for found in triples for name, lhs, _ in found))
-        if not plain:
-            return tuple(functools.partial(self.summed, found) for found in entries)
-        family, interpret = self.call.family, self.call.interpret
-
-        def issued(found: list, acc):
-            read: list = []
-            for name, lhs, rhs in found:
-                left, right = self._operand(lhs, name, rhs, read), self._operand(rhs, name, lhs, read)
-                acc = family.issued(acc, left, right, interpret)
-            return acc
-
-        staged = not all(_in_memory(lhs) and _in_memory(rhs) for found in triples for _, lhs, rhs in found)
-        shapes = tuple((found[0][1].shape[0], found[0][2].shape[1]) for found in triples)
-        return family.summed_together(shapes, tuple(functools.partial(issued, found) for found in triples),
-                                      apart=staged)
+        shapes, staged = [], False
+        for found in entries:
+            for at, entry in enumerate(found):
+                if (isinstance(entry, product.Blocks) or isinstance(entry[1], product.Scaled)
+                        or (isinstance(self.buffers.get(entry[0]), int) and not _in_memory(entry[1]))):
+                    return tuple(functools.partial(self.summed, group) for group in entries)
+                _, lhs, rhs = entry
+                if at == 0:
+                    shapes.append((lhs.shape[0], rhs.shape[1]))
+                staged |= not (_in_memory(lhs) and _in_memory(rhs))
+        issues = tuple(functools.partial(self._issue, found) for found in entries)
+        return self.call.family.summed_together(tuple(shapes), issues, apart=staged)
 
     def _entries(self, products: Iterable):
         """`products` as `summed` issues them: a `product.Blocks` it loops over as it is, more than one block
@@ -333,41 +299,26 @@ class Issuer:
         return self.call.family.term_tile is not None and not self.call.interpret
 
     def supported(self, name: str, lhs, rhs, support: product.Support) -> jax.Array:
-        """`self(name, lhs, rhs)` of `support`'s terms alone (`Family.products`'), where it `supports` them
-        and its operands stage in shared memory as at most two parts each (`Family.issued`'s); else the whole
-        product, the same where its operands are finite."""
-        family = self.call.family
-        if not self.supports or self._registered(name, lhs) is not None:
-            return self(name, lhs, rhs)
-        left = self._operand(lhs, name, rhs)
-        right = self._operand(rhs, name, lhs)
-        if max(len(left), len(right)) > 2:
-            return family.apart((lhs.shape[0], rhs.shape[1]), left, right, self.call.interpret,
-                                grouped=self.call.grouped_terms)
-        return family.summed((lhs.shape[0], rhs.shape[1]), lambda acc: family.issued(
-            acc, left, right, self.call.interpret, support=support))
+        """Skip zero terms only for a native issuer that can tile them independently."""
+        return self._product(name, lhs, rhs, support if self.supports else None)
 
     def __call__(self, name: str, lhs, rhs) -> jax.Array:
-        """The product `lhs @ rhs`: its operands' parts' products (`product.terms`), each into its own
-        accumulator where an operand takes three parts (an fp32 call's accurate forms, `Family.apart`: a part
-        accumulated onto a larger one loses its last bit), else into one in place. Two parts are the fast
-        forms' (`mainloop.FAST_PARTS`), TF32's precision and past it, which that last bit is far below; apart,
-        an fp32 call's solve held its products' accumulators at once, 576 bytes a thread spilled on an H100
-        (fast32d-sm90 at 83b47d66f6)."""
+        return self._product(name, lhs, rhs, None)
+
+    def _product(self, name: str, lhs, rhs, support: product.Support | None) -> jax.Array:
+        """Two parts can share one accumulator. Accurate three-part products sum apart, smallest
+        first, so the tensor core's truncation cannot discard the last significant bit."""
         family, interpret = self.call.family, self.call.interpret
         shape = (lhs.shape[0], rhs.shape[1])
-        registered = self._registered(name, lhs)
-        if registered is not None:
+        if (registered := self._registered(name, lhs)) is not None:
             (right,) = self._operand(rhs, name, lhs)
             if len(registered) <= 2:
-                return family.summed(
-                    shape, lambda acc: family.register_products(acc, registered, right))
-            # Each part's product its own accumulator, smallest first (`product.terms`), as `Family.apart`.
+                return family.summed(shape, lambda acc: family.register_products(acc, registered, right))
             return functools.reduce(jnp.add, (family.registers_product(registered[i], right)
                                               for i, _ in product.terms(len(registered), 1)))
-        left = self._operand(lhs, name, rhs)
-        right = self._operand(rhs, name, lhs)
-        if max(len(left), len(right)) == 2:
-            return family.summed(shape, lambda acc: family.issued(acc, left, right, interpret))
+        left, right = self._operand(lhs, name, rhs), self._operand(rhs, name, lhs)
+        if max(len(left), len(right)) <= 2:
+            return family.summed(shape, lambda acc: family.issued(
+                acc, left, right, interpret, support=support))
         return family.apart(shape, left, right, interpret, grouped=self.call.grouped_terms)
 

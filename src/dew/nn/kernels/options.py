@@ -31,7 +31,7 @@ from jax._src.array import ArrayImpl
 from jax._src.interpreters import pxla
 from jax._src.layout import AutoLayoutSingleton
 from jax._src.named_sharding import UnspecifiedValue
-from jax.experimental.layout import Format
+from jax.experimental.layout import Format, Layout
 from jax.sharding import AbstractMesh, NamedSharding, Sharding
 
 from dew import _cache, _environment, _facts, _records, _stated, _xla_flags, algebra, communicators
@@ -360,8 +360,6 @@ class Compiling:
     abstract: Hashable | None
     lowered: jax.stages.Lowered
     attempt: Future
-    weak_types: tuple[bool, ...]
-    """Its trace's outputs' weak types, which its lowering's `out_info` drops (`_weak_types`)."""
     offline: bool
     taken: threading.Event = dataclasses.field(default_factory=threading.Event, compare=False)
     refused: tuple | None = None
@@ -442,8 +440,7 @@ def compiling(program: OuterProgram, *args, **kwargs) -> Compiling:
     thread.start()
     abstract = program.abstract_of(args, kwargs) if isinstance(program, OuterProgram) else None
     offline = compiling.offline(compiling.devices_of(lowered) or ())
-    return Compiling(program, abstract, lowered, attempt, _weak_types(traced), offline, refused=refused,
-                     reads=reads)
+    return Compiling(program, abstract, lowered, attempt, offline, refused=refused, reads=reads)
 
 
 _ATTEMPTING: contextvars.ContextVar[Compiling | None] = _cache.untraced(
@@ -617,7 +614,11 @@ class _Lowering:
     ahead: Callable[[], jax.stages.Compiled] | None = None
 
 
-_TOGETHER: contextvars.ContextVar[dict[tuple[int, Hashable], _Lowering] | None] = _cache.untraced(
+type _Batch = dict[tuple[int, Hashable], list[_Lowering]]
+type _Trace = tuple[jax.stages.Traced, tuple, Facts]
+
+
+_TOGETHER: contextvars.ContextVar[_Batch | None] = _cache.untraced(
     contextvars.ContextVar("dew_programs_compiled_together", default=None))
 
 
@@ -670,22 +671,27 @@ def _batched(publishing: Callable) -> Iterator[None]:
     Foreign reservations stay with their owners, and are only read once our own are published."""
     from dew.nn.kernels.templates import report
 
-    lowerings: dict[tuple[int, Hashable], _Lowering] = {}
+    lowerings: _Batch = {}
+
+    def staged_calls() -> Iterator[_Lowering]:
+        for variants in lowerings.values():
+            yield from variants
+
     try:
         with _records.scoped(_TOGETHER, lowerings), publishing():
             yield
         with publishing():
-            held = [call for call in lowerings.values() if call.ahead is None]
+            held = [call for call in staged_calls() if call.ahead is None]
             executables = report.compiled_at_once([
                 (call.lowered, None, functools.partial(call.program._relowered, call.args, call.kwargs,
                                                        call.relowered))
                 for call in held], [call.kept_from for call in held])
-            for call in lowerings.values():
+            for call in staged_calls():
                 if call.ahead is not None:
                     executables.append(call.ahead())
                     held.append(call)
     except BaseException as failure:
-        for call in lowerings.values():
+        for call in staged_calls():
             call.program._released(call.key, call.pending, failure)
         raise
     for call, executable in zip(held, executables, strict=True):
@@ -706,8 +712,8 @@ def compiling_together() -> bool:
 class _Kept:
     """An executable a program keeps (`OuterProgram._kept`) with what it was kept by: the facts its trace read
     (`reads`), the refusals it was last found to hold under (`under`, `report.refusal_snapshot`), the compile
-    that settled it (`reserved`, `OuterProgram._compiles`), whose bound lets it go, and, compiled within
-    `collecting`, the digest a collection holds it by and its outputs' weak types as its trace gave them.
+    that settled it (`reserved`, `OuterProgram._compiles`), whose bound lets it go, and the digest a
+    collection holds it by when compiled within `collecting`.
     Every compile's future answers with one (`_reserved`), so its facts go wherever it does."""
 
     executable: jax.stages.Compiled
@@ -718,7 +724,6 @@ class _Kept:
     """The lowering's output tree before partitioning. A compiled executable states even an
     uncommitted output's physical device, which would change the next call's input signature."""
     digest: str | None = None
-    weak_types: tuple[bool, ...] = ()
     others: Facts = dataclasses.field(init=False, repr=False)
     """The facts of `reads` but the refusals' (`_apart`), which a call under the refusals it was found
     holding under asks again (`_holding`)."""
@@ -770,7 +775,7 @@ def _holding(kept: Sequence[_Kept], refusals: tuple) -> _Kept | None:
 @dataclasses.dataclass(frozen=True)
 class _Shapes:
     """An abstract call signature shared by a warm-up over shapes and its live calls. A collection
-    also needs the executable's digest and weak types, which only its own compiles record."""
+    also needs the executable's digest, which only its own compiles record."""
 
     abstract: Hashable
     collected: bool = False
@@ -803,25 +808,19 @@ def _visible_outputs(stage: jax.stages.Lowered | jax.stages.Compiled):
             return stage.out_info
         avals, mutation = executable.out_avals, executable._mut
         formats = iter(stage._output_formats_flat)
-    outputs = [jax.ShapeDtypeStruct(aval.shape, aval.dtype, sharding=placement)
+    outputs = [jax.ShapeDtypeStruct(aval.shape, aval.dtype, sharding=placement, weak_type=aval.weak_type)
                if isinstance(aval, jax_core.ShapedArray) else aval
                for aval, placement in zip(avals, formats, strict=True)]
-    return stage.out_tree.unflatten(outputs if mutation is None else _ordinary(outputs, mutation))
-
-
-def _ordinary(leaves, mutation):
-    return [leaf for leaf, slot in zip(leaves, mutation.out_mut, strict=True) if slot is None]
+    if mutation is not None:
+        outputs = [leaf for leaf, slot in zip(outputs, mutation.out_mut, strict=True) if slot is None]
+    return stage.out_tree.unflatten(outputs)
 
 
 def compiled_output_shapes(step: jax.stages.Compiled):
     """Preserve layout and weak typing for consumers of a step, including after Ref discharge."""
-    executable = step._executable
-    if not isinstance(executable, pxla.MeshExecutable):
+    if not isinstance(step._executable, pxla.MeshExecutable):
         raise ValueError("an ahead step needs a JAX mesh executable to determine its result types")
-    avals = executable.out_avals
-    if executable._mut is not None:
-        avals = _ordinary(avals, executable._mut)
-    return _outputs(_visible_outputs(step), _weak_types_of(avals))
+    return shapes_of(_visible_outputs(step))
 
 
 def _accepted(kept_from: list[jax.stages.Lowered], lowered: jax.stages.Lowered, relowered: Relowered,
@@ -1085,33 +1084,22 @@ class OuterProgram:
                            for leaf in jax.tree.leaves((args, kwargs)))
             lowered = traced.lower(lowering_platforms=platforms if abstract else None)
             lowerings.append((self.called, lowered))
-            return _outputs(_visible_outputs(lowered), _weak_types(traced))
+            return shapes_of(_visible_outputs(lowered))
         # The launches refused, read once a call: the executable it runs is found holding under one snapshot.
         refusals = report.refusal_snapshot()
         if (collected := _COLLECTED.get()) is not None:
             shapes = _Shapes(self.abstract_of(args, kwargs), collected=True)
             # Compiled once over these shapes: a later pass over them takes the one kept where its trace's
             # facts hold (`_holding`), and its collection records it as the compile recorded it in the first.
-            kept = _holding(self._kept.get(shapes, ()), refusals)
-            if kept is None:
-                executable, digest, weak_types, accepted = self._compiled_digested(*args, **kwargs)
-                kept = _Kept(executable, accepted.reads, accepted.refused, (shapes, accepted.refused),
-                             accepted.outputs, digest, weak_types)
-                settled: Future[_Kept] = Future()
-                settled.set_result(kept)
-                with self._compiling:
-                    self._compiles[kept.reserved] = settled
-                    self._kept_under(shapes, kept)
-                    self._bounded()
+            kept = (_holding(self._kept.get(shapes, ()), refusals)
+                    or self._kept_for(shapes, args, kwargs, refusals))
             _facts.replay(kept.reads)
-            executable = kept.executable
-            collected.add(kept.digest, executable)
-            # Each result with the weak type its compile's own trace gave it, never a trace again:
-            # a trace after a settle's own misses JAX's cache.
-            return _outputs(_visible_outputs(executable), kept.weak_types)
+            collected.add(kept.digest, kept.executable)
+            return shapes_of(_visible_outputs(kept.executable))
         if (together := _TOGETHER.get()) is not None:
             abstract, dynamic, named = self._keyed(args, kwargs, _abstract_signature)
-            outputs, pending = self._together(together, (_Shapes(abstract), refusals), args, kwargs)
+            shapes = _Shapes(abstract)
+            outputs, pending, joined = self._together(together, (shapes, refusals), args, kwargs)
             inferred = None if self.arguments.get("out_shardings") is not None else _single_device(
                 (dynamic, named))
             values = shapes_of(outputs, inferred=inferred)
@@ -1122,8 +1110,14 @@ class OuterProgram:
 
                 def resolved():
                     try:
-                        executable = pending.result().executable
+                        answer = pending.result()
                     except _Resettled:
+                        answer = None
+                    if joined is not None:
+                        executable = context.run(self._joined, shapes, answer, joined, args, kwargs)
+                    elif answer is not None:
+                        executable = answer.executable
+                    else:
                         executable = context.run(self.resolved, *args, **kwargs)[0]
                     return CompiledCall(executable, (dynamic, named), values)
 
@@ -1131,6 +1125,21 @@ class OuterProgram:
             return values
         key, dynamic, named = self.key_of(args, kwargs)
         return self.invoked(self._resolved(key, args, kwargs, refusals), args, kwargs, *dynamic, **named)
+
+    def _joined(self, shapes: _Shapes, answer: _Kept | None, joined: _Trace, args: tuple, kwargs: dict):
+        """A foreign owner may have staged several variants in one slot. Use the one matching the
+        joining trace, or compile that trace itself. A fresh trace could read different facts."""
+        from dew.nn.kernels.templates import report
+
+        _, refused, reads = joined
+        if refused != report.refusal_snapshot() and not _facts.still(_facts.of(report.refusals_of, reads)):
+            return self.resolved(*args, **kwargs)[0]
+        for kept in (answer, *self._kept.get(shapes, ())):
+            if kept is None or kept.reads.keys() != reads.keys():
+                continue
+            if all(kept.reads[key][1] == value for key, (_, value) in reads.items()):
+                return kept.executable
+        return self._compiled_digested(args, kwargs, joined)[0]
 
     def resolved(self, *args, **kwargs) -> tuple[jax.stages.Compiled, tuple, dict]:
         """The executable a call with these arguments runs and its operands, its dynamic arguments
@@ -1244,11 +1253,11 @@ class OuterProgram:
         pending, owner = self._reserved(reserved)
         if owner:
             try:
-                executable, _, weak_types, settled = self._compiled_digested(*args, **kwargs)
+                executable, digest, settled = self._compiled_digested(args, kwargs)
             except BaseException as error:
                 self._released(reserved, pending, error)
             else:
-                return self._settle(reserved, pending, executable, settled, args, kwargs, weak_types)
+                return self._settle(reserved, pending, executable, settled, args, kwargs, digest)
         try:
             kept = pending.result()
         except _Resettled:
@@ -1259,17 +1268,16 @@ class OuterProgram:
         return kept if _holds(kept.reads, refusals) else self._kept_for(key, args, kwargs, refusals)
 
     def _lowered_aside(self, args: tuple, kwargs: dict, relowered: Relowered, *, targeted: bool = True
-                       ) -> tuple[jax.stages.Lowered, tuple[bool, ...], tuple, Facts]:
+                       ) -> tuple[jax.stages.Lowered, tuple, Facts]:
         """The call's program lowered, its launches certified aside while it traces
         (`report.certifying_aside`), and lowered afresh (`_relowered`) while it launches a refused config
         (`report.refused_in`), each refused launch's derivation stepping past its config to certify the next:
         its own certifications' refusals or another caller's committed after its trace took the config
         (row 8603). A relowering launching a refused config again (a derivation reading no refusal, a pin's)
-        is its compile's to read (`report.settled`). Beside it, its outputs' weak types, the launches refused
-        as its program traced and the facts it read (its last relowering's, else its trace's)."""
+        is its compile's to read (`report.settled`). Keep the refusal snapshot and facts of that program."""
         from dew.nn.kernels.templates import report
 
-        traces: list[tuple[jax.stages.Traced, tuple, Facts]] = []
+        traces: list[_Trace] = []
 
         def lowered() -> jax.stages.Lowered:
             traces.append(self._snapshot_trace(args, kwargs, targeted=targeted))
@@ -1277,11 +1285,9 @@ class OuterProgram:
 
         retry = functools.partial(self._relowered, args, kwargs, relowered, targeted=targeted)
         program = report.lowered_aside(lowered, retry, lambda lowered: lowered)
-        # Its outputs' weak types, its first trace's: a relowering steps a launch's config, which changes
-        # no output. Its refusals and facts the program's own: a relowering's, else its trace's.
         under, reads = next(((refused, reads) for _, relowering, refused, reads in relowered
                              if relowering is program), traces[-1][1:])
-        return program, _weak_types(traces[0][0]), under, reads
+        return program, under, reads
 
     def _relowered(self, args: tuple, kwargs: dict, relowered: Relowered, *,
                    targeted: bool = True) -> jax.stages.Lowered:
@@ -1294,47 +1300,47 @@ class OuterProgram:
         relowered.append((fresh, relowering, refused, reads))
         return relowering
 
-    def _together(self, together: dict[tuple[int, Hashable], _Lowering], key: tuple[Hashable, tuple],
-                  args: tuple, kwargs: dict):
-        """Keep at most one lowering per reservation. Recheck facts on a cached or repeated call.
-        Return both the inferred results and the reservation that will answer it."""
-        if (lowering := together.get((id(self), key))) is not None:
-            if _holds(lowering.reads, key[1]):
-                _facts.replay(lowering.reads)
-                return _visible_outputs(lowering.lowered), lowering.pending
-            # A fact its lowering's trace read answers otherwise now: the call lowered afresh, the lowering
-            # the block compiles under its reservation.
-            traced, refused, reads = self._snapshot_trace(args, kwargs)
-            lowered = traced.lower()
-            together[id(self), key] = dataclasses.replace(
-                lowering, lowered=lowered, args=args, kwargs=kwargs, refused=refused, reads=reads,
-                relowered=[], kept_from=[], ahead=None)
-            return _visible_outputs(lowered), lowering.pending
-        pending, owner = self._reserved(key)
-        if not owner:
-            # Another's compile, done or not: its shapes as the call traces, none waited for; a done one's
-            # where its trace's facts hold (`_holds`), read again.
-            if pending.done() and pending.exception() is None and _holds((kept := pending.result()).reads,
-                                                                          key[1]):
-                _facts.replay(kept.reads)
-                return kept.outputs, pending
-            return self.trace(*args, **kwargs).out_info, pending
+    def _together(self, together: _Batch, key: tuple[Hashable, tuple], args: tuple, kwargs: dict):
+        """Warm one executable per signature and set of trace facts. An earlier invocation still
+        needs its own result if a later one observes different facts under the same signature."""
+        variants = together.setdefault((id(self), key), [])
+        if variants:
+            held = next((call for call in reversed(variants) if _holds(call.reads, key[1])), None)
+            pending = held.pending if held is not None else Future()
+            # Keep the last requested variant for live dispatch. Neither a release nor another
+            # owner's reservation can be undone by this batch.
+            if held is None or len(variants) > 1:
+                with self._compiling:
+                    if any(self._compiles.get(key) is call.pending for call in variants):
+                        self._compiles[key] = pending
+            if held is not None:
+                _facts.replay(held.reads)
+                return _visible_outputs(held.lowered), pending, None
+        else:
+            pending, owner = self._reserved(key)
+            if not owner:
+                # A foreign owner may be waiting on our batch. Infer outputs without waiting.
+                if pending.done() and pending.exception() is None:
+                    kept = pending.result()
+                    if _holds(kept.reads, key[1]):
+                        _facts.replay(kept.reads)
+                        return kept.outputs, pending, None
+                joined = self._snapshot_trace(args, kwargs)
+                return joined[0].out_info, pending, joined
         try:
             traced, refused, reads = self._snapshot_trace(args, kwargs)
             lowered = traced.lower()
             outputs = _visible_outputs(lowered)
+            ahead = taken(lowered, self.options)
         except BaseException as failure:
             self._released(key, pending, failure)
             raise
-        # A program compiled ahead or kept for this target runs as it was compiled (`taking`).
-        call = _Lowering(self, key, pending, lowered, args, kwargs, refused, reads)
-        together[id(self), key] = call
-        call.ahead = taken(lowered, self.options)
-        return outputs, pending
+        variants.append(_Lowering(self, key, pending, lowered, args, kwargs, refused, reads, ahead=ahead))
+        return outputs, pending, None
 
     def _settle(self, reserved: tuple[Hashable, tuple], pending: Future[_Kept],
                 executable: jax.stages.Compiled, settled: _Accepted,
-                args: tuple, kwargs: dict, weak_types: tuple[bool, ...] = ()) -> _Kept:
+                args: tuple, kwargs: dict, digest: str | None = None) -> _Kept:
         """Publish only under the refusal snapshot and facts of the lowering the compiler accepted.
         If its snapshot changed, tell waiters to resolve in their own context. Later calls replay
         the accepted trace's facts."""
@@ -1343,7 +1349,7 @@ class OuterProgram:
             self._validated(held, fresh)
         key = reserved[0]
         accepted = (key, refused)
-        kept = _Kept(executable, reads, refused, accepted, outputs, weak_types=weak_types)
+        kept = _Kept(executable, reads, refused, accepted, outputs, digest)
         with self._compiling:
             # Release can retire this reservation while XLA is running. Finish for its waiters
             # without publishing over a subsequent compile of the same signature.
@@ -1413,25 +1419,25 @@ class OuterProgram:
 
     def compiled(self, *args, **kwargs) -> jax.stages.Compiled:
         """Compile a call or use a kept executable with the same digest and replay its trace's facts."""
-        executable, _, _, accepted = self._compiled_digested(*args, **kwargs)
+        executable, _, accepted = self._compiled_digested(args, kwargs)
         _facts.replay(accepted.reads)
         return executable
 
-    def _compiled_digested(self, *args, **kwargs
-                           ) -> tuple[jax.stages.Compiled, str | None, tuple[bool, ...], _Accepted]:
+    def _compiled_digested(self, args: tuple, kwargs: dict, joined: _Trace | None = None
+                           ) -> tuple[jax.stages.Compiled, str | None, _Accepted]:
         """`compiled`, the digest its collection holds it by within `collecting` (None elsewhere, and for a
-        program none can state), its trace's outputs' weak types, its kept program's jit, the launches
-        refused as it traced (`_accepted`), which its reservation is kept under (`_settle`), and the facts
+        program none can state), its kept program's jit, the launches refused as it traced
+        (`_accepted`), which its reservation is kept under (`_settle`), and the facts
         its trace read: its tracing, lowering and compile one compile's work in JAX's events
         (`telemetry.compiles.spanning`), the backend its executable targets stated on the span once it is
         compiled, which `dew.training.compiler.HostStartup` reads by backend."""
         with spanning(self.called) as span:
-            executable, digest, weak_types, settled = self._compiled_spanned(span, args, kwargs)
+            executable, digest, settled = self._compiled_spanned(span, args, kwargs, joined)
             span.executable = executable
-        return executable, digest, weak_types, settled
+        return executable, digest, settled
 
-    def _compiled_spanned(self, span: Span, args: tuple, kwargs: dict
-                          ) -> tuple[jax.stages.Compiled, str | None, tuple[bool, ...], _Accepted]:
+    def _compiled_spanned(self, span: Span, args: tuple, kwargs: dict, joined: _Trace | None
+                          ) -> tuple[jax.stages.Compiled, str | None, _Accepted]:
         """`_compiled_digested`'s compile, its `span` told whether it built its executable."""
         from dew.nn.kernels.templates import compiling, report
 
@@ -1439,17 +1445,20 @@ class OuterProgram:
         # A call whose first compile was begun in a thread of its own (`compiling`), the same program over
         # the same abstract inputs, lowers nothing again: the begun lowering is its.
         begun = _ATTEMPTING.get()
-        if (begun is not None and begun.program is self and begun.abstract == self.abstract_of(args, kwargs)
-                and _holds(begun.reads, report.refusal_snapshot())):
-            lowered, weak_types = begun.lowered, begun.weak_types
+        if joined is not None:
+            traced, refused, reads = joined
+            lowered = traced.lower()
+        elif (begun is not None and begun.program is self and begun.abstract == self.abstract_of(args, kwargs)
+              and _holds(begun.reads, report.refusal_snapshot())):
+            lowered = begun.lowered
             refused = report.refusal_snapshot() if begun.refused is None else begun.refused
             reads = begun.reads
             begun.taken.set()
         else:
-            lowered, weak_types, refused, reads = self._lowered_aside(args, kwargs, relowered)
+            lowered, refused, reads = self._lowered_aside(args, kwargs, relowered)
         # A program compiled ahead or kept for this target runs as it was compiled (`taking`).
         if (ahead := taken(lowered, self.options)) is not None:
-            return ahead(), None, weak_types, _accepted([], lowered, relowered, refused, reads)
+            return ahead(), None, _accepted([], lowered, relowered, refused, reads)
         # Its first compile from that thread, where it lowers the program begun there.
         first = None
         if (begun is not None and begun.offline == compiling.offline(compiling.devices_of(lowered) or ())
@@ -1471,7 +1480,7 @@ class OuterProgram:
             digest = stated_digest(lowered, self.options)
             collected.add(digest, executable)
         _heard(self, lowered, executable)
-        return executable, digest, weak_types, settled
+        return executable, digest, settled
 
     def lower(self, *args, **kwargs) -> jax.stages.Lowered:
         """The call's program lowered as its compile lowers it (`_lowered_aside`): its launches certified
@@ -1487,7 +1496,7 @@ class OuterProgram:
         return self._snapshot_trace(args, kwargs)[0]
 
     def _snapshot_trace(self, args: tuple, kwargs: dict, *,
-                        targeted: bool = True) -> tuple[jax.stages.Traced, tuple, Facts]:
+                        targeted: bool = True) -> _Trace:
         """A call's trace, the launches refused as it traced (`report.refusal_snapshot`) and the facts it
         read, its jit their own call's (`_held_jit`), as JAX's trace cache keys on none of them: a trace
         after a seeded refusal derives past it (row 12165)."""
@@ -1802,7 +1811,14 @@ def _abstract_signature(leaf) -> Hashable:
         return jax.dtypes.float0, np.shape(leaf)
     if isinstance(leaf, jax.Array | jax.ShapeDtypeStruct):
         shaped = shapes_of(leaf)
-        return shaped.shape, shaped.dtype, shaped.weak_type, shaped.sharding, shaped.format.layout
+        layout = shaped.format.layout
+        # XLA reports an untiled layout with an empty tuple. JAX's Layout constructor defaults
+        # to None. Normalize the signature only, preserving the declared layout and packed sizes.
+        if (isinstance(layout, Layout) and layout.tiling == () and not layout.sub_byte_element_size_in_bits
+                and not (jax.numpy.issubdtype(shaped.dtype, np.integer)
+                         and jax.numpy.iinfo(shaped.dtype).bits < 8)):
+            layout = layout.update(tiling=None)
+        return shaped.shape, shaped.dtype, shaped.weak_type, shaped.sharding, layout
     return type(leaf), np.shape(leaf), np.result_type(leaf)
 
 
@@ -1857,27 +1873,6 @@ def _read_by[R](call: Callable[[], R]) -> tuple[R, Facts | None]:
     with _records.scoped(_RAN, ran), _facts.recording() as reads:
         returned = call()
     return returned, reads if ran else None
-
-
-def _weak_types(traced: jax.stages.Traced) -> tuple[bool, ...]:
-    """A trace's outputs' weak types, in their leaves' order: what an executable's `out_info` drops and its
-    results over arrays keep (`_outputs`); none for an output of no array (a token's)."""
-    return _weak_types_of(traced.out_avals)
-
-
-def _weak_types_of(avals) -> tuple[bool, ...]:
-    return tuple(isinstance(aval, jax_core.ShapedArray) and aval.weak_type
-                 for aval in jax.tree.leaves(avals))
-
-
-def _outputs(out_info, weak_types: tuple[bool, ...]):
-    """The results' shapes a program's `out_info` states, each with its trace's weak type (`_weak_types`):
-    what a pass over shapes returns, so a later call over them keys as one over its arrays does."""
-    shapes = shapes_of(out_info)
-    # Its whole format kept (`update`), a stated layout among it, as a call over its arrays keys it.
-    leaves = [shape.update(weak_type=weak) if isinstance(shape, jax.ShapeDtypeStruct) else shape
-              for shape, weak in zip(jax.tree.leaves(shapes), weak_types, strict=True)]
-    return jax.tree.unflatten(jax.tree.structure(shapes), leaves)
 
 
 def owned_program[**P, R](function: Callable[P, R], *, step: Mapping[str, Option] | None = None,

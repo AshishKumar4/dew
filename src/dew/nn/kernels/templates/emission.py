@@ -41,6 +41,7 @@ from dew.nn.division_primitive import correctly_rounded_divide_p
 from dew.nn.kernels import generation, launches, multiprocessor, targets
 from dew.nn.kernels.templates import (
     inline_work,
+    kept_lowerings,
     liveness,
     provenance,
     ranges,
@@ -125,7 +126,7 @@ def emitted(body: jax_core.Jaxpr, warpgroups: int, axis: str | None, *, device: 
     root = layouts(body) if kernel else provenance.Layouts()
     shared = _Shared(forms, Arrivals(), issued, cluster,
                      congruent=provenance.congruences(body) if kernel else {},
-                     indexed=provenance.indexed(body, ELEMENTWISE) if kernel else frozenset(),
+                     indexed=root.indexed,
                      control=None if architecture is None else architecture.control, threads=threads)
     # Each warpgroup's place: its CTA's index along each cluster axis, its own along `axis`.
     places: list[dict[Hashable, int]] = [
@@ -187,6 +188,7 @@ class _Shared:
     threads: int = resources.THREADS
     """The threads a role's body runs over (`_Counting.threads`): a warpgroup's, or a Pallas Triton program's
     warps' (`triton_warps`), which a value's registers a thread spread over (`liveness.words`)."""
+    target: targets.GpuTarget = dataclasses.field(default_factory=generation.gpu_target)
     expansions: dict[jax_core.JaxprEqn, tuple | None] = dataclasses.field(default_factory=dict)
     prices: dict[jax_core.JaxprEqn, Work] = dataclasses.field(default_factory=dict)
     lifetimes: dict[tuple, tuple] = dataclasses.field(default_factory=dict)
@@ -200,7 +202,7 @@ class _Shared:
         if (work := self.prices.get(equation)) is None:
             work = self.prices[equation] = operation_work(
                 equation.primitive, [v.aval for v in equation.invars], [v.aval for v in equation.outvars],
-                equation.params, generation.gpu_target(), forms=self.forms)
+                equation.params, self.target, forms=self.forms)
         return work
 
 
@@ -214,6 +216,7 @@ class _Numbering:
         self.ids: dict[Hashable, int] = {}
         self.constants: set[int] = set()
         self.parameters: dict[jax_core.JaxprEqn, Hashable] = {}
+        self.literals: dict[int, tuple] = {}
 
     def of(self, key: Hashable, *, constant: bool) -> int:
         """`key`'s number, a new one the first time it is asked for."""
@@ -223,10 +226,14 @@ class _Numbering:
                 self.constants.add(number)
         return number
 
-    def literal(self, value) -> int:
-        """A literal's number: its value's."""
-        held = np.asarray(value)
-        return self.of(("literal", str(held.dtype), held.shape, held.tobytes()), constant=True)
+    def literal(self, atom: jax_core.Literal) -> tuple:
+        """A literal's concrete value and number. The shared lifetime plans hold each owning
+        Jaxpr while its loops and roles revisit the same unhashable literal objects."""
+        if (found := self.literals.get(id(atom))) is None:
+            held = np.asarray(atom.val)
+            number = self.of(("literal", str(held.dtype), held.shape, held.tobytes()), constant=True)
+            found = self.literals[id(atom)] = (atom.val if held.ndim else held[()], number)
+        return found
 
     def fresh(self) -> int:
         """A number of its own: a static value its binder names none of (`_Counting.mark`)."""
@@ -572,12 +579,15 @@ def _smem_to_tmem_bytes(equation) -> int:
     return stored_bytes(shaped.shape, shaped.dtype)
 
 
+_EMPTY = Work()
+
+
 @dataclasses.dataclass
 class _Loop:
     """A loop being counted (`_Counting.loop`): its body's work a trip, and the walk steps a trip runs (its
     marks, `derivative_kinds.WalkStep`, along the branches its warpgroup takes)."""
 
-    work: Work = dataclasses.field(default_factory=Work)
+    work: Work = _EMPTY
     marks: float = 0
     tiles: float = 0
     streams: float = 0
@@ -585,6 +595,21 @@ class _Loop:
     """Whether `marks` are the steps every trip marks, not an estimate: no loop within it whose trips the
     count does not run one by one (a while's, one trip counted), no arms or warps marking apart (the most
     taken)."""
+
+    def merged(self, children: Sequence["_Loop"], *, alternatives: Callable | None = None) -> None:
+        """Warp work sums in order. Conditional arms use their envelope. Both use the largest
+        step count, but a warp with no steps contributes no competing count."""
+        if alternatives is None:
+            self.work = sum((child.work for child in children), self.work)
+        else:
+            self.work = self.work + alternatives([child.work for child in children])
+        marks = {child.marks for child in children}
+        self.marks += max(marks, default=0)
+        self.tiles += max((child.tiles for child in children), default=0)
+        self.streams += max((child.streams for child in children), default=0)
+        if alternatives is None:
+            marks.discard(0)
+        self.exact &= len(marks) <= 1 and all(child.exact for child in children)
 
 
 def _rewalked(ending: Ending | Choice, walk: Callable[[int], int | None]) -> Ending | Choice:
@@ -629,11 +654,11 @@ class _Counting:
     """A walk of a jaxpr as a warpgroup at `places` runs it (its concrete index along each axis it holds
     one on: its own along its warpgroups' axis, its CTA's along a cluster's, its warp's among its
     warpgroup's where it is one's, `warps`): its work outside its walks (`fixed`) and a step of each walk
-    (`walks`), each scalar its indices' arithmetic decides held concretely; within `loops` loops where it
-    starts (a conditional's branch, `cond`); what every count of its body shares `shared`'s (`_Shared`)."""
+    (`walks`), each scalar its indices' arithmetic decides held concretely. A child in a loop needs
+    just one frame to contribute to its parent. Every visit shares the body's `_Shared`."""
 
     def __init__(self, places: Mapping[Hashable, int], shared: _Shared, scope: provenance.Layouts, *,
-                 loops: int = 0,
+                 in_loop: bool = False,
                  lanes: int | None = None, hoisted: dict[tuple, Work] | None = None, sites: Sequence = (),
                  guaranteed: bool = True, issuing: bool | None = None, around: int = 0,
                  around_held: tuple = (), leaving: jax_core.Jaxpr | None = None,
@@ -676,19 +701,16 @@ class _Counting:
         self.lanes = lanes
         # Whether its target's assembler fuses a multiply into the add that alone reads it (`fused`): a
         # CUDA multiprocessor's ptxas; a TPU's VPU runs them as two operations.
-        self.fuses = generation.gpu_target().architecture.multiprocessor is not None
-        self.fixed = Work()
+        self.fuses = shared.target.architecture.multiprocessor is not None
+        self.fixed = self.tiled = self.streamed = _EMPTY
         self.walks: list[Work] = []
         self.ordered = True
         # The steps a program walks each walk where the count proves them (`_proven`), else None.
         self.proven: list[float | None] = []
-        self.tiled = Work()
-        # Its stream's step's work (`Role.streamed`), a producer's.
-        self.streamed = Work()
         # Its walks' loops' end trips' work past steady ones' and how their trips follow from their steps
         # (`Role.endings`).
         self.endings: list[Ending | Choice] = []
-        self.loops = [_Loop() for _ in range(loops)]
+        self.loops = [_Loop()] if in_loop else []
         # The variables the program's constants alone decide (`run`, `_static`) by their value numbers
         # (`number`), and the provenance of the last body's outputs it ran (their numbers, False where none).
         self.numbers: dict[jax_core.Var, int] = {}
@@ -802,7 +824,7 @@ class _Counting:
         last products, `rings.ReleasedSlots`), so they wait out only their latency's excess over that work's
         tensor and issue seconds (`Chain.exposed`; one warpgroup's work plus its block's others' adds). Whole
         where nothing was issued since or the part measured no copy's latency; a ring's as they are."""
-        tail, target = self.tails.pop(groups, None), generation.gpu_target()
+        tail, target = self.tails.pop(groups, None), self.shared.target
         if tail is None or not landed.whole_copies or target.copy_latency is None:
             return landed
         ran, (fixed, per_byte) = unit_seconds(tail, unit_rates(target, device=False))[0], target.copy_latency
@@ -874,12 +896,13 @@ class _Counting:
         if constants:
             held.update(zip(jaxpr.constvars, constants, strict=True))
         self.bind(jaxpr, static, constant_static)
+        numbering = self.shared.numbering
 
         def read(atom):
             if isinstance(atom, jax_core.Literal):
                 # A literal's value is a host array (`literals.TypedNdArray`), 0-d for a scalar,
                 # held at its own dtype as the program computes with it.
-                return np.asarray(atom.val)[()] if np.ndim(atom.val) == 0 else atom.val
+                return numbering.literal(atom)[0]
             return held.get(atom)
 
         around, enclosing, held_around = self.around, self.scope, self.around_held
@@ -895,6 +918,7 @@ class _Counting:
                 continue
             values = [read(atom) for atom in equation.invars]
             given = [self.number(atom) for atom in equation.invars]
+            operation = numbering.operation(equation, given) if _static(equation, given) else None
             self.used, self.handing = step.used, step.handing
             self.returned = None
             self.sites.append(id(equation))
@@ -904,7 +928,8 @@ class _Counting:
             if enclosing.regions:
                 self.scope = enclosing.regions.get(id(equation), enclosing)
             try:
-                outputs = self.moved(equation, values, live) or self.equation(equation, values, given)
+                outputs = self.moved(equation, values, live) or self.equation(
+                    equation, values, given, operation)
             finally:
                 self.scope = enclosing
                 self.sites.pop()
@@ -912,7 +937,8 @@ class _Counting:
                 self.around_held = held_around
             self.rose(around + step.peak, None if step.at_peak is None else held_around + step.at_peak)
             held.update(zip(equation.outvars, outputs, strict=True))
-            for variable, known in zip(equation.outvars, self.numbered_outputs(equation, given), strict=True):
+            known_outputs = self.numbered_outputs(len(equation.outvars), operation)
+            for variable, known in zip(equation.outvars, known_outputs, strict=True):
                 self.mark(variable, known)
             self.fused(equation, outputs, live, products)
         self.returned = [self.number(atom) for atom in jaxpr.outvars]
@@ -1004,17 +1030,13 @@ class _Counting:
             for at, variable in enumerate(variables):
                 self.mark(variable, flags[at] if at < len(flags) else False)
 
-    def numbered_outputs(self, equation, given: Sequence[Number]) -> list[Number]:
-        """`equation`'s outputs' numbers: as a body it ran states them (a call's, a scope's, a branch's,
-        `returned`), else the operation's own where static (`_static`), each by the operation's number
-        (`_Numbering.operation`) and its place among the outputs."""
-        count = len(equation.outvars)
+    def numbered_outputs(self, count: int, operation: int | None) -> list[Number]:
+        """A nested body's returned numbers or the static operation and its output positions."""
         if self.returned is not None and len(self.returned) == count:
             return self.returned
-        if not _static(equation, given):
+        if operation is None:
             return [False] * count
         numbering = self.shared.numbering
-        operation = numbering.operation(equation, given)
         return [numbering.of((operation, index), constant=operation in numbering.constants)
                 for index in range(count)]
 
@@ -1022,7 +1044,7 @@ class _Counting:
         """`atom`'s value number where the program's constants alone decide it (`_static`): a literal's its
         value's, a variable's the one bound to it (`mark`); False where they do not."""
         if isinstance(atom, jax_core.Literal):
-            return self.shared.numbering.literal(atom.val)
+            return self.shared.numbering.literal(atom)[1]
         return self.numbers.get(atom, False)
 
     def mark(self, variable, number: Number) -> None:
@@ -1118,21 +1140,16 @@ class _Counting:
             return [values[1 + int(values[0])]]
         return None
 
-    def equation(self, equation, values: list, given: list[Number]) -> list:
+    def equation(self, equation, values: list, given: list[Number], operation: int | None) -> list:
         primitive, params = equation.primitive, equation.params
         unknown = [None] * len(equation.outvars)
         self.waited(equation, values)
         if (held := self.held_values(equation, values)) is not None:
             return held
-        if _static(equation, given):
-            # Of the program's constants alone: hoisted out of every loop it lies in, computed once (`hoist`),
-            # else where its path runs it. A call of them runs on, its body's folds the values a later guard
-            # reads.
-            # Of literals alone the compile folds it, nested or inline: none.
-            numbering = self.shared.numbering
-            number = numbering.operation(equation, given)
-            if primitive in _ARITHMETIC and number not in numbering.constants:
-                self.hoist(self.shared.price(equation), number)
+        if operation is not None:
+            # Literal expressions fold away. Other static arithmetic is charged once outside the loop.
+            if primitive in _ARITHMETIC and operation not in self.shared.numbering.constants:
+                self.hoist(self.shared.price(equation), operation)
             return unknown
         if primitive in _ARITHMETIC:
             self.add(self.computed(equation))
@@ -1384,7 +1401,7 @@ class _Counting:
                 counter, start, stop, bound = ranged
                 inputs[len(consts) + counter] = ranges.Place(at, start, stop, parity, consulted=consulted)
                 inputs[len(consts) + bound] = stop
-            trial = _Counting(self.places, self.shared, self.scope, loops=len(self.loops) + 1,
+            trial = _Counting(self.places, self.shared, self.scope, in_loop=True,
                               lanes=self.lanes, hoisted=self.hoisted, sites=self.sites,
                               guaranteed=self.guaranteed,
                               issuing=self.issuing, around=self.around, around_held=self.around_held,
@@ -1491,7 +1508,7 @@ class _Counting:
         del given
         (mesh,), (inner,) = equation.params["meshes"], equation.params["jaxprs"]
         ((name, count),) = mesh.shape.items()
-        steps, marks, tiles, streams, exact, marked = [], 0.0, 0.0, 0.0, True, set()
+        steps, loops = [], []
         # Its body's refs the ones it captures (a device buffer its copies read, `Buffer`), its barriers
         # each warp's alike.
         captured = values if len(values) == len(inner.invars) else [None] * len(inner.invars)
@@ -1499,7 +1516,8 @@ class _Counting:
                     for var, held in zip(inner.invars, captured, strict=True)]
         for warp in range(count):
             # Each warp's static work its own (its instructions), its sites marked by its warp.
-            counted = _Counting({**self.places, name: warp}, self.shared, self.scope, loops=len(self.loops),
+            counted = _Counting({**self.places, name: warp}, self.shared, self.scope,
+                                in_loop=bool(self.loops),
                                 lanes=warp if isinstance(mesh, gpu_core.WarpMesh) else self.lanes,
                                 hoisted=self.hoisted, sites=[*self.sites, (name, warp)],
                                 guaranteed=self.guaranteed, issuing=self.issuing, around=self.around,
@@ -1519,21 +1537,12 @@ class _Counting:
                 self.ordered &= counted.ordered and len(counted.walks) == 1
                 steps.append(merged_walk(counted.walks))
             if self.loops:
-                self.loops[-1].work = self.loops[-1].work + counted.loops[-1].work
-                marks = max(marks, counted.loops[-1].marks)
-                exact = exact and counted.loops[-1].exact
-                marked.add(counted.loops[-1].marks)
-                tiles = max(tiles, counted.loops[-1].tiles)
-                streams = max(streams, counted.loops[-1].streams)
+                loops.append(counted.loops[-1])
         if steps:
             self.walks.append(sum(steps, Work()))
             self.proven.append(None)
         if self.loops:
-            self.loops[-1].marks += marks
-            self.loops[-1].tiles += tiles
-            self.loops[-1].streams += streams
-            # Its warps marking apart (the most taken) or one of theirs inexact: an estimate.
-            self.loops[-1].exact &= exact and len(marked - {0}) <= 1
+            self.loops[-1].merged(loops)
 
     def scanned(self, equation, values: list, given: list[Number]) -> list:
         """A scan's loop of the trips its jaxpr states, each trip counted as it runs, its carry's concrete
@@ -1670,7 +1679,8 @@ class _Counting:
             # Inside a loop its arms' hoisted work leaves the loop with every trip's (shared); outside every
             # loop an arm's stays in the arm (its own), under the arms' envelope with the arm's other work.
             # An arm of a share's issue holds whether it issues (the idle arm first).
-            trial = _Counting(self.places, self.shared, self.scope, loops=len(self.loops), lanes=self.lanes,
+            trial = _Counting(self.places, self.shared, self.scope,
+                              in_loop=bool(self.loops), lanes=self.lanes,
                               hoisted=self.hoisted if self.loops else {}, sites=self.sites, guaranteed=False,
                               issuing=bool(arm) if index is _ISSUED else self.issuing, around=self.around,
                               around_held=self.around_held, leaving=self.leaving,
@@ -1721,12 +1731,7 @@ class _Counting:
         self.tiled = self.tiled + taken([trial.tiled for trial in trials])
         self.streamed = self.streamed + taken([trial.streamed for trial in trials])
         if self.loops:
-            self.loops[-1].work = self.loops[-1].work + taken([trial.loops[-1].work for trial in trials])
-            self.loops[-1].marks += max(trial.loops[-1].marks for trial in trials)
-            self.loops[-1].exact &= (len({trial.loops[-1].marks for trial in trials}) == 1
-                                     and all(trial.loops[-1].exact for trial in trials))
-            self.loops[-1].tiles += max(trial.loops[-1].tiles for trial in trials)
-            self.loops[-1].streams += max(trial.loops[-1].streams for trial in trials)
+            self.loops[-1].merged([trial.loops[-1] for trial in trials], alternatives=taken)
         return [None] * len(branches[0].outvars)
 
 
@@ -2058,9 +2063,9 @@ def _filled(jaxpr: jax_core.Jaxpr, stated: Stated | None, counting: Callable | N
         if stated is not None:
             # Pallas shares the traced body across grids, warp counts and walks. Attach the
             # count to this call's own Jaxpr, sharing its equations, never to the template.
-            template = _body(equation)
-            body = template.with_consts(template.consts)
-            launched = _LAUNCHED[body] = _counted_once(equation, stated)
+            launched = _counted_once(equation, stated)
+            body = kept_lowerings.owned_body(_body(equation))
+            _LAUNCHED[body] = launched
             owned = {"jaxprs": (body,)} if equation.primitive is mpmd.mpmd_map_p else {"jaxpr": body}
             equation = equation.replace(params={**equation.params, **owned,
                                                 "cost_estimate": _estimate(launched.work)})

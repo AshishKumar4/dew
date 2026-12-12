@@ -33,26 +33,24 @@ def layouts(jaxpr, elementwise: frozenset, reductions: frozenset) -> "Layouts":
     agreeing arms, a loop's carries its trips keep or, entering with none, yield (`_carried`) and any call's
     program (`programs.called`). Others are absent: inference picks theirs from uses no rule here reads.
     `elementwise`, `reductions`: the counting's (`emission`'s)."""
-    facts = _Layouts(elementwise, reductions, _stated(jaxpr))
-    root, _ = facts.body(jaxpr, (None,) * len(jaxpr.invars))
-    return root
-
-
-def indexed(jaxpr, elementwise: frozenset) -> frozenset:
-    """The arrays of a kernel's body (`jaxpr`, its nested bodies' too) its threads' places and constants alone
-    decide: an `iota`'s, a scalar's or a constant's broadcast, and the `elementwise` operations over those and
-    scalars, which ptxas holds as each register's constant beside a thread's few lane terms, no array of
-    registers (`liveness.words`)."""
-    held: set = set()
+    # Inline operands state layouts for the loads that feed them. The same pass finds arrays
+    # computed solely from indices and scalars, which need no register array in the live set.
+    stated, indexed = {}, set()
     for equation in programs.equations(jaxpr):
         primitive = equation.primitive
-        operands = [atom for atom in equation.invars if isinstance(atom, jax_core.Var)]
-        scalar = all(not getattr(atom.aval, "shape", ()) or atom in held for atom in operands)
-        if primitive is lax.iota_p or (primitive in (lax.broadcast_in_dim_p, *elementwise) and scalar):
-            held.update(var for var in equation.outvars if getattr(var.aval, "shape", ()))
-    return frozenset(held)
-
-
+        if primitive is gpu.inline_mgpu_p:
+            for atom, kind in zip(equation.invars, equation.params["flat_arg_types"], strict=False):
+                if isinstance(atom, jax_core.Var) and isinstance(kind, gpu_core.Layout
+                                                                 | gpu_core.ParameterizedLayout):
+                    stated[atom] = mgpu_layout(kind)
+        if primitive is lax.iota_p or ((primitive is lax.broadcast_in_dim_p or primitive in elementwise)
+                and all(not getattr(atom.aval, "shape", ()) or atom in indexed
+                        for atom in equation.invars if isinstance(atom, jax_core.Var))):
+            indexed.update(var for var in equation.outvars if getattr(var.aval, "shape", ()))
+    facts = _Layouts(elementwise, reductions, stated)
+    root, _ = facts.body(jaxpr, (None,) * len(jaxpr.invars))
+    root.indexed = frozenset(indexed)
+    return root
 
 
 @functools.cache
@@ -61,6 +59,7 @@ def mgpu_layout(kind):
     conversion builds and canonicalizes its tiled layouts each time (an mma.sync operand's, `MMALayouts`),
     and a count meets each layout as it walks."""
     return kind.to_mgpu()
+
 
 @functools.cache
 def _mma_accumulator(dtype, split: int | tuple[int, int]):
@@ -71,19 +70,6 @@ def _mma_accumulator(dtype, split: int | tuple[int, int]):
         return MMALayouts(dtype, m_warps=split).acc
     m, n = split
     return MMALayouts.for_shape(dtype, m, n).acc
-
-def _stated(jaxpr) -> dict:
-    """Each value an inlined Mosaic GPU body (`inline_mgpu`) takes as an operand of a layout its arguments
-    state, that layout (its own, a load's that feeds it directly), through every nested body
-    (`programs.equations`)."""
-    stated: dict = {}
-    for equation in programs.equations(jaxpr):
-        if equation.primitive is gpu.inline_mgpu_p:
-            for atom, kind in zip(equation.invars, equation.params["flat_arg_types"], strict=False):
-                if isinstance(atom, jax_core.Var) and isinstance(kind, gpu_core.Layout
-                                                                 | gpu_core.ParameterizedLayout):
-                    stated[atom] = mgpu_layout(kind)
-    return stated
 
 
 @dataclasses.dataclass(frozen=True)
@@ -103,6 +89,7 @@ class Layouts(dict):
 
     def __init__(self):
         super().__init__()
+        self.indexed: frozenset = frozenset()
         self.regions: dict[int, Layouts] = {}
         self.trips: list[Layouts] = []
 
@@ -279,7 +266,8 @@ def _propagated(jaxpr, given: Sequence, found: MutableMapping, facts: _Facts) ->
         note(var, fact)
     for at, equation in enumerate(jaxpr.eqns):
         # A layout cast of its first output right after it hints its layout (the lowering's lookahead).
-        following = jaxpr.eqns[at + 1] if at + 1 < len(jaxpr.eqns) else None
+        load = isinstance(facts, _Layouts) and equation.primitive in (state.get_p, gpu.load_p)
+        following = jaxpr.eqns[at + 1] if load and at + 1 < len(jaxpr.eqns) else None
         hint = (mgpu_layout(following.params["new_layout"]) if following is not None
                 and following.primitive is gpu_core.layout_cast_p and following.invars == equation.outvars[:1]
                 else None)

@@ -1,6 +1,7 @@
 """`dew.nn.kernels.templates.mosaic`'s rings, walks, issuers and stores under Mosaic GPU's interpreter, which
 is coverage, not proof (its waits are no-ops); each kernel also lowers here and runs in the GPU gate."""
 
+import contextlib
 import dataclasses
 import functools
 from collections.abc import Callable
@@ -110,26 +111,31 @@ def _ring_sums(x, *, interpret, consumers: int = 1):
                         compiler_params=mosaic.compiler_params(), interpret=interpret)(x)
 
 
-def _expected(x):
-    blocks = np.asarray(x, np.float32).reshape(-1, *BLOCK)
-    return np.stack([blocks[_first_step(tile):_first_step(tile) + tile + 1].sum(0) for tile in range(TILES)])
+def _exercise(kernel, *args, native, name, **settings):
+    """Both paths check the same outputs. Only the GPU prepares an executable to hand to the run."""
+    if not native:
+        return kernel(*args, interpret=INTERPRETED, **settings)
+    return ahead_arm(jax.jit(functools.partial(kernel, interpret=False, **settings)), name)(*args)
 
 
 def _stream():
-    """Small integers, so any tile's sum is exact in fp32 whatever its order: NumPy's, as a site's draws are
-    (a GPU tier's prepare computes on no device)."""
-    steps = _first_step(TILES)
-    return np.random.default_rng(0).integers(-64, 64, (steps * BLOCK[0], BLOCK[1])).astype(jnp.bfloat16)
+    return np.random.default_rng(0).integers(-64, 64, (_first_step(TILES) * BLOCK[0], BLOCK[1])).astype(
+        jnp.bfloat16)
+
+
+def _check_ring(consumers, *, native):
+    x = _stream()
+    summed = _exercise(_ring_sums, x, native=native, name=f"a ring's tile sums: {consumers} consumers",
+                       consumers=consumers)
+    blocks = np.asarray(x, np.float32).reshape(-1, *BLOCK)
+    expected = [blocks[_first_step(t):_first_step(t) + t + 1].sum(0) for t in range(TILES)]
+    np.testing.assert_array_equal(np.asarray(summed), np.stack(expected))
 
 
 @INTERPRETS
 @pytest.mark.parametrize("consumers", [1, 2])
 def test_a_ring_streams_tiles_of_their_own_trip_counts(consumers):
-    """A ring's counter across persistent tiles of one, two and three steps over two slots, one consumer
-    or two sharing each slot: each tile sums exactly its own steps' blocks."""
-    x = _stream()
-    summed = _ring_sums(x, interpret=INTERPRETED, consumers=consumers)
-    np.testing.assert_array_equal(np.asarray(summed), _expected(x))
+    _check_ring(consumers, native=False)
 
 
 @pytest.mark.parametrize("consumers", [1, 2])
@@ -175,12 +181,7 @@ def test_an_operands_parts_stream_as_their_family_copies_a_block(bundle):
 
 
 def a_ring_streams_tiles_of_their_own_trip_counts_on_an_h100(consumers):
-    """The ring's kernel compiled and run on an H100, where the interpreter's no-op waits are real, its
-    program compiled in a tier's prepare (`ahead_arm`)."""
-    x = _stream()
-    summed = ahead_arm(jax.jit(functools.partial(_ring_sums, interpret=False, consumers=consumers)),
-                       f"a ring's tile sums: {consumers} consumers")(x)
-    np.testing.assert_array_equal(np.asarray(summed), _expected(x))
+    _check_ring(consumers, native=True)
 
 
 TURNED = {"no active tile": (0, 0, 0), "an odd count": (1, 2, 3), "an inactive tile between": (1, 0, 2, 3)}
@@ -246,41 +247,25 @@ def _turned_tiles(steps: tuple[int, ...], *, interpret):
                         compiler_params=mosaic.compiler_params(), interpret=interpret)()
 
 
-def _turned_expected(steps: tuple[int, ...]) -> np.ndarray:
-    """`_turned_tiles`' rows: the k-th active tile's taker consumer k % 2, inactive rows never written (the
-    interpreter's and an untouched output's zeros alike are not read: only active rows and the last)."""
-    rows, taker = np.zeros((len(steps) + 1, 128), np.float32), 0
-    for tile, taken in enumerate(steps):
-        if taken:
-            rows[tile] = tile + 1 + 1000 * taker
-            taker = 1 - taker
-    rows[-1] = 7.0
-    return rows
-
-
-def _turned_rows(steps: tuple[int, ...], got) -> np.ndarray:
-    """`got`'s rows `_turned_expected` states: its active tiles' and its last."""
-    kept = [tile for tile, taken in enumerate(steps) if taken] + [len(steps)]
-    return np.asarray(got)[kept]
+def _check_turns(case, *, native):
+    """Only active tiles alternate. The last row records the consumers' separate rendezvous."""
+    steps = TURNED[case]
+    got = _exercise(functools.partial(_turned_tiles, steps), native=native,
+                    name=f"two consumers' turns: {case}")
+    active = np.flatnonzero(steps)
+    values = active + 1 + 1000 * (np.arange(active.size) % 2)
+    wanted = np.broadcast_to(np.r_[values, 7][:, None], (active.size + 1, 128))
+    np.testing.assert_array_equal(np.asarray(got)[np.r_[active, len(steps)]], wanted)
 
 
 @INTERPRETS
 @pytest.mark.parametrize("case", sorted(TURNED))
 def test_two_consumers_take_their_tiles_in_turn_whatever_tiles_are_active(case):
-    """Ping-pong's turns alternate over the active tiles alone, every barrier's phases whole at the end (no
-    hang), and a second barrier of the consumers' own is met past them."""
-    steps = TURNED[case]
-    got = _turned_tiles(steps, interpret=INTERPRETED)
-    np.testing.assert_array_equal(_turned_rows(steps, got), _turned_rows(steps, _turned_expected(steps)))
+    _check_turns(case, native=False)
 
 
 def two_consumers_take_their_tiles_in_turn_on_an_h100(case):
-    """`_turned_tiles` compiled and run on an H100, its turns and its meeting named hardware barriers the
-    launch's lowering numbers apart, its program compiled in a tier's prepare (`ahead_arm`)."""
-    steps = TURNED[case]
-    got = ahead_arm(jax.jit(functools.partial(_turned_tiles, steps, interpret=False)),
-                    f"two consumers' turns: {case}")()
-    np.testing.assert_array_equal(_turned_rows(steps, got), _turned_rows(steps, _turned_expected(steps)))
+    _check_turns(case, native=True)
 
 
 EXCHANGED_STEPS = 5
@@ -313,24 +298,19 @@ def _exchanged_steps(*, interpret):
                         compiler_params=mosaic.compiler_params(), interpret=interpret)()
 
 
-def _exchanged_expected() -> np.ndarray:
-    """`_exchanged_steps`' rows: each consumer's sum of both shares over every step."""
-    return np.full((2, 128), sum(20 * index + 3 for index in range(EXCHANGED_STEPS)), np.float32)
+def _check_exchange(*, native):
+    found = _exercise(_exchanged_steps, native=native, name="two consumers' named exchange")
+    expected = sum(20 * index + 3 for index in range(EXCHANGED_STEPS))
+    np.testing.assert_array_equal(np.asarray(found), np.full((2, 128), expected, np.float32))
 
 
 @INTERPRETS
 def test_two_consumers_exchange_a_block_a_step_at_a_time():
-    """Two consumers' exchange of a block (`mosaic.Exchange`) a step at a time: each step's whole block read
-    by both is both shares of that step, never a share of the last step's nor the next's."""
-    np.testing.assert_array_equal(np.asarray(_exchanged_steps(interpret=INTERPRETED)), _exchanged_expected())
+    _check_exchange(native=False)
 
 
 def two_consumers_exchange_a_block_on_an_h100():
-    """`_exchanged_steps` compiled and run on an H100, its barriers named hardware ones the launch's lowering
-    numbers, its program compiled in a tier's prepare (`ahead_arm`)."""
-    got = ahead_arm(jax.jit(functools.partial(_exchanged_steps, interpret=False)),
-                    "two consumers' named exchange")()
-    np.testing.assert_array_equal(np.asarray(got), _exchanged_expected())
+    _check_exchange(native=True)
 
 
 def _multiplying(family, lhs: str, rhs: str, interpret):
@@ -445,6 +425,34 @@ def test_a_scaled_operands_product_is_summed_apart_and_restored(retired):
 @INTERPRETS
 def test_products_issue_in_place_into_a_carried_accumulator():
     _check_sums(3, retired=True, carried=True)
+
+    # Read a cached tile in the next sum. Its first product must retire before the slot is reused.
+    from jax._src.pallas.mosaic_gpu import primitives as gpu
+    from jax._src.state import primitives as state
+
+    from dew.nn.kernels.templates import mosaic_sm90, operands
+
+    family = mosaic_sm90.FED
+    tile = plgpu.SMEM(BLOCK, jnp.bfloat16)
+    spec = jax.ShapeDtypeStruct(BLOCK, jnp.bfloat16)
+
+    def body(x, w, out):
+        def scoped(slot, weight):
+            weight[...] = w[...]
+            issue = operands.Issuer(_Call(family, interpret=False), {"left": [(slot,)]})
+            left, right = x[...], operands.Parts((weight,), w.dtype)
+            cached = "left", left, right
+            first = issue.summed([cached])
+            out[...] = first + issue.summed([cached, ("left", 2 * left, right)])
+        swizzling.run_scoped(scoped, tile, tile, collective_axes="wg")
+
+    with generation.assumed("sm90"):
+        launch = _one_program(family, "cached", body, spec.update(dtype=jnp.float32), interpret=False)
+        program = jax.make_jaxpr(launch)(spec, spec)
+    events = list(equations(program.jaxpr))
+    _, use, after = [i for i, eq in enumerate(events) if eq.primitive in (gpu.wgmma_ref_p, gpu.wgmma_p)]
+    rewrite = next(i for i in range(use + 1, after) if events[i].primitive is state.swap_p)
+    assert any(eq.primitive is gpu.wgmma_wait_p and eq.params["n"] == 0 for eq in events[use + 1:rewrite])
 
 
 def _merged(partials, combine, *, exchanged: bool = False):
@@ -1045,36 +1053,31 @@ BOUND_WARPS = (1, 2, 4)
 """The warps along a bounded family's rows (`_bound_operands`)."""
 
 
+def _check_bounds(m_warps, *, native):
+    """Finish preparing every arm before comparing any output, including the unchanged tail."""
+    family, operands, expected = _bound_operands(m_warps)
+    run = _bounded if native else jax.jit(_bounded, static_argnames=("family", "interpret"))
+    found = []
+    with contextlib.nullcontext() if native else generation.assumed("sm80"):
+        for bounds, constant in _BOUND_CASES:
+            found.append(_exercise(run, *operands, np.asarray(bounds, np.int32), native=native,
+                                   name=f"bounded products: {m_warps} warps at {constant}",
+                                   family=family.bounded(constant)))
+    for value, wanted in zip(found, expected, strict=True):
+        np.testing.assert_array_equal(np.asarray(value), wanted)
+    if not native:
+        shapes = tuning.shapes((*operands, np.zeros(2, np.int32)))
+        lowered_for(functools.partial(run, family=family, interpret=False), shapes, "sm80")
+
+
+@COMPILES_ON_CPU
 @pytest.mark.parametrize("m_warps", BOUND_WARPS)
 def test_mma_sync_products_within_a_row_bound_keep_the_accumulator_past_it(m_warps):
-    """mma.sync's products bounded at a tile's rows (`Issuer.bounded`: a ragged group's last tile) issue
-    the 16-row blocks before the bound alone, keeping a nonzero accumulator's rest: two run-time bounds in a
-    trace and a constant one a jitted helper carries (rows 7091, 12108, 12109); exact on a GPU in
-    `test_gpu_gemm`'s toolkit flow."""
-    if here() != "cpu":
-        pytest.skip(f"interpreted and lowered on a CPU, not on this {here()}")
-    family, (a, b, c), expected = _bound_operands(m_warps)
-    run = jax.jit(_bounded, static_argnames=("family", "interpret"))
-    for (bounds, constant), held in zip(_BOUND_CASES, expected, strict=True):
-        with generation.assumed("sm80"):
-            found = run(a, b, c, np.asarray(bounds, np.int32), family=family.bounded(constant),
-                        interpret=INTERPRETED)
-        np.testing.assert_array_equal(np.asarray(found), held)
-    shapes = tuning.shapes((a, b, c, np.zeros(2, np.int32)))
-    lowered_for(functools.partial(run, family=family, interpret=False), shapes, "sm80")
+    _check_bounds(m_warps, native=False)
 
 
 def mma_sync_products_within_a_row_bound_on_a_gpu(m_warps):
-    """The bounded products exact on a GPU, every bound's arm called before any is judged so a prepare's
-    zeros reach each (row 10697)."""
-    family, (a, b, c), expected = _bound_operands(m_warps)
-    got = []
-    for bounds, constant in _BOUND_CASES:
-        native = jax.jit(functools.partial(_bounded, family=family.bounded(constant), interpret=False))
-        got.append(ahead_arm(native, f"bounded products: {m_warps} warps at {constant}")(
-            a, b, c, np.asarray(bounds, np.int32)))
-    for found, held in zip(got, expected, strict=True):
-        np.testing.assert_array_equal(np.asarray(found), held)
+    _check_bounds(m_warps, native=True)
 
 
 CODES = (64, 64)
@@ -1107,62 +1110,48 @@ def _converted(codes, scale, *, generation_name: str, interpret, scaled: bool = 
     return _one_program(family, "converted", body, out, interpret)(codes, scale)
 
 
-def _codes(dtype):
-    """Codes of `dtype` and per-row power-of-two scales, so each converted value is exact in bf16: NumPy's."""
-    rng = np.random.default_rng(6)
-    codes = rng.integers(-8, 8, CODES).astype(dtype)
-    # ldexp is exact where a GPU's exp2 is not.
-    return codes, np.ldexp(np.ones((CODES[0],), np.float32), rng.integers(-3, 4, (CODES[0],)))
+def _interpreted_and_compiled(generation_name, name, kernel, operands, expected, **settings):
+    """Check the exact value, then the device program through ptxas, including its spill gate."""
+    from fla_gdn_support import KernelCase
+    from kernel_compile import compile_mosaic_kernels, mosaic_failures
+
+    call = functools.partial(kernel, generation_name=generation_name, **settings)
+    with generation.assumed(generation_name):
+        got = call(*operands, interpret=INTERPRETED)
+    np.testing.assert_array_equal(np.asarray(got, np.float32), expected)
+    compiled = functools.partial(call, interpret=False)
+    case = KernelCase(name, lambda: (compiled, tuning.shapes(operands)))
+    failures = mosaic_failures(compile_mosaic_kernels([case], generation_name))
+    assert not failures, "\n".join(failures)
 
 
 QUANTIZED = (jnp.int8, jnp.float8_e4m3fn)
-"""A quantized stage's code dtypes, each converted in registers on every GPU (`mosaic.converts`: FP8 by
-hardware from sm_89, by `bits.decoded` before)."""
 
 
-def _quantized(dtype, scaled: bool) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """`_codes` of `dtype` and the bf16 tile they convert into, `codes * scale` (each row's scale where
-    `scaled`)."""
-    codes, scale = _codes(dtype)
-    return codes, scale, np.asarray(codes, np.float32) * (np.asarray(scale)[:, None] if scaled else 1)
+def _quantized(dtype, scaled: bool):
+    """Integer codes and powers of two make each conversion exact in bf16."""
+    rng = np.random.default_rng(6)
+    codes = rng.integers(-8, 8, CODES).astype(dtype)
+    scale = np.ldexp(np.ones(CODES[0], np.float32), rng.integers(-3, 4, CODES[0]))
+    return (codes, scale), np.asarray(codes, np.float32) * (scale[:, None] if scaled else 1)
 
 
+@COMPILES_ON_CPU
 @pytest.mark.parametrize("scaled", [True, False], ids=["scaled", "unscaled"])
 @pytest.mark.parametrize("dtype", QUANTIZED)
 @pytest.mark.parametrize("generation_name", gate_generations())
 def test_a_quantized_stage_converts_into_the_tile_its_products_read(generation_name, dtype, scaled):
-    """Int8 and e4m3 codes converted into a bf16 tile, each row scaled in fp32: exactly `codes * scale`
-    interpreted, and lowered and compiled for the generation here; natively in `test_gpu_gemm`'s toolkit
-    flow (row 9003)."""
-    if here() != "cpu":
-        pytest.skip(f"converts interpreted on a CPU, not on this {here()}")
-    codes, scale, expected = _quantized(dtype, scaled)
-    with generation.assumed(generation_name):
-        converted = _converted(codes, scale, generation_name=generation_name, interpret=INTERPRETED,
-                               scaled=scaled)
-    np.testing.assert_array_equal(np.asarray(converted, np.float32), expected)
-    # Compiled for the device on any host, its PTX through ptxas (a process of the device's capability,
-    # `compile_mosaic_kernels`): an integer conversion's fold into sm_90's packed int8-to-bf16 assembly
-    # fails there, not in the lowering.
-    from fla_gdn_support import KernelCase
-    from kernel_compile import compile_mosaic_kernels, mosaic_failures
-
-    shapes = tuning.shapes((codes, scale))
-    compiled = functools.partial(_converted, generation_name=generation_name, interpret=False, scaled=scaled)
-    found = compile_mosaic_kernels([KernelCase("converted", lambda: (compiled, shapes))], generation_name)
-    assert not mosaic_failures(found), mosaic_failures(found)
+    _interpreted_and_compiled(generation_name, "converted", _converted, *_quantized(dtype, scaled),
+                              scaled=scaled)
 
 
 def a_quantized_stage_converts_natively(generation_name, dtype, scaled):
-    """The quantized stage natively on a GPU of the generation, exactly `codes * scale`; another GPU runs
-    none of it, as older generations' arms would share its labels."""
     if here() != generation_name:
         pytest.skip(f"converts natively on a {generation_name} GPU, not on this {here()}")
-    codes, scale, expected = _quantized(dtype, scaled)
-    native = jax.jit(functools.partial(_converted, generation_name=generation_name, interpret=False,
-                                       scaled=scaled))
-    converted = ahead_arm(native, f"a {jnp.dtype(dtype).name} stage: scaled {scaled}")(codes, scale)
-    np.testing.assert_array_equal(np.asarray(converted, np.float32), expected)
+    args, expected = _quantized(dtype, scaled)
+    got = _exercise(_converted, *args, native=True, name=f"a {jnp.dtype(dtype).name} stage: scaled {scaled}",
+                    generation_name=generation_name, scaled=scaled)
+    np.testing.assert_array_equal(np.asarray(got, np.float32), expected)
 
 CHUNK_DEPTH = 64
 
@@ -1178,83 +1167,60 @@ def _chunk_operands(steps, seed):
                  for key, spec in zip(keys, _chunk_shapes(steps), strict=True))
 
 
-def _chunk_walk(x, w, *, keep):
-    """Read each product from its slot or accumulate both seeded sums in tensor memory."""
+def _chunk_products(x, w, *, interpret, groups, issue=None, parts=1, scratch=(), keep=False):
+    """Run tcgen05's shared product loop. Keep sums across steps, read single products immediately,
+    or stage several independent groups in one step and retire them together."""
     from dew.nn.kernels.templates import mosaic_sm100
 
     family = mosaic_sm100.CHUNKS
     rows, columns = shape = family.rows, w.shape[1]
-    steps = x.shape[1] // CHUNK_DEPTH
-    blocks = {"x": ((rows, CHUNK_DEPTH), x.dtype), "w": ((CHUNK_DEPTH, columns), w.dtype)}
+    steps = 1 if issue else x.shape[1] // CHUNK_DEPTH
+    blocks = {f"x{i}": ((rows, CHUNK_DEPTH), x.dtype) for i in range(parts)}
+    blocks.update({f"w{i}": ((CHUNK_DEPTH, columns), w.dtype) for i in range(parts)})
     staging = ((CHUNK_DEPTH, x.dtype),)
-    products = (1, (), staging, (), (columns, columns)) if keep else (1, (columns,), staging)
-    outputs = (jax.ShapeDtypeStruct(shape, jnp.float32),) * (2 if keep else 3)
+    if issue:
+        products = (1, (), (), (), (), (columns,) * groups)
+        name = issue.__name__
+    else:
+        products = (1, (), staging, (), (columns, columns)) if keep else (1, (columns,), staging)
+        name = "chunks_kept" if keep else "chunks_left"
 
-    def body(x_gmem, w_gmem, *out):
-        views = {"x": (x_gmem, lambda j: (0, j)), "w": (w_gmem, lambda j: (j, 0))}
-
-        def scope(*, streams):
-            opened = family.opened(streams)
-
-            def step(index, slots, carry, accumulators):
-                held = family.tile_of(slots["x"])
-                if keep:
-                    return carry, (family.register_products(accumulators[0], (held,), slots["w"]),
-                                   family.register_products(accumulators[1], (held * 2,), slots["w"]))
-                out[0][...] = family.product(slots["x"], slots["w"], shape)
-                out[1][...] = family.registers_product(held, slots["w"])
-                out[2][...] = family.register_products(jnp.ones(shape, jnp.float32), (held,), slots["w"])
-                return carry, accumulators
-
-            def walked(wg):
-                initial = tuple(family.zeros(shape) + n for n in (3.0, 5.0)) if keep else None
-                _, sums = family.walk(opened, ((step, 0, steps),), None, (shape,) * 2 if keep else (),
-                                      INTERPRETED, initial=initial)
-                if keep:
-                    out[0][...], out[1][...] = sums
-
-            family.scheduled(1, walked, lambda: family.stream(opened, views, 0, steps))
-
-        family.scoped(scope, streams=family.streams(blocks, 2, 1), products=products)
-
-    name = "chunks_kept" if keep else "chunks_left"
-    return _one_program(family, name, body, outputs, INTERPRETED)(x, w)
-
-
-def _together(x, w, *, interpret, parts, groups, issue, scratch=()):
-    """One step on tcgen05. Each group owns a sum, all groups share the commit and wait."""
-    from dew.nn.kernels.templates import mosaic_sm100
-
-    family = mosaic_sm100.CHUNKS
-    shape = family.rows, w.shape[1]
-    blocks = {f"x{i}": ((shape[0], CHUNK_DEPTH), jnp.bfloat16) for i in range(parts)}
-    blocks.update({f"w{i}": ((CHUNK_DEPTH, shape[1]), jnp.bfloat16) for i in range(parts)})
-
-    def body(x_gmem, w_gmem, *outs):
-        views = {f"x{i}": (x_gmem, lambda j, i=i: (0, i)) for i in range(parts)}
-        views.update({f"w{i}": (w_gmem, lambda j, i=i: (i, 0)) for i in range(parts)})
+    def body(left, right, *out):
+        views = {f"x{i}": (left, lambda j, i=i: (0, i if issue else j)) for i in range(parts)}
+        views.update({f"w{i}": (right, lambda j, i=i: (i if issue else j, 0)) for i in range(parts)})
 
         def scope(*tiles, streams):
             opened = family.opened(streams)
 
             def step(index, slots, carry, accumulators):
-                slots.acquire_all()
-                readers = issue(family, shape, slots, *tiles)
-                return tuple(read() for read in readers), accumulators
+                if issue:
+                    slots.acquire_all()
+                    readers = issue(family, shape, slots, *tiles)
+                    return tuple(read() for read in readers), accumulators
+                held, rhs = family.tile_of(slots["x0"]), slots["w0"]
+                if keep:
+                    return carry, (family.register_products(accumulators[0], (held,), rhs),
+                                   family.register_products(accumulators[1], (held * 2,), rhs))
+                out[0][...] = family.product(slots["x0"], rhs, shape)
+                out[1][...] = family.registers_product(held, rhs)
+                out[2][...] = family.register_products(jnp.ones(shape, jnp.float32), (held,), rhs)
+                return carry, accumulators
 
             def walked(wg):
-                sums = (family.zeros(shape),) * groups
-                found, _ = family.walk(opened, ((step, 0, 1),), sums, (), interpret)
-                for out, value in zip(outs, found, strict=True):
-                    out[...] = value
+                initial = tuple(family.zeros(shape) + n for n in (3., 5.)) if keep else None
+                carry = (family.zeros(shape),) * groups if issue else None
+                found, sums = family.walk(opened, ((step, 0, steps),), carry, (shape,) * 2 if keep else (),
+                                          interpret, initial=initial)
+                if keep or issue:
+                    for ref, value in zip(out, sums if keep else found, strict=True):
+                        ref[...] = value
 
-            family.scheduled(1, walked, lambda: family.stream(opened, views, 0, 1))
+            family.scheduled(1, walked, lambda: family.stream(opened, views, 0, steps))
 
-        family.scoped(scope, *scratch, streams=family.streams(blocks, 2, 1),
-                      products=(1, (), (), (), (), (shape[1],) * groups))
+        family.scoped(scope, *scratch, streams=family.streams(blocks, 2, 1), products=products)
 
-    out = jax.ShapeDtypeStruct(shape, jnp.float32)
-    return _one_program(family, issue.__name__, body, (out,) * groups, interpret)(x, w)
+    outputs = (jax.ShapeDtypeStruct(shape, jnp.float32),) * groups
+    return _one_program(family, name, body, outputs, interpret)(x, w)
 
 
 def _summed_together(x, w, *, interpret, awaiting: bool = False):
@@ -1266,7 +1232,7 @@ def _summed_together(x, w, *, interpret, awaiting: bool = False):
                                                        jnp.zeros(shape, jnp.float32), interpret=False)
         return family.summed_together((shape,) * len(issues), tuple(issues))
 
-    return _together(x, w, interpret=interpret, parts=2, groups=3, issue=chunks_together)
+    return _chunk_products(x, w, interpret=interpret, parts=2, groups=3, issue=chunks_together)
 
 
 @INTERPRETS
@@ -1315,8 +1281,7 @@ def _staged_together(x, w, *, interpret, shared: bool):
         return issuer.summed_together([[("left", held, right)], [("twice", held * 2, right)]])
 
     tile = plgpu.SMEM((x.shape[0], CHUNK_DEPTH), jnp.bfloat16)
-    return _together(x, w, interpret=interpret, parts=1, groups=2, issue=staged_together,
-                     scratch=(tile, tile))
+    return _chunk_products(x, w, interpret=interpret, groups=2, issue=staged_together, scratch=(tile, tile))
 
 
 @pytest.mark.parametrize("shared", [True, False], ids=["one tile", "a tile each"])
@@ -1362,7 +1327,7 @@ def test_a_walks_sums_kept_in_tcgen05s_tensor_memory_are_its_products_onto_its_i
     """Two sums kept in tcgen05's tensor memory across a walk (`Issuer.accumulated`), none read before its
     end, are exactly each initial value plus its products."""
     x, w = _chunk_operands(3, 4)
-    sums, twice = map(np.asarray, _chunk_walk(x, w, keep=True))
+    sums, twice = map(np.asarray, _chunk_products(x, w, groups=2, interpret=INTERPRETED, keep=True))
     product_ = np.asarray(x, np.float32) @ np.asarray(w, np.float32)
     np.testing.assert_array_equal(sums, 3 + product_)
     np.testing.assert_array_equal(twice, 5 + 2 * product_)
@@ -1373,7 +1338,7 @@ def test_a_register_left_product_on_tcgen05s_chunks_is_its_shared_memory_product
     """On tcgen05's chunks, which take no register left operand, a register value staged into the issuer's
     tile gives exactly its shared-memory product, alone and into a carried sum."""
     x, w = _chunk_operands(1, 3)
-    ss, staged, carried = map(np.asarray, _chunk_walk(x, w, keep=False))
+    ss, staged, carried = map(np.asarray, _chunk_products(x, w, groups=3, interpret=INTERPRETED))
     expected = np.asarray(x, np.float32) @ np.asarray(w, np.float32)
     np.testing.assert_array_equal(ss, expected)
     np.testing.assert_array_equal(staged, expected)
@@ -1805,23 +1770,9 @@ def _padded_loaded(x, *, generation_name: str, slot_rows: int, interpret):
 
 @pytest.mark.parametrize(("generation_name", "slot_rows"), [("sm80", 16), ("sm90", 64)],
                          ids=["sm80", "sm90"])
+@COMPILES_ON_CPU
 def test_a_family_loads_shorter_rows_zero_filled(generation_name, slot_rows):
-    """`Family.loaded` accepts a view shorter than its swizzled ref (`pads_loaded`) and zero-fills past it:
-    exact interpreted, and spill-free under ptxas on sm80 and sm90."""
-    if here() != "cpu":
-        pytest.skip(f"interpreted and compiled off-GPU on a CPU, not on this {here()}")
-    from fla_gdn_support import KernelCase
-    from kernel_compile import compile_mosaic_kernels, mosaic_failures
-
-    rng = np.random.default_rng(11)
-    src = rng.integers(1, 8, (5, 64)).astype(jnp.bfloat16)
+    src = np.random.default_rng(11).integers(1, 8, (5, 64)).astype(jnp.bfloat16)
     expected = np.pad(np.asarray(src, np.float32), ((0, slot_rows - src.shape[0]), (0, 0)))
-    with generation.assumed(generation_name):
-        got = _padded_loaded(src, generation_name=generation_name, slot_rows=slot_rows, interpret=INTERPRETED)
-    np.testing.assert_array_equal(np.asarray(got, np.float32), expected)
-    shape = [tuning.shapes(src)]
-    compiled = functools.partial(_padded_loaded, generation_name=generation_name, slot_rows=slot_rows,
-                                 interpret=False)
-    found = compile_mosaic_kernels([KernelCase(f"padded-loaded-{generation_name}",
-                                               lambda: (compiled, shape))], generation_name)
-    assert not (failed := mosaic_failures(found)), "\n".join(failed)
+    _interpreted_and_compiled(generation_name, f"padded-loaded-{generation_name}", _padded_loaded,
+                              (src,), expected, slot_rows=slot_rows)

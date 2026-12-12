@@ -88,6 +88,8 @@ def kernel(entry, *, out_type, grid: tuple, grid_names: tuple, warpgroups: int |
     axes: dict = {} if warpgroups is None else {"num_threads": warpgroups, "thread_name": "wg"}
     if cluster > 1:
         axes.update(cluster=(cluster,), cluster_names=(CLUSTER,))
+    if not interpret:
+        _cache.keep_lowerings()
     launched = bodies.dependent(entry, interpret, prefetched=prefetched, roles=roles)
     took = report.named(name, model=model, carried=report.launch_tracing())
     built = launches.kernel(launched, name=name or family, out_type=outputs.structs(out_type), grid=grid,
@@ -1049,10 +1051,13 @@ class Issuer[Accumulator](abc.ABC):
         return tuple(then_read(functools.partial(self.summed, shape, issue), each)
                      for shape, issue, each in zip(shapes, issues, after, strict=True))
 
-    @abc.abstractmethod
+    def _updated(self, acc: Accumulator, update: Callable, interpret: bool) -> Accumulator:
+        """Transform an accumulator in its own storage, after any asynchronous reads have finished."""
+        return update(acc)
+
     def added_into(self, acc: Accumulator, value: jax.Array, interpret: bool) -> Accumulator:
-        """The accumulator `acc` a walk carries with `value` (fp32, its shape, a scaled product restored,
-        `operands.Issuer.summed`) added in."""
+        """Add a restored fp32 partial to a carried accumulator."""
+        return self._updated(acc, lambda previous: previous + value, interpret)
 
     def written(self, smem, value: jax.Array, *, optimized: bool = True) -> None:
         """`value`, a tile in the issuer's register layout, written to the shared buffer `smem` in its dtype
@@ -1139,9 +1144,9 @@ class Issuer[Accumulator](abc.ABC):
         """`lhs @ rhs` into a fresh fp32 accumulator of `shape` (`product_with` with no overlapped work)."""
         return self.product_with(lhs, rhs, shape, lambda: None)[1]
 
-    @abc.abstractmethod
     def registers_product(self, lhs: jax.Array, rhs) -> jax.Array:
         """`lhs @ rhs` into a fresh fp32 accumulator, `lhs` in registers (16-bit), its value."""
+        return self.summed((lhs.shape[0], rhs.shape[1]), lambda acc: self.register_products(acc, (lhs,), rhs))
 
     sums_in_windows: bool = False
     """Whether an exactly summed walk's partial may span several steps before its add into the running sum
@@ -1283,9 +1288,11 @@ class Issuer[Accumulator](abc.ABC):
         """`acc` with the products of `left`'s and `right`'s parts (`product.formed`, each a part's
         shared-memory tile) issued into it in place, the pairs `product.terms` gives, smallest first
         (`products`), of `support`'s terms alone where given (a part of a zero is zero)."""
-        for i, j in product.terms(len(left), len(right)):
-            acc = self.products(acc, left[i], right[j]) if support is None else self.products(
-                acc, left[i], right[j], support=support)
+        return self._terms(left, right, product.terms(len(left), len(right)), acc, support)
+
+    def _terms(self, left, right, terms, acc: Accumulator, support: Support | None = None) -> Accumulator:
+        for i, j in terms:
+            acc = self.products(acc, left[i], right[j], support=support)
         return acc
 
     def apart(self, shape: tuple[int, int], left: tuple, right: tuple, interpret: bool, *,
@@ -1297,15 +1304,10 @@ class Issuer[Accumulator](abc.ABC):
         magnitude) share an accumulator, three for three parts' six: a term accumulated onto its own order's
         loses its last bit at that order, far below the result's own fp32 rounding, where six fresh sums held
         an fp32 output's registers past its cap (row 15347)."""
-        def issue(terms: tuple, acc: Accumulator) -> Accumulator:
-            for i, j in terms:
-                acc = self.products(acc, left[i], right[j])
-            return acc
-
         groups = (product.orders(len(left), len(right)) if grouped
                   else tuple((term,) for term in product.terms(len(left), len(right))))
-        return functools.reduce(jnp.add, (self.summed(shape, functools.partial(issue, terms))
-                                          for terms in groups))
+        sums = (self.summed(shape, functools.partial(self._terms, left, right, terms)) for terms in groups)
+        return functools.reduce(jnp.add, sums)
 
     @abc.abstractmethod
     def register_products(self, acc: Accumulator, parts, rhs) -> Accumulator:
@@ -1317,9 +1319,9 @@ class Issuer[Accumulator](abc.ABC):
         """`register_products` of `lhs` with `rhs`, retired by a later `settled` (a deferred walk's)."""
         return self.register_products(acc, (lhs,), rhs)
 
-    @abc.abstractmethod
     def rescaled_products(self, acc: Accumulator, scale, parts, rhs, interpret: bool) -> Accumulator:
-        """`acc` taken by `scale(value)` in place, then `register_products` of `parts` with `rhs` into it."""
+        """Rescale the existing sum before issuing the next register products."""
+        return self.register_products(self._updated(acc, scale, interpret), parts, rhs)
 
     @abc.abstractmethod
     def settled(self, pending: int = 0) -> None:

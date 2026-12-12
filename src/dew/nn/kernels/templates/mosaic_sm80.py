@@ -1155,9 +1155,6 @@ class MmaIssuer(mosaic.Issuer[jax.Array]):
         # pass lowers (tf32-dump-sm80 at ca3dd0f0a, a splat to the accumulator's registers).
         return issued(plgpu.layout_cast(acc, self.layout), left, right)
 
-    def registers_product(self, lhs: jax.Array, rhs) -> jax.Array:
-        return self.products(self.zeros((lhs.shape[0], rhs.shape[1])), lhs, rhs)
-
     sums_in_windows = True  # its accumulator a value carried across a window's steps
 
     def summed_apart(self, running: jax.Array, lhs, rhs, scale: Callable | None = None
@@ -1217,9 +1214,6 @@ class MmaIssuer(mosaic.Issuer[jax.Array]):
                     else self._left(lhs.at[:, pl.ds(k * depth, depth)]))
             acc = product_of(plgpu.layout_cast(acc, self.layout), left, *rights)
         return acc
-
-    def rescaled_products(self, acc, scale, parts, rhs, interpret: bool):
-        return self.register_products(scale(acc), parts, rhs)
 
     def added_into(self, acc: jax.Array, value: jax.Array, interpret: bool) -> jax.Array:
         """`Issuer.added_into` for a register accumulator: its sum with `value`, in the accumulator's
