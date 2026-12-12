@@ -549,6 +549,10 @@ def whole_tiles(family: mosaic.Family, tiles: "Tiles | BackwardTiles", *, parts:
         unit = min(family.walked_rows, walked_unit(family, jnp.float32, parts))
     elif isinstance(tiles, Tiles) and steps_at_depth(family):
         unit = family.walked_depth(jnp.bfloat16)
+    elif isinstance(tiles, Tiles) and tiles.natural_form and scopes_products(family) and family.rewalks:
+        # A scoped rewalk's keys are its score product's columns. Its M dimension
+        # still holds a full consumer's query tile.
+        unit = family.narrowest_columns(jnp.bfloat16)
     else:
         unit = family.walked_rows
     return (0 < tiles.consumers <= most_consumers(family, tiles) and tiles.block_q > 0 and tiles.block_k > 0
