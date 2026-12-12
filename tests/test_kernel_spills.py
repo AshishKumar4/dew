@@ -1353,6 +1353,52 @@ def test_a_fetched_step_called_in_another_trace_context_runs_that_contexts_progr
 
 
 @ALIKE_ON_EVERY_BACKEND
+def test_concurrent_compiles_use_each_calls_own_jax_effort(monkeypatch):
+    """The same program staged at two effort levels needs two actual compiler requests."""
+    from jax._src import compiler, config
+
+    from dew.nn.kernels import options
+    from dew.nn.kernels.templates import compiling
+
+    run, x = owned_program(lambda x: x + 3), jnp.ones(11)
+    make, requests = compiler.get_compile_options, []
+
+    def opened(*args, **kwargs):
+        built = make(*args, **kwargs)
+        plan = built.executable_build_options
+        requests.append((plan.optimization_level, plan.memory_fitting_level))
+        return built
+
+    def staged():
+        with config.optimization_level("O1"):
+            run(x)
+        with config.memory_fitting_level("O3"):
+            run(x)
+
+    monkeypatch.setattr(compiler, "get_compile_options", opened)
+    level = compiler.CompilerEffortLevel
+    with config.optimization_level("O2"), config.memory_fitting_level("O1"), compiling.compiled_once():
+        (calls,) = options.compiled_passes([staged])
+        assert {(level.O1.value, level.O1.value), (level.O2.value, level.O3.value)} <= set(requests)
+        with config.optimization_level("O1"):
+            assert run.executable(x) is calls[0].executable
+        with config.memory_fitting_level("O3"):
+            assert run.executable(x) is calls[1].executable
+        assert calls[0].executable is not calls[1].executable
+
+    requests.clear()
+    with config.optimization_level("O3"), config.memory_fitting_level("O1"):
+        begun = options.compiling(run, x)
+        digest = program_digest(begun.lowered)
+        built = begun.attempt.result().executable
+    assert built is not None and (level.O3.value, level.O1.value) in requests
+    with config.optimization_level("O1"), options.attempting(begun), taking({digest: lambda: built}):
+        changed = run.compiled(x)
+        assert changed is not built
+        np.testing.assert_array_equal(changed(x), x + 3)
+
+
+@ALIKE_ON_EVERY_BACKEND
 def test_a_program_within_another_takes_the_enclosing_programs_options():
     """Within another trace a program is that program's part and takes its options, as JAX takes options on
     the outermost jit alone."""
