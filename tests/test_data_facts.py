@@ -239,7 +239,8 @@ def test_two_concatenations_sharing_a_store_measured_whole_read_it_one_at_a_time
     shared = counted_file(tmp_path)
     parts = [Pipeline(Concatenate((shared, Memory([{"x": 10 + index} for index in range(6)], identity=name))))
              .holdout(records=2)[0] for name in ("b", "c")]
-    pipeline = mix(parts, seed=0).map(Configured(shifted, needs=("widest",), measures=Widest())).batch(2)
+    measured = Configured(shifted, needs=("widest",), measures=Widest())
+    pipeline = mix(parts, seed=0).map(measured).select_columns("x").batch(2)
     data = compile(pipeline, read="memory", loading=Loading(workers=0))
     with contextlib.closing(data.train(DataPartition())) as stream:
         assert min(next(stream)["x"]) >= 17
