@@ -404,10 +404,10 @@ def test_an_mxfp8_operand_of_zero_blocks_quantizes_to_its_values(program):
             np.testing.assert_array_equal(np.asarray(out)[..., :32], x[..., :32])
     if program == "launched":  # named on a B300, the quantizer's route is the launch, lowered for CUDA
         mesh = generation.gpu_mesh(jax.sharding.Mesh(np.array(jax.devices()[:1]), ("data",)), "sm103")
-        for transpose in (False, True):
+        for transpose, entry in itertools.product((False, True), (MxFp8.quantized, MxFp8.dequantized)):
             with (generation.assumed("sm103"), jax.sharding.use_abstract_mesh(mesh),
                   generation.routes() as routes, generation.chosen(mx_quantize="pallas")):
-                jax.jit(functools.partial(MxFp8.quantized, transpose=transpose)).trace(
+                jax.jit(functools.partial(entry, transpose=transpose)).trace(
                     jax.ShapeDtypeStruct((256, 2560), jnp.bfloat16)).lower(lowering_platforms=("cuda",))
             assert [(route.choice, route.kernel) for route in routes] == [("mx_quantize", "pallas")], routes
         for transpose, source in ((False, x), (True, x.swapaxes(-1, -2))):
