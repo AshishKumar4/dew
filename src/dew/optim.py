@@ -355,7 +355,7 @@ def _scale_by_shape(consistent_rms: float | None, per_head: Mapping[str, int] | 
     107e9ad20ca62bcbee1a8c016daab71c690a678c, Copyright 2025 DeepMind Technologies Limited, Apache License
     2.0, licenses/optax-LICENSE; deleted once optax exports them or its public Muon takes an orthogonalizer
     of its own), each
-    matrix's fans its dimension numbers' (`fans`), a head's matrix's its own where `per_head` names its width
+    matrix's fans its dimension numbers' (`matrix_layout`), a head's its own where `per_head` names its width
     (`head_widths`): Jordan's width transfer, `sqrt(max(1, out / in))`, or Moonlight's consistent RMS where
     `consistent_rms` is given, `sqrt(max(in, out)) * consistent_rms`."""
     def scaled(update, numbers, width):

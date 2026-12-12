@@ -135,10 +135,7 @@ def test_a_replica_axis_crosses_the_slow_network_only_between_hosts():
 
 @pytest.mark.mesh(devices=8)
 def test_a_hosts_replicas_spread_the_matrices_each_holds_alike_over_every_device():
-    """Eight layers' own matrices held alike by the replicas of one host (data 2 x fsdp 4 on one process's 8
-    devices, `spread_on`): the update spreads them over every device, a matrix each, its program's products
-    a device an eighth of one device's iteration of them all (the replicas' links share the host, where an
-    exchange between them is the cheaper; row 15427), and each matrix comes out bit for bit as there."""
+    """On a single host each device gets a matrix. Compare products and every resulting bit."""
     import jax
     import numpy as np
     import optax

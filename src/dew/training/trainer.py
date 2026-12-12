@@ -1735,8 +1735,7 @@ class Trainer(Generic[Loss, Effects]):
         begun: Compiling | None = None
         if steps is not None and current > steps:
             raise ValueError(f"the run is at step {current}, past the {steps} asked for")
-        bound = self._shape.examples
-        if bound is not None and interval.consumed > bound:
+        if (bound := self._shape.examples) is not None and interval.consumed > bound:
             raise ValueError(f"the run consumed {interval.consumed} examples, past the {bound} asked for")
         if plan.checkpoint_every and checkpoints is None:
             raise ValueError(

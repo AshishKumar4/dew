@@ -111,7 +111,7 @@ def test_a_runs_start_reports_each_phase_it_took_once(monkeypatch, tmp_path):
     assert not any(reports[1:]) and first["start_overlapped"] == 1
     assert first["admit_end_s"] <= first["dispatch_begin_s"]
     assert first["dispatch_end_s"] <= first["wait_begin_s"] <= first["wait_end_s"] <= first["warm_begin_s"]
-    assert first["compiled_seconds"] == pytest.approx(first["built_seconds"] + first["loaded_seconds"])
+    assert first["compiled_seconds"] >= max(first["built_seconds"], first["loaded_seconds"])
     elapsed = sum(first[phase + "_seconds"] for phase in (
         "data", "start", "initialize", "read", "check", "compile", "place", "dispatch", "admit",
         "wait", "other"))

@@ -32,6 +32,7 @@ from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
 from dew._coordination import from_every_process
 from dew._devices import device_memory, pool_share, pool_statement, stated_share
 from dew._records import JSON
+from dew.algebra.records import Recorded, recording
 from dew.batch import FROZEN, Batch, at_path
 from dew.data.dataset import rows_of
 from dew.distributed.host import snapshot
@@ -1160,7 +1161,7 @@ class FitSearch[LossT, EffectsT]:
     holding: set[ExecutableKey] = dataclasses.field(default_factory=set)
     """The keys of the executables it put among `executables`: each a plan may step on, until the search
     settles and drops every one but its plan's (`released_unplanned`)."""
-    initial: tuple[Costs, report.Recorded] | None = None
+    initial: tuple[Costs, Recorded] | None = None
     """Work the first candidate owes to the cold trace used to choose it."""
     kernels: dict[str, JSON] = dataclasses.field(default_factory=dict)
     """What the templates' reports found where the search compiled (`admitted`): each kernel its compiles
@@ -1487,9 +1488,9 @@ class FitSearch[LossT, EffectsT]:
         if key in self.lowered and any(probe.split == split and probe.rung == self.current()
                                        and not probe.fits for probe in self.probes):
             return False
-        ledger, recorded = self.initial or (Costs(), report.Recorded())
+        ledger, recorded = self.initial or (Costs(), Recorded())
         self.initial = None
-        with report.recording(recorded), ledger:
+        with recording(recorded), ledger:
             if key not in self.lowered:
                 with handed(self.ahead):
                     self.lowered[key] = self.lowering(split)
@@ -1633,7 +1634,7 @@ class FitSearch[LossT, EffectsT]:
             return None
         split = candidates[0]
         ledger = Costs()
-        with report.recording() as algebra, ledger:
+        with recording(Recorded()) as algebra, ledger:
             candidate = self.lowering(split)
         self.lowered[split, self.rung()] = candidate
         self.initial = ledger, algebra

@@ -152,9 +152,10 @@ def headed(stack: jax.Array, width: int | None) -> tuple[jax.Array, Callable[[ja
 
 
 def _heads(output: int, width: int) -> int:
-    if output % width:
+    count, leftover = divmod(output, width)
+    if leftover:
         raise ValueError(f"an output side of {output} is no stack of heads {width} wide (`per_head`)")
-    return output // width
+    return count
 
 
 # `_axes`, `fans` and `as_matrices` port optax v0.2.8's `_normalize_axes`, `_get_shape_products` and
@@ -297,8 +298,8 @@ def _spread_orthogonalized(updates, *, numbers, coeffs, steps: int, eps: float,
         apart = math.prod(mesh.shape[axis] for axis in lying)
         if len(parts) == 1:
             only = parts[0]
-            result = iterated(only.reshape(apart, -1, *only.shape[1:]), lying, over)
-            done[members[0]] = stacks[members[0]][1](result.reshape(only.shape))
+            orthogonal = iterated(only.reshape(apart, -1, *only.shape[1:]), lying, over)
+            done[members[0]] = stacks[members[0]][1](orthogonal.reshape(only.shape))
             continue
         starts = itertools.accumulate((part.shape[0] // apart for part in parts), initial=0)
         # Keep a replica axis even for one replica. Joining and slicing along the matrix axis
