@@ -1,15 +1,4 @@
-"""A quantized model's attention on the template.
-
-Under a Qwix rule over activations (`dew.quantization`), the reference path's two products quantize each
-operand by its channels' largest over the contraction (qwix/_src/core/dot_general_qt.py's `dot_general_qt`,
-whose fast path sums the int8 products exactly and scales them by both operands' scales): the logits' query
-and keys by each row, the weights by each row and the values by each column. Here the logits' operands
-enter the template as their codes, exact in their dtype, and their scales a score hook on the products
-(`Scaled`); the weights round at each row's maximum in the anchored walk (`Hooks.rounds`); the values enter
-as their codes, their columns' scales over the bound taking the normalized output. The backward is Qwix's
-straight-through one (its original residuals, `dot_general_qt_bwd`): the gradients of the unquantized
-products at the quantized logits and weights, dense, as the reference path's.
-"""
+"""Qwix int8 activation-quantized attention on the template's anchored walk (straight-through VJP)."""
 
 import dataclasses
 from collections.abc import Callable
@@ -29,11 +18,7 @@ from dew.nn.precision import float32_einsum, products_quantized
 
 @traced_fact
 def owner():
-    """The Qwix rule that owns this call's products, a quantized model's matching `dot_general` at the
-    calling module (`precision.products_quantized`, `qwix.pallas.get_current_rule`), or None. A model's
-    interception installs its rule inside the trace, where a call's function states it; a rule that
-    encloses a whole call (a program called within Qwix's interception) is this process's, a fact a trace
-    reads (`traced_fact`), which the program it lowers to states."""
+    """Active Qwix `dot_general` rule at the calling module, or None."""
     if not products_quantized():
         return None
     from qwix import pallas as qwix_pallas
@@ -42,27 +27,18 @@ def owner():
 
 
 def quantizing():
-    """The Qwix rule that owns this call's products and quantizes them (`owner`, not `whole`), or None: the
-    rule whose arithmetic a call's kernel computes (`dew.nn.attention.quantized_rule`, `PagedCase.owned`)."""
+    """Active Qwix rule that quantizes activation-activation products (`not whole(rule)`), or None."""
     rule = owner()
     return None if rule is None or whole(rule) else rule
 
 
 def whole(rule) -> bool:
-    """Whether `rule`'s products of two activations stay whole: a rule that quantizes no activation (Qwix's
-    weight-only one, `act_qtype` None) leaves attention's products, which multiply no weight, as they are
-    (qwix/_src/providers/qt.py's `_create_dot_general_qt_config`)."""
+    """Whether `rule` leaves activation-activation products unquantized."""
     return rule.act_qtype is None or rule.weight_qtype is None
 
 
 def takes(rule) -> bool:
-    """Whether this module computes `rule`'s attention: activations quantized to int8 by Qwix's dynamic
-    absmax per channel (no static scale, no tile of the contraction), as Dew's serving rule
-    (`qwix.QuantizationRule`) and its training rule (`qwix.QtRule`, `dew.quantization`'s) state it; a training
-    rule's gradients unquantized too, so its backward is the straight-through one over the original residuals
-    (`use_original_residuals`), no channel's axis disabled and no configuration of Qwix's own over it
-    (`additional_qt_config`, which may replace any of these: qwix/_src/providers/qt.py's
-    `_create_dot_general_qt_config`)."""
+    """Whether `rule` is dynamic per-channel absmax int8 activation quantization supported by this module."""
     from qwix import QtRule
 
     forward = (jnp.dtype(rule.act_qtype) == jnp.dtype(jnp.int8)
@@ -75,18 +51,11 @@ def takes(rule) -> bool:
 
 
 BOUND = 127.5
-"""Qwix's symmetric bound of int8 (`qwix/_src/core/numerics.py`'s `get_symmetric_bound`): an operand's
-scale is its channel's largest over it, so its codes round to [-128, 127]."""
-
 PER_BOUND = 1 / BOUND
-"""The bound's reciprocal, rounded to float32 where it scales: XLA computes Qwix's division of a scale by the
-bound as multiplication by this reciprocal, so scales and rounded codes match Qwix exactly."""
 
 
 def codes(x: jax.Array, axis: int) -> tuple[jax.Array, jax.Array]:
-    """`x`'s int8 codes in its own dtype, which holds them exactly, and their fp32 scales, by the largest
-    magnitude along `axis` (kept), as Qwix's absmax calibration takes an operand's channels; a channel of
-    nothing but zeros (below fp32's smallest normal's root) at scale 1, as Qwix's."""
+    """Symmetric int8 codes (in `x.dtype`) and per-channel fp32 absmax scales along `axis`."""
     wide = x.astype(jnp.float32)
     scale = jnp.max(jnp.abs(wide), axis=axis, keepdims=True) * PER_BOUND
     scale = jnp.where(scale < jnp.sqrt(jnp.finfo(jnp.float32).tiny), 1.0, scale)
@@ -95,9 +64,7 @@ def codes(x: jax.Array, axis: int) -> tuple[jax.Array, jax.Array]:
 
 @dataclasses.dataclass(frozen=True)
 class Scaled(FieldHook):
-    """A quantized model's logits as a score hook: the products of the query's and keys' codes times each
-    query's and key's scale (a `Kind.QUERY` and a `Kind.KEY` parameter), then `score_mod` and its own
-    parameters (a softcap's, a bias's) on them: equal for equal inner hooks (`FieldHook`)."""
+    """Score hook applying `(query_scale, key_scale)` before optional inner `score_mod`."""
 
     score_mod: Callable | None = None
 
@@ -108,10 +75,7 @@ class Scaled(FieldHook):
 
 
 def _operands(query: jax.Array, key: jax.Array, value: jax.Array) -> tuple:
-    """The call's operands as the template takes them under the rule: the query scaled by the inverse root of
-    its width in its dtype, as the reference path scales it (`reference_attention`), and its codes, the
-    keys' and the values' (`codes`), with the query's and keys' scales `[B, H, Q]` and `[B, H, K]` at
-    their query heads and the values' columns' over the bound `[B, 1, H, Dv]`."""
+    """Quantize scaled `query`, `key`, and `value` into codes and broadcastable per-head/column scales."""
     heads, width = query.shape[2:]
     group = heads // key.shape[2]
     scaled = query / jnp.sqrt(width).astype(query.dtype)
@@ -200,9 +164,5 @@ _attend = bind(
 
 
 def attend(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks) -> jax.Array:
-    """A quantized model's attention of `query` `[B, Q, H, D]` over `key` and `value` `[B, K, Hk, D]` and
-    `[B, K, Hk, Dv]` under the visibility `spans` and score `hooks` (no initial state, no draw), forward and
-    backward traced with any quantization provider's interception off (`unintercepted`): the template forms
-    the rule's codes and scales itself, its walk's products none of the rule's, under Dew's wrapper and a
-    provider built by hand alike."""
+    """Quantized attention forward (`attention_route.rounded`) and straight-through VJP (`unintercepted`)."""
     return unintercepted(_attend)(query, key, value, spans, hooks)
