@@ -415,9 +415,8 @@ def test_a_programs_calls_of_two_shapes_compile_at_once_from_two_threads():
 
 @ALIKE_ON_EVERY_BACKEND
 def test_calls_compiled_together_run_their_executables_after_and_compile_nothing_more():
-    """Within `compiled_together` calls answer their results' shapes and run nothing; as it ends they
-    compile at once and are kept, so the same calls after compile nothing. A kept call lowers nothing
-    again within a block, a call the block lowered compiles once, and a nested block is the outer one's."""
+    """Only identical signatures with matching facts share a warm-up and its executable."""
+    from dew import _facts
     from dew.nn.kernels.options import collecting, compiled_passes, compiled_together, keeping, shapes_of
 
     run = program(lambda x: x * 2 + 1)
@@ -450,6 +449,25 @@ def test_calls_compiled_together_run_their_executables_after_and_compile_nothing
         with compiled_together():
             nested(five)
     assert joined.count == 1
+
+    current = 0
+
+    @_facts.traced_fact
+    def offset():
+        return current
+
+    shifted = program(lambda x: x + offset())
+
+    def warm(amount):
+        nonlocal current
+        current = amount
+        return shifted(two)
+
+    amounts = (1, 2, 1)
+    calls = compiled_passes([functools.partial(warm, amount) for amount in amounts])
+    for (call,), amount in zip(calls, amounts, strict=True):
+        np.testing.assert_array_equal(call.executable(two), two + amount)
+    assert calls[0][0].executable is calls[2][0].executable is shifted.executable(two)
 
     def update(cell):
         cell[...] += 1
