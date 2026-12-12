@@ -122,7 +122,7 @@ def tokenizer_of(processor: TaskProcessor | None) -> Tokenizer | None:
             if source is None:
                 return HFTokenizer(str(tokenizer.name_or_path), local_files_only=True)
             return HFTokenizer(source.spelled(), local_files_only=True, subfolder=source.subfolder,
-                               trust_remote_code=source.remote_code)
+                               resolved=str(tokenizer.name_or_path), trust_remote_code=source.remote_code)
         case _:
             return None
 

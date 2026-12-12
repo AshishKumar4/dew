@@ -737,7 +737,7 @@ class Decide(SavedRunTask, InItsForm):
             params=thaw(part(variables, "context"))["params"])
         model = DecisionModel(backbone, head if dtype is None else head.clone(dtype=head_dtype),
                               settings.context_encoder, context)
-        processor = None if settings.processor is None else _held_processor(directory, settings, backbone)
+        processor = _held_processor(directory, settings, backbone)
         # Its passes pad to the options the run trained at, so a server compiles their programs up front.
         budget = Budget(options=settings.options)
         return cls(model, variables, settings.layout, settings.reader(directory), settings.specials,
@@ -2279,23 +2279,11 @@ def _context_part(model: DecisionModel, variables: Variables) -> dict[str, Varia
 
 
 def _held_processor(directory: str, settings: DecideSettings, backbone) -> Processor | None:
-    """The media processor a run in `directory` records (`DecideSettings.processor`), read from the copy of
-    its source's files the run holds (`processor_files`, `dew.data.text.held_copy`) where it holds one, its
-    source its record's, whatever host and whether or not that source stands (row 15383); else from its
-    source (`load_processor`)."""
-    from dew.data.text import held_copy
+    """Read the processor under the same source policy as the text tokenizer."""
     from dew.interop.pretrained import load_processor
-    from dew.registry import trust_sources, trusts_source
 
-    source = settings.processor
-    assert source is not None
-    copied = None if settings.processor_files is None else held_copy(directory, settings.processor_files)
-    if copied is None:
-        return load_processor(source, backbone)
-    if source.remote_code and trusts_source(source.name):
-        trust_sources((copied,))
-    loaded = load_processor(replace(source, name=copied, revision=None), backbone)
-    return None if loaded is None else replace(loaded, source=source, files=settings.processor_files)
+    return (None if settings.processor is None else load_processor(
+        settings.processor, backbone, run=directory, files=settings.processor_files))
 
 
 def trained_tree(model: DecisionModel, variables: Variables) -> Variables:

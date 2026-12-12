@@ -603,11 +603,13 @@ class HFTokenizer:
     """
 
     def __init__(self, name: str, *, local_files_only: bool = False, files: Mapping[str, str] | None = None,
-                 held: str | None = None, trust_remote_code: bool = False, subfolder: str | None = None):
+                 held: str | None = None, trust_remote_code: bool = False, subfolder: str | None = None,
+                 resolved: str | None = None):
         self.name = name
         self.local_files_only = local_files_only
         self.trust_remote_code = trust_remote_code
         self.subfolder = subfolder
+        self.resolved = resolved
         # The file hashes a record holds of the tokenizer it names, which its files must hash to here, each
         # path confined to the tokenizer's directory before any file is read or written by it.
         self.files = None if files is None else confined_files(files)
@@ -618,7 +620,12 @@ class HFTokenizer:
     def pinned(self) -> PinnedTokenizer:
         """The name resolved once to immutable files (`pin_tokenizer`), refused where they are not the
         files a record holds (`files`): a tokenizer is what its files are, wherever they stand."""
-        copied = None if self.files is None or self.held is None else held_copy(self.held, self.files)
+        copied = self.resolved
+        if self.files is not None:
+            repo = self.name if Path(self.name).is_dir() else self.name.rsplit("@", 1)[0]
+            if self.trust_remote_code and repo != self.name and Path(repo).is_dir():
+                raise ValueError(f"the Hub tokenizer {self.name!r} is distinct from the directory {repo}")
+            copied = held_copy(self.held, self.files, executable_for=repo if self.trust_remote_code else None)
         pinned = pin_tokenizer(copied or self.name, local_files_only=self.local_files_only,
                                code=self.trust_remote_code, subfolder=None if copied else self.subfolder)
         if self.files is not None and pinned.files != self.files:
@@ -1192,16 +1199,20 @@ HELD_FILES = "files.json"
 holds it holds them whole (`dew.inference.tasks.hold_sources`)."""
 
 
-def held_copy(run: str, files: Mapping[str, str]) -> str | None:
-    """The copy the run in `run` holds of the source whose files hash to `files` (`held_place`: its tokenizer,
-    or its media processor's, `dew.inference.tasks.hold_sources`), as a directory of this host's (a run on
-    a bucket among them, `cached_tokenizer`), its files its own: a run is outside input, and a link out
-    would copy another file in (`_unlinked`). None where the run holds none."""
-    place = held_place(run, files)
-    if not (place / HELD_FILES).exists():
-        return None
-    _unlinked(place, files)
-    return cached_tokenizer(place, files)
+def held_copy(run: str | None, files: Mapping[str, str] | None, *,
+              executable_for: str | None = None) -> str | None:
+    """Choose between a held copy and the original source (None). When loading code, authorize
+    the run or the source independently. A run's claimed hashes never grant its files trust."""
+    from dew.registry import trusts_source
+
+    if run is not None and files is not None and (executable_for is None or trusts_source(run)):
+        place = held_place(run, files)
+        if (place / HELD_FILES).exists():
+            _unlinked(place, files)
+            return cached_tokenizer(place, files)
+    if executable_for is not None and not trusts_source(executable_for):
+        raise ValueError(f"the processor requires code from {executable_for!r}; trust that source to load it")
+    return None
 
 
 def held_place(run: str, files: Mapping[str, str]) -> epath.Path:
@@ -1325,15 +1336,5 @@ def tokenizer_for(name: str, *, local_files_only: bool = False, files: Mapping[s
     if name == "byte":
         return ByteTokenizer()
     code = files is not None and any(path.endswith(".py") for path in files)
-    if code:
-        from dew.registry import trusts_source
-
-        # A record describes the files, never permission to execute them. Trust in an original
-        # source alone allows reading its checked files, not code supplied by an untrusted run.
-        if held is None or not trusts_source(held):
-            repo = name if Path(name).is_dir() else name.rsplit("@", 1)[0]
-            if (repo != name and Path(repo).is_dir()) or not trusts_source(repo):
-                raise ValueError(f"the tokenizer requires code from {repo!r}; trust that source to load it")
-            held = None
     return HFTokenizer(name, local_files_only=local_files_only, files=files, held=held,
                        trust_remote_code=code, subfolder=subfolder)

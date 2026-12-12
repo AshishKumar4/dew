@@ -111,7 +111,6 @@ from dew.registry import (
     record_fields,
     resolve_dtype,
     towers,
-    trusts_source,
 )
 from dew.sampling.text import Sampling
 
@@ -1558,36 +1557,32 @@ def source_processor(directory: Path, config: Mapping[str, object], record: Mapp
                      directory=directory if media else None, tokenizer_source=tokenizer_source)
 
 
-def load_processor(source: sources.SourceReference, model: nn.Module) -> Processor | None:
-    """Reload the recorded processor from its source, beside `model`.
+def load_processor(source: sources.SourceReference, model: nn.Module, *, run: str | None = None,
+                   files: Mapping[str, str] | None = None) -> Processor | None:
+    """Reload the original processor or its authorized copy without loading model weights."""
+    from dew.data.text import held_copy
 
-    A saved task keeps the source's directory/repository, commit and subfolder
-    as a typed record, not its translated fields. Reading that source's config
-    and translating its wrapper derives a media processor's geometry again
-    without loading the model's weights. A composite's metadata codec selects
-    the native component's config, as it does for the initial load. A record whose
-    load ran the source's own code (`SourceReference.remote_code`) runs it again
-    only where the process trusts the source (`dew.registry.trusts_source`): a record
-    arrives from the Hub, and its flag alone never runs code.
-    """
-    if source.remote_code and not trusts_source(source.name):
-        raise ValueError(f"{source.name}'s processor runs the source's own code, which this process does not "
-                         f"trust: load with trust=({source.name!r},) or --trust {source.name}")
-    directory = source.metadata()
-    if source.remote_code:
-        # The source's own modules beside its files, as its load ran them (`sources.remote_code`).
-        sources.remote_code(source.name, sources.snapshot(source.name, source.revision, weights=False))
+    copied = held_copy(run, files, executable_for=source.name if source.remote_code else None)
+    if copied is None:
+        root = sources.snapshot(source.name, source.revision, weights=False)
+        if source.remote_code:
+            sources.remote_code(source.name, root)
+    else:
+        root = Path(copied)
+    directory = source.directory(root)
     description = _composite_description(directory)
     component = None if description is None else description.backbone
     if component is None:
         config, _ = _source_config(source.name, directory, source.revision, None)
         # The folders' configs beside it, which its media read (`_with_folders`).
-        config = _with_folders(config, source, sources.snapshot(source.name, source.revision, weights=False))
+        config = _with_folders(config, source if copied is None else replace(
+            source, name=copied, revision=None), root)
     else:
         config = component.config
         directory = directory / component.config_folder
     record = decoders.translate_wrapper_config(config) if media_wrapper(config) else {}
-    return source_processor(directory, config, record, model, source=source)
+    loaded = source_processor(directory, config, record, model, source=source)
+    return replace(loaded, files=files) if copied is not None and loaded is not None else loaded
 
 
 def _pipeline_source(source: sources.SourceReference, root: Path, single_file: str | None,
