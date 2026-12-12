@@ -1,12 +1,4 @@
-"""Every quantized checkpoint fixture through Dew's public load and save.
-
-Each one computes its format's own reference forward over the same files,
-saves back to the bytes it was read from, and reloads to the same logits:
-ModelOpt's NVFP4 and its per-layer FP8 and NVFP4 table, compressed-tensors'
-NVFP4 with input QDQ under either local-scale rounding, and weight-only FP8
-and NVFP4 storage. ModelOpt's per-layer table's weight readers are its own
-file's (tests/test_modelopt_mixed.py).
-"""
+"""Real checkpoint formats through Dew's public load, forward, export and reload."""
 
 import json
 from pathlib import Path
@@ -71,11 +63,21 @@ def pipeline_arms(name: str):
 @attending("reference")
 @pytest.mark.parametrize("name", RECORDED)
 def test_a_quantized_checkpoint_computes_its_reference(name):
-    """The reference is the format author's own CPU forward of the same files, and Dew's logits are on par
-    with it over drawn ids (check 1). Float64 widens the weights the author's reader decodes exactly
-    (weight-only NVFP4 rounds them to bf16, FP8 to its stored scale's dtype), so the format's quantization is
-    common to both forwards and the check measures only their rounding."""
+    """Hold logits to the format author's own CPU forward on the same files."""
     assert_arms_as_recorded(pipeline_arms(name), site(name), CODEC_SEEDS[name], f"{name} logits")
+    if name == "nvfp4_qdq/unrounded":
+        from dew.nn.kernels.generation import run_precision
+        from dew.nn.numerics import ACCURATE
+        from dew.quantization import InputQuantizer
+
+        # Code 1 exposes the local scale directly. Use the same jitted function in both modes.
+        peak = np.linspace(1, 6, 256, dtype=np.float32)
+        rows = np.column_stack((peak, np.tile((peak / 6)[:, None], (1, 15))))
+        quantize = jax.jit(InputQuantizer.nvfp4(1.0, False).qdq)
+        np.testing.assert_array_equal(quantize(rows)[:, 1], jax.jit(lambda x: x / 6)(peak))
+        with run_precision(ACCURATE):
+            exact = (peak.astype(np.float64) / 6).astype(np.float32)
+            np.testing.assert_array_equal(quantize(rows)[:, 1], exact)
 
 
 E2M1_VALUES = np.asarray([0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6], np.float32)
@@ -90,12 +92,8 @@ PACKED_ATTENTION = ("q_proj", "k_proj", "v_proj", "o_proj")
 
 def _w4a16_qwen3(directory: Path, attention: bool = False, untied: float | None = None,
                  activations: bool = False) -> Path:
-    """A one-layer Qwen3 whose MLP's Linears ModelOpt stores as W4A16_NVFP4 (`quant_algo`, the layers whose
-    scales are stored): U8 pairs of drawn codes, drawn E4M3 block scales and a float32 global scale, each
-    depth one NVFP4 stage (256, `formats.NVFP4_STAGE`); its attention bf16, or with `attention` W4A16 too
-    and biased (`attention_bias`, Qwen2's), its norms and embedding bf16, the embedding its tied head, or
-    with `untied` an output head of its own stored W4A16 under that tensor scale. With `activations` they
-    are W4A4 (`NVFP4`), each beside a drawn float32 input scale its input quantizes under."""
+    """Qwen3 with packed MLP weights, optionally packed attention and head.
+    When activations are quantized, store a separate scale for every linear input."""
     import ml_dtypes
     from safetensors.numpy import save_file
 
@@ -166,15 +164,8 @@ W4A4_SEEDS = 8
 
 @attending("reference")
 def test_a_modelopt_sources_w4a4_linears_served_packed_quantize_their_inputs_as_decoded_ones_do(tmp_path):
-    """A ModelOpt source's W4A4 NVFP4 Linears (`NVFP4`: each weight's codes under its block and tensor
-    scales, its input quantized and dequantized under a stored input scale) loaded packed at bfloat16
-    (row 11674): each kernel an NVFP4 matrix in `QUANTIZATION`, its input scale beside it as the decoded
-    load holds it, and the packed model's logits on par with the decoded load's, which quantizes its
-    inputs alike and multiplies its decoded weights (check 1, the truth that load in float64, its input
-    quantization's scale arithmetic the fp32 its format states and run as given, every product float64,
-    sized at 8 on armada); its logits moved by a site's input scale (its packed products read the quantized
-    rows); a packed load
-    at another dtype, whose product would round its quantized rows again, is refused."""
+    """Packed and decoded weights use the same input scales. Changing a scale must move
+    logits. Refuse compute dtypes that would round the quantized rows twice."""
     from flax.traverse_util import flatten_dict, unflatten_dict
     from reference_error import as_given, assert_as_exact
 
