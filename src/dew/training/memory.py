@@ -731,14 +731,16 @@ class MemoryMiss:
     scaled: int
     shortfall: int
     factor: int
-
-    def fits_at(self, split: int) -> bool:
-        """Would the smaller batch cover the measured shortfall?"""
-        return self.room_at(split) >= 0
+    profile: LiveProfile | None = None
 
     def room_at(self, split: int) -> int:
         """Predicted headroom with scaled buffers at their new share and allocator stranding included."""
-        return self.factor * (self.scaled - self.scaled * self.split // split) - self.shortfall
+        freed = self.scaled - self.scaled * self.split // split
+        if self.profile is not None and split > self.split:
+            # Shrinking the first peak can expose a later one, for example the optimizer's workspace.
+            peak = self.profile.peak(split=split, forecast_from=self.split)
+            freed = min(freed, self.profile.most - peak)
+        return self.factor * freed - self.shortfall
 
 
 LIMIT_EXIT = "xla_gpu_memory_limit_early_exit_bytes"
@@ -936,10 +938,11 @@ class LiveSet:
                 continue
             if buffer.role != "workspace":
                 made.append((buffer.bytes, buffer.op_name, tuple(buffer.names)))
-            if any(dimension is None for dimension in buffer.dims):
+            scales = buffer.scales(rows)
+            if scales is None:
                 category = "unknown"
                 unknown += buffer.bytes
-            elif any(dimension is not None and dimension & rows for dimension in buffer.dims):
+            elif scales:
                 category = "scaled"
                 scaled += buffer.bytes
             else:
@@ -988,7 +991,8 @@ class Held:
     bytes: int
     op_name: str
     names: tuple[str, ...]
-    scaled: bool
+    scaled: bool | None
+    """Unknown dimensions count towards an optimistic split forecast only."""
     residual: bool
     trace: int
     start: int
@@ -1086,8 +1090,7 @@ class LiveProfile:
         unbuilt = ({interval.stack for interval in read if read_by(interval, backward=True)}
                    - {interval.stack for interval in read if read_by(interval, backward=False)})
         return LiveProfile(tuple(
-            Held(interval.bytes, interval.op_name, tuple(interval.names),
-                 any(dimension is not None and dimension & rows for dimension in interval.dims),
+            Held(interval.bytes, interval.op_name, tuple(interval.names), interval.scales(rows),
                  residual(interval), interval.trace, interval.start, interval.end, interval.buffer,
                  interval.storage, interval.shape, until(interval),
                  interval.stack if interval.stack in unbuilt else None, interval.filling,
@@ -1109,7 +1112,8 @@ class LiveProfile:
         return self.peak()
 
     def peak(self, kept: Callable[[Held], bool] = lambda buffer: True, split: int = 1,
-             added: Sequence[Held] = (), recomputed: Callable[[Held], bool] = lambda buffer: False) -> int:
+             added: Sequence[Held] = (), recomputed: Callable[[Held], bool] = lambda buffer: False,
+             *, forecast_from: int | None = None) -> int:
         """The most bytes the schedule holds at any position, of the buffers `kept` keeps and those `added`
         in their place (a tiled head's tile over the positions its whole logits held): each storage of each
         trace once, at the most bytes of the buffers kept in it that are live there, a buffer a microbatch's
@@ -1149,7 +1153,9 @@ class LiveProfile:
         def moved(index: int, starts: bool) -> None:
             nonlocal live, most
             buffer = held[index]
-            size = -(-buffer.bytes // split) if buffer.scaled else buffer.bytes
+            size = buffer.bytes
+            if buffer.scaled or (forecast_from is not None and buffer.scaled is None):
+                size = -(-size * (forecast_from or 1) // split)
             sizes = covering.setdefault((buffer.trace, buffer.storage), collections.Counter())
             before = max(sizes, default=0)
             sizes[size] += 1 if starts else -1

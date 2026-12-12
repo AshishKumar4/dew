@@ -224,7 +224,7 @@ def test_a_rung_keeping_a_fused_named_value_is_priced_holding_it():
     later = dataclasses.replace(backward, bytes=2100, start=10, end=12)
     measured = LiveProfile((projection, backward, later))
     miss = MemoryMiss(1, 1000, 450, 1, measured)
-    assert miss.room_at(2) == -50 and not miss.fits_at(4)
+    assert miss.room_at(2) == miss.room_at(4) == -50
 
 
 def one_device(trainer):

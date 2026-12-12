@@ -175,8 +175,12 @@ def window_dropped(microstep: jax.Array, acc: Accumulation) -> tuple[jax.Array, 
     and the window cleared, its occupancy 0, but for its gradient sum. A state's other fields go round it,
     as a compiled program over them alone leaves a host-master state's resident frozen weights where they
     are."""
-    return microstep - occupancy(acc), dataclasses.replace(
-        cleared(dataclasses.replace(acc, gradient=None, batch_statistics=None)),
+    return microstep - occupancy(acc), _reset(acc)
+
+
+def _reset(acc: Accumulation) -> Accumulation:
+    """Keep the large buffers the first microbatch overwrites, on commit and rejection alike."""
+    return cleared(acc.replace(gradient=None, batch_statistics=None)).replace(
         gradient=acc.gradient, batch_statistics=acc.batch_statistics)
 
 
@@ -1530,8 +1534,14 @@ class Transaction:
         if self.size == 1:
             applied, inspected = apply(current)
             return _chosen(native_finite, applied, current), inspected, native_finite, norm
-        unapplied = jax.tree.map(jnp.zeros_like, jax.eval_shape(apply, current)[1])
+        unapplied = self._empty_summaries(apply, current)
         return *_only_when(native_finite, apply, lambda x: (x, unapplied), current), native_finite, norm
+
+    def _empty_summaries(self, update, operand):
+        """Only an inspected step needs to trace the optimizer to shape a skipped update's summaries."""
+        if self.inspection is None:
+            return {}
+        return jax.tree.map(jnp.zeros_like, jax.eval_shape(update, operand)[1])
 
     def watched_summaries(self, aux, probed) -> dict[str, jax.Array]:
         """A sampled step's watched modules' summaries: their outputs' (`watched_activations`), and with
@@ -1647,7 +1657,7 @@ class Transaction:
         dtype = jnp.result_type(*jax.tree.leaves(state.variables["params"]), jnp.float32)
         zero = jnp.real(jnp.zeros((), dtype))
         operand = (dataclasses.replace(numerical, accumulation=None), rest)
-        uncommitted = jax.tree.map(jnp.zeros_like, jax.eval_shape(recopied, operand)[1])
+        uncommitted = self._empty_summaries(recopied, operand)
         none = jnp.asarray([-1, 0], jnp.int32)
         (committed, kept), inspected, native_finite, norm, state_finite, unfinite = _only_when(
             due, recopied, lambda x: (x, uncommitted, jnp.asarray(a=True), zero, jnp.asarray(a=True), none),
@@ -1708,9 +1718,7 @@ class Transaction:
         # A window without support commits nothing (`finish_attempt`'s `due`).
         numerical, rest, inspected, native_finite, norm, *_ = self.committed_when(
             active, numerical, rest, commit, recopied, state)
-        advanced = dataclasses.replace(numerical, **rest, accumulation=dataclasses.replace(
-            cleared(dataclasses.replace(previous, gradient=None, batch_statistics=None)),
-            gradient=previous.gradient, batch_statistics=previous.batch_statistics))
+        advanced = dataclasses.replace(numerical, **rest, accumulation=_reset(previous))
         done = update_applied(state.opt_state, advanced.opt_state)
         counted = active & done
         none = jnp.zeros((2,), jnp.uint32)
