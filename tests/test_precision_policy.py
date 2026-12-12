@@ -871,7 +871,6 @@ jax.devices()
 import jax.numpy as jnp
 import numpy as np
 from kernel_compile import compiling_for, lowered_for
-from dew import jit
 from dew.diffusion import EpsilonPredictionTransform, MinSNR, Process
 from dew.diffusion.schedules import DiscreteNoiseScheduler
 from dew.nn.division import divided_exactly
@@ -908,9 +907,8 @@ def quantize(x):
 
 mesh = jax.sharding.Mesh(generation.compile_only_gpus("sm90"), ("data",))
 with compiling_for("sm90", mesh), generation.run_precision(NVFP4):
-    inputs = jax.ShapeDtypeStruct(rows.shape, rows.dtype, sharding=jax.sharding.NamedSharding(
-        mesh, jax.sharding.PartitionSpec()))
-    program = jit(quantize)
+    inputs = rows.update(sharding=jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec()))
+    program = options.jit(quantize)
     assert not compiling.exactly_divided(program.lower(inputs))
     program.compiled(inputs)
     flags = os.environ["XLA_FLAGS"]
