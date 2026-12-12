@@ -24,7 +24,7 @@ from jax._src import util as jax_util
 from jax.extend.mlir import ir
 from jax.extend.mlir.dialects import stablehlo
 
-from dew import _records
+from dew import _cache, _records
 from dew._devices import backend_option, deviceless, xla_flag
 from dew.nn.kernels import generation, targets
 from dew.telemetry import hlo
@@ -273,7 +273,12 @@ def overrides(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions |
 
 def option_key(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None) -> str:
     """A stable fingerprint of the effective options, distinguishing byte profiles from strings."""
+    from dew.nn.kernels.options import compiler_policy
+
     values = overrides(lowered, options)
+    # JAX takes an explicit effort level over the ambient one. Other JAX controls are
+    # separate from XLA overrides. Keep the original encoding for the default policy.
+    values.update(compiler_policy(values))
     return json.dumps(sorted((name, repr(value)) for name, value in values.items())) if values else ""
 
 
@@ -608,32 +613,43 @@ def _ieee(op: ir.Operation) -> bool:
     return False
 
 
-def attempts(programs: Sequence[tuple[jax.stages.Lowered, jax.stages.CompilerOptions | None]]
-             ) -> list[Attempt]:
-    """Each of `programs` compiled once (`attempted`), in order, all at once, at most `compile_threads()`
-    at a time; one alone in this thread. JAX's cache key reads a module's context without writing it from
-    0.12.0.1.post54 (pyproject's pin), so programs one thread lowered in one context compile together."""
-    return independent(programs, lambda program: attempted(*program))
+type Enter = Callable[[], contextlib.AbstractContextManager[None]]
 
 
-def independent[Source, Result](sources: Sequence[Source], compile_one: Callable[[Source], Result]
-                                ) -> list[Result]:
-    """Run independent compiler work in the caller's context, joined in input order. A single item
-    needs no pool. Finish every worker before leaving the caller's scope, including on failure."""
-    if len(sources) < 2:
-        return [compile_one(source) for source in sources]
-    return [each.result() for each in submitted(sources, compile_one)]
+def attempts(programs: Sequence[tuple[jax.stages.Lowered, jax.stages.CompilerOptions | None]],
+             *, contexts: Sequence[Enter] | None = None) -> list[Attempt]:
+    """Compile the programs under the settings each was staged with, returning attempts in order."""
+    return independent(programs, lambda program: attempted(*program), contexts=contexts)
 
 
-def submitted[S, R](sources: Sequence[S], compile_one: Callable[[S], R]) -> list[Future[R]]:
-    """Finish every worker before returning its future. The tuner reads failures per candidate."""
+def independent[S, R](sources: Sequence[S], compile_one: Callable[[S], R], *,
+                      contexts: Sequence[Enter] | None = None) -> list[R]:
+    """One compile needs no pool. Finish all workers before reading any results."""
+    if len(sources) == 1:
+        with contextlib.nullcontext() if contexts is None else contexts[0]():
+            return [compile_one(sources[0])]
+    return [each.result() for each in submitted(sources, compile_one, contexts=contexts)]
+
+
+def submitted[S, R](sources: Sequence[S], compile_one: Callable[[S], R], *,
+                    contexts: Sequence[Enter] | None = None) -> list[Future[R]]:
+    """Submit under each source's JAX settings, or this thread's, and a copy of the caller's
+    Python context. The tuner reads each candidate's failure separately."""
     from dew.nn.kernels.options import pallas_backends_imported
 
     if not sources:
         return []
     pallas_backends_imported()
+    if contexts is None:
+        contexts = (_cache.carried(),) * len(sources)
+
+    def run(source, enter):
+        with enter():
+            return compile_one(source)
+
     with ThreadPoolExecutor(min(len(sources), compile_threads()), thread_name_prefix="dew-compile") as pool:
-        return [pool.submit(contextvars.copy_context().run, compile_one, source) for source in sources]
+        return [pool.submit(contextvars.copy_context().run, run, source, enter)
+                for source, enter in zip(sources, contexts, strict=True)]
 
 
 def price_settings() -> tuple[contextvars.ContextVar, ...]:

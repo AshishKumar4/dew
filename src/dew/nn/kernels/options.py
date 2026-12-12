@@ -350,6 +350,20 @@ def _heard(program: OuterProgram, lowered: jax.stages.Lowered, executable: jax.s
         kept(program, lowered, executable)
 
 
+def compiler_policy(explicit: Mapping | None = None) -> tuple:
+    """The settings JAX reads in get_compile_options, apart from a lowering's own options.
+    The two effort levels admit explicit overrides. Their defaults, like the defaults for
+    rematerialization, CPU flushing and AutoFDO, need no extra entry in an executable key."""
+    state = jax_config
+    return tuple((name, value) for name, value, default in (
+        ("optimization_level", state.optimization_level.value, "UNKNOWN"),
+        ("memory_fitting_level", state.memory_fitting_level.value, "O2"),
+        ("jax_compiler_enable_remat_pass", state.enable_remat_opt_pass.value, True),
+        ("jax_cpu_flush_subnormals", state.cpu_flush_subnormals.value, True),
+        ("jax_xla_profile_version", state.jax_xla_profile_version.value, 0),
+    ) if value != default and (not explicit or name not in explicit))
+
+
 @dataclasses.dataclass(frozen=True)
 class Compiling:
     """A program's first compile running in a thread of its own (`compiling`): the program, what its call
@@ -363,6 +377,7 @@ class Compiling:
     lowered: jax.stages.Lowered
     attempt: Future
     offline: bool
+    policy: tuple
     taken: threading.Event = dataclasses.field(default_factory=threading.Event, compare=False)
     refused: tuple | None = None
     """The launches refused as its trace traced (`report.refusal_snapshot`), a Dew program's; None for
@@ -417,7 +432,7 @@ def compiling(program: OuterProgram, *args, **kwargs) -> Compiling:
     lowered = traced.lower()
     attempt: Future = Future()
     # In this thread's context: the compile's target reads it (`compiling.for_devices`).
-    context = contextvars.copy_context()
+    context, enter = contextvars.copy_context(), _cache.carried()
 
     # Its compile runs inside jaxlib: the process's exit waits for it (`stop_at_exit`), so neither JAX's exit
     # cleanup nor the C runtime's exit tears XLA down under it.
@@ -430,7 +445,8 @@ def compiling(program: OuterProgram, *args, **kwargs) -> Compiling:
     def attempted() -> None:
         attempt.set_running_or_notify_cancel()
         try:
-            attempt.set_result(context.run(compiling.attempted, lowered, None, background=True))
+            with enter():
+                attempt.set_result(context.run(compiling.attempted, lowered, None, background=True))
         except BaseException as error:
             # Its reader raises it (`attempting`).
             attempt.set_exception(error)
@@ -442,7 +458,8 @@ def compiling(program: OuterProgram, *args, **kwargs) -> Compiling:
     thread.start()
     abstract = program.abstract_of(args, kwargs) if isinstance(program, OuterProgram) else None
     offline = compiling.offline(compiling.devices_of(lowered) or ())
-    return Compiling(program, abstract, lowered, attempt, offline, refused=refused, reads=reads)
+    policy = compiler_policy(compiling.overrides(lowered, None))
+    return Compiling(program, abstract, lowered, attempt, offline, policy, refused=refused, reads=reads)
 
 
 _ATTEMPTING: contextvars.ContextVar[Compiling | None] = _cache.untraced(
@@ -610,6 +627,7 @@ class _Lowering:
     """The launches refused as its lowering traced (`report.refusal_snapshot`)."""
     reads: Facts
     """The facts its lowering's trace read (`_facts.recording`)."""
+    enter: Callable[[], contextlib.AbstractContextManager[None]]
     relowered: Relowered = dataclasses.field(default_factory=list)
     kept_from: list[jax.stages.Lowered] = dataclasses.field(default_factory=list)
     """The lowering its compile kept (`report.compiled`'s `kept_from`)."""
@@ -687,22 +705,25 @@ def _batched(publishing: Callable) -> Iterator[None]:
             executables = report.compiled_at_once([
                 (call.lowered, None, functools.partial(call.program._relowered, call.args, call.kwargs,
                                                        call.relowered))
-                for call in held], [call.kept_from for call in held])
+                for call in held], [call.kept_from for call in held], contexts=[call.enter for call in held])
             for call in staged_calls():
                 if call.ahead is not None:
-                    executables.append(call.ahead())
+                    with call.enter():
+                        executables.append(call.ahead())
                     held.append(call)
     except BaseException as failure:
         for call in staged_calls():
             call.program._released(call.key, call.pending, failure)
         raise
     for call, executable in zip(held, executables, strict=True):
-        settled = _accepted(call.kept_from, call.lowered, call.relowered, call.refused, call.reads)
-        call.program._settle(call.key, call.pending, executable, settled, call.args, call.kwargs)
+        with call.enter():
+            settled = _accepted(call.kept_from, call.lowered, call.relowered, call.refused, call.reads)
+            call.program._settle(call.key, call.pending, executable, settled, call.args, call.kwargs)
     # Heard once every compile is settled, so a listener that raises leaves no call waiting.
     for call, executable in zip(held, executables, strict=True):
         if call.ahead is None:
-            _heard(call.program, call.kept_from[-1] if call.kept_from else call.lowered, executable)
+            with call.enter():
+                _heard(call.program, call.kept_from[-1] if call.kept_from else call.lowered, executable)
 
 
 def compiling_together() -> bool:
@@ -1066,7 +1087,8 @@ class OuterProgram:
         if (together := _TOGETHER.get()) is not None:
             abstract, dynamic, named = self._keyed(args, kwargs, _abstract_signature)
             shapes = _Shapes(abstract)
-            outputs, pending, joined = self._together(together, (shapes, refusals), args, kwargs)
+            enter = _cache.carried()
+            outputs, pending, joined = self._together(together, (shapes, refusals), args, kwargs, enter)
             inferred = None if self.arguments.get("out_shardings") is not None else _single_device(
                 (dynamic, named))
             values = shapes_of(outputs, inferred=inferred)
@@ -1077,12 +1099,14 @@ class OuterProgram:
 
                 def resolved():
                     answer = pending.result()
-                    if joined is not None:
-                        executable = context.run(self._joined, shapes, answer, joined, args, kwargs)
-                    elif answer is not None:
+                    if joined is None and answer is not None:
                         executable = answer.executable
                     else:
-                        executable = context.run(self.resolved, *args, **kwargs)[0]
+                        with enter():
+                            if joined is None:
+                                executable = context.run(self.resolved, *args, **kwargs)[0]
+                            else:
+                                executable = context.run(self._joined, shapes, answer, joined, args, kwargs)
                     return CompiledCall(executable, (dynamic, named), values)
 
                 requested.append(resolved)
@@ -1262,7 +1286,7 @@ class OuterProgram:
         relowered.append((fresh, relowering, refused, reads))
         return relowering
 
-    def _together(self, together: _Batch, key: tuple[Hashable, tuple], args: tuple, kwargs: dict):
+    def _together(self, together: _Batch, key: tuple[Hashable, tuple], args: tuple, kwargs: dict, enter):
         """Warm one executable per signature and set of trace facts. An earlier invocation still
         needs its own result if a later one observes different facts under the same signature."""
         variants = together.setdefault((id(self), key), [])
@@ -1297,7 +1321,8 @@ class OuterProgram:
         except BaseException as failure:
             self._released(key, pending, failure)
             raise
-        variants.append(_Lowering(self, key, pending, lowered, args, kwargs, refused, reads, ahead=ahead))
+        variants.append(_Lowering(self, key, pending, lowered, args, kwargs, refused, reads, enter,
+                                  ahead=ahead))
         return outputs, pending, None
 
     def _settle(self, reserved: tuple[Hashable, tuple], pending: Future[_Kept | None],
@@ -1421,6 +1446,7 @@ class OuterProgram:
         # Its first compile from that thread, where it lowers the program begun there.
         first = None
         if (begun is not None and begun.offline == compiling.offline(compiling.devices_of(lowered) or ())
+                and begun.policy == compiler_policy(compiling.overrides(begun.lowered, None))
                 and (lowered is begun.lowered or compiling.CompiledOnce.key(begun.lowered, None)
                      == compiling.CompiledOnce.key(lowered, None))):
             first = begun.attempt.result()
@@ -1540,7 +1566,11 @@ class OuterProgram:
                     if self.names else ())
         leaves, structure = jax.tree.flatten((dynamic, named))
         return (len(args), (positional, keywords), structure, tuple(map(signature, leaves)),
-                jax_config.trace_context(), jax.sharding.get_mesh()), dynamic, named
+                self.execution_context(), jax.sharding.get_mesh()), dynamic, named
+
+    def execution_context(self) -> tuple:
+        """JAX keys its effort levels on a jit, but leaves them out of its trace context."""
+        return jax_config.trace_context(), compiler_policy(self.options)
 
 
 def _given_tuple(given) -> tuple:
@@ -1851,7 +1881,7 @@ class Fetched:
         self._executables: dict[Hashable, jax.stages.Compiled] = {}
 
     def __call__(self, *args, **kwargs):
-        context = jax_config.trace_context()
+        context = self.program.execution_context()
         executable = self._executables.get(context)
         if executable is None:
             executable = self._executables[context] = self.program.executable(*args, **kwargs)

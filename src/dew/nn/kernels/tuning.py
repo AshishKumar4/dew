@@ -1373,11 +1373,10 @@ def _candidate_compiles[Compiled](op: KernelOp, ba: tokamax.BoundArguments, call
     bucket = _live_bucket(op, ba)
     configs = _takes(calls) if calls else list(bucket.autotuning_configs)
     placed = calls[0].placed if calls else Placement.current()
-    entered = _cache.carried()
 
     def candidate(config):
         # A candidate cannot claim a pending slot in the enclosing trace.
-        with entered(), report.unblocked():
+        with report.unblocked():
             if not (all(_timeable_at(call, config) for call in calls) if calls
                     else _timeable(op, bucket, config)):
                 return None

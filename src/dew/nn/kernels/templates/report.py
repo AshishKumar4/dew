@@ -2066,8 +2066,8 @@ def compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | 
 
 def compiled_at_once(programs: Sequence[tuple[jax.stages.Lowered, jax.stages.CompilerOptions | None,
                                              Callable[[], jax.stages.Lowered]]],
-                     kept_from: Sequence[list[jax.stages.Lowered]] | None = None
-                     ) -> list[jax.stages.Compiled]:
+                     kept_from: Sequence[list[jax.stages.Lowered]] | None = None, *,
+                     contexts: Sequence[compiling.Enter] | None = None) -> list[jax.stages.Compiled]:
     """Each of `programs`, a lowering, its options and its `relower`, compiled as `compiled` compiles it:
     first compiles each in its own thread (`attempted`), at most `compile_threads()` at once, as XLA's compile
     releases the GIL and runs one program on only part of a host's cores; then kept (`settled`) and admitted
@@ -2077,29 +2077,34 @@ def compiled_at_once(programs: Sequence[tuple[jax.stages.Lowered, jax.stages.Com
     take theirs in one order (`_pool_order`): each multi-process program's cache read is agreed, and its
     autotuning spans the hosts, so orders of their own would wait on programs the others have not begun."""
     inputs = [(lowered, options) for lowered, options, _ in programs]
-    order = _pool_order(inputs)
-    firsts = compiling.attempts([inputs[index] for index in order])
+    if contexts is None:
+        contexts = (_cache.carried(),) * len(inputs)
+    order = _pool_order(inputs, contexts)
+    firsts = compiling.attempts([inputs[index] for index in order], contexts=[contexts[i] for i in order])
     held = refusal_snapshot()
     kept_programs: list[jax.stages.Compiled | None] = [None] * len(programs)
     for index, first in zip(order, firsts, strict=True):
         lowered, options, relower = programs[index]
         # A program launching a config an earlier one's compile refused after its trace took it, each program
         # by what it launches (row 8603); refusals held before every trace, its derivations read.
-        if refusal_snapshot() != held and refused_in(lowered):
-            lowered, first = relower(), None
-        kept_programs[index] = compiled(lowered, options, relower=relower, first=first,
-                                        kept_from=None if kept_from is None else kept_from[index])
+        with contexts[index]():
+            if refusal_snapshot() != held and refused_in(lowered):
+                lowered, first = relower(), None
+            kept_programs[index] = compiled(lowered, options, relower=relower, first=first,
+                                            kept_from=None if kept_from is None else kept_from[index])
     return [program for program in kept_programs if program is not None]
 
 
-def _pool_order(programs: Sequence[tuple]) -> list[int]:
+def _pool_order(programs: Sequence[tuple], contexts: Sequence[compiling.Enter]) -> list[int]:
     """The order a process takes `programs` (each a lowering and its options) in: as given alone; in a pool by
     the identity its cache read is agreed under (`_program_identity`), then its options, so every process
     votes in one order (two sets of options vote under two keys, an order apart a compile, never a wait)."""
     if jax.process_count() == 1:
         return list(range(len(programs)))
-    keys = [(_program_identity(lowered), compiling.option_key(lowered, options))
-            for lowered, options in programs]
+    keys = []
+    for (lowered, options), enter in zip(programs, contexts, strict=True):
+        with enter():
+            keys.append((_program_identity(lowered), compiling.option_key(lowered, options)))
     return sorted(range(len(programs)), key=lambda index: (*keys[index], index))
 
 
