@@ -835,12 +835,18 @@ def test_a_looped_decoder_states_what_its_gathered_passes_read():
                       model.gathered_span(), fsdp=2)
 
 
-@pytest.mark.parametrize(("rule", "refined"), [(None, False), (ResidualReads(1, TimeReads(3)), False),
-                                               (ResidualReads(1, TimeReads(3)), True)],
-                         ids=["by state", "by residual reads", "by residual reads, refined"])
-def test_a_looped_fsdp_step_reduces_each_layers_gradients_once_where_its_passes_read_it_gathered(rule,
-                                                                                                refined):
-    """A gathered block reduces matrices once per window. Residual reads stay replicated."""
+FSDP_CASES = {"by state": (None, False), "by residual reads": (ResidualReads(1, TimeReads(3)), False),
+              "by residual reads, refined": (ResidualReads(1, TimeReads(3)), True)}
+"""The looped FSDP step's cases: its later passes' rule, and whether a refinement toward the best pass rides
+on its loss."""
+
+
+@functools.cache
+def _fsdp_reductions(case: str | None, gathered: bool = False, split: int = 1,
+                     tensor: int = 1) -> tuple[int, ...]:
+    """What a 4-device step of `FSDP_CASES[case]`'s looped decoder (None: the decoder unlooped, which no case
+    changes) moves between devices, compiled once a process: its loop's exchanges, the matrices'
+    reductions (per microbatch, the commit's once a window), those scattered, and those reduced whole."""
     import optax
     from sharded import between_devices
     from token_support import repeated_token_batch
@@ -849,46 +855,52 @@ def test_a_looped_fsdp_step_reduces_each_layers_gradients_once_where_its_passes_
     from dew.objectives.refinement import RefinementLoss
     from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
 
-    def reductions(loop: Loop | None, split: int = 1, tensor: int = 1) -> tuple[int, ...]:
-        mesh = MeshSpec(fsdp=4 // tensor, tensor=tensor)
-        advanced = TrainerAdvanced(layout=Layout(min_shard=1))
-        term = RefinementLoss(0.5, target="best") if refined and loop else None
-        objective = LMObjective(tiny(num_layers=4, loop=loop), 16, refinement=term,
-                                pass_weights="mean" if term else None)
-        trainer = Trainer(objective, optax.adam(1e-3), split=split,
-                          key=jax.random.key(0), mesh=mesh, advanced=advanced, checkpoints=None, tracker=None)
-        trainer.device_mesh = mesh.build(jax.devices()[:4])
-        state, _, _ = trainer.place()
-        trainer.compile(state, shard_batch(trainer.device_mesh, next(repeated_token_batch(VOCAB, 8, 17))))
-        assert trainer.executable is not None
-        commit = trainer._compiled.planned.commit
-        # Count a step's reductions once per microbatch and the commit's once per window.
-        programs = ((trainer.executable, split), *(() if commit is None else ((commit.executable, 1),)))
-        moving = [(op, calls) for program, calls in programs for op in between_devices(program)]
-        reduced = [(op, calls * round(op.runs) * sum(len(shape) == 2 for shape in op.shapes))
-                   for op, calls in moving if {"all-reduce", "reduce-scatter"} & {op.op, *op.fused}]
-        exchanged = sum("all-to-all" in {instruction.op, *instruction.fused} and any(
-            "loop_read" in str(at.op_name) or "loop_shift" in str(at.op_name) for at in instruction.traced)
-            for instruction, _ in moving)
-        shapes = {x.shape for x in jax.tree.leaves(state.variables["params"]) if x.ndim == 2}
-        scattered = sum(n for op, n in reduced if "reduce-scatter" in {op.op, *op.fused})
-        whole = sum(n for op, n in reduced if "all-reduce" in {op.op, *op.fused}
-                    and shapes.intersection(op.shapes)
-                    and not any("dew_float64_sum" in str(at.op_name) for at in op.traced))
-        return exchanged, sum(count for _, count in reduced), scattered, whole
-
+    rule, refined = FSDP_CASES[case] if case is not None else (None, False)
     stated = {} if rule is None else {"step_norm": False, "rule": rule}
-    loop = functools.partial(Loop, 3, layers=(1, 3), **stated)
-    found = list(map(reductions, (None, loop(gathered=True), loop())))
+    loop = None if case is None else Loop(3, layers=(1, 3), gathered=gathered, **stated)
+    mesh = MeshSpec(fsdp=4 // tensor, tensor=tensor)
+    advanced = TrainerAdvanced(layout=Layout(min_shard=1))
+    term = RefinementLoss(0.5, target="best") if refined else None
+    objective = LMObjective(tiny(num_layers=4, loop=loop), 16, refinement=term,
+                            pass_weights="mean" if term else None)
+    trainer = Trainer(objective, optax.adam(1e-3), split=split,
+                      key=jax.random.key(0), mesh=mesh, advanced=advanced, checkpoints=None, tracker=None)
+    trainer.device_mesh = mesh.build(jax.devices()[:4])
+    state, _, _ = trainer.place()
+    trainer.compile(state, shard_batch(trainer.device_mesh, next(repeated_token_batch(VOCAB, 8, 17))))
+    assert trainer.executable is not None
+    commit = trainer._compiled.planned.commit
+    # Count a step's reductions once per microbatch and the commit's once per window.
+    programs = ((trainer.executable, split), *(() if commit is None else ((commit.executable, 1),)))
+    moving = [(op, calls) for program, calls in programs for op in between_devices(program)]
+    reduced = [(op, calls * round(op.runs) * sum(len(shape) == 2 for shape in op.shapes))
+               for op, calls in moving if {"all-reduce", "reduce-scatter"} & {op.op, *op.fused}]
+    exchanged = sum("all-to-all" in {instruction.op, *instruction.fused} and any(
+        "loop_read" in str(at.op_name) or "loop_shift" in str(at.op_name) for at in instruction.traced)
+        for instruction, _ in moving)
+    shapes = {x.shape for x in jax.tree.leaves(state.variables["params"]) if x.ndim == 2}
+    scattered = sum(n for op, n in reduced if "reduce-scatter" in {op.op, *op.fused})
+    whole = sum(n for op, n in reduced if "all-reduce" in {op.op, *op.fused}
+                and shapes.intersection(op.shapes)
+                and not any("dew_float64_sum" in str(at.op_name) for at in op.traced))
+    return exchanged, sum(count for _, count in reduced), scattered, whole
+
+
+# Its cases run in one process, which compiles the unlooped step their checks share once.
+@pytest.mark.shared_setup("looped fsdp")
+@pytest.mark.parametrize("case", FSDP_CASES)
+def test_a_looped_fsdp_step_reduces_each_layers_gradients_once_where_its_passes_read_it_gathered(case):
+    """A gathered block reduces matrices once per window. Residual reads stay replicated."""
+    found = [_fsdp_reductions(None), _fsdp_reductions(case, gathered=True), _fsdp_reductions(case)]
     (_, once, *_), (_, gathered, scattered, whole), (_, sharded, *_) = found
-    assert gathered < sharded if refined else gathered <= once < sharded, found
+    assert gathered < sharded if FSDP_CASES[case][1] else gathered <= once < sharded, found
     assert scattered and not whole and not any(row[0] for row in found), found
-    split = reductions(loop(gathered=True), split=2)
+    split = _fsdp_reductions(case, gathered=True, split=2)
     exchanged, windowed, committed, held = split
     assert not exchanged and not held and windowed < 2 * gathered, (found, split)
     assert scattered <= committed < 2 * scattered, (found, split)
-    if rule is None:
-        assert not reductions(loop(gathered=True), split=2, tensor=2)[0]
+    if FSDP_CASES[case][0] is None:
+        assert not _fsdp_reductions(case, gathered=True, split=2, tensor=2)[0]
         _decision_window()
 
 
