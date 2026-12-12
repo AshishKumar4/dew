@@ -276,6 +276,12 @@ def epilogue_hook[F: Callable](fn: F) -> F:
     return fn
 
 
+def declared_entrywise(fn: Callable | None) -> bool:
+    """Whether `fn`, an output hook's function, is declared entrywise at every extent (`epilogue_hook`): a
+    model's gate, which a call may apply in any layout of its rows and in its epilogue."""
+    return fn is not None and fn in _EPILOGUE_HOOKS
+
+
 def _epilogue_takes(output: Hook, rows: tuple[int, ...], width: int) -> bool:
     """Whether an inference call's epilogue may apply `output` in place of XLA past the fp32 output: its
     function declared entrywise at every extent (`epilogue_hook`), its program at XLA's logical tile, a row's

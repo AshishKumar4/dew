@@ -1598,7 +1598,7 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
         _attention_kernel, dtype=dtype, precision=precision, force_fp32_for_softmax=force_fp32_for_softmax,
         causal=causal, sliding_window=sliding_window, softcap=softcap, max_segments=max_segments,
         dropout_rate=dropout_rate, wide_logits=wide_logits, scale_logits=scale_logits, in_key=in_key,
-        range_safe=range_safe, prologues=prologues)
+        range_safe=range_safe)
     # Pass every array operand into `forward_differentiable` explicitly rather than closing over integer or
     # bool tracers, which nested `custom_jvp` calls cannot lower as constants.
     operands, operands_of = holes(
@@ -1610,10 +1610,18 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
                         starts, block_groups=block_groups, image_groups=image_groups, key_valid=key_valid,
                         key_runs=key_runs, places=places, query_slots=query_slots)
 
-    # The output hook every arm takes, in the template's launch or past the arm: its sides operands of every
-    # arm, so a differentiated call's gradient reaches them.
-    hooked = output_hook is not None and mask_fill is None and not _cache.FORWARD_MODE_ATTENTION.value
+    # A declared entrywise output hook (a model's gate, `attention_route.declared_entrywise`) every arm takes,
+    # in the template's launch or past the arm; any other the call's output takes past it all. The hook's
+    # and the kept prologues' sides are operands of every arm, so a differentiated call's gradients reach
+    # them across `forward_differentiable`.
+    from .kernels.templates.attention_route import declared_entrywise
+
+    hooked = (output_hook is not None and mask_fill is None and not _cache.FORWARD_MODE_ATTENTION.value
+              and declared_entrywise(output_hook.fn))
     sides = tuple(side.value for side in output_hook.sides) if hooked else ()
+    kept = tuple(side.value for hook in prologues or () for side in hook.sides)
+    counts = (len(operands), len(operands) + len(sides))
+    parameters = (3, 4, *range(5 + counts[1], 5 + counts[1] + len(kept)))
 
     def ran(kernel: str = resolved, fill: float | None = None) -> jax.Array:
         """The call on `kernel`, the one it resolved to by default, every key it hides at the logit `fill`
@@ -1621,16 +1629,17 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
         def on(implementation: str, mask_fill: float | None = None, fallback: str | None = None,
                takes: bool = False):
             def run(query, key, value, bias, sinks, *extra):
-                extra, given = extra[:len(operands)], extra[len(operands):]
-                hook = Hook(output_hook.fn, tuple(Side(held, side.axes) for held, side in zip(
-                    given, output_hook.sides, strict=True))) if hooked else None
+                extra, given, held = extra[:counts[0]], extra[counts[0]:counts[1]], extra[counts[1]:]
+                hook = _resided(output_hook, given) if hooked else None
+                taken = None if prologues is None else _resided_all(prologues, held)
                 # An arm this host lowers for no GPU of the target (`attention_kernels.unlowered`) stages
                 # its output's shapes (`unlowered_launch`), refused if kept and eliminated under `nn.remat`.
                 if fallback is not None and (why := unlowered(implementation)) is not None:
-                    like = jax.eval_shape(on(fallback), query, key, value, bias, sinks, *extra, *given)
+                    like = jax.eval_shape(on(fallback), query, key, value, bias, sinks, *extra, *given, *held)
                     return unlowered_launch(generation.Choice.ATTENTION, implementation, why, like)
                 out = call(query, key, value, bias=bias, sinks=sinks, implementation=implementation,
-                           mask_fill=mask_fill, output=hook if takes else None, **operands_of(extra))
+                           mask_fill=mask_fill, output=hook if takes else None, prologues=taken,
+                           **operands_of(extra))
                 # A row that sees no key reads nothing before the hook, which the template's zero row takes.
                 return out if hook is None or takes else _output_applied(_read_nothing(out, live), hook)
             return run
@@ -1643,12 +1652,12 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
             first = on(primal, fallback=None if split is None else differentiated,
                        takes=hooked and primal == 'template')
             return forward_differentiable(first, on(differentiated), query, key, value, bias, sinks,
-                                          *operands, *sides, primal_alone=True, parameters=(3, 4))
+                                          *operands, *sides, *kept, primal_alone=True, parameters=parameters)
         fused = on(kernel, fill)
         if not _cache.FORWARD_MODE_ATTENTION.value or not reverse_only(kernel):
-            return fused(query, key, value, bias, sinks, *operands, *sides)
+            return fused(query, key, value, bias, sinks, *operands, *sides, *kept)
         return forward_differentiable(fused, on('reference', fill), query, key, value, bias, sinks,
-                                      *operands, parameters=(3, 4))
+                                      *operands, *sides, *kept, parameters=parameters)
 
     if mask_fill is None:
         out = ran() if hooked else _read_nothing(ran(), live)
@@ -1666,14 +1675,34 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
 
 
 def _grouped_hook(hook: Hook | None, rows: tuple[int, ...], kv_heads: int) -> Hook | None:
-    """An output hook's sides `[B, 1, H, Dv]` laid as a grouped decode step lays its output
-    (`decode_geometry.grouped_rows`), where each side holds the call's every row and head (`rows`, its
-    query's `(B, 1, H)`); None where one does not, whose hook the call applies past its rows' ungrouping."""
-    if hook is None or any(jnp.shape(side.value)[:3] != rows for side in hook.sides):
+    """A declared entrywise output hook (`attention_route.declared_entrywise`) with its output sides
+    `[B, 1, H, Dv]` laid as a grouped decode step lays its output (`decode_geometry.grouped_rows`), where each
+    holds the call's every row and head (`rows`, its query's `(B, 1, H)`); None for any other, whose hook the
+    call applies past its rows' ungrouping."""
+    from .kernels.templates import attention as template
+    from .kernels.templates.attention_route import declared_entrywise
+
+    if hook is None or not declared_entrywise(hook.fn) or any(
+            side.axes != template.Kind.OUTPUT or jnp.shape(side.value)[:3] != rows for side in hook.sides):
         return None
     if rows[2] == kv_heads:
         return hook
     return Hook(hook.fn, tuple(Side(grouped_rows(side.value, kv_heads), side.axes) for side in hook.sides))
+
+
+def _resided(hook: Hook, values: Sequence) -> Hook:
+    """`hook` over side arrays `values`, its sides' own places."""
+    return Hook(hook.fn, tuple(Side(value, side.axes)
+                               for value, side in zip(values, hook.sides, strict=True)))
+
+
+def _resided_all(hooks: tuple[Hook, ...], values: Sequence) -> tuple[Hook, ...]:
+    """`hooks` over their sides' arrays `values`, taken in order (`_resided`)."""
+    taken, rest = [], list(values)
+    for hook in hooks:
+        taken.append(_resided(hook, rest[:len(hook.sides)]))
+        rest = rest[len(hook.sides):]
+    return tuple(taken)
 
 
 def _prologues_kept(query, key, prologues: tuple[Hook | None, Hook | None] | None,

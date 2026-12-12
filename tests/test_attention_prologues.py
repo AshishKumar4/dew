@@ -462,8 +462,10 @@ def test_a_prologued_mixer_call_is_on_par_with_its_heads_taken_before_it(family)
 def test_a_gated_mixer_gives_the_template_its_gate_where_no_derivative_is_taken(monkeypatch):
     """An output-gated mixer (Qwen3.5's) on the template's route hands its gate to the template as its output
     hook (`attention_route.attend`'s `Hooks.output`, its fast form's epilogue's) in a call no derivative is
-    taken of, and gates its output past the template in a differentiated one, its training form unchanged;
-    its inference output holds Check 1 against the same layer in float64 beside the xla route's."""
+    taken of, and gates its output past the template in a differentiated one, its training form unchanged
+    (its gradients, its deferred norm's and rotation's among them, the prologued mixer test's); its
+    inference output holds Check 1 against the same layer in float64 beside the xla route's. No logits are
+    sown, so the mixer defers its heads' norm and rotation into the template (`_sows`)."""
     from dew.nn.kernels.templates import attention_route
 
     layer = MIXER_LAYERS["qwen3.5"]()
@@ -480,7 +482,7 @@ def test_a_gated_mixer_gives_the_template_its_gate_where_no_derivative_is_taken(
     def applied(route: str):
         def run(p, inp):
             with generation.chosen(attention=route):
-                return layer.apply(p, inp, mutable=[QK])[0]
+                return layer.apply(p, inp)
         return run
 
     x = jnp.ones((2, TOKENS, 128), jnp.bfloat16)
@@ -499,7 +501,7 @@ def test_a_gated_mixer_gives_the_template_its_gate_where_no_derivative_is_taken(
         applied("template"), dew_path(applied("xla")),
         lambda s: (params, jax.random.normal(jax.random.key(s), (2, TOKENS, 128)).astype(jnp.bfloat16)),
         "a gated mixer's inference on the template", seeds=SEEDS,
-        truth_fn=lambda p, inp: wide.apply(p, inp, mutable=[QK])[0])
+        truth_fn=wide.apply)
 
 
 def test_prologue_routing_wide_norm_and_dead_value_pruning():
