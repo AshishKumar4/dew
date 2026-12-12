@@ -343,6 +343,17 @@ def compare(actual, expected, *, exact=False, tolerance=2e-6):
 ON_TPU = jax.default_backend() == "tpu"
 
 
+def assert_resumed(checkpoints, build, batch, remaining, expected):
+    """Resume the first microbatch's checkpoint and compare every state leaf after the full run."""
+    checkpoints.wait()
+    trainer = build()
+    state, _, _ = trainer.place()
+    step = trainer.compile(state, batch)
+    for _ in range(remaining):
+        state, *_ = step(state, batch)
+    compare(state, expected, exact=True)
+
+
 def exercise_updates_and_resume(
     tmp_path, parameter_kind, loss_kind, k, *, dynamic_scale=False, ema_decay=None
 ):
@@ -401,13 +412,7 @@ def exercise_updates_and_resume(
         compare(state.opt_state, expected_opt, tolerance=tolerance)
         compare(state.ema, expected_ema, tolerance=tolerance)
     assert int(state.updates) == 2
-    checkpoints.wait()
-    resumed_trainer = trainer()
-    restored, _, _ = resumed_trainer.place()
-    step = resumed_trainer.compile(restored, batch)
-    for _ in range(2 * k - 1):
-        restored, *_ = step(restored, batch)
-    compare(restored, state, exact=True)
+    assert_resumed(checkpoints, trainer, batch, 2 * k - 1, state)
 
 
 @pytest.mark.parametrize("parameter_kind,loss_kind,k", [
@@ -716,13 +721,7 @@ def test_x64_router_bias_storage_survives_updates_and_restart(tmp_path, bias_dty
         compare(actual.variables["moe"], expected, exact=True)
         for _ in range(2):
             actual, *_ = step(actual, batch)
-        checkpoints.wait()
-        resumed_trainer = build()
-        restored, _, _ = resumed_trainer.place()
-        step = resumed_trainer.compile(restored, batch)
-        for _ in range(3):
-            restored, *_ = step(restored, batch)
-        compare(restored, actual, exact=True)
+        assert_resumed(checkpoints, build, batch, 3, actual)
 
 
 def test_a_run_trains_a_bf16_release_in_float32_masters_unless_it_states_its_own():
