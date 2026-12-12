@@ -567,11 +567,19 @@ def _read_weights_at(reads: ResidualReads, tau, segments) -> jax.Array:
         if segments is None:
             raise ValueError("a time a packed example reads at its tokens' documents, which this call "
                              "numbers none of (its coordinates' segments)")
-        slots = jnp.arange(tau.shape[1], dtype=jnp.int32)
-        own = jnp.asarray(segments, jnp.int32)[..., None] == slots
-        tau = jnp.sum(jnp.where(own, tau[:, None, :], 0.0), -1)
+        tau = slot_values(tau, jnp.asarray(segments))
     weights = reads.row_weights(tau=tau)
     return weights[:, None] if weights.ndim == 2 and tau.ndim == 1 else weights
+
+
+def slot_values(values: jax.Array, slots: jax.Array) -> jax.Array:
+    """Each token's value of its row's few slots: `values` `[B, slots]` read at each token's slot `slots`
+    `[B, *tokens]` (a packed token's document's number), `[B, *tokens]` in `values`' dtype, 0 at a slot past
+    them. Selected exactly by a one-hot over the slots, not gathered: an index into a row read on every token,
+    which a sharded batch's partitioner moves between devices as an all-to-all where a gather reads it."""
+    laid = values.reshape(values.shape[0], *(1,) * (slots.ndim - 1), values.shape[1])
+    own = slots.astype(jnp.int32)[..., None] == jnp.arange(values.shape[1], dtype=jnp.int32)
+    return jnp.sum(jnp.where(own, laid, jnp.zeros((), values.dtype)), axis=-1).astype(values.dtype)
 
 
 def token_times(tau, tokens: tuple[int, ...]) -> jax.Array:

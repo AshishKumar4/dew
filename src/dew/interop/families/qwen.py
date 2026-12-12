@@ -23,9 +23,10 @@ from dew.interop.decoder_config import (
     kind_mixer,
     kinds_among,
     partial_rope_part,
-    routed_layers,
     scheduled_experts,
     single_depth,
+    sparse_step,
+    sparse_step_layers,
 )
 from dew.interop.decoder_parts import (
     DECODER_ROUTES,
@@ -119,23 +120,6 @@ def _even_layer_window() -> ConfigPart[CausalTransformer]:
     return ConfigPart(read, _window_switch)
 
 
-def _sparse_step_layers(hf_config: Mapping[str, object], used: set[str], record: DecoderFields
-                        ) -> tuple[int, ...]:
-    """Every decoder_sparse_step-th layer from one, except the named dense layers."""
-    used.update(('decoder_sparse_step', 'mlp_only_layers'))
-    step = _records.integer(hf_config.get('decoder_sparse_step', 1), 'decoder_sparse_step')
-    if step < 1:
-        refuse(f"decoder_sparse_step {step}", "the reference counts layers from one")
-    dense = set(_records.integers(hf_config.get('mlp_only_layers') or (), 'mlp_only_layers'))
-    layers = _records.integer(record['num_layers'], 'num_layers')
-    return tuple(index for index in range(step - 1, layers, step) if index not in dense)
-
-
-def _schedule(model: CausalTransformer) -> Mapping[str, object]:
-    dense = [i for i, active in enumerate(routed_layers(model)) if not active]
-    return {'decoder_sparse_step': 1, 'mlp_only_layers': dense}
-
-
 def qwen_experts(*, count: int, top_k: int, width: int, shared: int | None = None,
                  normalized: bool | None = False, scheduled: bool = True) -> ConfigLayout[CausalTransformer]:
     """Qwen's softmax experts with optional top-k normalization and sigmoid-gated shared expert.
@@ -152,7 +136,7 @@ def qwen_experts(*, count: int, top_k: int, width: int, shared: int | None = Non
                    *(() if shared is None else (integer('shared_expert_intermediate_size', 'shared_features',
                                                         shared), constant('shared_gate', value=True))),
                    present=present if scheduled else None)
-    return ConfigLayout(scheduled_experts(part, _sparse_step_layers, _schedule) if scheduled else part,
+    return ConfigLayout(scheduled_experts(part, sparse_step_layers, sparse_step) if scheduled else part,
                         TRAINING_ROUTER)
 
 
