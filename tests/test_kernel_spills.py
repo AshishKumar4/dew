@@ -407,10 +407,63 @@ def test_a_programs_calls_of_two_shapes_compile_at_once_from_two_threads():
     np.testing.assert_array_equal(outputs[1], jnp.full(3, 2.0))
 
 
+@report.refusals()
+def _competing(two, *, reselect, spill):
+    """A peer stages A while the batch owns B and the process changes back to B before publication."""
+    from dew import _cache, _facts
+    from dew.nn.kernels.options import compiled_passes
+
+    current = 1
+
+    @_facts.traced_fact
+    def offset():
+        return current
+
+    def subtract(x):
+        amount = offset()
+        if spill and amount == 2:
+            report._refused_launch("second", "tile", {"kernel"})
+        return x - amount
+
+    shift = owned_program(subtract)
+    staged, enter = threading.Barrier(2, timeout=30), _cache.carried()
+    joining = contextvars.copy_context()
+
+    def borrow():
+        with enter():
+            shift(two)
+        staged.wait()
+
+    def alternate():
+        nonlocal current
+        current = 2
+        # Only B sees its own refusal. The peer joins the original reservation.
+        with report.refusals():
+            shift(two)
+        current = 1
+        waiting.append(pool.submit(joining.run, compiled_passes, [borrow]))
+        staged.wait()
+        if reselect:
+            shift(two)
+        current = 2  # A late trace of the peer's call would get B.
+
+    waiting = []
+    with ThreadPoolExecutor(1) as pool:
+        [original], [middle, *last] = compiled_passes((lambda: shift(two), alternate))
+        [peer], = waiting[0].result()
+    for call in (original, *last, peer):
+        np.testing.assert_array_equal(call.executable(two), two - 1)
+    np.testing.assert_array_equal(middle.executable(two), two - 2)
+    if reselect:
+        current = 1
+        assert original.executable is last[0].executable is peer.executable is shift.executable(two)
+    else:
+        assert shift.executable(two) is middle.executable
+
+
 @ALIKE_ON_EVERY_BACKEND
 def test_calls_compiled_together_run_their_executables_after_and_compile_nothing_more():
     """Only identical signatures with matching facts share a warm-up and its executable."""
-    from dew import _cache, _facts
     from dew.nn.kernels.options import collecting, compiled_passes, compiled_together, keeping, shapes_of
 
     run, other = program(lambda x: x * 2 + 1), program(jnp.sin)
@@ -442,58 +495,9 @@ def test_calls_compiled_together_run_their_executables_after_and_compile_nothing
             nested(five)
     assert joined.count == 1
 
-    @report.refusals()
-    def competing(*, reselect, spill):
-        current = 1
-
-        @_facts.traced_fact
-        def offset():
-            return current
-
-        def subtract(x):
-            amount = offset()
-            if spill and amount == 2:
-                report._refused_launch("second", "tile", {"kernel"})
-            return x - amount
-
-        shift = owned_program(subtract)
-        staged, enter = threading.Barrier(2, timeout=30), _cache.carried()
-        joining = contextvars.copy_context()
-
-        def borrow():
-            with enter():
-                shift(two)
-            staged.wait()
-
-        def alternate():
-            nonlocal current
-            current = 2
-            # Only B sees its own refusal. The peer joins the original reservation.
-            with report.refusals():
-                shift(two)
-            current = 1
-            waiting.append(pool.submit(joining.run, compiled_passes, [borrow]))
-            staged.wait()
-            if reselect:
-                shift(two)
-            current = 2  # A late trace of the peer's call would get B.
-
-        waiting = []
-        with ThreadPoolExecutor(1) as pool:
-            [original], [middle, *last] = compiled_passes((lambda: shift(two), alternate))
-            [peer], = waiting[0].result()
-        for call in (original, *last, peer):
-            np.testing.assert_array_equal(call.executable(two), two - 1)
-        np.testing.assert_array_equal(middle.executable(two), two - 2)
-        if reselect:
-            current = 1
-            assert original.executable is last[0].executable is peer.executable is shift.executable(two)
-        else:
-            assert shift.executable(two) is middle.executable
-
-    competing(reselect=True, spill=False)
-    competing(reselect=True, spill=True)
-    competing(reselect=False, spill=False)
+    _competing(two, reselect=True, spill=False)
+    _competing(two, reselect=True, spill=True)
+    _competing(two, reselect=False, spill=False)
 
     def update(cell):
         cell[...] += 1
