@@ -67,8 +67,7 @@ def test_a_single_replica_diloco_run_between_syncs_trains_as_a_plain_run():
         noisy = Regression64()
         diloco = trainer(1, diloco=DiLoCo(every=8), optimizer=optax.adam(RATE), objective=noisy).fit(
             dataset(), steps=3)
-        plain = trainer(1, optimizer=optax.adam(RATE), objective=Regression64()).fit(dataset(),
-                                                                                              steps=3)
+        plain = trainer(1, optimizer=optax.adam(RATE), objective=Regression64()).fit(dataset(), steps=3)
     for field in ("variables", "opt_state"):
         for mine, theirs in zip(jax.tree.leaves(getattr(diloco.inner, field)),
                                 jax.tree.leaves(getattr(plain, field)), strict=True):

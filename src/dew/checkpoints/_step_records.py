@@ -81,12 +81,7 @@ class Selected:
                 raise ValueError(f"local checkpoint {step} is no longer available in {checkpoints.directory}")
 
         def metadata(step: int = step) -> Selected:
-            # Read only the header. Array metadata is opened once when placing the state.
-            path = (epath.Path(checkpoints.local_path) / str(step) if local == step
-                    else epath.Path(checkpoints.path(step)))
-            header = step_header(path)
-            if header is None:
-                raise ValueError(f"checkpoint {step} in {checkpoints.directory} is no longer available")
+            header = checkpoints._header(step, local=local == step)
             custom = header.custom_metadata or {}
             identity = custom.get("save")
             stamp = header.commit_timestamp_nsecs if identity is None else None
