@@ -621,17 +621,23 @@ def _series_terms(dtype) -> int:
 
 
 def _softplus_value(x) -> jax.Array:
-    """`softplus`'s value: JAX's own (`jax.nn.softplus`, the backend's `log1p`) in at least float32, rounded
-    once to `x`'s dtype, as PyTorch's opmath and MaxText's take it; under the accurate forms on a target
-    whose `log1p` is not accurate (`GpuTarget.accurate_exp`: a TPU's, 1.4e-4 from float64 on a v5e, which
-    held a Mamba-2 layer's output at 2.9e-5 from float64 where the series holds it at 1.4e-6, row 7062), the
-    series (`softplus_series`)."""
+    """`softplus`'s value: on a GPU, JAX's own (`jax.nn.softplus`, the backend's `log1p`) in at least float32,
+    rounded once to `x`'s dtype, as PyTorch's opmath and MaxText's take it; on any other platform, and under
+    the accurate forms on a target whose `log1p` is not accurate (`GpuTarget.accurate_exp`), the series
+    (`softplus_series`): a TPU's `log1p` is 1.4e-4 from float64 on a v5e, which held a Mamba-2 layer's output
+    at 2.9e-5 from float64 where the series holds it at 1.4e-6 (row 7062), and a CPU's, vectorized on an
+    AVX-512 host, served a delta net's slot readout 2.25 times as far from float64 placed after another body
+    as alone (train 1736)."""
     from dew.nn.kernels.generation import gpu_target, numerics
 
     given = jnp.asarray(x)
     if numerics().forms == "accurate" and not gpu_target().accurate_exp:
         return softplus_series(given)
-    return jax.nn.softplus(given.astype(at_least_fp32(given.dtype))).astype(given.dtype)
+
+    def native(value: jax.Array) -> jax.Array:
+        return jax.nn.softplus(value.astype(at_least_fp32(value.dtype))).astype(value.dtype)
+
+    return jax.lax.platform_dependent(given, cuda=native, rocm=native, default=softplus_series)
 
 
 softplus = contracted("test_softplus_holds_every_order")(tangents.derived(_softplus_value, "softplus"))
