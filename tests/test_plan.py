@@ -12,7 +12,6 @@ import functools
 import gc
 import json
 import logging
-import math
 import struct
 import weakref
 from collections.abc import Callable, Iterator
@@ -1485,26 +1484,26 @@ def test_a_tight_start_settles_the_split_beside_one_that_missed_and_compiles_onc
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path))
     free(monkeypatch, (missing + fewest) // 2)
     cold_run, warm = lm(width=width), lm(width=width)
-    with Compiles("step") as compiles:
+    with Compiles("step") as compiles, Compiles("committing") as commits:
         trained(cold_run, steps=0)
     probes = cold_run.plan["probes"]
     assert cold_run.plan["split"] == between[1], probes
     assert any(probe["split"] == between[0] and not probe["fits"] for probe in probes), probes
     asked = [probe["split"] for probe in probes]
     assert len(set(asked)) == len(asked) <= ROWS and compiles.count <= len(asked), (compiles.count, probes)
-    work = probes[0]["work"]
-    forecast = work["forecast"]
+    forecast = probes[0]["work"]["forecast"]
     assert forecast["split"] == asked[1]
     predicted = forecast["scaled"] - forecast["scaled"] // asked[1]
     assert forecast["headroom"] == probes[0]["headroom"] + predicted * forecast["factor"]
     assert forecast["fits"] == (forecast["headroom"] >= 0)
-    steps = [probe["work"]["backend"].get("step", {}) for probe in probes]
-    assert sum(row.get("built", 0) + row.get("hits", 0) for row in steps) == compiles.count
+    for role, observer in (("step", compiles), ("commit", commits)):
+        rows = [probe["work"]["backend"].get(role, {}) for probe in probes]
+        assert sum(row.get("built", 0) + row.get("hits", 0) for row in rows) == observer.count
+        assert sum(row.get("seconds", 0) for row in rows) == sum(observer.seconds)
     for probe in probes:
         roles = probe["work"]["backend"].values()
         assert sum(row["hits"] for row in roles) == probe["work"]["cache_hits"]
         assert sum(row["misses"] for row in roles) == probe["work"]["cache_misses"]
-        assert math.isclose(sum(row["seconds"] for row in roles), probe["spent"].get("compiled", 0))
     with Compiles("step") as compiles:
         trained(warm, steps=0)
     assert compiles.count == 1 and warm.plan["split"] == between[1]
