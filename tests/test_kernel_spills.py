@@ -476,6 +476,33 @@ def test_calls_compiled_together_run_their_executables_after_and_compile_nothing
     _competing(two, reselect=True, spill=True)
     _competing(two, reselect=False, spill=False)
 
+    # A fact reader can resolve another call, as a peer would, between looking
+    # for the exact snapshot and checking variants under the new refusals.
+    from dew import _facts
+
+    reading = []
+
+    @_facts.traced_fact
+    def amount():
+        if reading:
+            reading.pop()
+            shift(two)
+        return current
+
+    shift = owned_program(lambda x: x + amount())
+    with report.refusals():
+        report.refuse([("unrelated", "tile", {"other"})])
+        current = 2
+        with collecting():
+            shift(two)
+        current = 1
+        with report.refusals(), collecting() as fresh:
+            shift(two)
+        reading.append(True)
+        with collecting() as reused:
+            shift(two)
+        assert not reading and list(reused.live.values()) == list(fresh.live.values())
+
     def update(cell):
         cell[...] += 1
 
