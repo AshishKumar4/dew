@@ -1308,98 +1308,27 @@ def assert_as_exact(dew_fn, reference_fn, draw, label: str, *, seeds: int, truth
                     conditioning: int | None = None, conditioning_scale: Callable | None = None,
                     followed: Callable | None = None, held: Callable | None = None,
                     returns: bool = False) -> dict[int, EvaluatedDraw] | None:
-    """Check 1 of the gate: on par. Each leaf's RMS error from float64,
-    pooled over the site's declared seeds, within PARITY times the reference's, and its worst row over
-    those seeds within ROW_FACTOR times the reference's worst (NARROW_FACTORS' factor at rows of one or
-    two values); each row of float64 zero (below RESOLUTION of its leaf where a live reference does not
-    measure it, `_paired`) no further from it than ROW_FACTOR times the reference on that row, pooled
-    over the seeds on which the row is so classified (`pooled_zero_rows`: the root of the sum of
-    squared errors, not seed by seed); every value finite.
+    """Check every leaf against the reference's error from float64 (docs/design/testing.md, Check 1).
 
-    `draw(seed)` returns the inputs of one draw, the same for a seed on every run; `dew_fn(*inputs)`
-    and `reference_fn(*inputs)` return the same tree, and truth is `reference_fn` on the inputs
-    widened to float64, or `truth_fn` on them where the reference fixes a precision of its own (an
-    output dtype it closes over). A draw may be an orbit's: the same values under an exact symmetry
-    the seed picks. `seeds` is the site's declared count, sized by `seeds_for` so the reference
-    compared with itself resolves PARITY, or, where the arms share their upstream rounding, so Dew
-    paired with the reference does. The gate compiles the two functions (`_arms`), once for every seed:
-    two Dew paths without YNNPACK's fusions, a Dew arm beside an arm run `as_given` with them. A reference
-    written apart from Dew, an accuracy claim's, is compiled as written too (`_written_twin`), Dew's arm held
-    within PARITY to the power WRITTEN of it, each of check 1's factors so raised; one of Dew's own paths
-    (`dew_path`, `dew_programs`) is not.
+    `draw(seed)` supplies both programs' arguments. Size `seeds` on independent draws with
+    `seeds_for`. The truth is the reference on widened inputs, or `truth_fn` when the reference
+    fixes a dtype. A comparison against another Dew path uses `dew_path`. An independent reference
+    runs both under the paired compilation policy and as written. `also` adds named references on
+    the same draws. Each must pass. `held` runs on every Dew result. With `returns`, a local run
+    returns the evaluated draws up to the declared count.
 
-    `orders(inputs)` lists a draw's inputs at K orders of an orbit of summation orders, the draw's own first
-    (`_judged_site`). `ROUNDED` as the reference (`arm_forms.ROUNDED`, with `truth_fn`) is check 1's own
-    float64 truth of each draw rounded once, no evaluation of its own, judged by parity as any reference is:
-    the reference of draws whose truth float32 holds exactly or rounds once (rows 9481, 9515, 9532).
-    `held(outputs, inputs)`, where given, is called on every result of Dew's arm a draw of the site's makes
-    (its stages, a sizing's and a map task's draws, a prepared run's), its AssertionError the site's failure.
+    The gate checks the pooled RMS ratio, worst rows and rows of float64 zero at each declared
+    look. `orders(inputs)` enumerates exact symmetries starting with the draw itself. They compete
+    for the worst row, while pooling and sizing use the original order. `examples` marks the first
+    axis of each leaf as independent examples. `terms` sizes cancelling rows by the RMS of what
+    they sum, automatically for a zero row on the first draw, always for True and never for False.
+    A callable supplies those terms from widened inputs for cancellations behind the final sum.
 
-    A leaf passes when its pooled ratio (`_pooled`) is at most PARITY and its seeds resolve it: the
-    ratio's bootstrap interval over them (widened to hold the ratio) lying wholly at or under PARITY, or
-    no wider than PARITY. Check 1 judges a site at pre-declared looks (`parity_stages.looks`,
-    `parity.staged_site`). Where `seeds` is 64 or fewer, they are its two stages: where every leaf passes
-    at the declared seeds the site passes, and where any does not (over PARITY, inconclusive, failing a row)
-    it draws REDRAW times as many further seeds and every leaf is judged again over all of them; a value not
-    finite fails the site at whichever stage it is drawn, which no further seed undoes.
-    Where `seeds` is larger, they run from 64 seeds, doubling, beside each multiple of `seeds` to (1 + REDRAW)
-    times it, each spending an equal share of its budgets: the site stops where every leaf passes, its
-    ratio over the look's seeds (before its last look by its interval wholly at or under PARITY) and its
-    rows and values over every seed it evaluated, and fails where a leaf's interval lies wholly over PARITY
-    or a value is not finite. At its last look a leaf over PARITY fails, a finding in the code or the
-    reference arm, and one still inconclusive is Inconclusive, never a pass, and its site is sized again
-    (`seeds_for`). A pass certifies the ratio at most PARITY² and an over by its ratio above one, each at a
-    nominal 5e-4 over every look (CONFIDENCE). Every judgement's stage and look are logged (STAGES_LOG). A
-    leaf the reference holds exactly on every seed, Dew must too.
-
-    `library_fn`, an approved exception (recorded on ledger row `library_row`): where Dew's
-    arm decomposes a product the reference computes whole and the library's own accuracy at the
-    pieces' shapes is the residual, a library arm on the same inputs runs the arm's pieces through the
-    library and combines them exactly (in float64), and Dew is held within PARITY of the larger of the
-    reference's error and that arm's, seed by seed, on the leaves the exception covers
-    (`library_leaves`, by their paths; `_Draws.against_larger`). Every other leaf, and every other rule,
-    is as above; a site without it is judged against the reference alone.
-
-    `also` names further references Dew is held to on the same draws, each judged by its own check 1
-    as the reference is (its label `label`, against its name), Dew and the truth evaluated once a draw
-    for them all (`_drawn`): one Dew arm against several references, the truth as above. Each compiles
-    paired with Dew's arm (`_arms`), and a plain Dew arm,
-    whose compilation its pairing decides, takes references of one kind, plain or `as_given`.
-
-    `examples` declares that every leaf's first axis stacks independent examples, each its own draw of the
-    site's geometry: a leaf its pooled ratio leaves inconclusive is then judged by its examples' paired
-    ratios (`_typical_status`: each draw's statistic its examples' median, and their tail about it).
-
-    `terms` sizes each row by the larger of its float64 truth's RMS and its terms'; by
-    default (None) a site whose truth holds a row of float64 zero on its first draw is sized so
-    (`_cancelling_terms`, ledger 2851), False never: the
-    truth program, `truth_fn` or the reference's, evaluated op by op with each output's terms
-    (`float64_terms`), as the one-draw rule sizes a row that cancels (`row_errors`). A row whose truth
-    cancels, exactly or but for one term holding most of its weight (an attention row that keeps one key),
-    is judged at the size of what it sums by the row rule, every arm alike, not by the reference's own
-    distance there; a row whose terms are zero too (a query that keeps no key) has no size and stays held
-    to the reference's distance, exactly zero where the reference is. Every other row, and every leaf's
-    pooled ratio, as without. The truth program is traced, so it is JAX's: a truth run as given has no
-    terms and is refused. The traced terms are those of each leaf's final sums alone, so a row whose
-    cancellation sits behind its final sum has none there: an attention gradient's query that keeps one
-    key, whose logit gradient P (dP - delta) is zero in float64, sums zero terms into dQ. Such a site
-    passes its own terms program as `terms` instead: a function of the draw's inputs widened to float64
-    returning the truth's tree of each entry's terms (`float64_terms`' sizes), carried through that
-    cancellation (tests/attention_oracle.py's `attention_terms`), every arm sized by it alike; the truth
-    is as without, so it may run as given.
-
-    `conditioning`, the weighed check's own declared seeds (`seeds_for(..., conditioning=True)`), judges
-    the site weighed where it stays undecided with its budget spent (dew.parity's conditioning, ledger 1714),
-    each verdict logged under the check that decided it, the weighed one's ", conditioned". Its scale is
-    the reference program's rounding; a reference whose program is not one here (a recorded one) gives its
-    own (`conditioning_scale(inputs, seed)`), its upstream computation's, read from its float64 twin with
-    every operation tapped (`_dew_torch.rounding.rounding_scale`) and recorded beside its outputs,
-    never Dew's arm's, whose own forms would weigh its own amplified errors down. `followed` (a
-    `Followed`) is a quantized computation's truth, each arm's own (`_followed_site`).
-
-    This is an engineering gate, deterministic and reproducible, not a guarantee against every error
-    law: "never wrong" is check 2's, each element within its operation's certified bound
-    (tests/certified.py)."""
+    The approved `library_row` exception uses the larger of the reference and `library_fn` errors
+    on `library_leaves` alone. `conditioning` is the separately sized count for a still-undecided
+    site, weighted by the reference program's own rounding scale (`conditioning_scale(inputs, seed)`
+    for a recording). `followed` gives each quantized arm its own truth at its rounding decisions.
+    """
     terms = terms if followed is None else _followed_site(label, truth_fn, orders, library_fn, terms,
                                                           conditioning, examples)
     plain, prepared = _prepare_site(dew_fn, reference_fn, draw, label, seeds=seeds, truth_fn=truth_fn,
@@ -1413,41 +1342,38 @@ def assert_as_exact(dew_fn, reference_fn, draw, label: str, *, seeds: int, truth
             _qualified(dew_fn, reference_fn, draw, label, seeds=seeds, truth_fn=truth_fn, orders=orders,
                        examples=examples, plain=plain, followed=followed)
         with judged(label):
-            _judged_site(dew_fn, reference_fn, draw, label, seeds=seeds, truth_fn=truth_fn, orders=orders,
-                         library_fn=library_fn, library_row=library_row, library_leaves=library_leaves,
-                         also=also, terms=terms, examples=examples, conditioning=conditioning,
-                         conditioning_scale=conditioning_scale, followed=followed, captured=captured)
+            measure = functools.partial(_site_judged, dew_fn, reference_fn, draw, truth_fn=truth_fn,
+                                        orders=orders, library_fn=library_fn, library_row=library_row,
+                                        library_leaves=library_leaves, also=also, examples=examples,
+                                        followed=followed, captured=captured)
+            _measure(measure, draw, label, seeds, terms, conditioning, conditioning_scale)
     return captured
 
 
-def _judged_site(dew_fn, reference_fn, draw, label: str, *, seeds: int, truth_fn, orders, library_fn,
-                 library_row, library_leaves, also, terms, examples, conditioning, conditioning_scale,
-                 followed, captured: dict[int, EvaluatedDraw] | None = None) -> None:
-    """`assert_as_exact`'s site judged, deferred to the weighed check where it states `conditioning`: its
-    truths computed by the programs a store compiled ahead where one is read (`truths_ahead.running`).
+def _measure(measure, draw, label, seeds, terms, conditioning, scale):
+    """A map task records its assigned range. A judge or local run needs the weighed draws
+    only if the ordinary check exhausted its budget without a verdict."""
+    deferred = None if conditioning is None else f"{label}, conditioned"
+    try:
+        measure(label, seeds=seeds, terms=terms, weighing=None, defers_to=deferred)
+    except Inconclusive:
+        if deferred is None:
+            raise
+    else:
+        if deferred is None or not drawing():
+            return
 
-    Where a computation has an orbit of summation orders, `orders(inputs)` lists a draw's inputs at K
-    of them, the draw itself first: an exact symmetry of the result (a batch's rows in another order
-    under a mean, a sum's terms in another), so one truth holds at every order. Both arms run at every
-    one (`_drawn`), and each one's worst row is its worst over them, compared alike; the pooled ratio,
-    the rows of float64 zero and the sizing stay the draw's own order's. A row that nearly cancels
-    rounds worst at some orders and well at others, so one order's worst row is no measure of it, and
-    the reference's luckiest order would fail an equally exact Dew; over the orbit Dew's worst is held
-    within ROW_FACTOR of the reference's worst at any of the same orders, which is as strict as the
-    reference is spread over them: a Dew worse than the reference at every order still fails, and one
-    the reference is exact against at every order fails at any order it is not."""
-    if conditioning is not None:
-        _deferred(dew_fn, reference_fn, draw, label, seeds=seeds, conditioning=conditioning,
-                  truth_fn=truth_fn, orders=orders, library_fn=library_fn, library_row=library_row,
-                  library_leaves=library_leaves, also=also, terms=terms, examples=examples,
-                  scale=conditioning_scale)
-        return
-    # A map task draws no seed past the site's stages (`REDRAW`): a sharded test's cases each declare their
-    # own, the shards cut at the most of them, and a recording holds no more.
-    _site_judged(dew_fn, reference_fn, draw, label, seeds=seeds, truth_fn=truth_fn, orders=orders,
-                 library_fn=library_fn, library_row=library_row, library_leaves=library_leaves, also=also,
-                 terms=terms, examples=examples, weighing=None, upto=staged_units(seeds), followed=followed,
-                 captured=captured)
+    from rounding_bound import released_scales
+
+    # Map tasks for the weighed check start after all possible ordinary draws. Every task
+    # classifies the same heavy elements, independent of the range assigned to it.
+    weighing = functools.partial(_conditioning, draw=draw, seeds=range(staged_units(conditioning)),
+                                 scale=scale)
+    try:
+        measure(deferred, seeds=conditioning, terms=False, weighing=weighing, offset=staged_units(seeds))
+    finally:
+        released_scales()
+
 
 def _followed_site(label: str, truth_fn, orders, library_fn, terms, conditioning, examples) -> bool:
     """The terms of a site of followed roundings, none (`assert_as_exact`'s `followed`, testing.md): each
@@ -1465,41 +1391,6 @@ def _followed_site(label: str, truth_fn, orders, library_fn, terms, conditioning
     if COMPILED.get() is not None:
         raise ValueError(f"{label}: a followed truth is the arm's own, which no program compiled ahead holds")
     return False
-
-
-def _deferred(dew_fn, reference_fn, draw, label: str, *, seeds: int, conditioning: int, truth_fn, orders,
-              library_fn, library_row, library_leaves, also, terms, examples: bool, scale=None) -> None:
-    """`assert_as_exact`'s site with `conditioning` (dew.parity's `Conditioning`): the unweighted check over
-    its own `seeds`, whole, and where it stays undecided the weighed check over `conditioning` seeds, its
-    heavy elements classed over the draws it takes, alike in every process that runs it. A sharded site's map
-    tasks draw each check's units apart, the weighed check's past the unweighted one's in the plan's units
-    (tools/armada/ci.py `draws_of`), and its judge pools the weighed check's where it defers."""
-    plain, span = staged_units(seeds), staged_units(conditioning)
-
-    def weighed():
-        try:
-            _site_judged(dew_fn, reference_fn, draw, f"{label}, conditioned", seeds=conditioning,
-                         truth_fn=truth_fn, orders=orders, library_fn=library_fn, library_row=library_row,
-                         library_leaves=library_leaves, also=also, terms=False, examples=examples,
-                         weighing=functools.partial(_conditioning, draw=draw, seeds=range(span), scale=scale),
-                         upto=span, offset=plain)
-        finally:
-            # Its weighing's programs, a test's every conditioned site's, held past it alone (row 9780: a
-            # task weighing 20 sites of Gemma 3n's loop kept each site's and was killed at 10 GiB).
-            from rounding_bound import released_scales
-
-            released_scales()
-
-    try:
-        _site_judged(dew_fn, reference_fn, draw, label, seeds=seeds, truth_fn=truth_fn, orders=orders,
-                     library_fn=library_fn, library_row=library_row, library_leaves=library_leaves,
-                     also=also, terms=terms, examples=examples, weighing=None, upto=plain,
-                     defers_to=f"{label}, conditioned")
-    except Inconclusive:
-        weighed()
-    else:
-        if drawing():
-            weighed()
 
 
 class StaleSeeds(AssertionError):
@@ -1597,14 +1488,14 @@ def _written_pair(store, label: str, dew_fn, reference_fn, draw, arms):
 
 
 def _site_judged(dew_fn, reference_fn, draw, label: str, *, seeds: int, truth_fn, orders, library_fn,
-                 library_row, library_leaves, also, terms, examples: bool, weighing, upto: int | None = None,
-                 offset: int = 0, followed=None, defers_to: str | None = None,
+                 library_row, library_leaves, also, terms, examples: bool, weighing, offset: int = 0,
+                 followed=None, defers_to: str | None = None,
                  captured: dict[int, EvaluatedDraw] | None = None) -> None:
     """`assert_as_exact`'s judgment of one site under `label`, weighed where `weighing` is given (dew.parity's
     `Conditioning`: built of the site's compiled reference and truth where it draws, never in its judge), a
-    map task recording its range's draws up to `upto` where given, its classes' digest beside them, its
+    map task recording its range's draws through the last look, its classes' digest beside them, its
     judge judging its map tasks' pooled draws (`_judged_pooled`), no arm or truth built. Its verdict
-    (`Verdict`) names the weighed check it `defers_to` where it stays undecided (`_deferred`)."""
+    (`Verdict`) names the weighed check it `defers_to` where it stays undecided (`_measure`)."""
     given = reference_fn
     terms_fn, also = _site(dew_fn, reference_fn, label, seeds=seeds, truth_fn=truth_fn, library_fn=library_fn,
                            library_row=library_row, library_leaves=library_leaves, also=also, terms=terms)
@@ -1679,7 +1570,7 @@ def _site_judged(dew_fn, reference_fn, draw, label: str, *, seeds: int, truth_fn
 
     arms = [dew_fn, reference_fn, *([] if library_fn is None else [library_fn]), *further]
     # A map task of the site's draws, or their judge (DRAWS, POOL).
-    if _recorded(label, drawn_for, verdict, arms, upto, weighed, offset, first):
+    if _recorded(label, drawn_for, verdict, arms, staged_units(seeds), weighed, offset, first):
         return
     _verdicts(drawn_for, verdict, narrow_leaves, lambda: _mode_of(arms))
 

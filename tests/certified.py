@@ -213,24 +213,23 @@ def _outward(end: fractions.Fraction, direction: float) -> float:
     return math.nextafter(value, direction) if inward else value
 
 
-def _interval(function):
-    """An outward float64 enclosure, at `bits`, of an mpmath interval `function` at each finite value."""
+def _interval(function, *, near_zero=False, limits=None):
+    """Outward float64 ends of an interval evaluation. For functions that subtract
+    near-equal terms near zero, add the bits consumed by the input's exponent.
+    Beyond the supplied limits every value has the same two grid neighbours as the end."""
     def enclose(values, bits):
+        if limits is not None:
+            values = np.clip(values, *limits)
         low, high = np.empty(values.shape), np.empty(values.shape)
         with interval_precision(bits) as iv:
             for index, value in enumerate(values.flat):
-                a, b = interval_ends(function(iv, iv.mpf(float(value))), bits)
+                x = float(value)
+                extra = max(0, -math.frexp(x)[1]) if near_zero and x else 0
+                with interval_precision(bits + extra) if extra else contextlib.nullcontext():
+                    a, b = interval_ends(function(iv, iv.mpf(x)), bits + extra)
                 low.flat[index], high.flat[index] = _outward(a, -math.inf), _outward(b, math.inf)
         return low, high
     return enclose
-
-
-def _exp_interval(values, bits):
-    """exp's outward enclosure at each finite value, taken at EXP_RANGE's nearer end beyond it: past
-    either end every exp lies between the same two neighbours of a format no wider than fp32, so the
-    end's enclosure gives the same verdict, and no end is built of an exponent float64 cannot hold
-    (exp(1e30) is 2^(1.4e30))."""
-    return _interval(lambda iv, x: iv.exp(x))(np.clip(values, *EXP_RANGE), bits)
 
 
 def _log2_interval(values, bits):
@@ -242,37 +241,9 @@ def _log2_interval(values, bits):
     return np.where(power, exponent - 1.0, low), np.where(power, exponent - 1.0, high)
 
 
-def _near_zero_interval(function):
-    """An outward float64 enclosure of an mpmath interval `function` of `1 + x` (log1p's) or of `exp(x) - 1`
-    (expm1's) at each finite value, its precision raised by the value's own exponent below one, so `1 + x`
-    is exact at every scale down to fp32's least subnormal and the enclosure's width stays below the value's
-    own last bit."""
-    def enclose(values, bits):
-        low, high = np.empty(values.shape), np.empty(values.shape)
-        for index, value in enumerate(values.flat):
-            raised = bits + max(0, -math.frexp(float(value))[1]) if value else bits
-            with interval_precision(raised) as iv:
-                a, b = interval_ends(function(iv, iv.mpf(float(value))), raised)
-            low.flat[index], high.flat[index] = _outward(a, -math.inf), _outward(b, math.inf)
-        return low, high
-    return enclose
-
-
-def _expm1_interval(values, bits):
-    """expm1's outward enclosure at each finite value, taken at EXP_RANGE's nearer end beyond it, as exp's
-    (`_exp_interval`): past its upper end the same two neighbours bound every expm1, and past its lower end
-    every expm1 lies within a format's last step of -1."""
-    return _near_zero_interval(lambda iv, x: iv.exp(x) - 1)(np.clip(values, *EXP_RANGE), bits)
-
-
-def _tanh_interval(values, bits):
-    """tanh's outward enclosure, (exp(2x) - 1) / (exp(2x) + 1), at each finite value, its precision raised
-    near zero as expm1's (`_near_zero_interval`), taken at ±20 beyond them: past them every tanh is within
-    exp(-40) of ±1, between ±1 and the value next to it of a format no wider than fp32."""
-    def tanh(iv, x):
-        doubled = iv.exp(2 * x)
-        return (doubled - 1) / (doubled + 1)
-    return _near_zero_interval(tanh)(np.clip(values, -20.0, 20.0), bits)
+def _tanh(iv, x):
+    doubled = iv.exp(2 * x)
+    return (doubled - 1) / (doubled + 1)
 
 
 def _erfinv_enclosed(values, bits):
@@ -314,54 +285,23 @@ def _log1p_special(value):
     return expected, named
 
 
-def _expm1_special(value):
-    """expm1's limits at the infinities and its exact values at ±0 (expm1(±0) = ±0), named."""
-    named = ~np.isfinite(value) | (value == 0)
-    return np.select([value == np.inf, value == -np.inf, value == 0], [np.inf, -1.0, value], np.nan), named
+def _limits(negative, positive, zero=None):
+    """Exact values at negative infinity, positive infinity and zero. Keep the input
+    zero's sign unless the function has a specified nonzero value there."""
+    def special(value):
+        expected = np.select([value == -np.inf, value == np.inf, value == 0],
+                             [negative, positive, value if zero is None else zero], np.nan)
+        return expected, ~np.isfinite(value) | (value == 0)
+    return special
 
 
-def _exp_special(value):
-    """exp's limits at the infinities and its one exact value, exp(±0) = 1, named."""
-    named = ~np.isfinite(value) | (value == 0)
-    return np.select([value == np.inf, value == -np.inf, value == 0], [np.inf, 0.0, 1.0], np.nan), named
+_exp_special = _limits(0.0, np.inf, 1.0)
 
 
 def _erfinv_special(value):
     """erfinv's poles at ±1 and its zero, exactly ±0 (it is odd), named; NaN outside (-1, 1)."""
     expected = np.where(np.abs(value) == 1, np.copysign(np.inf, value), np.where(value == 0, value, np.nan))
     return expected, ~(np.abs(value) < 1) | (value == 0)
-
-
-def _tanh_special(value):
-    """tanh's limits at the infinities, ±1, and its exact values at ±0 (tanh(±0) = ±0), named."""
-    named = ~np.isfinite(value) | (value == 0)
-    return np.where(value == 0, value, np.where(np.isnan(value), np.nan, np.sign(value))), named
-
-
-def _sin_special(value):
-    """sin's exact values at ±0 (sin(±0) = ±0), and its NaN at the infinities, named."""
-    named = ~np.isfinite(value) | (value == 0)
-    return np.where(value == 0, value, np.nan), named
-
-
-def _cos_special(value):
-    """cos's one exact value, cos(±0) = 1, and its NaN at the infinities, named."""
-    named = ~np.isfinite(value) | (value == 0)
-    return np.where(value == 0, 1.0, np.nan), named
-
-
-def _logistic_interval(values, bits):
-    """logistic's outward enclosure, 1 / (1 + exp(-x)), at each finite value, taken at EXP_RANGE's nearer
-    end beyond it: below it every logistic is under exp(-110), between +0 and the least subnormal of a
-    format no wider than fp32, and above it within exp(-90) of one, between one and the largest value
-    below it, the verdicts of the ends'."""
-    return _interval(lambda iv, x: 1 / (1 + iv.exp(-x)))(np.clip(values, *EXP_RANGE), bits)
-
-
-def _logistic_special(value):
-    """logistic's limits at the infinities and its one exact value, logistic(±0) = 1/2, named."""
-    named = ~np.isfinite(value) | (value == 0)
-    return np.select([value == np.inf, value == -np.inf, value == 0], [1.0, 0.0, 0.5], np.nan), named
 
 
 def _rsqrt_special(value):
@@ -1559,25 +1499,23 @@ def _selected(params, which, *cases):
     return np.choose(np.asarray(which).astype(np.int64), cases)
 
 
+def _window(operand, starts, sizes):
+    """XLA clamps dynamic slice starts so the window fits, for both reads and writes."""
+    slices = []
+    for start, extent, size in zip(starts, np.shape(operand), sizes, strict=True):
+        begin = min(max(int(start), 0), extent - size)
+        slices.append(slice(begin, begin + size))
+    return tuple(slices)
+
+
 def _dynamic_updated(params, operand, update, *starts):
-    """lax.dynamic_update_slice's result: `operand` with `update` written at `starts`, each start clamped so
-    the update fits in the operand, as XLA clamps it."""
-    at = [min(max(int(start), 0), extent - size)
-          for start, extent, size in zip(starts, np.shape(operand), np.shape(update), strict=True)]
     result = np.array(operand)
-    window = tuple(slice(begin, begin + size) for begin, size in zip(at, np.shape(update), strict=True))
-    result[window] = update
+    result[_window(operand, starts, np.shape(update))] = update
     return result
 
 
 def _dynamic_sliced(params, operand, *starts):
-    """lax.dynamic_slice's result: the window of `slice_sizes` at `starts`, each start clamped so the window
-    fits in the operand, as XLA clamps it."""
-    sizes = params["slice_sizes"]
-    at = [min(max(int(start), 0), extent - size)
-          for start, extent, size in zip(starts, np.shape(operand), sizes, strict=True)]
-    window = tuple(slice(begin, begin + size) for begin, size in zip(at, sizes, strict=True))
-    return np.asarray(operand)[window]
+    return np.asarray(operand)[_window(operand, starts, params["slice_sizes"])]
 
 
 def _broadcast(params, value):
@@ -1831,19 +1769,22 @@ LEVELS = {
     jax.lax.div_p: _arithmetic(_quotient),
     jax.lax.sqrt_p: _arithmetic(_root),
     jax.lax.log_p: _transcendental(_interval(lambda iv, x: iv.log(x)), _log_special),
-    jax.lax.exp_p: _transcendental(_exp_interval, _exp_special),
+    jax.lax.exp_p: _transcendental(_interval(lambda iv, x: iv.exp(x), limits=EXP_RANGE), _exp_special),
     # Base 2's: log's limits and exact value (log2(1) = +0) alike; exp2 is calibrated apart (`_exp2_reach`).
     jax.lax.log2_p: _transcendental(_log2_interval, _log_special),
-    jax.lax.log1p_p: _transcendental(_near_zero_interval(lambda iv, x: iv.log(1 + x)), _log1p_special),
-    jax.lax.expm1_p: _transcendental(_expm1_interval, _expm1_special),
+    jax.lax.log1p_p: _transcendental(_interval(lambda iv, x: iv.log(1 + x), near_zero=True), _log1p_special),
+    jax.lax.expm1_p: _transcendental(_interval(lambda iv, x: iv.exp(x) - 1, near_zero=True, limits=EXP_RANGE),
+                                     _limits(-1.0, np.inf)),
     jax.lax.erf_inv_p: _transcendental(_erfinv_enclosed, _erfinv_special),
     jax.lax.rsqrt_p: _transcendental(_interval(lambda iv, x: 1 / iv.sqrt(x)), _rsqrt_special),
-    jax.lax.logistic_p: _transcendental(_logistic_interval, _logistic_special),
+    jax.lax.logistic_p: _transcendental(_interval(lambda iv, x: 1 / (1 + iv.exp(-x)), limits=EXP_RANGE),
+                                       _limits(0.0, 1.0, 0.5)),
     # mpmath's interval sine and cosine reduce their argument at the enclosure's own precision, rigorously:
     # an argument too large for it leaves the enclosure wide, undecided, and its precision is raised.
-    jax.lax.tanh_p: _transcendental(_tanh_interval, _tanh_special),
-    jax.lax.sin_p: _transcendental(_interval(lambda iv, x: iv.sin(x)), _sin_special),
-    jax.lax.cos_p: _transcendental(_interval(lambda iv, x: iv.cos(x)), _cos_special),
+    # Beyond 20 in magnitude, tanh is within 2 exp(-40) of the signed unit.
+    jax.lax.tanh_p: _transcendental(_interval(_tanh, near_zero=True, limits=(-20, 20)), _limits(-1.0, 1.0)),
+    jax.lax.sin_p: _transcendental(_interval(lambda iv, x: iv.sin(x)), _limits(np.nan, np.nan)),
+    jax.lax.cos_p: _transcendental(_interval(lambda iv, x: iv.cos(x)), _limits(np.nan, np.nan, 1.0)),
 }
 """Each rounding primitive's measure, `levels(operands, result, fmt, flushes) -> level`, element by
 element, on a lane that flushes or not: 0 where the result is its exact value rounded to nearest (an
@@ -1915,7 +1856,7 @@ def _probes(primitive, fmt: Format) -> list[np.ndarray]:
         drawn = [value]
     elif primitive in (jax.lax.log1p_p, jax.lax.expm1_p):
         # Every normal binade near zero, where the functions are their argument to within a last bit (their
-        # enclosures' precision raised there, `_near_zero_interval`); a quarter densest across (-0.5, 1),
+        # enclosures' precision raised there, `_interval`); a quarter densest across (-0.5, 1),
         # where XLA's log1p rounds farthest, and out to 8; and their domains' reach: log1p's down to just
         # above -1 and up to fp32's largest, expm1's across fp32's range. Their subnormal binades too, which a
         # lane reads as its own primitive does (`Lane.flushes_in`: XLA:CPU's expm1 keeps one its multiply

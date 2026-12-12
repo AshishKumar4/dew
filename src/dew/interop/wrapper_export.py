@@ -11,7 +11,6 @@ import numpy as np
 from flax import linen as nn
 
 from dew.interop import decoder_parts, hf_decoders as decoders, unread
-from dew.interop.decoder_bindings import decoder_layouts, reading_layout
 from dew.interop.decoder_parts import ExportRefused
 from dew.interop.safetensors_io import LazyTensors, tensor_specs
 from dew.interop.streaming import WeightLayout
@@ -27,31 +26,21 @@ def in_language_model(path: tuple[str, ...]) -> tuple[str, ...]:
     return (path[0], "language_model", *path[1:])
 
 
-def wrapper_layouts(tensors, record, variables, language: Sequence[decoder_parts.Reading],
+def wrapper_layouts(tensors, record, language: Sequence[decoder_parts.Reading],
                     media: tuple[WeightLayout, ...], names: Mapping[str, str]):
     """Bind every checked decoder spelling and keep unread media unchanged. A family
     that reverses its prepare step needs local decoder names until that inverse runs."""
-    language_tree = {collection: tree["language_model"] for collection, tree in variables.items()
-                     if isinstance(tree, Mapping) and "language_model" in tree}
     placed = {layout.name for layout in media}
     retained = {name: tensors[name] for name in tensors if name not in placed and name not in names}
     family = decoders.family_entry(record["text_model_type"])
     if family.unprepare is not None:
-        bindings, extra = decoder_layouts(language, record["text"], family, language_tree,
-                                          place=in_language_model)
-        return (*media, *bindings), {**extra, **retained}
-    readings = {reading.name: reading for reading in language}
-    layouts = list(media)
-    for name, local in names.items():
-        if local in readings:
-            tensor = tensors[name]
-            layout = reading_layout(name, readings[local]._replace(stored=tensor), record["text"],
-                                    family, language_tree, in_language_model)
-            if layout is None:
-                retained[name] = tensor
-            else:
-                layouts.append(layout)
-    return tuple(layouts), retained
+        entries = language
+    else:
+        local = {reading.name: reading for reading in language}
+        entries = (local[key]._replace(name=name, stored=tensors[name])
+                   for name, key in names.items() if key in local)
+    bindings, extra = decoder_parts.decoder_layouts(entries, record["text"], family, place=in_language_model)
+    return (*media, *bindings), {**extra, **retained}
 
 
 def bundle_media_sections(config: Mapping[str, object]) -> Mapping[str, object]:

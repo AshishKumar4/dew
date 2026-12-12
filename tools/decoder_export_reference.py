@@ -135,19 +135,29 @@ class Trip:
     trained: Variables
     export: Path
     ids: np.ndarray
-    ours: np.ndarray
     reloaded: Pretrained
-    theirs: np.ndarray
     source_tensors: dict[str, np.ndarray] = field(repr=False)
     exported_tensors: dict[str, np.ndarray] = field(repr=False)
+
+    @functools.cached_property
+    def ours(self) -> np.ndarray:
+        return logits(self.source, self.trained, self.ids)
 
 
 @dataclass(frozen=True)
 class RoundTrip(Trip):
-    """A causal family's trip, with the reference's logits in float64 over the export (`truth`)."""
+    """Fixture logits for the report and residual orders. Drawn comparisons open their
+    own reference once per precision, so they need no extra model loads for the report."""
 
     case: Case
-    truth: np.ndarray
+
+    @functools.cached_property
+    def theirs(self) -> np.ndarray:
+        return reference_logits(self.case, self.export, self.ids)
+
+    @functools.cached_property
+    def truth(self) -> np.ndarray:
+        return reference_logits(self.case, self.export, self.ids, wide=True)
 
 
 def logits(source: Pretrained, variables: Variables, ids: np.ndarray) -> np.ndarray:
@@ -533,11 +543,8 @@ def round_trip(case: Case, workspace: Path) -> RoundTrip:
     directory, export = FIXTURES / case.fixture, workspace / case.name
     source, ids, trained, reloaded = trained_export(directory, export, functools.partial(train, case),
                                                     text_only=case.text_only)
-    return RoundTrip(source=source, trained=trained, export=export, ids=ids,
-                     ours=logits(source, trained, ids), reloaded=reloaded,
-                     theirs=reference_logits(case, export, ids),
-                     source_tensors=load_shards(directory), exported_tensors=load_shards(export),
-                     case=case, truth=reference_logits(case, export, ids, wide=True))
+    return RoundTrip(source=source, trained=trained, export=export, ids=ids, reloaded=reloaded,
+                     source_tensors=load_shards(directory), exported_tensors=load_shards(export), case=case)
 
 
 def moved(trip: RoundTrip) -> dict[str, float]:
