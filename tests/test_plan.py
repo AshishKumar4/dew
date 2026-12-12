@@ -1343,9 +1343,9 @@ class Displayed:
 
 
 def test_a_rung_key_states_its_modules_configuration_not_their_display():
-    """A rung record's key states its modules as plain data (`dew._stated.stated`), not as they print: two
-    equal configurations whose displays differ name one record, another width another; a module holding an
-    array of JAX's, or a typed PRNG key, by its values, the same values one record and others another."""
+    """Equal settings share a record. A changed value, precision or forced route must search separately."""
+    from dew.nn.kernels.generation import chosen, run_precision
+    from dew.nn.numerics import MXFP8, NVFP4, Numerics
     from dew.training.rungs import rung_key
 
     trainer = lm()
@@ -1354,10 +1354,20 @@ def test_a_rung_key_states_its_modules_configuration_not_their_display():
     def key(module):
         return rung_key([module], (state, BATCH), [1, 2], trainer.device_mesh, settings=trainer._settings())
 
-    assert key(Displayed(4)) == key(Displayed(4)) != key(Displayed(8))
+    baseline = key(Displayed(4))
+    with run_precision(Numerics(MXFP8.dtypes)):
+        assert baseline == key(Displayed(4)) != key(Displayed(8))
+    programs = [baseline]
+    for setting in (run_precision(MXFP8), run_precision(NVFP4), chosen(narrow_copies="off")):
+        with setting:
+            programs.append(key(Displayed(4)))
+    assert len({entry["program"] for entry in programs if entry is not None}) == len(programs)
+    with jax.default_matmul_precision("highest"):
+        higher = key(Displayed(4))
+    with jax.default_matmul_precision("default"):
+        assert key(Displayed(4)) != higher
     zeros, ones = (key(Displayed(4, held=values)) for values in (jnp.zeros(2), jnp.ones(2)))
     assert zeros is not None and zeros == key(Displayed(4, held=jnp.zeros(2))) != ones
-    # A typed PRNG key by its key data, its key type beside it (train 1019's review, F1).
     first, second = (key(Displayed(4, held=jax.random.key(seed))) for seed in (0, 1))
     assert first is not None and first == key(Displayed(4, held=jax.random.key(0))) != second
 
@@ -1378,11 +1388,7 @@ print(json.dumps(rung_key(trainer.objective.program_key(), (state, BATCH), [1, 2
 
 
 def test_a_rung_key_reads_the_code_its_steps_callables_run_not_every_file(tmp_path):
-    """An LM whose previews decode through a byte tokenizer's bound `decode`, as `dew train` builds one, keys
-    its rung record on the code its step's values run (`dew._code.reached`): an edit of a module none of it
-    imports keeps its key, one of the tokenizer's module changes it. Keyed on every file of Dew's (the bound
-    method no class of Dew's states), any edit changed it, and every test that trains read every file
-    (train 1598: 1,823 rows ran again for one kernel's edit)."""
+    """A callback keys on its reachable code. Unrelated source edits leave the record usable."""
     import shutil
     from pathlib import Path
 
@@ -1407,8 +1413,7 @@ def test_a_rung_key_reads_the_code_its_steps_callables_run_not_every_file(tmp_pa
 
 
 def shifted_once(batch):
-    """A device step of a user's (`dew.data.pipeline.DeviceStep`'s contract): each token one place on in the
-    vocabulary, inside the compiled step."""
+    """Shift each token one place inside the compiled step."""
     return {**batch, "text": (batch["text"] + 1) % 64}
 
 
@@ -1418,10 +1423,7 @@ def shifted_twice(batch):
 
 
 def test_two_runs_of_one_batch_shape_under_two_device_steps_keep_two_rung_records(monkeypatch, tmp_path):
-    """A rung record states the device steps its step runs over its batch first (the phase's,
-    `PhasePasses.device`): two fits reading one raw batch shape under two device steps keep a record each,
-    and a third under the first's steps reads its record (row 15197: the compiler's lookup named no device
-    step, so either started at the rung the other recorded)."""
+    """Separate two device transforms over the same input layout, then reuse the first record."""
     from affine_run import Replaying
 
     from dew.data.dataset import Loader
